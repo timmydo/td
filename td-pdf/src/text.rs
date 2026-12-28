@@ -120,6 +120,26 @@ pub(crate) fn program_of<'a>(
             .filter(|p| p.image.is_none());
         return Ok((program, Kind::TrueType, true));
     }
+    let file = cx.doc.get(d, b"FontFile", effort)?;
+    if !cid && file != Value::NULL {
+        let Some(dict) = cx.doc.dict(file, effort)? else {
+            return Ok((None, Kind::Cff, true));
+        };
+        let first = cx.doc.get_int(dict, b"Length1", effort)?.unwrap_or(0);
+        let second = cx.doc.get_int(dict, b"Length2", effort)?.unwrap_or(0);
+        let program = lenient(cx.doc.stream(file, cx.limit, cx.budget, effort))?;
+        let converted = match program.filter(|p| p.image.is_none()) {
+            Some(p) => lenient(crate::type1::convert(
+                p.bytes(),
+                first,
+                second,
+                cx.budget,
+                effort,
+            ))?,
+            None => None,
+        };
+        return Ok((converted, Kind::Cff, true));
+    }
     let file3 = cx.doc.get(d, b"FontFile3", effort)?;
     if file3 == Value::NULL {
         return Ok((None, Kind::TrueType, false));
@@ -318,14 +338,9 @@ pub(crate) fn load<'a>(
     // The program: a TrueType one (`FontFile2`, or an OpenType
     // `FontFile3` of TrueType outlines) or a CFF one (`FontFile3`
     // `/Type1C`, or OpenType of CFF outlines) is read, once; a Type 1
-    // one (`FontFile`) is drawn by the face.
+    // one (`FontFile`) is translated to CFF here.
     let (program, kind, named) = program_of(cx, descriptor, false, effort)?;
     approximate |= named;
-    if let Some(d) = descriptor {
-        if cx.doc.get(d, b"FontFile", effort)? != Value::NULL {
-            approximate = true;
-        }
-    }
     let parsed = program
         .as_ref()
         .filter(|_| kind == Kind::TrueType)

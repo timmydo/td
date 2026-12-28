@@ -236,6 +236,25 @@ impl Store {
             .filter(|&v| self.node(v) != Node::Null)
     }
 
+    pub(crate) fn decrypt_strings(
+        &mut self,
+        first: usize,
+        key: &crate::FileKey,
+        effort: &mut Effort,
+    ) -> Result<(), Error> {
+        for node in self.nodes.get_mut(first..).ok_or(Error::Structure)? {
+            if let Node::Str { start, len } = node {
+                let at = *start as usize;
+                let bytes = self
+                    .bytes
+                    .get_mut(at..at.saturating_add(*len as usize))
+                    .ok_or(Error::Structure)?;
+                *len = key.open(bytes, effort)? as u32;
+            }
+        }
+        Ok(())
+    }
+
     /// Where the store ends, to rewind to.
     pub(crate) fn mark(&self) -> (usize, usize) {
         (self.nodes.len(), self.bytes.len())

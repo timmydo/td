@@ -77,6 +77,12 @@ enum Bytes<'a> {
 }
 
 impl Decoded<'_> {
+    pub(crate) fn budgeted(data: BudgetVec<u8>) -> Self {
+        Self {
+            bytes: Bytes::Owned(Owned::Budgeted(data)),
+            image: None,
+        }
+    }
     pub fn bytes(&self) -> &[u8] {
         match &self.bytes {
             Bytes::Borrowed(bytes) => bytes,
@@ -106,6 +112,8 @@ pub struct Document<'a> {
     /// Whether any trailer read, of any section or found by repair,
     /// names `/Encrypt`.
     pub(crate) encrypt_named: bool,
+    pub(crate) security: Option<crate::security::Security>,
+    pub(crate) pending_encrypt: Option<Value>,
 }
 
 /// How far into the bytes the header is sought.
@@ -121,6 +129,18 @@ impl<'a> Document<'a> {
         budget: &Budget,
         stream_limit: usize,
         effort: &mut Effort,
+    ) -> Result<Self, Error> {
+        Self::open_with(input, budget, stream_limit, effort, None)
+    }
+
+    /// Open with the caller's standard security handler. It is called only
+    /// once, after the complete index and before any encrypted data.
+    pub fn open_with(
+        input: &'a [u8],
+        budget: &Budget,
+        stream_limit: usize,
+        effort: &mut Effort,
+        auth: Option<&dyn crate::Authenticate>,
     ) -> Result<Self, Error> {
         if input.len() > MAX_INPUT {
             return Err(Error::Bound(Bound::Input));
@@ -143,6 +163,8 @@ impl<'a> Document<'a> {
             stream_limit: stream_limit.min(MAX_STREAM),
             reading_xref: false,
             encrypt_named: false,
+            security: None,
+            pending_encrypt: auth.map(|_| Value::NULL),
         };
         doc.reading_xref = true;
         let read = doc.read_xref(effort);
@@ -154,6 +176,38 @@ impl<'a> Document<'a> {
         }
         // Before the catalog: an encrypted document's object streams,
         // where its catalog often is, cannot be read.
+        if let Some(hint) = doc.pending_encrypt.filter(|v| *v != Value::NULL) {
+            let Object::Dict(trailer) = doc.store.object(doc.trailer) else {
+                return Err(Error::Encrypted);
+            };
+            let named = doc
+                .store
+                .dict_get(trailer, b"Encrypt")
+                .ok_or(Error::Encrypted)?;
+            if doc.store.node(hint) != doc.store.node(named) {
+                return Err(Error::Encrypted);
+            }
+            if let Node::Ref { num, .. } = doc.store.node(hint) {
+                let entry = doc
+                    .entry_index(num)
+                    .and_then(|i| doc.entries.get(i))
+                    .ok_or(Error::Encrypted)?;
+                if !matches!(entry.place, Place::Offset(_)) {
+                    return Err(Error::Encrypted);
+                }
+            }
+            let resolved = doc.resolve(hint, effort)?;
+            let Object::Dict(dict) = doc.store.object(resolved) else {
+                return Err(Error::Encrypted);
+            };
+            doc.security = Some(crate::security::Security::new(
+                &doc.store,
+                dict,
+                auth.ok_or(Error::Encrypted)?,
+                effort,
+            )?);
+        }
+        doc.pending_encrypt = None;
         if doc.encrypted() {
             return Err(Error::Encrypted);
         }
@@ -173,12 +227,29 @@ impl<'a> Document<'a> {
     /// Whether the trailer names an `/Encrypt` dictionary, whether or not
     /// it can be read.
     fn encrypted(&self) -> bool {
-        self.encrypt_named || self.names_encrypt(self.trailer)
+        self.encrypt_named || (self.security.is_none() && self.names_encrypt(self.trailer))
+    }
+
+    pub fn copy_allowed(&self) -> bool {
+        self.security.as_ref().is_none_or(|s| s.copy)
     }
     /// Refuse the document if `trailer` names `/Encrypt`, remembering
     /// that it did, so reading stops there and stays stopped.
     pub(crate) fn note_encrypt(&mut self, trailer: Value) -> Result<(), Error> {
         if self.names_encrypt(trailer) {
+            if self.reading_xref {
+                if let (Some(previous), Object::Dict(d)) =
+                    (self.pending_encrypt, self.store.object(trailer))
+                {
+                    let value = self.store.dict_get(d, b"Encrypt").ok_or(Error::Encrypted)?;
+                    if previous == Value::NULL
+                        || self.store.node(previous) == self.store.node(value)
+                    {
+                        self.pending_encrypt = Some(value);
+                        return Ok(());
+                    }
+                }
+            }
             self.encrypt_named = true;
             return Err(Error::Encrypted);
         }
@@ -447,7 +518,14 @@ impl<'a> Document<'a> {
         if num.is_some_and(|num| i64::from(num) != n) {
             return Err(Error::Structure);
         }
+        let start = self.store.mark().0;
         let value = self.store.parse(&mut lexer, effort)?;
+        if let Some(security) = self.security.as_ref().filter(|s| s.strings) {
+            let xref = matches!(self.store.object(value), Object::Dict(d) if self.store.dict_get(d,b"Type").is_some_and(|v|self.store.object(v)==Object::Name(b"XRef")));
+            if !xref {
+                self.store.decrypt_strings(start, &security.key, effort)?;
+            }
+        }
         if matches!(self.store.node(value), Node::Dict { .. })
             && lexer.eat_keyword(b"stream", effort)?
         {
@@ -714,11 +792,16 @@ impl<'a> Document<'a> {
         let mut chain = [(Filter::Flate, Params::default()); MAX_FILTERS];
         let mut stages = 0usize;
         let mut image = None;
+        let mut crypt = None;
         for (&filter, &parm) in filters.iter().zip(parms.iter()).take(count) {
             match filter {
                 Filter::Image(found) => {
                     image = Some((found, parm));
                     break;
+                }
+                Filter::Crypt if stages == 0 && crypt.is_none() && self.security.is_some() => {
+                    crypt = Some(parm);
+                    continue;
                 }
                 Filter::Crypt => return Err(Error::Filter(FilterError::Crypt)),
                 _ => {}
@@ -729,8 +812,25 @@ impl<'a> Document<'a> {
                 stages += 1;
             }
         }
-        let mut decoded = decode_chain(
-            raw,
+        let mut input = Bytes::Borrowed(raw);
+        if let Some(security) = &self.security {
+            if security.stream(&self.store, dict, crypt, effort)? {
+                let maximum = if stages == 0 { limit.most } else { MAX_STREAM };
+                if raw.len() > maximum.saturating_add(32) {
+                    return Err(Error::Filter(FilterError::Limit));
+                }
+                let mut decrypted = td_alloc::BudgetVec::with_capacity(budget, raw.len())?;
+                decrypted.try_extend_from_slice(raw)?;
+                let len = security.key.open(&mut decrypted, effort)?;
+                decrypted.truncate(len);
+                if stages == 0 && len > limit.most {
+                    return Err(Error::Filter(FilterError::Limit));
+                }
+                input = Bytes::Owned(Owned::Budgeted(decrypted));
+            }
+        }
+        let mut decoded = decode_bytes(
+            input,
             chain.get(..stages).unwrap_or(&[]),
             limit,
             budget,
@@ -1013,9 +1113,17 @@ pub(crate) fn decode_chain<'r>(
     budget: &Budget,
     effort: &mut Effort,
 ) -> Result<Decoded<'r>, Error> {
-    // No caller's limit passes the crate's own.
+    decode_bytes(Bytes::Borrowed(raw), chain, limit, budget, effort)
+}
+
+fn decode_bytes<'r>(
+    mut bytes: Bytes<'r>,
+    chain: &[(Filter, Params)],
+    limit: Limit,
+    budget: &Budget,
+    effort: &mut Effort,
+) -> Result<Decoded<'r>, Error> {
     let limit = limit.within(MAX_STREAM);
-    let mut bytes = Bytes::Borrowed(raw);
     for &(filter, params) in chain {
         if matches!(filter, Filter::Image(_) | Filter::Crypt) {
             return Err(Error::Filter(FilterError::Crypt));
@@ -1029,7 +1137,7 @@ pub(crate) fn decode_chain<'r>(
     }
     // Bytes returned as they are in the document are held to the same
     // limit and charged as work, as decoded bytes are.
-    if matches!(bytes, Bytes::Borrowed(_)) {
+    if let Bytes::Borrowed(raw) = &bytes {
         if raw.len() > limit.most {
             return Err(Error::Filter(FilterError::Limit));
         }

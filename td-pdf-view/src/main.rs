@@ -58,6 +58,7 @@ mod name;
 #[path = "../../td-busd/src/portal_intake.rs"]
 mod portal_intake;
 mod render;
+mod security;
 // td-fs's fixture guard, for tests that own a directory.
 #[cfg(test)]
 #[path = "../../td-fs/src/temp_dir.rs"]
@@ -372,6 +373,9 @@ fn run(path: Option<&OsStr>, named: &str, setting: Option<&OsStr>) -> Result<(),
     td_ui::window::run(&mut viewer, stream, std::env::temp_dir(), typeface)?;
     // A window that quit for an intake gone with nothing shown failed, as
     // one never made for want of an intake does.
+    if let Some(why) = viewer.opening_failure() {
+        return Err(Stop::Failed(text(why)));
+    }
     if viewer.abandoned() {
         return Err(Stop::Failed(text(&"the document intake has gone")));
     }

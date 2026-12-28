@@ -17,7 +17,7 @@ instructions a runtime check found.
   decisions belong to the caller. The crate only says whether a check held.
 - **Refusals carry no reason.** `Refused` is one value, so it is not an oracle.
 - **Nothing is released before it is authenticated.** `open` compares the tag
-  before it decrypts and leaves a refused input as ciphertext. There are three
+  before it decrypts and leaves a refused input as ciphertext. There are four
   exceptions. `OpenSshAead::decrypt_length`: that protocol's reader cannot know how
   much packet to authenticate until it has the length, and the caller bounds what it
   gets. `aes256_ctr` has no tag at all, so a flipped bit comes back flipped: OpenSSH's
@@ -26,7 +26,9 @@ instructions a runtime check found.
   Any integrity comes from the session, whose HMAC, where it carries one, covers the
   ciphertext and is checked first by the consumer. A policy session without
   PolicyAuthValue and an unsalted, unbound session with an empty authorization
-  authenticate nothing.
+  authenticate nothing. PDF AESV3 uses CBC without a tag. The viewer
+  checks the password and permissions and the reader treats every
+  decrypted string and stream as untrusted.
 - **HMAC and ECDSA's scalar handling allocate nothing.** `Hmac` keeps its
   key pad in a stack block as long as the longest `Digest` block, which a
   compile-time check holds, and the curves' digest, signature and
@@ -57,6 +59,7 @@ instructions a runtime check found.
 | `mldsa87` | ML-DSA-87 (FIPS 204), seed-based public key derivation, deterministic signing and verification with context | td-ssh composite host and user keys and SSHSIG |
 | `mlkem768` | ML-KEM-768 (FIPS 203): key generation, encapsulation, decapsulation, each deterministic in the random bytes the caller passes | td-ssh's `mlkem768x25519-sha256` exchange |
 | `sntrup761` | Streamlined NTRU Prime (round 3), p=761, q=4591, weight 286. Key generation and encapsulation expand independent caller-supplied 32-byte seeds with SHAKE256. Decapsulation implicitly rejects invalid ciphertexts. | td-ssh’s RFC 9941 key exchange |
+| `aes_gcm` CBC | AES-128-CBC encryption and AES-256-CBC decryption of complete blocks (SP 800-38A §6.2) | td-pdf-view, ISO 32000-2 Algorithms 2.A, 2.B and 13, and AESV3 payloads. A single block with a zero IV handles Perms |
 | `aes_gcm` | AES-128-GCM and AES-256-GCM (SP 800-38D), 96-bit nonce, 128-bit tag | TLS records, where a server may offer nothing else |
 | `ed448` | Pure Ed448 (RFC 8032 §5.2) with the empty context, a 57-byte caller-supplied seed, and strict public-key and signature decoding | td-ssh composite host and user signatures and SSHSIG |
 | `curve25519` | X25519 (RFC 7748); Ed25519 (RFC 8032), with `ed25519::is_small_order` | TLS key exchange; TLS and certificate signatures; td-net's signatures on system releases; td-ssh's exchange, host and user keys; DKIM verification with DNS-supplied keys |
@@ -140,6 +143,11 @@ finite-field premaster with its zeros stripped; td negotiates no such group.
   counter's low 32 bits wrap, and so depends on the IV, which CTR treats as public.
   OpenSSH derives that IV beside the key, by way of `bcrypt_pbkdf`, which is not claimed
   below; a file the size of a key meets that branch once in 2^28 or so IVs.
+- CBC encryption uses the same AES dispatch as GCM. CBC decryption
+  uses four-block bitslicing, the forward inversion circuit with inverse
+  affine transforms and fixed permutations. The key schedule and rounds
+  use no secret-indexed memory. The viewer owns the variable-round
+  password protocol.
 - `aes128_cfb` is the AES above and XORs, with no branch of its own but on the
   public length and the public choice of encrypting or decrypting.
 - SHA-1 and SHA-2 are fixed sequences for a given input length, by the SHA
@@ -492,7 +500,7 @@ inventory and the vendor's instruction documentation.
 | `tests/wycheproof/mldsa87.txt` | Wycheproof's `mldsa_87_sign_seed_test.json`, every case this interface can state: 75 in 21 key groups, covering contexts, nonce retries and rejection boundaries. Dropped are 21: seeds of the wrong length, a randomized signature, and messages given only as mu | `wycheproof_import.py`, keeping SHA-256 of each public key and signature |
 | `tests/wycheproof/mldsa87_verify.txt` | `mldsa_87_verify_test.json`, 10 of 241 cases, for signatures no signer here makes: z at its bound, malformed hint sections, UseHint on a zero low part, and a missing NTT reduction. The importer names them | `wycheproof_import.py` |
 | `tests/ecdsa_retry.txt` | Python's `hmac` and big integers in `ecdsa_retry.py`: P-256 signatures after the first nonce candidates are replaced by ones out of range, zero, or making s zero, so the signature comes from RFC 6979's later blocks. The script first reproduces RFC 6979 A.2.5's k and r | `python3 -I ecdsa_retry.py > ecdsa_retry.txt`, from `tests/` |
-| Inline | FIPS 180, FIPS 197, SP 800-38A F.3.13 and F.3.14 (CFB128-AES128) and F.5.5 (CTR-AES256), RFC 3686's three AES-256-CTR vectors, RFC 2202's seven for HMAC-SHA-1, draft-ietf-sshm-chacha20-poly1305-04 Appendix A's SSH packet, td-tpm's two CFB session vectors (`td-tpm/tests/session_vectors.txt`, from its standard-library `session_vectors.py`), RFC 4231, RFC 5903, RFC 6979, RFC 7748, RFC 7914 11's PBKDF2-HMAC-SHA256 pair, RFC 8032, RFC 8439 including A.3's reduction edges, a few values from Python big integers, and PBKDF2 outputs from Python's `hashlib.pbkdf2_hmac` ending inside a block and at one, empty passwords and salts among them, each marked where it stands | none |
+| Inline | FIPS 180, FIPS 197, SP 800-38A F.2.1 and F.2.6 (CBC), F.3.13 and F.3.14 (CFB128-AES128) and F.5.5 (CTR-AES256), RFC 3686's three AES-256-CTR vectors, RFC 2202's seven for HMAC-SHA-1, draft-ietf-sshm-chacha20-poly1305-04 Appendix A's SSH packet, td-tpm's two CFB session vectors (`td-tpm/tests/session_vectors.txt`, from its standard-library `session_vectors.py`), RFC 4231, RFC 5903, RFC 6979, RFC 7748, RFC 7914 11's PBKDF2-HMAC-SHA256 pair, RFC 8032, RFC 8439 including A.3's reduction edges, a few values from Python big integers, and PBKDF2 outputs from Python's `hashlib.pbkdf2_hmac` ending inside a block and at one, empty passwords and salts among them, each marked where it stands | none |
 
 `tests/vectors.rs` and `tests/ssh_vectors.rs` go through the public API, so on a
 given CPU they reach only one backend. Unit tests beside each backend therefore run

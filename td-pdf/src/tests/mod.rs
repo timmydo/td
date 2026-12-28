@@ -231,11 +231,15 @@ fn compressed(hybrid: bool) -> Vec<u8> {
 /// As `compressed`, with `extra` in the cross-reference stream's
 /// dictionary.
 fn compressed_with(hybrid: bool, extra: &str) -> Vec<u8> {
+    object_stream(hybrid, extra, false)
+}
+
+fn object_stream(hybrid: bool, extra: &str, protected: bool) -> Vec<u8> {
     let mut pdf = Pdf::new();
     pdf.obj(1, "<< /Type /Catalog /Pages 2 0 R >>");
     let members = [
         "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
-        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 20] >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 20] /Label (plain) >>",
         "<< /Type /Page /Parent 2 0 R >>",
     ];
     let mut header = String::new();
@@ -246,12 +250,13 @@ fn compressed_with(hybrid: bool, extra: &str) -> Vec<u8> {
         body += "\n";
     }
     let first = header.len();
-    let data = format!("{header}{body}");
-    pdf.stream(
-        5,
-        &format!("/Type /ObjStm /N 3 /First {first}"),
-        data.as_bytes(),
-    );
+    let mut data = format!("{header}{body}").into_bytes();
+    if protected {
+        let pad = (16 - data.len() % 16) as u8;
+        data.splice(0..0, [0; 16]);
+        data.extend(std::iter::repeat_n(pad, pad as usize));
+    }
+    pdf.stream(5, &format!("/Type /ObjStm /N 3 /First {first}"), &data);
     let xref_at = pdf.out.len();
     let mut rows = Vec::new();
     let mut row = |kind: u8, a: usize, b: u8| {
@@ -292,6 +297,53 @@ fn compressed_with(hybrid: bool, extra: &str) -> Vec<u8> {
             .extend_from_slice(format!("startxref\n{xref_at}\n%%EOF\n").as_bytes());
     }
     pdf.out
+}
+
+#[test]
+fn a_protected_object_stream_decrypts_only_its_container() {
+    // A test-only identity cipher leaves the IV and padding visible.
+    struct Identity;
+    impl Authenticate for Identity {
+        fn authenticate(&self, _: &Credentials<'_>, _: &mut Effort) -> Result<FileKey, Error> {
+            Ok(FileKey::new([0; 32], |_, _, _| {}, false))
+        }
+    }
+    let extra=format!("/ID [(x) (y)] /Encrypt << /Filter /Standard /V 5 /R 6 /P -20 /U <{0}> /O <{0}> /UE <{1}> /OE <{1}> /Perms <{2}> /CF << /StdCF << /CFM /AESV3 >> >> /StrF /StdCF /StmF /StdCF >>","00".repeat(48),"00".repeat(32),"00".repeat(16));
+    let bytes = object_stream(false, &extra, true);
+    assert_eq!(open(&bytes).err(), Some(Error::Encrypted));
+    let cancel = AtomicBool::new(false);
+    let mut work = effort(&cancel);
+    let budget = scratch();
+    let mut doc =
+        Document::open_with(&bytes, &budget, 1 << 20, &mut work, Some(&Identity)).unwrap();
+    assert!(!doc.copy_allowed());
+    let page = doc.page(0).unwrap();
+    let label = doc.get(page.dict, b"Label", &mut work).unwrap();
+    assert_eq!(doc.object(label), Object::String(b"plain"));
+    let bad = object_stream(false, &extra, false);
+    assert_eq!(
+        Document::open_with(&bad, &budget, 1 << 20, &mut work, Some(&Identity)).err(),
+        Some(Error::Encrypted)
+    );
+    // A damaged offset of the encryption dictionary must not trigger
+    // the repair scans. Give the index room, but less than one scan.
+    let mut broken = Pdf::new();
+    broken
+        .obj(1, "<< /Type /Catalog >>")
+        .obj(2, "<< /Filter /Standard >>");
+    broken.offsets[1].1 = broken.offsets[0].1;
+    broken.out.resize(1 << 20, b' ');
+    broken.table("<< /Size 3 /Root 1 0 R /Encrypt 2 0 R >>", 0);
+    let mut short = Effort::new(1 << 16, &cancel);
+    assert_eq!(
+        Document::open_with(&broken.out, &budget, 4096, &mut short, Some(&Identity)).err(),
+        Some(Error::Encrypted)
+    );
+    let conflicting = object_stream(true, &extra, true);
+    assert_eq!(
+        Document::open_with(&conflicting, &budget, 1 << 20, &mut work, Some(&Identity)).err(),
+        Some(Error::Encrypted)
+    );
 }
 
 #[test]

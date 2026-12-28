@@ -104,6 +104,7 @@ dependencies = [
  "td-alloc",
  "td-pdf",
  "td-pdf-paint",
+ "td-primitives",
  "td-test-compositor",
  "td-ui",
 ]
@@ -115,6 +116,10 @@ dependencies = [
  "td-alloc",
  "td-std",
 ]
+
+[[package]]
+name = "td-primitives"
+version = "0.1.0"
 
 [[package]]
 name = "td-std"

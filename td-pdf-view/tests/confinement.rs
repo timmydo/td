@@ -2,7 +2,7 @@
 #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 
 //! What the compiler cannot say about td-pdf-view: a manifest of
-//! td-alloc, td-pdf, td-pdf-paint and td-ui alone and td-busd's intake
+//! td-alloc, td-pdf, td-pdf-paint, td-primitives and td-ui alone and td-busd's intake
 //! sources mounted, `unsafe` forbidden,
 //! and a program that opens only the document it is named or the copy
 //! the portal hands it in its handoff directory, and runs nothing.
@@ -53,10 +53,17 @@ const MOUNTED: &[&str] = &[
 
 /// The program: its arguments, the document intake, the render thread
 /// and the window.
-const PROGRAM: &[&str] = &["intake.rs", "main.rs", "render.rs", "text.rs", "window.rs"];
+const PROGRAM: &[&str] = &[
+    "intake.rs",
+    "main.rs",
+    "render.rs",
+    "security.rs",
+    "text.rs",
+    "window.rs",
+];
 
 #[test]
-fn the_manifest_names_its_four_siblings_and_forbids_unsafe() {
+fn the_manifest_names_its_five_siblings_and_forbids_unsafe() {
     let manifest = read("Cargo.toml");
     let (_, dependencies) = manifest.split_once("[dependencies]\n").unwrap();
     let lines: Vec<&str> = dependencies
@@ -70,6 +77,7 @@ fn the_manifest_names_its_four_siblings_and_forbids_unsafe() {
             "td-alloc = { path = \"../td-alloc\" }",
             "td-pdf = { path = \"../td-pdf\" }",
             "td-pdf-paint = { path = \"../td-pdf-paint\" }",
+            "td-primitives = { path = \"../td-primitives\" }",
             "td-ui = { path = \"../td-ui\" }",
         ]
     );
@@ -123,7 +131,13 @@ fn the_program_opens_the_document_it_is_named_or_handed_and_runs_nothing() {
     assert_eq!(opens, 2, "the document's path and the memory there is");
     // Only main.rs, the program's arguments and the handed copy, touches
     // the filesystem.
-    for source in ["intake.rs", "render.rs", "text.rs", "window.rs"] {
+    for source in [
+        "intake.rs",
+        "render.rs",
+        "security.rs",
+        "text.rs",
+        "window.rs",
+    ] {
         let text = production(&read(&format!("src/{source}")));
         assert!(!text.contains("std::fs"), "{source} names std::fs");
     }

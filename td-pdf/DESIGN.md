@@ -221,15 +221,13 @@ keep one, and a stale one more often means a writer's slip).
    it) is replaced by the distance to the next `endstream`, less the end
    of line before it; that search reads no further than the work left
    pays for.
-5. **Encryption.** A trailer naming an `/Encrypt` dictionary, readable
-   or not, is refused (`Error::Encrypted`) before the catalog is sought,
-   since an encrypted document's object streams, where its catalog often
-   is, cannot be read; it is a document's own refusal the viewer shows
-   in place of its pages. Any trailer read naming one is enough: a
-   section's, an older section's, a hybrid file's stream, or one a
-   repair finds, at open or after it; once one has, the document reads
-   nothing more, and no lenient reading passes the refusal. The
-   standard security handler is on the roadmap (§8.6).
+5. **Encryption.** `Document::open` refuses any trailer naming an
+   `/Encrypt` dictionary before seeking the catalog. `open_with`
+   can take an `Authenticate` implementation (§8.6). An encrypted
+   file requires a readable index and an encryption dictionary in
+   its latest trailer. Every section naming one must agree, including
+   older sections and a hybrid file's stream. Repair refuses encryption
+   at any stage. No lenient read may ignore a refusal.
 
 ## 5. Filters
 
@@ -264,8 +262,9 @@ limit and charged the same:
   none (§6.3). A stream the reader decodes
   for itself (a cross-reference or object stream) that ends at one is
   no data of its own, and reads as unreadable.
-- `Crypt` refuses that stream (`FilterError::Crypt`); a document that
-  is encrypted is refused whole by its trailer (§4).
+- `Crypt` is accepted only as the first stage of a stream in a
+  document opened with a security handler. Its parameter dictionary
+  selects a crypt filter (§8.6), defaulting to Identity.
 
 The inline-image abbreviations (`Fl`, `LZW`, `AHx`, `A85`, `RL`, `DCT`,
 `CCF`) are read on any stream, as readers do. An unknown filter refuses
@@ -710,11 +709,24 @@ code, else the `post` table's names (an empty name is none); a program
 with neither (3,1) nor (1,0) through (3,0) as by code, as readers do.
 A code found nowhere is glyph 0,
 `.notdef`, never another code's glyph. A program that does not read,
-and one of another kind (`FontFile`, Type 1, which §8.7 brings),
+and one of another kind,
 is drawn by the face, and the font is approximate. td-font's parse
 allocates one table list of at most 64 entries (td-font's
 `MAX_TABLES`) outside the page's budget and frees it before
 returning, as td-jpeg's tables are the decoder's (§2).
+
+An embedded Type 1 `FontFile` uses `Length1` and `Length2` to separate
+the header and eexec bytes (binary or hex). The reader extracts literal
+tables without running PostScript. It converts the usual 0.001 matrix,
+StandardEncoding or a 256-entry array built with literal puts, names, subroutines and
+CharString outlines to the same name-keyed CFF the painter already
+reads. The page budget holds each table and the converted program.
+Input and generated program are bounded at 16 MiB each. Limits are
+4096 named glyphs besides .notdef, 8192 subroutines, a 24-number
+stack, 10 nested calls and 65536 CharString bytes per glyph including
+calls. Each call charges its byte length. Hint operators are discarded.
+Unsupported programs, including flex, seac and other matrices, keep
+the approximate face.
 
 Otherwise the font is drawn by the face that stands for it: Mono for a
 fixed-pitch font (flag 1) or a Courier or Mono name, Serif for a serif
@@ -938,9 +950,8 @@ designed, kept here because they bind the roadmap:
   fourth a decision), not a document type inside td-web or td-mail:
   confinement like td-web's, over rendering untrusted documents inside
   the programs that hold mail and browsing.
-- **Encryption later.** The standard security handler is its own
-  increment; until it lands an encrypted document is refused by name
-  (§4).
+- **Encryption.** The viewer supplies the standard handler for
+  revisions 5 and 6 (§8.6).
 - **Unembedded fonts.** The standard 14 and other unembedded fonts are
   drawn with the faces td-ui already pins, placed by the document's
   `/Widths`, rather than pinning Adobe's metrics or metric-compatible
@@ -1010,8 +1021,7 @@ it reads into storage charged to its tile's budget
 
 **Fonts.**
 
-- `FontFile3` programs (built: §6.4), and `FontFile` Type 1 later
-  (§8.7).
+- `FontFile3` programs and embedded Type 1 (built, §6.4).
 - MacExpertEncoding beside the three Latin ones, CFF's Expert encoding
   for a program built on it, and ZapfDingbats' glyph names (`a1` on)
   in `/Differences`.
@@ -1058,7 +1068,7 @@ follows is their roadmap. Its contract with this crate:
   with no Unicode cmap, the (3,0) and (1,0) cmaps of formats 0, 4 and 6,
   `post` glyph names, no `hhea` or `hmtx`, whose widths the document
   gives), and CFF alone or in an OpenType program (built, cubic
-  outlines through td-font's `cff::Sink`). Type 1 comes later.
+  outlines through td-font's `cff::Sink`). Type 1 uses that same CFF path (§6.4).
 - A window reads one document (whether one process serves one window or
   several is §8.5's choice on td). Its render thread owns the document's
   bytes, read into storage charged to the document's budget, and the
@@ -1132,7 +1142,7 @@ of the host desktop's file associations.
   in the viewer, the saved-attachment response now carrying the part's
   declared type, and hands it to `$OPENER` or `xdg-open` should the
   viewer not start, or refuse it before any window (its exit status
-  td-ui's `viewer::REFUSED`: encrypted, too large, or one that does
+  td-ui's `viewer::REFUSED`: unsupported encryption, too large, or one that does
   not open); every other attachment, or a PDF with no viewer, goes to
   the opener as before.
 - td-web (built) offers a kept reply that is a PDF to the viewer on
@@ -1360,44 +1370,31 @@ What each part amends, in its own landing:
 
 ### 8.6 The standard security handler
 
-The handler is its own increment (§7), from revisions 5 and 6. What it
-needs is known:
+The reader recognizes Standard V=5, revisions 5 and 6 with AESV3.
+The encryption dictionary may be direct or an uncompressed indirect
+object. Its fields must be direct. Revisions 2 to 4 (MD5 and RC4),
+public-key security and unknown crypt filters stay unsupported.
 
-- **Per-object keys and origins.** Handlers through revision 4 derive
-  each object's key from its number and generation (ISO 32000-2
-  §7.6.2); in every revision, 5 and 6 too, strings are decrypted where
-  they are parsed, except in the
-  `/Encrypt` dictionary, the trailer's `/ID`, cross-reference streams
-  and the members of an object stream (whose container is decrypted
-  whole). So the index keeps each entry's generation, and the store's
-  parse takes the object's identity and origin when the handler
-  exists; neither is there today.
-- **Primitives.** Revision 6 (PDF 2.0, AES-256) needs SHA-256, -384
-  and -512, which td-primitives has; AES-128 CBC, which its key
-  derivation (Algorithm 2.B) runs every round; and AES-256 CBC and
-  ECB (the data and the `/Perms` check; ECB on one block is the
-  standalone AES td-primitives keeps out on purpose). Revision 5, the
-  deprecated single-pass SHA-256 form of AES-256, needs the same AES.
-  Revisions 2 to 4 need MD5 and RC4 for their keys whatever their
-  stream cipher (`/U` and `/O` are computed with them even for AESV2),
-  and AES-128 CBC for AESV2's data. Where each lives is open (§8.8):
-  td-primitives admits a primitive with its consumer named and an
-  outside known-answer source, records an exception for output released
-  unauthenticated, and forbids branches and addresses that depend on a
-  secret, which RC4's table and Algorithm 2.B's rounds both do. Without
-  RC4, revisions 2 to 4 all stay refused. Revisions 5 and 6 come first.
-- **Crypt filters.** `/StmF`, `/StrF` and `/EFF`, the `/Identity`
-  filter that leaves streams or strings as they are, and
-  `/EncryptMetadata false`, are read as ISO 32000-2 §7.6.6 gives.
-- **Work.** Algorithm 2.B's rounds depend on the data (64 at least,
-  each up to 64 KiB hashed and encrypted), so each is charged as work
-  like any other byte.
-- **Passwords.** A document whose user password is empty opens as
-  any other. One that needs a password is the viewer's to ask for, in
-  its own window; the reader takes the password's bytes from its
-  caller and keeps no copy past the key it derives.
-- **Boundary.** td-primitives is std-linked, so decryption sits behind
-  a trait the caller implements and this crate stays `no_std`.
+Before the catalog, the reader gives the caller the credential
+fields. A failed password returns `Error::Password`. The viewer
+checks the U and O validation hashes, unwraps UE or OE, and checks
+the encrypted permissions against P and EncryptMetadata. It supplies
+only a `FileKey` and the decryption operation to the reader. This
+keeps td-primitives in the viewer and td-pdf independent of std.
+`copy_allowed` reports the copy permission or owner access.
+
+Strings are decrypted in the store as each indirect object is parsed,
+excluding the encryption dictionary, trailer IDs, cross-reference streams
+and object stream members. The object stream is decrypted as a whole.
+The default filters are StrF for strings, StmF for streams and EFF
+for embedded files. Identity leaves bytes untouched, as does
+EncryptMetadata false for metadata. AESV3 removes a 16-byte IV and
+checks PKCS padding before any decompression. Empty strings and streams
+may have no ciphertext. Before reserving space, an unfiltered stream
+is held to its decoded limit plus 32 bytes for IV and padding.
+Stream decryption takes
+a budgeted copy and charges the ciphertext length. Payloads have no
+integrity tag and remain untrusted.
 
 ### 8.7 Increments
 
@@ -1432,8 +1429,8 @@ Each a reviewed commit that passes on its own:
    directory for it (built: td-authd/DESIGN.md, "Portal handoff"). The
    step is built; td-web's route to the viewer on td (§8.5) remains.
 7. Find, selection and copy (built, td-pdf-view/DESIGN.md).
-8. Then, in order: the standard security handler from revisions 5 and
-   6, Type 1 fonts, soft masks and blend modes, the remaining shadings,
+8. Standard security revisions 5 and 6 and Type 1 fonts (built, §§8.6, 6.4).
+9. Soft masks and blend modes, the remaining shadings,
    CMYK JPEG, and JPX, CCITT and JBIG2.
 
 ### 8.8 Open questions
@@ -1456,12 +1453,10 @@ the part they concern:
   returns; whether td-inflate gains a bounded interface, or a caller's
   stream limit is held within its budget's room, so a small bomb cannot
   pass a page budget's bytes before it is refused.
-- **Algorithm 2.B and td-primitives.** Revision 6's key derivation picks
-  its hash and its end from secret bytes, against td-primitives' rule
-  that no branch depends on a secret, and its AES rounds need the
-  standalone AES that crate keeps out on purpose: an exception there, as
-  `bcrypt_pbkdf` has, or another home; a change to td-primitives also
-  amends `builder/src/crypto_policy.rs`.
+- **Algorithm 2.B and td-primitives.** Settled. The variable-round
+  password protocol lives in td-pdf-view. td-primitives provides
+  block-aligned CBC with fixed-time AES. Its manifest and lock stay
+  unchanged.
 - **The portal's check.** Settled (§8.5, "Open with"): the head read
   to choose is compared with the copy's first bytes, and nothing kept
   is evicted before the choice.

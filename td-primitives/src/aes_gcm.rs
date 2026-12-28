@@ -54,13 +54,17 @@ fn engine(schedule: &[u32], wide: bool) -> Engine {
     software_engine(schedule, wide)
 }
 
-fn software_engine(schedule: &[u32], wide: bool) -> Engine {
-    let mut keys = Box::new([[0u64; 8]; 15]);
+fn software_keys(schedule: &[u32], keys: &mut [Bits; 15]) {
     for (slot, words) in keys.iter_mut().zip(schedule.as_chunks::<4>().0) {
         let (a, b) = interleave_in(*words);
         *slot = [a, a, a, a, b, b, b, b];
         ortho(slot);
     }
+}
+
+fn software_engine(schedule: &[u32], wide: bool) -> Engine {
+    let mut keys = Box::new([[0u64; 8]; 15]);
+    software_keys(schedule, &mut keys);
     let round_keys = RoundKeys { keys, wide };
     let [zero, ..] = encrypt_blocks(&round_keys, [[0; 4]; 4]);
     Engine::Software {
@@ -193,6 +197,89 @@ impl AesGcm {
     }
 }
 
+/// AES-128-CBC encryption for the PDF revision 6 password hash.
+/// Whole blocks only. No padding or authentication.
+pub fn cbc_encrypt_128(key: &[u8; 16], iv: &[u8; 16], blocks: &mut [[u8; 16]]) {
+    encrypt_cbc(&AesGcm::new_128(key), iv, blocks);
+}
+
+fn encrypt_cbc(aes: &AesGcm, iv: &[u8; 16], blocks: &mut [[u8; 16]]) {
+    let mut prev = *iv;
+    for block in blocks {
+        for (byte, mask) in block.iter_mut().zip(prev) {
+            *byte ^= mask;
+        }
+        *block = aes.encrypt_block(block);
+        prev = *block;
+    }
+}
+
+/// AES-256-CBC decryption for PDF AESV3. Whole blocks only. This mode
+/// does not authenticate the document. Its reader checks the padding.
+pub fn cbc_decrypt_256(key: &[u8; 32], iv: &[u8; 16], blocks: &mut [[u8; 16]]) {
+    let [.., a, b, c, d] = *key;
+    let mut schedule = expand_key(key, u32::from_le_bytes([a, b, c, d]), true);
+    let mut keys = [[0u64; 8]; 15];
+    software_keys(&schedule, &mut keys);
+    schedule.fill(0);
+    std::hint::black_box(&schedule);
+    let mut prev = *iv;
+    for batch in blocks.chunks_mut(4) {
+        let mut input = [[0u32; 4]; 4];
+        for (bytes, words) in batch.iter().zip(&mut input) {
+            for (slot, part) in words.iter_mut().zip(bytes.as_chunks::<4>().0) {
+                *slot = u32::from_le_bytes(*part);
+            }
+        }
+        let mut q = pack_blocks(input);
+        let [first, middle @ .., last] = &keys;
+        add_round_key(&mut q, last);
+        for round in middle.iter().rev() {
+            inverse_rows_and_bytes(&mut q);
+            add_round_key(&mut q, round);
+            // MixColumns has order four (FIPS 197, section 5.3.3).
+            for _ in 0..3 {
+                mix_columns(&mut q);
+            }
+        }
+        inverse_rows_and_bytes(&mut q);
+        add_round_key(&mut q, first);
+        for (block, words) in batch.iter_mut().zip(unpack_blocks(q)) {
+            let cipher = *block;
+            *block = block_bytes(&words);
+            for (byte, mask) in block.iter_mut().zip(prev) {
+                *byte ^= mask;
+            }
+            prev = cipher;
+        }
+    }
+    ct::zero_words(keys.as_flattened_mut());
+}
+
+fn inverse_rows_and_bytes(q: &mut Bits) {
+    for _ in 0..3 {
+        shift_rows(q);
+    }
+    // Undo the affine step on either side of the forward S-box to
+    // reuse its inversion circuit without a secret-indexed table.
+    fn undo(q: &mut Bits) {
+        let [a, b, c, d, e, f, g, h] = *q;
+        *q = [
+            !(h ^ f ^ c),
+            a ^ g ^ d,
+            !(b ^ h ^ e),
+            c ^ a ^ f,
+            d ^ b ^ g,
+            e ^ c ^ h,
+            f ^ d ^ a,
+            g ^ e ^ b,
+        ];
+    }
+    undo(q);
+    sbox(q);
+    undo(q);
+}
+
 impl Drop for AesGcm {
     fn drop(&mut self) {
         match &mut self.engine {
@@ -278,13 +365,7 @@ fn sub_word(word: u32) -> u32 {
 }
 
 fn encrypt_blocks(round_keys: &RoundKeys, blocks: FourBlocks) -> FourBlocks {
-    let [a, b, c, d] = blocks;
-    let (q0, q4) = interleave_in(a);
-    let (q1, q5) = interleave_in(b);
-    let (q2, q6) = interleave_in(c);
-    let (q3, q7) = interleave_in(d);
-    let mut q = [q0, q1, q2, q3, q4, q5, q6, q7];
-    ortho(&mut q);
+    let mut q = pack_blocks(blocks);
     let keys: &[Bits; 15] = &round_keys.keys;
     let (rounds, last) = if round_keys.wide {
         (14, &keys[14])
@@ -301,6 +382,21 @@ fn encrypt_blocks(round_keys: &RoundKeys, blocks: FourBlocks) -> FourBlocks {
     sbox(&mut q);
     shift_rows(&mut q);
     add_round_key(&mut q, last);
+    unpack_blocks(q)
+}
+
+fn pack_blocks(blocks: FourBlocks) -> Bits {
+    let [a, b, c, d] = blocks;
+    let (q0, q4) = interleave_in(a);
+    let (q1, q5) = interleave_in(b);
+    let (q2, q6) = interleave_in(c);
+    let (q3, q7) = interleave_in(d);
+    let mut q = [q0, q1, q2, q3, q4, q5, q6, q7];
+    ortho(&mut q);
+    q
+}
+
+fn unpack_blocks(mut q: Bits) -> FourBlocks {
     ortho(&mut q);
     let [q0, q1, q2, q3, q4, q5, q6, q7] = q;
     [
@@ -652,6 +748,39 @@ pub(crate) mod tests {
     };
     use crate::sha::{Digest, Sha256};
     use crate::test_corpus::{expand, long_rows, rows, EDGE_LENGTHS};
+
+    #[test]
+    fn pdf_cbc_matches_nist_sp_800_38a_f_2_1_and_f_2_6() {
+        let iv = hex("000102030405060708090a0b0c0d0e0f").try_into().unwrap();
+        let plain = hex("6bc1bee22e409f96e93d7e117393172a ae2d8a571e03ac9c9eb76fac45af8e51 30c81c46a35ce411e5fbc1191a0a52ef f69f2445df4f9b17ad2b417be66c3710");
+        let key: [u8; 16] = hex("2b7e151628aed2a6abf7158809cf4f3c").try_into().unwrap();
+        let mut input = plain.clone();
+        super::cbc_encrypt_128(&key, &iv, input.as_chunks_mut().0);
+        assert_eq!(input, hex("7649abac8119b246cee98e9b12e9197d 5086cb9b507219ee95db113a917678b2 73bed6b8e3c1743b7116e69e22229516 3ff1caa1681fac09120eca307586e1a7"));
+        for engine in engines(&key) {
+            let mut row = plain.clone();
+            super::encrypt_cbc(&engine, &iv, row.as_chunks_mut().0);
+            assert_eq!(row, input);
+        }
+        let key = hex("603deb1015ca71be2b73aef0857d7781 1f352c073b6108d72d9810a30914dff4")
+            .try_into()
+            .unwrap();
+        let cipher = hex("f58c4c04d6e5f1ba779eabfb5f7bfbd6 9cfc4e967edb808d679f777bc6702c7d 39f23369a9d9bacfa530e26304231461 b2eb05e2c39be9fcda6c19078c6a9d1b");
+        for n in 1..=4 {
+            let mut data = cipher[..16 * n].to_vec();
+            super::cbc_decrypt_256(&key, &iv, data.as_chunks_mut().0);
+            assert_eq!(data, &plain[..16 * n]);
+        }
+        // Repeat the NIST row. Only its first block changes because
+        // its IV is now the final ciphertext block of the previous row.
+        let mut repeated = cipher.repeat(2);
+        let mut want = plain.repeat(2);
+        for i in 0..16 {
+            want[64 + i] ^= iv[i] ^ cipher[48 + i];
+        }
+        super::cbc_decrypt_256(&key, &iv, repeated.as_chunks_mut().0);
+        assert_eq!(repeated, want);
+    }
 
     fn schedule(key: &[u8]) -> Vec<u32> {
         let last = key.last_chunk::<4>().unwrap();

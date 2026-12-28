@@ -15,9 +15,12 @@ mod filter;
 mod function;
 mod image;
 mod lex;
+mod security;
+pub use security::{Authenticate, Credentials, FileKey};
 mod shading;
 mod store;
 mod text;
+mod type1;
 mod xref;
 
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -86,8 +89,9 @@ pub enum Error {
     /// The cross-reference could not be read or repaired, or there is no
     /// catalog.
     Structure,
-    /// The document is encrypted; the security handler is not built.
+    /// The encryption handler is unavailable or the encrypted data is invalid.
     Encrypted,
+    Password,
     /// An object that does not parse.
     Syntax,
     /// A fixed bound of this crate was passed.
@@ -107,7 +111,7 @@ impl Error {
     /// Whether reading stops here: the caller's bound, or a document
     /// found to be encrypted, which no lenient reading may pass.
     pub(crate) fn stops(self) -> bool {
-        self.is_fatal() || self == Self::Encrypted
+        self.is_fatal() || matches!(self, Self::Encrypted | Self::Password)
     }
 }
 
@@ -119,7 +123,8 @@ impl core::fmt::Display for Error {
             Self::Cancelled => f.write_str("cancelled"),
             Self::NotPdf => f.write_str("not a PDF document"),
             Self::Structure => f.write_str("the document's structure could not be read"),
-            Self::Encrypted => f.write_str("encrypted PDF documents are not supported yet"),
+            Self::Encrypted => f.write_str("unsupported or damaged encrypted PDF"),
+            Self::Password => f.write_str("document password required"),
             Self::Syntax => f.write_str("an object in the document does not parse"),
             Self::Bound(bound) => write!(f, "the document passes td-pdf's bound on {bound}"),
             Self::Filter(error) => write!(f, "a stream could not be decoded: {error}"),
@@ -212,7 +217,7 @@ impl<'c> Effort<'c> {
         self.left
     }
 
-    pub(crate) fn charge(&mut self, units: u64) -> Result<(), Error> {
+    pub fn charge(&mut self, units: u64) -> Result<(), Error> {
         if self.cancel.load(Ordering::Relaxed) {
             return Err(Error::Cancelled);
         }

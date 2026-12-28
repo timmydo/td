@@ -324,6 +324,9 @@ impl<'a> Document<'a> {
     /// from the last `trailer` dictionary or cross-reference stream with
     /// a `/Root`, else the catalog from the last `/Type /Catalog`.
     pub(crate) fn repair(&mut self, effort: &mut Effort) -> Result<(), Error> {
+        if self.security.is_some() || self.pending_encrypt.is_some_and(|v| v != Value::NULL) {
+            return Err(Error::Encrypted);
+        }
         // A repair stopped by its caller's bound (work, budget, cancel)
         // leaves the index it started from, so a later call with more
         // can repair it then.

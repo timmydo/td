@@ -13,6 +13,7 @@ use td_ui::window::{Clipboard, Flow, Handler, Input};
 
 use crate::intake::Handed;
 use crate::render::{Done, Refused, Renderer};
+use crate::security::Password;
 use crate::text::{PageText, Search, Span, MAX_HITS, MAX_QUERY};
 use std::sync::mpsc::{Receiver, TryRecvError};
 
@@ -25,7 +26,7 @@ const UNDRAWN: &str = "Part of a page cannot be drawn";
 /// Why a handed document did not open, as the bar says it: fixed text, so
 /// nothing of the document's is shown as the window's own words. Each says
 /// it is of the document not opened, since another may be shown.
-const ENCRYPTED: &str = "Not opened: encrypted PDFs are not supported yet";
+const ENCRYPTED: &str = "Not opened: unsupported PDF encryption";
 const NOT_PDF: &str = "Not opened: the file is not a PDF";
 const DAMAGED: &str = "Not opened: the PDF is damaged";
 const TOO_MUCH: &str = "Not opened: the PDF is too large or complex";
@@ -97,10 +98,15 @@ pub struct Viewer {
     surface: Surface,
     /// The render thread over the document shown; none while waiting.
     renderer: Option<Renderer>,
+    locked: Option<Opened>,
+    password: Password,
+    checking: bool,
+    retry: bool,
     intake: Intake,
     /// Whether the window quit for an intake gone with nothing shown,
     /// which the program ends with a failure for.
     abandoned: bool,
+    opening_failure: Option<Refused>,
     /// The worker opening a handed document, while one is.
     opening: Option<Receiver<Answer>>,
     cache: BudgetVec<Cached>,
@@ -169,9 +175,14 @@ impl Viewer {
             view,
             surface,
             renderer,
+            locked: None,
+            password: Password::new(),
+            checking: false,
+            retry: false,
             intake,
             opening: None,
             abandoned: false,
+            opening_failure: None,
             cache: td_alloc::BudgetVec::with_capacity(budget, MAX_CACHED)?,
             asked: None,
             clock: 0,
@@ -180,6 +191,19 @@ impl Viewer {
             quit: false,
             admission: budget.try_clone()?,
         };
+        if viewer.renderer.as_ref().is_some_and(Renderer::locked) {
+            if let Some(renderer) = viewer.renderer.take() {
+                viewer.locked = Some(Opened {
+                    renderer,
+                    layout: Layout::new(budget)?,
+                    name: BudgetString::copy(budget, &viewer.name)?,
+                    title: td_alloc::BudgetString::with_capacity(
+                        budget,
+                        viewer.name.len() + TITLE_ROOM,
+                    )?,
+                });
+            }
+        }
         viewer.retitle();
         Ok(viewer)
     }
@@ -226,10 +250,20 @@ impl Viewer {
     /// with nothing shown or opening leaves the window nothing to wait
     /// for: it quits.
     fn take_handed(&mut self) {
+        if self.locked.is_some() {
+            self.poll_password();
+            return;
+        }
         if let Some(opening) = self.opening.as_ref() {
             match opening.try_recv() {
                 Ok(Ok(opened)) => {
                     self.opening = None;
+                    if opened.renderer.locked() {
+                        self.locked = Some(opened);
+                        self.redraw = true;
+                        self.retitle();
+                        return;
+                    }
                     self.show(opened);
                 }
                 Ok(Err(why)) => self.not_opened(why),
@@ -256,11 +290,77 @@ impl Viewer {
         }
     }
 
+    fn poll_password(&mut self) {
+        let Some(result) = self.locked.as_mut().and_then(|o| o.renderer.unlock()) else {
+            return;
+        };
+        self.checking = false;
+        self.redraw = true;
+        match result {
+            Ok(layout) => {
+                self.retry = false;
+                if let Some(mut opened) = self.locked.take() {
+                    opened.layout = layout;
+                    self.show(opened);
+                }
+            }
+            Err(Refused::Pdf(td_pdf::Error::Password)) => self.retry = true,
+            Err(why) => {
+                let message = why.bar();
+                if self.renderer.is_none() && self.intake.documents.is_none() {
+                    self.opening_failure = Some(why);
+                } else if let Some(locked) = &self.locked {
+                    eprintln!("td-pdf-view: {}: {why}", locked.name);
+                }
+                self.dismiss(message);
+            }
+        }
+    }
+
+    fn dismiss(&mut self, why: &'static str) {
+        self.locked = None;
+        self.password = Password::new();
+        self.retry = false;
+        self.checking = false;
+        self.redraw = true;
+        self.message = why;
+        self.retitle();
+        if self.renderer.is_none() && self.intake.documents.is_none() {
+            self.quit = true;
+        }
+    }
+
+    fn password_key(&mut self, chord: &str) {
+        self.redraw = true;
+        match chord {
+            "Escape" => self.dismiss("Opening cancelled"),
+            _ if self.checking => {}
+            "Return" => {
+                if let Some(opened) = &self.locked {
+                    self.checking = true;
+                    opened
+                        .renderer
+                        .submit(std::mem::replace(&mut self.password, Password::new()));
+                }
+            }
+            "Backspace" => self.password.erase(),
+            "C-u" => self.password = Password::new(),
+            "Space" => self.password.type_text(" "),
+            _ if chord.chars().count() == 1 => self.password.type_text(chord),
+            _ => {}
+        }
+    }
+
     /// Says why the handed document did not open; one shown stays.
     fn not_opened(&mut self, why: &'static str) {
         self.opening = None;
         self.message = why;
         self.redraw = true;
+    }
+
+    /// A failed unlock that closed the only document's window.
+    pub fn opening_failure(&self) -> Option<&Refused> {
+        self.opening_failure.as_ref()
     }
 
     /// Whether the window quit because its intake went with nothing shown.
@@ -271,6 +371,12 @@ impl Viewer {
     /// `name — page N of M`, `no pages`, or with no document `no document`,
     /// within the capacity the title was given.
     fn retitle(&mut self) {
+        if let Some(locked) = &mut self.locked {
+            locked.title.clear();
+            let _ = locked.title.push_str_within_capacity(&locked.name);
+            let _ = locked.title.push_str_within_capacity(" — password");
+            return;
+        }
         let pages = self.layout.pages();
         let current = self.view.current(&self.layout) + 1;
         self.title.clear();
@@ -479,6 +585,10 @@ impl Viewer {
     }
 
     fn copy(&mut self, clipboard: &mut dyn Clipboard) {
+        if self.renderer.as_ref().is_some_and(|r| !r.copy_allowed()) {
+            self.message = "Copying disabled by this document";
+            return;
+        }
         use td_ui::clipboard::{OwnedText, TextError};
         let value = self
             .selection
@@ -833,7 +943,7 @@ impl Refused {
     fn bar(&self) -> &'static str {
         use td_pdf::Error as Pdf;
         match self {
-            Self::Pdf(Pdf::Encrypted) => ENCRYPTED,
+            Self::Pdf(Pdf::Encrypted | Pdf::Password) => ENCRYPTED,
             Self::Pdf(Pdf::NotPdf) => NOT_PDF,
             Self::Pdf(Pdf::Work | Pdf::Bound(_)) => TOO_MUCH,
             Self::Pdf(Pdf::Resources) | Self::Resources => NO_MEMORY,
@@ -912,12 +1022,21 @@ impl Handler for Viewer {
     }
 
     fn title(&self) -> &str {
+        if let Some(locked) = &self.locked {
+            return &locked.title;
+        }
         self.title.as_str()
     }
 
     fn input(&mut self, input: Input<'_>, clipboard: &mut dyn Clipboard) -> Flow {
         match input {
+            Input::Key { chord, .. } if self.locked.is_some() => self.password_key(chord),
             Input::Key { chord, .. } => self.command(chord, clipboard),
+            Input::Focus(false) if self.locked.is_some() => {
+                self.password = Password::new();
+                self.redraw = true;
+            }
+            _ if self.locked.is_some() && !matches!(input, Input::Close | Input::Resize(_)) => {}
             Input::Paste(text) if self.finding => self.edit(text, false),
             Input::Wheel { rows, columns } => {
                 let line = self.line();
@@ -1016,7 +1135,12 @@ impl Handler for Viewer {
     }
 
     fn wait_ms(&self, _now: u64) -> u64 {
-        if self.asked.is_some() || self.reading.is_some() || self.pending().is_some() {
+        if self.checking
+            || self.opening.is_some()
+            || self.asked.is_some()
+            || self.reading.is_some()
+            || self.pending().is_some()
+        {
             8
         } else {
             100
@@ -1104,7 +1228,16 @@ impl Frame<'_> {
         use td_ui::raster::{fill, text_run, GlyphStyle, INK};
         let v = self.viewer;
         let mut status = [0; 96];
-        let line = if !v.message.is_empty() {
+        let prompt = v.locked.is_some();
+        let line = if prompt {
+            if v.checking {
+                "Checking password…"
+            } else if v.retry {
+                "Incorrect. Password  "
+            } else {
+                "PDF password  "
+            }
+        } else if !v.message.is_empty() {
             v.message
         } else if v.finding {
             let mut count = Text {
@@ -1141,7 +1274,7 @@ impl Frame<'_> {
         let y = v.surface.height.saturating_sub(BAR * unit) as i64;
         let bar = rect(0, y, v.surface.width, BAR * unit);
         fill(bar, CHROME, damage, sink);
-        let show = v.finding && v.message.is_empty();
+        let show = !prompt && v.finding && v.message.is_empty();
         let query = if show { v.query.as_str() } else { "" };
         let cells = v.surface.width / (8 * unit);
         let skip = query
@@ -1151,7 +1284,8 @@ impl Frame<'_> {
         let chars = line
             .chars()
             .chain(query.chars().skip(skip))
-            .chain(show.then_some('|'));
+            .chain(std::iter::repeat_n('*', v.password.count()))
+            .chain((show || (prompt && !v.checking)).then_some('|'));
         text_run(
             scale,
             chars,
@@ -1505,6 +1639,8 @@ mod tests {
     fn read(handed: &Handed, budget: &Budget) -> Result<BudgetVec<u8>, String> {
         let bytes = match handed.name.as_str() {
             "good.pdf" => document(1),
+            "locked.pdf" => crate::security::tests::locked_pdf(),
+            "corrupt.pdf" => crate::security::tests::corrupt_pdf(),
             "book.pdf" => document(12),
             "encrypted.pdf" => String::from_utf8(document(1))
                 .unwrap()
@@ -1532,7 +1668,7 @@ mod tests {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             viewer.poll(0);
-            if viewer.opening.is_none() {
+            if viewer.opening.is_none() && !viewer.checking {
                 return;
             }
             assert!(std::time::Instant::now() < deadline, "never opened");
@@ -1550,6 +1686,57 @@ mod tests {
         let name = BudgetString::copy(budget, "td-pdf-view").unwrap();
         let viewer = Viewer::new(name, Shown::Waiting, intake, surface, budget).unwrap();
         (viewer, documents)
+    }
+
+    #[test]
+    fn rejected_permissions_fail_the_command_but_cancellation_does_not() {
+        let budget = Budget::new(64 << 20).unwrap();
+        for cancel in [false, true] {
+            let (mut v, sender) = waiting(&budget);
+            sender.send(handed("corrupt.pdf")).unwrap();
+            settle(&mut v);
+            v.intake.documents = None;
+            if cancel {
+                v.password_key("Escape");
+            } else {
+                for key in ["r", "e", "a", "d", "Return"] {
+                    v.password_key(key);
+                }
+                settle(&mut v);
+            }
+            assert!(v.quit);
+            assert_eq!(v.opening_failure().is_some(), !cancel);
+        }
+    }
+
+    #[test]
+    fn passwords_stay_out_of_the_search_and_cancel_keeps_the_old_document() {
+        let budget = Budget::new(64 << 20).unwrap();
+        let (mut v, sender) = waiting(&budget);
+        sender.send(handed("good.pdf")).unwrap();
+        settle(&mut v);
+        sender.send(handed("locked.pdf")).unwrap();
+        settle(&mut v);
+        assert!(v.locked.is_some());
+        assert!(v.title().contains("locked.pdf"));
+        v.password_key("Escape");
+        assert!(v.title().contains("good.pdf"));
+        sender.send(handed("locked.pdf")).unwrap();
+        settle(&mut v);
+        for key in ["é", "Backspace", "x", "Return"] {
+            v.password_key(key);
+        }
+        settle(&mut v);
+        assert!(v.retry);
+        assert_eq!(v.password.count(), 0);
+        for key in ["r", "e", "a", "d", "Return"] {
+            v.password_key(key);
+        }
+        settle(&mut v);
+        assert!(v.locked.is_none());
+        assert!(v.title().contains("locked.pdf"));
+        assert!(v.query.is_empty());
+        assert!(!v.renderer.as_ref().unwrap().copy_allowed());
     }
 
     /// A viewer started with no document waits, titled so; a document the

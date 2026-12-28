@@ -8,6 +8,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard};
 
+use crate::security::Password;
 use crate::text::PageText;
 use td_alloc::{Budget, BudgetShared, BudgetVec, Charge};
 use td_pdf::{Document, Effort};
@@ -73,6 +74,8 @@ enum Job {
 }
 
 struct State {
+    password: Option<Password>,
+    copy: bool,
     asked: Option<Job>,
     text: Option<Result<PageText, td_pdf::Error>>,
     done: Option<Done>,
@@ -95,12 +98,40 @@ impl Mailbox {
 
 /// The window's end of the mailbox.
 pub struct Renderer {
+    locked: Option<BudgetShared<Opened>>,
     mailbox: BudgetShared<Mailbox>,
     /// Joined when the window lets it go, once it has stopped.
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Renderer {
+    pub fn locked(&self) -> bool {
+        self.locked.is_some()
+    }
+
+    pub fn copy_allowed(&self) -> bool {
+        self.mailbox.lock().copy
+    }
+
+    pub fn submit(&self, password: Password) {
+        self.mailbox.lock().password = Some(password);
+        self.mailbox.wake.notify_one();
+    }
+
+    pub fn unlock(&mut self) -> Option<Result<Layout, Refused>> {
+        let result = self
+            .locked
+            .as_ref()?
+            .result
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()?;
+        if result.is_ok() {
+            self.locked = None;
+        }
+        Some(result)
+    }
+
     /// Asks for `tile` of the page `key` names; the one asked before must
     /// be taken first.
     pub fn ask(&self, key: Key, tile: Tile) {
@@ -174,6 +205,8 @@ pub fn start(
         Mailbox {
             state: Mutex::new(State {
                 asked: None,
+                password: None,
+                copy: false,
                 text: None,
                 done: None,
                 quit: false,
@@ -192,15 +225,22 @@ pub fn start(
     });
     let thread = spawned.map_err(|_| Refused::Thread)?;
     // Let go on a refusal below, it stops the thread and joins it.
-    let renderer = Renderer {
+    let mut renderer = Renderer {
+        locked: None,
         mailbox,
         thread: Some(thread),
     };
-    let layout = opened.wait()?;
+    let layout = match opened.wait() {
+        Err(Refused::Pdf(td_pdf::Error::Password)) => {
+            renderer.locked = Some(opened);
+            Layout::new(window).map_err(|_| Refused::Resources)?
+        }
+        result => result?,
+    };
     Ok((renderer, layout))
 }
 
-/// The document's opening, told once.
+/// The document's opening, told once per attempt.
 struct Opened {
     result: Mutex<Option<Result<Layout, Refused>>>,
     wake: Condvar,
@@ -261,12 +301,36 @@ fn run(
     mailbox: &Mailbox,
     opened: &Opened,
 ) {
-    let never = AtomicBool::new(false);
-    let mut effort = Effort::new(OPEN_WORK, &never);
-    let mut doc = match Document::open(&bytes, &document, STREAM_LIMIT, &mut effort) {
-        Ok(doc) => doc,
-        Err(error) => return opened.tell(Err(Refused::Pdf(error))),
+    let mut password = Password::new();
+    let mut doc = loop {
+        let mut effort = Effort::new(OPEN_WORK, &mailbox.cancel);
+        match Document::open_with(
+            &bytes,
+            &document,
+            STREAM_LIMIT,
+            &mut effort,
+            Some(&password),
+        ) {
+            Ok(doc) => break doc,
+            Err(td_pdf::Error::Password) => {
+                drop(password);
+                opened.tell(Err(Refused::Pdf(td_pdf::Error::Password)));
+                let mut state = mailbox.lock();
+                password = loop {
+                    if state.quit {
+                        return;
+                    }
+                    if let Some(next) = state.password.take() {
+                        break next;
+                    }
+                    state = mailbox.wake.wait(state).unwrap_or_else(|p| p.into_inner());
+                };
+            }
+            Err(error) => return opened.tell(Err(Refused::Pdf(error))),
+        }
     };
+    drop(password);
+    mailbox.lock().copy = doc.copy_allowed();
     let laid = (|| {
         let mut laid = Layout::new(&layout).ok()?;
         for index in 0..doc.page_count() {

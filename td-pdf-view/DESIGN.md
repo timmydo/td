@@ -25,7 +25,7 @@ follows no link. `tests/confinement.rs` holds its sources to that: of
 its own, only `main.rs` names the filesystem; the td-busd sources it
 mounts for the intake (the bus client, codec and portal intake) reach
 the session bus's socket and read `/proc/self` alone. It holds the
-manifest to td-alloc, td-pdf, td-pdf-paint and td-ui, with
+manifest to td-alloc, td-pdf, td-pdf-paint, td-primitives and td-ui, with
 td-test-compositor under test alone.
 
 ## 2. The program
@@ -40,6 +40,28 @@ before any window, the program ending with exit status 2 (td-ui's
 another way; any later failure ends it with 1. Then it connects to the
 compositor the environment names and runs td-ui's widget window, with
 its pinned monospace face for the window's own text.
+
+**Passwords.** Supported encryption (td-pdf/DESIGN.md §8.6) can
+open a window before the document opens. The renderer tries an empty
+password first. A password refusal leaves the renderer waiting. A
+handed file leaves the previous document open until authentication
+and layout succeed. The window titles the prompt with the file name,
+masks typed characters and sends one attempt at a time on Return.
+Backspace removes one character. Ctrl+U and loss of focus clear input,
+and Escape cancels the opening. An opening error after authentication
+is reported like any other handoff failure. With no previous document or
+intake the program reports it on standard error and exits with status 1.
+This ordinary window takes no password
+from arguments, environment, search or clipboard. The password buffer
+holds up to 127 UTF-8 bytes and is cleared on drop, on a best-effort
+basis. It expects prepared text and does no SASLprep normalization.
+
+The renderer charges the input length of each round of ISO 32000-2
+Algorithm 2.B to opening work, at most 287 rounds of 15296 bytes per
+hash. The document format chooses both the hash and the number of
+rounds from intermediate results. Password verification as a whole
+is variable-time. The viewer disables clipboard copy when user
+permissions exclude copying.
 
 **The render thread** owns the document's bytes and the `Document`
 over them until the program ends or a handed document replaces it. It
@@ -126,7 +148,7 @@ is let go (joined on the window's thread, stopping at its next
 primitive) and whose tiles go with it, and its name titles the window;
 one that does not leaves the shown one, and why is said in full on
 standard error and in the bar at the window's foot until the next key or
-press: encrypted, no PDF, damaged, too large or complex, unreadable, no
+press: unsupported encryption, no PDF, damaged, too large or complex, unreadable, no
 memory, or no worker to open it. The bar's words are the window's own,
 never the document's or its name, and each says it is of a document not
 opened, since another may be shown. A page whose tile the painter

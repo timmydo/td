@@ -64,9 +64,11 @@ const SOURCES: &[&str] = &[
     "image.rs",
     "lex.rs",
     "lib.rs",
+    "security.rs",
     "shading.rs",
     "store.rs",
     "text.rs",
+    "type1.rs",
     "xref.rs",
 ];
 
