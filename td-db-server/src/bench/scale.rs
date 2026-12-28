@@ -1,8 +1,9 @@
 //! The ceiling's cases (DESIGN.md §20): the free set of a 1 TiB store,
-//! its page allocation, an upload's search of a nearly full bitmap, a
-//! reclaim's whole-bitmap pass, persist and load, on a sparse file; the
-//! release queue under a hold across checkpoints that change every
-//! bitmap page; and an engine's open of a small store for large maxima.
+//! its page allocation, an upload's search of a nearly full bitmap and
+//! of a half free one, a reclaim's whole-bitmap pass, persist and load,
+//! on a sparse file; the release queue under a hold across checkpoints
+//! that change every bitmap page; and an engine's open of a small store
+//! for large maxima.
 
 use super::store::{growing, new_store, open, remove};
 use super::{at, field, first_line_with, per_second, ps, Bench, Capacity, Fail, Samples};
@@ -100,7 +101,8 @@ fn size(blocks: u64) -> Capacity {
 
 /// The free set of `blocks` blocks: persist and load, each page
 /// written or read once; an upload's search from the top of a bitmap
-/// whose only free block is at the bottom; page allocation from the
+/// whose only free block is at the bottom, and one that is refused with
+/// every second block free, the most runs; page allocation from the
 /// low hint with a free block every 4,096; a reclaim that closes a
 /// bulk generation and frees it, two whole-bitmap passes.
 fn free_set(b: &mut Bench<'_>, path: &Path, blocks: u64) -> Result<(), Fail> {
