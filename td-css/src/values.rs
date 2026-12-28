@@ -343,9 +343,9 @@ impl Property {
         }
     }
 
-    /// Resolve an ASCII case-insensitive longhand or its grid gap alias.
+    /// Resolve an ASCII case-insensitive longhand including logical and grid gap names.
     pub fn longhand(name: &str) -> Option<Self> {
-        let key = canonical(name);
+        let key = physical(name);
         Self::ALL
             .iter()
             .copied()
@@ -1318,8 +1318,73 @@ pub(crate) fn canonical(name: &str) -> &str {
         name => name,
     }
 }
+// Horizontal LTR is the only writing mode. Keep specified names distinct
+// in the inline editor, but use physical slots throughout the cascade.
+fn physical(name: &str) -> &str {
+    use Property::*;
+    const LOGICAL: &[(&str, Property)] = &[
+        ("inline-size", Width),
+        ("min-inline-size", MinWidth),
+        ("max-inline-size", MaxWidth),
+        ("overflow-inline", OverflowX),
+        ("margin-inline-start", MarginLeft),
+        ("margin-inline-end", MarginRight),
+        ("padding-inline-start", PaddingLeft),
+        ("padding-inline-end", PaddingRight),
+        ("inset-inline-start", Left),
+        ("inset-inline-end", Right),
+        ("border-inline-start-width", BorderLeftWidth),
+        ("border-inline-end-width", BorderRightWidth),
+        ("border-inline-start-style", BorderLeftStyle),
+        ("border-inline-end-style", BorderRightStyle),
+        ("border-inline-start-color", BorderLeftColor),
+        ("border-inline-end-color", BorderRightColor),
+        ("block-size", Height),
+        ("min-block-size", MinHeight),
+        ("max-block-size", MaxHeight),
+        ("overflow-block", OverflowY),
+        ("margin-block-start", MarginTop),
+        ("margin-block-end", MarginBottom),
+        ("padding-block-start", PaddingTop),
+        ("padding-block-end", PaddingBottom),
+        ("inset-block-start", Top),
+        ("inset-block-end", Bottom),
+        ("border-block-start-width", BorderTopWidth),
+        ("border-block-end-width", BorderBottomWidth),
+        ("border-block-start-style", BorderTopStyle),
+        ("border-block-end-style", BorderBottomStyle),
+        ("border-block-start-color", BorderTopColor),
+        ("border-block-end-color", BorderBottomColor),
+        ("border-start-start-radius", BorderTopLeftRadius),
+        ("border-start-end-radius", BorderTopRightRadius),
+        ("border-end-start-radius", BorderBottomLeftRadius),
+        ("border-end-end-radius", BorderBottomRightRadius),
+        ("scroll-margin-block-start", ScrollMarginTop),
+    ];
+    let name = canonical(name);
+    if !name.contains('-') {
+        return name;
+    }
+    LOGICAL
+        .iter()
+        .find_map(|(key, property)| name.eq_ignore_ascii_case(key).then(|| property.name()))
+        .unwrap_or(name)
+}
 fn sides_for(name: &str) -> Option<&'static [Property]> {
+    use Property::*;
     match name {
+        "margin-inline" => Some(&[MarginLeft, MarginRight]),
+        "padding-inline" => Some(&[PaddingLeft, PaddingRight]),
+        "inset-inline" => Some(&[Left, Right]),
+        "border-inline-width" => Some(&[BorderLeftWidth, BorderRightWidth]),
+        "border-inline-style" => Some(&[BorderLeftStyle, BorderRightStyle]),
+        "border-inline-color" => Some(&[BorderLeftColor, BorderRightColor]),
+        "margin-block" => Some(&[MarginTop, MarginBottom]),
+        "padding-block" => Some(&[PaddingTop, PaddingBottom]),
+        "inset-block" => Some(&[Top, Bottom]),
+        "border-block-width" => Some(&[BorderTopWidth, BorderBottomWidth]),
+        "border-block-style" => Some(&[BorderTopStyle, BorderBottomStyle]),
+        "border-block-color" => Some(&[BorderTopColor, BorderBottomColor]),
         "margin" => Some(MARGINS),
         "padding" => Some(PADDINGS),
         "inset" => Some(INSETS),
@@ -1330,7 +1395,7 @@ fn sides_for(name: &str) -> Option<&'static [Property]> {
     }
 }
 pub(crate) fn supported(name: &str) -> bool {
-    let name = canonical(name);
+    let name = physical(name);
     sides_for(name).is_some()
         || layout::targets(name).is_some()
         || Property::ALL.iter().any(|p| p.name() == name)
@@ -1343,7 +1408,7 @@ fn parse_named(
     memory: &Budget,
 ) -> Result<Declarations, Error> {
     let lowered = syntax::lower_text(memory, name)?;
-    let name = canonical(lowered.as_str());
+    let name = physical(lowered.as_str());
     let values = syntax::trim(values);
     let sides = sides_for(name);
     let Some(has_var) = variables::inspect(values) else {
@@ -1379,7 +1444,7 @@ fn parse_named(
             count += 1;
         } else {
             for component in values.iter().filter(|v| !v.whitespace()) {
-                if count == 4 || global(core::slice::from_ref(component)).is_some() {
+                if count == sides.len() || global(core::slice::from_ref(component)).is_some() {
                     return Ok(Declarations::Single(None));
                 }
                 let Some(property) = sides.first() else {

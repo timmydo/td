@@ -228,11 +228,35 @@ const POINTER_EVENTS: &[&str] = &[
 ];
 pub(super) fn targets(name: &str) -> Option<&'static [Property]> {
     match name {
+        "border-inline" => Some(&[
+            BorderLeftWidth,
+            BorderRightWidth,
+            BorderLeftStyle,
+            BorderRightStyle,
+            BorderLeftColor,
+            BorderRightColor,
+        ]),
+        "border-block" => Some(&[
+            BorderTopWidth,
+            BorderBottomWidth,
+            BorderTopStyle,
+            BorderBottomStyle,
+            BorderTopColor,
+            BorderBottomColor,
+        ]),
         "border" => Some(BORDER_ALL),
-        "border-top" => Some(&[BorderTopWidth, BorderTopStyle, BorderTopColor]),
-        "border-right" => Some(&[BorderRightWidth, BorderRightStyle, BorderRightColor]),
-        "border-bottom" => Some(&[BorderBottomWidth, BorderBottomStyle, BorderBottomColor]),
-        "border-left" => Some(&[BorderLeftWidth, BorderLeftStyle, BorderLeftColor]),
+        "border-top" | "border-block-start" => {
+            Some(&[BorderTopWidth, BorderTopStyle, BorderTopColor])
+        }
+        "border-right" | "border-inline-end" => {
+            Some(&[BorderRightWidth, BorderRightStyle, BorderRightColor])
+        }
+        "border-bottom" | "border-block-end" => {
+            Some(&[BorderBottomWidth, BorderBottomStyle, BorderBottomColor])
+        }
+        "border-left" | "border-inline-start" => {
+            Some(&[BorderLeftWidth, BorderLeftStyle, BorderLeftColor])
+        }
         "font" => Some(FONT),
         "overflow" => Some(&[OverflowX, OverflowY]),
         "background" => Some(BACKGROUND),
@@ -352,6 +376,14 @@ pub(super) fn parse(
         TextTransform => keyword(v, &["none", "capitalize", "uppercase", "lowercase"]),
         Visibility => keyword(v, &["visible", "hidden", "collapse"]),
         OverflowX | OverflowY => keyword(v, OVERFLOW),
+        Float | Clear
+            if single_ident(v).is_some_and(|s| s.eq_ignore_ascii_case("inline-start")) =>
+        {
+            Some(Specified::Ready(ComputedValue::Keyword("left")))
+        }
+        Float | Clear if single_ident(v).is_some_and(|s| s.eq_ignore_ascii_case("inline-end")) => {
+            Some(Specified::Ready(ComputedValue::Keyword("right")))
+        }
         Float => keyword(v, &["none", "left", "right"]),
         Clear => keyword(v, &["none", "left", "right", "both"]),
         Position => keyword(v, &["static", "relative", "absolute", "fixed", "sticky"]),

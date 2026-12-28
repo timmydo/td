@@ -502,6 +502,133 @@ fn overflow_pair_computation_and_display_blockification() {
         Some(&ComputedValue::Keyword("block"))
     );
 }
+mod logical {
+    use super::*;
+
+    #[test]
+    fn axes_match_their_horizontal_ltr_geometry() {
+        for (logical, physical) in [
+            (
+                "margin-inline: auto -8px;margin-block:3% 2em",
+                "margin:3% -8px 2em auto",
+            ),
+            (
+                "padding-inline:4px;padding-block:1em 8px",
+                "padding:1em 4px 8px",
+            ),
+            (
+                "inset-block:auto -1%;inset-inline:3px 6em",
+                "inset:auto 6em -1% 3px",
+            ),
+            (
+                "inline-size:30%;block-size:24px;min-inline-size:4px;\
+                 max-block-size:70vh",
+                "width:30%;height:24px;min-width:4px;max-height:70vh",
+            ),
+            (
+                "min-block-size:8em;max-inline-size:90vw;overflow-block:auto;\
+                 overflow-inline:hidden",
+                "min-height:8em;max-width:90vw;overflow-y:auto;overflow-x:hidden",
+            ),
+            (
+                "border-inline:2px solid red;border-block:3px dashed blue",
+                "border-left:2px solid red;border-right:2px solid red;\
+                 border-top:3px dashed blue;border-bottom:3px dashed blue",
+            ),
+            (
+                "border-inline-start:3px solid red;\
+                 border-block-end:dotted 8px blue",
+                "border-left:3px solid red;border-bottom:dotted 8px blue",
+            ),
+            (
+                "border-inline-width:1px 2px;border-block-width:3px 4px;\
+                 border-inline-style:solid dashed;border-block-style:dotted;\
+                 border-inline-color:red blue;border-block-color:black white",
+                "border-width:3px 2px 4px 1px;\
+                 border-style:dotted dashed dotted solid;\
+                 border-color:black blue white red",
+            ),
+            (
+                "border-start-start-radius:5px 3px;border-start-end-radius:6px;\
+                 border-end-start-radius:2px;border-end-end-radius:1px",
+                "border-top-left-radius:5px 3px;border-top-right-radius:6px;\
+                 border-bottom-left-radius:2px;border-bottom-right-radius:1px",
+            ),
+            (
+                "float:inline-start;clear:inline-end;\
+                 scroll-margin-block-start:2em",
+                "float:left;clear:right;scroll-margin-top:2em",
+            ),
+        ] {
+            assert_eq!(child(logical), child(physical), "{logical}");
+        }
+    }
+
+    #[test]
+    fn physical_and_logical_names_compete_in_the_same_cascade() {
+        for (input, expected) in [
+            (
+                "margin:1px;margin-inline-start:3px!important;\
+                 margin-inline:4px 5px;margin-right:8px",
+                "margin:1px 8px 1px 3px",
+            ),
+            (
+                "margin:2px;MARGIN-BLOCK-END:var(--unknown, 8px);\
+                 margin-inline:var(--s);--s:3px 6px",
+                "margin:2px 6px 8px 3px;--s:3px 6px",
+            ),
+            (
+                "padding:2px;padding-inline-start:9px;padding-block:initial",
+                "padding:0 2px 0 9px",
+            ),
+            (
+                "inset:2px;inset-block-start:4px;inset-inline-end:7px",
+                "inset:4px 7px 2px 2px",
+            ),
+            (
+                "border:solid 2px red;border-inline:var(--kit);\
+                 --kit:5px dashed blue;border-inline-end-color:red",
+                "border:solid 2px red;border-left:5px dashed blue;\
+                 border-right:5px dashed red;--kit:5px dashed blue",
+            ),
+            (
+                "margin:3px;margin-block:2px 4px 6px;margin-inline:inherit 8px;\
+                 padding-inline:9px -1px",
+                "margin:3px",
+            ),
+            (
+                "padding:3px;padding-inline:var(--bad);--bad:2px 4px 6px",
+                "padding:3px 0;--bad:2px 4px 6px",
+            ),
+        ] {
+            assert_eq!(child(input), child(expected), "{input}");
+        }
+    }
+
+    #[test]
+    fn feature_tests_and_inline_styles_agree_with_computed_properties() {
+        let css = "(margin-inline: auto 4px) and (border-block-end: solid) and (inline-size: 10px)";
+        assert!(crate::conditions::supports_matches(css).unwrap());
+        assert!(!crate::conditions::supports_matches("(padding-inline:1px 2px 3px)").unwrap());
+        assert!(syntax::InlineStyle::supports("inset-inline-start"));
+        assert_eq!(
+            Property::longhand("BORDER-BLOCK-END-COLOR"),
+            Some(BorderBottomColor)
+        );
+        assert_eq!(Property::longhand("border-inline"), None);
+        let inline = syntax::InlineStyle::parse(
+            "margin-left:1px; margin-inline-start:2px;",
+            &crate::memory().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(inline.len(), 2);
+        assert_eq!(
+            inline.get("margin-inline-start").unwrap().name(),
+            "margin-inline-start"
+        );
+    }
+}
+
 /// `inset` sets the four insets as `margin` sets its sides: one to four
 /// lengths, percentages, `auto` or calc()s in TRBL order; anything else
 /// leaves them as they were.

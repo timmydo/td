@@ -588,6 +588,18 @@ property range.
 | list-style-type | none, disc, circle, square, decimal, decimal-leading-zero, lower-roman, upper-roman, lower-alpha, upper-alpha, lower-latin, upper-latin | disc; yes |
 | text-align | start, end, left, right, center, justify | start; yes |
 
+In horizontal left-to-right text, [logical
+properties](https://www.w3.org/TR/css-logical-1/) map inline start and end
+to left and right and block start and end to top and bottom. Margin,
+padding, inset and border width, style and color take either side or the
+axis shorthand (one or two values in start, end order). Border shorthands
+also take a side or an axis. Logical corner radii, inline and block sizes
+(including min and max), overflow and scroll-margin-block-start use the
+same physical slots. This mapping happens before the cascade, including
+for pending variables. Computed longhand lookup uses the mapping too.
+Inline declaration editing keeps logical and physical names distinct.
+Other writing modes and directions are outside this subset.
+
 `margin`, `padding`, `border-width`, `border-style` and `border-color`,
 and `inset` ([Positioned Layout 3
 §3.1](https://www.w3.org/TR/css-position-3/#inset-shorthands)) for
@@ -822,8 +834,8 @@ no layout reads yet (below, "Grid").
 | text-transform | none, capitalize, uppercase, lowercase | none; yes |
 | visibility | visible, hidden, collapse | visible; yes |
 | overflow-x, overflow-y | visible, hidden, clip, scroll, auto | visible; no |
-| float | none, left, right | none; no |
-| clear | none, left, right, both | none; no |
+| float | none, left, right, inline-start (left), inline-end (right) | none; no |
+| clear | none, left, right, both, inline-start (left), inline-end (right) | none; no |
 | position | static, relative, absolute, fixed, sticky | static; no |
 | top, right, bottom, left | signed length/percentage, auto | auto; no |
 | z-index | auto, integer | auto; no |
@@ -1003,8 +1015,7 @@ no hidden rules are injected. It does not replace HTML semantics or claim
 the complete HTML rendering stylesheet. Its lists follow HTML §15.3.7:
 dir and menu are block lists like ol and ul, with their 1em block
 margins, 40px start padding and disc; a dir, dl, menu, ol or ul inside
-another has no block margins (written as margin-top and margin-bottom,
-since td-css has no logical margins); and nested lists' bullets are its
+another has no block margins. Nested lists' bullets are its
 two `:is()` rules, circle and then square. Physical left stands for
 inline-start, and `counter-reset` and `text-align: match-parent` are
 absent: td-layout numbers by HTML's list owners itself.
@@ -1393,8 +1404,9 @@ Parsing and output use the syntax input and nesting limits above.
 A list write counts tokens again because separators can add tokens.
 Callers discard partial output on refusal.
 
-`Property::longhand` resolves longhands and their legacy grid gap
-aliases case-insensitively. A caller reading the cascade can supply a BudgetString to
+`Property::longhand` resolves physical and logical longhands and legacy
+grid gap aliases case-insensitively. A caller reading the cascade can
+supply a BudgetString to
 `ComputedStyle::write_property` for one longhand. The caller can
 supply an already resolved length in CSS px where layout determines
 the used value. This length must be finite with magnitude at most
