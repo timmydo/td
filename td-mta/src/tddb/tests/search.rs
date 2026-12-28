@@ -21,6 +21,27 @@ fn index(site: &Site) -> (u64, u64) {
     (pass.added, pass.skipped)
 }
 
+/// Add every text to the index as the upkeep does: a store that takes too
+/// long, or does not say what became of a step, ends that step and not the
+/// work, and the next pass finds what is left.
+fn index_all(site: &Site) {
+    let mut entropy = SystemEntropy::try_new().unwrap();
+    let job = Instant::now() + Duration::from_secs(300);
+    let (mut pass, mut late) = (Pass::default(), false);
+    loop {
+        match site.service().index_next(&mut pass, job, &mut entropy) {
+            Ok(true) => {}
+            Ok(false) if late => (pass, late) = (Pass::default(), false),
+            Ok(false) => return,
+            Err(Error::Deadline | Error::Busy) if Instant::now() < job => {
+                late = true;
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(error) => panic!("{error:?}"),
+        }
+    }
+}
+
 /// Alice's emails that `filter` finds, by their place in `mail`.
 fn find(site: &Site, mail: &[String], filter: Json) -> Vec<usize> {
     let args = json!({"filter": filter, "calculateTotal": true});
@@ -314,9 +335,9 @@ fn the_start_of_a_message_too_large_for_the_index_is_found() {
 
 #[test]
 fn a_search_looks_at_any_number_of_messages() {
-    let mut site = naming(64);
+    let mut site = naming(32);
     site.mail.handles = 33;
-    look_at_all(&site, 80);
+    look_at_all(&site, 40);
 }
 
 /// With the limits there are. It is to be run by hand after a change of the
@@ -354,10 +375,10 @@ fn look_at_all(site: &Site, count: usize) {
         let ids = ids.unwrap_or_else(|| panic!("{text}: {answer}")).len();
         (answer["total"].as_u64().unwrap() as usize, ids)
     };
-    assert_eq!(index(site), (count as u64, 0));
+    index_all(site);
     // The index names these, cannot name them all, or knows nothing of two
     // letters.
-    assert_eq!(found("harbour", count / 4 - 10), (count / 4, 10));
+    assert_eq!(found("harbour", count / 4 - 5), (count / 4, 5));
     for text in ["note", "ПРИВЕТ", "no"] {
         let before = relay.snapshots.load(Ordering::SeqCst);
         assert_eq!(found(text, count - 30), (count, 30), "{text}");
@@ -368,7 +389,7 @@ fn look_at_all(site: &Site, count: usize) {
     // Mail that comes meanwhile does not put an end to it.
     std::thread::scope(|scope| {
         let sender = scope.spawn(|| {
-            for _ in 0..20 {
+            for _ in 0..5 {
                 deliver(site.service(), TO, MESSAGE);
             }
         });

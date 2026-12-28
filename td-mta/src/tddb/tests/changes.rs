@@ -767,16 +767,21 @@ fn an_email_with_too_many_keywords_is_refused_and_kept() {
     let email = [Value::Bytes(ids[0].as_bytes())];
     let last = view(&site, ALICE, |view| view.identity().committed_sequence);
     let words: Vec<_> = (0..1025).map(|word| format!("k{word}")).collect();
-    for word in &words {
-        let args = [
-            Arg::Value(Value::Bytes(ALICE.as_bytes())),
-            Arg::Value(Value::Uint(last.number())),
-            Arg::Value(Value::Text(word)),
-            Arg::Array(&email),
-        ];
-        let args = &args;
-        db.publish(&[CallIn { statement, args }], |_| 5000, |_, _| ())
-            .unwrap();
+    let args: Vec<_> = words
+        .iter()
+        .map(|word| {
+            [
+                Arg::Value(Value::Bytes(ALICE.as_bytes())),
+                Arg::Value(Value::Uint(last.number())),
+                Arg::Value(Value::Text(word)),
+                Arg::Array(&email),
+            ]
+        })
+        .collect();
+    let calls: Vec<_> = args.iter().map(|args| CallIn { statement, args }).collect();
+    // Each commit waits for the disk, so there are few.
+    for calls in calls.chunks(128) {
+        db.publish(calls, |_| 5000, |_, _| ()).unwrap();
     }
     let email = local(ids[0]);
     let done = set(&site, &site.password, json!({"destroy": [email]}));
