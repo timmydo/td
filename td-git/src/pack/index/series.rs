@@ -89,8 +89,9 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Reader<'_, A, H> {
     /// commit after its parents, and return the commit that is on top of. This
     /// is for reading only: unlike a replay it goes through merges, to where
     /// each side meets the target. Of several such commits it returns the one
-    /// committed last, and none if the two have no commit in common. The walk
-    /// ends at `floor` too, and without a target nowhere else.
+    /// committed last, of two in one second the one that is on top of the
+    /// other, and none if the two have no commit in common. The walk ends at
+    /// `floor` too, and without a target nowhere else.
     pub fn own(
         &mut self,
         target: Option<&Reader<'_, A, H>>,
@@ -121,6 +122,7 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Reader<'_, A, H> {
         // A commit comes back with its body once its parents are done.
         let mut left: Vec<(Id, Option<Vec<u8>>)> = Vec::new();
         let mut base: Option<(i64, Id)> = None;
+        let mut near = (MAX_COMMITS, MAX_BODIES);
         push_in(self.admission, &mut left, (tip, None))?;
         while let Some((id, body)) = left.pop() {
             if let Some(body) = body {
@@ -141,7 +143,14 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Reader<'_, A, H> {
             };
             if held || Some(id) == floor {
                 let when = commit.committed();
-                if base.is_none_or(|(latest, _)| when > latest) {
+                let later = match base {
+                    Some((latest, other)) if when == latest => {
+                        self.above(&commit, other, when, &mut near)?
+                    }
+                    Some((latest, _)) => when > latest,
+                    None => true,
+                };
+                if later {
                     base = Some((when, id));
                 }
                 continue;
@@ -157,6 +166,53 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Reader<'_, A, H> {
             left.get_mut(first..).ok_or(Error::Index)?.rotate_right(1);
         }
         Ok(base.map(|(_, id)| id))
+    }
+
+    /// Whether `other` is an ancestor of `commit`, both committed at `when`.
+    /// Only commits that are no older are searched. Where `near` ends, a count
+    /// of commits and one of bytes, it is taken for none.
+    fn above(
+        &mut self,
+        commit: &Commit<'_>,
+        other: Id,
+        when: i64,
+        near: &mut (usize, usize),
+    ) -> Result<bool, Error> {
+        let mut seen: Vec<Id> = Vec::new();
+        let mut left = Vec::new();
+        for parent in commit.parents() {
+            if parent == other {
+                return Ok(true);
+            }
+            push_in(self.admission, &mut left, parent)?;
+        }
+        while let Some(id) = left.pop() {
+            let Err(at) = seen.binary_search(&id) else {
+                continue;
+            };
+            push_in(self.admission, &mut seen, id)?;
+            seen.get_mut(at..).ok_or(Error::Index)?.rotate_right(1);
+            if near.0 == 0 || near.1 == 0 {
+                return Ok(false);
+            }
+            let body = self.lookup(id, Kind::Commit)?;
+            let Some(bytes) = near.1.checked_sub(body.len()) else {
+                // Spent for the ties that follow too.
+                *near = (0, 0);
+                return Ok(false);
+            };
+            *near = (near.0 - 1, bytes);
+            let commit = Commit::parse(self.format, &body).ok_or(Error::Malformed(Kind::Commit))?;
+            if commit.committed() >= when {
+                for parent in commit.parents() {
+                    if parent == other {
+                        return Ok(true);
+                    }
+                    push_in(self.admission, &mut left, parent)?;
+                }
+            }
+        }
+        Ok(false)
     }
 
     pub(super) fn review_walk(
@@ -676,6 +732,100 @@ mod tests {
         }];
         assert!(topic.own(Some(&target), id(1), None, &mut out).is_err());
         assert_eq!(out.len(), 1);
+    }
+
+    #[test]
+    fn of_two_shared_commits_in_one_second_the_upper_one_counts() {
+        let a = Alloc::UNLIMITED;
+        let commit = |n: u8, parents: &[u8], when: u8| {
+            let mut text = format!("tree {}\n", id(4));
+            for parent in parents {
+                text.push_str(&format!("parent {}\n", id(*parent)));
+            }
+            text.push_str(&format!(
+                "author A <a> 1 +0000\ncommitter B <b> {when} +0000\n\n"
+            ));
+            let mut data = text.into_bytes();
+            data.push(n);
+            data
+        };
+        // Main is 2 on 5 on 3, and 7 beside them. The push is 6 on one of
+        // them, merged in 1 with another.
+        let base = |onto: u8, parents: [u8; 2], when: u8| {
+            let commits: [(u8, &[u8], u8); 7] = [
+                (1, &parents, 2),
+                (6, &[onto], 2),
+                (8, &[2, 7], 2),
+                (7, &[3], 2),
+                (2, &[5], 2),
+                (5, &[3], when),
+                (3, &[], 2),
+            ];
+            // A pack holds what its tip reaches, here each after its children.
+            let reached = |tip: u8| {
+                let (mut held, mut data, mut count) = (vec![tip], Vec::new(), 1);
+                for (n, parents, when) in commits {
+                    if held.contains(&n) {
+                        held.extend(parents);
+                        whole(&mut data, 1, &commit(n, parents, when));
+                        count += 1;
+                    }
+                }
+                whole(&mut data, 2, &[]);
+                pack(count, &data)
+            };
+            let (main, push) = (reached(8), reached(1));
+            let name = id(8).to_string();
+            let tip = Tip { id: &name, ..TIP };
+            let target = tip.reader(&a, &main, None, digest).unwrap();
+            let mut topic = TIP.reader(&a, &push, None, digest).unwrap();
+            topic
+                .own(Some(&target), id(1), None, &mut Vec::new())
+                .unwrap()
+        };
+        for (upper, lower) in [(2, 3), (2, 5), (7, 3), (8, 2), (8, 3)] {
+            for parents in [[6, upper], [upper, 6]] {
+                let shared = base(lower, parents, 2);
+                assert_eq!(shared, Some(id(upper)), "{upper} on {lower}, {parents:?}");
+            }
+        }
+        // Neither is on the other: the first parent's side counts.
+        assert_eq!(base(7, [6, 2], 2), Some(id(7)));
+        assert_eq!(base(7, [2, 6], 2), Some(id(2)));
+        // A later second counts before that, and one between does no harm.
+        assert_eq!(base(5, [6, 2], 3), Some(id(5)));
+        assert_eq!(base(3, [6, 2], 3), Some(id(2)));
+        // The search ends at an older one between, and where it may read no
+        // more: the first one found counts.
+        assert_eq!(base(3, [6, 2], 1), Some(id(3)));
+        assert_eq!(base(3, [2, 6], 1), Some(id(2)));
+        let mut data = Vec::new();
+        for (n, parents) in [(1, &[5][..]), (5, &[3]), (3, &[])] {
+            whole(&mut data, 1, &commit(n, parents, 2));
+        }
+        whole(&mut data, 2, &[]);
+        let data = pack(4, &data);
+        let mut reader = TIP.reader(&a, &data, None, digest).unwrap();
+        let body = reader.lookup(id(1), Kind::Commit).unwrap();
+        let tip = Commit::parse(Format::Sha1, &body).unwrap();
+        for (mut near, found) in [((1, 1000), true), ((0, 1000), false), ((9, 0), false)] {
+            let above = reader.above(&tip, id(3), 2, &mut near).unwrap();
+            assert_eq!(above, found, "{near:?}");
+        }
+        // Once one commit is over the bytes left, no later tie reads any.
+        let mut near = (9, 9);
+        assert_eq!(reader.above(&tip, id(3), 2, &mut near), Ok(false));
+        reader.work.remaining = 0;
+        assert_eq!(reader.above(&tip, id(3), 2, &mut near), Ok(false));
+        // A parent is found without reading, whichever it is of a merge.
+        for parents in [[3, 5], [5, 3]] {
+            let body = commit(9, &parents, 2);
+            let merge = Commit::parse(Format::Sha1, &body).unwrap();
+            for mut near in [(0, 0), (9, 1000)] {
+                let above = reader.above(&merge, id(3), 2, &mut near);
+                assert_eq!(above, Ok(true), "{parents:?}");
+            }
+        }
     }
 
     #[test]

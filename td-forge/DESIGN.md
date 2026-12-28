@@ -4700,7 +4700,8 @@ commits, the files and every change from there to the tip:
   are on main, where the forge knows where [its own commits](#stacks) begin;
 - else the newest commit that the push shares with main. The walk to it goes
   through merges, so a push that merged main in shows none of main's changes.
-  Of several such commits it takes the one committed last;
+  Of several such commits it takes the one committed last, and of two in one
+  second the one that is on top of the other;
 - for one that landed, main as it was just before, on main's own copy of what
   landed;
 - for an older push, the commit that it was prepared from. One of which only
