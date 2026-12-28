@@ -144,18 +144,22 @@ struct Run<'a> {
 }
 
 impl Run<'_> {
-    /// Whether a value filled in later may lengthen its last name, or an
-    /// escape that is left for another reader to undo.
+    /// Whether a value filled in later may lengthen its last name.
     fn cut(&self) -> bool {
+        !self.text.ends_with('/') && self.goes_on()
+    }
+
+    /// Whether a value filled in later follows it, or an escape that is left
+    /// for another reader to undo.
+    fn goes_on(&self) -> bool {
         let escape = self
             .after
             .strip_prefix('\\')
             .is_some_and(|rest| !rest.starts_with(['"', '\'', 'n', 'r', 't', '0']));
-        !self.text.ends_with('/')
-            && (escape
-                || self
-                    .after
-                    .starts_with(['{', '*', '$', '?', '[', '+', '%', '~', '<']))
+        escape
+            || self
+                .after
+                .starts_with(['{', '*', '$', '?', '[', '+', '%', '~', '<'])
     }
 }
 
@@ -594,11 +598,12 @@ impl Scan<'_> {
         let last = spelled.len() == name.len();
         if name.ends_with(".md") || (name == "md" && last) {
             self.outside(name, false)?;
+            self.part.any |= found(self.root, name) == Found::Unclear;
         }
         self.own_entry(name)?;
         // `../{name}`, which may be anything.
-        if last && name.is_empty() && at > 0 && ups(run.text) && run.text.contains("..") {
-            self.part.any |= run.after.starts_with('{');
+        if last && at > 0 && ups(run.text) && run.text.contains("..") {
+            self.part.any |= run.goes_on();
         }
         // `td-{name}`, which may be any crate's.
         let short = last && run.cut() && name.starts_with("td-");
@@ -662,7 +667,11 @@ impl Scan<'_> {
         let manifest = spelled.split('/').any(|n| n == "Cargo.toml");
         self.part.any |= spelled.contains("..") || (manifest && run.text.contains(".."));
         self.leads_on |= manifest;
-        self.outside(spelled.trim_end_matches('/'), run.cut())
+        // As the tree spells it, without `.` and empty names.
+        match normalize_join("", spelled) {
+            Some(path) => self.outside(&path, run.cut()),
+            None => self.read(None, false),
+        }
     }
 }
 
@@ -908,7 +917,7 @@ fn beneath(before: &str) -> bool {
 
 /// Whether `path` holds nothing but steps up.
 fn ups(path: &str) -> bool {
-    path.split('/').all(|name| matches!(name, "" | ".."))
+    path.split('/').all(|name| matches!(name, "" | "." | ".."))
 }
 
 /// Whether the name at `at` of `run` is that of something installed, run or
@@ -1583,6 +1592,7 @@ mod tests {
         symlink("../td-bb/shared.rs", root.join("td-aa/alias.rs")).unwrap();
         symlink("../td-aa/src", root.join("engine/linked")).unwrap();
         symlink("part", root.join("td-reader/other")).unwrap();
+        symlink("td-aa/src/shared.rs", root.join("LINKED.md")).unwrap();
         std::fs::write(root.join("td-aa/src/bytes.rs"), b"// \xff\n").unwrap();
         for text in [
             "include!(\"../alias.rs\");",
@@ -1594,6 +1604,7 @@ mod tests {
             "include_str!(\"../../td-aa/alias.rs\");",
             "read(\"../td-aa/alias.rs\");",
             "read(\"{root}/engine/linked/shared.rs\");",
+            "read(\"../LINKED.md\");",
             "read(concat!(\"x/\", include_str!(\"../other\")));",
             "include!(\"../../td-aa/src/bytes.rs\");",
             "include!(\"../../td-aa/src\");",
@@ -1614,6 +1625,53 @@ mod tests {
             "include_str!(\"../../td-aa/src/gone\");",
             "td-aa/src/gone"
         ));
+    }
+
+    /// `.` and an empty name stay where they are.
+    #[test]
+    fn a_name_that_stays_in_place_is_no_part_of_a_path() {
+        let root = fixture();
+        for text in [
+            "read(\"../engine/src/./gpt.rs\");",
+            "read(\"../engine//src/gpt.rs\");",
+            "read(\".././engine/src/gpt.rs\");",
+            "read(\"../engine/src/.\");",
+            "read(\"../engine/./{name}\");",
+        ] {
+            assert!(reads(&root, text, "engine/src/gpt.rs"), "{text}");
+            assert!(!reads(&root, text, "net/NET.md"), "{text}");
+        }
+    }
+
+    /// Whatever may be filled in after the way up may be any path.
+    #[test]
+    fn a_way_up_that_goes_on_is_any_path() {
+        let root = fixture();
+        for text in [
+            "format!(\"../{name}/Cargo.toml\");",
+            "format!(\".././{name}/Cargo.toml\");",
+            "format!(\"../.{name}\");",
+            "sh(\"cat ../$crate/Cargo.toml\");",
+            "sh(\"ls ../*\");",
+            "sh(\"ls ../../?d-aa\");",
+            "sh(\"ls ../[t]d-aa\");",
+            "printf(r\"../\\x74d-aa/src/private.rs\");",
+        ] {
+            reads_shared(&root, text, false);
+        }
+        for text in ["say(\"go ../ or not\");", "say(\"../\\n\");"] {
+            assert!(!reads(&root, text, "engine/src/gpt.rs"), "{text}");
+        }
+    }
+
+    /// A quote within a raw literal of any kind does not end it.
+    #[test]
+    fn a_raw_literal_of_any_kind_is_one() {
+        let root = fixture();
+        for raw in ["r", "br", "cr"] {
+            let text = format!("let a = {raw}#\"a\"b\"#; read(\"../td-aa/src/shared.rs\");");
+            assert!(reads(&root, &text, "td-aa/src/shared.rs"), "{text}");
+        }
     }
 
     /// An escape is undone, and one that is left for another reader cuts the

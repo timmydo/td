@@ -1102,6 +1102,7 @@ from the files these compile in, wherever they lie:
   is a document, or where a quote follows the path within the string, as in
   source text that a test holds. One that does not exist names that path,
   and is read once it appears. One with a link on the way may be any path.
+  `.` and an empty name within a path stay where they are.
 - `../td-x` is that crate's directory. A crate's name alone, or behind a
   value filled in (`{root}/td-x`), may be joined to the tree's root. It
   counts where it is given to a `join` or a `push`, or the same source
@@ -1116,8 +1117,9 @@ from the files these compile in, wherever they lie:
 - A path below `engine/`, `recipes/` and the other directories of
   `reads::NAMED` names that file or directory. A document is also read by
   who names it anywhere, or names `.md` alone.
-- `../{name}`, and a path that names a manifest outside the crates, may be
-  any. `td-{name}` and `td-db{rest}` are every crate whose name starts so.
+- `../{name}`, a shell's `../$name` or `../*` as well, and a path that names
+  a manifest outside the crates, may be any. `td-{name}` and `td-db{rest}`
+  are every crate whose name starts so.
 
 Where a rule cannot tell, it takes the wider reading. What none of them
 sees is a path read from a file, spelled in single letters, or put

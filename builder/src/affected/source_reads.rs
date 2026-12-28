@@ -143,7 +143,7 @@ pub(super) fn string_literals(text: &str) -> impl Iterator<Item = (usize, &str)>
             let before = text.get(..at).and_then(|t| t.chars().next_back());
             let raw = c == 'r'
                 && (!ident(before)
-                    || (before == Some('b')
+                    || (matches!(before, Some('b' | 'c'))
                         && !ident(text.get(..at.saturating_sub(1))?.chars().next_back())))
                 && rest.get(1..).is_some_and(|r| r.starts_with(['"', '#']));
             if c == '"' || raw {

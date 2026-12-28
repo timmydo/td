@@ -6010,7 +6010,7 @@ impl Vouchers {
 /// engine-keyed digest takes it, so a change to that code re-keys every
 /// engine-keyed pass as an engine change does.
 pub(crate) const PREFLIGHT_RECORDER_DIGEST: &str =
-    "f574d8b9a17a11a8244e946a9ef9be2d5e937488fb404d698d781e55a021f194";
+    "7c19d3c3dedaf7c2a5cbf72806df9e007b8079ce8722cfff1e592c0f20cbde47";
 
 /// The host digests a preflight verdict is held under: `full`
 /// binds both builders' loaded bytes, `engine` only their engine
