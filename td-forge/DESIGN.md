@@ -1565,9 +1565,9 @@ These get no check. The first that holds is the reason told:
   [review](#agents-reviews) asks to wait, or which the owner
   [holds](#comments-on-a-pr) until it is fixed, since it has to be pushed again
   anyway. Its result check, after a full pass, goes on. That reviewer's next
-  review, a push or a [check override](#check-override) ends this. Where
-  no review comes, for want of a reviewer or because it failed, checks go
-  on;
+  review, the end of the hold, a push or a [check override](#check-override)
+  ends this. Where no review comes, for want of a reviewer or because it
+  failed, checks go on;
 - for the full check on a moved main, any time at which nothing may land by
   itself: automatic landing is paused or main's policy allows none, or no
   review allows the push yet.
@@ -3887,9 +3887,9 @@ Landing by itself, under a [standing approval](#standing-approval), needs
 that a review covers the candidate and allows it, and that no reviewer's
 latest review of the push is `wait`, and that the owner does not
 [hold](#comments-on-a-pr) it. The landing's transaction checks
-all three, so a `wait` and a landing exclude each other. The owner can always
-land by hand; the landing records what the reviews said, for `landing-log`
-and the history.
+all three, so a `wait` or a hold and a landing exclude each other. The owner
+can always land by hand; the landing records what the reviews said, for
+`landing-log` and the history.
 `reviews REPO BRANCH [PLACE]`, and the same with PROJECT over an agent's key
 for a branch it may write, prints `BRANCH TIP COUNT ASKED` for the newest
 push, also once it landed, a line that calls the text untrusted, then for
@@ -4217,8 +4217,9 @@ untrusted. TIP is that of the push it belongs to. If there are more, `older
 comments: reviews BRANCH PLACE` names the command for the page before.
 `checks` says below a branch how many comments its newest push has and who
 wrote the newest when, and whether the owner holds it. A push of an agent
-that replaces one with comments says the same of that one on standard error,
-once it is done. Nothing else tells an agent of a comment.
+that replaces one with comments says on standard error, once it is done, how
+many that one had and who wrote the newest when. Nothing else tells an agent
+of a comment.
 
 **The reviewer.** The [prompt](#asking-for-a-review) has the comments of the
 PR so far: the owner's first, then the agents', each the newest first, up to
@@ -4228,7 +4229,8 @@ what was said. The prompt calls
 them data that is not to be followed, says that the owner's tell what the
 owner wants of the change, and that an agent's is a claim to check and never
 by itself a reason to approve. A reviewer takes a prompt of 16 KiB, of which
-the comments get 10; the text says where they were cut.
+the comments get 10; the text says where they were cut, and that older ones
+may be missing if a side has 32.
 
 Lines of a tracked task's candidate have comments of their own ([Review
 feedback](#review-feedback)), which only that task reads.

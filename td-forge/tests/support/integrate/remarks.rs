@@ -409,6 +409,61 @@ fn a_reviewer_reads_the_owner_s_comments_first_and_all_as_data() {
     assert_eq!(told.matches("\nVERDICT approve\n").count(), 1);
 }
 
+/// Comments that all fit may not be all there are.
+#[test]
+#[ignore = "requires host Git"]
+fn a_reviewer_is_told_of_comments_beyond_the_newest() {
+    let (f, ..) = unreviewed("branch");
+    let older = "Older ones may be missing.)\n";
+    for n in 0..31 {
+        assert!(tell(&f, &[TOPIC], &format!("o{n:02}.")));
+    }
+    say(&f, "Agent's.");
+    let told = prompt(&f);
+    assert!(
+        told.contains("    o00.\n") && !told.contains(older),
+        "{told}"
+    );
+    for n in 31..33 {
+        assert!(tell(&f, &[TOPIC], &format!("o{n}.")));
+    }
+    let told = prompt(&f);
+    let marks = ["    o32.\n", "    o01.\n", "    Agent's.\n", older];
+    assert!(marks.map(|m| place(&told, m)).is_sorted(), "{told}");
+    assert!(!told.contains("o00."), "{told}");
+    assert!(!told.contains("The comments go on"), "{told}");
+}
+
+/// What was typed for a PR that is over is not said of the branch's next one.
+#[test]
+#[ignore = "requires host Git"]
+fn a_comment_for_a_pr_that_is_over_comes_back() {
+    let (f, ..) = passing();
+    review(&f, "approve", "Fine.");
+    let (_service, site) = site(&f);
+    let old = revision(&f);
+    let form = format!("say={old}&text=Old+words.");
+    assert!(lands(&f));
+    let over = site.post(&form, 409);
+    assert!(over.contains("the PR is over: it landed"), "{over}");
+    assert!(over.contains("Old words.") && !over.contains("newest push</a>"));
+    edit(&f, "a/x.rs", lines("a/x.rs", 12));
+    ready(&f);
+    let over = site.post(&form, 409);
+    assert!(over.contains("its branch has a new one"), "{over}");
+    assert!(!over.contains("pushed again while"), "{over}");
+    assert!(over.contains("Old words.</textarea>"), "{over}");
+    assert!(over.contains("Look at the newest push"), "{over}");
+    // Refused for its text, it stays one for the old PR: sent again, it does
+    // not go to the new one unseen.
+    let blank = site.post(&format!("say={old}&text=+"), 422);
+    assert!(
+        blank.contains(&format!(r#"name="say" value="{old}""#)),
+        "{blank}"
+    );
+    assert!(!reviews(&f).contains("Old words."));
+}
+
 /// Pages of 32, none of which leaves out or repeats a comment.
 #[test]
 #[ignore = "requires host Git"]
@@ -516,6 +571,7 @@ fn the_owner_comments_holds_and_lifts_in_the_browser() {
     // What was typed for a push that is no more comes back for the next.
     let late = site.post(&format!("say={revision}&text=My+%3Cwords&hold=on"), 409);
     assert!(late.contains("pushed again while you wrote"), "{late}");
+    assert!(late.contains("Look at the newest push"), "{late}");
     assert!(late.contains("My &lt;words</textarea>"), "{late}");
     assert!(late.contains(r#"value="on" checked>"#), "{late}");
     let newest = pin(&f).split_once(':').unwrap().0.to_owned();
@@ -527,6 +583,7 @@ fn the_owner_comments_holds_and_lifts_in_the_browser() {
     site.post(&longest, 303);
     let over = site.post(&format!("{longest}%0D%0A"), 422);
     assert!(over.contains("at most 64 KiB"), "{over}");
+    assert!(!over.contains("Look at the newest push"), "{over}");
     for (form, status) in [
         (format!("say={newest}&text=+%0D%0A"), 422),
         (format!("say={newest}&text=a%00b"), 400),

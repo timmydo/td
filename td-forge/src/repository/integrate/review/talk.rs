@@ -284,11 +284,18 @@ fn place(db: &mut Db<'_>, topic: &str, revision: u64) -> Result<After, Failure> 
     })
 }
 
+/// The push that a form was for is not the open one any more.
+const PASSED: &str = "409 Conflict";
+
 /// A form that was refused, as it was sent.
 struct Sent<'a> {
     topic: &'a str,
+    /// The push that it was written for.
+    revision: u64,
     /// The branch's push now, if it takes comments.
     now: Option<u64>,
+    /// The writer is told of a newer push, so the form is for that one.
+    told: bool,
     text: &'a str,
     hold: bool,
 }
@@ -305,14 +312,17 @@ fn again(
     page.markup(format_args!(
         r#"</h1></div><p class="overview" role="alert"><strong>Not saved: {why}</strong>"#
     ))?;
-    if let Some(now) = sent.now {
+    if let Some(now) = sent.now.filter(|now| *now != sent.revision) {
         page.markup(format_args!(
             r#" <a href="/?push={now}">Look at the newest push</a>"#
         ))?;
     }
     page.text("</p>")?;
     match sent.now {
-        Some(now) => form(page, now, sent.text, sent.hold)?,
+        Some(now) => {
+            let to = if sent.told { now } else { sent.revision };
+            form(page, to, sent.text, sent.hold)?;
+        }
         None => opinions::words(page, sent.text.as_bytes(), &mut { ROOM })?,
     }
     Ok(page.text("</main></body></html>")?)
@@ -351,7 +361,7 @@ fn apply(
     let typed = buf.get(..len).ok_or_else(invalid)?;
     let text = std::str::from_utf8(typed).map_err(|_| Failure::Usage)?;
     let name = connect(|db| topic(admission, db, revision))?;
-    let (why, status) = match opinion::said(admission, typed) {
+    let (mut why, status) = match opinion::said(admission, typed) {
         Ok(said) if said.is_empty() => ("a comment needs a text.", "422 Unprocessable Content"),
         Err(Failure::Refs(refs::Error::Limit)) => (
             "a comment holds at most 64 KiB of text.",
@@ -364,20 +374,35 @@ fn apply(
                 Ok(revision) => return Ok(Ok(connect(|db| place(db, &name, revision))?)),
                 Err(Failure::Refs(refs::Error::Stale)) => (
                     "the branch was pushed again while you wrote. Read the new push, then send this again if it still holds.",
-                    "409 Conflict",
+                    PASSED,
                 ),
                 Err(Failure::Review(_)) => (
                     "the PR is over: it landed, or its branch was deleted.",
-                    "409 Conflict",
+                    PASSED,
                 ),
                 Err(e) => return Err(e),
             }
         }
     };
-    let now = connect(|db| db.snapshot(|db| remarks::newest_open(db, &name)))?;
+    let (now, other) = connect(|db| {
+        db.snapshot(|db| {
+            let now = remarks::newest_open(db, &name)?;
+            let began = match now {
+                Some(now) => remarks::began(db, &name, now)?,
+                None => 0,
+            };
+            Ok((now, began > revision))
+        })
+    })?;
+    let told = status == PASSED;
+    if other && told {
+        why = "the PR you wrote for is over, and its branch has a new one. Read that, then send this again if it belongs there.";
+    }
     let sent = Sent {
         topic: &name,
+        revision,
         now,
+        told,
         text,
         hold,
     };

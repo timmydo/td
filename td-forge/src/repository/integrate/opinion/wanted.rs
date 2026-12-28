@@ -714,14 +714,14 @@ pub(in crate::repository) fn next<'a>(
                     return Ok(None);
                 };
                 let (topic, push) = (&found.topic, found.revision);
-                let list = remarks::discussed(admission, db, topic, push, SAID as u64)?;
-                Ok(Some((found, list)))
+                let talk = remarks::discussed(admission, db, topic, push, SAID as u64)?;
+                Ok(Some((found, talk)))
             })?;
             // Before it is taken: a text that cannot be read loses no try.
             let mut used = 0;
-            if let Some((_, list)) = found.as_ref().filter(|(_, list)| !list.is_empty()) {
+            if let Some((_, (list, full))) = found.as_ref().filter(|(_, (l, _))| !l.is_empty()) {
                 let objects = Objects::open(path, &db.ready.store_id, false)?;
-                used = remarks::quote(admission, &objects, list, &mut said)?;
+                used = remarks::quote(admission, &objects, (list, *full), &mut said)?;
             }
             let taken = match &found {
                 Some((found, _)) => take(db, reviewer, asked, found)?,

@@ -152,7 +152,7 @@ pub(in super::super) struct Page {
 }
 
 /// The first push of the PR that `revision` of `topic` belongs to.
-fn began(db: &mut Db<'_>, topic: &str, revision: u64) -> Result<u64, Failure> {
+pub(in super::super) fn began(db: &mut Db<'_>, topic: &str, revision: u64) -> Result<u64, Failure> {
     let mut began = 0;
     let args = [Arg::Value(Text(topic)), Arg::Value(Uint(revision))];
     db.query("branch_began", &args, |r| {
@@ -227,17 +227,19 @@ pub(in super::super) fn page(
 }
 
 /// What a reviewer is told of a PR: the owner's newest comments, then the
-/// agents', up to 32 of each and no more than reach `room` bytes of text. Each
-/// side is read by itself, so however much one says, the other costs nothing.
+/// agents', up to 32 of each and no more than reach `room` bytes of text, and
+/// whether a side has that many, so that there may be older ones. Each side is
+/// read by itself, so however much one says, the other costs nothing.
 pub(super) fn discussed(
     admission: &impl Reservations,
     db: &mut Db<'_>,
     topic: &str,
     revision: u64,
     room: u64,
-) -> Result<Vec<Remark>, Failure> {
+) -> Result<(Vec<Remark>, bool), Failure> {
     let began = began(db, topic, revision)?;
     let mut list = Vec::new();
+    let mut full = false;
     let mut text = 0u64;
     for owner in [true, false] {
         let args = [
@@ -246,8 +248,10 @@ pub(super) fn discussed(
             Arg::Value(Uint(began)),
             Arg::Value(Uint(revision)),
         ];
+        let mut count = 0;
         db.query("remarks_of", &args, |r| {
             let remark = Remark::read(&r)?;
+            count += 1;
             // The one that goes past it is cut, and the text says so.
             if text < room {
                 text = text.saturating_add(remark.size);
@@ -256,22 +260,27 @@ pub(super) fn discussed(
             }
             Ok(())
         })?;
+        full |= count >= PAGE;
     }
-    Ok(list)
+    Ok((list, full))
 }
 
 const CUT: &str = "\n(The comments go on, but no more of them fits here.)\n";
+const OLDER: &str =
+    "\n(These are the newest 32 of the owner or of the agents. Older ones may be missing.)\n";
 
 /// Write comments as text of a prompt and return its length. What does not
-/// fit is left out, and the text says so.
+/// fit is left out. The text says so, and if the list is `full`.
 pub(super) fn quote(
     admission: &impl Reservations,
     objects: &Objects,
-    list: &[Remark],
+    (list, full): (&[Remark], bool),
     out: &mut [u8],
 ) -> Result<usize, Failure> {
-    let room = out.len().checked_sub(CUT.len()).ok_or_else(invalid)?;
+    let room = out.len().checked_sub(CUT.len().max(OLDER.len()));
+    let room = room.ok_or_else(invalid)?;
     let mut used = 0;
+    let mut last = if full { OLDER } else { "" };
     for remark in list {
         let data = remark.load(admission, objects)?;
         let text = std::str::from_utf8(&data).map_err(|_| invalid())?;
@@ -287,15 +296,16 @@ pub(super) fn quote(
                 let whole = out.get(..used).ok_or_else(invalid)?;
                 // Not within a character.
                 used = std::str::from_utf8(whole).map_or_else(|e| e.valid_up_to(), str::len);
-                let end = used + CUT.len();
-                let note = out.get_mut(used..end).ok_or_else(invalid)?;
-                note.copy_from_slice(CUT.as_bytes());
-                return Ok(end);
+                last = CUT;
+                break;
             }
             Err(e) => return Err(e.into()),
         }
     }
-    Ok(used)
+    let end = used + last.len();
+    let note = out.get_mut(used..end).ok_or_else(invalid)?;
+    note.copy_from_slice(last.as_bytes());
+    Ok(end)
 }
 
 /// How many comments a push has and who wrote the newest.
