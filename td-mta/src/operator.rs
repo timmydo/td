@@ -206,8 +206,8 @@ struct Refusal {
 impl Refusal {
     fn clock() -> Self {
         let help = "the machine does not know the time yet, which takes ten minutes at most \
-                    after a start: try again. If status then still names machine-clock, a \
-                    person has to set the clock";
+                    after a start: try again. If status then still names machine-clock, put \
+                    the clock of the machine's host right and restart the machine";
         Self::new("machine", "clock", help)
     }
     fn new(stage: &'static str, code: &'static str, help: impl Into<String>) -> Self {

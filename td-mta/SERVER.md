@@ -170,8 +170,8 @@ The store's clock never goes back: what a clock that ran ahead once left in it
 stays, and until that time has come nothing that failed is tried again. So no
 service and no command writes under a clock that is more than five minutes
 ahead of the network's time, or that the time service finds more than a day
-off, which only a person can correct. That stays so when the network is silent
-afterwards.
+off. That stays so when the network is silent afterwards. Nobody can set the
+clock on the machine itself: put the clock of its host right, and restart it.
 
 The store's own server writes the clock too, from when the store is made. So
 after a start of the machine it does not open the store before the clock can be
@@ -460,7 +460,7 @@ if it does not greet or answer TLS although it says that it is ready.
 | `unsent-mail` | a message waits for more than four hours: `logs` says why |
 | `route-repair` | `smart-host-set` with the right password, or `route-repair` |
 | `no-network-time` | mail comes and goes, but nothing is given up or removed; see the time service |
-| `machine-clock` | nothing works before the clock is known, ten minutes after a start at most. If it stays, a person has to set it: `td-time status` says why the time service left it as it is. While the store is not open, `status` says only this |
+| `machine-clock` | nothing works before the clock is known, ten minutes after a start at most. If it stays, the clock runs ahead or is more than a day off: put the clock of the machine's host right, then restart the machine. While the store is not open, `status` says only this, and `no-network-time` if the time service heard none |
 | `store-clock-ahead` | the store has seen a time that is still to come, so nothing refused is tried again before then |
 | `services` | a service is silent, unreachable, or cannot reach the store: `services` says which one, and its file in `/var/log/svc` why |
 | `configuration-refused` | a service cannot use the configuration: its file in `/var/log/svc` says why, and the operator command that set it can set it again |
