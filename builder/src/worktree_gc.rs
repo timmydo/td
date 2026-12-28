@@ -201,6 +201,17 @@ fn ended(error: &io::Error, path: &Path) -> bool {
 }
 
 fn process_uses(proc: &Path, roots: &[PathBuf], owner: u32) -> io::Result<bool> {
+    process_uses_or(proc, roots, owner, Err)
+}
+
+/// `process_uses`, with `hidden` to judge a task of the owner that the
+/// kernel does not let its owner inspect.
+fn process_uses_or(
+    proc: &Path,
+    roots: &[PathBuf],
+    owner: u32,
+    hidden: fn(io::Error) -> io::Result<bool>,
+) -> io::Result<bool> {
     let map_roots: Vec<PathBuf> = roots.iter().map(|root| maps_root(root)).collect();
     for entry in fs::read_dir(proc)? {
         let entry = entry?;
@@ -243,7 +254,11 @@ fn process_uses(proc: &Path, roots: &[PathBuf], owner: u32) -> io::Result<bool> 
                     }
                     Ok(false)
                 };
-                match inspect_thread() {
+                let used = inspect_thread().or_else(|e| match e.kind() {
+                    io::ErrorKind::PermissionDenied => hidden(e),
+                    _ => Err(e),
+                });
+                match used {
                     Ok(true) => return Ok(true),
                     Ok(false) => (),
                     Err(e) if ended(&e, &thread) => (),
@@ -273,7 +288,7 @@ type MainSide = Vec<(String, String)>;
 /// merge bases) side's messages, and the patch ids of main commits asked.
 #[derive(Default)]
 struct Upstream {
-    sides: std::cell::RefCell<std::collections::HashMap<(String, Vec<String>), MainSide>>,
+    sides: std::cell::RefCell<Sides>,
     ids: std::cell::RefCell<std::collections::HashMap<String, Option<String>>>,
 }
 
@@ -355,17 +370,12 @@ fn patch_ids(repo: &Path, revs: &[&str]) -> io::Result<std::collections::HashMap
         .collect())
 }
 
-/// Whether everything `oid` reaches is on `main`: it is an ancestor, or,
-/// for work that landed rebased or cherry-picked, none of the commits main
-/// lacks is a merge, whose own resolution no patch id covers, and each has
-/// a landing on main since the merge base with the same exact patch and
-/// message. A landing amended, even by whitespace or only in its message,
-/// or squashed, is not landed here. Only main commits whose message is one
-/// of the work's are diffed, which a landing must have anyway.
-fn landed(repo: &Path, oid: &str, main: &str, upstream: &Upstream) -> io::Result<bool> {
+/// The commits of `oid` that `main` lacks, with their messages: None if it
+/// lacks none, and an empty list if one of them is a merge.
+fn ahead(repo: &Path, oid: &str, main: &str) -> io::Result<Option<MainSide>> {
     let ancestor = command(repo, &["merge-base", "--is-ancestor", oid, main])?;
     match ancestor.status.code() {
-        Some(0) => return Ok(true),
+        Some(0) => return Ok(None),
         Some(1) => (),
         _ => return Err(io::Error::other("cannot establish ancestry")),
     }
@@ -376,18 +386,24 @@ fn landed(repo: &Path, oid: &str, main: &str, upstream: &Upstream) -> io::Result
     )?
     .is_empty()
     {
-        return Ok(false);
+        return Ok(Some(Vec::new()));
     }
-    let work = messages(repo, &[&range])?;
-    if work.is_empty() {
-        return Ok(false);
-    }
-    let work_ids = patch_ids(repo, &[&range])?;
-    let commits: Vec<String> = work.iter().map(|(oid, _)| oid.clone()).collect();
-    let work: Vec<Landing> = work
-        .into_iter()
-        .map(|(oid, message)| (work_ids.get(&oid).cloned(), message))
-        .collect();
+    messages(repo, &[&range]).map(Some)
+}
+
+type Sides = std::collections::HashMap<(String, Vec<String>), MainSide>;
+
+fn in_use(_: std::cell::BorrowMutError) -> io::Error {
+    io::Error::other("landing cache already in use")
+}
+
+/// Main's non-merge commits since it and `oid` parted.
+fn main_side<'a>(
+    repo: &Path,
+    oid: &str,
+    main: &str,
+    sides: &'a mut Sides,
+) -> io::Result<&'a MainSide> {
     // main ^bases is main ^oid: what main reaches that oid does not.
     let mut bases: Vec<String> = text(repo, &["merge-base", "--all", oid, main])?
         .lines()
@@ -395,24 +411,85 @@ fn landed(repo: &Path, oid: &str, main: &str, upstream: &Upstream) -> io::Result
         .collect();
     bases.sort();
     let key = (main.to_owned(), bases);
-    let busy = |_| io::Error::other("landing cache already in use");
-    let mut sides = upstream.sides.try_borrow_mut().map_err(busy)?;
     if !sides.contains_key(&key) {
         let excluded: Vec<String> = key.1.iter().map(|b| format!("^{b}")).collect();
         let mut revs = vec![main];
         revs.extend(excluded.iter().map(String::as_str));
         sides.insert(key.clone(), messages(repo, &revs)?);
     }
-    let side = sides
+    sides
         .get(&key)
-        .ok_or_else(|| io::Error::other("main side lost from its cache"))?;
+        .ok_or_else(|| io::Error::other("main side lost from its cache"))
+}
+
+/// Whether each commit of `oid` that main lacks has one on main, since they
+/// parted, with its whole message. A landing on a newer main can change a
+/// patch, and later work the same lines, but not the message. This proves
+/// less than `landed`: enough to drop what a build makes again.
+fn landed_by_message(repo: &Path, oid: &str, main: &str, upstream: &Upstream) -> io::Result<bool> {
+    let Some(work) = ahead(repo, oid, main)? else {
+        return Ok(true);
+    };
+    let mut sides = upstream.sides.try_borrow_mut().map_err(in_use)?;
+    let side = main_side(repo, oid, main, &mut sides)?;
+    let on_main = |message: &String| side.iter().any(|(_, m)| m == message);
+    Ok(!work.is_empty() && work.iter().all(|(_, m)| on_main(m)))
+}
+
+/// Whether the work done on the checked-out branch of `row`, or in a
+/// checkout with none, has landed. One that only stands on a commit of main
+/// may have been made for work to come: then its reflog must show a commit
+/// made there, the newest of which has landed. The branch's own is read, as
+/// that of HEAD also tells of the branches the checkout had before.
+fn work_landed(repo: &Path, row: &Worktree, main: &str, upstream: &Upstream) -> io::Result<bool> {
+    let head = text(&row.path, &["rev-parse", "HEAD"])?;
+    if ahead(repo, &head, main)?.is_some() {
+        return landed_by_message(repo, &head, main, upstream);
+    }
+    let log = match row.branch.as_str() {
+        "" => "HEAD",
+        branch => branch,
+    };
+    let log = text(&row.path, &["reflog", "show", "--format=%H %gs", log, "--"])?;
+    let made = log
+        .lines()
+        .filter_map(|line| line.split_once(' '))
+        .find(|(_, did)| did.starts_with("commit") || did.starts_with("cherry-pick"));
+    match made {
+        Some((oid, _)) => landed_by_message(repo, oid, main, upstream),
+        None => Ok(false),
+    }
+}
+
+/// Whether everything `oid` reaches is on `main`: it is an ancestor, or,
+/// for work that landed rebased or cherry-picked, none of the commits main
+/// lacks is a merge, whose own resolution no patch id covers, and each has
+/// a landing on main since the merge base with the same exact patch and
+/// message. A landing amended, even by whitespace or only in its message,
+/// or squashed, is not landed here. Only main commits whose message is one
+/// of the work's are diffed, which a landing must have anyway.
+fn landed(repo: &Path, oid: &str, main: &str, upstream: &Upstream) -> io::Result<bool> {
+    let Some(work) = ahead(repo, oid, main)? else {
+        return Ok(true);
+    };
+    if work.is_empty() {
+        return Ok(false);
+    }
+    let work_ids = patch_ids(repo, &[oid, "--not", main])?;
+    let commits: Vec<String> = work.iter().map(|(oid, _)| oid.clone()).collect();
+    let work: Vec<Landing> = work
+        .into_iter()
+        .map(|(oid, message)| (work_ids.get(&oid).cloned(), message))
+        .collect();
+    let mut sides = upstream.sides.try_borrow_mut().map_err(in_use)?;
+    let side = main_side(repo, oid, main, &mut sides)?;
     let wanted: std::collections::HashSet<&str> =
         work.iter().map(|(_, message)| message.as_str()).collect();
     let candidates: Vec<&(String, String)> = side
         .iter()
         .filter(|(_, message)| wanted.contains(message.as_str()))
         .collect();
-    let mut ids = upstream.ids.try_borrow_mut().map_err(busy)?;
+    let mut ids = upstream.ids.try_borrow_mut().map_err(in_use)?;
     let unknown: Vec<&str> = candidates
         .iter()
         .map(|(oid, _)| oid.as_str())
@@ -462,6 +539,21 @@ fn landed(repo: &Path, oid: &str, main: &str, upstream: &Upstream) -> io::Result
     Ok(true)
 }
 
+/// Whether the checkout at `path` has nothing uncommitted or untracked.
+fn clean(path: &Path) -> io::Result<bool> {
+    git(
+        path,
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+        ],
+    )
+    .map(|out| out.is_empty())
+}
+
 fn eligible(
     repo: &Path,
     row: &Worktree,
@@ -496,18 +588,7 @@ fn eligible(
     if !landed(repo, &actual, main, upstream)? {
         return Ok(Some("commits absent from origin/main".into()));
     }
-    if !git(
-        &row.path,
-        &[
-            "status",
-            "--porcelain=v1",
-            "-z",
-            "--untracked-files=all",
-            "--ignore-submodules=none",
-        ],
-    )?
-    .is_empty()
-    {
+    if !clean(&row.path)? {
         return Ok(Some("uncommitted or untracked files".into()));
     }
     let admin = PathBuf::from(text(&row.path, &["rev-parse", "--absolute-git-dir"])?);
@@ -608,13 +689,7 @@ fn sweep_inner(repo: &Path, days: u64, dry: bool, fetch: bool, proc: &Path) -> i
     }
     let main = origin_main(repo)?;
     check_proc_visibility(proc)?;
-    // Shallow history cannot establish that all old commits landed.
-    if text(repo, &["rev-parse", "--is-shallow-repository"])? != "false" {
-        return Err(io::Error::other("worktree GC requires complete history"));
-    }
-    if common.join("info/grafts").exists() {
-        return Err(io::Error::other("worktree GC refuses grafted history"));
-    }
+    whole_history(repo, &common)?;
     report_sync(repo, &main, dry);
     let idle = Duration::from_secs(seconds);
     let upstream = Upstream::default();
@@ -654,6 +729,17 @@ fn sweep_inner(repo: &Path, days: u64, dry: bool, fetch: bool, proc: &Path) -> i
             Ok(Some(why)) => println!("keep {}: {why}", row.path.display()),
             Err(e) => println!("keep {}: safety check failed: {e}", row.path.display()),
         }
+    }
+    Ok(())
+}
+
+// Shallow history cannot establish that all old commits landed.
+fn whole_history(repo: &Path, common: &Path) -> io::Result<()> {
+    if text(repo, &["rev-parse", "--is-shallow-repository"])? != "false" {
+        return Err(io::Error::other("worktree GC requires complete history"));
+    }
+    if common.join("info/grafts").exists() {
+        return Err(io::Error::other("worktree GC refuses grafted history"));
     }
     Ok(())
 }
@@ -879,6 +965,15 @@ mod cargo_cache {
 
     const MIN_IDLE: Duration = Duration::from_secs(48 * 3600);
     const INTERVAL: Duration = Duration::from_secs(24 * 3600);
+    /// A landed checkout is done unless its agent goes on in it, which shows
+    /// within the hour. One that comes back later compiles again.
+    pub(super) const LANDED_IDLE: Duration = Duration::from_secs(3600);
+    /// Between the automatic passes over them, as a checkout can fall idle
+    /// at any time but not sooner than that.
+    const LANDED_INTERVAL: Duration = LANDED_IDLE;
+    /// What a push may wait for such a pass. It ends with the checkout it is
+    /// at, and the next pass goes on after that one.
+    pub(super) const LANDED_WITHIN: Duration = Duration::from_secs(4);
     const TAG: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55\n\
         # This file is a cache directory tag created by cargo.";
 
@@ -1221,6 +1316,17 @@ mod cargo_cache {
         Ok(bytes)
     }
 
+    /// Whether `target` is a real directory that carries Cargo's tag.
+    fn tagged(admission: &allocation::Alloc, target: &Path) -> io::Result<bool> {
+        use std::io::Read;
+        let tag = child(admission, target, "CACHEDIR.TAG")?;
+        let mut header = [0; TAG.len()];
+        Ok(directory(target)
+            && regular(&tag)
+            && open_file(&tag)?.read_exact(&mut header).is_ok()
+            && header == TAG)
+    }
+
     fn prune_cache(
         admission: &allocation::Alloc,
         target: &Path,
@@ -1229,13 +1335,7 @@ mod cargo_cache {
         idle: Duration,
         dry: bool,
     ) -> io::Result<u64> {
-        if !directory(target) {
-            return Ok(0);
-        }
-        let tag = child(admission, target, "CACHEDIR.TAG")?;
-        use std::io::Read;
-        let mut header = [0; TAG.len()];
-        if !regular(&tag) || open_file(&tag)?.read_exact(&mut header).is_err() || header != TAG {
+        if !tagged(admission, target)? {
             return Ok(0);
         }
         let debug = child(admission, target, "debug")?;
@@ -1423,6 +1523,47 @@ mod cargo_cache {
         Ok(true)
     }
 
+    /// Whether Git tracks nothing in the build folders and ignores them.
+    fn ignored(root: &Path) -> io::Result<bool> {
+        git(
+            root,
+            &[
+                "ls-files",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+                "-z",
+                "--",
+                "target",
+                ":(glob)td-*/target/**",
+                "net/target",
+                ".td-build-cache/crypto-target",
+            ],
+        )
+        .map(|out| out.is_empty())
+    }
+
+    /// The standalone crates of the checkout at `root`.
+    fn crates(admission: &allocation::Alloc, root: &Path) -> io::Result<Vec<PathBuf>> {
+        let mut all = Vec::new();
+        for entry in fs::read_dir(root)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if name == "net" || name.as_encoded_bytes().starts_with(b"td-") {
+                let path = entry.path();
+                if directory(&path)
+                    && regular(&child(admission, &path, "Cargo.toml")?)
+                    && child(admission, &path, ".git")?
+                        .symlink_metadata()
+                        .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+                {
+                    allocation::push_in(admission, &mut all, path).map_err(io::Error::other)?;
+                }
+            }
+        }
+        Ok(all)
+    }
+
     fn scan(
         admission: &allocation::Alloc,
         repo: &Path,
@@ -1460,22 +1601,7 @@ mod cargo_cache {
             || reserved()?
             || !inactive_runs(&runs, prior)?
             || !old(&admin, now, idle)?
-            || !git(
-                root,
-                &[
-                    "ls-files",
-                    "--cached",
-                    "--others",
-                    "--exclude-standard",
-                    "-z",
-                    "--",
-                    "target",
-                    ":(glob)td-*/target/**",
-                    "net/target",
-                    ".td-build-cache/crypto-target",
-                ],
-            )?
-            .is_empty()
+            || !ignored(root)?
             || !regular(&child(admission, root, "Cargo.toml")?)
         {
             return Ok(0);
@@ -1503,29 +1629,265 @@ mod cargo_cache {
                 bytes = bytes.saturating_add(prune_target(admission, &target, now, idle, dry)?);
             }
         }
-        for entry in fs::read_dir(root)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            if name == "net" || name.as_encoded_bytes().starts_with(b"td-") {
-                let path = entry.path();
-                if directory(&path)
-                    && regular(&child(admission, &path, "Cargo.toml")?)
-                    && child(admission, &path, ".git")?
-                        .symlink_metadata()
-                        .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
-                {
-                    bytes = bytes.saturating_add(prune(admission, &path, now, idle, dry)?);
-                    let target = child(admission, &path, "target")?;
-                    if name != "net" && directory(&target) {
-                        let fixture =
-                            child(admission, &target, crate::native_tests::FIXTURE_CACHE)?;
-                        bytes = bytes
-                            .saturating_add(prune_fixtures(admission, &fixture, now, idle, dry)?);
-                    }
-                }
+        for path in crates(admission, root)? {
+            bytes = bytes.saturating_add(prune(admission, &path, now, idle, dry)?);
+            let target = child(admission, &path, "target")?;
+            if path.file_name() != Some("net".as_ref()) && directory(&target) {
+                let fixture = child(admission, &target, crate::native_tests::FIXTURE_CACHE)?;
+                bytes = bytes.saturating_add(prune_fixtures(admission, &fixture, now, idle, dry)?);
             }
         }
         Ok(bytes)
+    }
+
+    /// What a file at `path` keeps from the disk, each hard link its share.
+    fn size(path: &Path) -> io::Result<u64> {
+        let meta = path.symlink_metadata()?;
+        let mut bytes = meta.blocks().saturating_mul(512);
+        if meta.is_dir() {
+            for entry in fs::read_dir(path)? {
+                bytes = bytes.saturating_add(size(&entry?.path())?);
+            }
+            return Ok(bytes);
+        }
+        Ok(bytes / meta.nlink().max(1))
+    }
+
+    /// Removes the fingerprints up to `depth` directories below `dir`.
+    fn forget(dir: &Path, depth: u8) -> io::Result<()> {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            if entry.file_name() == ".fingerprint" {
+                fs::remove_dir_all(entry.path())?;
+            } else if let Some(depth) = depth.checked_sub(1) {
+                forget(&entry.path(), depth)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Removes a whole build folder. Cargo takes a unit with a fingerprint
+    /// for built even where a build script's files are gone, so those go
+    /// first, and the tag last: what an interruption leaves is still a build
+    /// folder, both to Cargo and to the next pass.
+    fn remove(target: &Path) -> io::Result<()> {
+        // `target/td-native-fixture/ID/debug` is the deepest.
+        forget(target, 3)?;
+        for entry in fs::read_dir(target)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                fs::remove_dir_all(entry.path())?;
+            } else if entry.file_name() != "CACHEDIR.TAG" {
+                fs::remove_file(entry.path())?;
+            }
+        }
+        fs::remove_dir_all(target)
+    }
+
+    /// One pass over the landed checkouts of a clone.
+    struct Landed<'a> {
+        admission: allocation::Alloc,
+        repo: &'a Path,
+        common: &'a Path,
+        proc: &'a Path,
+        main: String,
+        upstream: Upstream,
+        idle: Duration,
+    }
+
+    impl Landed<'_> {
+        /// The build folders of a landed checkout nobody works in, or why
+        /// they stay. What costs least is asked first.
+        fn folders(&self, row: &Worktree) -> io::Result<Result<Vec<PathBuf>, &'static str>> {
+            let admission = &self.admission;
+            let root = &row.path;
+            if row.primary || !directory(root) || !regular(&child(admission, root, ".git")?) {
+                return Ok(Err("not a linked checkout"));
+            }
+            let real = fs::canonicalize(root)?;
+            if real != *root {
+                return Ok(Err("not a linked checkout"));
+            }
+            if self.repo.starts_with(root) {
+                return Ok(Err("current checkout"));
+            }
+            let mut found = Vec::new();
+            let target = child(admission, root, "target")?;
+            let standalone = crates(admission, root)?;
+            let standalone = standalone
+                .iter()
+                .map(|path| child(admission, path, "target"));
+            for target in std::iter::once(Ok(target)).chain(standalone) {
+                let target = target?;
+                if tagged(admission, &target)? {
+                    allocation::push_in(admission, &mut found, target).map_err(io::Error::other)?;
+                }
+            }
+            if found.is_empty() {
+                return Ok(Err("no build folder"));
+            }
+            let admin = fs::canonicalize(text(root, &["rev-parse", "--absolute-git-dir"])?)?;
+            if admin.parent() != Some(child(admission, self.common, "worktrees")?.as_path()) {
+                return Ok(Err("not a linked checkout"));
+            }
+            let runs = child(admission, root, ".td-build-cache/runs")?;
+            if !inactive_runs(&runs, None)? {
+                return Ok(Err("a recorded run"));
+            }
+            let now = SystemTime::now();
+            if !old(&admin, now, self.idle)? {
+                return Ok(Err("recent activity"));
+            }
+            if !work_landed(self.repo, row, &self.main, &self.upstream)? {
+                return Ok(Err("no work that has landed"));
+            }
+            if !clean(root)? || !ignored(root)? {
+                return Ok(Err("uncommitted or untracked files"));
+            }
+            if operation_in_progress(&admin) {
+                return Ok(Err("Git operation in progress"));
+            }
+            if !old(root, now, self.idle)? {
+                return Ok(Err("recent activity"));
+            }
+            let locked = child(admission, &admin, "locked")?;
+            let owner = root.metadata()?.uid();
+            // ssh-agent and the like hide from their own user. Were one of
+            // them at work here, it would cost a rebuild.
+            if process_uses_or(self.proc, &[real, admin], owner, |_| Ok(false))? {
+                return Ok(Err("live process uses checkout or Git metadata"));
+            }
+            if locked.symlink_metadata().is_ok() {
+                return Ok(Err("locked"));
+            }
+            Ok(Ok(found))
+        }
+    }
+
+    /// Whether the pass that `stamp` tells of began less than `interval` ago.
+    fn recent(stamp: &Path, interval: Duration) -> bool {
+        stamp
+            .symlink_metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .is_some_and(|t| t.elapsed().unwrap_or_default() < interval)
+    }
+
+    fn mark(stamp: &Path) -> io::Result<fs::File> {
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .custom_flags(crate::nar::O_NOFOLLOW | crate::sys::O_NONBLOCK as i32)
+            .open(stamp)?;
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::other("invalid Cargo cache timestamp"));
+        }
+        file.set_modified(SystemTime::now())?;
+        Ok(file)
+    }
+
+    /// Removes the build folders of the landed checkouts, one checkout after
+    /// another while `more` says so. An `automatic` pass goes on where the
+    /// one before stopped, and prints one line if it freed anything.
+    pub(super) fn sweep_landed(
+        repo: &Path,
+        proc: &Path,
+        idle: Duration,
+        automatic: bool,
+        dry: bool,
+        mut more: impl FnMut() -> bool,
+    ) -> io::Result<()> {
+        use std::io::{Read, Seek, Write};
+        let repo = fs::canonicalize(repo)?;
+        let common = fs::canonicalize(text(
+            &repo,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        )?)?;
+        let admission = allocation::Alloc::UNLIMITED;
+        let stamp = child(&admission, &common, "td-landed-cache-gc")?;
+        let _lock = match GcLock::take(&common) {
+            // The next push tries again.
+            Err(_) if automatic => return Ok(()),
+            lock => lock?,
+        };
+        if automatic && recent(&stamp, LANDED_INTERVAL) {
+            return Ok(());
+        }
+        let Ok(main) = origin_main(&repo) else {
+            return Ok(());
+        };
+        // First, so that a clone it cannot serve hears of it once an hour,
+        // not at every push.
+        let mut file = if automatic { Some(mark(&stamp)?) } else { None };
+        check_proc_visibility(proc)?;
+        whole_history(&repo, &common)?;
+        let pass = Landed {
+            admission,
+            repo: &repo,
+            common: &common,
+            proc,
+            main,
+            upstream: Upstream::default(),
+            idle,
+        };
+        let mut last = Vec::new();
+        if let Some(file) = &mut file {
+            file.read_to_end(&mut last)?;
+        }
+        let rows = worktrees(&repo)?;
+        let next = rows
+            .iter()
+            .position(|row| row.path.as_os_str().as_encoded_bytes() == last)
+            .map_or(0, |at| at.saturating_add(1));
+        let (before, rest) = rows.split_at_checked(next).unwrap_or((&rows, &[]));
+        let (mut bytes, mut trees) = (0u64, 0u64);
+        let mut stopped = None;
+        for row in rest.iter().chain(before) {
+            if !more() {
+                break;
+            }
+            stopped = Some(row);
+            let mut clear = || -> io::Result<Option<&'static str>> {
+                let found = match pass.folders(row)? {
+                    Ok(found) => found,
+                    Err(why) => return Ok(Some(why)),
+                };
+                trees = trees.saturating_add(1);
+                for target in found {
+                    let size = size(&target)?;
+                    if !dry {
+                        remove(&target)?;
+                    }
+                    bytes = bytes.saturating_add(size);
+                }
+                Ok(None)
+            };
+            match clear() {
+                Err(e) => eprintln!("Cargo cache GC: {}: {e}", row.path.display()),
+                Ok(_) if automatic => (),
+                Ok(Some(why)) => println!("keep {}: {why}", row.path.display()),
+                Ok(None) if dry => println!("would clear {}", row.path.display()),
+                Ok(None) => println!("cleared {}", row.path.display()),
+            }
+        }
+        if let (Some(file), Some(row)) = (&mut file, stopped) {
+            file.set_len(0)?;
+            file.rewind()?;
+            file.write_all(row.path.as_os_str().as_encoded_bytes())?;
+        }
+        if trees > 0 || !automatic {
+            eprintln!(
+                "Cargo cache GC: {} up to {} MiB of build folders in {trees} landed worktree(s)",
+                if dry { "would free" } else { "freed" },
+                bytes >> 20
+            );
+        }
+        Ok(())
     }
 
     pub(super) fn sweep(repo: &Path, days: u64, dry: bool, automatic: bool) -> io::Result<()> {
@@ -1544,13 +1906,7 @@ mod cargo_cache {
         let _lock = GcLock::take(&common)?;
         let admission = allocation::Alloc::UNLIMITED;
         let stamp = child(&admission, &common, "td-cargo-cache-gc")?;
-        if automatic
-            && stamp
-                .symlink_metadata()
-                .ok()
-                .and_then(|m| m.modified().ok())
-                .is_some_and(|t| t.elapsed().unwrap_or_default() < INTERVAL)
-        {
+        if automatic && recent(&stamp, INTERVAL) {
             return Ok(());
         }
         let mut total = 0u64;
@@ -1580,16 +1936,7 @@ mod cargo_cache {
             return Err(io::Error::other("incomplete Cargo cache sweep"));
         }
         if automatic {
-            let file = fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(false)
-                .custom_flags(crate::nar::O_NOFOLLOW | crate::sys::O_NONBLOCK as i32)
-                .open(stamp)?;
-            if !file.metadata()?.is_file() {
-                return Err(io::Error::other("invalid Cargo cache timestamp"));
-            }
-            file.set_modified(SystemTime::now())?;
+            mark(&stamp)?;
         }
         Ok(())
     }
@@ -1918,6 +2265,275 @@ mod cargo_cache {
             assert_eq!(last_change(&stamp).unwrap(), first);
         }
 
+        /// A checkout `name` whose one commit is on main with another patch
+        /// and the same message, with a build folder at its root and in a
+        /// crate.
+        fn landed_checkout(repo: &Path, name: &str) -> PathBuf {
+            let tree = repo.with_file_name(name);
+            let path = tree.to_str().unwrap();
+            git(repo, &["worktree", "add", "-b", name, path, "main"]).unwrap();
+            fs::write(tree.join(name), "as pushed").unwrap();
+            git(&tree, &["add", name]).unwrap();
+            git(&tree, &["commit", "-m", name]).unwrap();
+            fs::write(repo.join(name), "as landed").unwrap();
+            git(repo, &["add", name]).unwrap();
+            git(repo, &["commit", "-m", name]).unwrap();
+            git(repo, &["update-ref", "refs/remotes/origin/main", "main"]).unwrap();
+            for target in ["target", "td-example/target"] {
+                build_folder(&tree.join(target));
+            }
+            tree
+        }
+
+        fn build_folder(target: &Path) {
+            for dir in ["debug/.fingerprint/a", "debug/build/a/out", "release"] {
+                fs::create_dir_all(target.join(dir)).unwrap();
+            }
+            fs::write(target.join("debug/build/a/out/file"), [1; 8192]).unwrap();
+            fs::write(target.join("CACHEDIR.TAG"), TAG).unwrap();
+        }
+
+        /// A clone whose main has a crate and ignores what builds make.
+        fn clone() -> (TempDir, PathBuf, PathBuf) {
+            let (root, repo, _, proc, _) = super::super::tests::fixture();
+            fs::create_dir(repo.join("td-example")).unwrap();
+            fs::write(repo.join("td-example/Cargo.toml"), []).unwrap();
+            fs::write(repo.join(".gitignore"), "target\n.td-build-cache/\n").unwrap();
+            git(&repo, &["add", "."]).unwrap();
+            git(&repo, &["commit", "-m", "crate"]).unwrap();
+            git(&repo, &["update-ref", "refs/remotes/origin/main", "main"]).unwrap();
+            (root, repo, proc)
+        }
+
+        fn pass(repo: &Path, proc: &Path, idle: Duration) {
+            sweep_landed(repo, proc, idle, false, false, || true).unwrap();
+        }
+
+        #[test]
+        fn a_landed_idle_checkout_loses_its_build_folders_and_nothing_else() {
+            let (_root, repo, proc) = clone();
+            let tree = landed_checkout(&repo, "done");
+            let kept = [
+                "done",
+                "td-example/Cargo.toml",
+                ".td-build-cache/agent-scratch/target/CACHEDIR.TAG",
+                ".td-build-cache/review.log",
+            ];
+            fs::create_dir_all(tree.join(".td-build-cache/agent-scratch/target")).unwrap();
+            for path in kept.iter().skip(2) {
+                fs::write(tree.join(path), TAG).unwrap();
+            }
+            let head = text(&tree, &["rev-parse", "done"]).unwrap();
+            // Its patch differs from the landed one.
+            let main = text(&repo, &["rev-parse", "main"]).unwrap();
+            assert!(!landed(&repo, &head, &main, &Upstream::default()).unwrap());
+            // Under an hour.
+            pass(&repo, &proc, LANDED_IDLE);
+            assert!(tree.join("target").exists());
+            sweep_landed(&repo, &proc, Duration::ZERO, false, true, || true).unwrap();
+            assert!(tree.join("target").exists(), "dry");
+            pass(&repo, &proc, Duration::ZERO);
+            for target in ["target", "td-example/target"] {
+                assert!(!tree.join(target).exists(), "{target}");
+            }
+            for path in kept {
+                assert!(tree.join(path).exists(), "{path}");
+            }
+            assert_eq!(text(&repo, &["rev-parse", "done"]).unwrap(), head);
+        }
+
+        #[test]
+        fn a_checkout_someone_needs_keeps_its_build_folders() {
+            let (_root, repo, proc) = clone();
+            let tree = landed_checkout(&repo, "done");
+            let stays = |why: &str| {
+                pass(&repo, &proc, Duration::ZERO);
+                for target in ["target", "td-example/target"] {
+                    assert!(
+                        tree.join(target).join("debug/build/a/out/file").exists(),
+                        "{why}"
+                    );
+                }
+            };
+            let task = proc.join("123/task/123");
+            fs::create_dir_all(task.join("fd")).unwrap();
+            let owner = fs::metadata(&tree).unwrap().uid();
+            let status = format!("Uid:\t{owner} {owner} {owner} {owner}\nState:\tS\n");
+            fs::write(task.join("status"), status).unwrap();
+            fs::write(task.join("maps"), "").unwrap();
+            symlink(tree.join("target/release"), task.join("cwd")).unwrap();
+            stays("in use");
+            fs::remove_file(task.join("cwd")).unwrap();
+
+            fs::write(tree.join("file"), "changed").unwrap();
+            stays("dirty");
+            git(&tree, &["checkout", "--", "file"]).unwrap();
+            fs::write(tree.join("new"), "").unwrap();
+            stays("untracked");
+            fs::remove_file(tree.join("new")).unwrap();
+
+            let path = tree.to_str().unwrap();
+            git(&repo, &["worktree", "lock", path]).unwrap();
+            stays("locked");
+            git(&repo, &["worktree", "unlock", path]).unwrap();
+
+            let runs = tree.join(".td-build-cache/runs");
+            fs::create_dir_all(&runs).unwrap();
+            fs::write(runs.join("1.run"), "").unwrap();
+            stays("a recorded run");
+            fs::remove_file(runs.join("1.run")).unwrap();
+
+            sweep_landed(&tree, &proc, Duration::ZERO, false, false, || true).unwrap();
+            assert!(tree.join("target").exists(), "current");
+
+            git(&tree, &["commit", "--allow-empty", "-m", "more"]).unwrap();
+            stays("unlanded");
+            git(&tree, &["reset", "--hard", "HEAD^"]).unwrap();
+
+            // The newest commit made here is still the unlanded one, but the
+            // checkout holds landed work of its own.
+            pass(&repo, &proc, Duration::ZERO);
+            assert!(!tree.join("target").exists());
+        }
+
+        #[test]
+        fn a_checkout_that_only_stands_on_main_waits_for_its_work() {
+            let (_root, repo, proc) = clone();
+            let tree = landed_checkout(&repo, "done");
+            let target = tree.join("target");
+            // Made for work to come, on a branch or on none, by a checkout
+            // whose own HEAD tells of work that has landed.
+            git(&tree, &["switch", "-c", "next", "main"]).unwrap();
+            pass(&repo, &proc, Duration::ZERO);
+            assert!(target.exists(), "a new branch");
+            let fresh = repo.with_file_name("fresh");
+            let path = fresh.to_str().unwrap();
+            git(&repo, &["worktree", "add", "--detach", path, "main"]).unwrap();
+            build_folder(&fresh.join("target"));
+            pass(&repo, &proc, Duration::ZERO);
+            assert!(fresh.join("target").exists(), "no branch");
+            // Work that was taken back is not landed work.
+            git(&tree, &["commit", "--allow-empty", "-m", "a try"]).unwrap();
+            git(&tree, &["reset", "--hard", "main"]).unwrap();
+            pass(&repo, &proc, Duration::ZERO);
+            assert!(target.exists(), "an unlanded try");
+            // The branch whose work landed, moved on to main.
+            git(&tree, &["switch", "done"]).unwrap();
+            git(&tree, &["reset", "--hard", "main"]).unwrap();
+            pass(&repo, &proc, Duration::ZERO);
+            assert!(!target.exists());
+        }
+
+        #[test]
+        fn only_a_real_ignored_and_tagged_target_goes() {
+            let (_root, repo, proc) = clone();
+            let tree = landed_checkout(&repo, "done");
+            let (target, aside) = (tree.join("target"), tree.join(".td-build-cache/aside"));
+            let nested = tree.join("td-example/target");
+            fs::create_dir(tree.join(".td-build-cache")).unwrap();
+            fs::rename(&target, &aside).unwrap();
+            symlink(&aside, &target).unwrap();
+            fs::remove_file(nested.join("CACHEDIR.TAG")).unwrap();
+            pass(&repo, &proc, Duration::ZERO);
+            assert!(target.is_symlink() && aside.join("release").exists());
+            assert!(nested.join("release").exists(), "untagged");
+            fs::remove_file(&target).unwrap();
+            fs::rename(&aside, &target).unwrap();
+            // A link inside goes, what it names does not.
+            let outside = repo.with_file_name("outside");
+            fs::create_dir(&outside).unwrap();
+            fs::write(outside.join("file"), "").unwrap();
+            symlink(&outside, target.join("link")).unwrap();
+            symlink(&outside, target.join("debug/link")).unwrap();
+            pass(&repo, &proc, Duration::ZERO);
+            assert!(!target.exists() && outside.join("file").exists());
+        }
+
+        #[test]
+        fn a_process_that_hides_from_its_user_holds_no_build_folder() {
+            use std::os::unix::fs::PermissionsExt;
+            let (_root, repo, proc) = clone();
+            let tree = landed_checkout(&repo, "done");
+            let task = proc.join("123/task/123");
+            let fds = task.join("fd");
+            fs::create_dir_all(&fds).unwrap();
+            let owner = fs::metadata(&tree).unwrap().uid();
+            let status = format!("Uid:\t{owner} {owner} {owner} {owner}\nState:\tS\n");
+            fs::write(task.join("status"), status).unwrap();
+            fs::set_permissions(&fds, fs::Permissions::from_mode(0)).unwrap();
+            let whole = process_uses(&proc, std::slice::from_ref(&tree), owner);
+            pass(&repo, &proc, Duration::ZERO);
+            fs::set_permissions(&fds, fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(whole.is_err(), "a whole worktree stays");
+            assert!(!tree.join("target").exists());
+        }
+
+        #[test]
+        fn an_interrupted_removal_leaves_a_build_folder_without_fingerprints() {
+            use std::os::unix::fs::PermissionsExt;
+            let root = TempDir::new("td-build-folder").unwrap();
+            let target = root.join("target");
+            build_folder(&target);
+            let deep = target.join("td-native-fixture/id/debug/.fingerprint");
+            fs::create_dir_all(&deep).unwrap();
+            let out = target.join("debug/build/a/out");
+            fs::set_permissions(&out, fs::Permissions::from_mode(0o500)).unwrap();
+            let stopped = remove(&target);
+            fs::set_permissions(&out, fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(stopped.is_err());
+            assert!(!target.join("debug/.fingerprint").exists() && !deep.exists());
+            assert!(tagged(&allocation::Alloc::UNLIMITED, &target).unwrap());
+            remove(&target).unwrap();
+            assert!(!target.exists());
+        }
+
+        #[test]
+        fn automatic_passes_are_an_hour_apart_and_take_turns() {
+            let (_root, repo, proc) = clone();
+            let trees = ["one", "two"].map(|name| landed_checkout(&repo, name));
+            // Kept, so a pass that began anew would end there again.
+            fs::write(trees.first().unwrap().join("new"), "").unwrap();
+            let stamp = repo.join(".git/td-landed-cache-gc");
+            // The primary checkout, the fixture's own and the first of these.
+            let run = |trees: u8| {
+                let mut left = trees;
+                sweep_landed(&repo, &proc, Duration::ZERO, true, false, || {
+                    let more = left > 0;
+                    left = left.saturating_sub(1);
+                    more
+                })
+                .unwrap();
+            };
+            let second = trees.last().unwrap().join("target");
+            run(3);
+            assert!(second.exists(), "not its turn");
+            run(4);
+            assert!(second.exists(), "within the hour");
+            let earlier = SystemTime::now() - LANDED_INTERVAL;
+            fs::File::open(&stamp)
+                .unwrap()
+                .set_modified(earlier)
+                .unwrap();
+            let held = GcLock::take(&repo.join(".git")).unwrap();
+            run(4);
+            assert!(second.exists(), "another pass");
+            drop(held);
+            run(1);
+            assert!(!second.exists());
+        }
+
+        #[test]
+        fn the_pass_over_landed_checkouts_is_on_unless_turned_off() {
+            let (_root, repo, _) = clone();
+            let stamp = repo.join(".git/td-landed-cache-gc");
+            git(&repo, &["config", "--local", "td.cargoCacheGC", "false"]).unwrap();
+            automatic_landed_gc(&repo);
+            assert!(!stamp.exists());
+            git(&repo, &["config", "--local", "--unset", "td.cargoCacheGC"]).unwrap();
+            automatic_landed_gc(&repo);
+            assert!(stamp.exists());
+        }
+
         #[test]
         fn unrelated_lock_skips_git_even_if_checkout_is_broken() {
             let (_root, repo, mut row, _, _) = super::super::tests::fixture();
@@ -2030,30 +2646,66 @@ pub(crate) fn automatic_cache_gc(repo: &Path) {
     }
 }
 
+/// Before the checks or the push that `ready` is run for, so that finished
+/// work makes room for it. `td.cargoCacheGC=false` turns it off.
+pub(crate) fn automatic_landed_gc(repo: &Path) {
+    let config = ["config", "--local", "--bool", "--get", "td.cargoCacheGC"];
+    if text(repo, &config).is_ok_and(|v| v == "false") {
+        return;
+    }
+    let start = std::time::Instant::now();
+    let more = || start.elapsed() < cargo_cache::LANDED_WITHIN;
+    if let Err(e) = cargo_cache::sweep_landed(
+        repo,
+        Path::new("/proc"),
+        cargo_cache::LANDED_IDLE,
+        true,
+        false,
+        more,
+    ) {
+        eprintln!("Cargo cache GC: {e}");
+    }
+}
+
 pub fn cli(args: &[String]) -> ExitCode {
     let run = || -> io::Result<()> {
-        let mut days = DEFAULT_IDLE_DAYS;
+        const USAGE: &str = "usage: td-builder worktree-gc [--cargo-cache-only] [--idle-days N] \
+             [--dry-run] | worktree-gc --landed-caches [--dry-run]";
+        let mut days = None;
         let mut cache_only = false;
+        let mut landed = false;
         let mut dry = false;
         let mut args = args.iter();
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--dry-run" if !dry => dry = true,
                 "--cargo-cache-only" if !cache_only => cache_only = true,
+                "--landed-caches" if !landed => landed = true,
                 "--idle-days" => {
-                    days = args
-                        .next()
-                        .ok_or_else(|| io::Error::other("missing idle days"))?
-                        .parse()
-                        .map_err(io::Error::other)?
+                    days = Some(
+                        args.next()
+                            .ok_or_else(|| io::Error::other("missing idle days"))?
+                            .parse()
+                            .map_err(io::Error::other)?,
+                    )
                 }
-                _ => {
-                    return Err(io::Error::other(
-                        "usage: td-builder worktree-gc [--cargo-cache-only] [--idle-days N] [--dry-run]",
-                    ))
-                }
+                _ => return Err(io::Error::other(USAGE)),
             }
         }
+        if landed {
+            if cache_only || days.is_some() {
+                return Err(io::Error::other(USAGE));
+            }
+            return cargo_cache::sweep_landed(
+                &std::env::current_dir()?,
+                Path::new("/proc"),
+                cargo_cache::LANDED_IDLE,
+                false,
+                dry,
+                || true,
+            );
+        }
+        let days = days.unwrap_or(DEFAULT_IDLE_DAYS);
         if cache_only {
             return cargo_cache::sweep(&std::env::current_dir()?, days, dry, false);
         }

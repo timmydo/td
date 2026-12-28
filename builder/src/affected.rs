@@ -32,7 +32,7 @@ mod shared_jobs;
 mod source_reads;
 mod step_keys;
 
-pub(crate) use crate::worktree_gc::automatic_cache_gc;
+pub(crate) use crate::worktree_gc::{automatic_cache_gc, automatic_landed_gc};
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};

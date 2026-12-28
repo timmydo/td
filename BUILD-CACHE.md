@@ -355,6 +355,61 @@ prevents overlapping builder GC passes. A pass unlocks it before
 closing it: the lock belongs to the open file, and a child forked
 meanwhile holds a copy of that until it execs.
 
+# Build folders of landed worktrees
+
+Work that has landed leaves gigabytes behind in each worktree. `ready`
+therefore begins, also with `--record-only`, by removing the Cargo
+`target` folders of finished worktrees of this clone. It is on by default;
+`git config --local td.cargoCacheGC false` turns it off. A forge guest and
+a check host do not run it. Run it by hand, over all worktrees, with
+
+```text
+td-builder worktree-gc --landed-caches --dry-run
+td-builder worktree-gc --landed-caches
+```
+
+which also says why each other worktree keeps its folders. A worktree
+loses them when
+
+- its work has landed, by the rule below;
+- it is clean, with no Git operation in progress, no Git lock and no
+  recorded run;
+- nothing in it or in its private Git metadata changed for an hour;
+- no process of its owner uses it, looked for as above.
+
+What goes is `target` at the root, in `net` and in top-level `td-*`
+crates, whole, release outputs included. Each must be a real directory
+with Cargo's tag that Git ignores and tracks nothing of. The primary and
+the invoking checkout, code, branches, `.td-build-cache` with its scratch
+and review traces, and everything else stay. An agent that returns to such
+a worktree compiles again. Lock the worktree with Git to keep its folders,
+for instance where a script runs a program from them.
+
+Work counts as landed here when none of the commits main lacks is a merge
+and main has, since the merge base, a commit with the whole message of
+each. Removing a worktree asks for the same patch in the same place too,
+since a wrong guess there could lose work. Here it costs a rebuild. The
+stricter rule would keep most folders: a landing on a newer main can
+change a patch, and any later change to the same lines hides its place.
+A landing with a reworded message is not found by either.
+
+A worktree whose HEAD is a commit of main has no work to judge, and may
+have been made for work to come. It counts as landed only if the reflog of
+its branch, or of HEAD where it has none, shows a commit made there and
+the newest of them has landed. Otherwise it waits like unlanded work, for
+the sweep below.
+
+An automatic pass begins at most once an hour in a clone, and starts on no
+further worktree after four seconds. The next goes on after the one it
+stopped at, so each has its turn. It prints one line if it freed anything.
+It does not fetch: a landing counts once this clone has it. A busy
+repository GC lock leaves the pass to the next push.
+
+Two rules are laxer than for removing a worktree, as nothing is lost. A
+process that the kernel hides from its own user, such as ssh-agent, does
+not keep the folders. And a removal that is interrupted leaves a folder
+without fingerprints, which Cargo builds anew and a later pass removes.
+
 # Idle Cargo caches
 
 A linked checkout can retain its history and still release old compiler

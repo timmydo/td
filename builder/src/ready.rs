@@ -24,6 +24,8 @@ usage: td-builder ready [options]
   `Commit messages`), and refuse a branch that grows AGENTS.md past its word
   budget. Without --record-only, also run the bounded checks over the
   committed diff here, as the forge does.
+  First remove the build folders of idle worktrees whose work landed
+  (BUILD-CACHE.md, `Build folders of landed worktrees`).
 
 options:
   --base <ref>    base to land on (default: origin/main, falling back to main)
@@ -143,6 +145,11 @@ pub fn main(
     hosted: bool,
     forward: impl FnOnce(&[String]) -> ExitCode,
 ) -> ExitCode {
+    // A check host's client has done it, and a forge guest has one checkout.
+    let elsewhere = ["-h", "--help", "--forge"];
+    if !hosted && !args.iter().any(|arg| elsewhere.contains(&arg.as_str())) {
+        affected::automatic_landed_gc(&affected::resolve_root());
+    }
     run_at(affected::resolve_root(), args, hosted, |request| {
         affected::automatic_cache_gc(&affected::resolve_root());
         forward(request)
