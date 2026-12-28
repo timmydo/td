@@ -51,6 +51,9 @@ The ordinary raw entry point retains incremental growth.
 `decompress_raw_prefix_bounded` also accepts a remaining block allowance,
 capped at the decoder limit, and reports the blocks used. This lets
 td-git charge all entries in a pack against one allowance.
+`decompress_raw_prefix_from` reads through caller storage with the same
+block and output allowances. The caller bounds the input. Resume at
+the reported prefix length, excluding any bytes read ahead.
 `decompress_raw_prefix_streaming` holds no output at all: each byte is
 handed to the caller's sink as it is made, and only DEFLATE's history,
 `WINDOW_BYTES` (32 KiB, the furthest distance a stream may name), is

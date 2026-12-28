@@ -93,6 +93,31 @@ mod streaming {
         Ok((made, consumed, produced))
     }
 
+    #[test]
+    fn raw_prefix_from_a_reader_discounts_lookahead() {
+        let mut data = wrapping();
+        let n = data.len();
+        data.extend_from_slice(&[0; 64]);
+        let a = allocation::Alloc::UNLIMITED;
+        let expected = decompress_raw_prefix_bounded(&a, &data, 41000, 2).unwrap();
+        assert_eq!(expected.1, n);
+        for size in [1, 2, 7, 4096, data.len()] {
+            let mut buf = vec![0; size];
+            let decode = |buf: &mut [u8], blocks| {
+                let mut input = data.as_slice();
+                decompress_raw_prefix_from(
+                    &a,
+                    |dst| Ok(std::io::Read::read(&mut input, dst).unwrap()),
+                    buf,
+                    41000,
+                    blocks,
+                )
+            };
+            assert_eq!(decode(&mut buf, 2).unwrap(), expected);
+            assert_eq!(decode(&mut buf, 1).unwrap_err(), RawError::BlockLimit(1));
+        }
+    }
+
     /// Streamed, a stream makes the bytes a whole buffer holds, consumes
     /// as much input, and refuses past the same output bound by the same
     /// error, its history wrapping the window at DEFLATE's furthest

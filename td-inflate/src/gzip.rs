@@ -299,6 +299,45 @@ pub fn decompress_raw_prefix_bounded(
         false,
     )
 }
+
+/// Decode a raw prefix from a positional reader. The reader can be asked
+/// for bytes after the prefix. Resume at the returned consumed length,
+/// which excludes both buffered bytes and whole bytes of bit lookahead.
+pub fn decompress_raw_prefix_from(
+    admission: &impl allocation::Reservations,
+    mut read: impl FnMut(&mut [u8]) -> Result<usize, RawError>,
+    buffer: &mut [u8],
+    max_output_bytes: usize,
+    max_blocks: usize,
+) -> Result<(Vec<u8>, usize, usize), RawError> {
+    if buffer.is_empty() {
+        return Err(RawError::Message("DEFLATE input buffer is empty"));
+    }
+    let mut total = 0usize;
+    let mut bits = BitReader::over(Fed {
+        read: |buf: &mut [u8]| {
+            let n = read(buf)?;
+            total = total
+                .checked_add(n)
+                .ok_or(RawError::Message("DEFLATE input position overflow"))?;
+            Ok(n)
+        },
+        buffer,
+        pos: 0,
+        end: 0,
+    });
+    let mut output = Vec::new();
+    let blocks = inflate(
+        admission,
+        &mut bits,
+        &mut output,
+        max_output_bytes,
+        max_blocks.min(MAX_DEFLATE_BLOCKS),
+    )?;
+    let ahead = bits.source.rest().len() + usize::from(bits.bit_count / 8);
+    Ok((output, total - ahead, blocks))
+}
+
 fn decompress_raw_prefix_storage(
     admission: &impl allocation::Reservations,
     input: &[u8],
