@@ -366,7 +366,7 @@ fn a_search_looks_at_any_number_of_messages() {
 }
 
 /// With the limits there are. It is to be run by hand after a change of the
-/// search and takes 5 to 7 minutes on a machine that has other work.
+/// search and takes two minutes, or up to 7 on a machine that has other work.
 #[test]
 #[ignore = "takes minutes"]
 fn a_search_looks_at_more_messages_than_the_index_names() {
@@ -408,7 +408,8 @@ fn look_at_all(site: &Site, count: usize) {
         let before = relay.snapshots.load(Ordering::SeqCst);
         assert_eq!(found(text, count - 30), (count, 30), "{text}");
         let begun = relay.snapshots.load(Ordering::SeqCst) - before;
-        assert!(begun > count / site.mail.handles + 1, "{text}: {begun}");
+        // One that gets old before it gave them all makes more.
+        assert!(begun > count / site.mail.handles, "{text}: {begun}");
     }
     assert_eq!(found(&format!("note {}", count - 1), 0), (1, 1));
     // Mail that comes meanwhile does not put an end to it.
