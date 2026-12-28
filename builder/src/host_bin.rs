@@ -127,6 +127,9 @@ pub(crate) fn preflight_profiles(command: &mut Command) {
     }
 }
 
+/// Names the view a crate's step runs in to td-builder's own drivers.
+pub(crate) const VIEW_ENV: &str = "TD_CRATE_VIEW";
+
 /// What a preflight's cargo compiles with: its job count and, when the
 /// run's lanes share their jobs, where it takes them from instead, and the
 /// forge-mode run's own compiled libraries (`rustc_cache::RunCache`). An
@@ -136,10 +139,46 @@ pub(crate) struct BuildJobs<'a> {
     pub count: &'a str,
     pub makeflags: Option<&'a str>,
     pub libraries: Option<&'a Path>,
+    /// For a crate's step in a view, the checkout it must not find and the
+    /// view.
+    pub hidden: Option<(&'a Path, &'a Path)>,
+}
+
+/// Take from `cmd` what this process's environment says of the checkout at
+/// `root`: each entry of a `:` list that names it, or the whole variable.
+/// `view` is where it runs, above which git looks for no repository.
+pub(crate) fn hide_checkout(cmd: &mut Command, root: &Path, view: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+    let root = root.as_os_str().as_bytes();
+    let names = |part: &[u8]| {
+        part.windows(root.len().max(1))
+            .enumerate()
+            .any(|(at, text)| {
+                let next = part.get(at.saturating_add(root.len()));
+                text == root
+                    && !next.is_some_and(|b| b.is_ascii_alphanumeric() || b"-_.".contains(b))
+            })
+    };
+    for (key, value) in std::env::vars_os() {
+        if !names(value.as_bytes()) {
+            continue;
+        }
+        let kept = std::env::split_paths(&value).filter(|path| !names(path.as_os_str().as_bytes()));
+        match std::env::join_paths(kept) {
+            Ok(kept) if !kept.is_empty() => cmd.env(key, kept),
+            _ => cmd.env_remove(key),
+        };
+    }
+    if let Some(above) = view.parent() {
+        cmd.env("GIT_CEILING_DIRECTORIES", above);
+    }
 }
 
 pub(crate) fn preflight_environment(cmd: &mut Command, jobs: BuildJobs<'_>) {
     use std::io::IsTerminal;
+    if let Some((root, view)) = jobs.hidden {
+        hide_checkout(cmd, root, view);
+    }
     preflight_profiles(cmd);
     // The mode governs the run's own lookups; the tests it runs exercise
     // those lookups and must see a plain environment.
@@ -167,6 +206,9 @@ pub(crate) const WORKSPACE_TESTS: &str = "cargo test --frozen --workspace";
 /// inside the shell, so cargo's build lines keep their place before the
 /// tests they built. Piped, cargo sees no terminal and drops its colour,
 /// so it is asked for when the reader has one, unless the caller decided.
+///
+/// `jobs` names the view a crate's step runs in, if not in the checkout at
+/// `root`.
 pub(crate) fn run_preflight_line(
     admission: &td_engine::allocation::Alloc,
     root: &Path,
@@ -193,18 +235,29 @@ pub(crate) fn run_preflight_line(
             Err(_) => return fail(std::io::ErrorKind::OutOfMemory.into()),
         };
     let mut cmd = Command::new("sh");
+    // Cargo starts in the view. td-builder's own drivers start in the
+    // checkout, which they judge, and are told where theirs is.
+    let view = jobs.hidden.map(|(_, view)| view);
+    let place = match view {
+        Some(view) if script.starts_with("cargo ") => view,
+        _ => root,
+    };
     preflight_environment(&mut cmd, jobs);
-    crate::rustc_cache::configure(&mut cmd, root, script, jobs.libraries);
+    if let Some(view) = view.filter(|_| place == root) {
+        cmd.env(VIEW_ENV, view);
+    }
+    crate::rustc_cache::configure(&mut cmd, place, script, jobs.libraries);
     cmd.arg("-c")
         .arg(script_line)
-        .current_dir(root)
+        .current_dir(place)
         .stdin(Stdio::null());
     let result = if live {
         live_cargo(
             admission,
             &mut cmd,
             &mut std::io::stdout(),
-            script == WORKSPACE_TESTS,
+            // What a view's step says is searched for a missing file.
+            script == WORKSPACE_TESTS || view.is_some(),
         )
     } else {
         cmd.output()

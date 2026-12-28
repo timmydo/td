@@ -176,7 +176,9 @@ would be found again by every later check. Therefore:
 
 Reused passes and kept outputs rest on their keys. A clean check looks
 behind them: it runs every check on main's tip, as if every file had changed
-(`ready --all`), from an empty disk and with an empty list of passes. It takes
+(`ready --all`), from an empty disk and with an empty list of passes. Each
+crate's tests run twice, with the files the crate names and on the whole
+checkout, and must count the same (`CHECKS.md`, "What a step sees"). It takes
 main as it is, also where the last commit has no `Checks:` line, is a merge or
 took `AGENTS.md` over its budget.
 

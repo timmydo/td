@@ -106,6 +106,7 @@ pub const SEED_TABLES: &[&str] = &["seed/local-source-roster.txt", "seed/seed-di
 /// library cache. The rest of `affected.rs`'s `CRATE_LEG_SOURCES` selects
 /// and schedules steps, or refuses all of them.
 pub const STEP_JUDGES: &[&str] = &[
+    "builder/src/affected/crate_view.rs",
     "builder/src/affected/no_std.rs",
     "builder/src/crypto_build.rs",
     "builder/src/crypto_isolated.rs",

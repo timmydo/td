@@ -2,8 +2,9 @@
 //! so a pass answers the same step of another commit on a machine that has
 //! neither the commit nor its journal (CHECKS.md, "Reused passes").
 //!
-//! The key follows `narrow_cargo_commands`: a path whose change selects a
-//! step is in the step's key. One class is not: a file of `builder/`, where
+//! The key is the digest of the files the step sees (`crate_view`), and they
+//! follow `narrow_cargo_commands`: a path whose change selects a step is one
+//! of them. One class is not: a file of `builder/`, where
 //! the crate neither runs td-builder nor reads its files. The running
 //! td-builder's code that builds, runs and judges a step is in every key
 //! (`engine_set::STEP_JUDGES`, `PREFLIGHT_RECORDER_DIGEST`).
@@ -155,140 +156,192 @@ impl<'a> Reads<'a> {
     }
 }
 
-/// The digests of one tree that the keys are made of.
-struct Digests {
-    shared: [u8; 32],
-    builder: [u8; 32],
-    /// Each crate's own files and what else it alone reads, by its place.
-    crates: Vec<[u8; 32]>,
+/// The files of one tree that each crate's steps see, in path order.
+pub(super) struct Files {
+    listing: String,
+    /// Each crate, whether its steps run in the checkout itself, and the
+    /// places of its files in the listing.
+    crates: Vec<(String, bool, Vec<u32>)>,
 }
 
-impl Digests {
-    fn of(
-        admission: &allocation::Alloc,
-        reads: &Reads<'_>,
-        entries: &[Entry<'_>],
-    ) -> Result<Self, String> {
-        let (mut shared, mut builder) = (Sha256::new(), Sha256::new());
-        let (mut evaluator, mut whole) = (Sha256::new(), Sha256::new());
-        let mut crates = Vec::new();
-        for _ in reads.roster {
-            allocation::push_in(admission, &mut crates, Sha256::new()).map_err(refused)?;
-        }
-        for (path, entry) in entries {
-            let feed = |digest: &mut Sha256| {
-                digest.update(entry.as_bytes());
-                digest.update(b"\0");
-            };
-            feed(&mut whole);
-            match class(reads.roster, path) {
-                Class::Crate(at) => feed(crates.get_mut(at).ok_or("a crate out of place")?),
-                Class::Builder => feed(&mut builder),
-                Class::Evaluator => feed(&mut evaluator),
-                Class::Document => {
-                    for (_, at) in reads.documents.iter().filter(|(read, _)| read == path) {
-                        feed(crates.get_mut(*at).ok_or("a crate out of place")?);
-                    }
-                }
-                Class::ControlEngine if !reads.control_engine => {}
-                Class::RecipeDefinition if !reads.graph.recipe_definitions => {}
-                Class::ControlEngine | Class::RecipeDefinition | Class::Shared => feed(&mut shared),
-                Class::Nothing => {}
-            }
-        }
-        let (evaluator, whole) = (evaluator.finalize(), whole.finalize());
-        let mut digests = Vec::new();
-        for (at, (krate, mut digest)) in reads.roster.iter().zip(crates).enumerate() {
-            if reads.graph.evaluator_readers.contains(&krate.name) {
-                digest.update(b"evaluator\0");
-                digest.update(&evaluator);
-            }
-            if reads.unknown.contains(&at) {
-                digest.update(b"whole\0");
-                digest.update(&whole);
-            }
-            allocation::push_in(admission, &mut digests, digest.finalize()).map_err(refused)?;
-        }
-        Ok(Self {
-            shared: shared.finalize(),
-            builder: builder.finalize(),
-            crates: digests,
-        })
-    }
-
-    /// The key of `cmd`, spelled `line`; None for a workspace step, which
-    /// reads the whole tree and so always runs.
-    fn key(
-        &self,
-        admission: &allocation::Alloc,
-        reads: &Reads<'_>,
-        coupled: &[String],
-        host: &PreflightHost,
-        cmd: &CargoLeg,
-        line: &str,
-    ) -> Result<Option<String>, String> {
-        let Some(name) = cmd.member_name() else {
-            return Ok(None);
-        };
-        let at = reads.roster.iter().position(|c| c.name == name);
-        let read = reads.read_by(admission, at.ok_or("a step of no roster crate")?)?;
-        let mut key = Sha256::new();
-        key.update(b"td-forge-step 1\0");
-        key.update(line.as_bytes());
-        key.update(b"\0");
-        key.update(&host.step);
-        key.update(&self.shared);
-        for ((krate, digest), read) in reads.roster.iter().zip(&self.crates).zip(&read) {
-            if *read {
-                key.update(krate.name.as_bytes());
-                key.update(b"\0");
-                key.update(digest);
-            }
-        }
-        if coupled.iter().any(|c| c == name) {
-            key.update(b"builder\0");
-            key.update(&host.full);
-            key.update(&self.builder);
-        }
-        Ok(Some(to_base16(&key.finalize())))
-    }
-}
-
-/// The canonical line and the key of each step of `cmds` that has one.
-pub(super) fn step_keys(
+/// Whether the crate at `at` sees each of `entries`.
+fn seen(
     admission: &allocation::Alloc,
-    root: &Path,
-    tree: &str,
-    memo: &mut ReaderGraphMemo,
-    coupled: &[String],
-    host: &PreflightHost,
-    cmds: &[CargoLeg],
-    canon: &impl Fn(&str) -> String,
-) -> Result<Vec<(String, String)>, String> {
+    reads: &Reads<'_>,
+    entries: &[Entry<'_>],
+    at: usize,
+    coupled: bool,
+) -> Result<Vec<u32>, String> {
+    let read = reads.read_by(admission, at)?;
+    let of = |place: &usize| read.get(*place) == Some(&true);
+    let named = |name: &String| {
+        let place = reads.roster.iter().position(|c| c.name == *name);
+        place.is_some_and(|place| of(&place))
+    };
+    let whole = reads.unknown.iter().any(of);
+    let evaluator = reads.graph.evaluator_readers.iter().any(named);
     let mut out = Vec::new();
-    if cmds.iter().all(|cmd| cmd.member_name().is_none()) {
-        return Ok(out);
-    }
-    let listing = preflight_git(root, &["ls-tree", "-r", "-z", "--full-tree", tree], None)
-        .and_then(|raw| String::from_utf8(raw).ok())
-        .ok_or("git could not list the tree")?;
-    let entries = entries(admission, &listing)?;
-    let roster = discover_gate_crates(root)?;
-    let reads = Reads::of(
-        admission,
-        root,
-        &roster,
-        memo.graph(root, &roster)?,
-        &entries,
-    )?;
-    let digests = Digests::of(admission, &reads, &entries)?;
-    for cmd in cmds {
-        let line = canon(&cmd.line);
-        if let Some(key) = digests.key(admission, &reads, coupled, host, cmd, &line)? {
-            allocation::push_in(admission, &mut out, (line, key)).map_err(refused)?;
+    for (place, (path, _)) in (0u32..).zip(entries) {
+        let one = match class(reads.roster, path) {
+            Class::Crate(at) => of(&at),
+            Class::Builder => coupled,
+            Class::Evaluator => evaluator,
+            Class::Document => reads.documents.iter().any(|(p, at)| p == path && of(at)),
+            Class::ControlEngine => reads.control_engine,
+            Class::RecipeDefinition => reads.graph.recipe_definitions,
+            Class::Shared => true,
+            Class::Nothing => false,
+        };
+        if whole || one {
+            allocation::push_in(admission, &mut out, place).map_err(refused)?;
         }
     }
     Ok(out)
+}
+
+impl Files {
+    pub(super) fn of(
+        admission: &allocation::Alloc,
+        root: &Path,
+        tree: &str,
+        memo: &mut ReaderGraphMemo,
+        coupled: &[String],
+        cmds: &[CargoLeg],
+    ) -> Result<Self, String> {
+        let mut out = Self {
+            listing: String::new(),
+            crates: Vec::new(),
+        };
+        if cmds.iter().all(|cmd| cmd.member_name().is_none()) {
+            return Ok(out);
+        }
+        let listing = preflight_git(root, &["ls-tree", "-r", "-z", "--full-tree", tree], None)
+            .and_then(|raw| String::from_utf8(raw).ok())
+            .ok_or("git could not list the tree")?;
+        let entries = entries(admission, &listing)?;
+        let roster = discover_gate_crates(root)?;
+        let reads = Reads::of(
+            admission,
+            root,
+            &roster,
+            memo.graph(root, &roster)?,
+            &entries,
+        )?;
+        for name in cmds.iter().filter_map(CargoLeg::member_name) {
+            if out.crates.iter().any(|(known, ..)| known == name) {
+                continue;
+            }
+            // Of a crate the roster does not know nothing is known.
+            let known = roster.iter().position(|c| c.name == name);
+            let files = match known {
+                Some(at) => {
+                    let coupled = coupled.iter().any(|c| c == name);
+                    seen(admission, &reads, &entries, at, coupled)?
+                }
+                None => {
+                    let mut all = Vec::new();
+                    for place in (0u32..).take(entries.len()) {
+                        allocation::push_in(admission, &mut all, place).map_err(refused)?;
+                    }
+                    all
+                }
+            };
+            let whole = known.is_none();
+            let name = allocation::string_in(admission, name).map_err(refused)?;
+            allocation::push_in(admission, &mut out.crates, (name, whole, files))
+                .map_err(refused)?;
+        }
+        drop(reads);
+        drop(entries);
+        out.listing = listing;
+        Ok(out)
+    }
+
+    /// Whether `name` sees each entry of the tree, in order.
+    fn each(&self, name: &str) -> impl Iterator<Item = (Entry<'_>, bool)> {
+        let held = self.crates.iter().find(|(krate, ..)| krate == name);
+        let mut held = held
+            .map_or(&[][..], |(_, _, files)| files)
+            .iter()
+            .peekable();
+        (0u32..)
+            .zip(self.listing.split_terminator('\0'))
+            .filter_map(move |(place, entry)| {
+                let (_, path) = entry.split_once('\t')?;
+                Some(((path, entry), held.next_if(|at| **at == place).is_some()))
+            })
+    }
+
+    /// The paths `name`'s steps see. None if they run in the checkout.
+    pub(super) fn view(&self, name: &str) -> Option<impl Iterator<Item = &str>> {
+        let known = self.crates.iter().find(|(krate, ..)| krate == name)?;
+        let paths = self.each(name).filter(|(_, held)| *held);
+        (!known.1).then(|| paths.map(|((path, _), _)| path))
+    }
+
+    /// The paths they do not see, in order.
+    pub(super) fn hidden<'a>(
+        &'a self,
+        admission: &allocation::Alloc,
+        name: &str,
+    ) -> Result<Vec<&'a str>, String> {
+        let mut out = Vec::new();
+        for ((path, _), held) in self.each(name) {
+            if !held {
+                allocation::push_in(admission, &mut out, path).map_err(refused)?;
+            }
+        }
+        out.sort_unstable();
+        Ok(out)
+    }
+
+    /// The canonical line and the key of each step of `cmds` that has one: a
+    /// workspace step reads the whole tree and so always runs.
+    pub(super) fn keys(
+        &self,
+        admission: &allocation::Alloc,
+        coupled: &[String],
+        host: &PreflightHost,
+        cmds: &[CargoLeg],
+        canon: &impl Fn(&str) -> String,
+    ) -> Result<Vec<(String, String)>, String> {
+        let mut digests: Vec<(&str, [u8; 32])> = Vec::new();
+        let mut out = Vec::new();
+        for cmd in cmds {
+            let Some(name) = cmd.member_name() else {
+                continue;
+            };
+            let known = digests.iter().find(|(krate, _)| *krate == name);
+            let digest = match known {
+                Some((_, digest)) => *digest,
+                None => {
+                    let mut files = Sha256::new();
+                    for ((_, entry), _) in self.each(name).filter(|(_, held)| *held) {
+                        files.update(entry.as_bytes());
+                        files.update(b"\0");
+                    }
+                    let digest = files.finalize();
+                    allocation::push_in(admission, &mut digests, (name, digest))
+                        .map_err(refused)?;
+                    digest
+                }
+            };
+            let line = canon(&cmd.line);
+            let mut key = Sha256::new();
+            key.update(b"td-forge-step 2\0");
+            key.update(line.as_bytes());
+            key.update(b"\0");
+            key.update(&host.step);
+            key.update(&digest);
+            if coupled.iter().any(|c| c == name) {
+                key.update(b"builder\0");
+                key.update(&host.full);
+            }
+            let key = to_base16(&key.finalize());
+            allocation::push_in(admission, &mut out, (line, key)).map_err(refused)?;
+        }
+        Ok(out)
+    }
 }
 
 /// Per command of `keys` that a lent pass answers, the commit it passed at.
@@ -315,14 +368,6 @@ mod tests {
 
     const ALLOC: allocation::Alloc = allocation::Alloc::UNLIMITED;
 
-    fn host(byte: u8) -> PreflightHost {
-        PreflightHost {
-            full: [byte; 32],
-            engine: [0; 32],
-            step: [1; 32],
-        }
-    }
-
     /// The narrowing decides what a change can break, so a path it selects
     /// a step for is in that step's key: but for `builder/`, and there
     /// only where the crate is not coupled to it.
@@ -334,25 +379,18 @@ mod tests {
         let listing = String::from_utf8(listing).unwrap();
         let all = entries(&ALLOC, &listing).unwrap();
         let roster = discover_gate_crates(&root).unwrap();
-        let cmds = cargo_test_cmds_all(&ALLOC, &root).unwrap();
         let mut memo = ReaderGraphMemo::default();
         let coupled = builder_coupled(&ALLOC, &root, &mut memo).unwrap();
         let graph = crate_reader_graph(&root, &roster).unwrap();
         let reads = Reads::of(&ALLOC, &root, &roster, &graph, &all).unwrap();
-        let keys = |entries: &[Entry<'_>]| -> Vec<(String, String)> {
-            let digests = Digests::of(&ALLOC, &reads, entries).unwrap();
-            cmds.iter()
-                .filter_map(|cmd| {
-                    let key = digests.key(&ALLOC, &reads, &coupled, &host(2), cmd, &cmd.line);
-                    Some((cmd.line.clone(), key.unwrap()?))
-                })
-                .collect()
-        };
-        let before = keys(&all);
-        assert_eq!(
-            before.len(),
-            cmds.iter().filter(|c| c.member_name().is_some()).count()
-        );
+        let mut held = std::collections::BTreeMap::new();
+        for (at, krate) in roster.iter().enumerate() {
+            let coupled = coupled.contains(&krate.name);
+            held.insert(
+                krate.name.as_str(),
+                seen(&ALLOC, &reads, &all, at, coupled).unwrap(),
+            );
+        }
         let named = [
             "UNSAFE.md",
             "CHECKS.md",
@@ -375,23 +413,16 @@ mod tests {
         let stride = all.iter().step_by(all.len() / 16).map(|(path, _)| *path);
         let mut narrowed = 0;
         for path in named.into_iter().chain(stride) {
-            let mut changed = all.clone();
-            let entry = changed.iter_mut().find(|(p, _)| *p == path);
-            entry.unwrap_or_else(|| panic!("{path} is not tracked")).1 = "changed";
-            let after = keys(&changed);
+            let place = all.iter().position(|(p, _)| *p == path);
+            let place = place.unwrap_or_else(|| panic!("{path} is not tracked"));
+            let sees = |name: &str| held[name].contains(&u32::try_from(place).unwrap());
+            narrowed += roster.iter().filter(|c| !sees(&c.name)).count();
             let selected =
                 narrow_cargo_commands(&ALLOC, Some(&mut memo), &root, &roster, &[path.into()])
                     .unwrap();
-            for ((line, old), (_, new)) in before.iter().zip(&after) {
-                narrowed += usize::from(old == new);
-                let Some(cmd) = selected.iter().find(|cmd| cmd.line == *line) else {
-                    continue;
-                };
-                let free = path.starts_with("builder/")
-                    && !coupled
-                        .iter()
-                        .any(|c| Some(c.as_str()) == cmd.member_name());
-                assert_eq!(old == new, free, "{path} and {line}");
+            for name in selected.iter().filter_map(CargoLeg::member_name) {
+                let free = path.starts_with("builder/") && !coupled.iter().any(|c| c == name);
+                assert_eq!(sees(name), !free, "{path} and {name}");
             }
         }
         assert!(narrowed > 0);
@@ -404,6 +435,7 @@ mod tests {
         const SELECTS: &[&str] = &[
             "builder/src/affected.rs",
             "builder/src/affected/source_reads.rs",
+            "builder/src/affected/step_keys.rs",
             "builder/src/allocation_guard.rs",
             "builder/src/check_loop.rs",
             "builder/src/gate_defs/325-cargo-test.rs",
@@ -443,13 +475,13 @@ mod tests {
                 shared: tmp.join("shared"),
             };
             for (path, text) in [
-                (".gitignore", "target/\nout/\n.td-build-cache/\n"),
+                (".gitignore", "target/\n.td-build-cache/\n"),
                 (".cargo/config.toml", ""),
                 ("NOTES.md", "one\n"),
                 ("OTHER.md", "one\n"),
                 ("seed/pins", "one\n"),
                 ("builder/src/x.rs", ""),
-                ("out/any", ""),
+                ("../out/any", ""),
                 ("target/release/td-builder", "one\n"),
                 ("td-dep/src/shared.rs", ""),
                 (
@@ -467,14 +499,15 @@ mod tests {
                     "td-run" => "pub const RUNS: &str = \"td-builder\";",
                     _ => "#[path = \"../../seed/lent.rs\"] pub mod lent; pub mod shared;",
                 };
-                let out = "concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/../out/";
+                let out = tmp.join("out");
+                let out = out.display();
                 fixture.write(
                     &format!("{name}/src/lib.rs"),
                     &format!(
                         "{reads}\n#[test] fn probe() {{ use std::io::Write; \
                          std::fs::OpenOptions::new().create(true).append(true)\
-                         .open({out}{name}\")).unwrap().write_all(b\"r\\n\").unwrap(); \
-                         if std::path::Path::new({out}red-{name}\")).exists() \
+                         .open(\"{out}/{name}\").unwrap().write_all(b\"r\\n\").unwrap(); \
+                         if std::path::Path::new(\"{out}/red-{name}\").exists() \
                          {{ std::process::exit(101); }} }}\n"
                     ),
                 );
@@ -499,7 +532,7 @@ mod tests {
         /// The crates whose step ran, and whether every step passed.
         fn check(&self) -> (Vec<&'static str>, bool) {
             for name in CRATES {
-                let _ = std::fs::remove_file(self.root.join("out").join(name));
+                let _ = std::fs::remove_file(self.root.join("../out").join(name));
             }
             forge_passes::start(&self.root).unwrap();
             let steps: Vec<String> = CRATES
@@ -510,12 +543,12 @@ mod tests {
                 &ALLOC,
                 &self.root,
                 &super::super::tests::fixture_legs(&steps),
-                preflight_reuse(),
+                preflight_reuse().into(),
                 Some(&self.shared),
                 None,
                 None,
             );
-            let ran = |name: &&&str| self.root.join("out").join(name).exists();
+            let ran = |name: &&&str| self.root.join("../out").join(name).exists();
             (CRATES.iter().filter(ran).copied().collect(), code == 0)
         }
 
@@ -593,14 +626,14 @@ mod tests {
 
         // A failed step is no pass, and the others of its run are.
         f.write("seed/pins", "three\n");
-        f.write("out/red-td-doc", "");
+        f.write("../out/red-td-doc", "");
         assert_eq!(f.check(), (CRATES.to_vec(), false));
         f.lend();
         let answers = std::fs::read_to_string(f.root.join(ANSWERS)).unwrap();
         let count = |word: &str| answers.lines().filter(|l| l.starts_with(word)).count();
         assert_eq!((count("pass "), count("fail ")), (3, 1), "{answers}");
         assert_eq!(f.check(), (vec!["td-doc"], false));
-        std::fs::remove_file(f.root.join("out/red-td-doc")).unwrap();
+        std::fs::remove_file(f.root.join("../out/red-td-doc")).unwrap();
         assert_eq!(f.check(), (vec!["td-doc"], true));
 
         // A forced run reuses nothing and answers all the same.

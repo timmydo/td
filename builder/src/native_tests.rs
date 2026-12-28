@@ -4,6 +4,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use td_engine::allocation::{self, Alloc};
 
@@ -85,7 +86,7 @@ pub(crate) fn kvm_tool(
             _ => 1,
         });
     }
-    build_tool(admission, root, "td-vmm/Cargo.toml", "td-vmm", None).map_err(|error| {
+    build_tool(admission, root, root, "td-vmm/Cargo.toml", "td-vmm", None).map_err(|error| {
         let reason = if error.is_empty() {
             "buffer allocation refused"
         } else {
@@ -297,24 +298,19 @@ pub(crate) fn run_cases(cmd: Command) -> Result<()> {
     run_cases_with(cmd, None)
 }
 
-// Retain preflight settings when streaming. Only the grouped mode needs
-// a log file, and both modes parse only libtest stdout.
+// The log takes all that the commands print; only libtest stdout is parsed.
 #[derive(Clone, Copy)]
 struct Capture<'a> {
     jobs: crate::host_bin::BuildJobs<'a>,
-    log: Option<&'a File>,
-    /// The end of what a streamed run's cases print.
-    end: Option<&'a std::cell::RefCell<Vec<u8>>>,
+    log: &'a File,
 }
 
 impl Capture<'_> {
     fn configure(&self, cmd: &mut Command, cases: bool) -> Result<()> {
         crate::host_bin::preflight_environment(cmd, self.jobs);
-        let Some(log) = self.log else {
-            return Ok(());
-        };
         let output = || {
-            log.try_clone()
+            self.log
+                .try_clone()
                 .map_err(|_| "cannot duplicate native test log")
         };
         cmd.stderr(output()?);
@@ -354,10 +350,9 @@ fn run_cases_with(mut cmd: Command, capture: Option<Capture<'_>>) -> Result<()> 
         .stdout
         .take()
         .ok_or("native cargo stdout unavailable")?;
-    let live = capture.is_some_and(|c| c.log.is_none());
     let mut reader = BufReader::new(TestOutput {
         pipe,
-        live: live.then(std::io::stdout),
+        live: capture.map(|c| c.log),
     });
     let mut line = Vec::new();
     let mut remaining = OUTPUT_LIMIT;
@@ -378,17 +373,11 @@ fn run_cases_with(mut cmd: Command, capture: Option<Capture<'_>>) -> Result<()> 
         remaining = remaining
             .checked_sub(count)
             .ok_or("native cargo output limit")?;
-        match capture.and_then(|c| c.log) {
-            Some(mut log) => log.write_all(&line),
-            None if live => {
-                if let Some(Ok(mut end)) = capture.and_then(|c| c.end).map(|e| e.try_borrow_mut()) {
-                    crate::host_bin::keep_end(&Alloc::UNLIMITED, &mut end, &line);
-                }
-                Ok(())
-            }
-            None => std::io::stdout().write_all(&line),
+        if capture.is_none() {
+            std::io::stdout()
+                .write_all(&line)
+                .map_err(|e| format!("native cargo log: {e}"))?;
         }
-        .map_err(|e| format!("native cargo log: {e}"))?;
         let text =
             std::str::from_utf8(&line).map_err(|e| format!("native cargo output UTF-8: {e}"))?;
         if text.starts_with("test result:") {
@@ -425,11 +414,13 @@ fn unit_target(root: &Path, manifest: &str) -> &'static str {
 fn build_tool(
     admission: &Alloc,
     root: &Path,
+    // Holds the `target` the tool is built below.
+    out: &Path,
     manifest: &str,
     name: &str,
     capture: Option<Capture<'_>>,
 ) -> Result<(Scratch, PathBuf)> {
-    let (scratch, binary) = Scratch::create(admission, root, name)?;
+    let (scratch, binary) = Scratch::create(admission, out, name)?;
     let mut cmd = Command::new("cargo");
     cmd.current_dir(root)
         .args([
@@ -497,6 +488,8 @@ pub(crate) struct Preflight<'a> {
     pub jobs: crate::host_bin::BuildJobs<'a>,
     pub output: &'a mut Vec<u8>,
     pub times: &'a mut NativeTimes,
+    /// Prints as it runs too.
+    pub live: bool,
 }
 
 /// One per Cargo preflight. A failed build is also shared, never a stale tool.
@@ -508,6 +501,8 @@ impl Compositor {
         &self,
         admission: &Alloc,
         root: &Path,
+        // Where the crate's own step runs, if not in the checkout.
+        view: Option<&Path>,
         manifest: &str,
         trusted: Option<&str>,
         fixture: Option<(&str, Option<&str>)>,
@@ -524,6 +519,7 @@ impl Compositor {
                 build_tool(
                     admission,
                     &root,
+                    view.and_then(Path::parent).unwrap_or(&root),
                     "td-compositor/Cargo.toml",
                     "td-compositor",
                     log,
@@ -534,7 +530,8 @@ impl Compositor {
                 .as_ref()
                 .map_err(|reason| allocation::string_in(admission, reason).unwrap_or_default())?;
             let start = Instant::now();
-            let result = run_consumer(admission, &root, manifest, binary, trusted, fixture, log);
+            let place = view.unwrap_or(&root);
+            let result = run_consumer(admission, place, manifest, binary, trusted, fixture, log);
             times.consumer = start.elapsed();
             result
         };
@@ -542,21 +539,11 @@ impl Compositor {
             jobs,
             output,
             times,
+            live,
         }) = capture
         else {
             return run(None, &mut NativeTimes::default());
         };
-        if crate::host_bin::forge_live_log() {
-            let end = std::cell::RefCell::new(Vec::new());
-            let capture = Capture {
-                jobs,
-                log: None,
-                end: Some(&end),
-            };
-            let result = run(Some(capture), times);
-            *output = end.into_inner();
-            return result;
-        }
         use std::os::unix::fs::OpenOptionsExt;
         let scratch = Scratch::directory(&root, |_, _| Ok(()))?;
         let mut options = File::options();
@@ -567,20 +554,56 @@ impl Compositor {
             .mode(0o600)
             .open(scratch.0.join("log"))
             .map_err(|_| "cannot create native test log")?;
-        let result = run(
-            Some(Capture {
-                jobs,
-                log: Some(&log),
-                end: None,
-            }),
-            times,
-        );
+        let ended = AtomicBool::new(false);
+        let result = std::thread::scope(|scope| {
+            if live {
+                scope.spawn(|| follow(&log, &ended, &mut std::io::stdout()));
+            }
+            let _ended = Ended(&ended);
+            run(Some(Capture { jobs, log: &log }), times)
+        });
         // Report the original failure even if we also lost its log.
         let read = read_log(admission, &log, output);
         if read.is_err() {
             output.clear();
         }
         result.and(read)
+    }
+}
+
+/// How far a live log lags behind its step: not to be seen by a person.
+const FOLLOW_POLL: Duration = Duration::from_millis(200);
+
+/// Ends the log's follower however its step ends.
+struct Ended<'a>(&'a AtomicBool);
+
+impl Drop for Ended<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+/// Copies what is appended to `log` until it is `ended` and all copied. A
+/// reader of a pipe would wait for whoever a test left running with it.
+fn follow(log: &File, ended: &AtomicBool, out: &mut impl Write) {
+    use std::os::unix::fs::FileExt;
+    let (mut at, mut buf) = (0u64, [0; 8192]);
+    loop {
+        let last = ended.load(Ordering::Acquire);
+        loop {
+            let read = log.read_at(&mut buf, at).unwrap_or(0);
+            let Some(bytes) = buf.get(..read).filter(|bytes| !bytes.is_empty()) else {
+                break;
+            };
+            if out.write_all(bytes).and_then(|()| out.flush()).is_err() {
+                return;
+            }
+            at = at.saturating_add(read as u64);
+        }
+        if last {
+            return;
+        }
+        std::thread::sleep(FOLLOW_POLL);
     }
 }
 
@@ -741,28 +764,75 @@ mod tests {
         Ok(())
     }
 
+    /// What a live step prints is seen as it runs and kept as well: a
+    /// file missing from its view is looked for there.
+    #[test]
+    fn a_live_native_step_prints_at_once_and_keeps_its_output() {
+        struct Told(std::sync::mpsc::Sender<Vec<u8>>);
+        impl Write for Told {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.send(bytes.to_vec()).unwrap();
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let dir = crate::test_temp::TempDir::new("native-live").unwrap();
+        let mut log = File::options();
+        let log = log.read(true).write(true).create_new(true);
+        let log = log.open(dir.join("log")).unwrap();
+        let ended = AtomicBool::new(false);
+        let (tell, told) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| follow(&log, &ended, &mut Told(tell)));
+            (&log).write_all(b"test example ... ").unwrap();
+            assert_eq!(told.recv().unwrap(), b"test example ... ");
+            (&log).write_all(b"ok\n").unwrap();
+            drop(Ended(&ended));
+            assert_eq!(told.recv().unwrap(), b"ok\n");
+        });
+        for live in [false, true] {
+            let mut output = Vec::new();
+            let ran = Compositor::default().run(
+                &Alloc::UNLIMITED,
+                dir.path(),
+                None,
+                "td-a/Cargo.toml",
+                None,
+                None,
+                Some(Preflight {
+                    jobs: crate::host_bin::BuildJobs {
+                        count: "1",
+                        makeflags: None,
+                        libraries: None,
+                        hidden: None,
+                    },
+                    output: &mut output,
+                    times: &mut NativeTimes::default(),
+                    live,
+                }),
+            );
+            assert!(ran.is_err());
+            let text = String::from_utf8(output).unwrap();
+            assert!(text.contains("td-compositor/Cargo.toml"), "{live}: {text}");
+        }
+    }
+
     #[test]
     fn native_capture_keeps_the_preflight_job_budget_and_profiles() {
         let log = File::create("/dev/null").unwrap();
-        for (log, cases) in [
-            (Some(&log), false),
-            (Some(&log), true),
-            (None, false),
-            (None, true),
-        ] {
+        for cases in [false, true] {
             let mut cmd = Command::new("cargo");
             let jobs = crate::host_bin::BuildJobs {
                 count: "3",
                 makeflags: Some("-j shared"),
                 libraries: None,
+                hidden: None,
             };
-            Capture {
-                jobs,
-                log,
-                end: None,
-            }
-            .configure(&mut cmd, cases)
-            .unwrap();
+            Capture { jobs, log: &log }
+                .configure(&mut cmd, cases)
+                .unwrap();
             let value = |key: &str| {
                 cmd.get_envs()
                     .find(|(k, _)| *k == key)
@@ -779,6 +849,7 @@ mod tests {
                 count: "3",
                 makeflags: None,
                 libraries: None,
+                hidden: None,
             };
             crate::host_bin::preflight_environment(&mut alone, jobs);
             assert!(removed(&alone, "CARGO_MAKEFLAGS"));
@@ -812,7 +883,7 @@ mod tests {
         .unwrap();
         std::fs::write(root.join("src/main.rs"), "fn main() {}").unwrap();
         assert!(
-            build_tool(&Alloc::new(0), root, "Cargo.toml", "path-probe", None)
+            build_tool(&Alloc::new(0), root, root, "Cargo.toml", "path-probe", None)
                 .err()
                 .is_some_and(|e| e.is_empty())
         );
@@ -824,7 +895,7 @@ mod tests {
             std::fs::create_dir_all(&occupied).unwrap();
         }
         let (scratch, binary) =
-            build_tool(&Alloc::new(1), root, "Cargo.toml", "path-probe", None).unwrap();
+            build_tool(&Alloc::new(1), root, root, "Cargo.toml", "path-probe", None).unwrap();
         assert_eq!(binary, scratch.0.join("debug/path-probe"));
         assert!(binary.is_file());
     }

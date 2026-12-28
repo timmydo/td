@@ -187,16 +187,15 @@ fn configure_in(command: &mut Command, root: &Path, dir: &Path, wrapper: &Path) 
 /// is made empty when the run's Cargo commands start and goes with them.
 pub(crate) struct RunCache(PathBuf);
 
-/// A `RunCache`'s place in the checkout.
-const RUN_DIR: &str = ".td-build-cache/forge-rustc-libs";
+/// A `RunCache`'s place beside the views of the run's crates.
+const RUN_DIR: &str = "forge-rustc-libs";
 
 impl RunCache {
     /// None outside forge mode, where everything must compile, and where
     /// the directory is there already: it may hold another run's work.
-    pub(crate) fn create(root: &Path) -> Option<Self> {
+    pub(crate) fn create(views: &Path) -> Option<Self> {
         (crate::stage0::forge_mode() && enabled()).then_some(())?;
-        let dir = child(root, RUN_DIR)?;
-        let _ = fs::create_dir_all(dir.parent()?);
+        let dir = child(views, RUN_DIR)?;
         match DirBuilder::new().mode(0o700).create(&dir) {
             Ok(()) => Some(Self(dir)),
             Err(error) => {

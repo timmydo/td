@@ -801,11 +801,10 @@ value is `-`. A `cargo` entry's KEY names the `key` entry holding its
 journal key, and its DETAIL is `compile=MILLIS`, the time Cargo's
 `Finished` line reports, which includes waiting for another command's
 build lock, then `lane=`, zero-based, and `at=`, its start in
-milliseconds from that of the lanes. A native-compositor command streams
-its output and reports no `compile=`, and a reused one has only `from=`
-and the start of the commit whose check passed it. A `recipe-check` entry's KEY is its memo key and its DETAIL its
-`setup`, `key`, `lock`, `build` and `test` seconds, which td-recipe-eval
-prints on a `[td-check-forge]` line. A `preflight` entry times one
+milliseconds from that of the lanes. A reused one has only `from=` and the
+start of the commit whose check passed it. A `recipe-check` entry's KEY
+is its memo key and its DETAIL its `setup`, `key`, `lock`, `build` and
+`test` seconds, which td-recipe-eval prints on a `[td-check-forge]` line. A `preflight` entry times one
 preflight step. `phase` entries time `ready` as a whole, the check
 targets (beside the preflights or after them), stage0 and evaluator
 placement, the cold placement, `recipe-rs`, the warm step, the
@@ -835,8 +834,7 @@ missing is not counted in OMITTED. A line whose KIND is none of the above,
 whose NAME breaks the rules for a field, whose TEXT is longer than the 128
 KiB that 16 KiB can take escaped, or which has other than these four fields
 is not copied: code under check can write that file too. A failed preflight
-step that is no Cargo command has none, nor what a native-compositor command
-writes to standard error while its output is streamed.
+step that is no Cargo command has none.
 
 Where the time went shows in three places. The end of `ready`'s output,
 and so of the report's log, carries a `forge timings` summary: each
@@ -889,6 +887,43 @@ clippy, the format check, the other preflights (`net-test` and the shell
 lines), the builds of stage0 and the evaluator, `recipe-rs`, and the
 sandbox gates other than single recipe checks. The first two read the
 whole tree, and the others the artifacts of this run.
+
+## What a step sees
+
+A Cargo step of one crate (its tests, Clippy, the native compositor tests)
+runs in a view: a directory of its own that holds copies of the files its key
+names, and td-builder, and nothing else of the repository
+(`builder/src/affected/crate_view.rs`). Key and view are made from one list,
+so a step cannot read a file whose change would not run it again: a read the
+reader graph missed fails instead. The same holds on the forge, in `ready` and
+in `affected-checks --run`, so a missing name shows before a push.
+
+- The views lie in `~/.td/crate-views`, by checkout, away from it: no way up
+  from a view leads to the other files or to `.git`, and git is told not to
+  look above it. A crate's view is made when its first step runs and removed
+  after its last. A run removes what a stopped one left.
+- The files are copies, which share their blocks where the file system can.
+  They are read-only, and a test that writes to them reaches neither the
+  checkout nor another crate's view.
+- The step is not told where the checkout is: environment variables that
+  name it lose that entry. Cargo alone is given one place in it, where the
+  vendored crates of the crypto crates are unpacked under their digest.
+- A `no-std` check runs in the checkout. It compiles, with a probe the others
+  share, what the crate's own steps compile in the view.
+- A run that cannot make the views runs its steps in the checkout, says so
+  and records no pass.
+
+A step that fails because a file is not there says so in a line that names
+the file. To give a crate a file, name it in one of the crate's sources with
+a string literal: its path from the top of the repository, or `../` to it.
+
+A test that looks for a file and passes without it checks nothing in a view.
+`ready --all`, which the clean check of main runs (`td-forge/WARM-CHECKS.md`),
+therefore runs each crate's tests a second time on the whole checkout. The
+step fails if one fails there, or unless as many pass and as many are ignored
+as in the view. A test that passes both ways is not told apart: one that skips
+its work for want of a file fails there only once the file would fail it. A
+step whose pass is reused is not compared; the clean check reuses none.
 
 # Path scoping
 

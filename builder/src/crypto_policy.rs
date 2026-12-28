@@ -389,7 +389,16 @@ pub(crate) fn on(engine: Engine, name: &str) -> Result<(), String> {
 }
 
 pub(crate) fn active_graph(root: &Path, name: &str, output: &str) -> Result<(), String> {
-    let engine = engine(root)?;
+    active_graph_in(engine(root)?, root, name, output)
+}
+
+/// `active_graph` where Cargo ran in `view`, for a tree on `engine`.
+pub(crate) fn active_graph_in(
+    engine: Engine,
+    view: &Path,
+    name: &str,
+    output: &str,
+) -> Result<(), String> {
     on(engine, name)?;
     let (provider, crypto) = match engine {
         Engine::Rustls if name == "td-tls-provider" => (TLS_PROVIDER_ACTIVE, ""),
@@ -399,7 +408,7 @@ pub(crate) fn active_graph(root: &Path, name: &str, output: &str) -> Result<(), 
     let mut expected = BTreeSet::new();
     expected.extend(provider.lines().chain(crypto.lines()).map(str::to_owned));
     for package in active_local(engine, name) {
-        let path = root
+        let path = view
             .join(package)
             .canonicalize()
             .map_err(|e| format!("resolve {package} source: {e}"))?;

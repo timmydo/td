@@ -194,9 +194,9 @@ say a crate passed, it is the user's own, and code a branch's tests run
 could write it.
 
 Forge mode (`CHECKS.md`, "Forge mode") therefore never reads the host's
-cache. Its run keeps one of its own, `.td-build-cache/forge-rustc-libs` in
-the checkout, which it creates as its Cargo groups start and removes when
-they end. If anything is there already the run says so and compiles every
+cache. Its run keeps one of its own, `forge-rustc-libs` beside the views
+of its crates (`CHECKS.md`, "What a step sees"), which it creates as its
+Cargo groups start and removes when they end. If anything is there already the run says so and compiles every
 library. No other run, branch or push can reach it, and each distinct
 library is still compiled once in every check. An error in the key could
 hide a failure there as on any host; `TD_CHECK_FULL=1` compiles without it.

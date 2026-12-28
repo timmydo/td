@@ -60,7 +60,9 @@ impl Drop for Child {
     }
 }
 
-pub(crate) fn run(root: &Path, action: &str, manifest: &str) -> Result<()> {
+/// Judges the checkout at `root` and runs Cargo in `view`, which is `root`
+/// itself but for a crate's step.
+pub(crate) fn run(root: &Path, view: &Path, action: &str, manifest: &str) -> Result<()> {
     if !matches!(action, "test" | "clippy" | "build" | "perf") {
         return Err("crypto-cargo accepts only test, clippy, build or perf".into());
     }
@@ -72,7 +74,7 @@ pub(crate) fn run(root: &Path, action: &str, manifest: &str) -> Result<()> {
         return Err("crypto-cargo perf measures only td-crypto".into());
     }
     validate(root, name)?;
-    let home = Scratch::create(root)?;
+    let home = Scratch::create(view)?;
     let penv = crate::stage0::ProvisionEnv::from_env(root);
     let rustpath = crate::stage0::provision_rust(&penv).map_err(|e| e.to_string())?;
     let ccpath = crate::stage0::provision_cc(&penv).map_err(|e| e.to_string())?;
@@ -108,11 +110,18 @@ pub(crate) fn run(root: &Path, action: &str, manifest: &str) -> Result<()> {
     let quoted = td_engine::json::Json::Str(vendor.into()).to_json_string();
     // Concurrent legs share this directory, so every build into it uses the
     // crypto vendor directory.
-    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
-        .unwrap_or_else(|| root.join(".td-build-cache/crypto-target").into_os_string());
+    let target_dir = std::env::var_os("CARGO_TARGET_DIR").unwrap_or_else(|| match view == root {
+        true => root.join(".td-build-cache/crypto-target").into_os_string(),
+        // Beside the views, for those of one run.
+        false => view.with_file_name("crypto-target").into_os_string(),
+    });
     let command = |verb: &str, manifest: &str| {
         let mut cmd = Command::new(&cargo);
-        cmd.current_dir(root)
+        if view != root {
+            crate::host_bin::hide_checkout(&mut cmd, root, view);
+            cmd.env_remove(crate::host_bin::VIEW_ENV).env("PWD", view);
+        }
+        cmd.current_dir(view)
             .args([
                 verb,
                 "--frozen",
@@ -166,7 +175,8 @@ pub(crate) fn run(root: &Path, action: &str, manifest: &str) -> Result<()> {
     }
     let graph =
         std::str::from_utf8(&output.stdout).map_err(|e| format!("crypto graph UTF-8: {e}"))?;
-    crate::crypto_policy::active_graph(root, name, graph)?;
+    let engine = crate::crypto_policy::engine(root)?;
+    crate::crypto_policy::active_graph_in(engine, view, name, graph)?;
     if action == "perf" {
         // On demand only: the session contention run, in release.
         let mut cmd = command("test", manifest);
@@ -301,7 +311,7 @@ mod tests {
     #[test]
     fn on_demand_actions_take_their_manifests_and_unknown_actions_refuse() {
         let root = Path::new("/nonexistent-td-root");
-        let refusal = |action: &str, manifest: &str| run(root, action, manifest).unwrap_err();
+        let refusal = |action: &str, manifest: &str| run(root, root, action, manifest).unwrap_err();
         let actions = "crypto-cargo accepts only test, clippy, build or perf";
         for action in ["postgres-integration", "leakage", "bench"] {
             assert_eq!(refusal(action, "td-mta/Cargo.toml"), actions);

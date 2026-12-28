@@ -2818,7 +2818,9 @@ mod tests {
     /// composed embed there fails closed, since its input cannot be named.
     /// A new production embed must join BUILDER_FP_ROOTS, and
     /// `engine_set::INCLUDED` if an engine source has it: the build script
-    /// walks only the two source trees.
+    /// walks only the two source trees. A file mounted from outside them is
+    /// held to the same, and may declare no module in a file of its own,
+    /// which no root would name.
     #[test]
     fn every_builder_embed_is_fingerprinted() {
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
@@ -2830,14 +2832,41 @@ mod tests {
         let mut missing = Vec::new();
         let mut found = Vec::new();
         let mut included = std::collections::BTreeSet::new();
-        for file in crate::regular_files_under(&scan).unwrap() {
-            if file.extension().is_none_or(|e| e != "rs") {
-                continue;
-            }
+        // Each file, and whether only what is not the engine's compiles it.
+        let mut files: Vec<(std::path::PathBuf, bool)> = crate::regular_files_under(&scan)
+            .unwrap()
+            .into_iter()
+            .filter(|file| file.extension().is_some_and(|e| e == "rs"))
+            .map(|file| {
+                let rel = file.strip_prefix(repo.join("builder/src"));
+                let host_only =
+                    rel.is_ok_and(|rel| crate::engine_set::is_host_only(rel.to_str().unwrap()));
+                (file, host_only)
+            })
+            .collect();
+        let walked = files.len();
+        let mut next = 0;
+        while let Some((file, host_only)) = files.get(next).cloned() {
             let text = std::fs::read_to_string(&file).unwrap();
-            let host_only = file
-                .strip_prefix(repo.join("builder/src"))
-                .is_ok_and(|rel| crate::engine_set::is_host_only(rel.to_str().unwrap()));
+            let code = td_engine::embed_scan::production_code(&text);
+            if next >= walked && td_engine::embed_scan::has_unresolved_modules(&code) {
+                missing.push(format!("{}: a module in a file of its own", file.display()));
+            }
+            next += 1;
+            for (at, path) in td_engine::embed_scan::code_embed_literals(&code) {
+                let compiled = ["include!", "#[path"]
+                    .iter()
+                    .any(|m| code[at..].starts_with(m));
+                let Ok(mounted) = std::fs::canonicalize(file.parent().unwrap().join(path)) else {
+                    continue;
+                };
+                let known = |(file, host): &(std::path::PathBuf, bool)| {
+                    *file == mounted && (!host || host_only)
+                };
+                if compiled && !files.iter().any(known) {
+                    files.push((mounted, host_only));
+                }
+            }
             for embed in production_embeds(&repo, &file, &text) {
                 match embed {
                     Ok(rel) => {

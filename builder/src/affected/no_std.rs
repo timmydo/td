@@ -954,6 +954,7 @@ mod tests {
             count: "1",
             makeflags: None,
             libraries: None,
+            hidden: None,
         };
         for (name, code, answer) in [
             ("td-bad", 1, "td-bad\tno_std\tFAIL requires std (dev): "),
@@ -971,6 +972,7 @@ mod tests {
                 jobs,
                 &tools,
                 &mut crate::native_tests::NativeTimes::default(),
+                false,
             );
             let output = String::from_utf8(output).unwrap();
             assert_eq!(got, code, "{output}");

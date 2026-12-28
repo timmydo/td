@@ -26,6 +26,7 @@
 
 #![allow(clippy::indexing_slicing)] // grandfathered: pre-dates the rust-lint rules (AGENTS.md); remove when cleaned
 
+mod crate_view;
 mod no_std;
 mod overlap;
 mod shared_jobs;
@@ -3808,6 +3809,7 @@ fn fixture_units(krate: &str) -> Option<&'static str> {
 fn native_compositor(
     admission: &allocation::Alloc,
     root: &Path,
+    view: Option<&Path>,
     manifest: &str,
     tool: &crate::native_tests::Compositor,
     capture: Option<crate::native_tests::Preflight<'_>>,
@@ -3826,6 +3828,7 @@ fn native_compositor(
     tool.run(
         admission,
         root,
+        view,
         manifest,
         krate.trusted_test_root,
         krate
@@ -3920,7 +3923,9 @@ pub(crate) fn gate_crates_cli(
             if let Err(e) = dependency_free_locks(&root) {
                 return fail(&e);
             }
-            match crate::crypto_build::run(&root, action, manifest) {
+            let view = std::env::var_os(crate::host_bin::VIEW_ENV).map(PathBuf::from);
+            let view = view.as_deref().unwrap_or(&root);
+            match crate::crypto_build::run(&root, view, action, manifest) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => fail(&e),
             }
@@ -4015,7 +4020,7 @@ pub(crate) fn gate_crates_cli(
             Err(e) => fail(&e),
         },
         [op, flag, manifest] if op == "native-compositor" && flag == "--manifest-path" => {
-            match native_compositor(admission, &root, manifest, &Default::default(), None) {
+            match native_compositor(admission, &root, None, manifest, &Default::default(), None) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => fail(&e),
             }
@@ -4192,7 +4197,10 @@ fn run_cargo_groups(
         admission,
         root,
         cmds,
-        preflight_reuse(),
+        Mode {
+            reuse: preflight_reuse(),
+            compare: beside.compare,
+        },
         preflight_verdicts_dir().as_deref(),
         crate::check_timing::id(),
         crate::check_memory::request_job_budget().map(|base| CargoHost {
@@ -4457,7 +4465,7 @@ fn run_cargo_groups_with(root: &Path, cmds: &[String], reuse: bool, shared: Opti
         &allocation::Alloc::UNLIMITED,
         root,
         &tests::fixture_legs(cmds),
-        reuse,
+        reuse.into(),
         shared,
         Some(7),
         None,
@@ -4688,6 +4696,8 @@ const LOAN_POLL: std::time::Duration = std::time::Duration::from_millis(200);
 pub(crate) struct Beside<'a> {
     jobs: usize,
     shared: Option<&'a shared_jobs::SharedJobs>,
+    /// `Mode::compare`.
+    compare: bool,
     ended: Option<&'a std::sync::atomic::AtomicBool>,
 }
 
@@ -4718,6 +4728,25 @@ struct CargoHost<'a> {
     borrow: &'a (dyn Fn(usize, usize) -> Option<crate::check_memory::MemoryPermit> + Sync),
 }
 
+/// Whether recorded passes answer steps, and whether each crate's tests that
+/// pass in their view run on the whole checkout as well, where as many must
+/// pass and be ignored. What a test that finds a file missing and passes for
+/// it would have found shows only there.
+#[derive(Clone, Copy)]
+struct Mode {
+    reuse: bool,
+    compare: bool,
+}
+
+impl From<bool> for Mode {
+    fn from(reuse: bool) -> Self {
+        Self {
+            reuse,
+            compare: false,
+        }
+    }
+}
+
 /// `run_cargo_groups_with`, and the hosted request's budget,
 /// when it has one: its lanes beyond the first then borrow their own
 /// memory tokens (`hosted_lanes`), returning them as lanes retire.
@@ -4725,7 +4754,7 @@ fn run_cargo_groups_on(
     admission: &allocation::Alloc,
     root: &Path,
     cmds: &[CargoLeg],
-    reuse: bool,
+    mode: Mode,
     shared: Option<&Path>,
     run_id: Option<u128>,
     hosted: Option<CargoHost<'_>>,
@@ -4882,26 +4911,47 @@ fn run_cargo_groups_on(
         }
         _ => misses.unavailable = cmds.len(),
     }
+    // What each step sees. A run that cannot tell records no pass.
+    let mut views = None;
+    if let (Some(journal), Some(tree), Some(coupled)) = (shared, &tree, &coupled) {
+        let files = step_keys::Files::of(admission, root, tree, &mut memo, coupled, cmds);
+        let made = files.and_then(|files| {
+            let views = crate_view::Views::open(admission, journal, root)
+                .map_err(|e| told(admission, format_args!("no place for the views: {e}")))?;
+            Ok((views, files))
+        });
+        match made {
+            Ok(made) => views = Some(made),
+            Err(e) => eprintln!(
+                "affected-checks: steps run in the checkout and leave no pass: {}",
+                error_text(&e)
+            ),
+        }
+    }
+    let tree = tree.filter(|_| views.is_some() || !cmds.iter().any(CargoLeg::viewed));
     // A forge run answers from the passes its worker lent, and no other.
     let mut steps = Vec::new();
     let lent = td_engine::forge_passes::Passes::lent(admission, root);
-    if let (Some(lent), Some(host), Some(tree), Some(coupled)) = (&lent, &host, &tree, &coupled) {
+    if lent.is_some() {
         vouchers = Vouchers::default();
-        let keyed = step_keys::step_keys(
-            admission, root, tree, &mut memo, coupled, host, cmds, &canon,
-        )
-        .and_then(|keys| {
-            if std::env::var_os("TD_CHECK_FULL").is_none() {
-                vouchers.lent = step_keys::lent(admission, lent, &keys)?;
-            }
-            Ok(keys)
-        });
+    }
+    if let (Some(lent), Some(host), Some((_, files)), Some(coupled)) =
+        (&lent, &host, &views, &coupled)
+    {
+        let keyed = files
+            .keys(admission, coupled, host, cmds, &canon)
+            .and_then(|keys| {
+                if std::env::var_os("TD_CHECK_FULL").is_none() {
+                    vouchers.lent = step_keys::lent(admission, lent, &keys)?;
+                }
+                Ok(keys)
+            });
         match keyed {
             Ok(keys) => steps = keys,
             Err(e) => eprintln!("affected-checks: no pass is reused: {}", error_text(&e)),
         }
     }
-    let reuse = reuse || !vouchers.lent.is_empty();
+    let reuse = mode.reuse || !vouchers.lent.is_empty();
     // The groups run on the memory its sources held.
     drop(memo);
     if !reuse {
@@ -5107,11 +5157,14 @@ fn run_cargo_groups_on(
     // A lane's jobs leave with its loan: false while others use them.
     let withdraw = || shared_jobs.is_none_or(|shared| shared.take(lane_jobs));
     let jobs = jobs.to_string();
-    let libraries = crate::rustc_cache::RunCache::create(root);
+    let libraries = views
+        .as_ref()
+        .and_then(|(views, _)| crate::rustc_cache::RunCache::create(views.dir()));
     let jobs = crate::host_bin::BuildJobs {
         count: &jobs,
         makeflags: shared_jobs.map(shared_jobs::SharedJobs::makeflags),
         libraries: libraries.as_ref().map(crate::rustc_cache::RunCache::dir),
+        hidden: None,
     };
     let next = AtomicUsize::new(0);
     let codes: Vec<Mutex<Option<i32>>> = groups.iter().map(|_| Mutex::new(None)).collect();
@@ -5135,6 +5188,7 @@ fn run_cargo_groups_on(
                 (&host, &tree, &vouchers, &reused, &canon, &mark);
             let (order, timings, lane_grants) = (&order, &timings, &lane_grants);
             let answer = &answer;
+            let views = &views;
             let (db, journal) = (&db, journal.as_ref());
             let tools = &tools;
             let (busy, joined) = (&busy, &joined);
@@ -5170,6 +5224,7 @@ fn run_cargo_groups_on(
                     let mut code = 0;
                     let mut ran = false;
                     let mut passed: Vec<(&CargoLeg, String)> = Vec::new();
+                    let mut view = None;
                     for &leg in list {
                         let cmd = &leg.line;
                         let line = canon(cmd);
@@ -5209,6 +5264,24 @@ fn run_cargo_groups_on(
                             step
                         });
                         let mut native = crate::native_tests::NativeTimes::default();
+                        let made = match (views, &view) {
+                            (Some(views), None) => step_view(admission, root, views, leg),
+                            _ => Ok(None),
+                        };
+                        let refused = match made {
+                            Ok(made) => {
+                                view = view.or(made);
+                                None
+                            }
+                            Err(e) => Some(e),
+                        };
+                        let place = view.as_ref().filter(|_| leg.viewed());
+                        let place = place.map(crate_view::View::path);
+                        let compared = mode.compare && leg.is_counted() && place.is_some();
+                        // Counts are read from the whole output, and a refusal
+                        // is all there is.
+                        let live =
+                            crate::host_bin::forge_live_log() && !compared && refused.is_none();
                         let ((offset, (status, output)), elapsed) = time_preflight(
                             leg,
                             journal,
@@ -5219,15 +5292,34 @@ fn run_cargo_groups_on(
                             },
                             || {
                                 let offset = epoch.elapsed();
+                                if let Some(refused) = refused {
+                                    return (offset, (1, refused.into_bytes()));
+                                }
                                 let result = run_cargo_captured(
+                                    admission,
+                                    root,
+                                    leg,
+                                    crate::host_bin::BuildJobs {
+                                        hidden: place.map(|view| (root, view)),
+                                        ..jobs
+                                    },
+                                    tools,
+                                    &mut native,
+                                    live,
+                                );
+                                if !compared || result.0 != 0 {
+                                    return (offset, result);
+                                }
+                                let whole = run_cargo_captured(
                                     admission,
                                     root,
                                     leg,
                                     jobs,
                                     tools,
-                                    &mut native,
+                                    &mut Default::default(),
+                                    false,
                                 );
-                                (offset, result)
+                                (offset, crate_view::compare(admission, result.1, whole))
                             },
                         );
                         drop(step);
@@ -5274,7 +5366,7 @@ fn run_cargo_groups_on(
                                 "================ {cmd} ({}s) ================",
                                 elapsed.as_secs()
                             );
-                            if !crate::host_bin::forge_live_log() {
+                            if !live {
                                 let _ = out.write_all(&output);
                                 if !output.ends_with(b"\n") {
                                     let _ = writeln!(out);
@@ -5285,6 +5377,14 @@ fn run_cargo_groups_on(
                                     out,
                                     "cargo-test: workspace reported no passing tests"
                                 );
+                            }
+                            let missing = place.filter(|_| got != 0).and_then(|place| {
+                                let name = leg.member_name()?;
+                                let hidden = views.as_ref()?.1.hidden(admission, name).ok()?;
+                                crate_view::hint(admission, name, place, &output, &hidden)
+                            });
+                            if let Some(missing) = missing {
+                                let _ = writeln!(out, "{missing}");
                             }
                             let verdict = match got {
                                 0 => "PASS".to_string(),
@@ -5453,6 +5553,29 @@ fn run_cargo_groups_on(
         }
     }
     0
+}
+
+/// What its crate's steps see of the checkout, for `leg` if it runs so.
+fn step_view(
+    admission: &allocation::Alloc,
+    root: &Path,
+    (views, files): &(crate_view::Views, step_keys::Files),
+    leg: &CargoLeg,
+) -> Result<Option<crate_view::View>, String> {
+    let Some(name) = leg.member_name().filter(|_| leg.viewed()) else {
+        return Ok(None);
+    };
+    let Some(paths) = files.view(name) else {
+        return Ok(None);
+    };
+    let made = views.view(admission, root, name, paths);
+    made.map(Some)
+        .map_err(|e| told(admission, format_args!("the view of {name}: {e}")))
+}
+
+/// A refusal's text, empty where there is no room for it.
+fn told(admission: &allocation::Alloc, text: std::fmt::Arguments<'_>) -> String {
+    allocation::format_in(admission, text).unwrap_or_default()
 }
 
 /// What a red of `line` on `tree` records: `fail` there, and on every tree
@@ -5884,7 +6007,7 @@ impl Vouchers {
 /// engine-keyed digest takes it, so a change to that code re-keys every
 /// engine-keyed pass as an engine change does.
 pub(crate) const PREFLIGHT_RECORDER_DIGEST: &str =
-    "60fdbd537b0f78bc5876c916a76cb7dfb6953fdc13a0f5d09a0fdbb9733724e5";
+    "104d459894a06ecd3bcd15587af667ae6ace8c775e3eff432da0500d5ec0563f";
 
 /// The host digests a preflight verdict is held under: `full`
 /// binds both builders' loaded bytes, `engine` only their engine
@@ -6308,6 +6431,7 @@ fn run_cargo_captured(
     jobs: crate::host_bin::BuildJobs<'_>,
     shared: &SharedTools,
     times: &mut crate::native_tests::NativeTimes,
+    live: bool,
 ) -> (i32, Vec<u8>) {
     if leg.action == CargoAction::NoStd {
         use std::io::Write;
@@ -6321,19 +6445,13 @@ fn run_cargo_captured(
             let reason = error_text(error);
             let _ = writeln!(output, "td-builder no-std: {reason}");
         }
-        if crate::host_bin::forge_live_log() {
+        if live {
             let _ = std::io::stdout().write_all(&output);
         }
         return (i32::from(result.is_err()), output);
     }
     if leg.action != CargoAction::Native {
-        return crate::host_bin::run_preflight_line(
-            admission,
-            root,
-            &leg.line,
-            jobs,
-            crate::host_bin::forge_live_log(),
-        );
+        return crate::host_bin::run_preflight_line(admission, root, &leg.line, jobs, live);
     }
     let Some(name) = leg.member_name() else {
         eprintln!("affected-checks: native leg requires a crate");
@@ -6347,12 +6465,14 @@ fn run_cargo_captured(
     match native_compositor(
         admission,
         root,
+        jobs.hidden.map(|(_, view)| view),
         &manifest,
         &shared.compositor,
         Some(crate::native_tests::Preflight {
             jobs,
             output: &mut output,
             times,
+            live,
         }),
     ) {
         Ok(()) => (0, output),
@@ -6364,7 +6484,7 @@ fn run_cargo_captured(
                 || allocation::extend_from_slice_in(admission, &mut output, reason.as_bytes())
                     .is_err();
             // What is streamed is not printed again from `output`.
-            if lacks || crate::host_bin::forge_live_log() {
+            if lacks || live {
                 eprintln!("affected-checks: {manifest}: {reason}");
             }
             (1, output)
@@ -8118,8 +8238,10 @@ fn narrow_cargo_commands(
 /// other builder file is the builder's own, and its workspace legs test it.
 const CRATE_LEG_SOURCES: &[&str] = &[
     "builder/src/allocation_guard.rs",
+    "builder/src/affected/crate_view.rs",
     "builder/src/affected/no_std.rs",
     "builder/src/affected/source_reads.rs",
+    "builder/src/affected/step_keys.rs",
     "builder/src/affected.rs",
     "builder/src/check_loop.rs",
     "builder/src/crypto_build.rs",
@@ -8903,6 +9025,18 @@ impl CargoLeg {
         }
     }
 
+    /// Whether it runs in a view of its crate. A no-std check compiles, with
+    /// tools it shares with the others, only what the crate's test step
+    /// compiles in its view.
+    fn viewed(&self) -> bool {
+        self.name.is_some() && self.action != CargoAction::NoStd
+    }
+
+    /// Whether what it prints counts tests.
+    fn is_counted(&self) -> bool {
+        self.is_test() || self.action == CargoAction::Native
+    }
+
     fn db_test(&self) -> bool {
         self.is_test() && self.member_name() == Some("td-db-server") && !self.crypto()
     }
@@ -9646,6 +9780,7 @@ pub(crate) fn run_selected(root: &Path, args: &[String], defer_checks: bool) -> 
                         jobs: lent.jobs,
                         shared: shared.as_ref(),
                         ended: Some(&ended),
+                        compare: header.all,
                     };
                     // The targets' grant stays with this request, so its
                     // jobs go to the lanes still compiling.
@@ -9694,7 +9829,11 @@ pub(crate) fn run_selected(root: &Path, args: &[String], defer_checks: bool) -> 
             println!("affected-checks: check targets run after the preflights: {why}");
         }
     }
-    if let Some((_, code)) = run_preflights(admission, root, &sel, &changed, Beside::default()) {
+    let alone = Beside {
+        compare: header.all,
+        ..Default::default()
+    };
+    if let Some((_, code)) = run_preflights(admission, root, &sel, &changed, alone) {
         return RunOutcome::Complete(code as u8);
     }
 
@@ -14139,7 +14278,7 @@ mod tests {
                     &allocation::Alloc::new(allowance),
                     &tmp,
                     &legs,
-                    false,
+                    false.into(),
                     None,
                     None,
                     None
@@ -14148,13 +14287,14 @@ mod tests {
             );
         }
         assert_eq!(
-            run_cargo_groups_on(&unlimited, &tmp, &legs, false, None, None, None),
+            run_cargo_groups_on(&unlimited, &tmp, &legs, false.into(), None, None, None),
             0
         );
         let jobs = crate::host_bin::BuildJobs {
             count: "1",
             makeflags: None,
             libraries: None,
+            hidden: None,
         };
         let native =
             CargoLeg::member(&unlimited, "td-demo", CargoAction::Native, "true".into()).unwrap();
@@ -14165,6 +14305,7 @@ mod tests {
             jobs,
             &SharedTools::default(),
             &mut crate::native_tests::NativeTimes::default(),
+            false,
         );
         assert_eq!(code, 1);
     }
@@ -16699,7 +16840,11 @@ mod tests {
         "fn crate_cargo_command",
         "fn crate_test_command",
         "fn preflight_line",
+        "struct Mode",
+        "impl From<bool> for Mode",
         "fn run_cargo_groups_on",
+        "fn step_view",
+        "fn told",
         "fn red_lines",
         "fn canonical_preflight",
         "const PREFLIGHT_INDEX",
@@ -16762,6 +16907,7 @@ mod tests {
             "builder/src/verdict_journal.rs",
             "builder/src/affected/source_reads.rs",
             "builder/src/affected/step_keys.rs",
+            "builder/src/affected/crate_view.rs",
             "builder/src/forge_manifest.rs",
         ] {
             h.update(&std::fs::read(root.join(file)).unwrap());
@@ -16790,7 +16936,7 @@ mod tests {
         for dir in [
             ".cargo",
             "target/release",
-            "out",
+            "../out",
             "builder/src",
             "td-js/src",
             "td-dep/src",
@@ -16802,20 +16948,22 @@ mod tests {
             eprintln!("SKIP: missing git or host toolchain");
             return;
         }
-        fs::write(root.join(".gitignore"), "target/\nout/\n").unwrap();
+        fs::write(root.join(".gitignore"), "target/\n").unwrap();
         fs::write(root.join(".cargo/config.toml"), "").unwrap();
         fs::write(root.join("builder/src/x.rs"), "").unwrap();
         fs::write(root.join("td-dep/src/lib.rs"), "").unwrap();
-        // Each probe counts its runs in out/, which the tree ignores. A red one
-        // exits: what reads this output takes a failed test for one of ours.
+        // Each probe counts its runs beside the checkout. A red one exits:
+        // what reads this output takes a failed test for one of ours.
+        let out = tmp.join("out");
+        let out = out.display();
         let probe = |name: &str, extra: &str| {
             format!(
                 "{extra}\n#[test] fn probe() {{ use std::io::Write; \
                  std::fs::OpenOptions::new().create(true).append(true)\
-                 .open(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/../out/{name}\")).unwrap()\
+                 .open(\"{out}/{name}\").unwrap()\
                  .write_all(b\"r\\n\").unwrap(); \
-                 if std::path::Path::new(concat!(env!(\"CARGO_MANIFEST_DIR\"), \
-                 \"/../out/red-{name}\")).exists() {{ std::process::exit(101); }} }}\n"
+                 if std::path::Path::new(\"{out}/red-{name}\").exists() \
+                 {{ std::process::exit(101); }} }}\n"
             )
         };
         fs::write(root.join("td-js/src/lib.rs"), probe("js", "")).unwrap();
@@ -16856,7 +17004,7 @@ mod tests {
             "cargo test --frozen --manifest-path td-cpl/Cargo.toml".to_string(),
         ];
         let runs = |name: &str| {
-            fs::read_to_string(root.join("out").join(name))
+            fs::read_to_string(tmp.join("out").join(name))
                 .map(|t| t.lines().count())
                 .unwrap_or(0)
         };
@@ -16865,7 +17013,7 @@ mod tests {
                 &allocation::Alloc::UNLIMITED,
                 &root,
                 &fixture_legs(&cmds),
-                reuse,
+                reuse.into(),
                 Some(&shared),
                 None,
                 None,
@@ -16902,11 +17050,11 @@ mod tests {
         assert_eq!(run(), (4, 6), "other bytes run both");
         // A forced red is journaled under the engine-keyed digest too, so
         // the next run cannot take the earlier pass.
-        fs::write(root.join("out/red-js"), "").unwrap();
+        fs::write(tmp.join("out/red-js"), "").unwrap();
         let (code, js, _) = run_with(false);
         assert_ne!(code, 0);
         assert_eq!(js, 5);
-        fs::remove_file(root.join("out/red-js")).unwrap();
+        fs::remove_file(tmp.join("out/red-js")).unwrap();
         assert_eq!(run().0, 6, "the red outweighs the earlier pass");
         assert_eq!(run().0, 6);
         fs::write(root.join("td-dep/src/lib.rs"), "// edited\n").unwrap();
@@ -17033,6 +17181,14 @@ mod tests {
         assert_eq!(run_cargo_groups_with(&other, &cmds, true, Some(&shared)), 0);
         assert_eq!(counts(), (before.0 + 1, before.1 + 1));
 
+        // Only a crate the tree holds has a view to pass in.
+        std::fs::create_dir_all(repo.join("td-db-server/src")).unwrap();
+        std::fs::write(
+            repo.join("td-db-server/Cargo.toml"),
+            "[package]\nname = \"td-db-server\"\nversion = \"0.1.0\"\n[workspace]\n",
+        )
+        .unwrap();
+        std::fs::write(repo.join("td-db-server/src/lib.rs"), "").unwrap();
         let db = ["cargo test -h --manifest-path td-db-server/Cargo.toml >/dev/null".into()];
         assert_eq!(run_cargo_groups_with(&repo, &db, true, Some(&shared)), 0);
         let lock = shared.join(".td-db-server.lock");
@@ -17668,6 +17824,7 @@ mod tests {
         count: "1",
         makeflags: None,
         libraries: None,
+        hidden: None,
     };
 
     #[test]
@@ -17976,7 +18133,7 @@ mod tests {
             &allocation::Alloc::UNLIMITED,
             &dir,
             &fixture_legs(&cmds),
-            false,
+            false.into(),
             None,
             None,
             Some(CargoHost {
@@ -18058,7 +18215,7 @@ mod tests {
                     &allocation::Alloc::UNLIMITED,
                     &dir,
                     &fixture_legs(&cmds),
-                    false,
+                    false.into(),
                     None,
                     None,
                     Some(CargoHost {
@@ -18148,7 +18305,7 @@ mod tests {
                         &allocation::Alloc::UNLIMITED,
                         &dir,
                         &fixture_legs(&cmds),
-                        false,
+                        false.into(),
                         None,
                         None,
                         Some(CargoHost {
@@ -18202,7 +18359,7 @@ mod tests {
             &allocation::Alloc::UNLIMITED,
             &dir,
             &fixture_legs(&cmds),
-            false,
+            false.into(),
             None,
             None,
             Some(CargoHost {
@@ -18274,7 +18431,7 @@ mod tests {
                         &allocation::Alloc::UNLIMITED,
                         &dir,
                         &fixture_legs(&cmds),
-                        false,
+                        false.into(),
                         None,
                         None,
                         Some(CargoHost {
@@ -18325,7 +18482,7 @@ mod tests {
                     &allocation::Alloc::UNLIMITED,
                     &dir,
                     &fixture_legs(&cmds),
-                    false,
+                    false.into(),
                     None,
                     None,
                     Some(CargoHost {
@@ -18973,17 +19130,20 @@ mod tests {
             fs::create_dir(dir.join("tests")).unwrap();
             fs::write(
                 dir.join("tests/control_process.rs"),
-                r#"
-                mod native_compositor {
+                format!(
+                    r#"
+                mod native_compositor {{
                     #[test]
                     #[ignore]
-                    fn records_tool() {
+                    fn records_tool() {{
                         let tool = std::env::var("TD_TEST_COMPOSITOR").unwrap();
                         assert!(std::path::Path::new(&tool).is_file());
-                        std::fs::write("ran", tool).unwrap();
-                    }
-                }
+                        std::fs::write({:?}, tool).unwrap();
+                    }}
+                }}
             "#,
+                    dir.join("ran")
+                ),
             )
             .unwrap();
             cmds.push(
