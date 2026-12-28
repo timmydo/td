@@ -147,7 +147,10 @@ fn mounted_at(mounts: &Mounts, target: &Path) -> bool {
 
 /// Filesystems a mount already uses through any of their members, so a
 /// second mount of the td volume or of an attached disk is never made.
-fn in_use<'a>(found: &'a [Found], mounts: &'a Mounts) -> impl Iterator<Item = &'a Found> + 'a {
+pub(crate) fn in_use<'a>(
+    found: &'a [Found],
+    mounts: &'a Mounts,
+) -> impl Iterator<Item = &'a Found> + 'a {
     found.iter().filter(move |member| {
         mounts
             .iter()

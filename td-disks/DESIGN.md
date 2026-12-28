@@ -134,14 +134,30 @@ no consent and no name: the image fixes the filesystem's UUID, the
 directory and the numeric identity that owns it.
 
 - A disk with a Btrfs filesystem of that UUID is mounted at DIR with
-  `nodev,nosuid,noexec`, and its top directory becomes OWNER's, mode 0700.
+  `nodev,nosuid,noexec` as soon as it is there, and its top directory becomes
+  OWNER's, mode 0700. DIR must be a directory and no link, and a filesystem
+  that is mounted anywhere else is refused.
 - If there is none, but exactly one blank disk, that one is formatted and
   then mounted. Blank means at least 32 GiB, no partitions, and only zeros in
   the first and the last 128 MiB, where partition tables and filesystem
   headers are.
+- Nothing is formatted before the kernel's list of disks, with their numbers
+  and sizes, was the same for ten seconds. Disks come one after the other
+  while a machine starts, so the first blank one may not be the only one, and
+  the real one may come after it. Disks of one controller are seconds apart
+  at most. Only the first start waits for this. The list is compared again
+  after the disks were read, right before the format.
+- Nothing is formatted while a disk or a partition cannot be read or has a
+  damaged Btrfs header, since it may be the data disk. Disks on USB do not
+  count.
 - Otherwise the unit fails, after waiting up to a minute for the kernel to
-  show the disk. A disk with anything on it is never written, and several
-  blank ones are refused, since any of them could be meant.
+  show the disk, and ten seconds more if the list still changed. A disk with
+  anything on it is never written, and several blank ones are refused, since
+  any of them could be meant.
+
+A disk that needs longer than ten seconds after the others can still come
+after a blank one was formatted. It is not written then either: two disks now
+have the UUID, and the next start refuses both.
 
 A temporary disk that a provider attaches blank would be taken for the data
 disk if that is missing. Use a machine without one.

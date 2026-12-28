@@ -1635,7 +1635,7 @@ td-disks-model/src/media.rs	allocation-macro	3
 td-disks-model/src/media.rs	unchecked-growth-or-clone	1
 td-disks-model/src/table.rs	allocation-macro	8
 td-disks-model/src/table.rs	unchecked-growth-or-clone	6
-td-disks/src/data.rs	allocating-conversion	6
+td-disks/src/data.rs	allocating-conversion	9
 td-disks/src/data.rs	allocation-macro	3
 td-disks/src/data.rs	unchecked-growth-or-clone	1
 td-disks/src/main.rs	allocating-conversion	9

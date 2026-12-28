@@ -1,14 +1,15 @@
 //! The data disk of a server that keeps its state apart from the disk its
 //! image is on (DESIGN.md, "A server's data disk").
-use crate::probe;
+use crate::probe::{self, Found};
 use crate::runtime::{self, Places};
 use crate::setting::{Kind, Mode, Uuid};
 use crate::table::Row;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::{chown, FileExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{fchown, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+use td_disks_model::probe::{BTRFS_OFFSET, BTRFS_SUPER};
 
 /// How much of either end of a disk must be zero before it counts as blank.
 /// The start holds every partition table and filesystem header, and the
@@ -18,6 +19,12 @@ const ENDS: u64 = 128 << 20;
 const SMALLEST: u64 = 32 << 30;
 /// How long the kernel may take to show the disk.
 const WAIT: Duration = Duration::from_secs(60);
+/// How long the kernel's list of disks must stay the same before a blank one
+/// is formatted. Disks of one controller come within a second or two of each
+/// other, and those of a slow one within a few more.
+const STILL: Duration = Duration::from_secs(10);
+// x86-64 Linux O_DIRECTORY | O_NOFOLLOW.
+const DIRECTORY: i32 = 0o200000 | 0o400000;
 
 /// What one look at the disks came to.
 #[derive(Debug)]
@@ -25,8 +32,30 @@ enum Look {
     Mounted,
     /// The filesystem was made, and the kernel may not show it yet.
     Formatted,
+    /// The kernel's list changed a moment ago.
+    Changing,
     /// This may change by waiting.
     Not(&'static str),
+}
+
+/// What the kernel lists, and since when.
+#[derive(Default)]
+struct Listed {
+    disks: Vec<[String; 3]>,
+    since: Option<Instant>,
+}
+
+impl Listed {
+    /// Whether `disks` are the same as for [`STILL`] by now.
+    fn still(&mut self, disks: Vec<[String; 3]>, now: Instant) -> bool {
+        match self.since {
+            Some(since) if self.disks == disks => now.saturating_duration_since(since) >= STILL,
+            _ => {
+                (self.disks, self.since) = (disks, Some(now));
+                false
+            }
+        }
+    }
 }
 
 /// Look until the disk is mounted, for up to `patience`. One that comes late
@@ -39,25 +68,38 @@ fn wait(
     let mut until = Instant::now() + patience;
     let mut blank = true;
     loop {
-        let why = match look(blank)? {
+        let (why, end) = match look(blank)? {
             Look::Mounted => return Ok(()),
             Look::Formatted => {
                 blank = false;
                 until = Instant::now() + patience;
                 continue;
             }
-            Look::Not(why) => why,
+            // The last disk may have come late.
+            Look::Changing => ("no data disk, and the disks still change", until + STILL),
+            Look::Not(why) => (why, until),
         };
-        if Instant::now() >= until {
+        if Instant::now() >= end {
             return Err(why.into());
         }
         std::thread::sleep(Duration::from_secs(1));
     }
 }
 
-/// What finds the disks with nothing on them, by where the kernel lists them
-/// and their nodes. A test has no disks.
-type Blank<'a> = &'a dyn Fn(&Path, &Path) -> Result<Vec<PathBuf>, String>;
+/// The filesystems there are, and what could not be read.
+type Scanned = (Vec<Found>, Vec<String>);
+
+/// What reads the disks. A test has none.
+struct Reads<'a> {
+    /// By where the kernel lists disks and their nodes.
+    scan: &'a dyn Fn(&Path, &Path) -> Scanned,
+    /// Whether a disk has nothing on it, by its entry, node and name.
+    blank: &'a dyn Fn(&Path, &Path, &str) -> io::Result<bool>,
+}
+const READS: Reads<'_> = Reads {
+    scan: &probe::scan,
+    blank: &is_blank,
+};
 
 /// What the unit names: the filesystem, where it goes and whose it is.
 pub struct Data<'a> {
@@ -69,35 +111,62 @@ pub struct Data<'a> {
 impl Data<'_> {
     /// Mount the disk, and format it before if it is blank.
     pub fn mount(&self, places: &Places) -> Result<(), String> {
-        wait(WAIT, |blank| self.look(places, blank, &blank_disks))
+        let mut listed = Listed::default();
+        wait(WAIT, |may_format| {
+            let now = Instant::now();
+            self.look(places, may_format.then_some((&mut listed, now)), &READS)
+        })
     }
 
-    fn look(&self, places: &Places, may_format: bool, blank: Blank<'_>) -> Result<Look, String> {
+    /// `format` is given while a blank disk may be formatted.
+    fn look(
+        &self,
+        places: &Places,
+        format: Option<(&mut Listed, Instant)>,
+        reads: &Reads<'_>,
+    ) -> Result<Look, String> {
+        let not = |why| Ok(Look::Not(why));
         let mounts = crate::mounts(&places.mounts, Vec::new())?;
         if !mounts.iter().any(|(_, at)| Path::new(at) == self.at) {
-            let (found, notes) = probe::scan(&places.sys, &places.dev);
+            let (found, notes) = (reads.scan)(&places.sys, &places.dev);
             for note in notes {
                 let _ = writeln!(io::stderr(), "td-disks: {note}");
             }
             let (members, complete) = probe::members(&found, self.uuid, Kind::Btrfs);
-            if members.is_empty() && !may_format {
-                return Ok(Look::Not("the new filesystem is not there"));
-            }
             if members.is_empty() {
-                let blank = blank(&places.sys, &places.dev)?;
+                let Some((listed, now)) = format else {
+                    return not("the new filesystem is not there");
+                };
+                if !listed.still(list(&places.sys)?, now) {
+                    return Ok(Look::Changing);
+                }
+                let (blank, all) = blank_disks(places, reads)?;
+                if !all {
+                    // It may be the data disk.
+                    return not("no data disk, and one that cannot be read");
+                }
                 let [disk] = blank.as_slice() else {
-                    return Ok(Look::Not(if blank.is_empty() {
+                    return not(if blank.is_empty() {
                         "no data disk: it must be this server's or blank"
                     } else {
                         "more than one blank disk: attach only the data disk"
-                    }));
+                    });
                 };
+                // Reading them took a while.
+                if !listed.still(list(&places.sys)?, now) {
+                    return Ok(Look::Changing);
+                }
+                self.directory()?;
                 self.format(places, disk)?;
                 return Ok(Look::Formatted);
             }
             if !complete {
                 return Err("more than one disk says that it is the data disk".into());
             }
+            if runtime::in_use(&found, &mounts).any(|member| member.uuid == self.uuid) {
+                return Err("the data disk is already mounted elsewhere".into());
+            }
+            self.directory()?;
             let row = Row {
                 name: String::new(),
                 uuid: self.uuid,
@@ -108,9 +177,22 @@ impl Data<'_> {
             let args: Vec<&str> = args.iter().map(String::as_str).collect();
             runtime::run(&places.mount, &args)?;
         }
-        self.own()
-            .map_err(|e| format!("{}: {e}", self.at.display()))?;
+        let at = self.directory()?;
+        self.own(&at).map_err(|e| self.refused(&e))?;
         Ok(Look::Mounted)
+    }
+
+    fn refused(&self, why: &io::Error) -> String {
+        format!("{}: {why}", self.at.display())
+    }
+
+    /// The directory the disk goes to, which must be one and no link.
+    fn directory(&self) -> Result<File, String> {
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(DIRECTORY)
+            .open(self.at)
+            .map_err(|e| self.refused(&e))
     }
 
     fn format(&self, places: &Places, disk: &Path) -> Result<(), String> {
@@ -119,50 +201,73 @@ impl Data<'_> {
             "td-disks: {} is blank and becomes the data disk",
             disk.display()
         );
-        let uuid = self.uuid.to_string();
-        let args = ["--quiet", "--uuid", &uuid, "--label", "td-data"];
-        let disk = disk.to_string_lossy();
-        runtime::run(&places.mkfs, &[&args[..], &[&disk]].concat())
+        let (uuid, disk) = (self.uuid.to_string(), disk.to_string_lossy());
+        let args = ["--quiet", "--uuid", &uuid, "--label", "td-data", &disk];
+        runtime::run(&places.mkfs, &args)
     }
 
     /// The new filesystem's directory is root's.
-    fn own(&self) -> io::Result<()> {
-        let meta = fs::symlink_metadata(self.at)?;
+    fn own(&self, at: &File) -> io::Result<()> {
+        let meta = at.metadata()?;
         if meta.uid() != self.owner || meta.gid() != self.owner {
-            chown(self.at, Some(self.owner), Some(self.owner))?;
+            fchown(at, Some(self.owner), Some(self.owner))?;
         }
-        fs::set_permissions(self.at, fs::Permissions::from_mode(0o700))
+        at.set_permissions(fs::Permissions::from_mode(0o700))
     }
 }
 
-/// Every whole disk with nothing on it.
-fn blank_disks(sys: &Path, dev: &Path) -> Result<Vec<PathBuf>, String> {
-    let mut blank = Vec::new();
-    for name in probe::names(sys).map_err(|e| format!("{}: {e}", sys.display()))? {
+fn names(sys: &Path) -> Result<Vec<String>, String> {
+    probe::names(sys).map_err(|e| format!("{}: {e}", sys.display()))
+}
+
+/// The disks and partitions there are, each with its number and size.
+fn list(sys: &Path) -> Result<Vec<[String; 3]>, String> {
+    // What cannot be read is one that comes or goes.
+    let read = |path: PathBuf| fs::read_to_string(path).unwrap_or_default();
+    let listed = names(sys)?.into_iter().map(|name| {
         let entry = sys.join(&name);
-        let node = dev.join(&name);
-        if entry.join("partition").exists() {
-            continue;
-        }
-        let is = probe::open(&entry, &node, &name).and_then(|disk| match disk {
-            Some(disk) => is_blank(&disk),
-            None => Ok(false),
-        });
-        match is {
-            Ok(true) => blank.push(node),
+        [read(entry.join("dev")), read(entry.join("size")), name]
+    });
+    Ok(listed.collect())
+}
+
+/// Every disk with nothing on it, and whether all could be read.
+fn blank_disks(places: &Places, reads: &Reads<'_>) -> Result<(Vec<PathBuf>, bool), String> {
+    let (mut found, mut all) = (Vec::new(), true);
+    for name in names(&places.sys)? {
+        let node = places.dev.join(&name);
+        match (reads.blank)(&places.sys.join(&name), &node, &name) {
+            Ok(true) => found.push(node),
             Ok(false) => {}
-            // A disk that cannot be read is not blank.
             Err(e) => {
+                all = false;
                 let _ = writeln!(io::stderr(), "td-disks: {name}: {e}");
             }
         }
     }
-    Ok(blank)
+    Ok((found, all))
 }
 
-fn is_blank(disk: &File) -> io::Result<bool> {
+/// Whether the disk has nothing on it. One on USB is no data disk, and one
+/// without a size has no medium.
+fn is_blank(entry: &Path, node: &Path, name: &str) -> io::Result<bool> {
+    if probe::on_usb(entry)? {
+        return Ok(false);
+    }
+    let Some(disk) = probe::open(entry, node, name)? else {
+        return Ok(false);
+    };
+    Ok(is_empty(&disk)? && !entry.join("partition").exists())
+}
+
+/// Whether both ends are zero. A header that is damaged or cannot be read is
+/// an error, however small the disk.
+fn is_empty(disk: &File) -> io::Result<bool> {
     let size = io::Seek::seek(&mut &*disk, io::SeekFrom::End(0))?;
-    if size < SMALLEST {
+    if size >= BTRFS_OFFSET + BTRFS_SUPER as u64 {
+        disk.read_exact_at(&mut [0; BTRFS_SUPER], BTRFS_OFFSET)?;
+    }
+    if probe::identify(disk)?.is_some() || size < SMALLEST {
         return Ok(false);
     }
     let mut part = vec![0; 1 << 20];
@@ -200,52 +305,228 @@ mod tests {
         let looks = vec![Look::Not("no data disk"), Look::Mounted];
         let refused = (Err("no data disk".to_owned()), vec![true]);
         assert_eq!(run(Duration::ZERO, looks), refused);
+        // One that came a moment ago gets its time.
+        let looks = vec![Look::Changing, Look::Mounted];
+        assert_eq!(run(Duration::ZERO, looks), (Ok(()), vec![true, true]));
         // However long it waits, it never formats again.
-        let looks = [Look::Formatted, Look::Not("gone"), Look::Not("gone")];
+        let gone = || Look::Not("gone");
+        let looks = [Look::Formatted, gone(), gone()];
         let looks = looks.into_iter().chain([Look::Mounted]).collect();
         let done = (Ok(()), vec![true, false, false, false]);
         assert_eq!(run(Duration::from_secs(60), looks), done);
     }
 
+    const UUID: Uuid = Uuid([7; 16]);
+
+    /// A machine whose kernel lists the disks that a test adds.
+    struct Machine {
+        dir: td_fs::TempDir,
+        places: Places,
+        at: PathBuf,
+        listed: Listed,
+        start: Instant,
+    }
+
+    impl Machine {
+        fn new(disks: &[&str]) -> Self {
+            let dir = td_fs::TempDir::new("td-disks-look").unwrap();
+            let places = Places {
+                sys: dir.path().join("sys/class/block"),
+                dev: dir.path().join("dev"),
+                mounts: dir.path().join("mounts"),
+                mkfs: dir.path().join("mkfs"),
+                mount: dir.path().join("mount"),
+                ..Places::system()
+            };
+            fs::write(&places.mounts, "").unwrap();
+            for part in [&places.sys, &places.dev] {
+                fs::create_dir_all(part).unwrap();
+            }
+            let at = dir.path().join("at");
+            fs::create_dir(&at).unwrap();
+            let machine = Self {
+                dir,
+                places,
+                at,
+                listed: Listed::default(),
+                start: Instant::now(),
+            };
+            disks.iter().for_each(|disk| machine.add(disk));
+            machine
+        }
+
+        fn add(&self, disk: &str) {
+            let entry = self.places.sys.join(disk);
+            fs::create_dir_all(entry.join("holders")).unwrap();
+            fs::write(entry.join("dev"), "8:16\n").unwrap();
+            fs::write(entry.join("size"), "134217728\n").unwrap();
+        }
+
+        /// What the look `seconds` after the start comes to. No program is
+        /// there, so an attempt to run one is an error that names it.
+        fn look(&mut self, seconds: u64, reads: &Reads<'_>) -> Result<String, String> {
+            let data = Data {
+                uuid: UUID,
+                at: &self.at,
+                owner: 0,
+            };
+            let now = self.start + Duration::from_secs(seconds);
+            let look = data.look(&self.places, Some((&mut self.listed, now)), reads)?;
+            Ok(match look {
+                Look::Not(why) => why.to_owned(),
+                other => format!("{other:?}"),
+            })
+        }
+
+        fn has(&self, disk: &str) -> Vec<Found> {
+            vec![Found {
+                device: self.places.dev.join(disk),
+                uuid: UUID,
+                kind: Kind::Btrfs,
+                member: Some((1, 1)),
+            }]
+        }
+    }
+
+    fn nothing(_: &Path, _: &Path) -> Scanned {
+        (Vec::new(), Vec::new())
+    }
+    const BLANK: Reads<'_> = Reads {
+        scan: &nothing,
+        blank: &|_, _, _| Ok(true),
+    };
+
+    fn tried(result: Result<String, String>, program: &str) {
+        let error = result.unwrap_err();
+        assert!(error.contains(&format!("/{program}: ")), "{error}");
+    }
+
+    #[test]
+    fn a_blank_disk_is_formatted_once_no_other_came_for_a_while() {
+        let mut one = Machine::new(&["sdb"]);
+        assert_eq!(one.look(0, &BLANK).unwrap(), "Changing");
+        assert_eq!(one.look(9, &BLANK).unwrap(), "Changing");
+        tried(one.look(10, &BLANK), "mkfs");
+
+        // A second one comes late, or another size does.
+        let mut two = Machine::new(&["sdb"]);
+        assert_eq!(two.look(0, &BLANK).unwrap(), "Changing");
+        two.add("sdc");
+        assert_eq!(two.look(10, &BLANK).unwrap(), "Changing");
+        fs::write(two.places.sys.join("sdc/size"), "0\n").unwrap();
+        assert_eq!(two.look(15, &BLANK).unwrap(), "Changing");
+        assert_eq!(two.look(24, &BLANK).unwrap(), "Changing");
+        let more = "more than one blank disk: attach only the data disk";
+        assert_eq!(two.look(25, &BLANK).unwrap(), more);
+
+        // One comes while the first is read.
+        let mut late = Machine::new(&["sdb"]);
+        assert_eq!(late.look(0, &BLANK).unwrap(), "Changing");
+        let sys = late.places.sys.clone();
+        let reads = Reads {
+            blank: &|_, _, _| fs::create_dir_all(sys.join("sdc")).map(|()| true),
+            ..BLANK
+        };
+        assert_eq!(late.look(10, &reads).unwrap(), "Changing");
+    }
+
+    #[test]
+    fn the_data_disk_is_mounted_however_late_it_comes() {
+        let mut machine = Machine::new(&["sdb"]);
+        assert_eq!(machine.look(0, &BLANK).unwrap(), "Changing");
+        machine.add("sdc");
+        let found = || machine.has("sdc");
+        let (dev, sdc) = (machine.places.dev.clone(), found());
+        let scan = |_: &Path, at: &Path| {
+            assert_eq!(at, dev);
+            let [disk] = sdc.as_slice() else {
+                return nothing(at, at);
+            };
+            let disk = Found {
+                device: disk.device.clone(),
+                ..*disk
+            };
+            (vec![disk], Vec::new())
+        };
+        let reads = Reads {
+            scan: &scan,
+            ..BLANK
+        };
+        tried(machine.look(10, &reads), "mount");
+
+        // It never goes to two places, nor to one that is no directory.
+        let source = dev.join("sdc").display().to_string();
+        fs::write(
+            &machine.places.mounts,
+            format!("{source} /srv btrfs rw 0 0\n"),
+        )
+        .unwrap();
+        let elsewhere = "the data disk is already mounted elsewhere";
+        assert_eq!(machine.look(11, &reads).unwrap_err(), elsewhere);
+        let link = machine.dir.path().join("link");
+        std::os::unix::fs::symlink(&machine.at, &link).unwrap();
+        for mounts in [
+            String::new(),
+            format!("{source} {} btrfs rw 0 0\n", link.display()),
+        ] {
+            fs::write(&machine.places.mounts, mounts).unwrap();
+            machine.at = link.clone();
+            let error = machine.look(12, &reads).unwrap_err();
+            assert!(
+                error.starts_with(&format!("{}: ", link.display())),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn nothing_is_formatted_while_a_disk_cannot_be_read() {
+        let mut machine = Machine::new(&["sdb", "sdc"]);
+        let mut read = |seconds, bad: bool| {
+            let blank = |_: &Path, _: &Path, name: &str| match name {
+                "sdb" => Ok(true),
+                _ if bad => Err(io::Error::other("no answer")),
+                _ => Ok(false),
+            };
+            let reads = Reads {
+                blank: &blank,
+                ..BLANK
+            };
+            machine.look(seconds, &reads)
+        };
+        assert_eq!(read(0, true).unwrap(), "Changing");
+        let why = "no data disk, and one that cannot be read";
+        assert_eq!(read(10, true).unwrap(), why);
+        assert_eq!(read(60, true).unwrap(), why);
+        tried(read(61, false), "mkfs");
+
+        // The real reader, at a disk whose node is not its own.
+        let mut machine = Machine::new(&["sdb"]);
+        fs::write(machine.places.dev.join("sdb"), "").unwrap();
+        let reads = Reads {
+            scan: &nothing,
+            ..READS
+        };
+        assert_eq!(machine.look(0, &reads).unwrap(), "Changing");
+        assert_eq!(machine.look(10, &reads).unwrap(), why);
+    }
+
     /// Real looks, at a machine without any disk and at one with a blank one.
     #[test]
     fn a_disk_that_does_not_come_after_formatting_is_not_formatted_again() {
-        let dir = td_fs::TempDir::new("td-disks-look").unwrap();
-        let places = Places {
-            sys: dir.path().join("sys/class/block"),
-            dev: dir.path().join("dev"),
-            mounts: dir.path().join("mounts"),
-            mkfs: dir.path().join("mkfs"),
-            ..Places::system()
-        };
-        fs::write(&places.mounts, "").unwrap();
-        for part in ["sys/class/block", "dev"] {
-            fs::create_dir_all(dir.path().join(part)).unwrap();
-        }
+        let mut machine = Machine::new(&[]);
+        assert_eq!(machine.look(0, &READS).unwrap(), "Changing");
+        let why = "no data disk: it must be this server's or blank";
+        assert_eq!(machine.look(10, &READS).unwrap(), why);
+        machine.add("sdb");
         let data = Data {
-            uuid: Uuid([7; 16]),
-            at: &dir.path().join("at"),
+            uuid: UUID,
+            at: &machine.at,
             owner: 0,
         };
-        for (may, expected) in [
-            (true, "no data disk: it must be this server's or blank"),
-            (false, "the new filesystem is not there"),
-        ] {
-            let look = data.look(&places, may, &blank_disks).unwrap();
-            assert!(
-                matches!(look, Look::Not(why) if why == expected),
-                "{look:?}"
-            );
-        }
-        // A second blank disk that comes after the first was formatted.
-        let blank = |_: &Path, _: &Path| Ok(vec![dir.path().join("dev/sdb")]);
-        let tried = data.look(&places, true, &blank).unwrap_err();
-        assert!(tried.contains("/mkfs"), "{tried}");
-        let look = data.look(&places, false, &blank).unwrap();
-        assert!(
-            matches!(look, Look::Not("the new filesystem is not there")),
-            "{look:?}"
-        );
+        let look = data.look(&machine.places, None, &BLANK).unwrap();
+        let why = "the new filesystem is not there";
+        assert!(matches!(look, Look::Not(said) if said == why), "{look:?}");
     }
 
     #[test]
@@ -255,14 +536,17 @@ mod tests {
         let disk = File::create_new(&path).unwrap();
         let open = || File::open(&path).unwrap();
         disk.set_len(SMALLEST - 1).unwrap();
-        assert!(!is_blank(&open()).unwrap(), "too small");
+        assert!(!is_empty(&open()).unwrap(), "too small");
         disk.set_len(SMALLEST).unwrap();
-        assert!(is_blank(&open()).unwrap());
+        assert!(is_empty(&open()).unwrap());
         for at in [0, 510, 65_600, 64 << 20, SMALLEST - 512, SMALLEST - 1] {
             disk.write_all_at(&[1], at).unwrap();
-            assert!(!is_blank(&open()).unwrap(), "{at}");
+            assert!(!is_empty(&open()).unwrap(), "{at}");
             disk.write_all_at(&[0], at).unwrap();
         }
-        assert!(is_blank(&open()).unwrap());
+        assert!(is_empty(&open()).unwrap());
+        // A header that is damaged is one that cannot be read.
+        disk.write_all_at(b"_BHRfS_M", 65_600).unwrap();
+        assert!(is_empty(&open()).is_err());
     }
 }
