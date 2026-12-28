@@ -633,6 +633,9 @@ fn the_running_loop_tries_a_note_again() {
     }
     fs::remove_dir(&lower).unwrap();
     assert!(becomes(|| lower.is_file()));
+    // Such a note goes after a month, and the PR may still wait.
+    fs::remove_file(&lower).unwrap();
+    assert!(becomes(|| lower.is_file()));
     drop(live);
 
     pile.start(TOP, &pile.base);

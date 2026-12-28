@@ -640,6 +640,7 @@ fn no_full_check_starts_while_the_line_waits_for_a_short_one() {
             let file = topic.replace(GRANT, "c/") + ".rs";
             push_on(&f, &base, topic, &file, "new\n");
         }
+        push_on(&f, &base, D, "unsafe/d.md", "new\n");
         f.run(PREPARE);
         stand(&f, &plan(&f, A));
         opinion::review_on(&f, A, "approve", "");
@@ -667,6 +668,14 @@ fn no_full_check_starts_while_the_line_waits_for_a_short_one() {
             continue;
         }
         assert_eq!(full.job(4), None, "{file}");
+        // A small one goes on, with one that is not approved.
+        let small = first.is_none().then(|| {
+            let mut small = Peer::new(&f, "z", 8);
+            let job = small.job(30).unwrap();
+            assert!(job.contains(D), "{job}");
+            small
+        });
+        assert!(scope != "split" || small.is_some());
         pass(&job);
         assert_eq!(full.job(4), None, "{file}");
         assert!(f.run(LAND).contains(A), "{file}");

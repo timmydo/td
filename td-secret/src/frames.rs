@@ -77,9 +77,10 @@ impl Wire {
     fn frame_remaining(&mut self, deadline: Instant) -> Result<Duration, String> {
         // One look for both, since the two are often the same moment.
         let now = (self.clock)();
-        let result = left(self.bound(), now)
-            .ok_or(EXPIRED)
-            .and_then(|_| left(deadline, now).ok_or("private operation frame timed out"));
+        let result = left(self.bound(), now).ok_or(EXPIRED).and_then(|bound| {
+            let frame = left(deadline, now).ok_or("private operation frame timed out")?;
+            Ok(frame.min(bound))
+        });
         self.expired |= result.is_err();
         result.map_err(Into::into)
     }
@@ -378,7 +379,7 @@ mod tests {
 
     fn pair() -> (Wire, Wire) {
         let (one, two) = UnixStream::pair().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + FRAME_TIME;
         (
             Wire::new(one, deadline).unwrap(),
             Wire::new(two, deadline).unwrap(),
@@ -441,6 +442,10 @@ mod tests {
             assert_eq!(child.frame_remaining(frame).unwrap_err(), words);
             assert!(all_looked());
         }
+        // Whatever a caller gives a frame, it ends with the rest.
+        looks(&mut child, end, &[1]);
+        let late = child.frame_remaining(end + FRAME_TIME);
+        assert_eq!(late.unwrap(), Duration::from_millis(1));
     }
 
     /// The socket's own timeout may return a little before the limit.

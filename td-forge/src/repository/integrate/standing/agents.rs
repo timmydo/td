@@ -119,6 +119,7 @@ struct Judgment {
     main: Id,
     /// What it changes that is the owner's, once that was looked at.
     changed: Option<Option<(Asks, Vec<u8>)>>,
+    past: Past,
     /// Whether the latest pass found that the policy approves it.
     free: bool,
     /// What the owner said was looked at while the policy's approval stood.
@@ -126,6 +127,45 @@ struct Judgment {
     heard: bool,
     /// What its note says, once this process wrote or removed that.
     noted: Option<Option<Asks>>,
+}
+
+/// What a pass found in the branch's pushes and need not look for again while
+/// its newest push stays: nobody can hold an earlier one or let it go, and
+/// what the owner decided stays decided. An approval is given, and what it
+/// approves lands, on a look at them all.
+#[derive(Default)]
+struct Past {
+    /// Whether the owner holds an earlier push.
+    held: Option<bool>,
+    /// The owner decided on a push.
+    decided: bool,
+}
+
+impl Past {
+    /// Whether a push is held, by a walk of the earlier ones and a look at
+    /// the newest.
+    fn held<D>(
+        &mut self,
+        db: &mut D,
+        earlier: impl FnOnce(&mut D) -> Result<bool, Failure>,
+        newest: impl FnOnce(&mut D) -> Result<bool, Failure>,
+    ) -> Result<bool, Failure> {
+        let earlier = match self.held {
+            Some(held) => held,
+            None => {
+                let held = earlier(db)?;
+                self.held = Some(held);
+                held
+            }
+        };
+        Ok(earlier || newest(db)?)
+    }
+
+    /// Whether the owner decided on a push, by a walk of them all.
+    fn decided(&mut self, walk: impl FnOnce() -> Result<bool, Failure>) -> Result<bool, Failure> {
+        self.decided = self.decided || walk()?;
+        Ok(self.decided)
+    }
 }
 
 impl Judged {
@@ -148,7 +188,8 @@ impl Judged {
             ticket,
             listed: known.listed,
         };
-        Ok(look(admission, db, &known.main, push, known.asks(), true)?.is_none())
+        let past = &mut Past::default();
+        Ok(look(admission, db, &known.main, push, known.asks(), past, true)?.is_none())
     }
 
     fn entry(
@@ -167,6 +208,7 @@ impl Judged {
                 rules: rules.id,
                 main: rules.main,
                 changed: None,
+                past: Past::default(),
                 free: false,
                 heard: false,
                 noted: None,
@@ -458,14 +500,16 @@ fn sift(
 
 /// What keeps a candidate with the owner, all as one snapshot has it. What it
 /// changes never changes, so `changed` is what was found of that; the rest
-/// can come about at any time. What the owner said counts if `hear`. Stale
-/// where main or the branch's candidate is not the one judged any more.
+/// can come about at any time, but for what `past` has. What the owner said
+/// counts if `hear`. Stale where main or the branch's candidate is not the one
+/// judged any more.
 fn look(
     admission: &impl Reservations,
     db: &mut Db<'_>,
     main: &Id,
     case: Push<'_>,
     changed: Option<Asks>,
+    past: &mut Past,
     hear: bool,
 ) -> Result<Option<Asks>, Failure> {
     let (format, _) = current(db)?;
@@ -476,8 +520,14 @@ fn look(
     if !pushed(admission, db, case)? {
         return Ok(Some(Asks::Pusher));
     }
+    let earlier = |db: &mut Db<'_>| {
+        any_push(db, case, |db, push| {
+            Ok(push < case.revision && opinion::remarks::held(db, push)?)
+        })
+    };
     // Without a push after it, the owner can still lift it.
-    if any_push(db, case, opinion::remarks::held)? {
+    let newest = |db: &mut Db<'_>| opinion::remarks::held(db, case.revision);
+    if past.held(db, earlier, newest)? {
         return Ok(Some(Asks::Fix));
     }
     if !case.listed {
@@ -489,7 +539,7 @@ fn look(
     if changed.is_some() {
         return Ok(changed);
     }
-    let spoken = hear && any_push(db, case, decided)?;
+    let spoken = hear && past.decided(|| any_push(db, case, decided))?;
     Ok(spoken.then_some(Asks::Owner))
 }
 
@@ -648,21 +698,24 @@ fn one(
 ) -> Result<(), Failure> {
     let known = judged.entry(admission, case, rules)?;
     let heard = case.given.is_some() && known.heard;
-    let look = |found, hear| {
+    let look = |found, past: &mut Past, hear| {
         connect(|db| {
             Objects::open(path, &db.ready.store_id, false)?;
-            db.snapshot(|db| look(admission, db, &rules.main, case.judged(), found, hear))
+            db.snapshot(|db| look(admission, db, &rules.main, case.judged(), found, past, hear))
         })
     };
-    let mut asks = look(known.asks(), !heard && known.changed.is_some())?;
+    let hear = !heard && known.changed.is_some();
+    let mut asks = look(known.asks(), &mut known.past, hear)?;
     if asks.is_none() && known.changed.is_none() {
         known.changed = Some(changed(admission, path, rules, case)?);
         // That can take long, and nothing is approved on an old look.
-        asks = look(known.asks(), !heard)?;
+        asks = look(known.asks(), &mut known.past, !heard)?;
     }
     known.heard = case.given.is_some() && asks.is_none();
     if let Some(asks) = asks {
-        if known.noted != Some(Some(asks)) {
+        // One of an earlier month goes when another is written.
+        let there = || notes::ASKS.has(&directory(path)?, &case.ticket);
+        if known.noted != Some(Some(asks)) || !there().unwrap_or(false) {
             let kept = known.changed.iter().flatten().next();
             let kept = kept.filter(|_| asks == Asks::Kept);
             let kept = kept.map_or(&b""[..], |(_, kept)| kept);
@@ -692,6 +745,7 @@ fn one(
         &rules.main,
         case.judged(),
         None,
+        &mut Past::default(),
         true,
     )? {
         None => Ok(()),
@@ -764,6 +818,36 @@ mod tests {
         ] {
             assert_eq!(read(bad), None, "{bad:?}");
         }
+    }
+
+    /// Only what can still change is looked for again.
+    #[test]
+    fn the_past_of_a_push_is_walked_once() {
+        let never = |_: &mut u32| -> Result<bool, Failure> { Err(invalid().into()) };
+        let is = |found: Result<bool, Failure>| found.ok().unwrap();
+        for earlier in [false, true] {
+            let (mut past, mut walks) = (Past::default(), 0);
+            let walk = |walks: &mut u32| {
+                *walks += 1;
+                Ok(earlier)
+            };
+            assert_eq!(is(past.held(&mut walks, walk, |_| Ok(false))), earlier);
+            assert_eq!(walks, 1);
+            // The newest can be held and let go at any time.
+            for newest in [true, false] {
+                let held = past.held(&mut walks, never, |_| Ok(newest));
+                assert_eq!(is(held), earlier || newest);
+            }
+        }
+        let mut past = Past::default();
+        assert!(!is(past.decided(|| Ok(false))));
+        assert!(past.decided(|| Err(invalid().into())).is_err());
+        assert!(is(past.decided(|| Ok(true))));
+        assert!(is(past.decided(|| never(&mut 0))));
+        // A failed walk is no answer.
+        let mut past = Past::default();
+        let failed = past.held(&mut 0, |_| Err(invalid().into()), |_| Ok(false));
+        assert!(failed.is_err() && past.held.is_none());
     }
 
     #[test]

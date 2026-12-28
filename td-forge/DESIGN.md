@@ -3437,7 +3437,10 @@ gives no agent a right of the owner's; what an agent pushes to a free path
 lands without the owner having seen it.
 
 Every pass judges anew who pushed and whose commits there are, and every
-candidate once for what it changes. Where one of the reasons now holds, the
+candidate once for what it changes. While a push is the branch's newest it
+looks once for a hold on an earlier one, and no more for a decision of the
+owner once it found one. Before an approval is given and before a landing it
+looks at all of them. Where one of the reasons now holds, the
 pass ends the policy's approval, before anything lands. It lands a branch
 with such an approval only after the same process has judged this very
 candidate. So a push into a kept path waits for the owner though the branch
@@ -3464,7 +3467,8 @@ valid file judges or ends each of them before it lands its branch.
 The forge keeps what it judged in memory only. For the pages it leaves the
 reason and the kept paths in a note beside the repository, which decides
 nothing: without one, or with a damaged one, they say less, and the PR still
-waits. The note goes once the policy approves the PR. The pages say
+waits. The next pass writes one again that is gone. The note goes once the
+policy approves the PR. The pages say
 "Approved by the policy", or "Waits for your approval" with the reason;
 `checks`, `approvals` and `landing-log` do the same.
 
