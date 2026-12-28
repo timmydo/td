@@ -65,7 +65,7 @@ pub fn recipe() -> Recipe {
         .and_then(|permissions| permissions.with_session_bus(LINKS_NAMES, BusAccess::Own))
         .and_then(|permissions| permissions.with_memory_high(1504 * 1024 * 1024))
         .and_then(|permissions| permissions.with_memory_max(1632 * 1024 * 1024))
-        .and_then(|permissions| permissions.with_pids_max(53))
+        .and_then(|permissions| permissions.with_pids_max(54))
         .and_then(|permissions| permissions.with_cpu_max(100_000, 100_000))
     else {
         return invalid_recipe("permissions");
@@ -182,7 +182,7 @@ mod tests {
         assert_eq!(permissions.session_bus().count(), 1);
         assert_eq!(
             permissions.to_keyfile(),
-            "format=2\n\n[Context]\nsockets=wayland;fetch\ndevices=dri\n\n[Session Bus Policy]\norg.td.web.*=own\n\n[Resources]\nmemory-high=1577058304\nmemory-max=1711276032\npids-max=53\ncpu-max=100000 100000\n"
+            "format=2\n\n[Context]\nsockets=wayland;fetch\ndevices=dri\n\n[Session Bus Policy]\norg.td.web.*=own\n\n[Resources]\nmemory-high=1577058304\nmemory-max=1711276032\npids-max=54\ncpu-max=100000 100000\n"
         );
         let steps = recipe.steps.as_ref().expect("steps");
         for (file, dest) in [

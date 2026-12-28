@@ -35,6 +35,9 @@ mod forgotten;
 mod forms;
 mod history;
 mod left_out;
+// The one grammar of a td-mux:// link, td-mux's.
+#[path = "../../td-mux-core/src/link.rs"]
+mod link;
 mod links;
 #[cfg(test)]
 mod made;
@@ -79,10 +82,25 @@ mod pictures;
 // The portal intake an application's intake runs over (`links.rs`).
 #[path = "../../td-busd/src/portal_intake.rs"]
 mod portal_intake;
+// The portal's OpenURI, which takes a link to a session (`session_link.rs`).
+#[path = "../../td-busd/src/portal_open.rs"]
+// Its own tests, compiled here too, keep their unwraps and panics.
+#[cfg_attr(
+    test,
+    allow(
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::panic,
+        clippy::unwrap_used
+    )
+)]
+#[allow(dead_code, reason = "td-web hands over links, not files")]
+mod portal_open;
 mod profile;
 mod reader;
 mod realms;
 mod save;
+mod session_link;
 mod shown;
 mod sites;
 mod submit;

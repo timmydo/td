@@ -14,7 +14,8 @@ use crate::types::Recipe;
 /// encoder, td-woff for a page's own fonts' containers, td-civil for
 /// cookies' expiry dates, td-kv for its profile, td-adblock for the
 /// filter lists it blocks requests by, td-fs for bounded socket connects
-/// and test scratch, and td-test-compositor its native cases
+/// and test scratch, td-mux-core for the one grammar of a session's link,
+/// and td-test-compositor its native cases
 /// drive the compositor with, the
 /// `td-web-source` seed pinned by the compiled local-source roster, and the
 /// crate's committed lock naming itself and those crates.
@@ -47,6 +48,7 @@ pub fn recipe() -> Recipe {
             "td-kv-format",
             "td-layout",
             "td-math",
+            "td-mux-core",
             "td-nfc",
             "td-page",
             "td-picture",

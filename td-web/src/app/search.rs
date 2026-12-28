@@ -96,6 +96,13 @@ impl App {
 
     pub(super) fn submit_address(&mut self) {
         self.let_suggestions_go();
+        if let Some(named) = self.named_session(self.address.text()) {
+            if self.open_session(named) {
+                self.show_address();
+                self.focus = Focus::Page;
+            }
+            return;
+        }
         let text = self.address.text();
         let reference = if let Some(term) = query(text) {
             let Some(base) = self.provider.endpoint() else {

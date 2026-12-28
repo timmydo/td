@@ -3,11 +3,12 @@
 //! portal's answer awaited (applications/portals.md, the `.OpenURI` row).
 //! The portal, not the caller, decides what opens it and by whom.
 //!
-//! td-open, a jailed application's link and file opener, and td-infra, the
-//! host operator program that hands its Google sign-in page to the
-//! desktop's Firefox, compile this file by `#[path]` beside td-busd's
-//! `bus_client`, `message`, `name` and `wire`; td-busd does not. Std only,
-//! and no raw surface of its own: a file's descriptor is attached by the
+//! td-open, a jailed application's link and file opener, td-web, for a link
+//! to a terminal session, and td-infra, the host operator program that hands
+//! its Google sign-in page to the desktop's Firefox, compile this file by
+//! `#[path]` beside td-busd's `bus_client`, `message`, `name` and `wire`;
+//! td-busd does not. Std only, and no raw surface of its own: a file's
+//! descriptor is attached by the
 //! caller's `send`, so the descriptor module stays with the one caller
 //! that passes one. Frames are read into the caller's buffer, and a
 //! failure is fixed text or the remote error copied into the caller's
@@ -74,8 +75,12 @@ pub struct Request<'a> {
     pub handler: Option<&'a str>,
     /// When the whole exchange, connect included, is given up.
     pub deadline: Instant,
-    /// The thread name the bounded connect passes through.
-    pub connect_thread: &'a str,
+    /// The name of the thread the bounded connect passes through, which one
+    /// that times out leaves behind (`bus_client::connect_by`). None connects
+    /// on the caller's own thread, for a caller that can wait past the
+    /// deadline: a bus that does not accept holds it, and a connect that
+    /// comes late asks nothing.
+    pub connect_thread: Option<&'a str>,
 }
 
 /// Why a request did not open.
@@ -105,14 +110,17 @@ pub fn open(
         .deadline
         .checked_duration_since(Instant::now())
         .unwrap_or_default();
-    let stream =
-        bus_client::connect_within(request.bus, left, request.connect_thread).map_err(|error| {
-            if error.kind() == ErrorKind::TimedOut {
-                Failure::Local("the session bus did not answer in time")
-            } else {
-                Failure::Local("cannot reach the session bus")
-            }
-        })?;
+    let connected = match request.connect_thread {
+        Some(thread) => bus_client::connect_within(request.bus, left, thread),
+        None => UnixStream::connect(request.bus),
+    };
+    let stream = connected.map_err(|error| {
+        if error.kind() == ErrorKind::TimedOut {
+            Failure::Local("the session bus did not answer in time")
+        } else {
+            Failure::Local("cannot reach the session bus")
+        }
+    })?;
     let mut client = Client {
         stream,
         deadline: request.deadline,

@@ -97,7 +97,7 @@ pub(super) fn open(bus: &Path, url: &str, operator: &mut impl Write) -> Result<(
         token: TOKEN,
         handler: Some("firefox"),
         deadline: Instant::now().checked_add(DEADLINE).ok_or(REFUSED)?,
-        connect_thread: "td-infra-portal",
+        connect_thread: Some("td-infra-portal"),
     };
     let mut frame = [0u8; portal_open::MAX_FRAME];
     portal_open::open(&request, Target::Link(url), &mut frame, &mut [0u8; 256]).map_err(|failure| {

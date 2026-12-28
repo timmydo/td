@@ -50,6 +50,7 @@ use crate::pick::{self, Picked, Picker};
 use crate::pictures::{self, Pictures};
 use crate::profile::{self, Forgetting, Profile, Unkept};
 use crate::save;
+use crate::session_link::{Desktop, Opener};
 use crate::shown;
 use crate::subresource::{self, Slots};
 use crate::suggest;
@@ -82,6 +83,7 @@ mod script;
 mod script_sites;
 mod search;
 mod session;
+mod session_link;
 mod tab_tools;
 mod zoom;
 
@@ -1248,6 +1250,10 @@ pub struct App {
     picker: &'static dyn Picker,
     /// Chooser threads alive, a choice let go among them until it ends.
     choosers: BudgetShared<AtomicUsize>,
+    /// Who asks the person about a session's link (`session_link.rs`), and the
+    /// answer to come while one is asked about.
+    opener: &'static dyn Opener,
+    session: Option<session_link::Asked>,
     /// Links the portal hands td-web (`links.rs`), when it takes them.
     links: Option<Receiver<String>>,
     /// A press the seam delivered and has not released: its moves are
@@ -1706,12 +1712,19 @@ impl App {
             control: None,
             links: None,
             picker: &pick::NONE,
+            opener: &crate::session_link::NONE,
+            session: None,
             choosers,
             driven_press: false,
         })
     }
 
+    /// What the control seam's `open` does. Another program sends it, so a
+    /// session's link is refused (`session_link.rs`).
     pub fn open(&mut self, address: &str) {
+        if crate::session_link::named(address).is_some() {
+            return self.refuse_driven_session();
+        }
         self.go(address);
     }
 
@@ -1859,6 +1872,11 @@ impl App {
     /// `go`, the address chosen by `by`.
     fn go_by(&mut self, typed: &str, by: Chooser) {
         self.menu = None;
+        let session = (by == Chooser::Person).then(|| self.named_session(typed));
+        if let Some(named) = session.flatten() {
+            self.open_session(named);
+            return;
+        }
         match td_url::address(typed) {
             Ok(reference) => self.follow(reference, by),
             Err(why) => self.message = Some(why.into()),
@@ -4976,6 +4994,10 @@ impl App {
     /// `behind`, in a new tab shown when its `target` is `_blank`, else in
     /// the tab shown.
     fn follow_link(&mut self, link: usize, behind: bool) {
+        if let Some(named) = self.linked_session(link) {
+            self.open_session(named);
+            return;
+        }
         // A link on a list td-web wrote is the person's choice of an
         // address the profile kept, as one typed is.
         let by = if self.current.doc.own_list {
@@ -8161,6 +8183,7 @@ impl Handler for App {
         self.serve_control();
         self.take_links();
         self.settle_pick();
+        self.settle_session();
         self.settle_import();
         self.poll_behind();
         self.checkpoint(self.clock.now());
@@ -8212,7 +8235,13 @@ impl Handler for App {
             || self.control.is_some()
         {
             LOADING_WAIT_MS
-        } else if self.links.is_some() || self.current.picking.is_some() || now < self.viewer_watch
+        } else if self.links.is_some()
+            || self.current.picking.is_some()
+            || self
+                .session
+                .as_ref()
+                .is_some_and(|asked| asked.patience.is_some())
+            || now < self.viewer_watch
         {
             LINKS_WAIT_MS
         } else {
@@ -8728,6 +8757,8 @@ fn run_window(
     );
     static PORTAL: std::sync::OnceLock<pick::Portal> = std::sync::OnceLock::new();
     app.picker = PORTAL.get_or_init(|| pick::Portal::at(bus.as_deref()));
+    static DESKTOP: std::sync::OnceLock<Desktop> = std::sync::OnceLock::new();
+    app.opener = DESKTOP.get_or_init(|| Desktop::at(bus.as_deref()));
     let kept = td_ui::theme_file::Kept::host(app.app_id());
     app.dark = kept.0.theme().prefers_dark();
     app.launch(start.as_deref());
@@ -8800,6 +8831,7 @@ mod tests {
     mod search;
     mod session;
     mod session_history;
+    mod session_link;
     mod sockets;
     mod storage;
     mod tab_tools;

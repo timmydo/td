@@ -38,7 +38,8 @@ WebAssembly. It speaks to the session bus only to
 hold its link-intake name and take the calls by which the portal hands
 it a link (§7), and to ask the portal's FileChooser for the files the
 person picks for a form ("Form controls") or a bookmarks file to import
-(§6, "Bookmarks"), and calls no other portal and no
+(§6, "Bookmarks"), and the portal's OpenURI for a link to a terminal
+session the person follows (§7), and calls no other portal and no
 audio service; it listens on no socket but td-ui's
 control socket, and that only when run on a host with one (§8,
 "Driving"); it keeps no cache on disk, and nothing between runs but
@@ -156,7 +157,7 @@ org.td.web.*=own
 [Resources]
 memory-high=1577058304
 memory-max=1711276032
-pids-max=53
+pids-max=54
 cpu-max=100000 100000
 ```
 
@@ -370,9 +371,10 @@ there may be four additional socket workers (§10, "Page scripts"),
 26. Allow two threads each for up to four site processes, 34. The
 deadline-bound GET connector can have up to four td-fs helper
 threads, including those completing after a caller timeout, for
-38, and the writer of site files is one more, for 39 in all, leaving
-14 under 53. Leave this margin since
-td-svc does not restart a program that exits on the cap. One CPU,
+38, the writer of site files is one more, 39, and so is the thread that
+hands over a link to a terminal session, which connects itself (§7), for
+40 in all, leaving 14 under 54. Leave this margin since td-svc does not
+restart a program that exits on the cap. One CPU,
 twice news's, since a page is made and laid out again on the render
 thread while the window's paints (§10).
 
@@ -1756,6 +1758,38 @@ fails, and the caller is told so
 (`applications/updates.md#flathub-applications`). td-web opens no file,
 so `OpenFile` stays Firefox's.
 
+**Links to a terminal session.** `td-mux://HOST/SESSION`, or
+`td-mux://HOST` for a login, is no page: td-web hands it to the portal's
+OpenURI (`session_link.rs`), and the compositor asks the person on a card
+of its own before a terminal opens (`td-compositor/DESIGN.md`, "Opening a
+session from a link"). Only what the person does hands one over: a link in
+the page followed by pointer or key, with any button or modifier and
+whatever its `target`, or an address typed. A script, a form, a refresh, a
+redirect and a subresource never do, nor does a link the portal gave td-web
+or an address on its command line, since another program can be behind both;
+for those the scheme is one td-web does not open. What the control seam does
+(§8, "Driving") is another program's too: its `open`, its keys and its
+clicks are refused a session's link, a click that waited for the page's
+scripts among them, and the status row says so. The page, its history and
+its tab stay as they are, and the page learns nothing.
+
+The text is held to td-mux's one grammar (`td-mux-core/src/link.rs`,
+compiled by path) before it leaves, less the spaces and control characters
+around it. Nothing else is put right: another case, an escape, a port or a
+longer name is said not to be a session's address. `td-mux:8080` typed is
+still a host and port. One is asked about at a time in a window, on a
+thread of its own, for at most ninety seconds, since the card answers
+within its own minute; another followed meanwhile says so. That thread
+connects to the session bus itself, and a bus that does not accept can hold
+it longer: the status row then says that the link still waits, no other is
+handed over until the thread ends, and a connect that comes that late asks
+nothing. Closing td-web takes the card with it. A yes and a no say nothing
+in td-web, since the
+terminal and the card do; a session the desktop did not open, because
+another card was up or one was put away a moment before, says so in the
+status row. td-web reads no ssh configuration and cannot tell whether the
+person has the machine.
+
 ## 8. Window and keys
 
 One td-ui window: an address row on top, the tab strip under it while
@@ -2454,9 +2488,10 @@ waits at most `LOADING_WAIT_MS` (50 ms). `td-web --help actions`
 prints the action table.
 
 - **Actions.** `open HEX_ADDRESS` goes to an address as the address
-  row's `Return` takes it. Every other action is one chord of the keys
-  above, delivered through the key path, so it means what that key
-  means where the focus is: `address`, `back`, `forward`, `reload`,
+  row's `Return` takes it, but for a session's link (§7). Every other
+  action is one chord of the keys above, delivered through the key path,
+  so it means what that key means where the focus is: `address`, `back`,
+  `forward`, `reload`,
   `stop`, `next-link`, `previous-link`, `follow`, `find`, `encoding`,
   `page-down`,
   `page-up`, `top`, `bottom`, `select-all`, `copy`, `save`,

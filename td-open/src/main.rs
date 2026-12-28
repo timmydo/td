@@ -241,7 +241,7 @@ fn open(
         token: TOKEN,
         handler,
         deadline,
-        connect_thread: "td-open-connect",
+        connect_thread: Some("td-open-connect"),
     };
     let mut frame = [0u8; portal_open::MAX_FRAME];
     let mut refusal = [0u8; MAX_REFUSAL];

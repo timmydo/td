@@ -301,6 +301,7 @@ impl App {
     }
 
     fn script_default(&mut self, hit: Hit) {
+        let driven = hit.driven;
         let (x, y) = (hit.x, hit.y);
         let click = match hit.action {
             Action::Plain => Click::Plain,
@@ -334,7 +335,10 @@ impl App {
                 Click::Activate(Target::Link(at, behind))
             }
         };
+        // A script can end after the seam's turn: the click stays the seam's.
+        let was = std::mem::replace(&mut self.driven, driven);
         self.activate(click, x, y);
+        self.driven = was;
     }
 
     // Ordinary input overtakes an old click. Finish background tasks

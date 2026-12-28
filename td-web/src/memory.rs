@@ -106,9 +106,10 @@ mod tests {
         assert!(total + 20_000_000 <= 768 << 20, "{total}");
         let all = total + SITE_COUNT * CHILD + CHANNEL + td_ui::window::MIXED_FRAME_BYTES;
         assert!(all + 20_000_000 <= MEMORY_HIGH, "{all}");
-        const PIDS_MAX: usize = 53;
-        // The writer of sites' files with them.
-        let tasks = 7
+        const PIDS_MAX: usize = 54;
+        // The writer of sites' files and the one that hands over a session's
+        // link with them.
+        let tasks = 8
             + crate::app::MAX_WORKERS
             + crate::app::MAX_SAVES
             + crate::subresource::MAX_SUBRESOURCES
