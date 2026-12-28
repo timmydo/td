@@ -140,9 +140,12 @@ code, unchecked indexing or production panic is used.
 
 Selector navigation, place and text-presence callbacks are constant-time. They
 never scan arbitrarily many comments or text nodes between elements.
-Attribute lookup visits at most td-html's `MAX_ATTRIBUTES_PER_TAG` (256)
-entries; that bound also applies after repeated html/body tags merge
-attributes. Name/value length and document allocation/work bounds remain
+On a parsed document attribute lookup visits at most td-html's
+`MAX_ATTRIBUTES_PER_TAG` (256) entries, even after repeated html/body
+tags merge attributes. A script may add more within the live byte
+budget. For both live queries and snapshots, `attribute_count` and
+`link_attribute_count` report the actual count for td-css to charge.
+Name/value length and document allocation/work bounds remain
 owned by td-html/DESIGN.md. State-provider execution is caller code; the
 adapter cannot bound time spent there. td-css retains its own selector,
 matching, stylesheet and substitution bounds.

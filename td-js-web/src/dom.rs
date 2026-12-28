@@ -201,7 +201,7 @@ impl Dom {
         let scratch = BudgetString::new(doc.budget())?;
         let attribute_name = BudgetString::new(doc.budget())?;
         let pending_scripts = BudgetVec::new(doc.budget())?;
-        let tree = MutableDocument::new(doc, limits).map_err(refusal)?;
+        let tree = MutableDocument::for_script(doc, limits).map_err(refusal)?;
         Ok(Self {
             epoch: 0,
             shadows: BudgetVec::new(tree.budget())?,
@@ -299,16 +299,16 @@ impl Dom {
     /// is told of each step.
     fn first_base(
         &self,
-        mut look: impl FnMut() -> Result<(), Termination>,
+        mut look: impl FnMut(u32) -> Result<(), Termination>,
     ) -> Result<Option<NodeId>, Termination> {
         let document = self.tree.document();
         let root = self.tree.root();
         let mut only = None;
         for &base in self.bases.iter() {
-            look()?;
+            look(1)?;
             let mut at = document.node(base).and_then(|node| node.parent());
             while let Some(node) = at.filter(|id| *id != root).and_then(|id| document.node(id)) {
-                look()?;
+                look(1)?;
                 // As `walk` enters no foreign subtree.
                 let foreign = |e: &td_html::document::Element| e.namespace != Namespace::Html;
                 at = node
@@ -324,9 +324,12 @@ impl Dom {
             }
             // Two are in the document: the tree says which is the first.
             for (id, node) in walk(document, root, html) {
-                look()?;
-                if node.element().and_then(base_href).is_some() {
-                    return Ok(Some(id));
+                look(1)?;
+                if let Some(e) = node.element().filter(|e| is_base(e)) {
+                    look(e.attributes.len() as u32)?;
+                    if e.attribute("href").is_some() {
+                        return Ok(Some(id));
+                    }
                 }
             }
             break;
@@ -347,10 +350,11 @@ impl Dom {
             return Ok(());
         }
         let mut looked = 0u32;
-        let first = self.first_base(|| {
-            charge(1);
-            looked = looked.wrapping_add(1);
-            if looked % 1024 == 0 {
+        let first = self.first_base(|n| {
+            charge(n);
+            looked = looked.saturating_add(n);
+            if looked >= 1024 {
+                looked %= 1024;
                 check(host)?;
             }
             Ok(())
@@ -359,21 +363,27 @@ impl Dom {
         if first == self.base.as_ref().map(|base| base.id) {
             return Ok(());
         }
-        self.base = first.map(|id| self.judge_base(id)).transpose()?;
+        self.base = first
+            .map(|id| self.judge_base(id, &mut charge))
+            .transpose()?;
         Ok(())
     }
 
     /// What `id` gives the page: its own address where the `href` is
     /// refused or no address. What is handed on is the address judged, so
     /// that nothing reads the text a second time.
-    fn judge_base(&self, id: NodeId) -> Result<Base, Termination> {
+    fn judge_base(&self, id: NodeId, charge: &mut impl FnMut(u32)) -> Result<Base, Termination> {
         let b = self.tree.budget();
         let mut base = Base {
             id,
             url: None,
             own: None,
         };
-        let href = self.tree.node(id).and_then(|n| base_href(n.element()?));
+        let href = self.tree.node(id).and_then(|n| {
+            let e = n.element()?;
+            charge(e.attributes.len() as u32);
+            base_href(e)
+        });
         let own = self.address();
         let page = own
             .map(super::history::without_hash)
@@ -754,10 +764,17 @@ pub(super) fn walk(
     })
 }
 
+fn is_base(e: &td_html::document::Element) -> bool {
+    e.namespace == Namespace::Html && e.name.as_str() == "base"
+}
+
 /// The `href` that makes an element a page's base, if it is the first.
 fn base_href(e: &td_html::document::Element) -> Option<&str> {
-    let base = e.namespace == Namespace::Html && e.name.as_str() == "base";
-    e.attribute("href").filter(|_| base)
+    if is_base(e) {
+        e.attribute("href")
+    } else {
+        None
+    }
 }
 
 pub(super) fn page_base<'d>(
@@ -999,7 +1016,17 @@ impl Host for Environment<'_> {
                 .tree
                 .node(id)
                 .and_then(|n| n.element())
-                .and_then(script::classify)
+                .and_then(|e| {
+                    // Charge the classifier's lookups and the values it
+                    // may trim even when there is no usable source.
+                    call.charge((e.attributes.len() as u32).saturating_mul(9));
+                    for a in &e.attributes {
+                        if matches!(a.name.as_str(), "type" | "for" | "event" | "src") {
+                            call.charge(a.value.len() as u32);
+                        }
+                    }
+                    script::classify(e)
+                })
                 .and_then(|s| s.src);
             let Some(source) = source else {
                 return Ok(Reply::Bool(false));

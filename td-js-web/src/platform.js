@@ -49,6 +49,8 @@
                     proto=name==="iframe"?HTMLIFrameElement.prototype:HTMLElement.prototype;
                     if(name==="details")proto=HTMLDetailsElement.prototype;
                     if(name==="script")proto=HTMLScriptElement.prototype;
+                    if(name==="label")proto=HTMLLabelElement.prototype;
+                    if(name==="img")proto=HTMLImageElement.prototype;
                     if(forms && name==="form")proto=forms.form;
                     if(forms && name==="button")proto=forms.button;
                 }
@@ -1533,7 +1535,29 @@
         if(native("namespaceURI",id)!==htmlURI) throw new BadReceiver("Expected HTML element");
         return id;
     }
+    const decimal=parseInt;
     class HTMLElement extends Element {
+        get tabIndex() {
+            const id=htmlId(this), value=native("getAttribute",id,"tabindex");
+            if(value!==null) {
+                let i=0;
+                while(i<value.length && space(value[i])) i++;
+                const c=apply(charCode,value,[i]);
+                if(c===43 || c===45 || (c>=48 && c<=57)) {
+                    const n=decimal(value,10);
+                    if(n>=-2147483648 && n<=2147483647)return n|0;
+                }
+            }
+            const name=native("localName",id);
+            if(name==="a" || name==="area") return native("getAttribute",id,"href")===null?-1:0;
+            if(name==="input") {
+                const type=native("getAttribute",id,"type");
+                return type && type.length===6 && apply(lower,type,[])==="hidden"?-1:0;
+            }
+            return name==="button" || name==="select" || name==="textarea" || name==="iframe" ||
+                name==="summary" || name==="object" ? 0 : -1;
+        }
+        set tabIndex(value) {edit("setAttribute",htmlId(this),"tabindex",stringify(value>>0));}
         get hidden() {
             const value=native("getAttribute",htmlId(this),"hidden");
             if(value===null) return false;
@@ -1699,8 +1723,23 @@
         get integrity(){return native("getAttribute",scriptId(this),"integrity")??"";}
         set integrity(value){edit("setAttribute",scriptId(this),"integrity",string(value));}
     }
+    function htmlTagId(node,name) {
+        const id=htmlId(node);
+        if(native("localName",id)!==name)throw new BadReceiver("Illegal invocation");
+        return id;
+    }
+    class HTMLLabelElement extends HTMLElement {
+        get htmlFor(){return native("getAttribute",htmlTagId(this,"label"),"for")??"";}
+        set htmlFor(value){edit("setAttribute",htmlTagId(this,"label"),"for",string(value));}
+    }
+    class HTMLImageElement extends HTMLElement {
+        get alt(){return native("getAttribute",htmlTagId(this,"img"),"alt")??"";}
+        set alt(value){edit("setAttribute",htmlTagId(this,"img"),"alt",string(value));}
+    }
     class HTMLIFrameElement extends HTMLElement {}
     class HTMLInputElement extends HTMLElement {
+        get alt(){return native("getAttribute",inputId(this),"alt")??"";}
+        set alt(value){edit("setAttribute",inputId(this),"alt",string(value));}
         get value() {return native("value",inputId(this));}
         set value(value) {edit("setValue",inputId(this),value===null?"":string(value));}
         get checked() {return native("checked",inputId(this));}
@@ -2201,7 +2240,7 @@
     window.self=window;
     window.window=window;
     for(const type of [Node,Element,HTMLElement,HTMLDetailsElement,HTMLIFrameElement,HTMLInputElement,HTMLScriptElement,
-                       Document,DocumentFragment,ShadowRoot,CharacterData,Text,Comment,DocumentType,NodeList,HTMLCollection])
+                       HTMLLabelElement,HTMLImageElement,Document,DocumentFragment,ShadowRoot,CharacterData,Text,Comment,DocumentType,NodeList,HTMLCollection])
         define(window,type.name,{value:type,configurable:true,writable:true});
     for(const target of [Node,Node.prototype]) {
         constant(target,"ELEMENT_NODE",1);

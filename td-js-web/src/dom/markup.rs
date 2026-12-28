@@ -77,46 +77,48 @@ fn allowed(e: &Element) -> bool {
     if e.namespace == Namespace::Html && e.name == "form" {
         return false;
     }
-    e.attributes.iter().all(|a| {
-        !matches!(
-            a.name.as_str(),
-            "action"
-                | "archive"
-                | "background"
-                | "base"
-                | "cite"
-                | "classid"
-                | "code"
-                | "codebase"
-                | "data"
-                | "download"
-                | "dynsrc"
-                | "enctype"
-                | "form"
-                | "formaction"
-                | "formenctype"
-                | "formmethod"
-                | "formnovalidate"
-                | "formtarget"
-                | "href"
-                | "http-equiv"
-                | "imagesrcset"
-                | "longdesc"
-                | "lowsrc"
-                | "manifest"
-                | "method"
-                | "ping"
-                | "poster"
-                | "profile"
-                | "src"
-                | "srcdoc"
-                | "srcset"
-                | "target"
-                | "usemap"
-                | "xlink:href"
-                | "xml:base"
-        )
-    })
+    e.attributes.iter().all(|a| !routes(a.name.as_str()))
+}
+
+pub(super) fn routes(name: &str) -> bool {
+    matches!(
+        name,
+        "action"
+            | "archive"
+            | "background"
+            | "base"
+            | "cite"
+            | "classid"
+            | "code"
+            | "codebase"
+            | "data"
+            | "download"
+            | "dynsrc"
+            | "enctype"
+            | "form"
+            | "formaction"
+            | "formenctype"
+            | "formmethod"
+            | "formnovalidate"
+            | "formtarget"
+            | "href"
+            | "http-equiv"
+            | "imagesrcset"
+            | "longdesc"
+            | "lowsrc"
+            | "manifest"
+            | "method"
+            | "ping"
+            | "poster"
+            | "profile"
+            | "src"
+            | "srcdoc"
+            | "srcset"
+            | "target"
+            | "usemap"
+            | "xlink:href"
+            | "xml:base"
+    )
 }
 
 impl Dom {

@@ -2073,3 +2073,68 @@ fn an_edit_of_a_watched_node_is_told_until_all_are_unwatched() {
         }
     }
 }
+
+#[test]
+fn script_attributes_respect_explicit_smaller_caller_counts() {
+    for (per, total, error) in [
+        (1, 2, MutationError::AttributesPerTag),
+        (2, 1, MutationError::Attributes),
+    ] {
+        let limits = ParseLimits {
+            attributes_per_tag: per,
+            attributes: total,
+            ..ParseLimits::default()
+        };
+        let mut d = MutableDocument::for_script(parse("<body>").unwrap(), limits).unwrap();
+        let id = body(&d);
+        d.set_attribute(id, "a", "", &mut plenty()).unwrap();
+        refused(&mut d, error, |d| {
+            d.set_attribute(id, "b", "", &mut plenty())
+        });
+    }
+}
+
+// DOM setAttribute in a page. The tag ceiling belongs to parsing.
+// A wide live element still pays for each name compared and stored.
+#[test]
+fn script_attributes_pay_for_each_edit_after_the_parser_limit() {
+    let memory = td_alloc::Budget::new(1 << 20).unwrap();
+    let limits = ParseLimits::default();
+    let parsed = parse_with_budget("<p>", limits, &memory).unwrap();
+    let mut d = MutableDocument::for_script(parsed, limits).unwrap();
+    let p = kids(&d, body(&d))[0];
+    let mut markup = td_alloc::BudgetString::copy(&memory, "<div").unwrap();
+    for n in 0..=limits.attributes_per_tag {
+        let mut storage = [0; 24];
+        let name = td_alloc::format_into(&mut storage, format_args!("inert-{n}")).unwrap();
+        d.set_attribute(p, name, "ok", &mut plenty()).unwrap();
+        markup.try_push_str(" ").unwrap();
+        markup.try_push_str(name).unwrap();
+    }
+    markup.try_push_str(">").unwrap();
+    assert_eq!(d.live_attributes(), 257);
+    let before = state(&d);
+    assert_eq!(
+        d.set_attribute(p, "next", "v", &mut Fuel::new(256)),
+        Err(MutationError::Work)
+    );
+    let hold = memory.charge(memory.limit() - memory.used()).unwrap();
+    assert!(matches!(
+        d.set_attribute(p, "next", "v", &mut plenty()),
+        Err(MutationError::Bytes | MutationError::Allocation)
+    ));
+    drop(hold);
+    assert_eq!(state(&d), before);
+    d.set_attribute(p, "next", "v", &mut plenty()).unwrap();
+    let copy = d
+        .snapshot_with_fragments(&memory, &[], None, &mut plenty())
+        .unwrap();
+    assert_eq!(
+        copy.node(p).unwrap().element().unwrap().attribute("next"),
+        Some("v")
+    );
+    assert!(matches!(
+        d.parse_fragment(p, &markup, ParseOptions::default(), &mut plenty()),
+        Err(MutationError::AttributesPerTag)
+    ));
+}

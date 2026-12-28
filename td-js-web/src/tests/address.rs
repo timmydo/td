@@ -155,6 +155,30 @@ fn link_base_walk_takes_the_first_and_observes_cancellation() {
     assert!(matches!(cancelled, Err(Termination::Cancelled)));
 }
 
+#[test]
+fn wide_attribute_lists_are_charged_when_settling_a_moved_base() {
+    use td_html::document::mutable::Fuel;
+    let mut p = page("<p id=x></p><base id=a href=a/><base id=b href=b/>", false);
+    let [a, b] = ["a", "b"].map(|id| by_id(p.document(), id));
+    let parent = p.document().node(a).unwrap().parent().unwrap();
+    let mut fuel = Fuel::new(8 << 20);
+    for n in 0..512 {
+        p.dom
+            .tree
+            .set_attribute(b, &format!("data-{n}"), "", &mut fuel)
+            .unwrap();
+    }
+    p.dom
+        .tree
+        .insert_before(parent, b, Some(a), &mut fuel)
+        .unwrap();
+    let mut cost = 0;
+    p.dom
+        .settle_base(&mut Clock::default(), |n| cost += n)
+        .unwrap();
+    assert!(cost >= 1024, "finding and judging the new base cost {cost}");
+}
+
 /// Two bases, none of them in the document, cost no walk of it. With
 /// both in it the walk that tells the first can be stopped.
 #[test]

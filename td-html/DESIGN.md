@@ -430,6 +430,14 @@ script's: `free`, the collector's, whose walk of a node's children
 orphans each child once in a sweep, and `snapshot`, the rendering
 update's, bounded by the document's own limits.
 
+A page uses `MutableDocument::for_script`. It keeps the name, value,
+live byte and fuel bounds, and any tighter counts a caller specified.
+The default attribute counts apply to start tags and parsed trees,
+including each fragment parse. They do not limit how many attributes
+the page may add one at a time. Each edit still spends fuel on the
+attributes it inspects or shifts. A shadow projection reopens its
+private copy with the same live limits.
+
 Its operations are the DOM's ([DOM standard](https://dom.spec.whatwg.org/),
 "Mutation algorithms"): `insert_before` and `append_child` (pre-insert),
 `remove_child`, `replace_child`, `replace_children` (pre-insertion
@@ -626,7 +634,7 @@ document").
 | `MAX_ATTRIBUTES` | 524,288 | Token attributes and attributes copied into tree/repair nodes |
 | `MAX_TREE_BYTES` | 128 MiB | Cumulative allocation charge described below |
 | `MAX_DEPTH` | 256 | Open elements and final parent-chain depth, fragment roots included |
-| `MAX_ATTRIBUTES_PER_TAG` | 256 | Attributes encountered on one tag (duplicates included), and attributes retained on one element |
+| `MAX_ATTRIBUTES_PER_TAG` | 256 | Attributes encountered on one tag (duplicates included), and attributes retained on one parsed element |
 | `MAX_NAME_BYTES` | 1,024 | Tag, attribute and doctype names after preprocessing |
 | `MAX_ATTRIBUTE_BYTES` | 1 MiB | Each decoded attribute value |
 | `MAX_WORK` | 64 million | Tokenizer scalar transitions plus tree traversal/repair steps |

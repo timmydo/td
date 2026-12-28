@@ -292,7 +292,24 @@ impl MutableDocument {
     /// Take a document to edit, under `limits` (clamped as a parse's), in
     /// the budget it was made in. Refuses one already past them.
     pub fn new(document: Document, limits: ParseLimits) -> Result<Self, MutationError> {
-        let limits = limits.clamped();
+        Self::with_limits(document, limits.clamped())
+    }
+
+    /// For a page's script, the live budget and edit fuel bound the number
+    /// of attributes. Keep any tighter limits the embedding specified.
+    /// A fragment parse still clamps its own limits as every parse does.
+    pub fn for_script(document: Document, limits: ParseLimits) -> Result<Self, MutationError> {
+        let mut limits = limits.clamped();
+        if limits.attributes_per_tag == crate::html5::MAX_ATTRIBUTES_PER_TAG {
+            limits.attributes_per_tag = usize::MAX;
+        }
+        if limits.attributes == crate::html5::MAX_ATTRIBUTES {
+            limits.attributes = usize::MAX;
+        }
+        Self::with_limits(document, limits)
+    }
+
+    fn with_limits(document: Document, limits: ParseLimits) -> Result<Self, MutationError> {
         let mut doc = document;
         if doc.projection.is_some() {
             return Err(MutationError::State);
@@ -576,7 +593,7 @@ impl MutableDocument {
         base: Option<NodeId>,
         fuel: &mut Fuel,
     ) -> Result<Document, MutationError> {
-        let mut view = Self::new(self.snapshot(memory)?, self.limits)?;
+        let mut view = Self::with_limits(self.snapshot(memory)?, self.limits)?;
         let mut shadow = BudgetVec::filled(memory, self.doc.len(), 0u8)?;
         // Discard all light children first so transient depth never
         // depends on the order in which nested roots were attached.

@@ -53,8 +53,10 @@ pub(super) struct Lookups {
 
 impl Ids {
     /// Its id, unless empty, which no lookup asks for.
-    fn of(tree: &MutableDocument, id: NodeId) -> Option<&str> {
-        let key = tree.node(id)?.element()?.attribute("id")?;
+    fn of<'a>(tree: &'a MutableDocument, id: NodeId, call: &mut Binding<'_>) -> Option<&'a str> {
+        let e = tree.node(id)?.element()?;
+        call.charge(e.attributes.len() as u32);
+        let key = e.attribute("id")?;
         (!key.is_empty()).then_some(key)
     }
     /// The document's and every detached element's ids, or none when there
@@ -66,13 +68,10 @@ impl Ids {
         call: &mut Binding<'_>,
     ) -> Result<Option<Self>, Termination> {
         let mut count = 0usize;
-        for (id, node) in tree.document().nodes() {
+        for (id, _) in tree.document().nodes() {
             check(host)?;
             call.charge(1);
-            if let Some(e) = node.element() {
-                call.charge(e.attributes.len() as u32);
-                count += usize::from(Self::of(tree, id).is_some());
-            }
+            count += usize::from(Self::of(tree, id, call).is_some());
         }
         // Room for as many more than twice over.
         let slots = count.saturating_add(16).saturating_mul(3);
@@ -83,10 +82,9 @@ impl Ids {
             return Ok(None);
         };
         let mut ids = Self { table, used: 0 };
-        for (id, node) in tree.document().nodes() {
+        for (id, _) in tree.document().nodes() {
             check(host)?;
             call.charge(1);
-            call.charge(node.element().map_or(0, |e| e.attributes.len() as u32));
             if !ids.enter(tree, seed, id, call) {
                 return Ok(None);
             }
@@ -111,7 +109,7 @@ impl Ids {
         id: NodeId,
         call: &mut Binding<'_>,
     ) -> bool {
-        let Some(key) = Self::of(tree, id) else {
+        let Some(key) = Self::of(tree, id, call) else {
             return true;
         };
         call.charge(key.len() as u32);
@@ -132,9 +130,7 @@ impl Ids {
                 }
                 Some((known, holder)) if *known == tag => {
                     if let Holder::One(other) = *holder {
-                        let kept = tree.node(other).and_then(|n| n.element());
-                        call.charge(kept.map_or(0, |e| e.attributes.len() as u32));
-                        let stands = Self::of(tree, other).is_some_and(|key| {
+                        let stands = Self::of(tree, other, call).is_some_and(|key| {
                             call.charge(key.len() as u32);
                             (self::hash(seed, key) >> 32) as u32 == tag
                         });
@@ -381,7 +377,7 @@ impl Lookups {
         call: &mut Binding<'_>,
     ) -> Result<BudgetVec<NodeId>, Termination> {
         let bad = Termination::Fault(Fault::Corrupt);
-        let name = Ids::of(tree, form).filter(|name| !name.is_empty());
+        let name = Ids::of(tree, form, call);
         // Controls elsewhere name the form by its id, in the document only.
         let named = match name {
             Some(name) => self.by_id(tree, name, host, call)? == Some(form),

@@ -38,6 +38,46 @@ fn slices(p: &mut Page, source: &str, fuel: u64) -> usize {
 }
 
 #[test]
+fn wide_attribute_lists_cost_fuel_on_a_fresh_script_without_a_source() {
+    let [narrow, wide] = [0, 512].map(|n| {
+        let mut p = page("<body></body>", false);
+        run(
+            &mut p,
+            &format!(
+                "const s=document.createElement('script');
+           for(let i=0;i<{n};i++)s.setAttribute('data-'+i,'');"
+            ),
+        );
+        slices(
+            &mut p,
+            "for(let i=0;i<200;i++)document.body.append(s)",
+            20_000,
+        )
+    });
+    assert!(wide > narrow, "narrow {narrow}, wide {wide}");
+}
+
+#[test]
+fn wide_forms_cost_fuel_when_the_controls_lookup_changes_owner() {
+    let [narrow, wide] = [0, 512].map(|n| {
+        let mut p = page("<form></form><form></form>", false);
+        run(
+            &mut p,
+            &format!(
+                "const [a,b]=document.getElementsByTagName('form');
+           for(let i=0;i<{n};i++)for(const f of [a,b])f.setAttribute('data-'+i,'');"
+            ),
+        );
+        slices(
+            &mut p,
+            "for(let i=0;i<200;i++){a.elements.length;b.elements.length;}",
+            20_000,
+        )
+    });
+    assert!(wide > narrow, "narrow {narrow}, wide {wide}");
+}
+
+#[test]
 fn repeated_lookups_do_not_walk_the_document_again() {
     let mut pages = [100, 10_000].map(|count| {
         let markup = format!(

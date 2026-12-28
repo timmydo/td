@@ -1156,8 +1156,16 @@ fold ASCII name case. Reads cover non-namespaced attributes except
 nonces and value on inputs outside the public control set below.
 An overlong name cannot be stored, so reads report absence and
 removal is a no-op. Setting or toggling it throws RangeError.
-Mutations admit id, class, style, title, hidden, lang, dir, role, v-cloak,
-data-* and aria-*. HTML buttons and public inputs also reflect the
+HTML mutations store inert names, including unknown attributes, label
+for, button type, button and public input name, alt and tabindex.
+Handler attributes store text and never install or invoke functions.
+An edit checks the UTF-8 name (1,024 bytes) and value (1 MiB) before
+changing the tree. Each refusal names the exceeded field in RangeError.
+The script budget pays for the stored attributes, even beyond a
+start tag's 256. Reads and edits charge for the names they compare.
+Foreign elements retain their narrower set of id, class, style, title,
+hidden, lang, dir, role, v-cloak, data-* and aria-* and the SVG
+attributes below. HTML buttons and public inputs also reflect the
 boolean disabled attribute and admit its mutation. Host clicks on a
 disabled button or input, including its descendants, are suppressed.
 HTMLDetailsElement reflects the boolean open attribute and accepts
@@ -1176,14 +1184,21 @@ trusted non-bubbling error in a later task on the deadline heap. The
 creation and start flags are private to the wrapper. Fragment markup
 and moved parser scripts never take this path.
 
-Other mutations throw TypeError. In particular, the
-binding keeps input type and autocomplete fixed and cannot set
-handlers or retarget a request or navigation this way.
+The exclusions in `dom/nodes.rs` and `dom/markup.rs` throw TypeError.
+They cover resource and routing attributes, nonces and policy inputs.
+Input type, autocomplete, private input names and input value attributes
+stay fixed through this API. So does inputmode on inputs and textareas,
+which td-web checks before offering to draft text.
 Writes and toggles check the DOM Standard's
 [attribute name syntax](https://dom.spec.whatwg.org/#valid-attribute-local-name).
 
-HTMLElement reflects title, lang, dir and hidden through these same
-edits. Read dir as a lower-case known direction or an empty string.
+HTMLElement reflects title, lang, dir, hidden and tabIndex through
+these same edits. tabIndex reads a signed decimal prefix in range,
+defaulting to zero for links with href, non-hidden inputs, buttons,
+selects, textareas, frames, summaries and objects and to −1 otherwise.
+HTMLLabelElement reflects htmlFor as for. HTMLImageElement and
+HTMLInputElement reflect alt. Read dir as a lower-case known direction
+or an empty string.
 The hidden getter reports false, true or `until-found`. That state
 stays hidden during page searches. Element also reflects role and
 the ariaLabel, ariaLive, ariaExpanded, ariaPressed, ariaHidden,
@@ -1255,7 +1270,7 @@ The binding snapshots connected, disconnected and observed attribute
 reactions from the same bounded native record suffix as observers.
 Callbacks run synchronously after the edit, before observer delivery.
 Errors count with listener errors. Operations outside script bindings
-do not enter the registry, and the ordinary attribute allowlist still
+do not enter the registry, and the ordinary attribute policy still
 applies. Definitions and pending names live for the realm, instance
 metadata is weak. There is no separate unbounded reaction log.
 
@@ -1574,8 +1589,8 @@ Each invocation snapshots its listeners and respects removals, once,
 passive and both propagation stops. Listener exceptions are counted.
 Cancellation survives redispatch. The setup program keeps dispatch
 state, listener lists and event brands private to the realm. DOM
-exceptions use built-in errors. Dedicated UI event classes, inline
-handler attributes and legacy event initialization remain to come.
+exceptions use built-in errors. Dedicated UI event classes and
+legacy event initialization remain to come.
 
 Script can assign onclick, oninput, onchange, onkeydown, onkeyup, ontoggle,
 onload and onerror on window, document and elements. Document also

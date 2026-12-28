@@ -1642,7 +1642,10 @@ at the end of each task; a task whose records would pass
 as wholly changed and `MutationObserver` callbacks told of the records
 kept, the rest dropped. `innerHTML`, `outerHTML` and
 `insertAdjacentHTML` parse through td-html's fragment parser, with the
-same bounds as a document's parse. A tree edit that would take a node
+same bounds as a document's parse. Individual attribute edits keep
+the parse's name and value byte limits. The live script budget pays
+for the attributes retained, including those past a start tag's count
+limit. A tree edit that would take a node
 past td-html's `MAX_DEPTH` (256) is refused with `HierarchyRequestError`
 (a documented departure: browsers nest deeper), as a parse past it is
 refused. Selector matching for `querySelector`, `querySelectorAll`,
@@ -1668,8 +1671,8 @@ mode, and runs in the same order. Parsing never pauses for a script,
 so there is no `document.write`: it and `writeln` do nothing, and the
 page's script notes count them (a documented departure; a page that
 writes its own markup shows without it). Inline event handler attributes
-(`onclick="…"`) compile as functions when first needed, under the
-page's Content Security Policy ("Content Security Policy").
+(`onclick="…"`) are stored as inert text, including when set by script.
+Handlers installed as functions follow the event dispatch rules.
 
 A `<script src>` body is run only when its type allows it: one served
 as `image/*`, `audio/*`, `video/*` or `text/csv` never runs, a module
@@ -2184,6 +2187,10 @@ td-js-web run cooperatively on the content thread, sharing no JS heap
 or memory and exposing no higher resolution clock.
 
 ### Content Security Policy
+
+The handler directives below describe the target policy. Handler
+attribute text stays inert in the current binding, including when
+a page would permit it.
 
 td-web reads a page's `content-security-policy` header and its `<meta
 http-equiv>` policy and enforces, as CSP3 has them:

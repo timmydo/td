@@ -94,7 +94,7 @@ fn live_attributes() {
            || e.getAttribute("HIDDEN")!=="" || e.toggleAttribute("hidden",false))throw 4;
         e.removeAttribute("class");e.removeAttribute("class");
         if(e.className!=="" || e.getAttributeNames()+""!=="id,data-here,data-a")throw 5;
-        for (const args of [[],["bad name","value"],["a=b",1],["",1],["onclick","alert(1)"]]) {
+        for (const args of [[],["bad name","value"],["a=b",1],["",1]]) {
             try{e.setAttribute(...args);throw 6}catch(err){if(!(err instanceof TypeError))throw err}
         }
         if(document.getElementById("j").getAttribute("value")!=="ok")throw 10;
@@ -193,7 +193,7 @@ fn attribute_limits_and_descriptors() {
           try{call();throw 2}catch(err){if(!(err instanceof RangeError))throw err}
         }
         if(e.id!=='x'||d.key!==undefined||!e.toggleAttribute('title',true)||e.getAttribute('title')!=='ok')throw 3;
-        for(const call of [()=>e.removeAttribute('onclick'),()=>e.toggleAttribute('onclick'),
+        for(const call of [()=>e.removeAttribute('href'),()=>e.toggleAttribute('href'),
             ()=>e.getAttribute(),()=>e.hasAttribute(),()=>e.removeAttribute(),()=>e.toggleAttribute(),
             ()=>new DOMStringMap(),()=>d['a b']=1]){
           try{call();throw 4}catch(err){if(!(err instanceof TypeError))throw err}
@@ -334,6 +334,153 @@ fn open_reflects_only_on_html_details() {
                 ()=>other.setAttribute("open",""),()=>other.toggleAttribute("open")]){
             try{call();throw 6}catch(e){if(!(e instanceof TypeError))throw e}
         }
+    "#,
+    );
+}
+
+#[test]
+fn inert_html_attributes_and_unknown_names_round_trip_without_running_code() {
+    let mut p = page("<button id=b>start</button><input id=i>", false);
+    run(
+        &mut p,
+        r#"
+        const b=document.getElementById("b"), input=document.getElementById("i");
+        b.setAttribute("type","button");
+        b.setAttribute("name","action");
+        if(b.type!=="button" || b.name!=="action") throw 1;
+        input.setAttribute("name","search");
+        if(input.name!=="search")throw 2;
+        for(const name of ["unexpected","inert","popover","part","slot","itemprop","vendor:key"]) {
+            b.setAttribute(name.toUpperCase(),42);
+            if(b.getAttribute(name)!=="42" || b.toggleAttribute(name))throw 3;
+            if(!b.toggleAttribute(name)) throw 4;
+            b.removeAttribute(name);
+            if(b.hasAttribute(name))throw 5;
+        }
+        b.setAttribute("onClick","this.textContent='ran'");
+        if(b.getAttribute("onclick")!=="this.textContent='ran'" || b.onclick!==null)throw 6;
+        b.dispatchEvent(new Event("click"));
+        if(b.textContent!=="start")throw 7;
+    "#,
+    );
+}
+
+#[test]
+fn inert_html_properties_reflect_through_the_observed_attributes() {
+    let mut p = page("<label for=a></label><img alt=picture><input>", false);
+    run(
+        &mut p,
+        r#"
+        const l=document.querySelector('label'), i=document.querySelector('img');
+        const field=document.querySelector('input');
+        if(l.htmlFor!=="a" || i.alt!=="picture" || field.alt!=="")throw 1;
+        const o=new MutationObserver(()=>{});
+        o.observe(document.body,{attributes:true,subtree:true});
+        l.htmlFor="field"; field.id="field"; i.alt=123; field.alt="send";
+        if(l.getAttribute("for")!=="field" || document.getElementById("field")!==field ||
+           i.getAttribute("alt")!=="123" || field.getAttribute("alt")!=="send")throw 2;
+        if(o.takeRecords().map(r=>r.attributeName)+""!=="for,id,alt,alt")throw 3;
+        l.removeAttribute("for"); i.removeAttribute("alt");
+        if(l.htmlFor!=="" || i.alt!=="")throw 4;
+        for(const [o,k,other] of [[HTMLLabelElement,"htmlFor",i],[HTMLImageElement,"alt",l]]) {
+            const d=Object.getOwnPropertyDescriptor(o.prototype,k);
+            try { d.set.call(other,"wrong"); throw 5 } catch(e) {if(!(e instanceof TypeError))throw e;}
+        }
+    "#,
+    );
+}
+
+#[test]
+fn inert_tab_index_tracks_the_attribute_and_focusable_defaults() {
+    let mut p = page(
+        "<div tabindex='-2'></div><a href='/x'></a><button></button><input type=hidden>",
+        false,
+    );
+    run(
+        &mut p,
+        r#"
+        const x=document.querySelector("div"), a=document.querySelector("a");
+        if(x.tabIndex!==-2 || a.tabIndex!==0 || document.querySelector("input").tabIndex!==-1 ||
+           document.querySelector("button").tabIndex!==0)throw 1;
+        x.tabIndex=4.75;
+        if(x.getAttribute("tabindex")!=="4")throw 2;
+        x.setAttribute("tabindex","  +12 trailing");
+        if(x.tabIndex!==12)throw 3;
+        x.setAttribute("tabindex","wrong");
+        if(x.tabIndex!==-1)throw 4;
+        for(const c of ["\u00a0","\v","\ufeff"]) {
+            x.setAttribute("tabindex"," "+c+"5");
+            if(x.tabIndex!==-1)throw 6;
+        }
+        a.removeAttribute("tabindex");
+        a.tabIndex=-1;
+        if(a.tabIndex!==-1)throw 5;
+    "#,
+    );
+}
+
+#[test]
+fn inert_storage_keeps_navigation_fetches_and_private_fields_fixed() {
+    let mut p = page(
+        "<input type=password value=hidden autocomplete=current-password>",
+        false,
+    );
+    run(
+        &mut p,
+        r#"
+        const password=document.querySelector("input");
+        for(const [tag,name] of [
+            ["input","type"],["input","autocomplete"],["input","value"],["input","name"],
+            ["input","inputmode"],["textarea","inputmode"],
+            ["input","form"],["input","formaction"],["button","formtarget"],
+            ["a","href"],["a","target"],["a","rel"],["base","href"],["img","src"],
+            ["img","srcset"],["link","rel"],["meta","http-equiv"],["form","action"],
+            ["iframe","srcdoc"],["script","nonce"],["div","xlink:href"]
+        ]){
+            const e=tag==="input"?password:document.createElement(tag);
+            for(const attempt of [()=>e.setAttribute(name,"changed"),()=>e.removeAttribute(name),
+                                  ()=>e.toggleAttribute(name)]){
+                try{attempt();throw name;}catch(err){if(!(err instanceof TypeError))throw err}
+            }
+        }
+        if(password.getAttribute("type")!=="password" || password.getAttribute("value")!==null ||
+           password.getAttribute("autocomplete")!=="current-password" || password.value!=="") throw 1;
+    "#,
+    );
+}
+
+#[test]
+fn inert_attributes_stop_at_the_name_or_value_byte_limit_and_continue() {
+    let mut p = page("<p></p>", false);
+    run(
+        &mut p,
+        r#"
+        const x=document.querySelector("p"), name="é".repeat(512), value="é".repeat(524288);
+        x.setAttribute(name,value);
+        if(x.getAttribute(name)!==value)throw 1;
+        for(const [key,text,reason] of [[name+"x","new","name"],[name,value+"x","value"]]){
+            try{x.setAttribute(key,text);throw 2;}catch(e) {
+                if(!(e instanceof RangeError) || !e.message.includes(reason))throw e;
+            }
+        }
+        if(x.getAttribute(name)!==value)throw 3;
+        x.setAttribute("next","ok");
+        if(x.getAttribute("next")!=="ok")throw 4;
+    "#,
+    );
+}
+
+#[test]
+fn inert_attributes_can_grow_past_a_parsed_start_tag() {
+    let mut p = page("<div></div>", false);
+    run(
+        &mut p,
+        r#"
+        const x=document.querySelector("div");
+        for(let i=0;i<257;i++)x.setAttribute("data-a"+i,i);
+        if(x.getAttributeNames().length!==257 || x.getAttribute("data-a256")!=="256")throw 1;
+        x.removeAttribute("data-a1");
+        if(x.getAttributeNames().length!==256)throw 2;
     "#,
     );
 }

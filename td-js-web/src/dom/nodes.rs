@@ -106,7 +106,38 @@ fn valid_attribute(name: &str) -> bool {
         })
 }
 
-fn writable(name: &str) -> bool {
+fn writable(e: &td_html::document::Element, name: &str, public_input: bool) -> bool {
+    if e.namespace == Namespace::Html {
+        if super::markup::routes(name) {
+            return false;
+        }
+        let tag = e.name.as_str();
+        return match name {
+            // Keep navigation, policy and resource selection fixed.
+            "rel" | "referrerpolicy" | "nonce" | "integrity" | "crossorigin" | "attributionsrc"
+            | "charset" | "sandbox" | "allow" | "allowfullscreen" => false,
+            "as" | "media" | "sizes" | "imagesizes" | "blocking" | "fetchpriority" | "loading"
+            | "decoding" | "preload" | "ismap" | "autoplay" => false,
+            "content" => tag != "meta",
+            "type" => !matches!(
+                tag,
+                "input" | "link" | "style" | "source" | "object" | "embed"
+            ),
+            "name" => match tag {
+                "input" => public_input,
+                "textarea" | "select" | "meta" | "iframe" => false,
+                _ => true,
+            },
+            // Controls and canvas have their own mutation paths.
+            "inputmode" => !matches!(tag, "input" | "textarea"),
+            "autocomplete" | "accept-charset" | "novalidate" | "disabled" | "open" => false,
+            "value" | "checked" | "selected" | "multiple" | "readonly" | "required" => {
+                !matches!(tag, "input" | "textarea" | "select" | "option" | "button")
+            }
+            "width" | "height" => tag != "canvas",
+            _ => true,
+        };
+    }
     matches!(
         name,
         "class" | "id" | "title" | "hidden" | "lang" | "dir" | "role" | "style" | "v-cloak"
@@ -247,7 +278,7 @@ impl Dom {
                 return match action {
                     Read => Ok(Reply::Null),
                     RemoveAttribute => Ok(Reply::Undefined),
-                    _ => Err(BindingError::Range("Document limit exceeded")),
+                    _ => Err(BindingError::Range("Attribute name byte limit exceeded")),
                 };
             }
             call.charge((self.attribute_name.len() as u32).saturating_mul(3));
@@ -486,14 +517,15 @@ impl Dom {
                 if !matches!(action, RemoveAttribute) && !valid_attribute(name) {
                     return Err(BindingError::Type("InvalidCharacterError"));
                 }
-                let canvas_size = matches!(name, "width" | "height")
-                    && self.canvases.is_some()
-                    && super::canvas::dimensions(self.tree.document(), id).is_some();
-                let drawing = self
+                let e = self
                     .tree
                     .node(id)
                     .and_then(Node::element)
-                    .is_some_and(|e| e.namespace == Namespace::Svg)
+                    .ok_or(BindingError::Type("Expected an element"))?;
+                let html = |tag: &str| e.namespace == Namespace::Html && e.name.as_str() == tag;
+                let canvas_size =
+                    matches!(name, "width" | "height") && self.canvases.is_some() && html("canvas");
+                let drawing = e.namespace == Namespace::Svg
                     && matches!(
                         name,
                         "width"
@@ -529,24 +561,22 @@ impl Dom {
                             | "stop-color"
                             | "stop-opacity"
                     );
-                let disabled = name == "disabled"
-                    && (self.controls.read(id).is_some()
-                        || self.tree.node(id).and_then(Node::element).is_some_and(|e| {
-                            e.namespace == Namespace::Html && e.name.as_str() == "button"
-                        }));
-                let open = name == "open"
-                    && self.tree.node(id).and_then(Node::element).is_some_and(|e| {
-                        e.namespace == Namespace::Html && e.name.as_str() == "details"
-                    });
+                let public_input = self.controls.read(id).is_some();
+                let disabled = name == "disabled" && (public_input || html("button"));
+                let open = name == "open" && html("details");
                 // The host's parser queue has already frozen every source.
-                let script =
-                    matches!(
+                let script = html("script")
+                    && matches!(
                         name,
                         "src" | "type" | "async" | "defer" | "integrity" | "crossorigin"
-                    ) && self.tree.node(id).and_then(Node::element).is_some_and(|e| {
-                        e.namespace == Namespace::Html && e.name.as_str() == "script"
-                    });
-                if !writable(name) && !canvas_size && !drawing && !disabled && !open && !script {
+                    );
+                if !writable(e, name, public_input)
+                    && !canvas_size
+                    && !drawing
+                    && !disabled
+                    && !open
+                    && !script
+                {
                     return Err(BindingError::Type("Unsupported attribute mutation"));
                 }
                 let identity = name == "id";
@@ -594,7 +624,7 @@ impl Dom {
                         call.text(3)?,
                         self.tree.limits().attribute_bytes,
                     )? {
-                        return Err(BindingError::Range("Document limit exceeded"));
+                        return Err(BindingError::Range("Attribute value byte limit exceeded"));
                     }
                     call.charge(self.scratch.len() as u32);
                     self.tree
