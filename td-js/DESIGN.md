@@ -302,10 +302,9 @@ and star exports converge to direct bindings, with explicit exports
 taking precedence. Missing and ambiguous imports fail before any
 body runs. `Engine::begun` says whether the last script or module got
 to run at all, and tells an import the loader does not have from text
-that does not compile or link. A graph admits at most 1024 modules and
-four million units of linkage work including lookups and ordering
-export names. These limits and the heap budget bound synchronous
-linking.
+that does not compile or link. The heap budget bounds the number
+of modules. A graph also admits at most four million units of linkage
+work including lookups and ordering export names.
 
 Each body gets a private environment. Declaration prologues run
 first across the graph so cycles see hoisted functions and the
@@ -334,8 +333,8 @@ referrer. Nested code inherits the referrer of its defining source.
 `run_script` leaves it absent for the default script base.
 
 An opting-in host supplies stable module identities for the realm.
-At most 1024 pending imports and 1024 linked modules are retained,
-all charged to the same budget. Repeated imports share namespace
+At most 1024 imports may be pending at once. Pending imports and
+retained linked modules share the heap budget. Repeated imports share namespace
 identity, live binding cells and evaluation outcomes. Internal jobs
 adopt an asynchronous graph's completion before resolving a dynamic
 import to its namespace.
@@ -1979,8 +1978,8 @@ already have, but what this section grants it.
   that a supplier's break-in put on the page so reads no password. It
   can still change where the form is sent, unless the policy's
   `form-action` forbids it, or draw a field of its own. The
-  cost is the owner's choice: a page that reads the password to send it
-  by script cannot sign in. The guard also keeps from script what
+  owner chose this guard even for HTTPS sign-in pages that then fail
+  because they submit the password by script. The guard also keeps from script what
   td-web's prompt before an `http` password submission guards
   (td-web/DESIGN.md §10, "Form controls"). It follows the
   person's text, not the field's `type`: text typed or pasted into a

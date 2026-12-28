@@ -10,9 +10,8 @@ use elements::{ElementTask, Pending};
 use td_alloc::BudgetShared;
 use td_js::{Ast, ModuleLoader, ParseErrorKind, ParseOptions, Scratch};
 
-pub(crate) const MAX_UNITS: usize = 1024;
-const MAX_EXTERNAL: usize = 128;
-const MAX_REQUESTS: usize = 4096;
+// The high bit of a wire referrer distinguishes classic scripts.
+const CLASSIC_BASE: usize = 1 << 31;
 pub(crate) const MAX_PER_UNIT: usize = 256;
 pub(crate) const MAX_URL: usize = 2048;
 const MAX_BYTES: usize = 4 << 20;
@@ -21,20 +20,21 @@ pub(crate) struct Graph {
     document: BudgetString,
     key: [u64; 2],
     units: BudgetVec<Unit>,
+    buckets: BudgetVec<Option<usize>>,
+    external_count: usize,
     pub(super) external: bool,
     pub(super) dependencies: bool,
     pub(super) upgrades: bool,
-    bytes_left: usize,
     shared: bool,
-    requests_left: usize,
+    enabled: bool,
     attempts: Option<usize>,
     base: Option<BudgetShared<td_url::Url>>,
     classics: BudgetVec<BudgetString>,
     pending: BudgetVec<Pending>,
-    gathered: Option<Result<(), Termination>>,
 }
 
 struct Unit {
+    next: Option<usize>,
     request: Option<BudgetString>,
     response: Option<BudgetString>,
     body: BudgetString,
@@ -67,17 +67,22 @@ struct Edge {
 }
 
 impl Prepared {
+    /// Prevent startup if a host could not retain the blocking queue.
+    pub fn out_of_memory(&mut self) {
+        self.gathered = Some(Err(Termination::OutOfMemory));
+    }
+
     /// Gather static imports for the entire queue once. A refused resource
     /// fails its importers. Termination prevents running a partial queue.
     pub fn gather_modules(&mut self, source: &mut dyn ModuleSource) -> Result<(), Termination> {
+        if let Some(outcome) = self.gathered {
+            return outcome;
+        }
         let Some(graph) = self.graph.as_mut().filter(|g| g.external) else {
             return Ok(());
         };
-        if let Some(outcome) = graph.gathered {
-            return outcome;
-        }
         let result = graph.gather(&self.doc, &mut self.sources, source);
-        graph.gathered = Some(result);
+        self.gathered = Some(result);
         result
     }
 }
@@ -100,30 +105,27 @@ impl Graph {
             document: BudgetString::copy(b, url)?,
             key,
             units: BudgetVec::new(b)?,
+            buckets: BudgetVec::new(b)?,
+            external_count: 0,
             external,
             dependencies: true,
             upgrades: false,
-            bytes_left: MAX_BYTES,
             shared: false,
-            requests_left: MAX_REQUESTS,
+            enabled: false,
             attempts: None,
             base: None,
             classics: BudgetVec::new(b)?,
             pending: BudgetVec::new(b)?,
-            gathered: None,
         })
-    }
-
-    pub(super) fn check(&self) -> Result<(), Termination> {
-        self.gathered.unwrap_or(Ok(()))
     }
 
     pub(super) fn inline(&mut self, body: BudgetString) -> Result<usize, Termination> {
         let id = self.units.len();
-        if id >= MAX_UNITS {
+        if id >= CLASSIC_BASE {
             return Err(Termination::OutOfMemory);
         }
         self.units.try_push(Unit {
+            next: None,
             request: None,
             response: None,
             edges: BudgetVec::new(body.budget())?,
@@ -184,11 +186,6 @@ impl Graph {
                     .and_then(classify)
                     .and_then(|s| s.src)
                     .ok_or(Fault::Corrupt)?;
-                if self.requests_left == 0 {
-                    source.lost(Loss::Many, None);
-                    continue;
-                }
-                self.requests_left -= 1;
                 match self.load(source, None, reference, true)? {
                     Ok(id) => *slot = Source::Module(node, id),
                     Err(failure) => self.tell(source, &failure),
@@ -235,7 +232,6 @@ impl Graph {
                 *slot = true;
                 let name = ast.atom(atom);
                 if names.len() >= MAX_PER_UNIT
-                    || names.len() >= self.requests_left
                     || !specifier(name.iter().copied(), &mut reference)?
                     || reference.len() > MAX_URL
                 {
@@ -245,7 +241,6 @@ impl Graph {
                 names.try_push(atom)?;
             }
             if failed.is_none() {
-                self.requests_left -= names.len();
                 let mut through = None;
                 for &atom in names.iter() {
                     let name = ast.atom(atom);
@@ -258,7 +253,11 @@ impl Graph {
                         }
                     };
                     if through.is_none() && self.unit(target)?.failed.is_some() {
-                        through = Some(Failure::Through(target));
+                        let cause = match self.unit(target)?.failed {
+                            Some(Failure::Through(root)) => root,
+                            _ => target,
+                        };
+                        through = Some(Failure::Through(cause));
                     }
                     let mut key = td_alloc::BudgetVec::with_capacity(b, name.len())?;
                     key.try_extend_from_slice(name)?;
@@ -273,26 +272,40 @@ impl Graph {
                 .sort_unstable_by(|a, b| a.name.as_slice().cmp(&b.name));
         }
 
-        // Propagate load failures even through cycles. At most MAX_UNITS
-        // passes over MAX_REQUESTS edges, without recursing on page input.
-        loop {
+        // Follow reverse edges once, including through cycles. Store the
+        // original failure to avoid retracing long chains for each entry.
+        let mut failed = BudgetVec::new(b)?;
+        let mut parents = BudgetVec::new(b)?;
+        for (id, unit) in self.units.iter().enumerate().skip(start) {
             check(source)?;
-            let mut changed = false;
-            for id in (start..self.units.len()).rev() {
-                let unit = self.unit(id)?;
-                if unit.failed.is_some() {
-                    continue;
-                }
-                let lost = |e: &&Edge| self.units.get(e.target).is_none_or(|u| u.failed.is_some());
-                // Units come in the order they are asked for, edges by name.
-                if let Some(target) = unit.edges.iter().filter(lost).map(|e| e.target).min() {
-                    let unit = self.units.get_mut(id).ok_or(Fault::Corrupt)?;
-                    unit.failed = Some(Failure::Through(target));
-                    changed = true;
+            if unit.failed.is_some() {
+                failed.try_push(id)?;
+            } else {
+                for edge in unit.edges.iter() {
+                    parents.try_push((edge.target, id))?;
                 }
             }
-            if !changed {
-                break;
+        }
+        parents.sort_unstable();
+        let mut at = 0;
+        while let Some(&target) = failed.get(at) {
+            check(source)?;
+            at += 1;
+            let cause = match self.unit(target)?.failed {
+                Some(Failure::Through(root)) => root,
+                _ => target,
+            };
+            let first = parents.partition_point(|&(child, _)| child < target);
+            for &(child, id) in parents.get(first..).ok_or(Fault::Corrupt)? {
+                if child != target {
+                    break;
+                }
+                check(source)?;
+                let unit = self.units.get_mut(id).ok_or(Fault::Corrupt)?;
+                if unit.failed.is_none() {
+                    unit.failed = Some(Failure::Through(cause));
+                    failed.try_push(id)?;
+                }
             }
         }
         let failed = self.units.iter_mut().skip(start);
@@ -321,9 +334,9 @@ impl Graph {
         let b = self.document.budget();
         let mut request = BudgetString::new(b)?;
         let referrer = match parent {
-            Some(id) if id >= MAX_UNITS => Some(
+            Some(id) if id >= CLASSIC_BASE => Some(
                 self.classics
-                    .get(id - MAX_UNITS)
+                    .get(id - CLASSIC_BASE)
                     .ok_or(Fault::Corrupt)?
                     .as_str(),
             ),
@@ -331,23 +344,31 @@ impl Graph {
             None => None,
         };
         if let Err(why) = source.resolve(referrer, reference, entry, &mut request) {
+            if why == Loss::Memory {
+                return Err(Termination::OutOfMemory);
+            }
             return Ok(Err(Failure::of(why, request)));
         }
         if request.is_empty() || request.len() > MAX_URL {
             return Ok(Err(Failure::own(Loss::Failed)));
         }
-        if let Some(i) = self
-            .units
-            .iter()
-            .position(|u| u.request.as_deref() == Some(request.as_str()))
-        {
-            return Ok(Ok(i));
+        let hash = td_js::keyed_hash(self.key, &request) as usize;
+        let mut found = self
+            .buckets
+            .get(hash & self.buckets.len().wrapping_sub(1))
+            .copied()
+            .flatten();
+        while let Some(id) = found {
+            check(source)?;
+            let unit = self.unit(id)?;
+            if unit.request.as_deref() == Some(request.as_str()) {
+                return Ok(Ok(id));
+            }
+            found = unit.next;
         }
         let id = self.units.len();
-        if id == MAX_UNITS
-            || self.units.iter().filter(|u| u.request.is_some()).count() == MAX_EXTERNAL
-        {
-            return Ok(Err(Failure::own(Loss::Many)));
+        if id >= CLASSIC_BASE {
+            return Err(Termination::OutOfMemory);
         }
         check(source)?;
         if let Some(attempts) = &mut self.attempts {
@@ -360,28 +381,45 @@ impl Graph {
         let mut body = BudgetString::new(b)?;
         let mut came = source.fetch(&request, &mut response, &mut body);
         if came.is_ok()
-            && (response.is_empty() || response.len() > MAX_URL || body.len() > self.bytes_left)
+            && (response.is_empty() || response.len() > MAX_URL || body.len() > MAX_BYTES)
         {
             came = Err(Loss::Failed);
         }
         check(source)?;
         let (response, failed) = match came {
             Ok(()) => (Some(response), None),
+            Err(Loss::Memory) => return Err(Termination::OutOfMemory),
             Err(why) => (None, Some(Failure::of(why, response))),
         };
         if failed.is_some() {
             body = BudgetString::new(b)?;
-        } else {
-            self.bytes_left -= body.len();
         }
         self.shared |= failed.is_none();
+        if self.external_count == self.buckets.len() {
+            let count = self.buckets.len().saturating_mul(2).max(16);
+            let mut buckets = BudgetVec::filled(b, count, None)?;
+            for (i, unit) in self.units.iter_mut().enumerate() {
+                if let Some(url) = &unit.request {
+                    let index = td_js::keyed_hash(self.key, url) as usize & (count - 1);
+                    let slot = buckets.get_mut(index).ok_or(Fault::Corrupt)?;
+                    unit.next = *slot;
+                    *slot = Some(i);
+                }
+            }
+            self.buckets = buckets;
+        }
+        let index = hash & self.buckets.len().wrapping_sub(1);
+        let bucket = self.buckets.get_mut(index).ok_or(Fault::Corrupt)?;
         self.units.try_push(Unit {
+            next: *bucket,
             request: Some(request),
             response,
             body,
             failed,
             edges: BudgetVec::new(b)?,
         })?;
+        *bucket = Some(id);
+        self.external_count += 1;
         Ok(Ok(id))
     }
 }
@@ -439,21 +477,33 @@ impl ModuleLoader for Graph {
 
 impl Prepared {
     /// Opt into servicing import() on an externally admitted queue. Call
-    /// after static gathering with the remaining page-wide fetch allowance.
-    pub fn enable_dynamic_import(&mut self, remaining: usize) {
+    /// after static gathering. None leaves the script budget as the limit.
+    pub fn enable_dynamic_import(&mut self, remaining: impl Into<Option<usize>>) {
         if let Some(graph) = self.graph.as_mut().filter(|g| g.external) {
-            graph.attempts = Some(graph.attempts.unwrap_or(MAX_EXTERNAL).min(remaining));
+            graph.enabled = true;
+            if let Some(n) = remaining.into() {
+                graph.attempts = Some(graph.attempts.unwrap_or(n).min(n));
+            }
         }
     }
 }
 
 impl Graph {
+    pub(crate) fn len(&self) -> usize {
+        self.units.len()
+    }
+
     pub(super) fn allow_worker(&mut self) -> bool {
-        if let Some(left) = self.attempts.as_mut().filter(|n| **n > 0) {
-            *left -= 1;
-            return true;
+        if !self.enabled {
+            return false;
         }
-        false
+        if let Some(left) = self.attempts.as_mut() {
+            if *left == 0 {
+                return false;
+            }
+            *left -= 1;
+        }
+        true
     }
 
     pub(super) fn retained(&self, id: usize) -> bool {
@@ -461,11 +511,11 @@ impl Graph {
     }
 
     pub(super) fn dynamic(&self) -> bool {
-        self.dependencies && self.attempts.is_some() && self.requests_left > 0
+        self.dependencies && self.enabled
     }
 
     pub(super) fn active(&self) -> bool {
-        self.dynamic() || self.attempts.is_some() && self.waiting()
+        self.dynamic() || self.enabled && self.waiting()
     }
 
     pub(super) fn release_inline(&mut self) -> Result<(), Termination> {
@@ -486,13 +536,13 @@ impl Graph {
     // Keep classic referrers outside the module identity space.
     pub(super) fn classic(&mut self, url: &str) -> Option<usize> {
         let i = self.classics.len();
-        if i >= MAX_EXTERNAL || url.is_empty() || url.len() > MAX_URL {
+        if url.is_empty() || url.len() > MAX_URL {
             return None;
         }
         self.classics
             .try_push(BudgetString::copy(self.document.budget(), url).ok()?)
             .ok()?;
-        Some(MAX_UNITS + i)
+        Some(CLASSIC_BASE + i)
     }
 }
 
@@ -504,7 +554,6 @@ pub struct ImportRequest {
     parent: Option<usize>,
     reference: Option<BudgetString>,
     start: usize,
-    bytes: usize,
     target: Option<usize>,
     element: Option<ElementTask>,
     classic: Option<(BudgetString, BudgetString)>,
@@ -574,9 +623,6 @@ impl ImportRequest {
     ) -> Result<Result<usize, Failure>, Termination> {
         let graph = &mut self.graph;
         let id = if self.element.is_some_and(|e| e.inline) {
-            if graph.units.len() >= MAX_UNITS {
-                return Ok(Err(Failure::own(Loss::Many)));
-            }
             graph.inline(reference)?
         } else {
             match graph.load(source, self.parent, &reference, self.element.is_some())? {
@@ -596,14 +642,26 @@ impl ImportRequest {
         })
     }
 
-    /// Cancel even an already gathered answer. Discard additions but
-    /// keep attempts and request work charged to the page.
+    /// Discard additions, releasing their budget on cancellation.
     pub fn reject(&mut self) {
         self.reference = None;
         self.target = None;
         self.classic = None;
-        self.graph.units.truncate(self.start);
-        self.graph.bytes_left = self.bytes;
+        // The most recent insertion is at its bucket's head, including
+        // after a resize. Roll back only this handoff's additions.
+        while self.graph.units.len() > self.start {
+            let Some(unit) = self.graph.units.pop() else {
+                break;
+            };
+            if let Some(url) = unit.request {
+                let index = td_js::keyed_hash(self.graph.key, &url) as usize
+                    & self.graph.buckets.len().wrapping_sub(1);
+                if let Some(bucket) = self.graph.buckets.get_mut(index) {
+                    *bucket = unit.next;
+                }
+                self.graph.external_count = self.graph.external_count.saturating_sub(1);
+            }
+        }
     }
 }
 
@@ -621,29 +679,21 @@ impl Session {
         };
         let b = graph.document.budget();
         let (parent, reference, element) = if let Some(pending) = graph.pending.remove(0) {
-            (
-                None,
-                (pending.element.inline || graph.requests_left > 0).then_some(pending.input),
-                Some(pending.element),
-            )
+            (None, Some(pending.input), Some(pending.element))
         } else {
             let Some((parent, name)) = self.page.engine.pending_import()? else {
                 return Ok(None);
             };
             let mut reference = BudgetString::new(b)?;
-            let valid = graph.requests_left > 0 && specifier(name.units(), &mut reference)?;
+            let valid = specifier(name.units(), &mut reference)?;
             (parent, valid.then_some(reference), None)
         };
         let ticket = BudgetShared::new(b, ())?;
         self.importing = Some(ticket.try_clone()?);
-        let mut graph = self.graph.take().ok_or(Fault::Corrupt)?;
-        if !element.is_some_and(|e| e.inline) {
-            graph.requests_left = graph.requests_left.saturating_sub(1);
-        }
+        let graph = self.graph.take().ok_or(Fault::Corrupt)?;
         Ok(Some(ImportRequest {
             ticket,
             start: graph.units.len(),
-            bytes: graph.bytes_left,
             graph,
             parent,
             reference,
@@ -689,21 +739,17 @@ impl Session {
 }
 
 impl Graph {
-    pub(crate) fn transfer(&self, out: &mut BudgetVec<u8>) -> Result<(), Termination> {
+    pub(crate) fn transfer(&self, id: usize, out: &mut BudgetVec<u8>) -> Result<(), Termination> {
         use crate::isolate::{put, string, units, word};
-        put(out, &[self.shared as u8])?;
-        word(out, self.units.len())?;
-        for (i, unit) in self.units.iter().enumerate() {
-            string(out, self.url(i).ok_or(Fault::Corrupt)?.as_bytes())?;
-            put(out, &[unit.failed.is_none() as u8])?;
-            if unit.failed.is_none() {
-                string(out, unit.body.as_bytes())?;
-            }
-            word(out, unit.edges.len())?;
-            for edge in unit.edges.iter() {
-                units(out, td_js::StrView::Utf16(&edge.name))?;
-                word(out, edge.target)?;
-            }
+        let unit = self.unit(id)?;
+        word(out, id)?;
+        string(out, self.url(id).ok_or(Fault::Corrupt)?.as_bytes())?;
+        put(out, &[unit.failed.is_none() as u8])?;
+        word(out, unit.body.len())?;
+        word(out, unit.edges.len())?;
+        for edge in unit.edges.iter() {
+            units(out, td_js::StrView::Utf16(&edge.name))?;
+            word(out, edge.target)?;
         }
         Ok(())
     }

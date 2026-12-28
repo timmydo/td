@@ -246,7 +246,7 @@ fn a_blocked_script_is_said_as_blocked_alone() {
 }
 
 #[test]
-fn the_page_own_policy_and_the_count_are_told_in_the_panel() {
+fn the_page_own_policy_alone_is_told_after_many_scripts() {
     let mut html = String::from("<script>1</script>");
     for at in 0..34 {
         html.push_str(&format!("<script src=/{at}.js></script>"));
@@ -262,14 +262,10 @@ fn the_page_own_policy_and_the_count_are_told_in_the_panel() {
     }
     let mut app = load(table);
     let status = app.status_text().to_string();
-    assert!(status.contains("2 scripts not run (Ctrl+I)"), "{status}");
+    assert!(!status.contains("not run"), "{status}");
     let text = panel(&mut app);
     assert!(
         text.contains("1 not allowed by the page's own policy"),
-        "{text}"
-    );
-    assert!(
-        text.contains("2 past the 32 script files of a page"),
         "{text}"
     );
 }
@@ -380,14 +376,9 @@ fn a_module_whose_import_the_page_forbids_is_no_loss() {
 }
 
 #[test]
-fn a_script_past_the_count_and_one_that_did_not_load_are_told_apart() {
-    for (kind, files, line) in [
-        // Its import is the 33rd file, or the 32nd, which is not there.
-        ("type=module", 31, "1 past the 32 script files"),
-        ("type=module async", 31, "1 past the 32 script files"),
-        ("type=module", 30, "1 did not load"),
-        ("type=module async", 30, "1 did not load"),
-    ] {
+fn missing_imports_are_reported_after_many_classics() {
+    for kind in ["type=module", "type=module async"] {
+        let files = 40;
         let mut html = format!("<script {kind} src=/one.js></script>");
         let one = "https://example.org/one.js";
         let mut table = Table::default().reply(one, 200, &[JS], b"import '/dep.js'");
@@ -397,11 +388,7 @@ fn a_script_past_the_count_and_one_that_did_not_load_are_told_apart() {
         }
         let mut app = load(table.page(HERE, "text/html", &html));
         let text = panel(&mut app);
-        assert!(text.contains(line), "{kind} {files}: {text}");
-        assert_eq!(
-            text.matches("script files").count(),
-            usize::from(files == 31)
-        );
+        assert!(text.contains("1 did not load"), "{kind}: {text}");
     }
 }
 
@@ -428,29 +415,28 @@ fn another_site_is_told_as_that_over_http_and_with_a_fragment_too() {
 fn whichever_way_a_page_goes_what_did_not_run_is_counted() {
     const FAILED: &str = "1 did not load or run";
     let one = "<script>1</script>";
-    let many = "<script async src=/a.js></script>".repeat(129);
     let https = "https://example.org/";
     let late = "https://late.example/";
     let plain = "http://example.org/";
     for (at, html, count, line) in [
-        // The time runs out: the page is shown without any of them.
+        // A timeout costs only the external file.
         (
             late,
             format!("{one}<script type=module>import '/a.js'</script>"),
-            2,
-            "2 did not come within 30 seconds",
+            1,
+            "1 did not come within 30 seconds",
         ),
         (
             late,
             format!("{one}<script type=module src=/a.js></script>"),
-            2,
-            "2 did not come within 30 seconds",
+            1,
+            "1 did not come within 30 seconds",
         ),
         (
             late,
             format!("{one}<script src=/a.js></script>"),
-            2,
-            "2 did not come within 30 seconds",
+            1,
+            "1 did not come within 30 seconds",
         ),
         // One needs more memory than the page has for script.
         (
@@ -458,13 +444,6 @@ fn whichever_way_a_page_goes_what_did_not_run_is_counted() {
             format!("{one}<script>let a=[];for(;;)a.push({{a}})</script>"),
             2,
             "2 did not load or run",
-        ),
-        // More than a page can queue.
-        (
-            https,
-            format!("{one}{many}"),
-            130,
-            "130 did not load or run",
         ),
         // None is given what a module of a page over http imports.
         (
@@ -495,7 +474,11 @@ fn whichever_way_a_page_goes_what_did_not_run_is_counted() {
             settled(&mut app);
             let status = app.status_text().to_string();
             let scripts = if count == 1 { "script" } else { "scripts" };
-            let part = format!("{count} {scripts} not run (Ctrl+I)");
+            let part = if count == 2 {
+                String::from("script stopped: out of memory")
+            } else {
+                format!("{count} {scripts} not run (Ctrl+I)")
+            };
             assert!(status.contains(&part), "{at} {html:.200}: {status}");
             let text = panel(&mut app);
             assert!(text.contains(line), "{at} {html:.200}: {text}");
@@ -558,7 +541,7 @@ fn the_panel_asks_for_a_larger_window_only_where_that_shows_more() {
             text.contains("4 from other sites, such as:"),
             "{at}: {text}"
         );
-        let end = "1 past the 32 script files of a page";
+        let end = "1 refused script requests";
         assert_eq!(text.contains(end), cut.is_none(), "{at} {height}: {text}");
         assert_eq!(text.contains("and more"), cut.is_some(), "{at}: {text}");
         let enlarge = cut.is_some_and(|cut| cut.contains("enlarge"));

@@ -1066,9 +1066,9 @@ fn stopped_script_load_keeps_no_cookie_or_request_queue() {
 }
 
 #[test]
-fn script_attempt_limit_keeps_the_rest_of_the_inline_queue() {
+fn one_hundred_small_scripts_preserve_the_inline_queue() {
     let foreign = "<script src='//other.example/script'></script>".repeat(32);
-    let scripts = "<script src=/counter></script>".repeat(33);
+    let scripts = "<script src=/counter></script>".repeat(100);
     let html = format!(
         "<p id=t>.</p><script>let n=0</script>{foreign}{scripts}\
          <script>document.getElementById('t').textContent=String(n)</script>"
@@ -1082,8 +1082,8 @@ fn script_attempt_limit_keeps_the_rest_of_the_inline_queue() {
     app.script = true;
     app.open(HERE);
     settle(&mut app);
-    assert_eq!(table.urls().len(), 33);
-    assert_eq!(page_text(&app).trim(), "32");
+    assert_eq!(table.urls().len(), 101);
+    assert_eq!(page_text(&app).trim(), "100");
 }
 
 #[test]
@@ -1208,6 +1208,255 @@ fn two_classics() -> Table {
             "const t=document.getElementById('t');t.textContent='a'",
         )
         .page(SECOND_SCRIPT, "text/javascript", "t.textContent+='b'")
+}
+
+#[test]
+fn an_unclaimed_preview_releases_its_queue_on_the_render_thread() {
+    let url = "https://example.org/unclaimed-preview";
+    let table = Table::default().page(
+        url,
+        "text/html",
+        "<p>visible</p><script src=/first></script>",
+    );
+    let (gate, release) = gate(table, &[url]);
+    let dropped = crate::document::tests::watch(url);
+    let mut app = app_over(gate.clone());
+    app.script = true;
+    app.open(url);
+    wait(&mut app, |_| out(&gate) == 1);
+    drop(app.loading.as_mut().unwrap().answer.take());
+    release.send(()).unwrap();
+    let name = dropped_by(&mut app, &dropped);
+    assert_eq!(name.as_deref(), Some("td-web render"));
+    app.end_loading();
+    idle(&app);
+    assert_eq!(started(&gate), [url]);
+}
+
+#[test]
+fn a_private_preview_never_reaches_ordinary_history() {
+    for private in [true, false] {
+        let dir = td_fs::TempDir::new("td-web-private-preview").unwrap();
+        let mut app = app_with_profile(Arc::new(Table::default()), &dir);
+        let table = Table::default().page(
+            HERE,
+            "text/html",
+            "<title>First</title><p>visible</p><script src=/first></script>",
+        );
+        let (gate, release) = gate(table, &[FIRST_SCRIPT]);
+        app.fetcher = gate.clone();
+        app.script = true;
+        if private {
+            key(&mut app, "C-S-p");
+        }
+        assert_eq!(app.private, private);
+        app.open(HERE);
+        wait(&mut app, |a| a.current.doc.preview && out(&gate) == 2);
+        key(&mut app, "C-S-p");
+        release.send(()).unwrap();
+        idle(&app);
+        assert_ne!(app.private, private);
+        assert!(app.current.doc.url.is_none());
+        if private {
+            assert!(history_rows(&app).is_empty());
+        } else {
+            assert_eq!(history_rows(&app), [format!("{HERE} First 1")]);
+        }
+    }
+}
+
+#[test]
+fn final_title_replaces_preview_title_in_one_visit() {
+    let dir = td_fs::TempDir::new("td-web-first-title").unwrap();
+    let table = Table::default()
+        .page(
+            HERE,
+            "text/html",
+            "<title>First</title><p>preview</p><script src=/first></script>",
+        )
+        .page(FIRST_SCRIPT, "text/javascript", "document.title='Final'");
+    let mut app = app_with_profile(Arc::new(table), &dir);
+    app.script = true;
+    app.open(HERE);
+    settle(&mut app);
+    assert_eq!(history_rows(&app), [format!("{HERE} Final 1")]);
+}
+
+#[test]
+fn a_held_script_leaves_page_content_visible_and_can_be_stopped() {
+    let table = Table::default().page(HERE,"text/html",r#"<title>Original</title><style>private</style><template>hidden</template>
+        <p id=t>.</p><p hidden>hidden</p><input type=password value=secret><textarea>secret</textarea>
+        <script>let hidden=1</script><script src=/first></script><script src=/second></script>"#);
+    let from = "https://example.org/redirect";
+    let (gate, release) = gate(table.redirect(from, HERE), &[FIRST_SCRIPT]);
+    let mut app = app_over(gate.clone());
+    app.script = true;
+    app.open(from);
+    wait(&mut app, |a| a.current.doc.preview && out(&gate) == 4);
+    assert!(
+        app.status_text().contains("/script"),
+        "{}",
+        app.status_text()
+    );
+    for _ in 0..5 {
+        app.poll(0);
+    }
+    assert!(app.loading.is_some());
+    assert_eq!(app.current.doc.title.as_deref(), Some("Original"));
+    assert!(app.current.doc.page().is_some());
+    assert_eq!(page_text(&app).trim(), ".");
+    key(&mut app, "Escape");
+    release.send(()).unwrap();
+    idle(&app);
+    slots_free(&app);
+    assert_eq!(page_text(&app).trim(), ".");
+}
+
+#[test]
+fn parking_a_preview_does_not_repeat_a_get_or_post() {
+    struct Forms(Arc<Gate>);
+    impl Fetcher for Forms {
+        fn get(&self, url: &str, ask: Ask, cookie: &str) -> Result<Reply, String> {
+            self.0.get(url, ask, cookie)
+        }
+        fn post(
+            &self,
+            url: &str,
+            ask: Ask,
+            cookie: &str,
+            origin: &str,
+            body: fetch::Body<'_>,
+        ) -> Result<Reply, String> {
+            self.0.table.post(url, ask, cookie, origin, body)
+        }
+    }
+    for post in [false, true] {
+        let form="<form action=/answer method=post><input name=t value=x><input type=submit id=go></form>";
+        let answer = "https://example.org/answer";
+        let key_url = if post {
+            "POST https://example.org/answer"
+        } else {
+            answer
+        };
+        let table = Table::default()
+            .page(HERE, "text/html", form)
+            .page(
+                key_url,
+                "text/html",
+                "<p>visible</p><script src=/first></script>",
+            )
+            .page(FIRST_SCRIPT, "text/javascript", "document.title='late'");
+        let (gate, release) = gate(table, &[FIRST_SCRIPT]);
+        let mut app = app_over(Arc::new(Forms(gate.clone())));
+        app.script = true;
+        app.open(HERE);
+        settle(&mut app);
+        if post {
+            let at = on_control(&app, by_id(&app, "go"));
+            app.mouse(PointerPhase::Press, at, false);
+            app.mouse(PointerPhase::Release, at, false);
+        } else {
+            app.open(answer);
+        }
+        wait(&mut app, |a| {
+            a.current.doc.preview && started(&gate).iter().any(|url| url == FIRST_SCRIPT)
+        });
+        assert_eq!(app.back.len(), 1);
+        assert_eq!(app.current.posted.is_some(), post);
+        key(&mut app, "C-t");
+        release.send(()).unwrap();
+        idle(&app);
+        key(&mut app, "C-1");
+        settle(&mut app);
+        assert_eq!(page_text(&app).trim(), "visible");
+        assert_eq!(app.back.len(), 1);
+        assert_eq!(
+            gate.table
+                .urls()
+                .iter()
+                .filter(|u| u.ends_with("/answer"))
+                .count(),
+            1
+        );
+        assert_eq!(gate.table.posts.lock().unwrap().len(), usize::from(post));
+        if post {
+            key(&mut app, "C-r");
+            assert!(app.prompted());
+        }
+    }
+}
+
+#[test]
+fn a_silent_server_costs_one_file_and_the_next_batch_has_its_own_time() {
+    const PAGE: &str = "https://stall.example/";
+    const STALL: &str = "https://stall.example/stall";
+    const OK: &str = "https://stall.example/ok";
+    struct Silent(Table);
+    impl Fetcher for Silent {
+        fn get(&self, url: &str, ask: Ask, cookie: &str) -> Result<Reply, String> {
+            if url == STALL {
+                std::thread::sleep(
+                    ask.deadline
+                        .unwrap()
+                        .saturating_duration_since(Instant::now()),
+                );
+                return Err(fetch::SLOW.into());
+            }
+            self.0.get(url, ask, cookie)
+        }
+    }
+    let markup = format!(
+        "<p id=t>.</p><script src=/stall></script>{}",
+        "<script src=/ok></script>".repeat(5)
+    );
+    let table = Table::default().page(PAGE, "text/html", &markup).page(
+        OK,
+        "text/javascript",
+        "document.getElementById('t').textContent+='a'",
+    );
+    let mut app = app_over(Arc::new(Silent(table)));
+    app.script = true;
+    app.open(PAGE);
+    settle(&mut app);
+    assert_eq!(page_text(&app).trim(), ".aaaaa");
+    assert!(app.status_text().contains("1 script not run"));
+    assert!(app.back.is_empty());
+    slots_free(&app);
+}
+
+#[test]
+fn a_timer_that_runs_out_of_memory_says_why_it_stopped() {
+    let mut app = timer_page("setTimeout(()=>{let a=[];for(;;)a.push({a})},0)");
+    wait(&mut app, |a| {
+        a.current.doc.script.as_ref().is_some_and(|s| !s.running())
+    });
+    assert!(
+        app.status_text().contains("script stopped: out of memory"),
+        "{}",
+        app.status_text()
+    );
+}
+
+#[test]
+fn gathered_sources_exhausting_script_memory_leave_the_markup() {
+    let markup = format!(
+        "<p>original</p>{}",
+        "<script src=/large></script>".repeat(10)
+    );
+    let mut app = app(Table::default().page(HERE, "text/html", &markup).page(
+        "https://example.org/large",
+        "text/javascript",
+        &" ".repeat(4 << 20),
+    ));
+    app.script = true;
+    app.open(HERE);
+    settle(&mut app);
+    assert_eq!(page_text(&app).trim(), "original");
+    assert!(
+        app.status_text().contains("script stopped: out of memory"),
+        "{}",
+        app.status_text()
+    );
 }
 
 #[test]

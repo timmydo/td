@@ -34,7 +34,13 @@ String compilation stays off. The normal VM slice and job rules apply.
 
 Each command has one realm index, operation, dynamic-import permission
 and 64-bit fuel count. The parent supplies admitted module graphs with
-their resolved edges. Imports return a referrer and UTF-16 specifier
+their resolved edges. A realm retains a module table in a 32 MiB
+child of the site budget. Before execution the parent sends only new
+identities, in order, each with its resolved edges and the length of
+its admitted source. Its body follows in chunks of up to 64 KiB.
+Execution requires a complete transfer. Releasing inline roots clears
+their source and edges in the child too. No later import reuses a
+released identity. Imports return a referrer and UTF-16 specifier
 for the ordinary host checks. Callback registration keeps a single
 private root per realm. No heap reference crosses the channel. Each
 message fits 16 MiB. The child reports the outcome, cleanup flag,
@@ -169,8 +175,11 @@ host checks every URL and response under its own network policy.
 Without admission, inline modules still run but imports cannot resolve.
 
 Each inline element has its own identity. External modules share by
-canonical request URL, including failed fetches. A work list follows
-parsed module requests, including re-exports. A load failure dispatches
+canonical request URL, including failed fetches. A keyed index of
+external requests maps each URL to its unit. A work list follows
+parsed module requests, including re-exports. A second work list
+follows reverse edges from failures, marking each affected importer
+once with the original failure. A load failure dispatches
 an error on every affected script element, including through cycles.
 Syntax, link and evaluation errors follow the engine path. The realm
 cache shares live bindings across entries. Before DOMContentLoaded the
@@ -179,19 +188,28 @@ modules on pages with a dynamic import grant. Only classics can be external
 under the simpler `prepare_scripts` API. Cancellation or termination
 during gathering leaves the queue unexecutable.
 
-The page admits 1024 identities including at most 128 external ones,
-4096 requests including src, 256 distinct static requests per body, 2048 UTF-8
-bytes per reference and URL, and 4 MiB of decoded external modules.
-Excess inline identities terminate preparation. Other excess requests
-fail as resource errors. The host separately limits transfers.
+The page budget pays for module identities, edges, decoded source text,
+pending elements and classic referrers. Each external source admits
+up to 4 MiB. An inline source that grows past the engine limit in HTML
+decoding gives a syntax error on either engine.
+A body can request 256 distinct static imports, with 2048 UTF-8 bytes
+per reference and URL. Requests past those limits fail as resource
+errors. Exhausting memory during gathering prevents partial startup,
+including on queues of only classic scripts.
+A host may read `Prepared::preview_title` and call
+`Prepared::preview_text` before gathering. The latter copies
+bounded text from the parsed tree, skipping attributes, the head,
+foreign trees, scripts, styles, templates and form controls. It
+applies no style sheets and starts no additional requests.
 
 ## Dynamic import
 
 After static gathering an embedding with external admission can call
-`Prepared::enable_dynamic_import` with its remaining fetch allowance.
+`Prepared::enable_dynamic_import` with an optional fetch allowance.
+With `None` the page budget alone bounds the number of sources.
 `Prepared::supply_at` requires external module admission and records
-up to 128 classic referrers. An empty final URL, one over 2048 bytes
-or a full table refuses the supply, leaving the request open. Inline
+classic referrers. An empty final URL, one over 2048 bytes or a failed
+reservation refuses the supply, leaving the request open. Inline
 sources and classics supplied without a URL use the initial document
 base. A module uses the same base as its static imports.
 
@@ -201,9 +219,8 @@ owns the page's module map. The worker can extend it through the same
 `ModuleSource` checks, without access to the realm or live document.
 Before gathering, `ImportRequest::is_rejected` lets the embedding
 skip the worker for an already refused reference.
-Only new modules require parsing here. New and cached imports count
-against the same page request limit as static imports. Only misses
-can spend a fetch. A skipped or refused request rejects the promise.
+Only new modules require parsing here. Only misses can spend a fetch.
+A skipped or refused request rejects the promise.
 Cancellation discards additions and keeps the spent attempts charged.
 An embedding must return the request even after failure, or drop the
 session. The session checks ticket identity and, when applicable, the
@@ -215,14 +232,13 @@ and promise handlers run on the realm thread.
 `Session::prepare_async_scripts` includes async external classics
 and async inline and external modules on externally admitted pages.
 The embedding enables the import queue as above. Async sources are
-captured at parse time. More than 128 pending elements terminates
-preparation. Async elements alone do not set `has_external`, which
+captured at parse time. Async elements alone do not set `has_external`, which
 indicates work to gather before startup.
 
 After DOMContentLoaded, `take_import` gives out these entries in
 document order before dynamic imports. One worker at a time gathers
-and returns them. They share the module map, request limits and
-remaining fetch allowance. `ModuleSource::fetch_classic` separately
+and returns them. They share the module map and any host fetch
+allowance. `ModuleSource::fetch_classic` separately
 admits classics up to 4 MiB each. The host sets transfer limits.
 An inline classic still runs in the ordinary startup queue.
 

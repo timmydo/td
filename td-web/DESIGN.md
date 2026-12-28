@@ -2704,6 +2704,21 @@ The queue moves on
 after the current job checkpoint. All grants including Fetch and
 Web Storage follow the same rules as for classics.
 
+Before gathering blocking sources the render thread lays out a
+read-only preview of up to 64 KiB of text within an 8 MiB child of
+the page budget. It uses the parsed tree, omitting hidden elements,
+form controls, templates, styles and scripts. The preview has no
+author styling, links or subresource requests. CSS alone cannot hide
+text in this view. With no text or no room for the preview the prior
+page stays. Otherwise the window advances history once, with the
+answer's URL, fragment and POST restrictions. It shows the parsed
+title and names the final URL in the status row. The finished layout
+replaces the preview in that entry. The profile records one visit
+with the final title, or the preview title if stopped. A change of
+private mode settles a pending visit under the mode that displayed
+it. Stopping leaves its text readable. Parking stops the wait and can keep the text with
+the tab.
+
 On HTTPS, after the policy check and before executing any code, the
 navigation thread gathers non-async external classics, then the
 module graph for the parsed queue. It resolves script sources and
@@ -2723,7 +2738,7 @@ attribute and an `integrity` pin. Only a single `sha256-`, `sha384-` or
 policy must allow this source (td-js-web/DESIGN.md, "Policy-aware
 admission"). Use the public CORS GET path with the document origin,
 no cookies sent or kept, no redirects, the same script slots, deadline,
-body and attempt limits. Require the strict response checks below and
+body and memory limits. Require the strict response checks below and
 verify the pin over all response bytes, including any UTF-8 BOM, before
 supplying source. The code runs with the document's authority. Its
 external referrer grants no import from another origin. Other
@@ -2760,8 +2775,9 @@ or ASCII under the Windows-1252 fallback. A missing or refused source
 or dependency queues an error on the affected script element and its
 inline text never runs. If discovery terminates, the renderer uses
 the ordinary markup fallback before any execution. The script
-budget holds admitted text until the renderer dispatches the queue
-to the document's site process.
+budget holds admitted text, including external modules retained for
+later imports. The renderer sends new modules incrementally to the
+document's site process (td-js-web/DESIGN.md).
 
 The browser side of a scripting session, including its live
 document, has a 32 MiB child of the page budget inside `PAGES`.
@@ -2892,14 +2908,16 @@ a path gave none, or the text does not compile: it is another site's;
 the page's policy forbids it; it is a separate file and the page or the
 file is without `https`; it has an attribute td-web does not support; it
 did not load, is no script or is over 4 MiB; it did not come within 30
-seconds; or it is past the 32 script files of a page. A module that lacks
+seconds; or its request was refused. A module that lacks
 an import has the reason that import was not had. A script the filter
 lists block counts as a blocked request alone, and a refused `import()`
 is the script's to handle. When a policy holds a rule td-web does not
 know, nothing runs and that is said instead, if the page has a script.
 
 The status row gives the count, and how many are other sites', after
-the blocked requests. It leaves out those the page's policy forbids,
+the blocked requests. When memory exhaustion stops startup or a later
+task, it says `script stopped: out of memory`. A rejected import can
+leave the session running. The row leaves out those the page's policy forbids,
 which are no loss. The site information (`Ctrl+I`) gives a line for
 each reason and names up to three of the other sites' hosts, which is
 what its 13 rows hold. The counts live in the page's `Tally`.
@@ -3217,7 +3235,7 @@ before each hop and on return. An outstanding service call keeps its
 slot until it returns. A cancelled handoff on a resumed page fails.
 An import returns its map even on failure. Delivery waits for the
 worker to release the map, with no lock taken by the window.
-Cancellation discards additions and retains spent attempts.
+Cancellation discards additions and returns their script memory.
 The live session keeps a share of the transfer until delivery so a
 cancelled window task cannot free the graph. The worker hands its
 own share back to the render lane, including when it outlives the
@@ -4260,14 +4278,14 @@ three subresource threads fetch together. Each slot stays held until
 its reply is copied or dropped. As with concurrent sheets, a request
 sees the cookies available when it starts. Supply sources in document
 order, regardless of completion order. Module graphs still load one
-source at a time. Each request has at most 4 MiB of response body. The
-window attempts at most 32 sources on a page, counting pinned and
-same-origin classics, module entries, all imports, async and worker sources.
-The initial queue has one 30-second deadline. Each later import,
-async entry or worker source has its own 30-second deadline, including
-slot waits and any allowed redirects. The graph also has td-js-web's
-own bounds on external text and edges. Stopping a navigation discards
-outstanding work and prevents execution.
+source at a time. Each file has at most 4 MiB of response body and
+30 seconds including slot waits and allowed redirects. Each module
+dependency gets its own deadline. Timing out costs that source and
+its dependants. Files already received keep their places even when
+another file in the batch is late. The 32 MiB script budget bounds
+the number of scripts on a page. It includes the text of modules,
+including those loaded later, and the request and referrer tables.
+Stopping a navigation discards outstanding work and prevents execution.
 Script Fetch requests share those four slots with sources
 (`SCRIPT_SLOTS`). Each takes one of the six non-sheet slots too,
 with the same 4 MiB body limit (td-js/DESIGN.md, "Fetch").

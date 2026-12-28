@@ -271,6 +271,12 @@ fn inline_hash(source: &[u8], out: &mut td_js_web::script::InlineHash) -> bool {
     }
 }
 
+fn note_memory(error: &td_js::Termination, tally: Option<&crate::blocking::Tally>) {
+    if let (td_js::Termination::OutOfMemory, Some(tally)) = (error, tally) {
+        tally.scripts().memory();
+    }
+}
+
 pub(super) fn prepare(
     markup: &str,
     page: &Budget,
@@ -292,9 +298,10 @@ pub(super) fn prepare(
         grant.policy.as_ref(),
         inline_hash,
     )
+    .inspect_err(|e| note_memory(e, session.told()))
     .ok()??;
     if url.https && !prepared.has_external() {
-        prepared.enable_dynamic_import(crate::subresource::MAX_SOURCES);
+        prepared.enable_dynamic_import(None);
     }
     drop(host);
     Some((prepared, session))
@@ -354,8 +361,14 @@ pub(super) fn start(
     host.cookie = Some(cookies.access(&grant.cookies));
     host.disk = grant.disk();
     if url.https {
-        prepared.enable_worker_requests().ok()?;
-        prepared.enable_sockets().ok()?;
+        prepared
+            .enable_worker_requests()
+            .inspect_err(|e| note_memory(e, grant.told()))
+            .ok()?;
+        prepared
+            .enable_sockets()
+            .inspect_err(|e| note_memory(e, grant.told()))
+            .ok()?;
     }
     prepared.enable_document_cookie();
     let origin = url.origin();
@@ -365,6 +378,7 @@ pub(super) fn start(
         } else {
             storage.start(origin, tab, prepared, options, &mut host)
         }
+        .inspect_err(|e| note_memory(e, grant.told()))
         .ok()?
     })?;
     drop(host);
@@ -743,7 +757,7 @@ impl Task {
         // Discard anything offered outside this click, including setup.
         let _ = session.take_submission();
         let mut direct = None;
-        let prevented = grant.with(|storage, _| match &self.event {
+        let Some(prevented) = grant.with(|storage, _| match &self.event {
             Event::Passkey(answer) => {
                 let form = session
                     .finish_passkey(storage, &mut host, answer.as_ref().and_then(|a| a.fields()))
@@ -826,7 +840,12 @@ impl Task {
                 session.run_observers(storage, &mut host).ok()?;
                 Some(false)
             }
-        })?;
+        }) else {
+            if let Some(reason) = session.termination() {
+                note_memory(&reason, grant.told());
+            }
+            return None;
+        };
         let layout = host.layout.take();
         let passkey = session
             .take_passkey()
@@ -859,7 +878,12 @@ impl Task {
         let history = Position::changed(self.history.as_deref(), session.history(), &self.page)?;
         let request = if self.take_request {
             let import_first = matches!(&self.event, Event::Request(r) if r.was_fetch());
-            let request = Request::take(session, import_first, *encoding)?;
+            let Some(request) = Request::take(session, import_first, *encoding) else {
+                if let Some(reason) = session.termination() {
+                    note_memory(&reason, grant.told());
+                }
+                return None;
+            };
             *transfer = request.as_ref().map(Request::retain).transpose().ok()?;
             request
         } else {

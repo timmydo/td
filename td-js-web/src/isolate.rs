@@ -33,7 +33,9 @@ const RELEASE: u8 = 8;
 const CLEAR: u8 = 9;
 const PENDING: u8 = 10;
 const KEEP: u8 = 11;
-use crate::session::modules::{MAX_PER_UNIT, MAX_UNITS, MAX_URL};
+const UNIT: u8 = 12;
+const BODY: u8 = 13;
+use crate::session::modules::{MAX_PER_UNIT, MAX_URL};
 
 type Bytes = BudgetVec<u8>;
 type Result<T> = core::result::Result<T, Termination>;
@@ -134,6 +136,7 @@ pub(super) enum Engine {
 pub(super) struct Remote {
     link: Link,
     slot: u8,
+    sent: usize,
     budget: Budget,
     suspended: bool,
     cleanup: bool,
@@ -302,6 +305,7 @@ impl Engine {
         let mut remote = Remote {
             link,
             slot,
+            sent: 0,
             budget: b.try_clone()?,
             suspended: false,
             cleanup: false,
@@ -437,11 +441,15 @@ impl Engine {
             }
         }
     }
-    pub(super) fn retain_modules(&mut self, mut keep: impl FnMut(usize) -> bool) -> Result<()> {
+    pub(super) fn retain_modules(
+        &mut self,
+        count: usize,
+        mut keep: impl FnMut(usize) -> bool,
+    ) -> Result<()> {
         match self {
             Self::Local(e) => e.retain_modules(keep),
             Self::Site(r) => r.simple(KEEP, |b| {
-                for i in 0..MAX_UNITS {
+                for i in 0..count {
                     put(b, &[keep(i) as u8])?;
                 }
                 Ok(())
@@ -471,10 +479,26 @@ impl Engine {
         match self {
             Self::Local(e) if import => e.run_import(h, g, id, fuel),
             Self::Local(e) => e.run_module(h, g, id.ok_or(BAD)?, fuel),
-            Self::Site(r) => r.run(if import { IMPORT } else { MODULE }, h, fuel, |b| {
-                opt(b, id)?;
-                g.transfer(b)
-            }),
+            Self::Site(r) => {
+                // Identities are stable. A later import adds a suffix, and
+                // rejected additions never reach this execution boundary.
+                while r.sent < g.len() {
+                    let next = r.sent;
+                    crate::dom::check(h)?;
+                    r.simple(UNIT, |b| g.transfer(next, b))?;
+                    if let Some(source) = g.source(next) {
+                        for chunk in source.chunks(64 << 10) {
+                            crate::dom::check(h)?;
+                            r.simple(BODY, |b| put(b, chunk))?;
+                        }
+                    }
+                    r.sent += 1;
+                }
+                r.run(if import { IMPORT } else { MODULE }, h, fuel, |b| {
+                    opt(b, id)?;
+                    put(b, &[g.shared() as u8])
+                })
+            }
         }
     }
 }

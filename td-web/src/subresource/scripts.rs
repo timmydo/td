@@ -1,6 +1,5 @@
 //! Gather scripts on the navigation thread or an import worker.
 use super::{blocking, cookies, fetch, Ask, Blocking, Kind, Screen, Site, Slots, Tally, Url, TICK};
-use crate::left_out::Reason;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use td_alloc::{BudgetShared, BudgetString};
@@ -12,21 +11,17 @@ use td_js_web::{
 
 const WAIT: Duration = Duration::from_secs(30);
 
-/// How long the scripts of `page` have to come.
+/// How long each script of `page` has to come.
 fn wait(page: &Url) -> Duration {
     if cfg!(test) && page.destination.host == "late.example" {
         return Duration::ZERO;
     }
+    if cfg!(test) && page.destination.host == "stall.example" {
+        return Duration::from_millis(750);
+    }
     WAIT
 }
 
-/// Whether the time ran out before all came. It can also run out just
-/// after, which costs no script.
-fn overdue(gathered: Result<(), td_js::Termination>, deadline: Instant) -> bool {
-    gathered.is_err() && Instant::now() >= deadline
-}
-
-pub(crate) const MAX_SOURCES: usize = 32;
 const MAX_SOURCE: u64 = 4 << 20;
 
 pub(super) fn source(reply: &fetch::Reply, page: Encoding) -> Option<&str> {
@@ -99,8 +94,7 @@ impl Pin {
     }
 }
 
-// Classics and the entire module graph share one request counter and
-// deadline. Copy out the source before letting the slot go.
+// Copy out the source before releasing its slot.
 struct Loader<'a> {
     screen: Screen<'a>,
     fetcher: &'a dyn fetch::Fetcher,
@@ -111,9 +105,9 @@ struct Loader<'a> {
     page: &'a Url,
     base: &'a Url,
     encoding: Encoding,
-    deadline: Instant,
+    // Imports already waited for their first slot. Dependencies start afresh.
+    first: Option<Instant>,
     stopped: &'a AtomicBool,
-    attempts: usize,
     tally: &'a Tally,
     upgrades: bool,
 }
@@ -123,7 +117,7 @@ type Refused = (Loss, Option<Url>);
 
 struct Classic {
     node: td_html::document::NodeId,
-    request: Option<(Url, Option<Pin>)>,
+    request: Option<(Url, Option<Pin>, Instant)>,
     answer: Result<fetch::Loaded, Refused>,
     // Keep the response charged until it has been copied or dropped.
     _slot: Option<super::Slot>,
@@ -131,8 +125,8 @@ struct Classic {
 
 impl Classic {
     fn run(&mut self, loader: &Loader<'_>) {
-        if let Some((url, pin)) = self.request.take() {
-            self.answer = loader.download(url, pin);
+        if let Some((url, pin, deadline)) = self.request.take() {
+            self.answer = loader.download(url, pin, deadline);
         }
     }
 }
@@ -166,16 +160,25 @@ impl Loader<'_> {
         let mut occupied = false;
         for (place, (node, reference, pin)) in batch.iter_mut().zip(prepared.pending_classics()) {
             let (request, answer, slot) = match self.classic(reference, pin) {
-                Ok(request) => {
+                Ok((url, pin)) => {
+                    let deadline = Instant::now() + wait(self.page);
                     let slot = if occupied {
-                        self.slots.and_then(Slots::take_script)
+                        Ok(self.slots.and_then(Slots::take_script))
                     } else {
-                        self.slot().ok().flatten()
+                        self.slot(deadline)
                     };
-                    let Some(slot) = slot else { break };
-                    occupied = true;
-                    self.attempts += 1;
-                    (Some(request), Err((Loss::Failed, None)), Some(slot))
+                    match slot {
+                        Ok(Some(slot)) => {
+                            occupied = true;
+                            (
+                                Some((url, pin, deadline)),
+                                Err((Loss::Failed, None)),
+                                Some(slot),
+                            )
+                        }
+                        Ok(None) => break,
+                        Err(why) => (None, Err(why), None),
+                    }
                 }
                 Err(why) => (None, Err(why), None),
             };
@@ -216,9 +219,14 @@ impl Loader<'_> {
                         self.lost(Loss::Failed, None);
                         continue;
                     };
+                    if loaded.url.origin().len() + loaded.url.path_and_query().len() > 2048 {
+                        self.lost(Loss::Failed, None);
+                        continue;
+                    }
                     if !blocking::page_text(&loaded.url, prepared.budget())
                         .is_ok_and(|text| prepared.supply_at(job.node, body, &text))
                     {
+                        prepared.out_of_memory();
                         return false;
                     }
                 }
@@ -247,15 +255,12 @@ impl Loader<'_> {
         if !foreign && pin.is_some() {
             return Err((Loss::Left(LeftOut::Form), None));
         }
-        if self.attempts >= MAX_SOURCES {
-            return Err((Loss::Many, None));
-        }
         Ok((url, pin))
     }
 
-    fn slot(&self) -> Result<Option<super::Slot>, Refused> {
+    fn slot(&self, deadline: Instant) -> Result<Option<super::Slot>, Refused> {
         loop {
-            if self.cancelled() {
+            if self.cancelled() || Instant::now() >= deadline {
                 return Err((Loss::Late, None));
             }
             let Some(slots) = self.slots else {
@@ -268,13 +273,19 @@ impl Loader<'_> {
         }
     }
 
-    fn download(&self, url: Url, pin: Option<Pin>) -> Result<fetch::Loaded, Refused> {
+    fn download(
+        &self,
+        url: Url,
+        pin: Option<Pin>,
+        deadline: Instant,
+    ) -> Result<fetch::Loaded, Refused> {
         let foreign = url.origin() != self.page.origin();
+        let expired = || self.cancelled() || Instant::now() >= deadline;
         let ask = Ask {
             public: true,
             accept: "*/*",
             limit: MAX_SOURCE,
-            deadline: Some(self.deadline),
+            deadline: Some(deadline),
         };
         let policy = if foreign {
             fetch::RequestPolicy::pinned_classic(self.page.origin())
@@ -289,7 +300,7 @@ impl Loader<'_> {
             foreign,
             url,
             ask,
-            &|| self.cancelled(),
+            &expired,
             Some(policy.upgrading(self.upgrades)),
         ) {
             Ok((loaded, _)) => loaded,
@@ -298,10 +309,10 @@ impl Loader<'_> {
                 return Err((self.home(&url).err().unwrap_or(Loss::Failed), Some(url)))
             }
             Err(fetch::Failure::Mixed) => return Err((Loss::Left(LeftOut::Insecure), None)),
-            Err(_) if self.cancelled() => return Err((Loss::Late, None)),
+            Err(_) if expired() => return Err((Loss::Late, None)),
             Err(_) => return Err((Loss::Failed, None)),
         };
-        if self.cancelled() {
+        if expired() {
             return Err((Loss::Late, None));
         }
         if pin.is_some_and(|p| !p.verifies(&loaded.reply.body)) {
@@ -324,9 +335,12 @@ impl Loader<'_> {
     ) -> Result<(), Loss> {
         let at = Url::parse(url).map_err(|_| Loss::Failed)?;
         let came = self.admit(at, None).and_then(|(at, _)| {
-            self.attempts += 1;
-            let _slot = self.slot()?;
-            let loaded = self.download(at, None)?;
+            let deadline = self
+                .first
+                .take()
+                .unwrap_or_else(|| Instant::now() + wait(self.page));
+            let _slot = self.slot(deadline)?;
+            let loaded = self.download(at, None, deadline)?;
             let text = source(&loaded.reply, encoding).ok_or((Loss::Failed, None))?;
             if self.cancelled() {
                 return Err((Loss::Late, None));
@@ -336,7 +350,7 @@ impl Loader<'_> {
         });
         match came {
             Ok(true) => Ok(()),
-            Ok(false) => Err(Loss::Failed),
+            Ok(false) => Err(Loss::Memory),
             Err((why, at)) => {
                 final_url.clear();
                 if let Some(at) = at {
@@ -355,7 +369,7 @@ fn serialize(url: &Url, out: &mut BudgetString) -> bool {
 
 impl ModuleSource for Loader<'_> {
     fn cancelled(&self) -> bool {
-        self.stopped.load(Ordering::SeqCst) || Instant::now() >= self.deadline
+        self.stopped.load(Ordering::SeqCst)
     }
 
     fn resolve(
@@ -383,7 +397,10 @@ impl ModuleSource for Loader<'_> {
             let _ = out.try_push_str(url.origin());
             return Err(why);
         }
-        if reference.contains('#') || !serialize(&url, out) {
+        if !serialize(&url, out) {
+            return Err(Loss::Memory);
+        }
+        if reference.contains('#') {
             return Err(Loss::Failed);
         }
         Ok(())
@@ -430,11 +447,13 @@ pub(super) fn gather(
     if !page.https {
         return;
     }
-    let deadline = Instant::now() + wait(page);
-    let Ok(site) = Site::of(page, prepared.budget()) else {
-        return;
-    };
-    let Ok(text) = blocking::page_text(page, prepared.budget()) else {
+    let (Ok(site), Ok(text), Ok(judged)) = (
+        Site::of(page, prepared.budget()),
+        blocking::page_text(page, prepared.budget()),
+        prepared.base().map(BudgetShared::try_clone).transpose(),
+    ) else {
+        prepared.out_of_memory();
+        tally.scripts().memory();
         return;
     };
     let screen = Screen::subresource(
@@ -444,9 +463,6 @@ pub(super) fn gather(
         text.as_str(),
         site.host(),
     );
-    let Ok(judged) = prepared.base().map(BudgetShared::try_clone).transpose() else {
-        return;
-    };
     let base = judged.as_deref().unwrap_or(page);
     let upgrades = prepared.rules().is_some_and(|rules| rules.upgrades());
     let mut loader = Loader {
@@ -458,9 +474,8 @@ pub(super) fn gather(
         page,
         base,
         encoding,
-        deadline,
+        first: None,
         stopped,
-        attempts: 0,
         tally,
         upgrades,
     };
@@ -468,10 +483,10 @@ pub(super) fn gather(
     // Prepared retains any termination. Session startup checks it before
     // execution so the renderer can still fall back to the original markup.
     let gathered = prepared.gather_modules(&mut loader);
-    if overdue(gathered, deadline) {
-        tally.scripts().late();
+    if matches!(gathered, Err(td_js::Termination::OutOfMemory)) {
+        tally.scripts().memory();
     }
-    prepared.enable_dynamic_import(MAX_SOURCES.saturating_sub(loader.attempts));
+    prepared.enable_dynamic_import(None);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -505,30 +520,11 @@ pub(super) fn import(
         page,
         base,
         encoding,
-        deadline,
+        first: Some(deadline),
         stopped,
-        attempts: 0,
         tally,
         upgrades,
     };
-    let gathered = request.gather(&mut loader);
-    let late = overdue(gathered, deadline);
-    if late && request.unsupplied() && !stopped.load(Ordering::SeqCst) {
-        tally.leave(Reason::Late, 1, None);
-    }
-    gathered.ok()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn scripts_that_all_came_are_not_overdue_though_the_time_is_up() {
-        let now = Instant::now();
-        let failed = Err(td_js::Termination::Cancelled);
-        assert!(overdue(failed, now));
-        assert!(!overdue(Ok(()), now));
-        assert!(!overdue(failed, now + WAIT));
-    }
+    // Delivery rejects a failed import without stopping the session.
+    request.gather(&mut loader).ok()
 }

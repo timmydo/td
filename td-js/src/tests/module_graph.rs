@@ -624,7 +624,7 @@ fn cancelled_import_owns_only_its_new_requests() {
 }
 
 #[test]
-fn module_capacity_precedes_arming_cached_dependencies() {
+fn cached_dependencies_remain_available_beyond_a_thousand_modules() {
     let mut sources = vec![("unused", ""); 1025];
     sources[0] = ("async", "await 1");
     sources[1024] = ("extra", "import 'async';print('ran')");
@@ -649,7 +649,7 @@ fn module_capacity_precedes_arming_cached_dependencies() {
         e.run_import(&mut h, &graph, Some(1024), 10000),
         Ok(Outcome::Normal)
     );
-    assert_eq!(h.out, "true\n");
+    assert_eq!(h.out, "ran\n");
 }
 
 #[test]

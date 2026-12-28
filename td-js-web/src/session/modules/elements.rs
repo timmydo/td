@@ -23,9 +23,6 @@ impl Graph {
         inline: bool,
         input: BudgetString,
     ) -> Result<(), Termination> {
-        if self.pending.len() >= MAX_EXTERNAL {
-            return Err(Termination::OutOfMemory);
-        }
         self.pending.try_push(Pending {
             element: ElementTask { node, kind, inline },
             input,
@@ -70,31 +67,33 @@ impl ImportRequest {
         reference: &str,
     ) -> Result<Result<(), Failure>, Termination> {
         let graph = &mut self.graph;
-        let b = graph.document.budget();
+        let budget = graph.document.budget().try_clone()?;
+        let b = &budget;
         let mut url = BudgetString::new(b)?;
-        if graph.classics.len() >= MAX_EXTERNAL {
-            return Ok(Err(Failure::own(Loss::Many)));
-        }
         if reference.len() > MAX_URL {
             return Ok(Err(Failure::own(Loss::Failed)));
         }
         if let Err(why) = source.resolve(None, reference, true, &mut url) {
+            if why == Loss::Memory {
+                return Err(Termination::OutOfMemory);
+            }
             return Ok(Err(Failure::of(why, url)));
         }
         if url.is_empty() || url.len() > MAX_URL {
             return Ok(Err(Failure::own(Loss::Failed)));
         }
-        let attempts = graph.attempts.as_mut().ok_or(Fault::Corrupt)?;
-        if *attempts == 0 {
+        if !graph.allow_worker() {
             return Ok(Err(Failure::own(Loss::Many)));
         }
         check(source)?;
-        *attempts -= 1;
         let mut response = BudgetString::new(b)?;
         let mut body = BudgetString::new(b)?;
         let came = source.fetch_classic(&url, &mut response, &mut body);
         check(source)?;
         if let Err(why) = came {
+            if why == Loss::Memory {
+                return Err(Termination::OutOfMemory);
+            }
             return Ok(Err(Failure::of(why, response)));
         }
         if response.is_empty() || response.len() > MAX_URL || body.len() > MAX_BYTES {
@@ -114,7 +113,7 @@ impl Session {
     ) -> Result<(), Termination> {
         let graph = &mut request.graph;
         let outcome = if let Some((body, response)) = request.classic.take() {
-            let id = MAX_UNITS + graph.classics.len();
+            let id = CLASSIC_BASE + graph.classics.len();
             graph.classics.try_push(response)?;
             Some(
                 self.page
@@ -144,10 +143,11 @@ impl Session {
         }
         if element.inline {
             graph.release_inline()?;
-            self.page.engine.retain_modules(|id| graph.retained(id))?;
+            self.page
+                .engine
+                .retain_modules(graph.len(), |id| graph.retained(id))?;
         }
         if !graph.waiting() {
-            // This request can have spent the final import slot.
             self.page.dom.dynamic_import = graph.dynamic();
             self.complete_document(host)?;
         }

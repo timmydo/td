@@ -185,7 +185,9 @@ fn redirected_entry_uses_its_final_url_and_shares_dependencies_with_inline_modul
     assert!(requests
         .iter()
         .skip(1)
-        .all(|(_, a)| a.public && a.limit == 4 << 20 && a.deadline == Some(deadline)));
+        .all(|(_, a)| a.public && a.limit == 4 << 20 && a.deadline.is_some()));
+    assert_eq!(requests[2].1.deadline, Some(deadline));
+    assert!(requests[3].1.deadline.unwrap() > deadline);
     assert_eq!(app.slots.out(), 0);
 }
 
@@ -354,7 +356,7 @@ fn module_imports_require_complete_utf8_javascript() {
 }
 
 #[test]
-fn module_fetches_share_the_navigation_attempt_limit_with_classics() {
+fn module_fetches_after_many_classics_still_load_dependencies() {
     let scripts = "<script src=/c></script>".repeat(31);
     let markup = format!(
         "<p id=t>.</p>{scripts}<script type=module src=/a></script>
@@ -375,9 +377,9 @@ fn module_fetches_share_the_navigation_attempt_limit_with_classics() {
     app.script = true;
     app.open(PAGE);
     settle(&mut app);
-    assert_eq!(table.urls().len(), 33);
-    assert_eq!(table.urls().last().unwrap(), "https://example.org/a");
-    assert_eq!(page_text(&app).trim(), ".!");
+    assert_eq!(table.urls().len(), 34);
+    assert_eq!(table.urls().last().unwrap(), "https://example.org/b");
+    assert_eq!(page_text(&app).trim(), ".a!");
 }
 
 #[test]

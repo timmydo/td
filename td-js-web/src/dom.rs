@@ -323,7 +323,7 @@ impl Dom {
                 continue;
             }
             // Two are in the document: the tree says which is the first.
-            for (id, node) in walk(document, root, true) {
+            for (id, node) in walk(document, root, html) {
                 look()?;
                 if node.element().and_then(base_href).is_some() {
                     return Ok(Some(id));
@@ -718,15 +718,19 @@ pub(super) fn descendants(
     doc: &Document,
     root: NodeId,
 ) -> impl Iterator<Item = (NodeId, &td_html::document::Node)> {
-    walk(doc, root, false)
+    walk(doc, root, |_| true)
 }
 
 // td-page ignores even HTML descendants of a foreign subtree when it
 // picks the page base. DOM operations still see those nodes.
-fn walk(
+fn html(e: &td_html::document::Element) -> bool {
+    e.namespace == Namespace::Html
+}
+
+pub(super) fn walk(
     doc: &Document,
     root: NodeId,
-    html_only: bool,
+    descend: fn(&td_html::document::Element) -> bool,
 ) -> impl Iterator<Item = (NodeId, &td_html::document::Node)> {
     let mut next = doc.node(root).and_then(|n| n.first_child());
     core::iter::from_fn(move || {
@@ -734,12 +738,7 @@ fn walk(
         let node = doc.node(id)?;
         next = node
             .first_child()
-            .filter(|_| {
-                !html_only
-                    || node
-                        .element()
-                        .is_none_or(|e| e.namespace == Namespace::Html)
-            })
+            .filter(|_| node.element().is_none_or(descend))
             .or_else(|| {
                 let mut at = id;
                 while at != root {
@@ -765,7 +764,7 @@ pub(super) fn page_base<'d>(
     doc: &'d Document,
     host: &mut dyn Host,
 ) -> Result<Option<(NodeId, &'d str)>, Termination> {
-    for (id, node) in walk(doc, doc.root(), true) {
+    for (id, node) in walk(doc, doc.root(), html) {
         check(host)?;
         if let Some(href) = node.element().and_then(base_href) {
             return Ok(Some((id, href)));

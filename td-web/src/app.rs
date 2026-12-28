@@ -574,6 +574,8 @@ struct Loading {
     /// Told once the page waits for its sheets.
     styles: Receiver<()>,
     styling: bool,
+    /// History already advanced when the first text arrived.
+    previewed: Option<Motion>,
     /// What the navigation and its page had blocked, the page's once it
     /// is shown.
     tally: Tally,
@@ -1431,18 +1433,34 @@ fn arrive(
             )?;
             let mut doc = match made {
                 Ok(Made::Document(doc)) => doc,
-                Ok(Made::Styles(styling)) => subresource::gather(
-                    &sheets.blocking,
-                    &sheets.tally,
-                    &sheets.fetcher,
-                    &sheets.cookies,
-                    renderer,
-                    &sheets.slots,
-                    styling,
-                    &told.styles,
-                    came + sheets.wait,
-                    stopped,
-                )?,
+                Ok(Made::Styles(mut styling)) => {
+                    if let Some(mut doc) = styling.preview.take() {
+                        doc.posted = loaded.posted.as_ref().map(fetch::Resent::share);
+                        doc.resume = loaded.resume.as_ref().map(fetch::Resent::share);
+                        let named = fragment
+                            .as_deref()
+                            .and_then(|f| td_alloc::string_in(renderer.budget(), f).ok());
+                        if let Err(mpsc::SendError(Some((doc, _)))) =
+                            told.send.send(Some((doc, named)))
+                        {
+                            renderer.let_go(Dropped::Document(doc));
+                            renderer.let_go(Dropped::Styling(styling));
+                            return None;
+                        }
+                    }
+                    subresource::gather(
+                        &sheets.blocking,
+                        &sheets.tally,
+                        &sheets.fetcher,
+                        &sheets.cookies,
+                        renderer,
+                        &sheets.slots,
+                        styling,
+                        &told.styles,
+                        came + sheets.wait,
+                        stopped,
+                    )?
+                }
                 Err(retry) => {
                     // The window lets the page shown go before it answers.
                     let released = told.room.send(()).is_ok() && told.released.recv() == Ok(true);
@@ -1517,7 +1535,7 @@ impl fmt::Display for ShownAddress<'_> {
     }
 }
 
-fn copy_url(admission: &impl td_alloc::Reservations, url: &Url) -> Option<Url> {
+pub(crate) fn copy_url(admission: &impl td_alloc::Reservations, url: &Url) -> Option<Url> {
     url.copy_with(|len| {
         let mut buffer = String::new();
         td_alloc::reserve_string_in(admission, &mut buffer, len).ok()?;
@@ -1923,6 +1941,10 @@ impl App {
             Body::Picture(_) => true,
             Body::Blank | Body::Resources => false,
         };
+        // Park the displayed page instead of replaying its navigation.
+        if self.loading.as_ref().is_some_and(|l| l.previewed.is_some()) {
+            self.end_loading();
+        }
         let keep = keep && shown && self.loading.is_none() && self.current.held.is_none();
         self.let_pending_go();
         // A navigation out: the page it goes to is the tab's, a new
@@ -2991,6 +3013,7 @@ impl App {
             restores,
             styles,
             styling: false,
+            previewed: None,
             posted,
             encoding,
             request,
@@ -3047,6 +3070,10 @@ impl App {
         let (mut doc, fragment) = match answer.try_recv() {
             Ok(Some(arrival)) => arrival,
             Err(TryRecvError::Empty) => return,
+            Ok(None) | Err(TryRecvError::Disconnected) if loading.previewed.is_some() => {
+                self.end_loading();
+                return;
+            }
             Ok(None) | Err(TryRecvError::Disconnected) => (
                 self.renderer.error(
                     Some(loading.url.clone()),
@@ -3060,9 +3087,10 @@ impl App {
                 loading.fragment.clone(),
             ),
         };
-        let Some(loading) = self.loading.take() else {
+        let Some(mut loading) = self.loading.take() else {
             return;
         };
+        let preview = doc.preview;
         // A reader view is made beside the page, which stays, and moves
         // no history.
         let reader = loading.motion == Motion::Reader;
@@ -3070,14 +3098,16 @@ impl App {
         // offline restart, without ever turning a failed POST into a GET.
         // A failed local POST can be retried as a GET. Keep the redirect
         // rule even though no body is retained on the error page.
-        if !reader
+        if loading.previewed.is_some() {
+            doc.resume = self.current.doc.resume.as_ref().map(fetch::Resent::share);
+        } else if !reader
             && doc.resume.is_none()
             && (loading.posted.is_none()
                 || (doc.posted.is_none() && loading.request.forms.is_some()))
         {
-            doc.resume = Some(loading.request);
+            doc.resume = Some(loading.request.share());
         }
-        let here = if reader {
+        let here = if reader || loading.previewed.is_some() {
             None
         } else {
             match self.current.held.take() {
@@ -3106,18 +3136,26 @@ impl App {
             }
             Motion::Reload | Motion::Refresh | Motion::Reader => {}
         }
-        let posted = loading.posted;
-        self.install(doc, fragment, loading.top, reader);
-        if !reader && !loading.source && self.current.doc.posted.is_none() {
+        let posted = if loading.previewed.is_some() {
+            self.current.posted.take()
+        } else {
+            loading.posted.take()
+        };
+        self.install(
+            doc,
+            fragment,
+            if preview { None } else { loading.top },
+            reader,
+        );
+        if !preview && !reader && !loading.source && self.current.doc.posted.is_none() {
             self.arm_refresh();
         }
         // Neither reading nor following live output is a new visit.
-        if !reader && loading.motion != Motion::Refresh {
+        if !reader && !preview && loading.previewed.unwrap_or(loading.motion) != Motion::Refresh {
             self.remember_visit();
         }
         // The encoding the person chose stays with the page it decoded.
         self.current.encoding = loading.encoding;
-        self.current.tally = Some(loading.tally);
         // The answer to a POST keeps its form's body for its entry, with
         // how the POST that answered went; one a redirect made a GET's
         // does not.
@@ -3131,6 +3169,16 @@ impl App {
                 }
                 .kept()
             });
+        }
+        if preview {
+            self.current.tally = loading.tally.try_clone().ok();
+            loading.previewed = Some(loading.motion);
+            loading.motion = Motion::Reload;
+            loading.restores = false;
+            loading.named = false;
+            self.loading = Some(loading);
+        } else {
+            self.current.tally = Some(loading.tally);
         }
     }
 
@@ -3930,6 +3978,12 @@ impl App {
         let Some(loading) = self.loading.take() else {
             return false;
         };
+        if loading
+            .previewed
+            .is_some_and(|motion| motion != Motion::Refresh)
+        {
+            self.remember_visit();
+        }
         let Loading {
             url,
             fragment,
@@ -6896,6 +6950,8 @@ impl App {
                 self.message = Some(Cow::Borrowed("this window was started private"));
                 return;
             };
+            // Settle any preview under the mode that displayed it.
+            self.end_loading();
             // The private jar's cookies end here.
             self.cookies = own;
             self.provider = self.saved_provider;
@@ -6914,6 +6970,7 @@ impl App {
                 ));
                 return;
             };
+            self.end_loading();
             self.cookies_aside = Some(std::mem::replace(&mut self.cookies, fresh));
             self.saved_provider = self.provider;
             self.private = true;
@@ -6936,7 +6993,6 @@ impl App {
         // its pictures still to come, its held entry and form body, and the
         // steps back and forward; every other tab, and every tab closed,
         // with its history, entry and form bodies (DESIGN.md, "Tabs").
-        self.end_loading();
         self.storage.revoke_sites(&self.renderer);
         self.let_pending_go();
         let old = std::mem::replace(&mut self.current, Current::new(Document::blank(), None));
@@ -7406,7 +7462,12 @@ impl App {
         if let Some(loading) = &self.loading {
             let styles = if loading.styling { "styles of " } else { "" };
             let (mut whole, mut cut) = ([0u8; MAX_ADDRESS], [0u8; MAX_ADDRESS]);
-            let url = address::address_text(&loading.url, None, &mut whole, &mut cut);
+            let target = if loading.previewed.is_some() {
+                self.current.doc.url.as_ref().unwrap_or(&loading.url)
+            } else {
+                &loading.url
+            };
+            let url = address::address_text(target, None, &mut whole, &mut cut);
             let room = columns.saturating_sub("loading ".len() + styles.len());
             if let Some(body) = loading.uploading() {
                 let (sent, all) = (save::Size(body.sent()), save::Size(body.len()));
@@ -12605,6 +12666,7 @@ mod tests {
                 restores: false,
                 styles: mpsc::channel().1,
                 styling: false,
+                previewed: None,
                 posted: None,
                 encoding: None,
                 request: Context::SameSite.into(),

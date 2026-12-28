@@ -142,16 +142,16 @@ fn source_mime_redirect_policy_and_blocking() {
 }
 
 #[test]
-fn workers_share_script_attempts_and_cancel_outstanding_sources() {
+fn workers_still_run_after_many_classics_and_cancel_outstanding_sources() {
     let prefix = "<script src='/counter'></script>".repeat(32);
     let (mut app, table) = open(
         site()
             .page(HERE, "text/html", &format!("{prefix}{PAGE}"))
             .page("https://example.org/counter", "text/javascript", "1")
-            .page(SOURCE, "text/javascript", "postMessage('wrong')"),
+            .page(SOURCE, "text/javascript", "postMessage('ready')"),
     );
-    await_text(&mut app, "error");
-    assert_eq!(table.urls().len(), 33);
+    await_text(&mut app, "ready");
+    assert_eq!(table.urls().len(), 34);
     let (g, release) = gate(
         site()
             .page(HERE, "text/html", PAGE)

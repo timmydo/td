@@ -393,6 +393,11 @@ impl Origin {
 }
 
 impl StoredSession {
+    /// A terminal session error, excluding recoverable task failures.
+    pub fn termination(&self) -> Option<Termination> {
+        self.inner.termination()
+    }
+
     fn access<'a>(
         &mut self,
         storage: &'a mut Storage,

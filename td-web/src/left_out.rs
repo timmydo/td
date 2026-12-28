@@ -39,7 +39,7 @@ const COUNTED: &[(Reason, &str)] = &[
         "did not load or run, no script, or over 4 MiB",
     ),
     (Reason::Late, "did not come within 30 seconds"),
-    (Reason::Many, "past the 32 script files of a page"),
+    (Reason::Many, "refused script requests"),
 ];
 const REASONS: usize = COUNTED.len() + 3;
 
@@ -64,8 +64,7 @@ pub struct Scripts {
     waiting: AtomicUsize,
     /// The page is shown with what its scripts did.
     begun: AtomicBool,
-    /// The time to gather them ran out.
-    late: AtomicBool,
+    memory: AtomicBool,
     /// The reasons told.
     counts: [AtomicUsize; REASONS],
     hosts: Mutex<Hosts>,
@@ -79,7 +78,7 @@ impl Default for Scripts {
             ran: AtomicUsize::new(0),
             waiting: AtomicUsize::new(usize::MAX),
             begun: AtomicBool::new(false),
-            late: AtomicBool::new(false),
+            memory: AtomicBool::new(false),
             counts: Default::default(),
             hosts: Mutex::default(),
         }
@@ -120,8 +119,12 @@ impl Scripts {
         self.waiting.store(0, SeqCst);
     }
 
-    pub fn late(&self) {
-        self.late.store(true, SeqCst);
+    pub fn out_of_memory(&self) -> bool {
+        self.memory.load(SeqCst)
+    }
+
+    pub fn memory(&self) {
+        self.memory.store(true, SeqCst);
     }
 
     /// Why `count` do not run; `origin` is that of the source.
@@ -165,8 +168,6 @@ impl Scripts {
         }
         let plain = if share(&shares, Reason::Rules) > 0 {
             Reason::Rules
-        } else if self.late.load(SeqCst) {
-            Reason::Late
         } else {
             Reason::Failed
         };
@@ -188,8 +189,16 @@ impl Scripts {
         let rules = share(&shares, Reason::Rules) > 0;
         let site = share(&shares, Reason::Site);
         let all = told(&shares).saturating_sub(share(&shares, Reason::Policy));
-        (rules || all > 0).then(|| {
+        let memory = self.out_of_memory();
+        (memory || rules || all > 0).then(|| {
             fmt::from_fn(move |f| {
+                if memory {
+                    return f.write_str(if all > 0 {
+                        "script stopped: out of memory (Ctrl+I)"
+                    } else {
+                        "script stopped: out of memory"
+                    });
+                }
                 if rules {
                     return f.write_str("no script runs, for a rule of the page's policy (Ctrl+I)");
                 }
@@ -257,7 +266,7 @@ impl From<Loss> for Reason {
     fn from(why: Loss) -> Self {
         match why {
             Loss::Left(why) => why.into(),
-            Loss::Failed => Self::Failed,
+            Loss::Memory | Loss::Failed => Self::Failed,
             Loss::Late => Self::Late,
             Loss::Many => Self::Many,
             Loss::Blocked => Self::Blocked,
@@ -344,7 +353,7 @@ mod tests {
         for _ in 0..3 {
             scripts.add(Reason::Many, 1, None, &budget);
         }
-        let many = "3 past the 32 script files of a page";
+        let many = "3 refused script requests";
         assert_eq!(lines(&scripts), ["Scripts not run:", many]);
         scripts.step(Step::Ran);
         assert_eq!(scripts.told(), 2);
@@ -356,9 +365,13 @@ mod tests {
             "1 did not load or run, no script, or over 4 MiB"
         );
         assert_eq!(scripts.told(), 4);
-        scripts.late();
+        scripts.memory();
         assert_eq!(scripts.told(), 4);
-        assert!(scripts.status().unwrap().to_string().starts_with("4 "));
+        assert!(scripts
+            .status()
+            .unwrap()
+            .to_string()
+            .starts_with("script stopped: out of memory"));
 
         let scripts = having(3);
         scripts.step(Step::Ran);
@@ -409,6 +422,6 @@ mod tests {
         // Beside the title and an origin of one row.
         assert_eq!(all.len(), td_ui::chrome::PANEL_ROWS - 2);
         assert_eq!(all.get(1).unwrap(), "5 from other sites, such as:");
-        assert_eq!(all.last().unwrap(), "2 past the 32 script files of a page");
+        assert_eq!(all.last().unwrap(), "2 refused script requests");
     }
 }

@@ -469,6 +469,7 @@ impl crate::script::ModuleSource for Modules {
                 output.textContent += 'l';"#
             }
             "direct"|"redirect"=>"if(import.meta.url!=='https://app.test/assets/direct')throw 1;output.textContent+='x'",
+            "full" | "second" | "third" | "fourth" | "fifth"=>{body.try_push_str(&" ".repeat(4<<20)).unwrap();return Ok(())},
             "large"=>{body.try_push_str(&" ".repeat((4<<20)+1)).unwrap();return Ok(())},
             "from-classic" => {
                 r#"const m=await import('./main');
@@ -675,7 +676,7 @@ fn static_admission_bounds() {
             true,
             "https://app.test/"
         ),
-        Err(Termination::OutOfMemory)
+        Ok(Some(_))
     ));
     let mut html = String::from("<script type=module>");
     for i in 0..257 {
@@ -692,7 +693,7 @@ fn static_admission_bounds() {
     let mut queue = module_queue(&html);
     let mut source = Modules::default();
     queue.gather_modules(&mut source).unwrap();
-    assert_eq!(source.requests.len(), 128);
+    assert_eq!(source.requests.len(), 129);
     assert_eq!(source.requests.first().unwrap(), "m0");
     let mut queue = module_queue(
         r#"<p id=x></p><script>document.getElementById('m').addEventListener('error',()=>document.getElementById('x').textContent='limit')</script><script id=m type=module src=large></script>"#,
@@ -706,7 +707,82 @@ fn static_admission_bounds() {
     let mut queue = module_queue(&html);
     let mut source = Modules::default();
     queue.gather_modules(&mut source).unwrap();
-    assert_eq!(source.requests, ["absent"]);
+    assert_eq!(source.requests, ["absent", "direct"]);
+}
+
+#[test]
+fn classic_only_queue_cannot_start_after_host_memory_failure() {
+    let mut prepared = Session::prepare_classics(
+        "<script>1</script><script src=a></script>",
+        &Budget::new(32 << 20).unwrap(),
+        &mut Clock::default(),
+        true,
+    )
+    .unwrap()
+    .unwrap();
+    prepared.out_of_memory();
+    assert!(matches!(
+        start_graph(prepared),
+        Err(Termination::OutOfMemory)
+    ));
+}
+
+#[test]
+fn oversized_inline_module_keeps_the_queue_alive_on_both_engines() {
+    // NUL replacements expand the body beyond the source limit after HTML parsing.
+    let html=format!("<p id=x></p><script type=module>{}</script><script>document.getElementById('x').textContent='after'</script>"," ".repeat((4<<20)-512)+&"\0".repeat(240));
+    for isolated in [false, true] {
+        let mut queue = module_queue(&html);
+        queue.gather_modules(&mut Modules::default()).unwrap();
+        if isolated {
+            queue.isolate(crate::isolate::Link {
+                key: 0xa61,
+                call: super::isolate::relay,
+            });
+        }
+        let mut session = start_graph(queue).unwrap();
+        let snapshot = session.snapshot(&Budget::new(32 << 20).unwrap()).unwrap();
+        assert_eq!(first(&snapshot, by_id(&snapshot, "x")), "after");
+        if isolated {
+            super::isolate::release(0xa61);
+        }
+    }
+}
+
+#[test]
+fn many_inline_importers_share_a_cyclic_failure() {
+    let html = "<script type=module>import './parent'</script>".repeat(4097);
+    let mut queue = module_queue(&html);
+    let mut source = Modules::default();
+    queue.gather_modules(&mut source).unwrap();
+    assert_eq!(source.requests, ["parent", "child", "absent"]);
+}
+
+#[test]
+fn isolated_graph_exceeds_one_frame_without_duplicate_charges() {
+    let html = ["full", "second", "third", "fourth", "fifth"]
+        .map(|name| format!("<script type=module src={name}></script>"))
+        .join("");
+    let mut queue = module_queue(&html);
+    queue.gather_modules(&mut Modules::default()).unwrap();
+    assert!(queue.budget().used() > 16 << 20);
+    queue.isolate(crate::isolate::Link {
+        key: 0x55a1,
+        call: super::isolate::relay,
+    });
+    let session = start_graph(queue).unwrap();
+    assert_eq!(session.errors(), 0);
+    super::isolate::release(0x55a1);
+}
+
+#[test]
+fn module_text_is_charged_per_body_to_script_memory() {
+    let mut queue = module_queue(
+        "<script type=module src=full></script><script type=module src=second></script>",
+    );
+    let before = queue.budget().used();
+    queue.gather_modules(&mut Modules::default()).unwrap();
+    assert!(queue.budget().used() >= before + (8 << 20));
 }
 
 #[test]
@@ -869,14 +945,14 @@ fn dynamic_import_requires_original_storage_grant() {
 }
 
 #[test]
-fn classic_referrer_limits_and_exhausted_import_budget() {
+fn classic_referrer_limits_and_import_after_many_elements() {
     let html = "<script src=c></script>".repeat(129);
     let mut queue = module_queue(&html);
-    for i in 0..129 {
+    for _ in 0..129 {
         let (node, _) = queue.next_source().unwrap();
         assert!(!queue.supply_at(node, "", ""));
         assert!(!queue.supply_at(node, "", &"a".repeat(2049)));
-        assert_eq!(queue.supply_at(node, "", "https://app.test/c"), i < 128);
+        assert!(queue.supply_at(node, "", "https://app.test/c"));
     }
     let mut legacy = Session::prepare_classics(
         &html,
@@ -896,7 +972,7 @@ fn classic_referrer_limits_and_exhausted_import_budget() {
     let mut queue = module_queue(&html);
     queue.gather_modules(&mut Modules::default()).unwrap();
     queue.enable_dynamic_import(32);
-    assert!(start_graph(queue).unwrap().take_import().unwrap().is_none());
+    assert!(start_graph(queue).unwrap().take_import().unwrap().is_some());
 }
 
 fn async_queue(html: &str) -> Prepared {
@@ -1000,7 +1076,7 @@ fn async_only_admission_and_limits() {
     );
     assert!(matches!(
         Session::prepare_async_scripts(&one.repeat(129), &b, &mut h, true, "https://app.test/"),
-        Err(Termination::OutOfMemory)
+        Ok(Some(_))
     ));
     let mut queue = async_queue(&format!("{}{one}", "<script src=x></script>".repeat(128)));
     while let Some((id, _)) = queue.next_source() {
@@ -1011,7 +1087,7 @@ fn async_only_admission_and_limits() {
     let mut source = Modules::default();
     let mut req = session.take_import().unwrap().unwrap();
     req.gather(&mut source).unwrap();
-    assert!(source.requests.is_empty());
+    assert_eq!(source.requests, ["classic"]);
     assert!(session.deliver_import(&mut h, req).unwrap());
 }
 

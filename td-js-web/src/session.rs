@@ -106,6 +106,7 @@ pub struct Prepared {
     doc: Document,
     limits: ParseLimits,
     sources: BudgetVec<Source>,
+    gathered: Option<Result<(), Termination>>,
     graph: Option<Graph>,
     address: Option<BudgetString>,
     base: Option<BudgetShared<td_url::Url>>,
@@ -145,7 +146,7 @@ impl Prepared {
         Ok(self.sockets.is_some())
     }
     /// Opt into host admission of individual worker requests. Requires
-    /// an active module loader so all script sources share one quota.
+    /// an active module loader and shares its optional host allowance.
     pub fn enable_worker_requests(&mut self) -> Result<bool, Termination> {
         let Some(address) = self.address.as_deref() else {
             return Ok(false);
@@ -195,6 +196,67 @@ impl Prepared {
 
     pub fn budget(&self) -> &Budget {
         self.doc.budget()
+    }
+
+    /// First HTML title for a noninteractive preview.
+    pub fn preview_title(&self) -> Option<&str> {
+        let (id, _) = dom::walk(&self.doc, self.doc.root(), |e| {
+            e.namespace == Namespace::Html && e.name.as_str() != "template"
+        })
+        .find(|(_, n)| {
+            n.element()
+                .is_some_and(|e| e.namespace == Namespace::Html && e.name.as_str() == "title")
+        })?;
+        self.doc.children(id).find_map(|(_, n)| n.text())
+    }
+
+    /// Plain text from the parsed page for the first display while the host
+    /// fetches scripts. Never expose attributes or controls in this view.
+    pub fn preview_text(&self, out: &mut BudgetString, limit: usize) -> Result<(), Termination> {
+        let descend = |e: &Element| {
+            e.namespace == Namespace::Html
+                && !matches!(
+                    e.name.as_str(),
+                    "head"
+                        | "script"
+                        | "style"
+                        | "template"
+                        | "title"
+                        | "noscript"
+                        | "iframe"
+                        | "object"
+                        | "input"
+                        | "button"
+                        | "select"
+                        | "textarea"
+                        | "option"
+                        | "datalist"
+                )
+                && e.attribute("hidden").is_none()
+                && e.attribute("inert").is_none()
+                && e.attribute("contenteditable").is_none()
+                && !e
+                    .attribute("aria-hidden")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+        };
+        out.clear();
+        for (_, node) in dom::walk(&self.doc, self.doc.root(), descend) {
+            let Some(text) = node.text().map(str::trim).filter(|t| !t.is_empty()) else {
+                continue;
+            };
+            if out.len() >= limit {
+                break;
+            }
+            if !out.is_empty() {
+                out.try_push('\n')?;
+            }
+            let end = text.floor_char_boundary(limit - out.len());
+            out.try_push_str(text.get(..end).ok_or(Fault::Corrupt)?)?;
+            if end < text.len() {
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// Grant document.cookie through the host's private "cookie"
@@ -272,7 +334,7 @@ impl Prepared {
 
     /// Also supply the admitted final URL as the base for import().
     /// Requires an external module graph and a nonempty URL of at most
-    /// 2048 bytes. Each graph accepts at most 128 classic referrers.
+    /// 2048 bytes.
     pub fn supply_at(&mut self, node: NodeId, body: &str, url: &str) -> bool {
         self.supply_classic(node, body, Some(url))
     }
@@ -824,6 +886,7 @@ impl Session {
             doc.hide_nonces()?;
         }
         Ok(Some(Prepared {
+            gathered: None,
             sockets: None,
             workers: None,
             has_policy,
@@ -854,9 +917,9 @@ impl Session {
         storage: bool,
         fetch: Option<&Budget>,
     ) -> Result<Self, Termination> {
+        page.gathered.unwrap_or(Ok(()))?;
         let mut graph = page.graph.take();
         if let Some(loader) = &mut graph {
-            loader.check()?;
             loader.set_base(page.base.take());
         }
         let Prepared {
@@ -941,7 +1004,9 @@ impl Session {
         }
         let page = &mut session.page;
         page.engine
-            .retain_modules(|id| graph.as_ref().is_some_and(|g| g.retained(id)))?;
+            .retain_modules(graph.as_ref().map_or(0, Graph::len), |id| {
+                graph.as_ref().is_some_and(|g| g.retained(id))
+            })?;
         let root = page.document().root();
         let out = page.step(host, Task::Dispatch("DOMContentLoaded", root), SLICE)?;
         session.dispatched(host, out)?;
@@ -967,6 +1032,10 @@ impl Session {
             self.dispatched(host, out)?;
         }
         Ok(())
+    }
+
+    pub(crate) fn termination(&self) -> Option<Termination> {
+        self.page.stopped
     }
 
     pub(super) fn stop(&mut self, reason: Termination) -> Termination {

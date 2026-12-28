@@ -76,6 +76,7 @@ struct Realm {
     document: u64,
     slot: u8,
     engine: td_js::Engine,
+    graph: Graph,
     callback: Option<td_js::Callback>,
 }
 
@@ -160,6 +161,7 @@ impl Child {
                 document,
                 slot,
                 engine,
+                graph: Graph::new(&b.child(32 << 20)?)?,
                 callback: None,
             })?;
             return put(out, &[0; 4]);
@@ -180,14 +182,25 @@ impl Child {
                 input.end()?;
                 Some(engine.run_script_at(&mut host, source, id, fuel)?)
             }
+            UNIT => {
+                realm.graph.read_unit(&mut input)?;
+                input.end()?;
+                None
+            }
+            BODY => {
+                realm.graph.body(input.0)?;
+                None
+            }
             MODULE | IMPORT => {
                 let id = input.opt()?;
-                let graph = Graph::read(&mut input, &b)?;
+                let graph = &mut realm.graph;
+                graph.complete()?;
+                graph.shared = input.flag()?;
                 input.end()?;
                 Some(if op == MODULE {
-                    engine.run_module(&mut host, &graph, id.ok_or(BAD)?, fuel)?
+                    engine.run_module(&mut host, graph, id.ok_or(BAD)?, fuel)?
                 } else {
-                    engine.run_import(&mut host, &graph, id, fuel)?
+                    engine.run_import(&mut host, graph, id, fuel)?
                 })
             }
             CALLBACK => {
@@ -214,8 +227,9 @@ impl Child {
                 )?)
             }
             KEEP => {
-                let flags = input.take(MAX_UNITS)?;
+                let flags = input.take(input.0.len())?;
                 input.end()?;
+                realm.graph.retain(flags);
                 engine.retain_modules(|id| flags.get(id) == Some(&1))?;
                 None
             }

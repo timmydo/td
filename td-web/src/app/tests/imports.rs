@@ -56,7 +56,9 @@ fn inline_classic_imports_a_graph_after_the_first_click() {
     assert!(requests
         .iter()
         .skip(1)
-        .all(|(_, ask)| ask.public && ask.deadline == Some(deadline) && ask.limit == 4 << 20));
+        .all(|(_, ask)| ask.public && ask.deadline.is_some() && ask.limit == 4 << 20));
+    assert_eq!(requests[2].1.deadline, Some(deadline));
+    assert!(requests[3].1.deadline.unwrap() > deadline);
 }
 
 #[test]
@@ -195,26 +197,26 @@ fn dynamic_imports_obey_script_blocking_and_refuse_bad_sources() {
 }
 
 #[test]
-fn one_attempt_limit_applies_across_static_sources_and_successive_imports() {
+fn successive_imports_after_many_classics() {
     let classics = "<script src=/c></script>".repeat(31);
     let markup = format!(
         r#"<p id=x>.</p>{classics}<script type=module>
             const a=await import('./main.js');
-            try {{await import('./lib.js')}} catch {{document.getElementById('x').textContent=a.value}}
+            const b=await import('./lib.js'); document.getElementById('x').textContent=a.value+b.default
             </script>"#
     );
     let table = Arc::new(
         Table::default()
             .page(DOC, "text/html", &markup)
             .page("https://example.org/c", JS, "0")
-            .page(MAIN, JS, "export const value='limit'")
+            .page(MAIN, JS, "export const value='loaded'")
             .page(LIB, JS, "export default 1"),
     );
     let mut app = start(table.clone());
     wait(&mut app, finished);
-    assert_eq!(table.urls().len(), 33);
-    assert_eq!(table.urls().last().unwrap(), MAIN);
-    assert_eq!(page_text(&app).trim(), "limit");
+    assert_eq!(table.urls().len(), 34);
+    assert_eq!(table.urls().last().unwrap(), LIB);
+    assert_eq!(page_text(&app).trim(), "loaded1");
 }
 
 #[test]
@@ -272,7 +274,7 @@ fn pending_fetches_and_imports_alternate() {
 }
 
 #[test]
-fn cancelled_dependency_discards_the_partial_graph_but_keeps_spent_attempts() {
+fn cancelled_dependency_discards_the_partial_graph_and_allows_retry() {
     let classics = "<script src='/c'></script>".repeat(28);
     let html = format!(
         r#"<p id=x>.</p>{classics}<script>
@@ -302,5 +304,8 @@ fn cancelled_dependency_discards_the_partial_graph_but_keeps_spent_attempts() {
     release.send(()).unwrap();
     wait(&mut app, finished);
     assert_eq!(page_text(&app).trim(), "retried!");
-    assert_eq!(&started(&gate)[29..], [MAIN, LIB, MAIN, LIB]);
+    assert_eq!(
+        &started(&gate)[29..],
+        [MAIN, LIB, MAIN, LIB, "https://example.org/over.js"]
+    );
 }

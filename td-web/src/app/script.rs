@@ -607,7 +607,17 @@ impl App {
         else {
             self.stop_task();
             self.redraw = true;
-            self.message = Some(Cow::Borrowed("script stopped"));
+            // The tally names a terminal memory failure and the site panel.
+            self.message = if self
+                .current
+                .tally
+                .as_ref()
+                .is_some_and(|t| t.scripts().out_of_memory())
+            {
+                None
+            } else {
+                Some(Cow::Borrowed("script stopped"))
+            };
             return;
         };
         let Some(PageTask { origin, .. }) = self.current.task.take() else {

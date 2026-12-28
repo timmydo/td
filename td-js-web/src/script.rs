@@ -75,6 +75,7 @@ pub enum Loss {
     /// It did not come, or not as a script.
     Failed,
     Late,
+    Memory,
     /// Past the requests a page may make.
     Many,
 }

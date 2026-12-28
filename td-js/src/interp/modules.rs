@@ -19,7 +19,6 @@ pub trait ModuleLoader {
     fn resolve(&self, referrer: usize, specifier: &[u16]) -> Option<usize>;
 }
 
-const MAX_MODULES: usize = 1024;
 const MAX_LINK_WORK: u32 = 4_000_000;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -100,9 +99,6 @@ impl Link<'_> {
     fn load(&mut self, e: &mut Engine, id: usize) -> X<usize> {
         if !self.units.is_empty() {
             e.check_host(self.host)?;
-        }
-        if self.units.len() >= MAX_MODULES {
-            return Err(e.throw(ErrorKind::Range, &[Piece::S("Too many modules")]));
         }
         if self.host.allow_dynamic_import() || self.loader.shared() {
             self.spend(e, e.imports.cache.len())?;
@@ -584,9 +580,6 @@ impl Link<'_> {
         let retain = self.host.allow_dynamic_import() || self.loader.shared();
         if retain {
             let fresh = self.units.iter().filter(|u| u.code.is_some()).count();
-            if e.imports.cache.len().saturating_add(fresh) > MAX_MODULES {
-                return Err(e.throw(ErrorKind::Range, &[Piece::S("Too many loaded modules")]));
-            }
             e.heap.retry(|_| Ok(e.imports.cache.try_reserve(fresh)?))?;
         }
         // A previous evaluation error is observed at this dependency's

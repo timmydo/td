@@ -81,6 +81,8 @@ pub enum Body {
 }
 
 pub struct Document {
+    /// Readable text while this same navigation waits for scripts.
+    pub preview: bool,
     /// The URL that answered; none for an address td-web did not take.
     pub url: Option<Url>,
     pub status: u16,
@@ -162,6 +164,7 @@ impl Document {
 impl Document {
     fn with_body(url: Option<Url>, status: u16, body: Body) -> Self {
         Self {
+            preview: false,
             url,
             status,
             title: None,
@@ -682,6 +685,44 @@ pub struct Gathered {
 }
 
 impl Gathered {
+    // An inert first display. A second live tree could submit forms,
+    // request subresources or start script before admission finishes.
+    fn preview(&self, fonts: Option<&FontData>, stopped: &AtomicBool) -> Option<Document> {
+        let Draft::Scripts(prepared, ..) = &self.draft else {
+            return None;
+        };
+        let budget = self.budget.child(8 << 20).ok()?;
+        let want = Want {
+            pictures: 0,
+            ..self.want
+        };
+        let mut text = BudgetString::new(&budget).ok()?;
+        prepared.preview_text(&mut text, 64 << 10).ok()?;
+        if text.is_empty() {
+            return None;
+        }
+        let mut measure = measure_for(fonts, want, &budget);
+        let page = pipeline::text_page(&text, want, &mut measure, stopped, &budget).ok()?;
+        let url = crate::app::copy_url(&budget, &self.url)?;
+        let mut doc = Document::with_body(Some(url), self.status, Body::Page(page));
+        if let Some(title) = prepared.preview_title() {
+            let mut normalized = BudgetString::new(&budget).ok()?;
+            for ch in title
+                .trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(td_page::tree::MAX_TITLE)
+            {
+                normalized.try_push(ch).ok()?;
+            }
+            if !normalized.is_empty() {
+                doc.title = td_alloc::string_in(&budget, &normalized).ok();
+            }
+        }
+        doc.preview = true;
+        Some(doc)
+    }
+
     /// Start script exactly once. Gather styles from the first
     /// publication before the window may run further tasks.
     fn advance(
@@ -816,6 +857,7 @@ impl Gathered {
 /// A page whose sheets are being fetched, between its render thread's
 /// jobs: what it was parsed into and what it is laid with.
 pub struct Styling {
+    pub preview: Option<Document>,
     gathered: Gathered,
     fonts: SharedFonts,
     stopped: Arc<AtomicBool>,
@@ -991,6 +1033,7 @@ fn render_styles(mut styling: Styling, arrived: Arrivals, finish: bool) -> Optio
         return None;
     }
     let Styling {
+        preview: _,
         gathered,
         fonts,
         stopped,
@@ -1002,6 +1045,7 @@ fn render_styles(mut styling: Styling, arrived: Arrivals, finish: bool) -> Optio
     Some(match made {
         Ok(doc) => Made::Document(doc),
         Err(gathered) => Made::Styles(Styling {
+            preview: None,
             gathered,
             fonts,
             stopped,
@@ -1052,6 +1096,7 @@ fn render_reply(reply: Reply, memory: &Budget) -> Rendered {
     match (made, room) {
         (Some(Ok(document)), _) => Some(Ok(Made::Document(document))),
         (Some(Err(gathered)), _) => Some(Ok(Made::Styles(Styling {
+            preview: gathered.preview(fonts.as_ref().as_ref(), &stopped),
             gathered,
             fonts,
             stopped,

@@ -83,7 +83,8 @@ impl Exchange {
         self.stopped.load(Ordering::SeqCst)
             || matches!(&self.request, Job::Fetch(r) if r.ticket.cancelled())
             || matches!(&self.request, Job::Worker(r) if r.cancelled())
-            || Instant::now() >= self.deadline
+            // Once started, imports time each file in the graph themselves.
+            || (!matches!(self.request, Job::Import(..)) && Instant::now() >= self.deadline)
     }
 
     fn fetch(
@@ -302,7 +303,7 @@ impl Request {
     /// Past its deadline or stopped: whether it goes back to its session
     /// now, as an import does that no worker holds.
     fn expired(&mut self, tally: Option<&Tally>) -> Option<bool> {
-        if !self.exchange.gone() {
+        if !self.exchange.gone() && (self.started || Instant::now() < self.exchange.deadline) {
             return None;
         }
         if !self.started {

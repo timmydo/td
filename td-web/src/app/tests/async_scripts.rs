@@ -126,7 +126,7 @@ fn async_classics_require_the_document_encoding_or_explicit_utf8() {
 }
 
 #[test]
-fn async_entries_share_the_page_limit_and_do_not_run_without_a_grant() {
+fn async_entries_run_after_many_classics_only_with_a_grant() {
     let classics = "<script src='/c'></script>".repeat(31);
     let html = format!(
         r#"<p id=x>.</p>{classics}
@@ -142,13 +142,13 @@ fn async_entries_share_the_page_limit_and_do_not_run_without_a_grant() {
     );
     let mut app = start(table.clone());
     wait(&mut app, finished);
-    assert_eq!(page_text(&app).trim(), ".C");
-    assert_eq!(table.urls().len(), 33);
-    assert_eq!(table.urls().last().unwrap(), START);
+    assert_eq!(page_text(&app).trim(), ".CM");
+    assert_eq!(table.urls().len(), 34);
+    assert_eq!(table.urls().last().unwrap(), APP);
     key(&mut app, "C-S-j");
     settle(&mut app);
     assert!(app.current.doc.script.is_none());
-    assert_eq!(table.urls().len(), 34);
+    assert_eq!(table.urls().len(), 35);
 }
 
 #[test]

@@ -28,7 +28,6 @@ mod integrity;
 pub mod request;
 mod scripts;
 pub mod socket;
-pub(crate) use scripts::MAX_SOURCES;
 
 /// The most subresource fetches out at once, across the window's pages.
 pub const MAX_SUBRESOURCES: usize = 8;
