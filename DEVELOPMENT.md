@@ -603,9 +603,11 @@ td-crypto. `td-crypto/DESIGN.md`, "Status and ownership",
 says which crates those are and what each may use. Any new external
 dependency needs principle-2 sign-off (`AGENTS.md`).
 
-A new standalone crate joins the gate by EXISTING: `builder/src/affected.rs`
-discovers every `td-*/Cargo.toml` at the repo root and derives both the
-dependency-free lock roster and the cargo test/clippy commands from it.
+A new standalone crate joins the gate by EXISTING: `builder/src/crate_policy.rs`
+discovers every `td-*/Cargo.toml` at the repo root and derives the
+dependency-free lock roster from it, and `builder/src/affected.rs` the cargo
+test/clippy commands. The first holds the whole rule for dependencies inside
+the repository, as `crypto_policy.rs` does for those outside.
 Commit the crate's `Cargo.lock` or the gate reds. A crate wanting
 non-default gating declares it in its own `[package.metadata.td-gate]`; a
 crate that cannot wear the `td-` prefix is an amendment to that discovery

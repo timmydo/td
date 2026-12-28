@@ -153,7 +153,7 @@ packaged selftest, boot oracle — with **network never in the gate**.
 7. **Recipe tests**: every new crate — `td-jail`, `td-busd`, `td-portal`,
    `td-audio` —
    stays a dependency-free roster crate and is picked up by
-   `builder/src/affected.rs`'s tree-derived gate roster — which happens by
+   `builder/src/crate_policy.rs`'s tree-derived gate roster — which happens by
    existing as a `td-*/Cargo.toml`, with its `Cargo.lock` committed; the
    kernel config contains every required option; the real system-image launch
    needs no installation or package fetch; packages are read-only in the jail;

@@ -53,6 +53,7 @@ pub const HOST_ONLY: &[&str] = &[
     "affected.rs",
     "affected/",
     "check_loop.rs",
+    "crate_policy.rs",
     "crypto_api.rs",
     "crypto_build.rs",
     "crypto_isolated.rs",
@@ -103,12 +104,14 @@ pub const SEED_TABLES: &[&str] = &["seed/local-source-roster.txt", "seed/seed-di
 /// The sources in this program that decide how a crate's Cargo step
 /// is built, run and judged, and so what its verdict depends on in it
 /// (`affected/step_keys.rs`): the Cargo driver, the test runner and
-/// the sandbox it enters, the crypto, no_std and native drivers and the
-/// library cache. The rest of `affected.rs`'s `CRATE_LEG_SOURCES` selects
-/// and schedules steps, or refuses all of them.
+/// the sandbox it enters, the crypto, no_std and native drivers, the crate
+/// rules the first two ask (`crate_policy.rs`) and the library cache. The
+/// rest of `affected.rs`'s `CRATE_LEG_SOURCES` selects and schedules steps,
+/// or refuses all of them.
 pub const STEP_JUDGES: &[&str] = &[
     "builder/src/affected/crate_view.rs",
     "builder/src/affected/no_std.rs",
+    "builder/src/crate_policy.rs",
     "builder/src/crypto_build.rs",
     "builder/src/crypto_isolated.rs",
     "builder/src/crypto_musl.rs",

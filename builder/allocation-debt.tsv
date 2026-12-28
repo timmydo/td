@@ -3,9 +3,9 @@ builder/build.rs	allocating-conversion	11
 builder/build.rs	allocation-macro	8
 builder/build.rs	unchecked-growth-or-clone	5
 builder/src/affected.rs	allocating-constructor	1
-builder/src/affected.rs	allocating-conversion	116
-builder/src/affected.rs	allocation-macro	143
-builder/src/affected.rs	unchecked-growth-or-clone	92
+builder/src/affected.rs	allocating-conversion	91
+builder/src/affected.rs	allocation-macro	81
+builder/src/affected.rs	unchecked-growth-or-clone	79
 builder/src/affected/reads.rs	allocating-conversion	1
 builder/src/affected/source_reads.rs	allocating-conversion	5
 builder/src/affected/source_reads.rs	allocation-macro	1
@@ -36,6 +36,9 @@ builder/src/check_memory.rs	allocating-constructor	2
 builder/src/check_memory.rs	allocating-conversion	33
 builder/src/check_memory.rs	allocation-macro	28
 builder/src/check_memory.rs	unchecked-growth-or-clone	15
+builder/src/crate_policy.rs	allocating-conversion	25
+builder/src/crate_policy.rs	allocation-macro	62
+builder/src/crate_policy.rs	unchecked-growth-or-clone	13
 builder/src/crypto_api.rs	allocating-conversion	36
 builder/src/crypto_api.rs	allocation-macro	26
 builder/src/crypto_api.rs	unchecked-growth-or-clone	6

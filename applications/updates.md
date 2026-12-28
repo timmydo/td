@@ -484,7 +484,7 @@ provisioning; both trees are declaration-pinned by
 `seed/local-source-roster.txt` and re-derived live from the checkout.
 
 **Std only is the condition, not the aim.** The gate asserts every
-`td-*` root crate's lock dependency-free (`builder/src/affected.rs`).
+`td-*` root crate's lock dependency-free (`builder/src/crate_policy.rs`).
 
 **What each becomes.** HTTPS: the fetch service below. JSON: a copy of
 the engine's `json.rs`, which parses and serializes. TOML: a parser for

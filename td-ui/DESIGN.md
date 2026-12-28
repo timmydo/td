@@ -51,7 +51,7 @@ td-keyboard, td-pixels and td-widgets. Its confinement tests pin the lock to the
 toolkit, those eight siblings and their td-math, td-std and td-vt dependencies.
 
 A consumer names it as `td-ui = { path = "../td-ui" }`. That is the one
-sibling-dependency spelling `builder/src/affected.rs` admits, and the
+sibling-dependency spelling `builder/src/crate_policy.rs` admits, and the
 consumer's lock then lists exactly its own package, td-ui and td-ui's
 own siblings (td-alloc, td-coverage, td-draw, td-encoding, td-font,
 td-keyboard, td-math, td-pixels, td-std, td-vt, td-widgets), and any

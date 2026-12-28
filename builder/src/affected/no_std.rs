@@ -111,7 +111,7 @@ fn manifest_library(text: &str) -> Result<Option<LibTarget<'_>>> {
         if key.contains('\\') {
             return Err("cannot resolve escaped manifest key for library discovery".into());
         }
-        let key = super::toml_string(key).unwrap_or(key);
+        let key = crate::crate_policy::toml_string(key).unwrap_or(key);
         let first = key
             .split('.')
             .next()
@@ -134,7 +134,7 @@ fn manifest_library(text: &str) -> Result<Option<LibTarget<'_>>> {
                         .split(',')
                         .all(|v| {
                             matches!(
-                                super::toml_string(v),
+                                crate::crate_policy::toml_string(v),
                                 Some("lib" | "rlib" | "staticlib" | "cdylib" | "dylib")
                             )
                         })
@@ -144,7 +144,7 @@ fn manifest_library(text: &str) -> Result<Option<LibTarget<'_>>> {
             target_library &= value.split('#').next().unwrap_or_default().trim() == "false";
         }
         if table == "lib" && key == "path" {
-            source = super::toml_string(value)
+            source = crate::crate_policy::toml_string(value)
                 .filter(|s| !Path::new(s).is_absolute())
                 .ok_or("expected a quoted relative [lib] path")?;
         }
@@ -663,7 +663,7 @@ fn inventory(
     jobs: Option<BuildJobs<'_>>,
     report: &mut impl Write,
 ) -> Result<()> {
-    let crates = super::discover_gate_crates(root)?;
+    let crates = crate::crate_policy::discover_gate_crates(root)?;
     let selected_library = if let Some(name) = selected {
         if !crates.iter().any(|c| c.name == name) {
             return Err(message(

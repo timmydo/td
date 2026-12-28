@@ -25,6 +25,7 @@ mod check_host;
 mod check_loop;
 mod check_memory;
 mod check_timing;
+mod crate_policy;
 mod crypto_api;
 mod crypto_build;
 mod crypto_isolated;

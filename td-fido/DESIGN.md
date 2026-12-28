@@ -138,7 +138,7 @@ dispatches. td-install does too, for its storage worker's disk proof
 the same way, each session's worker td-install's own `fido-worker` verb;
 any other
 dependent is an amendment here and to `FIDO_DEPENDENTS` in
-`builder/src/affected.rs`, whose lock preflight refuses the rest. Crates
+`builder/src/crate_policy.rs`, by which the lock preflight refuses the rest. Crates
 that reach it only through td-secret or td-tpm, as td-pass does, are
 not dependents. td-luks is one: its header reader takes `digest`, and
 its keyslots are to take `pbkdf2_sha256` and `fido_aes`'s XTS

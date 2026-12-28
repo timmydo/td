@@ -210,7 +210,7 @@ pub(crate) fn lock_pin(engine: Engine, name: &str, text: &str) -> Result<(), Str
 
 fn local_lock(name: &str, text: &str) -> Result<(), String> {
     // No name is twice in either list.
-    let names = crate::affected::lock_package_names(name, text)?;
+    let names = crate::crate_policy::lock_package_names(name, text)?;
     if names.len() != active_local(Engine::Td, name).count()
         || !active_local(Engine::Td, name).all(|local| names.iter().any(|found| found == local))
     {
@@ -727,9 +727,9 @@ pub(crate) mod tests {
             }));
         }
         let judge = || -> Result<(), String> {
-            for (lock, members) in crate::affected::dependency_free_locks(&tree)? {
+            for (lock, members) in crate::crate_policy::dependency_free_locks(&tree)? {
                 if lock != "Cargo.lock" {
-                    crate::affected::assert_dependency_free(&tree, &lock, &members)?;
+                    crate::crate_policy::assert_dependency_free(&tree, &lock, &members)?;
                 }
             }
             for name in ADMITTED.iter().filter(|name| tree.join(name).exists()) {
@@ -815,7 +815,7 @@ pub(crate) mod tests {
         };
         for name in consumers {
             let lock = std::fs::read_to_string(tree.join(name).join("Cargo.lock")).unwrap();
-            let names = crate::affected::lock_package_names(name, &lock).unwrap();
+            let names = crate::crate_policy::lock_package_names(name, &lock).unwrap();
             let graph: String = names.iter().map(|package| row(package)).collect();
             active_graph(&tree, name, &graph).unwrap();
             for bad in [

@@ -17,11 +17,11 @@
 #                deps (rustls/sha2), so their vendored closure must
 #                not mix into the engine's dependency-free lock. It is
 #                deliberately NOT `td-`-prefixed: that prefix is what
-#                builder/src/affected.rs discovers as a dependency-free crate.
+#                builder/src/crate_policy.rs discovers as a dependency-free crate.
 
 [workspace]
 resolver = "2"
-# Keep this array on ONE line: builder/src/affected.rs reads it to derive the
+# Keep this array on ONE line: builder/src/crate_policy.rs reads it to derive the
 # workspace lock's expected package count, and refuses a members list that
 # does not close on its own line rather than guessing at a count.
 members = ["builder", "recipes", "engine"]
