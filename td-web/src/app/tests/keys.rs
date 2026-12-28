@@ -682,3 +682,48 @@ fn reverting_click_does_not_commit_on_editor_blur() {
     assert!(!page_text(&app).contains("wrong"));
     assert!(app.current.field.is_none());
 }
+
+#[test]
+fn copied_fields_never_submit_the_persons_private_edits() {
+    use td_page::controls::{form_entries, State, Value};
+    let mut app = page(
+        r#"<section><input id=p type=password name=p><input name=q autocomplete=one-time-code id=q><textarea name=t id=t></textarea></section>
+    <button type=button id=b>Copy</button><form id=f></form><p id=status>waiting</p>
+    <script>
+    document.querySelector("button").addEventListener("click",()=>{
+        const block=document.querySelector("section"),f=document.querySelector("form");
+        f.append(block.cloneNode(true),document.importNode(block,true));
+        document.querySelector("p").textContent="copied";
+    });
+    </script>"#,
+    );
+    for (id, text) in [("p", "pass"), ("q", "secret"), ("t", "memo")] {
+        key(&mut app, "Tab");
+        drain(&mut app);
+        app.input(Input::Paste(text), &mut Board::default());
+        drain(&mut app);
+        assert_eq!(app.current.forms.typed(by_id(&app, id)), Some(text));
+    }
+    let point = on_control(&app, by_id(&app, "b"));
+    app.click_at(point, 5000);
+    drain(&mut app);
+    assert!(page_text(&app).contains("copied"));
+    let mut names = String::new();
+    let entries = form_entries(
+        laid(&app).tree(),
+        by_id(&app, "f"),
+        None,
+        &app.current.forms,
+        &mut |name, value| {
+            names.extend(name);
+            let Value::Text(text) = value else {
+                panic!("expected a text field")
+            };
+            assert!(text.next().is_none());
+            Ok::<(), ()>(())
+        },
+    )
+    .unwrap();
+    assert_eq!(names, "pqtpqt");
+    assert!(!entries.password);
+}

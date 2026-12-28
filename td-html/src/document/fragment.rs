@@ -3,9 +3,12 @@
 //! makes land as one new fragment, or replace a context's children as
 //! the `innerHTML` setter does, under the document's live limits.
 use super::*;
+#[path = "copy.rs"]
+mod copy;
 use crate::document::builder::{Builder, FragmentContext};
 use crate::document::ParseOptions;
 use crate::html5::ParseError;
+pub use copy::CopyMode;
 
 // What a parse's result takes, counted before any of it is made.
 #[derive(Default)]

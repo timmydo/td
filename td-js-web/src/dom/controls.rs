@@ -123,6 +123,75 @@ impl Controls {
             Value::Checkbox(b) => Control::Checkbox(*b),
         })
     }
+    // Copy only from the public table. No browser editor, files or
+    // previous user interaction belongs to the new control.
+    pub(super) fn copy_fields(
+        &mut self,
+        pairs: &[(NodeId, NodeId)],
+        host: &mut dyn Host,
+        call: &mut Binding<'_>,
+    ) -> Result<(), Termination> {
+        let mut copies = td_alloc::BudgetVec::new(self.fields.budget())?;
+        if self.fields.is_empty() {
+            return Ok(());
+        }
+        for &(from, to) in pairs {
+            super::check(host)?;
+            call.charge(20);
+            let value = match self.read(from) {
+                Some(Control::Text(s)) => {
+                    call.charge(s.len() as u32);
+                    Value::Text(BudgetString::copy(self.fields.budget(), s)?, false)
+                }
+                Some(Control::Checkbox(c)) => Value::Checkbox(c),
+                None => continue,
+            };
+            copies.try_push((to, value))?;
+        }
+        if copies.is_empty() {
+            return Ok(());
+        }
+        call.charge((copies.len() as u32).saturating_mul(20));
+        copies.sort_unstable_by_key(|(to, _)| to.index());
+        // Most copies can append. When reusing low slots, merge the two
+        // sets in order instead of shifting a suffix for each input.
+        let mut old = BudgetMap::new(self.fields.budget())?;
+        if self
+            .fields
+            .keys()
+            .next_back()
+            .zip(copies.first())
+            .is_some_and(|(last, (to, _))| *last >= to.index())
+        {
+            old = td_alloc::BudgetMap::with_capacity(
+                self.fields.budget(),
+                self.fields.len().saturating_add(copies.len()),
+            )?;
+            core::mem::swap(&mut old, &mut self.fields);
+        }
+        let mut old = old.into_iter().peekable();
+        for (to, value) in copies {
+            super::check(host)?;
+            while let Some((index, field)) = old.next_if(|p| p.0 <= to.index()) {
+                super::check(host)?;
+                call.charge(20);
+                self.fields.try_insert(index, field)?;
+            }
+            if let Value::Text(s, _) = &value {
+                self.bytes = self.bytes.saturating_add(s.len());
+            }
+            call.charge(20);
+            if let Some((_, Value::Text(s, _))) = self.fields.try_insert(to.index(), (to, value))? {
+                self.bytes = self.bytes.saturating_sub(s.len());
+            }
+        }
+        for (index, field) in old {
+            super::check(host)?;
+            call.charge(20);
+            self.fields.try_insert(index, field)?;
+        }
+        Ok(())
+    }
     pub fn edited_text(&self, id: NodeId) -> bool {
         matches!(self.fields.get(&id.index()), Some((slot, Value::Text(_, true))) if *slot == id)
     }

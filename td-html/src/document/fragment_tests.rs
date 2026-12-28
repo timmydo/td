@@ -13,6 +13,79 @@
 use super::super::tests::{body, by_id, invariants, kids, open, plenty, record, state, tree};
 use super::*;
 
+#[test]
+fn copy_review_clearing_a_template_omits_its_contents() {
+    let mut d = open("<body><template><b>text</b></template>");
+    let source = kids(&d, body(&d))[0];
+    let pairs = d
+        .copy_subtree(source, true, &mut plenty(), |id, _| {
+            if id == source {
+                CopyMode::Clear
+            } else {
+                CopyMode::Keep
+            }
+        })
+        .unwrap();
+    assert_eq!(pairs.len(), 2);
+    assert_eq!(d.template_of(pairs[1].1), Some(pairs[0].1));
+    assert!(kids(&d, pairs[1].1).is_empty());
+    invariants(&d);
+}
+
+#[test]
+fn copied_anchors_have_script_creation_provenance_even_from_parsed_markup() {
+    let mut d = open("<body><a href=next>text</a>");
+    let a = kids(&d, body(&d))[0];
+    let made = d
+        .create_element("a", Namespace::Html, &mut plenty())
+        .unwrap();
+    d.set_attribute(made, "href", "next", &mut plenty())
+        .unwrap();
+    let records = d.record_count();
+    let copies = d
+        .copy_subtree(a, true, &mut plenty(), |_, _| CopyMode::Keep)
+        .unwrap();
+    let copy = copies[0].1;
+    // Element equality includes the navigation provenance.
+    assert_eq!(
+        d.node(copy).unwrap().element(),
+        d.node(made).unwrap().element()
+    );
+    assert_eq!(d.record_count(), records);
+    assert_eq!(d.node(copy).unwrap().parent(), None);
+    invariants(&d);
+}
+
+#[test]
+fn copied_templates_reclaim_reused_slots_on_every_fuel_refusal() {
+    let mut d = open("<body><template><i title=x>text</i></template>");
+    let root = body(&d);
+    let slots: [_; 6] = core::array::from_fn(|_| d.create_text("old", &mut plenty()).unwrap());
+    for id in slots {
+        d.free(id).unwrap();
+    }
+    let before = state(&d);
+    let moves = d.moves();
+    for steps in 0..250 {
+        match d.copy_subtree(root, true, &mut Fuel::new(steps), |_, _| CopyMode::Keep) {
+            Ok(copies) => {
+                assert_eq!(copies.len(), 5);
+                assert_eq!(d.template_of(copies[2].1), Some(copies[1].1));
+                assert_eq!(d.record_count(), 0);
+                invariants(&d);
+                return;
+            }
+            Err(e) => {
+                assert_eq!(e, MutationError::Work);
+                assert_eq!(state(&d), before);
+                assert_eq!(d.moves(), moves);
+                invariants(&d);
+            }
+        }
+    }
+    panic!("copy never completed");
+}
+
 // Text as markup would write it, so text is never mistaken for tags.
 fn text(s: &str) -> String {
     s.replace('&', "&amp;")

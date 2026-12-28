@@ -1276,6 +1276,30 @@ createTextNode, createComment and createDocumentFragment. Element names follow t
 [valid element local name](https://dom.spec.whatwg.org/#valid-element-local-name)
 check and ASCII lowercasing.
 
+Node.cloneNode and Document.importNode copy within this document.
+The default is shallow. A deep copy includes template contents.
+A fresh identity gets its own attributes and children. It inherits
+no registered listeners, shadow tree, canvas pixels, files, private
+editor state or script start authority. The copy is detached and
+sends no mutation records. Defined custom elements upgrade before
+return as for detached parsed nodes. Documents and shadow roots
+are refused.
+
+Each element must pass the HTML fragment policy, including its
+restrictions on forms and addresses. New elements go through
+create_element so a copied link has the same provenance as one
+created by script. No nonce copies. Public text and checkbox
+controls copy the current value separately from the markup default.
+Excluded inputs omit value and checked. They and textareas copy
+no children. A copy cannot carry text from the person's private
+editor into the script, a reset or a later form submission.
+Each operation uses the ordinary edit fuel and the page's live
+node, attribute and byte limits. A limit refusal names the resource
+in a RangeError and leaves the original intact. Exhaustion of the
+page memory budget terminates execution as for other allocations.
+Copying fields checks for cancellation and merges reused low slots
+in order to avoid shifting the table on each insert.
+
 The document registry supports autonomous HTML custom elements with
 lowercase ASCII names, define, get, getName, whenDefined and upgrade.
 Definition scans the connected tree in document order. Creation and

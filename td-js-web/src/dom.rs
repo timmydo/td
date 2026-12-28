@@ -2,6 +2,7 @@
 //! node identities, and a published identity survives detachment.
 pub(super) mod canvas;
 pub(super) mod controls;
+mod copying;
 mod lookup;
 #[cfg(test)]
 pub(crate) use lookup::counted;
@@ -1158,6 +1159,11 @@ impl Host for Environment<'_> {
             let found = dom.find(self.host, call);
             dom.trim();
             return found;
+        }
+        if is(b"copyNode") {
+            let source = dom.resolve(call.number(1)?)?;
+            let deep = call.number(2)? != 0.0;
+            return dom.copy_node(self.host, call, source, deep);
         }
         if is(b"moves") {
             return Ok(Reply::Number(dom.tree.moves() as f64));

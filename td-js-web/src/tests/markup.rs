@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "copies.rs"]
+mod copies;
+
 #[test]
 fn markup_context_and_escaping() {
     let mut p = page("<main id=m></main><p>outside</p>", false);

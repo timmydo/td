@@ -73,7 +73,7 @@ fn placement(
 
 // Only HTML anchors can introduce navigation attributes.
 // The host checks style imports at startup. Handlers and script are inert.
-fn allowed(e: &Element) -> bool {
+pub(super) fn allowed(e: &Element) -> bool {
     if e.namespace == Namespace::Html && e.name == "form" {
         return false;
     }

@@ -1998,7 +1998,9 @@ already have, but what this section grants it.
   person's text, not the field's `type`: text typed or pasted into a
   field while it is a password stays kept from script, and counts as a
   password's for that prompt, whatever its `type` is later changed to,
-  until the field's value is replaced.
+  until the field's value is replaced. A field made by cloneNode or
+  importNode never takes private text or chosen files from the source,
+  even when copied as part of a larger tree.
 - That prompt is judged as a submission is sent, by the form's state
   then: its controls, wherever a script moved them, and its target
   from the `action`, `method`, `formaction` and `formmethod` a script

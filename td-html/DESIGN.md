@@ -443,6 +443,18 @@ the page may add one at a time. Each edit still spends fuel on the
 attributes it inspects or shifts. A shadow projection reopens its
 private copy with the same live limits.
 
+A script's `copy_subtree` admits the selected nodes before building
+a detached copy. This includes each deep template contents tree.
+The caller can refuse a node or clear its value, checked state and
+children. Nonces never copy. Each element starts as a fresh
+`create_element` before receiving its independent attributes.
+The operation queues no records and returns the source and new
+identities for the binding. It checks live counts and spends fuel
+for nodes, attributes and bytes. Refusal restores any borrowed slots.
+The copy plan counts document bytes before building. Excess live
+bytes give `Bytes`, while exhaustion of its allocation budget gives
+`Allocation`.
+
 Its operations are the DOM's ([DOM standard](https://dom.spec.whatwg.org/),
 "Mutation algorithms"): `insert_before` and `append_child` (pre-insert),
 `remove_child`, `replace_child`, `replace_children` (pre-insertion

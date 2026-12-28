@@ -1793,6 +1793,7 @@ fn is_doctype(kind: &NodeKind) -> bool {
 
 #[path = "fragment.rs"]
 mod fragment;
+pub use fragment::CopyMode;
 
 #[cfg(test)]
 #[path = "mutable_tests.rs"]

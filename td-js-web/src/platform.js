@@ -728,9 +728,17 @@
         const parent=native("parent",id);
         if(parent!==null) edit("remove",parent,id);
     }
+    function copyNode(source,deep){
+        const id=nodeId(source);
+        if(id===root||apply(weakGet,shadowHosts,[source]))throw new BadReceiver("NotSupportedError");
+        const copy=native("copyNode",id,deep?1:0), node=wrap(copy);
+        if(defined)upgradeTree(copy);
+        return node;
+    }
     class Node extends EventTarget {
         constructor() {throw new BadReceiver("Illegal constructor");}
         get ownerDocument() {return nodeId(this)===root?null:document;}
+        cloneNode(deep=false){return copyNode(this,deep);}
         get nodeType() {return native("kind",nodeId(this));}
         getRootNode(options=undefined) {
             const id=nodeId(this);
@@ -2499,6 +2507,10 @@
             const id=state(this,Document).id;
             if(!arguments.length) throw new BadReceiver("Expected comment text");
             return wrap(native("newComment",id,string(data)));
+        }
+        importNode(node,deep=false){
+            state(this,Document);
+            return copyNode(node,deep);
         }
         createDocumentFragment() {
             return wrap(native("newFragment",state(this,Document).id));
