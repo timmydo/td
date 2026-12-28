@@ -2,7 +2,7 @@
 use super::{Answer, Context, Options, Refusal};
 use std::{
     fs::{self, File},
-    io::{self, Read, Write},
+    io::{self, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     thread,
@@ -186,6 +186,8 @@ impl Context<'_> {
     /// Write a whole, verified backup to standard output, and nothing else.
     pub(super) fn backup(&self) -> Result<(), Refusal> {
         let options = self.options;
+        // Without the data disk the copy would go to the system's.
+        space(options)?;
         let stage = Stage::new(options)?;
         let copy = stage.file("backup");
         let mut take = database(options, "backup");
@@ -209,9 +211,10 @@ impl Context<'_> {
     /// Let the public key on standard input pull backups, and only that
     /// one.
     pub(super) fn backup_key(&self) -> Result<Answer, Refusal> {
-        let mut text = String::new();
-        io::stdin().lock().take(MAX_KEY).read_to_string(&mut text)?;
-        let line = key_line(&text)
+        let text = super::input(MAX_KEY)?;
+        let line = std::str::from_utf8(&text)
+            .ok()
+            .and_then(key_line)
             .ok_or_else(|| Refusal::new("input", "key", "give one ssh-ed25519 public key"))?;
         // Without the data disk the key would go to the system's.
         let (_lock, _) = self.changing()?;
@@ -266,6 +269,11 @@ impl Context<'_> {
         let place = options.place()?;
         place.lock()?;
         self.vacant()?;
+        // No backup was ever made of what comes now.
+        match fs::remove_file(mark(options)) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
+            _ => {}
+        }
         fs::rename(&store, &options.store)?;
         // The server in use keeps the empty store open until it ends. Its
         // supervisor starts it again, on the restored one.

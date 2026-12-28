@@ -65,11 +65,12 @@ pub fn records(
             matches!(record, Record::Name(name)
                 if name.trim_end_matches('.').eq_ignore_ascii_case(host))
         };
-        found.push(match servers.as_slice() {
+        let mx = match servers.as_slice() {
             [] => Mx::None,
             servers if servers.iter().all(own) => Mx::Here,
             _ => Mx::Elsewhere,
-        });
+        };
+        td_alloc::push_in(&admission, &mut found, mx).map_err(|_| Error::Capacity)?;
     }
     Ok(Records {
         addresses,

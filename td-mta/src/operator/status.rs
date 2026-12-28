@@ -4,9 +4,14 @@ use std::{
     fmt::Write as _,
     io::{self, Read, Write},
     net::{SocketAddr, TcpStream},
+    sync::Arc,
     time::Duration,
 };
-use td_mta::tddb::{records, Mx, Owner};
+use td_crypto::{ClientConfig, ClockHandle, TlsProtocol, TlsSession, TrustStore};
+use td_mta::{
+    clock::{RuntimeClock, TlsClockSource},
+    tddb::{records, Mx, Owner},
+};
 
 const HOUR_MS: i64 = 3_600_000;
 const DAY_MS: i64 = 24 * HOUR_MS;
@@ -29,18 +34,33 @@ fn greets(at: SocketAddr) -> bool {
     heard.is_ok() && greeting == *b"220 "
 }
 
-/// Whether the listener for td-mail at `at` waits for what comes: one that
-/// serves nobody ends the connection at once.
-fn waits(at: SocketAddr) -> bool {
-    let ended = || -> io::Result<usize> {
-        let mut socket = TcpStream::connect_timeout(&at, Duration::from_secs(5))?;
-        socket.set_read_timeout(Some(Duration::from_secs(1)))?;
-        socket.read(&mut [0])
+/// Whether the listener for td-mail at `at` answers TLS for `name`. The
+/// kernel takes a connection even if nobody serves it.
+fn negotiates(at: SocketAddr, name: &str) -> bool {
+    let mut first = [0; 1];
+    let heard = || -> Option<()> {
+        let clock = TlsClockSource::new(Arc::new(RuntimeClock::new()));
+        let config = ClientConfig::new(
+            &TrustStore::public_roots().ok()?,
+            Arc::new(ClockHandle::new(clock)),
+            TlsProtocol::Http1,
+        );
+        let mut session = TlsSession::client(Arc::new(config.ok()?), name).ok()?;
+        let patience = Duration::from_secs(5);
+        let mut socket = TcpStream::connect_timeout(&at, patience).ok()?;
+        socket.set_read_timeout(Some(patience)).ok()?;
+        let mut hello = [0; 4096];
+        loop {
+            let length = session.drain_ciphertext(&mut hello).ok()?;
+            let Some(part @ [_, ..]) = hello.get(..length) else {
+                break;
+            };
+            socket.write_all(part).ok()?;
+        }
+        socket.read_exact(&mut first).ok()
     }();
-    matches!(ended, Err(error) if matches!(
-        error.kind(),
-        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-    ))
+    // The first byte of a handshake or an alert, which is an answer too.
+    heard.is_some() && matches!(first, [0x15 | 0x16])
 }
 
 /// The fields of a status line, and what of them needs a person.
@@ -75,7 +95,7 @@ impl Context<'_> {
         let certificate = owner.certificate(&self.machine)?;
         report.attend(certificate.is_none(), "terms-not-accepted");
         if let Some(own) = certificate {
-            let days = (own.expires_ms - now).div_euclid(DAY_MS);
+            let days = own.expires_ms.saturating_sub(now).div_euclid(DAY_MS);
             let has = own.generation > 0;
             if has {
                 report.field("certificate_days", format_args!("{days}"));
@@ -115,7 +135,7 @@ impl Context<'_> {
         report.field("store_most_bytes", format_args!("{}", space.most));
         report.field("disk_free_bytes", format_args!("{}", space.free));
         // A backup is first written whole to the same disk.
-        let full = space.used > space.most / 5 * 4 || space.free < space.used + SPARE;
+        let full = space.used > space.most / 5 * 4 || space.free < space.used.saturating_add(SPARE);
         report.attend(full, "store-nearly-full");
 
         let backup = backup::last(self.options);
@@ -123,8 +143,9 @@ impl Context<'_> {
             report.field("last_backup", format_args!("\"{}\"", date(at)));
         }
         // A mark from a time to come says nothing.
-        let late =
-            backup.is_none_or(|at| clock - at > 36 * HOUR_MS || network_time::ahead(at, clock));
+        let late = backup.is_none_or(|at| {
+            clock.saturating_sub(at) > 36 * HOUR_MS || network_time::ahead(at, clock)
+        });
         report.attend(late, "backup");
 
         let well = report.attention.is_empty();
@@ -142,18 +163,19 @@ impl Context<'_> {
         report: &mut Report,
     ) -> Result<(), Refusal> {
         let signs = owner.signs()?;
+        let host = self.machine.acme.names.first().map_or("", String::as_str);
         let (mut ill, mut refused) = (false, false);
         let mut fields = String::new();
         for name in SERVICES {
             let sign = signs.iter().find(|sign| sign.service == *name);
             let state = match sign {
-                Some(sign) if now - sign.at <= SILENT_MS => sign.state.as_str(),
+                Some(sign) if now.saturating_sub(sign.at) <= SILENT_MS => sign.state.as_str(),
                 _ => "silent",
             };
             let deaf = state == "ready"
                 && match *name {
                     "receive" => !greets(self.options.smtp),
-                    "web" => !waits(self.options.https),
+                    "web" => !negotiates(self.options.https, host),
                     _ => false,
                 };
             let state = if deaf { "unreachable" } else { state };

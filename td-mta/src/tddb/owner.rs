@@ -177,7 +177,7 @@ impl<'a> Owner<'a> {
 
     /// After an error the next use connects again: the connection may be what
     /// failed.
-    fn kept<V>(&mut self, outcome: Result<V, Error>) -> Result<V, Error> {
+    pub(super) fn kept<V>(&mut self, outcome: Result<V, Error>) -> Result<V, Error> {
         if outcome.is_err() {
             self.db = None;
         }

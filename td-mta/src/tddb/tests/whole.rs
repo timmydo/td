@@ -858,7 +858,9 @@ fn a_message_comes_in_and_its_answer_goes_out() {
         // The ports are still bound, but nobody answers there.
         assert_eq!(attention(&place, Some(store)), ["services"]);
         let line = place.told("status", b"").1;
-        assert_eq!(line["services"]["receive"], json!("unreachable"));
+        for name in ["receive", "web"] {
+            assert_eq!(line["services"][name], json!("unreachable"));
+        }
         assert!(world.taken(0).is_empty());
         place.server.stop();
         let services = ["receive", "web", "relay", "upkeep"].map(|role| place.serve(role));
@@ -1014,4 +1016,7 @@ fn a_restore_leaves_a_server_alone_that_got_an_account_meanwhile() {
     assert!(line.contains("\"error\":\"in-use\""), "{line}");
     let known = place.done("account-list", b"");
     assert_eq!(known["accounts"].as_array().unwrap().len(), 1);
+    // Whoever signs in has to write the name as it was made.
+    let other = place.done("device-create alice@EXAMPLE.test other", b"");
+    assert_eq!(other["username"], json!(PEOPLE[0]));
 }

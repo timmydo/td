@@ -1,7 +1,8 @@
 //! Signing in to a smart host before the relay is told to use it.
 use super::{
-    owner::{complete, Failure, Owner},
+    owner::{complete, Failure},
     relay::{attempt::Smarthost, Failed, Host},
+    service::Store,
     settings::{parse, prepare, Kind, Secret},
 };
 use crate::{
@@ -38,9 +39,10 @@ impl Refused {
     }
 }
 
-impl Owner<'_> {
+impl Store<'_> {
     /// Connect to the smart host of `text` and sign in as the relay will,
-    /// with secrets that are not stored yet, and hang up.
+    /// with secrets that are not stored yet, and hang up. The store is not
+    /// asked for anything: this can take minutes.
     pub fn sign_in(
         &self,
         text: &[u8],
@@ -48,7 +50,7 @@ impl Owner<'_> {
         password: &[u8],
         authority: Option<&[u8]>,
     ) -> Result<(), Refused> {
-        let budget = self.store.budget;
+        let budget = self.budget;
         let here = |error: Error| Refused::Here(error);
         let whole = complete(budget, text).map_err(|error| match error {
             Failure::Store(error) => here(error),

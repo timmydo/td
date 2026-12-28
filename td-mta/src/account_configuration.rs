@@ -427,6 +427,27 @@ pub fn owner(source: &[u8], address: &str) -> Result<Option<AccountId>, Error> {
     Ok(found)
 }
 
+/// The name that an account signs in with.
+pub fn username(source: &[u8], account: AccountId) -> Result<Option<String>, Error> {
+    let (mut inside, mut found) = (false, None);
+    walk(source, |_, statement| {
+        match statement {
+            Statement::Section { name, label, .. } => {
+                inside = name == "account"
+                    && label.is_some_and(|label| AccountId::parse(label) == Ok(account));
+            }
+            Statement::Assignment {
+                key: "username",
+                value: Value::Text(name),
+                ..
+            } if inside => found = Some(name.to_owned()),
+            _ => {}
+        }
+        Ok(())
+    })?;
+    Ok(found)
+}
+
 /// Show every address and whose it is.
 pub fn addresses(source: &[u8], mut show: impl FnMut(&str, AccountId)) -> Result<(), Error> {
     let mut address = String::new();
@@ -621,6 +642,9 @@ mod tests {
         let owner = |address| owner(text.as_bytes(), address).unwrap();
         assert_eq!(owner("old@example.test"), Some(A));
         assert_eq!(owner("new@example.test"), None);
+        let name = |account| username(text.as_bytes(), account).unwrap();
+        assert_eq!(name(A).as_deref(), Some("old"));
+        assert_eq!(name(AccountId::from_bytes([2; 16])), None);
 
         let domain = |name| domain(text.as_bytes(), name);
         assert_eq!(domain("EXAMPLE.test").unwrap(), text.as_bytes());

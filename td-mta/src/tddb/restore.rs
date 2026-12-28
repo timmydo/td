@@ -51,7 +51,7 @@ impl Owner<'_> {
                     break;
                 }
                 for Waiting { id, first, count } in &undecided {
-                    let now = self.db()?.now().map_err(client_error)?;
+                    let now = self.now()?;
                     let args = [
                         old,
                         account,
@@ -78,7 +78,8 @@ impl Owner<'_> {
         let budget = self.store.budget;
         let mut found = Vec::<Waiting>::new();
         // The store is closed, so the reads of a service are refused.
-        self.db()?.begin(SNAPSHOT_MS).map_err(client_error)?;
+        let begun = self.db()?.begin(SNAPSHOT_MS).map_err(client_error);
+        self.kept(begun)?;
         let args = [account, Value::Bytes(&[0; 16]), Value::Uint(0)].map(Arg::Value);
         let read = snapshot::page(self.db()?, "recovery_pending", &args, |row| {
             let id = id(row, 0)?;
@@ -99,8 +100,9 @@ impl Owner<'_> {
             }
             Ok(())
         });
-        let extent = read.map_err(super::service::read_error)?;
-        self.db()?.end().map_err(client_error)?;
+        let extent = self.kept(read.map_err(super::service::read_error))?;
+        let ended = self.db()?.end().map_err(client_error);
+        self.kept(ended)?;
         // The list may end before the last message does.
         if extent == snapshot::Extent::Cut && found.len() > 1 {
             found.pop();

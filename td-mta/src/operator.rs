@@ -25,7 +25,7 @@ mod status;
 const BUDGET: usize = 64 << 20;
 /// How long a command may take in the store.
 const TIME: Duration = Duration::from_secs(60);
-/// The longest password with its line end, and the most certificates.
+/// The longest input of a password and certificates.
 const MAX_SECRET: u64 = 2 << 20;
 /// How many events `logs` shows if nobody says.
 const LOGS: usize = 100;
@@ -127,7 +127,7 @@ pub(super) fn arguments(args: impl Iterator<Item = OsString>) -> Option<Options>
         };
         *place = args.next()?.ok()?.into();
     }
-    (!options.words.is_empty()).then_some(options)
+    Some(options)
 }
 
 /// What a command answers: the fields of its line, and whether all is well.
@@ -265,6 +265,17 @@ account-create ADDRESS [NAME] | account-list | device-create ADDRESS LABEL | \
 device-list ADDRESS | device-revoke ADDRESS ID | route-repair | dns | status | logs [COUNT] | \
 backup-key-set < PUBLIC-KEY | backup | restore < BACKUP";
 
+/// All of the standard input, up to `most` bytes.
+fn input(most: u64) -> Result<Vec<u8>, Refusal> {
+    let mut input = Vec::new();
+    io::stdin().lock().take(most + 1).read_to_end(&mut input)?;
+    if input.len() as u64 > most {
+        let help = format!("the input is longer than {most} bytes");
+        return Err(Refusal::new("input", "length", help));
+    }
+    Ok(input)
+}
+
 fn execute(options: &Options) -> Result<Option<Answer>, Refusal> {
     let mut words = [""; 4];
     let mut rest = String::new();
@@ -277,8 +288,14 @@ fn execute(options: &Options) -> Result<Option<Answer>, Refusal> {
             }
         }
     }
-    let looks = LOOKS.iter().any(|name| words.first() == Some(name));
-    if !looks && !network_time::usable(&options.time) {
+    let [command, ..] = words;
+    if !USAGE
+        .split(" | ")
+        .any(|one| one.split(' ').next() == Some(command))
+    {
+        return Err(Refusal::new("arguments", "invalid-arguments", USAGE));
+    }
+    if !LOOKS.contains(&command) && !network_time::usable(&options.time) {
         return Err(Refusal::clock());
     }
     let budget = td_alloc::Budget::new(BUDGET).map_err(|_| ports::Error::Capacity)?;
@@ -371,18 +388,13 @@ impl<'a> Context<'a> {
             .ok()
             .filter(|port| *port != 0)
             .ok_or_else(|| Refusal::new("arguments", "port", "it is 465 or 587 for most"))?;
-        let mut input = Vec::new();
-        io::stdin()
-            .lock()
-            .take(MAX_SECRET)
-            .read_to_end(&mut input)?;
+        let input = input(MAX_SECRET)?;
         let end = input.iter().position(|byte| *byte == b'\n');
         let (password, certificates) = input.split_at(end.unwrap_or(input.len()));
         let password = password.strip_suffix(b"\r").unwrap_or(password);
         let certificates = certificates.trim_ascii();
         let certificates = (!certificates.is_empty()).then_some(certificates);
 
-        let (_lock, mut owner) = self.changing()?;
         // Named before anything is stored, so a refusal leaves nothing.
         let trial = SmartHost {
             host,
@@ -391,13 +403,17 @@ impl<'a> Context<'a> {
             password: "/password",
             authority: certificates.map(|_| "/authority"),
         };
-        let old = owner.selected()?;
+        // Signing in may take longer than a connection to the store lasts, so
+        // it holds neither one nor the lock. If the configuration is another
+        // one afterwards, nothing is selected.
+        let old = self.owner()?.selected()?;
         let text = edits::smart_host(&old.text, &trial)?;
-        owner
+        self.store
             .sign_in(&text, &self.machine, password, certificates)
             .map_err(|why| {
                 Refusal::new("smart-host", why.code(), "the smart host was not changed")
             })?;
+        let (_lock, mut owner) = self.changing()?;
         let password = owner.password(password)?;
         let authority = match certificates {
             Some(certificates) => Some(owner.authority(certificates)?),
@@ -464,20 +480,27 @@ impl<'a> Context<'a> {
 
     /// The account of `address`, which its operator knows it by.
     fn known(&self, owner: &mut Owner<'_>, address: &str) -> Result<AccountId, Refusal> {
+        Ok(self.named(owner, address)?.0)
+    }
+
+    /// The account of `address`, and the name that it signs in with.
+    fn named(&self, owner: &mut Owner<'_>, address: &str) -> Result<(AccountId, String), Refusal> {
         let selected = owner.selected()?;
-        edits::owner(&selected.text, address)?.ok_or_else(|| {
+        let account = edits::owner(&selected.text, address)?.ok_or_else(|| {
             Refusal::new(
                 "configuration",
                 "missing",
                 "no account has the address: account-list shows all",
             )
-        })
+        })?;
+        let name = edits::username(&selected.text, account)?.ok_or(edits::Error::Missing)?;
+        Ok((account, name))
     }
 
     fn create_device(&self, address: &str, label: &str) -> Result<Answer, Refusal> {
         let (_lock, mut owner) = self.changing()?;
-        let account = self.known(&mut owner, address)?;
-        self.device(&mut owner, account, address, label)
+        let (account, name) = self.named(&mut owner, address)?;
+        self.device(&mut owner, account, &name, label)
     }
 
     /// Make a password and show it, which nothing does again.
@@ -485,7 +508,7 @@ impl<'a> Context<'a> {
         &self,
         owner: &mut Owner<'_>,
         account: AccountId,
-        address: &str,
+        username: &str,
         label: &str,
     ) -> Result<Answer, Refusal> {
         let new = owner.create_device(account, label)?;
@@ -496,7 +519,7 @@ impl<'a> Context<'a> {
              \"well_known_url\":\"https://{host}/.well-known/jmap\",\
              \"username\":\"{}\",\"password\":\"{}\"",
             new.device_id(),
-            json_text(address),
+            json_text(username),
             json_text(password)
         )
         .into())

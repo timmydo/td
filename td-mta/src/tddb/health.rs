@@ -31,7 +31,8 @@ pub struct Logged {
 impl Owner<'_> {
     /// The store's time.
     pub fn now(&mut self) -> Result<i64, Error> {
-        self.db()?.now().map_err(client_error)
+        let now = self.db()?.now().map_err(client_error);
+        self.kept(now)
     }
 
     /// Every account the store has.
