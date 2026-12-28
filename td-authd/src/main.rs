@@ -57,6 +57,9 @@ mod inspection;
 #[path = "../../td-install-consent/src/installation_consent.rs"]
 mod installation_consent;
 mod launch;
+// Request 36's grammar, one copy with td-mux, which gets the link.
+#[path = "../../td-mux-core/src/link.rs"]
+mod link;
 mod login;
 mod login_status;
 // Request 19's tier marker and request 1d's selectors, one reviewed copy.

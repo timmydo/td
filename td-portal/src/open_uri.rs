@@ -1,6 +1,8 @@
 //! org.freedesktop.portal.OpenURI: an `http` or `https` link goes to the
 //! running browser the caller names, Firefox by default and td-web when
-//! the request's `td.handler` option is `web`; `file` and every other
+//! the request's `td.handler` option is `web`; a `td-mux://` link goes to the
+//! card that asks the person whether to open that session, which starts its
+//! terminal, whatever `td.handler` says; `file` and every other
 //! scheme are refused. `OpenFile`'s descriptor is copied into its handler's
 //! handoff directory (`handoff.rs`) and the handler is handed the copy: a
 //! PDF goes to the open-with card at once, for the person to give it to
@@ -47,6 +49,8 @@ const COPY_TIMEOUT: Duration = Duration::from_secs(600);
 /// How long after a caller's card closed without a pick before it may
 /// raise another.
 const CHOOSER_COOLDOWN: Duration = Duration::from_secs(10);
+/// A link to a session: its scheme, which the record shows.
+const SESSION_SCHEME: &str = "td-mux";
 /// The option naming the handler, a td extension the specification's rule
 /// for unknown options lets another portal ignore.
 const HANDLER_OPTION: &str = "td.handler";
@@ -200,6 +204,11 @@ impl FileJob {
 }
 
 impl Pending {
+    /// Whether the person is asked about a session rather than a handler.
+    fn session(&self) -> bool {
+        self.scheme == SESSION_SCHEME
+    }
+
     /// Names the finished copy as the handler is told of it.
     fn hand(&mut self, copied: &handoff::Copied, name: String) {
         if self.handler == Handler::Pdf {
@@ -241,7 +250,7 @@ pub(super) fn is_open_file(call: &Message<'_>) -> bool {
 #[derive(Debug, PartialEq)]
 struct Parsed<'a> {
     uri: &'a str,
-    https: bool,
+    scheme: &'static str,
     token: Option<&'a str>,
     handler: Handler,
 }
@@ -261,21 +270,29 @@ fn refusal(text: &'static str) -> Refusal {
     ("org.freedesktop.DBus.Error.InvalidArgs", text)
 }
 
-/// The link `uri` names, when it is one the browser is handed: an `http` or
+/// The scheme of the link `uri` names, when the portal opens it: one session's
+/// in the grammar every program shares, or one the browser is handed, an `http` or
 /// `https` scheme in any case, an authority after `//`, no whitespace or
 /// control character, and a bounded length.
-fn link(uri: &str) -> Result<bool, Refusal> {
+fn link(uri: &str) -> Result<&'static str, Refusal> {
     let (scheme, rest) = uri
         .split_once(':')
         .ok_or_else(|| refusal("the URI has no scheme"))?;
-    let https = if scheme.eq_ignore_ascii_case("https") {
-        true
+    let scheme = if scheme.eq_ignore_ascii_case("https") {
+        "https"
     } else if scheme.eq_ignore_ascii_case("http") {
-        false
+        "http"
+    } else if scheme.eq_ignore_ascii_case(SESSION_SCHEME) {
+        return session_link::Target::parse(uri)
+            .map(|_| SESSION_SCHEME)
+            .ok_or_else(|| refusal("the URI is not td-mux://HOST or td-mux://HOST/SESSION"));
     } else if scheme.eq_ignore_ascii_case("file") {
         return Err((UNSUPPORTED_OPEN, UNSUPPORTED_FILE));
     } else {
-        return Err((UNSUPPORTED_OPEN, "td OpenURI opens only http and https"));
+        return Err((
+            UNSUPPORTED_OPEN,
+            "td OpenURI opens only http, https and td-mux",
+        ));
     };
     if uri.len() > MAX_URI_BYTES {
         return Err(refusal("the URI is longer than the portal admits"));
@@ -288,7 +305,7 @@ fn link(uri: &str) -> Result<bool, Refusal> {
     {
         return Err(refusal("the URI is not one http or https link"));
     }
-    Ok(https)
+    Ok(scheme)
 }
 
 fn parse<'a>(call: &'a Message<'a>) -> Result<Parsed<'a>, Refusal> {
@@ -301,11 +318,11 @@ fn parse<'a>(call: &'a Message<'a>) -> Result<Parsed<'a>, Refusal> {
     if parent.len() > MAX_PARENT_BYTES {
         return Err(refusal("the parent window handle is too long"));
     }
-    let https = link(uri)?;
+    let scheme = link(uri)?;
     let Options { token, handler } = read_options(options, false)?;
     Ok(Parsed {
         uri,
-        https,
+        scheme,
         token,
         handler: handler.unwrap_or(Handler::Firefox),
     })
@@ -652,13 +669,12 @@ pub(super) fn begin(
     if let Some(why) = full(state, owner) {
         return refuse(connection, call, owner, why);
     }
-    let scheme = if parsed.https { "https" } else { "http" };
     let Some(path) = reserve(connection, state, call, owner, parsed.token)? else {
         return Ok(());
     };
     let link = Link {
         uri: parsed.uri.to_string(),
-        scheme,
+        scheme: parsed.scheme,
         handler: parsed.handler,
     };
     start(connection, state, call, owner, path, link, None)
@@ -835,16 +851,19 @@ fn next_candidate(
     Ok(true)
 }
 
-/// A key for a caller's cooldown: its application, or no application.
-fn caller_key(app: Option<&str>) -> u64 {
+/// A key for a caller's cooldown: its application, or no application, and
+/// apart for sessions, so that a page whose links are cancelled does not keep
+/// its browser from asking about a document. No application's name has a NUL.
+fn caller_key(app: Option<&str>, session: bool) -> u64 {
     app.unwrap_or("")
         .bytes()
+        .chain(session.then_some(0))
         .fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
             (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
         })
 }
 
-/// Asks the compositor for the open-with card (td-pdf/DESIGN.md §8.5,
+/// Asks the compositor for a session's card, or for the open-with card (td-pdf/DESIGN.md §8.5,
 /// "Open with"): one card at a time, none for a caller whose last card
 /// closed without a pick less than `CHOOSER_COOLDOWN` before, and none
 /// where the copy could not be made. A file for a handler the person
@@ -895,7 +914,7 @@ fn choose(
         .open_uris
         .values()
         .any(|other| other.stage == Stage::Choosing);
-    let caller = caller_key(pending.app.as_deref());
+    let caller = caller_key(pending.app.as_deref(), pending.session());
     let cooling = state
         .chooser_unpicked
         .iter()
@@ -909,27 +928,31 @@ fn choose(
     if state.chooser_events.is_none() {
         return finish(connection, state, pending, FAILED, "chooser-unavailable");
     }
-    // A card whose pick could only end in a failed copy is not shown: each
-    // handler offered has its handoff view.
-    let handlers = pending.file.as_ref().map_or("", |job| job.handlers);
-    let viewable = handlers.split(' ').all(|name| match name {
-        "pdf" => state.pdf_handoff.0.available(),
-        _ => state.handoff.available(),
-    });
-    if !viewable {
-        return finish(connection, state, pending, FAILED, "not-copied");
-    }
-    let Some(job) = pending.file.as_mut() else {
-        return finish(connection, state, pending, FAILED, "not-copied");
+    let asks = if pending.session() {
+        chooser::Asks::Session(std::mem::take(&mut pending.uri))
+    } else {
+        // A card whose pick could only end in a failed copy is not shown:
+        // each handler offered has its handoff view.
+        let handlers = pending.file.as_ref().map_or("", |job| job.handlers);
+        let viewable = handlers.split(' ').all(|name| match name {
+            "pdf" => state.pdf_handoff.0.available(),
+            _ => state.handoff.available(),
+        });
+        let Some(job) = pending.file.as_mut().filter(|_| viewable) else {
+            return finish(connection, state, pending, FAILED, "not-copied");
+        };
+        chooser::Asks::Handler {
+            handlers,
+            file: std::mem::take(&mut job.name),
+        }
     };
     let key = connection.next_serial()?;
     // The caller stays on the request for its record and its cooldown; the
     // card gets its own copy of the name.
     let config = chooser::ChooserConfig {
         socket: FILE_CHOOSER_SOCKET,
-        handlers,
+        asks,
         caller: pending.app.clone().unwrap_or_default(),
-        file: std::mem::take(&mut job.name),
         connector: Arc::clone(&state.chooser_connector),
     };
     let started = match state.chooser_events.as_ref() {
@@ -977,8 +1000,10 @@ pub(super) fn chooser_notice(
                 return Ok(());
             };
             pending.chooser = None;
-            if let Some(job) = pending.file.as_mut() {
-                job.name = config.file;
+            if let (Some(job), chooser::Asks::Handler { file, .. }) =
+                (pending.file.as_mut(), config.asks)
+            {
+                job.name = file;
             }
             // The handler picked, one of those the card offered.
             let offered = pending.file.as_ref().map_or("", |job| job.handlers);
@@ -990,6 +1015,12 @@ pub(super) fn chooser_notice(
                     .flatten()
             };
             match answer {
+                // Its terminal says how it goes, to the person alone.
+                Ok(chooser::Answer::Chosen(name))
+                    if pending.session() && name == chooser::SESSION =>
+                {
+                    finish(connection, state, pending, 0, "opened").map(|_| ())
+                }
                 Ok(chooser::Answer::Chosen(name)) if picked(&name).is_some() => {
                     let now = Instant::now();
                     if let Some(handler) = picked(&name) {
@@ -1019,7 +1050,7 @@ pub(super) fn chooser_notice(
 /// Records that `pending`'s card closed without a pick, for its caller's
 /// cooldown: in its caller's slot, or the oldest.
 fn unpicked(state: &mut ServiceState, pending: &Pending) {
-    let caller = caller_key(pending.app.as_deref());
+    let caller = caller_key(pending.app.as_deref(), pending.session());
     let now = Instant::now();
     let slots = &mut state.chooser_unpicked;
     let at = slots
@@ -1115,13 +1146,13 @@ pub(super) fn reply(
             if per_application_full(state, pending.app.as_deref()) {
                 return finish(connection, state, pending, FAILED, "too-many-requests");
             }
-            // A file whose set the person must choose from goes to the
+            // A session, and a file whose set the person must choose from, go to the
             // card at once: no running handler stands in for the choice.
             let card = pending
                 .file
                 .as_ref()
                 .is_some_and(|job| job.chosen_on_a_card(pending.handler));
-            if card {
+            if card || pending.session() {
                 return choose(connection, state, pending);
             }
             let serial = connection.next_serial()?;
@@ -1466,9 +1497,11 @@ fn finish(
 }
 
 fn record(pending: &Pending, response: u32, outcome: &str) -> String {
-    // A file offered to several handlers has none until the person picks.
+    // A file offered to several handlers has none until the person picks, and
+    // a session has none.
     let handler = match &pending.file {
         Some(job) if job.handlers.contains(' ') && !pending.chosen => "-",
+        _ if pending.session() => "-",
         _ => pending.handler.app_id(),
     };
     format!(
@@ -1532,6 +1565,10 @@ pub(super) fn expire(connection: &mut Connection, state: &mut ServiceState) -> i
 }
 
 #[cfg(test)]
+#[path = "../../td-mux-core/src/link_table.rs"]
+mod session_table;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1573,7 +1610,7 @@ mod tests {
         parse(&message).map(|parsed| {
             (
                 parsed.uri.to_string(),
-                parsed.https,
+                parsed.scheme == "https",
                 parsed.token.map(str::to_string),
             )
         })
@@ -2740,6 +2777,14 @@ mod tests {
         }
     }
 
+    /// The handlers and the file name a document's card was asked for with.
+    fn offered(config: &chooser::ChooserConfig) -> (&str, &str) {
+        match &config.asks {
+            chooser::Asks::Handler { handlers, file } => (handlers, file),
+            chooser::Asks::Session(_) => panic!("the card asks about a session"),
+        }
+    }
+
     fn answer_card(
         c: &mut Choosing,
         key: u32,
@@ -2758,9 +2803,9 @@ mod tests {
         let mut c = choosing();
         send_file(&mut c, &[":1.9"]);
         let (key, config) = card(&mut c);
-        assert_eq!(config.handlers, "firefox");
+        assert_eq!(offered(&config).0, "firefox");
         assert_eq!(config.caller, "news");
-        assert_eq!(config.file, "report.pdf");
+        assert_eq!(offered(&config).1, "report.pdf");
         assert_eq!(
             fs::read_dir(&c.view).unwrap().count(),
             0,
@@ -2829,6 +2874,84 @@ mod tests {
         assert_eq!(response(&c.broker.next()), FAILED);
     }
 
+    /// Asks for `link` as news and answers its credentials.
+    fn send_link(c: &mut Choosing, link: &str, handler: &str) {
+        service_frame(
+            &mut c.broker,
+            IncomingFrame::Message(open_for(link, handler)),
+        );
+        let _handle = c.broker.next();
+        let query = c.broker.next();
+        assert_eq!(member(&query).0, "GetConnectionCredentials");
+        c.broker.answer(
+            &query,
+            BUS_NAME,
+            false,
+            "a{sv}",
+            credentials(65538, Some("news")),
+        );
+    }
+
+    /// A session's link goes to the card and to no browser, whichever the
+    /// caller names. The caller hears that it was opened, cancelled or not
+    /// shown, and the record holds the scheme and not the link.
+    #[test]
+    fn a_session_link_asks_the_person_and_no_browser() {
+        const LINK: &str = "td-mux://tdbox2/codex";
+        for (answer, response_code) in [
+            (chooser::Answer::Chosen("session".into()), 0),
+            (chooser::Answer::Chosen("firefox".into()), FAILED),
+            (chooser::Answer::Cancelled, CANCELLED),
+            (chooser::Answer::Refused, FAILED),
+        ] {
+            let mut c = choosing();
+            send_link(&mut c, LINK, "web");
+            let (key, config) = card(&mut c);
+            assert_eq!(config.caller, "news");
+            assert!(matches!(&config.asks, chooser::Asks::Session(link) if link == LINK));
+            let pending = c.broker.state.open_uris.values().next().unwrap();
+            assert_eq!(
+                record(pending, 1, "cancelled"),
+                "TD-PORTAL-OPEN-URI app=news scheme=td-mux handler=- response=1 outcome=cancelled"
+            );
+            answer_card(&mut c, key, answer, config);
+            assert_eq!(response(&c.broker.next()), response_code);
+            assert!(c.broker.state.open_uris.is_empty());
+        }
+    }
+
+    /// The portal opens the links every program opens and refuses the rest
+    /// before it answers with a request.
+    #[test]
+    fn only_a_session_link_in_the_shared_grammar_is_admitted() {
+        for (uri, ..) in session_table::ADMITTED {
+            assert_eq!(link(uri), Ok("td-mux"), "{uri}");
+        }
+        for uri in session_table::REFUSED
+            .iter()
+            .filter(|uri| !uri.starts_with("http"))
+        {
+            assert!(link(uri).is_err(), "{uri:?}");
+        }
+    }
+
+    /// Cancelled links keep the caller from another link's card for a while,
+    /// and not from a document's.
+    #[test]
+    fn a_cancelled_session_cools_its_callers_links_alone() {
+        let mut c = choosing();
+        send_link(&mut c, "td-mux://tdbox2/codex", "firefox");
+        let (key, config) = card(&mut c);
+        answer_card(&mut c, key, chooser::Answer::Cancelled, config);
+        assert_eq!(response(&c.broker.next()), CANCELLED);
+        send_link(&mut c, "td-mux://tdbox2/codex", "firefox");
+        assert_eq!(response(&c.broker.next()), FAILED);
+        assert!(c.events.try_recv().is_err(), "a card within the cooldown");
+        send_file(&mut c, &[]);
+        let (_, config) = card(&mut c);
+        assert_eq!(offered(&config), ("firefox", "report.pdf"));
+    }
+
     /// One card at a time: a second file while one is up fails.
     #[test]
     fn a_second_card_while_one_is_up_is_refused() {
@@ -2884,7 +3007,7 @@ mod tests {
         assert_eq!(std::io::Read::read(&mut &theirs, &mut byte).unwrap(), 0);
         // The withdrawn card cools its caller, news, by name: its next file
         // asks for no card.
-        let news = caller_key(Some("news"));
+        let news = caller_key(Some("news"), false);
         assert!(c
             .broker
             .state
@@ -3094,7 +3217,7 @@ mod tests {
         expire(&mut c.broker.connection, &mut c.broker.state).unwrap();
         assert_eq!(response(&c.broker.next()), FAILED);
         assert!(c.broker.state.open_uris.is_empty());
-        let news = caller_key(Some("news"));
+        let news = caller_key(Some("news"), false);
         let cooled = |c: &Choosing| {
             c.broker
                 .state
@@ -3150,7 +3273,7 @@ mod tests {
         assert_eq!(response(&c.broker.next()), CANCELLED);
         let state = &c.broker.state;
         for app in ["mail", "news"] {
-            let key = caller_key(Some(app));
+            let key = caller_key(Some(app), false);
             assert!(state
                 .chooser_unpicked
                 .iter()
@@ -3297,7 +3420,7 @@ mod tests {
         let (mut c, pdf_view) = choosing_pdf();
         send_to_card(&mut c, open_file(None));
         let (key, config) = card(&mut c);
-        assert_eq!(config.handlers, PDF_HANDLERS);
+        assert_eq!(offered(&config).0, PDF_HANDLERS);
         answer_card(&mut c, key, chooser::Answer::Chosen("pdf".into()), config);
         list(&mut c, &[":1.9", "org.mozilla.firefox.p", "org.td.pdf.p42"]);
         let owner = c.broker.next();
@@ -3371,7 +3494,7 @@ mod tests {
         c.source = renamed;
         send_to_card(&mut c, open_file_for("pdf"));
         let (_, config) = card(&mut c);
-        assert_eq!(config.handlers, "pdf");
+        assert_eq!(offered(&config).0, "pdf");
         let (mut c, _pdf_view) = choosing_pdf();
         fs::write(&c.source, b"plain text").unwrap();
         service_frame(
@@ -3521,15 +3644,15 @@ mod tests {
     /// with nothing copied and no handler looked for.
     #[test]
     fn a_pick_the_pdf_card_did_not_offer_fails() {
-        for (frame, offered) in [
+        for (frame, names) in [
             (open_file(None), PDF_HANDLERS),
             (open_file_for("pdf"), "pdf"),
         ] {
             let (mut c, pdf_view) = choosing_pdf();
             send_to_card(&mut c, frame);
             let (key, config) = card(&mut c);
-            assert_eq!(config.handlers, offered);
-            let wrong = if offered == "pdf" { "firefox" } else { "web" };
+            assert_eq!(offered(&config).0, names);
+            let wrong = if names == "pdf" { "firefox" } else { "web" };
             answer_card(&mut c, key, chooser::Answer::Chosen(wrong.into()), config);
             assert_eq!(response(&c.broker.next()), FAILED, "{wrong}");
             assert!(c.broker.state.open_uris.is_empty());
@@ -3551,7 +3674,7 @@ mod tests {
         let (mut c, _pdf_view) = choosing_pdf();
         c.broker.state.handoff = handoff::Handoff::at(c.view.join("absent"));
         send_to_card(&mut c, open_file(None));
-        assert_eq!(card(&mut c).1.handlers, "pdf");
+        assert_eq!(offered(&card(&mut c).1).0, "pdf");
         let (mut c, _pdf_view) = choosing_pdf();
         send_to_card(&mut c, open_file_for("firefox"));
         list(&mut c, &[":1.9", "org.mozilla.firefox.p"]);
@@ -3569,7 +3692,7 @@ mod tests {
         let pdf = std::mem::replace(&mut c.source, page);
         send_file(&mut c, &[]);
         let (key, config) = card(&mut c);
-        assert_eq!(config.handlers, "firefox");
+        assert_eq!(offered(&config).0, "firefox");
         answer_card(
             &mut c,
             key,
@@ -3582,7 +3705,7 @@ mod tests {
         let at = second.windows(2).position(|w| w == b"t1").unwrap();
         second[at + 1] = b'2';
         send_to_card(&mut c, second);
-        assert_eq!(card(&mut c).1.handlers, PDF_HANDLERS);
+        assert_eq!(offered(&card(&mut c).1).0, PDF_HANDLERS);
         assert!(!c
             .broker
             .state

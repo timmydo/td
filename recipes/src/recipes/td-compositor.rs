@@ -180,6 +180,7 @@ const MODULES: &[(&str, &str)] = &[
         "quit_target",
         include_str!("../../../td-compositor/src/quit_target.rs"),
     ),
+    ("link", include_str!("../../../td-mux-core/src/link.rs")),
     (
         "reportable",
         include_str!("../../../td-vt/src/reportable.rs"),
@@ -295,6 +296,11 @@ const STAGED_FILES: &[(&str, &str)] = &[
         include_str!("../../../td-authd/src/channel.rs"),
     ),
     ("auth/sys.rs", include_str!("../../../td-authd/src/sys.rs")),
+    // The links link.rs's own tests run through.
+    (
+        "link_table.rs",
+        include_str!("../../../td-mux-core/src/link_table.rs"),
+    ),
     // sys.rs's safe SCM_RIGHTS child, one file with td-secret's (UNSAFE.md, td-compositor).
     (
         "secret/scm.rs",
@@ -1082,10 +1088,11 @@ mod tests {
     /// A `#[path]` the flat layout cannot follow fails only in the target
     /// build, since the host resolves it in the repository. So every path
     /// mount in a staged source is a `cfg_attr` pair: the host side, or a
-    /// `target-recipe` side naming a file this recipe writes. main.rs alone
-    /// may mount host-only, since a top-level module's default path is the
-    /// flat file MODULES writes; a nested module's default is a directory
-    /// the recipe never makes.
+    /// `target-recipe` side naming a file this recipe writes; or it is bare
+    /// and names a staged file beside its own, which is beside it in both
+    /// layouts. main.rs alone may mount host-only, since a top-level module's
+    /// default path is the flat file MODULES writes; a nested module's default
+    /// is a directory the recipe never makes.
     #[test]
     fn every_staged_path_mount_names_a_staged_file() {
         let staged: Vec<String> = MODULES
@@ -1096,10 +1103,13 @@ mod tests {
         let sources = std::iter::once(("main", MAIN_RS)).chain(MODULES.iter().copied());
         for (name, source) in sources {
             let squeezed: String = source.chars().filter(|c| !c.is_whitespace()).collect();
-            assert!(
-                !squeezed.contains("#[path="),
-                "{name} has a bare path mount"
-            );
+            for (at, bare) in squeezed.match_indices("#[path=\"") {
+                let path = squeezed[at + bare.len()..].split('"').next().unwrap();
+                assert!(
+                    !path.contains('/') && staged.iter().any(|file| file == path),
+                    "{name} mounts {path} bare"
+                );
+            }
             const HOST: &str = "#[cfg_attr(not(feature=\"target-recipe\")";
             const TARGET: &str = "#[cfg_attr(feature=\"target-recipe\"";
             // Where the last host-side mount ended: its target side must

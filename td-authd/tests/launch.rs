@@ -1637,3 +1637,82 @@ fn reply_frame_reuse_and_writer_failure() {
         [0xff, 2]
     );
 }
+
+/// Request `36` carries one link and nothing else, and what runs is td-mux's
+/// `connect` with that link as its one operand, in a terminal of the human's.
+#[test]
+fn a_session_link_is_the_one_operand_of_a_fixed_terminal_command() {
+    const GENERATION: &str = "0123456789abcdef0123456789abcdef";
+    const LINK: &str = "td-mux://tdbox2/codex";
+    let frame = |link: &str| [&[0x36][..], link.as_bytes()].concat();
+    for link in [LINK, "td-mux://tdbox2"] {
+        assert_eq!(
+            request(&frame(link)).unwrap(),
+            Request::SessionAt(link.into())
+        );
+    }
+    for bad in [
+        "",
+        "tdbox2/codex",
+        "https://tdbox2/codex",
+        "td-mux://-oProxyCommand=id/codex",
+        "td-mux://tdbox2/codex;id",
+        "td-mux://tdbox2/codex\0",
+        "td-mux://tdbox2/--here",
+    ] {
+        assert!(request(&frame(bad)).is_err(), "{bad:?}");
+    }
+    assert!(request(b"\x36td-mux://tdbox2/\xff").is_err());
+
+    let wrapper = config().terminal(GENERATION, 17, &Launch::SessionAt(LINK));
+    let args: Vec<_> = wrapper.get_args().map(|a| a.to_str().unwrap()).collect();
+    assert_eq!(
+        args.get(args.len().saturating_sub(2)..),
+        Some(&["session", LINK][..])
+    );
+
+    let arguments = |tail: &[&str]| {
+        ["1000", GENERATION, "7"]
+            .iter()
+            .chain(tail)
+            .map(|word| word.to_string())
+            .collect::<Vec<_>>()
+    };
+    for bad in [
+        &["session", "tdbox2"][..],
+        &["session", LINK, "more"],
+        &["sandbox", LINK],
+        &["software", LINK],
+        &["editor", LINK],
+        &["home", LINK],
+    ] {
+        assert!(terminal_arguments(&arguments(bad)).is_err(), "{bad:?}");
+    }
+    let start = |tail: &[&str]| {
+        let arguments = arguments(tail);
+        let (uid, generation, handle, program, select) = terminal_arguments(&arguments).unwrap();
+        terminal_command(uid, generation, handle, program, select, || {
+            Err(std::io::Error::other("no account read"))
+        })
+    };
+    let command = start(&["session", LINK]).unwrap();
+    assert_eq!(command.get_program(), "/bin/td-term");
+    assert_eq!(
+        command.get_args().collect::<Vec<_>>(),
+        [
+            "run",
+            "--socket",
+            "/run/td-compositor/1000/wayland-0",
+            "--launch-socket",
+            &format!("/run/user/1000/td-auth-terminal-{GENERATION}-7.ready"),
+            "--command",
+            "/bin/cttyhack",
+            "--stdin",
+            "/bin/td-mux",
+            "connect",
+            "--hold",
+            LINK,
+        ]
+    );
+    assert!(start(&["session"]).is_err());
+}

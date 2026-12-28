@@ -76,6 +76,9 @@ mod secret;
 #[path = "../../td-secret/src/store.rs"]
 #[allow(dead_code, reason = "firstboot and the console share the store writer")]
 mod secret_store;
+// The one grammar of a td-mux:// link, td-mux's.
+#[path = "../../td-mux-core/src/link.rs"]
+mod session_link;
 mod settings;
 #[path = "../../td-secret/src/sys.rs"]
 #[allow(

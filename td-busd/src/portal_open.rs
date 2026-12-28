@@ -53,7 +53,7 @@ const UNRELATED: Failure = Failure::Local("too much unrelated bus traffic");
 
 /// What is handed to the portal.
 pub enum Target<'a> {
-    /// An `http` or `https` link, to `OpenURI`.
+    /// An `http`, `https` or `td-mux` link, to `OpenURI`.
     Link(&'a str),
     /// A file, to `OpenFile`: `send` writes the call's whole frame with the
     /// file's descriptor attached to its first bytes. Its write timeout is

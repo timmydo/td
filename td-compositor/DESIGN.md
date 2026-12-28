@@ -2005,7 +2005,7 @@ answer, read on the one-second tick, so another application's start
 answered in the same second as the handler's ends the request `refused`
 at 15 seconds though the handler starts: it fails closed, never a
 `chosen` that root did not give. A request is `refused` at once
-while another lives, within the gap after the last card, behind another
+while another lives, within the gap after the last such card, behind another
 overlay or a private screen, without the paired authority, or when it
 names no handler; one whose rows come to none is refused once root's
 installed set says so, within three seconds. A second request on a
@@ -2017,6 +2017,39 @@ the choice object withdraws its request, as the portal's connection
 ending does: a card still up comes down unanswered, and a start already
 sent goes on. An answer is sent only to the choice object it is for,
 once.
+
+### Opening a session from a link
+
+A link `td-mux://HOST/SESSION` opens a terminal at that session on another
+machine, and `td-mux://HOST` one that is logged in there
+(`td-mux/DESIGN.md`, "A link to a session"). Any program, and so any page, can
+hold such a link, so none opens without the person: the portal asks with
+`td_portal_manager_v1.open_session(new_id choice, link, caller)`, and the
+compositor puts the question on the card of "Open with". Whatever this section
+does not say is as it is there: what the card may rise over, the half second
+without input, whose input answers, its 60 seconds, the choice object and its
+withdrawal.
+
+The card names the session, the machine and the caller. `1` or a press on its
+one row opens the session, and that row also says that any other terminal in
+it leaves it. Escape, the Cancel row or a press off the card cancels, and Enter
+does nothing. The link is held to the grammar of `td-mux-core/src/link.rs`,
+which the compositor compiles by path; any other text is a protocol error on
+the manager, so what the card shows is letters, digits, dots, dashes and
+underscores. Both names are shown whole: the card is as wide as the longest
+host, and on an output too narrow for it, under 624 pixels, the request is
+`refused`. The card does not say whether the person's ssh configuration has
+the machine, which the compositor does not read.
+
+A yes sends `36` and the link (td-authd/DESIGN.md) and answers `chosen` with
+the word `session` once that is queued for root, `refused` if it cannot be.
+How the connection goes is told in its terminal and to nobody else, so the
+caller does not learn whether the person has such a machine. No answer is
+remembered: every link asks again.
+
+One card is up at a time, of either kind. The growing gap after a card closed
+without a yes is kept for each kind apart, so a page whose links are
+cancelled again and again delays only links and not "Open with".
 
 ### Chrome text
 
@@ -2150,7 +2183,7 @@ client's description.
 
 The private listener serves the ten globals and conditional dmabuf,
 followed by the private-only
-`td_portal_manager_v1` v2, which binds at that version only: the portal ships
+`td_portal_manager_v1` v3, which binds at that version only: the portal ships
 with the compositor. Before a private connection consumes either of its
 reserved slots, the accept loop reads one exact 12-byte `SO_PEERCRED` result
 and accepts only uid 991, the portal's. The path remains the primary jail
@@ -2160,9 +2193,11 @@ connection is refused. Uid 991 is the portal's fixed service identity and is
 cross-checked by the target td-vmm channel proof.
 
 The manager carries dialog parent association and dismissal, and the
-open-with request: `choose_handler(new_id choice, names, caller, file)`
+open-with request: `choose_handler(new_id choice, names, caller, file)`,
+or for a session `open_session(new_id choice, link, caller)`,
 makes a choice object whose events, `chosen(name)`, `cancelled` and
-`refused`, answer it once and whose `destroy` withdraws it ("Open with"
+`refused`, answer it once and whose `destroy` withdraws it ("Open with" and
+"Opening a session from a link"
 above). `get_dialog(wl_surface, parent_handle, flags)` requires an existing
 xdg-toplevel surface, a handle no longer than 128 bytes, and flags zero. A live
 mapped xdg-foreign handle installs the same effective cross-client parent
@@ -7706,7 +7741,8 @@ The `open-with` line is on every report, `open-with shown=<yes|no>
 rows=<names> settled=<yes|no>`: whether the open-with card is up, the
 handlers it offers in row order, comma-joined, and whether a key or press
 would be taken now, its settling quiet past ("Open with"). The rows are the
-compositor's own handler names; the file and the caller the card shows are
+compositor's own handler names, or `session` for a session's card; the file,
+the link and the caller the card shows are
 not reported. It is how a boot oracle knows the card is up and when its
 press would pick, which it reads here rather than off the screen's pixels,
 and reading it starts no wait. `td-ctl` requires it in its place after the

@@ -175,6 +175,12 @@ for Enter after a failure so that its last words can be read. A login that ends
 with the status of its last command counts as one; an end by Ctrl-C, 130, does
 not.
 
+On td's desktop a program hands such a link to the portal's `OpenURI`. The
+compositor asks the person, on a card with both names and the word that any
+other terminal in the session leaves it, and a yes starts `connect --hold` with
+the link in a terminal of theirs ([td-compositor](../td-compositor/DESIGN.md),
+"Opening a session from a link").
+
 ### Already isolated Linux hosts
 
 `td-mux new issue-42 --here` explicitly starts `/bin/sh -i` in the current

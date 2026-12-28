@@ -462,7 +462,16 @@ Its unprivileged
 terminal-exec wrapper refuses a failed session-cgroup placement before
 terminal code runs, and a new process group keeps the user terminal
 independent of the authority generation. This adds no credential-switch
-mechanism or human authentication policy here. The paired compositor
+mechanism or human authentication policy here. One such launch can begin
+in a web page: a `td-mux://HOST/SESSION` link opens a terminal that
+connects to that machine with the person's own ssh keys. It needs a
+physical key or press on the compositor's card, which shows both names
+whole; the link can hold nothing but the two names, whose grammar the
+portal, the compositor, td-authd and td-mux each check with one parser;
+and td-mux connects only to a machine the person's own ssh configuration
+names (`td-compositor/DESIGN.md`, "Opening a session from a link"). A page
+that gets that yes has shown the person their own session and learns
+nothing of it. The paired compositor
 reserves physical Ctrl+Alt+Esc, and Ctrl+Alt+Delete beside it, for a
 trusted screen with exclusive input. It selects enrollment with a second
 token or explicit unrecoverability, and primary or recovery unlock. Each

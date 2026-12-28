@@ -167,6 +167,9 @@ mod positioner;
 )]
 mod proc_status;
 mod quit_target;
+// The one grammar of a td-mux:// link and the links it is tested with.
+#[cfg_attr(not(feature = "target-recipe"), path = "../../td-mux-core/src/link.rs")]
+mod link;
 #[cfg_attr(not(feature = "target-recipe"), path = "../../td-vt/src/reportable.rs")]
 mod reportable;
 mod runtime;
@@ -1494,7 +1497,7 @@ mod confinement {
     const SYS: &str = include_str!("sys.rs");
     const SCM: &str = include_str!("../../td-secret/src/scm.rs");
     const DRM: &str = include_str!("drm.rs");
-    const AUTHORITY_FINGERPRINT: u64 = 0x965742fe6e23580a;
+    const AUTHORITY_FINGERPRINT: u64 = 0x4a877970dc0bc6ac;
     const AUTH_SYS_FINGERPRINT: u64 = 0x586a2f9a37d9bcee;
     const AUTH_CHANNEL_FINGERPRINT: u64 = 0xdf20e4130b2d96e2;
     const AUTHORITY: &str = include_str!("authority.rs");
@@ -1519,6 +1522,8 @@ mod confinement {
         "filter.rs",
         "font.rs",
         "font_data.rs",
+        "link.rs",
+        "link_table.rs",
         "reportable.rs",
         "wire.rs",
         "proc_status.rs",
@@ -1620,6 +1625,11 @@ mod confinement {
         (
             "proc_status.rs",
             include_str!("../../td-ui/src/proc_status.rs"),
+        ),
+        ("link.rs", include_str!("../../td-mux-core/src/link.rs")),
+        (
+            "link_table.rs",
+            include_str!("../../td-mux-core/src/link_table.rs"),
         ),
         (
             "reportable.rs",
@@ -1863,8 +1873,9 @@ mod confinement {
         let mut inventoried: Vec<&str> = OTHER
             .iter()
             .filter_map(|(name, _)| name.strip_suffix(".rs"))
-            // sys.rs declares scm itself; main.rs declares sys.
-            .filter(|name| *name != "scm")
+            // sys.rs declares scm and link.rs its test links themselves;
+            // main.rs declares sys.
+            .filter(|name| !["scm", "link_table"].contains(name))
             .chain(std::iter::once("sys"))
             .collect();
         declared.sort_unstable();

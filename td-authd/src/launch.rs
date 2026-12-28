@@ -128,8 +128,8 @@ impl Config {
     }
 
     /// The credential helper's command for a human program, or for
-    /// td-software opened at an application, which terminal-exec checks
-    /// again.
+    /// td-software opened at an application or a session's terminal at its
+    /// link, either of which terminal-exec checks again.
     fn terminal(&self, generation: &str, handle: u64, launch: &Launch<'_>) -> Command {
         let mut command = Command::new("/bin/td-login");
         command.args([
@@ -145,7 +145,8 @@ impl Config {
         if let Some(selection) = launch.program().selection() {
             command.arg(selection);
         }
-        if let Launch::SoftwareAt(name) | Launch::SandboxAt(name) = launch {
+        if let Launch::SoftwareAt(name) | Launch::SandboxAt(name) | Launch::SessionAt(name) = launch
+        {
             command.arg(name);
         }
         command.process_group(0);
@@ -295,8 +296,9 @@ fn require_session_process(uid: u32, status: &str, cgroup: &str) -> Result<(), S
     Ok(())
 }
 
-/// The program terminal-exec runs; `select` opens td-software, and only
-/// it, at an application, a name in the registry grammar.
+/// The program terminal-exec runs; `select` opens td-software at an
+/// application, td-sandbox at a sandbox and td-mux at a session, each in its
+/// own grammar, and no other program.
 fn terminal_command(
     uid: u32,
     generation: &str,
@@ -349,6 +351,12 @@ fn terminal_command(
                 "shell",
                 select.unwrap_or("default"),
             ]);
+        }
+        Program::Session => {
+            let link = select.ok_or_else(|| std::io::Error::other("session needs a link"))?;
+            // ssh asks on /dev/tty, and td-term gives a command none.
+            command.args(["--command", "/bin/cttyhack", "--stdin"]);
+            command.args(["/bin/td-mux", "connect", "--hold", link]);
         }
         Program::Home | Program::Task => {}
         // Desktop programs returned above; listed so a new kind is a decision.
@@ -435,7 +443,7 @@ fn terminal_arguments(
     arguments: &[String],
 ) -> Result<(u32, &str, u64, Program, Option<&str>), String> {
     const USAGE: &str = "terminal-exec requires UID GENERATION HANDLE \
-                         [task|taskmgr|editor|photo|review|settings|dua|agent|mixer|recorder|software [APP]]";
+                         [task|taskmgr|editor|photo|review|settings|dua|agent|mixer|recorder|software [APP]|sandbox [NAME]|session LINK]";
     let (uid, generation, handle, terminal, select) = match arguments {
         [uid, generation, handle] => (uid, generation, handle, Some(Program::Home), None),
         [uid, generation, handle, literal] => (
@@ -566,6 +574,8 @@ enum Request {
     Installed,
     Sandboxes,
     SandboxAt(u16),
+    /// `36` and a link: a terminal at that session on another machine.
+    SessionAt(String),
     /// `22` and a name: td-software, opened at that application.
     SoftwareAt(String),
     /// `2c`: a grant request on an application account's directories.
@@ -579,6 +589,7 @@ enum Request {
 enum Launch<'a> {
     Fixed(Program),
     SandboxAt(&'a str),
+    SessionAt(&'a str),
     SoftwareAt(&'a str),
 }
 
@@ -588,6 +599,7 @@ impl Launch<'_> {
             Self::Fixed(program) => *program,
             Self::SoftwareAt(_) => Program::Software,
             Self::SandboxAt(_) => Program::Sandbox,
+            Self::SessionAt(_) => Program::Session,
         }
     }
 }
@@ -807,6 +819,8 @@ impl UnitProbe {
 enum Program {
     Home,
     Sandbox,
+    /// td-mux connect at the link that is its operand.
+    Session,
     Task,
     TaskManager,
     Editor,
@@ -825,6 +839,7 @@ impl Program {
         match self {
             Self::Software => valid_selection(name),
             Self::Sandbox => crate::workload_accounts::valid_name(name),
+            Self::Session => crate::link::Target::parse(name).is_some(),
             _ => false,
         }
     }
@@ -833,6 +848,7 @@ impl Program {
         match self {
             Self::Home => None,
             Self::Sandbox => Some("sandbox"),
+            Self::Session => Some("session"),
             Self::Task => Some("task"),
             Self::TaskManager => Some("taskmgr"),
             Self::Editor => Some("editor"),
@@ -852,6 +868,7 @@ impl Program {
     fn from_selection(literal: &str) -> Option<Self> {
         Some(match literal {
             "sandbox" => Self::Sandbox,
+            "session" => Self::Session,
             "task" => Self::Task,
             "taskmgr" => Self::TaskManager,
             "editor" => Self::Editor,
@@ -880,7 +897,7 @@ impl Program {
             Self::Agent => Some("/bin/td-agent"),
             Self::Software => Some("/bin/td-software"),
             Self::Mixer | Self::Recorder => Some("/bin/td-mixer"),
-            Self::Home | Self::Task | Self::Sandbox => None,
+            Self::Home | Self::Task | Self::Sandbox | Self::Session => None,
         }
     }
 
@@ -892,6 +909,7 @@ impl Program {
             Self::Home
             | Self::Settings
             | Self::Sandbox
+            | Self::Session
             | Self::Task
             | Self::TaskManager
             | Self::Editor
@@ -921,6 +939,7 @@ impl Program {
             )],
             Self::Home
             | Self::Sandbox
+            | Self::Session
             | Self::Task
             | Self::TaskManager
             | Self::Editor
@@ -948,6 +967,7 @@ impl Program {
             | Self::Recorder => true,
             Self::Home
             | Self::Sandbox
+            | Self::Session
             | Self::Task
             | Self::TaskManager
             | Self::Software
@@ -963,6 +983,15 @@ fn request(bytes: &[u8]) -> Result<Request, String> {
         [0x27] => Ok(Request::Start(Program::Sandbox)),
         [0x27, hi, lo] => Ok(Request::SandboxAt(u16::from_be_bytes([*hi, *lo]))),
         [0x31] => Ok(Request::Sandboxes),
+        [0x36, link @ ..] => {
+            let link = std::str::from_utf8(link)
+                .ok()
+                .filter(|link| crate::link::Target::parse(link).is_some())
+                .ok_or("invalid session link")?;
+            crate::allocation::string_in(&crate::allocation::Alloc::UNLIMITED, link)
+                .map(Request::SessionAt)
+                .map_err(|_| "no memory for a session link".into())
+        }
         // 5 started the retired Codex agent and 6 the retired Claude Code;
         // both stay unassigned.
         [7] => Ok(Request::Start(Program::TaskManager)),
@@ -1346,6 +1375,7 @@ impl Launches {
             Request::Heartbeat => Ok(Cow::Borrowed(&[0x83])),
             Request::Start(terminal) => self.start(config, &Launch::Fixed(terminal), frame),
             Request::SoftwareAt(name) => self.start(config, &Launch::SoftwareAt(&name), frame),
+            Request::SessionAt(link) => self.start(config, &Launch::SessionAt(&link), frame),
             Request::Poll(handle) => {
                 let child = self
                     .children

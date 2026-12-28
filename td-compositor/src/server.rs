@@ -268,7 +268,7 @@ const PUBLIC_GLOBALS: [(u32, &str, u32); 10] = [
     (GLOBAL_XDG_IMPORTER, "zxdg_importer_v2", XDG_FOREIGN_VERSION),
     (GLOBAL_SEAT, "wl_seat", SEAT_VERSION),
 ];
-const PORTAL_MANAGER_GLOBAL: (u32, &str, u32) = (GLOBAL_PORTAL_MANAGER, "td_portal_manager_v1", 2);
+const PORTAL_MANAGER_GLOBAL: (u32, &str, u32) = (GLOBAL_PORTAL_MANAGER, "td_portal_manager_v1", 3);
 /// Advertised after the others, on both listeners, only while the
 /// compositor names a render node (`dmabuf::render_node`).
 const LINUX_DMABUF_GLOBAL: (u32, &str, u32) = (
@@ -4238,28 +4238,25 @@ impl Client {
         Ok(())
     }
 
-    /// `choose_handler`: a new choice object, its request checked against
-    /// open_with.rs's rules before the runtime sees it. The portal is the
-    /// only client here, so a request outside them is a protocol error,
-    /// not a refusal: a compromised portal's text never reaches the card.
-    fn choose_handler(
+    /// `choose_handler` or `open_session`: a new choice object, what it asks
+    /// checked against open_with.rs's or the link's rules before the runtime
+    /// sees it. The portal is the only client here, so a request outside them
+    /// is a protocol error, not a refusal: a compromised portal's text never
+    /// reaches the card.
+    fn ask_for_portal(
         &mut self,
         manager: PortalManagerIdentity,
         choice: u32,
-        names: String,
+        asks: Option<crate::open_with::Asks>,
         caller: String,
-        file: String,
     ) -> Result<(), String> {
-        let handlers = crate::open_with::handlers(&names);
         let caller_valid =
             caller.is_empty() || crate::authority::consent::application_name(&caller);
-        let Some(handlers) =
-            handlers.filter(|_| caller_valid && crate::open_with::file_name(&file))
-        else {
+        let Some(asks) = asks.filter(|_| caller_valid) else {
             return self.fail_protocol_on(
                 manager.object,
                 PORTAL_MANAGER_ERROR_INVALID_CHOICE,
-                "td_portal_manager_v1 choose_handler is outside its bounds",
+                "td_portal_manager_v1 request is outside its bounds",
             );
         };
         let generation = NEXT_PORTAL_MANAGER.fetch_add(1, Ordering::Relaxed);
@@ -4285,11 +4282,10 @@ impl Client {
         self.runtime
             .lock()
             .map_err(poisoned("runtime lock poisoned"))?
-            .choose_handler(ChoiceRequest {
+            .ask_for_portal(ChoiceRequest {
                 identity,
-                handlers,
+                asks,
                 caller,
-                file,
             })
     }
 
@@ -4688,7 +4684,7 @@ impl Client {
                 self.insert(id, Object::XdgImporter)
             }
             (GLOBAL_PORTAL_MANAGER, "td_portal_manager_v1")
-                if self.access == ClientAccess::Portal && version == 2 =>
+                if self.access == ClientAccess::Portal && version == PORTAL_MANAGER_GLOBAL.2 =>
             {
                 self.create_portal_manager(id)
             }
@@ -7283,7 +7279,16 @@ impl Client {
                         let caller = args.string()?;
                         let file = args.string()?;
                         args.finish()?;
-                        self.choose_handler(identity, choice, names, caller, file)
+                        let asks = crate::open_with::Asks::handler(&names, file);
+                        self.ask_for_portal(identity, choice, asks, caller)
+                    }
+                    4 => {
+                        let choice = args.u32()?;
+                        let link = args.string()?;
+                        let caller = args.string()?;
+                        args.finish()?;
+                        let asks = crate::open_with::Asks::link(link);
+                        self.ask_for_portal(identity, choice, asks, caller)
                     }
                     _ => Err(format!(
                         "unsupported td_portal_manager_v1 request {}",
@@ -13111,7 +13116,7 @@ mod tests {
         let mut public =
             Client::new(88, public_server, Arc::clone(&runtime), test_keymap()).unwrap();
         assert!(public
-            .bind_global(GLOBAL_PORTAL_MANAGER, "td_portal_manager_v1", 1, 20,)
+            .bind_global(GLOBAL_PORTAL_MANAGER, "td_portal_manager_v1", 2, 20,)
             .is_err());
 
         let (portal_server, mut portal_peer) = UnixStream::pair().unwrap();
@@ -13125,15 +13130,15 @@ mod tests {
         let mut payload = wire::Cursor::new(&manager.payload);
         assert_eq!(payload.u32().unwrap(), GLOBAL_PORTAL_MANAGER);
         assert_eq!(payload.string().unwrap(), "td_portal_manager_v1");
-        assert_eq!(payload.u32().unwrap(), 2);
+        assert_eq!(payload.u32().unwrap(), 3);
         payload.finish().unwrap();
         // The portal ships with the compositor: only the version both
         // speak binds.
         assert!(portal
-            .bind_global(GLOBAL_PORTAL_MANAGER, "td_portal_manager_v1", 1, 21)
+            .bind_global(GLOBAL_PORTAL_MANAGER, "td_portal_manager_v1", 2, 21)
             .is_err());
         portal
-            .bind_global(GLOBAL_PORTAL_MANAGER, "td_portal_manager_v1", 2, 20)
+            .bind_global(GLOBAL_PORTAL_MANAGER, "td_portal_manager_v1", 3, 20)
             .unwrap();
         assert!(matches!(
             portal.objects.get(&20),
@@ -13459,7 +13464,7 @@ mod tests {
             let mut portal =
                 Client::new_portal(id, stream, Arc::clone(&runtime), test_keymap()).unwrap();
             portal
-                .bind_global(GLOBAL_PORTAL_MANAGER, "td_portal_manager_v1", 2, 20)
+                .bind_global(GLOBAL_PORTAL_MANAGER, "td_portal_manager_v1", 3, 20)
                 .unwrap();
             let refused = portal.dispatch(choose(names, caller, file), &mut VecDeque::new());
             assert!(refused.is_err(), "{names:?} {caller:?} {file:?}");
@@ -13474,7 +13479,7 @@ mod tests {
         let mut portal =
             Client::new_portal(89, stream, Arc::clone(&runtime), test_keymap()).unwrap();
         portal
-            .bind_global(GLOBAL_PORTAL_MANAGER, "td_portal_manager_v1", 2, 20)
+            .bind_global(GLOBAL_PORTAL_MANAGER, "td_portal_manager_v1", 3, 20)
             .unwrap();
         portal
             .dispatch(choose("pdf firefox", "", "a.pdf"), &mut VecDeque::new())
@@ -13514,6 +13519,53 @@ mod tests {
             .unwrap();
         assert!(portal.objects.get(&21).is_none());
         assert!(portal.portal_managers.lock().unwrap().choice.is_none());
+    }
+
+    /// `open_session` takes the shared grammar's links and a caller's name,
+    /// and all else is a protocol error, before the runtime sees it. Its one
+    /// choice object is `choose_handler`'s kind.
+    #[test]
+    fn open_session_admits_only_the_links_every_program_admits() {
+        let dir = crate::temp_dir::TempDir::new("td-server-open-session").unwrap();
+        let framebuffer =
+            Framebuffer::test_file(&dir.path().join("fb"), 640, 480 + BAR_HEIGHT, 640 * 4).unwrap();
+        let runtime = Arc::new(Mutex::new(Runtime::new(framebuffer)));
+        let mut id = 200;
+        let mut ask = |link: &str, caller: &str| {
+            id += 1;
+            let (stream, peer) = UnixStream::pair().unwrap();
+            let mut portal =
+                Client::new_portal(id, stream, Arc::clone(&runtime), test_keymap()).unwrap();
+            portal
+                .bind_global(GLOBAL_PORTAL_MANAGER, "td_portal_manager_v1", 3, 20)
+                .unwrap();
+            let mut body = wire::Builder::new();
+            body.u32(21);
+            body.string(link).unwrap();
+            body.string(caller).unwrap();
+            let asked = portal.dispatch(request(20, 4, body).unwrap(), &mut VecDeque::new());
+            let made = matches!(portal.objects.get(&21), Some(Object::PortalChoice { .. }));
+            assert_eq!(asked.is_ok(), made, "{link:?} {caller:?}");
+            if !made {
+                assert_eq!(
+                    portal.protocol_error_code,
+                    PORTAL_MANAGER_ERROR_INVALID_CHOICE
+                );
+            }
+            drop(peer);
+            made
+        };
+        assert!(ask("td-mux://tdbox2/codex", "web"));
+        assert!(ask("td-mux://tdbox2", ""));
+        for (link, caller) in [
+            ("td-mux://tdbox2/codex", "Web!"),
+            ("td-mux://tdbox2/codex\u{202e}", "web"),
+            ("td-mux://-oProxyCommand=id/codex", "web"),
+            ("https://tdbox2/codex", "web"),
+            ("", "web"),
+        ] {
+            assert!(!ask(link, caller), "{link:?} {caller:?}");
+        }
     }
 
     #[test]

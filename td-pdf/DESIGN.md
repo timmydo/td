@@ -1213,7 +1213,7 @@ per-caller bound below is keyed on it.
    than raising a card of its own, as it would be handed the handler a
    moment later anyway.
 3. **The chooser.** The portal asks the compositor, on a
-   `td_portal_manager_v1` connection of its own (version 2), to let the
+   `td_portal_manager_v1` connection of its own (version 3), to let the
    person choose among the handlers' names, naming the caller's
    application, or none, and the file's name. That connection takes
    the private listener's second slot, beside the FileChooser dialog's,
@@ -1306,7 +1306,7 @@ per-caller bound below is keyed on it.
 
 What each part amends, in its own landing:
 
-- **The compositor.** `td_portal_manager_v1` version 2: a
+- **The compositor.** `td_portal_manager_v1` version 3: a
   `choose_handler(new_id, names, caller, file)` request making a
   choice object, whose destruction withdraws it, with the events
   `chosen(name)`, `cancelled` and `refused`, cut over together with

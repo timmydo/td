@@ -1100,22 +1100,27 @@ pub struct ControlSnapshot {
     pub open_with: Option<OpenWithReport>,
 }
 
-/// What the report says of the open-with card: the handlers it offers and
-/// whether it would take a key now. Never the file or the caller, which a
-/// reader waiting to press does not need and the session's other programs
-/// need not learn here.
+/// What the report says of the open-with card: the handlers it offers, or
+/// that it asks about a session, and whether it would take a key now. Never
+/// the file, the link or the caller, which a reader waiting to press does not
+/// need and the session's other programs need not learn here.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct OpenWithReport {
-    pub rows: crate::open_with::Handlers,
+    /// None for a session's card.
+    pub rows: Option<crate::open_with::Handlers>,
     pub settled: bool,
 }
 
-/// A card's rows as the report spells them: comma-joined, in row order.
-struct Rows(crate::open_with::Handlers);
+/// A card's rows as the report spells them: comma-joined, in row order, or
+/// `session` for the one a session's card has. No handler is named so.
+struct Rows(Option<crate::open_with::Handlers>);
 
 impl std::fmt::Display for Rows {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        for (at, name) in self.0.iter().enumerate() {
+        let Some(handlers) = self.0 else {
+            return f.write_str(crate::open_with::SESSION);
+        };
+        for (at, name) in handlers.iter().enumerate() {
             if at > 0 {
                 f.write_str(",")?;
             }
@@ -1168,7 +1173,9 @@ pub fn report(snapshot: &ControlSnapshot) -> String {
         Some(card) => ("yes", if card.settled { "yes" } else { "no" }),
         None => ("no", "no"),
     };
-    let rows = snapshot.open_with.map(|card| card.rows).unwrap_or_default();
+    let rows = snapshot
+        .open_with
+        .map_or_else(|| Some(Default::default()), |card| card.rows);
     out.push_str(&format!(
         "workspace active={} occupied={}\nopen-with shown={shown} rows={} settled={settled}\n",
         snapshot.active_workspace,
@@ -4084,7 +4091,7 @@ mod tests {
             occupied: vec![1],
             windows: Vec::new(),
             open_with: Some(OpenWithReport {
-                rows: crate::open_with::handlers("firefox pdf").unwrap(),
+                rows: crate::open_with::handlers("firefox pdf"),
                 settled: false,
             }),
         };
@@ -4099,6 +4106,10 @@ mod tests {
             ..card
         });
         assert!(report(&snapshot).contains("\nopen-with shown=yes rows=pdf,firefox settled=yes\n"));
+        snapshot.open_with = snapshot
+            .open_with
+            .map(|card| OpenWithReport { rows: None, ..card });
+        assert!(report(&snapshot).contains("\nopen-with shown=yes rows=session settled=yes\n"));
     }
 
     /// A framebuffer and a runtime behind a lock, which is what the compositor

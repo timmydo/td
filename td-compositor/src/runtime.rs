@@ -551,22 +551,30 @@ pub enum ChoiceAnswer {
     Refused,
 }
 
-/// An open-with request as the server admitted it: the handlers, the caller
-/// and the file each already checked against open_with.rs's rules.
+/// A card's request as the server admitted it: what it asks and the caller,
+/// each already checked against open_with.rs's rules.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ChoiceRequest {
     pub identity: PortalChoiceIdentity,
-    pub handlers: crate::open_with::Handlers,
+    pub asks: crate::open_with::Asks,
     pub caller: String,
-    pub file: String,
 }
 
 /// Where the one live open-with request is.
 enum ChoiceStage {
-    /// Root has not said whether its handlers are installed.
-    Asking(ChoiceRequest, Instant),
-    /// The card is up.
-    Shown(PortalChoiceIdentity),
+    /// Root has not said whether these handlers for the file are installed.
+    Asking {
+        identity: PortalChoiceIdentity,
+        handlers: crate::open_with::Handlers,
+        file: String,
+        caller: String,
+        since: Instant,
+    },
+    /// The card is up, for a session or not.
+    Shown {
+        identity: PortalChoiceIdentity,
+        session: bool,
+    },
     /// A handler was picked and its start sent; root's answer is awaited.
     Starting {
         identity: PortalChoiceIdentity,
@@ -579,8 +587,9 @@ enum ChoiceStage {
 impl ChoiceStage {
     fn identity(&self) -> PortalChoiceIdentity {
         match self {
-            Self::Asking(request, _) => request.identity,
-            Self::Shown(identity) | Self::Starting { identity, .. } => *identity,
+            Self::Asking { identity, .. }
+            | Self::Shown { identity, .. }
+            | Self::Starting { identity, .. } => *identity,
         }
     }
 }
@@ -922,9 +931,12 @@ pub struct Runtime {
     starter: Option<crate::authority::Launcher>,
     /// The one open-with request, while it lives.
     choice: Option<ChoiceStage>,
-    /// When the last card closed, and how many in a row closed without a
-    /// pick, which the gap before the next doubles with.
+    /// When the last document's card closed, and how many in a row closed
+    /// without a pick, which the gap before the next doubles with.
     choice_closed: Option<(Instant, u32)>,
+    /// The same of the last session's card. A page can ask for that one
+    /// again and again, and must not keep a document's from the person so.
+    session_closed: Option<(Instant, u32)>,
     backlight: Option<td_backlight::Panel>,
     /// xdg-foreign handles are compositor-wide bearer capabilities. The
     /// object maps stay on their owning client threads; this registry carries
@@ -1269,6 +1281,7 @@ impl Runtime {
             starter: None,
             choice: None,
             choice_closed: None,
+            session_closed: None,
             backlight: None,
             foreign_exports: BTreeMap::new(),
             foreign_imports: BTreeMap::new(),
@@ -6518,37 +6531,59 @@ impl Runtime {
         changed
     }
 
-    /// What starts a handler picked on the open-with card.
+    /// What starts a handler or a session picked on the card.
     pub(crate) fn set_application_starter(&mut self, starter: crate::authority::Launcher) {
         self.starter = Some(starter);
     }
 
     /// The portal asks the person to choose a handler (DESIGN.md, "Open
-    /// with"). Refused, and answered so at once, while another request
-    /// lives, before the gap after the last card has passed, behind any
+    /// with"), or whether to open a session ("Opening a session from a
+    /// link"). Refused, and answered so at once, while another request
+    /// lives, before the gap after the last such card has passed, behind any
     /// other overlay or private screen, without the authority that starts
-    /// a handler, or when none of the names is one of the compositor's
-    /// own handlers.
-    pub(crate) fn choose_handler(&mut self, request: ChoiceRequest) -> Result<(), String> {
+    /// what is picked, when none of the names is one of the compositor's own
+    /// handlers, or on an output too narrow for a session's names.
+    pub(crate) fn ask_for_portal(&mut self, request: ChoiceRequest) -> Result<(), String> {
         let now = Instant::now();
+        let ChoiceRequest {
+            identity,
+            asks,
+            caller,
+        } = request;
         if self.choice.is_some()
-            || !self.choice_gap_passed(now)
+            || !self.choice_gap_passed(asks.session(), now)
             || self.scene.modal()
             || self.starter.is_none()
-            || request.handlers.is_empty()
         {
-            self.queue_choice_answer(request.identity, ChoiceAnswer::Refused);
+            self.queue_choice_answer(identity, ChoiceAnswer::Refused);
             return Ok(());
         }
-        self.choice = Some(ChoiceStage::Asking(request, now));
-        self.advance_choice(now)
+        match asks {
+            crate::open_with::Asks::Handler { handlers, file } => {
+                self.choice = Some(ChoiceStage::Asking {
+                    identity,
+                    handlers,
+                    file,
+                    caller,
+                    since: now,
+                });
+                self.advance_choice(now)
+            }
+            // Nothing to ask root first: it does not know the machine.
+            asks => self.show_card(identity, asks, caller, now),
+        }
     }
 
-    /// Whether the gap after the last card has passed: two seconds after
-    /// a pick, doubling with each card in a row closed without one, to
-    /// the card's own life.
-    fn choice_gap_passed(&self, now: Instant) -> bool {
-        let Some((closed, unpicked)) = self.choice_closed else {
+    /// Whether the gap after the last card of this kind has passed: two
+    /// seconds after a pick, doubling with each card in a row closed without
+    /// one, to the card's own life.
+    fn choice_gap_passed(&self, session: bool, now: Instant) -> bool {
+        let last = if session {
+            self.session_closed
+        } else {
+            self.choice_closed
+        };
+        let Some((closed, unpicked)) = last else {
             return true;
         };
         let gap = crate::open_with::GAP
@@ -6557,13 +6592,18 @@ impl Runtime {
         now.saturating_duration_since(closed) >= gap
     }
 
-    fn record_choice_closed(&mut self, picked: bool, now: Instant) {
-        let unpicked = match self.choice_closed {
+    fn record_choice_closed(&mut self, session: bool, picked: bool, now: Instant) {
+        let last = if session {
+            &mut self.session_closed
+        } else {
+            &mut self.choice_closed
+        };
+        let unpicked = match last {
             Some((_, unpicked)) if !picked => unpicked.saturating_add(1),
             _ if picked => 0,
             _ => 1,
         };
-        self.choice_closed = Some((now, unpicked));
+        *last = Some((now, unpicked));
     }
 
     fn queue_choice_answer(&mut self, identity: PortalChoiceIdentity, answer: ChoiceAnswer) {
@@ -6584,18 +6624,24 @@ impl Runtime {
     fn advance_choice(&mut self, now: Instant) -> Result<(), String> {
         match self.choice.take() {
             None => Ok(()),
-            Some(ChoiceStage::Asking(request, since)) => self.ask_choice(request, since, now),
-            Some(ChoiceStage::Shown(identity)) => {
+            Some(ChoiceStage::Asking {
+                identity,
+                handlers,
+                file,
+                caller,
+                since,
+            }) => self.ask_choice(identity, handlers, (file, caller), since, now),
+            Some(ChoiceStage::Shown { identity, session }) => {
                 let Some(shown) = self.scene.open_with_shown() else {
-                    self.record_choice_closed(false, now);
+                    self.record_choice_closed(session, false, now);
                     self.queue_choice_answer(identity, ChoiceAnswer::Cancelled);
                     return Ok(());
                 };
                 if now.saturating_duration_since(shown) < crate::open_with::LIFE {
-                    self.choice = Some(ChoiceStage::Shown(identity));
+                    self.choice = Some(ChoiceStage::Shown { identity, session });
                     return Ok(());
                 }
-                self.end_card(identity, ChoiceAnswer::Cancelled, now)
+                self.end_card(identity, session, ChoiceAnswer::Cancelled, now)
             }
             Some(ChoiceStage::Starting {
                 identity,
@@ -6644,31 +6690,53 @@ impl Runtime {
     /// `CHOICE_ASKING`, is refused.
     fn ask_choice(
         &mut self,
-        request: ChoiceRequest,
+        identity: PortalChoiceIdentity,
+        handlers: crate::open_with::Handlers,
+        (file, caller): (String, String),
         since: Instant,
         now: Instant,
     ) -> Result<(), String> {
-        let listed = request
-            .handlers
-            .filter(|name| self.launcher_row(name).is_some());
+        let listed = handlers.filter(|name| self.launcher_row(name).is_some());
         let unknown = !listed
             .filter(|name| self.application_installed(name).is_none())
             .is_empty();
         if unknown && now.saturating_duration_since(since) < CHOICE_ASKING {
-            self.choice = Some(ChoiceStage::Asking(request, since));
+            self.choice = Some(ChoiceStage::Asking {
+                identity,
+                handlers,
+                file,
+                caller,
+                since,
+            });
             return Ok(());
         }
         let rows = listed.filter(|name| self.application_installed(name) == Some(Some(true)));
-        if rows.is_empty() || self.scene.modal() {
-            self.queue_choice_answer(request.identity, ChoiceAnswer::Refused);
+        if rows.is_empty() {
+            self.queue_choice_answer(identity, ChoiceAnswer::Refused);
             return Ok(());
         }
-        let card = crate::open_with::Card::new(request.file, request.caller, rows, now);
-        if !self.scene.open_open_with(card) {
-            self.queue_choice_answer(request.identity, ChoiceAnswer::Refused);
+        let asks = crate::open_with::Asks::Handler {
+            handlers: rows,
+            file,
+        };
+        self.show_card(identity, asks, caller, now)
+    }
+
+    fn show_card(
+        &mut self,
+        identity: PortalChoiceIdentity,
+        asks: crate::open_with::Asks,
+        caller: String,
+        now: Instant,
+    ) -> Result<(), String> {
+        let session = asks.session();
+        let card = crate::open_with::Card::new(asks, caller, now);
+        let width = self.desktop_dimensions().width;
+        if !self.scene.open_open_with(card, width) {
+            self.queue_choice_answer(identity, ChoiceAnswer::Refused);
             return Ok(());
         }
-        self.choice = Some(ChoiceStage::Shown(request.identity));
+        self.choice = Some(ChoiceStage::Shown { identity, session });
         self.cancel_drag_under_overlay();
         self.repaint();
         self.refresh_focus()
@@ -6678,11 +6746,12 @@ impl Runtime {
     fn end_card(
         &mut self,
         identity: PortalChoiceIdentity,
+        session: bool,
         answer: ChoiceAnswer,
         now: Instant,
     ) -> Result<(), String> {
         self.scene.close_open_with();
-        self.record_choice_closed(false, now);
+        self.record_choice_closed(session, false, now);
         self.queue_choice_answer(identity, answer);
         self.repaint();
         self.refresh_focus()
@@ -6690,21 +6759,26 @@ impl Runtime {
 
     /// The card's answer to a key or a press: a pick starts that handler as
     /// a launcher card's press does, with `0d` whether or not a window
-    /// claiming it is mapped, since a window's app id proves nothing.
+    /// claiming it is mapped, since a window's app id proves nothing. A yes to
+    /// a session starts its terminal, and the portal hears so once it is asked
+    /// for: whether the machine is reached is told in that window alone.
     fn answer_card(&mut self, answer: crate::open_with::Answer) -> Result<(), String> {
         let now = Instant::now();
-        let Some(ChoiceStage::Shown(identity)) = self.choice.take() else {
+        let Some(ChoiceStage::Shown { identity, session }) = self.choice.take() else {
             return Ok(());
         };
         let crate::open_with::Answer::Pick(index) = answer else {
-            return self.end_card(identity, ChoiceAnswer::Cancelled, now);
+            return self.end_card(identity, session, ChoiceAnswer::Cancelled, now);
         };
+        if session {
+            return self.open_session(identity, now);
+        }
         let Some(name) = self.scene.open_with_row(index) else {
-            self.choice = Some(ChoiceStage::Shown(identity));
+            self.choice = Some(ChoiceStage::Shown { identity, session });
             return Ok(());
         };
         self.scene.close_open_with();
-        self.record_choice_closed(true, now);
+        self.record_choice_closed(session, true, now);
         // Lent out for the start rather than cloned, and put back after.
         let Some(starter) = self.starter.take() else {
             self.queue_choice_answer(identity, ChoiceAnswer::Refused);
@@ -6754,6 +6828,24 @@ impl Runtime {
         self.refresh_focus()
     }
 
+    fn open_session(&mut self, identity: PortalChoiceIdentity, now: Instant) -> Result<(), String> {
+        self.record_choice_closed(true, true, now);
+        let asked = match (self.scene.take_open_with(), &self.starter) {
+            (Some(crate::open_with::Asks::Session(link)), Some(starter)) => {
+                starter.launch_session_at(link).is_ok()
+            }
+            _ => false,
+        };
+        let answer = if asked {
+            ChoiceAnswer::Chosen(crate::open_with::SESSION)
+        } else {
+            ChoiceAnswer::Refused
+        };
+        self.queue_choice_answer(identity, answer);
+        self.repaint();
+        self.refresh_focus()
+    }
+
     /// The portal withdrew its request, by destroying its choice object or
     /// with its connection: a card it showed comes down unanswered, and a
     /// start already sent goes on.
@@ -6770,8 +6862,8 @@ impl Runtime {
         }
         // A shown card counts toward the gap however it went: withdrawn
         // here, or taken down by another overlay before the tick saw it.
-        if matches!(stage, ChoiceStage::Shown(_)) {
-            self.record_choice_closed(false, Instant::now());
+        if let ChoiceStage::Shown { session, .. } = stage {
+            self.record_choice_closed(session, false, Instant::now());
             if self.scene.close_open_with() {
                 self.repaint();
                 return self.refresh_focus();
@@ -28923,9 +29015,11 @@ mod open_with_tests {
     fn request(object: u32, names: &str) -> ChoiceRequest {
         ChoiceRequest {
             identity: identity(object),
-            handlers: crate::open_with::handlers(names).unwrap(),
+            asks: crate::open_with::Asks::Handler {
+                handlers: crate::open_with::handlers(names).unwrap(),
+                file: "a.pdf".into(),
+            },
             caller: "mail".into(),
-            file: "a.pdf".into(),
         }
     }
 
@@ -28966,7 +29060,7 @@ mod open_with_tests {
     fn a_pick_starts_the_handler_and_answers_once_root_accepts() {
         let mut f = fixture();
         f.runtime
-            .choose_handler(request(30, "pdf firefox mail"))
+            .ask_for_portal(request(30, "pdf firefox mail"))
             .unwrap();
         assert!(f.runtime.scene.open_with_visible());
         // pdf has no launcher row in this image, and mail is no handler.
@@ -29009,7 +29103,7 @@ mod open_with_tests {
             line(&f.runtime).as_deref(),
             Some("open-with shown=no rows= settled=no")
         );
-        f.runtime.choose_handler(request(38, "firefox")).unwrap();
+        f.runtime.ask_for_portal(request(38, "firefox")).unwrap();
         assert_eq!(
             line(&f.runtime).as_deref(),
             Some("open-with shown=yes rows=firefox settled=no")
@@ -29033,7 +29127,7 @@ mod open_with_tests {
     #[test]
     fn another_applications_answer_is_not_the_handlers() {
         let mut f = fixture();
-        f.runtime.choose_handler(request(37, "firefox")).unwrap();
+        f.runtime.ask_for_portal(request(37, "firefox")).unwrap();
         settle();
         press(&mut f.runtime, KEY_1);
         f.launcher.application().answer_for("mail", true);
@@ -29050,7 +29144,7 @@ mod open_with_tests {
     #[test]
     fn root_refusing_the_start_refuses_the_request() {
         let mut f = fixture();
-        f.runtime.choose_handler(request(31, "firefox")).unwrap();
+        f.runtime.ask_for_portal(request(31, "firefox")).unwrap();
         settle();
         press(&mut f.runtime, KEY_1);
         f.launcher.application().answer(true, None).unwrap();
@@ -29063,21 +29157,21 @@ mod open_with_tests {
     #[test]
     fn a_request_the_card_cannot_take_is_refused_at_once() {
         let mut f = fixture();
-        f.runtime.choose_handler(request(32, "mail")).unwrap();
+        f.runtime.ask_for_portal(request(32, "mail")).unwrap();
         assert_eq!(answer(&f.deliveries), (identity(32), ChoiceAnswer::Refused));
-        f.runtime.choose_handler(request(33, "firefox")).unwrap();
-        f.runtime.choose_handler(request(34, "firefox")).unwrap();
+        f.runtime.ask_for_portal(request(33, "firefox")).unwrap();
+        f.runtime.ask_for_portal(request(34, "firefox")).unwrap();
         assert_eq!(answer(&f.deliveries), (identity(34), ChoiceAnswer::Refused));
         assert!(f.runtime.scene.open_with_visible());
 
         let mut f = fixture();
         f.runtime.launcher(LauncherAction::Open).unwrap();
-        f.runtime.choose_handler(request(35, "firefox")).unwrap();
+        f.runtime.ask_for_portal(request(35, "firefox")).unwrap();
         assert_eq!(answer(&f.deliveries), (identity(35), ChoiceAnswer::Refused));
 
         let mut f = fixture();
         f.runtime.starter = None;
-        f.runtime.choose_handler(request(36, "firefox")).unwrap();
+        f.runtime.ask_for_portal(request(36, "firefox")).unwrap();
         assert_eq!(answer(&f.deliveries), (identity(36), ChoiceAnswer::Refused));
     }
 
@@ -29087,7 +29181,7 @@ mod open_with_tests {
     #[test]
     fn a_card_closed_without_a_pick_is_cancelled_and_widens_the_gap() {
         let mut f = fixture();
-        f.runtime.choose_handler(request(40, "firefox")).unwrap();
+        f.runtime.ask_for_portal(request(40, "firefox")).unwrap();
         settle();
         press(&mut f.runtime, KEY_ESC);
         assert!(!f.runtime.scene.open_with_visible());
@@ -29097,13 +29191,17 @@ mod open_with_tests {
         );
         assert_eq!(f.queued.supervised(), None);
         // Within the gap, refused.
-        f.runtime.choose_handler(request(41, "firefox")).unwrap();
+        f.runtime.ask_for_portal(request(41, "firefox")).unwrap();
         assert_eq!(answer(&f.deliveries), (identity(41), ChoiceAnswer::Refused));
         let now = Instant::now();
-        assert!(!f.runtime.choice_gap_passed(now + Duration::from_secs(3)));
-        assert!(f.runtime.choice_gap_passed(now + Duration::from_secs(4)));
+        assert!(!f
+            .runtime
+            .choice_gap_passed(false, now + Duration::from_secs(3)));
+        assert!(f
+            .runtime
+            .choice_gap_passed(false, now + Duration::from_secs(4)));
         f.runtime.choice_closed = Some((now - Duration::from_secs(5), 1));
-        f.runtime.choose_handler(request(42, "firefox")).unwrap();
+        f.runtime.ask_for_portal(request(42, "firefox")).unwrap();
         assert!(f.runtime.scene.open_with_visible());
         f.runtime.launcher(LauncherAction::Open).unwrap();
         assert!(!f.runtime.scene.open_with_visible());
@@ -29116,16 +29214,18 @@ mod open_with_tests {
         assert_eq!(unpicked, 2);
         assert!(!f
             .runtime
-            .choice_gap_passed(Instant::now() + Duration::from_secs(7)));
+            .choice_gap_passed(false, Instant::now() + Duration::from_secs(7)));
         // The gap never passes the card's own life.
         f.runtime.choice_closed = Some((now, 30));
-        assert!(f.runtime.choice_gap_passed(now + crate::open_with::LIFE));
+        assert!(f
+            .runtime
+            .choice_gap_passed(false, now + crate::open_with::LIFE));
     }
 
     #[test]
     fn a_card_left_unanswered_expires_cancelled() {
         let mut f = fixture();
-        f.runtime.choose_handler(request(50, "firefox")).unwrap();
+        f.runtime.ask_for_portal(request(50, "firefox")).unwrap();
         f.runtime.advance_choice(Instant::now()).unwrap();
         assert!(f.runtime.scene.open_with_visible());
         let later = Instant::now() + crate::open_with::LIFE;
@@ -29142,7 +29242,7 @@ mod open_with_tests {
     #[test]
     fn a_withdrawn_request_takes_its_card_down_unanswered() {
         let mut f = fixture();
-        f.runtime.choose_handler(request(60, "firefox")).unwrap();
+        f.runtime.ask_for_portal(request(60, "firefox")).unwrap();
         f.runtime
             .withdraw_choice(|live| live == identity(61))
             .unwrap();
@@ -29153,7 +29253,7 @@ mod open_with_tests {
         assert!(!f.runtime.scene.open_with_visible());
         assert!(unanswered(&f.deliveries));
         f.runtime.choice_closed = None;
-        f.runtime.choose_handler(request(62, "firefox")).unwrap();
+        f.runtime.ask_for_portal(request(62, "firefox")).unwrap();
         assert!(f.runtime.scene.open_with_visible());
         f.runtime.unsubscribe_keyboard(PORTAL);
         assert!(!f.runtime.scene.open_with_visible());
@@ -29166,7 +29266,7 @@ mod open_with_tests {
         let mut f = fixture();
         let installed = crate::authority::Installed::default();
         f.runtime.set_installed(installed.clone());
-        f.runtime.choose_handler(request(70, "firefox")).unwrap();
+        f.runtime.ask_for_portal(request(70, "firefox")).unwrap();
         assert!(!f.runtime.scene.open_with_visible());
         assert!(unanswered(&f.deliveries));
         installed.answer(b"\x88\x01\x00\x07firefox").unwrap();
@@ -29174,12 +29274,117 @@ mod open_with_tests {
         assert_eq!(answer(&f.deliveries), (identity(70), ChoiceAnswer::Refused));
     }
 
+    fn link(object: u32, link: &str) -> ChoiceRequest {
+        ChoiceRequest {
+            identity: identity(object),
+            asks: crate::open_with::Asks::link(link.into()).unwrap(),
+            caller: "firefox".into(),
+        }
+    }
+
+    /// A link shows its card at once and starts nothing until the person's
+    /// `1`: then root is asked for that link's terminal, once, and the portal
+    /// hears that it was. The report says a session is asked about, and not
+    /// which.
+    #[test]
+    fn a_session_opens_only_on_the_persons_key() {
+        let mut f = fixture();
+        f.runtime
+            .ask_for_portal(link(90, "td-mux://tdbox2/codex"))
+            .unwrap();
+        assert!(f.runtime.scene.open_with_visible());
+        press(&mut f.runtime, KEY_1);
+        assert_eq!(f.queued.session_at(), None, "before it settled");
+        settle();
+        let report = crate::control::report(&f.runtime.control_snapshot());
+        assert!(report.contains("\nopen-with shown=yes rows=session settled=yes\n"));
+        assert!(!report.contains("tdbox2") && !report.contains("codex"));
+        press(&mut f.runtime, 28);
+        assert_eq!(f.queued.session_at(), None, "Enter opens nothing");
+        assert!(unanswered(&f.deliveries));
+        press(&mut f.runtime, KEY_1);
+        assert_eq!(
+            f.queued.session_at().as_deref(),
+            Some("td-mux://tdbox2/codex")
+        );
+        assert_eq!(f.queued.session_at(), None);
+        assert!(!f.runtime.scene.open_with_visible());
+        assert_eq!(
+            answer(&f.deliveries),
+            (identity(90), ChoiceAnswer::Chosen("session"))
+        );
+    }
+
+    /// Cancelled, expired, withdrawn or in the way of another card, a link
+    /// starts nothing.
+    #[test]
+    fn a_session_not_agreed_to_starts_nothing() {
+        let mut f = fixture();
+        f.runtime.ask_for_portal(link(91, "td-mux://a/b")).unwrap();
+        f.runtime.ask_for_portal(link(92, "td-mux://a/c")).unwrap();
+        assert_eq!(answer(&f.deliveries), (identity(92), ChoiceAnswer::Refused));
+        settle();
+        press(&mut f.runtime, KEY_ESC);
+        assert_eq!(
+            answer(&f.deliveries),
+            (identity(91), ChoiceAnswer::Cancelled)
+        );
+        assert_eq!(f.queued.session_at(), None);
+
+        let mut f = fixture();
+        f.runtime.ask_for_portal(link(93, "td-mux://a")).unwrap();
+        f.runtime
+            .advance_choice(Instant::now() + crate::open_with::LIFE)
+            .unwrap();
+        assert_eq!(
+            answer(&f.deliveries),
+            (identity(93), ChoiceAnswer::Cancelled)
+        );
+        assert_eq!(f.queued.session_at(), None);
+
+        let mut f = fixture();
+        f.runtime.ask_for_portal(link(94, "td-mux://a")).unwrap();
+        f.runtime
+            .withdraw_choice(|live| live == identity(94))
+            .unwrap();
+        assert!(!f.runtime.scene.open_with_visible());
+        assert!(unanswered(&f.deliveries));
+        assert_eq!(f.queued.session_at(), None);
+        assert_eq!(
+            f.runtime.session_closed.map(|(_, unpicked)| unpicked),
+            Some(1)
+        );
+    }
+
+    /// However often a page has its links cancelled, the wait that grows is
+    /// the links' own: a document's card comes at once.
+    #[test]
+    fn cancelled_links_do_not_delay_a_documents_card() {
+        let mut f = fixture();
+        f.runtime.session_closed = Some((Instant::now(), 30));
+        f.runtime.ask_for_portal(link(95, "td-mux://a/b")).unwrap();
+        assert_eq!(answer(&f.deliveries), (identity(95), ChoiceAnswer::Refused));
+        f.runtime.ask_for_portal(request(96, "firefox")).unwrap();
+        assert!(f.runtime.scene.open_with_visible());
+        settle();
+        press(&mut f.runtime, KEY_ESC);
+        assert_eq!(
+            f.runtime.session_closed.map(|(_, unpicked)| unpicked),
+            Some(30)
+        );
+        // And the other way about.
+        f.runtime.session_closed = None;
+        f.runtime.choice_closed = Some((Instant::now(), 30));
+        f.runtime.ask_for_portal(link(97, "td-mux://a/b")).unwrap();
+        assert!(f.runtime.scene.open_with_visible());
+    }
+
     /// A press off the card, once settled, cancels it, and the press
     /// reaches no client.
     #[test]
     fn a_press_off_the_card_cancels_it() {
         let mut f = fixture();
-        f.runtime.choose_handler(request(80, "firefox")).unwrap();
+        f.runtime.ask_for_portal(request(80, "firefox")).unwrap();
         settle();
         let corner = Fraction {
             numerator: 0,

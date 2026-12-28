@@ -56,6 +56,8 @@ enum Work {
     Program(Program),
     /// `22` and a name: td-software, opened at that application.
     SoftwareAt(String),
+    /// `36` and a link: a terminal at that session on another machine.
+    SessionAt(String),
     /// `28`: root opens the password notebook's window.
     Notebook,
     Supervised(Supervised),
@@ -1477,6 +1479,19 @@ impl Launcher {
         }
     }
 
+    /// Queues a terminal at the session of `link`, already in the link's
+    /// grammar.
+    pub(crate) fn launch_session_at(&self, link: String) -> Result<(), String> {
+        if crate::link::Target::parse(&link).is_none() {
+            return Err("invalid session link".into());
+        }
+        match self.send.try_send(Work::SessionAt(link)) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(_)) => Err("program launch is already pending".into()),
+            Err(TrySendError::Disconnected(_)) => Err("program authority is unavailable".into()),
+        }
+    }
+
     /// Queues td-software, opened at `name`, already in the registry's
     /// grammar.
     pub(crate) fn launch_software_at(&self, name: &str) -> Result<(), String> {
@@ -1534,6 +1549,14 @@ impl Queued {
     /// Whether the queue holds the notebook's open request.
     pub(crate) fn notebook(&self) -> bool {
         matches!(self.0.try_recv(), Ok(Work::Notebook))
+    }
+
+    /// The session link the queue holds, if that is what it holds.
+    pub(crate) fn session_at(&self) -> Option<String> {
+        match self.0.try_recv() {
+            Ok(Work::SessionAt(link)) => Some(link),
+            _ => None,
+        }
     }
 
     /// The td-software selection the queue holds, if that is what it holds.
@@ -1752,6 +1775,19 @@ impl Processes {
             Program::Recorder => 0x35,
         };
         self.request(wire, &[request])
+    }
+
+    /// A terminal at the session of `link`: `36` and the link.
+    fn start_session_at(
+        &mut self,
+        wire: &mut impl Exchange,
+        link: &str,
+    ) -> Result<Option<&'static str>, String> {
+        use crate::link::{HOST_BYTES, SCHEME, TASK_BYTES};
+        let mut request = [0; "\x36".len() + SCHEME.len() + HOST_BYTES + "/".len() + TASK_BYTES];
+        let request = crate::allocation::format_into(&mut request, format_args!("\x36{link}"))
+            .map_err(|_| "session link is too long")?;
+        self.request(wire, request.as_bytes())
     }
 
     /// td-software, opened at `name`: `22` and the name.
@@ -2095,6 +2131,11 @@ fn worker(
             }
             Ok(Work::SoftwareAt(name)) => {
                 if let Some(error) = processes.start_software_at(&mut wire, &name)? {
+                    let _ = writeln!(std::io::stderr().lock(), "td-compositor: {error}");
+                }
+            }
+            Ok(Work::SessionAt(link)) => {
+                if let Some(error) = processes.start_session_at(&mut wire, &link)? {
                     let _ = writeln!(std::io::stderr().lock(), "td-compositor: {error}");
                 }
             }
@@ -3225,12 +3266,20 @@ mod tests {
         assert_eq!(script.requests.last(), Some(&vec![0x23]));
         drop(control);
         let mut processes = Processes::new();
-        let mut opened = wire(vec![handle(1)]);
+        let mut opened = wire(vec![handle(1), handle(2)]);
         assert_eq!(
             processes.start_software_at(&mut opened, "firefox"),
             Ok(None)
         );
         assert_eq!(opened.requests, [b"\x22firefox".to_vec()]);
+        assert_eq!(
+            processes.start_session_at(&mut opened, "td-mux://tdbox2/codex"),
+            Ok(None)
+        );
+        assert_eq!(
+            opened.requests.last(),
+            Some(&b"\x36td-mux://tdbox2/codex".to_vec())
+        );
     }
 
     /// A start names an application in the registry grammar, or nothing

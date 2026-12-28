@@ -1573,7 +1573,10 @@ fn the_production_source_and_raw_boundary_are_closed() {
     // Root passes the selection through the credential helper as one word.
     assert_eq!(launch.matches("command.arg(name);").count(), 1);
     assert!(launch
-        .contains("if let Launch::SoftwareAt(name) | Launch::SandboxAt(name) = launch {\n            command.arg(name);"));
+        .contains("if let Launch::SoftwareAt(name) | Launch::SandboxAt(name) | Launch::SessionAt(name) = launch\n        {\n            command.arg(name);"));
+    assert!(launch.contains("Self::Session => crate::link::Target::parse(name).is_some(),"));
+    assert!(launch.contains("command.args([\"--command\", \"/bin/cttyhack\", \"--stdin\"]);"));
+    assert!(launch.contains("command.args([\"/bin/td-mux\", \"connect\", \"--hold\", link]);"));
     assert!(launch.contains("Self::SoftwareAt(_) => Program::Software,"));
     let gate = launch
         .find("if select.is_some_and(|name| !terminal.valid_operand(name))")
@@ -2043,8 +2046,8 @@ const SHARED_HOSTNAME_FINGERPRINT: u64 = 0x49026f28c1db76ec;
 
 const CACHE_FINGERPRINT: u64 = 0xab9e82495e043a85;
 const SOFTWARE_FINGERPRINT: u64 = 0x99dc37bb8358a0c3;
-const LAUNCH_FINGERPRINT: u64 = 0x0b4c273170a276de;
-const MAIN_FINGERPRINT: u64 = 0xfc97ba66bcb875e8;
+const LAUNCH_FINGERPRINT: u64 = 0xc9e4f374dd43760a;
+const MAIN_FINGERPRINT: u64 = 0x20083448e98ddae8;
 const STDERR_TAIL_FINGERPRINT: u64 = 0xbdb65e9deb0791c8;
 const SESSION_FINGERPRINT: u64 = 0x8f74dabd5278612c;
 

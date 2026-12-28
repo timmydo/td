@@ -424,7 +424,9 @@ response 0. `td-open --with firefox|web|pdf` also sets the request's
 (`applications/portals.md`, OpenURI); `--with web` with a file is
 refused before any request, since td-web opens no file, and so is
 `--with pdf` with a link: `td-open --with pdf FILE` asks for td-pdf-view
-alone on the portal's card, the file's PDF signature still required. The mail
+alone on the portal's card, the file's PDF signature still required. A
+`td-mux://` link goes to `OpenURI` too, for the person to say on a card
+whether to open that session. The mail
 manifest also sets `OTHER_BROWSER=/app/bin/td-open --with web`, the
 browser td-mail opens a page's link in with Shift held, so Return opens
 it in Firefox and Shift+Return in td-web unless td-mail's `browser` and

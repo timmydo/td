@@ -9,8 +9,8 @@
     )
 )]
 
-//! td-open — hands one `http` or `https` link, or one local file, to the
-//! browser through the desktop portal and waits for its answer
+//! td-open — hands one `http`, `https` or `td-mux` link, or one local file, to the
+//! browser, or for `td-mux` to a terminal, through the desktop portal and waits for its answer
 //! (applications/updates.md#opening-links-and-attachments). A jailed application's manifest names
 //! it as `$BROWSER` and `$OPENER`: td-ui's opener runs it with a link or a `file://` URL, and
 //! td-mail's attachment opener with a path. A link goes to `OpenURI`; a file is opened here, in the
@@ -110,7 +110,9 @@ fn target(argument: &OsString) -> Result<Target, String> {
         let scheme = text.split_once(':').map(|(scheme, _)| scheme);
         match scheme {
             Some(scheme)
-                if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") =>
+                if scheme.eq_ignore_ascii_case("http")
+                    || scheme.eq_ignore_ascii_case("https")
+                    || scheme == "td-mux" =>
             {
                 return Ok(Target::Link(text.to_string()))
             }
@@ -265,7 +267,7 @@ fn open(
             String::from_utf8_lossy(refusal.get(..used).unwrap_or_default()).into_owned()
         }
         Failure::Response(1) => "the request was cancelled".into(),
-        Failure::Response(_) => "the portal could not open it in the browser".into(),
+        Failure::Response(_) => "the portal could not open it".into(),
     })
 }
 
@@ -698,6 +700,11 @@ mod tests {
         assert!(matches!(
             target(&"HTTPS://example.org/".into()),
             Ok(Target::Link(link)) if link == "HTTPS://example.org/"
+        ));
+        // The portal, which answers it, checks what is in it.
+        assert!(matches!(
+            target(&"td-mux://tdbox2/codex".into()),
+            Ok(Target::Link(link)) if link == "td-mux://tdbox2/codex"
         ));
         let url = format!("file://{}", root.join("a%20report.pdf").display());
         assert!(matches!(target(&url.into()), Ok(Target::File(_))));

@@ -59,6 +59,7 @@ pub fn recipe() -> Recipe {
             "td-vtpm",
             "td-primitives",
             "td-fs",
+            "td-mux-core",
         ])
         .build_root()
         .native_inputs(&["rust-toolchain", "td-link", "glibc-x86-64"])

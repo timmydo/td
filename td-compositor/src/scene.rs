@@ -2703,14 +2703,20 @@ impl Scene {
         true
     }
 
-    /// Put the open-with card up. Refused behind any other overlay or a
+    /// Put the open-with card up. Refused on an output too narrow for what it
+    /// must show whole, and behind any other overlay or a
     /// private screen: the card rises over none of them.
-    pub(crate) fn open_open_with(&mut self, card: crate::open_with::Card) -> bool {
-        if self.modal() {
+    pub(crate) fn open_open_with(&mut self, card: crate::open_with::Card, width: usize) -> bool {
+        if self.modal() || !card.fits(width) {
             return false;
         }
         self.open_with = Some(card);
         true
+    }
+
+    /// Take the card down for what it asked.
+    pub(crate) fn take_open_with(&mut self) -> Option<crate::open_with::Asks> {
+        self.open_with.take().map(crate::open_with::Card::into_asks)
     }
 
     /// Take the card down; whether it was up.
@@ -2733,7 +2739,7 @@ impl Scene {
     ) -> Option<crate::control::OpenWithReport> {
         let card = self.open_with.as_ref()?;
         Some(crate::control::OpenWithReport {
-            rows: card.rows(),
+            rows: card.handlers(),
             settled: card.takes_input(now),
         })
     }

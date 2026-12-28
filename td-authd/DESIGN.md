@@ -1380,7 +1380,8 @@ The validator has a two-second observed completion deadline, measured before
 spawn and shorter than the channel frame deadline. Failure kills and reaps
 the trusted validator and closes the channel. There is no caller-provided
 executable, environment, directory path, account, uid or argument vector,
-beyond `22`'s application name, checked in the registry grammar. A
+beyond `22`'s application name, checked in the registry grammar, and `36`'s
+link, checked in td-mux's. A
 typed program kind selects a fixed executable and, for terminals, either
 the account home or td's fixed task worktree; the editor, photo tool,
 review window, disk usage analyzer and coding agent start in the account
@@ -1427,6 +1428,7 @@ Subsequent payloads are exact byte records:
 | `30` | `81` plus a process handle for the human sound panel, td-mixer |
 | `34` | `81` plus a process handle for Settings |
 | `35` | `81` plus a process handle for Sound Recorder |
+| `36` plus a link `td-mux://HOST[/SESSION]` | `81` plus a process handle for the human's terminal at that session, or login, on another machine |
 
 `0d` and `0f` name an application: the rest of the frame, one to 64
 bytes in the registry grammar (anything else is malformed and ends the
@@ -1517,11 +1519,11 @@ receive deadline.
 
 The authority runs `/bin/td-login exec-as USER -- /bin/td-authd
 terminal-exec UID GENERATION HANDLE
-[task|sandbox [NAME]|taskmgr|editor|photo|review|settings|dua|agent|mixer|recorder|software [APP]]`
+[task|sandbox [NAME]|session LINK|taskmgr|editor|photo|review|settings|dua|agent|mixer|recorder|software [APP]]`
 in a new process group. The optional literal selects requests `04`, `07`
-through `0c`, `22`, `27`, `30`, `34` and `35`; it is not a pathname. `APP`
+through `0c`, `22`, `27`, `30` and `34` to `36`; it is not a pathname. `APP`
 follows `software` for a `22` that names one, and `NAME` follows `sandbox`
-for a `27` that carries an offset.
+for a `27` that carries an offset. `LINK` always follows `session`.
 td-login checks
 the human account policy and drops and verifies credentials. For this
 UID/GID 1000 wrapper it includes supplementary GID 983 alongside the
@@ -1670,7 +1672,7 @@ prompt and releases an approved clip to that window
 (td-compositor/DESIGN.md, “Sound Recorder”).
 
 An authority older than one of requests `07` through `0f`, `22`
-through `24`, `30`, `34` or `35`, or than `22`'s name form or the named `0d` and `0f`,
+through `24`, `30` or `34` to `36`, or than `22`'s name form or the named `0d` and `0f`,
 closes the entire launch channel on it, as an authority newer than the
 compositor closes it on a bare `0d` or `0f`; its paired compositor then
 restarts. The image ships both peers atomically. Requests `07` through
@@ -1680,6 +1682,21 @@ TDLA003, because `1c` carries a PIN; `0c` through `0f`, `22` through
 `24`, `2c`, `30` and `22`'s name were added within it later, and `0d` and `0f`
 took their names within it. Both peers again ship together, without
 negotiation.
+
+Request `36` starts a human terminal at a session on another machine, for a
+link the person confirmed on the compositor's card (`td-compositor/DESIGN.md`,
+"Opening a session from a link"). The rest of the frame is the link,
+`td-mux://HOST` or `td-mux://HOST/SESSION`, in the grammar of
+`td-mux-core/src/link.rs`, which root compiles by path; anything else is
+malformed and ends the generation. terminal-exec checks it again and starts
+the terminal with the literal arguments `--command /bin/cttyhack --stdin
+/bin/td-mux connect --hold LINK`. td-term gives a command no controlling
+terminal, and without one ssh cannot ask for a passphrase or about a host key
+it does not know, and Ctrl-C reaches nobody. Root reads nothing of the
+person's ssh configuration and does not know the machine: `connect` runs as
+the person and refuses a HOST their own configuration does not name
+(`td-mux/DESIGN.md`, "A link to a session"). A program of the person's can
+run the same command itself, so the request adds a way to start and no reach.
 
 Request `31` lists sandbox profiles through `td-login exec-as HUMAN --
 /bin/td-sandbox launcher-ids`. The helper reads the human's profile records
@@ -3659,7 +3676,7 @@ says what `deploy-rollback`, `set-hostname` and `deploy-publish` are
 and why; `td-compositor/DESIGN.md`, "Elevation consent", says which
 presses confirm. At `10` and above the private channel routes requests
 `10` to `21`, `25`, `26`, `28` to `2b`, `2d` and `2e` to the secret
-session, and `22` to `24`, `27`, `2c`, `30`, `31` and `33` to `35` to their own handlers,
+session, and `22` to `24`, `27`, `2c`, `30`, `31` and `33` to `36` to their own handlers,
 and refuses the rest; `20` is the storage operations' ("Login keys and
 session lock", amendment 10).
 

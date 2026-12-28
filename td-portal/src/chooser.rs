@@ -1,7 +1,8 @@
 //! The open-with card's request (td-pdf/DESIGN.md §8.5, "Open with";
 //! td-compositor/DESIGN.md, "Open with"): one private Wayland connection
 //! per request, with no surface, that asks the compositor to let the person
-//! choose a handler and reports the answer.
+//! choose a handler, or say whether to open a session ("Opening a session from
+//! a link"), and reports the answer.
 //!
 //! The portal asks; it never answers. The compositor draws the card, takes
 //! the person's pick, starts the handler itself and tells this connection
@@ -42,22 +43,36 @@ const READ_TICK: Duration = Duration::from_millis(500);
 /// name or the chosen handler's, well under it.
 const RECEIVE_BYTES: usize = 512;
 const MANAGER_INTERFACE: &str = "td_portal_manager_v1";
-const MANAGER_VERSION: u32 = 2;
+const MANAGER_VERSION: u32 = 3;
+/// What the compositor names as chosen when the person agreed to a session.
+pub const SESSION: &str = "session";
 const CHOSEN: u16 = 0;
 const CANCELLED: u16 = 1;
 const REFUSED: u16 = 2;
+
+/// The question on the card.
+#[derive(Debug)]
+pub enum Asks {
+    /// Which handler opens a document.
+    Handler {
+        /// The handlers to offer, space-separated application names.
+        handlers: &'static str,
+        /// The document's name, already in the handoff's alphabet.
+        file: String,
+    },
+    /// Whether a terminal opens at the session of this link, already in the
+    /// link's grammar.
+    Session(String),
+}
 
 /// What one request asks the compositor. The worker hands it back with
 /// the answer, so the caller keeps its strings without a copy.
 #[derive(Debug)]
 pub struct ChooserConfig {
     pub socket: &'static str,
-    /// The handlers to offer, space-separated application names.
-    pub handlers: &'static str,
+    pub asks: Asks,
     /// The caller's application, or empty.
     pub caller: String,
-    /// The document's name, already in the handoff's alphabet.
-    pub file: String,
     /// The lane the request's connect takes: one chooser connects at a
     /// time, beside the FileChooser dialog's lane.
     pub connector: Arc<AtomicBool>,
@@ -66,7 +81,8 @@ pub struct ChooserConfig {
 /// The compositor's answer.
 #[derive(Debug, Eq, PartialEq)]
 pub enum Answer {
-    /// The person picked this handler, and root accepted its start.
+    /// The person picked this handler, and root accepted its start; or they
+    /// agreed to `SESSION`, and root was asked for its terminal.
     Chosen(String),
     /// The person cancelled, another overlay took the card down, or it
     /// expired.
@@ -114,12 +130,7 @@ fn run<F: Fn(Notice) -> Result<()>>(config: &ChooserConfig, notice: &F) -> Resul
     notice(Notice::Connected(canceller))?;
     let mut connection = Connection::new(stream)?;
     connection.handshake(deadline)?;
-    let mut request = Builder::new();
-    request.u32(CHOICE);
-    request.string(config.handlers)?;
-    request.string(&config.caller)?;
-    request.string(&config.file)?;
-    connection.send(MANAGER, 3, request)?;
+    connection.ask(config)?;
     connection.await_answer()
 }
 
@@ -284,6 +295,25 @@ impl Connection {
         self.send(REGISTRY, 0, bind)
     }
 
+    fn ask(&mut self, config: &ChooserConfig) -> Result<()> {
+        let mut request = Builder::new();
+        request.u32(CHOICE);
+        let opcode = match &config.asks {
+            Asks::Handler { handlers, file } => {
+                request.string(handlers)?;
+                request.string(&config.caller)?;
+                request.string(file)?;
+                3
+            }
+            Asks::Session(link) => {
+                request.string(link)?;
+                request.string(&config.caller)?;
+                4
+            }
+        };
+        self.send(MANAGER, opcode, request)
+    }
+
     /// Waits for the choice's answer, pulsing the connection alive, and
     /// destroys the choice once it has one.
     fn await_answer(&mut self) -> Result<Answer> {
@@ -436,17 +466,50 @@ mod tests {
             assert_eq!((destroy.object, destroy.opcode), (CHOICE, 0));
         });
         connection.handshake(deadline()).unwrap();
-        let mut request = Builder::new();
-        request.u32(CHOICE);
-        request.string("firefox").unwrap();
-        request.string("mail").unwrap();
-        request.string("a.pdf").unwrap();
-        connection.send(MANAGER, 3, request).unwrap();
+        let handlers = Asks::Handler {
+            handlers: "firefox",
+            file: "a.pdf".into(),
+        };
+        connection.ask(&config(handlers, "mail")).unwrap();
         assert_eq!(
             connection.await_answer().unwrap(),
             Answer::Chosen("firefox".into())
         );
         compositor.join().unwrap();
+    }
+
+    fn config(asks: Asks, caller: &str) -> ChooserConfig {
+        ChooserConfig {
+            socket: "",
+            asks,
+            caller: caller.into(),
+            connector: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// A session is asked about by its link and its caller alone, and a yes
+    /// is `SESSION`, never a handler's name.
+    #[test]
+    fn a_session_is_asked_about_with_its_link() {
+        let (mut connection, mut peer) = pair();
+        let link = "td-mux://tdbox2/codex";
+        connection
+            .ask(&config(Asks::Session(link.into()), "web"))
+            .unwrap();
+        let ask = peer.next();
+        assert_eq!((ask.object, ask.opcode), (MANAGER, 4));
+        let mut args = Cursor::new(&ask.payload);
+        assert_eq!(args.u32().unwrap(), CHOICE);
+        assert_eq!(args.string().unwrap(), link);
+        assert_eq!(args.string().unwrap(), "web");
+        args.finish().unwrap();
+        let mut chosen = Builder::new();
+        chosen.string(SESSION).unwrap();
+        peer.send(CHOICE, CHOSEN, chosen);
+        assert_eq!(
+            connection.await_answer().unwrap(),
+            Answer::Chosen(SESSION.into())
+        );
     }
 
     #[test]
