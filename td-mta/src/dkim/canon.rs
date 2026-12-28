@@ -8,7 +8,6 @@ use td_mime::{
 };
 
 const BLOCK: usize = 4096;
-pub(super) const MAX_HEADERS: usize = 256 * 1024;
 
 pub(super) struct Headers<'a> {
     pub fields: Vec<Field>,
@@ -20,10 +19,9 @@ impl<'a> Headers<'a> {
     pub fn read(
         admission: &td_alloc::Alloc,
         raw: &'a [u8],
-        limit: usize,
+        cap: usize,
         current: &dyn Fn() -> bool,
     ) -> Checked<Self> {
-        let cap = limit.min(MAX_HEADERS);
         let prefix = raw.get(..cap + 2).unwrap_or(raw);
         let mut scan = Scanner::new(0, cap as u64);
         let mut fields = Vec::new();

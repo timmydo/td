@@ -3637,7 +3637,9 @@ impl LostSend {
             record.push_str(&format!("sent {id}\n"));
         }
         if let Some(at) = self.waits {
-            record.push_str(&format!("waits-since {at}\n"));
+            use std::fmt::Write;
+            // Writing into a String cannot fail.
+            let _ = writeln!(record, "waits-since {at}");
         }
         record
     }

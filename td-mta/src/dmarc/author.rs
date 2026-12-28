@@ -7,7 +7,6 @@ use td_mime::{
     work::{Charge, Meter},
 };
 
-const MAX_HEADERS: usize = 256 * 1024;
 const MAX_FROM: usize = 16 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -164,10 +163,9 @@ impl Scan<'_> {
 pub(crate) fn domain(
     admission: &td_alloc::Alloc,
     raw: &[u8],
-    header_limit: usize,
+    limit: usize,
     current: &dyn Fn() -> bool,
 ) -> Result<String, Error> {
-    let limit = header_limit.min(MAX_HEADERS);
     let budget = (2 * (limit + 3) + 64 * MAX_FROM) as u64;
     let mut scan = Scan {
         current,
@@ -245,6 +243,7 @@ pub(crate) fn domain(
 #[cfg(test)]
 mod tests {
     use super::*;
+    const MAX_HEADERS: usize = 256 * 1024;
     static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
 
     fn extract(raw: &[u8]) -> Result<String, Error> {
@@ -332,6 +331,17 @@ mod tests {
         assert_eq!(
             domain(&td_alloc::Alloc::new(0), &raw, MAX_HEADERS, &|| true),
             Err(Error::Unavailable)
+        );
+        // A receiver that takes longer headers looks through all of them.
+        raw.splice(
+            ..0,
+            format!("X: {}\r\n", "x\r\n ".repeat(MAX_HEADERS / 4)).into_bytes(),
+        );
+        assert_eq!(extract(&raw), Err(Error::Invalid));
+        let taken = 4 * MAX_HEADERS;
+        assert_eq!(
+            domain(&UNLIMITED, &raw, taken, &|| true).as_deref(),
+            Ok("example.org")
         );
         for value in [
             format!("{} <a@example.org>", "x".repeat(MAX_FROM)),

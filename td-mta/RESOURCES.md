@@ -514,14 +514,13 @@ may use the first half of what is left, so slow signing domains leave the
 other half for the author's policy.
 Each worker handles one message at a time with a 1 MiB stack and 3 MiB of
 scratch, including the DNS packet and header descriptors. Verification
-examines up to four signatures, 1,024 fields in the first 256 KiB of
-headers, 128 signed field names per signature and 16 KiB per signature or
+examines up to four signatures, 1,024 header fields, 128 signed field names per signature and 16 KiB per signature or
 key tag list. Repeated body canonicalization modes and lengths reuse a
 digest within the message. The same worker evaluates DMARC, using the
 original From field and the SPF result published for this envelope. It
 uses the same resolver, scratch reservation and deadline. The author scan
-examines up to 256 KiB of headers, with at most 16 KiB
-for From. Policy discovery visits at most eight names in each DNS tree
+takes at most 16 KiB for From. Both look through all headers that
+`header_bytes` lets a message have. Policy discovery visits at most eight names in each DNS tree
 walk and shares answers between walks in this message. A distinct inherited
 `np` can add one author-domain existence lookup on the same budget. A slot reserves 1
 KiB for the retained DMARC result and its author and policy domains. The

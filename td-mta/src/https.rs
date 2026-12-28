@@ -958,8 +958,6 @@ impl Https<'_> {
                     continue;
                 }
                 served = true;
-                // Another one has its turn now.
-                last = None;
                 let mut given_up = false;
                 let result = (|| {
                     let began = self.clock.monotonic()?;
@@ -968,6 +966,10 @@ impl Https<'_> {
                             return Err(Error::WriterStopped);
                         }
                         self.tls(client)?;
+                        if client.connection.is_some() {
+                            // Another one has its turn now.
+                            last = None;
+                        }
                         if client.phase != Phase::Tls {
                             return Ok(());
                         }
