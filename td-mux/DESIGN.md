@@ -114,7 +114,7 @@ session's programs see its name as `TD_MUX`.
 
 `td-mux open TASK` alone does the same for a session that is there and starts
 none, for a caller that knows a name and no more. It ends with status 2 if it
-cannot enter.
+fails, even after it entered.
 
 ### A link to a session
 

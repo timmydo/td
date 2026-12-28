@@ -63,7 +63,8 @@ fn say(what: std::fmt::Arguments<'_>) {
 fn read_enter(asked: Instant) {
     let mut byte = [0];
     while matches!(io::stdin().read(&mut byte), Ok(1)) {
-        if byte == *b"\n" && asked.elapsed() >= TO_READ {
+        // An ssh that a signal ended can leave the terminal raw, where Enter is CR.
+        if matches!(byte, [b'\n' | b'\r']) && asked.elapsed() >= TO_READ {
             break;
         }
     }
@@ -141,6 +142,10 @@ fn command(target: &Target<'_>, option: &mut [u8]) -> Result<Command> {
 fn known(admission: &impl Reservations, host: &str) -> Result<bool> {
     let home = env::var_os("HOME").ok_or("HOME is unset")?;
     let home = home.to_str().ok_or("HOME is not UTF-8")?;
+    // From any other, ssh would read a file elsewhere.
+    if !home.starts_with('/') {
+        return Err("HOME is not an absolute path".into());
+    }
     let mut path = [0; PATH_BYTES];
     let path = td_alloc::format_into(&mut path, format_args!("{home}/.ssh/config"))
         .map_err(|_| "HOME is too long")?;

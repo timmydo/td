@@ -145,6 +145,14 @@ fn a_machine_the_person_has_not_named_is_told_and_not_asked_for() {
     let file = desk.at(".ssh/config");
     fs::set_permissions(&file, fs::Permissions::from_mode(0o620)).unwrap();
     refused(&["tdbox2"], "others can write to it");
+    // Not one found from where this runs.
+    for home in ["", "."] {
+        let mut command = desk.connect(&["tdbox2"]);
+        command.env("HOME", home).current_dir(desk.at(""));
+        let result = command.output().unwrap();
+        let said = String::from_utf8(result.stderr).unwrap();
+        assert!(said.contains("HOME is not an absolute path"), "{said}");
+    }
     // A link to a file kept elsewhere is followed, as ssh does.
     fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
     fs::rename(&file, desk.at("kept")).unwrap();
@@ -182,9 +190,19 @@ fn a_held_failure_waits_for_enter_and_an_end_of_the_person_s_does_not() {
         assert_eq!((code, said.as_str()), (i32::from(status), ""));
     }
     desk.ends(255);
-    for (words, what) in [
-        (["--hold", "tdbox2", "codex"], "ssh ended with status 255."),
-        (["--hold", "tdbox9", "codex"], "HostName ADDRESS"),
+    for (words, what, enter) in [
+        (
+            ["--hold", "tdbox2", "codex"],
+            "ssh ended with status 255.",
+            b"\n",
+        ),
+        // From a terminal that ssh left raw.
+        (
+            ["--hold", "tdbox2", "codex"],
+            "ssh ended with status 255.",
+            b"\r",
+        ),
+        (["--hold", "tdbox9", "codex"], "HostName ADDRESS", b"\n"),
     ] {
         let mut child = desk
             .connect(&words)
@@ -205,7 +223,7 @@ fn a_held_failure_waits_for_enter_and_an_end_of_the_person_s_does_not() {
         assert!(String::from_utf8(said).unwrap().contains(what));
         thread::sleep(Duration::from_millis(700));
         assert!(child.try_wait().unwrap().is_none(), "{words:?}");
-        input.write_all(b"\n").unwrap();
+        input.write_all(enter).unwrap();
         assert!(!child.wait().unwrap().success());
     }
 }
