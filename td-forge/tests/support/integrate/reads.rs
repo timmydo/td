@@ -77,6 +77,7 @@ fn an_agent_reads_every_state_and_changes_nothing() {
         "status td.git",
         "approvals td.git",
         "builders td.git",
+        "machines td.git",
         "checks td.git",
         "checks td.git all",
         "landing-log td.git",

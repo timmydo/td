@@ -212,23 +212,33 @@ fn console_only_reaches_configured_devboxes_from_a_paired_browser() {
     let store = Store::new();
     let (_service, fd) = configured(&f, USER, &store.options());
     let session = pair(&f, &fd);
-    let get = || visit(&fd, "devboxes", &session, "", HOST, 200);
+    let get = || visit(&fd, "console", &session, "", HOST, 200);
     assert!(get().contains("No devboxes configured"));
     let config = store.0.join("devboxes");
     fs::write(&config, format!("{HOST}\nlab tester 127.0.0.1 2222\n")).unwrap();
     fs::set_permissions(&config, fs::Permissions::from_mode(0o644)).unwrap();
     assert!(get().contains("Cannot read"));
     fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
-    let denied = visit(&fd, "devboxes", "", "", HOST, 401);
+    let denied = visit(&fd, "console", "", "", HOST, 401);
     assert!(!denied.contains("data-box") && !denied.contains("connect-src"));
     let queue = visit(&fd, "", &session, "", HOST, 200);
     assert!(queue.contains("?devboxes") && !queue.contains("connect-src"));
+    // The page of the machines leads there, and lists what is set up for it.
+    let machines = || visit(&fd, "devboxes", &session, "", HOST, 200);
+    let page = machines();
+    assert!(page.contains(r#"<a href="?console">"#), "{page}");
+    assert!(page.contains("<h2><bdi>lab</bdi></h2><p>Nothing there reports"));
+    assert!(!page.contains("connect-src") && !page.contains("127.0.0.1"));
+    visit(&fd, "devboxes", "", "", HOST, 401);
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(machines().contains("Cannot read its list of machines"));
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
     let page = get();
     assert!(page.contains("data-box=\"lab\"") && !page.contains("127.0.0.1"));
     let (key, code) = Key::propose(&fd, 1);
     key.enroll(&f, &fd, &code);
     let passkey = key.login(&fd, 1, 200);
-    assert_eq!(visit(&fd, "devboxes", &passkey, "", HOST, 200), page);
+    assert_eq!(visit(&fd, "console", &passkey, "", HOST, 200), page);
     let script = page
         .split_once("<script>")
         .unwrap()

@@ -2240,6 +2240,87 @@ word stands, the builder's full slots are left out of the choice for work
 before this request will not, it stays `new` and is sent again when a slot
 next asks for work.
 
+#### What a machine reports
+
+The devboxes page and the request `machines` show each machine that works
+for the forge as it describes itself. A worker with an enrollment (`worker
+serve`) and a reviewer that serves send one report a minute, each with its
+own key and over a short connection of its own. The forge has no listener
+for it and starts no connection to a machine. A machine that runs neither
+reports with an agent's key: `td-forge machine report [--machine NAME]
+[DIR]` prints the text, which the agent's request `machine-report PROJECT`
+takes on its input. The caller repeats it.
+
+A report is UTF-8 lines, each a word and its values, in any order but for
+the sessions, which end it:
+
+```text
+machine NAME
+host NAME
+account NAME
+system COMMIT
+load AVERAGE CORES
+memory FREE TOTAL
+disk FREE TOTAL
+sessions N
+session NAME attached|detached|unavailable
+```
+
+`machine` is what `--machine` gave, `host` the kernel's host name, `account`
+the one the program runs as, whose td-mux sessions follow, and `system` the
+commit of the td system that runs. The load is the average of the last
+minute, memory is in MiB and the disk, in GiB, the one that checks or reviews
+are built on, or DIR's. What the machine cannot tell is left out: without a
+`sessions` line td-mux did not answer within ten seconds, or not as expected.
+Names are those that `ssh` and td-mux take, up to 64 letters, digits, `.`, `_`
+and `-`, 32 for a session, and begin with a letter or digit.
+Nothing of what a session shows is sent. A report has at most 16 KiB, which
+holds the 256 sessions that td-mux allows. The forge refuses an empty one and
+one with a line that is not whole, comes twice or has another value than its
+word allows, and passes over a word it does not know, so that a later program
+can say more.
+
+A worker sends `td-forge state 1` and LF over its transport, the 32 suite
+bytes, the length as a big-endian 16-bit number and the text. A reviewer
+sends the text as the input of `machine-report PROJECT`. A forge from before
+these requests refuses them. The program logs that once, goes on with its
+work, and tries again each minute, so an updated forge gets the next one. A
+program from before them sends none, and the page says so.
+
+The forge keeps the last report of each key as a file beside the slot
+markers, `machine-builder-NAME`, `machine-reviewer-NAME` or
+`machine-agent-NAME`, replaced whole. The store has none of it. The time of
+the file is the forge's, so a machine's clock does not matter. A file that a
+crash tore counts as none until the next report. A key can replace only its
+own. The forge shows that of an enrolled builder, of a reviewer that has
+asked for work, and of an agent while its grant is in force.
+
+A machine is **online** while its last report is at most three minutes old,
+or while the forge sees its builder's connection or gave its reviewer work.
+Else it is away, with the time the forge last heard of it, and the page says
+that the figures are from the last report.
+
+**Its name** is the one that `--machine` gave, or else the
+[label](OPERATOR.md#build-a-td-forge-disk) that the owner gave the key, if it is
+such a name and the only one for that role. Every td server has the host name
+`td-server`, so that names no machine and is only shown. A machine without
+a name gets a row of its own that says how to give it one, and no link. Two
+keys share a row only if both programs were started with the same name, or if
+neither was and the owner gave both keys the same label. A `--machine` name is
+what a key claims, so a row says which key reports what, and keeps the figures
+and sessions of each apart: a key that takes the name of another's machine
+changes nothing of what that one says.
+
+The page gives each session of a named machine the command `ssh -t NAME td-mux
+attach SESSION` and a link `td-mux://NAME/SESSION`. td's browser does not open
+such a link yet, and the page says so.
+
+`machines` prints, for each row, `machine NAME --machine|label`, then for
+each of its keys `key builder|reviewer|agent NAME online|away LAST-SEEN
+RUNNING`, `report TIME HOST ACCOUNT SYSTEM LOAD CORES MEMORY-FREE MEMORY
+DISK-FREE DISK` and a `session NAME STATE` for each session. RUNNING is the
+number of checks or reviews the forge has given it.
+
 #### Room on the disk
 
 A check that fills the machine's disk could not tell a broken branch from a
@@ -2644,13 +2725,15 @@ agent has no request to start or retry a check, approve or land.
 
 An agent reads the state of the whole project with the SSH key it pushes
 with, so that it need not guess it or ask the owner. These requests name the
-project and change nothing:
+project and change nothing. One more, `machine-report PROJECT`, replaces what
+the key last said of its own [machine](#what-a-machine-reports):
 
 | Request | Says |
 | --- | --- |
 | `status PROJECT` | a summary: main and its policy, the update, and counts of the rest |
 | `approvals PROJECT` | which pull requests are approved, for which push, and what each waits for |
 | `builders PROJECT` | the builders, what each checks now, the last check of main from an empty disk, and the reviewers |
+| `machines PROJECT` | the machines, as each [reports itself](#what-a-machine-reports), with its td-mux sessions |
 | `checks PROJECT [all]` | the check states and jobs of the branches the key may write, or of all, and their [comments](#comments-on-a-pr) |
 | `check-output PROJECT JOB` | what a finished check wrote |
 | `landing-log PROJECT [AFTER]` | the landing record ("Local landing"), after a generation |
@@ -2706,10 +2789,12 @@ anything while it holds a database snapshot, so a slow reader pins none.
 
 What a stolen agent key therefore reads, besides every commit: who approved
 what and when, the reasons the owner gave for [setting main](#set-main),
-the names and load of builders and reviewers, which commit the forge runs
-and when it restarts, and what every check wrote. No request shows a key,
-a fingerprint, an address, a session, an identifier that approves or cancels
-anything, a path of the forge, or an update's log or error.
+the names and load of builders and reviewers, the names, host names,
+accounts, td-mux session names, free memory and disk of the machines that
+report themselves, which commit the forge runs and when it restarts, and
+what every check wrote. No request shows a key, a fingerprint, an address,
+what a session shows, an identifier that approves or cancels anything, a
+path of the forge, or an update's log or error.
 
 The output of a check is what the program of the branch printed, and that
 program sees no secret to print. In a [disposable

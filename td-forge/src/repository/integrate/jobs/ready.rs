@@ -29,6 +29,7 @@ pub(in crate::repository::integrate) use log::{
 mod record;
 mod sandbox;
 mod space;
+pub(in crate::repository::integrate) use space::disk;
 pub(super) use space::gib;
 mod tool;
 mod transfer;

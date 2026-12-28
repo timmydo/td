@@ -13,8 +13,18 @@ const SPENT: u64 = 2 << 30;
 
 /// The bytes a file in `dir` could still take.
 fn free(dir: &Path) -> io::Result<u64> {
+    blocks(dir, "%a %S")
+}
+
+/// That, and the size of the whole disk.
+pub(in crate::repository::integrate) fn disk(dir: &Path) -> io::Result<(u64, u64)> {
+    Ok((free(dir)?, blocks(dir, "%b %S")?))
+}
+
+/// The bytes in a number of blocks, which `format` gives with their size.
+fn blocks(dir: &Path, format: &str) -> io::Result<u64> {
     let mut child = Command::new("stat")
-        .args(["-f", "-c", "%a %S", "--"])
+        .args(["-f", "-c", format, "--"])
         .arg(dir)
         .env_clear()
         .envs(std::env::var_os("PATH").map(|v| ("PATH", v)))

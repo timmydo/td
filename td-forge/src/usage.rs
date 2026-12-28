@@ -50,13 +50,16 @@ const FORMS: &[&str] = &[
     "worker refresh TOKEN SUITE CHECKOUT MAIN_URL DEST",
     "worker enable",
     "worker enable SLOTS SUITE BUILDER OBJECTS SOURCES TOOLCHAIN SCRATCH REPORTS [--build-cache DIR | --kvm DIR [--vm-memory-mib MIB]] --connect TRANSPORT [ARG ...]",
-    "worker serve|status|summary|diagnostics|settings|disable",
+    "worker serve [--machine NAME]",
+    "worker status|summary|diagnostics|settings|disable",
     "worker acknowledge SLOT JOB [TOKEN]",
     "work-ready SUITE one|live|daemon BUILDER OBJECTS SOURCES TOOLCHAIN SCRATCH REPORTS [--build-cache DIR | --kvm DIR [--vm-memory-mib MIB]] --connect TRANSPORT [ARG ...]",
     "serve-builder REPO NAME IDENTITY SUITE",
     "builder-status REPO",
     "job-builder REPO JOB",
     "builders REPO",
+    "machines REPO",
+    "machine report [--machine NAME] [DIR]",
     "builder-log REPO NAME [AFTER]",
     "set-builder REPO NAME PREVIOUS PRIORITY CAPACITY",
     "serve-check REPO IDENTITY SUITE",
@@ -82,7 +85,7 @@ const FORMS: &[&str] = &[
     "review-auto REPO",
     "set-review-auto REPO PREVIOUS on|off",
     "reviewer check DIR",
-    "reviewer serve [DIR [once]]",
+    "reviewer serve [DIR [once]] [--machine NAME]",
     "review-cgi REPO HOST ACTOR",
     "comment REPO TICKET PREVIOUS STEP FILE old|new LINE",
     "feedback REPO TICKET",
@@ -225,7 +228,7 @@ mod tests {
         );
         assert_eq!(said(Some("queue"), true), "usage: queue\n");
         assert_eq!(said(Some("pair-review"), true), "usage: pair-review CODE\n");
-        assert_eq!(said(Some("worker"), false).lines().count(), 6);
+        assert_eq!(said(Some("worker"), false).lines().count(), 7);
         assert!(said(Some("lan"), false).contains("no such command"));
         for served in SERVED {
             assert!(!said(Some(served), true).contains(served));

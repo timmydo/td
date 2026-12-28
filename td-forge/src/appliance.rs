@@ -341,6 +341,7 @@ pub(super) const FORWARDED: &[&str] = &[
     "review-auto",
     "set-review-auto",
     "builders",
+    "machines",
     "set-builder",
     "builder-status",
     "builder-log",

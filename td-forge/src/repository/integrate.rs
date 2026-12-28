@@ -10,6 +10,7 @@ mod group;
 mod land;
 mod large;
 mod light;
+pub(crate) mod machine;
 mod mirror;
 pub(super) use mirror::check_name;
 mod notes;
@@ -160,6 +161,12 @@ pub(crate) fn run(
             return Err(Failure::Usage);
         }
         return pool::status(admission, path, out);
+    }
+    if command == "machines" {
+        if args.next().is_some() {
+            return Err(Failure::Usage);
+        }
+        return own::machines::print(admission, path, out);
     }
     if matches!(
         command,

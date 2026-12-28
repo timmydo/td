@@ -652,3 +652,58 @@ fn a_program_that_can_start_no_review_takes_none() {
     let _serving = Serving::start(&account);
     until("a review", || log().contains("reviewer: approve "));
 }
+
+/// The machine is reported beside the reviews. A forge from before that
+/// refuses it, which is said once and holds up no review.
+#[test]
+#[ignore = "requires host Git"]
+fn a_reviewer_reports_its_machine_and_reviews_where_it_cannot() {
+    for old in [false, true] {
+        let (f, _) = wanted();
+        let account = Account::new(&f, "echo 'Fine.'\necho\necho 'VERDICT approve'\n");
+        let ssh = account.home.join("bin/ssh");
+        let text = fs::read_to_string(&ssh).unwrap();
+        let text = text.strip_prefix("#!/bin/sh\n").unwrap();
+        let refusal = "for last; do :; done\ncase $last in machine-report*) exit 1;; esac\n";
+        script(&ssh, &format!("{}{text}", if old { refusal } else { "" }));
+        let log = f.scratch.join("log");
+        let path = std::env::var("PATH").unwrap();
+        let mut child = Command::new(SERVER)
+            .args(["reviewer", "serve"])
+            .arg(account.home.join("reviewer"))
+            .args(["--machine", "box2"])
+            .env(
+                "PATH",
+                format!("{}/bin:{path}", account.home.path().display()),
+            )
+            .env("HOME", account.home.path())
+            .stdin(Stdio::null())
+            .stderr(fs::File::create(&log).unwrap())
+            .spawn()
+            .unwrap();
+        let note = f.scratch.join("repo/machine-reviewer-critic");
+        let said = || fs::read_to_string(&log).unwrap();
+        let start = std::time::Instant::now();
+        let told = || match old {
+            true => said().contains("the forge does not take the report"),
+            false => note.exists(),
+        };
+        while !(told() && said().contains("reviewer: approve ")) {
+            let waits = start.elapsed().as_secs() < 60 && child.try_wait().unwrap().is_none();
+            if !waits {
+                let _ = child.kill();
+            }
+            assert!(waits, "{}", said());
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert_eq!(note.exists(), !old);
+        if !old {
+            assert!(fs::read_to_string(&note)
+                .unwrap()
+                .starts_with("machine box2\n"));
+        }
+        // Both end once its configuration is gone.
+        fs::remove_file(account.home.join("reviewer/reviewer.conf")).unwrap();
+        assert!(child.wait().unwrap().success(), "{}", said());
+    }
+}

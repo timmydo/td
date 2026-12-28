@@ -22,13 +22,21 @@ pub(crate) fn read_text(mut input: impl Read, buf: &mut [u8]) -> io::Result<&str
     }
 }
 
-fn meminfo_total_mib(info: &str) -> Option<u64> {
+fn meminfo_mib(info: &str, field: &str) -> Option<u64> {
     let kib = info
         .lines()
-        .find_map(|line| line.strip_prefix("MemTotal:"))?
+        .find_map(|line| line.strip_prefix(field))?
         .trim()
         .strip_suffix(" kB")?;
     Some(kib.trim().parse::<u64>().ok()? >> 10)
+}
+
+/// What new programs could still take, and all there is, in MiB.
+pub(crate) fn free_memory_mib() -> io::Result<(u64, u64)> {
+    let mut buf = [0; 16384];
+    let info = read_text(File::open("/proc/meminfo")?, &mut buf)?;
+    let of = |field| meminfo_mib(info, field).ok_or_else(invalid);
+    Ok((of("MemAvailable:")?, of("MemTotal:")?))
 }
 
 /// MemTotal, lowered to any finite cgroup v2 `memory.max` above this
@@ -36,7 +44,7 @@ fn meminfo_total_mib(info: &str) -> Option<u64> {
 pub(crate) fn host_memory_mib() -> io::Result<u64> {
     let mut buf = [0; 16384];
     let info = read_text(File::open("/proc/meminfo")?, &mut buf)?;
-    let total = meminfo_total_mib(info).ok_or_else(invalid)?;
+    let total = meminfo_mib(info, "MemTotal:").ok_or_else(invalid)?;
     let mut buf = [0; 4096];
     let groups = read_text(File::open("/proc/self/cgroup")?, &mut buf)?;
     Ok(cgroup_limit_mib(Path::new("/sys/fs/cgroup"), groups)?
@@ -84,8 +92,8 @@ mod tests {
     #[test]
     fn the_total_is_read_in_mebibytes() {
         let info = "MemTotal:       65107524 kB\nMemFree:         1048576 kB\n";
-        assert_eq!(meminfo_total_mib(info), Some(63581));
-        assert_eq!(meminfo_total_mib("MemFree: 1 kB\n"), None);
+        assert_eq!(meminfo_mib(info, "MemTotal:"), Some(63581));
+        assert_eq!(meminfo_mib("MemFree: 1 kB\n", "MemTotal:"), None);
         assert!(host_memory_mib().unwrap() > 0);
     }
 

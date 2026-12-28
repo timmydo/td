@@ -9,8 +9,8 @@ const IDLE: Duration = Duration::from_secs(30);
 const CHUNK: usize = 48 * 1024;
 
 #[derive(Clone, Copy)]
-struct Guest<'a> {
-    name: &'a str,
+pub(super) struct Guest<'a> {
+    pub(super) name: &'a str,
     user: &'a str,
     host: &'a str,
     port: &'a str,
@@ -76,12 +76,21 @@ fn read<'a>(
     registry(site, std::str::from_utf8(bytes).map_err(|_| invalid())?)
 }
 
+/// The machines that the console is set up for.
+pub(super) fn listed<'a>(
+    consoles: &Hub,
+    site: &str,
+    buf: &'a mut [u8; 8193],
+) -> io::Result<[Option<Guest<'a>>; 16]> {
+    match &consoles.root {
+        Some(root) => read(root, site, buf),
+        None => Ok([None; 16]),
+    }
+}
+
 pub(super) fn page(mut out: impl Write, consoles: &Hub, site: &str) -> Result<(), Failure> {
     let mut buf = [0; 8193];
-    let list = match &consoles.root {
-        Some(root) => read(root, site, &mut buf),
-        None => Ok([None; 16]),
-    };
+    let list = listed(consoles, site, &mut buf);
     let admission = td_alloc::Alloc::UNLIMITED;
     let mut page = Page {
         admission: &admission,

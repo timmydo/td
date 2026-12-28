@@ -1947,7 +1947,7 @@ fn managed_worker_enrollment_drain_and_interrupted_restart() {
     assert_eq!(status(), "disabled\n");
 }
 
-fn enrolled() -> (Fixture, TempDir) {
+pub(super) fn enrolled() -> (Fixture, TempDir) {
     enroll_guest(None)
 }
 

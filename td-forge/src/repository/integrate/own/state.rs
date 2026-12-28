@@ -5,7 +5,7 @@ use super::*;
 use overrides::Utc;
 
 /// A time in one word, `-` for none.
-struct At(u64);
+pub(super) struct At(pub(super) u64);
 
 impl std::fmt::Display for At {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -16,22 +16,22 @@ impl std::fmt::Display for At {
     }
 }
 
-fn short<E>(_: E) -> Failure {
+pub(super) fn short<E>(_: E) -> Failure {
     refs::Error::Allocation.into()
 }
 
 /// An enrolled builder. The store has the checks that it took, and the
 /// marks of its connections when they last gave a sign of life.
-struct Machine {
-    name: SmallText<64>,
+pub(super) struct Machine {
+    pub(super) name: SmallText<64>,
     ordinal: u64,
     capacity: u64,
-    seen_ms: u64,
-    running: u64,
+    pub(super) seen_ms: u64,
+    pub(super) running: u64,
 }
 
 impl Machine {
-    fn state(&self, now: u64) -> &'static str {
+    pub(super) fn state(&self, now: u64) -> &'static str {
         match self.running {
             0 if now.saturating_sub(self.seen_ms) <= pool::FRESH_MS => "idle",
             0 => "away",
@@ -41,7 +41,7 @@ impl Machine {
 }
 
 /// Every builder, and the jobs that run on them.
-fn machines(
+pub(super) fn machines(
     admission: &impl Reservations,
     db: &mut Db<'_>,
     root: &File,
@@ -132,7 +132,7 @@ fn moved(
 }
 
 /// Read `f` in one snapshot, for a key that may read the project.
-fn read<T>(
+pub(super) fn read<T>(
     path: &Path,
     f: impl FnOnce(&mut Db<'_>, Format) -> Result<T, Failure>,
 ) -> Result<T, Failure> {

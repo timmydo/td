@@ -6,6 +6,7 @@ use opinion::wanted::RUNS;
 use std::fs::{self, TryLockError};
 use std::path::{Component, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use td_alloc::SmallText;
@@ -682,7 +683,12 @@ impl Reviewer<'_> {
         Ok(())
     }
 
-    fn serve(&self, admission: &(impl Reservations + Sync), once: bool) -> Result<(), Failure> {
+    fn serve(
+        &self,
+        admission: &(impl Reservations + Sync),
+        once: bool,
+        machine: Option<&str>,
+    ) -> Result<(), Failure> {
         self.inspect()?;
         let mut buf = [0; 4096];
         let work = self.path("work", &mut buf)?;
@@ -701,7 +707,31 @@ impl Reviewer<'_> {
         let mut buf = [0; 4096];
         let conf = self.path(CONF, &mut buf)?;
         // Leaving it waits for the reviews that run.
-        std::thread::scope(|scope| self.serve_in(admission, conf, scope))
+        let ended = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            // Without it the reviews go on as ever.
+            let _ = std::thread::Builder::new()
+                .name("machine".into())
+                .spawn_scoped(scope, || self.describe(conf, machine, &ended));
+            let served = self.serve_in(admission, conf, scope);
+            ended.store(true, Relaxed);
+            served
+        })
+    }
+
+    /// Tells the forge once a minute how this machine is, until the
+    /// configuration is gone or the serving has `ended` otherwise.
+    fn describe(&self, conf: &Path, machine: Option<&str>, ended: &AtomicBool) {
+        let over = || ended.load(Relaxed) || !conf.try_exists().unwrap_or(true);
+        let tell = |text: &str| {
+            self.ssh(format_args!("machine-report {}", self.config.project))
+                .and_then(|mut ssh| {
+                    let ssh = ssh.stdin(Stdio::piped()).stdout(Stdio::null());
+                    Ok(ssh.stderr(Stdio::null()).spawn()?)
+                })
+                .is_ok_and(|child| machine::sent(child, text, over))
+        };
+        machine::keep_telling(machine, self.dir, tell, over);
     }
 
     fn serve_in<'scope>(
@@ -822,17 +852,27 @@ const OPTIONS: &[&str] = &[
     "RemoteCommand=none",
 ];
 
-/// `reviewer check DIR` and `reviewer serve [DIR [once]]`. Without DIR it is
-/// a service: it has nothing to do where nobody set it up, and waits while
-/// someone serves from the directory by hand.
+/// `reviewer check DIR` and `reviewer serve [DIR [once]] [--machine NAME]`.
+/// Without DIR it is a service: it has nothing to do where nobody set it up,
+/// and waits while someone serves from the directory by hand.
 pub(crate) fn run(
     admission: &(impl Reservations + Sync),
     op: &str,
     mut args: impl Iterator<Item = OsString>,
 ) -> Result<(), Failure> {
-    let (dir, once, None) = (args.next(), args.next(), args.next()) else {
-        return Err(Failure::Usage);
-    };
+    let (mut dir, mut once, mut machine) = (None, None, None);
+    while let Some(word) = args.next() {
+        let slot = match (&dir, &once, &machine) {
+            (.., None) if op == "serve" && word == "--machine" => {
+                machine = Some(machine::named(args.next())?);
+                continue;
+            }
+            (None, None, None) => &mut dir,
+            (Some(_), None, None) => &mut once,
+            _ => return Err(Failure::Usage),
+        };
+        *slot = Some(word);
+    }
     let service = dir.is_none();
     let once = match (op, once.as_deref().map(arg).transpose()?) {
         ("serve", None) => false,
@@ -893,7 +933,7 @@ pub(crate) fn run(
     if op == "check" {
         return reviewer.check(admission);
     }
-    reviewer.serve(admission, once)
+    reviewer.serve(admission, once, machine.as_deref())
 }
 
 #[cfg(test)]

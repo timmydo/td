@@ -3,7 +3,7 @@ use super::*;
 use std::os::unix::fs::PermissionsExt;
 
 // The OpenSSH wire blob of an Ed25519 key whose point is `n` repeated.
-fn key(n: u8) -> String {
+pub(super) fn key(n: u8) -> String {
     let mut blob = b"\0\0\0\x0bssh-ed25519\0\0\0\x20".to_vec();
     blob.extend_from_slice(&[n; 32]);
     td_encoding::base64(&blob)

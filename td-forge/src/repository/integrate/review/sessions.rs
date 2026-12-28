@@ -4,6 +4,7 @@ mod console;
 mod credentials;
 mod keys;
 pub(super) use keys::inventory;
+mod machines;
 mod waiting;
 mod webauthn;
 use crate::scgi::{self, Runtime, REVIEW_COOKIE as COOKIE};
@@ -603,8 +604,11 @@ fn request(
             if !lock()?.authorized(hash, Instant::now()) {
                 return reply(stream, "401 Unauthorized", start, None);
             }
-            if form.is_none() && r.query == "devboxes" {
+            if form.is_none() && r.query == "console" {
                 return console::page(stream, consoles, host);
+            }
+            if form.is_none() && r.query == "devboxes" {
+                return machines::page(stream, path, actor, consoles, host);
             }
             if let Some(event) = form.and_then(|f| f.strip_prefix("console=")) {
                 return console::event(

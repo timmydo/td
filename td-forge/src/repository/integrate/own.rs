@@ -3,6 +3,7 @@
 use super::*;
 use standing::{Mark, Place, Waiting};
 use td_alloc::SmallText;
+pub(in crate::repository) mod machines;
 mod state;
 
 /// The requests, with the project as the first argument.
@@ -10,6 +11,7 @@ pub(in crate::repository) const AGENT: &[&str] = &[
     "status",
     "approvals",
     "builders",
+    "machines",
     "checks",
     "check-output",
     "landing-log",
@@ -175,6 +177,7 @@ pub(in crate::repository) fn agent<'a>(
         Status,
         Approvals,
         Builders,
+        Machines,
         /// All branches, or those that the key may write.
         Checks(bool),
         Output([u8; 32]),
@@ -185,6 +188,7 @@ pub(in crate::repository) fn agent<'a>(
         ("status", None, None) => Ask::Status,
         ("approvals", None, None) => Ask::Approvals,
         ("builders", None, None) => Ask::Builders,
+        ("machines", None, None) => Ask::Machines,
         ("checks", None, None) => Ask::Checks(false),
         ("checks", Some("all"), None) => Ask::Checks(true),
         ("check-output", Some(job), None) => Ask::Output(checks::digest(job)?),
@@ -220,6 +224,7 @@ pub(in crate::repository) fn agent<'a>(
         Ask::Status => return state::status(admission, path, out),
         Ask::Approvals => return state::approvals(admission, path, out),
         Ask::Builders => return state::builders(admission, path, out),
+        Ask::Machines => return machines::print(admission, path, out),
         Ask::Landed(after) => {
             writeln!(
                 out,

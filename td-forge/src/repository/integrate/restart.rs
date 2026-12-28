@@ -121,12 +121,18 @@ const WORDS: &[&str] = &[
     "unknown",
 ];
 
-fn commit(id: &str) -> Option<Id> {
+pub(super) fn commit(id: &str) -> Option<Id> {
     Id::from_hex(Format::Sha1, id).or_else(|| Id::from_hex(Format::Sha256, id))
 }
 
 /// The commit of the system that runs, as its image names it.
 pub(super) struct System(Option<Id>);
+
+impl System {
+    pub(super) fn commit(self) -> Option<Id> {
+        self.0
+    }
+}
 
 pub(super) fn running() -> System {
     let path = Path::new("/etc/os-release");

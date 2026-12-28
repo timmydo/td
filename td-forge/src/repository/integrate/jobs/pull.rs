@@ -25,6 +25,8 @@ const LIGHT: &[u8] = b"td-forge check 8\n";
 const SECOND: &[u8] = b"td-forge check 9\n";
 // A ready worker saying what a clean check of main found.
 const CLEAN: &[u8] = b"td-forge check 7\n";
+// What follows is what the worker's machine says of itself.
+const STATE: &[u8] = b"td-forge state 1\n";
 // Seconds between looks for room, and heartbeats between them in an idle slot.
 const ROOM_WAIT: u64 = 30;
 const ROOM_BEATS: u32 = 60;
@@ -66,6 +68,8 @@ pub(super) enum Request {
     Full { free: u16, needed: u16 },
     /// Nothing: a clean check has ended, and what it found follows.
     Clean,
+    /// Nothing: the machine's report follows.
+    State,
 }
 
 pub(super) fn accept(suite: &[u8; 32], protocol: &[u8]) -> Result<Request, Failure> {
@@ -75,6 +79,7 @@ pub(super) fn accept(suite: &[u8; 32], protocol: &[u8]) -> Result<Request, Failu
     let full = protocol == READY && requested == FULL;
     let light = protocol == READY && requested == LIGHT;
     let clean = protocol == READY && requested == CLEAN;
+    let state = protocol == READY && requested == STATE;
     let second = protocol == READY && requested == SECOND;
     // Existing workers can still return a single report during a server-first rollout.
     if requested != protocol
@@ -82,6 +87,7 @@ pub(super) fn accept(suite: &[u8; 32], protocol: &[u8]) -> Result<Request, Failu
         && !full
         && !light
         && !clean
+        && !state
         && !second
         && !(protocol == READY && requested == *b"td-forge check 3\n")
     {
@@ -92,6 +98,9 @@ pub(super) fn accept(suite: &[u8; 32], protocol: &[u8]) -> Result<Request, Failu
     }
     if clean {
         return Ok(Request::Clean);
+    }
+    if state {
+        return Ok(Request::State);
     }
     if full {
         let free = u16::from_be_bytes(receive(&mut input)?);
@@ -110,8 +119,8 @@ pub(super) fn accept(suite: &[u8; 32], protocol: &[u8]) -> Result<Request, Failu
     })
 }
 
-/// What a clean check found, after its request.
-pub(super) fn finding(buf: &mut [u8; ready::FINDING_LIMIT]) -> Result<&str, Failure> {
+/// The text of a request that has one, at most as long as `buf`.
+pub(super) fn said(buf: &mut [u8]) -> Result<&str, Failure> {
     let mut input = io::stdin().lock();
     let len = usize::from(u16::from_be_bytes(receive(&mut input)?));
     let text = buf.get_mut(..len).ok_or_else(invalid)?;
@@ -229,6 +238,19 @@ fn tell_clean(
     })
 }
 
+/// Tells the forge what this machine says of itself.
+pub(super) fn tell_state(
+    suite: &[u8; 32],
+    transport: &[OsString],
+    text: &str,
+    given_up: impl Fn() -> bool,
+) -> bool {
+    u16::try_from(text.len()).is_ok_and(|len| {
+        let fields: &[&[u8]] = &[&len.to_be_bytes(), text.as_bytes()];
+        tell(suite, transport, STATE, fields, given_up)
+    })
+}
+
 /// Whether the forge took it, at once and before `given_up`.
 fn tell(
     suite: &[u8; 32],
@@ -237,23 +259,10 @@ fn tell(
     fields: &[&[u8]],
     given_up: impl Fn() -> bool,
 ) -> bool {
-    let started = Instant::now();
     let Ok(mut child) = request(suite, transport, kind, fields, Stdio::null()) else {
         return false;
     };
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return status.success(),
-            Ok(None) if started.elapsed() < TELL && !given_up() => {
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return false;
-            }
-        }
-    }
+    machine::ended(&mut child, TELL, given_up)
 }
 
 fn request(

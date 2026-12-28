@@ -9,6 +9,8 @@ mod forced;
 mod issues;
 #[path = "integrate/keys.rs"]
 mod keys;
+#[path = "integrate/machines.rs"]
+mod machines;
 #[path = "integrate/overrides.rs"]
 mod overrides;
 #[path = "integrate/ready.rs"]

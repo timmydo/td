@@ -167,7 +167,14 @@ pub(super) fn clean(path: &Path, name: &str, suite: &[u8; 32], text: &str) -> Re
     note(path, CLEAN, name, suite, text)
 }
 
-fn note(path: &Path, kind: &str, name: &str, suite: &[u8; 32], said: &str) -> Result<(), Failure> {
+/// Keeps what an enrolled builder said, in place of the last of that kind.
+pub(super) fn note(
+    path: &Path,
+    kind: &str,
+    name: &str,
+    suite: &[u8; 32],
+    said: &str,
+) -> Result<(), Failure> {
     mirror::check_name(name)?;
     builders::locked(path, |db, root| {
         check_suite(db, suite)?;

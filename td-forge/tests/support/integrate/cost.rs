@@ -1040,6 +1040,7 @@ fn warm_clone_and_review_pages_are_bounded() {
         ("status td.git", 93, 89),
         ("approvals td.git", 86, 87),
         ("builders td.git", 9, 6),
+        ("machines td.git", 11, 7),
         ("checks td.git all", 80, 87),
         // One of them for the one landing: who approved it.
         ("landing-log td.git", 7, 7),

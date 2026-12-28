@@ -410,6 +410,10 @@ fn run() -> Result<(), Failure> {
         return repository::integrate::reviewer::run(&admission, op, args);
     }
     let out = io::stdout().lock();
+    if command == "machine" {
+        let op = path.to_str().ok_or(Failure::Usage)?;
+        return repository::integrate::machine::run(op, args, out);
+    }
     if let Some(
         op @ ("ssh" | "ssh-reviewer" | "set-agent" | "agents" | "agent-pushes" | "assign-task"
         | "task"),
@@ -460,6 +464,7 @@ fn run() -> Result<(), Failure> {
         | "builder-status"
         | "job-builder"
         | "builders"
+        | "machines"
         | "builder-log"
         | "set-builder"
         | "serve-check"

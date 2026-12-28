@@ -15,7 +15,10 @@ image, coding agent CLIs included ("Coding agent CLIs"), with its boot
 check (`native-boot-devbox`, [INTEGRATION.md](../INTEGRATION.md));
 whether the server also carries td-sandbox is undecided ("The
 machine"). The [browser console](#browser-console) works with existing
-devboxes that the operator configures explicitly. Builder management,
+devboxes that the operator configures explicitly. The page **Devboxes**
+(`?devboxes`) lists the machines that report themselves
+([DESIGN.md](DESIGN.md#what-a-machine-reports)), each session with a link and
+an SSH command, and the console's machines. Builder management,
 the registry and proxy are still planned ("Increments").
 The rest of the forge, including check scheduling, is specified in
 [DESIGN.md](DESIGN.md).
@@ -463,8 +466,8 @@ browser sessions with `revoke-review`.
 
 4. From your usual SSH login inside the isolated devbox, start
    `td-mux new work --here`, then press Ctrl-] followed by d.
-   Sign in to the forge, open **Devboxes** from the review queue,
-   choose **lab** and attach **work**. Select the devbox again to
+   Sign in to the forge, open **Devboxes** from the review queue and there the
+   browser console, choose **lab** and attach **work**. Select it again to
    refresh. Only detached sessions offer attachment. Use **Older**,
    **Newer** and **Redraw** for scrollback and repaint. **Detach**
    releases the viewer. Exiting the shell ends the session.
@@ -478,7 +481,7 @@ origin before updating the first line.
 
 ### Browser transport
 
-Only paired review serves `?devboxes`. A configured page admits the
+Only paired review serves `?console`. A configured page admits the
 embedded script's SHA-256 and same-origin fetch. Each exchange is a
 query-free form POST to `/` under the usual 1024-byte limit, origin
 and browser session checks. The page lists aliases only. A click

@@ -1,5 +1,6 @@
 //! Forced Git command. The SSH server supplies a fixed project and agent.
 use super::*;
+use integrate::own::machines::Kind;
 use std::ffi::OsStr;
 use td_db_client::wire::Ready;
 
@@ -259,23 +260,32 @@ pub(super) fn authorized(
     let epoch = db.ready.store_epoch;
     let mut grant = None;
     db.query("agent", &[Arg::Value(Text(actor))], |row| {
-        if bytes::<16>(&row, 3)? == epoch
-            && matches!(
-                (format, text(&row, 2)?),
-                (Format::Sha1, "trusted-sha1") | (Format::Sha256, "write")
-            )
-        {
+        if let Some(topic) = granted(&row, 1, epoch, format)? {
             grant = Some((
-                td_alloc::string_in(admission, text(&row, 1)?)
-                    .map_err(|_| refs::Error::Allocation)?,
+                td_alloc::string_in(admission, topic).map_err(|_| refs::Error::Allocation)?,
                 number(&row, 0)?,
             ));
         }
         Ok(())
     })?;
-    grant
-        .filter(|(s, _)| receive::valid_grant(s))
-        .ok_or(Failure::AccessDenied)
+    grant.ok_or(Failure::AccessDenied)
+}
+
+/// The branches of a grant, if it is in force. Its topic, access and epoch
+/// stand in `row` from column `at` on.
+pub(super) fn granted<'a>(
+    row: &'a td_db_client::wire::Row<'_>,
+    at: usize,
+    epoch: [u8; 16],
+    format: Format,
+) -> Result<Option<&'a str>, Failure> {
+    let topic = text(row, at)?;
+    let access = matches!(
+        (format, text(row, at + 1)?),
+        (Format::Sha1, "trusted-sha1") | (Format::Sha256, "write")
+    );
+    let whole = access && bytes::<16>(row, at + 2)? == epoch && receive::valid_grant(topic);
+    Ok(whole.then_some(topic))
 }
 
 // Main, then every submittable branch, as one snapshot saw them. Every
@@ -399,6 +409,9 @@ fn serve_reviewer(
     integrate::check_name(project)?;
     integrate::check_name(reviewer)?;
     let mut words = original.split(' ');
+    if let Some(to) = original.strip_prefix(REPORT) {
+        return report(admission, path, Kind::Reviewer, (project, reviewer), to);
+    }
     if let Some(op @ ("review" | "review-next" | "review-stands" | "review-bundle")) = words.next()
     {
         if words.next() != Some(project) {
@@ -425,6 +438,23 @@ fn serve_reviewer(
         .upload_refs(admission, s.format, &s.refs, input, out)
 }
 
+/// By this a machine reports itself, with its text on the input. The project
+/// follows.
+const REPORT: &str = "machine-report ";
+
+fn report(
+    admission: &impl Reservations,
+    path: &Path,
+    kind: Kind,
+    (project, name): (&str, &str),
+    to: &str,
+) -> Result<(), Failure> {
+    if to != project {
+        return Err(Failure::Usage);
+    }
+    integrate::own::machines::take(admission, path, kind, name, pace::input())
+}
+
 fn serve(
     admission: &(impl Reservations + Sync),
     path: &Path,
@@ -434,6 +464,10 @@ fn serve(
 ) -> Result<(), Failure> {
     let original = asked()?;
     let mut words = original.split(' ');
+    if let Some(to) = original.strip_prefix(REPORT) {
+        integrate::check_name(project)?;
+        return report(admission, path, Kind::Agent, (project, actor), to);
+    }
     let checking = integrate::own::AGENT;
     if let Some(op) = words
         .next()

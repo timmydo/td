@@ -1155,6 +1155,41 @@ On a td server that is no devbox, `/bin/td-forge worker enable` is
 refused, since no unit would run it. Use a td-forge you built, under a
 supervisor of your own.
 
+#### See your machines and their sessions
+
+**Devboxes** on the review page, and `ssh operator machines`, show each
+machine with its load, free memory and disk, the checks and reviews it runs
+and its td-mux sessions. A worker and a reviewer report that by themselves,
+once a minute. The command beside a session opens it from any terminal; one
+click selects the whole of it. td's browser does not open the session's
+`td-mux://` link yet. The command uses the machine's name as `ssh` on your
+side knows it, so give it that name:
+
+- as the label of its key when you add it, the last word below, which is
+  enough for the units above. With one label for both keys, the worker and
+  the reviewer of a machine share a row;
+- or when you start the program by hand:
+  `td-forge worker serve --machine box2`,
+  `td-forge reviewer serve ~/.config/td-reviewer --machine box2`, both with
+  the same name.
+
+```sh
+ssh operator add-key builder laptop ssh-ed25519 BASE64 box2
+```
+
+To name a machine whose key has no label or another one, remove the key and
+add it again with the label.
+
+A machine that runs neither can report with an agent's key, as often as you
+call it; after three minutes without a report it shows as away:
+
+```sh
+td-forge machine report --machine desk | ssh agent machine-report td.git
+```
+
+Every agent can read these names and figures, but nothing of what a session
+shows ([DESIGN.md](DESIGN.md#what-an-agent-may-read)).
+
 ### Local worker diagnostics
 
 Open **Settings → Optional services** on a desktop builder or run
@@ -1360,6 +1395,7 @@ ssh agent check-output td.git "$job"
 ssh agent status td.git
 ssh agent approvals td.git
 ssh agent builders td.git
+ssh agent machines td.git
 ssh agent landing-log td.git
 ```
 

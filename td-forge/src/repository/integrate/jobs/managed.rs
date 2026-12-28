@@ -327,7 +327,29 @@ fn assignments(out: &mut impl Write, snapshot: bool) -> io::Result<Option<Id>> {
     Ok(hash.map(|h| Id::Sha256(h.finalize())))
 }
 
-fn supervise() -> Result<(), Failure> {
+/// Tells the forge once a minute how this machine is, over the profile's own
+/// transport, until the worker is disabled.
+fn describe(name: Option<&str>, profile: &[u8]) -> Result<(), Failure> {
+    let admission = td_alloc::Alloc::UNLIMITED;
+    let (_, profile) = parse(profile)?;
+    let (head, connect) = profile.split_once("\n--connect\n").ok_or(Failure::Usage)?;
+    // SUITE BUILDER OBJECTS SOURCES TOOLCHAIN SCRATCH, as `worker enable`.
+    let mut fields = head.lines();
+    let suite = checks::digest(fields.next().ok_or(Failure::Usage)?)?;
+    let scratch = fields.nth(4).ok_or(Failure::Usage)?;
+    let mut transport = Vec::new();
+    for word in connect.lines() {
+        let word = td_alloc::string_in(&admission, word).map_err(|_| refs::Error::Allocation)?;
+        td_alloc::push_in(&admission, &mut transport, OsString::from(word))
+            .map_err(|_| refs::Error::Allocation)?;
+    }
+    let over = || !enabled().unwrap_or(false);
+    let tell = |text: &str| pull::tell_state(&suite, &transport, text, over);
+    machine::keep_telling(name, Path::new(scratch), tell, over);
+    Ok(())
+}
+
+fn supervise(name: Option<&str>) -> Result<(), Failure> {
     let guard = directory(Path::new("."))?;
     guard.lock()?;
     if !enabled()? {
@@ -418,6 +440,10 @@ fn supervise() -> Result<(), Failure> {
                 }
             })?;
         }
+        // Without it the slots go on as ever.
+        let _ = thread::Builder::new()
+            .name("machine".into())
+            .spawn_scoped(scope, move || describe(name, profile));
         Ok(())
     })?;
     // A failed slot never re-enters the pool on the same enrollment,
@@ -428,7 +454,7 @@ fn supervise() -> Result<(), Failure> {
     Ok(())
 }
 
-fn serve(home: &Path) -> Result<(), Failure> {
+fn serve(home: &Path, name: Option<&str>) -> Result<(), Failure> {
     std::env::set_current_dir(home)?;
     let state = Path::new(STATE);
     match td_fs::check_private_dir(state) {
@@ -438,7 +464,7 @@ fn serve(home: &Path) -> Result<(), Failure> {
     std::env::set_current_dir(state)?;
     td_fs::check_private_dir(Path::new("."))?;
     // Check enrollment under the lock even if activation beat the rename.
-    supervise()
+    supervise(name)
 }
 
 fn installed_worker(home: &Path, owner: u32, installed: &Path, socket: &Path) -> io::Result<bool> {
@@ -522,8 +548,13 @@ pub(crate) fn run(op: &str, mut args: impl Iterator<Item = OsString>) -> Result<
     let home = std::env::var_os("HOME")
         .filter(|h| Path::new(h).is_absolute())
         .ok_or(Failure::Usage)?;
-    if op == "serve" && args.next().is_none() {
-        return serve(Path::new(&home));
+    if op == "serve" {
+        let name = match (args.next(), args.next(), args.next()) {
+            (None, ..) => None,
+            (Some(word), name, None) if word == "--machine" => Some(machine::named(name)?),
+            _ => return Err(Failure::Usage),
+        };
+        return serve(Path::new(&home), name.as_deref());
     }
     std::env::set_current_dir(&home)?;
     let state = Path::new(STATE);
