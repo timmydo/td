@@ -104,6 +104,16 @@ fn bitmap_icons_use_bottom_up_rows_mask_padding_and_alpha() {
 }
 
 #[test]
+fn an_older_writers_nonzero_reserved_entry_byte_does_not_hide_the_icon() {
+    let mut bytes = ico(&[(2, 32, &bitmap(32))]);
+    // Fourth byte of the first directory entry, after the six-byte header.
+    bytes[6 + 3] = 0xff;
+    assert_eq!(from_icon(&bytes), Some([4, 6, 8, 255]));
+    bytes[0] = 0xff;
+    assert!(from_icon(&bytes).is_none());
+}
+
+#[test]
 fn malformed_icon_headers_dimensions_palette_and_masks_are_refused() {
     let mut bad_start = ico(&[(2, 32, &bitmap(32))]);
     bad_start[18..22].copy_from_slice(&u32::MAX.to_le_bytes());

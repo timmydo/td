@@ -155,9 +155,8 @@ fn ico(body: &[u8], term: &Budget) -> Result<Resident<Fitted>, Why> {
         .0
         .iter()
         .filter_map(|entry| {
-            let [w, h, _, 0, _, _, a, b, rest @ ..] = entry else {
-                return None;
-            };
+            // Older writers can leave the entry's reserved byte set.
+            let [w, h, _, _, _, _, a, b, rest @ ..] = entry;
             if w != h {
                 return None;
             }

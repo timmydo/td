@@ -68,6 +68,21 @@ fn toolbar_uses_history_and_requires_release_over_the_same_control() {
     assert_eq!(a.address.text(), "https://example.org/next");
     a.click_at((80, 10), 300);
     assert_eq!(a.navigation_hit(80, 10), Some(Hit::Stop));
+    a.motion(Some((80, 10)));
+    assert_eq!(a.status_text(), "Stop (Escape)");
+    let pixels = window_pixels(&mut a);
+    for point in [(76, 8), (83, 8), (80, 12), (76, 15), (83, 15)] {
+        assert_eq!(
+            pixel(&a, &pixels, point),
+            (PAPER | 0xff000000).to_le_bytes()
+        );
+    }
+    for point in [(80, 8), (76, 12), (83, 12), (80, 15)] {
+        assert_eq!(
+            pixel(&a, &pixels, point),
+            (td_ui::raster::SELECTED | 0xff000000).to_le_bytes()
+        );
+    }
     settle(&mut a);
     assert_eq!(table.urls().len(), 5);
     assert_eq!(a.navigation_hit(80, 10), Some(Hit::Reload));
