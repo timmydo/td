@@ -2171,7 +2171,7 @@ kept pages give way, each let go to its entry on the render thread, the
 least recently left first, as the person decided: at most `MAX_KEPT`
 (4) parked tabs keep their page, the oldest let go when a fifth is left;
 and none is kept while the root's headroom is under `KEEP_RESERVE`,
-td-page's page and sheets terms' ceilings together (272 MiB), so a page
+td-page's page and sheets terms' ceilings together (264 MiB), so a page
 made beside the page shown finds its tree, layout and sheets as much
 room as without tabs wherever the page shown leaves it. The headroom
 is looked at as the tab shown begins a navigation, asks a relayout or
@@ -2859,8 +2859,8 @@ The owner decided these on issue 1075. td-web will in the end run
 other sites' scripts by default, with a switch for each site, after a
 trial with the switch off. Pictures and sheets come first, before any
 such script runs. Passwords stay hidden from all scripts
-(td-js/DESIGN.md, "Pages and frames"). Frames get a design of their
-own afterwards.
+(td-js/DESIGN.md, "Pages and frames"). [Embedded pages and openerless
+tabs](FRAMES.md) proposes how to add frames, pending a decision.
 
 **Scripts not run.** Every script element of the page's markup counts as
 not run until it is told to have run (`left_out`), so none is missed,
