@@ -18564,7 +18564,7 @@ mod tests {
                 args,
                 match name {
                     "td-vm" => "--include-ignored --skip vm_integration_",
-                    "td-forge" => "--include-ignored --test-threads=8",
+                    "td-forge" => "--include-ignored --test-threads=8 --skip forced:: --skip a_managed_worker_offers_a_small_slot",
                     _ => "--include-ignored",
                 }
             );

@@ -25,7 +25,8 @@ clippy-all-targets = true
 trusted-test-root = "private"
 # The client tests mostly wait on their database server children, each
 # under its own inherited data limit; match the fixture's eight slots.
-test-args = "--include-ignored --test-threads=8"
+# The private root lacks KVM. Run the worker tests separately (TESTING.md).
+test-args = "--include-ignored --test-threads=8 --skip forced:: --skip a_managed_worker_offers_a_small_slot"
 gate-test-args = "--bins"
 
 [lints.rust]

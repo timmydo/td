@@ -1905,18 +1905,32 @@ fn enroll_guest(kit: Option<&std::ffi::OsStr>) -> (Fixture, TempDir) {
     (f, guard)
 }
 
+/// The stand-in never writes a disk. Give its worker room even when
+/// the test host could not take a real job.
+pub(super) fn simulated_worker(f: &Fixture) -> Command {
+    let bin = f.scratch.join("worker-bin");
+    fs::create_dir(&bin).unwrap();
+    let written = Command::new("/bin/sh")
+        .args([
+            "-c",
+            "printf '#!/bin/sh\\necho 16777216 4096\\n' > \"$1\" && chmod 700 \"$1\"",
+            "sh",
+        ])
+        .arg(bin.join("stat"))
+        .status()
+        .unwrap();
+    assert!(written.success());
+    let path = std::env::var_os("PATH").unwrap();
+    let paths = std::iter::once(bin).chain(std::env::split_paths(&path));
+    let mut cmd = managed(f, "serve");
+    cmd.env("PATH", std::env::join_paths(paths).unwrap());
+    cmd
+}
+
 /// The guests never start here, so a stand-in for the kit does.
 #[test]
 #[ignore = "requires host Git, a private KVM test root and memory for two guests"]
 fn a_managed_worker_offers_a_small_slot_beside_its_own() {
-    if File::options()
-        .read(true)
-        .write(true)
-        .open("/dev/kvm")
-        .is_err()
-    {
-        return;
-    }
     let kit = TempDir::new("forge-kit").unwrap();
     let written = Command::new("/bin/sh")
         .args([
@@ -1933,7 +1947,7 @@ fn a_managed_worker_offers_a_small_slot_beside_its_own() {
         fs::create_dir(kit.join(dir)).unwrap();
     }
     let (f, _guard) = enroll_guest(Some(kit.path().as_os_str()));
-    let worker = schedule::Service(managed(&f, "serve").spawn().unwrap());
+    let worker = schedule::Service(simulated_worker(&f).spawn().unwrap());
     let small = || {
         let files = fs::read_dir(f.scratch.join("repo")).unwrap();
         files.map(|e| e.unwrap().path()).find(|p| {

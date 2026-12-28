@@ -201,9 +201,18 @@ all shared write bits use the explicit `TD_TEST_TRUSTED_ROOT=private` mode.
 That mode makes only the disposable namespace root mode 0755 and its `/tmp`
 mode 0700, after checking both belong to the non-root caller. Host directory permissions remain unchanged.
 For the explicit forge VM qualification, `private-kvm` combines these
-private directories with the same pinned KVM device as `kvm`. Ordinary
-private-root tests keep no KVM access. An internal
-builder supervisor
+private directories with the same pinned KVM device as `kvm`. The
+ordinary private root lacks KVM, so td-forge filters out the forced
+clean check and small slot worker tests there. Run them with host Git,
+KVM and room for two guests (they use a stand-in for the guest):
+
+```sh
+TD_TEST_TRUSTED_ROOT=private-kvm cargo test --frozen \
+    --manifest-path td-forge/Cargo.toml --test client -- --ignored \
+    forced:: a_managed_worker_offers_a_small_slot
+```
+
+An internal builder supervisor
 is namespace PID 1 and starts the test as an ordinary child, preserving its
 default signal dispositions. The extra user/mount/PID namespaces are nested
 inside the check host's process-lifetime containment; parent-death handling

@@ -16,14 +16,7 @@ struct Machine {
 }
 
 impl Machine {
-    /// None without KVM, which a worker with guests asks for first: these
-    /// need `TD_TEST_TRUSTED_ROOT=private-kvm`.
-    fn new() -> Option<Self> {
-        let kvm = File::options().read(true).write(true).open("/dev/kvm");
-        if let Err(error) = kvm {
-            eprintln!("not run: /dev/kvm: {error}");
-            return None;
-        }
+    fn new() -> Self {
         let f = Fixture::new("sha1");
         let (guard, mut paths) = ready::inputs(&f);
         for path in [&paths[4], &paths[5]] {
@@ -86,7 +79,7 @@ impl Machine {
         cmd.args(["--kvm", &text("kit"), "--connect", &text("forge")]);
         let enabled = cmd.output().unwrap();
         assert!(enabled.status.success(), "{enabled:?}");
-        Some(machine)
+        machine
     }
 
     /// Written by another process, as one that this one has open for writing
@@ -112,7 +105,7 @@ impl Machine {
 
     fn start(&self) -> schedule::Service {
         let said = File::create(self.f.scratch.join("said")).unwrap();
-        let mut cmd = managed(&self.f, "serve");
+        let mut cmd = ready::simulated_worker(&self.f);
         schedule::Service(cmd.stderr(said).spawn().unwrap())
     }
 
@@ -145,7 +138,7 @@ impl Machine {
 #[test]
 #[ignore = "requires host Git and a private KVM test root"]
 fn one_that_cannot_begin_is_told_once_and_holds_nothing_up() {
-    let Some(m) = Machine::new() else { return };
+    let m = Machine::new();
     m.f.git(&["-C", "trusted", "remote", "set-url", "origin", "/none"]);
     fs::write(m.marker(), "unknown").unwrap();
     let worker = m.start();
@@ -160,7 +153,7 @@ fn one_that_cannot_begin_is_told_once_and_holds_nothing_up() {
 #[test]
 #[ignore = "requires host Git and a private KVM test root"]
 fn one_that_fails_after_it_began_is_told_and_waits_its_day() {
-    let Some(m) = Machine::new() else { return };
+    let m = Machine::new();
     let tip = m.advance();
     let worker = m.start();
     wait_for(|| m.asked("work") >= 3);
@@ -179,7 +172,7 @@ fn one_that_fails_after_it_began_is_told_and_waits_its_day() {
 #[test]
 #[ignore = "requires host Git and a private KVM test root"]
 fn a_worker_disabled_before_it_began_takes_no_job() {
-    let Some(m) = Machine::new() else { return };
+    let m = Machine::new();
     let tip = m.advance();
     fs::write(m.marker(), "unknown").unwrap();
     let worker = m.start();
@@ -195,7 +188,7 @@ fn a_worker_disabled_before_it_began_takes_no_job() {
 #[ignore = "requires host Git and a private KVM test root"]
 fn one_that_never_began_leaves_the_last_finding_on_the_forge() {
     for disabled in [true, false] {
-        let Some(m) = Machine::new() else { return };
+        let m = Machine::new();
         let old = m.advance();
         let before = format!("1000 told\n{old} fail 1 off\ntd-c#1\n");
         fs::write(m.scratch.join("clean"), &before).unwrap();
@@ -224,7 +217,7 @@ fn one_that_never_began_leaves_the_last_finding_on_the_forge() {
 #[test]
 #[ignore = "requires host Git and a private KVM test root"]
 fn a_worker_disabled_while_it_runs_takes_no_job_and_forgets_it() {
-    let Some(m) = Machine::new() else { return };
+    let m = Machine::new();
     let old = m.advance();
     let before = format!("1000 told\n{old} fail 1\ntd-c#1\n");
     fs::write(m.scratch.join("clean"), &before).unwrap();

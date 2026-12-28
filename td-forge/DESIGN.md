@@ -6182,7 +6182,7 @@ same commit and give the measured counts and the reason in the commit
 message. A limit is never raised only to make a check pass.
 
 A scenario still over a limit stays listed in the file's `PENDING`
-with what remains to fix. The gate runs every ignored test
+with what remains to fix. The gate runs every ignored cost test
 (`--include-ignored`), so a pending scenario still runs, and it must
 still exceed a limit: it fails once its fix lands until the entry is
 removed, so a guard cannot stay off by accident. Steps of the same
