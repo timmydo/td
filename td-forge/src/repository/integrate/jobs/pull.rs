@@ -23,6 +23,8 @@ const FULL: &[u8] = b"td-forge check 6\n";
 const LIGHT: &[u8] = b"td-forge check 8\n";
 // A ready worker that knows what a second run is.
 const SECOND: &[u8] = b"td-forge check 9\n";
+// A worker that can compare tools on a single branch’s second run.
+const COMPARE: &[u8] = b"td-forge check 10\n";
 // A ready worker saying what a clean check of main found.
 const CLEAN: &[u8] = b"td-forge check 7\n";
 // What follows is what the worker's machine says of itself.
@@ -59,6 +61,7 @@ pub(super) enum Request {
     Work {
         /// It can be told of a check's first run.
         second: bool,
+        compare: bool,
     },
     /// Only the checks that end in seconds.
     Light,
@@ -80,7 +83,11 @@ pub(super) fn accept(suite: &[u8; 32], protocol: &[u8]) -> Result<Request, Failu
     let light = protocol == READY && requested == LIGHT;
     let clean = protocol == READY && requested == CLEAN;
     let state = protocol == READY && requested == STATE;
-    let second = protocol == READY && requested == SECOND;
+    let compare = protocol == READY && COMPARE.strip_suffix(b"\n") == Some(&requested);
+    if compare && receive::<1>(&mut input)? != *b"\n" {
+        return Err(invalid().into());
+    }
+    let second = compare || (protocol == READY && requested == SECOND);
     // Existing workers can still return a single report during a server-first rollout.
     if requested != protocol
         && !reconcile
@@ -115,7 +122,7 @@ pub(super) fn accept(suite: &[u8; 32], protocol: &[u8]) -> Result<Request, Failu
     }
     Ok(match light {
         true => Request::Light,
-        false => Request::Work { second },
+        false => Request::Work { second, compare },
     })
 }
 
@@ -730,7 +737,7 @@ fn exchange(
 ) -> Result<Option<Delivered>, Failure> {
     output.write_all(match runner {
         Runner::Ready(_) if connection.mode.light() => LIGHT,
-        Runner::Ready(_) => SECOND,
+        Runner::Ready(_) => COMPARE,
         Runner::Program(_) if connection.live => LIVE,
         _ => MAGIC,
     })?;

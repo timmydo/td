@@ -454,7 +454,7 @@ fn a_worker_reports_and_works_on_where_it_cannot() {
         let bin = f.scratch.join("old");
         // An older forge refuses the magic it does not know.
         let script = format!(
-            "#!/bin/sh\nmagic=$(dd bs=1 count=17 2>/dev/null)\n\
+            "#!/bin/sh\nIFS= read -r magic || exit 1\n\
              if [ \"$magic\" = 'td-forge state 1' ]; then echo >> {0}.asked; exit 1; fi\n\
              {{ printf '%s\\n' \"$magic\"; exec cat; }} | {SERVER} \"$@\"\n",
             bin.display()

@@ -56,6 +56,8 @@ struct Job<'a> {
     seconded: bool,
     // Whether the worker is told of that run.
     told: bool,
+    // The worker understands a single-branch second run.
+    compare: bool,
 }
 
 impl Job<'_> {
@@ -183,9 +185,16 @@ impl Job<'_> {
         )?;
         let first = self.first.as_ref().filter(|_| self.told);
         let first = first.map(|f| (f.attempt, f.evidence));
+        let alone = if first.is_some() && self.compare && self.group.is_none() {
+            " alone"
+        } else {
+            ""
+        };
         match first.or(self.prerequisite.map(|p| (p.attempt, p.evidence))) {
             None => writeln!(out, "0 -")?,
-            Some((attempt, evidence)) => writeln!(out, "{attempt} {}", Id::Sha256(evidence))?,
+            Some((attempt, evidence)) => {
+                writeln!(out, "{attempt} {}{alone}", Id::Sha256(evidence))?
+            }
         }
         out.flush()
     }
@@ -203,6 +212,7 @@ struct Peer {
     proven: bool,
     /// What a second run is.
     second: bool,
+    compare: bool,
 }
 
 enum Dispatch<'a> {
@@ -411,6 +421,7 @@ fn claim(
             first,
             seconded: selected.second,
             told: matches!(dispatch, Dispatch::Pool(_, peer) if peer.second),
+            compare: matches!(dispatch, Dispatch::Pool(_, peer) if peer.compare),
         };
         let mut buf = [0; pull::HEADER];
         let input = if matches!(dispatch, Dispatch::Print) {
@@ -744,7 +755,8 @@ pub(super) fn run(
         }
         let peer = Peer {
             proven: ready,
-            second: matches!(request, pull::Request::Work { second: true }),
+            second: matches!(request, pull::Request::Work { second: true, .. }),
+            compare: matches!(request, pull::Request::Work { compare: true, .. }),
         };
         match request {
             pull::Request::Work { .. } | pull::Request::Light => {}

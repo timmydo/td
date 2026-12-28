@@ -68,13 +68,20 @@ fn docs(f: &Fixture, pass: bool) -> String {
 #[test]
 #[ignore = "requires host Git"]
 fn isolated_ready_and_record() {
-    for (format, pass) in [("sha1", true), ("sha256", false)] {
+    for (format, pass, tool) in [
+        ("sha1", true, false),
+        ("sha256", false, false),
+        ("sha1", false, true),
+    ] {
         let (f, base) = start(format, "split");
         let (_guard, [builder, objects, cache, tools, scratch, reports]) = inputs(&f);
         let seed = f.scratch.join("snapshot");
         fs::create_dir(Path::new(&cache).join("crate-vendor")).unwrap();
         for dir in ["seed-store", "seed-db", "build-cache"] {
             fs::create_dir_all(seed.join(dir)).unwrap();
+        }
+        if tool {
+            submitted_tool(&f, "pass");
         }
         let tip = docs(&f, pass);
         let plan = prepare(&f, &format!("3:{tip}"), &base, &tip, "0");
@@ -125,6 +132,17 @@ fn isolated_ready_and_record() {
             assert_eq!(Id::Sha256(Sha256::digest(&bytes)).to_string(), digest);
             let log = String::from_utf8_lossy(&bytes);
             assert_eq!(
+                log.contains("this branch changes the check tool"),
+                tool && !pass,
+                "{log}"
+            );
+            if tool && !pass {
+                assert!(log.contains("builder/src/main.rs"), "{log}");
+                assert!(!log.contains("branch td-builder (advisory)"), "{log}");
+                assert!(!log.contains("branch_only"), "{log}");
+                assert!(!log.contains("advisory manifest"), "{log}");
+            }
+            assert_eq!(
                 log.contains("td-forge: seeded private build cache"),
                 stage == "full"
             );
@@ -149,6 +167,123 @@ fn isolated_ready_and_record() {
         }
         assert!(f.run(&cmd).is_empty());
         f.reject(&plan.land());
+    }
+}
+
+fn submitted_tool(f: &Fixture, advisory: &str) {
+    let builder = f.scratch.join("builder");
+    fs::create_dir_all(builder.join("src")).unwrap();
+    fs::write(
+        builder.join("Cargo.toml"),
+        "[package]\nname = \"td-builder\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        builder.join("Cargo.lock"),
+        "version = 4\n[[package]]\nname = \"td-builder\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    let source = r#"
+        fn main() {
+            assert_eq!(std::env::args().skip(1).collect::<Vec<_>>(), ["gate-crates", "recheck"]);
+            assert_eq!(std::env::var("TD_CHECK_FORGE").unwrap(), "1");
+            assert_eq!(std::env::var("TD_CHECK_FULL").unwrap(), "1");
+            assert!(!std::path::Path::new("../main-only").exists());
+            assert_eq!(std::fs::read_to_string("../failed").unwrap(),
+                "cargo test --frozen --manifest-path td-a/Cargo.toml\n");
+            eprintln!("test branch_only ... FAILED");
+            std::fs::create_dir_all(".td-build-cache").unwrap();
+            std::fs::write(".td-build-cache/forge-answers", "advisory answer").unwrap();
+            /* outcome */
+        }
+    "#;
+    let source = match advisory {
+        "build failed" => String::from("fn main() {"),
+        "fail" => source.replace("/* outcome */", "std::process::exit(1);"),
+        _ => source.to_owned(),
+    };
+    fs::write(builder.join("src/main.rs"), source).unwrap();
+    f.git(&["add", "builder"]);
+}
+
+#[test]
+#[ignore = "requires host Git and Linux host sandbox"]
+fn a_solo_second_failure_compares_only_failed_steps() {
+    for advisory in ["pass", "fail", "build failed"] {
+        let (f, base) = start("sha1", "split");
+        let (_guard, mut args) = inputs(&f);
+        submitted_tool(&f, advisory);
+        let tip = docs(&f, true);
+        let plan = prepare(&f, &format!("3:{tip}"), &base, &tip, "0");
+        let first = f.run(&["claim-check", "repo", SUITE]);
+        let line = format!(
+            "{} 2 1 {SUITE} alone\n",
+            first.trim_end().strip_suffix(" 1 0 -").unwrap()
+        );
+        let bundle = f
+            .command(&["candidate-bundle", "repo", &plan.ticket])
+            .output()
+            .unwrap();
+        assert!(bundle.status.success());
+
+        // Use the normal host sandbox and a small stand-in for main's ready.
+        let wrapper = f.scratch.join("main-builder");
+        let src = wrapper.with_extension("rs");
+        fs::write(
+            &src,
+            format!(
+                r#"
+            use std::os::fd::AsFd;
+            use std::os::unix::process::CommandExt;
+            fn main() {{
+                let args: Vec<_> = std::env::args().skip(1).collect();
+                if args[0] == "host-sandbox" {{
+                    panic!("{{}}", std::process::Command::new({:?}).args(args).exec());
+                }}
+                assert_eq!(args[0], "ready");
+                std::fs::write("../main-only", "private").unwrap();
+                let fd = std::io::stdin().as_fd().try_clone_to_owned().unwrap();
+                std::io::copy(&mut std::fs::File::open("/sources/manifest").unwrap(),
+                    &mut std::fs::File::from(fd)).unwrap();
+                std::process::exit(1);
+            }}
+        "#,
+                args[0]
+            ),
+        )
+        .unwrap();
+        assert!(Command::new("rustc")
+            .arg(&src)
+            .arg("-o")
+            .arg(&wrapper)
+            .status()
+            .unwrap()
+            .success());
+        args[0] = wrapper.to_str().unwrap().to_owned();
+        let builder = Id::Sha256(Sha256::digest(&fs::read(&wrapper).unwrap()));
+        let tree = line.split(' ').nth(9).unwrap();
+        let fail =
+            "cargo\tcargo test --frozen --manifest-path td-a/Cargo.toml\tfail\t-\t1\t-\tthis\n";
+        let manifest = format!("td-ready-manifest 1\ntree {tree}\nagainst {base}\nbuilder {builder}\nrecorder {SUITE}\n\
+            cargo\tcargo test --frozen --workspace\tpass\t-\t1\t-\tthis\n\
+            {fail}{fail}preflight\tcargo-test\tfail\t-\t1\t-\tthis\nend 4 0\n");
+        fs::write(Path::new(&args[2]).join("manifest"), &manifest).unwrap();
+        let output = direct(&f, &args, &line, &bundle.stdout);
+        assert!(output.status.success(), "{output:?}");
+        let reply = std::str::from_utf8(&output.stdout).unwrap();
+        let [_, verdict, digest]: [&str; 3] = reply
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        assert_eq!(verdict, "fail");
+        let log = fs::read_to_string(Path::new(&args[5]).join(digest)).unwrap();
+        assert!(log.contains(&manifest), "{log}");
+        assert!(
+            log.contains(&format!("branch td-builder (advisory): {advisory}")),
+            "{log}"
+        );
+        assert!(!log.contains("branch_only"), "{log}");
     }
 }
 

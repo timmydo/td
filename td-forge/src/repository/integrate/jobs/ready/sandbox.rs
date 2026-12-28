@@ -9,6 +9,9 @@ use std::time::{Duration, Instant};
 
 const BUILDER: &str = "/tools/td-builder";
 const REJECTED: u8 = 20;
+const TOOL_CHANGED: u8 = 21;
+const BUILD_FAILED: u8 = 22;
+const UNAVAILABLE: u8 = 23;
 /// The lent passes in a job's directory, until its checkout exists.
 const PASSES: &str = "passes";
 
@@ -62,11 +65,18 @@ fn lend_passes(dir: &Path) -> io::Result<()> {
     fs::rename(lent, place)
 }
 
-fn seed_vendor() -> io::Result<()> {
+fn seed_vendor_at(dest: &str) -> io::Result<bool> {
     if vendor_present(Path::new("/sources"))? {
         // A submitted path must never redirect the copy.
-        fs::create_dir("repo/.td-build-cache")?;
-        copy_seed(["/sources/crate-vendor"], "repo/.td-build-cache")?;
+        fs::create_dir(dest)?;
+        copy_seed(["/sources/crate-vendor"], dest)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn seed_vendor() -> io::Result<()> {
+    if seed_vendor_at("repo/.td-build-cache")? {
         writeln!(io::stderr().lock(), "td-forge: seeded private vendor sets")?;
     }
     let mut buf = [0; 4096];
@@ -179,10 +189,11 @@ pub(super) fn check_until(
     let job = child_path(dir, "job", &mut work)?;
     // A guest has mounted its data disk below it.
     fs::create_dir_all(job)?;
-    fs::rename(
-        child_path(dir, "candidate.bundle", &mut [0; 4096])?,
-        child_path(job, "candidate.bundle", &mut [0; 4096])?,
-    )?;
+    let mut source = [0; 4096];
+    let bundle = child_path(dir, "candidate.bundle", &mut source)?;
+    if !request.compare {
+        fs::rename(bundle, child_path(job, "candidate.bundle", &mut [0; 4096])?)?;
+    }
     if let Some(passes) = config.passes {
         fs::copy(passes, child_path(job, PASSES, &mut [0; 4096])?)?;
     }
@@ -213,6 +224,12 @@ pub(super) fn check_until(
         .stdin(Stdio::from(OwnedFd::from(manifest_writer)))
         .args(["host-sandbox", "--job-cwd"]);
     crate::job_runtime::configure(&mut cmd)?;
+    if request.compare {
+        // Both sandboxes must start with the exact submitted bytes.
+        cmd.arg("--store-item-at")
+            .arg(bundle)
+            .arg("/candidate.bundle");
+    }
     if let Some(cache) = config.cache.filter(|_| request.prior.is_none()) {
         mount_cache(cache, |path, dest| {
             cmd.arg("--store-item-at").arg(path).arg(dest);
@@ -249,7 +266,11 @@ pub(super) fn check_until(
     let mut manifest = td_alloc::filled_vec(admission, record::MANIFEST + 1, 0u8)
         .map_err(|_| refs::Error::Allocation)?;
     let mut child = cmd.spawn()?;
-    drop(cmd);
+    // Close every writer before reading to EOF. A comparison uses the
+    // same read-only inputs but no descriptor into the log or manifest.
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
     let mut hash = Sha256::new();
     let mut failures = failures::Failures::new();
     // The manifest is read beside the log, so a pipe the kernel sized below
@@ -281,9 +302,10 @@ pub(super) fn check_until(
     }
     let (mut length, mut log) = read?;
     manifest.truncate(kept?);
+    let changed = status.code() == Some(i32::from(TOOL_CHANGED));
     let verdict = match status.code() {
         Some(0) => "pass",
-        Some(code) if code == i32::from(REJECTED) => "fail",
+        Some(code) if code == i32::from(REJECTED) || changed => "fail",
         _ => return Err(io::Error::other("ready sandbox or candidate setup failed").into()),
     };
     // Output like the rest: the digest, the length and the live log all
@@ -300,6 +322,25 @@ pub(super) fn check_until(
     if !config.notes.is_empty() {
         add(b"\n")?;
         add(config.notes)?;
+    }
+    if changed && request.compare {
+        let result = compare_tool(
+            admission,
+            dir,
+            &mut cmd,
+            request,
+            &manifest,
+            comparison_time(start.elapsed()),
+            ended,
+        );
+        let result = match result {
+            Ok(status) => status,
+            Err(e @ Failure::CheckEnded(_)) => return Err(e),
+            Err(_) => "unavailable",
+        };
+        add(b"td-forge: branch td-builder (advisory): ")?;
+        add(result.as_bytes())?;
+        add(b"\ntd-forge: main td-builder: fail. Only the owner may waive the failed check.\n")?;
     }
     if verdict == "fail" {
         add(failures.summary(&manifest, &mut [0; failures::SUMMARY]))?;
@@ -426,7 +467,7 @@ fn verify(expr: &str, expected: &str) -> io::Result<()> {
     Ok(())
 }
 
-pub(crate) fn child() -> Result<std::process::ExitCode, Failure> {
+pub(crate) fn child(advisory: bool) -> Result<std::process::ExitCode, Failure> {
     if std::env::var("TD_HOST_SANDBOX").as_deref() != Ok("1")
         || std::env::var("HOME").as_deref() != Ok("/job/home")
         || std::env::current_dir()? != Path::new("/job")
@@ -455,14 +496,28 @@ pub(crate) fn child() -> Result<std::process::ExitCode, Failure> {
     run_git(&["init", "-q", "--template=", object, "-b", "main"])?;
     fs::write("repo/.git/objects/info/alternates", b"/base\n")?;
     run_git(&["update-ref", MAIN, job.against])?;
-    run_git(&["bundle", "verify", "../candidate.bundle"])?;
+    let bundle = if job.compare {
+        "/candidate.bundle"
+    } else {
+        "../candidate.bundle"
+    };
+    run_git(&["bundle", "verify", bundle])?;
     // Fetch may skip the entire pack if a mirror already knows the tip.
-    run_git(&["bundle", "unbundle", "../candidate.bundle"])?;
-    fs::remove_file("candidate.bundle")?;
+    run_git(&["bundle", "unbundle", bundle])?;
+    if !job.compare {
+        fs::remove_file("candidate.bundle")?;
+    }
     run_git(&["merge-base", "--is-ancestor", job.against, job.result])?;
     run_git(&["checkout", "--detach", job.result])?;
     verify("HEAD", job.result)?;
     verify("HEAD^{tree}", job.tree)?;
+    if advisory {
+        if !job.compare {
+            return Err(invalid().into());
+        }
+        seed_vendor()?;
+        return Ok(branch_tool()?);
+    }
     let _cache_reader = if job.prior.is_none() {
         seed_vendor()?;
         lend_passes(Path::new("."))?;
@@ -497,14 +552,275 @@ pub(crate) fn child() -> Result<std::process::ExitCode, Failure> {
     }
     match cmd.status()?.code() {
         Some(0) => Ok(std::process::ExitCode::SUCCESS),
-        Some(1) => Ok(std::process::ExitCode::from(REJECTED)),
+        Some(1) => {
+            if job.prior.is_none() && !job.clean() {
+                let size = job.line.len();
+                match compare_before(Duration::from_secs(30), move || {
+                    report_changes(&comparison_job(&buf, size)?)
+                }) {
+                    Ok(true) => return Ok(std::process::ExitCode::from(TOOL_CHANGED)),
+                    Ok(false) => (),
+                    Err(e) => {
+                        let _ = writeln!(
+                            io::stderr().lock(),
+                            "td-forge: cannot list check tool changes: {e}"
+                        );
+                    }
+                }
+            }
+            Ok(std::process::ExitCode::from(REJECTED))
+        }
         _ => Err(io::Error::other("ready execution failed").into()),
+    }
+}
+
+fn comparison_job(buf: &[u8], size: usize) -> io::Result<Request<'_>> {
+    let line = std::str::from_utf8(buf.get(..size).ok_or_else(invalid)?).map_err(|_| invalid())?;
+    Request::parse(line).map_err(|_| invalid())
+}
+
+// Bound Git separately so a late failure still names changed inputs.
+fn compare_before<T: Send + 'static>(
+    left: Duration,
+    run: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> io::Result<T> {
+    let timed_out = || {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            "listing check tool changes timed out",
+        )
+    };
+    if left.is_zero() {
+        return Err(timed_out());
+    }
+    let (send, receive) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new().spawn(move || {
+        let _ = send.send(run());
+    })?;
+    match receive.recv_timeout(left) {
+        Ok(result) => result,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(timed_out()),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(invalid()),
+    }
+}
+
+fn report_changes(job: &Request<'_>) -> io::Result<bool> {
+    let changed = |mode: &str| {
+        git(&[
+            "diff",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            mode,
+            job.against,
+            job.result,
+            "--",
+        ])
+        .args(crate::builder_inputs::roots())
+        .arg(".cargo/config.toml")
+        .status()
+    };
+    match changed("--quiet")?.code() {
+        Some(0) => return Ok(false),
+        Some(1) => (),
+        _ => return Err(invalid()),
+    }
+    writeln!(
+        io::stderr().lock(),
+        "td-forge: main td-builder failed; this branch changes the check tool in:"
+    )?;
+    if !changed("--name-only")?.success() {
+        return Err(invalid());
+    }
+    Ok(true)
+}
+
+/// An advisory run occupies a full check slot. Reserve half an hour of
+/// the VM limit for boot, preparation, reclamation and reporting.
+fn comparison_time(elapsed: Duration) -> Duration {
+    kvm::limit(false)
+        .saturating_sub(Duration::from_secs(30 * 60))
+        .saturating_sub(elapsed)
+        .min(Duration::from_secs(20 * 60))
+}
+
+/// Only Cargo steps are eligible for a single branch's second run.
+/// A different failure, or a manifest with gaps, cannot be compared.
+fn write_failed(
+    admission: &impl Reservations,
+    manifest: &[u8],
+    mut out: impl Write,
+) -> Result<bool, Failure> {
+    if manifest::omitted(manifest) != 0 {
+        return Ok(false);
+    }
+    let failed = manifest::failed(admission, manifest)?;
+    if failed.is_empty() || failed.iter().any(|step| step.kind != "cargo") {
+        return Ok(false);
+    }
+    for step in failed {
+        writeln!(out, "{}", step.name)?;
+    }
+    Ok(true)
+}
+
+/// A second invocation of host-sandbox with no writable path in common
+/// with the main run. Only the status comes back.
+fn compare_tool(
+    admission: &impl Reservations,
+    dir: &Path,
+    cmd: &mut Command,
+    request: &Request<'_>,
+    manifest: &[u8],
+    left: Duration,
+    ended: &mut dyn FnMut() -> bool,
+) -> Result<&'static str, Failure> {
+    if left.is_zero() {
+        return Ok("no time left");
+    }
+    let started = Instant::now();
+    let work = td_fs::TempDir::new_in(dir, "advisory")?;
+    let file = |name| File::create_new(child_path(work.path(), name, &mut [0; 4096])?);
+    if !write_failed(admission, manifest, file("failed")?)? {
+        return Ok("unavailable (no complete list of failed Cargo steps)");
+    }
+    file("claim")?.write_all(request.line.as_bytes())?;
+    let Some(left) = left.checked_sub(started.elapsed()) else {
+        return Ok("no time left");
+    };
+    let mut child = cmd.current_dir(work.path()).arg("--advisory").spawn()?;
+    let result = wait_comparison(&mut child, left, ended);
+    work.cleanup()?;
+    result?.ok_or(Failure::CheckEnded(request.id))
+}
+
+fn wait_comparison(
+    child: &mut std::process::Child,
+    left: Duration,
+    ended: &mut dyn FnMut() -> bool,
+) -> io::Result<Option<&'static str>> {
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                return Ok(Some(match status.code() {
+                    Some(0) => "pass",
+                    Some(code) if code == i32::from(REJECTED) => "fail",
+                    Some(code) if code == i32::from(BUILD_FAILED) => "build failed",
+                    Some(code) if code == i32::from(UNAVAILABLE) => "unavailable",
+                    _ => "abnormal exit",
+                }))
+            }
+            Ok(None) if started.elapsed() < left && !ended() => {
+                std::thread::sleep(LOOK.min(left.saturating_sub(started.elapsed())));
+            }
+            other => {
+                // host-sandbox's PID namespace dies with its supervisor.
+                let _ = child.kill();
+                child.wait()?;
+                other?;
+                return Ok((started.elapsed() >= left).then_some("timed out"));
+            }
+        }
+    }
+}
+
+/// This helper is inside the same offline confinement as ready, with
+/// its own checkout and home. It never invokes an unrestricted ready.
+fn branch_tool() -> io::Result<std::process::ExitCode> {
+    let command = |bin| {
+        let mut cmd = Command::new(bin);
+        cmd.current_dir("repo")
+            .env("RUSTC", "/toolchain/bin/rustc")
+            .stdin(Stdio::null());
+        cmd
+    };
+    let built = command("/toolchain/bin/cargo")
+        .args([
+            "build",
+            "--quiet",
+            "--release",
+            "--frozen",
+            "--manifest-path",
+            "builder/Cargo.toml",
+            "--package",
+            "td-builder",
+            "--target-dir",
+            "target",
+        ])
+        .status()?;
+    match built.code() {
+        Some(0) => (),
+        Some(_) => return Ok(std::process::ExitCode::from(BUILD_FAILED)),
+        None => return Err(invalid()),
+    }
+    let status = command("/job/repo/target/release/td-builder")
+        .args(["gate-crates", "recheck"])
+        .env("TD_CHECK_FORGE", "1")
+        .env("TD_CHECK_FULL", "1")
+        .status()?;
+    match status.code() {
+        Some(0) => Ok(std::process::ExitCode::SUCCESS),
+        Some(1) => Ok(std::process::ExitCode::from(REJECTED)),
+        Some(2) => Ok(std::process::ExitCode::from(UNAVAILABLE)),
+        _ => Err(invalid()),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_advisory_check_leaves_time_for_the_report() {
+        assert_eq!(
+            comparison_time(Duration::ZERO),
+            Duration::from_secs(20 * 60)
+        );
+        assert_eq!(
+            comparison_time(Duration::from_secs(3 * 3600 + 25 * 60)),
+            Duration::from_secs(300)
+        );
+        assert_eq!(comparison_time(kvm::limit(false)), Duration::ZERO);
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        let result = compare_before(Duration::from_millis(20), move || {
+            let _ = receive.recv_timeout(Duration::from_secs(2));
+            Ok(())
+        });
+        let _ = send.send(());
+        assert!(matches!(result,Err(e) if e.kind()==io::ErrorKind::TimedOut));
+    }
+
+    #[test]
+    fn only_complete_cargo_failures_are_compared() {
+        let list = |manifest: &str| {
+            let mut out = Vec::new();
+            let admission = td_alloc::Alloc::UNLIMITED;
+            let selected = write_failed(&admission, manifest.as_bytes(), &mut out);
+            selected.ok().filter(|yes| *yes).map(|_| out)
+        };
+        let step = "cargo\tcargo test a\tfail\t-\t3\t-\tthis\n";
+        assert_eq!(
+            list(&format!("{step}{step}end 2 0\n")),
+            Some(b"cargo test a\n".to_vec())
+        );
+        assert_eq!(list(""), None);
+        assert_eq!(list(&format!("{step}end 1 1\n")), None);
+        assert_eq!(list("preflight\tcargo-test\tfail\t-\t1\t-\tthis\n"), None);
+        assert_eq!(
+            list(&format!("{step}gate\tcheck\tfail\t-\t1\t-\tthis\n")),
+            None
+        );
+    }
+
+    #[test]
+    fn a_silent_comparison_is_reaped_at_its_deadline() -> io::Result<()> {
+        let mut child = Command::new("sleep").arg("60").spawn()?;
+        let end = wait_comparison(&mut child, Duration::from_millis(10), &mut || false);
+        assert!(matches!(end, Ok(Some("timed out"))));
+        assert!(child.try_wait()?.is_some_and(|s| !s.success()));
+        Ok(())
+    }
 
     #[test]
     fn validate_optional_vendor_snapshot() -> io::Result<()> {

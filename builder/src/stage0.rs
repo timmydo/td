@@ -1548,30 +1548,8 @@ fn ensure_recipe_eval_sentinel(base: &Path, bin: &str) -> Result<(), String> {
     crate::write_atomic(&sentinel, format!("{bin}\n").as_bytes())
 }
 
-/// The placed builder's compile inputs, including every file it embeds
-/// from outside its crates, such as the Debian root's lock: a re-pin must
-/// not leave the placed builder assembling the old root.
-const BUILDER_FP_ROOTS: &[&str] = &[
-    "builder/src",
-    "builder/build.rs",
-    "builder/Cargo.toml",
-    "td-review/src/reviewer.rs",
-    "td-encoding/src/invisible.rs",
-    "td-calendar/src/gregorian.rs",
-    "engine/src",
-    "td-inflate/src/gzip.rs",
-    "td-alloc/src/lib.rs",
-    "engine/Cargo.toml",
-    "Cargo.toml",
-    "Cargo.lock",
-    "seed/seed-digests.txt",
-    "seed/local-source-roster.txt",
-    "recipes/src/debian-root.lock",
-];
-
 fn builder_fp_roots(root: &Path) -> Vec<String> {
-    BUILDER_FP_ROOTS
-        .iter()
+    td_engine::builder_inputs::roots()
         .map(|p| root.join(p).to_string_lossy().into_owned())
         .collect()
 }
@@ -2744,7 +2722,7 @@ mod tests {
     /// A tree holding one file under each builder fingerprint root.
     pub(super) fn builder_fp_fixture(tag: &str) -> crate::test_temp::TempDir {
         let d = scratch(tag);
-        for rel in BUILDER_FP_ROOTS {
+        for rel in td_engine::builder_inputs::roots() {
             let file = if rel.ends_with("/src") {
                 d.join(rel).join("lib.rs")
             } else {
@@ -2816,7 +2794,7 @@ mod tests {
     /// (`include_str!`, `include_bytes!`, `include!` or `#[path]`, in any
     /// delimiter and however wrapped) lies under a fingerprint root; a
     /// composed embed there fails closed, since its input cannot be named.
-    /// A new production embed must join BUILDER_FP_ROOTS, and
+    /// A new production embed must join the builder inputs, and
     /// `engine_set::INCLUDED` if an engine source has it: the build script
     /// walks only the two source trees. A file mounted from outside them is
     /// held to the same, and may declare no module in a file of its own,
@@ -2874,9 +2852,8 @@ mod tests {
                         if !host_only && !walked.iter().any(|dir| rel.starts_with(dir)) {
                             included.insert(rel.clone());
                         }
-                        let covered = BUILDER_FP_ROOTS
-                            .iter()
-                            .any(|root| rel == *root || rel.starts_with(&format!("{root}/")));
+                        let covered = td_engine::builder_inputs::roots()
+                            .any(|root| rel == root || rel.starts_with(&format!("{root}/")));
                         if !covered {
                             missing.push(format!("{}: {rel}", file.display()));
                         }

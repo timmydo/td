@@ -3844,6 +3844,59 @@ fn native_compositor(
     )
 }
 
+/// Names from the report may select a command we derived, never supply it.
+fn recheck_selection(
+    admission: &allocation::Alloc,
+    names: &str,
+    commands: &mut Vec<CargoLeg>,
+) -> bool {
+    let mut wanted = Vec::new();
+    for name in names.lines() {
+        if name.is_empty() || allocation::push_in(admission, &mut wanted, name).is_err() {
+            return false;
+        }
+    }
+    wanted.sort_unstable();
+    wanted.dedup();
+    let canon = canonical_preflight();
+    commands.retain(|leg| wanted.binary_search(&canon(&leg.line).as_str()).is_ok());
+    !commands.is_empty() && commands.len() == wanted.len()
+}
+
+/// A branch tool's advisory run in a separate job sandbox. No option of
+/// ready or of a normal preflight can narrow its commands this way.
+fn recheck(admission: &allocation::Alloc, root: &Path) -> ExitCode {
+    let unavailable = ExitCode::from(2);
+    let mut bytes = Vec::new();
+    if !crate::forge_manifest::active()
+        || std::env::var_os("TD_CHECK_FULL").is_none()
+        || crate::forge_manifest::read_run_file(admission, Path::new(".."), "failed", &mut bytes)
+            .is_err()
+    {
+        return unavailable;
+    }
+    let Ok(names) = std::str::from_utf8(&bytes) else {
+        return unavailable;
+    };
+    let Ok(mut commands) = cargo_test_cmds_all(admission, root) else {
+        return unavailable;
+    };
+    if !recheck_selection(admission, names, &mut commands) {
+        return unavailable;
+    }
+    if crate::forge_manifest::reset(root).is_err() {
+        return unavailable;
+    }
+    if commands.iter().any(CargoLeg::crypto) && crate::check_loop::host_crypto_crates(root).is_err()
+    {
+        return unavailable;
+    }
+    match run_cargo_groups(admission, root, &commands, Default::default()) {
+        0 => ExitCode::SUCCESS,
+        _ => ExitCode::FAILURE,
+    }
+}
+
 /// `gate-crates locks|cargo-cmds|names` — the gate roster, derived.
 ///
 pub(crate) fn gate_crates_cli(
@@ -3857,6 +3910,7 @@ pub(crate) fn gate_crates_cli(
     };
     let root = resolve_root();
     match args {
+        [op] if op == "recheck" => recheck(admission, &root),
         [op] if op == "net-test" => match run_net_test(admission, &root) {
             Ok(code) => code,
             Err(e) => fail(&e),
@@ -8616,6 +8670,31 @@ mod tests {
                 line: line.clone(),
             })
             .collect()
+    }
+
+    #[test]
+    fn a_recheck_runs_only_commands_the_roster_still_names() {
+        let first = "cargo test --frozen --manifest-path td-a/Cargo.toml";
+        let second = "cargo test --frozen --manifest-path td-b/Cargo.toml";
+        let check = |names: &str| {
+            let mut legs =
+                fixture_legs(&[first.into(), second.into(), "cargo test --workspace".into()]);
+            recheck_selection(&allocation::Alloc::UNLIMITED, names, &mut legs).then(|| lines(legs))
+        };
+        assert_eq!(check(second), Some(vec![second.into()]));
+        assert_eq!(
+            check(&format!("{second}\n{first}\n")),
+            Some(vec![first.into(), second.into()])
+        );
+        for names in [
+            "",
+            "\n",
+            "cargo test",
+            "cargo test && echo bad",
+            "cargo test --workspace\nother",
+        ] {
+            assert!(check(names).is_none(), "{names}");
+        }
     }
 
     fn render_cargo_test(cmds: &[CargoLeg]) -> String {

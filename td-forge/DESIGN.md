@@ -1755,8 +1755,11 @@ person's retry, by `retry-check` or run by hand, takes its place, runs
 everything and compares nothing. No page calls it a second run.
 
 The steps that failed must run again and pass. A worker that greets with
-`td-forge check 9` is told of the first run: FULL_ATTEMPT and
-FULL_EVIDENCE of its full job name the failed attempt and its report. If its
+`td-forge check 9` or `td-forge check 10` is told of the first run.
+FULL_ATTEMPT and FULL_EVIDENCE of its full job name the failed attempt
+and its report. For version 10 only, the forge appends ` alone` after the
+evidence on the second run of a single branch. Without that marker the
+worker never [compares tools](#the-check-tool). If its
 REPORTS holds that report, it ran the first run, so its list of passes has
 none for what failed, and it lends the list ("Reused passes"). Any other
 worker lends nothing, so everything runs. The forge reads both reports and
@@ -1847,6 +1850,33 @@ main that did is used, so a branch that repairs main can still be
 checked. With none, or on any other fault, the runner fails without a
 verdict. A line near the end of the check's output names the commit the tool was built from, and says when it is an
 older one and why.
+
+On a failed full check of a submission, the inner helper gets up to 30
+seconds to list changed inputs to td-builder. The log names those
+files even when the check gets no second run, as for a rule that
+refuses a new pin. An advisory comparison costs a full check slot and
+therefore runs only if those files changed and the [second
+run](#a-second-run) of a single branch has failed too. The forge marks
+that job alone. A group, a manual retry, a record check, a clean check
+of main and a pass get no comparison.
+
+The adapter has already collected the verdict, manifest and log when
+it starts the comparison in a fresh sandbox. The two sandboxes take
+the same bundle read-only. Each has its own checkout and home. Only the
+first gets lent passes and supplies answers to reuse. The second builds
+the candidate's td-builder locked and offline and asks it to repeat
+only the failed Cargo commands in the second run's manifest
+([`CHECKS.md`, "Forge mode"](../CHECKS.md#forge-mode)). Only Cargo test
+failures can earn a single branch a second run. If that run failed in
+some other way, or lacks a whole account of the failures, the comparison
+is unavailable. Suppress its output and report its status alone.
+
+Allow up to 20 minutes for checkout, build and execution together, leaving
+the last half hour of the four-hour job budget for boot, setup, cleanup
+and reporting. End the comparison sandbox on timeout and reclaim its
+checkout before writing the reply. Main's failure stands whatever the
+comparison says. Landing despite it needs the owner's explicit
+[check override](#check-override).
 
 The runner checks the claim grammar, suite, prior proof and exact v3
 bundle header. It invokes the trusted builder's Linux `host-sandbox
@@ -2752,8 +2782,9 @@ available. Never retry an outstanding assignment implicitly. A lost
 receipt or a missing base can leave a running attempt. Require
 operator inspection before restarting a failed worker.
 
-Send `td-forge check 9` and LF with the raw suite digest. Upgrade
-the server first: one from before refuses that greeting. It also accepts
+Send `td-forge check 10` and LF with the raw suite digest. Upgrade
+the server first, since older ones refuse that greeting. It also accepts
+`td-forge check 9` from a worker without the `alone` marker,
 `td-forge check 4` from a worker that knows no [second
 run](#a-second-run), and the report-only version 3 greeting. Keep the
 live protocol's challenge and assignment frames. Between claim
@@ -3059,7 +3090,7 @@ or nothing for an unknown or standalone job.
 A full check takes a builder's slot for an hour or more. So that a check of
 seconds never waits for it, a ready worker offers one slot more where its
 machine has the memory ("Guest size"). It sends `td-forge check 8` and LF
-instead of `td-forge check 9`; all that follows is the same. It is given
+instead of `td-forge check 10`. The rest is the same. It is given
 only:
 
 - result checks;

@@ -55,6 +55,7 @@ pub mod application_spec;
 pub mod boot_info;
 pub mod boot_info_source;
 pub mod build_step;
+pub mod builder_inputs;
 pub mod bzip2;
 pub mod cpio;
 pub mod crc32;

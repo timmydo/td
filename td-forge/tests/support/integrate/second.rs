@@ -190,6 +190,25 @@ fn a_group_that_fails_once_lands_after_its_second_run() {
 
 #[test]
 #[ignore = "requires host Git"]
+fn only_a_second_run_of_one_branch_can_compare_check_tools() {
+    for (topics, greeting, compare) in [
+        (&[A][..], 10, true),
+        (&[A, B][..], 10, false),
+        (&[A][..], NEW, false),
+    ] {
+        let line = line(topics);
+        let first = Job::take(&line.f, greeting);
+        assert!(!first.line.trim_end().ends_with(" alone"));
+        assert!(first.say(&[(TESTS_Z, "fail")], LOG).contains(" fail "));
+        let again = Job::take(&line.f, greeting);
+        assert_eq!(again.first()[0], "1");
+        assert_eq!(again.line.trim_end().ends_with(" alone"), compare);
+        assert!(again.say(&[(TESTS_Z, "fail")], LOG).contains(" fail "));
+    }
+}
+
+#[test]
+#[ignore = "requires host Git"]
 fn a_second_failure_is_the_group_s() {
     let line = line(&[A, B]);
     let red = [(TESTS_Z, "fail")];

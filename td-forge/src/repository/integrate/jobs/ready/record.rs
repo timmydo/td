@@ -40,6 +40,8 @@ pub(in crate::repository::integrate) struct Request<'a> {
     pub prior: Option<(u64, [u8; 32])>,
     /// The report of the run that failed, if this is the second one.
     pub first: Option<[u8; 32]>,
+    /// The forge explicitly identified a second run of a single PR.
+    pub compare: bool,
     pub format: Format,
 }
 
@@ -90,6 +92,11 @@ impl<'a> Request<'a> {
             ("record", Some(_)) if scope == "split" && key == ticket => (known, None),
             _ => return Err(invalid().into()),
         };
+        let compare = match fields.next() {
+            None => false,
+            Some("alone") if first.is_some() && topic != MAIN => true,
+            _ => return Err(invalid().into()),
+        };
         if fields.next().is_some()
             || !(submittable(topic) || topic == MAIN)
             || result == against
@@ -115,6 +122,7 @@ impl<'a> Request<'a> {
             attempt,
             prior,
             first,
+            compare,
             format,
         })
     }
@@ -376,6 +384,17 @@ mod tests {
             first(&claim("record", &format!("2 1 {sha}"))),
             Some((None, Some((1, [0xaa; 32]))))
         );
+        let marked = claim("full", &format!("3 1 {sha} alone"));
+        assert_eq!(first(&marked), Some((run, None)));
+        for bad in [
+            claim("full", "2 0 - alone"),
+            claim("record", &format!("2 1 {sha} alone")),
+            marked.replace("refs/heads/work/example", MAIN),
+            marked.replace("alone", "other"),
+            format!("{marked} alone"),
+        ] {
+            assert_eq!(first(&bad), None, "{bad}");
+        }
         // Not itself, a later one or half a name.
         for end in [&format!("2 2 {sha}"), &format!("2 0 {sha}"), "2 1 -"] {
             assert_eq!(first(&claim("full", end)), None, "{end}");

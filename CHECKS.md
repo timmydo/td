@@ -852,6 +852,17 @@ report one, and the slowest checks. The forge worker logs one
 also counts the commands that report no compile time. The report page
 shows them under "Where the time went".
 
+The forge may give a second sandbox the failed Cargo commands of a
+[second run](td-forge/DESIGN.md#a-second-run) on one branch that changes
+[the check tool](td-forge/DESIGN.md#the-check-tool). The candidate's own
+`td-builder gate-crates recheck` reads their canonical names, one per line
+in `../failed` beside the checkout, with both `TD_CHECK_FORGE=1` and
+`TD_CHECK_FULL=1`. It selects those commands from its own roster and
+runs them without reuse. No line supplies a command to execute. If the
+list is empty or a name is absent from the roster the comparison is
+unavailable. The result is advisory and this selection is never used by
+`ready`.
+
 ## Reused passes
 
 A forge worker keeps the passes of its earlier checks and lends them to the

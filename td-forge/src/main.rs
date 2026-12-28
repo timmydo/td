@@ -12,6 +12,8 @@ use td_git::{request_length, Fetch, Final, Format, Reply, Tip, MAX_PAYLOAD};
 use td_primitives::sha::{sha1, Digest, Sha256};
 
 mod appliance;
+#[path = "../../engine/src/builder_inputs.rs"]
+mod builder_inputs;
 mod html;
 mod job_runtime;
 mod keys;
@@ -805,10 +807,12 @@ fn main() -> ExitCode {
     {
         repository::integrate::ready::guest()
     } else if first.as_deref() == Some(std::ffi::OsStr::new("ready-child")) {
-        if argv.next().is_none() {
-            repository::integrate::ready::child()
-        } else {
-            Err(Failure::Usage)
+        match argv.next().as_deref() {
+            None => repository::integrate::ready::child(false),
+            Some(flag) if flag == "--advisory" && argv.next().is_none() => {
+                repository::integrate::ready::child(true)
+            }
+            _ => Err(Failure::Usage),
         }
     } else if first.as_deref() == Some(std::ffi::OsStr::new("reviewer-child")) {
         repository::integrate::reviewer::child(argv)
