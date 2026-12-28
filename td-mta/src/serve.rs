@@ -181,7 +181,7 @@ pub(super) fn run(options: Options) -> Result<(), Failure> {
         }
     };
     thread::scope(|scope| {
-        let signs = scope.spawn(|| process.sign(options.role.of(), options.name, &state, &over));
+        let signs = scope.spawn(|| process.sign(options.role.of(), &state, &over));
         let work = scope.spawn(work);
         let mut looked = Instant::now();
         while !work.is_finished() {

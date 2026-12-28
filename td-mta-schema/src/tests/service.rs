@@ -2341,20 +2341,14 @@ fn receive_s_notice_keeps_the_headroom() {
 #[test]
 fn a_service_says_what_it_does() {
     with_world(32, |m, _, e, clock| {
-        let say = |m: &mut Mta<'_>, e: &mut Eng<'_>, role, name, state| {
-            m.txn(e, role, &[("service_seen", vec![s(name), s(state)])])
+        let say = |m: &mut Mta<'_>, e: &mut Eng<'_>, role, state| {
+            ok(m.txn(e, role, &[("service_seen", vec![s(state)])]))
         };
-        for (role, name) in [
-            (FRONTEND, "web"),
-            ("receive", "receive"),
-            (RELAY, "relay"),
-            (ACME, "acme"),
-            (OWNER, "upkeep"),
-        ] {
-            ok(say(m, e, role, name, "starting"));
+        for role in [FRONTEND, "receive", RELAY, ACME, OWNER] {
+            say(m, e, role, "starting");
         }
         set_clock(m, clock, NOW + 60_000);
-        ok(say(m, e, RELAY, "relay", "ready"));
+        say(m, e, RELAY, "ready");
         let row = |name, state, at| vec![txt(name), txt(state), V::T(at)];
         let seen = [
             row("acme", "starting", NOW),
@@ -2363,10 +2357,7 @@ fn a_service_says_what_it_does() {
             row("upkeep", "starting", NOW),
             row("web", "starting", NOW),
         ];
-        assert_eq!(m.query(e, OWNER, "services", &[]), seen);
-        // Nothing but the five has a place here.
-        let other = say(m, e, RELAY, "other", "ready");
-        assert!(!matches!(other, End::Committed(_)), "{other:?}");
+        // Each has its own row, and there is no way to name another.
         assert_eq!(m.query(e, OWNER, "services", &[]), seen);
     });
 }

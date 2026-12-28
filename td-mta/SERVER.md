@@ -433,10 +433,11 @@ anything. The machine that pulls the backups runs it on a schedule and raises
 the alert. The server sends no mail about itself: a mail server that is down
 cannot report that it is.
 Each service writes its state into the store once a minute and whenever it
-changes: `ready`, `ending`, or what it waits for, as in the line it prints.
+changes: `starting`, `ready`, or what it waits for, as in the line it prints.
+Its role in the store gives it its name there, so none can speak for another.
 `status` calls one `silent` that has written nothing for five minutes. It also
 connects to ports 25 and 443 itself, and calls the service there `unreachable`
-if it does not answer although it says that it is ready.
+if it does not greet or answer TLS although it says that it is ready.
 
 | `attention` | What to do |
 | --- | --- |

@@ -4193,8 +4193,7 @@ command attempts_retire(account bytes(16), next u64,
 }
 
 -- On capacity from submission_retire, commit a sweep separately.
--- Relay callers start each such Txn with relay_hold. Another worker
--- can retire the submission between sweeps, so absence is stale.
+-- Another worker can retire the submission between sweeps, so absence is stale.
 -- Says whether more expired rows remain.
 -- Repeat while any do, then retry retirement. If excess rows are
 -- still live, defer until they age out. Isolate the refused call by
@@ -4742,9 +4741,7 @@ command materials_prune() for owner {
 
 -- ---- the application log (postgres_logs) -------------------------------------
 --
--- Every service login but acme may write the log, and the owner reads it, so
--- Writer::save's renewal event, which PostgreSQL's acme login could not
--- write either, is not granted here.
+-- Every service writes the log, and the owner reads it.
 --
 -- append() is one Txn: log_sweep, then log_record for each event in
 -- order. PostgreSQL's pause at 96 MiB of relation (pg_total_relation_size,
@@ -4864,10 +4861,15 @@ command log_record(id u64, slot u16, profile text(64), event text(1024))
 -- ---- the services' signs of life ---------------------------------------------
 
 -- What a service says of itself, at least once a minute while it can reach
--- the store.
-command service_seen(name text(16), state text(32))
+-- the store. Its role gives it its name, so none speaks for another.
+command service_seen(state text(32))
         for frontend, receive, relay, acme, owner {
-    insert services (name, state, seen_at) values ($name, $state, now())
+    insert services (name, state, seen_at)
+        values (case when caller() = 'frontend' then 'web'
+                when caller() = 'receive' then 'receive'
+                when caller() = 'relay' then 'relay'
+                when caller() = 'acme' then 'acme'
+                else 'upkeep' end, $state, now())
         on conflict update set state = $state, seen_at = now();
 }
 

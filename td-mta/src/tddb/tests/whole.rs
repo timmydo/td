@@ -702,7 +702,7 @@ fn attention(place: &Place, acme: Option<Store<'_>>) -> Vec<String> {
     // The authority of this test is no service, so its sign is given here.
     if let Some(store) = acme {
         let end = Instant::now() + Duration::from_secs(10);
-        store.sign(Role::Acme, "acme", "ready", end).unwrap();
+        store.sign(Role::Acme, "ready", end).unwrap();
     }
     let (well, line) = place.told("status", b"");
     let found = line["attention"].as_array().unwrap();

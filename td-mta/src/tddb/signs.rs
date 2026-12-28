@@ -21,12 +21,12 @@ pub struct Sign {
 }
 
 impl Store<'_> {
-    /// Say of the service called `name` that it is in `state` now.
-    pub fn sign(&self, role: Role, name: &str, state: &str, end: Instant) -> Result<(), Error> {
+    /// Say of the service with this role that it is in `state` now.
+    pub fn sign(&self, role: Role, state: &str, end: Instant) -> Result<(), Error> {
         let mut entropy = SystemEntropy::try_new()?;
         let mut db = self.connect(role, end, &mut entropy)?;
         let statement = db.statement("service_seen").ok_or(Error::Corrupt)?;
-        let args = &[name, state].map(|text| Arg::Value(Value::Text(text)));
+        let args = &[Arg::Value(Value::Text(state))];
         db.publish(&[CallIn { statement, args }], until(end), |_, _| ())
             .map_err(refusal)
     }

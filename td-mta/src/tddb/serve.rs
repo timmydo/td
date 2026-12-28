@@ -146,10 +146,10 @@ impl Drop for Last<'_> {
 }
 
 impl Process<'_> {
-    /// Keep in the store which of its states the service called `name` is
+    /// Keep in the store which of its states the service with this role is
     /// in, until it is over. The operator's `status` misses one that does
     /// not.
-    pub fn sign(&self, role: Role, name: &str, state: &Mutex<&'static str>, over: &AtomicBool) {
+    pub fn sign(&self, role: Role, state: &Mutex<&'static str>, over: &AtomicBool) {
         let mut signed = "";
         let mut next = Instant::now();
         while !over.load(Ordering::Acquire) {
@@ -157,7 +157,7 @@ impl Process<'_> {
             // A clock that is wrong writes nothing into the store.
             if (state != signed || Instant::now() >= next) && network_time::usable(self.time) {
                 let end = Instant::now() + VISIT;
-                let done = self.store.sign(role, name, state, end).is_ok();
+                let done = self.store.sign(role, state, end).is_ok();
                 signed = if done { state } else { "" };
                 next = Instant::now() + SIGN;
                 if !done {
