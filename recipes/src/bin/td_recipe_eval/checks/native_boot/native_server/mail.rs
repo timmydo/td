@@ -1,7 +1,8 @@
 //! `native-boot-mail`: the mail server's image keeps its store on a second
 //! disk (td-mta/SERVER.md, "The image"). A blank one is formatted, an account
 //! is made over SSH, and a key pulls backups and can do nothing else. The
-//! store is there after an orderly reboot and after a power cut. Without the
+//! store is there after an orderly reboot, and after a power cut in a network
+//! without the time, for which it waits ten minutes. Without the
 //! disk, or with one that is damaged, the machine answers over SSH, takes no
 //! mail and makes no new store; the disk put right serves again.
 use super::{
@@ -44,15 +45,28 @@ until_true() {
         /bin/td-util sleep 10
     done
 }
-answers() { ask operator account-list; case "$reply" in *'"status":"ok"'*) ;; *) return 1 ;; esac; }
-# A machine whose time service hears nothing takes its own clock after ten minutes.
-created() {
-    ask operator 'account-create ada@mail.example.test Ada Example'
-    case "$reply" in
-        *'"status":"ok"'*) ;;
-        *'"error":"clock"'*) return 1 ;;
-        *) fail 'the account was not created' ;;
-    esac
+# Without a time server the store starts ten minutes after the machine, and
+# until then status says why.
+answers() {
+    ask operator account-list
+    case "$reply" in *'"status":"ok"'*) return 0 ;; esac
+    if [ "$mail_time" = no ] && [ -z "${waited:-}" ]; then
+        has '"error":"clock"'
+        ask operator status
+        has '"machine-clock"'
+        waited=yes
+    fi
+    return 1
+}
+clock() {
+    ask operator status
+    has_not '"machine-clock"'
+    if [ "$mail_time" = no ]; then
+        [ -n "${waited:-}" ] || fail 'the store did not wait for the time'
+        has '"no-network-time"'
+    else
+        has '"network_time":true'
+    fi
 }
 logged() {
     client -i /root/metadata "$account@192.0.2.2" "/bin/grep -q '$2' /var/log/svc/mta-$1.log" </dev/null
@@ -61,6 +75,7 @@ gave_up() { units; case "$reply" in *'mta-disk failed '*) ;; *) return 1 ;; esac
 kept() {
     until_true answers
     has ada@mail.example.test
+    clock
     ask backup status
     has '"command":"status","status":"ok"'
     mail backup backup > /run/backup </dev/null
@@ -73,7 +88,8 @@ case "$mail_action" in
     setup)
         until_true answers
         has_not @
-        until_true created
+        ask operator 'account-create ada@mail.example.test Ada Example'
+        has '"status":"ok"'
         tell 'the account is made'
         reply=$(mail operator backup-key-set < /root/mail-backup.pub)
         has '"status":"ok"'
@@ -102,10 +118,13 @@ case "$mail_action" in
     refused)
         until_true gave_up
         tell "$reply"
-        for command in account-list backup status; do
+        for command in account-list backup; do
             ask operator "$command"
             has '"status":"error"'
         done
+        # Not all is well: the clock is not known yet, or the store is missing.
+        ask operator status
+        has_not '"attention":[]'
         if mail operator backup-key-set < /root/mail-backup.pub; then fail 'took a key without the disk'; fi
         for port in 25 80 443; do
             if /bin/td-netd reach 192.0.2.2 "$port"; then fail "port $port is open"; fi
@@ -121,21 +140,30 @@ pub(super) enum Mail {
     /// Everything on a blank disk, and then it reboots the server.
     Setup,
     Kept,
+    /// The same where nothing answers for the time.
+    KeptAlone,
     Refused,
 }
 impl Mail {
     pub(super) fn arguments(self) -> &'static str {
         match self {
-            Self::Setup => "console=ttyS0 panic=1 rdinit=/peer-init mail_action=setup",
-            Self::Kept => "console=ttyS0 panic=1 rdinit=/peer-init mail_action=kept",
-            Self::Refused => "console=ttyS0 panic=1 rdinit=/peer-init mail_action=refused",
+            Self::Setup => {
+                "console=ttyS0 panic=1 rdinit=/peer-init mail_action=setup mail_time=yes"
+            }
+            Self::Kept => "console=ttyS0 panic=1 rdinit=/peer-init mail_action=kept mail_time=yes",
+            Self::KeptAlone => {
+                "console=ttyS0 panic=1 rdinit=/peer-init mail_action=kept mail_time=no"
+            }
+            Self::Refused => {
+                "console=ttyS0 panic=1 rdinit=/peer-init mail_action=refused mail_time=yes"
+            }
         }
     }
 
     pub(super) fn marker(self) -> &'static str {
         match self {
             Self::Setup => "TD-MAIL-SET-UP",
-            Self::Kept => "TD-MAIL-KEPT",
+            Self::Kept | Self::KeptAlone => "TD-MAIL-KEPT",
             Self::Refused => "TD-MAIL-REFUSED",
         }
     }
@@ -247,7 +275,11 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
         Ok(())
     };
     same("after an orderly reboot", Mail::Kept, Some(&disk))?;
-    same("after a power cut", Mail::Kept, Some(&disk))?;
+    same(
+        "after a power cut, without the time",
+        Mail::KeptAlone,
+        Some(&disk),
+    )?;
     same("without the data disk", Mail::Refused, None)?;
     let damage = |held: &mut [[u8; 8]]| {
         swap(&disk, held).map_err(|e| error(admission, "damage the data disk", e))

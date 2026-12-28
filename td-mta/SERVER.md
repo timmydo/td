@@ -171,8 +171,15 @@ stays, and until that time has come nothing that failed is tried again. So no
 service and no command writes under a clock that is more than five minutes
 ahead of the network's time, or that the time service finds more than a day
 off, which only a person can correct. That stays so when the network is silent
-afterwards. After a start they wait for the time service, for ten minutes at
-most: if it hears nothing at all, the machine's clock has to do.
+afterwards.
+
+The store's own server writes the clock too, from when the store is made. So
+after a start of the machine it does not open the store before the clock can be
+used, and `status` names `machine-clock` until then. With a network that takes
+seconds. A machine that starts while the network is down waits for ten minutes
+and then uses its own clock, unless the time service refused it in this start:
+nobody can reach the mail for those ten minutes, and other servers send again
+what they could not deliver.
 
 ## Not supported
 
@@ -453,7 +460,7 @@ if it does not greet or answer TLS although it says that it is ready.
 | `unsent-mail` | a message waits for more than four hours: `logs` says why |
 | `route-repair` | `smart-host-set` with the right password, or `route-repair` |
 | `no-network-time` | mail comes and goes, but nothing is given up or removed; see the time service |
-| `machine-clock` | nothing works before the clock is right: `td-time status` says why the time service left it as it is |
+| `machine-clock` | nothing works before the clock is known, ten minutes after a start at most. If it stays, a person has to set it: `td-time status` says why the time service left it as it is. While the store is not open, `status` says only this |
 | `store-clock-ahead` | the store has seen a time that is still to come, so nothing refused is tried again before then |
 | `services` | a service is silent, unreachable, or cannot reach the store: `services` says which one, and its file in `/var/log/svc` why |
 | `configuration-refused` | a service cannot use the configuration: its file in `/var/log/svc` says why, and the operator command that set it can set it again |

@@ -1212,11 +1212,17 @@ impl Machine<'_> {
             .arg(self.volume)
             .stdin(Stdio::null())
             .stdout(Stdio::from(OwnedFd::from(guest)));
-        let link = if self.peer.is_some() {
+        let link = if let Some(peer) = self.peer {
+            let timed = peer.mail.is_some_and(|mail| mail != mail::Mail::KeptAlone);
+            let role = if timed {
+                "pair-server-time"
+            } else {
+                "pair-server"
+            };
             let (server, client) =
                 UnixDatagram::pair().map_err(|e| error(admission, "create Ethernet link", e))?;
             command
-                .args(["--net", "pair-server"])
+                .args(["--net", role])
                 .stdin(Stdio::from(OwnedFd::from(server)));
             Some(client)
         } else {

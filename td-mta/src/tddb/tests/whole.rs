@@ -742,8 +742,7 @@ fn a_message_comes_in_and_its_answer_goes_out() {
         for service in &services {
             service.says("waiting-for-time");
         }
-        let (well, line) = place.told("status", b"");
-        assert_eq!((well, &line["error"]), (false, &json!("clock")));
+        assert_eq!(attention(&place, None), ["machine-clock"]);
         let (well, line) = place.told("accept-terms", b"");
         assert_eq!((well, &line["error"]), (false, &json!("clock")));
         place.hear(0);
@@ -981,6 +980,28 @@ fn an_account_that_got_no_password_is_told_of() {
         }
     }
     panic!("no account");
+}
+
+/// The store's server waits for the clock too, so `status` has to say why
+/// without it.
+#[test]
+fn status_tells_of_a_wrong_clock_while_there_is_no_store() {
+    let mut place = Place::new((Ipv4Addr::LOCALHOST, 53).into());
+    place.run = place.file("nothing");
+    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+    let refused = format!("last-sync never\nlast-result offline\nrefused {boot}");
+    std::fs::write(place.file("time"), refused).unwrap();
+    let why = ["no-network-time", "machine-clock"];
+    assert_eq!(attention(&place, None), why);
+    for command in ["account-list", "account-create a@example.test"] {
+        assert_eq!(place.told(command, b"").1["error"], json!("clock"));
+    }
+    // With the right clock it is the store that is missing.
+    place.hear(0);
+    for command in ["account-list", "status"] {
+        let (well, line) = place.told(command, b"");
+        assert_eq!((well, &line["stage"]), (false, &json!("store")), "{line}");
+    }
 }
 
 #[test]

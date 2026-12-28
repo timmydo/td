@@ -144,7 +144,14 @@ impl From<String> for Answer {
 /// Run one command and print its line.
 pub(super) fn run(options: &Options) -> io::Result<ExitCode> {
     let command = options.words.first().map_or("", String::as_str);
-    let result = execute(options);
+    // Until the clock can be used the store is not there.
+    let result = execute(options).map_err(|why| {
+        if why.stage == "store" && !network_time::usable(&options.time) {
+            Refusal::clock()
+        } else {
+            why
+        }
+    });
     let mut out = io::stdout().lock();
     let name = json_text(command);
     let code = match result {
@@ -197,7 +204,8 @@ struct Refusal {
 impl Refusal {
     fn clock() -> Self {
         let help = "the machine does not know the time yet, which takes ten minutes at most \
-                    after a start: try again";
+                    after a start: try again. If status then still names machine-clock, a \
+                    person has to set the clock";
         Self::new("machine", "clock", help)
     }
     fn new(stage: &'static str, code: &'static str, help: impl Into<String>) -> Self {

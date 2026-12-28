@@ -78,6 +78,20 @@ impl Report {
             self.attention.push_str(&format!("{comma}\"{what}\""));
         }
     }
+    fn clock(&mut self, clock: &network_time::Heard) {
+        self.field("network_time", format_args!("{}", clock.time.is_some()));
+        self.attend(clock.time.is_none(), "no-network-time");
+        self.attend(!clock.usable, "machine-clock");
+    }
+    fn answer(mut self) -> Answer {
+        let well = self.attention.is_empty();
+        self.fields
+            .push_str(&format!(",\"attention\":[{}]", self.attention));
+        Answer {
+            fields: self.fields,
+            well,
+        }
+    }
 }
 
 impl Context<'_> {
@@ -86,7 +100,15 @@ impl Context<'_> {
             fields: String::new(),
             attention: String::new(),
         };
-        let mut owner = self.owner()?;
+        let clock = network_time::look(&self.options.time);
+        let mut owner = match self.owner() {
+            // The store waits for the clock too, and this says why.
+            Err(_) if !clock.usable => {
+                report.clock(&clock);
+                return Ok(report.answer());
+            }
+            owner => owner?,
+        };
         let has = edits::has(&owner.selected()?.text)?;
         report.attend(!has.smart_host, "no-smart-host");
         report.attend(!has.account, "no-account");
@@ -118,16 +140,10 @@ impl Context<'_> {
         report.attend(queue.held > 0, "route-repair");
 
         // Without it mail is still sent, but nothing is given up or removed.
-        let network_time::Heard {
-            time: heard,
-            usable,
-        } = network_time::look(&self.options.time);
-        report.field("network_time", format_args!("{}", heard.is_some()));
-        report.attend(heard.is_none(), "no-network-time");
-        report.attend(!usable, "machine-clock");
+        report.clock(&clock);
         // The store's clock never goes back. After it ran ahead it stands
         // still, and so does every wait for a next attempt.
-        let clock = heard.unwrap_or_else(network_time::machine);
+        let clock = clock.time.unwrap_or_else(network_time::machine);
         report.attend(network_time::ahead(now, clock), "store-clock-ahead");
 
         let space = backup::space(self.options)?;
@@ -148,10 +164,7 @@ impl Context<'_> {
         });
         report.attend(late, "backup");
 
-        let well = report.attention.is_empty();
-        let mut fields = report.fields;
-        fields.push_str(&format!(",\"attention\":[{}]", report.attention));
-        Ok(Answer { fields, well })
+        Ok(report.answer())
     }
 
     /// What the services said last, and whether the two that answer the

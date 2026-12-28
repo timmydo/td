@@ -9,10 +9,11 @@ use std::{
     os::{fd::OwnedFd, unix::process::CommandExt},
     path::Path,
     process::{Command, ExitCode, Stdio},
+    thread,
     time::{Duration, Instant},
 };
 use td_mta::{
-    ports,
+    network_time, ports,
     tddb::{MailSchema, Store},
 };
 
@@ -32,7 +33,12 @@ pub(super) fn unit(mut args: impl Iterator<Item = OsString>) -> io::Result<ExitC
     let what = args.next();
     let what = what.as_deref().and_then(OsStr::to_str).unwrap_or_default();
     match (what, args.next()) {
-        ("database", None) => database(Path::new(STORE)),
+        ("database", None) => {
+            until_usable(Path::new(network_time::STATUS), || {
+                thread::sleep(Duration::from_secs(1));
+            });
+            database(Path::new(STORE))
+        }
         ("database-ready", None) => Ok(match ready() {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
@@ -48,6 +54,21 @@ pub(super) fn unit(mut args: impl Iterator<Item = OsString>) -> io::Result<ExitC
         ("web", None) => listen(443, "td-mta-web", what),
         ("acme", None) => listen(80, "td-mta-acme", what),
         _ => Ok(ExitCode::from(2)),
+    }
+}
+
+/// Wait until the machine's clock may go into the store. The store's server
+/// writes it from when the store is made, and later on its own too.
+fn until_usable(status: &Path, mut pause: impl FnMut()) {
+    let mut waits = false;
+    while !network_time::usable(status) {
+        if !waits {
+            waits = true;
+            // The wait must not end because the line is lost.
+            let line = "{\"schema\":1,\"service\":\"database\",\"state\":\"waiting-for-time\"}";
+            let _ = writeln!(io::stdout(), "{line}");
+        }
+        pause();
     }
 }
 
@@ -118,5 +139,37 @@ pub(super) fn session(mut args: impl Iterator<Item = OsString>) -> io::Result<Ex
     match Options::requested(role, &request) {
         Some(options) if args.next().is_none() => operator::run(&options),
         _ => Ok(ExitCode::from(2)),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_store_is_not_touched_while_the_clock_is_refused() {
+        let place = td_fs::TempDir::new("td-mta-appliance").unwrap();
+        let status = place.path().join("status");
+        let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+        let refused = format!("last-sync never\nlast-result offline\nrefused {boot}");
+        fs::write(&status, refused).unwrap();
+        let uptime = fs::read_to_string("/proc/uptime").unwrap();
+        let uptime: u64 = uptime.split('.').next().unwrap().parse().unwrap();
+        let now = network_time::machine() / 1000;
+        let heard = format!(
+            "last-sync {} {} {}\nlast-result corrected\n",
+            td_civil::format_rfc3339_utc(now),
+            boot.trim_end(),
+            uptime * 1000
+        );
+        let mut waits = 0;
+        until_usable(&status, || {
+            waits += 1;
+            if waits == 3 {
+                fs::write(&status, &heard).unwrap();
+            }
+        });
+        assert_eq!(waits, 3);
     }
 }

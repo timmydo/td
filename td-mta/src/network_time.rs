@@ -36,7 +36,8 @@ fn heard(status: &str, boot: &str, uptime: Option<Duration>, machine: i64) -> He
     let time = uptime.and_then(|uptime| now(status, boot, uptime));
     Heard {
         time,
-        usable: !refused(status, boot) && may_use(time, machine, uptime),
+        // Without the name of this boot nobody knows what was refused in it.
+        usable: !boot.is_empty() && !refused(status, boot) && may_use(time, machine, uptime),
     }
 }
 
@@ -179,5 +180,6 @@ mod tests {
         assert!(usable(&status, "0f7b1a52-0000-4000-8000-000000000002"));
         assert!(usable("last-sync never\nlast-result corrected\n", BOOTED));
         assert!(usable("", BOOTED));
+        assert!(!usable("", ""));
     }
 }
