@@ -470,6 +470,13 @@ from timer handles. The current scheduler drains microtasks after
 the batch and has no display refresh signal. Ordinary timer and
 event tasks can still publish independently between frames.
 
+User Timing marks use that same clock. `performance.mark` accepts a
+finite nonnegative startTime and structured-clones detail. The page
+keeps its marks in start time order, stable on ties. getEntries,
+getEntriesByType and getEntriesByName return fresh arrays of those
+entries. clearMarks drops all marks or those with the given name.
+There are no measures or resource timing entries.
+
 ## UTF-8 text
 
 Pages and dedicated workers expose TextEncoder and TextDecoder
@@ -1127,9 +1134,20 @@ its mutation. For a browser activation, Session::disclose checks an
 attached HTML details identity, toggles the attribute through the
 ordinary observable edit path and dispatches a trusted non-bubbling
 toggle event in that task. Script writes alone emit no toggle event.
+HTMLScriptElement reflects src, type, async, defer, integrity and
+crossOrigin. These edits leave the frozen parser queue alone. A
+script made by createElement starts with async forced on until the
+page sets the property or adds the attribute. When such an element
+first has a classified external source on insertion into a connected
+tree or on setting src there, report it to the host as an additional
+script that did not run. No request or execution follows. Dispatch one
+trusted non-bubbling error in a later task on the deadline heap. The
+creation and start flags are private to the wrapper. Fragment markup
+and moved parser scripts never take this path.
+
 Other mutations throw TypeError. In particular, the
 binding keeps input type and autocomplete fixed and cannot set
-handlers or change resource and navigation targets this way.
+handlers or retarget a request or navigation this way.
 Writes and toggles check the DOM Standard's
 [attribute name syntax](https://dom.spec.whatwg.org/#valid-attribute-local-name).
 
@@ -1236,6 +1254,13 @@ moves can leave a fragment observable through parentNode. Each edit
 spends td-html fuel and queues its ordinary mutation records. Creating
 a detached node alone queues none. Rejected edits use built-in errors,
 including TypeError for hierarchy, reference and name errors.
+
+Document and elements have getElementsByTagName. Its HTMLCollection
+visits descendants in tree order, matching HTML names without ASCII
+case distinctions and foreign names exactly. A star matches all
+elements. Length, indexed reads, item and iteration share a list of
+packed slots refreshed on tree moves. Named reads and namedItem check
+current ids and HTML name attributes.
 
 Document and elements have querySelector and querySelectorAll.
 Elements also have matches and closest. They use td-css's selector

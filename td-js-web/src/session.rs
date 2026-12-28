@@ -53,7 +53,7 @@ impl Origins<'_> {
 }
 
 /// `url` as the page's rules have it asked.
-fn asked(rules: Option<&Resources>, url: td_url::Url) -> td_url::Url {
+pub(super) fn asked(rules: Option<&Resources>, url: td_url::Url) -> td_url::Url {
     match rules {
         Some(rules) => rules.upgraded(url),
         None => url,

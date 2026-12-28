@@ -2848,8 +2848,10 @@ expected type is dropped, so no page, JSON or script passes as a sheet
 or a picture. `drawImage` and `createPattern` take only a canvas;
 there is no `createImageBitmap`, `naturalWidth`, `complete`,
 `currentSrc`, `document.styleSheets` or `sheet`, and no `load` or
-`error` event of an image or a style sheet. Adding any of these must
-first mark other origins' pictures and sheets, taint the canvas and
+`error` event of an image or a style sheet. Performance entries cover
+only the page's own marks and give no resource timings. Adding any of
+these resource APIs must first mark other origins' pictures and
+sheets, taint the canvas and
 hold the rules of a sheet not granted by CORS from script. A script
 does learn sizes and computed styles, as in every browser; since the
 request carried no cookie, they are what the site answers anyone. No
@@ -2871,6 +2873,15 @@ scripts are stopped. Not counted are an empty element, one in `noscript`,
 and those of a page whose scripts td-web does not start at all: one not
 answered with 200, not `text/html`, read in an encoding the person chose,
 or cut short.
+
+A script created with `document.createElement` also counts once when
+it first tries to load an external script in a connected tree
+(td-js-web/DESIGN.md, "HTMLScriptElement"). This includes modules
+added by an inline loader. Resolve the source against the page base
+and apply any HTTPS upgrade before identifying other sites in the
+panel. The browser makes no request and the
+element receives an error event. A same-site failure falls under "did
+not load or run".
 
 The count is exact: a script ran only if the engine that was to run it
 says so. The reason is the best known, and "did not load or run" where

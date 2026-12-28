@@ -162,6 +162,18 @@ enum Query {
     Closest,
 }
 
+// A parsed slot fits in two nine-bit UTF-16 units.
+fn pack_slot(out: &mut BudgetString, id: NodeId) -> Result<(), Termination> {
+    let slot = id.index();
+    if slot >= (1 << 18) {
+        return Err(Fault::Corrupt.into());
+    }
+    for part in [slot >> 9, slot & 511] {
+        out.try_push(char::from_u32(part as u32).ok_or(Fault::Corrupt)?)?;
+    }
+    Ok(())
+}
+
 fn css_error(error: td_css::Error) -> BindingError {
     match error {
         td_css::Error::Memory(e) => Termination::from(e).into(),
@@ -661,16 +673,7 @@ impl Dom {
                             found = Some(element.node_id());
                             break;
                         }
-                        let slot = element.node_id().index();
-                        // A parsed slot fits in two nine-bit UTF-16 units.
-                        if slot >= (1 << 18) {
-                            return Err(Termination::Fault(Fault::Corrupt).into());
-                        }
-                        for part in [slot >> 9, slot & 511] {
-                            let unit = char::from_u32(part as u32)
-                                .ok_or(Termination::Fault(Fault::Corrupt))?;
-                            self.scratch.try_push(unit).map_err(Termination::from)?;
-                        }
+                        pack_slot(&mut self.scratch, element.node_id())?;
                     }
                 }
             }
@@ -990,6 +993,40 @@ impl Host for Environment<'_> {
         if is(b"documentURL") {
             return Ok(dom.address().map_or(Reply::Null, Reply::Text));
         }
+        if is(b"addedScript") {
+            use crate::script::{self, LeftOut, Step};
+            let id = dom.resolve(call.number(1)?)?;
+            let source = dom
+                .tree
+                .node(id)
+                .and_then(|n| n.element())
+                .and_then(script::classify)
+                .and_then(|s| s.src);
+            let Some(source) = source else {
+                return Ok(Reply::Bool(false));
+            };
+            call.charge(source.len().min(td_url::MAX_URL) as u32);
+            // Report the missing file without offering it for fetch.
+            self.host.scripts(Step::Added);
+            if let Some(page) = dom
+                .address()
+                .map(super::history::without_hash)
+                .and_then(super::url::canonical_document)
+            {
+                let base = dom
+                    .base
+                    .as_ref()
+                    .and_then(|b| b.url.as_deref())
+                    .unwrap_or(&page);
+                if let Some(url) = script::resolve(base, source) {
+                    let url = super::session::asked(dom.rules.as_deref(), url);
+                    if let Some(why) = LeftOut::away(&url, &page) {
+                        self.host.left_out(why, Some(&url));
+                    }
+                }
+            }
+            return Ok(Reply::Bool(true));
+        }
         if is(b"baseURI") {
             return match &dom.base {
                 Some(Base { own: Some(own), .. }) => Ok(Reply::Text(own.as_str())),
@@ -1086,6 +1123,38 @@ impl Host for Environment<'_> {
             let found = dom.find(self.host, call);
             dom.trim();
             return found;
+        }
+        if is(b"moves") {
+            return Ok(Reply::Number(dom.tree.moves() as f64));
+        }
+        if is(b"tags") {
+            let root = dom.resolve(call.number(1)?)?;
+            let input = call.text(2)?;
+            dom.scratch.clear();
+            if bounded_string(
+                self.host,
+                &mut dom.attribute_name,
+                input,
+                dom.tree.limits().name_bytes,
+            )? {
+                let name = dom.attribute_name.as_str();
+                for (id, node) in descendants(dom.tree.document(), root) {
+                    check(self.host)?;
+                    call.charge(1);
+                    let Some(e) = node.element() else { continue };
+                    call.charge(name.len().min(e.name.len()) as u32);
+                    if name == "*"
+                        || if e.namespace == Namespace::Html {
+                            e.name.eq_ignore_ascii_case(name)
+                        } else {
+                            e.name.as_str() == name
+                        }
+                    {
+                        pack_slot(&mut dom.scratch, id)?;
+                    }
+                }
+            }
+            return Ok(Reply::Text(dom.scratch.as_str()));
         }
         let one = is(b"formControl");
         if one || is(b"formControls") {

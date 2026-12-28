@@ -1,6 +1,80 @@
 use super::*;
 
 #[test]
+fn only_new_connected_script_sources_get_one_failure_task() {
+    use crate::script::Step;
+
+    let mut host = Clock::default();
+    let mut session = load(
+        r#"<p id=x>start</p><script id=parser>
+            const x=document.getElementById("x");
+            const a=document.createElement("SCRIPT"), b=document.createElement("script");
+            if(!(a instanceof HTMLScriptElement) || !a.async || a.src!=="" || a.type!=="")throw 1;
+            a.async=false;
+            a.type="module";
+            a.src="/a";
+            a.integrity="abc";
+            if(a.async || a.hasAttribute("async") || a.getAttribute("src")!=="/a" ||
+               a.getAttribute("type")!=="module" || a.getAttribute("integrity")!=="abc")throw 2;
+            a.onerror=e=>{if(e.target===a && !e.bubbles && e.isTrusted)x.textContent+="a"};
+            b.addEventListener("error",()=>x.textContent+="b");
+            const section=document.createElement("div");
+            section.append(a);
+            document.body.append(b);
+            b.setAttribute("src","/b");
+            document.body.append(section);
+            document.head.append(a);
+            b.src="/again";
+            const data=document.createElement("script");
+            data.type="application/json";
+            data.src="/data";
+            document.body.append(data);
+            const parsed=document.getElementById("parser");
+            parsed.src="/parser";
+            document.body.append(parsed);
+            clearTimeout(1);
+            x.textContent="end";
+        </script>"#,
+        &mut host,
+    )
+    .unwrap()
+    .unwrap();
+    assert_timer_text(&mut session, "end");
+    assert_eq!(host.steps.iter().filter(|s| **s == Step::Added).count(), 2);
+    assert!(session.run_due_timer(&mut host).unwrap());
+    assert!(session.run_due_timer(&mut host).unwrap());
+    assert_timer_text(&mut session, "endba");
+    assert_eq!(session.next_timer_ms(), None);
+    assert_eq!(session.errors(), 0);
+}
+
+#[test]
+fn script_loading_attributes_reflect_nullable_and_boolean_values() {
+    let mut p = page("", false);
+    run(
+        &mut p,
+        r#"
+        const s=document.createElement('script');
+        if(s.defer || s.crossOrigin!==null)throw 1;
+        s.defer=true;
+        if(!s.defer || s.getAttribute("defer")!=="")throw 2;
+        s.defer=false;
+        if(s.hasAttribute("defer"))throw 3;
+        for(const value of ["", "anonymous", "invalid"]) {
+            s.crossOrigin=value;
+            if(s.crossOrigin!=="anonymous" || s.getAttribute("crossorigin")!==value)throw 4;
+        }
+        for(const missing of [null,undefined]) {
+            s.crossOrigin="USE-CREDENTIALS";
+            if(s.crossOrigin!=="use-credentials")throw 5;
+            s.crossOrigin=missing;
+            if(s.crossOrigin!==null || s.hasAttribute("crossorigin"))throw 6;
+        }
+    "#,
+    );
+}
+
+#[test]
 fn live_attributes() {
     let mut p = page(
         "<p id=x class=old data-here=yes></p><input id=i type=password value=private><input id=j value=ok>",

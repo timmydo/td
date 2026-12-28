@@ -45,6 +45,58 @@ fn panel(app: &mut App) -> String {
 }
 
 #[test]
+fn a_module_loader_reaches_insertion_and_gets_an_error_for_the_missing_file() {
+    let html = r#"<link rel="modulepreload" href="https://cdn.test/app.js">
+        <body><p id="progress">waiting</p><noscript>Enable JavaScript</noscript>
+        <script nonce="YQ==">
+        const links=document.getElementsByTagName("link");
+        performance.mark("loading");
+        const element=document.createElement("script");
+        element.type="module";
+        element.setAttribute("async","");
+        element.src=links[0].getAttribute("href");
+        const progress=document.getElementById("progress");
+        element.onerror=()=>progress.textContent+=" failed";
+        document.head.appendChild(element);
+        progress.textContent="inserted";
+        </script>"#;
+    let headers = [HTML[0], (CSP, "script-src 'nonce-YQ==' https://cdn.test")];
+    let (off, _) = visit(false, 200, &headers, html);
+    assert!(page_text(&off).contains("Enable JavaScript"));
+    drop(off);
+
+    let table = Arc::new(site().reply(HERE, 200, &headers, html.as_bytes()));
+    let mut app = isolated(app_over(table.clone()));
+    app.open(HERE);
+    settled(&mut app);
+    let text = page_text(&app);
+    assert!(text.contains("inserted"), "{text}");
+    assert!(!text.contains("Enable JavaScript"), "{text}");
+    wait(&mut app, |app| page_text(app).contains("inserted failed"));
+    let status = app.status_text().to_string();
+    assert!(
+        status.contains("1 script from other sites not run"),
+        "{status}"
+    );
+    let text = panel(&mut app);
+    assert!(text.contains("cdn.test"), "{text}");
+    assert_eq!(table.urls(), [HERE]);
+}
+
+#[test]
+fn a_created_script_is_reported_under_its_upgraded_origin() {
+    let html = b"<body>page<script>
+        const s=document.createElement('script');
+        s.src='http://example.org/main.js';
+        document.body.append(s);
+        </script>";
+    let headers = [HTML[0], (CSP, "upgrade-insecure-requests")];
+    let mut app = load(site().reply(HERE, 200, &headers, html));
+    let text = panel(&mut app);
+    assert!(text.contains("1 did not load or run"), "{text}");
+}
+
+#[test]
 fn another_sites_scripts_are_counted_and_their_hosts_named() {
     let html = "<script src=https://cdn.test/a.js></script>
         <script src=https://cdn.test/b.js></script>

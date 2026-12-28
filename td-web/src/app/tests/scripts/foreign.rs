@@ -303,7 +303,12 @@ fn a_script_has_no_way_to_the_bytes_or_the_text() {
             if(l.sheet!=null)seen.push('sheet');
             if(document.styleSheets!=null)seen.push('sheets');
             if(typeof createImageBitmap!=='undefined')seen.push('bitmap');
-            if(globalThis.performance&&performance.getEntries)seen.push('entries');
+            const own=performance.mark('own');
+            const entries=performance.getEntries();
+            if(entries.length!==1 || entries[0]!==own ||
+                performance.getEntriesByType('resource').length ||
+                performance.getEntriesByName(l.getAttribute('href')).length ||
+                performance.getEntriesByName(x.getAttribute('src')).length)seen.push('entries');
             t.textContent='seen '+seen+told+' width '+x.getBoundingClientRect().width;
         });</script>",
     );

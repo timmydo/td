@@ -85,6 +85,8 @@ pub enum Loss {
 pub enum Step {
     /// How many the markup has. An empty one is none.
     Found(usize),
+    /// An external script created by the page reached a connected tree.
+    Added,
     /// One ran, to its end or until it threw.
     Ran,
     /// How many are still to have their turn; before this, all.

@@ -475,3 +475,71 @@ fn a_query_that_throws_leaves_no_index_too_large_to_keep() {
         );
     }
 }
+
+#[test]
+fn tag_collections_follow_moves_without_treating_names_as_selectors() {
+    let mut p = page(
+        "<link id=a><link id=b><body><svg><linearGradient/></svg><template><link></template>",
+        false,
+    );
+    run(
+        &mut p,
+        r#"
+        const links = document.getElementsByTagName('LiNK');
+        const head=document.head, a=document.getElementById('a'), b=document.getElementById('b');
+        if(!(links instanceof HTMLCollection) || links.length!==2 || links[0]!==a ||
+            links.item(1)!==b || links.namedItem("b")!==b || links.a!==a) throw 1;
+        if(links.item(2)!==null || links[2]!==undefined || links.namedItem("")!==null) throw 2;
+        const inside=head.getElementsByTagName('*');
+        if(inside.length!==2 || head.getElementsByTagName('head').length)throw 3;
+        if(document.getElementsByTagName('link,body').length ||
+           document.getElementsByTagName('linearGradient').length!==1 ||
+           document.getElementsByTagName('lineargradient').length)throw 4;
+        document.body.append(a);
+        if(links[0]!==b || inside.length!==1 || [...links][1]!==a)throw 5;
+        b.remove();
+        if(inside.length || links.length!==1 || links.b!==undefined)throw 6;
+        a.id='other';
+        if(links.namedItem('a') || links.namedItem('other')!==a)throw 7;
+        const detached=document.createElement('main');
+        detached.append(a);
+        globalThis.kept=detached.getElementsByTagName('link');
+        if(links.length || kept.length!==1)throw 8;
+    "#,
+    );
+    run(&mut p, "if(kept[0].id!=='other')throw 9");
+}
+
+#[test]
+fn loader_marks_are_ordered_and_clearable() {
+    let mut p = page("", false);
+    run(
+        &mut p,
+        r#"
+        const a=performance.mark('entry');
+        const b=performance.mark('before',{startTime:0});
+        const detail={n:1};
+        const c=performance.mark('entry',{detail});
+        detail.n=2;
+        if(a.detail!==null || c.detail.n!==1)throw 6;
+        try{performance.mark('bad',{detail:()=>1});throw 7}
+        catch(e){if(e.name!=="DataCloneError")throw e}
+        if(a.name!=='entry' || a.entryType!=='mark' || a.duration!==0 ||
+           a.startTime!==performance.now() || b.startTime!==0)throw 1;
+        if(performance.getEntriesByName('entry')[1]!==c ||
+           performance.getEntriesByType('mark').length!==3)throw 2;
+        performance.clearMarks('entry');
+        if(performance.getEntries().length!==1 || performance.getEntries()[0]!==b)throw 3;
+        performance.clearMarks();
+        if(performance.getEntries().length)throw 4;
+        let failed=0;
+        for(const f of [()=>performance.mark(),()=>performance.mark.call({},'x'),
+                        ()=>performance.mark('x',{startTime:-1}),
+                        ()=>performance.mark('x',{startTime:Infinity}),
+                        ()=>performance.mark('x',{startTime:NaN})]){
+            try{f()}catch(e){if(e instanceof TypeError)failed++}
+        }
+        if(failed!==5)throw 5;
+    "#,
+    );
+}

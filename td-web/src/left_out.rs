@@ -93,6 +93,9 @@ impl Scripts {
                 self.read.store(true, SeqCst);
                 self.found.store(count, SeqCst);
             }
+            Step::Added => {
+                self.found.fetch_add(1, SeqCst);
+            }
             Step::Ran => {
                 self.ran.fetch_add(1, SeqCst);
             }

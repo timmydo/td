@@ -538,7 +538,15 @@ impl Dom {
                     && self.tree.node(id).and_then(Node::element).is_some_and(|e| {
                         e.namespace == Namespace::Html && e.name.as_str() == "details"
                     });
-                if !writable(name) && !canvas_size && !drawing && !disabled && !open {
+                // The host's parser queue has already frozen every source.
+                let script =
+                    matches!(
+                        name,
+                        "src" | "type" | "async" | "defer" | "integrity" | "crossorigin"
+                    ) && self.tree.node(id).and_then(Node::element).is_some_and(|e| {
+                        e.namespace == Namespace::Html && e.name.as_str() == "script"
+                    });
+                if !writable(name) && !canvas_size && !drawing && !disabled && !open && !script {
                     return Err(BindingError::Type("Unsupported attribute mutation"));
                 }
                 let identity = name == "id";
