@@ -263,9 +263,10 @@ impl<T> GenerationSet<T> {
         self.current.clone()
     }
 
-    /// Bounded reservation and ID issuance, each with one CAS attempt. Busy
-    /// includes contention from another domain using the process-wide ID source.
-    /// Retry on a later turn; never spin or construct without a reservation.
+    /// Bounded reservation with one CAS attempt: Busy speaks of this domain
+    /// alone. Retry on a later turn; never spin or construct without a
+    /// reservation. The ID source is process-wide, and another domain that
+    /// takes from it at the same moment only makes this take the next one.
     pub fn reserve(&self) -> Result<GenerationConstruction<T>, Error> {
         self.reserve_using(&NEXT_GENERATION)
     }
@@ -281,13 +282,13 @@ impl<T> GenerationSet<T> {
 
     fn reserve_using(&self, counter: &AtomicU64) -> Result<GenerationConstruction<T>, Error> {
         let permit = Permit::reserve(&self.budget)?;
-        let current = counter.load(Ordering::Relaxed);
-        let id = NonZeroU64::new(current).ok_or(Error::Capacity)?;
-        let next = current.checked_add(1).ok_or(Error::Capacity)?;
         // Uniqueness only; payload publication uses exclusive set ownership.
-        counter
-            .compare_exchange(current, next, Ordering::Relaxed, Ordering::Relaxed)
-            .map_err(|_| Error::Busy)?;
+        // Each lost turn means that another domain got its ID.
+        let next = |id: u64| NonZeroU64::new(id)?.get().checked_add(1);
+        let id = counter
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, next)
+            .map_err(|_| Error::Capacity)?;
+        let id = NonZeroU64::new(id).ok_or(Error::Capacity)?;
         Ok(GenerationConstruction {
             id: GenerationId(id),
             base: self.current.as_ref().map(GenerationLease::id),

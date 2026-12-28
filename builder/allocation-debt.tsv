@@ -2490,7 +2490,7 @@ td-mta/src/generations.rs	unchecked-growth-or-clone	3
 td-mta/src/generations_tests.rs	allocating-conversion	3
 td-mta/src/generations_tests.rs	allocation-macro	4
 td-mta/src/generations_tests.rs	heap-owner	12
-td-mta/src/generations_tests.rs	unchecked-growth-or-clone	9
+td-mta/src/generations_tests.rs	unchecked-growth-or-clone	11
 td-mta/src/html_text_tests.rs	allocating-conversion	1
 td-mta/src/html_text_tests.rs	unchecked-growth-or-clone	1
 td-mta/src/http_auth.rs	unchecked-growth-or-clone	2

@@ -2,8 +2,8 @@
 use super::*;
 use std::sync::{atomic::AtomicUsize, Barrier};
 
-// Serialize unwrap-based fixtures against the shared process ID CAS;
-// the contention fixture deliberately accepts transient Busy.
+// One fixture at a time; the contention fixture accepts Busy, which its
+// threads give each other over one domain.
 fn lock() -> std::sync::MutexGuard<'static, ()> {
     TEST_CONSTRUCTION_LOCK
         .lock()
@@ -179,6 +179,30 @@ fn final_worker_release_destroys_payload_before_returning_capacity() {
         .unwrap();
     drop(large.publish(prepared).unwrap());
     assert_eq!(large.current().unwrap().value().len(), 1024 * 1024);
+}
+
+#[test]
+fn domains_that_take_their_ids_at_once_each_get_their_own() {
+    // A bit for each ID from the first one on. Other tests take a few too.
+    static TAKEN: [AtomicU64; 1 << 12] = [const { AtomicU64::new(0) }; 1 << 12];
+    let _serial = lock();
+    let start = Barrier::new(8);
+    let first = GenerationSet::<()>::at_startup().reserve().unwrap().id;
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                let set = GenerationSet::<()>::at_startup();
+                start.wait();
+                for _ in 0..20_000 {
+                    let id = set.reserve().unwrap().id.get() - first.get();
+                    let bit = 1 << (id % 64);
+                    let word = TAKEN.get(usize::try_from(id / 64).unwrap()).unwrap();
+                    let before = word.fetch_or(bit, Ordering::Relaxed);
+                    assert_eq!(before & bit, 0, "{id} came twice");
+                }
+            });
+        }
+    });
 }
 
 #[test]

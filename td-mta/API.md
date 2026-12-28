@@ -356,12 +356,14 @@ stack and temporaries. The cold `prepare` convenience combines both steps for
 a control worker that already owns the set. Main must not hold a lock across
 that loader callback. Dropping an unused reservation returns capacity.
 
-Current, retired, reserved and prepared owners share two slots. Saturation or
-a racing reservation returns Busy without spinning or calling a loader.
-ID issuance makes a second, single atomic attempt on a process-wide counter;
-a concurrent reservation in another domain can also return Busy. Retry either
-transient refusal on a later turn, never by spinning. IDs are nonzero u64,
-never reset/reused or wrapped; exhaustion refuses before a loader runs.
+Current, retired, reserved and prepared owners share two slots. Reserving one
+is a single atomic attempt: saturation or a racing reservation of the same
+domain returns Busy without spinning or calling a loader. Retry that transient
+refusal on a later turn, never by spinning. Busy speaks of this domain alone.
+The ID comes from a process-wide counter by a checked atomic increment, which
+is repeated until it has an ID or none is left: each repetition means that
+another domain got its ID. IDs are nonzero u64, never reset/reused or wrapped;
+exhaustion refuses with Capacity before a loader runs.
 Returned loader failure releases capacity. IDs are local lookup identities,
 not persistent or remote authority.
 
