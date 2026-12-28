@@ -66,6 +66,10 @@ window's length.
   td-mta treats Budget, Footprint and Handles as Capacity, and Busy,
   Space and ReadBudget as failures that pass: a JMAP method fails
   `serverUnavailable`, an upload answers HTTP 503 and receiving 451.
+  It first asks a busy store again, for a transaction and for the start
+  of an upload, until the job's time is over. A second upload beside the
+  first waits ten seconds: jobs that each keep one could else wait for
+  each other.
 
 "Test" names a test only where mutation shows that it drives the number.
 In a scratch copy, every occurrence of the number in the statement that

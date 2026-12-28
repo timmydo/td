@@ -42,6 +42,31 @@ fn index_all(site: &Site) {
     }
 }
 
+#[test]
+fn the_index_keeps_no_upload_while_it_waits_long_for_another() {
+    let site = Site::new();
+    deliver(site.service(), &["alice@example.test"], MESSAGE);
+    let run = site.store.run();
+    let others: Vec<_> = (0..3u8)
+        .map(|n| {
+            let mut db = connect(&site.mail, &run, Role::Owner, &site.budget);
+            db.blob_begin(1, &[n; 32], 300_000).unwrap();
+            db
+        })
+        .collect();
+    // It gets the last place for the fields and none for the other text.
+    let mut entropy = SystemEntropy::try_new().unwrap();
+    let began = Instant::now();
+    let job = began + Duration::from_secs(300);
+    let found = site
+        .service()
+        .index_next(&mut Pass::default(), job, &mut entropy);
+    assert_eq!(found, Err(Error::Busy));
+    assert!(began.elapsed() < Duration::from_secs(200));
+    drop(others);
+    assert_eq!(index(&site), (1, 0));
+}
+
 /// Alice's emails that `filter` finds, by their place in `mail`.
 fn find(site: &Site, mail: &[String], filter: Json) -> Vec<usize> {
     let args = json!({"filter": filter, "calculateTotal": true});

@@ -790,6 +790,54 @@ fn deliveries_to_one_account_at_once_all_succeed() {
 }
 
 #[test]
+fn a_delivery_waits_for_the_other_uploads() {
+    let site = Site::new();
+    let run = site.store.run();
+    let others: Vec<_> = (0..4u8)
+        .map(|n| {
+            let mut db = connect(&site.mail, &run, Role::Receive, &site.budget);
+            db.blob_begin(1, &[n; 32], 300_000).unwrap();
+            db
+        })
+        .collect();
+    // They have all places of the role, so its time runs out.
+    let reply = send(site.service(), &["alice@example.test"], MESSAGE, None, 1500);
+    assert!(reply.starts_with("451 "), "{reply}");
+    std::thread::scope(|scope| {
+        scope.spawn(|| deliver(site.service(), &["alice@example.test"], MESSAGE));
+        std::thread::sleep(Duration::from_millis(1000));
+        drop(others);
+    });
+    assert_eq!(total(&site, ALICE), 1);
+}
+
+#[test]
+fn a_delivery_keeps_no_upload_while_it_waits_long_for_another() {
+    let site = Site::new();
+    let run = site.store.run();
+    let mut tight = site.service();
+    let both = ["alice@example.test", "bob@example.test"];
+    let mail = format!("{MESSAGE}{}\r\n", "x".repeat(900));
+    deliver(tight, &both[..1], &mail);
+    tight.quotas.body_bytes = usage(&site)[0] + 100;
+    let others: Vec<_> = (0..3u8)
+        .map(|n| {
+            let mut db = connect(&site.mail, &run, Role::Receive, &site.budget);
+            db.blob_begin(1, &[n; 32], 300_000).unwrap();
+            db
+        })
+        .collect();
+    // It gets the last place for the message and none for Alice's notice.
+    let began = Instant::now();
+    let reply = send(tight, &both, &mail, None, 300_000);
+    assert!(reply.starts_with("451 "), "{reply}");
+    assert!(began.elapsed() < Duration::from_secs(200));
+    drop(others);
+    deliver(tight, &both, &mail);
+    assert_eq!((total(&site, ALICE), total(&site, BOB)), (2, 1));
+}
+
+#[test]
 fn a_lost_connection_stores_the_message_once() {
     let mut site = Site::new();
     let run = site.run.clone();

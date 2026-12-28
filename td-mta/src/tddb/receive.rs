@@ -1,7 +1,7 @@
 //! Received mail: each message becomes durable in one transaction for all
 //! its accounts, before the sender is told so.
 use super::{
-    publish::{refusal, until, upload, Stop},
+    publish::{refusal, until, upload, upload_second, Stop},
     service::{role_mailbox, sequence, sequence_within, thread, uint, Service},
     RoleSocket,
 };
@@ -386,7 +386,7 @@ impl Delivery<'_> {
             let content = (self.content.bytes.as_slice(), &self.digest);
             let handle = match body {
                 Some(handle) => handle,
-                None => self.upload(&mut db, meter, content)?,
+                None => upload(&mut db, content, self.job, |part| self.charge(meter, part))?,
             };
             body = Some(handle);
             if notice.is_none() && places.iter().any(|place| place.full) {
@@ -422,20 +422,13 @@ impl Delivery<'_> {
         Commits::with_notices(commits(false), commits(true)).map_err(|_| Stop::Unknown)
     }
 
-    fn upload<T: Transport>(
-        &self,
-        db: &mut Writer<'_, T>,
-        meter: &mut Meter,
-        body: (&[u8], &[u8; 32]),
-    ) -> Result<[u8; 32], Stop> {
-        Ok(upload(db, body, self.job, |part| {
-            self.backend
-                .charge(meter, part.len())
-                .map_err(|error| match error {
-                    Failure::Refused(error) => error,
-                    _ => Error::Invalid,
-                })
-        })?)
+    fn charge(&self, meter: &mut Meter, part: &[u8]) -> Result<(), Error> {
+        self.backend
+            .charge(meter, part.len())
+            .map_err(|error| match error {
+                Failure::Refused(error) => error,
+                _ => Error::Invalid,
+            })
     }
 
     /// Upload the notice. All full accounts share its text, as one connection
@@ -470,7 +463,9 @@ impl Delivery<'_> {
             message_id: td_alloc::string_in(self.admission, id)?,
             bytes: bytes.len() as u64,
             digest,
-            body: self.upload(db, meter, (&bytes, &digest))?,
+            body: upload_second(db, (&bytes, &digest), self.job, |part| {
+                self.charge(meter, part)
+            })?,
         })
     }
 

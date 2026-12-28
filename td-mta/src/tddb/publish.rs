@@ -62,17 +62,60 @@ fn left(job: Instant) -> u32 {
     u32::try_from(left.as_millis()).unwrap_or(u32::MAX)
 }
 
+/// Leave a busy store alone for `pause`, longer each time, and say whether
+/// there is time left to ask it again.
+fn wait(pause: &mut Duration, job: Instant) -> bool {
+    std::thread::sleep((*pause).min(job.saturating_duration_since(Instant::now())));
+    *pause = PAUSE_MAX.min(*pause * 2);
+    Instant::now() < job
+}
+
 /// Send `bytes`, whose digest is `digest`, for a transaction of this
 /// connection to store. `before` is asked before each part of them.
+///
+/// The store refuses an upload as busy while a commit or other uploads hold
+/// the room for it, or the role has as many as it may. That passes, so this
+/// asks again until `job`. A connection that keeps one it has not used yet
+/// calls [`upload_second`].
 pub(super) fn upload<T: Transport>(
+    db: &mut Writer<'_, T>,
+    content: (&[u8], &[u8; 32]),
+    job: Instant,
+    before: impl FnMut(&[u8]) -> Result<(), Error>,
+) -> Result<[u8; 32], Error> {
+    upload_until(db, content, job, job, before)
+}
+
+/// [`upload`] beside another one that this connection keeps. Several that do
+/// so may each wait for what the others keep, so this asks only for the time
+/// of one step.
+pub(super) fn upload_second<T: Transport>(
+    db: &mut Writer<'_, T>,
+    content: (&[u8], &[u8; 32]),
+    job: Instant,
+    before: impl FnMut(&[u8]) -> Result<(), Error>,
+) -> Result<[u8; 32], Error> {
+    let now = Instant::now();
+    let busy = now.checked_add(STEP).map_or(job, |end| end.min(job));
+    upload_until(db, content, job, busy, before)
+}
+
+fn upload_until<T: Transport>(
     db: &mut Writer<'_, T>,
     (bytes, digest): (&[u8], &[u8; 32]),
     job: Instant,
+    busy: Instant,
     mut before: impl FnMut(&[u8]) -> Result<(), Error>,
 ) -> Result<[u8; 32], Error> {
-    let timeout = left(job).clamp(1, UPLOAD_TIMEOUT_MAX_MS);
-    db.blob_begin(bytes.len() as u64, digest, timeout)
-        .map_err(client_error)?;
+    let mut pause = PAUSE;
+    loop {
+        let timeout = left(job).clamp(1, UPLOAD_TIMEOUT_MAX_MS);
+        match db.blob_begin(bytes.len() as u64, digest, timeout) {
+            Ok(()) => break,
+            Err(client::Error::Refused(Refusal::Busy)) if wait(&mut pause, busy) => {}
+            Err(error) => return Err(client_error(error)),
+        }
+    }
     for part in bytes.chunks(BLOB_DATA_MAX) {
         before(part)?;
         db.blob_data(part).map_err(client_error)?;
@@ -110,12 +153,7 @@ impl Store<'_> {
         entropy: &mut SystemEntropy,
     ) -> Result<(), Stop> {
         let mut pause = PAUSE;
-        let mut wait = || {
-            let left = job.saturating_duration_since(Instant::now());
-            std::thread::sleep(pause.min(left));
-            pause = PAUSE_MAX.min(pause * 2);
-            Instant::now() < job
-        };
+        let mut wait = || wait(&mut pause, job);
         loop {
             match self.connect(pending.role(), job, entropy) {
                 Ok(mut db) => loop {

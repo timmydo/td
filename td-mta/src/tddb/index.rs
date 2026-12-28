@@ -1,6 +1,6 @@
 //! Filling the search index: the text of each message that has none there.
 use super::{
-    publish::{refusal, until, upload},
+    publish::{refusal, until, upload, upload_second, Content},
     service::{capacity, id, sequence_within, uint, Service},
     view::{digest, read_body, successor, Body},
     RoleSocket,
@@ -15,7 +15,7 @@ use crate::{
 };
 use std::time::Instant;
 use td_alloc::Buffer;
-use td_crypto::{Crypto, Digest, Provider, SystemEntropy};
+use td_crypto::SystemEntropy;
 use td_db_client::wire::{AbortReason, Arg, CallIn};
 use td_db_types::Value;
 use td_mta_schema::{
@@ -99,13 +99,11 @@ impl Service<'_> {
         prepared: &search::Prepared,
         job: Instant,
     ) -> Result<bool, Error> {
-        let mut send = |bytes: &[u8]| {
-            let mut hash = Provider.sha256()?;
-            hash.update(bytes)?;
-            upload(db, (bytes, &hash.finish()?), job, |_| Ok(()))
-        };
-        let fields = send(&prepared.fields)?;
-        let candidate = send(prepared.candidate_text.as_bytes())?;
+        let fields = Content::of(&prepared.fields)?;
+        let fields = upload(db, (fields.bytes, &fields.digest), job, |_| Ok(()))?;
+        let candidate = Content::of(prepared.candidate_text.as_bytes())?;
+        let candidate = (candidate.bytes, &candidate.digest);
+        let candidate = upload_second(db, candidate, job, |_| Ok(()))?;
         let args = [
             Value::Bytes(self.epoch.as_bytes()),
             Value::Bytes(&text.account),
