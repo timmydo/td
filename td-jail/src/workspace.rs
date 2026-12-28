@@ -2526,7 +2526,7 @@ mod tests {
         // An application's account, a ledger uid no row holds, one outside
         // the range, one whose gid is not its uid, one in another
         // namespace, and any when the ledger cannot be read.
-        for uid in [65536, 98303, 98306, 131071, 131072] {
+        for uid in [65536, 98303, 98306, 131071, 131072, 163840] {
             let refused = account(uid, &initial, ledger).unwrap_err();
             assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied, "{uid}");
         }

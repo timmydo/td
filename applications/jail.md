@@ -1236,7 +1236,7 @@ under the exact `td-jail` argv[0], never inferred. On a development host
 any nonzero identity may launch it; wherever the product configuration
 is installed, td's, only a ledger account may, as the initial user
 namespace knows it. Its uid must be in the sandbox and workspace range
-(98304 through 131071) and held by a `sandbox` or `workspace` row of the
+(98304 through 163839) and held by a `sandbox` or `workspace` row of the
 workload account ledger, read through the shared reader
 (`engine/src/workload_accounts.rs`), with gid equal to uid. Root's
 workspace launch intake starts it so (td-authd/DESIGN.md, "Workspace

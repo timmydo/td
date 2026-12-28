@@ -811,13 +811,13 @@ mod tests {
                 );
             }
         }
-        for uid in [98304, 131071] {
+        for uid in [98304, 131071, 131072, 163839] {
             assert_eq!(
                 prepare(&crate::TEST_ADMISSION, uid).unwrap_err(),
                 "invalid application runtime uid"
             );
         }
-        assert!(ensure(&crate::TEST_ADMISSION, 131072, true, Kind::Sandbox).is_err());
+        assert!(ensure(&crate::TEST_ADMISSION, 163840, true, Kind::Sandbox).is_err());
     }
 
     /// A sandbox's account is delegated as an application's is, under the
@@ -912,7 +912,7 @@ mod tests {
             mine(sandbox)
         )
         .is_err());
-        for uid in [0, 1000, 65535, 131072, u32::MAX] {
+        for uid in [0, 1000, 65535, 163840, u32::MAX] {
             assert!(
                 ensure_steps(&crate::allocation::Alloc::UNLIMITED, uid, false, None, None).is_err(),
                 "{uid}"

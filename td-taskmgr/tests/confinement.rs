@@ -174,7 +174,7 @@ fn process_signal_surface_is_fixed_and_private() {
     assert!(!helper.contains("process_directory("));
     for guard in [
         "let signal = crate::actions::Signal::ALL",
-        "if !(65536..=131071).contains(&uid)",
+        "if !(65536..=163839).contains(&uid)",
         "File::from(io::stdin().as_fd().try_clone_to_owned()?)",
         "status.uid != uid",
         "status.namespaces < 2",

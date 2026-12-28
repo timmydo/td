@@ -132,7 +132,7 @@ mod tests {
         }
         // A sandbox or workspace account has a delegation of its own, no
         // application's.
-        for uid in [98304, 100000, 131071] {
+        for uid in [98304, 100000, 131071, 131072, 163839] {
             assert_eq!(delegation(uid).unwrap(), format!("td-workload-{uid}"));
             assert_eq!(
                 session_paths(uid).unwrap(),
@@ -151,7 +151,7 @@ mod tests {
             65533,
             65534,
             65535,
-            131072,
+            163840,
             2147483647,
             2147483648,
             u32::MAX,

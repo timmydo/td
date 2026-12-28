@@ -359,12 +359,12 @@ mod tests {
         }
         assert_eq!(status("absent\n")?, Status::Absent);
         assert_eq!(status("free 98304\n")?, Status::Free(98304));
-        assert_eq!(status("held 131071\n")?, Status::Held(131071));
+        assert_eq!(status("held 163839\n")?, Status::Held(163839));
         for text in [
             "free 0\n",
             "free 1000\n",
             "free 098304\n",
-            "held 131072\n",
+            "held 163840\n",
             "free 98304",
             "absent\nmore\n",
             "gone 98304\n",

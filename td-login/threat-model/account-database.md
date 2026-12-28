@@ -81,7 +81,7 @@ followed by digits, is an application account's reserved form, and
   placement fatal (td-authd/DESIGN.md, "Workspace launch intake").
 - Every lookup, human or service, reads passwd and group whole and
   refuses when any entry is of either reserved form or holds a uid or gid
-  in the ledger's ranges (65536 through 131071), or a group lists a
+  in the ledger's ranges (65536 through 163839), or a group lists a
   reserved-form member. Such an entry would be a second account policy
   for a ledger uid, the class confusion the alias rule above refuses
   within passwd: an empty password field the forced paths admit, or

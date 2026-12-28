@@ -753,7 +753,7 @@ mod tests {
             }
         }
         // The ranges are exact: the ids beside them are ordinary.
-        for id in [65534, 65535, 131072] {
+        for id in [65534, 65535, 163840] {
             let passwd = format!("{PW}other::{id}:{id}:Other:/home/other:/bin/sh\n");
             assert_eq!(account_in(&passwd, PASSWD, "other").unwrap().uid, id);
             let group = format!("{GR}other:x:{id}:tester\n");

@@ -517,7 +517,7 @@ pub fn inside(admission: &td_alloc::Alloc, args: &[String]) -> Result<(), String
                 .uid();
             need(
                 admission,
-                (98304..=131071).contains(&uid),
+                crate::workload_accounts::WORKLOAD_UIDS.contains(&uid),
                 "review runs as the human",
             )?;
             need(
@@ -586,7 +586,7 @@ pub fn inside(admission: &td_alloc::Alloc, args: &[String]) -> Result<(), String
                 .uid();
             need(
                 admission,
-                (98304..=131071).contains(&uid),
+                crate::workload_accounts::WORKLOAD_UIDS.contains(&uid),
                 "workspace still runs as the human",
             )?;
             need(

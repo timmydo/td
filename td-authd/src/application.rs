@@ -1049,7 +1049,7 @@ mod tests {
         for text in [
             "TD-WORKLOAD-PREPARED\t1000\n",
             "TD-WORKLOAD-PREPARED\t65536\n",
-            "TD-WORKLOAD-PREPARED\t131072\n",
+            "TD-WORKLOAD-PREPARED\t163840\n",
             "TD-WORKLOAD-PREPARED\t098304\n",
             "TD-WORKLOAD-ALLOCATED\t98304\n",
             "TD-APPLICATION-ALLOCATED\t98304\n",

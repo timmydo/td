@@ -378,7 +378,7 @@ fn no_account_or_group_speaks_for_a_workload_account() {
     let retained = Registry::parse(&TABLE.replace("65538", "200000")).unwrap();
     let passwd = format!("{PASSWD}app::200000:200000:A:/home/app:/bin/sh\n");
     assert!(retained.verify_accounts(&passwd, GROUP).is_err());
-    for id in [65535, 131072] {
+    for id in [65535, 163840] {
         let passwd = format!("{PASSWD}app::{id}:{id}:A:/home/app:/bin/sh\n");
         let group = format!("{GROUP}app:x:{id}:\n");
         registry.verify_accounts(&passwd, &group).unwrap();

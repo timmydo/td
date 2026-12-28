@@ -127,7 +127,7 @@ ancestor.
 The human UID 1000 selects `td-user-1000/session`; the Flathub runtime
 account, UID 998, selects `td-runtimes/session`; the ledger's application
 UIDs, 65536 through 98303, select `td-app-UID/session`, and its sandbox
-and workspace UIDs, 98304 through 131071, `td-workload-UID/session`. Every
+and workspace UIDs, 98304 through 163839, `td-workload-UID/session`. Every
 other non-root UID has no delegation and joins nothing. Started through
 `exec-service-as`, such an account is a system service's, `audio` say,
 which stays in the td-svc leaf its unit placed it in, so its having none

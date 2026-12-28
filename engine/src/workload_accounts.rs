@@ -64,12 +64,13 @@ pub const APPLICATION_UIDS: RangeInclusive<u32> = 65536..=98303;
 pub const CARRIED_UIDS: RangeInclusive<u32> = 65536..=66559;
 /// The application uids an install allocates: the rest of the range.
 pub const ALLOCATED_UIDS: RangeInclusive<u32> = 66560..=98303;
-/// Sandbox and workspace accounts, which share one range; td-firstboot
-/// allocates both kinds' rows from it.
-pub const WORKLOAD_UIDS: RangeInclusive<u32> = 98304..=131071;
-/// Every uid the ledger allocates, application through workspace: no
-/// passwd or group entry may hold one.
-pub const LEDGER_UIDS: RangeInclusive<u32> = 65536..=131071;
+/// Readers admit the entire u16 offset carried by the launcher.
+pub const WORKLOAD_UIDS: RangeInclusive<u32> = 98304..=163839;
+/// Keep new rows readable by the previous deployment until every
+/// rollback target understands the larger range.
+const ISSUED_WORKLOAD_UIDS: RangeInclusive<u32> = 98304..=131071;
+/// Every uid the ledger may hold. No passwd or group entry may hold one.
+pub const LEDGER_UIDS: RangeInclusive<u32> = 65536..=163839;
 /// td-render is a launch-only group. No account table assigns it.
 pub const RENDER_GID: u32 = 983;
 /// Only the two installed browsers share access to USB security keys.
@@ -368,7 +369,7 @@ impl Kind {
     fn allocated(self) -> RangeInclusive<u32> {
         match self {
             Self::Application => ALLOCATED_UIDS,
-            Self::Sandbox | Self::Workspace => WORKLOAD_UIDS,
+            Self::Sandbox | Self::Workspace => ISSUED_WORKLOAD_UIDS,
         }
     }
 }
@@ -413,8 +414,9 @@ fn used_up(kind: Kind) -> String {
 /// What to say of a new sandbox whose account number is past three
 /// quarters of them all: numbers are given lowest first and once.
 pub fn few_left(uid: u32) -> Option<String> {
-    let all = WORKLOAD_UIDS.end() - WORKLOAD_UIDS.start() + 1;
-    let used = uid.checked_sub(*WORKLOAD_UIDS.start())? + 1;
+    let range = Kind::Sandbox.allocated();
+    let all = range.end() - range.start() + 1;
+    let used = uid.checked_sub(*range.start())? + 1;
     (used > all / 4 * 3 && used <= all).then(|| {
         format!(
             "{used} of this computer's {all} sandbox account numbers have been used, and none is \
@@ -862,6 +864,20 @@ mod tests {
     }
 
     #[test]
+    fn rollback_reads_the_full_sandbox_offset_but_only_issues_legacy_numbers() {
+        let upper = *WORKLOAD_UIDS.start() + u32::from(u16::MAX);
+        let text = format!("{SEEDED}sandbox\tlarge\t131072\nworkspace\tagent-1\t{upper}\n");
+        let ledger = Ledger::parse(&text).unwrap();
+        assert_eq!(ledger.seed([]).unwrap().encode(), text);
+        let spent = (98304..=131071).collect();
+        for (kind, name) in [(Kind::Sandbox, "large"), (Kind::Workspace, "agent-1")] {
+            assert!(!ledger.allocate(kind, name, &spent).unwrap().2);
+            assert!(ledger.allocate(kind, "new", &spent).is_err());
+        }
+        assert!(Ledger::parse(&format!("{SEEDED}sandbox\tx\t{}\n", upper + 1)).is_err());
+    }
+
+    #[test]
     fn later_kinds_parse_and_survive_seeding() {
         // A later deployment's rows, which this one must keep on rollback.
         let text = format!(
@@ -876,7 +892,7 @@ mod tests {
         assert!(Ledger::parse(&format!("{MAGIC}sandbox\tx\t98304\nworkspace\tx\t98305\n")).is_ok());
         for altered in [
             text.replace("98305", "98304"),
-            text.replace("131071", "131072"),
+            text.replace("131071", "163840"),
             text.replace("98304", "98303"),
             text.replace("\t65540", "\t98306"),
             text.replace("sandbox\tdefault", "workspace\tdefault"),

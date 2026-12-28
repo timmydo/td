@@ -4,7 +4,7 @@
 
 `td-sandbox` manages named development sandboxes for the primary human.
 Each sandbox runs as a workload account of its own, `tdwUID` in the
-ledger's sandbox and workspace range (98304–131071), with a private home
+ledger's sandbox and workspace range (98304–163839), with a private home
 at `/var/lib/td/workloads/UID` (WORKLOADS.md; td-authd/DESIGN.md,
 "Workload account ledger"). td-sandbox itself creates no account, gains no
 privilege and starts no jail: every change to a sandbox's account, grants

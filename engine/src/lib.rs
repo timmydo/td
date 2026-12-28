@@ -490,13 +490,13 @@ mod account_ledger_reader {
                 Some(format!("td-app-{uid}"))
             );
         }
-        for uid in [98304, 100000, 131071] {
+        for uid in [98304, 100000, 131071, 131072, 163839] {
             assert_eq!(
                 delegation(uid).map(|name| name.to_string()),
                 Some(format!("td-workload-{uid}"))
             );
         }
-        for uid in [0, 998, 1000, 65535, 131072, u32::MAX] {
+        for uid in [0, 998, 1000, 65535, 163840, u32::MAX] {
             assert_eq!(delegation(uid), None, "{uid}");
         }
     }

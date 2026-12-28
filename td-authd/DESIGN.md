@@ -426,7 +426,7 @@ broker, portal or notebook. A workload account, an application's or a sandbox's,
 entry: it is the workload account ledger's row (below), and passwd and
 group must hold no entry of the `tda<digits>` or `tdw<digits>` form, none
 at a uid or gid in the ledger's ranges
-(65536 through 131071) and none at a retained application reservation's
+(65536 through 163839) and none at a retained application reservation's
 uid. Its primary gid equals uid,
 shell is `/bin/false`, and password field is exactly `!td-service`; it has
 no supplementary membership and its primary group exists and admits no
@@ -709,7 +709,7 @@ the reader is the oldest deployment an install can retain as `previous`.
 Names follow the principal table's application name grammar above, under
 each kind; a sandbox and a workspace
 may share a name, never a uid. Application uids are 65536 through 98303;
-sandbox and workspace uids share 98304 through 131071. The application
+sandbox and workspace uids share 98304 through 163839. The application
 range's first 1024, 65536 through 66559 (`CARRIED_UIDS`), are the carried
 block: the image's carried rows, the reservations that predate the
 ledger (Claude Code's 65539) and the uid of any application a later
@@ -720,7 +720,7 @@ rolled-back one retains can meet a uid an install took. Both lie inside
 the principal table's application range (65536 through 2147483647), which
 still bounds its retained rows, and clear of 65534,
 65535 and every other uid td assigns; a subordinate id range, should td
-ever allocate one, belongs above 131071. The parser refuses an unknown
+ever allocate one, belongs above 163839. The parser refuses an unknown
 kind, a uid outside its kind's range, noncanonical decimal spelling, an
 invalid name, unsorted rows, a name held twice under one kind and a uid
 held by two rows. It bounds the ledger to 4096 rows and 256 KiB, a 64-byte
@@ -757,7 +757,12 @@ none finds a sandbox whose row another gives away.
 
 The emptied home stays, with its mark, so allocation, this deployment's
 and an earlier one's, never gives that uid again: a number is given once.
-The range therefore holds 32,768 creations of a sandbox that took a new
+The launcher encodes a sandbox as a two-byte offset from 98304.
+Readers accept the entire interval, including rows created after an
+upgrade and retained on rollback. New assignments stay at or below
+131071 until the oldest possible previous deployment reads through
+163839. Empty homes must still reserve their numbers across rollback.
+The issuing range holds 32,768 creations of a sandbox that took a new
 number, deleted ones included. `td-sandbox create` says so once three
 quarters are used, and past the last a new sandbox is refused, while
 those that exist, and names whose row still stands, keep working.
@@ -773,7 +778,7 @@ for retained rows. A sandbox's or workspace's account is named
 they share a range, and its delegation is `td-workload-UID` beside an
 application's `td-app-UID` (`delegation`, by range). No
 passwd or group entry may hold a uid or gid anywhere in 65536 through
-131071 (`LEDGER_UIDS`) or take the `tda<digits>` or `tdw<digits>` form
+163839 (`LEDGER_UIDS`) or take the `tda<digits>` or `tdw<digits>` form
 (`ledger_account_name`); the ledger reader's file shares both with
 td-login, td-firstboot and td-ssh, and the server check's reserved name
 prefixes take the application and workload ones from it.

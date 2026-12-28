@@ -1602,7 +1602,7 @@ mod tests {
     #[test]
     fn a_workload_home_takes_only_a_workload_uid_and_kind() {
         for kind in [Kind::Sandbox, Kind::Workspace] {
-            for uid in [0, 1000, 65536, 98303, 131072, u32::MAX] {
+            for uid in [0, 1000, 65536, 98303, 163840, u32::MAX] {
                 assert_eq!(
                     create_workload(&crate::TEST_ADMISSION, kind, uid, true).unwrap_err(),
                     "invalid workload account uid"

@@ -74,7 +74,7 @@ pub fn deliver_workload_signal(signal: &str, output: &mut impl std::io::Write) -
     let budget = Budget::new(crate::budget::LIMIT).map_err(io::Error::other)?;
     let mut linux = Linux::new(&budget, 1)?;
     let uid = linux.own_uid;
-    if !(65536..=131071).contains(&uid) {
+    if !(65536..=163839).contains(&uid) {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     let directory = File::from(io::stdin().as_fd().try_clone_to_owned()?);
@@ -371,7 +371,7 @@ impl Linux {
         }
         Ok((
             row,
-            self.own_uid == 1000 && status.namespaces > 1 && (65536..=131071).contains(&status.uid),
+            self.own_uid == 1000 && status.namespaces > 1 && (65536..=163839).contains(&status.uid),
         ))
     }
     pub(crate) fn prepare(

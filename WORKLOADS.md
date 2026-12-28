@@ -261,7 +261,9 @@ The ledger is `/var/lib/td/accounts.tsv`, root:root mode 0644, with one
 `KIND<TAB>NAME<TAB>UID` row per account (td-authd/DESIGN.md, "Workload
 account ledger"). Uids are split by kind: applications take 65536 through
 98303, so the reserved rows lie inside it, and sandboxes and workspaces
-98304 through 131071. The application range's first 1024 uids, 65536
+98304 through 163839. New sandbox and workspace allocations stop at
+131071 until every rollback target can read the full range.
+The application range's first 1024 uids, 65536
 through 66559, are the carried block: the carried rows, the reservations
 that predate the ledger, and the uid of any application a later image
 ships, which takes its carried row from the block. An install allocates

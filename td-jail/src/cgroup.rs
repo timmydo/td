@@ -1437,7 +1437,7 @@ mod tests {
     #[test]
     fn external_identities_select_disjoint_delegations() {
         let instance = "mail-0123456789abcdef";
-        for uid in [1000, 65536, 65537, 98303, 98304, 131071] {
+        for uid in [1000, 65536, 65537, 98303, 98304, 131071, 131072, 163839] {
             let mut scratch = [0; COMPONENT_BYTES];
             let delegation = Delegation::for_uid(uid, &mut scratch).unwrap();
             let membership = membership_for_instance(instance, uid).unwrap();
@@ -1484,7 +1484,7 @@ mod tests {
                 .unwrap()
                 .to_string()
         );
-        for uid in [0, 991, 1001, 65534, 65535, 131072, 2147483647, u32::MAX] {
+        for uid in [0, 991, 1001, 65534, 65535, 163840, 2147483647, u32::MAX] {
             assert!(Delegation::for_uid(uid, &mut [0; COMPONENT_BYTES]).is_err());
         }
         for component in [
@@ -1496,7 +1496,7 @@ mod tests {
             "td-app-98304",
             "td-workload-65536",
             "td-workload-098304",
-            "td-workload-131072",
+            "td-workload-163840",
             "td-workload-1000",
             "td-user-1001",
         ] {
