@@ -378,13 +378,18 @@ fn authenticate_object(key: ObjectKey, bytes: &[u8]) -> Result<(), String> {
     }
 }
 
+struct Prepared {
+    bytes: u64,
+    reused: bool,
+}
+
 fn prepare_object(
     spec: &AcquireSpec,
     root: &Path,
     key: ObjectKey,
     transfer_budget: &AtomicU64,
     policy: FetchPolicy<'_>,
-) -> Result<u64, String> {
+) -> Result<Prepared, String> {
     let path = object_path(root, key)?;
     let parent = path
         .parent()
@@ -416,7 +421,19 @@ fn prepare_object(
         Err(error) if policy.mode == FetchMode::CacheOnly => {
             return Err(format!("stat cached object {}: {error}", path.display()));
         }
-        Ok(_) | Err(_) => {
+        entry => {
+            match entry {
+                Ok(_) => fs::remove_file(&path)
+                    .map_err(|_| "cannot remove an invalid OSTree work object")?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => {
+                    return Err(td_engine::allocation::string_in(
+                        &td_engine::allocation::Alloc::UNLIMITED,
+                        "cannot inspect an OSTree work object",
+                    )
+                    .unwrap_or_default())
+                }
+            }
             fs::create_dir_all(parent)
                 .map_err(|error| format!("mkdir {}: {error}", parent.display()))?;
             let downloaded = crate::http::get_object_to_file(
@@ -426,7 +443,10 @@ fn prepare_object(
                 transfer_budget,
                 policy.limits.transfer_bytes,
                 policy.stop,
-            )?;
+            )
+            .inspect_err(|_| {
+                let _ = fs::remove_file(&path);
+            })?;
             let metadata = fs::symlink_metadata(&path)
                 .map_err(|error| format!("stat {}: {error}", path.display()))?;
             if !metadata.file_type().is_file()
@@ -434,6 +454,7 @@ fn prepare_object(
                 || metadata.len() > max_transfer
                 || metadata.len() != downloaded
             {
+                let _ = fs::remove_file(&path);
                 return Err(format!(
                     "downloaded OSTree object {} is not one bounded regular file",
                     path.display()
@@ -455,7 +476,49 @@ fn prepare_object(
                 )
             })?;
     }
-    Ok(transfer_bytes)
+    Ok(Prepared {
+        bytes: transfer_bytes,
+        reused: !already_charged,
+    })
+}
+
+/// A worker or the machine may have stopped in the middle of an object.
+/// A rejected download ends this attempt. A rejected local copy gets
+/// one fresh download, returning its charge before the replacement.
+fn authenticate_prepared(
+    spec: &AcquireSpec,
+    root: &Path,
+    key: ObjectKey,
+    budget: &AtomicU64,
+    policy: FetchPolicy<'_>,
+    mut prepared: Prepared,
+    mut verify: impl FnMut(u64) -> Result<ObjectRecord, String>,
+) -> Result<ObjectRecord, String> {
+    loop {
+        let result = verify(prepared.bytes);
+        if policy.mode == FetchMode::CacheOnly {
+            return result;
+        }
+        if result.is_ok() {
+            // A killed writer may have filled the file but missed its sync.
+            if prepared.reused {
+                let path = object_path(root, key)?;
+                open_file_object(&path, prepared.bytes)?
+                    .into_inner()
+                    .sync_all()
+                    .map_err(|_| "cannot sync resumed OSTree object")?;
+            }
+            return result;
+        }
+        let path = object_path(root, key)?;
+        if fs::remove_file(path).is_err() || !prepared.reused {
+            return result;
+        }
+        budget.fetch_sub(prepared.bytes, Ordering::AcqRel);
+        prepared = prepare_object(spec, root, key, budget, policy)?;
+        // A concurrent replacement cannot earn another try.
+        prepared.reused = false;
+    }
 }
 
 fn seal_fetched_object(path: &Path, mode: FetchMode) -> Result<(), String> {
@@ -529,8 +592,8 @@ fn finish_file_object(
         ArchiveFileKind::Symlink(_) => FileNodeKind::Symlink,
     };
     worked.fetch_add(1, Ordering::Relaxed);
-    *decoded_bytes = next;
     seal_fetched_object(&path, mode)?;
+    *decoded_bytes = next;
     Ok(ObjectRecord {
         key,
         transfer_bytes,
@@ -546,8 +609,16 @@ fn fetch_object(
     transfer_budget: &AtomicU64,
     policy: FetchPolicy<'_>,
 ) -> Result<ObjectRecord, String> {
-    let transfer_bytes = prepare_object(spec, root, key, transfer_budget, policy)?;
-    let record = finish_object(root, key, transfer_bytes, policy.mode)?;
+    let prepared = prepare_object(spec, root, key, transfer_budget, policy)?;
+    let record = authenticate_prepared(
+        spec,
+        root,
+        key,
+        transfer_budget,
+        policy,
+        prepared,
+        |bytes| finish_object(root, key, bytes, policy.mode),
+    )?;
     policy.worked.fetch_add(1, Ordering::Relaxed);
     Ok(record)
 }
@@ -671,9 +742,9 @@ fn fetch_file_objects(
                     return;
                 };
                 match prepare_object(spec, root, key, transfer_budget, policy) {
-                    Ok(transfer_bytes) => match prepared.lock() {
+                    Ok(object) => match prepared.lock() {
                         Ok(mut records) => {
-                            records.push((key, transfer_bytes));
+                            records.push((key, object));
                             policy.worked.fetch_add(1, Ordering::Relaxed);
                             Progress::fetched(policy.progress);
                         }
@@ -715,18 +786,19 @@ fn fetch_file_objects(
     let mut records = Vec::with_capacity(prepared.len());
     // One at a time: a graph past its decoded bound then ends at the first
     // file past it, with no later one read.
-    for (key, transfer_bytes) in prepared {
+    for (key, object) in prepared {
         let references = references
             .get(&key.checksum)
             .copied()
             .ok_or_else(|| "OSTree file object has no reference count".to_string())?;
-        records.push(finish_file_object(
+        records.push(authenticate_prepared(
+            spec,
             root,
             key,
-            transfer_bytes,
-            references,
-            decoded_bytes,
+            transfer_budget,
             policy,
+            object,
+            |bytes| finish_file_object(root, key, bytes, references, decoded_bytes, policy),
         )?);
     }
     Ok(records)
@@ -1588,9 +1660,19 @@ fn recover_transaction(
     transaction: &Path,
     worked: &AtomicU64,
 ) -> Result<(), String> {
+    recover_work(spec, destination, transaction, worked, false).map(drop)
+}
+
+fn recover_work(
+    spec: &AcquireSpec,
+    destination: &Path,
+    transaction: &Path,
+    worked: &AtomicU64,
+    resume: bool,
+) -> Result<Option<PathBuf>, String> {
     let metadata = match fs::symlink_metadata(transaction) {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(format!("stat {}: {error}", transaction.display())),
     };
     if !metadata.file_type().is_dir() {
@@ -1645,10 +1727,24 @@ fn recover_transaction(
         }
     }
     if work_owned {
+        if resume && !old_exists && require_owned_destination(spec, destination).is_ok() {
+            // Only a graph still being fetched may be resumed. An interrupted
+            // manifest write is recovered by repeating publication.
+            for entry in fs::read_dir(&work).map_err(|_| "cannot read interrupted OSTree work")? {
+                let entry = entry.map_err(|_| "cannot inspect interrupted OSTree work")?;
+                if entry.file_name() == MANIFEST_NAME || entry.file_name() == "commitmeta.download"
+                {
+                    fs::remove_file(entry.path())
+                        .map_err(|_| "cannot clear interrupted OSTree staging")?;
+                }
+            }
+            return Ok(Some(work));
+        }
         remove_path(&work, worked)?;
     }
     fs::remove_dir(transaction)
-        .map_err(|error| format!("remove {}: {error}", transaction.display()))
+        .map_err(|error| format!("remove {}: {error}", transaction.display()))?;
+    Ok(None)
 }
 
 fn create_work_directory<'a>(
@@ -1971,10 +2067,11 @@ pub(crate) fn acquire(
     destination: &Path,
     progress: Option<&Progress>,
 ) -> Result<(GraphStats, bool), String> {
-    acquire_from(spec, destination, None, |_| Ok(()), progress)
+    acquire_from(spec, destination, None, |_| Ok(()), progress, false)
 }
 
 /// The endpoint selects transport only; graph ownership retains its upstream pin.
+#[cfg(test)]
 pub(crate) fn acquire_from_feed(
     spec: &AcquireSpec,
     destination: &Path,
@@ -1983,7 +2080,50 @@ pub(crate) fn acquire_from_feed(
     progress: Option<&Progress>,
 ) -> Result<(GraphStats, bool), String> {
     let base = crate::feed::consumer_feed_base(base)?;
-    acquire_from(spec, destination, Some(base), validate, progress)
+    acquire_from(spec, destination, Some(base), validate, progress, false)
+}
+
+/// The application store serializes its writes and collects transactions
+/// when it abandons the selected commit. Host caches still reap stale work.
+pub(crate) fn acquire_for_store(
+    spec: &AcquireSpec,
+    destination: &Path,
+    feed: Option<&str>,
+    progress: &Progress,
+) -> Result<(), String> {
+    let feed = feed.map(crate::feed::consumer_feed_base).transpose()?;
+    acquire_from(spec, destination, feed, |_| Ok(()), Some(progress), true).map(drop)
+}
+
+pub(crate) fn has_pending_transaction(destination: &Path) -> Result<bool, String> {
+    let parent = destination_parent(destination)?;
+    transaction_path(parent, &destination_identity(destination)?)
+        .try_exists()
+        .map_err(|error| {
+            td_engine::allocation::format_in(
+                &td_engine::allocation::Alloc::UNLIMITED,
+                format_args!("inspect pending transaction: {error}"),
+            )
+            .unwrap_or_default()
+        })
+}
+
+pub(crate) fn pending_for(name: &str, commits: Option<&[String]>) -> bool {
+    name.strip_prefix('.')
+        .and_then(|n| n.strip_suffix(".td-ostree-transaction"))
+        .filter(|id| {
+            id.len() == 64
+                && id
+                    .bytes()
+                    .all(|ch| ch.is_ascii_hexdigit() && !ch.is_ascii_uppercase())
+        })
+        .is_some_and(|id| {
+            commits.is_none_or(|commits| {
+                commits
+                    .iter()
+                    .any(|commit| id == td_engine::sha256::hex_digest(commit.as_bytes()))
+            })
+        })
 }
 
 fn acquire_from(
@@ -1992,6 +2132,7 @@ fn acquire_from(
     feed: Option<&str>,
     validate: impl Fn(GraphStats) -> Result<(), String>,
     progress: Option<&Progress>,
+    resume: bool,
 ) -> Result<(GraphStats, bool), String> {
     let _lock = if feed.is_some() {
         cache_lock(destination)?
@@ -2004,11 +2145,14 @@ fn acquire_from(
     let transaction = transaction_path(parent, &identity);
     let own = AtomicU64::new(0);
     let worked = progress.map_or(&own, |progress| &progress.worked);
-    recover_transaction(spec, destination, &transaction, worked)?;
+    let pending = recover_work(spec, destination, &transaction, worked, resume)?;
     let reserved = reserve_destination(spec, destination, &transaction)?;
     if !reserved {
         match existing_graph(spec, destination, worked) {
             Ok(stats) => {
+                if let Some(path) = pending {
+                    drop(WorkDirectory::new(path, transaction, worked));
+                }
                 validate(stats)?;
                 return Ok((stats, false));
             }
@@ -2019,7 +2163,10 @@ fn acquire_from(
         }
     }
 
-    let work = create_work_directory(spec, &transaction, worked)?;
+    let mut work = match pending {
+        Some(path) => WorkDirectory::new(path, transaction, worked),
+        None => create_work_directory(spec, &transaction, worked)?,
+    };
     let (stats, manifest) = build_graph_from(
         spec,
         work.path()?,
@@ -2028,7 +2175,12 @@ fn acquire_from(
         feed,
         progress,
         worked,
-    )?;
+    )
+    .inspect_err(|_| {
+        if resume {
+            work.disarm();
+        }
+    })?;
     validate(stats)?;
     sync_object_directories(work.path()?, worked)?;
     let manifest_path = work.path()?.join(MANIFEST_NAME);
@@ -3311,6 +3463,89 @@ pub(crate) mod tests {
         require_owned_destination(&spec, &displaced).unwrap();
         assert!(!transaction.exists());
         let _ = fs::remove_dir_all(parent);
+    }
+
+    #[test]
+    fn interrupted_objects_get_one_replacement_with_the_original_budget() {
+        let good = dirmeta();
+        let key = ObjectKey::new(ObjectKind::Dirmeta, digest(&good));
+        let mut bad = good.clone();
+        bad[0] ^= 1;
+        for (local, reply, success) in [
+            (&bad[..], &good[..], true),
+            (&bad[..1], &good[..], true),
+            (&[][..], &good[..], true),
+            (&bad[..], &bad[..], false),
+            (&bad[..], &[][..], false),
+        ] {
+            let root = crate::test_temp::TempDir::new("ostree-interrupted").unwrap();
+            let mut response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                reply.len()
+            )
+            .into_bytes();
+            response.extend_from_slice(reply);
+            let upstream = ConsumerServer::start(root.join("unused"), Some(response));
+            let (mut spec, _) = synthetic_graph("app/org.example.Fixture/x86_64/stable");
+            spec.repository = upstream.base.clone();
+            let path = object_path(&root, key).unwrap();
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, local).unwrap();
+            let worked = AtomicU64::new(0);
+            let budget = AtomicU64::new(3);
+            let policy = FetchPolicy {
+                feed: None,
+                mode: FetchMode::FetchMissing,
+                limits: GraphLimits {
+                    transfer_bytes: 3 + good.len() as u64,
+                    ..GRAPH_LIMITS
+                },
+                progress: None,
+                worked: &worked,
+                stop: None,
+            };
+            let result = fetch_object(&spec, &root, key, &budget, policy);
+            assert_eq!(result.is_ok(), success, "{:?}", result.err());
+            assert_eq!(upstream.count(), 1);
+            assert_eq!(budget.load(Ordering::Acquire), 3 + reply.len() as u64);
+            if success {
+                assert_eq!(fs::read(path).unwrap(), good);
+            } else {
+                assert!(!path.exists(), "rejected download retained");
+            }
+        }
+    }
+
+    #[test]
+    fn interrupted_publication_discards_only_staging_files_on_resume() {
+        let root = crate::test_temp::TempDir::new("ostree-publish").unwrap();
+        let (spec, _) = synthetic_graph("app/org.example.Fixture/x86_64/stable");
+        let destination = root.join("cache");
+        let transaction = transaction_path(&root, &destination_identity(&destination).unwrap());
+        let worked = AtomicU64::new(0);
+        assert!(reserve_destination(&spec, &destination, &transaction).unwrap());
+        let mut work = create_work_directory(&spec, &transaction, &worked).unwrap();
+        let path = work.path().unwrap().to_path_buf();
+        let bytes = dirmeta();
+        let object =
+            object_path(&path, ObjectKey::new(ObjectKind::Dirmeta, digest(&bytes))).unwrap();
+        fs::create_dir_all(object.parent().unwrap()).unwrap();
+        fs::write(&object, &bytes).unwrap();
+        for name in [MANIFEST_NAME, "commitmeta.download"] {
+            fs::write(path.join(name), b"partial").unwrap();
+        }
+        work.disarm();
+        drop(work);
+        assert_eq!(
+            recover_work(&spec, &destination, &transaction, &worked, true)
+                .unwrap()
+                .as_ref(),
+            Some(&path)
+        );
+        assert!(!path.join(MANIFEST_NAME).exists());
+        assert!(!path.join("commitmeta.download").exists());
+        assert_eq!(fs::read(&object).unwrap(), bytes);
+        require_owned_destination(&spec, &path).unwrap();
     }
 
     #[test]

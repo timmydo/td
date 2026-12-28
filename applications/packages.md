@@ -590,7 +590,14 @@ before network work through recoverable transaction state. Ownership is
 checked before publication and again after the old directory is atomically
 moved into the private transaction; changed state is restored or preserved,
 not deleted. Interrupted reservations, work directories and old-cache moves
-are recovered on the next run. These checks prevent accidents and races among
+are recovered on the next run. For a td-app store, a failed fetch
+keeps its private work directory. The next attempt may reuse objects
+only after checking both ownership records for the exact graph and
+walking the graph again. Reused bytes count against the same transfer
+and decode bounds. A bad local object is removed and fetched once.
+A bad download is removed and fails the attempt. No partial graph is
+published. Host warming and export still reap abandoned work.
+These checks prevent accidents and races among
 td invocations; they are not a security boundary against a hostile process
 running as the same host UID, which can mutate that UID's cache directly.
 Synthetic low-limit, redirect, ownership, missing-object, malformed-manifest

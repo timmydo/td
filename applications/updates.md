@@ -1405,6 +1405,7 @@ application's payload. Each has the same layout:
 .td/flathub/ or /var/lib/td/runtimes/<name>/
   lock                        one writer at a time
   objects/<commit>/           `applications/packages.md#the-firefox-deploy-tree-proof` object graph caches, one per commit
+  objects/.<hash>.td-ostree-transaction/work/  unfinished graph for the attempted commit
   deploy/<commit>/files/      materialized trees: the application's, or the runtime's
   deploy/<commit>/size        the regular-file bytes of that tree, measured once
   generations/<n>/selection   what the generation selects
@@ -1446,6 +1447,12 @@ the store root. An application's generation keeps only its own commit:
 a runtime deploy and object graph an application cache holds from
 before the runtime store, when both trees lived there, go at that
 cache's next update or removal, or the next revalidation that publishes.
+A failed fetch keeps the private transaction for the attempted commit.
+Its directory name contains the SHA-256 of the commit's hex name.
+Retrying resolves and admits the ref again and rechecks every retained
+object (applications/packages.md, "The Firefox deploy-tree proof").
+Revalidation at launch leaves a pending download alone. Collection
+after another candidate or removal drops the abandoned transaction.
 A refused candidate therefore keeps its completed deploy for the next
 attempt, and only the latest refused one survives. A driver refused in
 staging keeps the fetched graph and may leave an empty deploy

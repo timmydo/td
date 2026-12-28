@@ -677,15 +677,8 @@ impl RefCheck<'_> {
         // at nothing rather than the last graph's.
         tracker.graph.reset();
         tracker.set(Stage::Fetch, Some(part));
-        let progress = Some(&tracker.graph);
-        match admission.feed {
-            Some(base) if candidate.from_feed => {
-                crate::ostree::acquire_from_feed(&spec, &objects, base, |_| Ok(()), progress)?;
-            }
-            _ => {
-                crate::ostree::acquire(&spec, &objects, progress)?;
-            }
-        }
+        let feed = admission.feed.filter(|_| candidate.from_feed);
+        crate::ostree::acquire_for_store(&spec, &objects, feed, &tracker.graph)?;
         tracker.set(Stage::Materialize, Some(part));
         private_dir(&out)?;
         fs::set_permissions(&out, fs::Permissions::from_mode(0o755))
@@ -1090,6 +1083,16 @@ fn set_aside(cache: &Path, area: &str, name: &str, worked: &AtomicU64) -> Result
 /// generation goes only under an exclusive lock on its selection, so a
 /// holder that locks it afterwards finds it unlinked and asks again.
 fn collect(store: &Store, also: &[String], worked: &AtomicU64) -> Result<(), String> {
+    collect_with_pending(store, also, Some(also), worked)
+}
+
+/// Revalidation changes no download choice. Removal keeps no pending commit.
+fn collect_with_pending(
+    store: &Store,
+    also: &[String],
+    pending: Option<&[String]>,
+    worked: &AtomicU64,
+) -> Result<(), String> {
     let cache = &store.root;
     let mut keep_generations = Vec::new();
     let mut keep_commits: Vec<String> = also.to_vec();
@@ -1133,6 +1136,15 @@ fn collect(store: &Store, also: &[String], worked: &AtomicU64) -> Result<(), Str
     }
     for area in [DEPLOY, OBJECTS] {
         for (name, path) in list(&cache.join(area))? {
+            // Only the commit just attempted earns a resumable download.
+            if area == OBJECTS
+                && (crate::ostree::pending_for(&name, pending)
+                    || (pending.is_none()
+                        && flathub_app::valid_hex64(&name)
+                        && crate::ostree::has_pending_transaction(&path)?))
+            {
+                continue;
+            }
             if !keep_commits.contains(&name) {
                 let doomed = if name.starts_with(REMOVING) {
                     // Already cleared if its commit was listed first.
@@ -1140,8 +1152,11 @@ fn collect(store: &Store, also: &[String], worked: &AtomicU64) -> Result<(), Str
                         continue;
                     }
                     path
-                } else if !flathub_app::valid_hex64(&name) {
-                    // Not a commit, so nothing reads it as complete.
+                } else if !flathub_app::valid_hex64(&name)
+                    && !(area == OBJECTS && crate::ostree::pending_for(&name, None))
+                {
+                    // A transaction, like a commit, must leave its name
+                    // before removal can unlink its ownership record.
                     path
                 } else {
                     set_aside(cache, area, &name, worked)?
@@ -2123,7 +2138,7 @@ fn revalidate_held(
         // The stale copy is no rollback: `previous` stays what it was.
         let previous = read_pointer(cache, PREVIOUS)?.map(|(generation, _)| generation);
         let generation = publish(cache, &next.render(), previous)?;
-        collect(store, &[], &AtomicU64::new(0))?;
+        collect_with_pending(store, &[], None, &AtomicU64::new(0))?;
         Ok(generation)
     })();
     clear_work(&work);
@@ -2849,6 +2864,111 @@ mod tests {
     fn sorted(mut names: Vec<String>) -> Vec<String> {
         names.sort();
         names
+    }
+
+    #[test]
+    fn a_new_candidate_and_remove_each_clear_an_interrupted_graph() {
+        let fixture = Fixture::new("abandon");
+        for timestamp in [10, 20] {
+            let commit = publish_commit(
+                &fixture.repository,
+                RUNTIME,
+                b"usr",
+                timestamp,
+                None,
+                b"signed",
+            );
+            fixture
+                .repository
+                .lock()
+                .unwrap()
+                .retain(|p, _| !p.ends_with(".filez"));
+            assert!(fixture.update_runtime(source().runtime, NOW).is_err());
+            let names = fixture.runtime_names(OBJECTS);
+            assert_eq!(names.len(), 2, "{names:?}");
+            assert!(names.contains(&commit));
+            assert!(names
+                .iter()
+                .any(|n| crate::ostree::pending_for(n, Some(std::slice::from_ref(&commit)))));
+        }
+        remove(&fixture.runtime_store()).unwrap();
+        assert!(fixture.runtime_names(OBJECTS).is_empty());
+    }
+
+    #[test]
+    fn launch_revalidation_keeps_both_halves_of_an_interrupted_update() {
+        let fixture = Fixture::new("resume-at-launch");
+        publish_commit(&fixture.repository, RUNTIME, b"usr", 10, None, b"signed");
+        app_commit(&fixture, b"old", 15);
+        fixture.update(source(), NOW).unwrap();
+        let next = app_commit(&fixture, b"new", 20);
+        let files = fixture.repository.lock().unwrap().clone();
+        fixture
+            .repository
+            .lock()
+            .unwrap()
+            .retain(|p, _| !p.ends_with(".filez"));
+        assert!(fixture.update_application(source(), NOW).is_err());
+        let moved = FlathubSource {
+            entry: "/app/bin/firefox-bin",
+            ..source()
+        };
+        assert_eq!(
+            revalidate(
+                &fixture.admission(),
+                &fixture.store(),
+                &fixture.view(),
+                moved,
+                NOW + 1
+            ),
+            Ok(Some(2))
+        );
+        *fixture.repository.lock().unwrap() = files;
+        fixture
+            .repository
+            .lock()
+            .unwrap()
+            .retain(|p, _| !p.ends_with(".dirtree"));
+        fixture.update_application(moved, NOW + 2).unwrap();
+        assert_eq!(fixture.current().unwrap().1.application.commit, next);
+    }
+
+    #[test]
+    fn interrupted_runtime_resumes_without_fetching_verified_trees_again() {
+        let fixture = Fixture::new("resume");
+        let runtime = source().runtime;
+        let commit = publish_commit(&fixture.repository, RUNTIME, b"usr", 10, None, b"signed");
+        let (file, body) = {
+            let mut repo = fixture.repository.lock().unwrap();
+            let file = repo.keys().find(|p| p.ends_with(".filez")).unwrap().clone();
+            let body = repo.remove(&file).unwrap();
+            (file, body)
+        };
+        assert!(fixture.update_runtime(runtime, NOW).is_err());
+        assert!(fixture.runtime_current().is_none());
+        {
+            let mut repo = fixture.repository.lock().unwrap();
+            repo.retain(|path, _| !path.ends_with(".dirtree"));
+            repo.insert(file.clone(), b"bad archive".to_vec());
+        }
+        assert!(fixture.update_runtime(runtime, NOW).is_err());
+        fixture.repository.lock().unwrap().insert(file, body);
+        assert_eq!(
+            fixture.update_runtime(runtime, NOW),
+            Ok(Outcome::Selected(1))
+        );
+        assert_eq!(fixture.runtime_names(OBJECTS), vec![commit.clone()]);
+        assert_eq!(
+            fs::read(
+                fixture
+                    .runtime_cache()
+                    .join(DEPLOY)
+                    .join(commit)
+                    .join("files/payload")
+            )
+            .unwrap(),
+            b"usr"
+        );
     }
 
     #[test]
