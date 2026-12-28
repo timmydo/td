@@ -620,6 +620,16 @@ fn a_full_forge_refuses_growth_with_its_sizes_and_keeps_reading() {
             .output()
             .unwrap()
     };
+    // Local receive-pack can also create a branch without a base.
+    let initial = "refs/heads/work/initial";
+    let r = push(initial, "1");
+    assert!(!r.status.success(), "{r:?}");
+    assert!(String::from_utf8(r.stderr)
+        .unwrap()
+        .contains("(repository full)"));
+    assert!(!f.run(&["show-ref", "repo"]).contains(initial));
+    assert!(push(initial, "100000000000").status.success());
+
     let twin = "refs/heads/work/twin";
     f.run(&["fork-ref", "repo", MAIN, &main, twin]);
     for branch in [TOPIC, OTHER] {

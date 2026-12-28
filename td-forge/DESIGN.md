@@ -920,7 +920,8 @@ The estimate is the snapshot's pack bytes, 300 bytes for each object and
 64 for each link, from its verified index, and 320 MiB, the most the
 verifier's workers keep of bodies. Measured rebuilds take less. A push
 or a landing is judged after its pack is verified and before anything is
-stored. A landing that gives main the packs as pushed is judged too, as
+stored. That includes a local push creating a branch without a base.
+A landing that gives main the packs as pushed is judged too, as
 the machine may have been made smaller since the push. A refusal
 (`Failure::Full`) names the pack size, the memory needed and allowed,
 and what the operator can do. The pusher reads it on stderr beside

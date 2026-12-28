@@ -28,10 +28,13 @@ fn verify_root(
     tip: td_git::Tip<'_>,
     bytes: &[u8],
     workers: &impl Workers,
-) -> Result<pack::SnapshotIndex, pack::Error> {
-    timed("verify-root", || {
+    admit: fn(Room) -> Result<(), Failure>,
+) -> Result<pack::SnapshotIndex, Failure> {
+    let index = timed("verify-root", || {
         tip.snapshot_index_with(admission, bytes, hash, workers)
-    })
+    })?;
+    admit(Room::of(bytes.len() as u64, index.graph()))?;
+    Ok(index)
 }
 
 /// None means a competing link won. Verify its bytes and sync the
@@ -808,7 +811,7 @@ impl Objects {
             return Err(pack::Error::Tip.into());
         }
         // The operator chose this bundle; the per-entry caps still apply.
-        self.install_pack(admission, tip.time_bounded(), &bytes)
+        self.install_pack(admission, tip.time_bounded(), &bytes, |_| Ok(()))
     }
 
     fn install_pack(
@@ -816,6 +819,7 @@ impl Objects {
         admission: &(impl Reservations + Sync),
         tip: td_git::Tip<'_>,
         bytes: &[u8],
+        admit: fn(Room) -> Result<(), Failure>,
     ) -> Result<(Id, Pack), Failure> {
         let count = crate::workers::Threads.parallelism(bytes.len());
         if count > 1
@@ -824,11 +828,11 @@ impl Objects {
                 .first_chunk()
                 .is_some_and(|prefix| tip.accepts_pack(prefix, bytes.len() as u64))
         {
-            if let Some(result) = self.stage_root(admission, tip, bytes, count) {
+            if let Some(result) = self.stage_root(admission, tip, bytes, count, admit) {
                 return result;
             }
         }
-        let index = verify_root(admission, tip, bytes, &crate::workers::Threads)?;
+        let index = verify_root(admission, tip, bytes, &crate::workers::Threads, admit)?;
         let stored = timed("store-root", || self.store_verified(tip, bytes))?;
         self.cache_root(admission, tip, bytes, index, stored)
     }
@@ -839,13 +843,19 @@ impl Objects {
         tip: td_git::Tip<'_>,
         bytes: &[u8],
         count: usize,
+        admit: fn(Room) -> Result<(), Failure>,
     ) -> Option<Result<(Id, Pack), Failure>> {
         let rejected = AtomicBool::new(false);
         std::thread::scope(|scope| {
             let worker = std::thread::Builder::new()
                 .spawn_scoped(scope, || {
-                    let result =
-                        verify_root(admission, tip, bytes, &crate::workers::BesideWriter(count));
+                    let result = verify_root(
+                        admission,
+                        tip,
+                        bytes,
+                        &crate::workers::BesideWriter(count),
+                        admit,
+                    );
                     if result.is_err() {
                         rejected.store(true, Ordering::Relaxed);
                     }
@@ -853,12 +863,12 @@ impl Objects {
                 })
                 .ok()?;
             let mut pending = Some(worker);
-            let mut checked = Err(pack::Error::Worker);
+            let mut checked = Err(Failure::from(pack::Error::Worker));
             let mut require = || {
                 if let Some(worker) = pending.take() {
                     checked = timed("await-verification", || {
                         std::thread::ScopedJoinHandle::join(worker)
-                            .unwrap_or(Err(pack::Error::Worker))
+                            .unwrap_or(Err(Failure::from(pack::Error::Worker)))
                     });
                 }
                 checked.as_ref().map(|_| ()).map_err(|_| invalid())
@@ -868,11 +878,7 @@ impl Objects {
             });
             // An existing pack or failed write can bypass the link callback.
             let _ = require();
-            Some(
-                checked
-                    .map_err(Failure::from)
-                    .and_then(|index| self.cache_root(admission, tip, bytes, index, stored?)),
-            )
+            Some(checked.and_then(|index| self.cache_root(admission, tip, bytes, index, stored?)))
         })
     }
 
@@ -1195,7 +1201,7 @@ impl Objects {
     ) -> Result<Installed, Failure> {
         let Some(base) = base else {
             return Ok(Installed {
-                branch: self.install_pack(admission, tip, incoming)?,
+                branch: self.install_pack(admission, tip, incoming, Room::admit)?,
                 index: None,
             });
         };
@@ -1520,7 +1526,7 @@ impl Objects {
             Ok(smaller.then_some(out))
         })?;
         let out = packed.ok_or(Failure::NoGain)?;
-        let (_, pack) = self.install_pack(admission, tip.time_bounded(), &out)?;
+        let (_, pack) = self.install_pack(admission, tip.time_bounded(), &out, |_| Ok(()))?;
         Ok(Some((pack, replaced)))
     }
 
@@ -1989,11 +1995,20 @@ mod tests {
         )
         .unwrap();
         let admission = Alloc::UNLIMITED;
-        let stage = || objects.stage_root(&admission, tip, raw, 2).unwrap();
+        let stage = || {
+            objects
+                .stage_root(&admission, tip, raw, 2, Room::admit)
+                .unwrap()
+        };
         let digest = Sha256::digest(raw);
         let packs = repo.join(format!("objects-{}", Hex(&[0; 16])));
         let file = packs.join(Hex(&digest).to_string());
         let cache = repo.join(format!("verified-root-{}", Hex(&digest)));
+        assert!(matches!(
+            objects.stage_root(&admission, tip, raw, 2, |room| Err(Failure::Full(room))),
+            Some(Err(Failure::Full(_)))
+        ));
+        assert!(!file.exists() && !cache.exists());
         fs::write(&file, b"corrupt").unwrap();
         assert!(matches!(stage(), Err(Failure::Pack(pack::Error::Checksum))));
         assert!(!cache.exists());
@@ -2022,7 +2037,7 @@ mod tests {
         let admission = Alloc::UNLIMITED;
         let check = || {
             assert!(matches!(
-                objects.stage_root(&admission, tip, &raw, 2),
+                objects.stage_root(&admission, tip, &raw, 2, Room::admit),
                 Some(Err(Failure::Pack(pack::Error::Checksum)))
             ));
             assert_eq!(fs::read_dir(&repo).unwrap().count(), 1);
