@@ -24,11 +24,16 @@ SMTP.
    `certificate_renewal_failed` with the reason.
 3. **Smart host.** The command signs in with what you give it, and changes
    nothing if that fails. It reads the password from the first line of its
-   input, and the input to its end. Pipe it in, so that it shows nowhere:
+   input, and the input to its end. Start it, paste the password, press Enter
+   and then Ctrl-D:
 
    ```text
-   td-pass show smart-host | ssh operator smart-host-set smtp.example.com 465 USER
+   ssh operator smart-host-set smtp.example.com 465 USER
    ```
+
+   So the password is in no command line and not in the shell's history. It
+   does show in the terminal: close that afterwards, or run `stty -echo`
+   before and `stty echo` after where the system has `stty`.
 
    Add at your DNS provider the SPF and DKIM records that the smart host's
    own pages show for your domain. They belong to the smart host, which signs
@@ -40,17 +45,28 @@ SMTP.
    ```
 
    It prints the address of the server, the user name and a password, once.
-   Put them into td-mail's configuration:
+   Save the password as an entry of td-pass, and close the terminal. The rest
+   goes into td-mail's configuration, `~/.config/td-mail/config.toml`:
 
    ```text
    [account.mail]
    well_known_url = "https://mail.example.com/.well-known/jmap"
    username = "you@example.com"
-   password_command = "td-pass show mail"
+   secret = "td-pass"
 
    [mail]
    reply_from = "you@example.com"
    ```
+
+   Open td-mail, which cannot sign in yet. Then open the password notebook
+   from the launcher, unlock it, select the entry and choose Mail. It shows
+   the account, the server and the user name: approve them, and let td-mail
+   connect again. The notebook must be unlocked whenever td-mail signs in.
+
+   td-pass gives a password to td-mail on td only. On another system save the
+   password in a file beside `config.toml` that only you can read
+   (`chmod 600`), and name it in place of the `secret` line:
+   `password_file = "mail.password"`.
 
    Send a message from td-mail to an address elsewhere. When it arrives, the
    certificate, the account and the smart host all work.
@@ -129,7 +145,8 @@ Practise this once before mail that matters depends on it.
 4. Give it the backup key again, with `backup-key-set` as above. It was on
    the old data disk.
 5. Make a new password for each person with
-   `ssh operator device-create ADDRESS LABEL`, and put it into td-mail.
+   `ssh operator device-create ADDRESS LABEL`, and give it to td-mail as in
+   step 4 of the setup.
 6. If the address of the server is another one, change its A record. `dns`
    shows what DNS has.
 7. `ssh operator status` names nothing but `backup`, and not even that once

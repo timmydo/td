@@ -218,7 +218,8 @@ and no mail is sent; only td-vmm answers for the two time servers. The first
 boot must format the disk. The operator's key makes an account and registers
 a backup key. That key must get a backup that `td-db-server verify-backup`
 accepts, and `status`, and be refused every other command. The services must
-come as far as waiting for a certificate. td-admin then asks for a reboot,
+say that they wait for the setup, since no smart host was set, and that no
+certificate came once the terms are accepted. td-admin then asks for a reboot,
 and the machine must end by itself. The account must be there in the next two
 boots, the second after a power cut. In that second one nothing answers for
 the time, so the store must wait for ten minutes and `status` must say why. A
