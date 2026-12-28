@@ -19,6 +19,39 @@ const SMALLEST: u64 = 32 << 30;
 /// How long the kernel may take to show the disk.
 const WAIT: Duration = Duration::from_secs(60);
 
+/// What one look at the disks came to.
+#[derive(Debug)]
+enum Look {
+    Mounted,
+    /// The filesystem was made, and the kernel may not show it yet.
+    Formatted,
+    /// This may change by waiting.
+    Not(&'static str),
+}
+
+/// Look until the disk is mounted, for up to `patience`. One that comes late
+/// and is formatted gets all of it again, once.
+fn wait(patience: Duration, mut look: impl FnMut() -> Result<Look, String>) -> Result<(), String> {
+    let mut until = Instant::now() + patience;
+    let mut formatted = false;
+    loop {
+        let why = match look()? {
+            Look::Mounted => return Ok(()),
+            Look::Formatted if !formatted => {
+                formatted = true;
+                until = Instant::now() + patience;
+                continue;
+            }
+            Look::Formatted => "the new filesystem is not there",
+            Look::Not(why) => why,
+        };
+        if Instant::now() >= until {
+            return Err(why.into());
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
 /// What the unit names: the filesystem, where it goes and whose it is.
 pub struct Data<'a> {
     pub uuid: Uuid,
@@ -29,18 +62,10 @@ pub struct Data<'a> {
 impl Data<'_> {
     /// Mount the disk, and format it before if it is blank.
     pub fn mount(&self, places: &Places) -> Result<(), String> {
-        let until = Instant::now() + WAIT;
-        loop {
-            match self.attempt(places)? {
-                None => return Ok(()),
-                Some(why) if Instant::now() >= until => return Err(why.into()),
-                Some(_) => std::thread::sleep(Duration::from_secs(1)),
-            }
-        }
+        wait(WAIT, || self.look(places))
     }
 
-    /// One look at the disks. What it returns may change by waiting.
-    fn attempt(&self, places: &Places) -> Result<Option<&'static str>, String> {
+    fn look(&self, places: &Places) -> Result<Look, String> {
         let mounts = crate::mounts(&places.mounts, Vec::new())?;
         if !mounts.iter().any(|(_, at)| Path::new(at) == self.at) {
             let (found, notes) = probe::scan(&places.sys, &places.dev);
@@ -51,14 +76,14 @@ impl Data<'_> {
             if members.is_empty() {
                 let blank = blank_disks(&places.sys, &places.dev)?;
                 let [disk] = blank.as_slice() else {
-                    return Ok(Some(if blank.is_empty() {
+                    return Ok(Look::Not(if blank.is_empty() {
                         "no data disk: it must be this server's or blank"
                     } else {
                         "more than one blank disk: attach only the data disk"
                     }));
                 };
                 self.format(places, disk)?;
-                return Ok(Some("the new filesystem is not there"));
+                return Ok(Look::Formatted);
             }
             if !complete {
                 return Err("more than one disk says that it is the data disk".into());
@@ -75,7 +100,7 @@ impl Data<'_> {
         }
         self.own()
             .map_err(|e| format!("{}: {e}", self.at.display()))?;
-        Ok(None)
+        Ok(Look::Mounted)
     }
 
     fn format(&self, places: &Places, disk: &Path) -> Result<(), String> {
@@ -148,6 +173,21 @@ fn is_blank(disk: &File) -> io::Result<bool> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_disk_that_was_formatted_late_is_still_mounted() {
+        let run = |looks: Vec<Look>| {
+            let mut looks = looks.into_iter();
+            let result = wait(Duration::ZERO, || Ok(looks.next().unwrap()));
+            (result, looks.len())
+        };
+        assert_eq!(run(vec![Look::Formatted, Look::Mounted]), (Ok(()), 0));
+        let refused = |why: &str| Err(why.to_owned());
+        let looks = vec![Look::Not("no data disk"), Look::Mounted];
+        assert_eq!(run(looks), (refused("no data disk"), 1));
+        let looks = vec![Look::Formatted, Look::Formatted, Look::Mounted];
+        assert_eq!(run(looks), (refused("the new filesystem is not there"), 1));
+    }
 
     #[test]
     fn only_a_large_disk_that_is_zero_at_both_ends_is_blank() {

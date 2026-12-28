@@ -2252,7 +2252,7 @@ const MAIL_UNITS: &str = "
 [time]
 type=daemon
 exec=/bin/td-time serve
-after=td-firstboot
+after=td-firstboot,netup
 requires=td-firstboot
 restart=on-failure
 log=/var/log/svc/time.log
@@ -21539,10 +21539,17 @@ mod server_tests {
             assert_eq!(value(unit(name), "restart"), Some("always"), "{name}");
             assert_eq!(value(unit(name), "stop"), Some("leaf"), "{name}");
         }
-        // The one time service of td, as the desktop runs it.
+        // The one time service of td, as the desktop runs it, but mail waits
+        // for its first answer, which needs the network.
         let desktop = tests::parse_table(&build_td_svc_conf(&SYSTEM));
         let time = desktop.iter().find(|(unit, _)| unit == "time").unwrap();
-        assert_eq!(unit("time"), &time.1);
+        assert_eq!(value(unit("time"), "after"), Some("td-firstboot,netup"));
+        let others = |time: &[(String, String)]| {
+            let mut time = time.to_vec();
+            time.retain(|(key, _)| key != "after");
+            time
+        };
+        assert_eq!(others(unit("time")), others(&time.1));
 
         let passwd = build_passwd(&MAIL);
         assert!(

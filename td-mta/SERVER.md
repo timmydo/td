@@ -195,8 +195,14 @@ then be exposed to the other's Internet-facing code.
 
 ```text
 ./build-server-image --mail PROFILE --user NAME --authorized-keys FILE \
-    --admin-key FILE --vhd --out FILE
+    --admin-key FILE --size 64 --vhd --out FILE
 ```
+
+The system disk needs its 64 GiB for the updates that the server builds
+itself, and cannot grow later without another image. Two installed systems and
+a third being installed take less than 1 GiB. A machine that builds all of td,
+the desktop too, had 15 GiB of build outputs, 3 GiB of sources and 4 GiB of
+build tools; a server builds one image of those.
 
 PROFILE is a directory of public inputs, never secrets:
 
@@ -272,7 +278,7 @@ group of its account. A role's runtime directory is private to it.
 | in | TCP 443 | JMAP |
 | in | TCP 22 | operator, administrator and backup keys |
 | out | TCP 465 or 587 | the smart host |
-| out | TCP 443, port 53 | the certificate authority, DNS |
+| out | TCP 443, port 53, UDP 123 | the certificate authority and updates, DNS, the time |
 
 The provider's firewall admits TCP 25, 80 and 443 from anywhere and TCP 22
 from the operator's and the backup machine's addresses only. Outgoing TCP 25 is
