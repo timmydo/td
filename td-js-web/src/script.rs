@@ -291,6 +291,15 @@ fn check<'a>(
     Ok(())
 }
 
+/// Lazily computed over one response, shared by elements that name the
+/// same module. Rechecking each element must not rehash a large body.
+#[derive(Default)]
+pub struct Digests {
+    pub sha256: Option<[u8; 32]>,
+    pub sha384: Option<[u8; 48]>,
+    pub sha512: Option<[u8; 64]>,
+}
+
 /// Browser policy boundary for a prepared page. All references are
 /// untrusted. The host checks origin, every redirect and response, and
 /// enforces its own transfer, time and request limits.
@@ -305,15 +314,23 @@ pub trait ModuleSource {
         entry: bool,
         url: &mut td_alloc::BudgetString,
     ) -> Result<(), Loss>;
-    /// Supply an admitted final URL and decoded JavaScript. A refusal for
-    /// the origin of a redirect writes that origin as the URL.
+    /// Refuse unreadable integrity metadata before any request.
+    fn readable(&self, _integrity: &str) -> bool {
+        false
+    }
+    /// Compare the original bytes, including a leading UTF-8 BOM.
+    fn verifies(&self, _integrity: &str, _body: &[u8], _cache: &mut Digests) -> bool {
+        false
+    }
+    /// Supply an admitted final URL and UTF-8 source, retaining any BOM.
+    /// A refusal for a redirect's origin writes that origin as the URL.
     fn fetch(
         &mut self,
         url: &str,
         final_url: &mut td_alloc::BudgetString,
         body: &mut td_alloc::BudgetString,
     ) -> Result<(), Loss>;
-    /// Supply a classic using the document's encoding rules. Denied
+    /// Supply a classic under document encoding rules, retaining any BOM. Denied
     /// unless the caller explicitly supports async classic scripts.
     fn fetch_classic(
         &mut self,

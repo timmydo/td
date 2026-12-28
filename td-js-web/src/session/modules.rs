@@ -1,11 +1,11 @@
 //! Close the graph before running any script. Request URLs identify
 //! external modules, while response URLs resolve their dependencies.
 use super::{
-    classify, Budget, BudgetString, BudgetVec, Document, Fault, Prepared, Session, Source, Task,
-    Termination, SLICE,
+    Budget, BudgetString, BudgetVec, Document, Fault, Prepared, Session, Source, Task, Termination,
+    SLICE,
 };
 mod elements;
-use crate::script::{Kind, LeftOut, Loss, ModuleSource, Step};
+use crate::script::{Digests, Kind, LeftOut, Loss, ModuleSource, Step};
 use elements::{ElementTask, Pending};
 use td_alloc::BudgetShared;
 use td_js::{Ast, ModuleLoader, ParseErrorKind, ParseOptions, Scratch};
@@ -38,8 +38,23 @@ struct Unit {
     request: Option<BudgetString>,
     response: Option<BudgetString>,
     body: BudgetString,
+    digests: Digests,
     edges: BudgetVec<Edge>,
     failed: Option<Failure>,
+}
+
+fn decoded(body: &str) -> &[u8] {
+    body.strip_prefix('\u{feff}').unwrap_or(body).as_bytes()
+}
+
+impl Unit {
+    fn text(&self) -> &[u8] {
+        if self.request.is_some() {
+            decoded(&self.body)
+        } else {
+            self.body.as_bytes()
+        }
+    }
 }
 
 /// Why a unit, or what an element names, cannot run.
@@ -130,6 +145,7 @@ impl Graph {
             response: None,
             edges: BudgetVec::new(body.budget())?,
             body,
+            digests: Digests::default(),
             failed: None,
         })?;
         Ok(id)
@@ -180,13 +196,9 @@ impl Graph {
         check(source)?;
         for slot in entries {
             if let Source::RemoteModule(node) = *slot {
-                let reference = doc
-                    .node(node)
-                    .and_then(|n| n.element())
-                    .and_then(classify)
-                    .and_then(|s| s.src)
-                    .ok_or(Fault::Corrupt)?;
-                match self.load(source, None, reference, true)? {
+                let (_, reference, integrity) =
+                    Prepared::reference(doc, node).ok_or(Fault::Corrupt)?;
+                match self.load(source, None, reference, true, integrity)? {
                     Ok(id) => *slot = Source::Module(node, id),
                     Err(failure) => self.tell(source, &failure),
                 }
@@ -211,9 +223,7 @@ impl Graph {
             if unit.failed.is_some() {
                 continue;
             }
-            if let Err(e) =
-                td_js::parse_module(unit.body.as_bytes(), &options, &mut ast, &mut scratch)
-            {
+            if let Err(e) = td_js::parse_module(unit.text(), &options, &mut ast, &mut scratch) {
                 match e.kind {
                     ParseErrorKind::OutOfMemory => return Err(Termination::OutOfMemory),
                     ParseErrorKind::Internal => return Err(Fault::Corrupt.into()),
@@ -245,7 +255,7 @@ impl Graph {
                 for &atom in names.iter() {
                     let name = ast.atom(atom);
                     specifier(name.iter().copied(), &mut reference)?;
-                    let target = match self.load(source, Some(id), &reference, false)? {
+                    let target = match self.load(source, Some(id), &reference, false, None)? {
                         Ok(target) => target,
                         Err(failure) => {
                             failed = Some(failure);
@@ -323,8 +333,12 @@ impl Graph {
         parent: Option<usize>,
         reference: &str,
         entry: bool,
+        integrity: Option<&str>,
     ) -> Result<Result<usize, Failure>, Termination> {
         check(source)?;
+        if integrity.is_some_and(|value| !source.readable(value)) {
+            return Ok(Err(Failure::own(Loss::Left(LeftOut::Form))));
+        }
         if !entry && !self.dependencies {
             return Ok(Err(Failure::own(Loss::Left(LeftOut::Policy))));
         }
@@ -360,8 +374,15 @@ impl Graph {
             .flatten();
         while let Some(id) = found {
             check(source)?;
-            let unit = self.unit(id)?;
+            let unit = self.units.get_mut(id).ok_or(Fault::Corrupt)?;
             if unit.request.as_deref() == Some(request.as_str()) {
+                if unit.failed.is_none()
+                    && integrity.is_some_and(|value| {
+                        !source.verifies(value, unit.body.as_bytes(), &mut unit.digests)
+                    })
+                {
+                    return Ok(Err(Failure::own(Loss::Failed)));
+                }
                 return Ok(Ok(id));
             }
             found = unit.next;
@@ -394,6 +415,14 @@ impl Graph {
         if failed.is_some() {
             body = BudgetString::new(b)?;
         }
+        // A mismatch belongs to the element. Do not publish the bytes
+        // or discover their imports, or poison a later, independent load.
+        let mut digests = Digests::default();
+        if failed.is_none()
+            && integrity.is_some_and(|value| !source.verifies(value, body.as_bytes(), &mut digests))
+        {
+            return Ok(Err(Failure::own(Loss::Failed)));
+        }
         self.shared |= failed.is_none();
         if self.external_count == self.buckets.len() {
             let count = self.buckets.len().saturating_mul(2).max(16);
@@ -415,6 +444,7 @@ impl Graph {
             request: Some(request),
             response,
             body,
+            digests,
             failed,
             edges: BudgetVec::new(b)?,
         })?;
@@ -453,7 +483,7 @@ impl ModuleLoader for Graph {
 
     fn source(&self, id: usize) -> Option<&[u8]> {
         let unit = self.units.get(id)?;
-        unit.failed.is_none().then_some(unit.body.as_bytes())
+        unit.failed.is_none().then_some(unit.text())
     }
 
     fn url(&self, id: usize) -> Option<&str> {
@@ -553,6 +583,7 @@ pub struct ImportRequest {
     graph: Graph,
     parent: Option<usize>,
     reference: Option<BudgetString>,
+    integrity: Option<BudgetString>,
     start: usize,
     target: Option<usize>,
     element: Option<ElementTask>,
@@ -625,7 +656,13 @@ impl ImportRequest {
         let id = if self.element.is_some_and(|e| e.inline) {
             graph.inline(reference)?
         } else {
-            match graph.load(source, self.parent, &reference, self.element.is_some())? {
+            match graph.load(
+                source,
+                self.parent,
+                &reference,
+                self.element.is_some(),
+                self.integrity.as_deref(),
+            )? {
                 Ok(id) => id,
                 Err(failure) => return Ok(Err(failure)),
             }
@@ -678,15 +715,21 @@ impl Session {
             return Ok(None);
         };
         let b = graph.document.budget();
-        let (parent, reference, element) = if let Some(pending) = graph.pending.remove(0) {
-            (None, Some(pending.input), Some(pending.element))
+        let (parent, reference, element, integrity) = if let Some(pending) = graph.pending.remove(0)
+        {
+            (
+                None,
+                Some(pending.input),
+                Some(pending.element),
+                pending.integrity,
+            )
         } else {
             let Some((parent, name)) = self.page.engine.pending_import()? else {
                 return Ok(None);
             };
             let mut reference = BudgetString::new(b)?;
             let valid = specifier(name.units(), &mut reference)?;
-            (parent, valid.then_some(reference), None)
+            (parent, valid.then_some(reference), None, None)
         };
         let ticket = BudgetShared::new(b, ())?;
         self.importing = Some(ticket.try_clone()?);
@@ -697,6 +740,7 @@ impl Session {
             graph,
             parent,
             reference,
+            integrity,
             element,
             classic: None,
             target: None,
@@ -745,7 +789,7 @@ impl Graph {
         word(out, id)?;
         string(out, self.url(id).ok_or(Fault::Corrupt)?.as_bytes())?;
         put(out, &[unit.failed.is_none() as u8])?;
-        word(out, unit.body.len())?;
+        word(out, unit.text().len())?;
         word(out, unit.edges.len())?;
         for edge in unit.edges.iter() {
             units(out, td_js::StrView::Utf16(&edge.name))?;

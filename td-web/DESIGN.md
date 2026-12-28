@@ -2725,24 +2725,36 @@ module graph for the parsed queue. It resolves script sources and
 inline static imports against the first HTML base href or the final
 document URL. An invalid base precludes external sources. An external
 module resolves its own imports against its final response URL.
-Unpinned hops must match the document's scheme, host and effective
-port. They use the subresource cookie rules. Every source is checked
-for blocking as a script and sends no referrer. An external script
+Except for the CDN case below, each hop must match the document's
+scheme, host and effective port. These requests use the subresource
+cookie rules. Every source is checked for blocking as a script and
+sends no referrer. An external script
 with a charset attribute and any script created by the page make
 no request.
 
+On any admitted external classic or module, including async entries,
+an `integrity` attribute requires a matching digest of the complete
+response bytes, including any UTF-8 BOM. The whitespace-separated
+values use padded standard base64. Of `sha256-`, `sha384-` and
+`sha512-` in increasing strength, only the strongest algorithm named
+counts. Any matching digest of that kind suffices. Unknown algorithms
+and options after `?` do not grant a match. With no readable digest
+of the strongest supported kind, even for an empty attribute, make
+no request. A mismatch fails that element before its source or
+imports are used. Inline script elements with this attribute are
+unsupported and left out. The site information counts unsupported
+forms and failed loads under their usual reasons.
+
 A parser-inserted synchronous classic can name a CDN with a canonical
 absolute HTTPS URL on another origin, a bare or anonymous `crossorigin`
-attribute and an `integrity` pin. Only a single `sha256-`, `sha384-` or
-`sha512-` digest in padded standard base64 qualifies. Every enforcing
+attribute and an `integrity` pin as above. Every enforcing
 policy must allow this source (td-js-web/DESIGN.md, "Policy-aware
 admission"). Use the public CORS GET path with the document origin,
 no cookies sent or kept, no redirects, the same script slots, deadline,
-body and memory limits. Require the strict response checks below and
-verify the pin over all response bytes, including any UTF-8 BOM, before
-supplying source. The code runs with the document's authority. Its
-external referrer grants no import from another origin. Other
-integrity-bearing scripts make no request.
+body and memory limits. Require the strict response checks below.
+The code runs with the document's authority. Its external referrer
+grants no import from another origin. Foreign async scripts and
+modules make no request, even with a pin.
 
 On HTTPS, parser-inserted `async` external classics and `async`
 modules, including inline modules, run as later tasks. They use the

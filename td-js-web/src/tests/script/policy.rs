@@ -325,6 +325,23 @@ fn anonymous_pins_are_offered_only_to_the_integrity_aware_host() {
 }
 
 #[test]
+fn local_integrity_needs_a_host_that_checks_it() {
+    let html = "<script integrity=x src=/main></script>
+        <script type=module integrity=x src=main></script>
+        <script async integrity=x src=classic></script>";
+    let mut queue = prepare(html, &["script-src 'self'"]).unwrap();
+    assert!(queue.next_source().is_none());
+    let mut source = Modules::default();
+    queue.gather_modules(&mut source).unwrap();
+    queue.enable_dynamic_import(2);
+    let mut session = start_graph(queue).unwrap();
+    let mut import = session.take_import().unwrap().unwrap();
+    import.gather(&mut source).unwrap();
+    assert!(import.unsupplied());
+    assert!(source.requests.is_empty());
+}
+
+#[test]
 fn unsupported_cdn_sources_do_not_charge_origin_keys() {
     let field = format!("script-src 'self' {}", "https://cdn.test/path ".repeat(257));
     let mut page = prepare("<script src='/a.js'></script>", &[&field]).unwrap();

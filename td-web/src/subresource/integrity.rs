@@ -1,4 +1,5 @@
 //! Subresource Integrity: what an `integrity` attribute asks of a body.
+use td_js_web::script::Digests;
 use td_primitives::sha::{Digest, Sha256, Sha384, Sha512};
 
 /// The algorithms, weakest first.
@@ -9,9 +10,9 @@ enum Algorithm {
     Sha512,
 }
 
-/// The digests of an attribute that read, each with its algorithm. An
+/// Each supported algorithm and its supplied digest text. An
 /// option after `?` is left out, as the specification has it.
-fn digests(value: &str) -> impl Iterator<Item = (Algorithm, &str)> {
+fn named(value: &str) -> impl Iterator<Item = (Algorithm, &str)> {
     value.split_ascii_whitespace().filter_map(|one| {
         let one = one.split_once('?').map_or(one, |(digest, _)| digest);
         let (algorithm, text) = one.split_once('-')?;
@@ -21,9 +22,13 @@ fn digests(value: &str) -> impl Iterator<Item = (Algorithm, &str)> {
             "sha512" => Algorithm::Sha512,
             _ => return None,
         };
-        decode(text, &mut [0; 64])
-            .is_some_and(|n| n == length(algorithm))
-            .then_some((algorithm, text))
+        Some((algorithm, text))
+    })
+}
+
+fn digests(value: &str) -> impl Iterator<Item = (Algorithm, &str)> {
+    named(value).filter(|&(algorithm, text)| {
+        decode(text, &mut [0; 64]).is_some_and(|n| n == length(algorithm))
     })
 }
 
@@ -50,21 +55,36 @@ pub fn verifies(value: &str, body: &[u8]) -> bool {
     let Some(strongest) = digests(value).map(|(algorithm, _)| algorithm).max() else {
         return false;
     };
-    let mut found = [0; 64];
-    let n = length(strongest);
-    let Some(found) = found.get_mut(..n) else {
-        return false;
+    matches(value, strongest, body, &mut Digests::default())
+}
+
+/// A malformed stronger digest cannot downgrade a script to a weaker one.
+fn strongest(value: &str) -> Option<Algorithm> {
+    let top = named(value).map(|(algorithm, _)| algorithm).max()?;
+    digests(value)
+        .any(|(algorithm, _)| algorithm == top)
+        .then_some(top)
+}
+
+pub(super) fn script_readable(value: &str) -> bool {
+    strongest(value).is_some()
+}
+
+pub(super) fn script_matches(value: &str, body: &[u8], cache: &mut Digests) -> bool {
+    strongest(value).is_some_and(|top| matches(value, top, body, cache))
+}
+
+fn matches(value: &str, strongest: Algorithm, body: &[u8], cache: &mut Digests) -> bool {
+    let found: &[u8] = match strongest {
+        Algorithm::Sha256 => cache.sha256.get_or_insert_with(|| Sha256::digest(body)),
+        Algorithm::Sha384 => cache.sha384.get_or_insert_with(|| Sha384::digest(body)),
+        Algorithm::Sha512 => cache.sha512.get_or_insert_with(|| Sha512::digest(body)),
     };
-    match strongest {
-        Algorithm::Sha256 => found.copy_from_slice(&Sha256::digest(body)),
-        Algorithm::Sha384 => found.copy_from_slice(&Sha384::digest(body)),
-        Algorithm::Sha512 => found.copy_from_slice(&Sha512::digest(body)),
-    }
     digests(value)
         .filter(|(algorithm, _)| *algorithm == strongest)
         .any(|(_, text)| {
             let mut wanted = [0; 64];
-            decode(text, &mut wanted).is_some() && wanted.get(..n) == Some(&*found)
+            decode(text, &mut wanted).is_some() && wanted.get(..found.len()) == Some(found)
         })
 }
 

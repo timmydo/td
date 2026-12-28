@@ -87,12 +87,8 @@ fn each_element_left_out_gives_one_reason() {
             Some(Site),
             "cdn.test",
         ),
-        (
-            "<script src=/a.js integrity=sha256-x>",
-            "",
-            Some(Form),
-            "app.test",
-        ),
+        ("<script src=/a.js integrity=sha256-x>", "", None, ""),
+        ("<script integrity=sha256-x>1", "", Some(Form), ""),
         (
             "<script src=//cdn.test/a.js integrity=sha256-x>",
             "",

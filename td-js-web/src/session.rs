@@ -75,7 +75,7 @@ fn refused(
     if e.attribute("charset").is_some() {
         return site(LeftOut::Form);
     }
-    if e.attribute("integrity").is_none() {
+    if e.attribute("integrity").is_none() || rules.is_some() && away.is_none() {
         return if policies.all(|p| p.external(nonce)) {
             None
         } else {
@@ -283,9 +283,9 @@ impl Prepared {
         self.next_classic(false).map(|(id, src, _)| (id, src))
     }
 
-    /// Also offer anonymous classics with untrusted integrity metadata.
-    /// The host must verify the pin over the original bytes, require CORS,
-    /// send no cookies and refuse redirects for these absolute HTTPS URLs.
+    /// Also offer classics with untrusted integrity metadata. Verify it
+    /// over the original bytes. For a foreign absolute HTTPS URL require
+    /// anonymous CORS, send no cookies and refuse redirects.
     pub fn next_with_integrity(&mut self) -> Option<(NodeId, &str, Option<&str>)> {
         self.next_classic(true)
     }
@@ -798,6 +798,8 @@ impl Session {
             let away = origins.away(source.as_ref());
             let why = if candidate.src.is_some() && !external {
                 Some(away.unwrap_or(LeftOut::Insecure))
+            } else if source.is_none() && e.attribute("integrity").is_some() {
+                Some(LeftOut::Form)
             } else if candidate.asynchronous && !asynchronous
                 || candidate.kind == Kind::Module
                     && (url.is_none() || !external_modules && candidate.src.is_some())
@@ -828,6 +830,9 @@ impl Session {
                         candidate.kind,
                         false,
                         BudgetString::copy(script, src)?,
+                        e.attribute("integrity")
+                            .map(|s| BudgetString::copy(script, s))
+                            .transpose()?,
                     )?;
                     continue;
                 }
@@ -851,10 +856,13 @@ impl Session {
                     continue;
                 }
                 if candidate.asynchronous {
-                    graph
-                        .as_mut()
-                        .ok_or(Fault::Corrupt)?
-                        .enqueue(id, Kind::Module, true, body)?;
+                    graph.as_mut().ok_or(Fault::Corrupt)?.enqueue(
+                        id,
+                        Kind::Module,
+                        true,
+                        body,
+                        None,
+                    )?;
                 } else if candidate.kind == Kind::Module {
                     has_external |=
                         external_modules && (body.contains("import") || body.contains("export"));

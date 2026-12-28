@@ -277,18 +277,33 @@ also disables URL matches. The binding grants no transitive trust.
 An element nonce cannot by itself admit any dependency. The document
 blanks nonce values before scripts or snapshots can see them.
 
-`Prepared::next_with_integrity` can also offer an external non-async
-classic with an integrity attribute, explicit empty or anonymous
-`crossorigin`, no charset and a canonical absolute HTTPS source. It
-returns the original untrusted integrity metadata with the source.
-Each enforcing policy with an effective script list must allow that
-URL by wildcard, HTTPS scheme, complete canonical HTTPS origin (an
-optional final slash is allowed) or matching nonce. Strict-dynamic
-disables the URL matches. The host checks that the origin is foreign,
-validates the pin before making a request, requires anonymous CORS,
-forbids redirects and verifies the bytes before supplying the script
-(td-web/DESIGN.md, "Page scripts"). The original `next_source` never
-offers integrity-bearing sources. `Prepared::pending_classics` previews
+Only this policy-aware entry point admits an external script with
+an `integrity` attribute. An inline element with one is unsupported.
+Same-origin classics and modules still need the policy checks above.
+Async entries capture the attribute with the source at parse time.
+For async scripts and all external module entries, `ModuleSource`
+must opt in to checking metadata before a request and comparing
+response bytes before use. Both checks default to refusal. The host
+supplies the complete UTF-8 text with any BOM retained. Remove one
+leading BOM for parsing, transfer and execution. Check each element
+even on a module map hit, caching digests by algorithm with the
+unit. A mismatch fails only that element. A newly fetched mismatch
+enters no map and supplies no imports. The page budget covers the
+digests and retained metadata too.
+
+`Prepared::next_with_integrity` offers the untrusted metadata with
+each non-async classic reference. A foreign source also needs explicit
+empty or anonymous `crossorigin`, no charset and a canonical absolute
+HTTPS URL. Each enforcing policy with an effective script list must
+allow that foreign URL by wildcard, HTTPS scheme, complete canonical
+HTTPS origin (an optional final slash is allowed) or matching nonce.
+Strict-dynamic
+disables the URL matches. The host requires anonymous CORS and
+forbids redirects on that foreign path. For every pin it validates the
+metadata before making a request and verifies the original bytes
+before supplying the script (td-web/DESIGN.md, "Page scripts").
+The original `next_source` never offers integrity-bearing sources.
+`Prepared::pending_classics` previews
 the references and integrity metadata in `next_with_integrity` order
 so a host can overlap downloads. The same checks apply to each request.
 Previewing leaves the cursor and permission to supply unchanged. Only

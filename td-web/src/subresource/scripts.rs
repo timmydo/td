@@ -1,11 +1,13 @@
 //! Gather scripts on the navigation thread or an import worker.
-use super::{blocking, cookies, fetch, Ask, Blocking, Kind, Screen, Site, Slots, Tally, Url, TICK};
+use super::{
+    blocking, cookies, fetch, integrity, Ask, Blocking, Kind, Screen, Site, Slots, Tally, Url, TICK,
+};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use td_alloc::{BudgetShared, BudgetString};
 use td_charset::Encoding;
 use td_js_web::{
-    script::{check_strict_response, resolve, LeftOut, Loss, ModuleSource},
+    script::{check_strict_response, resolve, Digests, LeftOut, Loss, ModuleSource},
     ImportRequest, Prepared,
 };
 
@@ -25,6 +27,11 @@ fn wait(page: &Url) -> Duration {
 const MAX_SOURCE: u64 = 4 << 20;
 
 pub(super) fn source(reply: &fetch::Reply, page: Encoding) -> Option<&str> {
+    let body = original(reply, page)?;
+    Some(body.strip_prefix('\u{feff}').unwrap_or(body))
+}
+
+fn original(reply: &fetch::Reply, page: Encoding) -> Option<&str> {
     check_strict_response(
         reply.status,
         reply.headers.iter().map(|(k, v)| (k.as_str(), v.as_str())),
@@ -57,41 +64,8 @@ pub(super) fn source(reply: &fetch::Reply, page: Encoding) -> Option<&str> {
         utf8 = true;
     }
     let body = std::str::from_utf8(&reply.body).ok()?;
-    if let Some(source) = body.strip_prefix('\u{feff}') {
-        return Some(source);
-    }
-    (utf8 || (page == Encoding::Windows1252 && body.is_ascii())).then_some(body)
-}
-
-enum Pin {
-    Sha256([u8; 32]),
-    Sha384([u8; 48]),
-    Sha512([u8; 64]),
-}
-
-impl Pin {
-    fn parse(value: &str) -> Option<Self> {
-        fn decode<const N: usize>(text: &str) -> Option<[u8; N]> {
-            let mut bytes = [0; N];
-            (td_encoding::from_base64_into(text.as_bytes(), &mut bytes)? == N).then_some(bytes)
-        }
-        let (algorithm, text) = value.split_once('-')?;
-        match algorithm {
-            "sha256" => Some(Self::Sha256(decode(text)?)),
-            "sha384" => Some(Self::Sha384(decode(text)?)),
-            "sha512" => Some(Self::Sha512(decode(text)?)),
-            _ => None,
-        }
-    }
-
-    fn verifies(self, body: &[u8]) -> bool {
-        use td_primitives::sha::{Digest, Sha256, Sha384, Sha512};
-        match self {
-            Self::Sha256(expected) => Sha256::digest(body) == expected,
-            Self::Sha384(expected) => Sha384::digest(body) == expected,
-            Self::Sha512(expected) => Sha512::digest(body) == expected,
-        }
-    }
+    (utf8 || body.starts_with('\u{feff}') || (page == Encoding::Windows1252 && body.is_ascii()))
+        .then_some(body)
 }
 
 // Copy out the source before releasing its slot.
@@ -117,7 +91,7 @@ type Refused = (Loss, Option<Url>);
 
 struct Classic {
     node: td_html::document::NodeId,
-    request: Option<(Url, Option<Pin>, Instant)>,
+    request: Option<(Url, Instant)>,
     answer: Result<fetch::Loaded, Refused>,
     // Keep the response charged until it has been copied or dropped.
     _slot: Option<super::Slot>,
@@ -125,32 +99,26 @@ struct Classic {
 
 impl Classic {
     fn run(&mut self, loader: &Loader<'_>) {
-        if let Some((url, pin, deadline)) = self.request.take() {
-            self.answer = loader.download(url, pin, deadline);
+        if let Some((url, deadline)) = self.request.take() {
+            self.answer = loader.download(url, deadline);
         }
     }
 }
 
 impl Loader<'_> {
-    fn classic(
-        &self,
-        reference: &str,
-        integrity: Option<&str>,
-    ) -> Result<(Url, Option<Pin>), Refused> {
-        let (url, pin) = match integrity {
-            Some(value) => {
-                let pin = Pin::parse(value).ok_or((Loss::Left(LeftOut::Form), None))?;
-                (
-                    Url::parse(reference).map_err(|_| (Loss::Failed, None))?,
-                    Some(pin),
-                )
+    fn classic(&self, reference: &str, pin: Option<&str>) -> Result<Url, Refused> {
+        if pin.is_some_and(|value| !self.readable(value)) {
+            return Err((Loss::Left(LeftOut::Form), None));
+        }
+        let url = self.asked(resolve(self.base, reference).ok_or((Loss::Failed, None))?);
+        if let Err(why) = self.home(&url) {
+            // Prepared offers a foreign pin only after checking the
+            // absolute anonymous source against each enforcing policy.
+            if pin.is_none() || !url.https {
+                return Err((why, Some(url)));
             }
-            None => (
-                resolve(self.base, reference).ok_or((Loss::Failed, None))?,
-                None,
-            ),
-        };
-        self.admit(url, pin)
+        }
+        Ok(url)
     }
 
     /// Reserve in document order. Never wait for another slot while
@@ -160,7 +128,7 @@ impl Loader<'_> {
         let mut occupied = false;
         for (place, (node, reference, pin)) in batch.iter_mut().zip(prepared.pending_classics()) {
             let (request, answer, slot) = match self.classic(reference, pin) {
-                Ok((url, pin)) => {
+                Ok(url) => {
                     let deadline = Instant::now() + wait(self.page);
                     let slot = if occupied {
                         Ok(self.slots.and_then(Slots::take_script))
@@ -170,11 +138,7 @@ impl Loader<'_> {
                     match slot {
                         Ok(Some(slot)) => {
                             occupied = true;
-                            (
-                                Some((url, pin, deadline)),
-                                Err((Loss::Failed, None)),
-                                Some(slot),
-                            )
+                            (Some((url, deadline)), Err((Loss::Failed, None)), Some(slot))
                         }
                         Ok(None) => break,
                         Err(why) => (None, Err(why), None),
@@ -210,11 +174,20 @@ impl Loader<'_> {
         for mut job in batch.into_iter().flatten() {
             // A refused thread leaves the request for this worker.
             job.run(self);
-            if self.cancelled() || prepared.next_with_integrity().map(|r| r.0) != Some(job.node) {
+            let Some((node, _, pin)) = prepared.next_with_integrity() else {
+                return false;
+            };
+            if self.cancelled() || node != job.node {
                 return false;
             }
             match job.answer {
                 Ok(loaded) => {
+                    if pin.is_some_and(|value| {
+                        !self.verifies(value, &loaded.reply.body, &mut Digests::default())
+                    }) {
+                        self.lost(Loss::Failed, None);
+                        continue;
+                    }
                     let Some(body) = source(&loaded.reply, self.encoding) else {
                         self.lost(Loss::Failed, None);
                         continue;
@@ -244,20 +217,6 @@ impl Loader<'_> {
         }
     }
 
-    fn admit(&self, url: Url, pin: Option<Pin>) -> Result<(Url, Option<Pin>), Refused> {
-        let url = self.asked(url);
-        let foreign = url.origin() != self.page.origin();
-        if let Err(why) = self.home(&url) {
-            if pin.is_none() {
-                return Err((why, Some(url)));
-            }
-        }
-        if !foreign && pin.is_some() {
-            return Err((Loss::Left(LeftOut::Form), None));
-        }
-        Ok((url, pin))
-    }
-
     fn slot(&self, deadline: Instant) -> Result<Option<super::Slot>, Refused> {
         loop {
             if self.cancelled() || Instant::now() >= deadline {
@@ -273,12 +232,7 @@ impl Loader<'_> {
         }
     }
 
-    fn download(
-        &self,
-        url: Url,
-        pin: Option<Pin>,
-        deadline: Instant,
-    ) -> Result<fetch::Loaded, Refused> {
+    fn download(&self, url: Url, deadline: Instant) -> Result<fetch::Loaded, Refused> {
         let foreign = url.origin() != self.page.origin();
         let expired = || self.cancelled() || Instant::now() >= deadline;
         let ask = Ask {
@@ -315,9 +269,6 @@ impl Loader<'_> {
         if expired() {
             return Err((Loss::Late, None));
         }
-        if pin.is_some_and(|p| !p.verifies(&loaded.reply.body)) {
-            return Err((Loss::Failed, None));
-        }
         Ok(loaded)
     }
 
@@ -333,21 +284,24 @@ impl Loader<'_> {
         final_url: &mut BudgetString,
         body: &mut BudgetString,
     ) -> Result<(), Loss> {
-        let at = Url::parse(url).map_err(|_| Loss::Failed)?;
-        let came = self.admit(at, None).and_then(|(at, _)| {
+        let at = self.asked(Url::parse(url).map_err(|_| Loss::Failed)?);
+        let came = (|| {
+            if let Err(why) = self.home(&at) {
+                return Err((why, Some(at)));
+            }
             let deadline = self
                 .first
                 .take()
                 .unwrap_or_else(|| Instant::now() + wait(self.page));
             let _slot = self.slot(deadline)?;
-            let loaded = self.download(at, None, deadline)?;
-            let text = source(&loaded.reply, encoding).ok_or((Loss::Failed, None))?;
+            let loaded = self.download(at, deadline)?;
+            let text = original(&loaded.reply, encoding).ok_or((Loss::Failed, None))?;
             if self.cancelled() {
                 return Err((Loss::Late, None));
             }
             body.clear();
             Ok(serialize(&loaded.url, final_url) && body.try_push_str(text).is_ok())
-        });
+        })();
         match came {
             Ok(true) => Ok(()),
             Ok(false) => Err(Loss::Memory),
@@ -411,6 +365,14 @@ impl ModuleSource for Loader<'_> {
             return;
         }
         self.tally.leave(why.into(), 1, origin);
+    }
+
+    fn readable(&self, value: &str) -> bool {
+        integrity::script_readable(value)
+    }
+
+    fn verifies(&self, value: &str, body: &[u8], cache: &mut Digests) -> bool {
+        integrity::script_matches(value, body, cache)
     }
 
     fn fetch(

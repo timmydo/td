@@ -13,6 +13,7 @@ pub(super) struct ElementTask {
 pub(super) struct Pending {
     pub element: ElementTask,
     pub input: BudgetString,
+    pub integrity: Option<BudgetString>,
 }
 
 impl Graph {
@@ -22,10 +23,12 @@ impl Graph {
         kind: Kind,
         inline: bool,
         input: BudgetString,
+        integrity: Option<BudgetString>,
     ) -> Result<(), Termination> {
         self.pending.try_push(Pending {
             element: ElementTask { node, kind, inline },
             input,
+            integrity,
         })?;
         Ok(())
     }
@@ -66,6 +69,10 @@ impl ImportRequest {
         source: &mut dyn ModuleSource,
         reference: &str,
     ) -> Result<Result<(), Failure>, Termination> {
+        let integrity = self.integrity.as_deref();
+        if integrity.is_some_and(|value| !source.readable(value)) {
+            return Ok(Err(Failure::own(Loss::Left(LeftOut::Form))));
+        }
         let graph = &mut self.graph;
         let budget = graph.document.budget().try_clone()?;
         let b = &budget;
@@ -99,6 +106,11 @@ impl ImportRequest {
         if response.is_empty() || response.len() > MAX_URL || body.len() > MAX_BYTES {
             return Ok(Err(Failure::own(Loss::Failed)));
         }
+        if integrity
+            .is_some_and(|value| !source.verifies(value, body.as_bytes(), &mut Digests::default()))
+        {
+            return Ok(Err(Failure::own(Loss::Failed)));
+        }
         self.classic = Some((body, response));
         Ok(Ok(()))
     }
@@ -117,7 +129,7 @@ impl Session {
             graph.classics.try_push(response)?;
             Some(
                 self.page
-                    .step(host, Task::Script(body.as_bytes(), Some(id)), SLICE)?,
+                    .step(host, Task::Script(decoded(&body), Some(id)), SLICE)?,
             )
         } else if let Some(id) = request.target {
             Some(

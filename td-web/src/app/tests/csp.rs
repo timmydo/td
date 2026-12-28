@@ -1,6 +1,8 @@
 //! Script policies apply before the first source leaves the document.
 use super::*;
 
+mod integrity;
+
 const DOC: &str = "https://example.org/app";
 const MAIN: &str = "https://example.org/main.js";
 const LIB: &str = "https://example.org/lib.js";
