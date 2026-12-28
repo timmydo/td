@@ -1254,6 +1254,8 @@ mod nesting {
             "div{ > p {color:red} }",
             "p{ #container & {color:red} }",
             "p{ &:is(.hot,.cold){color:red} }",
+            "p{ &:has(+ span){color:red} }",
+            "span{ p:has(+ &){color:red} }",
             "p{ :is(&.first) {color:red} }",
             "div:hover{ & > p{ &.first{color:red} } }",
             ".hot, #missing { &.first{color:red} } .hot.first{color:blue}",
@@ -1367,6 +1369,55 @@ mod nesting {
             Err(Error::Limit("MAX_MATCH_STEPS"))
         ));
     }
+
+    #[test]
+    fn relational_rules_track_only_requested_state_and_recompute() {
+        use crate::selectors::State;
+        let mut nodes = tree();
+        nodes[3].tag = "input";
+        let set = StyleSet::new(&[(
+            Origin::Author,
+            "div {color:blue} div:has(> input:checked) {color:red}",
+        )])
+        .unwrap();
+        assert!(set.uses_state(State::Checked));
+        assert!(!set.uses_state(State::Hover));
+        for expected in [blue(), red(), blue()] {
+            let e = Handle {
+                nodes: &nodes,
+                index: 2,
+            };
+            assert_eq!(
+                set.compute(&e, None, 16., "").unwrap().get(Property::Color),
+                Some(&expected)
+            );
+            if nodes[3].states.is_empty() {
+                nodes[3].states.push(State::Checked);
+            } else {
+                nodes[3].states.clear();
+            }
+        }
+        let nested = StyleSet::new(&[(
+            Origin::Author,
+            "div {color:blue} p:has(a) {div:has(&) {color:red}}",
+        )])
+        .unwrap();
+        assert_eq!(
+            nested
+                .compute(
+                    &Handle {
+                        nodes: &nodes,
+                        index: 2
+                    },
+                    None,
+                    16.,
+                    ""
+                )
+                .unwrap()
+                .get(Property::Color),
+            Some(&blue())
+        );
+    }
 }
 
 #[test]
@@ -1380,6 +1431,10 @@ fn indexed_and_reference_cascade_agree_on_lists_logic_and_order() {
     nodes[6].states = vec![crate::selectors::State::Checked];
     let selectors = [
         "p:hover",
+        ":has(.hot)",
+        ".zone:has(> p)",
+        ":is(div:has(> .first),:has(+ aside))",
+        ":not(:has(~ .hot))",
         "p:active, :focus-within",
         "p:placeholder-shown, a:disabled, div:required, :enabled",
         "p::selection, .hot, a::-webkit-search-cancel-button",

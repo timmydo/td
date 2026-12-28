@@ -92,7 +92,11 @@ and the input types that admit it. `:placeholder-shown` requires the
 attribute and an empty public input as reported by the caller.
 The selector also checks the input type (text or search, with
 a missing type taken as text) and rejects autocomplete purposes
-other than on or off.
+other than on or off. An attribute selector on an input treats
+`value` as absent unless the input passes those same checks or is
+a checkbox with the same permitted autocomplete settings. This test
+precedes the lookup so even a limit based on string length cannot
+reveal the private value.
 
 Supported forms are the universal and type selectors, ID and class,
 attribute presence and `=`, `~=`, `|=`, `^=`, `$=`, `*=`, descendant,
@@ -107,13 +111,30 @@ identifies the document element through `Element::is_root` (by default
 the parentless element) and a query's fixed scope through `is_scope`
 (by default the document element).
 
-The named Level 4 subset is `:scope`, `:is()`, `:where()`, selector-list `:not()`
-and attribute `i`/`s`. `:is` and `:where` discard invalid list members;
-`:not` and ordinary lists are strict. Forgiving functions still require
-Syntax's `<any-value>`: bad strings, bad URLs and unmatched closers,
-including inside nested components, invalidate the function. An empty
-forgiving list matches nothing. Each may hold complex selectors.
-`:has` and the column combinator are unsupported.
+The named Level 4 subset is `:scope`, `:is()`, `:where()`, `:has()`,
+selector-list `:not()` and attribute `i`/`s`. `:is` and `:where` discard
+invalid list members. `:not`, `:has` and ordinary lists are strict.
+Forgiving functions still require Syntax's `<any-value>`. Bad strings,
+bad URLs and unmatched closers, including inside nested components,
+invalidate the function. An empty forgiving list matches nothing.
+Each may hold complex selectors.
+The column combinator is unsupported.
+
+`:has()` tests a list of relative selectors anchored at the subject.
+Each member starts with a child or sibling combinator or an implicit
+descendant combinator. A member cannot contain a pseudo-element or
+another `:has()`, including through a parent rule reference. Invalid
+members inside `:is` or `:where` are still discarded locally.
+
+Matching follows each path forward until one succeeds. Descendant
+search uses a depth counter and the tree's links, with no stack growth
+for tree depth. Recursion follows the bounded selector alone. Each
+`:has()` call can visit MAX_HAS_CANDIDATES related elements across
+all its paths, counting revisits on backtracking. All calls on one
+subject share the ordinary MAX_MATCH_STEPS budget for tree hops,
+logical arguments, inspected bytes and other matching work. A refusal
+propagates even inside negation. The additional counter is local to
+the relative search.
 
 ### Nesting
 
@@ -123,8 +144,8 @@ a descendant relation is implicit. A leading child or sibling
 combinator starts at the parent. Each reference tests the parent's
 selector list against the current element and takes the greatest
 specificity of that list, like `:is()`. It cannot select a parent
-pseudo-element. Relative selectors and `&` outside nested style rules
-remain unsupported. No selector text is interpolated.
+pseudo-element. A leading combinator outside nesting or `:has()`
+and `&` outside nesting remain unsupported. No selector text is interpolated.
 
 A nested `@media`, `@supports` or `@layer` group inherits the parent
 selectors unchanged. Runs of declarations before and after child
@@ -147,8 +168,8 @@ of its parent list.
 
 Specificity is an ordered `(ids, classes, types)` tuple, never a decimal
 encoding. Attribute and ordinary pseudo-class selectors count as classes.
-`:is` and `:not` take the maximum specificity of their arguments, even
-when a different argument matches; `:where` contributes zero. A rule
+`:is`, `:not` and `:has` take the maximum specificity of their arguments,
+even when a different argument matches. `:where` contributes zero. A rule
 with a selector list uses the greatest specificity of its matching
 members. `:link` matches any link; `:visited` always fails. The interface
 has no visited-history query, so history cannot change any computed value,
@@ -204,7 +225,7 @@ selects a `p` and an `a`'s `::after`. The pseudo-element counts as a
 type in specificity, and one alone stands for `*` (`::before` is
 `*::before`, 0,0,1). It ends its selector: anything after it, a
 pseudo-class (`::before:hover`), another pseudo-element or a
-combinator, and one inside `:is()`, `:where()` or `:not()`, makes the
+combinator, and one inside `:is()`, `:where()`, `:has()` or `:not()`, makes the
 member invalid, so a strict list is dropped and a forgiving one loses
 that member. Selectors 4 lets user-action pseudo-classes follow a
 pseudo-element (`::before:hover`); td does not, as it reports no
@@ -246,8 +267,9 @@ share MAX_GROUP_DEPTH with media and supports groups.
 
 Compiled rules are indexed by a required id, class or tag in each
 rightmost compound, preferring id then class then tag. In their absence,
-a positive :is/:where supplies the union of its argument keys; negation,
-attributes and structural/state tests use a universal fallback. A list
+a positive :is/:where supplies the union of its argument keys. Negation,
+`:has()`, attributes and structural/state tests use a universal fallback.
+The keys of related elements cannot select a candidate for the subject. A list
 with any universal branch is wholly universal. An empty forgiving list
 contributes no key because it cannot match. Keys only select candidates:
 the complete selector list still determines matching and specificity.
@@ -1331,6 +1353,7 @@ the bound (91.0% without them); Bootstrap 5.3's cheatsheet to 6,030,
 | MAX_SELECTOR_DEPTH | 8 levels of logical functions and parent references combined |
 | MAX_COMPOUNDS | 64 compounds per complex selector |
 | MAX_MATCH_STEPS | 150,000 selector tests, tree hops, inspected string bytes, index lookups, gathered bucket entries, every four attributes a lookup may compare and every four bytes a case-insensitive substring test searches, per public match or compute call |
+| MAX_HAS_CANDIDATES | 32,768 related element visits per `:has()` call, including repeated candidates |
 | MAX_INDEX_ENTRIES | 262,144 rule-to-bucket entries per style set |
 | MAX_ELEMENT_BYTES | 65,536 bytes per observed tag or attribute string |
 | MAX_NTH_COEFFICIENT | 1,000,000,000 absolute magnitude for each An+B coefficient |
@@ -1463,7 +1486,8 @@ and `matching_pseudo_specificity` that for a `selectors::PseudoElement`
 ("Pseudo-elements"). For a DOM query, `SelectorList::test` stops at
 the first matching member. Its `MatchBudget::default()` bounds the
 element's test to MAX_MATCH_STEPS, including one step per skipped
-pseudo-element member. `used()` reports the consumed steps.
+pseudo-element member. `used()` reports the consumed steps, including
+work inside `:has()`.
 `StyleSet::new` compiles ordered `(Origin, &str)` sheets, and
 `from_sheets` ordered `Sheet`s (`Sheet::new(origin, text)`, then
 `with_media(lists)`; the type is non-exhaustive so later fields do not
@@ -1632,6 +1656,22 @@ identifies the bundle without retaining downloaded bytes in git.
 | The Guardian | `1ef64be3026b305e77e319bba9be5996d21fe7c0fae9223b04364d361ad13a59` | `d41245206e720d343d3f3c0c564f52b58bb750f885054e337ad0ba8859b141bd` |
 | Rust Book | `f06a10a850287ef35db88d0f0080d269eea9f736f0e295e22d803ab7b635b7ce` | `caba047cab8ac3c227028122608833285f7a7ba0a26bb9228bfc0664aa016802` |
 | Wikipedia CSS | `7ac5bb7612c91b2b48ba95553b1eb8b4abeaa26deef7dc3a54e11a9f82694f6d` | `60b1fc167a3aea176e67ef38396975aa953885f2df4defbc7e57b5f09a4d0873` |
+
+### Relative search workload
+
+The largest capture has 6,404 subjects. The 32,768 candidate bound
+allows five complete searches of that size in one `:has()` list,
+while limiting repeated expansion of paths with cheap tests. A
+separate `:has()` starts fresh. All paths still spend the ordinary
+per-element steps, including the inspected class and attribute bytes.
+
+Synthetic regressions use the eight subject counts above as widths,
+each child a paragraph with a 20-byte class. This models a missing
+modal state on a large tree. At 6,404 children the indexed cascade
+on the parent takes 147,304 steps for one absent class search and
+76,870 steps for three absent dialog searches in a separate sheet.
+Both keep a following ordinary rule. These are synthetic loads,
+not a replay of the downloaded pages.
 
 ### Indexed workload
 

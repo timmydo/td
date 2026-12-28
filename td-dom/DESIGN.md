@@ -37,7 +37,8 @@ does not hold, and reads live. `LiveIndex::query` lends it as an
 `HtmlTree`, the same projection, until matching ends, with a state
 provider td-js-web uses for live checkbox states and to withhold the value
 attribute of private HTML inputs from script queries. Rendering keeps
-the markup attributes. Its receiver must be
+the markup attributes but td-css filters private input values before
+selector lookup, including inside `:has()`. The query receiver must be
 the document, a fragment or a live element. An element of the document's
 tree needs no walk; from any other the root is found by
 walking at most td-html's MAX_DEPTH parents, and a detached tree is linked

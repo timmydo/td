@@ -1,6 +1,39 @@
 use super::*;
 
 #[test]
+fn relational_queries_follow_live_controls_without_disclosing_private_state() {
+    let mut p = page(
+        "<form id=f><button id=b>Go</button><input type=password id=p placeholder=p>
+         <input type=password placeholder=p value=secret>
+         <input id=card autocomplete=cc-number placeholder=c value=secret>
+         <input id=token type=hidden value=secret>
+         <input autocomplete=one-time-code placeholder=t><a href=/></a></form>",
+        false,
+    );
+    run(
+        &mut p,
+        r#"
+        const f=document.getElementById('f'), b=document.getElementById('b');
+        if(f.matches(':has(button:disabled)'))throw 1;
+        b.disabled=true;
+        if(document.querySelector('form:has(> button:disabled)')!==f)throw 2;
+        b.disabled=false;
+        if(f.matches(':has(button:disabled)'))throw 3;
+        const hidden=()=>f.matches(':not(:has(:placeholder-shown, :visited, input[value]))') &&
+            !f.matches(':has(:visited, :placeholder-shown, input[value])');
+        if(!hidden())throw 4;
+        document.getElementById('p').value='typed';
+        document.getElementById('card').value='typed';
+        document.getElementById('token').value='changed';
+        if(!hidden())throw 5;
+        f.remove();
+        if(!hidden() || !f.matches(':scope:not(:has([VALUE^=CH i],[value*=e]))'))throw 6;
+        if(!f.matches(':scope:has(> input[type=hidden])'))throw 7;
+    "#,
+    );
+}
+
+#[test]
 fn css_controls_query_live_values_without_matching_private_fields() {
     let mut p = page(
         "<fieldset disabled><legend><input id=a required></legend><input id=b required></fieldset>

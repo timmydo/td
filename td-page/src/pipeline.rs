@@ -1174,6 +1174,8 @@ pub(crate) mod tests {
         let page = Budget::new(64 << 20).unwrap();
         for (selector, reuse) in [
             ("input:placeholder-shown", false),
+            ("form:not(:has(> input:placeholder-shown))", false),
+            ("form:has(input:disabled)", true),
             ("form:not(:is(:placeholder-shown))", false),
             ("input:required", true),
             ("input::placeholder", true),

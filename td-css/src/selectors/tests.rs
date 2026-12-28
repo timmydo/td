@@ -19,6 +19,262 @@ fn matching_in(nodes: &[Node], input: &str) -> Vec<usize> {
 }
 
 #[cfg(test)]
+mod relational {
+    use super::*;
+
+    #[test]
+    fn anchored_paths_backtrack_without_leaving_their_axis() {
+        assert_eq!(matching("div:HAS(> p + span ~ p > a#target)"), [2]);
+        assert_eq!(matching("div:has(.hot > #target)"), [2]);
+        assert_eq!(matching("p:has(+ span)"), [3]);
+        assert_eq!(matching("div:has(+ aside .hot)"), [2]);
+        assert_eq!(matching("p:has(~ p a)"), [3]);
+        assert_eq!(matching("p:has( > a, + span )"), [3, 5]);
+        assert_eq!(matching("p:not(:has(> a, + span))"), [8]);
+        assert_eq!(matching("p:has(:is(:unknown,a))"), [5]);
+        assert_eq!(matching(":is(:has(:bad),p):has(a)"), [5]);
+        assert_eq!(matching(":has(#target)"), [0, 1, 2, 5]);
+        assert!(matching("div:has(> #target, aside, .zone)").is_empty());
+        assert!(matching("p:has(+ p)").is_empty());
+        let nodes = tree();
+        let el = Handle {
+            nodes: &nodes,
+            index: 2,
+        };
+        for (css, ids) in [
+            ("div:has(.hot,#missing)", 1),
+            ("div:where(:has(#target))", 0),
+        ] {
+            assert_eq!(
+                SelectorList::parse(css)
+                    .unwrap()
+                    .matching_specificity(&el)
+                    .unwrap(),
+                Some(Specificity {
+                    ids,
+                    classes: 0,
+                    types: 1
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn private_state_is_invisible_in_both_polarities() {
+        let mut nodes = tree();
+        nodes[3].tag = "input";
+        nodes[3].attrs.push(("placeholder", "hint".into()));
+        nodes[3].attrs.push(("type", "password".into()));
+        for states in [vec![], vec![State::PlaceholderShown]] {
+            nodes[3].states = states;
+            assert!(matching_in(&nodes, "div:has(:visited, :placeholder-shown)").is_empty());
+            assert_eq!(
+                matching_in(&nodes, "div:not(:has(:visited, :placeholder-shown))"),
+                [2]
+            );
+            assert_eq!(
+                matching_in(
+                    &nodes,
+                    "div:has(input:not(:placeholder-shown),a:not(:visited))"
+                ),
+                [2]
+            );
+        }
+    }
+
+    #[test]
+    fn private_attributes_never_even_charge_the_hidden_bytes() {
+        let mut nodes = tree();
+        nodes[3].tag = "input";
+        nodes[3].attrs.push(("value", "secret".into()));
+        let selector = SelectorList::parse("div:has([value],[VALUE$=ret], [VaLuE*=EC i])").unwrap();
+        for (name, kind, public) in [
+            ("type", "PASSWORD", false),
+            ("type", "hidden", false),
+            ("type", "file", false),
+            ("autocomplete", "cc-number", false),
+            ("autocomplete", "one-time-code", false),
+            ("type", "text", true),
+            ("type", "Search", true),
+            ("type", "CheckBox", true),
+            ("autocomplete", "off", true),
+        ] {
+            nodes[3].attrs.push((name, kind.into()));
+            let el = Handle {
+                nodes: &nodes,
+                index: 2,
+            };
+            let mut budget = MatchBudget::default();
+            assert_eq!(selector.test(&el, &mut budget), Ok(public), "{kind}");
+            assert_eq!(matching_in(&nodes, "input:not([value])").is_empty(), public);
+            if !public {
+                let used = budget.used();
+                let index = nodes[3].attrs.len() - 2;
+                nodes[3].attrs[index].1 = "s".repeat(MAX_ELEMENT_BYTES + 1);
+                let mut budget = MatchBudget::default();
+                assert_eq!(
+                    selector.test(
+                        &Handle {
+                            nodes: &nodes,
+                            index: 2
+                        },
+                        &mut budget
+                    ),
+                    Ok(false)
+                );
+                assert_eq!(budget.used(), used);
+                nodes[3].attrs[index].1 = "secret".into();
+            }
+            nodes[3].attrs.pop();
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct Line {
+        index: usize,
+        last: usize,
+        deep: bool,
+    }
+    impl Element for Line {
+        fn tag_name(&self) -> &str {
+            "p"
+        }
+        fn attribute(&self, name: &str) -> Option<&str> {
+            (name == "class" && self.index != 0).then_some("panel-item container")
+        }
+        fn attribute_count(&self) -> usize {
+            usize::from(self.index != 0)
+        }
+        fn parent(&self) -> Option<Self> {
+            (self.index > 0).then(|| Self {
+                index: if self.deep { self.index - 1 } else { 0 },
+                ..*self
+            })
+        }
+        fn first_child(&self) -> Option<Self> {
+            ((self.index == 0 || self.deep) && self.index < self.last).then(|| Self {
+                index: self.index + 1,
+                ..*self
+            })
+        }
+        fn previous_sibling(&self) -> Option<Self> {
+            (!self.deep && self.index > 1).then(|| Self {
+                index: self.index - 1,
+                ..*self
+            })
+        }
+        fn next_sibling(&self) -> Option<Self> {
+            (!self.deep && self.index > 0 && self.index < self.last).then(|| Self {
+                index: self.index + 1,
+                ..*self
+            })
+        }
+        fn has_text(&self) -> bool {
+            false
+        }
+        fn is_link(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn synthetic_documents_at_the_eight_corpus_sizes_keep_ordinary_rules() {
+        // td-css/DESIGN.md §8 subject counts. All synthetic children have
+        // a 20-byte class, so a single absent class costs 23 steps each.
+        for (css, peak) in [
+            ("p:has(.modal-open){color:red} p{color:blue}", 147_304),
+            (
+                "p:has(dialog[open]), p:has(dialog[hidden]), p:has(dialog[aria-label]) \
+              {color:red} p{color:blue}",
+                76_870,
+            ),
+        ] {
+            let sheet = crate::StyleSet::new(&[(crate::Origin::Author, css)]).unwrap();
+            for last in [267, 272, 325, 1_422, 2_246, 4_831, 5_239, 6_404] {
+                let el = Line {
+                    index: 0,
+                    last,
+                    deep: false,
+                };
+                let mut stats = crate::ComputeStats::default();
+                let style = sheet
+                    .compute_with_stats(&el, None, 16., "", &mut stats)
+                    .unwrap();
+                assert_eq!(style.color().blue, 255);
+                if last == 6_404 {
+                    assert_eq!(stats.match_steps, peak);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn distinct_searches_share_only_the_element_meter() {
+        let root = Line {
+            index: 0,
+            last: 20_000,
+            deep: false,
+        };
+        let search = SelectorList::parse(":has(> :visited)").unwrap();
+        let mut budget = MatchBudget::default();
+        for _ in 0..3 {
+            assert_eq!(search.test(&root, &mut budget), Ok(false));
+        }
+        assert_eq!(
+            search.test(&root, &mut budget),
+            Err(Error::Limit("MAX_MATCH_STEPS"))
+        );
+    }
+
+    #[test]
+    fn bound_one_search_then_start_the_next_fresh() {
+        for (css, deep, last) in [
+            (":not(:has(> :root))", false, 32_768),
+            (":not(:has(:visited))", true, 32_768),
+        ] {
+            let selector = SelectorList::parse(css).unwrap();
+            let root = Line {
+                index: 0,
+                last,
+                deep,
+            };
+            let more = Line {
+                last: last + 1,
+                ..root
+            };
+            assert!(selector.matching_specificity(&root).unwrap().is_some());
+            let mut budget = MatchBudget::default();
+            assert_eq!(
+                selector.test(&more, &mut budget),
+                Err(Error::Limit("MAX_HAS_CANDIDATES"))
+            );
+            assert!(budget.used() >= 2 * last);
+            assert!(selector
+                .matching_specificity(&Line { index: 1, ..more })
+                .unwrap()
+                .is_some());
+        }
+        let wide = Line {
+            index: 0,
+            last: 20_000,
+            deep: false,
+        };
+        let sheet = crate::StyleSet::new(&[(
+            crate::Origin::Author,
+            ":has(> :root, > :visited) {color:red}",
+        )])
+        .unwrap();
+        assert!(matches!(
+            sheet.compute(&wide, None, 16., ""),
+            Err(Error::Limit("MAX_HAS_CANDIDATES"))
+        ));
+        assert!(sheet
+            .compute(&Line { index: 1, ..wide }, None, 16., "")
+            .is_ok());
+    }
+}
+
+#[cfg(test)]
 mod css_controls {
     use super::*;
 
@@ -271,7 +527,13 @@ fn invalid_selectors_do_not_get_repaired_into_other_selectors() {
         "::marker",
         "p::first-line",
         ":lang(en)",
-        ":has(p)",
+        ":has()",
+        ":has(> )",
+        ":has(p,)",
+        ":has(p,:bad)",
+        ":has(p::before)",
+        ":has(:has(a))",
+        ":has(:not(:has(*)))",
         ":nth-child()",
         "p()",
         "*p",
@@ -391,10 +653,20 @@ fn matching_budgets_bound_cycles_and_large_attributes() {
     nodes[0].parent = Some(0);
     nodes[0].previous = Some(0);
     nodes[0].next = Some(0);
+    nodes[0].first = Some(0);
     let root = Handle {
         nodes: &nodes,
         index: 0,
     };
+    for input in [":has(.missing)", ":has(> .missing)", ":has(~ .missing)"] {
+        assert_eq!(
+            SelectorList::parse(input)
+                .unwrap()
+                .matching_specificity(&root),
+            Err(Error::Limit("MAX_HAS_CANDIDATES")),
+            "{input}"
+        );
+    }
     for input in [
         ".missing html",
         ".missing ~ html",

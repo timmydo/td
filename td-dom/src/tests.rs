@@ -26,6 +26,29 @@ fn query<'q>(
         .map(|(tree, _)| tree)
 }
 #[test]
+fn relational_rules_cannot_read_private_defaults_from_the_render_tree() {
+    let doc = td_html::document::parse(
+        "<form id=f><input id=p type=PASSWORD value=secret>
+         <input type=hidden value=secret><input autocomplete=cc-number value=secret>
+         <input autocomplete=one-time-code value=secret></form>
+         <form id=g><input type=search value=public><input type=checkbox value=yes></form>",
+    )
+    .unwrap();
+    let sheet = StyleSet::new(&[(
+        Origin::Author,
+        "form, input {color:blue}
+        input[value], form:has([VALUE^=Se i], [value$=ret]),
+        form:not(:has(input:not([value]))) {color:red}",
+    )])
+    .unwrap();
+    let tree = HtmlTree::new(&doc).unwrap();
+    for (id, red) in [("f", 0), ("p", 0), ("g", 255)] {
+        let style = sheet.compute(&subject(&tree, id), None, 16., "").unwrap();
+        assert_eq!(style.color().red, red, "{id}");
+    }
+}
+
+#[test]
 fn document_navigation_filters_non_elements_and_detached_foreign_content() {
     let doc=td_html::document::parse("<div id=p> <!--x--> <span id=a></span>text<!--z--><i id=b></i><svg><foreignObject><p id=foreign></p></foreignObject></svg><template><p id=hidden></template><b id=c></b></div>").unwrap();
     let tree = HtmlTree::new(&doc).unwrap();

@@ -9,6 +9,7 @@ pub const MAX_SELECTOR_PARTS: usize = 1024;
 pub const MAX_SELECTOR_DEPTH: usize = 8;
 pub const MAX_COMPOUNDS: usize = 64;
 pub const MAX_MATCH_STEPS: usize = 150_000;
+const MAX_HAS_CANDIDATES: usize = 32_768;
 pub const MAX_ELEMENT_BYTES: usize = 65_536;
 pub const MAX_NTH_COEFFICIENT: i64 = 1_000_000_000;
 
@@ -114,6 +115,7 @@ pub struct SelectorList {
     states: u32,
     depth: usize,
     nested: bool,
+    has_relative: bool,
 }
 
 #[derive(Debug)]
@@ -174,6 +176,7 @@ enum Logical {
     Is,
     Where,
     Not,
+    Has,
 }
 
 #[derive(Debug)]
@@ -246,6 +249,7 @@ impl Parent {
 
 struct CompileBudget {
     parent: Option<Parent>,
+    relative_depth: Option<usize>,
     memory: Budget,
     members: usize,
     parts: usize,
@@ -359,6 +363,7 @@ impl SelectorList {
         let mut states = 0;
         let mut depth = 0;
         let mut nested = false;
+        let mut has_relative = false;
         for simple in selectors
             .iter()
             .flat_map(|s| &s.parts)
@@ -369,7 +374,8 @@ impl SelectorList {
                     states |= 1 << (*value as u8);
                     continue;
                 }
-                Simple::Logical { list, .. } => {
+                Simple::Logical { list, kind } => {
+                    has_relative |= matches!(kind, Logical::Has);
                     nested |= list.nested;
                     list
                 }
@@ -380,6 +386,7 @@ impl SelectorList {
                 _ => continue,
             };
             states |= inner.states;
+            has_relative |= inner.has_relative;
             depth = depth.max(inner.depth + 1);
         }
         if depth > MAX_SELECTOR_DEPTH {
@@ -395,6 +402,7 @@ impl SelectorList {
             states,
             depth,
             nested,
+            has_relative,
         })
     }
 
@@ -465,6 +473,7 @@ impl SelectorList {
             0,
             &mut CompileBudget {
                 parent,
+                relative_depth: None,
                 members: 0,
                 parts: 0,
                 memory: memory.try_clone()?,
@@ -474,6 +483,22 @@ impl SelectorList {
 
     pub fn specificities(&self) -> impl Iterator<Item = Specificity> + '_ {
         self.selectors.iter().map(|s| s.specificity)
+    }
+
+    fn test_relative<E: Element>(
+        &self,
+        anchor: &E,
+        budget: &mut MatchBudget,
+    ) -> Result<bool, Error> {
+        // Count path expansion once per :has() call. Attribute bytes
+        // and all other work spend the ordinary element budget.
+        let mut candidates = MAX_HAS_CANDIDATES;
+        for selector in &self.selectors {
+            if matches_relative(&selector.parts, anchor, budget, &mut candidates)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Test an element in a query. Stop after the first matching member.
@@ -580,6 +605,18 @@ impl<'a> Cursor<'a> {
         }
         before != self.pos
     }
+    fn combinator(&mut self, descendant: bool) -> Result<Combinator, Error> {
+        let relation = match self.peek() {
+            Some(value) if value.delim('>') => Combinator::Child,
+            Some(value) if value.delim('+') => Combinator::Adjacent,
+            Some(value) if value.delim('~') => Combinator::Subsequent,
+            _ if descendant => return Ok(Combinator::Descendant),
+            _ => return Err(Error::InvalidSelector),
+        };
+        let _ = self.take();
+        self.space();
+        Ok(relation)
+    }
     fn end(&self) -> bool {
         self.peek().is_none()
     }
@@ -593,7 +630,12 @@ fn parse_complex(
     let mut cursor = Cursor::new(values);
     let mut parts = BudgetVec::new(&budget.memory)?;
     let mut specificity = Specificity::default();
-    let mut relation = None;
+    let mut relation = if budget.relative_depth == Some(depth) {
+        budget.part()?;
+        Some(cursor.combinator(true)?)
+    } else {
+        None
+    };
     let mut pseudo = None;
     loop {
         if parts.len() == MAX_COMPOUNDS {
@@ -634,11 +676,11 @@ fn parse_complex(
                 Some(value) if value.delim('&') => {
                     budget.part()?;
                     let _ = cursor.take();
-                    budget
-                        .parent
-                        .as_ref()
-                        .ok_or(Error::InvalidSelector)?
-                        .reference()?
+                    let parent = budget.parent.as_ref().ok_or(Error::InvalidSelector)?;
+                    if budget.relative_depth.is_some() && parent.list.has_relative {
+                        return Err(Error::InvalidSelector);
+                    }
+                    parent.reference()?
                 }
                 Some(Component::Token(Token::Hash { value, id: true })) => {
                     budget.part()?;
@@ -736,18 +778,8 @@ fn parse_complex(
         if pseudo.is_some() {
             return Err(Error::InvalidSelector);
         }
-        relation = match cursor.peek() {
-            Some(value) if value.delim('>') => Some(Combinator::Child),
-            Some(value) if value.delim('+') => Some(Combinator::Adjacent),
-            Some(value) if value.delim('~') => Some(Combinator::Subsequent),
-            _ if spaced => Some(Combinator::Descendant),
-            _ => return Err(Error::InvalidSelector),
-        };
+        relation = Some(cursor.combinator(spaced)?);
         budget.part()?;
-        if !matches!(relation, Some(Combinator::Descendant)) {
-            let _ = cursor.take();
-        }
-        cursor.space();
     }
     Ok(Some(Complex {
         parts,
@@ -925,6 +957,7 @@ fn pseudo_class(
                     "is",
                     "where",
                     "not",
+                    "has",
                     "nth-child",
                     "nth-last-child",
                     "nth-of-type",
@@ -933,17 +966,25 @@ fn pseudo_class(
             )
             .ok_or(Error::InvalidSelector)?;
             match name {
-                "is" | "where" | "not" => {
+                "is" | "where" | "not" | "has" => {
                     if depth == MAX_SELECTOR_DEPTH {
                         return Err(Error::Limit("MAX_SELECTOR_DEPTH"));
                     }
                     let kind = match name {
                         "is" => Logical::Is,
                         "where" => Logical::Where,
+                        "has" if budget.relative_depth.is_none() => Logical::Has,
+                        "has" => return Err(Error::InvalidSelector),
                         _ => Logical::Not,
                     };
-                    let list =
-                        parse_list(values, !matches!(kind, Logical::Not), depth + 1, budget)?;
+                    let list = if matches!(kind, Logical::Has) {
+                        budget.relative_depth = Some(depth + 1);
+                        let parsed = parse_list(values, false, depth + 1, budget);
+                        budget.relative_depth = None;
+                        parsed?
+                    } else {
+                        parse_list(values, !matches!(kind, Logical::Not), depth + 1, budget)?
+                    };
                     Ok(Simple::Logical { kind, list })
                 }
                 "nth-child" | "nth-last-child" | "nth-of-type" | "nth-last-of-type" => {
@@ -1188,6 +1229,72 @@ impl Attribute {
     }
 }
 
+/// A relative selector advances from the anchor. Recurse only along
+/// the bounded selector, never along the document's descendant chain.
+fn matches_relative<E: Element>(
+    parts: &[Part],
+    anchor: &E,
+    budget: &mut MatchBudget,
+    candidates: &mut usize,
+) -> Result<bool, Error> {
+    let (part, rest) = parts.split_first().ok_or(Error::InvalidContext)?;
+    let relation = part.relation.ok_or(Error::InvalidContext)?;
+    budget.step()?;
+    let mut next = match relation {
+        Combinator::Descendant | Combinator::Child => anchor.first_child(),
+        Combinator::Adjacent | Combinator::Subsequent => anchor.next_sibling(),
+    };
+    let mut depth = 1;
+    while let Some(mut current) = next {
+        *candidates = candidates
+            .checked_sub(1)
+            .ok_or(Error::Limit("MAX_HAS_CANDIDATES"))?;
+        if matches_compound(part, &current, budget)?
+            && (rest.is_empty() || matches_relative(rest, &current, budget, candidates)?)
+        {
+            return Ok(true);
+        }
+        if matches!(relation, Combinator::Adjacent) {
+            return Ok(false);
+        }
+        if matches!(relation, Combinator::Descendant) {
+            budget.step()?;
+            next = current.first_child();
+            if next.is_some() {
+                depth += 1;
+                continue;
+            }
+        }
+        loop {
+            budget.step()?;
+            next = current.next_sibling();
+            if next.is_some() || depth == 1 {
+                break;
+            }
+            budget.step()?;
+            let Some(parent) = current.parent() else {
+                return Ok(false);
+            };
+            current = parent;
+            depth -= 1;
+        }
+    }
+    Ok(false)
+}
+
+fn matches_compound<E: Element>(
+    part: &Part,
+    element: &E,
+    budget: &mut MatchBudget,
+) -> Result<bool, Error> {
+    for simple in &part.simples {
+        if !matches_simple(simple, element, budget)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn matches_complex<E: Element>(
     parts: &[Part],
     element: &E,
@@ -1197,10 +1304,8 @@ fn matches_complex<E: Element>(
     let Some((part, previous)) = parts.split_last() else {
         return Ok(false);
     };
-    for simple in &part.simples {
-        if !matches_simple(simple, element, budget)? {
-            return Ok(false);
-        }
+    if !matches_compound(part, element, budget)? {
+        return Ok(false);
     }
     let Some(relation) = part.relation else {
         return Ok(true);
@@ -1338,6 +1443,18 @@ fn required<E: Element>(element: &E, budget: &mut MatchBudget) -> Result<bool, E
         }))
 }
 
+fn public_input<E: Element>(
+    element: &E,
+    budget: &mut MatchBudget,
+    allow_checkbox: bool,
+) -> Result<bool, Error> {
+    Ok(attribute(element, "type", budget)?.is_none_or(|kind| {
+        syntax::keyword(kind, &["text", "search"]).is_some()
+            || (allow_checkbox && kind.eq_ignore_ascii_case("checkbox"))
+    }) && attribute(element, "autocomplete", budget)?
+        .is_none_or(|a| syntax::keyword(a, &["on", "off"]).is_some()))
+}
+
 fn matches_simple<E: Element>(
     simple: &Simple,
     element: &E,
@@ -1352,6 +1469,13 @@ fn matches_simple<E: Element>(
         Simple::Class(name) => attribute(element, "class", budget)?
             .is_some_and(|s| s.split(html_space).any(|c| c == name.as_str())),
         Simple::Attribute(test) => {
+            // Filter before lookup. Even a length charge can reveal a private default.
+            if test.name.eq_ignore_ascii_case("value")
+                && checked(element.tag_name(), budget)?.eq_ignore_ascii_case("input")
+                && !public_input(element, budget, true)?
+            {
+                return Ok(false);
+            }
             budget.charge_bytes(test.value.len())?;
             match attribute(element, &test.name, budget)? {
                 Some(value) => {
@@ -1384,14 +1508,15 @@ fn matches_simple<E: Element>(
         Simple::Required => required(element, budget)?,
         Simple::State(State::PlaceholderShown) => {
             checked(element.tag_name(), budget)?.eq_ignore_ascii_case("input")
-                && attribute(element, "type", budget)?
-                    .is_none_or(|t| syntax::keyword(t, &["text", "search"]).is_some())
-                && attribute(element, "autocomplete", budget)?
-                    .is_none_or(|a| syntax::keyword(a, &["on", "off"]).is_some())
+                && public_input(element, budget, false)?
                 && attribute(element, "placeholder", budget)?.is_some()
                 && element.state(State::PlaceholderShown)
         }
         Simple::State(state) => element.state(*state),
+        Simple::Logical {
+            kind: Logical::Has,
+            list,
+        } => list.test_relative(element, budget)?,
         Simple::Logical { kind, list } => {
             let matches = list.matches_with(element, None, budget)?.is_some();
             if matches!(kind, Logical::Not) {
