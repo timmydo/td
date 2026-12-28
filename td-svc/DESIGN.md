@@ -2016,9 +2016,9 @@ Discovery excludes explicitly enrolled administrator
 and forge or mail operator keys. Supply `--authorized-keys` to grant those keys
 shell access as well. Key
 comments are kept. The image is td-install/DESIGN.md §4's layout at a
-512-byte sector, sized by `--size` (8 GiB by default). The ESP holds the
-deployment's EFI-stub kernel as the removable-media loader and a selector
-carrying the volume's UUID. The volume carries the deployment as `current`
+512-byte sector, sized by `--size` (8 GiB by default, 64 GiB with `--mail`).
+The ESP holds the deployment's EFI-stub kernel as the removable-media loader
+and a selector carrying the volume's UUID. The volume carries the deployment as `current`
 and the provisioned pair, all owned by guest root. It carries no test
 scaffolding. For a raw disk or VHD, `--admin-key FILE` grants the fixed
 td-admin SSH operations to each listed Ed25519 key. Login, administrator

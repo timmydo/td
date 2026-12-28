@@ -41,6 +41,8 @@ pub(crate) const DEFAULT_VHD_OUT: &str = "dist/td-server-x86-64.vhd";
 pub(crate) const DEFAULT_ISO_OUT: &str = "dist/td-server-x86-64.iso";
 const GIB: u64 = 1024 * 1024 * 1024;
 pub(crate) const DEFAULT_DISK_GIB: u64 = 8;
+/// The mail server's: it builds its own updates, and its disk cannot grow.
+const MAIL_DISK_GIB: u64 = 64;
 const MAX_DISK_GIB: u64 = 2048;
 /// The largest disk a fixed VHD describes to Hyper-V and qemu.
 const MAX_VHD_GIB: u64 = 2040;
@@ -127,7 +129,7 @@ pub(crate) fn usage() -> String {
          --authorized-keys FILE  OpenSSH {KEY_TYPE} public keys it admits; repeatable\n       \
          \x20                       (default every ~/.ssh/*.pub holding only {KEY_TYPE}\n       \
          \x20                       keys, excluding admin and operator keys)\n       \
-         --size GIB              the disk's size (default {DEFAULT_DISK_GIB})\n       \
+         --size GIB              the disk's size (default {DEFAULT_DISK_GIB}, {MAIL_DISK_GIB} with --mail)\n       \
          --vhd                   append a fixed-VHD footer, the disk format Azure\n       \
          \x20                       takes and AWS imports (at most {MAX_VHD_GIB} GiB)\n       \
          --iso                   boot the server installer from optical or USB media\n       \
@@ -307,7 +309,10 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ServerImageOptions, String> 
     if format == Format::Iso && disk_gib.is_some() {
         return Err("--size sizes a disk; an ISO is sized by what it carries".into());
     }
-    let disk_gib = disk_gib.unwrap_or(DEFAULT_DISK_GIB);
+    let disk_gib = disk_gib.unwrap_or(match profile {
+        ServerProfile::Mail(_) => MAIL_DISK_GIB,
+        _ => DEFAULT_DISK_GIB,
+    });
     if format == Format::Vhd && disk_gib > MAX_VHD_GIB {
         return Err(format!(
             "a fixed VHD describes at most {MAX_VHD_GIB} GiB, not {disk_gib}"
@@ -1368,14 +1373,12 @@ mod tests {
             parse_args(&args(&["--iso"])).unwrap().out,
             PathBuf::from(DEFAULT_ISO_OUT)
         );
-        assert_eq!(
-            parse_args(&args(&["--mail", "config"])).unwrap().stem(),
-            MAIL
-        );
-        assert_eq!(
-            parse_args(&args(&["--forge", "config"])).unwrap().stem(),
-            FORGE
-        );
+        let mail = parse_args(&args(&["--mail", "config"])).unwrap();
+        assert_eq!((mail.stem(), mail.disk_gib), (MAIL, 64));
+        let mail = parse_args(&args(&["--size", "128", "--mail", "config"])).unwrap();
+        assert_eq!(mail.disk_gib, 128);
+        let forge = parse_args(&args(&["--forge", "config"])).unwrap();
+        assert_eq!((forge.stem(), forge.disk_gib), (FORGE, DEFAULT_DISK_GIB));
         for options in [vec!["--devbox"], vec!["--vhd", "--devbox", "--size", "16"]] {
             let image = parse_args(&args(&options)).unwrap();
             assert!(image.devbox, "{options:?}");

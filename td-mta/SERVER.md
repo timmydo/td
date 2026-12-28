@@ -202,14 +202,14 @@ then be exposed to the other's Internet-facing code.
 
 ```text
 ./build-server-image --mail PROFILE --user NAME --authorized-keys FILE \
-    --admin-key FILE --size 64 --vhd --out FILE
+    --admin-key FILE --vhd --out FILE
 ```
 
-The system disk needs its 64 GiB for the updates that the server builds
-itself, and cannot grow later without another image. Two installed systems and
-a third being installed take less than 1 GiB. A machine that builds all of td,
-the desktop too, had 15 GiB of build outputs, 3 GiB of sources and 4 GiB of
-build tools; a server builds one image of those.
+The system disk has 64 GiB, or what `--size` says. It needs them for the
+updates that the server builds itself, and cannot grow later without another
+image. Two installed systems and a third being installed take less than 1 GiB.
+A machine that builds all of td, the desktop too, had 15 GiB of build outputs,
+3 GiB of sources and 4 GiB of build tools; a server builds one image of those.
 
 PROFILE is a directory of public inputs, never secrets:
 
