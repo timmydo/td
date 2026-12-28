@@ -30,19 +30,22 @@ enum Look {
 }
 
 /// Look until the disk is mounted, for up to `patience`. One that comes late
-/// and is formatted gets all of it again, once.
-fn wait(patience: Duration, mut look: impl FnMut() -> Result<Look, String>) -> Result<(), String> {
+/// and is formatted gets all of it again. `look` is told whether it still may
+/// format, which it may do once.
+fn wait(
+    patience: Duration,
+    mut look: impl FnMut(bool) -> Result<Look, String>,
+) -> Result<(), String> {
     let mut until = Instant::now() + patience;
-    let mut formatted = false;
+    let mut blank = true;
     loop {
-        let why = match look()? {
+        let why = match look(blank)? {
             Look::Mounted => return Ok(()),
-            Look::Formatted if !formatted => {
-                formatted = true;
+            Look::Formatted => {
+                blank = false;
                 until = Instant::now() + patience;
                 continue;
             }
-            Look::Formatted => "the new filesystem is not there",
             Look::Not(why) => why,
         };
         if Instant::now() >= until {
@@ -62,10 +65,10 @@ pub struct Data<'a> {
 impl Data<'_> {
     /// Mount the disk, and format it before if it is blank.
     pub fn mount(&self, places: &Places) -> Result<(), String> {
-        wait(WAIT, || self.look(places))
+        wait(WAIT, |blank| self.look(places, blank))
     }
 
-    fn look(&self, places: &Places) -> Result<Look, String> {
+    fn look(&self, places: &Places, may_format: bool) -> Result<Look, String> {
         let mounts = crate::mounts(&places.mounts, Vec::new())?;
         if !mounts.iter().any(|(_, at)| Path::new(at) == self.at) {
             let (found, notes) = probe::scan(&places.sys, &places.dev);
@@ -73,6 +76,9 @@ impl Data<'_> {
                 let _ = writeln!(io::stderr(), "td-disks: {note}");
             }
             let (members, complete) = probe::members(&found, self.uuid, Kind::Btrfs);
+            if members.is_empty() && !may_format {
+                return Ok(Look::Not("the new filesystem is not there"));
+            }
             if members.is_empty() {
                 let blank = blank_disks(&places.sys, &places.dev)?;
                 let [disk] = blank.as_slice() else {
@@ -176,17 +182,53 @@ mod tests {
 
     #[test]
     fn a_disk_that_was_formatted_late_is_still_mounted() {
-        let run = |looks: Vec<Look>| {
-            let mut looks = looks.into_iter();
-            let result = wait(Duration::ZERO, || Ok(looks.next().unwrap()));
-            (result, looks.len())
+        let run = |patience, looks: Vec<Look>| {
+            let (mut looks, mut may) = (looks.into_iter(), Vec::new());
+            let result = wait(patience, |blank| {
+                may.push(blank);
+                Ok(looks.next().unwrap())
+            });
+            (result, may)
         };
-        assert_eq!(run(vec![Look::Formatted, Look::Mounted]), (Ok(()), 0));
-        let refused = |why: &str| Err(why.to_owned());
+        let done = (Ok(()), vec![true, false]);
+        let looks = vec![Look::Formatted, Look::Mounted];
+        assert_eq!(run(Duration::ZERO, looks), done);
         let looks = vec![Look::Not("no data disk"), Look::Mounted];
-        assert_eq!(run(looks), (refused("no data disk"), 1));
-        let looks = vec![Look::Formatted, Look::Formatted, Look::Mounted];
-        assert_eq!(run(looks), (refused("the new filesystem is not there"), 1));
+        let refused = (Err("no data disk".to_owned()), vec![true]);
+        assert_eq!(run(Duration::ZERO, looks), refused);
+        // However long it waits, it never formats again.
+        let looks = [Look::Formatted, Look::Not("gone"), Look::Not("gone")];
+        let looks = looks.into_iter().chain([Look::Mounted]).collect();
+        let done = (Ok(()), vec![true, false, false, false]);
+        assert_eq!(run(Duration::from_secs(60), looks), done);
+    }
+
+    /// A real look, at a machine without any disk.
+    #[test]
+    fn a_disk_that_does_not_come_after_formatting_is_not_formatted_again() {
+        let dir = td_fs::TempDir::new("td-disks-look").unwrap();
+        let places = Places {
+            sys: dir.path().join("sys"),
+            dev: dir.path().join("dev"),
+            mounts: dir.path().join("mounts"),
+            ..Places::system()
+        };
+        fs::write(&places.mounts, "").unwrap();
+        for part in ["sys/class/block", "dev"] {
+            fs::create_dir_all(dir.path().join(part)).unwrap();
+        }
+        let data = Data {
+            uuid: Uuid([7; 16]),
+            at: &dir.path().join("at"),
+            owner: 0,
+        };
+        for (may, expected) in [
+            (true, "no data disk: it must be this server's or blank"),
+            (false, "the new filesystem is not there"),
+        ] {
+            let look = data.look(&places, may).unwrap();
+            assert!(matches!(look, Look::Not(why) if why == expected));
+        }
     }
 
     #[test]
