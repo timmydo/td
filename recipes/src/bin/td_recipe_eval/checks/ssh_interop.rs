@@ -9,9 +9,9 @@ const STEM: &str = "td-ssh-test";
 const MARKER: &str = "TD-SSH-INTEROP-OK ";
 /// Every check the driver has. A leg that stopped running would pass by its exit
 /// status alone, so the count is held to the number it should be.
-/// Eight image policies (a devbox's two forms among them) each check five
+/// Ten image policies (two forms each of five kinds of image) each check six
 /// account selections and one parse.
-const CHECKS: u32 = 77 + 8 * (5 + 1);
+const CHECKS: u32 = 77 + 10 * (6 + 1);
 
 pub(super) fn run(runner: &RecipeCheckRunner) -> Result<(), String> {
     runner.prepare_recipe_target(STEM)?;
