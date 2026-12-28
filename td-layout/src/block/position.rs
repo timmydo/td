@@ -325,7 +325,10 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
         };
         let low = length(style, Property::MinWidth, Some(width)).map_or(0.0, content);
         let high = length(style, Property::MaxWidth, Some(width)).map_or(f64::INFINITY, content);
-        let set = if b.kind == BoxKind::Image {
+        let ratio = super::preferred_ratio(style, None);
+        let set = if b.kind == BoxKind::Image
+            || (ratio.is_some() && length(style, Property::Height, definite).is_some())
+        {
             Some(dims.width)
         } else {
             length(style, Property::Width, Some(width)).map(|w| within(content(w), low, high))
@@ -410,7 +413,7 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
                     )
                     .max(0.0),
                 ),
-                _ => None,
+                _ => ratio.map(|r| dims.ratio_height(style, r)),
             };
         }
         if !coordinate(dims.width) || !coordinate(margin_box) {

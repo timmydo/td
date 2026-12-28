@@ -954,10 +954,21 @@ natural size (`Inline::blank`: a drawing `Blank::Measured` only, or an
 image `Blank::Empty` at any box) is laid with no copy fitted, its box
 recorded and nothing drawn in it (`Laid::blank`); in a link marked it
 is framed as the link, but its `alt` text is not drawn, as a picture
-there is. A replaced box's picture is given (`Laid::replaced`,
-`Laid::laid_size`), fitted and drawn in the box its layout records: a
-block-level one's content box, an inline one's border box, its line's
-replaced fragment (td-layout/DESIGN.md §4).
+there is. The layout box (`Laid::replaced`, `fit_box`) stays
+a block's content box or an inline picture's border box. The fitted
+bitmap may differ from that box. [CSS Images 3 §4.5](https://www.w3.org/TR/css-images-3/#the-object-fit)
+`object-fit` defaults to fill. Contain and cover preserve natural
+proportions inside or across the box. None keeps density-adjusted
+natural size, scale-down chooses the smaller of that and contain.
+A ratio alone uses contain for the natural size. The object stays
+centred, clipped to the original box and its rounded corners. Device
+dimensions govern reuse of fitted pixels. Find the least whole scale
+factor fitting the picture budget by bisection, including for an
+extreme cover ratio. A vector repaint reads the object's size in CSS
+px (`laid_size`) and device pixels (`laid_box`), even where no copy fit
+the budget. An object outside the drawable size range joins the usual
+refused copies and has no repaint target. Custom object positions are outside this
+subset.
 
 What td-svg reads of the written drawing differs from what it would
 read of the subtree itself only by what is left out:

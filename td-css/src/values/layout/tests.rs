@@ -27,6 +27,66 @@ pub(super) fn child(input: &str) -> ComputedStyle {
     )
 }
 #[test]
+fn aspect_ratio_parses_and_serializes_without_losing_either_term() {
+    let p = Property::longhand("aspect-ratio").unwrap();
+    for (input, expected) in [
+        ("auto", "auto"),
+        ("16 / 9", "16 / 9"),
+        ("3", "3 / 1"),
+        ("2 / 3 auto", "auto 2 / 3"),
+        ("auto 2", "auto 2 / 1"),
+        ("var(--r)", "4 / 3"),
+        ("0/1", "0 / 1"),
+        ("3/0", "3 / 0"),
+        ("auto auto", "1 / 2"),
+        ("1 /", "1 / 2"),
+        ("-1 / 2", "1 / 2"),
+        ("2px/2", "1 / 2"),
+        ("2/1/3", "1 / 2"),
+        ("1 auto / 3", "1 / 2"),
+    ] {
+        let style = child(
+            td_alloc::format_into(
+                &mut [0; 96],
+                format_args!("--r:4/3;aspect-ratio:1/2;aspect-ratio:{input}"),
+            )
+            .unwrap(),
+        );
+        let mut out = td_alloc::BudgetString::new(&crate::memory().unwrap()).unwrap();
+        style.write_property(p, None, &mut out).unwrap();
+        assert_eq!(out.as_str(), expected, "{input}");
+    }
+}
+
+#[test]
+fn object_fit_is_non_inherited_and_rejects_unknown_modes() {
+    let p = Property::longhand("object-fit").unwrap();
+    for k in ["fill", "contain", "cover", "none", "scale-down"] {
+        let own = child(
+            td_alloc::format_into(&mut [0; 64], format_args!("object-fit:{k};object-fit:foo"))
+                .unwrap(),
+        );
+        assert_eq!(own.get(p), Some(&ComputedValue::Keyword(k)));
+        assert_eq!(
+            style("", Some(&own)).get(p),
+            Some(&ComputedValue::Keyword("fill"))
+        );
+    }
+}
+
+#[test]
+fn text_overflow_keywords_are_non_inherited() {
+    let p = Property::longhand("text-overflow").unwrap();
+    let own = child("text-overflow:ELLIPSIS;text-overflow:'..';text-overflow:clip clip");
+    assert_eq!(own.get(p), Some(&ComputedValue::Keyword("ellipsis")));
+    assert_eq!(
+        style("", Some(&own)).get(p),
+        Some(&ComputedValue::Keyword("clip"))
+    );
+    assert!(crate::conditions::supports_matches("(text-overflow:ellipsis)").unwrap());
+}
+
+#[test]
 fn comparison_lengths_wait_for_the_right_basis() {
     for (value, basis, want) in [
         ("min-width:min(16rem, 100%)", 180.0, 180.0),
@@ -277,9 +337,12 @@ fn each_added_longhand_has_a_typed_value() {
             "-7px",
             ComputedValue::Length(Length::Px(-7.0)),
         ),
+        (AspectRatio, "auto", ComputedValue::Keyword("auto")),
+        (ObjectFit, "contain", ComputedValue::Keyword("contain")),
+        (TextOverflow, "ellipsis", ComputedValue::Keyword("ellipsis")),
     ];
     assert_eq!(cases.len() + 25, Property::ALL.len());
-    assert_eq!(Property::ALL.len(), 102);
+    assert_eq!(Property::ALL.len(), 105);
     assert_eq!(
         child("color-scheme:only light;color-scheme:only normal").get(ColorScheme),
         Some(&ComputedValue::Keyword("light"))

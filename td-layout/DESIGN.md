@@ -621,7 +621,26 @@ keeps at least one unit on each positive side. `painted_box_by_ratio`
 uses that retained pair to complete a box with one zero side, applying
 the same viewport limit as replaced layout.
 
-The ratio is the natural one, else the attributes' when both are
+**Preferred ratios.** [CSS Sizing 4 §4](https://www.w3.org/TR/css-sizing-4/#aspect-ratio)
+gives a box with `aspect-ratio` a preferred width divided by height.
+An explicit ratio transfers a definite dimension through the CSS sizing
+box, including padding and border for border-box, to the automatic
+one. The known dimension is clamped first, the dependent one last,
+and two specified sizes still win. For normal blocks with both sizes
+auto the available width supplies the height. For images, both
+attributes can give both sizes. Otherwise take one attribute, then
+the natural width or a lone natural height, then the available width.
+A ratio accompanied by `auto` gives way to a natural picture ratio.
+A float or inline-block deriving its width from a definite height
+keeps that width. Otherwise transfer its shrink-to-fit width to the
+auto height. Fixed and absolute boxes do the same after their insets
+are solved. Two definite vertical insets fill the height they leave.
+Zero terms have no effect. These rules apply during initial sizing.
+Flex and grid redistribution, intrinsic contributions, content-based
+automatic minimums and transferred min/max constraints do not implement
+the full Sizing 4 algorithm.
+
+Without an explicit preferred ratio the ratio is the natural one, else the attributes' when both are
 positive (HTML maps them to `aspect-ratio: auto w / h`), and is used
 only when finite and positive. The used size follows CSS 2.2 §10.3.2
 and §10.6.2, with CSS Images 3 §5.2's fallbacks to a natural dimension

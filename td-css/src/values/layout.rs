@@ -313,6 +313,9 @@ pub(super) fn extra(p: Property) -> bool {
             | PointerEvents
             | ColorScheme
             | UserSelect
+            | AspectRatio
+            | ObjectFit
+            | TextOverflow
             | TabSize
             | TextUnderlineOffset
             | TableLayout
@@ -354,6 +357,51 @@ pub(super) fn extra(p: Property) -> bool {
             | BackgroundClip
     )
 }
+fn aspect_ratio(input: &[Component]) -> Result<Option<Specified>, Error> {
+    if let Some(auto) = keyword(input, &["auto"]) {
+        return Ok(Some(auto));
+    }
+    let mut tokens = input.iter().filter(|v| !v.whitespace()).peekable();
+    let auto = |c: &&Component| {
+        c.ident()
+            .is_some_and(|name| name.eq_ignore_ascii_case("auto"))
+    };
+    let first = tokens.next_if(auto).is_some();
+    let term = |token: Option<&Component>| -> Result<Option<f64>, Error> {
+        let value = match token {
+            Some(Component::Token(Token::Number(n))) => number(&n.representation),
+            Some(c @ Component::Function { .. }) => match calc::scalar(c)? {
+                Some(calc::Scalar::Number(n)) => Some(n.max(0.0)),
+                _ => None,
+            },
+            _ => None,
+        };
+        Ok(value
+            .filter(|n| *n >= 0.0)
+            .map(|n| n.min(MAX_ABSOLUTE_VALUE)))
+    };
+    let Some(width) = term(tokens.next())? else {
+        return Ok(None);
+    };
+    let height = if tokens.next_if(|c| c.delim('/')).is_some() {
+        let Some(h) = term(tokens.next())? else {
+            return Ok(None);
+        };
+        h
+    } else {
+        1.0
+    };
+    let natural = first || tokens.next_if(auto).is_some();
+    if tokens.next().is_some() {
+        return Ok(None);
+    }
+    Ok(Some(Specified::Ready(if natural {
+        ComputedValue::AutoRatio(width, height)
+    } else {
+        ComputedValue::Ratio(width, height)
+    })))
+}
+
 pub(super) fn parse(
     p: Property,
     v: &[Component],
@@ -395,6 +443,9 @@ pub(super) fn parse(
         BorderSpacing => border_spacing(v, memory)?,
         PointerEvents => keyword(v, POINTER_EVENTS),
         ColorScheme => color_scheme(v),
+        TextOverflow => keyword(v, &["clip", "ellipsis"]),
+        ObjectFit => keyword(v, &["fill", "contain", "cover", "none", "scale-down"]),
+        AspectRatio => aspect_ratio(v)?,
         UserSelect => keyword(v, &["auto", "text", "none", "all"]),
         FlexDirection => keyword(v, FLEX_DIRECTIONS),
         FlexWrap => keyword(v, FLEX_WRAPS),

@@ -375,6 +375,14 @@ impl crate::ComputedStyle {
             V::Number(n) if property == crate::Property::LineHeight => {
                 w.px((*n * self.font_size()).min(crate::values::MAX_ABSOLUTE_VALUE))
             }
+            v @ (V::Ratio(width, height) | V::AutoRatio(width, height)) => {
+                if matches!(v, V::AutoRatio(..)) {
+                    w.emit("auto ")?;
+                }
+                w.decimal(*width, 6)?;
+                w.emit(" / ")?;
+                w.decimal(*height, 6)
+            }
             V::Number(n) => w.decimal(*n, 6),
             V::Weight(n) => w.decimal(f64::from(*n), 6),
             V::Length(Length::Px(n)) => w.px(*n),

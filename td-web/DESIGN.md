@@ -4422,8 +4422,10 @@ layout alone ("Relayout" above), each picture's size its intrinsic
 size for td-layout, a pixel a CSS px, and it keeps the reader's place
 as any relayout does; a relayout for another cause lays the pictures
 settled by then and no others, so what a layout shows is what its
-settle counted. Each layout fits each picture it lays to its box in
-device pixels, each edge rounded as a paint places it: a box that is a
+settle counted. Each layout fits each picture to the object size that
+`object-fit` gives it (td-page/DESIGN.md, inline drawings), centred
+and clipped in its laid box. This is the whole box by default.
+For fitting, the box below is that object in device pixels, each edge rounded as a paint places it: a box that is a
 whole multiple of the picture's size, as one laid at its own size is
 at any scale, draws the picture itself, each pixel a square that
 multiple on a side (td-ui's `Raster::image_scaled`), with no copy; any
@@ -4757,7 +4759,8 @@ at that box, so it is sharp there, as a browser's SVG image is:
   thread (`Lane::Repaint`), for the layout shown when it is posted. One
   is out at a time a page; the next is posted as the last comes, with
   no further wait, so many come one after another.
-- **How.** Into the box (`Paint::object`, td-svg/DESIGN.md §2) at the
+- **How.** Into the concrete object box (`Paint::object`,
+  td-svg/DESIGN.md §2) that `object-fit` gives it, at the
   window's scale, in the box's device pixels: past td-ui's bounds, in
   those over `copy_factor`, the least whole factor holding it within
   them and `SOFT_COPY_SHARE` of the term, which the layout draws at
@@ -4909,7 +4912,7 @@ or a media rule hiding it, it is refused `Why::Skipped`, spending
 nothing, and the status row counts it as shown; a layout shown that
 gives it a box, as a resize past that rule does, wants it again. Painted
 again (below), a drawing is for its look, its box's color, the
-window's scale and the exact CSS size of its box
+window's scale and the exact CSS size of its fitted object
 (`Laid::laid_size`), its viewport and what its media queries read, as
 well as its device pixels: a fixed-size icon whose inherited color a
 breakpoint changes is painted again in it, and so is one whose box has
@@ -5617,6 +5620,14 @@ order, then every glyph, in each paint layer in turn (below,
    else a frame in `BORDER` (`SELECTED` when its link is marked)
    holding its `alt` text, clipped to it, but for an inline drawing,
    which has none and draws nothing but its link's `SELECTED` frame.
+   With `text-overflow:ellipsis` and non-visible horizontal overflow,
+   a text line wider than its block's content reserves a final U+2026
+   in the block font where the first scalar and marker fit. The
+   left-to-right painter omits scalars crossing the reserved edge and
+   clips inline pictures there. The marker has no DOM range. Find,
+   copy and layout still see the full text. This does not implement
+   grapheme grouping, right-to-left elision, string markers or hiding
+   separately painted inline-block descendants.
 4. The glyphs: each fragment's in its colour, face and size, marked
    ones in the theme's pairs, `PAPER` on `SELECTED` and `INK` on
    `INACTIVE_SELECTION`, which no page colour moves, so a mark is as

@@ -129,6 +129,9 @@ pub enum Property {
     BackgroundClip,
     ScrollMarginTop,
     UserSelect,
+    AspectRatio,
+    ObjectFit,
+    TextOverflow,
 }
 
 impl Property {
@@ -235,6 +238,9 @@ impl Property {
         Self::BackgroundClip,
         Self::ScrollMarginTop,
         Self::UserSelect,
+        Self::AspectRatio,
+        Self::ObjectFit,
+        Self::TextOverflow,
     ];
 
     pub fn name(self) -> &'static str {
@@ -341,6 +347,9 @@ impl Property {
             Self::BackgroundClip => "background-clip",
             Self::ScrollMarginTop => "scroll-margin-top",
             Self::UserSelect => "user-select",
+            Self::AspectRatio => "aspect-ratio",
+            Self::ObjectFit => "object-fit",
+            Self::TextOverflow => "text-overflow",
         }
     }
 
@@ -521,7 +530,10 @@ impl Property {
                 horizontal: 0.0,
                 vertical: 0.0,
             },
-            Self::TableLayout
+            Self::TextOverflow => ComputedValue::Keyword("clip"),
+            Self::ObjectFit => ComputedValue::Keyword("fill"),
+            Self::AspectRatio
+            | Self::TableLayout
             | Self::AlignSelf
             | Self::GridAutoColumns
             | Self::GridAutoRows
@@ -757,6 +769,9 @@ pub struct Decoration {
 #[derive(Debug, PartialEq)]
 pub enum ComputedValue {
     Number(f64),
+    /// Keep the auto flag in the tag so a value still fits in 24 bytes.
+    Ratio(f64, f64),
+    AutoRatio(f64, f64),
     Keyword(&'static str),
     Color(Color),
     Length(Length),
@@ -953,6 +968,8 @@ impl ComputedValue {
                 }),
             ) => [a, b, c, d].map(|n| n.to_bits()) == [e, f, g, h].map(|n| n.to_bits()),
             (Self::Number(a), Self::Number(b)) => bits(*a, *b),
+            (Self::Ratio(a, b), Self::Ratio(x, y))
+            | (Self::AutoRatio(a, b), Self::AutoRatio(x, y)) => bits(*a, *x) && bits(*b, *y),
             (Self::Length(Length::Px(a)), Self::Length(Length::Px(b)))
             | (Self::Length(Length::Percent(a)), Self::Length(Length::Percent(b))) => bits(*a, *b),
             (
@@ -998,6 +1015,8 @@ impl ComputedValue {
     fn plain(&self) -> Option<Self> {
         Some(match self {
             Self::Number(v) => Self::Number(*v),
+            Self::Ratio(w, h) => Self::Ratio(*w, *h),
+            Self::AutoRatio(w, h) => Self::AutoRatio(*w, *h),
             Self::Keyword(v) => Self::Keyword(v),
             Self::Color(v) => Self::Color(*v),
             Self::Length(v) => Self::Length(*v),

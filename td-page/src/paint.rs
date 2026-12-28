@@ -1518,6 +1518,57 @@ fn joins_highlight(from: i64, to: i64, x: i64, end: i64) -> bool {
     x == to || end == from || (x == end && (from..=to).contains(&x))
 }
 
+/// Reserve the end of an overflowing LTR line at paint time. The
+/// fragments and their ranges still describe the original text.
+fn ellipsis<'a>(
+    p: &mut Painter,
+    laid: &'a Laid,
+    at: Option<u32>,
+    line: &Line,
+    measure: &mut Measure,
+) -> Option<(&'a ComputedStyle, f64)> {
+    let block = laid.geometry(at?)?;
+    let area = block.content;
+    if line.fragments.is_empty() {
+        return None;
+    }
+    let style = laid.styled().style(block.style)?;
+    if !matches!(
+        style.get(Property::TextOverflow),
+        Some(ComputedValue::Keyword("ellipsis"))
+    ) || !matches!(
+        style.get(Property::OverflowX),
+        Some(ComputedValue::Keyword(
+            "hidden" | "clip" | "auto" | "scroll"
+        ))
+    ) || hidden(style)
+        || !p.work(2)
+    {
+        return None;
+    }
+    let right = area.x + area.width;
+    let mut edges = line
+        .fragments
+        .iter()
+        .map(|f| f.x + f.width)
+        .chain(line.replaced.iter().map(|r| r.x + r.width));
+    loop {
+        if !p.work(1) {
+            return None;
+        }
+        if edges.next()? > right {
+            break;
+        }
+    }
+    let marker = crate::page::px(measure.advance(style, '…'));
+    let x = area.x + area.width - marker;
+    let first = line.fragments.first()?;
+    let first_style = laid.styled().style(first.style)?;
+    let ch = text::fragment_text(laid, first).chars().next()?;
+    let start = first.x + crate::page::px(measure.advance(first_style, ch));
+    (marker > 0.0 && start <= x).then_some((style, x))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_text(
     p: &mut Painter,
@@ -1527,6 +1578,7 @@ fn paint_text(
     line: &Line,
     f: &TextFragment,
     clip: Rect,
+    before: Option<i64>,
     ground: Ground,
     marks: &Marks,
     tints: &mut Chain<Tint>,
@@ -1672,6 +1724,9 @@ fn paint_text(
         // right edge, the rest of the fragment is past it too.
         if !isolated && x > right_edge && e.width >= 0.0 {
             return ControlFlow::Break(());
+        }
+        if before.is_some_and(|edge| end > edge || x >= edge) {
+            return ControlFlow::Continue(());
         }
         if end < left_edge || x > right_edge {
             return ControlFlow::Continue(());
@@ -1998,8 +2053,14 @@ fn paint_picture(
         .is_some_and(|l| Some(l) == marks.link);
     let fitted = laid.fitted(r.node);
     if let Some(id) = fitted {
-        p.image(rect, inner, id, laid.opaque(id));
-        cut_corners(p, laid, frame, style, r, rect, rect, inner, id, corners);
+        if let Some(image) = laid.object_size(id).and_then(|(w, h)| {
+            frame.rect(r.x + (r.width - w) * 0.5, r.y + (r.height - h) * 0.5, w, h)
+        }) {
+            if let Some(visible) = inner.intersection(image) {
+                p.image(image, visible, id, laid.opaque(id));
+                cut_corners(p, laid, frame, style, r, rect, image, visible, id, corners);
+            }
+        }
         if !selected {
             return;
         }
@@ -2769,6 +2830,14 @@ pub fn paint_described(
                 let Some(ground) = ground_of(&mut p, &mut grounds, laid, block, canvas) else {
                     break 'layers;
                 };
+                let marker = ellipsis(&mut p, laid, block, line, measure);
+                let edge = marker.map(|(_, x)| frame.x(x));
+                let mut content = clip;
+                if let Some(right) = edge {
+                    content.width = content.width.min(
+                        u32::try_from(right.saturating_sub(clip.x).max(0)).unwrap_or(u32::MAX),
+                    );
+                }
                 // At most MAX_STACKED glyphs at a pen, across the fragments
                 // td-layout splits a run into.
                 let mut stack = Stack::NEW;
@@ -2783,7 +2852,8 @@ pub fn paint_described(
                         frame,
                         line,
                         f,
-                        clip,
+                        content,
+                        edge,
                         ground,
                         marks,
                         &mut tints,
@@ -2791,7 +2861,26 @@ pub fn paint_described(
                         &mut reading,
                     );
                 }
-                paint_replaced(&mut p, laid, measure, frame, line, clip, ground, marks);
+                paint_replaced(&mut p, laid, measure, frame, line, content, ground, marks);
+                if let Some((style, x)) = marker {
+                    if let Some(color) = ground.shown(style.color()) {
+                        let font = measure.font(style);
+                        let ink = p.colour(color);
+                        let bg = p.colour(ground.screen());
+                        paint_run(
+                            &mut p,
+                            measure,
+                            frame,
+                            font,
+                            core::iter::once('…'),
+                            x,
+                            frame.y(line.y + line.baseline),
+                            ink,
+                            bg,
+                            clip,
+                        );
+                    }
+                }
             }
         }
         // List markers, in their items' style.
@@ -2931,6 +3020,87 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn text_overflow_ellipsis_uses_the_rightmost_edge() {
+        let html = "<div style='width:120px;white-space:nowrap;overflow:hidden;\
+            text-overflow:ellipsis'>abcdefghijklmnopqrst\
+            <img width=1 height=1 style='margin-right:-100px'></div>";
+        let page = laid(html);
+        let line = &page.lines()[0];
+        let f = &line.fragments[0];
+        assert!(line.width <= 120.0 && f.x + f.width > 120.0, "{line:?}");
+        let shown = glyphs(&draws_in(html, Marks::default(), false).0);
+        assert!(shown.ends_with('…'), "{shown}");
+    }
+
+    #[test]
+    fn text_overflow_ellipsis_only_marks_overflowing_clipped_lines() {
+        let render = |css: &str, text: &str| {
+            draws_in(
+                &format!("<div style='white-space:nowrap;width:80px;{css}'>{text}</div>"),
+                Marks::default(),
+                false,
+            )
+            .0
+        };
+        let long = "abcdefghijklmnopqrstuvwxyz";
+        for overflow in ["hidden", "clip", "auto"] {
+            let out = render(&format!("overflow:{overflow};text-overflow:ellipsis"), long);
+            let shown = glyphs(&out);
+            assert!(
+                shown.starts_with('a') && shown.ends_with('…'),
+                "{overflow} {shown}"
+            );
+            assert_eq!(shown.matches('…').count(), 1);
+            assert!(shown.len() < long.len());
+            let end = out
+                .iter()
+                .find_map(|d| match d.primitive {
+                    Primitive::Glyph {
+                        scalar: '…', x, ..
+                    } => Some(x),
+                    _ => None,
+                })
+                .unwrap();
+            for draw in &out {
+                if let Primitive::Glyph { scalar, x, .. } = draw.primitive {
+                    if scalar != '…' {
+                        assert!(x < end);
+                        assert!(draw.clip.x + i64::from(draw.clip.width) <= end)
+                    }
+                }
+            }
+        }
+        for css in [
+            "overflow:hidden",
+            "overflow:visible;text-overflow:ellipsis",
+            "overflow:hidden;text-overflow:clip",
+        ] {
+            assert!(!glyphs(&render(css, long)).contains('…'));
+        }
+        let css = "overflow:hidden;text-overflow:ellipsis";
+        assert_eq!(glyphs(&render(css, "ok")), "ok");
+        let split = glyphs(&render(css, "ok<br>abcdefghijklmnop<br>end"));
+        assert_eq!(split.matches('…').count(), 1);
+        assert!(split.ends_with("…end"), "{split}");
+    }
+
+    #[test]
+    fn text_overflow_ellipsis_preserves_the_laid_source() {
+        let html = "<p style='margin:0;white-space:nowrap;overflow:hidden;\
+            width:80px;text-overflow:ellipsis'>abc<span>defghijklmnop</span></p>";
+        let page = laid(html);
+        let source = page
+            .lines()
+            .iter()
+            .flat_map(|l| l.fragments.iter())
+            .map(|f| text::fragment_text(&page, f))
+            .collect::<String>();
+        assert_eq!(source, "abcdefghijklmnop");
+        let shown = glyphs(&draws_in(html, Marks::default(), false).0);
+        assert!(shown.ends_with('…'), "{shown}");
     }
 
     #[test]
@@ -3550,6 +3720,7 @@ mod tests {
             line,
             &line.fragments[0],
             frame().pane,
+            None,
             Ground::of(PAPER),
             &Marks::default(),
             &mut tints,
@@ -5843,6 +6014,39 @@ mod tests {
             panic!("not a picture")
         };
         (out.split_off(image), rect)
+    }
+
+    #[test]
+    fn object_fit_centres_the_bitmap_and_clips_to_its_box() {
+        for (fit, expected, clip) in [
+            ("contain", (10, 0, 20, 20), (10, 0, 20, 20)),
+            ("cover", (0, -10, 40, 40), (0, 0, 40, 20)),
+            ("none", (10, 0, 20, 20), (10, 0, 20, 20)),
+            ("scale-down", (10, 0, 20, 20), (10, 0, 20, 20)),
+            ("fill", (0, 0, 40, 20), (0, 0, 40, 20)),
+        ] {
+            let html = format!(
+                "<body style='margin:0'><img src=/a.png \
+                style='display:block;width:40px;height:20px;object-fit:{fit}'>"
+            );
+            let (draws, rect) = picture_draws(&html);
+            let as_tuple = |r: Rect| (r.x, r.y, r.width, r.height);
+            assert_eq!(as_tuple(rect), expected, "{fit}");
+            assert_eq!(as_tuple(draws[0].clip), clip, "{fit}");
+        }
+    }
+
+    #[test]
+    fn object_fit_scale_down_only_shrinks_inline_pictures() {
+        for (width, height, want) in [(60, 40, 20), (10, 40, 10), (50, 16, 16)] {
+            let html = format!(
+                "<body style='margin:0'><img src=/a.png \
+                style='width:{width}px;height:{height}px;object-fit:scale-down'>"
+            );
+            let (_, rect) = picture_draws(&html);
+            assert_eq!((rect.width, rect.height), (want, want));
+            assert_eq!(rect.x, (i64::from(width) - i64::from(want)) / 2);
+        }
     }
 
     /// A picture in a box with rounded corners and a border, or padding

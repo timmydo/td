@@ -788,9 +788,9 @@ impl Run<'_> {
     }
 }
 
-/// A picture whose copy was refused: its node's index, its box in device
-/// pixels, and in CSS px (`Laid::laid_size`).
-type Short = (usize, usize, usize, (f32, f32));
+/// A refused copy still has a repaint target unless the object itself
+/// is outside the representable range.
+type Short = (usize, Option<((usize, usize), (f32, f32))>);
 
 /// `painted`, in tree order with `parents` worked out over it, ordered
 /// by how many floats, inline-blocks and flex and grid items each box
@@ -876,7 +876,9 @@ pub struct Fit {
     node: usize,
     width: usize,
     height: usize,
-    size: (f32, f32),
+    // The fitted bitmap may be larger or smaller than the laid box.
+    object: (f64, f64),
+    pixels: (usize, usize),
     copy: Drawn,
 }
 
@@ -920,18 +922,19 @@ fn within(width: usize, height: usize, most: usize) -> usize {
         return 1;
     }
     let most = most.clamp(1, MAX_PICTURE_PIXELS);
-    // From the least each axis needs and below the least the pixels do
-    // (rounding each side up only raises it), so few steps.
-    let area = math::sqrt(width as f64 * height as f64 / most as f64) as usize;
-    let mut k = width
-        .div_ceil(MAX_PICTURE_AXIS)
-        .max(height.div_ceil(MAX_PICTURE_AXIS))
-        .max(area)
-        .max(1);
-    while pixels(k) > most {
-        k += 1;
+    // A cover fit may be much wider than its box. The number of
+    // probes must not depend linearly on either side.
+    let mut low = width.max(height).div_ceil(MAX_PICTURE_AXIS).max(1);
+    let mut high = width.max(height).max(low);
+    while low < high {
+        let mid = low.midpoint(high);
+        if pixels(mid) > most {
+            low = mid + 1
+        } else {
+            high = mid
+        }
     }
-    k
+    low
 }
 
 /// A box's device pixels across, as a paint at `scale` places its edges:
@@ -946,6 +949,30 @@ fn device(at: f64, size: f64, scale: f64) -> usize {
     }
 }
 
+/// Concrete object size, in CSS px. A ratio-only SVG with no natural
+/// dimensions uses contain sizing for the default object size.
+fn object_size(mode: &str, size: (f64, f64), intrinsic: IntrinsicSize) -> (f64, f64) {
+    let (w, h) = size;
+    let Some(r) = intrinsic.ratio.and_then(td_layout::block::ratio_of) else {
+        return size;
+    };
+    let contain = if w / h > r { (h * r, h) } else { (w, w / r) };
+    let natural = intrinsic
+        .width
+        .zip(intrinsic.height)
+        .map(|(x, y)| (f64::from(x) / 64.0, f64::from(y) / 64.0))
+        .unwrap_or(contain);
+    match mode {
+        "contain" => contain,
+        "cover" if w / h > r => (w, w / r),
+        "cover" => (h * r, h),
+        "none" => natural,
+        "scale-down" if natural.0 <= w && natural.1 <= h => natural,
+        "scale-down" => contain,
+        _ => size,
+    }
+}
+
 /// Each picture of `pictures` that `layout` lays fitted to its box, in
 /// device pixels at `scale`, its inline boxes and then its block-level
 /// ones: drawn scaled when the box is a whole multiple of its size, else
@@ -956,6 +983,7 @@ fn device(at: f64, size: f64, scale: f64) -> usize {
 /// placeholder drawn. By node index, and the steps it left.
 fn fit(
     layout: &Layout,
+    styled: &Styled,
     sources: (&Set, Option<&Set>),
     reuse: Option<&Laid>,
     scale: f64,
@@ -972,17 +1000,18 @@ fn fit(
         .iter()
         .flat_map(|line| line.replaced.iter())
         .filter(|r| !r.atomic)
-        .map(|r| (r.node, r.x, r.y, r.width, r.height));
+        .map(|r| (r.node, r.style, r.x, r.y, r.width, r.height));
     let blocks = layout.boxes.iter().filter(|g| g.replaced).map(|g| {
         (
             g.node,
+            g.style,
             g.content.x,
             g.content.y,
             g.content.width,
             g.content.height,
         )
     });
-    for (node, x, y, w, h) in inline.chain(blocks) {
+    for (node, style, x, y, w, h) in inline.chain(blocks) {
         let Some((pictures, picture)) = [Some(first), extra]
             .into_iter()
             .flatten()
@@ -1003,15 +1032,34 @@ fn fit(
         if width == 0 || height == 0 {
             continue;
         }
-        let size = (w as f32, h as f32);
-        // A clear pixel is not fitted: its box, however large, holds no
-        // copy of it.
+        let outer = (width, height);
+        let mode = styled
+            .style(style)
+            .map_or("fill", |s| keyword(s, Property::ObjectFit));
+        let object = if mode == "fill" {
+            (w, h)
+        } else {
+            object_size(mode, (w, h), pictures.intrinsic(node).unwrap_or_default())
+        };
+        let (ow, oh) = object;
+        let (width, height) = (
+            device(x + (w - ow) * 0.5, ow, scale),
+            device(y + (h - oh) * 0.5, oh, scale),
+        );
+        // A device rectangle cannot describe a larger object. Report the
+        // same missing copy as when a fit exhausts its pixel budget.
+        if width == 0 || height == 0 || width > u32::MAX as usize || height > u32::MAX as usize {
+            short.try_push((index, None))?;
+            continue;
+        }
+        // Even a measured SVG needs its concrete object size on repaint.
         if let Some(blank) = picture.blank() {
             fits.try_push(Fit {
                 node: index,
-                width,
-                height,
-                size,
+                width: outer.0,
+                height: outer.1,
+                object,
+                pixels: (width, height),
                 copy: Drawn::Blank(blank),
             })?;
             continue;
@@ -1038,7 +1086,7 @@ fn fit(
             None => {
                 let kept = reuse
                     .and_then(|old| old.fit_of(node))
-                    .filter(|old| old.width == width && old.height == height)
+                    .filter(|old| old.pixels == (width, height))
                     .and_then(|old| match &old.copy {
                         // Another picture laid in the box, a candidate
                         // switched or one painted again, is copied anew.
@@ -1064,7 +1112,7 @@ fn fit(
                     return Err(Error::Cancelled);
                 }
                 let Some(copy) = made else {
-                    short.try_push((index, width, height, size))?;
+                    short.try_push((index, Some(((width, height), (ow as f32, oh as f32)))))?;
                     continue;
                 };
                 Drawn::Copy(copy, factor)
@@ -1072,9 +1120,10 @@ fn fit(
         };
         fits.try_push(Fit {
             node: index,
-            width,
-            height,
-            size,
+            width: outer.0,
+            height: outer.1,
+            object,
+            pixels: (width, height),
             copy,
         })?;
     }
@@ -1414,7 +1463,15 @@ impl Laid {
         let surfaces = tree.canvases.as_ref().ok_or(Error::Invalid)?;
         let scale = self.want.density();
         let (fits, short, _) = match surfaces.painted.as_ref() {
-            Some(set) => fit(&self.layout, (set, None), None, scale, cancel, page)?,
+            Some(set) => fit(
+                &self.layout,
+                self.styled(),
+                (set, None),
+                None,
+                scale,
+                cancel,
+                page,
+            )?,
             None => (BudgetVec::new(page)?, BudgetVec::new(page)?, 0),
         };
         if !short.is_empty() {
@@ -1627,8 +1684,10 @@ impl Laid {
             .as_ref()
             .and_then(|c| c.painted.as_ref());
         let (fits, short, mut work) = match (pictures, surfaces) {
-            (Some(set), extra) => fit(&layout, (set, extra), reuse, scale, cancel, memory)?,
-            (None, Some(set)) => fit(&layout, (set, None), reuse, scale, cancel, memory)?,
+            (Some(set), extra) => {
+                fit(&layout, &styled, (set, extra), reuse, scale, cancel, memory)?
+            }
+            (None, Some(set)) => fit(&layout, &styled, (set, None), reuse, scale, cancel, memory)?,
             (None, None) => (BudgetVec::new(memory)?, BudgetVec::new(memory)?, 0),
         };
         // Its background pictures' tiles, fitted within what the inline
@@ -1867,26 +1926,24 @@ impl Laid {
     /// Whether `node`'s picture was settled but its copy refused: its
     /// placeholder is drawn.
     pub fn refused(&self, node: NodeId) -> bool {
-        self.short_box(node).is_some()
+        self.short_of(node).is_some()
     }
 
-    /// The size in device pixels of the box of `node`'s picture whose copy
-    /// was refused, if it was.
-    fn short_box(&self, node: NodeId) -> Option<(usize, usize)> {
+    fn short_of(&self, node: NodeId) -> Option<&Short> {
         self.tree().document().node(node)?;
         let at = self
             .short
             .binary_search_by_key(&node.index(), |&(node, ..)| node)
             .ok()?;
-        self.short
-            .get(at)
-            .map(|&(_, width, height, _)| (width, height))
+        self.short.get(at)
     }
 
-    /// The size in device pixels of the box the picture of `node` is laid
-    /// in, drawn or, its copy refused, its placeholder.
+    /// Repaint target in device pixels, also for a missing copy. A box
+    /// whose concrete object cannot be drawn has no repaint target.
     pub fn laid_box(&self, node: NodeId) -> Option<(usize, usize)> {
-        self.fit_box(node).or_else(|| self.short_box(node))
+        self.fit_of(node)
+            .map(|f| f.pixels)
+            .or_else(|| Some(self.short_of(node)?.1?.0))
     }
 
     /// The color of `node`'s box, red, green, blue and alpha: what an
@@ -1898,19 +1955,11 @@ impl Laid {
         Some([color.red, color.green, color.blue, color.alpha])
     }
 
-    /// The size in CSS px of the box `laid_box` gives in device pixels,
-    /// as `replaced` gives it: the viewport an inline drawing laid there
-    /// reads.
+    /// The same target in CSS px for an inline drawing's viewport.
     pub fn laid_size(&self, node: NodeId) -> Option<(f32, f32)> {
-        self.tree().document().node(node)?;
-        if let Some(fit) = self.fit_of(node) {
-            return Some(fit.size);
-        }
-        let at = self
-            .short
-            .binary_search_by_key(&node.index(), |&(node, ..)| node)
-            .ok()?;
-        self.short.get(at).map(|&(.., size)| size)
+        self.fit_of(node)
+            .map(|f| (f.object.0 as f32, f.object.1 as f32))
+            .or_else(|| Some(self.short_of(node)?.1?.1))
     }
 
     /// How many pictures it draws from copies of their own.
@@ -1921,6 +1970,9 @@ impl Laid {
             .count()
     }
 
+    pub(crate) fn object_size(&self, id: u64) -> Option<(f64, f64)> {
+        self.fits.get(usize::try_from(id).ok()?).map(|f| f.object)
+    }
     /// The id a paint names `node`'s picture by, if it was laid with one.
     pub fn fitted(&self, node: NodeId) -> Option<u64> {
         self.tree().document().node(node)?;
@@ -3668,6 +3720,13 @@ pub(crate) mod tests {
     /// past them by the least whole factor holding the copy within them
     /// and its share of the term, by an axis, by the pixels or by the
     /// share, its copy covering the box.
+    #[test]
+    fn object_fit_cover_factor_uses_exact_integer_bounds() {
+        if let Ok(side) = usize::try_from((1_u64 << 53) + 3) {
+            assert_eq!(within(side, side, 1), side);
+        }
+    }
+
     #[test]
     fn a_box_past_td_uis_bounds_is_copied_at_the_least_factor_within() {
         use td_pixels::{MAX_PICTURE_AXIS, MAX_PICTURE_PIXELS};

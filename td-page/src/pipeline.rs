@@ -2317,6 +2317,59 @@ pub(crate) mod tests {
         }
     }
 
+    #[test]
+    fn object_fit_svg_repaint_uses_fitted_size_even_on_a_refused_copy() {
+        use crate::inline::{Inline, Shown};
+        use crate::memory::Resident;
+        use td_alloc::BudgetVec;
+        use td_pixels::Fitted;
+        let root = Budget::new(512 << 20).unwrap();
+        let made = made(
+            "<img src=/a.svg style='width:80px;height:40px;object-fit:cover'>",
+            WANT,
+            &root,
+        )
+        .unwrap();
+        let node = made.tree.pictures()[0];
+        let term = Budget::new(16 << 20).unwrap();
+        let draw = |side: usize, natural: (f64, f64), work: u64| {
+            let image = Fitted::transparent(&term, side, side).unwrap();
+            let bytes = image.bgra.capacity();
+            let picture = Resident::new(image, term.charge(bytes).unwrap(), bytes).unwrap();
+            let inline = Inline::painted(picture, natural, None).with_box((side, side));
+            let mut shown = BudgetVec::new(&term).unwrap();
+            shown
+                .try_push(Shown::new(node, BudgetShared::new(&term, inline).unwrap()))
+                .unwrap();
+            let want = Want {
+                pictures: 1,
+                ..WIDER
+            };
+            relaid(Again {
+                pictures: Some(Set::new(shown, &term, work).unwrap()),
+                ..again_of(&made, Rung::Own, None, false, want, &root)
+            })
+            .unwrap()
+            .laid
+            .unwrap()
+        };
+        let initial = draw(21, (20.0, 20.0), 0);
+        assert!(initial.refused(node));
+        let target = initial.laid_box(node).unwrap();
+        assert_eq!(target, (80, 80));
+        assert_eq!(initial.laid_size(node), Some((80.0, 80.0)));
+        let repainted = draw(target.0, (20.0, 20.0), 0);
+        assert_eq!(repainted.laid_box(node), Some(target));
+        assert_eq!(repainted.fit_box(node), Some((80, 40)));
+        assert_eq!(repainted.laid_size(node), Some((80.0, 80.0)));
+        assert_eq!(repainted.copies(), 0);
+        assert_eq!(repainted.factor(node.index()), Some(1));
+        let huge = draw(1, (60_000_000.0, 1.0 / 64.0), 0);
+        assert!(huge.refused(node));
+        assert_eq!(huge.laid_box(node), None);
+        assert_eq!(huge.laid_size(node), None);
+    }
+
     /// Past td-ui's bounds, a picture painted for its box at the copy's
     /// factor or a halving of it, twice, four or eight times the factor,
     /// is drawn at that with no copy: a 20000 px box's copy is at 3, and

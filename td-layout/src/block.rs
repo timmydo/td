@@ -563,6 +563,17 @@ struct Dimensions {
     auto_height: Option<f64>,
 }
 impl Dimensions {
+    // Shrink-to-fit and positioned layout can change the inline size
+    // after the initial pass. Transfer the final one to an auto height.
+    fn ratio_height(&self, style: &ComputedStyle, ratio: f64) -> f64 {
+        let decor = self.decoration();
+        let h = if keyword(style, Property::BoxSizing) == "border-box" {
+            (self.width + decor.horizontal()) / ratio - decor.vertical()
+        } else {
+            self.width / ratio
+        };
+        bound(h.min(self.max_height).max(self.min_height))
+    }
     fn decoration(self) -> Edges {
         self.padding.plus(self.border)
     }
@@ -1349,6 +1360,10 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
         if b.kind != BoxKind::Block || length(style, Property::Width, Some(width)).is_some() {
             return Ok(dims);
         }
+        let ratio = preferred_ratio(style, None);
+        if ratio.is_some() && length(style, Property::Height, place.definite).is_some() {
+            return Ok(dims);
+        }
         let decoration = dims.decoration().horizontal();
         let border_box = keyword(style, Property::BoxSizing) == "border-box";
         let content = |v: f64| {
@@ -1365,6 +1380,9 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
         let room = (width - decoration - dims.margin.horizontal()).max(0.0);
         let fit = (most as f64 / 64.0).min((least as f64 / 64.0).max(room));
         dims.width = fit.min(high).max(low);
+        if let Some(r) = ratio {
+            dims.height = Some(dims.ratio_height(style, r));
+        }
         if !coordinate(dims.width) {
             return Err(Error::Limit("MAX_COORDINATE"));
         }
@@ -2027,6 +2045,19 @@ fn edges(style: &ComputedStyle, properties: [Property; 4], basis: f64, nonnegati
         left,
     }
 }
+fn preferred_ratio(style: &ComputedStyle, intrinsic: Option<IntrinsicSize>) -> Option<f64> {
+    let (width, height) = match style.get(Property::AspectRatio)? {
+        ComputedValue::Ratio(w, h) => (*w, *h),
+        ComputedValue::AutoRatio(w, h)
+            if intrinsic.and_then(|v| v.ratio).and_then(ratio_of).is_none() =>
+        {
+            (*w, *h)
+        }
+        _ => return None,
+    };
+    Some(width / height).filter(|r| r.is_finite() && *r > 0.0)
+}
+
 fn dimensions(
     styled: &StyledDocument<'_>,
     b: &BoxNode,
@@ -2122,6 +2153,27 @@ fn sized(
             .map(|v| content(v, decor.vertical()))
             .unwrap_or(f64::INFINITY),
     };
+    // A natural image ratio applies to content. An explicit preferred
+    // ratio instead transfers sizes through the selected sizing box.
+    let preferred = preferred_ratio(style, intrinsic);
+    let ratio_size = |w: Option<f64>, h: Option<f64>, r: f64| {
+        let (dx, dy) = if border_box {
+            (decor.horizontal(), decor.vertical())
+        } else {
+            (0.0, 0.0)
+        };
+        match (w, h) {
+            (Some(w), Some(h)) => (bounds.width(w), bounds.height(h)),
+            (None, Some(h)) => {
+                let h = bounds.height(h);
+                (bound(bounds.width(((h + dy) * r - dx).max(0.0))), h)
+            }
+            (w, None) => {
+                let w = bounds.width(w.unwrap_or(stretch));
+                (w, bound(bounds.height(((w + dx) / r - dy).max(0.0))))
+            }
+        }
+    };
     let mut auto_height = None;
     let (used_width, used_height) = if b.kind == BoxKind::Image {
         let element = styled
@@ -2152,23 +2204,33 @@ fn sized(
                 .filter(|n| n.is_finite() && (0.0..=MAX_VIEWPORT).contains(n))
         };
         let attributes = (attribute("width"), attribute("height"));
-        let (w, h) = replaced(
-            (specified_width, specified_height),
-            attributes,
-            intrinsic,
-            stretch,
-            bounds,
-        );
+        let size = |w, h| {
+            let Some(r) = preferred else {
+                return replaced((w, h), attributes, intrinsic, stretch, bounds);
+            };
+            if w.is_some() || h.is_some() {
+                return ratio_size(w, h, r);
+            }
+            // With no specified size use the attributes, then the natural
+            // width, then a lone natural height, otherwise stretch to fit.
+            let info = intrinsic.unwrap_or_default();
+            let px = |v: u32| (f64::from(v) / 64.0).min(MAX_VIEWPORT);
+            let (w, h) = if attributes.0.is_some() || attributes.1.is_some() {
+                attributes
+            } else if let Some(w) = info.width {
+                (Some(px(w)), None)
+            } else {
+                (None, info.height.map(px))
+            };
+            ratio_size(w, h, r)
+        };
+        let (w, h) = size(specified_width, specified_height);
         if specified_width.is_some() {
-            let auto = replaced(
-                (specified_width, None),
-                attributes,
-                intrinsic,
-                stretch,
-                bounds,
-            );
-            auto_height = Some(auto.1);
+            auto_height = Some(size(specified_width, None).1);
         }
+        (w, Some(h))
+    } else if let Some(r) = preferred {
+        let (w, h) = ratio_size(specified_width, specified_height, r);
         (w, Some(h))
     } else {
         (
@@ -2788,6 +2850,127 @@ mod tests {
             .count();
         assert_eq!(images, 1);
     }
+    #[test]
+    fn aspect_ratio_reserves_space_for_an_image_and_can_yield_to_natural_size() {
+        let photo = every(IntrinsicSize::picture_px(40, 20));
+        for (css, known, expected) in [
+            ("width:100px;aspect-ratio:4/1", false, (100.0, 25.0)),
+            ("width:100px;aspect-ratio:auto 4/1", false, (100.0, 25.0)),
+            ("width:100px;aspect-ratio:4/1 auto", true, (100.0, 50.0)),
+            ("width:100px;aspect-ratio:4/1", true, (100.0, 25.0)),
+            ("aspect-ratio:1", true, (40.0, 40.0)),
+            ("height:30px;aspect-ratio:1.5", true, (45.0, 30.0)),
+            (
+                "height:30px;max-width:40px;aspect-ratio:2",
+                false,
+                (40.0, 30.0),
+            ),
+            ("width:90px;height:20px;aspect-ratio:2", true, (90.0, 20.0)),
+            ("width:100px;aspect-ratio:0/3", true, (100.0, 50.0)),
+            ("width:100px;aspect-ratio:3/0", true, (100.0, 50.0)),
+            (
+                "box-sizing:border-box;padding:5px;width:100px;aspect-ratio:2",
+                true,
+                (100.0, 50.0),
+            ),
+        ] {
+            let size: Option<&(dyn IntrinsicSizes + Sync)> =
+                if known { Some(&photo) } else { None };
+            assert_eq!(
+                image_size("<img>", &format!("img{{{css}}}"), size),
+                expected,
+                "{css}"
+            );
+        }
+        assert_eq!(
+            image_size(
+                "<img width=40 height=20>",
+                "img{width:60px;aspect-ratio:3}",
+                None
+            ),
+            (60.0, 20.0)
+        );
+    }
+
+    fn ratio_box(css: &str) -> (f64, f64) {
+        let html = "<div id=case>ab</div>";
+        let doc = td_html::document::parse(html).unwrap();
+        let styled = StyledDocument::new(
+            &doc,
+            &sheets(&format!("#case{{{css}}}")),
+            html.len(),
+            Limits::default(),
+        )
+        .unwrap();
+        let out = layout(&styled, &mut Metrics, &Request::new(400.0, 300.0)).unwrap();
+        let rect = find(&doc, &out, "case").content;
+        (rect.width, rect.height)
+    }
+    #[test]
+    fn aspect_ratio_shrinks_through_final_width() {
+        for mode in ["float:left", "display:inline-block"] {
+            assert_eq!(ratio_box(&format!("{mode};aspect-ratio:1")), (16.0, 16.0));
+            assert_eq!(
+                ratio_box(&format!(
+                    "{mode};aspect-ratio:2;box-sizing:border-box;\
+                padding:0 12px;max-height:19px"
+                )),
+                (16.0, 19.0)
+            );
+        }
+    }
+    #[test]
+    fn aspect_ratio_supplies_definite_width() {
+        for mode in [
+            "display:inline-block",
+            "float:left",
+            "position:absolute",
+            "position:fixed",
+        ] {
+            assert_eq!(
+                ratio_box(&format!("{mode};height:40px;aspect-ratio:2")),
+                (80.0, 40.0)
+            );
+        }
+    }
+    #[test]
+    fn aspect_ratio_supplies_positioned_height() {
+        for mode in ["position:absolute", "position:fixed"] {
+            assert_eq!(
+                ratio_box(&format!("{mode};width:40px;aspect-ratio:2")),
+                (40.0, 20.0)
+            );
+            assert_eq!(
+                ratio_box(&format!("{mode};left:20px;right:20px;aspect-ratio:2")),
+                (360.0, 180.0)
+            );
+        }
+    }
+
+    #[test]
+    fn aspect_ratio_sizing_on_normal_blocks() {
+        let html = "<div id=case></div>";
+        let doc = td_html::document::parse(html).unwrap();
+        for (css, expected) in [
+            ("aspect-ratio:4 / 1", (400.0, 100.0)),
+            ("height:60px;aspect-ratio:3/2", (90.0, 60.0)),
+            ("max-width:160px;aspect-ratio:auto 16/9", (160.0, 90.0)),
+            ("width:20%;aspect-ratio:var(--r);--r:2", (80.0, 40.0)),
+            ("width:120px;aspect-ratio:3;min-height:55px", (120.0, 55.0)),
+            (
+                "box-sizing:border-box;width:120px;padding:10px;aspect-ratio:3",
+                (100.0, 20.0),
+            ),
+            ("width:120px;height:100px;aspect-ratio:3", (120.0, 100.0)),
+        ] {
+            let css = sheets(&format!("#case{{{css}}}"));
+            let styled = StyledDocument::new(&doc, &css, html.len(), Limits::default()).unwrap();
+            let out = layout(&styled, &mut Metrics, &Request::new(400.0, 300.0)).unwrap();
+            let rect = find(&doc, &out, "case").content;
+            assert_eq!((rect.width, rect.height), expected);
+        }
+    }
+
     #[test]
     fn intrinsic_sizes_follow_css_2_2_replaced_sizing() {
         let picture = every(IntrinsicSize::picture(40 * PX, 20 * PX));
