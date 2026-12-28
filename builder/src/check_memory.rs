@@ -434,6 +434,19 @@ impl TokenPool {
         })
     }
 
+    fn lend_beside_targets(
+        &self,
+        tokens: usize,
+        loans: usize,
+        base: usize,
+        gate: usize,
+    ) -> Option<MemoryPermit> {
+        if loans.saturating_add(tokens) > guest_loans(self.count, base, gate) {
+            return None;
+        }
+        self.admit(tokens, tokens, 0, &|| false).ok()?
+    }
+
     /// What a compile alone in its request may add to the base grant, up to
     /// a job for each CPU: in a check `guest` all that is idle, while
     /// nothing but the base is held, and elsewhere what leaves a peer its
@@ -501,6 +514,95 @@ pub fn borrow_alone(tokens: usize) -> Option<MemoryPermit> {
     let pool = TokenPool::from_env().ok()?;
     let reserve = alone_reserve(tokens, parse_env_usize(BASE_TOKENS_ENV).ok()?);
     pool.admit(tokens, tokens, reserve, &|| false).ok()?
+}
+
+/// `borrow_spare`, for a check guest's lanes while its check targets run
+/// beside them. The guest serves one request, so the lanes keep back only
+/// one gate grant: what is neither the targets' base, nor its twin, nor
+/// theirs stays that large, whether a gate holds it yet or not. The caller
+/// says what its lanes hold in `loans`, and asks for one at a time.
+pub fn borrow_beside_targets(tokens: usize, loans: usize) -> Option<MemoryPermit> {
+    let pool = TokenPool::from_env().ok()?;
+    let base = parse_env_usize(BASE_TOKENS_ENV).ok()?;
+    let gate = parse_env_usize(GATE_TOKENS_ENV).ok()?;
+    pool.lend_beside_targets(tokens, loans, base, gate)
+}
+
+/// The most a guest's lanes borrow beside its targets.
+fn guest_loans(count: usize, base: usize, gate: usize) -> usize {
+    count
+        .saturating_sub(base.saturating_mul(2))
+        .saturating_sub(gate)
+}
+
+/// Whether the host has more memory free than its reserve. Not so when
+/// the kernel does not say.
+pub fn reserve_is_free() -> bool {
+    parse_env_u64(RESERVE_BYTES_ENV)
+        .ok()
+        .and_then(memory_admission_bytes)
+        .is_some_and(|spare| spare > 0)
+}
+
+/// How often a `FreeWatch` looks. A compile's peak lasts longer.
+const FREE_POLL: Duration = Duration::from_millis(250);
+
+/// The least memory available during a watch, and how long into it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Lowest {
+    pub bytes: u64,
+    pub at: Duration,
+}
+
+/// A thread that sees how low the host's available memory falls. Dropped,
+/// it ends too.
+pub struct FreeWatch {
+    stop: std::sync::mpsc::Sender<()>,
+    watch: std::thread::JoinHandle<Option<Lowest>>,
+}
+
+impl FreeWatch {
+    /// None when no thread could start.
+    pub fn start() -> Option<Self> {
+        Self::of(|| meminfo_value_bytes("MemAvailable:"))
+    }
+
+    fn of(free: impl Fn() -> Option<u64> + Send + 'static) -> Option<Self> {
+        let started = std::time::Instant::now();
+        let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        let watch = std::thread::Builder::new().spawn(move || {
+            let mut lowest = None::<Lowest>;
+            loop {
+                if let Some(bytes) = free() {
+                    if lowest.is_none_or(|low| bytes < low.bytes) {
+                        lowest = Some(Lowest {
+                            bytes,
+                            at: started.elapsed(),
+                        });
+                    }
+                }
+                match stopped.recv_timeout(FREE_POLL) {
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    _ => return lowest,
+                }
+            }
+        });
+        Some(Self {
+            stop,
+            watch: watch.ok()?,
+        })
+    }
+
+    /// None when the kernel never said.
+    pub fn finish(self) -> Option<Lowest> {
+        drop(self.stop);
+        std::thread::JoinHandle::join(self.watch).ok().flatten()
+    }
+}
+
+/// The reserve the pool leaves the host, when this is a hosted run.
+pub fn reserve_bytes() -> Option<u64> {
+    parse_env_u64(RESERVE_BYTES_ENV).ok()
 }
 
 /// What lanes of `tokens` leave free when alone: what the first lane takes
@@ -1025,6 +1127,109 @@ mod tests {
             assert_eq!(budget.work_bytes, tokens as u64 * GIB);
             assert_eq!(budget.reserve_bytes, (gib * GIB / 4).max(2 * GIB));
         }
+    }
+
+    /// What a guest's pool lends its lanes beside its targets, by size: as
+    /// many loans of `LANE` as leave one gate its grant, whether the gate
+    /// asks before them or after, and the rest once the targets end. A
+    /// guest too small to lend the twin runs its targets later.
+    #[test]
+    fn a_guests_lanes_beside_its_targets_always_leave_a_gate_its_grant() {
+        const LANE: usize = 4;
+        for (gib, count, twin, beside, after) in [
+            (24, 17, false, 0, 0),
+            (28, 20, true, 1, 3),
+            (32, 23, true, 1, 3),
+            (40, 29, true, 3, 3),
+            (48, 35, true, 3, 3),
+        ] {
+            let mut budget = HostBudget::from_observed(gib * GIB - GIB / 4, &[]).unwrap();
+            let (base, gate) = (budget.base_tokens, budget.gate_tokens);
+            assert_eq!((budget.token_count, base, gate), (count, LANE, 8));
+            budget.reserve_bytes = 0;
+            let deadline = std::time::Instant::now() + Duration::from_secs(60);
+            let late = || std::time::Instant::now() > deadline;
+            for gate_first in [true, false] {
+                let temp = crate::test_temp::TempDir::new("td-guest-lanes").unwrap();
+                let pool = TokenPool::create(&temp, &budget).unwrap();
+                let _base = pool.acquire(base, 0, &late).unwrap();
+                let lent = base + base + gate + base <= count;
+                assert_eq!(lent, twin, "{gib} GiB guest");
+                if !twin {
+                    continue;
+                }
+                let _twin = pool.acquire(base, base + gate, &late).unwrap();
+                let ask = || pool.acquire(gate, 0, &late).unwrap();
+                let early = gate_first.then(ask);
+                let mut loans = Vec::new();
+                // A sibling test's forked child can hold copies of the
+                // locks for a moment.
+                while loans.len() < beside {
+                    match pool.lend_beside_targets(LANE, loans.len() * LANE, base, gate) {
+                        Some(loan) => loans.push(loan),
+                        None => assert!(!late(), "{gib} GiB guest: {} loans", loans.len()),
+                    }
+                }
+                let held = loans.len() * LANE;
+                let more = held + LANE <= guest_loans(count, base, gate);
+                // Lanes past the third loan are past `MAX_CARGO_GROUPS`.
+                assert_eq!(more, gib == 48, "{gib} GiB guest");
+                if !more {
+                    let past = pool.lend_beside_targets(LANE, held, base, gate);
+                    assert!(past.is_none(), "{gib} GiB guest: the gate's grant was lent");
+                }
+                drop(early.unwrap_or_else(ask));
+                // The targets have ended.
+                while loans.len() < after {
+                    loans.push(
+                        pool.acquire(LANE, alone_reserve(LANE, base), &late)
+                            .unwrap(),
+                    );
+                }
+            }
+        }
+    }
+
+    /// The four largest commands at once, by what each took at most with
+    /// two build jobs (2026-12-27, 16 CPUs), beside a full gate and the
+    /// targets' base: within the pool, so above the reserve.
+    #[test]
+    fn a_guests_largest_commands_fit_together_beside_a_gate() {
+        const MIB: u64 = 1024 * 1024;
+        const LARGEST: &[(&str, u64)] = &[
+            ("td-mta", 2905),
+            ("workspace", 1985),
+            ("td-db-server", 1058),
+            ("td-forge", 1520),
+        ];
+        let lane = 4 * GIB;
+        assert!(LARGEST.iter().all(|(_, mib)| mib * MIB <= lane));
+        let together: u64 = LARGEST.iter().map(|(_, mib)| mib * MIB).sum();
+        for (gib, beside) in [(24, false), (40, true), (48, true)] {
+            let physical = gib * GIB - GIB / 4;
+            let budget = HostBudget::from_observed(physical, &[]).unwrap();
+            let targets = match beside {
+                true => (budget.base_tokens + budget.gate_tokens) as u64 * TOKEN_BYTES,
+                false => 0,
+            };
+            assert!(together + targets <= budget.work_bytes, "{gib} GiB guest");
+            assert!(together + targets + budget.reserve_bytes <= physical);
+        }
+    }
+
+    #[test]
+    fn a_free_watch_keeps_the_lowest_figure_and_when() {
+        let left = std::sync::Mutex::new(vec![Some(9), None, Some(4), Some(7)]);
+        let left = std::sync::Arc::new(left);
+        let figures = std::sync::Arc::clone(&left);
+        let watch = FreeWatch::of(move || figures.lock().unwrap().pop().flatten()).unwrap();
+        while !left.lock().unwrap().is_empty() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let lowest = watch.finish().unwrap();
+        assert_eq!(lowest.bytes, 4);
+        assert!(lowest.at >= FREE_POLL, "{lowest:?}");
+        assert_eq!(FreeWatch::of(|| None).unwrap().finish(), None);
     }
 
     /// How many lanes of one job a check guest's pool pays for, by what a

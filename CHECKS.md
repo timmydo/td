@@ -463,38 +463,26 @@ checked once a profile rather than once for each library above it, and
 each still has its own verdict; a failure does not stop the ones after
 it, as it does in the other groups.
 
-Hosted, the request's base grant, or the twin of it the preflights run on
-beside the check targets, pays for one lane, with as many build jobs as
-it pays for at 2 GiB a job (and no more than the CPUs the targets' jobs
-leave, over the lanes). When that is one job, the lanes may number half
-the CPUs the targets leave, still at most four.
+Hosted, the request's base grant, or the twin of it the preflights run
+on beside the check targets, pays for one lane, with as many build jobs
+as it pays for at 2 GiB a job (and no more than the CPUs the targets'
+jobs leave, over the lanes). When that is one job, the lanes may number
+half the CPUs the targets leave, still at most four.
 Each further lane borrows that lane's tokens, all or none and without
 waiting, from those no request holds beyond one base and one gate grant,
-and none under memory pressure. A Forge guest serves one request, so
-while no check target runs beside its lanes they keep back no grant for
-a peer, only what the first lane needs beyond its base, and they may
-number half the CPUs whatever a lane's jobs: a guest with eight CPUs
-runs four lanes of one job on 16 GiB, four of two on 24 GiB and two of
-one on 8 GiB. The guest then borrows 2 GiB for each CPU still without a
-job, while the pool lends it (one more job on 16 GiB), shares those jobs
-between the lanes and holds the memory to the end of the run.
+and none under memory pressure.
 
-When the pool lends too little to beat the base grant split between lanes
-at a job each, the run takes that split. While more groups remain, a
-worker that ran a command returns
-one loan at the end of its group and tries to borrow it again if the
-current lane count exceeds the width that split could support.
-Groups answered entirely from the journal skip this step. The same
-reserve and pressure checks apply. If the pool cannot renew the loan
-immediately, the worker reports the return and retires for this
-preflight. In a Forge guest whose lanes run alone the refusal keeps room
-for nobody, so there the worker starts no group but asks again, on the
-same checks, until the pool lends or no group is left; the run then
-reports how long its lanes waited in all. Other workers go on meanwhile
-with their existing job counts. Each lane that finds no group left
-returns one borrowed grant, so the lanes still running hold what they
-need beyond the base. Groups a journaled pass answers in full take no
-lane.
+When the pool lends too little to beat the base grant split between
+lanes at a job each, the run takes that split. While more groups remain,
+a worker that ran a command returns one loan at the end of its group and
+tries to borrow it again if the current lane count exceeds the width
+that split could support. Groups answered entirely from the journal skip
+this step. The same reserve and pressure checks apply. If the pool
+cannot renew the loan immediately, the worker reports the return and
+retires for this preflight. Other workers go on meanwhile with their
+existing job counts. Each lane that finds no group left returns one
+borrowed grant, so the lanes still running hold what they need beyond
+the base. Groups a journaled pass answers in full take no lane.
 
 The lanes share their build jobs through one jobserver
 (`builder/src/affected/shared_jobs.rs`), named in `CARGO_MAKEFLAGS`:
@@ -503,14 +491,36 @@ a lane that is testing leaves its own to the others. A lane takes its
 jobs out before it returns its loan. While other lanes' builds hold them
 it keeps the loan: between groups it runs on without the renewal above,
 and at its end it waits for them. A finished lane leaves its job to the
-others when the run has no loans, and also in a Forge guest whose lanes
-run alone: nothing else can want its loan, which the run then keeps to
-its end and which pays for that job. When the check targets finish before
+others when the run has no loans, and also in a Forge guest, whose run
+keeps the loan that pays for it. When the check targets finish before
 the preflights, the jobs their grant pays for join the shared ones and
 speed up a build already running. Without a jobserver each cargo keeps
 its lane's job count. An inherited one is never used.
 
-Nothing polices a lane's memory but each test binary's cap
+A Forge guest serves one request, so its lanes keep back nothing for a
+peer:
+
+- They may number half the CPUs whatever a lane's jobs, at most four.
+- Beside the check targets they borrow all but one gate grant of what the
+  targets' base and its twin leave. A gate thus always finds its grant,
+  whether it asks before the lanes or after them. A guest with 16 CPUs
+  runs four lanes of two jobs on 40 or 48 GiB, and two on 28 or 32 GiB.
+- Without targets beside them they leave only what the first lane needs
+  beyond its base: with eight CPUs four lanes of one job on 16 GiB, four
+  of two on 24 GiB, whose pool lends no twin, and two of one on 8 GiB.
+  The guest then borrows 2 GiB for each CPU still without a job, while
+  the pool lends it, and shares those jobs between the lanes.
+- A lane refused its loan asks again until the pool lends it, the targets
+  having ended or memory being free again, or until no group is left. The
+  run starts with the lanes it has.
+- A loan is kept to the end of the run, not returned between groups.
+- While less than the host's reserve is available, no lane starts a
+  command unless no other runs one: then no command's end would make
+  room, and waiting could last forever.
+
+It reports its lanes in the manifest's `cargo-lanes` phase, below.
+
+Elsewhere nothing polices a lane's memory but each test binary's cap
 (`TESTING.md`) and the host's emergency reserve.
 
 Groups start longest first, by each command's newest recorded wall time
@@ -787,15 +797,23 @@ recorder digest do not describe the code behind those. KIND is `cargo`,
 value is `-`. A `cargo` entry's KEY names the `key` entry holding its
 journal key, and its DETAIL is `compile=MILLIS`, the time Cargo's
 `Finished` line reports, which includes waiting for another command's
-build lock. A native-compositor command streams its output and reports
-none, and a reused one has `from=` and the start of the commit whose check
-passed it. A `recipe-check` entry's KEY is its memo key and its DETAIL its
+build lock, then `lane=`, zero-based, and `at=`, its start in
+milliseconds from that of the lanes. A native-compositor command streams
+its output and reports no `compile=`, and a reused one has only `from=`
+and the start of the commit whose check passed it. A `recipe-check` entry's KEY is its memo key and its DETAIL its
 `setup`, `key`, `lock`, `build` and `test` seconds, which td-recipe-eval
 prints on a `[td-check-forge]` line. A `preflight` entry times one
 preflight step. `phase` entries time `ready` as a whole, the check
 targets (beside the preflights or after them), stage0 and evaluator
-placement, the cold placement, `recipe-rs`, the warm step and the
-sandbox gates. Fields are printable ASCII without tabs, at most 512
+placement, the cold placement, `recipe-rs`, the warm step, the
+sandbox gates and, as `cargo-lanes`, the Cargo lanes. The DETAIL of
+`ready` is `low-mib=`, the least memory the guest had available, looked at
+four times a second, and `low-at=`, when, in milliseconds from its start.
+That of `cargo-lanes` has the same two for its own time, with `lanes=`
+that ran, `first=`, those from the start, `jobs=` of each and `spare=`
+beside, `unlent=` and `held-back=`, the milliseconds summed over the lanes
+that they waited for a loan and for the reserve, and `reserve-mib=`. The
+timings at the end of the log repeat both lines. Fields are printable ASCII without tabs, at most 512
 bytes. The `phase` entries come first and then those that failed, so that a
 manifest that fills loses others. OMITTED counts the lines past the bound
 and the malformed ones, such as the one a process writes for an answer whose

@@ -182,6 +182,11 @@ pub(crate) fn record(root: &Path, entry: &Entry<'_>) {
 
 /// A phase's wall time since `started`.
 pub(crate) fn phase(root: &Path, name: &str, started: std::time::Instant) {
+    phase_detail(root, name, started.elapsed(), "-");
+}
+
+/// A phase that took `took`, with words on how it ran.
+pub(crate) fn phase_detail(root: &Path, name: &str, took: std::time::Duration, detail: &str) {
     record(
         root,
         &Entry {
@@ -189,8 +194,8 @@ pub(crate) fn phase(root: &Path, name: &str, started: std::time::Instant) {
             name,
             answer: Answer::None,
             key: "-",
-            millis: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-            detail: "-",
+            millis: u64::try_from(took.as_millis()).unwrap_or(u64::MAX),
+            detail,
         },
     );
 }
@@ -429,7 +434,11 @@ pub(crate) fn summarize(manifest: &str, out: &mut impl Write) -> std::io::Result
         "forge timings (td-forge/WARM-CHECKS.md, \"Verdicts in the guest\"):"
     )?;
     for e in entries_of(manifest).filter(|e| e.kind == Kind::Phase) {
-        writeln!(out, "  phase {:<24} {:>9}", e.name, secs(e.millis))?;
+        write!(out, "  phase {:<24} {:>9}", e.name, secs(e.millis))?;
+        match e.detail {
+            "-" => writeln!(out)?,
+            detail => writeln!(out, " {detail}")?,
+        }
     }
     let (mut cargo, mut gates, mut recipes, mut preflights) = (
         Tally::default(),
@@ -638,8 +647,14 @@ pub(crate) fn run(root: &Path, against: &Hex, checks: impl FnOnce() -> ExitCode)
         eprintln!("ready: --forge: this run keeps no answers: {e}");
     }
     let started = std::time::Instant::now();
+    let watch = crate::check_memory::FreeWatch::start();
     let code = checks();
-    phase(root, "ready", started);
+    let mut buf = [0; 64];
+    let low = watch.and_then(|w| w.finish()).and_then(|low| {
+        let (mib, at) = (low.bytes / (1024 * 1024), low.at.as_millis());
+        allocation::format_into(&mut buf, format_args!("low-mib={mib} low-at={at}")).ok()
+    });
+    phase_detail(root, "ready", started.elapsed(), low.unwrap_or("-"));
     match write(root, against, sink) {
         Ok(()) => code,
         Err(e) => {
@@ -949,7 +964,10 @@ mod tests {
         let mut text =
             String::from("td-ready-manifest 1\ntree aa\nagainst bb\nbuilder cc\nrecorder dd\n");
         text.push_str("phase\tready\t-\t-\t90000\t-\tthis\n");
-        text.push_str("cargo\tcargo test a\tpass\tcargo-binary\t40000\tcompile=30000\tthis\n");
+        text.push_str("phase\tcargo-lanes\t-\t-\t80000\tlanes=4 low-mib=12000\tthis\n");
+        text.push_str(
+            "cargo\tcargo test a\tpass\tcargo-binary\t40000\tcompile=30000 lane=1 at=5\tthis\n",
+        );
         text.push_str("cargo\tcargo test b\tfail\tcargo-binary\t10000\tcompile=10000\tthis\n");
         text.push_str("cargo\tnative c\tpass\t-\t30000\t-\tthis\n");
         text.push_str(
@@ -959,7 +977,11 @@ mod tests {
         let mut out = Vec::new();
         summarize(&text, &mut out).unwrap();
         let out = String::from_utf8(out).unwrap();
-        assert!(out.contains("phase ready"), "{out}");
+        assert!(
+            out.contains("phase ready") && out.contains(" 90.0s\n"),
+            "{out}"
+        );
+        assert!(out.contains("80.0s lanes=4 low-mib=12000\n"), "{out}");
         assert!(
             out.contains(
                 "cargo commands: 3 answered, 80.0s summed, compile 40.0s (80% of the 50.0s reporting it)"
