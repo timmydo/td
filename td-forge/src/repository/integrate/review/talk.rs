@@ -371,7 +371,7 @@ fn apply(
         Ok(said) => {
             let by = By::Owner(actor);
             match remarks::post(admission, path, by, (&name, Some(revision)), hold, &said) {
-                Ok(revision) => return Ok(Ok(connect(|db| place(db, &name, revision))?)),
+                Ok((at, _)) => return Ok(Ok(connect(|db| place(db, &name, at.revision))?)),
                 Err(Failure::Refs(refs::Error::Stale)) => (
                     "the branch was pushed again while you wrote. Read the new push, then send this again if it still holds.",
                     PASSED,

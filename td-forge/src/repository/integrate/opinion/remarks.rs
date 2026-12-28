@@ -226,6 +226,30 @@ pub(in super::super) fn page(
     Ok(page)
 }
 
+/// The newest 32 comments that the owner, or the agents, wrote on the pushes
+/// after `began` and up to `revision`, the newest first.
+pub(in super::super) fn side(
+    admission: &impl Reservations,
+    db: &mut Db<'_>,
+    topic: &str,
+    owner: bool,
+    (began, revision): (u64, u64),
+) -> Result<Vec<Remark>, Failure> {
+    let args = [
+        Arg::Value(Text(topic)),
+        Arg::Value(Value::Bool(owner)),
+        Arg::Value(Uint(began)),
+        Arg::Value(Uint(revision)),
+    ];
+    let mut list = Vec::new();
+    db.query("remarks_of", &args, |r| {
+        td_alloc::push_in(admission, &mut list, Remark::read(&r)?)
+            .map_err(|_| refs::Error::Allocation)?;
+        Ok(())
+    })?;
+    Ok(list)
+}
+
 /// What a reviewer is told of a PR: the owner's newest comments, then the
 /// agents', up to 32 of each and no more than reach `room` bytes of text, and
 /// whether a side has that many, so that there may be older ones. Each side is
@@ -448,7 +472,8 @@ pub(in super::super) fn held(db: &mut Db<'_>, revision: u64) -> Result<bool, Fai
 }
 
 /// Say `said` of the branch's current push, which must be `shown` if that is
-/// given, and hold that push if the owner asks for it.
+/// given, and hold that push if the owner asks for it. Where it stands, and by
+/// what word `news` knows it.
 pub(in super::super) fn post(
     admission: &impl Reservations,
     path: &Path,
@@ -456,7 +481,7 @@ pub(in super::super) fn post(
     (topic, shown): (&str, Option<u64>),
     hold: bool,
     said: &[u8],
-) -> Result<u64, Failure> {
+) -> Result<(At, own::news::Word), Failure> {
     let (author, owner) = match by {
         By::Agent(actor) if !hold => (actor, false),
         By::Agent(_) => return Err(Failure::AccessDenied),
@@ -521,7 +546,12 @@ pub(in super::super) fn post(
             match done {
                 // A push or another comment came first: look again.
                 Err(Failure::Refs(refs::Error::Stale)) if races < RACES => races += 1,
-                done => return done.map(|_| revision),
+                done => {
+                    done?;
+                    let ordinal = previous.saturating_add(1);
+                    let at = At { revision, ordinal };
+                    return Ok((at, own::news::Word::comment(&epoch, at)?));
+                }
             }
         }
     })
@@ -579,8 +609,12 @@ fn write(
     if said.is_empty() {
         return Err(Failure::Review("a comment needs a text on standard input"));
     }
-    post(admission, path, by, (topic, None), hold, &said)?;
+    let (_, word) = post(admission, path, by, (topic, None), hold, &said)?;
     writeln!(out, "commented {topic}")
+        .and_then(|()| match by {
+            By::Agent(_) => writeln!(out, "mark {word}"),
+            By::Owner(_) => Ok(()),
+        })
         .and_then(|()| out.flush())
         .map_err(Failure::Committed)
 }

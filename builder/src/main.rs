@@ -64,6 +64,7 @@ mod lock;
 mod main_integration;
 use td_engine::nar;
 mod plan;
+mod pr_news;
 mod ready;
 mod repo;
 mod run_capped;
@@ -7459,7 +7460,7 @@ fn runtime_host_refusal(args: &[String], host: stage0::HostFacts) -> Option<Stri
     (!(builder && builds_nothing(args.get(1..).unwrap_or(&[])))).then_some(why)
 }
 
-/// The sentinel, the fingerprint, stopping a run, and a selection: none
+/// The sentinel, the fingerprint, stopping a run, news and a selection: none
 /// builds, compiles, links or checks anything. The selection reads git, the
 /// first `git` on `PATH`.
 fn builds_nothing(verb_args: &[String]) -> bool {
@@ -7467,7 +7468,9 @@ fn builds_nothing(verb_args: &[String]) -> bool {
         return true;
     };
     match verb.as_str() {
-        "engine-fingerprint" | "recipe-fingerprint" | "stop" | "check-host-stop" => true,
+        "engine-fingerprint" | "recipe-fingerprint" | "stop" | "check-host-stop" | "pr-news" => {
+            true
+        }
         "affected-checks" => !rest
             .iter()
             .any(|arg| matches!(arg.as_str(), "--run" | "--self-test")),
@@ -7604,6 +7607,8 @@ fn dispatch(args: Vec<String>) -> ExitCode {
         Some("lock") => lock_cli(args.get(2..).unwrap_or(&[])),
         Some("worktree-gc") => worktree_gc::cli(args.get(2..).unwrap_or(&[])),
         Some("sync-main") => worktree_gc::sync_main_cli(args.get(2..).unwrap_or(&[])),
+        // pr-news — wait until the forge has news of an agent's PRs.
+        Some("pr-news") => pr_news::cli(args.get(2..).unwrap_or(&[])),
         Some("nar-hash") if args.len() == 3 => match nar_hash(&args[2]) {
             Ok(h) => {
                 println!("{h}");
@@ -9589,6 +9594,7 @@ mod tests {
             &["td-builder", "stop"],
             &["/td/store/x-td-builder/bin/td-builder", "stop"],
             &["td-builder", "check-host-stop"],
+            &["td-builder", "pr-news", "x"],
             &["td-builder", "affected-checks"],
             &["td-builder", "affected-checks", "--committed-only"],
             &["td-builder", "affected-checks", "--path", "AGENTS.md"],

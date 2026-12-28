@@ -232,6 +232,10 @@ enum Failure {
     BadBranch,
     AccessDenied,
     MissingBranch,
+    /// Nothing that the caller was not told yet.
+    NoNews,
+    /// Said already: the same question can be answered soon.
+    Later,
     KeyExists,
     MissingKey,
     MissingSubmission,
@@ -781,6 +785,11 @@ fn run() -> Result<(), Failure> {
     Ok(serve(file, meta.len(), io::stdin().lock(), out)?)
 }
 
+/// The exit status of `news` that found none.
+const NO_NEWS: u8 = 3;
+/// That of a question to ask again soon, sysexits' EX_TEMPFAIL.
+const LATER: u8 = 75;
+
 fn main() -> ExitCode {
     let mut argv = env::args_os().skip(1);
     let first = argv.next();
@@ -806,6 +815,8 @@ fn main() -> ExitCode {
     meter::report();
     match result {
         Ok(code) => code,
+        Err(Failure::NoNews) => ExitCode::from(NO_NEWS),
+        Err(Failure::Later) => ExitCode::from(LATER),
         Err(e) => {
             let mut err = io::stderr().lock();
             if matches!(e, Failure::Usage) {
@@ -855,6 +866,8 @@ fn report(e: &Failure, err: &mut impl Write) -> io::Result<()> {
         Failure::MissingTask => writeln!(err, "task not found for this agent and version"),
         Failure::PrefixTask => writeln!(err, "a task needs a grant for exactly one branch"),
         Failure::MissingSubmission => writeln!(err, "submission not found for this branch, revision and tip"),
+        Failure::NoNews => writeln!(err, "nothing new"),
+        Failure::Later => writeln!(err, "ask again soon"),
         Failure::MissingBranch => writeln!(err, "branch not found"),
         Failure::KeyExists => writeln!(err, "that key is already delegated"),
         Failure::MissingKey => writeln!(err, "no delegated key matches"),

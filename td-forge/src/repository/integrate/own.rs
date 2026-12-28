@@ -4,6 +4,7 @@ use super::*;
 use standing::{Mark, Place, Waiting};
 use td_alloc::SmallText;
 pub(in crate::repository) mod machines;
+pub(super) mod news;
 mod state;
 
 /// The requests, with the project as the first argument.
@@ -18,6 +19,7 @@ pub(in crate::repository) const AGENT: &[&str] = &[
     "reviews",
     "review-request",
     "comment",
+    "news",
 ];
 
 /// Printable ASCII, tabs and line feeds stay. Submitted code chose the rest.
@@ -184,6 +186,9 @@ pub(in crate::repository) fn agent<'a>(
         Landed(u64),
     }
     check_name(actor)?;
+    if op == "news" {
+        return news::tell(admission, path, actor, args, out);
+    }
     let ask = match (op, args.next(), args.next()) {
         ("status", None, None) => Ask::Status,
         ("approvals", None, None) => Ask::Approvals,

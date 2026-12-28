@@ -4,8 +4,8 @@ use super::*;
 use order::Peer;
 use td_primitives::sha::{Digest, Sha256};
 
-const A: &str = "refs/heads/work/a";
-const B: &str = "refs/heads/work/b";
+pub(super) const A: &str = "refs/heads/work/a";
+pub(super) const B: &str = "refs/heads/work/b";
 const GRANT: &str = "refs/heads/work/";
 /// The greeting of a worker that knows what a second run is, and of one
 /// from before.
@@ -101,7 +101,7 @@ impl Job {
 }
 
 /// Reviewed and approved branches, each in a directory of its own.
-fn line(topics: &[&str]) -> Line {
+pub(super) fn line(topics: &[&str]) -> Line {
     line_in("candidate", topics)
 }
 

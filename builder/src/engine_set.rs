@@ -69,6 +69,7 @@ pub const HOST_ONLY: &[&str] = &[
     "install_fonts.rs",
     "integration.rs",
     "main_integration.rs",
+    "pr_news.rs",
     "ready.rs",
     "worktree_gc.rs",
     "verdict_journal.rs",
@@ -141,6 +142,7 @@ pub const HOST_ONLY_VERBS: &[&str] = &[
     "ready",
     "worktree-gc",
     "sync-main",
+    "pr-news",
     "stage0-place-without-guix",
     // argv0 applets the isolated crypto build binds into its own sandbox.
     "td-crypto-decoy",

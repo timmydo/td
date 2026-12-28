@@ -653,7 +653,8 @@ ssh td-forge reviews td.git refs/heads/<branch> </dev/null
 ```
 
 The first line ends with how the review stands (`td-forge/DESIGN.md`,
-"Asking for a review"); wait while that is `wanted` or `reviewing`. Ask
+"Asking for a review"); wait while that is `wanted` or `reviewing`, which
+`td-builder pr-news` does for you ("News of your PRs" below). Ask
 for one with `review-request` and the same arguments when no review came
 and that stays `none` or is `failed`, and tell the owner when it is
 `offline`.
@@ -690,6 +691,32 @@ Preserve user-owned td-agent traces under
 `$XDG_STATE_HOME/td-agent/reviews/` (default
 `~/.local/state/td-agent/reviews/`) and in explicitly selected log
 directories. Delete retained traces only at the human's explicit request.
+
+# News of your PRs
+
+After a push, leave this running in the background, with all of your open
+branches, and go on with other work:
+
+```text
+target/release/td-builder pr-news BRANCH...
+```
+
+It ends once one of them has a comment, a review, one that failed or finds no
+reviewer, a failed check, a conflict or its landing to tell of, and prints that and a line `mark MARK`. Deal with
+it, then start it again with `since=MARK` before the branches, leaving out
+those that are over. Before you begin new work, first settle what is open on
+your PRs: comments, a `wait`, failed checks, conflicts.
+
+- After a comment of your own, add the word it printed: `since=MARK,WORD`.
+- If your tool does not go on by itself when a background command ends, ask
+  with `pr-news --once` and the same arguments before new work and before you
+  stop. Its status is 3 if there is nothing new.
+- It goes on through an update of the forge and gives up, with an error that
+  says so, after a quarter of an hour without an answer: ssh gives the same
+  status for a refused key as for a forge that is away.
+- The forge's answer to one question is `ssh td-forge news td.git [since=MARK]
+  BRANCH... </dev/null` (`td-forge/DESIGN.md`, "News of an agent's branches"),
+  for a branch whose `td-builder` is from before `pr-news`.
 
 # Commit messages
 

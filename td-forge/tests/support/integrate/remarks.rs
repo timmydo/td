@@ -25,7 +25,10 @@ fn agent(f: &Fixture, name: &str, line: &str, text: &[u8]) -> Result<String, Str
 fn say(f: &Fixture, text: &str) {
     let line = format!("comment td.git {TOPIC}");
     let said = agent(f, "alpha", &line, text.as_bytes()).unwrap();
-    assert_eq!(said, format!("commented {TOPIC}\n"));
+    assert!(
+        said.starts_with(&format!("commented {TOPIC}\nmark ")),
+        "{said}"
+    );
 }
 
 /// The operator's comment, and whether it was taken.

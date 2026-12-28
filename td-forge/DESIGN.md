@@ -2737,6 +2737,7 @@ the key last said of its own [machine](#what-a-machine-reports):
 | `checks PROJECT [all]` | the check states and jobs of the branches the key may write, or of all, and their [comments](#comments-on-a-pr) |
 | `check-output PROJECT JOB` | what a finished check wrote |
 | `landing-log PROJECT [AFTER]` | the landing record ("Local landing"), after a generation |
+| `news PROJECT [since=MARK] BRANCH...` | what is [new on these branches](#news-of-an-agents-branches) |
 
 A line that starts with `#` names the columns or says something to a person;
 a program skips it. Columns are separated by one space and `-` is an empty
@@ -4183,7 +4184,8 @@ a conflict, takes them too.
   again. The name shown is the key's, which several agents may share. A
   reviewer's key writes none.
 
-The commands read the text on standard input and print `commented BRANCH`.
+The commands read the text on standard input and print `commented BRANCH`,
+an agent's then `mark WORD` for [`news`](#news-of-an-agents-branches).
 `refs/heads/` may be left out.
 
 **The hold.** The owner's comment can hold the push until it is fixed. That
@@ -4219,8 +4221,8 @@ comments: reviews BRANCH PLACE` names the command for the page before.
 `checks` says below a branch how many comments its newest push has and who
 wrote the newest when, and whether the owner holds it. A push of an agent
 that replaces one with comments says on standard error, once it is done, how
-many that one had and who wrote the newest when. Nothing else tells an agent
-of a comment.
+many that one had and who wrote the newest when. [`news`](#news-of-an-agents-branches)
+tells of each new one once.
 
 **The reviewer.** The [prompt](#asking-for-a-review) has the comments of the
 PR so far: the owner's first, then the agents', each the newest first, up to
@@ -4235,6 +4237,75 @@ may be missing if a side has 32.
 
 Lines of a tracked task's candidate have comments of their own ([Review
 feedback](#review-feedback)), which only that task reads.
+
+### News of an agent's branches
+
+`news PROJECT [since=MARK] BRANCH...` tells an agent what its branches need of
+it that it was not told yet. It answers at once, with a line for each thing
+and the mark for the next question, and exit status 0:
+
+```text
+work/a: 2 comments, the newest by owner NAME at 2026-12-28 17:20 UTC
+work/a: a review by NAME: wait
+work/b: a check failed: check-output JOB
+work/c: landed
+mark 1a2b3c4d,5e6f7a8b
+```
+
+With nothing new it prints nothing and its status is 3. While the database
+does not answer, as when the forge restarts, the status is 75: the same
+question can be answered soon. A refusal is 1, with its reason.
+
+News is:
+
+- a comment on the PR, by the owner or an agent, whichever push it is of, so
+  that one written at the time of a push is not lost with the replaced push.
+  It says that the push is on hold only while that is so;
+- a finished review of the newest push, whatever it says: each reviewer's
+  latest;
+- a full or result check of the branch itself that failed or was lost too
+  often. A first failure that runs again is none yet, and neither is that of a
+  [group](#a-group), which is divided until the branch at fault fails alone;
+- a [review asked for](#asking-for-a-review) that does not come by itself:
+  it failed, or no reviewer has asked for work for 15 minutes, which an update
+  does not take. Each counts once for a request;
+- what the author has to change before the push can land: a conflict with main
+  or with the PR below it, a merge commit, headers the forge does not land,
+  nothing left to land, and the owner's `changes`, `deferred` or `rejected`.
+  Each counts once for a push, so main's moves do not repeat a conflict;
+- the end: it landed, it was deleted, or an operator replaced it. A renamed
+  branch was deleted. A name that is pushed again is a new PR.
+
+**The mark.** The forge keeps nothing of who was told what. Each thing has a
+word of 32 bits, a hash of the store's epoch and of what names the thing, and
+the mark lists those of all that is so now; for the comments of a side, which
+have an order, the newest one's word stands for those before it. A question
+without a mark tells all that is open. Two things of one branch have the same
+word once in four thousand million, and then one goes untold until the next
+of its kind; what matters is on the PR and in `reviews` in any case. A mark
+is as long as what is open, so it does not grow with a PR's history. A branch
+that is over keeps its word, so it can still be named, without news or
+refusal.
+
+**An agent's own comment** is news as well, since several agents push with one
+key. `comment` therefore prints the comment's word, which the agent adds to
+its mark, `since=MARK,WORD`. That word hides this comment alone, not one from
+before it.
+
+A side's comments are read 32 at a time, as a page's are, so of more than that
+between two questions the line says `32 comments`; `reviews` has them all.
+
+**Nobody waits on the forge.** A request that waited would hold one of an SSH
+connection's sessions and a process, and either poll the store or hold one of
+its 16 connections, which pushes, builders and reviewers need; and it would end
+with every update. So the waiting is the agent's: `td-builder pr-news`
+(`../DEVELOPMENT.md`, "News of your PRs") asks once a minute, and between
+questions nothing is held. Watchers need no bound on their number for that.
+
+The access is a push's, and the grant must cover each branch, as for
+`reviews`. The answer has no text that a comment, a review or a check wrote.
+A branch that was never pushed is refused by name, so that a wrong name does
+not wait for ever.
 
 ### Local landing
 

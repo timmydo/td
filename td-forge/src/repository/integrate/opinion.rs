@@ -29,7 +29,7 @@ impl Verdict {
         }
     }
 
-    fn name(self) -> &'static str {
+    pub(super) fn name(self) -> &'static str {
         match self {
             Self::Approve => "approve",
             Self::Comment => "comment",
@@ -239,6 +239,11 @@ pub(super) struct Review {
 }
 
 impl Review {
+    /// Its number among the reviewer's of this push.
+    pub(super) fn ordinal(&self) -> u64 {
+        self.ordinal
+    }
+
     fn may_lead(&self, gate: Gate) -> bool {
         self.latest && (gate.allowed || self.verdict == Verdict::Wait)
     }

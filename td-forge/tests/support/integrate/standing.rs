@@ -6,6 +6,8 @@ use super::*;
 mod group;
 #[path = "line.rs"]
 mod line;
+#[path = "news.rs"]
+mod news;
 #[path = "opinion.rs"]
 mod opinion;
 #[path = "order.rs"]

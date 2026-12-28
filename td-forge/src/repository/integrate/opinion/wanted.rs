@@ -10,6 +10,9 @@ use std::time::{Duration, Instant};
 const LEASE_MS: u64 = 45 * 60_000;
 /// A reviewer that asked this lately is online. A request waits for less.
 const ONLINE_MS: u64 = 60_000;
+/// How long no reviewer has asked before an author is told so. An update of
+/// the forge or of a reviewer's machine takes some minutes.
+const AWAY_MS: u64 = 15 * 60_000;
 const LONGEST_WAIT: u64 = 40;
 const POLL: Duration = Duration::from_secs(5);
 /// Enough to see that a session's input had ended before it began.
@@ -33,7 +36,7 @@ pub(in super::super) enum Progress {
 }
 
 impl Progress {
-    pub(super) fn name(self) -> &'static str {
+    pub(in super::super) fn name(self) -> &'static str {
         match self {
             Self::None => "none",
             Self::Wanted => "wanted",
@@ -239,6 +242,26 @@ pub(in super::super) fn progress(
         None => Ok(Progress::None),
         Some(ask) => Ok(ask.progress(gate, &Reviewers::load(db, None)?)),
     }
+}
+
+/// When the review of a push was asked for, if its author has to know that it
+/// `stands` still: one that failed, or that no reviewer has come for in long.
+pub(in super::super) fn stuck(
+    db: &mut Db<'_>,
+    revision: u64,
+    stands: Progress,
+) -> Result<Option<u64>, Failure> {
+    if stands == Progress::Offline {
+        let asked = runs(db, |_| Ok(()))?;
+        if !long_away(asked, checks::timestamp_ms()) {
+            return Ok(None);
+        }
+    }
+    Ok(ask_of(db, revision)?.map(|ask| ask.at_ms))
+}
+
+fn long_away(asked: u64, now: u64) -> bool {
+    now.saturating_sub(asked) >= AWAY_MS
 }
 
 /// The same for every item of the queue, whose gates are read.
@@ -882,6 +905,17 @@ mod tests {
         online: true,
         reading: [0; MAX_REVIEWERS * (RUNS + 1)],
     };
+
+    #[test]
+    fn a_reviewer_s_restart_is_not_told_as_its_absence() {
+        let now = 100 * AWAY_MS;
+        assert!(!long_away(now, now));
+        assert!(!long_away(now - 5 * ONLINE_MS, now));
+        assert!(long_away(now - AWAY_MS, now));
+        assert!(long_away(0, now));
+        // A clock that was set back.
+        assert!(!long_away(now + 1, now));
+    }
 
     #[test]
     fn a_request_stands_as_its_reviews_and_reviewers_say() {

@@ -274,7 +274,11 @@ impl Wait {
 }
 
 /// How a push's branch ended, if it did: its last tip, and whether it landed.
-fn ended(db: &mut Db<'_>, name: &str, revision: u64) -> Result<Option<(Id, bool)>, Failure> {
+pub(super) fn ended(
+    db: &mut Db<'_>,
+    name: &str,
+    revision: u64,
+) -> Result<Option<(Id, bool)>, Failure> {
     let (format, _) = current(db)?;
     let mut end = None;
     let args = [Arg::Value(Text(name)), Arg::Value(Uint(revision))];
@@ -287,7 +291,7 @@ fn ended(db: &mut Db<'_>, name: &str, revision: u64) -> Result<Option<(Id, bool)
 }
 
 /// The number of the newest push of a branch, open or not.
-fn newest(db: &mut Db<'_>, name: &str) -> Result<Option<u64>, Failure> {
+pub(super) fn newest(db: &mut Db<'_>, name: &str) -> Result<Option<u64>, Failure> {
     let mut revision = None;
     db.query("newest_push", &[Arg::Value(Text(name))], |r| {
         revision = Some(number(&r, 0)?);
@@ -338,9 +342,17 @@ impl Wanted {
 /// Whether to look again: what a command found has changed since, or the
 /// database did not answer. It may have done it even so.
 fn again(e: &Failure) -> bool {
+    let moved = matches!(
+        e,
+        Failure::Refs(refs::Error::Stale) | Failure::ChecksPass | Failure::Uncertain(_)
+    );
+    moved || unanswered(e)
+}
+
+/// Whether the database did not answer, as while the forge restarts.
+pub(super) fn unanswered(e: &Failure) -> bool {
     use td_db_client::client::{Error, Refusal};
     match e {
-        Failure::Refs(refs::Error::Stale) | Failure::ChecksPass | Failure::Uncertain(_) => true,
         Failure::Io(e) => e.kind() == io::ErrorKind::WouldBlock,
         Failure::Unreached(_) => true,
         Failure::Database(e) => matches!(

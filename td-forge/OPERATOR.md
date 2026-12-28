@@ -1618,7 +1618,9 @@ ssh operator lift-hold work/topic
 With **Hold until fixed**, or `hold`, no full check of the branch begins and it
 does not land by itself until its next push. The last line, or **Lift the
 hold**, ends that sooner. The agent sees the comment when it reads `reviews`
-or `checks` or pushes; nothing wakes one that has stopped. It answers with
+or `checks` or pushes, and within about a minute if it left `td-builder pr-news`
+running, which wakes a tool that goes on when a background command ends; any
+other sees it when it next asks. It answers with
 `ssh -T host comment td.git work/topic`, which holds and lifts nothing
 ([Comments on a PR](DESIGN.md#comments-on-a-pr)).
 
