@@ -565,6 +565,28 @@ fn the_release_clears_what_relays_held() {
     });
 }
 
+/// The process that made it works on another store, if at all.
+#[test]
+fn a_release_closes_a_copy_that_was_open() {
+    with_world(32, |m, db, e, _| {
+        seed_queues(m, e, db);
+        let args = vec![
+            a(id(ACCOUNT)),
+            s("there.test"),
+            s("me"),
+            a(V::B(true)),
+            a(V::B(false)),
+            a(id(OLD_EPOCH)),
+        ];
+        ok(m.txn(e, OWNER, &[("copy_open", args)]));
+        release_port(m, e, OLD_EPOCH, NEW_EPOCH).unwrap();
+        let row = m.query(e, OWNER, "copies", &[a(id(0))]).remove(0);
+        // The switch stays.
+        let want = [V::B(true), V::U(1), V::B(false), V::S("stopped".into())];
+        assert_eq!(row[4..8], want);
+    });
+}
+
 /// A release keeps an account's sequence and a route's generation, so only
 /// the epoch tells that what was read of them is of another store.
 #[test]

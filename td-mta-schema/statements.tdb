@@ -110,7 +110,7 @@ query mailbox_list(account bytes(16), first bytes(16))
 -- mailbox_counts row (else integrity) and finds its mailbox_threads row
 -- (else it aborts), so lost counter rows stop the Txn rather than drift.
 query mailbox_count_list(account bytes(16), first bytes(16))
-        for frontend, owner {
+        for frontend, owner, copy {
     select mailbox_id, total, unread, threads, unread_threads
     from mailbox_counts where account = $account and mailbox_id >= $first
     order by key limit 1024
@@ -3990,8 +3990,8 @@ command recovery_quarantine(epoch bytes(16), account bytes(16),
 -- Ends what an account's relays held: its active attempts and route
 -- leases (one page of 64 each: a route holds one of each, and an account
 -- has the few routes its configurations named) and its final
--- reservations; and raises its floor to its sequence, so that every
--- client reads afresh. The account must exist at a sequence above 0
+-- reservations; closes its copy, whose process is not this store's; and
+-- raises its floor to its sequence, so that every client reads afresh. The account must exist at a sequence above 0
 -- (integrity). Each capped write is followed by a check that it left
 -- nothing (integrity): a restored store past a cap is refused, not left
 -- half rewritten.
@@ -4026,6 +4026,8 @@ command recovery_account(epoch bytes(16), account bytes(16)) for owner {
         limit 1024;
     require none attempt_final_reservations where account = $account
         else integrity;
+    update copies set running = false, state = 'stopped', moved_at = now()
+        where account = $account and running;
     update accounts set floor = sequence where id = $account;
 }
 
@@ -4142,50 +4144,82 @@ command copy_open(account bytes(16), source text(255), login text(255),
         where account = $account and only_new and not $only_new
             and not $go_back
         else policy;
-    insert copies (account, source, login, remote, only_new, running, state,
-            there, here, started_at, seen_at, moved_at)
-        values ($account, $source, $login, null, $only_new, true, 'starting',
-            0, 0, now(), now(), now())
+    insert copies (account, source, login, remote, only_new, run, running,
+            state, there, here, failed, bytes, gone, report, started_at,
+            seen_at, moved_at)
+        values ($account, $source, $login, null, $only_new, 1, true,
+            'starting', 0, 0, 0, 0, 0, null, now(), now(), now())
         on conflict update set login = $login, only_new = $only_new,
-            running = true, state = 'starting', there = 0, here = 0,
-            started_at = now(), seen_at = now(), moved_at = now();
+            run = run + 1, running = true, state = 'starting', there = 0,
+            here = 0, failed = 0, bytes = 0, gone = 0, started_at = now(),
+            seen_at = now(), moved_at = now();
+}
+
+-- Closes an account's copy, whether or not the process that made it is still
+-- there: it writes nothing any more. One that is closed stays as it ended.
+command copy_close(account bytes(16), epoch bytes(16)) for owner {
+    require one store_identity where singleton = true and epoch = $epoch
+        else epoch;
+    require one copies where account = $account else missing;
+    update copies set running = false, state = 'stopped', moved_at = now()
+        where account = $account and running;
 }
 
 -- The copies by account, a page. td-mta reads on behind the last.
 query copies(first bytes(16)) for owner, copy {
-    select account, source, login, remote, only_new, running, state, there,
-        here, started_at, seen_at, moved_at
+    select account, source, login, remote, only_new, run, running, state,
+        there, here, failed, bytes, gone, started_at, seen_at, moved_at
     from copies where account >= $first
     order by key limit 64
 }
 
--- How far a copy is, and whether it goes on. The account's id there is kept
--- once it is known; another one later is `conflict`.
-command copy_seen(account bytes(16), remote text(255)?, state text(32),
-                  there u64, here u64, running bool, epoch bytes(16))
-        for copy {
+-- How far a run is, and whether it goes on: only the owner opens it again.
+-- The account's id there is kept once it is known; another one later is
+-- `conflict`.
+command copy_seen(account bytes(16), run u64, remote text(255)?,
+                  state text(32), there u64, here u64, failed u64, bytes u64,
+                  gone u64, running bool, epoch bytes(16)) for copy {
     require one store_identity where singleton = true and epoch = $epoch
         else epoch;
-    require one copies where account = $account else missing;
+    require one copies where account = $account and run = $run and running
+        else missing;
     require none copies
         where account = $account and remote is not null
             and $remote is not null and remote != $remote
         else conflict;
     update copies set remote = coalesce(remote, $remote), state = $state,
-            there = $there, here = $here, running = $running, seen_at = now(),
+            there = $there, here = $here, failed = $failed, bytes = $bytes,
+            gone = $gone, running = $running, seen_at = now(),
             moved_at = case when state != $state or there != $there
-                or here != $here or running != $running then now()
+                or here != $here or failed != $failed or bytes != $bytes
+                or gone != $gone or running != $running then now()
                 else moved_at end
         where account = $account;
 }
 
--- The guarded head of every write of a copy, as publish_begin is a
--- device's: the store, a copy under way (else `missing`), and the account's
--- sequence as the snapshot read it, which it advances and returns.
-command copy_begin(account bytes(16), old u64, epoch bytes(16)) for copy {
+-- Keeps what a run found on both sides, in place of what one before it did.
+command copy_report_put(account bytes(16), run u64, report blob,
+                        epoch bytes(16)) for copy {
     require one store_identity where singleton = true and epoch = $epoch
         else epoch;
-    require one copies where account = $account and running else missing;
+    require one copies where account = $account and run = $run and running
+        else missing;
+    update copies set report = $report where account = $account;
+}
+
+query copy_report(account bytes(16)) for owner, copy {
+    select report from copies where account = $account
+}
+
+-- The guarded head of every write of a copy, as publish_begin is a
+-- device's: the store, this run under way (else `missing`), and the account's
+-- sequence as the snapshot read it, which it advances and returns.
+command copy_begin(account bytes(16), old u64, run u64, epoch bytes(16))
+        for copy {
+    require one store_identity where singleton = true and epoch = $epoch
+        else epoch;
+    require one copies where account = $account and run = $run and running
+        else missing;
     require one accounts where id = $account and sequence = $old else stale;
     -- The room left past this is for final reservations (relay_begin).
     require one accounts where id = $account
@@ -4199,7 +4233,7 @@ command copy_begin(account bytes(16), old u64, epoch bytes(16)) for copy {
 -- What was copied of these ids there, of one kind.
 query copied_rows(account bytes(16), kind u8, sources [text(255); 256])
         for copy {
-    select source, object, state, changed from copied
+    select source, object, state, content, changed from copied
     where account = $account and kind = $kind and source in $sources
     limit 256
 }
@@ -4207,12 +4241,13 @@ query copied_rows(account bytes(16), kind u8, sources [text(255); 256])
 -- All that was copied of one kind, a page behind `after`, to ask the other
 -- server which are gone. No id is empty, so an empty one begins.
 query copied_page(account bytes(16), kind u8, after text(255)) for copy {
-    select source, object, state, changed from copied
+    select source, object, state, content, changed from copied
     where account = $account and kind = $kind and source > $after
     order by key limit 256
 }
 
--- Which of these objects here were copied: the others are this server's own.
+-- Which of these objects here were copied, a row each at most: the others are
+-- this server's own.
 query copied_objects(account bytes(16), kind u8, objects [bytes(16); 256])
         for copy {
     select object, source from copied using copied_object
@@ -4220,14 +4255,21 @@ query copied_objects(account bytes(16), kind u8, objects [bytes(16); 256])
     limit 256
 }
 
--- Notes what one id there is here, or is now, in the Txn that made it so.
+-- Notes what one id there is here, or is now, in the Txn that made it so. An
+-- object that is another id's is `conflict`: that one is dropped first. No
+-- `content` leaves what is noted of it.
 command copied_put(account bytes(16), next u64, kind u8, source text(255),
-                   object bytes(16), state bytes(32)) for copy {
+                   object bytes(16), state bytes(32), content bytes(32)?)
+        for copy {
     require one accounts where id = $account and sequence = $next else stale;
-    insert copied (account, kind, source, object, state, changed)
-        values ($account, $kind, $source, $object, $state, $next)
+    require none copied using copied_object
+        where account = $account and kind = $kind and object = $object
+            and source != $source
+        else conflict;
+    insert copied (account, kind, source, object, state, content, changed)
+        values ($account, $kind, $source, $object, $state, $content, $next)
         on conflict update set object = $object, state = $state,
-            changed = $next;
+            content = coalesce($content, content), changed = $next;
 }
 
 -- Forgets ids that the other server has deleted, with what they were here.

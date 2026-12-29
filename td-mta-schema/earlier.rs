@@ -6,18 +6,24 @@ use std::fmt;
 /// the others to fewer.
 pub struct Earlier<'a>(pub &'a str);
 
-/// The lines that it lacks. An index is built, all else is there at once.
+/// The lines that it lacks. An index is built, all else is there at once. The
+/// last two are one statement's.
 const LINES: &[&str] = &[
     "role copy;",
     "    index emails_received_asc (account, received_at, id),",
+    "    update copies set running = false, state = 'stopped', moved_at = now()",
+    "        where account = $account and running;",
 ];
 /// How the declarations begin that it lacks, each to a line with only `}`.
 const DECLARATIONS: &[&str] = &[
     "table copies ",
     "table copied ",
     "command copy_open(",
+    "command copy_close(",
     "query copies(",
     "command copy_seen(",
+    "command copy_report_put(",
+    "query copy_report(",
     "command copy_begin(",
     "query copied_rows(",
     "query copied_page(",

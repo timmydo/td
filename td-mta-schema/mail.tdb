@@ -673,11 +673,23 @@ table copies {
     -- The switch: this server counts from here on, so nothing but new mail
     -- is taken from there.
     only_new bool,
+    -- Every opening counts up. A run writes only under its own number, so
+    -- one that goes on past the switch changes nothing any more.
+    run u64,
     running bool,
     state text(32),
-    -- The messages seen there and those of them that are here.
+    -- The messages seen there, those of them that are here and those that
+    -- could not be copied, and the bytes of all of them there.
     there u64,
     here u64,
+    failed u64,
+    bytes u64,
+    -- The copied messages that the other server deleted since. Too large a
+    -- share of them waits for the owner's word.
+    gone u64,
+    -- What the last run that came to its end found on both sides, for the
+    -- owner to read when it is long over.
+    report blob?,
     started_at time,
     seen_at time,
     -- When any of the above changed last.
@@ -686,6 +698,7 @@ table copies {
     foreign key (account) references accounts,
     check (len(source) >= 1),
     check (len(login) >= 1),
+    check (remote is null or len(remote) >= 1),
     check (len(state) >= 1),
 }
 
@@ -693,17 +706,25 @@ table copies {
 -- here keeps its row, or it would be copied again. The kinds are those of
 -- changes. `state` is a digest of what the other server said of it last, and
 -- `changed` the object's as the copy left it, so another one says that it was
--- changed here since.
+-- changed here since. `content` is the digest of a message's bytes as they
+-- came from there: null for a folder and a thread.
+--
+-- An object here is one there at most. A message is made for its id there. So
+-- is a thread, and JMAP never moves a message to another. A folder may be made
+-- anew there under another id: td-mta then forgets the old one in the Txn that
+-- notes the new one.
 table copied {
     account bytes(16),
     kind u8,
     source text(255),
     object bytes(16),
     state bytes(32),
+    content bytes(32)?,
     changed u64,
     primary key (account, kind, source),
     foreign key (account) references accounts,
-    index copied_object (account, kind, object),
+    unique index copied_object (account, kind, object),
     check (kind in (1, 2, 3)),
+    check (kind = 3 or content is null),
     check (len(source) >= 1),
 }

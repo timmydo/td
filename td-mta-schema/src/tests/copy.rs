@@ -72,26 +72,75 @@ fn open(source: &str, only_new: bool, go_back: bool) -> Vec<Call> {
     vec![("copy_open", args)]
 }
 
-fn seen(remote: Option<&str>, here: u64, running: bool) -> Vec<Call> {
+fn seen(run: u64, remote: Option<&str>, here: u64, running: bool) -> Vec<Call> {
     let args = vec![
         acct(),
+        u(run),
         remote.map_or(null(), s),
         s("copying"),
         u(9),
         u(here),
+        u(1),
+        u(5_000),
+        u(2),
         flag(running),
         a(id(EPOCH)),
     ];
     vec![("copy_seen", args)]
 }
 
+fn close() -> Vec<Call> {
+    vec![("copy_close", vec![acct(), a(id(EPOCH))])]
+}
+
+fn begin_as(run: u64, old: u64) -> Call {
+    ("copy_begin", vec![acct(), u(old), u(run), a(id(EPOCH))])
+}
+
 fn begin(old: u64) -> Call {
-    ("copy_begin", vec![acct(), u(old), a(id(EPOCH))])
+    begin_as(1, old)
 }
 
 fn put(next: u64, kind: u64, source: &str, object: V) -> Call {
-    let args = vec![acct(), u(next), u(kind), s(source), a(object), a(state())];
+    let content = if kind == EMAIL { a(content()) } else { null() };
+    let args = vec![
+        acct(),
+        u(next),
+        u(kind),
+        s(source),
+        a(object),
+        a(state()),
+        content,
+    ];
     ("copied_put", args)
+}
+
+fn content() -> V {
+    V::By(vec![2; 32])
+}
+
+/// The account's row of `copies`.
+struct Row(Vec<V>);
+impl Row {
+    fn read(m: &mut Mta<'_>, e: &Eng<'_>) -> Self {
+        Self(m.query(e, OWNER, "copies", &[a(id(0))]).remove(0))
+    }
+    fn only_new(&self) -> bool {
+        self.0[4] == V::B(true)
+    }
+    fn run(&self) -> u64 {
+        self.0[5].u()
+    }
+    fn state(&self) -> (bool, String) {
+        let V::S(state) = &self.0[7] else {
+            panic!("{:?}", self.0)
+        };
+        (self.0[6] == V::B(true), state.clone())
+    }
+    /// When it was seen, and when it moved.
+    fn times(&self) -> (i64, i64) {
+        (self.0[14].t(), self.0[15].t())
+    }
 }
 
 fn state() -> V {
@@ -255,11 +304,19 @@ fn a_message_is_copied_with_its_folders_flags_time_and_thread() {
         let anchor = m.query(e, "receive", "thread_anchor", &[acct(), s("1@there.test")]);
         assert_eq!(anchor[0][1], id(0x90));
 
-        let row =
-            |source: &str, n, changed| vec![V::S(source.into()), id(n), state(), V::U(changed)];
+        let row = |source: &str, n, changed| {
+            vec![
+                V::S(source.into()),
+                id(n),
+                state(),
+                content(),
+                V::U(changed),
+            ]
+        };
         let rows = copied(m, e, EMAIL, &["m1", "m2", "m3"]);
         assert_eq!(rows, [row("m1", 0x91, 13), row("m2", 0x92, 14)]);
-        assert_eq!(copied(m, e, THREAD, &["t1"]), [row("t1", 0x90, 13)]);
+        let thread = vec![V::S("t1".into()), id(0x90), state(), V::N, V::U(13)];
+        assert_eq!(copied(m, e, THREAD, &["t1"]), [thread]);
         let page = |m: &mut Mta<'_>, e: &Eng<'_>, after| {
             m.query(e, COPY, "copied_page", &[acct(), u(EMAIL), s(after)])
         };
@@ -335,11 +392,12 @@ fn a_copy_writes_only_while_the_owner_has_it_open() {
         };
         let calls = mail.sent(10, &[put(11, EMAIL, "m1", id(0x91))]);
         refused(send(m, db, e, &calls), MISSING);
-        refused(m.txn(e, COPY, &seen(None, 0, true)), MISSING);
+        refused(m.txn(e, COPY, &seen(1, None, 0, true)), MISSING);
+        refused(m.txn(e, OWNER, &close()), MISSING);
         ok(m.txn(e, OWNER, &open("there.test", false, false)));
         // An account that changed since, and a store that was replaced.
         refused(m.txn(e, COPY, &[begin(9)]), STALE);
-        let other = ("copy_begin", vec![acct(), u(10), a(id(EPOCH + 1))]);
+        let other = ("copy_begin", vec![acct(), u(10), u(1), a(id(EPOCH + 1))]);
         refused(m.txn(e, COPY, &[other]), WRONG_EPOCH);
         ok(send(m, db, e, &calls));
         // The same message again changes nothing.
@@ -355,9 +413,72 @@ fn a_copy_writes_only_while_the_owner_has_it_open() {
         };
         let end = send(m, db, e, &lost.sent(11, &[]));
         assert_eq!(end, End::Refused(1, MISSING));
-        ok(m.txn(e, COPY, &seen(None, 1, false)));
+        // The run ends, and only the owner opens the copy again.
+        ok(m.txn(e, COPY, &seen(1, None, 1, false)));
         refused(m.txn(e, COPY, &[begin(11)]), MISSING);
+        for running in [true, false] {
+            refused(m.txn(e, COPY, &seen(1, None, 1, running)), MISSING);
+        }
+        ok(m.txn(e, OWNER, &close()));
+        assert_eq!(Row::read(m, e).state(), (false, "copying".into()));
         assert_eq!(sequence(m, e), 11);
+    });
+}
+
+/// One whose process is gone, or is still there: it writes nothing more.
+#[test]
+fn a_copy_that_the_owner_closes_or_opens_again_ends_the_run_before() {
+    with_world(|m, db, e, _| {
+        ok(m.txn(e, OWNER, &open("there.test", false, false)));
+        ok(m.txn(e, OWNER, &close()));
+        assert_eq!(Row::read(m, e).state(), (false, "stopped".into()));
+        refused(m.txn(e, COPY, &[begin(10)]), MISSING);
+        refused(m.txn(e, COPY, &seen(1, None, 1, true)), MISSING);
+        // Past the switch, a run from before it.
+        ok(m.txn(e, OWNER, &open("there.test", true, false)));
+        assert_eq!(Row::read(m, e).run(), 2);
+        refused(m.txn(e, COPY, &[begin(10)]), MISSING);
+        refused(m.txn(e, COPY, &seen(1, None, 1, true)), MISSING);
+        let report = |run| {
+            let blob = a(V::Blob(td_db::checksum::sha256(BODY)));
+            [("copy_report_put", vec![acct(), u(run), blob, a(id(EPOCH))])]
+        };
+        refused(send(m, db, e, &report(1)), MISSING);
+        ok(m.txn(e, COPY, &seen(2, None, 1, true)));
+        let read = |m: &mut Mta<'_>, e: &Eng<'_>| m.query(e, OWNER, "copy_report", &[acct()]);
+        assert_eq!(read(m, e), [vec![V::N]]);
+        ok(send(m, db, e, &report(2)));
+        let kept = read(m, e);
+        assert!(matches!(kept[0][0], V::Blob(_)), "{kept:?}");
+        // It is there until the next one is.
+        ok(m.txn(e, OWNER, &open("there.test", true, false)));
+        assert_eq!(read(m, e), kept);
+    });
+}
+
+/// One folder there that takes the place of another has its folder here.
+#[test]
+fn an_object_here_is_one_there_at_most() {
+    with_world(|m, _, e, _| {
+        ok(m.txn(e, OWNER, &open("there.test", false, false)));
+        let inbox = |next, source| put(next, MAILBOX, source, id(INBOX));
+        ok(m.txn(e, COPY, &[begin(10), inbox(11, "f1")]));
+        let twice = m.txn(e, COPY, &[begin(11), inbox(12, "f2")]);
+        assert_eq!(twice, End::Refused(1, CONFLICT));
+        let sources = A::Arr(vec![V::S("f1".into())]);
+        let gone = ("copied_drop", vec![acct(), u(12), u(MAILBOX), sources]);
+        ok(m.txn(e, COPY, &[begin(11), gone, inbox(12, "f2")]));
+        // The other kinds have ids of their own.
+        ok(m.txn(e, COPY, &[begin(12), put(13, THREAD, "f1", id(INBOX))]));
+        let objects = A::Arr(vec![id(INBOX), id(ARCHIVE)]);
+        let known = m.query(e, COPY, "copied_objects", &[acct(), u(MAILBOX), objects]);
+        assert_eq!(known, [vec![id(INBOX), V::S("f2".into())]]);
+        // What is told of a message without its bytes leaves their digest.
+        ok(m.txn(e, COPY, &[begin(13), put(14, EMAIL, "m1", id(1))]));
+        let mut again = put(15, EMAIL, "m1", id(1));
+        again.1[6] = null();
+        ok(m.txn(e, COPY, &[begin(14), again]));
+        assert_eq!(copied(m, e, EMAIL, &["m1"])[0][3..], [content(), V::U(15)]);
     });
 }
 
@@ -365,31 +486,34 @@ fn a_copy_writes_only_while_the_owner_has_it_open() {
 fn past_the_switch_a_copy_takes_only_new_mail_until_told_to_go_back() {
     with_world(|m, _, e, _| {
         let only_new = |m: &mut Mta<'_>, e: &Eng<'_>| {
-            let row = m.query(e, OWNER, "copies", &[a(id(0))]).remove(0);
-            assert_eq!(row[5], V::B(true));
-            row[4].clone()
+            let row = Row::read(m, e);
+            assert!(row.state().0);
+            row.only_new()
         };
         ok(m.txn(e, OWNER, &open("there.test", false, false)));
         ok(m.txn(e, OWNER, &open("there.test", false, false)));
-        assert_eq!(only_new(m, e), V::B(false));
+        assert!(!only_new(m, e));
         ok(m.txn(e, OWNER, &open("there.test", true, false)));
-        assert_eq!(only_new(m, e), V::B(true));
+        assert!(only_new(m, e));
         // The old command by mistake, and its new mail once more.
         refused(m.txn(e, OWNER, &open("there.test", false, false)), POLICY);
-        assert_eq!(only_new(m, e), V::B(true));
+        assert!(only_new(m, e));
         ok(m.txn(e, OWNER, &open("there.test", true, false)));
         ok(m.txn(e, OWNER, &open("there.test", false, true)));
-        assert_eq!(only_new(m, e), V::B(false));
+        assert!(!only_new(m, e));
         // Another server's ids mean other messages, whatever is asked.
         for (new, back) in [(false, false), (true, false), (false, true)] {
             refused(m.txn(e, OWNER, &open("else.test", new, back)), CONFLICT);
         }
         // So do those of another account of the same server.
-        ok(m.txn(e, COPY, &seen(Some("a1"), 1, true)));
-        ok(m.txn(e, COPY, &seen(None, 2, true)));
-        refused(m.txn(e, COPY, &seen(Some("a2"), 2, true)), CONFLICT);
+        let run = Row::read(m, e).run();
+        ok(m.txn(e, COPY, &seen(run, Some("a1"), 1, true)));
+        ok(m.txn(e, COPY, &seen(run, None, 2, true)));
+        refused(m.txn(e, COPY, &seen(run, Some("a2"), 2, true)), CONFLICT);
         ok(m.txn(e, OWNER, &open("there.test", false, false)));
-        refused(m.txn(e, COPY, &seen(Some("a2"), 0, true)), CONFLICT);
+        let run = run + 1;
+        refused(m.txn(e, COPY, &seen(run, Some("a2"), 0, true)), CONFLICT);
+        ok(m.txn(e, COPY, &seen(run, Some("a1"), 0, true)));
         let row = m.query(e, COPY, "copies", &[a(id(0))]).remove(0);
         assert_eq!(row[3], V::S("a1".into()));
     });
@@ -401,9 +525,8 @@ fn a_copy_that_stands_still_shows_since_when() {
         ok(m.txn(e, OWNER, &open("there.test", false, false)));
         let mut at = |here: u64| {
             clock.advance_ms(1_000);
-            ok(m.txn(e, COPY, &seen(None, here, true)));
-            let row = m.query(e, OWNER, "copies", &[a(id(0))]).remove(0);
-            (row[10].t(), row[11].t())
+            ok(m.txn(e, COPY, &seen(1, None, here, true)));
+            Row::read(m, e).times()
         };
         let (first, moved) = at(1);
         assert_eq!(first, moved);

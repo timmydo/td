@@ -53,7 +53,7 @@ fn the_schema_is_the_one_of_the_stores_that_exist() {
     let digest: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
     assert_eq!(
         digest,
-        "29dd9dbb4cbb50455a63286d3ed5e7905d74c603d7832615af86df9eff82bbdc"
+        "06e6751c49128270d3e7e3610e5da0b94488571abfc89d45d6a13c3bf9eb9b88"
     );
 }
 
@@ -90,7 +90,7 @@ fn keys_and_rows_are_within_limits() {
     let want = [
         ("thread_anchors".to_string(), 1037),
         ("thread_anchors.anchors_email".to_string(), 1037),
-        ("copied.copied_object".to_string(), 289),
+        ("keywords".to_string(), 288),
     ];
     assert_eq!(top, want, "the widest keys, margin {}", KEY_MAX - 1037);
     let mut rows: Vec<(String, u32)> = s

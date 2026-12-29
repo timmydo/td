@@ -218,11 +218,11 @@ with active devices, with no limit across pages.
 
 | Name | Value | Meaning, where | Cat | At it | What clears it | Test |
 | --- | --- | --- | --- | --- | --- | --- |
-| `copy_open`, `copy_seen` | 16 / 255 / 255 / 16; 16 / 255 / 32 / 16 | the address, the login and the other server's id of the account, 255 bytes each | 1 | an argument past its width is refused before sending | n/a | none |
+| `copy_open`, `copy_seen`, `copy_close`, `copy_report_put`, `copy_report` | 16 / 255 / 255 / 16; 16 / 255 / 32 / 16; 16 / 16; 16 / 16; 16 | the address, the login and the other server's id of the account, 255 bytes each | 1 | an argument past its width is refused before sending | n/a | none |
 | `copies` | 16 / 64 | a page of 64 accounts' copies | 1 | the next page | n/a | none |
 | `copy_begin` | 16 / 16 / 18,446,744,073,709,550,590 | sequence headroom as publish_begin | 2 | Capacity at sequence exhaustion: the copy ends | nothing | none |
 | `copied_rows`, `copied_page`, `copied_objects` | 16 / 255 / 256 / 256; 16 / 255 / 256; 16 / 16 / 256 / 256 | ids of the other server, 255 bytes (JMAP's own limit for an id), and 256 a call or page | 1 | the next call or page | n/a | none |
-| `copied_put`, `copied_drop` | 16 / 255 / 16 / 32; 16 / 255 / 256 | the same | 1 | a further call | n/a | none |
+| `copied_put`, `copied_drop` | 16 / 255 / 16 / 32 / 32; 16 / 255 / 256 | the same | 1 | a further call | n/a | none |
 | `copy_mailbox` | 16 / 16 / 1,024 / 16 / 64 / 2 | a folder's name (JMAP's `maxSizeMailboxName`) and role | 1 | the copy reports the folder | n/a | none |
 | `copy_email` | 16 / 16 / 16 / 16 / 32 / 1,004 / 3 / 2 / 3 / 2 / 2 | a Message-ID, as `thread_anchor`'s | 1 | td-mta names none | n/a | `copy::the_largest_message_is_copied` (256 folders, 1,024 flags) |
 
@@ -416,7 +416,7 @@ time. Everything else here that goes by age goes by the store's own clock.
 | config_versions, config_selection | none: a text of at most 192 KiB | an operator's change | nothing | - |
 | acme_profiles | 16 sets of the certificate's names | `accept-terms` for a new one | the same command first forgets all but the one the services show | - |
 | application_logs, application_log_state | a ring of 65,536, and 600 a minute | an event | the oldest is written over; 30 days | events past 600 a minute are counted, not kept |
-| copies | one row an account | `account-copy` | nothing | - |
+| copies | one row an account, with one report | `account-copy` | nothing | - |
 | copied | none: a row for each folder, thread and message there | the copy | the copy, with what the other server deleted | the store grows by the row and its index, about 400 bytes a message |
 | store_identity, runtime_barrier, services | one row, one row, one a service | setting up | - | - |
 
