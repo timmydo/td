@@ -8,6 +8,7 @@ pub(super) struct ElementTask {
     node: NodeId,
     pub kind: Kind,
     pub inline: bool,
+    pub access: Option<ScriptAccess>,
 }
 
 pub(super) struct Pending {
@@ -21,12 +22,18 @@ impl Graph {
         &mut self,
         node: NodeId,
         kind: Kind,
+        access: Option<ScriptAccess>,
         inline: bool,
         input: BudgetString,
         integrity: Option<BudgetString>,
     ) -> Result<(), Termination> {
         self.pending.try_push(Pending {
-            element: ElementTask { node, kind, inline },
+            element: ElementTask {
+                node,
+                kind,
+                inline,
+                access,
+            },
             input,
             integrity,
         })?;

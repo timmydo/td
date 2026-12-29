@@ -5,7 +5,7 @@ use super::{
     SLICE,
 };
 mod elements;
-use crate::script::{Digests, Kind, LeftOut, Loss, ModuleSource, Step};
+use crate::script::{Digests, Kind, LeftOut, Loss, ModuleSource, ScriptAccess, ScriptRules, Step};
 use elements::{ElementTask, Pending};
 use td_alloc::BudgetShared;
 use td_js::{Ast, ModuleLoader, ParseErrorKind, ParseOptions, Scratch};
@@ -25,6 +25,7 @@ pub(crate) struct Graph {
     pub(super) external: bool,
     pub(super) dependencies: bool,
     pub(super) upgrades: bool,
+    pub(super) script_rules: Option<BudgetShared<ScriptRules>>,
     shared: bool,
     enabled: bool,
     attempts: Option<usize>,
@@ -125,6 +126,7 @@ impl Graph {
             external,
             dependencies: true,
             upgrades: false,
+            script_rules: None,
             shared: false,
             enabled: false,
             attempts: None,
@@ -594,6 +596,11 @@ impl ImportRequest {
     /// Before gathering, a rejected reference needs no host resource.
     pub fn is_rejected(&self) -> bool {
         self.reference.is_none() && self.target.is_none() && self.classic.is_none()
+    }
+
+    /// Browser's per-hop checks for an async external classic.
+    pub fn classic_rules(&self) -> Option<(&BudgetShared<ScriptRules>, ScriptAccess)> {
+        Some((self.graph.script_rules.as_ref()?, self.element?.access?))
     }
 
     /// Whether an `http` source is asked for over `https`.

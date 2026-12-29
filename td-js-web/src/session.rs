@@ -2,7 +2,10 @@
 //! first task so DOM changes cannot add code to this queue.
 use super::{
     dom,
-    script::{classify, trim, InlineHash, Kind, LeftOut, Policy, Resources, Script, Step},
+    script::{
+        classify, trim, InlineHash, Kind, LeftOut, Policy, Resources, Script, ScriptAccess,
+        ScriptRules, Step,
+    },
     workers, Control, KeyEvent, Page, PageHost, Task, WorkerScript,
 };
 use td_alloc::{Budget, BudgetShared, BudgetString, BudgetVec};
@@ -23,14 +26,14 @@ enum Admission<'a> {
     Inline,
     Static,
     Async,
-    Enforced(Option<&'a Policy>, Digest),
+    Enforced(Option<&'a Policy>, Digest, bool),
 }
 
 enum Source {
     Ready(BudgetString, Option<usize>),
     Module(NodeId, usize),
     RemoteModule(NodeId),
-    Missing(NodeId),
+    Missing(NodeId, Option<ScriptAccess>),
 }
 
 /// Where a page's script references lead, to say whose they are.
@@ -284,20 +287,29 @@ impl Prepared {
     }
 
     /// Also offer classics with untrusted integrity metadata. Verify it
-    /// over the original bytes. For a foreign absolute HTTPS URL require
-    /// anonymous CORS, send no cookies and refuse redirects.
+    /// over the original bytes. Outside the site trial, a foreign
+    /// absolute HTTPS URL needs anonymous CORS and no redirects.
+    /// In the trial use the access from pending_classics on each hop.
     pub fn next_with_integrity(&mut self) -> Option<(NodeId, &str, Option<&str>)> {
         self.next_classic(true)
     }
 
+    /// Original script policies kept for per-hop checks in the site trial.
+    pub fn script_rules(&self) -> Option<&BudgetShared<ScriptRules>> {
+        self.graph.as_ref()?.script_rules.as_ref()
+    }
+
     /// Preview the remaining requests in next_with_integrity order. This
     /// neither advances the queue nor authorizes supplying another node.
-    pub fn pending_classics(&self) -> impl Iterator<Item = (NodeId, &str, Option<&str>)> {
+    pub fn pending_classics(
+        &self,
+    ) -> impl Iterator<Item = (NodeId, &str, Option<&str>, Option<ScriptAccess>)> {
         self.sources.iter().skip(self.cursor).filter_map(|source| {
-            let Source::Missing(node) = source else {
+            let Source::Missing(node, access) = source else {
                 return None;
             };
-            Self::reference(&self.doc, *node)
+            let (id, src, pin) = Self::reference(&self.doc, *node)?;
+            Some((id, src, pin, *access))
         })
     }
 
@@ -310,7 +322,7 @@ impl Prepared {
         self.requested = None;
         while let Some(source) = self.sources.get(self.cursor) {
             self.cursor += 1;
-            if let Source::Missing(node) = source {
+            if let Source::Missing(node, _) = source {
                 let (_, src, integrity) = Self::reference(&self.doc, *node)?;
                 if !pinned && integrity.is_some() {
                     continue;
@@ -343,7 +355,7 @@ impl Prepared {
         let Some(slot) = self.requested.and_then(|i| self.sources.get_mut(i)) else {
             return false;
         };
-        if !matches!(slot, Source::Missing(id) if *id==node) {
+        if !matches!(slot, Source::Missing(id, _) if *id == node) {
             return false;
         }
         let Ok(body) = BudgetString::copy(self.doc.budget(), body) else {
@@ -686,7 +698,29 @@ impl Session {
             host,
             external,
             Some(document_url),
-            Admission::Enforced(policy, hash),
+            Admission::Enforced(policy, hash, false),
+        )
+    }
+
+    /// As prepare_with_policy, for a site where the person opted in
+    /// to cross-origin classic scripts. Use the per-element access with
+    /// script_rules on every hop. No other entry point widens access.
+    pub fn prepare_cross_site(
+        markup: &str,
+        script: &Budget,
+        host: &mut dyn PageHost,
+        external: bool,
+        document_url: &str,
+        policy: Option<&Policy>,
+        hash: Digest,
+    ) -> Result<Option<Prepared>, Termination> {
+        Self::collect(
+            markup,
+            script,
+            host,
+            external,
+            Some(document_url),
+            Admission::Enforced(policy, hash, true),
         )
     }
 
@@ -726,7 +760,7 @@ impl Session {
             Ok(None)
         };
         let (header, digest) = match admission {
-            Admission::Enforced(policy, digest) => (policy, Some(digest)),
+            Admission::Enforced(policy, digest, _) => (policy, Some(digest)),
             _ => (None, None),
         };
         if header.is_some_and(|p| !p.valid()) {
@@ -774,6 +808,16 @@ impl Session {
         } else {
             None
         };
+        let script_rules = page
+            .as_ref()
+            .filter(|page| {
+                page.https && external && matches!(admission, Admission::Enforced(_, _, true))
+            })
+            .map(|page| {
+                let checks = ScriptRules::new(script, page, &policies)?;
+                Ok::<_, Termination>(BudgetShared::new(script, checks)?)
+            })
+            .transpose()?;
         let hashes = policies
             .iter()
             .flatten()
@@ -796,6 +840,10 @@ impl Session {
             }
             let source = candidate.src.and_then(|src| origins.source(src));
             let away = origins.away(source.as_ref());
+            let access = script_rules
+                .as_ref()
+                .filter(|_| candidate.kind == Kind::Classic && candidate.src.is_some())
+                .map(|_| ScriptAccess::for_element(&policies, e, candidate.mode));
             let why = if candidate.src.is_some() && !external {
                 Some(away.unwrap_or(LeftOut::Insecure))
             } else if source.is_none() && e.attribute("integrity").is_some() {
@@ -805,6 +853,15 @@ impl Session {
                     && (url.is_none() || !external_modules && candidate.src.is_some())
             {
                 Some(away.unwrap_or(LeftOut::Form))
+            } else if let (Some(checks), Some(access), Some(at)) = (&script_rules, access, &source)
+            {
+                if e.attribute("charset").is_some() {
+                    Some(LeftOut::Form)
+                } else if !at.https {
+                    Some(LeftOut::Insecure)
+                } else {
+                    (!checks.admits(access, at)).then_some(LeftOut::Policy)
+                }
             } else {
                 candidate.src.and_then(|src| {
                     refused(e, (&candidate, src), &policies, away, rules.as_deref())
@@ -828,6 +885,7 @@ impl Session {
                     graph.as_mut().ok_or(Fault::Corrupt)?.enqueue(
                         id,
                         candidate.kind,
+                        access,
                         false,
                         BudgetString::copy(script, src)?,
                         e.attribute("integrity")
@@ -837,7 +895,7 @@ impl Session {
                     continue;
                 }
                 sources.try_push(match candidate.kind {
-                    Kind::Classic => Source::Missing(id),
+                    Kind::Classic => Source::Missing(id, access),
                     Kind::Module => Source::RemoteModule(id),
                 })?;
                 has_external = true;
@@ -859,6 +917,7 @@ impl Session {
                     graph.as_mut().ok_or(Fault::Corrupt)?.enqueue(
                         id,
                         Kind::Module,
+                        None,
                         true,
                         body,
                         None,
@@ -887,6 +946,7 @@ impl Session {
             }
         }
         if let Some(graph) = &mut graph {
+            graph.script_rules = script_rules;
             graph.dependencies = policies.iter().flatten().all(|p| p.external(None));
             graph.upgrades = rules.as_ref().is_some_and(|r| r.upgrades());
         }
@@ -982,7 +1042,7 @@ impl Session {
         // elements, including any detached by an earlier script.
         let last_error = sources
             .iter()
-            .rposition(|s| matches!(s, Source::Missing(_) | Source::RemoteModule(_)));
+            .rposition(|s| matches!(s, Source::Missing(..) | Source::RemoteModule(_)));
         for (i, src) in sources.into_iter().enumerate() {
             session.page.defer_collection = last_error.is_some_and(|last| i < last);
             match src {
@@ -1002,7 +1062,7 @@ impl Session {
                             .step(host, Task::Graph(loader, Some(id), false), SLICE)?;
                     session.element(host, out)?;
                 }
-                Source::Missing(node) | Source::RemoteModule(node) => {
+                Source::Missing(node, _) | Source::RemoteModule(node) => {
                     let out = session
                         .page
                         .step(host, Task::Dispatch("error", node), SLICE)?;

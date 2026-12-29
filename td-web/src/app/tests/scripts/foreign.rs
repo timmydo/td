@@ -1,4 +1,4 @@
-//! Pictures, style sheets and fonts of other sites on a page with script.
+//! Scripted pages loading resources from other sites.
 use super::*;
 use td_primitives::sha::{Digest, Sha384};
 
@@ -332,4 +332,326 @@ fn a_script_has_no_way_to_the_bytes_or_the_text() {
     let mut app = shown(app_over(table.clone()));
     wait(&mut app, |app| page_text(app).contains("refused"));
     assert!(hidden(&app));
+}
+
+const SCRIPT: &str = "https://cdn.other.test/a.js";
+const JS: (&str, &str) = ("content-type", "text/javascript");
+const RUN: &str = "document.querySelector('p').textContent+='!'";
+const TAG: &str = "<p>ok</p><script src='https://cdn.other.test/a.js'></script>";
+
+fn trial_load(app: &mut App, url: &str) {
+    app.script = true;
+    app.open(url);
+    settle(app);
+    relaid(app);
+}
+
+fn trial_toggle(app: &mut App, enabled: bool) {
+    key(app, "C-i");
+    let frame = framed_text(app);
+    let label = if enabled {
+        "Block scripts from other sites here"
+    } else {
+        "Allow scripts from other sites here"
+    };
+    assert!(frame.contains(label), "{frame}");
+    key(app, "Down");
+    key(app, "Return");
+    settle(app);
+    relaid(app);
+}
+
+#[test]
+fn trial_classics_require_the_final_site_and_a_separate_private_choice() {
+    let other = "https://other.test/page";
+    let table = Arc::new(
+        Table::default()
+            .page(HERE, "text/html", TAG)
+            .page(other, "text/html", TAG)
+            .redirect("https://start.org/", HERE)
+            .page(SCRIPT, JS.1, RUN),
+    );
+    let mut app = app_over(table.clone());
+    trial_load(&mut app, "https://start.org/");
+    assert_eq!(table.urls(), ["https://start.org/", HERE]);
+    trial_toggle(&mut app, false);
+    assert_eq!(page_text(&app).trim(), "ok!");
+    trial_load(&mut app, other);
+    assert_eq!(page_text(&app).trim(), "ok");
+    key(&mut app, "C-S-p");
+    trial_load(&mut app, HERE);
+    assert_eq!(page_text(&app).trim(), "ok");
+    assert_eq!(asked_of(&table, SCRIPT), 1);
+    trial_toggle(&mut app, false);
+    assert_eq!(page_text(&app).trim(), "ok!");
+    trial_toggle(&mut app, true);
+    assert_eq!(page_text(&app).trim(), "ok");
+    key(&mut app, "C-S-p");
+    trial_load(&mut app, HERE);
+    assert_eq!(page_text(&app).trim(), "ok!");
+    trial_toggle(&mut app, true);
+    assert_eq!(page_text(&app).trim(), "ok");
+    assert_eq!(asked_of(&table, SCRIPT), 3);
+}
+
+#[test]
+fn trial_classics_plain_async_and_crossorigin_use_separate_checks() {
+    let markup = format!(
+        "<p>ok</p><script src='{SCRIPT}'></script><script async src='{SCRIPT}'></script>
+        <script crossorigin src='https://cdn.other.test/cors.js'></script>
+        <script crossorigin=use-credentials src='https://cdn.other.test/credentials'></script>
+        <script src='https://cdn.other.test/badpin' integrity='bad'></script>"
+    );
+    let table = Arc::new(
+        Table::default()
+            .page(HERE, "text/html", &markup)
+            .reply(SCRIPT, 200, &[JS, COOKIE], RUN.as_bytes())
+            .reply(
+                "https://cdn.other.test/cors.js",
+                200,
+                &[JS, GRANT, COOKIE],
+                RUN.as_bytes(),
+            ),
+    );
+    let mut app = app_over(table.clone());
+    trial_load(&mut app, HERE);
+    assert_eq!(table.urls(), [HERE]);
+    trial_toggle(&mut app, false);
+    await_text(&mut app, "ok!!!");
+    assert_eq!(asked_of(&table, SCRIPT), 2);
+    assert_eq!(table.urls().len(), 5);
+    assert_eq!(*table.origins.lock().unwrap(), ["https://example.org"]);
+    assert!(table
+        .reach()
+        .iter()
+        .filter(|(url, _)| url != HERE)
+        .all(|(_, public)| *public));
+    assert!(table.sent().iter().all(|(_, cookie)| cookie.is_empty()));
+    let mut out = app.cookies.header_buffer().unwrap();
+    app.cookies.header(
+        &Url::parse(SCRIPT).unwrap(),
+        crate::cookies::Context::SameSite,
+        &mut out,
+    );
+    assert_eq!(out.as_str(), "");
+}
+
+#[test]
+fn trial_classic_requires_javascript_and_a_public_allowed_redirect_chain() {
+    let hop = "https://hop.test/path";
+    let home = "https://example.org/end.js";
+    for (policy, second, headers, seen, runs) in [
+        ("script-src 'self'", hop, vec![JS], 0, false),
+        ("script-src https://cdn.other.test", hop, vec![JS], 1, false),
+        ("script-src *", "https://ads.test/path", vec![JS], 1, false),
+        ("script-src *", "http://hop.test/path", vec![JS], 1, false),
+        ("script-src *", hop, vec![HTML[0]], 2, false),
+        (
+            "script-src *",
+            hop,
+            vec![JS, ("cross-origin-resource-policy", "same-origin")],
+            2,
+            false,
+        ),
+        ("script-src *", hop, vec![JS], 2, true),
+        ("script-src *", home, vec![JS, COOKIE], 2, true),
+    ] {
+        let table = Arc::new(
+            Table::default()
+                .reply(
+                    HERE,
+                    200,
+                    &[HTML[0], (CSP, policy), ("set-cookie", "mine=1; Secure")],
+                    TAG.as_bytes(),
+                )
+                .reply(SCRIPT, 302, &[("location", second), COOKIE], b"")
+                .reply(second, 200, &headers, RUN.as_bytes()),
+        );
+        let mut app = blocking_app(&table, "||ads.test^$script\n");
+        trial_load(&mut app, HERE);
+        assert_eq!(table.urls(), [HERE]);
+        trial_toggle(&mut app, false);
+        assert_eq!(table.urls().len(), 2 + seen, "{policy} {second}");
+        assert_eq!(
+            page_text(&app).trim(),
+            if runs { "ok!" } else { "ok" },
+            "{policy} {second}"
+        );
+        assert!(table
+            .sent()
+            .iter()
+            .filter(|(url, _)| url != HERE)
+            .all(|(_, cookie)| cookie.is_empty()));
+        assert!(table.origins.lock().unwrap().is_empty());
+        assert!(table
+            .reach()
+            .iter()
+            .filter(|(url, _)| url != HERE)
+            .all(|(_, public)| *public));
+        let mut out = app.cookies.header_buffer().unwrap();
+        app.cookies.header(
+            &Url::parse(home).unwrap(),
+            crate::cookies::Context::SameSite,
+            &mut out,
+        );
+        assert_eq!(out.as_str(), "mine=1");
+    }
+}
+
+#[test]
+fn trial_classic_limits_are_per_response_and_chain() {
+    for (redirects, size, expected) in [
+        (5, 4 << 20, "ok!"),
+        (6, 128, "ok"),
+        (5, (4 << 20) + 1, "ok"),
+    ] {
+        let mut table = Table::default().page(HERE, "text/html", TAG);
+        let mut at = SCRIPT.to_string();
+        for hop in 0..redirects {
+            let next = format!("https://other.test/{hop}");
+            table = table.redirect(&at, &next);
+            at = next;
+        }
+        let body = format!("{RUN}{}", " ".repeat(size - RUN.len()));
+        let table = Arc::new(table.page(&at, JS.1, &body));
+        let mut app = app_over(table.clone());
+        trial_load(&mut app, HERE);
+        trial_toggle(&mut app, false);
+        assert_eq!(page_text(&app).trim(), expected);
+        assert_eq!(table.urls().len(), 8);
+    }
+}
+
+#[test]
+fn trial_classic_integrity_and_each_policy_are_independent() {
+    let pin = |s: &str| {
+        let mut out = [0; 64];
+        td_encoding::base64_into(&Sha384::digest(s.as_bytes()), &mut out).unwrap();
+        format!("sha384-{}", std::str::from_utf8(&out).unwrap())
+    };
+    let hop = "https://hop.test/path";
+    let grant_null = ("access-control-allow-origin", "null");
+    for (source, policy, nonce, granted, visits, result) in [
+        (RUN, "script-src *", "", true, 2, "ok!"),
+        ("0", "script-src *", "", true, 2, "ok"),
+        (RUN, "script-src *", "", false, 2, "ok"),
+        (
+            RUN,
+            "script-src 'nonce-X' 'strict-dynamic'",
+            "nonce=X",
+            true,
+            2,
+            "ok!",
+        ),
+        (
+            RUN,
+            "script-src 'nonce-X' 'strict-dynamic'",
+            "nonce=Y",
+            true,
+            0,
+            "ok",
+        ),
+        (RUN, "script-src https://cdn.other.test", "", true, 1, "ok"),
+    ] {
+        let html = format!(
+            "<meta http-equiv=content-security-policy content=\"{policy}\">
+            <p>ok</p><script async {nonce} src='{SCRIPT}' crossorigin integrity='{}'></script>",
+            pin(source)
+        );
+        let table = Arc::new(
+            Table::default()
+                .reply(
+                    HERE,
+                    200,
+                    &[HTML[0], (CSP, "script-src https:")],
+                    html.as_bytes(),
+                )
+                .reply(SCRIPT, 302, &[("location", hop), GRANT], b"")
+                .reply(
+                    hop,
+                    200,
+                    &[JS, if granted { grant_null } else { GRANT }],
+                    RUN.as_bytes(),
+                ),
+        );
+        let mut app = app_over(table.clone());
+        trial_load(&mut app, HERE);
+        trial_toggle(&mut app, false);
+        wait(&mut app, |a| {
+            a.current.task.is_none()
+                && a.current
+                    .doc
+                    .script
+                    .as_ref()
+                    .is_none_or(|s| s.request.is_none())
+        });
+        assert_eq!(page_text(&app).trim(), result, "{policy} {nonce}");
+        assert_eq!(table.urls().len(), 2 + visits, "{policy} {nonce}");
+    }
+}
+
+#[test]
+fn trial_classic_away_from_home_cannot_keep_or_send_its_cookies_on_return() {
+    let first = "https://example.org/first";
+    let home = "https://example.org/back";
+    let markup = "<p>ok</p><script src=/first></script>";
+    let table = Arc::new(
+        Table::default()
+            .reply(
+                HERE,
+                200,
+                &[HTML[0], ("set-cookie", "mine=1; Secure")],
+                markup.as_bytes(),
+            )
+            .redirect(first, SCRIPT)
+            .reply(SCRIPT, 302, &[("location", home), COOKIE], b"")
+            .reply(home, 200, &[JS, COOKIE], RUN.as_bytes()),
+    );
+    let mut app = app_over(table.clone());
+    trial_load(&mut app, HERE);
+    assert_eq!(table.urls(), [HERE, first]);
+    trial_toggle(&mut app, false);
+    assert_eq!(table.urls(), [HERE, first, HERE, first, SCRIPT, home]);
+    assert_eq!(page_text(&app).trim(), "ok!");
+    assert!(table
+        .sent()
+        .iter()
+        .filter(|(url, _)| url == home || url == SCRIPT)
+        .all(|(_, cookie)| cookie.is_empty()));
+    let mut out = app.cookies.header_buffer().unwrap();
+    app.cookies.header(
+        &Url::parse(home).unwrap(),
+        crate::cookies::Context::SameSite,
+        &mut out,
+    );
+    assert_eq!(out.as_str(), "mine=1");
+}
+
+#[test]
+fn trial_classic_nonce_cannot_skip_an_unmatched_policy_or_a_policy_limit() {
+    let field = "script-src 'nonce-A' 'strict-dynamic'";
+    for (last, headers, visits) in [(field, 32, 1), ("script-src 'self'", 32, 0), (field, 33, 0)] {
+        let mut rules = vec![HTML[0]];
+        rules.extend(std::iter::repeat_n((CSP, field), headers));
+        let mut markup = format!("<meta http-equiv={CSP} content=\"{field}\">").repeat(31);
+        markup.push_str(&format!(
+            "<meta http-equiv={CSP} content=\"{last}\"><p>ok</p>
+            <script nonce=A src='{SCRIPT}'></script>"
+        ));
+        let table = Arc::new(
+            Table::default()
+                .reply(HERE, 200, &rules, markup.as_bytes())
+                .page(SCRIPT, JS.1, RUN),
+        );
+        let mut app = app_over(table.clone());
+        app.storage.isolate(app.renderer.budget());
+        trial_load(&mut app, HERE);
+        assert_eq!(table.urls(), [HERE]);
+        trial_toggle(&mut app, false);
+        assert_eq!(asked_of(&table, SCRIPT), visits, "{headers} {last}");
+        assert_eq!(
+            page_text(&app).trim(),
+            if visits == 1 { "ok!" } else { "ok" }
+        );
+    }
 }

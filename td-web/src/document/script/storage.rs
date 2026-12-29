@@ -35,6 +35,7 @@ pub struct Grant {
     pub(crate) history: bool,
     pub(crate) fragment: Option<td_alloc::BudgetString>,
     pub(crate) policy: Option<td_js_web::script::Policy>,
+    pub(crate) other_scripts: bool,
     /// The page's, for its `scripts`.
     pub(crate) tally: Option<crate::blocking::Tally>,
     /// Those of the session this one is for.
@@ -119,6 +120,7 @@ impl Window {
             history: false,
             fragment: None,
             policy: None,
+            other_scripts: false,
             tally: None,
             scripts: None,
             cookies: cookies.try_clone().ok()?,
@@ -314,6 +316,7 @@ impl Grant {
                 .transpose()
                 .ok()?,
             policy: None,
+            other_scripts: self.other_scripts,
             tally: None,
             scripts: match &self.tally {
                 Some(tally) => Some(crate::blocking::Scripts(tally.try_clone().ok()?)),

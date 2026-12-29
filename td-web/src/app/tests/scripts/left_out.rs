@@ -183,7 +183,14 @@ fn a_file_of_the_pages_own_host_without_https_is_no_other_site() {
         text.contains("5 separate files, page or file not over https"),
         "{text}"
     );
-    assert!(!text.contains("other sites"), "{text}");
+    assert!(
+        !text
+            .split_once("Scripts not run:")
+            .unwrap()
+            .1
+            .contains("other sites"),
+        "{text}"
+    );
 }
 
 #[test]
@@ -195,7 +202,14 @@ fn a_redirect_that_leads_nowhere_did_not_load() {
         let mut app = load(table.page(HERE, "text/html", html));
         let text = panel(&mut app);
         assert!(text.contains("1 did not load"), "{to}: {text}");
-        assert!(!text.contains("other sites"), "{to}: {text}");
+        assert!(
+            !text
+                .split_once("Scripts not run:")
+                .unwrap()
+                .1
+                .contains("other sites"),
+            "{to}: {text}"
+        );
     }
 }
 

@@ -46,6 +46,7 @@ enum Command {
     ClearDownloads,
     Site,
     Scripts,
+    OtherScripts,
     Blocking,
     AskClear(Clear),
     ClearSite,
@@ -485,6 +486,7 @@ impl App {
                 {
                     match action {
                         Command::Scripts => self.toggle_site_scripts(),
+                        Command::OtherScripts => self.toggle_other_scripts(),
                         Command::Blocking => self.toggle_blocking(),
                         Command::AskClear(kind) => self.open_site(Some(kind)),
                         Command::ClearSite => match confirm {
@@ -550,6 +552,7 @@ impl App {
             Command::Export => self.export_bookmarks(),
             Command::Dismiss
             | Command::Scripts
+            | Command::OtherScripts
             | Command::Blocking
             | Command::AskClear(_)
             | Command::ClearSite => {}

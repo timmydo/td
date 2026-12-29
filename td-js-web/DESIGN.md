@@ -255,7 +255,8 @@ resource event and pending promise jobs, also on failure.
 `Session::prepare_with_policy` extends the async entry point. The
 browser passes all enforcing response fields to `script::Policy` and
 confines script requests and redirects to the document's HTTPS origin,
-apart from anonymous pinned classic script requests below.
+apart from the anonymous pinned classics below. A separate entry
+point enables the site's opt-in trial.
 The binding intersects the fields and every HTML meta policy in the
 parsed document before releasing any script reference. Other entry
 points still decline any meta policy. The host never supplies
@@ -277,7 +278,7 @@ also disables URL matches. The binding grants no transitive trust.
 An element nonce cannot by itself admit any dependency. The document
 blanks nonce values before scripts or snapshots can see them.
 
-Only this policy-aware entry point admits an external script with
+Only the two policy-aware entry points admit an external script with
 an `integrity` attribute. An inline element with one is unsupported.
 Same-origin classics and modules still need the policy checks above.
 Async entries capture the attribute with the source at parse time.
@@ -292,7 +293,8 @@ enters no map and supplies no imports. The page budget covers the
 digests and retained metadata too.
 
 `Prepared::next_with_integrity` offers the untrusted metadata with
-each non-async classic reference. A foreign source also needs explicit
+each non-async classic reference. Outside the trial a foreign source
+also needs explicit
 empty or anonymous `crossorigin`, no charset and a canonical absolute
 HTTPS URL. Each enforcing policy with an effective script list must
 allow that foreign URL by wildcard, HTTPS scheme, complete canonical
@@ -308,6 +310,20 @@ the references and integrity metadata in `next_with_integrity` order
 so a host can overlap downloads. The same checks apply to each request.
 Previewing leaves the cursor and permission to supply unchanged. Only
 the most recently requested node can receive its checked source.
+
+For an HTTPS document with site permission the browser instead calls
+`Session::prepare_cross_site`.
+Each external classic in the markup, including async, gets a
+snapshot of its CORS mode and which policies its nonce satisfied
+before the nonce is hidden. The two sets of at most 32 policies fit
+one 64-bit mask. ScriptRules keeps the URL part of each rule on the
+page budget. Each policy not satisfied by the nonce must admit the
+origin via self, wildcard, HTTPS scheme or a canonical HTTPS origin.
+Strict-dynamic disables URL grants. The browser rechecks all policies
+on each redirect, including redirects back to the document's origin.
+The browser still enforces integrity, CORS, public reach, blocking,
+redirect limits and response checks (td-web/DESIGN.md, "Page scripts").
+Module imports inherit no classic's permission.
 
 A denied element stays out of both queues. If connect-src or its
 default disallows the origin, no Fetch binding is installed. String

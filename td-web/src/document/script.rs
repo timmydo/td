@@ -289,7 +289,12 @@ pub(super) fn prepare(
     let mut host = Clock::new(Instant::now(), stopped, &grant.activity);
     host.tally = session.told();
     let document = crate::blocking::page_text(url, &budget).ok()?;
-    let mut prepared = Session::prepare_with_policy(
+    let prepare = if grant.other_scripts && url.https {
+        Session::prepare_cross_site
+    } else {
+        Session::prepare_with_policy
+    };
+    let mut prepared = prepare(
         markup,
         &budget,
         &mut host,

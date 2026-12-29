@@ -47,6 +47,16 @@ impl App {
         let mut controls = [
             row(scripts, "Ctrl+Shift+J", self.script, Command::Scripts),
             row(
+                if self.script_sites.allows_others(url) {
+                    "Block scripts from other sites here"
+                } else {
+                    "Allow scripts from other sites here"
+                },
+                "",
+                self.script && url.https && !self.script_sites.is_off(url),
+                Command::OtherScripts,
+            ),
+            row(
                 blocking,
                 "Ctrl+Shift+B",
                 !self.blocking.unavailable(),

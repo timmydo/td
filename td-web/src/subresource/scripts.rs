@@ -7,7 +7,10 @@ use std::time::{Duration, Instant};
 use td_alloc::{BudgetShared, BudgetString};
 use td_charset::Encoding;
 use td_js_web::{
-    script::{check_strict_response, resolve, Digests, LeftOut, Loss, ModuleSource},
+    script::{
+        check_strict_response, resolve, Digests, LeftOut, Loss, Mode, ModuleSource, ScriptAccess,
+        ScriptRules,
+    },
     ImportRequest, Prepared,
 };
 
@@ -84,6 +87,8 @@ struct Loader<'a> {
     stopped: &'a AtomicBool,
     tally: &'a Tally,
     upgrades: bool,
+    rules: Option<&'a ScriptRules>,
+    async_classic: Option<ScriptAccess>,
 }
 
 /// Why a script is not had, and the address refused, if that is why.
@@ -92,6 +97,7 @@ type Refused = (Loss, Option<Url>);
 struct Classic {
     node: td_html::document::NodeId,
     request: Option<(Url, Instant)>,
+    access: Option<ScriptAccess>,
     answer: Result<fetch::Loaded, Refused>,
     // Keep the response charged until it has been copied or dropped.
     _slot: Option<super::Slot>,
@@ -100,21 +106,25 @@ struct Classic {
 impl Classic {
     fn run(&mut self, loader: &Loader<'_>) {
         if let Some((url, deadline)) = self.request.take() {
-            self.answer = loader.download(url, deadline);
+            self.answer = loader.download(url, deadline, self.access);
         }
     }
 }
 
 impl Loader<'_> {
-    fn classic(&self, reference: &str, pin: Option<&str>) -> Result<Url, Refused> {
+    fn classic(
+        &self,
+        reference: &str,
+        pin: Option<&str>,
+        access: Option<ScriptAccess>,
+    ) -> Result<Url, Refused> {
         if pin.is_some_and(|value| !self.readable(value)) {
             return Err((Loss::Left(LeftOut::Form), None));
         }
         let url = self.asked(resolve(self.base, reference).ok_or((Loss::Failed, None))?);
         if let Err(why) = self.home(&url) {
-            // Prepared offers a foreign pin only after checking the
-            // absolute anonymous source against each enforcing policy.
-            if pin.is_none() || !url.https {
+            // Outside the trial only the anonymous CDN exception applies.
+            if (access.is_none() && pin.is_none()) || !url.https {
                 return Err((why, Some(url)));
             }
         }
@@ -126,8 +136,10 @@ impl Loader<'_> {
     fn classic_batch(&mut self, prepared: &mut Prepared) -> bool {
         let mut batch = [const { None }; super::SCRIPT_SLOTS];
         let mut occupied = false;
-        for (place, (node, reference, pin)) in batch.iter_mut().zip(prepared.pending_classics()) {
-            let (request, answer, slot) = match self.classic(reference, pin) {
+        for (place, (node, reference, pin, access)) in
+            batch.iter_mut().zip(prepared.pending_classics())
+        {
+            let (request, answer, slot) = match self.classic(reference, pin, access) {
                 Ok(url) => {
                     let deadline = Instant::now() + wait(self.page);
                     let slot = if occupied {
@@ -148,6 +160,7 @@ impl Loader<'_> {
             };
             *place = Some(Classic {
                 node,
+                access,
                 request,
                 answer,
                 _slot: slot,
@@ -232,7 +245,12 @@ impl Loader<'_> {
         }
     }
 
-    fn download(&self, url: Url, deadline: Instant) -> Result<fetch::Loaded, Refused> {
+    fn download(
+        &self,
+        url: Url,
+        deadline: Instant,
+        access: Option<ScriptAccess>,
+    ) -> Result<fetch::Loaded, Refused> {
         let foreign = url.origin() != self.page.origin();
         let expired = || self.cancelled() || Instant::now() >= deadline;
         let ask = Ask {
@@ -241,7 +259,18 @@ impl Loader<'_> {
             limit: MAX_SOURCE,
             deadline: Some(deadline),
         };
-        let policy = if foreign {
+        let admits =
+            |at: &Url, _: bool| self.rules.zip(access).is_some_and(|(r, a)| r.admits(a, at));
+        let origin = self.page.origin();
+        let policy = if let Some(access) = access {
+            match access.mode {
+                Mode::Anonymous => fetch::RequestPolicy::granted(origin, &admits),
+                Mode::NoCors if !access.integrity => fetch::RequestPolicy::passive(origin, &admits),
+                // Never issue a credentialed cross-origin request or
+                // grant a digest oracle over an opaque response.
+                _ => fetch::RequestPolicy::local(origin, false).judged(&admits),
+            }
+        } else if foreign {
             fetch::RequestPolicy::pinned_classic(self.page.origin())
         } else {
             fetch::RequestPolicy::local(self.page.origin(), false)
@@ -262,6 +291,7 @@ impl Loader<'_> {
             Err(fetch::Failure::Away(url)) => {
                 return Err((self.home(&url).err().unwrap_or(Loss::Failed), Some(url)))
             }
+            Err(fetch::Failure::Policy) => return Err((Loss::Left(LeftOut::Policy), None)),
             Err(fetch::Failure::Mixed) => return Err((Loss::Left(LeftOut::Insecure), None)),
             Err(_) if expired() => return Err((Loss::Late, None)),
             Err(_) => return Err((Loss::Failed, None)),
@@ -286,15 +316,17 @@ impl Loader<'_> {
     ) -> Result<(), Loss> {
         let at = self.asked(Url::parse(url).map_err(|_| Loss::Failed)?);
         let came = (|| {
-            if let Err(why) = self.home(&at) {
-                return Err((why, Some(at)));
+            if self.async_classic.is_none() {
+                if let Err(why) = self.home(&at) {
+                    return Err((why, Some(at)));
+                }
             }
             let deadline = self
                 .first
                 .take()
                 .unwrap_or_else(|| Instant::now() + wait(self.page));
             let _slot = self.slot(deadline)?;
-            let loaded = self.download(at, deadline)?;
+            let loaded = self.download(at, deadline, self.async_classic)?;
             let text = original(&loaded.reply, encoding).ok_or((Loss::Failed, None))?;
             if self.cancelled() {
                 return Err((Loss::Late, None));
@@ -346,10 +378,12 @@ impl ModuleSource for Loader<'_> {
             None => self.base,
         };
         let url = self.asked(resolve(base, reference).ok_or(Loss::Failed)?);
-        if let Err(why) = self.home(&url) {
-            out.clear();
-            let _ = out.try_push_str(url.origin());
-            return Err(why);
+        if self.async_classic.is_none() {
+            if let Err(why) = self.home(&url) {
+                out.clear();
+                let _ = out.try_push_str(url.origin());
+                return Err(why);
+            }
         }
         if !serialize(&url, out) {
             return Err(Loss::Memory);
@@ -426,6 +460,15 @@ pub(super) fn gather(
         site.host(),
     );
     let base = judged.as_deref().unwrap_or(page);
+    let Ok(rules) = prepared
+        .script_rules()
+        .map(BudgetShared::try_clone)
+        .transpose()
+    else {
+        prepared.out_of_memory();
+        tally.scripts().memory();
+        return;
+    };
     let upgrades = prepared.rules().is_some_and(|rules| rules.upgrades());
     let mut loader = Loader {
         screen,
@@ -437,6 +480,8 @@ pub(super) fn gather(
         base,
         encoding,
         first: None,
+        rules: rules.as_deref(),
+        async_classic: None,
         stopped,
         tally,
         upgrades,
@@ -469,6 +514,16 @@ pub(super) fn import(
     }
     let site = Site::of(page, request.budget()).ok()?;
     let upgrades = request.upgrades();
+    let (rules, async_classic) = match request.classic_rules() {
+        Some((rules, access)) => {
+            let Ok(rules) = rules.try_clone() else {
+                tally.scripts().memory();
+                return None;
+            };
+            (Some(rules), Some(access))
+        }
+        None => (None, None),
+    };
     let screen = Screen::subresource(blocking, Some(tally), Kind::Script, text, site.host());
     let judged = request.base().map(BudgetShared::try_clone);
     let judged = judged.transpose().ok()?;
@@ -483,6 +538,8 @@ pub(super) fn import(
         base,
         encoding,
         first: Some(deadline),
+        rules: rules.as_deref(),
+        async_classic,
         stopped,
         tally,
         upgrades,

@@ -24,7 +24,8 @@ portal. A site can be disabled separately with `Ctrl+Shift+J`.
 The browser admits inline classics and modules and same-origin
 HTTPS sources, including imports, async scripts and dedicated
 workers. A page may opt into pinned anonymous classics from another
-HTTPS origin (§10, "Page scripts"). It grants Web Storage, IndexedDB,
+HTTPS origin. The person may allow more classics from other sites
+for one HTTPS site (§10, "Page scripts"). The browser grants Web Storage, IndexedDB,
 public HTTPS Fetch with CORS and same-origin secure WebSockets.
 Page scripts and workers run
 in separate site processes through td-js, td's own interpreter
@@ -2682,6 +2683,14 @@ names a disabled site. The window budget holds up to 64 disabled
 sites per mode. A private window starts with separate choices
 and discards them on leaving private mode. Nothing reaches disk.
 
+The site menu (Ctrl+I) offers `Allow scripts from other sites here`
+for an HTTPS page with JavaScript enabled. The choice starts off.
+It applies to the final document's scheme and host across ports,
+independently of its base URL. The same reload and retirement rules
+apply. The window budget pays for these choices. Private mode starts
+with none and forgets them when it ends. The trial cannot override
+the site's main JavaScript switch.
+
 Only a fetched 200 reply with one explicit `text/html` type, no
 Content-Range, no encoding override and a complete decode fits this
 path. Source, reader markup and td-web's own pages stay script-free.
@@ -2764,8 +2773,8 @@ module graph for the parsed queue. It resolves script sources and
 inline static imports against the first HTML base href or the final
 document URL. An invalid base precludes external sources. An external
 module resolves its own imports against its final response URL.
-Except for the CDN case below, each hop must match the document's
-scheme, host and effective port. These requests use the subresource
+Outside the CDN exception and site trial below, each hop must match
+the document's scheme, host and effective port. These requests use the subresource
 cookie rules. Every source is checked for blocking as a script and
 sends no referrer. An external script
 with a charset attribute and any script created by the page make
@@ -2792,8 +2801,31 @@ admission"). Use the public CORS GET path with the document origin,
 no cookies sent or kept, no redirects, the same script slots, deadline,
 body and memory limits. Require the strict response checks below.
 The code runs with the document's authority. Its external referrer
-grants no import from another origin. Foreign async scripts and
-modules make no request, even with a pin.
+grants no import from another origin. This exception remains available
+with the site trial off.
+
+With the site trial on, parser-inserted classics including async
+can load from another origin. A plain script uses a public GET with
+no Origin and observes Cross-Origin-Resource-Policy as for a picture.
+An anonymous crossorigin script needs CORS as for a font. A foreign
+script with integrity must use that CORS path. Never send a credentialed
+request across origins. Other origins' modules, imports and scripts
+created by the page remain out of scope.
+
+The initial URL and up to five redirects each require HTTPS after
+any policy upgrade, public reach, a pass through script blocking and
+permission under every enforcing policy (td-js-web/DESIGN.md,
+"Policy-aware admission"). None sends a referrer. The first hop
+off the page's origin and all following hops send and keep no cookie,
+including a redirect back. Each script has the same strict type,
+integrity, time, slot and memory checks as a local source. No
+speculative requests precede these checks.
+
+Allowing a script trusts it with the page's rights. It can read
+page text, act in the person's account and send data to a public
+HTTPS server. It cannot read private form edits, passwords, marked
+card fields or selected files. Script element errors expose no
+foreign diagnostic text.
 
 On HTTPS, parser-inserted `async` external classics and `async`
 modules, including inline modules, run as later tasks. They use the
@@ -2927,10 +2959,11 @@ does learn sizes and computed styles, as in every browser; since the
 request carried no cookie, they are what the site answers anyone. No
 subresource is cached, so none tells of an earlier visit.
 
-The owner decided these on issue 1075. td-web will in the end run
-other sites' scripts by default, with a switch for each site, after a
-trial with the switch off. Pictures and sheets come first, before any
-such script runs. Passwords stay hidden from all scripts
+The trial starts off. The owner plans to enable other sites' scripts
+by default after a trial of classics, modules and scripts added by
+script, measurements that show the memory suffices and no open High
+finding on the engine or its confinement. Ask the owner before that
+change. Passwords stay hidden from all scripts
 (td-js/DESIGN.md, "Pages and frames"). [Embedded pages and openerless
 tabs](FRAMES.md) proposes how to add frames, pending a decision.
 

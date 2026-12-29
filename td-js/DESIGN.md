@@ -1612,7 +1612,8 @@ uses the usual budgeted UTF-16 buffer and string length bound.
 The classic and module queue, DOM bindings, event dispatch
 and snapshot API are built. td-js-web/DESIGN.md defines their current
 scope. td-web/DESIGN.md, "Page scripts", narrows external sources
-to same-origin HTTPS and integrity-pinned anonymous HTTPS classics.
+to same-origin HTTPS and integrity-pinned anonymous HTTPS classics
+unless the person opts a site into cross-origin classics.
 The rest of this
 section describes the target platform.
 
@@ -1883,7 +1884,10 @@ The browser uses UTC and disables string compilation. Scripted
 pages run inline classics and modules. On HTTPS the navigation thread
 also gathers same-origin external scripts, anonymous integrity-pinned
 classics from other HTTPS origins and same-origin static module
-dependencies before code runs for the initial queue. Dynamic imports and parser
+dependencies before code runs for the initial queue. With the person's
+permission for this site, it also admits unpinned cross-origin
+classics under its HTTPS, policy and response checks. These scripts
+run in the page's realm with its rights. Dynamic imports and parser
 async scripts use later worker tasks with the same page-wide limit
 and module map. Browser Fetch admits all seven methods over public
 HTTPS with CORS and per-hop preflight.

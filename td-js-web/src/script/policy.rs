@@ -32,6 +32,94 @@ struct Rule {
     digests: BudgetVec<InlineHash>,
 }
 
+/// An element's CORS setting and which policies its original nonce
+/// satisfies. The nonce itself never leaves the preparation step.
+#[derive(Clone, Copy)]
+pub struct ScriptAccess {
+    pub mode: super::Mode,
+    pub integrity: bool,
+    nonce: u64,
+}
+
+impl ScriptAccess {
+    pub(crate) fn for_element(
+        policies: &[Option<&Policy>],
+        element: &td_html::document::Element,
+        mode: super::Mode,
+    ) -> Self {
+        let value = element.script_nonce();
+        let mut nonce = 0;
+        for (i, rule) in policies
+            .iter()
+            .flatten()
+            .flat_map(|p| p.rules.iter())
+            .enumerate()
+        {
+            if rule.nonce(value) {
+                nonce |= 1u64.checked_shl(i as u32).unwrap_or(0);
+            }
+        }
+        Self {
+            mode,
+            nonce,
+            integrity: element.attribute("integrity").is_some(),
+        }
+    }
+}
+
+struct Destinations {
+    same_origin: bool,
+    any_https: bool,
+    origins: BudgetVec<BudgetString>,
+}
+
+/// The original response and meta policies for the browser to consult
+/// again on redirects. Only the URL checks outlive the parse.
+pub struct ScriptRules {
+    page: BudgetString,
+    destinations: BudgetVec<Destinations>,
+}
+
+impl ScriptRules {
+    pub(crate) fn new(
+        b: &Budget,
+        page: &td_url::Url,
+        policies: &[Option<&Policy>],
+    ) -> Result<Self, Termination> {
+        // One set of response policies and one of meta policies.
+        const _: () = assert!(MAX_POLICIES * 2 <= u64::BITS as usize);
+        let mut destinations = BudgetVec::new(b)?;
+        for rule in policies.iter().flatten().flat_map(|p| p.rules.iter()) {
+            let mut origins = BudgetVec::new(b)?;
+            for origin in rule.origins.iter() {
+                origins.try_push(BudgetString::copy(b, origin)?)?;
+            }
+            destinations.try_push(Destinations {
+                same_origin: rule.same_origin,
+                any_https: rule.any_https,
+                origins,
+            })?;
+        }
+        Ok(Self {
+            page: BudgetString::copy(b, page.origin())?,
+            destinations,
+        })
+    }
+
+    pub fn admits(&self, access: ScriptAccess, url: &td_url::Url) -> bool {
+        url.https
+            && self.destinations.iter().enumerate().all(|(i, rule)| {
+                access.nonce & 1u64.checked_shl(i as u32).unwrap_or(0) != 0
+                    || rule.any_https
+                    || (rule.same_origin && url.origin() == self.page.as_str())
+                    || rule
+                        .origins
+                        .binary_search_by(|v| v.as_str().cmp(url.origin()))
+                        .is_ok()
+            })
+    }
+}
+
 #[derive(Eq, PartialEq, Ord, PartialOrd)]
 pub enum InlineHash {
     Sha256([u8; 44]),

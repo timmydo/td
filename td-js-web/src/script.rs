@@ -4,7 +4,7 @@ use td_h1::{is_forbidden_control, is_token, trim_ows};
 use td_html::document::{Document, Element, Namespace, NodeId};
 mod policy;
 mod sources;
-pub use policy::{InlineHash, Policy};
+pub use policy::{InlineHash, Policy, ScriptAccess, ScriptRules};
 pub use sources::{Resource, Resources};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
