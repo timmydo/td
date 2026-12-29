@@ -570,10 +570,11 @@ the rule, cut at 200 bytes, and the key below. A subresource is checked
 as its kind, `stylesheet`, `image` or `font`, for its page: the page's
 URL decides `$domain=`, `$third-party` and a `$document` exception. A
 sheet blocked is not applied, counted among the page's sheets not
-applied ("Subresources"); a picture blocked keeps its placeholder, its
-frame and its `alt` text, counted not shown; a font blocked fails, as
-one that does not load, its text in the next source or td's faces
-("Web fonts"). Each hop of a `<script src>` is checked as kind
+applied ("Subresources"). A picture blocked counts as not shown and
+keeps its placeholder as for a failed fetch ("Pictures").
+A blocked font fails like one that does not load. Its text uses
+the next source or td's faces ("Web fonts").
+Each hop of a `<script src>` is checked as kind
 `script`. A blocked source dispatches an `error` on its element
 instead of running. Script Fetch requests use `xmlhttprequest`
 (td-js/DESIGN.md, "Blocking"). Check a socket as `websocket` against
@@ -4415,9 +4416,10 @@ fast they come, and the window takes the inbox each time it polls. A
 picture whose fetch fails or is refused (an answer other than `2xx`,
 mixed content, past its bound or its wait), whose body is not a picture
 td-web decodes or fails to decode, or which the term has not the room
-for, keeps its placeholder, its frame and its `alt` text. A JPEG, or a
-PNG that is not interlaced, decoded at a reduced scale keeps its
-frame's size as its intrinsic size.
+for, keeps its placeholder. The frame and `alt` text are omitted for
+boxes at most one CSS pixel high or wide, apart from the frame marking
+a chosen link ("Painting"). A JPEG, or a PNG that is not interlaced,
+decoded at a reduced scale keeps its frame's size as its intrinsic size.
 
 A picture taken lays the page again, not at once: those come since the
 last settle are laid together by one relayout, a settle waiting until
@@ -5634,8 +5636,9 @@ order, then every glyph, in each paint layer in turn (below,
    not opaque, so it covers no fill, and a later fill covering it
    leaves it undrawn), framed in `SELECTED` when its link is marked;
    else a frame in `BORDER` (`SELECTED` when its link is marked)
-   holding its `alt` text, clipped to it, but for an inline drawing,
-   which has none and draws nothing but its link's `SELECTED` frame.
+   holding its `alt` text, clipped to it. An unfitted inline drawing
+   or a missing picture at most one CSS pixel wide or high draws
+   only its link's `SELECTED` frame if marked and nothing otherwise.
    With `text-overflow:ellipsis` and non-visible horizontal overflow,
    a text line wider than its block's content reserves a final U+2026
    in the block font where the first scalar and marker fit. The

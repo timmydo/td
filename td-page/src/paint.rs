@@ -2078,7 +2078,9 @@ fn paint_picture(
         });
     // A clear pixel, measured or empty, draws nothing.
     let blank = laid.blank(r.node).is_some();
-    if !selected && (drawing || blank) {
+    // A placeholder one CSS pixel high or wide would be a solid line.
+    let spacer = r.width <= 1.0 || r.height <= 1.0;
+    if !selected && (drawing || blank || spacer) {
         return;
     }
     let frame_colour = if selected { SELECTED } else { BORDER };
@@ -2104,8 +2106,8 @@ fn paint_picture(
     ] {
         p.fill(side, frame_colour, clip);
     }
-    // A clear pixel is its picture, drawn as nothing: no `alt` text.
-    if fitted.is_some() || blank || drawing {
+    // Only a missing picture with room for its frame shows `alt` text.
+    if fitted.is_some() || blank || drawing || spacer {
         return;
     }
     if let Some(alt) = laid.tree().alt(r.node).filter(|alt| !alt.is_empty()) {
@@ -3603,6 +3605,59 @@ mod tests {
                 assert!(glyphs(&out).is_empty());
             }
         }
+    }
+
+    #[test]
+    fn a_spacer_past_the_picture_limit_leaves_its_table_cell_empty() {
+        let many = "<img src=s.gif style=display:none>".repeat(crate::inline::MAX_PICTURES);
+        let html = format!(
+            "<table><tr><td>{many}<img src=s.gif width=40 height=1></td>\
+             <td>comment</td></tr></table>"
+        );
+        let page = laid(&html);
+        assert_eq!(page.tree().past().images, 1);
+        let (out, _) = draws(&html, Marks::default());
+        assert_eq!(glyphs(&out), "comment");
+        assert!(out
+            .iter()
+            .any(|d| matches!(d.primitive, Primitive::Glyph { scalar: 'c', x, .. } if x >= 40)));
+        assert!(!fills(&out).iter().any(|&(_, c)| c == BORDER));
+    }
+
+    #[test]
+    fn a_refused_spacer_leaves_its_indent_empty() {
+        for img in [
+            "<img src=s.gif width=40 height=1>",
+            "<img src=s.gif width=1 height=40 style=display:block>",
+        ] {
+            let (out, _) = draws(img, Marks::default());
+            assert!(!fills(&out).iter().any(|&(_, c)| c == BORDER), "{img}");
+        }
+        let (out, _) = draws("<img src=x alt=hello width=80 height=30>", Marks::default());
+        assert!(fills(&out).iter().any(|&(_, c)| c == BORDER));
+        assert_eq!(glyphs(&out), "hello");
+    }
+
+    #[test]
+    fn a_stretched_transparent_gif_spacer_stays_clear() {
+        use td_picture::{decode_inline, Format, Limits};
+        const GIF: &[u8] = b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff\
+            \x21\xf9\x04\x01\0\0\0\0\x2c\0\0\0\0\x01\0\x01\0\0\x02\x02\x44\x01\0\x3b";
+        let term = Budget::new(16 << 20).unwrap();
+        let limits = Limits {
+            body: 1024,
+            work: 8 << 20,
+        };
+        let (picture, natural) = decode_inline(Format::Gif, GIF, &term, limits).unwrap();
+        assert_eq!(natural, (1, 1));
+        let inline = crate::inline::Inline::new(picture, natural, None);
+        assert_eq!(inline.picture().bgra[3], 0);
+        let (out, rect) =
+            picture_draws_with("<img src=s.gif width=40 height=1>", inline, &term, |fit| {
+                assert!(fit.bgra.as_chunks::<4>().0.iter().all(|bgra| bgra[3] == 0));
+            });
+        assert_eq!((rect.width, rect.height), (40, 1));
+        assert!(!fills(&out).iter().any(|&(_, c)| c == BORDER));
     }
 
     /// An `img` whose picture is a clear pixel, measured or empty, draws
@@ -5961,16 +6016,9 @@ mod tests {
     /// `markup`'s draws, its one `img` given a 20 px square opaque green
     /// picture, from the picture's draw on, and the picture's box.
     fn picture_draws(markup: &str) -> (Vec<Draw>, Rect) {
-        use crate::inline::{Inline, Set, Shown};
+        use crate::inline::Inline;
         use crate::memory::Resident;
-        use crate::page::Want;
-        use crate::pipeline::tests::{again_of, made, relaid};
-        use crate::pipeline::Rung;
-        use td_alloc::{BudgetShared, BudgetVec};
         use td_pixels::Fitted;
-        let root = Budget::new(512 << 20).unwrap();
-        let made = made(markup, WANT, &root).unwrap();
-        let node = made.tree.pictures()[0];
         let term = Budget::new(16 << 20).unwrap();
         let bgra = [0u8, 255, 0, 255].repeat(400);
         let charge = term.charge(bgra.len()).unwrap();
@@ -5982,16 +6030,33 @@ mod tests {
         };
         let picture = Resident::new(fitted, charge, capacity).unwrap();
         let inline = Inline::new(picture, (20, 20), None);
-        let mut shown = BudgetVec::new(&term).unwrap();
+        picture_draws_with(markup, inline, &term, |_| {})
+    }
+
+    fn picture_draws_with(
+        markup: &str,
+        inline: crate::inline::Inline,
+        term: &Budget,
+        inspect: impl FnOnce(&td_pixels::Fitted),
+    ) -> (Vec<Draw>, Rect) {
+        use crate::inline::{Set, Shown};
+        use crate::page::Want;
+        use crate::pipeline::tests::{again_of, made, relaid};
+        use crate::pipeline::Rung;
+        use td_alloc::{BudgetShared, BudgetVec};
+        let root = Budget::new(512 << 20).unwrap();
+        let made = made(markup, WANT, &root).unwrap();
+        let node = made.tree.pictures()[0];
+        let mut shown = BudgetVec::new(term).unwrap();
         shown
-            .try_push(Shown::new(node, BudgetShared::new(&term, inline).unwrap()))
+            .try_push(Shown::new(node, BudgetShared::new(term, inline).unwrap()))
             .unwrap();
         let want = Want {
             pictures: 1,
             ..WANT
         };
         let page = relaid(crate::pipeline::Again {
-            pictures: Some(Set::new(shown, &term, 32 << 20).unwrap()),
+            pictures: Some(Set::new(shown, term, 32 << 20).unwrap()),
             ..again_of(&made, Rung::Own, None, false, want, &root)
         })
         .unwrap();
@@ -6010,9 +6075,10 @@ mod tests {
             .iter()
             .position(|d| matches!(d.primitive, Primitive::Image { .. }))
             .unwrap();
-        let Primitive::Image { rect, .. } = out[image].primitive else {
+        let Primitive::Image { rect, id } = out[image].primitive else {
             panic!("not a picture")
         };
+        inspect(laid.fitted_by(id).unwrap().0);
         (out.split_off(image), rect)
     }
 
