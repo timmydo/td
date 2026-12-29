@@ -3201,7 +3201,7 @@
             string(args[1]);
             const url=args.length>2 && args[2]!=null?string(args[2]):"";
             const saved=cloneData(args[0]);
-            const next=url.length>65536?null:url===""?native("documentURL"):native("url","join",url,native("baseURI"));
+            const next=url.length>maxAddress?null:url===""?native("documentURL"):native("url","join",url,native("baseURI"));
             if(next===null || !native("history",push?"push":"replace",next)) {
                 throw new Failure("Invalid history URL","SecurityError");
             }
@@ -3354,7 +3354,7 @@
                 const mode=options==null?undefined:options.type;
                 if(mode!==undefined && string(mode)!=="classic")
                     throw new BadReceiver("Unsupported worker type");
-                const address=native("url","join",specifier,native("baseURI"));
+                const address=specifier.length>maxAddress?null:native("url","join",specifier,native("baseURI"));
                 const id=address===null?null:native("worker","start",address);
                 if(id===null) {
                     throw new Failure("Worker not admitted","SecurityError");

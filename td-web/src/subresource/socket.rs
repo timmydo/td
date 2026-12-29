@@ -306,7 +306,7 @@ impl Connection {
 
 fn allowed(doc: &Url, target: &str) -> bool {
     doc.https
-        && target.len() <= td_url::MAX_URL
+        && target.len() <= crate::address::MAX_URL
         && !target
             .bytes()
             .any(|b| !b.is_ascii_graphic() || matches!(b, b'#' | b'\\'))
@@ -539,6 +539,13 @@ mod tests {
     fn recheck_the_complete_authority() {
         let doc = Url::parse("https://example.org:8181/item").unwrap();
         assert!(allowed(&doc, "wss://example.org:8181/item?a=b"));
+        let prefix = "wss://example.org:8181/";
+        let full = format!(
+            "{prefix}{}",
+            "a".repeat(crate::address::MAX_URL - prefix.len())
+        );
+        assert!(allowed(&doc, &full));
+        assert!(!allowed(&doc, &format!("{full}x")));
         for url in [
             "wss://example.org:8181/item#fragment",
             "wss://example.org:8181/café",

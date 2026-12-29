@@ -6,6 +6,10 @@ use td_url::{AddressError, Buffers, Reference, Url, BROWSER};
 
 pub const MAX_URL: usize = BROWSER.max_bytes();
 
+// Only the private HTTPS spelling of a wss: URL has a longer scheme.
+pub(super) const SOCKET: td_url::Addresses =
+    td_url::Addresses::new(MAX_URL + "https:".len() - "wss:".len());
+
 fn read<T>(
     memory: &Budget,
     parse: impl FnOnce(&mut Buffers<'_>) -> Result<T, AddressError>,
@@ -29,12 +33,29 @@ pub(crate) fn optional<T>(result: Result<T, AddressError>) -> Result<Option<T>, 
 }
 
 pub(crate) fn canonical(memory: &Budget, text: &str) -> Result<Option<Url>, Termination> {
-    Ok(optional(parse(memory, text))?
+    canonical_within(memory, text, BROWSER)
+}
+
+pub(super) fn canonical_within(
+    memory: &Budget,
+    text: &str,
+    limit: td_url::Addresses,
+) -> Result<Option<Url>, Termination> {
+    Ok(optional(read(memory, |supply| limit.parse(text, supply)))?
         .filter(|url| text.strip_prefix(url.origin()) == Some(url.path_and_query())))
 }
 
 pub fn resolve(memory: &Budget, base: &Url, href: &str) -> Result<Reference, AddressError> {
-    read(memory, |supply| BROWSER.resolve(base, href, supply))
+    resolve_within(memory, base, href, BROWSER)
+}
+
+pub(super) fn resolve_within(
+    memory: &Budget,
+    base: &Url,
+    href: &str,
+    limit: td_url::Addresses,
+) -> Result<Reference, AddressError> {
+    read(memory, |supply| limit.resolve(base, href, supply))
 }
 
 pub fn join(memory: &Budget, base: &Url, location: &str) -> Result<Url, AddressError> {

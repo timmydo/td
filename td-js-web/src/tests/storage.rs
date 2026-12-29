@@ -72,6 +72,7 @@ fn no_ambient_grant() {
         "https://",
         "http://a/b",
         "https://x@y",
+        &format!("https://{}", "a".repeat(254)),
     ] {
         assert!(storage()
             .load(

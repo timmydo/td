@@ -33,6 +33,40 @@ pub(super) fn prepare(html: &str, fields: &[&str]) -> Option<Prepared> {
 }
 
 #[test]
+fn shared_address_limit_pinned_script_survives_or_terminates() {
+    let url = format!("https://cdn.test/{}", "a".repeat(24000));
+    let html =
+        format!("<script integrity=sha256-x crossorigin src={url}></script><script>1</script>");
+    let mut admitted = false;
+    let mut refused = false;
+    for kib in (64..257).step_by(4).rev() {
+        let memory = Budget::new(kib << 10).unwrap();
+        match Session::prepare_with_policy(
+            &html,
+            &memory,
+            &mut Clock::default(),
+            true,
+            "https://app.test/",
+            None,
+            digest,
+        ) {
+            Ok(Some(prepared)) => {
+                assert!(
+                    prepared.pending_classics().any(|(_, src, _, _)| src == url),
+                    "{kib} KiB"
+                );
+                admitted = true;
+            }
+            other => {
+                assert!(matches!(other, Err(Termination::OutOfMemory)), "{kib} KiB");
+                refused = true;
+            }
+        }
+    }
+    assert!(admitted && refused);
+}
+
+#[test]
 fn inline_styles_import_only_without_an_effective_style_directive() {
     let source = "<script>1</script>";
     assert!(prepare(source, &[]).unwrap().inline_style_imports());

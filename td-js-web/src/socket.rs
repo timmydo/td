@@ -1,9 +1,9 @@
 //! Same-origin WebSocket outbox. The embedding owns the transport.
 use super::dom::{bounded_string, check};
+use crate::address::SOCKET;
 use core::sync::atomic::{AtomicBool, Ordering};
 use td_alloc::{Budget, BudgetShared, BudgetString, BudgetVec, Buffer};
 use td_js::{Argument, Binding, BindingError, Host, Reply, Termination};
-use td_url::{Url, MAX_URL};
 
 /// Maximum live WebSocket channels per granted page.
 pub const MAX_SOCKETS: usize = 4;
@@ -145,12 +145,10 @@ impl Queue {
     ) -> Result<Reply<'static>, BindingError> {
         let b = self.slots.budget();
         let mut text = BudgetString::new(b).map_err(Termination::from)?;
-        if !bounded_string(host, &mut text, call.text(2)?, MAX_URL)?
-            || !super::url::document_address(&text)
-        {
+        if !bounded_string(host, &mut text, call.text(2)?, SOCKET.max_bytes())? {
             return Ok(Reply::Null);
         }
-        let Ok(parsed) = Url::parse(&text) else {
+        let Some(parsed) = crate::address::canonical_within(b, &text, SOCKET)? else {
             return Ok(Reply::Null);
         };
         if parsed.origin() != self.origin.as_str() {

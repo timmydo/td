@@ -100,6 +100,8 @@ struct Classic {
     request: Option<(Url, Instant)>,
     access: Option<ScriptAccess>,
     answer: Result<fetch::Loaded, Refused>,
+    address: Option<td_alloc::Charge>,
+    redirect_growth: Option<td_alloc::Charge>,
     // Keep the response charged until it has been copied or dropped.
     _slot: Option<super::Slot>,
 }
@@ -110,6 +112,19 @@ impl Classic {
             self.answer = loader
                 .download(url, deadline, self.access)
                 .map(|(loaded, _)| loaded);
+            let retained = match &self.answer {
+                Ok(loaded) => loaded.url.retained_bytes(),
+                Err((_, Some(url))) => url.retained_bytes(),
+                Err((_, None)) => 0,
+            };
+            if let Some(room) = &self.address {
+                if retained > room.bytes() {
+                    self.redirect_growth = room.budget().charge(retained - room.bytes()).ok();
+                    if self.redirect_growth.is_none() {
+                        self.answer = Err((Loss::Memory, None));
+                    }
+                }
+            }
         }
     }
 }
@@ -129,6 +144,8 @@ impl Loader<'_> {
 
     fn classic(
         &self,
+        budget: &td_alloc::Budget,
+        room: &mut Option<td_alloc::Charge>,
         reference: &str,
         pin: Option<&str>,
         access: Option<ScriptAccess>,
@@ -136,7 +153,10 @@ impl Loader<'_> {
         if pin.is_some_and(|value| !self.readable(value)) {
             return Err((Loss::Left(LeftOut::Form), None));
         }
-        let url = self.asked(resolve(self.base, reference).ok_or((Loss::Failed, None))?);
+        let (url, charge) = resolve(budget, self.base, reference, self.upgrades)
+            .map_err(|_| (Loss::Memory, None))?
+            .ok_or((Loss::Failed, None))?;
+        *room = Some(charge);
         if let Err(why) = self.home(&url) {
             // Outside the trial only the anonymous CDN exception applies.
             if (access.is_none() && pin.is_none()) || !url.https {
@@ -151,35 +171,48 @@ impl Loader<'_> {
     fn classic_batch(&mut self, prepared: &mut Prepared) -> bool {
         let mut batch = [const { None }; super::SCRIPT_SLOTS];
         let mut occupied = false;
+        let mut exhausted = false;
         for (place, (node, reference, pin, access)) in
             batch.iter_mut().zip(prepared.pending_classics())
         {
-            let (request, answer, slot) = match self.classic(reference, pin, access) {
-                Ok(url) => {
-                    let deadline = Instant::now() + wait(self.page);
-                    let slot = if occupied {
-                        Ok(self.slots.and_then(Slots::take_script))
-                    } else {
-                        self.slot(deadline)
-                    };
-                    match slot {
-                        Ok(Some(slot)) => {
-                            occupied = true;
-                            (Some((url, deadline)), Err((Loss::Failed, None)), Some(slot))
+            let mut address = None;
+            let (request, answer, slot) =
+                match self.classic(prepared.budget(), &mut address, reference, pin, access) {
+                    Ok(url) => {
+                        let deadline = Instant::now() + wait(self.page);
+                        let slot = if occupied {
+                            Ok(self.slots.and_then(Slots::take_script))
+                        } else {
+                            self.slot(deadline)
+                        };
+                        match slot {
+                            Ok(Some(slot)) => {
+                                occupied = true;
+                                (Some((url, deadline)), Err((Loss::Failed, None)), Some(slot))
+                            }
+                            Ok(None) => break,
+                            Err(why) => (None, Err(why), None),
                         }
-                        Ok(None) => break,
-                        Err(why) => (None, Err(why), None),
                     }
-                }
-                Err(why) => (None, Err(why), None),
-            };
+                    Err((Loss::Memory, _)) => {
+                        exhausted = true;
+                        break;
+                    }
+                    Err(why) => (None, Err(why), None),
+                };
             *place = Some(Classic {
                 node,
                 access,
                 request,
                 answer,
+                address,
+                redirect_growth: None,
                 _slot: slot,
             });
+        }
+        if exhausted {
+            prepared.out_of_memory();
+            return false;
         }
         let Some((Some(first), rest)) = batch.split_first_mut() else {
             return false;
@@ -220,7 +253,9 @@ impl Loader<'_> {
                         self.lost(Loss::Failed, None);
                         continue;
                     };
-                    if loaded.url.origin().len() + loaded.url.path_and_query().len() > 2048 {
+                    if loaded.url.origin().len() + loaded.url.path_and_query().len()
+                        > crate::address::MAX_URL
+                    {
                         self.lost(Loss::Failed, None);
                         continue;
                     }
@@ -230,6 +265,10 @@ impl Loader<'_> {
                         prepared.out_of_memory();
                         return false;
                     }
+                }
+                Err((Loss::Memory, _)) => {
+                    prepared.out_of_memory();
+                    return false;
                 }
                 Err((why, at)) => self.lost(why, at.as_deref().map(Url::origin)),
             }
@@ -304,7 +343,7 @@ impl Loader<'_> {
             self.cookies,
             self.site,
             foreign,
-            url,
+            (url, None),
             ask,
             &expired,
             Some(policy.upgrading(self.upgrades)),
@@ -337,7 +376,17 @@ impl Loader<'_> {
         final_url: &mut BudgetString,
         body: &mut BudgetString,
     ) -> Result<(), Loss> {
-        let at = self.asked(Url::parse(url).map_err(|_| Loss::Failed)?);
+        let (at, room) = crate::address::parse(final_url.budget(), url)
+            .map_err(script_address_error)?
+            .into_charged();
+        let at = self.asked(at);
+        let _target = match room {
+            Some(room) if room.bytes() >= at.retained_bytes() => room,
+            _ => final_url
+                .budget()
+                .charge(at.retained_bytes())
+                .map_err(|_| Loss::Memory)?,
+        };
         let came = (|| {
             if self.access.is_none() {
                 if let Err(why) = self.home(&at) {
@@ -369,6 +418,13 @@ impl Loader<'_> {
                 Err(why)
             }
         }
+    }
+}
+
+fn script_address_error(why: td_url::AddressError) -> Loss {
+    match why {
+        td_url::AddressError::Storage => Loss::Memory,
+        _ => Loss::Failed,
     }
 }
 
@@ -409,25 +465,28 @@ impl ModuleSource for Loader<'_> {
         let base = match referrer {
             Some(text) => {
                 // A pinned classic can have a foreign base. Check the resolved target.
-                parent = Url::parse(text).map_err(|_| Loss::Failed)?;
+                parent = crate::address::parse(out.budget(), text).map_err(script_address_error)?;
                 &parent
             }
             None => self.base,
         };
-        let url = self.asked(resolve(base, reference).ok_or(Loss::Failed)?);
+        let resolved = resolve(out.budget(), base, reference, self.upgrades)
+            .map_err(|_| Loss::Memory)?
+            .ok_or(Loss::Failed)?;
+        let url = &resolved.0;
         let admitted = if let Some((rules, access)) = self.rules.zip(self.access) {
             rules
-                .check(access, &url, false, &mut ScriptNeeds::default())
+                .check(access, url, false, &mut ScriptNeeds::default())
                 .map_err(Loss::Left)
         } else {
-            self.home(&url)
+            self.home(url)
         };
         if let Err(why) = admitted {
             out.clear();
             let _ = out.try_push_str(url.origin());
             return Err(why);
         }
-        if !serialize(&url, out) {
+        if !serialize(url, out) {
             return Err(Loss::Memory);
         }
         if reference.contains('#') {

@@ -15,13 +15,13 @@ use td_page::gather::Sheets;
 use td_page::page::Styled;
 use td_ui::face::FaceBytes;
 use td_ui::prose::MAX_PAGE_FACES;
-use td_url::{Reference, Url};
+use td_url::Url;
 use td_woff::{Container, Woff, WINDOW_BYTES};
 
 use crate::blocking::{self, Blocking, Screen, Tally};
 use crate::cookies::{self, Site};
 use crate::document::Renderer;
-use crate::fetch::{self, Ask, Failure, Loaded};
+use crate::fetch::{self, Ask, Failure};
 use crate::subresource::{self, fetch_thread, Slot, Slots};
 
 const WIDE: &[u8] = include_bytes!("../data/wide.bin");
@@ -293,7 +293,7 @@ impl Fonts {
             {
                 continue;
             }
-            let joined_against = subresource::sheet_url(from, sheets, base);
+            let joined_against = subresource::sheet_url(from, sheets, base, &term)?;
             let foreign = subresource::sheet_foreign(from, sheets);
             let mut urls = td_alloc::BudgetVec::with_capacity(&term, rule.sources().len())?;
             let readable = rule
@@ -301,8 +301,10 @@ impl Fonts {
                 .iter()
                 .filter(|source| faces::readable(source.format()));
             for source in readable {
-                let joined = subresource::join_in_sheet(joined_against.as_deref(), source.url());
-                if let Some(Reference::Fetch { url, .. }) = joined {
+                if let Some(url) =
+                    subresource::join_in_sheet(&term, joined_against.as_deref(), source.url())?
+                {
+                    let (url, _room) = url.into_charged();
                     let url = match access.as_ref() {
                         Some(a) => a.asked(url),
                         None => url,
@@ -310,7 +312,9 @@ impl Fonts {
                     if access.as_ref().is_some_and(|a| !a.admits(&url, false)) {
                         continue;
                     }
-                    urls.try_push(BudgetString::copy(&term, &url.text())?)?;
+                    if fetch::check_address(&url, None).is_ok() {
+                        urls.try_push(blocking::page_text(&url, &term)?)?;
+                    }
                 }
             }
             let state = if urls.is_empty() {
@@ -668,7 +672,7 @@ fn spawn(fetcher: &fetch::Shared, asked: Asked, slot: Slot) -> Result<(), ()> {
                 site.host(),
             );
             let judge = |url: &Url, redirected| access.is_none_or(|a| a.admits(url, redirected));
-            let fetched = match Url::parse(url.as_str()) {
+            let fetched = match crate::address::parse(owed.inbox.budget(), url.as_str()) {
                 Ok(url) => {
                     let fetcher = fetcher.as_ref();
                     fetch::subresource_bound(
@@ -677,7 +681,7 @@ fn spawn(fetcher: &fetch::Shared, asked: Asked, slot: Slot) -> Result<(), ()> {
                         &cookies,
                         &site,
                         foreign,
-                        url,
+                        url.into_charged(),
                         ask,
                         &gone,
                         access.map(|a| {
@@ -703,7 +707,11 @@ fn spawn(fetcher: &fetch::Shared, asked: Asked, slot: Slot) -> Result<(), ()> {
                 if (200..300).contains(&loaded.reply.status)
                     && (access.is_none() || subresource::complete(&loaded, TYPES) && !gone())
                 {
-                    renderer.font(Decode { owed, loaded, term });
+                    renderer.font(Decode {
+                        owed,
+                        reply: loaded.reply,
+                        term,
+                    });
                 }
             }
             drop(slot);
@@ -715,18 +723,18 @@ fn spawn(fetcher: &fetch::Shared, asked: Asked, slot: Slot) -> Result<(), ()> {
 /// A fetched font for the render thread to decode.
 pub struct Decode {
     owed: Owed,
-    loaded: Loaded,
+    reply: fetch::Reply,
     term: Budget,
 }
 
 /// On the render thread: a fetched font decoded into its page's inbox.
 pub(crate) fn decode(job: Decode) {
-    let Decode { owed, loaded, term } = job;
+    let Decode { owed, reply, term } = job;
     if owed.gone() {
         return;
     }
-    let answer = decoded(&loaded.reply.body, &term);
-    drop(loaded);
+    let answer = decoded(&reply.body, &term);
+    drop(reply);
     owed.answer(answer);
 }
 

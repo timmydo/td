@@ -6,7 +6,6 @@
 //! they settle or `STYLE_WAIT` passes, the render thread decoding each as
 //! it comes.
 
-use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -170,6 +169,7 @@ impl Drop for Slot {
 pub struct Arrived {
     pub at: usize,
     pub loaded: Loaded,
+    _address: td_alloc::Charge,
     _slot: Slot,
 }
 
@@ -255,6 +255,22 @@ impl Mailbox {
     }
 }
 
+pub(crate) enum SheetUrl<'a> {
+    Document(&'a Url),
+    Response(crate::address::Held<Url>),
+}
+
+impl core::ops::Deref for SheetUrl<'_> {
+    type Target = Url;
+
+    fn deref(&self) -> &Url {
+        match self {
+            Self::Document(base) => base,
+            Self::Response(url) => url,
+        }
+    }
+}
+
 /// The URL the URLs a sheet of the page's style set names are joined
 /// against (td-page's `SheetBase`): the page's `base` for a `style`
 /// element's or attribute's; for a gathered sheet the URL it answered
@@ -264,13 +280,18 @@ pub(crate) fn sheet_url<'u>(
     from: SheetBase,
     sheets: Option<&Sheets>,
     base: &'u Url,
-) -> Option<Cow<'u, Url>> {
+    memory: &Budget,
+) -> Result<Option<SheetUrl<'u>>, BudgetError> {
     match from {
-        SheetBase::Document => Some(Cow::Borrowed(base)),
-        SheetBase::Gathered(at) => sheets
-            .and_then(|sheets| sheets.answered(at as usize))
-            .and_then(|url| Url::parse(url).ok())
-            .map(Cow::Owned),
+        SheetBase::Document => Ok(Some(SheetUrl::Document(base))),
+        SheetBase::Gathered(at) => match sheets.and_then(|sheets| sheets.answered(at as usize)) {
+            Some(text) => match crate::address::parse(memory, text) {
+                Ok(url) => Ok(Some(SheetUrl::Response(url))),
+                Err(td_url::AddressError::Storage) => Err(BudgetError::Limit),
+                Err(_) => Ok(None),
+            },
+            None => Ok(None),
+        },
     }
 }
 
@@ -288,15 +309,26 @@ pub(crate) fn sheet_foreign(from: SheetBase, sheets: Option<&Sheets>) -> bool {
 /// `text`, a URL a sheet names, joined against the sheet's URL
 /// (`sheet_url`); with none, a `data:` sheet's, only an absolute URL. None
 /// when it does not parse.
-pub(crate) fn join_in_sheet(sheet: Option<&Url>, text: &str) -> Option<Reference> {
-    match sheet {
-        Some(base) => td_url::resolve(base, text).ok(),
-        None => Url::parse(text.trim_matches(|c: char| c <= ' '))
-            .ok()
-            .map(|url| Reference::Fetch {
-                url,
-                fragment: None,
-            }),
+pub(crate) fn join_in_sheet(
+    memory: &Budget,
+    sheet: Option<&Url>,
+    text: &str,
+) -> Result<Option<crate::address::Held<Url>>, BudgetError> {
+    let joined = match sheet {
+        Some(base) => {
+            crate::address::resolve(memory, base, text).and_then(|to| match to.into_charged() {
+                (Reference::Fetch { url, .. }, room) => {
+                    crate::address::Held::redirect(memory, url, None, room).map(Some)
+                }
+                (Reference::Other { .. }, _) => Ok(None),
+            })
+        }
+        None => crate::address::parse(memory, text.trim_matches(|c: char| c <= ' ')).map(Some),
+    };
+    match joined {
+        Ok(url) => Ok(url),
+        Err(td_url::AddressError::Storage) => Err(BudgetError::Limit),
+        Err(_) => Ok(None),
     }
 }
 
@@ -449,7 +481,7 @@ fn spawn(fetcher: &fetch::Shared, asked: Asked, slot: Slot) -> Result<(), ()> {
                     .as_ref()
                     .is_none_or(|g| g.resources.admits(Resource::Style, url, redirected))
             };
-            let fetched = match Url::parse(url.as_str()) {
+            let fetched = match crate::address::parse(mailbox.budget(), url.as_str()) {
                 Ok(url) => {
                     let fetcher = fetcher.as_ref();
                     fetch::subresource_bound(
@@ -458,7 +490,7 @@ fn spawn(fetcher: &fetch::Shared, asked: Asked, slot: Slot) -> Result<(), ()> {
                         &cookies,
                         &site,
                         foreign,
-                        url,
+                        url.into_charged(),
                         ask,
                         &gone,
                         grant.as_ref().map(|g| {
@@ -478,11 +510,17 @@ fn spawn(fetcher: &fetch::Shared, asked: Asked, slot: Slot) -> Result<(), ()> {
                 None => acceptable(loaded),
             };
             let answer = match fetched {
-                Ok(loaded) if taken(&loaded) => Answer::Came(Arrived {
-                    at,
-                    loaded,
-                    _slot: slot,
-                }),
+                Ok(loaded) if taken(&loaded) => {
+                    match mailbox.budget().charge(loaded.url.retained_bytes()) {
+                        Ok(room) => Answer::Came(Arrived {
+                            at,
+                            loaded,
+                            _address: room,
+                            _slot: slot,
+                        }),
+                        Err(_) => Answer::Refused(at, Refused::Skipped, slot),
+                    }
+                }
                 Ok(_)
                 | Err(
                     Failure::Fetch
@@ -666,6 +704,94 @@ mod tests {
     use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
     use td_alloc::Budget;
+
+    fn classic_memory(redirect: bool) {
+        struct Host;
+        impl td_js_web::PageHost for Host {}
+        impl td_js::Host for Host {
+            fn allow_compile_strings(&self) -> bool {
+                false
+            }
+            fn random_u64(&mut self) -> u64 {
+                1
+            }
+            fn print(&mut self, _: td_js::StrView<'_>) {}
+            fn wall_time_ms(&mut self) -> i64 {
+                0
+            }
+            fn now(&mut self) -> u64 {
+                0
+            }
+            fn deadline(&self) -> Option<u64> {
+                None
+            }
+            fn cancelled(&self) -> bool {
+                false
+            }
+        }
+        let root = Budget::new(32 << 20).unwrap();
+        let page = "https://example.org/";
+        let path = format!("{page}{}", "x".repeat(60_000));
+        let start = "https://example.org/first";
+        let source = if redirect { start } else { &path };
+        let later = if redirect {
+            "<script>1</script>"
+        } else {
+            "<script src='/other'></script>"
+        };
+        let html = format!("<script src='{source}'></script>{later}");
+        let mut prepared = td_js_web::Session::prepare_scripts(&html, &root, &mut Host, true, page)
+            .unwrap()
+            .unwrap();
+        let _fill = root.charge(root.limit() - root.used() - 32768).unwrap();
+        let table = Arc::new(
+            fetch::tests::Table::default()
+                .redirect(start, &path)
+                .page(&path, "text/javascript", "1")
+                .page("https://example.org/other", "text/javascript", "2"),
+        );
+        let service = table.clone() as fetch::Shared;
+        let memory = Budget::new(4 << 20).unwrap();
+        let tally = Tally::new(&memory).unwrap();
+        scripts::gather(
+            &Blocking::new(blocking::Lists::None, &memory).unwrap(),
+            &tally,
+            &service,
+            &fetch::tests::jar(),
+            &Slots::new(&memory).unwrap(),
+            &Url::parse(page).unwrap(),
+            &mut prepared,
+            td_charset::Encoding::Utf8,
+            &AtomicBool::new(false),
+        );
+        if redirect {
+            assert!(table.urls().contains(&path));
+        } else {
+            assert!(table.urls().is_empty(), "a later script was fetched");
+        }
+        assert!(tally.scripts().out_of_memory());
+        drop(_fill);
+        let options = td_js::EngineOptions {
+            hash_key: [43, 73],
+            verify: false,
+            stress: false,
+            print: false,
+        };
+        assert!(matches!(
+            prepared.start(options, &mut Host),
+            Err(td_js::Termination::OutOfMemory)
+        ));
+    }
+
+    #[test]
+    fn classic_memory_loss_before_dispatch_stops_the_batch() {
+        classic_memory(false)
+    }
+
+    #[test]
+    fn classic_memory_loss_on_redirect_stops_preparation() {
+        classic_memory(true)
+    }
 
     #[test]
     fn script_slots_are_shared_and_still_leave_room_for_sheets() {

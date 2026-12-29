@@ -667,6 +667,43 @@ fn distinct_requests_share_only_the_response_base() {
 }
 
 #[test]
+fn shared_address_limit_holds_the_resolved_script_until_handoff() {
+    let budget = Budget::new(256 << 10).unwrap();
+    let base = td_url::Url::parse("https://example.org/").unwrap();
+    let path = "a".repeat(6000);
+    let before = budget.used();
+    let target = crate::script::resolve(&budget, &base, &path, false)
+        .unwrap()
+        .unwrap();
+    let small = Budget::new(4096).unwrap();
+    assert!(crate::script::resolve(&small, &base, &path, false).is_err());
+    assert!(
+        crate::script::resolve(&budget, &base, "javascript:a", false)
+            .unwrap()
+            .is_none()
+    );
+    assert!(budget.used() >= before + path.len());
+    drop(target);
+    assert_eq!(budget.used(), before);
+}
+
+#[test]
+fn shared_address_limit_for_classic_and_module_scripts() {
+    let prefix = "https://app.test/";
+    let limit = td_url::BROWSER.max_bytes();
+    let name = format!("{prefix}{}", "a".repeat(limit - prefix.len()));
+    let mut queue = module_queue("<script src=c></script>");
+    let (node, _) = queue.next_source().unwrap();
+    assert!(!queue.supply_at(node, "", &format!("{name}x")));
+    assert!(queue.supply_at(node, "", &name));
+    let mut queue = module_queue(&format!("<script type=module src='{name}'></script>"));
+    let mut source = Modules::default();
+    queue.gather_modules(&mut source).unwrap();
+    assert_eq!(source.requests.len(), 1);
+    assert_eq!(source.requests.first(), Some(&name));
+}
+
+#[test]
 fn static_admission_bounds() {
     let b = Budget::new(32 << 20).unwrap();
     assert!(matches!(
@@ -686,7 +723,7 @@ fn static_admission_bounds() {
     html.push_str("</script>");
     html.push_str(&format!(
         "<script type=module src='{}'></script>",
-        "x".repeat(2049)
+        "x".repeat(crate::address::MAX_URL + 1)
     ));
     for i in 0..129 {
         html.push_str(&format!("<script type=module src='m{i}'></script>"))
@@ -955,7 +992,7 @@ fn classic_referrer_limits_and_import_after_many_elements() {
     for _ in 0..129 {
         let (node, _) = queue.next_source().unwrap();
         assert!(!queue.supply_at(node, "", ""));
-        assert!(!queue.supply_at(node, "", &"a".repeat(2049)));
+        assert!(!queue.supply_at(node, "", &"a".repeat(crate::address::MAX_URL + 1)));
         assert!(queue.supply_at(node, "", "https://app.test/c"));
     }
     let mut legacy = Session::prepare_classics(

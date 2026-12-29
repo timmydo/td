@@ -45,9 +45,20 @@ struct Origins<'a> {
 }
 
 impl Origins<'_> {
-    fn source(&self, src: &str) -> Option<td_url::Url> {
-        let url = crate::script::resolve(self.base.as_deref().or(self.page.as_ref())?, src)?;
-        Some(asked(self.rules, url))
+    fn source(
+        &self,
+        budget: &Budget,
+        src: Option<&str>,
+    ) -> Result<Option<(td_url::Url, td_alloc::Charge)>, td_alloc::BudgetError> {
+        let (Some(base), Some(src)) = (self.base.as_deref().or(self.page.as_ref()), src) else {
+            return Ok(None);
+        };
+        crate::script::resolve(
+            budget,
+            base,
+            src,
+            self.rules.is_some_and(Resources::upgrades),
+        )
     }
 
     fn away(&self, source: Option<&td_url::Url>) -> Option<LeftOut> {
@@ -66,30 +77,31 @@ pub(super) fn asked(rules: Option<&Resources>, url: td_url::Url) -> td_url::Url 
 /// Why the element's `src` is not to be asked for. `away` is what is told
 /// of another origin's; the host checks digests under `rules` alone.
 fn refused(
+    budget: &Budget,
     e: &Element,
     (script, src): (&Script<'_>, &str),
     policies: &[Option<&Policy>],
     away: Option<LeftOut>,
     rules: Option<&Resources>,
-) -> Option<LeftOut> {
+) -> Result<Option<LeftOut>, Termination> {
     let mut policies = policies.iter().flatten();
     let nonce = e.script_nonce();
     let site = |why| Some(away.unwrap_or(why));
     if e.attribute("charset").is_some() {
-        return site(LeftOut::Form);
+        return Ok(site(LeftOut::Form));
     }
     if e.attribute("integrity").is_none() || rules.is_some() && away.is_none() {
-        return if policies.all(|p| p.external(nonce)) {
+        return Ok(if policies.all(|p| p.external(nonce)) {
             None
         } else {
             site(LeftOut::Policy)
-        };
+        });
     }
     let anonymous = e
         .attribute("crossorigin")
         .is_some_and(|s| s.is_empty() || s.eq_ignore_ascii_case("anonymous"));
-    let at = super::url::canonical_document(src).map(|at| asked(rules, at));
-    match at {
+    let at = crate::address::canonical(budget, src)?.map(|at| asked(rules, at));
+    Ok(match at {
         Some(at)
             if at.https
                 && rules.is_some()
@@ -100,7 +112,7 @@ fn refused(
             (!policies.all(|p| p.pinned(nonce, at.origin()))).then_some(LeftOut::Policy)
         }
         _ => site(LeftOut::Form),
-    }
+    })
 }
 
 /// A parsed tree and its fixed list of scripts. No code has run.
@@ -346,7 +358,7 @@ impl Prepared {
 
     /// Also supply the admitted final URL as the base for import().
     /// Requires an external module graph and a nonempty URL of at most
-    /// 2048 bytes.
+    /// the browser address limit.
     pub fn supply_at(&mut self, node: NodeId, body: &str, url: &str) -> bool {
         self.supply_classic(node, body, Some(url))
     }
@@ -853,8 +865,9 @@ impl Session {
             if crate::script::vacant(&doc, id, &candidate) {
                 continue;
             }
-            let source = candidate.src.and_then(|src| origins.source(src));
-            let away = origins.away(source.as_ref());
+            let resolved = origins.source(script, candidate.src)?;
+            let source = resolved.as_ref().map(|(url, _)| url);
+            let away = origins.away(source);
             let access = script_rules
                 .as_ref()
                 .filter(|_| candidate.src.is_some())
@@ -868,8 +881,7 @@ impl Session {
                     && (url.is_none() || !external_modules && candidate.src.is_some())
             {
                 Some(away.unwrap_or(LeftOut::Form))
-            } else if let (Some(checks), Some(access), Some(at)) = (&script_rules, access, &source)
-            {
+            } else if let (Some(checks), Some(access), Some(at)) = (&script_rules, access, source) {
                 if e.attribute("charset").is_some() {
                     Some(LeftOut::Form)
                 } else {
@@ -878,12 +890,23 @@ impl Session {
                         .err()
                 }
             } else {
-                candidate.src.and_then(|src| {
-                    refused(e, (&candidate, src), &policies, away, rules.as_deref())
-                })
+                candidate
+                    .src
+                    .map(|src| {
+                        refused(
+                            script,
+                            e,
+                            (&candidate, src),
+                            &policies,
+                            away,
+                            rules.as_deref(),
+                        )
+                    })
+                    .transpose()?
+                    .flatten()
             };
             if let Some(why) = why {
-                host.left_out(why, source.as_ref());
+                host.left_out(why, source);
                 continue;
             }
             let nonce = e.script_nonce();
@@ -1614,5 +1637,29 @@ impl Session {
         self.page
             .snapshot_over(tree, previous)
             .map_err(dom::refusal)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn shared_address_limit_pin_cannot_mask_a_storage_failure() {
+        let url = format!("https://cdn.test/{}", "x".repeat(6000));
+        let doc = td_html::document::parse(&format!(
+            "<script integrity=x crossorigin src={url}></script>"
+        ))
+        .unwrap();
+        let (element, script) = dom::descendants(&doc, doc.root())
+            .find_map(|(_, n)| {
+                let e = n.element()?;
+                Some((e, classify(e)?))
+            })
+            .unwrap();
+        let b = Budget::new(1024).unwrap();
+        let outcome = refused(&b, element, (&script, &url), &[], None, None);
+        assert_eq!(outcome, Err(Termination::OutOfMemory));
     }
 }

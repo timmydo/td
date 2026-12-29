@@ -81,15 +81,8 @@ fn compact<T>(v: &mut BudgetVec<T>) {
 }
 
 fn valid_origin(origin: &str) -> bool {
-    origin.len() <= 2048
-        && origin
-            .strip_prefix("https://")
-            .or_else(|| origin.strip_prefix("http://"))
-            .is_some_and(|s| {
-                !s.is_empty()
-                    && s.bytes().all(|b| b.is_ascii_graphic())
-                    && !s.contains(['/', '?', '#', '@', '\\'])
-            })
+    // Only the canonical scheme, host and optional port name a store.
+    td_url::Url::parse(origin).is_ok_and(|url| url.origin() == origin)
 }
 
 impl Storage {

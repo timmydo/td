@@ -459,11 +459,15 @@ the ancestor's cached f32 clip. For viewport observations
 `Laid::outer_edges` instead intersects the original f64 edges along
 that same chain, charging the caller for each visit.
 
-Browser callers resolve an unjudged document base using
-`td_url::BROWSER`. Keep the caller's `Scratch` alive while using
-a base from `Tree::base`. With no base or an invalid one the
-document address applies. A storage refusal returns an error and
-a script policy decision takes precedence over the markup.
+Browser callers use `td_url::BROWSER` for document bases and each
+HTTP(S) sheet address. Keep the caller's `Scratch` alive while
+using a base from `Tree::base`. With no base or an invalid one the
+document address applies. A storage refusal returns an error and a
+script policy decision takes precedence over the markup. Address
+scratch spends the page budget. Within `gather::MAX_HELD`, sheet
+requests and changed redirect targets share 248 KiB. If a request or
+answer does not fit, omit that sheet and count it in the tally. Its
+imports must never be resolved against a substitute address.
 
 `Sheets::for_script` collects styles and their imports for the
 caller's own network checks. It omits data URLs. `Sheets::link` names
@@ -579,7 +583,8 @@ and "Memory"): a page made from a message's HTML part, styles on,
 every sheet and every picture it names elsewhere off, on td-mail's
 page thread within a budget of its own measured against td-mail's
 jail, with td-mail's head as a text page above it, its links taken in
-the pane and opened outside it. The pictures its `cid:` URLs name
+the pane and opened outside it. `Tree::absolute_base` for messages
+keeps the ordinary `td_url::MAX_URL` limit. The pictures its `cid:` URLs name
 among the message's own parts are decoded through td-picture at
 td-mail's limits, an SVG one painted at its natural size (td-mail
 README, "HTML mail"), and laid by `pipeline::again` with an

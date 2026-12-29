@@ -1,6 +1,7 @@
 //! Host-admitted, cooperative dedicated workers. The content thread
 //! runs exactly one realm at a time. Queues carry private wire text.
-use super::{bootstrap, dom, url, PageHost, TaskPhase};
+use super::{bootstrap, dom, PageHost, TaskPhase};
+use crate::address::MAX_URL;
 use crate::isolate::{Callback, Engine, Link};
 use core::sync::atomic::{AtomicBool, Ordering};
 use td_alloc::{Budget, BudgetShared, BudgetString, BudgetVec};
@@ -8,7 +9,6 @@ use td_js::{
     Argument, Binding, BindingError, EngineOptions, Fault, Host, Outcome, Reply, StrView,
     Termination,
 };
-use td_url::MAX_URL;
 
 const SETUP: &[u8] = concat!(
     "(native=>(",
@@ -215,7 +215,8 @@ impl Pool {
         let mut left = SOURCE_BYTES;
         let mut scripts = BudgetVec::<Source>::new(b)?;
         for script in catalog {
-            if !url::canonical_document(script.url).is_some_and(|url| url.origin() == doc.origin())
+            if !crate::address::canonical(b, script.url)?
+                .is_some_and(|url| url.origin() == doc.origin())
                 || scripts.iter().any(|s| s.url.as_deref() == Some(script.url))
                 || script.source.len() > left
             {
@@ -261,7 +262,7 @@ impl Pool {
                 return Ok(Reply::Null);
             }
             let (source, loading) = if let Some(origin) = self.origin.as_deref() {
-                if !url::canonical_document(&address).is_some_and(|u| u.origin() == origin) {
+                if !crate::address::canonical(b, &address)?.is_some_and(|u| u.origin() == origin) {
                     return Ok(Reply::Null);
                 }
                 let ticket =

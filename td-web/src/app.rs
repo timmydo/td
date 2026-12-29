@@ -9478,6 +9478,7 @@ mod tests {
     mod icons;
     mod imports;
     mod keys;
+    mod long_resources;
     mod modules;
     mod naming;
     mod navigation;

@@ -7,12 +7,12 @@
 
 use crate::charset;
 use crate::tree::{Sheet, Tree};
-use td_alloc::{Budget, BudgetError, BudgetString, BudgetVec};
+use td_alloc::{Budget, BudgetError, BudgetString, BudgetVec, Scratch};
 use td_charset::sniff;
 use td_charset::{Decoder, Encoding};
 use td_css::cascade::ImportScope;
 use td_html::document::NodeId;
-use td_url::{Reference, Url};
+use td_url::{AddressError, Reference, Url, BROWSER};
 
 /// The most sheets a page links and imports, `data:` ones among them: as
 /// many as td-css sets, beside the two of its own.
@@ -74,13 +74,26 @@ struct Entry {
     media: Media,
     /// The URL it is fetched from, as text, in the sheets term.
     url: Option<BudgetString>,
-    /// The URL it answered from, after redirects, as text in the sheets
-    /// term: what its imports and its own URLs are joined against.
+    /// The final URL after a redirect. Without one the request URL
+    /// is also the base for imports and resources.
     answered: Option<BudgetString>,
     state: State,
     /// Had from another site than the page's, or imported by one that
     /// was: the caller's to say, and what it is fetched with.
     foreign: bool,
+}
+
+impl Entry {
+    /// A dropped request no longer needs room in the URL budget.
+    fn discard(&mut self) -> bool {
+        if !matches!(self.state, State::Wanted | State::Asked) {
+            return false;
+        }
+        self.state = State::Dropped;
+        self.url = None;
+        self.answered = None;
+        true
+    }
 }
 
 /// What became of the sheets a page linked and imported but did not
@@ -118,15 +131,15 @@ pub enum Refused {
 /// imported, and one for each `style` element importing, which is made
 /// only with a sheet it imports taken.
 const MAX_ENTRIES: usize = 2 * MAX_SHEET_FETCHES;
-/// The longest URL a sheet is fetched from, as text: the longest td-url
-/// parses.
-pub const MAX_URL: usize = td_url::MAX_URL;
-/// What a page's sheets hold beside their text: their entries, reserved
-/// at once, room for each fetched one's URL and the URL it answered
-/// from, and the budgets' own blocks.
+/// The longest URL a sheet is fetched from, as text.
+pub const MAX_URL: usize = BROWSER.max_bytes();
+/// Shared by all requests and their redirects, independently of the
+/// size allowed for one address.
+const MAX_URL_BYTES: usize = 248 << 10;
+/// Entries, requests, redirect answers and budget metadata.
 const BOOKKEEPING: usize = MAX_ENTRIES * core::mem::size_of::<Entry>()
     + MAX_SHEET_FETCHES * core::mem::size_of::<u32>()
-    + 2 * MAX_SHEET_FETCHES * MAX_URL
+    + MAX_URL_BYTES
     + 4 * 1024;
 /// The most a page's sheets hold, of the sheets term: their text and
 /// their bookkeeping.
@@ -153,8 +166,9 @@ pub struct Sheets {
     /// and the imports' media lists are held in, the sheets term's: at
     /// most `MAX_TEXTS` of text beside `BOOKKEEPING`.
     texts: Budget,
-    /// The page's budget, which a `data:` URL's decoding scratch is
-    /// charged to while it is decoded.
+    /// The part of the sheets term shared by all retained URLs.
+    urls: Budget,
+    /// URL resolution scratch and decoding scratch for data URLs.
     page: Budget,
     /// The page's encoding: a linked sheet's by default.
     encoding: Encoding,
@@ -224,7 +238,7 @@ impl Sheets {
         page: &Budget,
         scripted: Option<Scripted>,
     ) -> Result<Self, BudgetError> {
-        let mut scratch = td_alloc::Scratch::new(page)?;
+        let mut scratch = Scratch::new(page)?;
         let base = tree.base(url, &mut scratch)?;
         let base = base.as_ref();
         let texts = page.child(MAX_HELD.saturating_add(Budget::metadata_bytes()))?;
@@ -232,6 +246,7 @@ impl Sheets {
             entries: td_alloc::BudgetVec::with_capacity(&texts, MAX_ENTRIES)?,
             imports: td_alloc::BudgetVec::with_capacity(&texts, MAX_SHEET_FETCHES)?,
             scripted,
+            urls: texts.child(MAX_URL_BYTES.saturating_add(Budget::metadata_bytes()))?,
             texts,
             page: page.try_clone()?,
             encoding,
@@ -389,43 +404,66 @@ impl Sheets {
             };
             return self.decoded(at, depth, &data.bytes, label, None, encoding);
         }
-        let reference = match base {
-            Some(base) => td_url::resolve(base, href),
-            None => Url::parse(href.trim_matches(|c: char| c <= ' ')).map(|url| Reference::Fetch {
-                url,
-                fragment: None,
-            }),
-        };
-        let url = match reference {
-            Ok(Reference::Fetch { url, .. }) => {
-                if self.scripted.is_some_and(|s| s.upgrades) {
-                    url.upgraded()
-                } else {
-                    url
-                }
-            }
-            Ok(Reference::Other { .. }) | Err(_) => {
-                self.refuse(Refused::Failed);
+        let text = match self.request_url(base, href) {
+            Ok(text) => text,
+            Err(why) => {
+                self.refuse(why);
                 return Ok(());
             }
         };
-        let https = url.https;
-        let text = url.text();
-        drop(url);
-        if (self.https && !https) || text.len() > MAX_URL {
-            self.refuse(Refused::Failed);
-            return Ok(());
-        }
-        if self.cycle(parent, &text) {
-            self.refuse(Refused::Skipped);
-            return Ok(());
-        }
-        let added = BudgetString::copy(&self.texts, &text)
-            .and_then(|url| self.add(node, parent, depth, media, Some(url), State::Wanted));
-        if added.is_err() {
+        if self.cycle(parent, &text)
+            || self
+                .add(node, parent, depth, media, Some(text), State::Wanted)
+                .is_err()
+        {
             self.refuse(Refused::Skipped);
         }
         Ok(())
+    }
+
+    fn request_url(&self, base: Option<&Url>, href: &str) -> Result<BudgetString, Refused> {
+        let mut scratch = Scratch::new(&self.page).map_err(|_| Refused::Skipped)?;
+        let supply = |size| scratch.buffer(size, td_alloc::string_with_capacity_in);
+        let reference = match base {
+            Some(base) => BROWSER.resolve(base, href, supply),
+            None => BROWSER
+                .parse(href.trim_matches(|c: char| c <= ' '), supply)
+                .map(|url| Reference::Fetch {
+                    url,
+                    fragment: None,
+                }),
+        };
+        let url = match reference {
+            Ok(Reference::Fetch { url, .. }) => url,
+            Err(AddressError::Storage) => return Err(Refused::Skipped),
+            Ok(Reference::Other { .. }) | Err(_) => return Err(Refused::Failed),
+        };
+        let url = if self.scripted.is_some_and(|s| s.upgrades) {
+            url.upgraded()
+        } else {
+            url
+        };
+        if self.https && !url.https {
+            return Err(Refused::Failed);
+        }
+        self.keep_url(&url)
+    }
+
+    fn keep_url(&self, url: &Url) -> Result<BudgetString, Refused> {
+        let length = url
+            .origin()
+            .len()
+            .saturating_add(url.path_and_query().len());
+        if length > MAX_URL {
+            return Err(Refused::Failed);
+        }
+        let mut text = td_alloc::BudgetString::with_capacity(&self.urls, length)
+            .map_err(|_| Refused::Skipped)?;
+        text.push_str_within_capacity(url.origin())
+            .map_err(|_| Refused::Skipped)?;
+        text.push_str_within_capacity(url.path_and_query())
+            .map_err(|_| Refused::Skipped)?;
+        Ok(text)
     }
 
     /// The imports at the head of sheet `at`'s `text`, each taken in turn.
@@ -503,8 +541,7 @@ impl Sheets {
         environment: Encoding,
     ) -> Result<(), BudgetError> {
         let Ok(Some((text, encoding))) = css_text(body, label, environment, &self.texts) else {
-            self.settle(at, State::Dropped);
-            self.refuse(Refused::Skipped);
+            self.refused(at as usize, Refused::Skipped);
             return Ok(());
         };
         self.imports_of(at, depth, &text, base, encoding)?;
@@ -558,11 +595,7 @@ impl Sheets {
 
     /// Sheet `at` was not had, and why.
     pub fn refused(&mut self, at: usize, why: Refused) {
-        let Some(entry) = self.entries.get_mut(at) else {
-            return;
-        };
-        if matches!(entry.state, State::Wanted | State::Asked) {
-            entry.state = State::Dropped;
+        if self.entries.get_mut(at).is_some_and(Entry::discard) {
             self.refuse(why);
         }
     }
@@ -594,16 +627,23 @@ impl Sheets {
             .unwrap_or(self.encoding);
         let label = content_type.and_then(charset::label);
         let label = label.as_ref().map(charset::Label::as_bytes);
-        let text = answered.text();
-        // Within MAX_URL, as the URL it was asked with: past it, its own
-        // URLs resolve as a `data:` sheet's do.
-        if text.len() <= MAX_URL {
-            let kept = BudgetString::copy(&self.texts, &text)?;
+        if entry
+            .url
+            .as_ref()
+            .and_then(|s| s.strip_prefix(answered.origin()))
+            != Some(answered.path_and_query())
+        {
+            let kept = match self.keep_url(answered) {
+                Ok(kept) => kept,
+                Err(why) => {
+                    self.refused(at, why);
+                    return Ok(());
+                }
+            };
             if let Some(entry) = self.entries.get_mut(at) {
                 entry.answered = Some(kept);
             }
         }
-        drop(text);
         let at = u32::try_from(at).map_err(|_| BudgetError::Limit)?;
         self.decoded(at, depth, body, label, Some(answered), environment)
     }
@@ -612,11 +652,11 @@ impl Sheets {
     /// in it are joined against. None for a `data:` sheet, which has no
     /// URL to join against, or one not come.
     pub fn answered(&self, at: usize) -> Option<&str> {
-        self.entries
-            .get(at)?
-            .answered
-            .as_ref()
-            .map(BudgetString::as_str)
+        let entry = self.entries.get(at)?;
+        if !matches!(entry.state, State::Ready { .. }) {
+            return None;
+        }
+        entry.answered.as_deref().or(entry.url.as_deref())
     }
 
     /// Whether a sheet is still to be fetched or being fetched.
@@ -630,8 +670,7 @@ impl Sheets {
     pub fn finish(&mut self) {
         let mut late = 0usize;
         for entry in self.entries.iter_mut() {
-            if matches!(entry.state, State::Wanted | State::Asked) {
-                entry.state = State::Dropped;
+            if entry.discard() {
                 late += 1;
             }
         }
@@ -1573,6 +1612,152 @@ mod tests {
         let url = Url::parse(url).unwrap();
         let sheets = Sheets::new(&tree, &url, Encoding::Utf8, &budget).unwrap();
         (tree, sheets, budget)
+    }
+
+    fn browser_url(bytes: usize) -> String {
+        let start = "https://example.org/";
+        format!("{start}{}", "x".repeat(bytes - start.len()))
+    }
+
+    #[test]
+    fn browser_addresses_allow_the_exact_limit_and_skip_the_next_byte() {
+        let limit = td_url::BROWSER.max_bytes();
+        for n in [6000, limit] {
+            let long = browser_url(n);
+            let (_, mut sheets, _) = page(
+                &format!(
+                    "<link rel=stylesheet href='{long}x{}'><link rel=stylesheet href='{long}'>",
+                    "z".repeat(limit - n)
+                ),
+                "https://example.org/",
+            );
+            assert_eq!(sheets.tally().failed, 1, "{n}");
+            let (at, wanted) = sheets.wanted().unwrap();
+            assert!(wanted == long);
+            let answered = Url::parse_within(&long, limit).unwrap();
+            sheets.arrived(at, &answered, None, b"p{}").unwrap();
+            assert!(sheets.answered(at) == Some(long.as_str()));
+        }
+    }
+
+    #[test]
+    fn browser_addresses_use_long_bases_but_mail_keeps_its_limit() {
+        let base = format!("{}/", browser_url(6000));
+        let (tree, sheets, _) = page(
+            &format!("<base href='{base}'><link rel=stylesheet href=screen>"),
+            "https://page.test/",
+        );
+        assert!(tree.absolute_base().is_none());
+        let expected = format!("{base}screen");
+        assert!(sheets.wanted().is_some_and(|(_, s)| s == expected));
+    }
+
+    #[test]
+    fn browser_addresses_resolve_imports_against_the_long_answer() {
+        let answer = format!("{}/screen", browser_url(6000));
+        let parsed = Url::parse_within(&answer, td_url::BROWSER.max_bytes()).unwrap();
+        let (_, mut sheets, _) = page("<link rel=stylesheet href=screen>", "https://page.test/");
+        let (at, _) = sheets.wanted().unwrap();
+        sheets
+            .arrived(at, &parsed, None, b"@import 'nested';p{}")
+            .unwrap();
+        assert!(sheets.answered(at) == Some(answer.as_str()));
+        let nested = format!("{}/nested", browser_url(6000));
+        assert!(sheets.wanted().is_some_and(|(_, s)| s == nested));
+    }
+
+    #[test]
+    fn browser_addresses_allow_absolute_imports_from_data_only() {
+        let long = browser_url(6000);
+        let markup = format!(
+            "<link rel=stylesheet href='data:text/css,@import \"{long}\";@import \"relative\";'>"
+        );
+        let (_, sheets, _) = page(&markup, "https://page.test/");
+        assert!(sheets.wanted().is_some_and(|(_, s)| s == long));
+        assert_eq!(sheets.tally().failed, 1);
+    }
+
+    #[test]
+    fn browser_addresses_bound_the_sum_and_keep_short_sheets() {
+        let long = browser_url(td_url::BROWSER.max_bytes());
+        let link = format!("<link rel=stylesheet href='{long}'>");
+        let (_, mut sheets, _) = page(
+            &format!("{}<link rel=stylesheet href=/ok>", link.repeat(4)),
+            "https://page.test/",
+        );
+        assert_eq!(sheets.tally().skipped, 1);
+        assert_eq!(sheets.tally().failed, 0);
+        let redirect = Url::parse_within(
+            &long.replacen("example.org", "example.net", 1),
+            td_url::BROWSER.max_bytes(),
+        )
+        .unwrap();
+        // Each refused request releases its URL, so the next redirect can fit.
+        for kept in [false, true, false] {
+            let (at, wanted) = sheets.wanted().unwrap();
+            assert!(wanted == long);
+            sheets.arrived(at, &redirect, None, b"p{}").unwrap();
+            assert_eq!(sheets.answered(at).is_some(), kept);
+        }
+        assert_eq!(sheets.tally().skipped, 3);
+        reply(&mut sheets, "https://page.test/ok", "a{}");
+        assert_eq!(sheets.texts().collect::<Vec<_>>(), ["p{}", "a{}"]);
+        assert!(sheets.bytes() <= MAX_HELD);
+        const {
+            assert!(
+                MAX_HELD
+                    <= MAX_TEXTS
+                        + (248 << 10)
+                        + MAX_ENTRIES * core::mem::size_of::<Entry>()
+                        + MAX_SHEET_FETCHES * 4
+                        + 4096
+            );
+        }
+    }
+
+    #[test]
+    fn browser_addresses_check_the_upgraded_length_for_script() {
+        let long = browser_url(td_url::BROWSER.max_bytes());
+        let plain = long.replacen("https:", "http:", 1);
+        let (tree, _, budget) = page(
+            &format!("<link rel=stylesheet href='{plain}x'><link rel=stylesheet href='{plain}'>"),
+            "https://page.test/",
+        );
+        let page = Url::parse("https://page.test/").unwrap();
+        let scripted = Scripted {
+            inline_imports: true,
+            upgrades: true,
+        };
+        let sheets = Sheets::for_script(&tree, &page, Encoding::Utf8, &budget, scripted).unwrap();
+        assert_eq!(sheets.tally().failed, 1);
+        assert!(sheets.wanted().is_some_and(|(_, s)| s == long));
+    }
+
+    #[test]
+    fn browser_addresses_do_not_copy_unchanged_answers_twice() {
+        let long = browser_url(td_url::BROWSER.max_bytes());
+        let link = format!("<link rel=stylesheet href='{long}'>");
+        let (_, mut sheets, _) = page(&link.repeat(3), "https://page.test/");
+        let parsed = Url::parse_within(&long, td_url::BROWSER.max_bytes()).unwrap();
+        for _ in 0..3 {
+            let (at, wanted) = sheets.wanted().unwrap();
+            assert!(wanted == long);
+            assert!(sheets.answered(at).is_none());
+            sheets.arrived(at, &parsed, None, b"p{}").unwrap();
+            assert!(sheets.answered(at) == Some(long.as_str()));
+        }
+        assert_eq!(sheets.tally(), Tally::default());
+    }
+
+    #[test]
+    fn browser_addresses_charge_base_scratch_and_do_not_change_hosts_on_refusal() {
+        let base = browser_url(td_url::BROWSER.max_bytes());
+        let (tree, _, _) = page(&format!("<base href='{base}'>"), "https://page.test/");
+        let page = Url::parse("https://page.test/").unwrap();
+        let small = Budget::new(MAX_ENTRIES * core::mem::size_of::<Entry>() + 4096).unwrap();
+        let before = small.used();
+        assert!(Sheets::new(&tree, &page, Encoding::Utf8, &small).is_err());
+        assert_eq!(small.used(), before);
     }
 
     #[test]

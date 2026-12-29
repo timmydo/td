@@ -24,7 +24,8 @@
     }
     // Check UTF-16 length before a rope can flatten. The host also
     // enforces its UTF-8 limits after conversion.
-    function string(value,limit=65536) {
+    const componentLimit=native("url","componentLimit");
+    function string(value,limit=componentLimit) {
         const raw=rawString(value);
         if(raw.length>limit) throw new Limit("Form input too long");
         return apply(well,raw,[]);
@@ -226,15 +227,15 @@
     function parse(n,input,base) {
         required(n);
         const text=rawString(input), ref=base===undefined?undefined:rawString(base);
-        if(text.length>65536) return null;
+        if(text.length>maxAddress) return null;
         if(ref===undefined) return native("url","parse",text);
-        if(ref.length>65536) return null;
+        if(ref.length>maxAddress) return null;
         const origin=native("url","parse",ref);
         return origin===null?null:native("url","join",text,origin);
     }
     function change(object,field,value) {
         const s=state(urls,object), text=rawString(value), u=s.url;
-        if(text.length>65536) return;
+        if(text.length>maxAddress) return;
         let protocol=u.protocol, host=u.host, path=u.path, query=u.query, hash=u.hash;
         if(field==="protocol") {
             for(let i=0;i<text.length;i++) {
@@ -328,7 +329,7 @@
         function navigate(receiver,op,value) {
             if(receiver!==location) throw new Bad("Illegal invocation");
             const text=rawString(value);
-            if(text.length>65536 || !native("history",op,apply(well,text,[])))
+            if(text.length>maxAddress || !native("history",op,apply(well,text,[])))
                 throw new Bad("Invalid URL");
         }
         if(history) {
@@ -357,7 +358,7 @@
             if(history && name==="hash") d.set={set(value) {
                 if(this!==location) throw new Bad("Illegal invocation");
                 const text=rawString(value);
-                if(text.length<=65536) native("history","fragment",part(text,0,1)==="#"?part(text,1):text);
+                if(text.length<=maxAddress) native("history","fragment",part(text,0,1)==="#"?part(text,1):text);
             }}.set;
             define(location,name,d);
         }

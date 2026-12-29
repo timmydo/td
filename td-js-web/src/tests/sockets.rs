@@ -24,6 +24,46 @@ fn grant_with_stress(src: &str, host: &mut Clock, stress: bool) -> Session {
 }
 
 #[test]
+fn shared_address_limit_for_websocket_construction() {
+    let mut h = Clock::default();
+    let mut session = grant(
+        "<script>new WebSocket('/'+'x'.repeat(6000))</script>",
+        &mut h,
+    );
+    assert_eq!(session.errors(), 0);
+    assert_eq!(
+        session.take_socket().unwrap().url.len(),
+        "wss://t.example/".len() + 6000
+    );
+}
+
+#[test]
+fn shared_address_limit_counts_the_socket_scheme() {
+    let mut h = Clock::default();
+    let endpoint = "wss://t.example/";
+    let fill = crate::address::MAX_URL - endpoint.len();
+    for prefix in [endpoint, "/", "//t.example/"] {
+        let source = format!(
+            r#"<script>
+        const full = "{prefix}"+"a".repeat({fill});
+        new WebSocket(full.slice(0,-1));
+        new WebSocket(full);
+        try {{ new WebSocket(full+"b"); throw 1; }}
+        catch(e) {{ if(e.name!=="SyntaxError") throw e; }}
+    </script>"#
+        );
+        let mut session = grant(&source, &mut h);
+        assert_eq!(session.errors(), 0);
+        for length in [crate::address::MAX_URL - 1, crate::address::MAX_URL] {
+            let ticket = session.take_socket().unwrap();
+            assert_eq!(ticket.url.len(), length);
+            assert!(ticket.url.starts_with(endpoint));
+        }
+        assert!(session.take_socket().is_none());
+    }
+}
+
+#[test]
 fn socket_grant_is_separate_and_never_uses_a_fetch_ticket() {
     let mut h = Clock::default();
     let mut s = grant(

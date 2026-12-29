@@ -24,14 +24,13 @@
         constructor(url,protocols=undefined) {
             if(!arguments.length || protocols!==undefined) throw new Bad("Expected socket URL only");
             let ref=string(url);
-            if(ref.length>2048) throw new Failure("Invalid URL","SyntaxError");
+            if(ref.length>maxAddress) throw new Failure("Invalid URL","SyntaxError");
             let start=0,end=ref.length;
             while(start<end && ref[start]<=" ")start++;
             while(end>start && ref[end-1]<=" ")end--;
             ref=apply(slice,ref,[start,end]);
-            if(apply(lower,apply(slice,ref,[0,4]),[])==="wss:")
-                ref="https:"+apply(slice,ref,[4]);
-            const address=ref.length>2048?null:native("url","join",ref,native("baseURI"));
+            if(apply(lower,apply(slice,ref,[0,4]),[])==="wss:") ref="https:"+apply(slice,ref,[4]);
+            const address=native("url","socket",ref,native("baseURI"));
             const id=address===null?null:native("socket",0,address);
             if(id===null) throw new Failure("Expected a secure same-origin URL","SyntaxError");
             const endpoint="wss:"+apply(slice,address,[6]);

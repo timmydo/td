@@ -1392,7 +1392,15 @@ pub fn subresource(
     stopped: &dyn Fn() -> bool,
 ) -> Result<Loaded, Failure> {
     subresource_bound(
-        screen, fetcher, cookies, site, foreign, url, ask, stopped, None,
+        screen,
+        fetcher,
+        cookies,
+        site,
+        foreign,
+        (url, None),
+        ask,
+        stopped,
+        None,
     )
 }
 
@@ -1404,7 +1412,7 @@ pub fn subresource_bound(
     cookies: &Cookies,
     site: &Site,
     foreign: bool,
-    url: Url,
+    url: (Url, Option<td_alloc::Charge>),
     ask: Ask,
     stopped: &dyn Fn() -> bool,
     policy: Option<RequestPolicy<'_>>,
@@ -1711,7 +1719,7 @@ pub fn subresource_request(
     cookies: &Cookies,
     site: &Site,
     foreign: bool,
-    url: Url,
+    (url, room): (Url, Option<td_alloc::Charge>),
     ask: Ask,
     stopped: &dyn Fn() -> bool,
     mut bound: Option<RequestPolicy<'_>>,
@@ -1721,8 +1729,8 @@ pub fn subresource_request(
         ..ask
     };
     let budget = fetcher.address_budget().map_err(|_| Failure::Fetch)?;
-    let mut url =
-        crate::address::Held::url(&budget, asked(&bound, url), None).map_err(|_| Failure::Fetch)?;
+    let mut url = crate::address::Held::redirect(&budget, asked(&bound, url), None, room)
+        .map_err(|_| Failure::Fetch)?;
     if let Some(b) = &bound {
         b.observe(&url);
     }
@@ -2925,7 +2933,7 @@ pub mod tests {
                 &jar(),
                 &site_of("https://example.org/"),
                 false,
-                initial,
+                (initial, None),
                 Ask::navigation(true),
                 &going,
                 Some(RequestPolicy::local("https://example.org", false)),
@@ -3660,7 +3668,7 @@ pub mod tests {
                 &jar(),
                 &site_of("https://example.org/"),
                 false,
-                url(endpoint),
+                (url(endpoint), None),
                 SHEET,
                 &|| false,
                 Some(policy),
@@ -3711,7 +3719,7 @@ pub mod tests {
                 &jar(),
                 &site_of("https://example.org/"),
                 false,
-                url(endpoint),
+                (url(endpoint), None),
                 ask,
                 &stopped,
                 Some(policy)

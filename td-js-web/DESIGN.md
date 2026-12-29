@@ -201,7 +201,7 @@ The page budget pays for module identities, edges, decoded source text,
 pending elements and classic referrers. Each external source admits
 up to 4 MiB. An inline source that grows past the engine limit in HTML
 decoding gives a syntax error on either engine.
-A body can request 256 distinct static imports, with 2048 UTF-8 bytes
+A body can request 256 distinct static imports, with 64 KiB of UTF-8
 per reference and URL. Requests past those limits fail as resource
 errors. Exhausting memory during gathering prevents partial startup,
 including on queues of only classic scripts.
@@ -217,7 +217,7 @@ After static gathering an embedding with external admission can call
 `Prepared::enable_dynamic_import` with an optional fetch allowance.
 With `None` the page budget alone bounds the number of sources.
 `Prepared::supply_at` requires external module admission and records
-classic referrers. An empty final URL, one over 2048 bytes or a failed
+classic referrers. An empty final URL, one over 64 KiB or a failed
 reservation refuses the supply, leaving the request open. Inline
 sources and classics supplied without a URL use the initial document
 base. A module uses the same base as its static imports.
@@ -676,7 +676,17 @@ invalid or noncanonical input, credentials or a fragment declines the
 session before script collection. The script budget owns the address.
 Without a supplied address the following bindings are absent.
 
-The page and window use the same address parser. Charge its temporary
+The page and window use the same address parser. Fetch, XHR,
+WebSocket construction, workers, scripts and module imports take
+the address limit from `td_url::BROWSER`. The trusted installers
+read the byte limit once through the private binding, to reject
+an overlong UTF-16 string before conversion. The host checks the
+converted bytes and the serialized result as well. Count a secure
+socket address with its `wss:` scheme. Only its internal `https:`
+spelling can use the two extra scheme bytes. A transport may have
+a smaller wire limit.
+
+Use the caller's memory for the parser. Charge its temporary
 strings together, and keep the stored base charged once across shared
 handles. Policy copies keep their own charges. Check a borrowed Load
 message for a canonical origin and normalized path before dispatch.

@@ -100,10 +100,6 @@ impl Exchange {
         let doc = crate::address::parse(page.budget(), page).ok()?;
         let req = match &self.request {
             Job::Worker(request) => {
-                let url = Url::parse(request.url()).ok()?;
-                if !doc.https || url.origin() != doc.origin() {
-                    return None;
-                }
                 let budget = request.budget();
                 let site = Site::of(&doc, budget).ok()?;
                 let screen =
@@ -114,13 +110,17 @@ impl Exchange {
                     limit: MAX_WORKER_SOURCE as u64,
                     deadline: Some(self.deadline),
                 };
+                let url = crate::address::parse(budget, request.url()).ok()?;
+                if !doc.https || url.origin() != doc.origin() {
+                    return None;
+                }
                 let (loaded, redirected) = fetch::subresource_request(
                     &screen,
                     fetcher.as_ref(),
                     cookies,
                     &site,
                     true,
-                    url,
+                    url.into_charged(),
                     ask,
                     &|| self.gone(),
                     Some(fetch::RequestPolicy::local(doc.origin(), true)),
@@ -158,7 +158,7 @@ impl Exchange {
             }
             Job::Fetch(req) => req,
         };
-        let (Reference::Fetch { url, .. }, _target_room) =
+        let (Reference::Fetch { url, .. }, target_room) =
             crate::address::resolve(req.reference.budget(), &doc, req.reference.as_str())
                 .ok()?
                 .into_charged()
@@ -193,7 +193,7 @@ impl Exchange {
             cookies,
             &site,
             req.credentials == FetchCredentials::Omit,
-            url,
+            (url, target_room),
             ask,
             &|| self.gone(),
             Some(bound),

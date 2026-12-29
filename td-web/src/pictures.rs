@@ -73,6 +73,9 @@ pub const MAX_BACKGROUND_KEYS: usize = 4 * MAX_BACKGROUNDS;
 /// The longest `data:` background picture's URL: td-css's longest token,
 /// `MAX_TOKEN_BYTES`, which a style's URL is (a test holds them equal).
 pub const MAX_DATA_URL: usize = 16 << 10;
+/// Shared by the resolved network URLs, data and any tab icon. A long
+/// base must not raise what a page can retain.
+const MAX_BACKGROUND_BYTES: usize = 1 << 20;
 /// An inbox's places: each inline picture's, then each background
 /// picture's.
 const MAX_PLACES: usize = MAX_PICTURES + MAX_BACKGROUNDS;
@@ -1004,7 +1007,7 @@ impl Pictures {
             let origin = BudgetString::copy(&term, url.origin()).ok()?;
             backdrops
                 .try_push(Backdrop {
-                    url: BudgetString::copy(&term, &target.text()).ok()?,
+                    url: blocking::page_text(&target, &term).ok()?,
                     foreign: true,
                     state: State::Wanted,
                 })
@@ -1294,25 +1297,31 @@ impl Pictures {
             if asker.slots.out() >= asker.most {
                 return;
             }
-            let url = match td_url::resolve(asker.base, src) {
-                Ok(Reference::Fetch { url, .. }) => match self.inbox.access.as_ref() {
-                    Some(limit) => {
-                        let url = limit.asked(url);
-                        if url.origin() != limit.origin() {
-                            if let Some(pending) =
-                                self.entries.get(at).and_then(|e| e.pending.as_ref())
-                            {
-                                pending.opaque.store(true, Ordering::SeqCst);
-                            }
-                        }
-                        url
-                    }
-                    None => url,
-                },
-                Ok(Reference::Other { .. }) | Err(_) => {
+            let (url, _room) = match crate::address::resolve(&self.term, asker.base, src)
+                .map(crate::address::Held::into_charged)
+            {
+                Ok((Reference::Fetch { url, .. }, room)) => (url, room),
+                Err(td_url::AddressError::Storage) => {
+                    self.refuse_ask(at, replacing, Why::Room);
+                    continue;
+                }
+                Ok((Reference::Other { .. }, _)) | Err(_) => {
                     self.refuse_ask(at, replacing, Why::Skipped);
                     continue;
                 }
+            };
+            let url = match self.inbox.access.as_ref() {
+                Some(limit) => {
+                    let url = limit.asked(url);
+                    if url.origin() != limit.origin() {
+                        if let Some(pending) = self.entries.get(at).and_then(|e| e.pending.as_ref())
+                        {
+                            pending.opaque.store(true, Ordering::SeqCst);
+                        }
+                    }
+                    url
+                }
+                None => url,
             };
             if self
                 .inbox
@@ -1323,8 +1332,10 @@ impl Pictures {
                 self.refuse_ask(at, replacing, Why::Skipped);
                 continue;
             }
-            let text = url.text();
-            drop(url);
+            if fetch::check_address(&url, None).is_err() {
+                self.refuse_ask(at, replacing, Why::Skipped);
+                continue;
+            }
             let Some(slot) = asker.slots.take_within(asker.most) else {
                 return;
             };
@@ -1350,7 +1361,7 @@ impl Pictures {
             let asked = (|| {
                 Ok::<_, BudgetError>(Asked {
                     owed: self.owed(at)?,
-                    url: BudgetString::copy(&self.term, &text)?,
+                    url: blocking::page_text(&url, &self.term)?,
                     density: chosen.density,
                     scale: self.environment.resolution_dppx,
                     site: self.site.copy(&self.term)?,
@@ -1365,7 +1376,7 @@ impl Pictures {
                     renderer: asker.renderer.try_clone()?,
                 })
             })();
-            drop(text);
+            drop(url);
             let spawned = match asked {
                 Ok(asked) => spawn(asker.fetcher, asked, slot),
                 Err(_) => Err(()),
@@ -1412,8 +1423,11 @@ impl Pictures {
                 continue;
             };
             if self.inbox.access.as_ref().is_some_and(|access| {
-                let admitted = Url::parse(backdrop.url.as_str())
-                    .is_ok_and(|url| access.admits(&access.asked(url), false));
+                let admitted =
+                    crate::address::parse(&self.term, backdrop.url.as_str()).is_ok_and(|url| {
+                        let (url, _room) = url.into_charged();
+                        access.admits(&access.asked(url), false)
+                    });
                 self.inbox.icon_origin(place) != Some(access.origin())
                     || !admitted
                     || !access.take()
@@ -1554,19 +1568,33 @@ impl Pictures {
             let at = if is_data(text) {
                 self.backdrop_of(text, false, &mut work)
             } else {
-                let foreign = subresource::sheet_foreign(from, sheets);
-                let joined_against = subresource::sheet_url(from, sheets, base);
-                let joined = subresource::join_in_sheet(joined_against.as_deref(), text);
-                match joined {
-                    Some(Reference::Fetch { url, .. }) => {
-                        // Another site's URL sends the page's cookies
-                        // neither way: fetched once.
-                        let foreign = foreign && self.site.holds(&url);
-                        self.backdrop_of(&url.text(), foreign, &mut work)
+                // A short CSS token may repeatedly copy a very long base.
+                let cost = match from {
+                    td_page::sheets::SheetBase::Document => {
+                        base.origin().len() + base.path_and_query().len()
                     }
-                    Some(Reference::Other { .. }) | None => Ok(None),
+                    td_page::sheets::SheetBase::Gathered(at) => sheets
+                        .and_then(|s| s.answered(at as usize))
+                        .map_or(0, str::len),
+                };
+                if !spend(&mut work, cost) {
+                    return false;
                 }
+                let foreign = subresource::sheet_foreign(from, sheets);
+                (|| {
+                    let joined_against = subresource::sheet_url(from, sheets, base, &self.term)?;
+                    let Some(url) =
+                        subresource::join_in_sheet(&self.term, joined_against.as_deref(), text)?
+                    else {
+                        return Ok(None);
+                    };
+                    // Foreign sheets never attach the page's cookies.
+                    let foreign = foreign && self.site.holds(&url);
+                    let text = blocking::page_text(&url, &self.term)?;
+                    self.backdrop_of(&text, foreign, &mut work)
+                })()
             };
+            let no_room = at.is_err() && work != 0;
             let key = at.and_then(|at| {
                 Ok(Key {
                     sheet,
@@ -1576,7 +1604,7 @@ impl Pictures {
                 })
             });
             let kept = key.and_then(|key| self.keys.try_push(key)).is_ok();
-            if !kept && self.over > over {
+            if !kept && (no_room || self.over > over) {
                 (self.over, self.unkept) = (over, 1);
             }
             self.keys.sort_unstable_by_key(|key| key.hash);
@@ -1626,13 +1654,13 @@ impl Pictures {
         foreign: bool,
         work: &mut usize,
     ) -> Result<Option<usize>, BudgetError> {
-        for (at, b) in self
-            .backdrops
-            .iter()
-            .enumerate()
-            .skip(usize::from(self.inbox.icon_origin.is_some()))
-        {
-            if b.foreign != foreign || b.url.as_str().len() != url.len() {
+        let mut left = MAX_BACKGROUND_BYTES;
+        for (at, b) in self.backdrops.iter().enumerate() {
+            left = left.saturating_sub(b.url.len());
+            if (at == 0 && self.inbox.icon_origin.is_some())
+                || b.foreign != foreign
+                || b.url.as_str().len() != url.len()
+            {
                 continue;
             }
             if !spend(work, url.len()) {
@@ -1644,9 +1672,9 @@ impl Pictures {
         }
         let most = match is_data(url) {
             true => MAX_DATA_URL,
-            false => td_url::MAX_URL,
+            false => crate::address::MAX_URL,
         };
-        if self.backdrops.len() >= MAX_BACKGROUNDS || url.len() > most {
+        if self.backdrops.len() >= MAX_BACKGROUNDS || url.len() > most.min(left) {
             self.over = self.over.saturating_add(1);
             return Ok(None);
         }
@@ -2915,7 +2943,8 @@ fn spawn(fetcher: &fetch::Shared, asked: Asked, slot: Slot) -> Result<(), ()> {
             );
             let judge = |url: &Url, redirected| access.is_none_or(|a| a.admits(url, redirected));
             let request = |ask: Ask| {
-                let url = Url::parse(url.as_str()).map_err(|_| Failure::Fetch)?;
+                let url = crate::address::parse(owed.inbox.budget(), url.as_str())
+                    .map_err(|_| Failure::Fetch)?;
                 let fetcher = fetcher.as_ref();
                 let policy = match icon {
                     Some(origin) => Some(
@@ -2933,7 +2962,15 @@ fn spawn(fetcher: &fetch::Shared, asked: Asked, slot: Slot) -> Result<(), ()> {
                     }),
                 };
                 fetch::subresource_request(
-                    &screen, fetcher, &cookies, &site, foreign, url, ask, &gone, policy,
+                    &screen,
+                    fetcher,
+                    &cookies,
+                    &site,
+                    foreign,
+                    url.into_charged(),
+                    ask,
+                    &gone,
+                    policy,
                 )
                 .map(|(loaded, _)| loaded)
             };
@@ -2973,7 +3010,7 @@ fn spawn(fetcher: &fetch::Shared, asked: Asked, slot: Slot) -> Result<(), ()> {
                 if accepted {
                     renderer.picture(Decode {
                         owed,
-                        loaded,
+                        reply: loaded.reply,
                         density,
                         scale,
                         term,
@@ -2989,7 +3026,7 @@ fn spawn(fetcher: &fetch::Shared, asked: Asked, slot: Slot) -> Result<(), ()> {
 /// A fetched picture for the render thread to decode.
 pub struct Decode {
     owed: Owed,
-    loaded: Loaded,
+    reply: fetch::Reply,
     density: f64,
     scale: f64,
     term: Budget,
@@ -3085,7 +3122,7 @@ fn drawing_markup(
 }
 
 /// Whether `src` is a `data:` URL, as `gather` reads one, before it is
-/// joined: a long one is past td-url's `MAX_URL`.
+/// joined: a long one can exceed the bound on network addresses.
 fn is_data(src: &str) -> bool {
     let src = src.trim_start_matches(|c: char| c.is_ascii() && (c as u8) <= b' ');
     src.get(..5)
@@ -3257,7 +3294,7 @@ impl Drop for Spending<'_> {
 pub(crate) fn decode(job: Decode) {
     let Decode {
         owed,
-        loaded,
+        reply,
         density,
         scale,
         term,
@@ -3266,15 +3303,14 @@ pub(crate) fn decode(job: Decode) {
         return;
     }
     if owed.inbox.icon_origin(owed.at).is_some() {
-        let result = match icon::decode(&loaded, &term) {
+        let result = match icon::decode(&reply, &term) {
             Ok(inline) => come(Ok(inline), 1.0, &term),
             Err(why) => Outcome::Refused(why),
         };
-        drop(loaded);
+        drop(reply);
         owed.answer(result);
         return;
     }
-    let reply = &loaded.reply;
     let outcome = decoded(
         &reply.body,
         reply.header("content-type"),
@@ -3283,7 +3319,7 @@ pub(crate) fn decode(job: Decode) {
         &owed.inbox,
         true,
     );
-    drop(loaded);
+    drop(reply);
     owed.answer(outcome);
 }
 
@@ -3559,6 +3595,23 @@ pub(crate) fn repaint(job: Repaint) {
 #[allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn icon_storage_failure_does_not_choose_the_next_link() {
+        let memory = Budget::new(4 << 20).unwrap();
+        let page = Url::parse("https://example.org/").unwrap();
+        let path = format!("/{}", "a".repeat(16000));
+        let markup = format!("<link rel=icon href='{path}'><link rel=icon href='/next'>");
+        let tree = Tree::parse(&markup, td_page::tree::Source::Markup, &memory).unwrap();
+        let tight = Budget::new(4096).unwrap();
+        assert_eq!(
+            icon::find(&tree, &page, &memory, |url| url)
+                .unwrap()
+                .path_and_query(),
+            path
+        );
+        assert!(icon::find(&tree, &page, &tight, |url| url).is_none());
+    }
 
     thread_local! {
         /// How many answers this thread has put into an inbox.

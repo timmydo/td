@@ -362,6 +362,33 @@ fn wire_rejects_at_the_first_unsupported_value() {
 }
 
 #[test]
+fn shared_address_limit_script_grant_distinguishes_refusal_from_memory() {
+    let b = Budget::new(1024).unwrap();
+    let valid = format!("https://a.example/{}", "x".repeat(6000));
+    let granted = |url| {
+        crate::workers::Pool::grant(&b, URL, &[WorkerScript { url, source: "" }])
+            .map(|pool| pool.is_some())
+    };
+    assert_eq!(granted("https://invalid host/"), Ok(false));
+    assert_eq!(granted(&valid), Err(Termination::OutOfMemory));
+}
+
+#[test]
+fn shared_address_limit_for_worker_scripts() {
+    let url = format!("https://a.example/{}", "w".repeat(6000));
+    let body = format!("<script>new Worker('{url}')</script>");
+    let page = prepare(
+        &body,
+        &[WorkerScript {
+            url: &url,
+            source: "",
+        }],
+    );
+    let session = page.start(options(), &mut Clock::default()).unwrap();
+    assert_eq!(session.errors(), 0);
+}
+
+#[test]
 fn source_grants_are_single_use_and_bound_to_a_session() {
     fn setup() -> Session {
         let mut h = Clock::default();

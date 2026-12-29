@@ -56,7 +56,7 @@ fn candidates(tree: &Tree) -> Option<impl Iterator<Item = &str>> {
             return None;
         }
         let href = e.attribute("href")?.trim_matches(|c: char| c <= ' ');
-        (!href.is_empty() && href.len() <= 2048).then_some(href)
+        (!href.is_empty() && href.len() <= crate::address::MAX_URL).then_some(href)
     });
     Some(candidates.take(8))
 }
@@ -75,7 +75,7 @@ pub(super) fn find(
     page: &Url,
     memory: &Budget,
     asked: impl Fn(Url) -> Url,
-) -> Option<Url> {
+) -> Option<crate::address::Held<Url>> {
     if !page.https {
         return None;
     }
@@ -83,13 +83,21 @@ pub(super) fn find(
     candidates.peek()?;
     let mut scratch = td_alloc::Scratch::new(memory).ok()?;
     let base = tree.base(page, &mut scratch).ok()?;
-    candidates.find_map(|href| {
-        let Reference::Fetch { url, .. } = td_url::resolve(&base, href).ok()? else {
-            return None;
+    for href in candidates {
+        let resolved = match crate::address::resolve(memory, &base, href) {
+            Ok(resolved) => resolved,
+            Err(td_url::AddressError::Storage) => return None,
+            Err(_) => continue,
         };
-        let url = asked(url);
-        (url.origin() == page.origin()).then_some(url)
-    })
+        let (Reference::Fetch { url, .. }, room) = resolved.into_charged() else {
+            continue;
+        };
+        let url = crate::address::Held::redirect(memory, asked(url), None, room).ok()?;
+        if url.origin() == page.origin() && fetch::check_address(&url, None).is_ok() {
+            return Some(url);
+        }
+    }
+    None
 }
 
 pub(super) fn accepts(loaded: &Loaded) -> bool {
@@ -97,8 +105,7 @@ pub(super) fn accepts(loaded: &Loaded) -> bool {
 }
 
 /// On the render thread. Only the 16-by-16 fit survives decoding.
-pub(super) fn decode(loaded: &Loaded, term: &Budget) -> Result<Inline, Why> {
-    let reply = &loaded.reply;
+pub(super) fn decode(reply: &fetch::Reply, term: &Budget) -> Result<Inline, Why> {
     let mime = reply
         .header("content-type")
         .and_then(|v| v.split(';').next())

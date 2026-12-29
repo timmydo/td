@@ -802,6 +802,26 @@ fn timers_wake_the_window_only_on_the_shown_tab() {
 }
 
 #[test]
+fn shared_address_limit_for_script_redirects_and_module_parents() {
+    let dir = format!("https://example.org/{}/", "s".repeat(6000));
+    let child = format!("{dir}child.js");
+    let module = format!("{dir}entry.js");
+    let classic = format!("{dir}classic.js");
+    let table = Arc::new(Table::default()
+        .page(HERE,"text/html",&format!("<p id=x>start</p><script src='/go'></script><script type=module src='{module}'></script>"))
+        .redirect("https://example.org/go",&classic)
+        .page(&classic,"text/javascript","document.getElementById('x').textContent='classic'")
+        .page(&module,"text/javascript","import './child.js'")
+        .page(&child,"text/javascript","document.getElementById('x').textContent+=' module'"));
+    let mut app = app_over(table.clone());
+    app.script = true;
+    app.open(HERE);
+    settle(&mut app);
+    assert_eq!(page_text(&app).trim(), "classic module");
+    assert_eq!(table.urls().len(), 5);
+}
+
+#[test]
 fn same_origin_classics_share_the_inline_queue() {
     let table = Arc::new(
         Table::default()

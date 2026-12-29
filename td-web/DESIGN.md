@@ -447,7 +447,9 @@ Every byte td-web reads from the network comes through its fetch
 service (`td-fetch-client`), which holds TLS, name resolution, the
 timeouts and the body ceilings. td-web holds a Unix socket. Secure
 WebSockets for admitted scripts (§10, "Page scripts") require the
-service's `td-websocket 1` protocol. For `http` and `https` td-web
+service's `td-websocket 1` protocol. Its 2048-byte wire address
+limit applies independently of the browser's URL parser. For
+`http` and `https` td-web
 uses GET or POST for navigation. Form submissions use the body and content type
 of their form encoding ("Form controls") through `navigation_into` or
 `upload_within`. A request marked `public` refuses a local address on
@@ -3958,9 +3960,10 @@ not guarantee admission: a sufficiently complex sheet can exhaust 40 MiB
 before compilation finishes, and the page follows "Cuts" below. A
 page's gathered sheets (below, "Subresources") hold at most 4 MiB of
 text, their entries, at most twice `MAX_SHEET_FETCHES` and never
-grown, and their fetches' URLs, each at most `MAX_URL`,
-`gather::MAX_HELD`, in a child of the page's budget, and the
-compilation's child is the sheets term less what they hold. Measured
+grown, and 248 KiB shared between the URLs of their requests and
+their distinct redirect destinations, each at most the browser's
+64 KiB. Together these fit `gather::MAX_HELD` in a child of the
+page's budget. Compilation has the rest of the sheets term. Measured
 (`subresource::tests::measure_sheets`, the corpus of
 "Measuring and checking" with every sheet it links and imports, the least child
 that compiles them found by halving), a page's sheets need at most
@@ -4490,8 +4493,10 @@ its `charset` is its label; one that does not decode is a sheet not
 applied; it counts toward `MAX_SHEET_FETCHES`, and since it has no URL
 to join against, its imports are taken only when absolute. A fetched
 sheet's URL is kept, as text in the sheets term, for joining its
-imports and refusing cycles, at most `MAX_URL` (td-url's 2,048 bytes), one
-longer not applied. A reply other than `2xx` is dropped. A sheet asks
+imports and refusing cycles. The URL it answered from is stored
+separately only if it differs from the request. A URL past the
+browser's 64 KiB (§4) or the shared URL budget ("Memory") leaves that
+sheet unapplied. A reply other than `2xx` is dropped. A sheet asks
 `accept: text/css,*/*;q=0.1`, and one whose type's essence is not
 `text/css` is not applied, with no quirks-mode exception, since td-web
 has no quirks mode; one with no `content-type` is taken, as Fetch
@@ -4554,7 +4559,10 @@ own, its slot held by the thread and given back when the service has
 answered and the thread ends, whether or not anyone still waits for the
 answer. A sheet's body stays on its fetch thread until it is handed to
 the render thread with its slot, and one no longer waited for is
-dropped there, as a stopped navigation's is. Naming a fetch thread uses
+dropped there, as a stopped navigation's is. A sheet's final address
+stays charged to the page root through that handoff. Fonts and
+pictures pass only response data to the decoder.
+Naming a fetch thread uses
 the page root's reservation allowance for a navigation or sheet and the
 pictures term's allowance for a picture. A fetch runs unnamed if that
 reservation fails. The window holds its own handle to the page root for
@@ -4699,7 +4707,8 @@ navigation is out, so the next page's sheets come first; those already
 out are taken. Each candidate chosen is joined against the page's
 `<base href>`, else its URL, as a link is; one of a scheme other than
 `http`, `https` and `data` is not fetched. A `data:` one is known as such before it is joined, whatever
-its length, td-url's `MAX_URL` notwithstanding: its bound is td-html's
+its length, outside the browser's network address bound. Its bound is
+td-html's
 1 MiB attribute (`MAX_ATTRIBUTE_BYTES`), base64 to about 768 KiB
 decoded, a longer `src` dropping the page to its text (rung 3), so
 `MAX_PICTURE_BODY` does not bind it. td-web keeps no cache: each `img`
@@ -4832,8 +4841,8 @@ whatever `src` it is written with.
 slot for one same-origin HTTPS `link rel=icon` from the document head.
 Look through the first 128 children at each level from the document
 to the head's links. Match the icon token in at most 128 bytes of rel.
-Consider up to eight nonblank hrefs of at most 2048 bytes, taking the
-first matching origin after base resolution. Skip links with media,
+Consider up to eight nonblank hrefs within the browser's address bound,
+taking the first matching origin after base resolution. Skip links with media,
 integrity, non-anonymous crossorigin or an unsupported type. No
 implicit request, redirect, cookies or fallback after failure.
 
@@ -4878,8 +4887,9 @@ and a URL named before is found by a hash of its sheet and text
 (`inline::url_key`), its text then compared; the URL text a layout is
 read for is held to `MAX_URL_WORK` (4 MiB), each URL its bytes and
 `URL_READ` (64) more, a unit for each entry of its hash walked past
-and its bytes again for each text compared, past which the boxes
-after name none. Each layout is read from its first box, so on a page
+and its bytes again for each text compared. Resolving a new key also
+counts the bytes of its base URL. Once the work is spent, later boxes
+name none. Each layout is read from its first box, so on a page
 whose layouts name the same values in the same order those boxes stay
 unnamed, their pictures undrawn. A `data:` URL
 is its own whatever its base, never joined. Another is joined as CSS
@@ -4908,11 +4918,13 @@ nothing, is kept once by its URL alone. They are at most
 them, a sheet and a text each, at most `MAX_BACKGROUND_KEYS` (256);
 one past the first is counted not shown, one past the second draws
 nothing. Their texts are the pictures term's
-bookkeeping ("Memory"): each picture's URL, a `data:` one at most
-`MAX_DATA_URL` and another at most `MAX_URL`, each way's text as
-written, at most td-css's longest token, and the URL of the `data:`
-one being decoded, so at most some 5 MiB in all by those bounds, not
-by one of its own; and a layout's set copies the text of each way
+bookkeeping ("Memory"). Each network address can use up to the
+browser's 64 KiB after joining, each `data:` URL up to `MAX_DATA_URL`.
+Together the stored background URLs, including a tab icon, hold at
+most 1 MiB. A new one that does not fit is counted not shown.
+The text of each way a URL was written uses at most td-css's longest
+token. With the URL of the `data:` picture being decoded this comes
+to about 5 MiB in all. A layout's set copies the text of each way
 whose picture has come, at most 4 MiB, into the page's budget. A page
 whose `style` elements, gathered sheets and `style` attributes hold
 no `url(` or `src(` (td-page's `sheets::names_url`) makes no
@@ -5356,7 +5368,9 @@ background image's URL is (`subresource::sheet_url`): against the URL
 a gathered sheet answered from, after redirects, as CSS Values 4
 resolves a sheet's URLs against its response URL; against the page's
 base for a `style` element's; and only when absolute for a `data:`
-sheet's, which has no URL. The first source is asked first and each
+sheet's, which has no URL. A resolved address takes up to the
+browser's 64 KiB, charged with the other sources to the fonts term.
+The first source is asked first and each
 failing one (its fetch failed or was refused, or what came is no font
 that reads, or one td does not draw) giving way to the next, as CSS
 Fonts 4 takes the first source that loads. A source of a scheme td-web

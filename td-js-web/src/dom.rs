@@ -1129,7 +1129,7 @@ impl Host for Environment<'_> {
                     return Ok(Reply::Bool(false));
                 }
             }
-            call.charge(source.len().min(td_url::MAX_URL) as u32);
+            call.charge(source.len().min(crate::address::MAX_URL) as u32);
             self.host.scripts(Step::Added);
             if let Some(page) = dom
                 .address()
@@ -1143,8 +1143,11 @@ impl Host for Environment<'_> {
                     .as_ref()
                     .and_then(|b| b.url.as_deref())
                     .unwrap_or(&page);
-                if let Some(url) = script::resolve(base, source) {
-                    let url = super::session::asked(dom.rules.as_deref(), url);
+                let upgrade = dom.rules.as_deref().is_some_and(|rules| rules.upgrades());
+                if let Some(resolved) = script::resolve(dom.tree.budget(), base, source, upgrade)
+                    .map_err(Termination::from)?
+                {
+                    let url = &resolved.0;
                     if let Some(added) = &mut dom.added_scripts {
                         // Freeze both the judged live base and the attributes.
                         let integrity = dom
@@ -1170,8 +1173,8 @@ impl Host for Environment<'_> {
                         }
                         return Ok(Reply::Bool(true));
                     }
-                    if let Some(why) = LeftOut::away(&url, &page) {
-                        self.host.left_out(why, Some(&url));
+                    if let Some(why) = LeftOut::away(url, &page) {
+                        self.host.left_out(why, Some(url));
                     }
                 }
             }

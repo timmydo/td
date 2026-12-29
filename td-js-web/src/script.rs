@@ -120,16 +120,25 @@ pub(crate) fn vacant(doc: &Document, id: NodeId, script: &Script<'_>) -> bool {
     script.src.is_none() && texts.all(str::is_empty)
 }
 
-/// What a script `reference` asks for; none if it is no URL to fetch.
-pub fn resolve(base: &td_url::Url, reference: &str) -> Option<td_url::Url> {
-    // `td_url::resolve` copies it before it looks at the length.
-    if reference.len() > td_url::MAX_URL {
-        return None;
+/// A resolved script URL and its charge through policy checks and handoff.
+/// Invalid references have no destination. Storage refusal is a separate loss.
+pub fn resolve(
+    budget: &td_alloc::Budget,
+    base: &td_url::Url,
+    reference: &str,
+    upgrade: bool,
+) -> Result<Option<(td_url::Url, td_alloc::Charge)>, td_alloc::BudgetError> {
+    let url = match crate::address::resolve(budget, base, reference) {
+        Ok(td_url::Reference::Fetch { url, .. }) => url,
+        Err(td_url::AddressError::Storage) => return Err(td_alloc::BudgetError::Limit),
+        _ => return Ok(None),
+    };
+    let url = if upgrade { url.upgraded() } else { url };
+    if url.origin().len() + url.path_and_query().len() > crate::address::MAX_URL {
+        return Ok(None);
     }
-    match td_url::resolve(base, reference).ok()? {
-        td_url::Reference::Fetch { url, .. } => Some(url),
-        td_url::Reference::Other { .. } => None,
-    }
+    let charge = budget.charge(url.retained_bytes())?;
+    Ok(Some((url, charge)))
 }
 
 const TYPES: &[&str] = &[

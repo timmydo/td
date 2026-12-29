@@ -16,7 +16,7 @@ use td_js::{Ast, ModuleLoader, ParseErrorKind, ParseOptions, Scratch};
 // The high bit of a wire referrer distinguishes classic scripts.
 const CLASSIC_BASE: usize = 1 << 31;
 pub(crate) const MAX_PER_UNIT: usize = 256;
-pub(crate) const MAX_URL: usize = 2048;
+pub(crate) use crate::address::MAX_URL;
 const MAX_BYTES: usize = 4 << 20;
 
 pub(crate) struct Graph {

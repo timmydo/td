@@ -8,21 +8,6 @@ use td_url::{Reference, Url};
 
 const COMPONENT: usize = 64 << 10;
 
-// The final fetch address is host-supplied. Reject ambiguous spellings,
-// credentials and fragments before copying anything into the page.
-pub(super) fn document_address(value: &str) -> bool {
-    canonical_document(value).is_some()
-}
-
-pub(super) fn canonical_document(value: &str) -> Option<Url> {
-    if value.len() > td_url::MAX_URL {
-        return None;
-    }
-    Url::parse(value)
-        .ok()
-        .filter(|url| value.strip_prefix(url.origin()) == Some(url.path_and_query()))
-}
-
 /// The text of a page's judged base.
 pub(super) fn base<'a>(
     url: &Url,
@@ -44,7 +29,19 @@ pub(super) fn call<'a>(
 ) -> Result<Reply<'a>, BindingError> {
     let op = call.text(1)?;
     let is = |name: &[u8]| op.same(StrView::Latin1(name));
-    let join = is(b"join");
+    if is(b"limit") {
+        return Ok(Reply::Number(MAX_URL as f64));
+    }
+    if is(b"componentLimit") {
+        return Ok(Reply::Number(COMPONENT as f64));
+    }
+    let socket = is(b"socket");
+    let policy = if socket {
+        address::SOCKET
+    } else {
+        td_url::BROWSER
+    };
+    let join = socket || is(b"join");
     let parse = join || is(b"parse");
     let encode = is(b"encode");
     let decode = is(b"decode");
@@ -59,7 +56,7 @@ pub(super) fn call<'a>(
         None
     };
     let mut input = BudgetString::new(out.budget()).map_err(Termination::from)?;
-    let limit = if form { COMPONENT } else { MAX_URL };
+    let limit = if form { COMPONENT } else { policy.max_bytes() };
     if !bounded_string(host, &mut input, call.text(2)?, limit)? {
         return if form {
             Err(BindingError::Range("Form component too long"))
@@ -80,7 +77,7 @@ pub(super) fn call<'a>(
             let base = out.split_once('#').map_or(out.as_str(), |(base, _)| base);
             call.charge(base.len() as u32);
             address::parse(out.budget(), base)
-                .and_then(|base| address::resolve(out.budget(), &base, &input))
+                .and_then(|base| address::resolve_within(out.budget(), &base, &input, policy))
         } else if absolute(&input) {
             address::address(out.budget(), &input)
         } else {
@@ -107,7 +104,7 @@ pub(super) fn call<'a>(
         return Err(BindingError::Type("Invalid URL operation"));
     }
     call.charge(out.len() as u32);
-    if !form && out.len() > MAX_URL {
+    if !form && out.len() > limit {
         return Ok(Reply::Null);
     }
     Ok(Reply::Text(out))

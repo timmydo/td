@@ -19,6 +19,24 @@ fn open(table: Table) -> (App, Arc<Table>) {
 }
 
 #[test]
+fn shared_address_limit_for_same_origin_worker() {
+    let name = format!("{}.js", "w".repeat(6000));
+    let worker = format!("https://example.org/assets/{name}");
+    let (mut app, table) = open(
+        Table::default()
+            .page(HERE, "text/html", &PAGE.replace("worker.js", &name))
+            .page(
+                &worker,
+                "text/javascript",
+                "onmessage=e=>postMessage(e.data*2)",
+            ),
+    );
+    await_text(&mut app, "42");
+    assert_eq!(table.urls().len(), 2);
+    assert!(table.urls().contains(&worker));
+}
+
+#[test]
 fn public_script_get_omits_cookies_and_parent_timers_progress() {
     let (mut app, table) = open(
         site()
