@@ -1644,7 +1644,9 @@ While it says `waiting`:
   is held outside a small slot. If none is, it writes `idle JOB`, with the
   number the file gave, to `idle` in the run directory, and otherwise
   removes that. So "idle" cannot cross a claim. A check outside the pool
-  is not waited for.
+  is not waited for. A [send to a mirror](#a-send-that-was-cut-off) whose
+  process lives keeps "idle" away too. New ones begin meanwhile, so one can
+  still be cut off, and is then tried again after the boot.
 
 While it says `restarting`, a job that ends for want of its endpoint or its
 worker is no [lost attempt](#lost-jobs): its check starts over. The word is
@@ -4915,9 +4917,50 @@ Pin up to 32 landings and the current attempt in one local snapshot.
 Check the binding even when idle. Send in order with the same guards
 and readback as `publish-through`. With no work, return successfully
 without a connection. Stop at the first error. A later invocation
-can resume a retry, including a lost response. Refuse an outstanding
-send, divergence or a changed epoch requiring restore reconciliation.
+can resume a retry, including a lost response, and a send [whose process
+is gone](#a-send-that-was-cut-off). Refuse a send whose process still
+lives, divergence or a changed epoch requiring restore reconciliation.
 Inspect status and delivery history before intervening.
+
+`publish-live` repeats this. It tries again after a lost connection, an
+unconfirmed send and while another process sends to the mirror, and stops
+on the rest. It begins no send while the machine [is
+restarting](#a-restart-for-an-update).
+
+### A send that was cut off
+
+A process that sends to a mirror holds a shared lock on the empty file
+`mirror-NAME` in the repository's directory, from before its attempt is in
+the store until the outcome is. The kernel ends the lock with the process,
+however it ends, and the transport does not inherit it. So an attempt that
+reads `sending` while nobody holds the lock has no publisher any more, and
+the queue takes it over: the attempt becomes `uncertain` and the same
+landing is tried under the next number. The queue reads the attempt first
+and then looks for the lock, and starting an attempt requires the number it
+read, so of two processes that take over at once only one sends.
+
+An orderly restart ends the publishers: td-svc sends SIGTERM, which they do
+not handle, and kills the unit's whole leaf at its deadline
+(`../td-svc/DESIGN.md`). A power loss does as much. No process outlives the
+boot, and a lock is not stored. Within one boot a publisher that crashed can
+leave its transport behind. The appliance's receiver ends that send once it
+finds the publisher gone; another transport can go on.
+
+Such a rest, and a push that the destination already works on, can still
+move the destination's main after the lock is free. That does no harm: the
+next attempt first asks for the destination's main and is `observed` where
+it is there already. If the old push lands after that question, the
+destination refuses the new one, since its update names the previous main
+as the old value, and the attempt is a `retry`. The old push, for its part,
+can only bring main to the landing it was for, and only from the main before
+it.
+
+The lock does not reach another machine. A copy of the forge that runs
+beside it needs fencing, as before a restore. A store restored from a backup
+still waits for [`resume-mirror`](#resuming-publication-after-restore),
+whether or not the process lives. An explicit `publish` with the latest
+number asks for no lock: it is the operator's way past a publisher that
+hangs.
 
 ### Publication attempts
 
@@ -6315,8 +6358,8 @@ Agent grants, push attribution, builder policy, changes, assignments,
 agents' reviews, report bindings and delegated keys are part of the
 export. Reauthorize restored agents with `set-agent` after auditing
 `list-keys`. The selected objects include packs, manifests, reports and
-review texts. Empty builder lock files are local to the running
-endpoints and can be omitted from backup.
+review texts. Empty builder and mirror lock files are local to the running
+processes and can be omitted from backup.
 
 ```sh
 mkdir -m 700 "$out/saved"
@@ -6587,8 +6630,9 @@ activation use td's fixed paths.
   existing repository. Preparation and workers read the active policy
   and use the same committer. They cannot approve. Publication starts
   only after explicit registration for a completed landing.
-  The watcher waits for its receiver socket and an automatic mirror
-  state. Recovery uses the same fixed transport as registration.
+  The watcher waits for its receiver socket and a mirror state that the
+  publisher goes on from by itself: any but `diverged`, `refused` and
+  `restore`. Recovery uses the same fixed transport as registration.
 * Each destination has a dedicated receive-pack service as td-publish
   (981). This account owns `/var/home/td-publish`, including generated
   keys and any local bare repositories. Only its transports can read the

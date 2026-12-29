@@ -188,3 +188,35 @@ fn the_first_recovery_after_a_boot_loses_no_attempt() {
     assert_eq!(Peer::new(&f, "z", 4).job(6), None);
     assert_eq!(said(&f, A), LOST);
 }
+
+/// A mirror's publisher is cut off by a restart as a check is.
+#[test]
+#[ignore = "requires host Git"]
+fn an_update_waits_for_a_send_and_its_restart_begins_none() {
+    let (f, base) = start("sha1", "branch");
+    std::fs::create_dir(f.scratch.path().join("td-restart")).unwrap();
+    std::fs::write(swept(&f), "").unwrap();
+    let p = mirror::landed(&f, &base, 3, "one");
+    mirror::bare(&f, "peer", "sha1");
+    f.git(&["push", "peer", &format!("{base}:{MAIN}")]);
+    mirror::register(&f, "peer", &p, &base);
+    let recv = receiver();
+    let publisher = || f.command(&["publish-live", "repo", "peer", "1", "--", &recv, "peer"]);
+    tell(&f, "restarting", 60);
+    let live = Live(publisher().spawn().unwrap());
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    assert_eq!(f.run(&["mirror-log", "repo", "peer"]), "");
+    drop(live);
+
+    // One that has begun ends first.
+    tell(&f, "waiting", 7200);
+    std::fs::write(f.scratch.path().join("peer/refs/heads/main.lock"), "").unwrap();
+    let sender = Live(mirror::held_transfer(&f, publisher()).0);
+    let _live = Live::new(&f);
+    let hint = f.db.run().join("idle");
+    std::thread::sleep(std::time::Duration::from_secs(4));
+    assert!(!hint.exists(), "a send runs");
+    // One without its process holds nothing up.
+    drop(sender);
+    wait_for(|| hint.exists());
+}

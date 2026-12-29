@@ -508,11 +508,11 @@ kept across a boot.
   it, an ordered reboot still goes ahead, but a wait fails with the system
   installed.
 - `/run/td-forge/idle`, the forge account's, holds `idle JOB` and a line
-  feed while no full check runs. It is a hint. Root opens it without
-  following a link and without waiting, and takes it only from a regular
-  file of UID 980 that is at most 30 seconds old, not of the future, and
-  has exactly these bytes with this job's number. Anything else means that
-  a check runs.
+  feed while no full check runs and nothing is on its way to a mirror. It
+  is a hint. Root opens it without following a link and without waiting,
+  and takes it only from a regular file of UID 980 that is at most 30
+  seconds old, not of the future, and has exactly these bytes with this
+  job's number. Anything else means that a check or a send runs.
 
 So the forge can choose when, within the two hours, a restart comes that
 the administrator has already ordered. It cannot cause one, prevent one or

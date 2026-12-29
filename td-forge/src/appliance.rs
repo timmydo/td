@@ -518,10 +518,7 @@ pub(super) fn service(role: &str) -> io::Result<()> {
             let name = role.strip_prefix("watch-").ok_or_else(invalid)?;
             while !Path::new(REPO).try_exists()?
                 || !transport::listening(name)
-                || !matches!(
-                    field(forge("mirror-status").arg(name), 1, &mut [0; 512]),
-                    Ok("pending" | "retry" | "current")
-                )
+                || !field(forge("mirror-status").arg(name), 1, &mut [0; 512]).is_ok_and(publishes)
             {
                 std::thread::sleep(INTERVAL);
             }
@@ -539,10 +536,26 @@ pub(super) fn service(role: &str) -> io::Result<()> {
     }
 }
 
+/// Whether the publisher goes on by itself from this state of its mirror.
+/// It looks itself whether a `sending` one still has its process.
+fn publishes(state: &str) -> bool {
+    matches!(state, "pending" | "retry" | "current" | "sending")
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_publisher_starts_after_a_send_that_was_cut_off() {
+        for state in ["pending", "retry", "current", "sending"] {
+            assert!(publishes(state), "{state}");
+        }
+        for state in ["diverged", "refused", "restore", ""] {
+            assert!(!publishes(state), "{state}");
+        }
+    }
 
     #[test]
     fn database_ready_steps_through_every_carried_version() {

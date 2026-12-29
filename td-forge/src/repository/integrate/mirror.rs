@@ -365,6 +365,20 @@ fn moved_ms(db: &mut Db<'_>, entry: &Landing) -> Result<u64, Failure> {
     Ok(at_ms)
 }
 
+/// Whether no process sends to a mirror now.
+pub(super) fn quiet(admission: &impl Reservations, path: &Path) -> Result<bool, Failure> {
+    let root = directory(path)?;
+    for mirror in lag(admission, path)?
+        .iter()
+        .filter(|m| m.state == "sending")
+    {
+        if send::held(&root, &mirror.name)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 pub(in crate::repository) fn check_name(name: &str) -> Result<(), Failure> {
     if name.len() > 64
         || !name
@@ -481,8 +495,10 @@ pub(super) fn run(
             binding: &binding,
         };
         return match delay {
-            Some(raw) => schedule::repeat(command, arg(&raw)?, || peer.batch(admission, None)),
-            None => peer.batch(admission, None),
+            Some(raw) => {
+                schedule::repeat(command, arg(&raw)?, || peer.batch(admission, None, true))
+            }
+            None => peer.batch(admission, None, false),
         };
     }
     if command == "resume-mirror" {
@@ -511,7 +527,7 @@ pub(super) fn run(
             binding: &binding,
         };
         if command == "publish-through" {
-            return peer.batch(admission, Some((&ticket, result, prior)));
+            return peer.batch(admission, Some((&ticket, result, prior)), false);
         }
         return peer.publish(admission, &ticket, result, prior, None);
     }

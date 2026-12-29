@@ -37,37 +37,39 @@ fn marker(
     suffix: &str,
     create: bool,
 ) -> io::Result<Option<File>> {
-    let mut buf = [0; 96];
-    let p = Path::new(
-        format_into(
-            &mut buf,
-            format_args!(
-                "/proc/self/fd/{}/builder-{ordinal}-{index}{suffix}",
-                root.as_raw_fd()
-            ),
-        )
-        .map_err(|_| invalid())?,
-    );
-    match p.symlink_metadata() {
-        Ok(m) if m.is_file() && m.len() == 0 => {
-            Ok(Some(OpenOptions::new().read(true).write(create).open(p)?))
-        }
-        Ok(_) => Err(invalid()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            if create {
-                Ok(Some(
-                    OpenOptions::new()
-                        .read(true)
-                        .write(true)
-                        .create_new(true)
-                        .mode(0o600)
-                        .open(p)?,
-                ))
-            } else {
-                Ok(None)
+    let name = format_args!("builder-{ordinal}-{index}{suffix}");
+    mark(root, name, create)
+}
+
+/// An empty file `name` in the repository's directory, for its lock.
+pub(super) fn mark(
+    root: &File,
+    name: std::fmt::Arguments<'_>,
+    create: bool,
+) -> io::Result<Option<File>> {
+    let mut buf = [0; 128];
+    let path = format_args!("/proc/self/fd/{}/{name}", root.as_raw_fd());
+    let p = Path::new(format_into(&mut buf, path).map_err(|_| invalid())?);
+    loop {
+        match p.symlink_metadata() {
+            Ok(m) if m.is_file() && m.len() == 0 => {
+                return Ok(Some(OpenOptions::new().read(true).write(create).open(p)?));
             }
+            Ok(_) => return Err(invalid()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if !create {
+                    return Ok(None);
+                }
+                let mut new = OpenOptions::new();
+                new.read(true).write(true).create_new(true).mode(0o600);
+                match new.open(p) {
+                    // Another process made it meanwhile.
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                    file => return Ok(Some(file?)),
+                }
+            }
+            Err(e) => return Err(e),
         }
-        Err(e) => Err(e),
     }
 }
 
@@ -93,7 +95,7 @@ pub(super) fn seen(root: &File, ordinal: u64) -> io::Result<u64> {
     Ok(last)
 }
 
-fn acquired(result: Result<(), TryLockError>) -> io::Result<bool> {
+pub(super) fn acquired(result: Result<(), TryLockError>) -> io::Result<bool> {
     match result {
         Ok(()) => Ok(true),
         Err(TryLockError::WouldBlock) => Ok(false),

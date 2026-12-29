@@ -1378,5 +1378,7 @@ fn landed_bundle_contains_only_the_exact_public_history() {
 
 #[path = "integrate/cost.rs"]
 mod cost;
+#[path = "integrate/cut_off.rs"]
+mod cut_off;
 #[path = "integrate/mirror.rs"]
 mod mirror;

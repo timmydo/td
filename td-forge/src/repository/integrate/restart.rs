@@ -280,18 +280,18 @@ pub(super) fn swept() -> io::Result<()> {
     write(SWEPT, b"")
 }
 
-/// Tell td-admin whether a waiting restart would cut off a full check. A
-/// failure leaves it to the restart's limit.
-pub(super) fn tell(path: &Path) {
-    if hint(path).is_err() {
+/// Tell td-admin whether a waiting restart would cut off a full check or a
+/// send to a mirror. A failure leaves it to the restart's limit.
+pub(super) fn tell(admission: &impl Reservations, path: &Path) {
+    if hint(admission, path).is_err() {
         let _ = writeln!(io::stderr().lock(), "td-forge: tell td-admin of the checks");
     }
 }
 
-fn hint(path: &Path) -> Result<(), Failure> {
+fn hint(admission: &impl Reservations, path: &Path) -> Result<(), Failure> {
     // Read before the jobs are: a claim after that sees it too.
     let quiet = match waiting() {
-        Some(waiting) if pool::quiet(path)? => Some(waiting.job),
+        Some(waiting) if pool::quiet(path)? && mirror::quiet(admission, path)? => Some(waiting.job),
         _ => None,
     };
     if let Some(job) = quiet {

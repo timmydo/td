@@ -315,7 +315,7 @@ pub(crate) fn run(
             }
             issues::close_landed(&mut out)?;
             review::file_findings(admission, path, &mut out);
-            restart::tell(path);
+            restart::tell(admission, path);
             Ok(())
         });
     }

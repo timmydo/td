@@ -1,6 +1,7 @@
 //! Bind the database acknowledgement to a fresh observation of main.
 use super::*;
 use crate::{read_packet, repository::ssh::pace};
+use std::fs::File;
 use std::process::{Command, Stdio};
 use td_git::{
     push::{accepted, Action, Discovery},
@@ -219,6 +220,23 @@ pub(super) fn resume(
     })
 }
 
+/// The lock that each process holds, shared, from before its attempt is in
+/// the store until its outcome is. It ends with the process, however that
+/// ends, and is not inherited by the transport.
+fn hold(root: &File, name: &str) -> Result<File, Failure> {
+    let file = pool::mark(root, format_args!("mirror-{name}"), true)?.ok_or_else(invalid)?;
+    file.lock_shared()?;
+    Ok(file)
+}
+
+/// Whether a process that sends to mirror `name` still lives.
+pub(super) fn held(root: &File, name: &str) -> io::Result<bool> {
+    match pool::mark(root, format_args!("mirror-{name}"), false)? {
+        Some(file) => Ok(!pool::acquired(file.try_lock())?),
+        None => Ok(false),
+    }
+}
+
 pub(super) struct Peer<'a> {
     pub path: &'a Path,
     pub name: &'a str,
@@ -227,13 +245,17 @@ pub(super) struct Peer<'a> {
 }
 
 impl Peer<'_> {
+    /// Send the landings up to `selected`, or those that wait. `live` begins
+    /// none that the restart of this machine would cut off.
     pub(super) fn batch(
         &self,
         admission: &(impl Reservations + Sync),
         selected: Option<(&[u8; 32], &str, u64)>,
+        live: bool,
     ) -> Result<(), Failure> {
         let (ready, items, mut prior) = connect(|db| {
             Objects::open(self.path, &db.ready.store_id, false)?;
+            let root = directory(self.path)?;
             db.snapshot(|db| {
                 let (format, _) = current(db)?;
                 let target = match selected {
@@ -248,9 +270,22 @@ impl Peer<'_> {
                 }
                 if selected.is_some_and(|(_, _, prior)| mirror.attempt != prior)
                     || mirror.restore.is_some()
-                    || !matches!(mirror.pending, "pending" | "retry")
+                    || !matches!(mirror.pending, "pending" | "retry" | "sending")
+                    || (selected.is_some() && mirror.pending == "sending")
                 {
                     return Err(refs::Error::Stale.into());
+                }
+                if mirror.pending == "sending" {
+                    // The attempt was read first, so its process had the lock.
+                    if held(&root, self.name)? {
+                        return Err(Failure::MirrorSending);
+                    }
+                    let _ = writeln!(
+                        io::stderr().lock(),
+                        "td-forge: attempt {} to mirror {} ended without an outcome, trying again",
+                        mirror.attempt,
+                        self.name
+                    );
                 }
                 let Some(first) = mirror.next else {
                     if selected.is_some() {
@@ -274,6 +309,9 @@ impl Peer<'_> {
             })
         })?;
         for item in items {
+            if live && restart::cuts_off() {
+                break;
+            }
             let (key, id) = (item.ticket, item.result);
             let mut buf = [0; 64];
             let tip = format_into(&mut buf, format_args!("{id}")).map_err(|_| invalid())?;
@@ -297,7 +335,8 @@ impl Peer<'_> {
             argv,
             binding,
         } = *self;
-        let (ready, source, tip, old, attempt, entry) = connect(|db| {
+        // The lock is held until the outcome is stored.
+        let (_sending, ready, source, tip, old, attempt, entry) = connect(|db| {
             if batch.is_some_and(|pin| {
                 pin.store_id != db.ready.store_id || pin.store_epoch != db.ready.store_epoch
             }) {
@@ -339,6 +378,7 @@ impl Peer<'_> {
             })?;
             let attempt = last.checked_add(1).ok_or_else(invalid)?;
             let epoch = db.ready.store_epoch;
+            let sending = hold(&directory(path)?, name)?;
             apply(
                 db,
                 "start_delivery",
@@ -353,7 +393,7 @@ impl Peer<'_> {
                     Arg::Value(Uint(checks::timestamp_ms())),
                 ],
             )?;
-            Ok((db.ready, source, tip, old, attempt, entry))
+            Ok((sending, db.ready, source, tip, old, attempt, entry))
         })?;
         let reply = deliver(admission, argv, tip, old, &source);
         let mut buf = [0; 64];

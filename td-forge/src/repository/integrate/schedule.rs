@@ -60,6 +60,7 @@ pub(super) fn repeat(
                 e @ (Error::Send(_) | Error::Receive(_) | Error::Refused(Refusal::Busy)),
             ) => e,
             Failure::MirrorTransport => &"mirror publication unconfirmed",
+            Failure::MirrorSending => &"another process still sends to this mirror",
             _ => return Err(error),
         };
         writeln!(

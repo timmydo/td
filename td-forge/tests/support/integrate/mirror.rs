@@ -475,7 +475,7 @@ fn delivery_attempts_survive_restart_and_pin_the_outcome() {
     check_full(&f.db, f.scratch.path(), &log);
 }
 
-fn held_transfer(f: &Fixture, mut command: Command) -> (std::process::Child, String) {
+pub(super) fn held_transfer(f: &Fixture, mut command: Command) -> (std::process::Child, String) {
     use std::process::Stdio;
     use std::time::{Duration, Instant};
     let mut child = command

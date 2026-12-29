@@ -2595,8 +2595,9 @@ and another independently for the backup.
 ```
 
 On a transient failure the next pass resumes at the first
-unconfirmed landing. Stop the service or timer and investigate an interrupted
-send, divergence or restore. The private review queue links to
+unconfirmed landing. So it does after a send whose publisher ended, as in a
+restart. Stop the service or timer and investigate a divergence or a
+restore. The private review queue names each mirror that is behind and links to
 **Publication status**: for each mirror, "main at" the short commit
 it last confirmed and when, the latest attempt's time and outcome
 when it did not confirm ("Last try TIME, failed: ..."), "Sending
@@ -2620,9 +2621,10 @@ next 32 landings. Read the latest ATTEMPT into `previous`.
 On failure, earlier confirmations stand. Inspect status, the attempt
 log and the remote. Stop any old publisher before retrying.
 
-- For `retry` or an interrupted `sending`, use `publish` with the
-  next ticket, result and latest ATTEMPT. It checks for an already
-  applied update before sending any objects.
+- A `retry`, and a `sending` whose publisher has ended, need nothing where
+  a timer or persistent publisher runs. Otherwise, or past a publisher that
+  hangs, use `publish` with the next ticket, result and latest ATTEMPT. It
+  checks for an already applied update before sending any objects.
 - For `diverged`, investigate the unexpected remote history. Resolve
   the discrepancy before using single-ticket publication. Never
   force the remote back to the local tip.
