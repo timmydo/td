@@ -429,13 +429,15 @@ fn a_copy_writes_only_while_the_owner_has_it_open() {
 #[test]
 fn a_copy_that_the_owner_closes_or_opens_again_ends_the_run_before() {
     with_world(|m, db, e, _| {
-        ok(m.txn(e, OWNER, &open("there.test", false, false)));
+        let opened = m.txn(e, OWNER, &open("there.test", false, false));
+        assert_eq!(opened, End::Committed(vec![vec![V::U(1)]]));
         ok(m.txn(e, OWNER, &close()));
         assert_eq!(Row::read(m, e).state(), (false, "stopped".into()));
         refused(m.txn(e, COPY, &[begin(10)]), MISSING);
         refused(m.txn(e, COPY, &seen(1, None, 1, true)), MISSING);
         // Past the switch, a run from before it.
-        ok(m.txn(e, OWNER, &open("there.test", true, false)));
+        let opened = m.txn(e, OWNER, &open("there.test", true, false));
+        assert_eq!(opened, End::Committed(vec![vec![V::U(2)]]));
         assert_eq!(Row::read(m, e).run(), 2);
         refused(m.txn(e, COPY, &[begin(10)]), MISSING);
         refused(m.txn(e, COPY, &seen(1, None, 1, true)), MISSING);

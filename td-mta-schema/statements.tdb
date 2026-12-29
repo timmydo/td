@@ -4133,6 +4133,7 @@ command search_put(epoch bytes(16), account bytes(16), blob bytes(16),
 -- Opens an account's copy, or opens it again. Another source than before is
 -- `conflict`: its ids mean other messages. A copy that is past the switch is
 -- `policy`, unless it goes on taking only new mail or is told to go back.
+-- Returns the number of the run.
 command copy_open(account bytes(16), source text(255), login text(255),
                   only_new bool, go_back bool, epoch bytes(16)) for owner {
     require one store_identity where singleton = true and epoch = $epoch
@@ -4144,15 +4145,17 @@ command copy_open(account bytes(16), source text(255), login text(255),
         where account = $account and only_new and not $only_new
             and not $go_back
         else policy;
-    insert copies (account, source, login, remote, only_new, run, running,
-            state, there, here, failed, bytes, gone, report, started_at,
+    let opened = insert copies (account, source, login, remote, only_new, run,
+            running, state, there, here, failed, bytes, gone, report, started_at,
             seen_at, moved_at)
         values ($account, $source, $login, null, $only_new, 1, true,
             'starting', 0, 0, 0, 0, 0, null, now(), now(), now())
         on conflict update set login = $login, only_new = $only_new,
             run = run + 1, running = true, state = 'starting', there = 0,
             here = 0, failed = 0, bytes = 0, gone = 0, started_at = now(),
-            seen_at = now(), moved_at = now();
+            seen_at = now(), moved_at = now()
+        returning run;
+    return opened;
 }
 
 -- Closes an account's copy, whether or not the process that made it is still

@@ -328,6 +328,8 @@ impl<'a, 'c, 'd, 's> Writer<'a, 'c, 'd, 's> {
                     }
                     drop(g);
                     if !have {
+                        // Before it hears so: it may ask for `Stats` next.
+                        self.unprepared();
                         self.post(i);
                     }
                 }

@@ -705,9 +705,11 @@ table copies {
 -- What was copied: the id there, and the object here. An object that is gone
 -- here keeps its row, or it would be copied again. The kinds are those of
 -- changes. `state` is a digest of what the other server said of it last, and
--- `changed` the object's as the copy left it, so another one says that it was
--- changed here since. `content` is the digest of a message's bytes as they
--- came from there: null for a folder and a thread.
+-- `changed` the object's as the copy left it. A message with another one was
+-- changed here since. Folders and threads get another one with every message
+-- that comes or goes, so it says nothing of them: a folder is as it was copied
+-- while what it is here has the digest `state`. `content` is the digest of a
+-- message's bytes as they came from there: null for a folder and a thread.
 --
 -- An object here is one there at most. A message is made for its id there. So
 -- is a thread, and JMAP never moves a message to another. A folder may be made
