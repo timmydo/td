@@ -48,6 +48,8 @@ pub(in super::super) struct Key {
     /// When the forge last heard of it, but for its reports.
     seen_ms: u64,
     pub(in super::super) running: u64,
+    /// It takes no checks for want of disk space.
+    pub(in super::super) short: Option<pool::Short>,
     /// The report, and when it came by the forge's clock.
     told: Option<(String, u64)>,
 }
@@ -63,6 +65,7 @@ impl Key {
             live: false,
             seen_ms: 0,
             running: 0,
+            short: None,
             told: None,
         }
     }
@@ -259,8 +262,13 @@ pub(in super::super) fn load(
         })?;
         Ok(all)
     })?;
+    let full = pool::short_of_room(admission, path)?;
     for key in &mut all {
         key.read(admission, path)?;
+        if key.kind == Kind::Builder {
+            let mut full = full.iter();
+            key.short = full.find(|s| s.name.as_str() == key.name.as_str()).copied();
+        }
     }
     all.retain(|key| key.kind != Kind::Agent || key.told.is_some());
     Ok(all)
@@ -302,6 +310,7 @@ pub(in super::super) fn print(
         "# machine name named-by, then each key that reports it"
     )?;
     writeln!(out, "# key role name state last-seen running")?;
+    writeln!(out, "# no-room free-gb needed-gb")?;
     writeln!(
         out,
         "# report time host account system load cores memory-free memory-mib disk-free disk-gib"
@@ -323,6 +332,9 @@ pub(in super::super) fn print(
                 state::At(key.last_ms()),
                 key.running
             )?;
+            if let Some(short) = &key.short {
+                writeln!(out, "no-room {} {}", short.free, short.needed)?;
+            }
             let Some(r) = key.report() else {
                 continue;
             };

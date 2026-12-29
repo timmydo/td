@@ -23,7 +23,7 @@ pub(super) fn show(
         Running checks finish normally when a machine drains.</p>",
     )?;
     let mut any = false;
-    pool::short_of_room(path, |name, free, needed| full(page, name, free, needed))?;
+    full(page, path)?;
     pool::cleaned(path, |name, found| clean(page, name, found))?;
     builders::locked(path, |db, root| {
         db.snapshot(|db| {
@@ -53,16 +53,11 @@ pub(super) fn show(
     Ok(())
 }
 
-/// Why a builder without room on its disk is idle.
-pub(super) fn full(
-    page: &mut Page<'_, impl Reservations>,
-    name: &str,
-    free: u16,
-    needed: u16,
-) -> Result<(), Failure> {
-    page.markup(format_args!(
-        "<p>{name} takes no checks: {free} GB free, {needed} needed.</p>"
-    ))?;
+/// Why each builder without room on its disk is idle.
+pub(super) fn full(page: &mut Page<'_, impl Reservations>, path: &Path) -> Result<(), Failure> {
+    for short in pool::short_of_room(page.admission, path)? {
+        page.markup(format_args!("<p>{short}.</p>"))?;
+    }
     Ok(())
 }
 

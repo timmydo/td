@@ -175,6 +175,24 @@ fn machines_report_themselves_by_their_keys() {
     );
     assert!(row.contains("What follows is from its last report."));
 
+    // One without room for a check says so there, until its word is old.
+    let note = f.scratch.join("repo/builder-full-box");
+    fs::write(&note, "31 32\n").unwrap();
+    let said = told(&f);
+    assert!(
+        said.contains("\nkey builder box away 0\nno-room 31 32\nreport ")
+            && said.matches("no-room").count() == 1,
+        "{said}"
+    );
+    let full = "It takes no checks: 31 GB free, 32 needed.";
+    let page = devboxes(&site);
+    assert!(part(&page, "<bdi>box2</bdi>").contains(full), "{page}");
+    assert_eq!(page.matches("takes no checks").count(), 1);
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(100);
+    let old_note = fs::File::options().write(true).open(&note).unwrap();
+    old_note.set_modified(old).unwrap();
+    assert!(!told(&f).contains("no-room") && !devboxes(&site).contains(full));
+
     // A report without td-mux is not one without sessions.
     assert!(builder(&f, "box", "machine box2\naccount alex\n"));
     let said = "The td-mux sessions of <bdi>alex</bdi> are not known.";

@@ -1306,7 +1306,8 @@ once a week.
 The worker takes no check with less than 32 GiB free on the scratch's file
 system. It clears the build folders of landed branches first, if you name
 your clones as below, then unused system images, then kept disks. If the
-queue page then says that the machine takes no checks, free space on it;
+queue page then says that the machine takes no checks, as do the devboxes
+page, `ssh td-forge machines` and the branches that wait, free space on it;
 the worker goes on by itself within half a minute. Give the scratch 60 GB:
 with less than 32 GiB beside the kept disk, each check removes it first
 and builds everything anew.

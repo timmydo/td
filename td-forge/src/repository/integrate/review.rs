@@ -839,9 +839,7 @@ fn inbox(page: &mut Page<'_, impl Reservations>, path: &Path, paired: bool) -> R
             r#"<div class="overview" id="restart">{waiting}</div>"#
         ))?;
     }
-    pool::short_of_room(path, |name, free, needed| {
-        capacity::full(page, name, free, needed)
-    })?;
+    capacity::full(page, path)?;
     pool::cleaned(path, |name, found| match found.verdict {
         ready::Verdict::Pass => Ok(()),
         _ => capacity::clean(page, name, found),
@@ -1402,7 +1400,8 @@ fn detail(
             Some("unchecked" | "canceled" | "again" | "await-record")
         );
         if waits {
-            let seen = order::Look::new(page.admission, path)?;
+            let mut seen = order::Look::new(page.admission, path)?;
+            seen.plan.short = pool::short_of_room(page.admission, path)?.first().copied();
             if let Some(mark) = &mut mark {
                 let mut marks = seen.marks.iter();
                 let own = marks.find(|m| m.consent.id == mark.consent.id);

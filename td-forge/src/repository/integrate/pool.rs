@@ -6,6 +6,7 @@ use std::fs::{OpenOptions, TryLockError};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::time::{Duration, SystemTime};
+use td_alloc::SmallText;
 use td_db_client::wire::Ready;
 
 const SLOTS: u64 = 16;
@@ -229,19 +230,41 @@ pub(super) fn cleaned(
     })
 }
 
-/// Visits each builder that lately said so, with its free and needed GiB.
+/// A builder that takes no checks for want of disk space, in GiB.
+#[derive(Clone, Copy)]
+pub(super) struct Short {
+    pub name: SmallText<64>,
+    pub free: u16,
+    pub needed: u16,
+}
+
+impl std::fmt::Display for Short {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (name, free, needed) = (self.name.as_str(), self.free, self.needed);
+        write!(f, "{name} takes no checks: {free} GB free, {needed} needed")
+    }
+}
+
+/// The builders that lately said so, by name.
 pub(super) fn short_of_room(
+    admission: &impl Reservations,
     path: &Path,
-    mut visit: impl FnMut(&str, u16, u16) -> Result<(), Failure>,
-) -> Result<(), Failure> {
+) -> Result<Vec<Short>, Failure> {
+    let mut all = Vec::new();
     notes(path, FULL, 16, |name, text, age| {
         let sizes = text
             .strip_suffix('\n')
             .and_then(|text| text.split_once(' '))
             .and_then(|(free, needed)| Some((free.parse().ok()?, needed.parse().ok()?)));
-        let sizes = sizes.filter(|_| age <= FULL_FRESH);
-        sizes.map_or(Ok(()), |(free, needed)| visit(name, free, needed))
-    })
+        let Some((free, needed)) = sizes.filter(|_| age <= FULL_FRESH) else {
+            return Ok(());
+        };
+        let name = SmallText::copy(name).ok_or_else(invalid)?;
+        let short = Short { name, free, needed };
+        td_alloc::push_in(admission, &mut all, short).map_err(|_| refs::Error::Allocation.into())
+    })?;
+    all.sort_unstable_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
+    Ok(all)
 }
 
 fn small(root: &File, ordinal: u64, index: u64) -> io::Result<bool> {

@@ -262,7 +262,8 @@ pub(in crate::repository) fn agent<'a>(
             return land::history(admission, path, after, out);
         }
         Ask::Checks(all) => {
-            let look = order::Look::new(admission, path)?;
+            let mut look = order::Look::new(admission, path)?;
+            look.plan.short = pool::short_of_room(admission, path)?.first().copied();
             if let Some(waiting) = restart::waiting() {
                 writeln!(out, "{waiting}")?;
             }

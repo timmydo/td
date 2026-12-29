@@ -217,6 +217,24 @@ fn a_review_gives_the_turn_also_after_a_merge_by_lines() {
 
 #[test]
 #[ignore = "requires host Git"]
+fn a_branch_that_waits_names_the_builder_without_room() {
+    let (f, _) = pushed_all("split", &[A]);
+    let next = "Waiting for a builder: it is next";
+    let page = |ticket: &str| view(&f, &format!("pr={ticket}"));
+    let ticket = plan(&f, A).ticket;
+    let note = f.scratch.join("repo/builder-full-box");
+    std::fs::write(&note, "31 32\n").unwrap();
+    let words = format!("{next}. box takes no checks: 31 GB free, 32 needed");
+    assert_eq!(said(&f, A), words);
+    assert!(page(&ticket).contains(&format!("<p id=\"turn\">{words}.")));
+    // Its result check needs no builder with room.
+    assert_eq!(check(&f, "pass").get(3).unwrap(), A);
+    std::fs::write(&note, "31 32\n").unwrap();
+    assert_eq!(said(&f, A), next);
+}
+
+#[test]
+#[ignore = "requires host Git"]
 fn a_push_that_a_review_sends_back_gets_no_full_check() {
     let (f, _) = pushed_all("split", &[A, B]);
     let (sent, other) = (A, B);

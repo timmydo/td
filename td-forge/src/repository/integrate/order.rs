@@ -176,6 +176,8 @@ pub(super) struct Plan {
     /// Where all that the line waits for are checks that may end as soon: the
     /// candidates whose full check runs. Of documents only, it does.
     brief: Option<Vec<[u8; 32]>>,
+    /// A builder without room, if who shows this asked for one.
+    pub(super) short: Option<pool::Short>,
     /// An update waits for the running full checks, and no other starts.
     restart: bool,
 }
@@ -267,9 +269,11 @@ impl Said {
 }
 
 /// Said of a push, and how many approved ones its check may cover too.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 pub(super) struct Told {
     pub(super) said: Said,
+    /// For a full check that waits for a builder.
+    short: Option<pool::Short>,
     /// Only for a full check of one in the line that may go with others.
     with: Option<usize>,
 }
@@ -277,6 +281,9 @@ pub(super) struct Told {
 impl std::fmt::Display for Told {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.said)?;
+        if let Some(short) = &self.short {
+            write!(f, ". {short}")?;
+        }
         match self.with {
             None => Ok(()),
             Some(0) => f.write_str(". It is checked by itself"),
@@ -441,6 +448,7 @@ impl Plan {
             paused: paused && marks.iter().filter(in_line).any(|m| m.group.is_some()),
             lack: marks.iter().filter(in_line).find_map(|m| m.lack),
             settling: landing && group::settling(items, marks),
+            short: None,
             restart: restart::held(),
         };
         let covers = match landing {
@@ -512,6 +520,7 @@ impl Plan {
             lack: None,
             settling: false,
             brief: None,
+            short: None,
             restart: false,
         })
     }
@@ -531,7 +540,9 @@ impl Plan {
                 .min(group::MOST)
                 .saturating_sub(1)
         });
-        Some(Told { said, with })
+        let full = own.is_some_and(|s| s.kind != Kind::Record);
+        let short = self.short.filter(|_| full && matches!(said, Said::Turn(_)));
+        Some(Told { said, short, with })
     }
 
     /// What a push waits for, by its number, if a check of it is due.
@@ -921,6 +932,7 @@ mod tests {
             lack: None,
             settling: false,
             brief: None,
+            short: None,
             restart: false,
             steps: vec![
                 step(3, Turn::Result, Kind::Record, Some(0)),
@@ -945,6 +957,18 @@ mod tests {
         for at in [1, 4] {
             assert_eq!(said(at), "Waiting for a builder: 1 check goes first");
         }
+        // A builder without room is named where a full check waits for one.
+        plan.short = Some(pool::Short {
+            name: td_alloc::SmallText::copy("box").unwrap(),
+            free: 31,
+            needed: 32,
+        });
+        for (at, full) in [(3, false), (0, true), (2, true), (5, false)] {
+            let told = plan.tell(at).unwrap().to_string();
+            let short = told.contains(". box takes no checks: 31 GB free, 32 needed");
+            assert_eq!(short, full, "{told}");
+        }
+        let said = |n| plan.say(n).map(|s| s.to_string()).unwrap_or_default();
         assert_eq!(said(0), "Waiting for a builder: 2 checks go first");
         assert_eq!(said(2), "Waiting for a builder: 3 checks go first");
         assert_eq!(said(5), "No full check: a review asks for a fix. Push one");

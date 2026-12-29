@@ -345,9 +345,10 @@ pub(super) fn builders(
         writeln!(out)?;
     }
     writeln!(out, "# no-room builder free-gb needed-gb")?;
-    pool::short_of_room(path, |name, free, needed| {
-        Ok(writeln!(out, "no-room {name} {free} {needed}")?)
-    })?;
+    for short in pool::short_of_room(admission, path)? {
+        let name = short.name.as_str();
+        writeln!(out, "no-room {name} {} {}", short.free, short.needed)?;
+    }
     writeln!(
         out,
         "# main-check builder verdict commit contradicted-passes reuse"

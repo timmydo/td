@@ -2323,7 +2323,8 @@ them it has.
 
 `machines` prints, for each row, `machine NAME --machine|label`, then for
 each of its keys `key builder|reviewer|agent NAME online|away LAST-SEEN
-RUNNING`, `report TIME HOST ACCOUNT SYSTEM LOAD CORES MEMORY-FREE MEMORY
+RUNNING`, for a builder without [room](#room-on-the-disk) `no-room FREE NEEDED`
+in GiB, `report TIME HOST ACCOUNT SYSTEM LOAD CORES MEMORY-FREE MEMORY
 DISK-FREE DISK` and a `session NAME STATE` for each session. RUNNING is the
 number of checks or reviews the forge has given it.
 
@@ -2368,10 +2369,12 @@ If that is not enough, the slot sends the forge `td-forge check 6` and LF
 over its transport, the 32 suite bytes, and the free and needed GiB as two
 big-endian 16-bit numbers, then closes and looks again after 30 seconds.
 `serve-ready` keeps the numbers in the file `builder-full-NAME` beside the
-slot markers. The queue and the builders page show them, "td-devbox2 takes
-no checks: 9 GB free, 32 needed.", until they are 90 seconds old. A forge
-from before this request refuses it, which the worker logs; it waits all
-the same.
+slot markers. The queue, the builders and the devboxes page show them,
+"td-devbox2 takes no checks: 9 GB free, 32 needed.", until they are 90 seconds
+old, and so do the requests `builders` and `machines`. A branch whose full check
+waits for a builder says it with [its reason](#the-order-of-checks), of the
+first such builder by name. A forge from before this request refuses it, which
+the worker logs; it waits all the same.
 
 A check that ends with less than 2 GiB free, in an error or as a `fail`,
 has no verdict. The worker breaks the assignment's transport, the forge
@@ -2731,7 +2734,8 @@ a review alone would put it there, or `out`. BELOW is the branch it
 [sits on](#stacks) or `-`.
 Lines of four spaces say more. Where a check of the branch is due and does
 not run, one has [the reason](#the-order-of-checks), such as `Waiting for a
-builder: 2 checks go first`. For an approved branch one starts `approved: `,
+builder: 2 checks go first`, and names a builder that has no
+[room](#room-on-the-disk). For an approved branch one starts `approved: `,
 or `approved by the policy: `, and says what its landing waits for, as the
 PR page does. One of a branch that is not approved names [the issue it waits
 for](#waiting-for-an-issue). One that starts `not approved: ` says why

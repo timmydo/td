@@ -146,6 +146,12 @@ fn reporter(
         Kind::Reviewer => page.markup(format_args!("{} review{s} running. ", key.running))?,
         Kind::Agent => page.text("An agent's key reports this machine. ")?,
     }
+    if let Some(short) = &key.short {
+        page.markup(format_args!(
+            "It takes no checks: {} GB free, {} needed. ",
+            short.free, short.needed
+        ))?;
+    }
     let Some(report) = key.report() else {
         return page.text("It does not report its machine.</p>");
     };
