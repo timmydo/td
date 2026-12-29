@@ -30,54 +30,65 @@ impl Drop for Over<'_> {
     }
 }
 
+/// The certificate's service through every order of what can happen to it.
 #[test]
-fn accepted_terms_are_no_longer_waited_for() {
-    use crate::{acme::Error, tddb::certificate::Step};
-    let terms = Some(Said::Terms);
-    let failed = Some(Said::CertificateFailed(Error::Protocol));
-    for (said, step, over) in [
-        (terms, Ok(Step::Terms), false),
-        (terms, Ok(Step::Progress), true),
-        (terms, Ok(Step::Wait), true),
-        (terms, Ok(Step::Failed(Error::Protocol)), false),
-        (Some(Said::Certified), Ok(Step::Wait), false),
-        (failed, Ok(Step::Progress), true),
-        // It is tried again later.
-        (failed, Ok(Step::Wait), false),
-        (None, Ok(Step::Progress), false),
-        (None, Err(Error::Protocol), true),
-    ] {
-        assert_eq!(Said::over(said, &step), over, "{said:?} {over}");
-    }
-}
-
-#[test]
-fn how_the_certificate_stands_is_looked_up_once() {
+fn what_is_said_of_the_certificate_holds_whatever_came_before() {
     use crate::{
         acme::Error,
-        tddb::{certificate::Step, serve::Telling},
+        tddb::{certificate::Step, serve::Told, Unready},
     };
     let certified = Some(Said::Certified);
-    let failed = Some(Said::CertificateFailed(Error::Protocol));
-    let mut telling = Telling::new();
-    for (step, new, said, looks) in [
-        (Ok(Step::Terms), Some(Said::Terms), true, false),
-        // The terms are accepted, and nothing is due.
-        (Ok(Step::Wait), certified, true, false),
-        (Ok(Step::Wait), certified, false, false),
-        // An error is told, and what holds after it too.
-        (Err(Error::Protocol), failed, true, true),
-        (Ok(Step::Wait), certified, true, false),
-        // A refusal stays what was said last.
-        (Ok(Step::Failed(Error::Protocol)), failed, true, false),
-        (Ok(Step::Progress), None, false, true),
-        // The store did not answer.
-        (Ok(Step::Wait), None, false, true),
-        (Ok(Step::Wait), certified, true, false),
-    ] {
-        telling.hear(&step);
-        let news = telling.news(new, step.is_err());
-        assert_eq!((news.is_some(), telling.silent), (said, looks), "{new:?}");
+    let failed = |error| Some(Said::CertificateFailed(error));
+    let clock = Said::Waiting(Unready::Clock);
+    // What the step says itself, and whether that is all there is to say
+    // until the next one that is not a wait. No step is a wrong clock.
+    let steps = [
+        (None, Some(clock), false),
+        (Some(Ok(Step::Terms)), Some(Said::Terms), false),
+        (Some(Ok(Step::Rest)), Some(Said::Ready), true),
+        (Some(Ok(Step::Progress)), None, false),
+        (Some(Ok(Step::Certified(9))), certified, true),
+        (
+            Some(Ok(Step::Failed(Error::Protocol))),
+            failed(Error::Protocol),
+            true,
+        ),
+        (Some(Err(Error::Protocol)), failed(Error::Protocol), false),
+        (Some(Err(Error::Database)), failed(Error::Database), false),
+    ];
+    let wait = Ok(Step::Wait);
+    // The store answers a wait, or it does not.
+    let all = steps.len() + 2;
+    for mut order in 0..all.pow(5) {
+        let (mut told, mut last, mut settled) = (Told::default(), None, false);
+        let mut seen = Vec::new();
+        for _ in 0..5 {
+            let now = order % all;
+            order /= all;
+            seen.push(now);
+            let mut looked = false;
+            let (new, want) = if let Some(&(step, own, all)) = steps.get(now) {
+                settled = all;
+                let new = match step {
+                    None => Told::Passing(clock),
+                    Some(step) => told.after(&step, || panic!("{seen:?}")),
+                };
+                (new, own.or(last))
+            } else {
+                let answer = certified.filter(|_| now == steps.len());
+                let new = told.after(&wait, || {
+                    looked = true;
+                    answer
+                });
+                assert_eq!(looked, !settled, "{seen:?}");
+                settled |= answer.is_some();
+                (new, answer.filter(|_| looked).or(last))
+            };
+            // It says what holds, and nothing twice.
+            let news = told.tell(new);
+            assert_eq!(news, want.filter(|want| last != Some(*want)), "{seen:?}");
+            last = want;
+        }
     }
 }
 
