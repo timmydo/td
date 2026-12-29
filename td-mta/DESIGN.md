@@ -1601,8 +1601,9 @@ measure or promise physical free space before admission.
 administration there is: no public HTTP API for it exists, and a service has
 no control socket, since it takes changes from the store. A command prints
 one JSON line, `backup` on standard error only if it fails, and exits with 0
-only if it did what it was asked. `status` and `dns` exit with 0 only if
-nothing is missing either. Readiness
+only if it did what it was asked. `status` exits with 0 only if nothing needs
+a person either, and `dns` only if the records of all domains lead to this
+server. Readiness
 does not contact the smart host or a CA. Configuration errors do not echo
 supplied secrets.
 
@@ -1610,7 +1611,9 @@ Every 30 seconds the receiver, the web service and the relay look for a newer
 configuration, and the first two for a newer certificate. If there is one, they
 finish what they are doing and start again with it (ACME.md). A failed look
 retains the current ones. Their log records carry the effective configuration
-generation. The certificate's service needs no configuration, and its records
+generation. The service `upkeep` looks at the configuration with each pass over
+the texts to index, and starts again with a newer one too; it logs nothing in
+the store. The certificate's service needs no configuration, and its records
 carry generation zero.
 
 Device revocations are observed in the store. Revocation
