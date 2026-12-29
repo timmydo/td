@@ -38,9 +38,11 @@ fn names_issue(line: &str) -> bool {
 /// commit would land too early.
 fn unread_after(body: &str) -> bool {
     let after = |line: &str| {
-        trailer(line).is_some_and(|(key, value)| {
-            key.eq_ignore_ascii_case("after") && value.trim_start().starts_with('#')
-        })
+        let bare = line.strip_prefix("After #");
+        bare.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            || trailer(line).is_some_and(|(key, value)| {
+                key.eq_ignore_ascii_case("after") && value.trim_start().starts_with('#')
+            })
     };
     let mut blocks = body
         .trim_end()
@@ -48,14 +50,19 @@ fn unread_after(body: &str) -> bool {
         .map(|block| block.trim_matches('\n'))
         .filter(|block| !block.is_empty())
         .peekable();
+    // Prose among older closing lines makes the forge pass over all of them.
     let closing = blocks.next().unwrap_or_default();
+    let read = closing.lines().all(|line| trailer(line).is_some());
     if closing
         .lines()
-        .any(|line| after(line) && !names_issue(line))
+        .any(|line| after(line) && !(read && names_issue(line)))
     {
         return true;
     }
-    blocks.next_if(|block| block.starts_with("Next:"));
+    let next = blocks.next_if(|block| block.starts_with("Next:"));
+    if next.is_some_and(|block| block.lines().any(after)) {
+        return true;
+    }
     for block in blocks {
         if !block.lines().all(names_issue) {
             return block.lines().any(after);

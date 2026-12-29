@@ -572,6 +572,15 @@ impl Named {
             ];
         }
         // Number 0, which is no issue's, stands for those left out.
+        if let Some(args) = fixes.first_mut().filter(|_| self.more && finishes == 0) {
+            finishes = 1;
+            *args = [
+                Arg::Value(Bytes(ticket)),
+                Arg::Value(Uint(0)),
+                Arg::Value(Text("-")),
+                Arg::Value(Value::Bool(true)),
+            ];
+        }
         let after = self.list.iter().flatten().filter(|name| name.after);
         let after = after.map(|name| (name.number, name.fixes.is_some()));
         let after = after.chain(self.unread.then_some((0, false)));

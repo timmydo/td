@@ -202,6 +202,14 @@ fn a_line_that_could_wait_for_ever_is_told_of() {
     let page = site.get(&format!("pr={}", line.plan(c).ticket), 200);
     assert!(page.contains(many), "{page}");
 
+    // The other way round: none that it finishes is kept, which is said too.
+    let waits: Vec<_> = (1..=32).map(|n| format!("After: #{n}")).collect();
+    let d = "refs/heads/work/d";
+    push(&line, d, &format!("{}\nFixes #1001", waits.join("\n")));
+    line.f.run(PREPARE);
+    let page = site.get(&format!("pr={}", line.plan(d).ticket), 200);
+    assert!(page.contains("Only the first 32 can be closed"), "{page}");
+
     // Only the first is let go.
     assert_eq!(checked(&line), [A]);
     assert_eq!(line.land(), [A]);

@@ -180,6 +180,38 @@ After: 3 s
 
 Checks: green
 
+case after-in-a-next-block not-ready
+subject
+
+Next: the rest
+After: #1001
+
+Checks: green
+
+case after-below-prose-and-review-lines not-ready
+subject
+
+Why.
+After: #1001
+Reviewed-by: a
+Checks: green
+
+case after-without-a-colon not-ready
+subject
+
+Fixes #1001
+After #1002
+
+Checks: green
+
+case after-in-a-sentence ready
+subject
+
+This is easier
+After #1002 lands, so it can wait.
+
+Checks: green
+
 case after-quoted ready
 subject
 

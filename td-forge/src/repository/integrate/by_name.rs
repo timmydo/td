@@ -448,15 +448,19 @@ fn bring(
                 if told.0.take().is_some() {
                     writeln!(out, "{name}: prepared as {}", Brief(p.result))?;
                 }
-                if (item.gate.asks_fix() || item.gate.awaits.holds()) && !warned {
-                    let who = match (item.gate.wait, item.gate.held) {
-                        (true, _) => "a review asks to wait",
-                        (_, Some(opinion::Holder::Agent)) => "an agent holds it",
-                        (_, Some(opinion::Holder::Owner)) => "you asked for a fix",
-                        _ => "it was to land after an issue is closed",
-                    };
-                    writeln!(out, "{name}: {who}; it lands all the same")?;
-                    warned = true;
+                let who = match (item.gate.wait, item.gate.held) {
+                    (true, _) => Some("a review asks to wait"),
+                    (_, Some(opinion::Holder::Agent)) => Some("an agent holds it"),
+                    (_, Some(opinion::Holder::Owner)) => Some("you asked for a fix"),
+                    _ => None,
+                };
+                let after = "it was to land after an issue is closed";
+                let after = item.gate.awaits.holds().then_some(after);
+                if !warned {
+                    for why in who.into_iter().chain(after) {
+                        writeln!(out, "{name}: {why}; it lands all the same")?;
+                        warned = true;
+                    }
                 }
                 out.flush()?;
                 act(admission, path, &step, p, reason).map(|()| p)

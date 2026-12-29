@@ -3496,7 +3496,8 @@ needs the full check and a review.
 
 The branches that are to land by themselves are checked and landed in one
 order. A branch is in the line while it has a standing approval that is
-not on hold, its current candidate is neither approved, overridden nor
+not on hold, it does not [wait for an issue](#waiting-for-an-issue), its
+current candidate is neither approved, overridden nor
 failed, also on the current main, and an [agent's
 review](#agents-reviews) allows it while none holds it. Until its review
 has come it is not in the line, nor while another one is `wanted` or

@@ -295,9 +295,15 @@ fn a_pass_needs_no_override_and_a_review_that_waits_is_named() {
     for scope in ["branch", "split"] {
         let pile = Pile::new(scope);
         pile.start(LOWER, &pile.base);
-        pile.push(LOWER, "a/new.rs", "lower\n");
-        pile.prepare();
         let f = &pile.f;
+        issues::file(f, "other", "One");
+        pile.commit(LOWER, "a/new.rs", "lower\n");
+        f.git(&["checkout", "-q", &local(LOWER)]);
+        let text = "Lower\n\nAfter: #1001\n\nChecks: all";
+        f.git(&["commit", "-q", "--amend", "-m", text]);
+        f.git(&["checkout", "-q", "work"]);
+        pile.send(LOWER);
+        pile.prepare();
         opinion::review_on(f, LOWER, "wait", "No.");
         // A review that asks to wait keeps its checks back, but for a retry.
         let p = pile.plan(LOWER);
@@ -310,7 +316,7 @@ fn a_pass_needs_no_override_and_a_review_that_waits_is_named() {
         let (all, said, err) = land_now(f, &["work/lower"]);
         assert!(all && err.is_empty(), "{said}{err}");
         let result = brief(&p.tip).to_owned();
-        let want = format!("work/lower: a review asks to wait; it lands all the same\nwork/lower: approved\nwork/lower: landed as {result}\n");
+        let want = format!("work/lower: a review asks to wait; it lands all the same\nwork/lower: it was to land after an issue is closed; it lands all the same\nwork/lower: approved\nwork/lower: landed as {result}\n");
         assert!(said.ends_with(&want), "{said}");
         let log = f.run(&["landing-log", "repo"]);
         assert!(
