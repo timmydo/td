@@ -2,12 +2,11 @@
 //! under one configuration at a time, and goes on with the next one.
 use super::{
     settings::{people, selected},
-    Api, Backend, Configuration, Host, Issuance, Limits, Patience, Relay, Sending, SignIn, Step,
-    Store, Unready, Unrecorded,
+    Api, Backend, Certificate, Configuration, Host, Issuance, Limits, Patience, Relay, Sending,
+    SignIn, Step, Store, Unready, Unrecorded,
 };
 use crate::{
     acme::{
-        self,
         challenge::{self, Current},
         http::{Https as AcmeHttps, ATTEMPT_DURATION},
     },
@@ -65,11 +64,23 @@ pub enum Said {
     Waiting(Unready),
     /// Nobody has accepted the terms of the certificate authority.
     Terms,
-    Certified,
-    CertificateFailed(acme::Error),
+    /// The last attempt to get a certificate failed, and none has succeeded
+    /// since. The one before may still be good.
+    CertificateFailed,
 }
 
 impl Said {
+    /// How the certificate stands by what the store holds of it at a time.
+    /// Every step says this anew, whatever was said before.
+    pub(super) fn of(stored: Option<(Certificate, i64)>) -> Self {
+        match stored {
+            None => Self::Terms,
+            Some((own, _)) if own.failures > 0 => Self::CertificateFailed,
+            Some((own, now)) if own.generation > 0 && now < own.expires_ms => Self::Ready,
+            Some(_) => Self::Waiting(Unready::Certificate),
+        }
+    }
+
     /// Its name in the unit's log and in the store.
     pub fn state(self) -> &'static str {
         match self {
@@ -81,53 +92,7 @@ impl Said {
             Self::Waiting(Unready::Store(Error::Schema)) => "schema-changed",
             Self::Waiting(Unready::Store(_)) => "waiting-for-store",
             Self::Terms => "waiting-for-terms",
-            Self::Certified => "certified",
-            Self::CertificateFailed(_) => "certificate-failed",
-        }
-    }
-}
-
-/// What the certificate's service said last.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(super) enum Told {
-    #[default]
-    Nothing,
-    /// It is in the store, and holds while there is nothing to do.
-    Stored(Said),
-    /// It is in no store, or work began since. What holds is looked up when
-    /// there is nothing to do.
-    Passing(Said),
-}
-impl Told {
-    /// Say what is `new`, unless it was said last.
-    pub(super) fn tell(&mut self, new: Self) -> Option<Said> {
-        let said = |told| match told {
-            Self::Nothing => None,
-            Self::Stored(said) | Self::Passing(said) => Some(said),
-        };
-        let news = said(new).filter(|new| said(*self) != Some(*new));
-        *self = new;
-        news
-    }
-
-    /// What is told after `step`. `stands` looks up how the certificate
-    /// stands, which it cannot say while the store does not answer.
-    pub(super) fn after(
-        self,
-        step: &Result<Step, acme::Error>,
-        stands: impl FnOnce() -> Option<Said>,
-    ) -> Self {
-        match (step, self) {
-            (Err(error), _) => Self::Passing(Said::CertificateFailed(*error)),
-            (Ok(Step::Failed(error)), _) => Self::Stored(Said::CertificateFailed(*error)),
-            (Ok(Step::Terms), _) => Self::Stored(Said::Terms),
-            (Ok(Step::Rest), _) => Self::Stored(Said::Ready),
-            (Ok(Step::Certified(_)), _) => Self::Stored(Said::Certified),
-            (Ok(Step::Progress), Self::Stored(said)) => Self::Passing(said),
-            (Ok(Step::Progress), _) => self,
-            // Whoever waits has accepted the terms.
-            (Ok(Step::Wait), Self::Stored(said)) if said != Said::Terms => self,
-            (Ok(Step::Wait), _) => stands().map_or(self, Self::Stored),
+            Self::CertificateFailed => "certificate-failed",
         }
     }
 }
@@ -489,54 +454,31 @@ impl Process<'_> {
                 machine: self.machine,
                 time: self.time,
                 challenge: &current,
+                boot,
             };
-            // The log is lost with the store, which the next step waits for.
-            let note = |kind| {
-                let _ = work.note(boot, kind);
-            };
-            let mut told = Told::default();
+            let mut last = None;
             while !self.stop.stop_requested() && !answering.stopped() {
-                if !network_time::usable(self.time) {
-                    let clock = Told::Passing(Said::Waiting(Unready::Clock));
-                    if let Some(clock) = told.tell(clock) {
-                        (self.say)(clock);
-                    }
-                    self.stop.pause(WAIT);
-                    continue;
+                let mut step = Ok(Step::Wait);
+                if network_time::usable(self.time) {
+                    step = work.step(&mut AcmeHttps {
+                        executable,
+                        directory: &self.machine.acme.directory,
+                        trust: &trust,
+                        deadline: Instant::now() + ATTEMPT_DURATION,
+                    });
                 }
-                let mut authority = AcmeHttps {
-                    executable,
-                    directory: &self.machine.acme.directory,
-                    trust: &trust,
-                    deadline: Instant::now() + ATTEMPT_DURATION,
+                // Under a clock that is wrong a step writes nothing.
+                let said = if network_time::usable(self.time) {
+                    match step.and_then(|_| work.stored()) {
+                        Ok(stored) => Said::of(stored),
+                        Err(error) => Said::Waiting(Unready::Store(error)),
+                    }
+                } else {
+                    Said::Waiting(Unready::Clock)
                 };
-                let step = work.step(&mut authority);
-                // It could write nothing, and the next turn says why.
-                if step.is_err() && !network_time::usable(self.time) {
-                    continue;
-                }
-                let new = told.after(&step, || {
-                    work.certified().ok().map(|certified| match certified {
-                        true => Said::Certified,
-                        false => Said::Waiting(Unready::Certificate),
-                    })
-                });
-                let news = told.tell(new);
-                match step {
-                    Ok(Step::Certified(expires_utc_ms)) => {
-                        note(Event::CertificateRenewed { expires_utc_ms });
-                    }
-                    Ok(Step::Failed(error)) => {
-                        note(Event::CertificateRenewalFailed { error });
-                    }
-                    // It comes again every few seconds.
-                    Err(error) if news.is_some() => {
-                        note(Event::CertificateRenewalFailed { error });
-                    }
-                    _ => {}
-                }
-                if let Some(news) = news {
-                    (self.say)(news);
+                if last != Some(said) {
+                    (self.say)(said);
+                    last = Some(said);
                 }
                 self.stop.pause(match step {
                     Ok(Step::Progress) => Duration::ZERO,

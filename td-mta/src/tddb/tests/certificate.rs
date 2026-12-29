@@ -1,6 +1,6 @@
 //! A certificate from an authority in this process.
 use super::{
-    super::{Issuance, Owner, Step},
+    super::{Issuance, Owner, Said, Step, Unready},
     settings::{machine, soon},
     store_server::Store as Server,
     *,
@@ -14,7 +14,6 @@ use crate::{
     },
     ids::BootId,
     machine::Machine,
-    observability::Kind,
     tls_test::{certificate, certificate_fixture::certificate_names, pem},
 };
 use std::sync::RwLock;
@@ -24,6 +23,7 @@ use td_mta_schema::snapshot::rows;
 
 const HERE: &str = "https://ca.example.test";
 const TOKEN: &str = "a-token-of-the-certificate-authority";
+const BOOT: BootId = BootId::from_bytes([7; 16]);
 
 /// An authority that checks nothing but what it reads on port 80. It learns
 /// the certificate's key from the store, which must have it by then.
@@ -41,6 +41,9 @@ pub(super) struct Authority<'a> {
     given_up: Option<i64>,
     /// How far ahead a clock is once the next exchange is over.
     meanwhile: Option<(&'a TimeService, i64)>,
+    /// A restored store takes the place of the store during the next
+    /// exchange.
+    restored: bool,
 }
 
 /// What a machine's time service says.
@@ -76,6 +79,7 @@ impl<'a> Authority<'a> {
             busy: None,
             given_up: None,
             meanwhile: None,
+            restored: false,
         }
     }
 
@@ -159,6 +163,9 @@ impl Exchange for Authority<'_> {
         };
         if let Some((clock, ahead)) = self.meanwhile.take() {
             clock.hear(ahead);
+        }
+        if std::mem::take(&mut self.restored) {
+            super::renew_epoch(self.store, &[]);
         }
         if let Some(at) = &mut self.given_up {
             std::thread::sleep(Duration::from_millis(200));
@@ -262,6 +269,7 @@ fn a_certificate_is_asked_for_once_however_many_answers_are_lost() {
             machine: &machine,
             time: &clock.status,
             challenge: &challenge,
+            boot: BOOT,
         };
         let mut authority = Authority::new(&work);
         authority.certify(&work);
@@ -320,23 +328,67 @@ fn a_clock_that_goes_wrong_during_a_step_writes_nothing() {
         machine: &machine,
         time: &clock.status,
         challenge: &challenge,
+        boot: BOOT,
     };
     let mut authority = Authority::new(&work);
     // It answers, and neither that nor that it failed is written.
     authority.meanwhile = Some((&clock, 3600));
     let before = authority.state().encode().to_vec();
-    assert!(work.step(&mut authority).is_err());
+    assert_eq!(work.step(&mut authority), Err(Error::Busy));
     assert!(authority.meanwhile.is_none());
     assert_eq!(authority.state().encode().to_vec(), before);
-    let kind = Kind::CertificateRenewed { expires_utc_ms: 1 };
-    let boot = BootId::from_bytes([7; 16]);
-    assert_eq!(work.note(boot, kind), Err(Error::Busy));
     assert_eq!(owner.logged(10).unwrap().len(), 0);
 
     clock.hear(0);
     authority.certify(&work);
     let known = owner.certificate(&machine).unwrap().unwrap();
     assert_eq!((known.generation, known.failures), (1, 0));
+}
+
+/// The attempt belongs to the store it began with, whether the authority did
+/// what it was asked or not.
+#[test]
+fn an_attempt_writes_nothing_into_a_store_restored_meanwhile() {
+    let _configuration = crate::config::preimage::tests::lock();
+    let budget = budget();
+    let mail = MailSchema::load(&budget).unwrap();
+    let mut server = Server::create(td_mta_schema::SCHEMA);
+    server.start();
+    let run = server.run();
+    let store = Store {
+        schema: &mail,
+        run: &run,
+        budget: &budget,
+    };
+    let machine = machine(&budget, "mx.example.test");
+    let mut owner = Owner::open(store, soon(), true).unwrap();
+    owner.accept_terms(&machine).unwrap();
+    drop(owner);
+    let challenge = RwLock::new(nothing(&machine));
+    let clock = TimeService::new();
+    let work = Issuance {
+        store,
+        machine: &machine,
+        time: &clock.status,
+        challenge: &challenge,
+        boot: BOOT,
+    };
+    let mut authority = Authority::new(&work);
+    let before = authority.state().encode().to_vec();
+    for busy in [None, Some(429)] {
+        authority.restored = true;
+        authority.busy = busy;
+        assert_eq!(work.step(&mut authority), Err(Error::Conflict), "{busy:?}");
+        assert!(!authority.restored);
+        assert_eq!(authority.state().encode().to_vec(), before);
+        let missing = Said::Waiting(Unready::Certificate);
+        assert_eq!(Said::of(work.stored().unwrap()), missing, "{busy:?}");
+        let mut owner = Owner::open(store, soon(), true).unwrap();
+        assert_eq!(owner.logged(10).unwrap().len(), 0);
+    }
+    // The next one begins with what this store holds.
+    authority.certify(&work);
+    assert_eq!(Said::of(work.stored().unwrap()), Said::Ready);
 }
 
 #[test]
@@ -360,12 +412,14 @@ fn a_certificate_is_asked_for_once_its_terms_are_accepted() {
         machine: &machine,
         time: &clock.status,
         challenge: &challenge,
+        boot: BOOT,
     };
     let mut authority = Authority::new(&work);
     // The empty store, and then the one that nobody agreed in.
     assert_eq!(work.step(&mut authority), Ok(Step::Terms));
     let mut owner = Owner::open(store, soon(), true).unwrap();
     assert_eq!(work.step(&mut authority), Ok(Step::Terms));
+    assert_eq!(work.stored(), Ok(None));
     assert_eq!(owner.certificate(&machine), Ok(None));
 
     owner.accept_terms(&machine).unwrap();
@@ -380,7 +434,11 @@ fn a_certificate_is_asked_for_once_its_terms_are_accepted() {
     let now = RuntimeClock::new().sample().unwrap().utc_ms;
     assert!(now < known.next_ms && known.next_ms < known.expires_ms);
     assert_eq!(authority.orders, 1);
-    assert_eq!(work.step(&mut authority), Ok(Step::Rest));
+    assert_eq!(work.step(&mut authority), Ok(Step::Wait));
+    assert_eq!(Said::of(work.stored().unwrap()), Said::Ready);
+    let told = owner.logged(10).unwrap();
+    assert_eq!(told.len(), 1);
+    assert!(told[0].event.contains("certificate_renewed"));
 
     // An authority that refuses is asked again when it says, not before.
     let other = super::settings::machine(&budget, "mail.example.test");
@@ -396,14 +454,9 @@ fn a_certificate_is_asked_for_once_its_terms_are_accepted() {
         matches!(refused, Step::Failed(acme::Error::RetryAt(_))),
         "{refused:?}"
     );
-    let Step::Failed(error) = refused else {
-        panic!("{refused:?}");
-    };
-    let boot = BootId::from_bytes([7; 16]);
-    work.note(boot, Kind::CertificateRenewalFailed { error })
-        .unwrap();
+    assert_eq!(Said::of(work.stored().unwrap()), Said::CertificateFailed);
     let told = owner.logged(10).unwrap();
-    assert_eq!(told.len(), 1);
+    assert_eq!(told.len(), 2);
     assert_eq!(told[0].service, "acme");
     assert!(told[0].event.contains("\"error\":\"rate_limited\""));
     let kept = |owner: &mut Owner<'_>, since| owner.logged_since(since, 10).unwrap().len();

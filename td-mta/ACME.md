@@ -42,12 +42,51 @@ and a save under another revision is refused.
 Each network step is capped at 100 seconds, with per-exchange 15-second caps
 and shorter DNS/connect caps. The worker holds no connection to the store
 during network I/O. A stale worker cannot save or select a pair.
-Every turn reloads durable state, including after an uncertain publication.
-Failure backoff is saved only after reclaiming and reading that durable outcome.
 Account registration reuses the stored account key. Interrupted orders reuse
 the stored certificate key and URL. An uncertain newOrder response, before its
 URL is retained, permits no new order for a day; it can leave an orphan order
 at the CA but cannot cause a rapid issuance loop.
+
+### One attempt
+
+The worker goes on by attempts, each at most one step of the order.
+
+- An attempt begins with one look at the store: the store's epoch, the saved
+  state with its revision, and the store's time. If the next step is not due
+  yet, it ends there.
+- It belongs to that store. Everything it writes names the epoch: the claim,
+  each state saved before the authority is asked, the certificate, and how it
+  failed. If the store was replaced by a restored one meanwhile, the first of
+  these is refused and the attempt ends as a conflict, whatever the authority
+  answered. It leaves nothing in the new store, also not in its log, and the
+  next attempt begins with what that one holds.
+- In its own store, what is saved counts and never what the worker meant to
+  save. After an error it reads the state again. If there is a newer
+  certificate, the attempt succeeded and only the answer was lost. Otherwise
+  it claims the state it finds, adds the failure and saves when the next
+  attempt is due.
+- It reports what it did: nothing, a step, a certificate, or a failure that is
+  saved. If the store took none of these, it reports the store's error and is
+  due again.
+
+How the certificate stands is not part of that report and is not remembered.
+After each attempt the worker reads the state once more and says what follows
+from it alone, by one function of what is stored and the store's time:
+
+| Stored | `status` says of `acme` |
+| --- | --- |
+| no state: nobody has accepted the terms | `waiting-for-terms` |
+| failures since the last certificate | `certificate-failed` |
+| no failure, and a certificate that has not expired | `ready` |
+| no failure, and none or one that has expired | `waiting-for-certificate` |
+
+A retry that goes well so far changes nothing in this: `certificate-failed`
+stays until there is a certificate. If the store cannot be read, or did not
+take what an attempt came to, the worker says `waiting-for-store`, and under a
+clock that is wrong `waiting-for-time`. The second read is one more small one
+every five seconds.
+
+## Protocol and publication
 
 CA endpoints must remain on the configured HTTPS origin, preserving their
 exact URL spelling in signed requests. Redirects are refused. Responses have

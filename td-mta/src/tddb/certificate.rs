@@ -1,9 +1,10 @@
 //! The certificate the services show: agreeing to its authority's terms,
-//! and getting and renewing it.
+//! and getting and renewing it. ACME.md, "One attempt", says what an attempt
+//! may write and what it reports.
 use super::{
     owner::{Failure, Owner},
     publish::{refusal, until, upload, Content, Stop, SETTLE},
-    service::{at_epoch, epoch, uint, Store},
+    service::{at_epoch, client_error, epoch, uint, Store},
     RoleSocket,
 };
 use crate::{
@@ -51,20 +52,19 @@ pub struct Certificate {
     pub next_ms: i64,
 }
 
-/// What one step came to.
+/// What one attempt did. How the certificate stands is not in it: that is
+/// worked out from what the store holds, by [`Issuance::stored`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Step {
     /// Nobody has agreed to the authority's terms yet.
     Terms,
-    /// There is nothing to do before a later time.
+    /// Nothing, or what there was to do before a later time.
     Wait,
-    /// Nor is there anything missing: the certificate is good.
-    Rest,
     /// The next step can follow at once.
     Progress,
     /// There is a new certificate, which expires then.
     Certified(i64),
-    /// The next attempt is noted in the store.
+    /// The failure and when the next attempt is are in the store.
     Failed(acme::Error),
 }
 
@@ -72,6 +72,16 @@ struct Known {
     revision: u64,
     state: State,
     generation: u64,
+}
+impl Known {
+    fn certificate(&self) -> Certificate {
+        Certificate {
+            generation: self.generation,
+            expires_ms: self.state.expires_ms,
+            failures: self.state.failures,
+            next_ms: self.state.next_ms,
+        }
+    }
 }
 
 fn known(
@@ -138,12 +148,7 @@ impl Owner<'_> {
     /// None if nobody agreed to the terms.
     pub fn certificate(&mut self, machine: &Machine) -> Result<Option<Certificate>, Error> {
         let known = self.read(|db| known(db, machine))?;
-        Ok(known.map(|known| Certificate {
-            generation: known.generation,
-            expires_ms: known.state.expires_ms,
-            failures: known.state.failures,
-            next_ms: known.state.next_ms,
-        }))
+        Ok(known.map(|known| known.certificate()))
     }
 }
 
@@ -156,37 +161,36 @@ pub struct Issuance<'a> {
     pub time: &'a Path,
     /// What the authority finds on port 80 when it asks.
     pub challenge: &'a RwLock<Current>,
+    /// What tells this process from every other in the log.
+    pub boot: BootId,
 }
 
 impl<'a> Issuance<'a> {
     /// What the store holds. None before the terms are agreed to.
-    fn look(&self) -> Result<Option<Found>, acme::Error> {
+    fn look(&self) -> Result<Option<Found>, Error> {
         let end = Instant::now() + VISIT;
         let mut entropy = SystemEntropy::try_new()?;
-        let mut db = self
-            .store
-            .connect(Role::Acme, end, &mut entropy)
-            .map_err(failure)?;
-        let Some(epoch) = epoch(&mut db).map_err(failure)? else {
+        let mut db = self.store.connect(Role::Acme, end, &mut entropy)?;
+        let Some(epoch) = epoch(&mut db)? else {
             return Ok(None);
         };
-        let known = at_epoch(&mut db, epoch, |db| known(db, self.machine)).map_err(failure)?;
-        let Some(known) = known else {
+        let Some(known) = at_epoch(&mut db, epoch, |db| known(db, self.machine))? else {
             return Ok(None);
         };
-        let now = db.now().map_err(|_| acme::Error::Database)?;
+        let now = db.now().map_err(client_error)?;
         Ok(Some(Found { epoch, known, now }))
     }
 
-    /// Whether there is a certificate that has not expired.
-    pub fn certified(&self) -> Result<bool, acme::Error> {
+    /// The certificate as the store holds it, and the store's time. None
+    /// before the terms are agreed to.
+    pub fn stored(&self) -> Result<Option<(Certificate, i64)>, Error> {
         let found = self.look()?;
-        Ok(found.is_some_and(|found| found.now < found.known.state.expires_ms))
+        Ok(found.map(|found| (found.known.certificate(), found.now)))
     }
 
     /// Take the right to change what was found.
-    fn claim(&self, found: &Found) -> Result<Held<'_, 'a>, acme::Error> {
-        let settings = self.machine.acme.identity()?;
+    fn claim(&self, found: &Found) -> Result<Held<'_, 'a>, Error> {
+        let settings = self.machine.acme.identity().map_err(|_| Error::Invalid)?;
         let mut held = Held {
             work: self,
             epoch: found.epoch,
@@ -205,20 +209,20 @@ impl<'a> Issuance<'a> {
         Ok(held)
     }
 
-    /// Say in the log what became of an attempt. Nothing depends on it.
-    pub(super) fn note(&self, boot: BootId, kind: Kind) -> Result<(), Error> {
+    /// Say in the log of the store of an attempt what became of it. Nothing
+    /// depends on that, so it may fail.
+    fn note(&self, epoch: StoreEpoch, step: Step) -> Result<(), Error> {
+        let kind = match step {
+            Step::Certified(expires_utc_ms) => Kind::CertificateRenewed { expires_utc_ms },
+            Step::Failed(error) => Kind::CertificateRenewalFailed { error },
+            Step::Terms | Step::Wait | Step::Progress => return Ok(()),
+        };
         if !network_time::usable(self.time) {
             return Err(Error::Busy);
         }
         let end = Instant::now() + VISIT;
-        let mut entropy = SystemEntropy::try_new()?;
-        let mut db = self.store.connect(Role::Acme, end, &mut entropy)?;
-        let Some(epoch) = epoch(&mut db)? else {
-            return Ok(());
-        };
-        drop(db);
         let context = Context {
-            boot,
+            boot: self.boot,
             utc_ms: Some(network_time::machine()),
             config_generation: 0,
             connection: None,
@@ -230,9 +234,19 @@ impl<'a> Issuance<'a> {
         self.store.log(Role::Acme, epoch, &[event], end).map(|_| ())
     }
 
-    /// Take one step towards a certificate, or a new one, if one is due.
-    pub fn step(&self, exchange: &mut impl Exchange) -> Result<Step, acme::Error> {
-        let result = self.advance(exchange);
+    /// Take one step towards a certificate, or a new one, if one is due. An
+    /// error says that the store did not take what became of it: it is due
+    /// again.
+    pub fn step(&self, exchange: &mut impl Exchange) -> Result<Step, Error> {
+        let result = self.look().and_then(|found| {
+            let Some(found) = found else {
+                return Ok(Step::Terms);
+            };
+            let epoch = found.epoch;
+            let step = self.attempt(found, exchange)?;
+            let _ = self.note(epoch, step);
+            Ok(step)
+        });
         if result.is_err() {
             if let Ok(mut current) = self.challenge.write() {
                 current.expires = Instant::now();
@@ -241,15 +255,11 @@ impl<'a> Issuance<'a> {
         result
     }
 
-    fn advance(&self, exchange: &mut impl Exchange) -> Result<Step, acme::Error> {
-        let Some(found) = self.look()? else {
-            return Ok(Step::Terms);
-        };
+    fn attempt(&self, found: Found, exchange: &mut impl Exchange) -> Result<Step, Error> {
         self.answer(self.answers(&found.known.state)?);
         let now = found.now;
         if now < found.known.state.next_ms {
-            let good = found.known.generation > 0 && found.known.state.failures == 0;
-            return Ok(if good { Step::Rest } else { Step::Wait });
+            return Ok(Step::Wait);
         }
         let mut held = self.claim(&found)?;
         let mut state = found.known.state;
@@ -261,16 +271,17 @@ impl<'a> Issuance<'a> {
                 false => Step::Wait,
             });
         };
-        // Why it failed is told even if that cannot be noted.
-        self.failed(found.known.generation, error)
-            .map_err(|_| error)
+        self.failed(found.epoch, found.known.generation, error)
     }
 
-    /// Note that the attempt to follow certificate `last` ended in `error`.
-    fn failed(&self, last: u64, error: acme::Error) -> Result<Step, acme::Error> {
+    /// Note that the attempt to follow certificate `last` of the store
+    /// `epoch` ended in `error`.
+    fn failed(&self, epoch: StoreEpoch, last: u64, error: acme::Error) -> Result<Step, Error> {
         // The store may have taken what it did not answer. What it holds
-        // counts, never what this process meant to write.
-        let again = self.look()?.ok_or(acme::Error::Conflict)?;
+        // counts, never what this process meant to write. Another store
+        // knows nothing of this attempt.
+        let again = self.look()?.filter(|again| again.epoch == epoch);
+        let again = again.ok_or(Error::Conflict)?;
         if again.known.generation > last {
             return Ok(Step::Certified(again.known.state.expires_ms));
         }
@@ -280,15 +291,14 @@ impl<'a> Issuance<'a> {
         if let acme::Error::RetryAt(at) = error {
             state.next_ms = state.next_ms.max(at);
         }
-        held.save(&state, None)?;
+        held.keep(&state, None)?;
         Ok(Step::Failed(error))
     }
 
     /// The token and the answer to it that `state` holds.
-    fn answers(&self, state: &State) -> Result<[String; 2], acme::Error> {
-        let own = |text: &str| {
-            td_alloc::string_in(self.store.budget, text).map_err(|_| acme::Error::Capacity)
-        };
+    fn answers(&self, state: &State) -> Result<[String; 2], Error> {
+        let own =
+            |text: &str| td_alloc::string_in(self.store.budget, text).map_err(|_| Error::Capacity);
         Ok([own(&state.token)?, own(&state.key_authorization)?])
     }
 
@@ -327,17 +337,13 @@ impl Held<'_, '_> {
         name: &str,
         args: &[Value<'_>],
         pair: Option<(&[u8], &[u8])>,
-    ) -> Result<(), acme::Error> {
+    ) -> Result<(), Error> {
         if !network_time::usable(self.work.time) {
-            return Err(acme::Error::Database);
+            return Err(Error::Busy);
         }
         let end = Instant::now() + VISIT;
         let mut entropy = SystemEntropy::try_new()?;
-        let mut db = self
-            .work
-            .store
-            .connect(Role::Acme, end, &mut entropy)
-            .map_err(failure)?;
+        let mut db = self.work.store.connect(Role::Acme, end, &mut entropy)?;
         let mut all = [Arg::Value(Value::Null); 7];
         let mut slots = all.iter_mut();
         // The arguments first: zip takes from its left side before it stops.
@@ -347,41 +353,35 @@ impl Held<'_, '_> {
         let mut count = args.len();
         let handle;
         if let Some((chain, key)) = pair {
-            let own = Content::of(chain).map_err(failure)?;
-            handle = upload(&mut db, (chain, &own.digest), end, |_| Ok(())).map_err(failure)?;
+            let own = Content::of(chain)?;
+            handle = upload(&mut db, (chain, &own.digest), end, |_| Ok(()))?;
             for (slot, arg) in slots.zip([Value::Blob(&handle), Value::Bytes(key)]) {
                 *slot = Arg::Value(arg);
             }
             count += 2;
         }
-        let epoch = all.get_mut(count).ok_or(acme::Error::Capacity)?;
+        let epoch = all.get_mut(count).ok_or(Error::Capacity)?;
         *epoch = Arg::Value(Value::Bytes(self.epoch.as_bytes()));
         count += 1;
-        let statement = db.statement(name).ok_or(acme::Error::Database)?;
-        let args = all.get(..count).ok_or(acme::Error::Capacity)?;
+        let statement = db.statement(name).ok_or(Error::Corrupt)?;
+        let args = all.get(..count).ok_or(Error::Capacity)?;
         match db.publish(&[CallIn { statement, args }], until(end), |_, _| ()) {
             Ok(()) => {}
             Err(Refused::Unknown { pending, .. }) => {
                 let store = &self.work.store;
                 match store.settle(&pending, Instant::now() + SETTLE, &mut entropy) {
                     Ok(()) => {}
-                    Err(Stop::Refused(error)) => return Err(failure(error)),
-                    Err(Stop::Again | Stop::Unknown) => return Err(acme::Error::Database),
+                    Err(Stop::Refused(error)) => return Err(error),
+                    Err(Stop::Again | Stop::Unknown) => return Err(Error::Busy),
                 }
             }
-            Err(refused) => return Err(failure(refusal(refused))),
+            Err(refused) => return Err(refusal(refused)),
         }
         self.revision = self.revision.saturating_add(1);
         Ok(())
     }
-}
 
-impl Persistence for Held<'_, '_> {
-    fn save(
-        &mut self,
-        state: &State,
-        certificate: Option<(&[u8], &[u8])>,
-    ) -> Result<(), acme::Error> {
+    fn keep(&mut self, state: &State, certificate: Option<(&[u8], &[u8])>) -> Result<(), Error> {
         let bytes = state.encode();
         let args = [
             Value::Text(&self.work.machine.certificate),
@@ -402,11 +402,18 @@ impl Persistence for Held<'_, '_> {
     }
 }
 
-fn failure(error: Error) -> acme::Error {
-    match error {
-        Error::Capacity => acme::Error::Capacity,
-        Error::Crypto | Error::Entropy => acme::Error::Crypto,
-        Error::Deadline => acme::Error::Deadline,
-        _ => acme::Error::Database,
+impl Persistence for Held<'_, '_> {
+    fn save(
+        &mut self,
+        state: &State,
+        certificate: Option<(&[u8], &[u8])>,
+    ) -> Result<(), acme::Error> {
+        self.keep(state, certificate).map_err(|error| match error {
+            Error::Capacity => acme::Error::Capacity,
+            Error::Crypto | Error::Entropy => acme::Error::Crypto,
+            Error::Deadline => acme::Error::Deadline,
+            Error::Conflict => acme::Error::Conflict,
+            _ => acme::Error::Database,
+        })
     }
 }

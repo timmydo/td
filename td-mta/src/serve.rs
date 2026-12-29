@@ -17,7 +17,7 @@ use td_mta::{
     machine::{Listening, Machine},
     network_time, ports,
     smtp_receiving::Control,
-    tddb::{self, MailSchema, Process, Said, Store},
+    tddb::{self, MailSchema, Process, Said, Store, Unready},
 };
 use td_mta_schema::write as store;
 
@@ -214,7 +214,7 @@ fn say(name: &str, said: Said) {
     let state = said.state();
     let mut out = io::stdout().lock();
     let _ = match said {
-        Said::CertificateFailed(error) => writeln!(
+        Said::Waiting(Unready::Store(error)) => writeln!(
             out,
             "{{\"schema\":1,\"service\":\"{name}\",\"state\":\"{state}\",\
              \"error\":\"{error:?}\"}}"

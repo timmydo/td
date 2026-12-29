@@ -942,6 +942,7 @@ fn a_message_comes_in_and_its_answer_goes_out() {
             machine: &machine,
             time: &time,
             challenge: &challenge,
+            boot: crate::ids::BootId::from_bytes([7; 16]),
         };
         let mut authority = Authority::new(&issuance);
         authority.certify(&issuance);
@@ -1040,10 +1041,9 @@ fn a_message_comes_in_and_its_answer_goes_out() {
         place.server.stop();
         let services = ["receive", "web", "relay", "upkeep"].map(|role| place.serve(role));
         let acme = place.serve("acme");
-        for service in &services {
+        for service in services.iter().chain([&acme]) {
             service.says("waiting-for-store");
         }
-        acme.says("certificate-failed");
         place.server.start();
         for service in &services {
             service.says("ready");

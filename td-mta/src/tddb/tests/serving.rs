@@ -10,6 +10,7 @@ use super::{
 use crate::{
     account_configuration::{self as edits, Edit, SmartHost},
     acme::challenge::Current,
+    ids::BootId,
     machine::{Listening, Machine},
 };
 use std::{
@@ -30,64 +31,37 @@ impl Drop for Over<'_> {
     }
 }
 
-/// The certificate's service through every order of what can happen to it.
 #[test]
-fn what_is_said_of_the_certificate_holds_whatever_came_before() {
-    use crate::{
-        acme::Error,
-        tddb::{certificate::Step, serve::Told, Unready},
-    };
-    let certified = Some(Said::Certified);
-    let failed = |error| Some(Said::CertificateFailed(error));
-    let clock = Said::Waiting(Unready::Clock);
-    // What the step says itself, and whether that is all there is to say
-    // until the next one that is not a wait. No step is a wrong clock.
-    let steps = [
-        (None, Some(clock), false),
-        (Some(Ok(Step::Terms)), Some(Said::Terms), false),
-        (Some(Ok(Step::Rest)), Some(Said::Ready), true),
-        (Some(Ok(Step::Progress)), None, false),
-        (Some(Ok(Step::Certified(9))), certified, true),
-        (
-            Some(Ok(Step::Failed(Error::Protocol))),
-            failed(Error::Protocol),
-            true,
-        ),
-        (Some(Err(Error::Protocol)), failed(Error::Protocol), false),
-        (Some(Err(Error::Database)), failed(Error::Database), false),
-    ];
-    let wait = Ok(Step::Wait);
-    // The store answers a wait, or it does not.
-    let all = steps.len() + 2;
-    for mut order in 0..all.pow(5) {
-        let (mut told, mut last, mut settled) = (Told::default(), None, false);
-        let mut seen = Vec::new();
-        for _ in 0..5 {
-            let now = order % all;
-            order /= all;
-            seen.push(now);
-            let mut looked = false;
-            let (new, want) = if let Some(&(step, own, all)) = steps.get(now) {
-                settled = all;
-                let new = match step {
-                    None => Told::Passing(clock),
-                    Some(step) => told.after(&step, || panic!("{seen:?}")),
-                };
-                (new, own.or(last))
-            } else {
-                let answer = certified.filter(|_| now == steps.len());
-                let new = told.after(&wait, || {
-                    looked = true;
-                    answer
-                });
-                assert_eq!(looked, !settled, "{seen:?}");
-                settled |= answer.is_some();
-                (new, answer.filter(|_| looked).or(last))
+fn what_is_said_of_the_certificate_is_what_the_store_holds() {
+    use crate::tddb::{Certificate, Unready};
+    let now = 1_000;
+    let missing = Said::Waiting(Unready::Certificate);
+    assert_eq!(Said::of(None), Said::Terms);
+    for (generation, failed, good, said) in [
+        (0, false, false, missing),
+        (0, false, true, missing),
+        (0, true, false, Said::CertificateFailed),
+        (0, true, true, Said::CertificateFailed),
+        (1, false, false, missing),
+        (1, false, true, Said::Ready),
+        (1, true, false, Said::CertificateFailed),
+        (1, true, true, Said::CertificateFailed),
+    ] {
+        let expires = if good { [now + 1, i64::MAX] } else { [0, now] };
+        let failures = if failed { [1, u32::MAX] } else { [0, 0] };
+        // When the next attempt is says nothing about the certificate.
+        for (expires_ms, failures, next_ms) in expires
+            .into_iter()
+            .flat_map(|expires| failures.map(|failures| (expires, failures)))
+            .flat_map(|(expires, failures)| [0, now, i64::MAX].map(|n| (expires, failures, n)))
+        {
+            let own = Certificate {
+                generation,
+                expires_ms,
+                failures,
+                next_ms,
             };
-            // It says what holds, and nothing twice.
-            let news = told.tell(new);
-            assert_eq!(news, want.filter(|want| last != Some(*want)), "{seen:?}");
-            last = want;
+            assert_eq!(Said::of(Some((own, now))), said, "{own:?}");
         }
     }
 }
@@ -158,6 +132,7 @@ fn every_process_goes_on_with_a_store_that_was_restored() {
         machine: &machine,
         time: &time,
         challenge: &challenge,
+        boot: BootId::from_bytes([7; 16]),
     };
     // An order that was begun before is ended after.
     let mut authority = Authority::new(&issuance);
@@ -187,7 +162,6 @@ fn every_process_goes_on_with_a_store_that_was_restored() {
         while !left.is_empty() {
             let (name, said) = told.recv_timeout(PATIENCE).unwrap();
             match (name, said) {
-                ("acme", Said::Certified) => {}
                 // The store is held for a moment, and the others of this
                 // process may come in between.
                 (_, Said::Waiting(_)) => {}
@@ -211,7 +185,7 @@ fn every_process_goes_on_with_a_store_that_was_restored() {
         renew_epoch(store, &[account]);
         ready();
         hand_in(at(&smtp), "alice@example.test", "after");
-        assert_eq!(issuance.certified(), Ok(true));
+        assert_eq!(Said::of(issuance.stored().unwrap()), Said::Ready);
         stop.stop();
         for end in ends {
             assert_eq!(end.join().unwrap(), Ok(()));
