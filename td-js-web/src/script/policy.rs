@@ -1,4 +1,4 @@
-//! A restrictive subset of CSP3 for parser-inserted scripts and the
+//! A restrictive subset of CSP3 for document scripts and the
 //! browser's same-origin HTTPS workers, and the lists of what else a page
 //! loads (`sources`). No URL source can widen a grant.
 use super::{sources::Lists, LeftOut};
@@ -24,6 +24,7 @@ pub struct Policy {
 }
 
 struct Rule {
+    strict_dynamic: bool,
     destinations: Option<BudgetString>,
     inline: bool,
     same_origin: bool,
@@ -33,28 +34,20 @@ struct Rule {
     digests: BudgetVec<InlineHash>,
 }
 
-/// An element's CORS setting and which policies its original nonce
-/// satisfies. The nonce itself never leaves the preparation step.
+/// An element's CORS setting and the policies it satisfies
+/// independently of the URL. The nonce itself never leaves the preparation step.
 #[derive(Clone, Copy)]
 pub struct ScriptAccess {
     pub mode: super::Mode,
     pub integrity: bool,
-    nonce: u64,
+    grants: u64,
 }
 
 impl ScriptAccess {
-    pub(crate) fn added(mode: super::Mode, integrity: bool) -> Self {
-        Self {
-            mode,
-            nonce: 0,
-            integrity,
-        }
-    }
-
     pub(crate) fn dependency() -> Self {
         Self {
             mode: super::Mode::Anonymous,
-            nonce: 0,
+            grants: 0,
             integrity: false,
         }
     }
@@ -63,7 +56,7 @@ impl ScriptAccess {
         if needs.foreign && self.mode == super::Mode::UseCredentials {
             return Err(LeftOut::Site);
         }
-        if needs.nonce & !self.nonce != 0 {
+        if needs.required & !self.grants != 0 {
             return Err(LeftOut::Policy);
         }
         Ok(())
@@ -88,25 +81,26 @@ impl ScriptAccess {
         }
         Self {
             mode,
-            nonce,
+            grants: nonce,
             integrity: element.attribute("integrity").is_some(),
         }
     }
 }
 
 /// What a whole chain of redirects needed. Reuse in the module map
-/// must not borrow another element's nonce or anonymous mode.
+/// must not borrow another element's grants or anonymous mode.
 #[derive(Default, Clone, Copy)]
 pub struct ScriptNeeds {
-    nonce: u64,
+    required: u64,
     foreign: bool,
 }
 
 /// The original response and meta policies for the browser to consult
-/// again on redirects. Only the URL checks outlive the parse.
+/// again on redirects. Keep no nonce or script text here.
 pub struct ScriptRules {
     page: td_url::Url,
     destinations: BudgetVec<Option<BudgetString>>,
+    strict_dynamic: u64,
 }
 
 impl ScriptRules {
@@ -118,7 +112,11 @@ impl ScriptRules {
         // One set of response policies and one of meta policies.
         const _: () = assert!(MAX_POLICIES * 2 <= u64::BITS as usize);
         let mut destinations = BudgetVec::new(b)?;
+        let mut strict_dynamic = 0;
         for rule in policies.iter().flatten().flat_map(|p| p.rules.iter()) {
+            if rule.strict_dynamic {
+                strict_dynamic |= 1u64.checked_shl(destinations.len() as u32).unwrap_or(0);
+            }
             let list = rule
                 .destinations
                 .as_ref()
@@ -129,7 +127,17 @@ impl ScriptRules {
         Ok(Self {
             page: super::sources::copy_url(b, page)?,
             destinations,
+            strict_dynamic,
         })
+    }
+
+    /// Only after the host consumes the fresh createElement identity.
+    pub(crate) fn added(&self, mode: super::Mode, integrity: bool) -> ScriptAccess {
+        ScriptAccess {
+            mode,
+            integrity,
+            grants: self.strict_dynamic,
+        }
     }
 
     pub fn check(
@@ -146,7 +154,7 @@ impl ScriptRules {
         for (i, list) in self.destinations.iter().enumerate() {
             if let Some(list) = list {
                 if !super::sources::matches(list, &self.page, url, redirected) {
-                    needs.nonce |= 1u64.checked_shl(i as u32).unwrap_or(0);
+                    needs.required |= 1u64.checked_shl(i as u32).unwrap_or(0);
                 }
             }
         }
@@ -353,6 +361,7 @@ impl Policy {
 
         let b = self.rules.budget();
         let mut rule = Rule {
+            strict_dynamic: false,
             destinations: None,
             inline: true,
             same_origin: true,
@@ -375,6 +384,7 @@ impl Policy {
                 }
             }
             rule.destinations = Some(destinations);
+            rule.strict_dynamic = strict;
             rule.inline = !strict && has(list, "'unsafe-inline'");
             rule.same_origin = !strict && same_origin(list);
             rule.any_https = !strict && (has(list, "*") || has(list, "https:"));

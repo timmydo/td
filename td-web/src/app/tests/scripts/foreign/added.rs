@@ -83,7 +83,8 @@ fn added_modules_need_cors_and_cannot_inherit_a_nonce() {
         ("script-src 'nonce-A' *.other.test", true, "ok!!+", 2),
         ("script-src 'nonce-A' *.other.test", false, "ok-", 1),
         ("script-src 'nonce-A' cdn.other.test/a.js", true, "ok-", 1),
-        ("script-src 'nonce-A' 'strict-dynamic' *", true, "ok-", 0),
+        // Only the entry has proof of creation. Its import does not.
+        ("script-src 'nonce-A' 'strict-dynamic' *", true, "ok-", 1),
     ] {
         let grant = if granted {
             GRANT
@@ -100,6 +101,152 @@ fn added_modules_need_cors_and_cannot_inherit_a_nonce() {
         assert_eq!(table.urls().len(), count + 2, "{policy}");
         assert_eq!(table.origins.lock().unwrap().len(), count);
     }
+}
+
+const STRICT: &str = "script-src 'nonce-A' 'strict-dynamic'";
+
+#[test]
+fn strict_dynamic_only_satisfies_its_own_effective_directive_at_each_hop() {
+    let hop = "https://hop.test/b.js";
+    for (field, meta, visits, result) in [
+        (
+            STRICT,
+            "script-src 'nonce-A' cdn.other.test hop.test",
+            2,
+            "ok!+",
+        ),
+        ("script-src 'nonce-A' cdn.other.test", STRICT, 1, "ok-"),
+        (STRICT, "script-src 'nonce-A'", 0, "ok-"),
+        (
+            STRICT,
+            "default-src 'strict-dynamic';script-src-elem 'nonce-A'",
+            0,
+            "ok-",
+        ),
+        (
+            STRICT,
+            "script-src 'none';script-src-elem 'nonce-A' 'STRICT-DYNAMIC'",
+            2,
+            "ok!+",
+        ),
+        (STRICT, "default-src 'nonce-A' 'strict-dynamic'", 2, "ok!+"),
+    ] {
+        let markup = format!(
+            r#"<meta http-equiv={CSP} content="{meta}">{}"#,
+            loader("", SCRIPT)
+        );
+        let (app, table) = trial(
+            under(field, &markup)
+                .redirect(SCRIPT, hop)
+                .page(hop, JS.1, RUN),
+            true,
+        );
+        assert_eq!(table.urls().len(), visits + 2, "{field} + {meta}");
+        assert_eq!(page_text(&app).trim(), result);
+    }
+}
+
+#[test]
+fn strict_dynamic_uses_all_policy_slots_and_no_more() {
+    for (last, headers, result) in [
+        (STRICT, 32, "ok!+"),
+        ("script-src 'nonce-A'", 32, "ok-"),
+        (STRICT, 33, "ok"),
+    ] {
+        let field = vec![STRICT; headers].join(",");
+        let prefix = format!(r#"<meta http-equiv={CSP} content="{STRICT}">"#).repeat(31);
+        let markup = format!(
+            r#"{prefix}<meta http-equiv={CSP} content="{last}">{}"#,
+            loader("", SCRIPT)
+        );
+        let (app, table) = trial(under(&field, &markup).page(SCRIPT, JS.1, RUN), false);
+        assert_eq!(page_text(&app).trim(), result);
+        assert_eq!(asked_of(&table, SCRIPT), usize::from(result == "ok!+"));
+    }
+}
+
+#[test]
+fn created_modules_still_need_cors_under_strict_dynamic() {
+    for (grant, expected) in [
+        (GRANT, "ok!+"),
+        (("access-control-allow-origin", "null"), "ok-"),
+    ] {
+        let markup = loader("s.type='module'", SCRIPT);
+        let (app, table) = trial(
+            under(STRICT, &markup).reply(SCRIPT, 200, &[JS, grant], RUN.as_bytes()),
+            true,
+        );
+        assert_eq!(table.urls(), [HERE, HERE, SCRIPT]);
+        assert_eq!(page_text(&app).trim(), expected);
+    }
+}
+
+#[test]
+fn a_created_module_cannot_borrow_a_nonce_for_a_cached_redirect() {
+    let hop = "https://hop.test/b.js";
+    for (other, expected) in [("hop.test", "ok!+"), ("", "ok!-")] {
+        let policy = format!("{STRICT},script-src 'nonce-A' cdn.other.test {other}");
+        let markup = format!(
+            "<script nonce=A type=module src='{SCRIPT}'></script>{}",
+            loader("s.type='module'", SCRIPT)
+        );
+        let (app, table) = trial(
+            under(&policy, &markup)
+                .reply(SCRIPT, 302, &[("location", hop), GRANT], b"")
+                .reply(
+                    hop,
+                    200,
+                    &[JS, ("access-control-allow-origin", "*")],
+                    RUN.as_bytes(),
+                ),
+            true,
+        );
+        assert_eq!(table.urls(), [HERE, HERE, SCRIPT, hop]);
+        assert_eq!(page_text(&app).trim(), expected);
+    }
+}
+
+#[test]
+fn current_script_uses_the_root_when_execution_begins() {
+    for isolated in [false, true] {
+        for (before, after, expected) in [
+            (
+                "document.head.append(s);root.append(s)",
+                "document.head.append(s)",
+                "null",
+            ),
+            (
+                "root.append(s);document.head.append(s)",
+                "root.append(s)",
+                "s",
+            ),
+        ] {
+            let markup = loader("", SCRIPT).replace(
+                "document.head.append(s);",
+                &format!(
+                    "const box=document.createElement('div');document.body.append(box);
+                const root=box.attachShadow({{mode:'open'}});{before};"
+                ),
+            );
+            let body = format!(
+                "if(document.currentScript==={expected})p.textContent+='1';
+                {after};if(document.currentScript==={expected})p.textContent+='2'"
+            );
+            let (app, table) = trial(under("", &markup).page(SCRIPT, JS.1, &body), isolated);
+            assert_eq!(table.urls(), [HERE, HERE, SCRIPT]);
+            assert_eq!(page_text(&app).trim(), "ok12+", "{before}");
+        }
+    }
+}
+
+#[test]
+fn a_parser_classic_moved_into_a_shadow_tree_also_has_no_current_script() {
+    let markup = r#"<p>ok</p><div></div><script>
+        const box=document.querySelector('div'), p=document.querySelector('p');
+        box.attachShadow({mode:'open'}).append(document.getElementById('later'));
+    </script><script id=later>if(document.currentScript===null)p.textContent+='!';</script>"#;
+    let (app, _) = trial(under("", markup), true);
+    assert_eq!(page_text(&app).trim(), "ok!");
 }
 
 #[test]
@@ -124,12 +271,14 @@ fn added_integrity_uses_the_connected_attribute_values() {
             "document.head.append(s);",
             "document.head.append(s);s.integrity='';s.crossOrigin=null;",
         );
-        let (app, table) = trial(
-            under("", &markup).reply(SCRIPT, 200, &[JS, GRANT], RUN.as_bytes()),
-            false,
-        );
-        assert_eq!(page_text(&app).trim(), expected);
-        assert_eq!(asked_of(&table, SCRIPT), visits);
+        for policy in ["", STRICT] {
+            let (app, table) = trial(
+                under(policy, &markup).reply(SCRIPT, 200, &[JS, GRANT], RUN.as_bytes()),
+                false,
+            );
+            assert_eq!(page_text(&app).trim(), expected);
+            assert_eq!(asked_of(&table, SCRIPT), visits);
+        }
     }
 }
 

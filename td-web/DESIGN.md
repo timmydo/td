@@ -2820,8 +2820,12 @@ The site trial also admits external classics and modules made by
 same-origin files. Capture the source and attributes the first
 time the element is connected with a usable source. Serve these
 requests on the import worker after parser async scripts. They
-do not delay or repeat the document load event. A classic sees
-its element in `document.currentScript` during execution only.
+do not delay or repeat the document load event. A policy with
+`strict-dynamic` in its effective element list permits these
+directly created elements. Other policies still apply at each
+hop. Imports receive no such permission. During a classic script,
+`document.currentScript` gives its element unless the element
+was in a shadow tree at the start of execution.
 Generated inline text, fragment markup including `innerHTML` and
 copied elements stay inert.
 

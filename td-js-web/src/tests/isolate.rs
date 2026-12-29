@@ -206,6 +206,74 @@ fn site_cannot_override_a_host_stop_or_sweep_during_setup() {
 }
 
 #[test]
+fn site_cannot_start_a_detached_copied_parsed_or_already_started_script() {
+    const KEY: u64 = 0x435350;
+    thread_local! {static PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };}
+    let markup = r#"<div></div><script nonce=A>
+        const s=document.createElement("script");
+        const copy=s.cloneNode(false);
+        s.src="/a";copy.src="/a";
+        const box=document.querySelector("div");
+        box.innerHTML="<script><\/script>";
+        box.firstChild.src="/b";
+        document.head.append(copy);
+        const parser=document.currentScript;
+        parser.src="/c";
+        for(const node of [parser,box.firstChild,copy,s])node.getAttribute("probe");
+        document.head.append(s);
+        s.getAttribute("probe");
+    </script>"#;
+    let b = Budget::new(32 << 20).unwrap();
+    let mut host = Clock::default();
+    let mut policy = crate::script::Policy::new(&b).unwrap();
+    assert!(policy.header("script-src 'nonce-A' 'strict-dynamic'"));
+    let mut prepared = Session::prepare_cross_site(
+        markup,
+        &b,
+        &mut host,
+        true,
+        "https://a.example/",
+        Some(&policy),
+        |_, _| false,
+    )
+    .unwrap()
+    .unwrap();
+    prepared.enable_dynamic_import(None);
+    prepared.isolate(Link {
+        key: KEY,
+        call: |key, msg, service| {
+            relay(key, msg, &mut |req, out| {
+                // Send a start directly from the isolated site, bypassing
+                // platform.js checks on the wrapper and its private state.
+                if let Some(id) = req
+                    .strip_prefix(b"B\x01\x03\x02\x0c\0\0\0getAttribute\x01")
+                    .and_then(|args| args.strip_suffix(b"\x02\x05\0\0\0probe"))
+                {
+                    let mut start = b"B\x01\x02\x02\x0b\0\0\0addedScript\x01".to_vec();
+                    start.extend_from_slice(id);
+                    service(&start, out)?;
+                    assert_eq!(out.get(6..), Some([2].as_slice())); // false
+                    PROBES.set(PROBES.get() + 1);
+                }
+                service(req, out)
+            })
+        },
+    });
+    let mut session = prepared.start(options(), &mut host).unwrap();
+    assert_eq!(session.errors(), 0);
+    assert_eq!(PROBES.get(), 5);
+    assert_eq!(
+        host.steps
+            .iter()
+            .filter(|s| matches!(s, crate::script::Step::Added))
+            .count(),
+        1
+    );
+    assert!(session.take_import().unwrap().is_some());
+    release(KEY);
+}
+
+#[test]
 fn dom_exception_names_survive_the_site_wire() {
     const KEY: u64 = 0x444f4d;
     let s = begin(

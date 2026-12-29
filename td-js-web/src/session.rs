@@ -1038,9 +1038,11 @@ impl Session {
         session.page.dom.dynamic_import = graph.as_ref().is_some_and(Graph::dynamic);
         if let Some(loader) = graph.as_ref().filter(|g| g.active()) {
             loader.retain_targets(&mut session.page.dom.pending_scripts)?;
-            if loader.script_rules.is_some() && loader.dynamic() {
-                session.page.dom.added_scripts =
-                    Some(modules::AddedScripts::new(session.page.dom.tree.budget())?);
+            if let Some(rules) = loader.script_rules.as_ref().filter(|_| loader.dynamic()) {
+                session.page.dom.added_scripts = Some(modules::AddedScripts::new(
+                    session.page.dom.tree.budget(),
+                    rules.try_clone()?,
+                )?);
             }
         }
         // Root the original targets even if earlier code detaches them.
@@ -1058,7 +1060,7 @@ impl Session {
             session.page.defer_collection = last_error.is_some_and(|last| i < last);
             match src {
                 Source::Ready(body, referrer, node) => {
-                    session.page.dom.current_script = Some(node);
+                    session.page.dom.start_classic(host, node)?;
                     let out =
                         session
                             .page

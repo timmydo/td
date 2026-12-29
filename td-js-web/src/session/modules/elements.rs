@@ -24,14 +24,16 @@ pub(crate) struct AddedScripts {
     /// Until startup reports its own waiting count, all are pending.
     pub(crate) started: bool,
     fresh: BudgetVec<bool>,
+    rules: BudgetShared<ScriptRules>,
     incoming: BudgetVec<Pending>,
     ready: BudgetVec<Pending>,
 }
 
 impl AddedScripts {
-    pub(crate) fn new(b: &Budget) -> Result<Self, Termination> {
+    pub(crate) fn new(b: &Budget, rules: BudgetShared<ScriptRules>) -> Result<Self, Termination> {
         Ok(Self {
             started: false,
+            rules,
             fresh: BudgetVec::new(b)?,
             incoming: BudgetVec::new(b)?,
             ready: BudgetVec::new(b)?,
@@ -60,7 +62,7 @@ impl AddedScripts {
         input: BudgetString,
         integrity: Option<&str>,
     ) -> Result<(), Termination> {
-        let access = Some(ScriptAccess::added(mode, integrity.is_some()));
+        let access = Some(self.rules.added(mode, integrity.is_some()));
         let integrity = integrity
             .map(|v| BudgetString::copy(input.budget(), v))
             .transpose()?;
@@ -221,7 +223,7 @@ impl Session {
         let outcome = if let Some((body, response)) = request.classic.take() {
             let id = CLASSIC_BASE + graph.classics.len();
             graph.classics.try_push(response)?;
-            self.page.dom.current_script = Some(element.node);
+            self.page.dom.start_classic(host, element.node)?;
             Some(
                 self.page
                     .step(host, Task::Script(decoded(&body), Some(id)), SLICE)?,

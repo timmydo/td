@@ -285,6 +285,24 @@ impl Dom {
         Ok(())
     }
 
+    // Snapshot the actual root at execution, before the script can
+    // move itself. A detached classic still sees its element.
+    pub fn start_classic(&mut self, host: &mut dyn Host, id: NodeId) -> Result<(), Termination> {
+        if !self.shadows.is_empty() {
+            let mut root = id;
+            while let Some(parent) = self.tree.node(root).ok_or(Fault::Corrupt)?.parent() {
+                check(host)?;
+                root = parent;
+            }
+            if self.shadows.iter().any(|&(_, fragment)| fragment == root) {
+                self.current_script = None;
+                return Ok(());
+            }
+        }
+        self.current_script = Some(id);
+        Ok(())
+    }
+
     pub fn added_count(&self) -> usize {
         self.added_scripts.as_ref().map_or(0, |a| a.len())
     }
