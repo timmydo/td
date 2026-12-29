@@ -5379,6 +5379,16 @@ screen capture, and touch are not yet advertised. Unknown objects, malformed
 sizes, invalid object reuse, missing file descriptors, and unsupported requests
 disconnect only that client.
 
+Before registering a client, the server reserves one input buffer for the
+largest request the 16-bit wire size can name and space for the 64 pending
+descriptors. If either reservation fails, it logs the refusal and attempts
+a stack-built `wl_display.error` with `no_memory` under the write deadline,
+then closes that connection. Dispatch borrows each complete request and
+moves only the last incomplete one before the next read. No limit applies
+to the number of requests in a stream. The shared ancillary parser still
+allocates its own descriptor list per receive with rights. Request handlers
+and event encoding have their own storage.
+
 The server advertises `wl_seat` version 7 as `td-seat0` with keyboard and
 pointer capabilities. Every `wl_keyboard` receives a dependency-free,
 self-contained US XKB v1 keymap through a descriptor for one process-wide

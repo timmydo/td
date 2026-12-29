@@ -28,7 +28,7 @@ use crate::scene::{
 };
 use crate::seat_queue::SeatReceiver;
 use crate::session::SocketPolicy;
-use crate::{socket, sys, wire, MAX_UI_DIMENSION};
+use crate::{allocation, socket, sys, wire, MAX_UI_DIMENSION};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{Read, Write};
@@ -60,6 +60,7 @@ const GLOBAL_XDG_IMPORTER: u32 = 10;
 const GLOBAL_PORTAL_MANAGER: u32 = 11;
 const GLOBAL_LINUX_DMABUF: u32 = 12;
 const VISIBLE_TEXT: (u32, &str, u32) = (13, "td_visible_text_v1", 1);
+const WL_DISPLAY_ERROR_NO_MEMORY: u32 = 2;
 const WL_DISPLAY_ERROR_IMPLEMENTATION: u32 = 3;
 /// `zwp_linux_dmabuf_v1.modifier`, the set a version-3 client is told at
 /// bind; version 4 replaces it with feedback.
@@ -209,7 +210,6 @@ const DECORATION_ERROR_ORPHANED: u32 = 2;
 /// `configure`, the interface's only event.
 const DECORATION_CONFIGURE: u16 = 0;
 
-const MAX_CLIENT_BUFFER: usize = 256 * 1024;
 const MAX_PENDING_FDS: usize = 64;
 /// Objects one client may have. The resource is td's own table of them, some
 /// 700 bytes each, so 12 to 20 MiB at this many and nothing before they are
@@ -940,12 +940,34 @@ struct DeferredOutbound {
 }
 
 impl Outbound {
-    fn new(stream: UnixStream, deadline: WriteDeadline) -> Result<Outbound, String> {
+    /// No client or worker is registered yet. Skip the allocating event
+    /// builder and any allocation to diagnose a failed write.
+    fn refuse_input(stream: UnixStream, deadline: WriteDeadline) {
+        let Ok(outbound) = Self::new(stream, deadline) else {
+            return;
+        };
+        // wl_display.error on object 1, including the string's trailing NUL.
+        const TEXT: &[u8; 20] = b"Out of input memory\0";
+        let mut event = [0u8; 20 + TEXT.len()];
+        let fields = [
+            1,
+            (event.len() as u32) << 16,
+            1,
+            WL_DISPLAY_ERROR_NO_MEMORY,
+            TEXT.len() as u32,
+        ];
+        let Some((header, text)) = event.split_at_mut_checked(20) else {
+            return;
+        };
+        header.copy_from_slice(fields.map(u32::to_ne_bytes).as_flattened());
+        text.copy_from_slice(TEXT);
+        let _ = outbound.write_from(&event, 0, &mut None);
+    }
+
+    fn new(stream: UnixStream, deadline: WriteDeadline) -> std::io::Result<Outbound> {
         // The socket is shared with the dispatch thread's reader, but a send
         // timeout touches only sends, and every send to a client is made here.
-        stream
-            .set_write_timeout(Some(deadline.slice))
-            .map_err(|error| format!("set Wayland client send timeout: {error}"))?;
+        stream.set_write_timeout(Some(deadline.slice))?;
         Ok(Outbound {
             stream,
             deadline,
@@ -1170,6 +1192,8 @@ impl Drop for ClientPermit {
 /// A connection let in: who may make it, and the descriptors set aside for
 /// it before it has a thread or takes any more of them.
 struct ClientPlace {
+    // One backing allocation for a wire frame and one for queued descriptors.
+    receive: allocation::Alloc,
     access: ClientAccess,
     descriptors: Arc<ClientDescriptors>,
 }
@@ -1189,6 +1213,7 @@ fn admit_client<P>(
         Ok((
             permit,
             ClientPlace {
+                receive: allocation::Alloc::new(2),
                 access,
                 descriptors,
             },
@@ -2670,6 +2695,7 @@ impl Client {
         deadline: WriteDeadline,
     ) -> Result<Client, String> {
         let ClientPlace {
+            receive: _,
             access,
             descriptors,
         } = place;
@@ -2680,7 +2706,8 @@ impl Client {
             .map_err(|e| format!("clone Wayland client stream: {e}"))?;
         // Before registration: every later failure path unregisters, and
         // this one would not.
-        let outbound = Outbound::new(writer, deadline)?;
+        let outbound = Outbound::new(writer, deadline)
+            .map_err(|error| format!("set Wayland client send timeout: {error}"))?;
         let resources = Arc::new(ClientResourceHighWater::default());
         resources.observe_objects(objects.len());
         let (dmabuf, descriptions) = {
@@ -3625,7 +3652,7 @@ impl Client {
 
     fn dispatch_data_offer(
         &mut self,
-        message: &wire::Message,
+        message: &Request<'_>,
         fds: &mut VecDeque<RawFd>,
     ) -> Result<(), String> {
         let offer = self
@@ -3636,7 +3663,7 @@ impl Client {
             .get(&message.object)
             .cloned()
             .ok_or_else(|| format!("request for unknown data offer {}", message.object))?;
-        let mut args = wire::Cursor::new(&message.payload);
+        let mut args = wire::Cursor::new(message.payload);
         match message.opcode {
             0 => {
                 args.u32()?;
@@ -4816,7 +4843,7 @@ impl Client {
     /// so the plane it holds has one owner.
     fn dispatch_dmabuf_params(
         &mut self,
-        message: &wire::Message,
+        message: &Request<'_>,
         fds: &mut VecDeque<RawFd>,
     ) -> Result<(), String> {
         let params = message.object;
@@ -4826,7 +4853,7 @@ impl Client {
             return Err(format!("request for non-params object {params}"));
         };
         let (version, used) = (*version, *used);
-        let mut args = wire::Cursor::new(&message.payload);
+        let mut args = wire::Cursor::new(message.payload);
         match message.opcode {
             0 => {
                 args.finish()?;
@@ -6460,8 +6487,8 @@ impl Client {
         retained
     }
 
-    fn dispatch_region(&mut self, message: &wire::Message) -> Result<(), String> {
-        let mut args = wire::Cursor::new(&message.payload);
+    fn dispatch_region(&mut self, message: &Request<'_>) -> Result<(), String> {
+        let mut args = wire::Cursor::new(message.payload);
         match message.opcode {
             0 => {
                 args.finish()?;
@@ -6506,9 +6533,18 @@ impl Client {
         }
     }
 
+    #[cfg(test)]
     fn dispatch(
         &mut self,
         message: wire::Message,
+        fds: &mut VecDeque<RawFd>,
+    ) -> Result<(), String> {
+        self.dispatch_request(Request::from(&message), fds)
+    }
+
+    fn dispatch_request(
+        &mut self,
+        message: Request<'_>,
         fds: &mut VecDeque<RawFd>,
     ) -> Result<(), String> {
         self.protocol_error_code = WL_DISPLAY_ERROR_IMPLEMENTATION;
@@ -6540,7 +6576,7 @@ impl Client {
             .get(&message.object)
             .cloned()
             .ok_or_else(|| format!("request for unknown object {}", message.object))?;
-        let mut args = wire::Cursor::new(&message.payload);
+        let mut args = wire::Cursor::new(message.payload);
         match object {
             Object::Display => match message.opcode {
                 0 => {
@@ -8219,6 +8255,23 @@ impl Client {
     }
 }
 
+struct Request<'a> {
+    object: u32,
+    opcode: u16,
+    payload: &'a [u8],
+}
+
+#[cfg(test)]
+impl<'a> From<&'a wire::Message> for Request<'a> {
+    fn from(message: &'a wire::Message) -> Self {
+        Self {
+            object: message.object,
+            opcode: message.opcode,
+            payload: &message.payload,
+        }
+    }
+}
+
 #[derive(Debug, Eq, PartialEq)]
 enum DispatchOutcome {
     NeedInput,
@@ -8227,20 +8280,29 @@ enum DispatchOutcome {
 
 fn dispatch_buffered(
     client: &mut Client,
-    bytes: &mut Vec<u8>,
+    bytes: &mut &[u8],
     fds: &mut VecDeque<RawFd>,
 ) -> Result<DispatchOutcome, String> {
     loop {
-        let message = match wire::take(bytes) {
-            Ok(Some(message)) => message,
+        let (object, opcode, size) = match wire::header(bytes) {
+            Ok(Some(header)) => header,
             Ok(None) => return Ok(DispatchOutcome::NeedInput),
             Err(error) => {
                 client.protocol_error(1, WL_DISPLAY_ERROR_IMPLEMENTATION, &error);
                 return Err(error);
             }
         };
-        let object = message.object;
-        if let Err(error) = client.dispatch(message, fds) {
+        let Some((frame, rest)) = bytes.split_at_checked(size) else {
+            return Ok(DispatchOutcome::NeedInput);
+        };
+        let payload = frame.get(wire::HEADER_SIZE..).ok_or_else(String::new)?;
+        *bytes = rest;
+        let message = Request {
+            object,
+            opcode,
+            payload,
+        };
+        if let Err(error) = client.dispatch_request(message, fds) {
             let object = client.protocol_error_object.unwrap_or(object);
             client.protocol_error(object, client.protocol_error_code, &error);
             return Err(error);
@@ -8248,6 +8310,24 @@ fn dispatch_buffered(
         if client.disconnected()? {
             return Ok(DispatchOutcome::Disconnected);
         }
+    }
+}
+
+struct RequestBuffers {
+    bytes: Vec<u8>,
+    fds: VecDeque<RawFd>,
+}
+
+impl RequestBuffers {
+    fn reserve(admission: &allocation::Alloc) -> Result<Self, allocation::Error> {
+        // The header's 16-bit size covers the whole frame. Dispatch every
+        // complete frame before reading again, leaving at most one prefix.
+        let bytes = allocation::filled_vec(admission, wire::MAX_MESSAGE, 0)?;
+        let fds = allocation::with_capacity_in(admission, MAX_PENDING_FDS)?;
+        Ok(Self {
+            bytes,
+            fds: VecDeque::from(fds),
+        })
     }
 }
 
@@ -8261,6 +8341,14 @@ fn serve_client_with_access(
     deadline: WriteDeadline,
 ) -> Result<(), String> {
     let access = place.access;
+    let Ok(RequestBuffers { mut bytes, mut fds }) = RequestBuffers::reserve(&place.receive) else {
+        let _ = writeln!(
+            std::io::stderr(),
+            "td-compositor: client {id}: no memory for Wayland request buffers"
+        );
+        Outbound::refuse_input(stream, deadline);
+        return Ok(());
+    };
     let mut client = Client::new_with_access(
         id,
         stream,
@@ -8406,21 +8494,10 @@ fn serve_client_with_access(
             return Err(format!("spawn Wayland seat worker {id}: {error}"));
         }
     };
-    let mut bytes = Vec::with_capacity(64 * 1024);
-    let mut incoming = [0u8; 64 * 1024];
-    let mut fds: VecDeque<RawFd> = VecDeque::new();
+    let mut used = 0;
     let outcome = loop {
-        match dispatch_buffered(&mut client, &mut bytes, &mut fds) {
-            Ok(DispatchOutcome::NeedInput) => {}
-            Ok(DispatchOutcome::Disconnected) => break Ok(()),
-            Err(error) => break Err(error),
-        }
-        if bytes.len() > MAX_CLIENT_BUFFER {
-            break Err(format!(
-                "client receive buffer exceeded {MAX_CLIENT_BUFFER} bytes"
-            ));
-        }
-        let received = match sys::recv_with_fds(&client.stream, &mut incoming) {
+        let incoming = bytes.get_mut(used..).unwrap_or_default();
+        let received = match sys::recv_with_fds(&client.stream, incoming) {
             Ok(value) => value,
             Err(sys::ReceiveError::Disconnected) => break Ok(()),
             Err(sys::ReceiveError::TimedOut) => match access {
@@ -8433,22 +8510,34 @@ fn serve_client_with_access(
             },
             Err(sys::ReceiveError::Failure(error)) => break Err(error),
         };
-        if received.count == 0 {
-            break Ok(());
-        }
-        let Some(received_bytes) = incoming.get(..received.count) else {
-            break Err("recvmsg byte count escaped input buffer".to_string());
-        };
-        bytes.extend_from_slice(received_bytes);
-        fds.extend(received.fds);
-        if fds.len() > MAX_PENDING_FDS {
+        if received.fds.len() > MAX_PENDING_FDS.saturating_sub(fds.len()) {
+            sys::discard_received(&received.fds);
             break Err(format!(
                 "client queued more than {MAX_PENDING_FDS} descriptors"
             ));
         }
+        // VecDeque took the reserved Vec's capacity. The check above
+        // admits the whole batch, even when the queue wraps.
+        fds.extend(received.fds);
+        if received.count == 0 {
+            break Ok(());
+        }
+        used = used.saturating_add(received.count);
+        let Some(mut pending) = bytes.get(..used) else {
+            break Err("recvmsg byte count escaped input buffer".to_string());
+        };
+        match dispatch_buffered(&mut client, &mut pending, &mut fds) {
+            Ok(DispatchOutcome::NeedInput) => {}
+            Ok(DispatchOutcome::Disconnected) => break Ok(()),
+            Err(error) => break Err(error),
+        }
+        let remaining = pending.len();
+        if remaining != 0 && remaining < used {
+            bytes.copy_within(used - remaining..used, 0);
+        }
+        used = remaining;
     };
-    let raw: Vec<RawFd> = fds.into_iter().collect();
-    sys::discard_received(&raw);
+    sys::discard_received(fds.make_contiguous());
     let _ = client.stream.shutdown(Shutdown::Both);
     stop.stop();
     keyboard_stop.stop();
@@ -9816,6 +9905,107 @@ mod tests {
         messages
     }
 
+    #[test]
+    fn receive_storage_refusal_leaves_the_next_client_free_to_sync() {
+        let dir = crate::temp_dir::TempDir::new("td-wayland-receive").unwrap();
+        let framebuffer = Framebuffer::test_file(&dir.path().join("fb"), 8, 8, 32).unwrap();
+        let runtime = Arc::new(Mutex::new(Runtime::new(framebuffer)));
+        let keymap = keymap_file(dir.path()).unwrap();
+        for attempts in 0..=2 {
+            let (server, mut peer) = UnixStream::pair().unwrap();
+            let ((), mut place) = admit_client(&runtime, ClientAccess::Public, Ok(())).unwrap();
+            place.receive = allocation::Alloc::new(attempts);
+            let mut sync = wire::Builder::new();
+            sync.u32(2);
+            send(&mut peer, 1, 0, sync);
+            peer.shutdown(Shutdown::Write).unwrap();
+            serve_client_with_access(
+                server,
+                1,
+                Arc::clone(&runtime),
+                keymap.shared(),
+                place,
+                false,
+                WriteDeadline::for_access(ClientAccess::Public),
+            )
+            .unwrap();
+            if attempts < 2 {
+                let messages = receive_messages(&mut peer, 1);
+                let error = &messages[0];
+                assert_eq!((error.object, error.opcode), (1, 0));
+                let mut args = wire::Cursor::new(&error.payload);
+                assert_eq!(args.u32().unwrap(), 1);
+                assert_eq!(args.u32().unwrap(), 2, "WL_DISPLAY_ERROR_NO_MEMORY");
+                assert!(args.string_ref().unwrap().contains("memory"));
+                args.finish().unwrap();
+            } else {
+                let replies = receive_messages(&mut peer, 2);
+                assert_eq!(
+                    (replies[0].object, replies[0].opcode),
+                    (2, WL_CALLBACK_DONE)
+                );
+                assert_eq!((replies[1].object, replies[1].opcode), (1, 1));
+            }
+        }
+    }
+
+    #[test]
+    fn a_full_receive_buffer_keeps_the_split_request_after_a_sync() {
+        let dir = crate::temp_dir::TempDir::new("td-wayland-split").unwrap();
+        let framebuffer = Framebuffer::test_file(&dir.path().join("fb"), 8, 8, 32).unwrap();
+        let runtime = Arc::new(Mutex::new(Runtime::new(framebuffer)));
+        let keymap = keymap_file(dir.path()).unwrap();
+        let (server, mut peer) = UnixStream::pair().unwrap();
+        let mut sync = wire::Builder::new();
+        sync.u32(2);
+        let mut bytes = sync.message(1, 0).unwrap();
+        // The largest aligned frame must straddle reads. Only dispatch
+        // can reject the trailing bytes, once the whole frame arrived.
+        let size = wire::MAX_MESSAGE & !3;
+        let mut oversized = wire::Builder::new();
+        oversized
+            .array(&vec![0; size - wire::HEADER_SIZE - 4])
+            .unwrap();
+        bytes.extend(oversized.message(1, 0).unwrap());
+        let writer = thread::spawn(move || {
+            peer.write_all(&bytes).unwrap();
+            peer.shutdown(Shutdown::Write).unwrap();
+            receive_messages(&mut peer, 3)
+        });
+        let error = serve_client(server, 1, runtime, keymap).unwrap_err();
+        assert!(error.contains("trailing bytes"), "{error}");
+        let messages = writer.join().unwrap();
+        assert_eq!(
+            (messages[0].object, messages[0].opcode),
+            (2, WL_CALLBACK_DONE)
+        );
+        assert_eq!((messages[1].object, messages[1].opcode), (1, 1));
+        assert_eq!((messages[2].object, messages[2].opcode), (1, 0));
+    }
+
+    #[test]
+    fn overflowing_the_receive_queue_closes_pending_and_new_descriptors() {
+        let dir = crate::temp_dir::TempDir::new("td-wayland-fds").unwrap();
+        let framebuffer = Framebuffer::test_file(&dir.path().join("fb"), 8, 8, 32).unwrap();
+        let runtime = Arc::new(Mutex::new(Runtime::new(framebuffer)));
+        let keymap = keymap_file(dir.path()).unwrap();
+        let (server, peer) = UnixStream::pair().unwrap();
+        let (endpoint, mut observer) = UnixStream::pair().unwrap();
+        observer.set_nonblocking(true).unwrap();
+        // One byte per send while the server awaits the rest of the frame.
+        let mut request = wire::Builder::new();
+        request.array(&[0; MAX_PENDING_FDS]).unwrap();
+        let bytes = request.message(1, 0).unwrap();
+        for byte in bytes.iter().take(MAX_PENDING_FDS + 1) {
+            sys::send_with_fd(&peer, std::slice::from_ref(byte), endpoint.as_raw_fd()).unwrap();
+        }
+        drop(endpoint);
+        peer.shutdown(Shutdown::Write).unwrap();
+        let error = serve_client(server, 1, runtime, keymap).unwrap_err();
+        assert!(error.contains("descriptors"), "{error}");
+        assert_eq!(observer.read(&mut [0]).unwrap(), 0);
+    }
+
     /// The registrations are NOT held across the write, and one quiet client
     /// therefore cannot stop the compositor. `Outbound::send` waits out its
     /// write deadline on a client that stops reading, so such a client
@@ -10379,8 +10569,9 @@ mod tests {
 
         let mut touch = wire::Builder::new();
         touch.u32(6);
-        let mut bytes = touch.message(5, 2).unwrap();
-        let error = dispatch_buffered(&mut client, &mut bytes, &mut VecDeque::new()).unwrap_err();
+        let bytes = touch.message(5, 2).unwrap();
+        let error = dispatch_buffered(&mut client, &mut bytes.as_slice(), &mut VecDeque::new())
+            .unwrap_err();
         assert!(error.contains("wl_touch"));
         let events = receive_messages(&mut peer, 1);
         assert_eq!(
@@ -14915,7 +15106,9 @@ mod tests {
         let mut receive = wire::Builder::new();
         receive.string("text/plain").unwrap();
         let receive = request(offer, 1, receive).unwrap();
-        client.dispatch_data_offer(&receive, &mut fds).unwrap();
+        client
+            .dispatch_data_offer(&Request::from(&receive), &mut fds)
+            .unwrap();
         assert!(fds.is_empty());
         assert_eq!(observer.read(&mut [0u8; 1]).unwrap(), 0);
 
@@ -14935,7 +15128,9 @@ mod tests {
         let mut receive = wire::Builder::new();
         receive.string("text/plain").unwrap();
         let receive = request(offer, 1, receive).unwrap();
-        client.dispatch_data_offer(&receive, &mut fds).unwrap();
+        client
+            .dispatch_data_offer(&Request::from(&receive), &mut fds)
+            .unwrap();
         assert!(fds.is_empty());
         assert_eq!(observer.read(&mut [0u8; 1]).unwrap(), 0);
 
@@ -21274,8 +21469,9 @@ mod tests {
         let mut again = wire::Builder::new();
         again.u32(13);
         again.u32(10);
-        let mut bytes = again.message(11, 1).unwrap();
-        let error = dispatch_buffered(&mut client, &mut bytes, &mut VecDeque::new()).unwrap_err();
+        let bytes = again.message(11, 1).unwrap();
+        let error = dispatch_buffered(&mut client, &mut bytes.as_slice(), &mut VecDeque::new())
+            .unwrap_err();
         assert!(error.contains("already has decoration 12"), "{error}");
 
         let events = receive_messages(&mut peer, 1);
@@ -21304,8 +21500,9 @@ mod tests {
         get_decoration(&mut client, 12, 10).unwrap();
         assert_eq!(configured_mode(&mut peer, 12), DECORATION_MODE_SERVER_SIDE);
 
-        let mut bytes = wire::Builder::new().message(10, 0).unwrap();
-        let error = dispatch_buffered(&mut client, &mut bytes, &mut VecDeque::new()).unwrap_err();
+        let bytes = wire::Builder::new().message(10, 0).unwrap();
+        let error = dispatch_buffered(&mut client, &mut bytes.as_slice(), &mut VecDeque::new())
+            .unwrap_err();
         assert!(error.contains("before its decoration 12"), "{error}");
 
         let events = receive_messages(&mut peer, 1);
@@ -21969,7 +22166,8 @@ mod tests {
         let mut client = Client::new(1, server, runtime, test_keymap()).unwrap();
         let mut get_registry = wire::Builder::new();
         get_registry.u32(2);
-        let mut bytes = get_registry.message(1, 1).unwrap();
+        let request = get_registry.message(1, 1).unwrap();
+        let mut bytes = request.as_slice();
         let mut fds = VecDeque::new();
         drop(peer);
 

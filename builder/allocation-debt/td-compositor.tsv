@@ -102,11 +102,11 @@ td-compositor/src/secret_client.rs	allocating-conversion	11
 td-compositor/src/secret_client.rs	allocation-macro	25
 td-compositor/src/secret_client.rs	heap-owner	1
 td-compositor/src/secret_client.rs	unchecked-growth-or-clone	17
-td-compositor/src/server.rs	allocating-constructor	4
-td-compositor/src/server.rs	allocating-conversion	219
-td-compositor/src/server.rs	allocation-macro	267
+td-compositor/src/server.rs	allocating-constructor	3
+td-compositor/src/server.rs	allocating-conversion	218
+td-compositor/src/server.rs	allocation-macro	266
 td-compositor/src/server.rs	heap-owner	30
-td-compositor/src/server.rs	unchecked-growth-or-clone	113
+td-compositor/src/server.rs	unchecked-growth-or-clone	112
 td-compositor/src/session.rs	allocating-conversion	7
 td-compositor/src/session.rs	allocation-macro	16
 td-compositor/src/session.rs	unchecked-growth-or-clone	3
