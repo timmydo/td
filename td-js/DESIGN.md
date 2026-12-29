@@ -1886,8 +1886,9 @@ timers, dedicated workers, Fetch, WebSocket and import replies.
 Page tasks use 50,000 fuel per slice. After ten seconds in a task
 the window offers Escape to stop the session. The warning alone
 leaves script running. Network operations have separate timeouts.
-The browser uses UTC and disables string compilation. Scripted
-pages run inline classics and modules. On HTTPS the navigation thread
+The browser uses UTC. Page string compilation follows the document's
+Content Security Policy. Workers keep string compilation disabled.
+Scripted pages run inline classics and modules. On HTTPS the navigation thread
 also gathers same-origin external scripts, anonymous integrity-pinned
 classics from other HTTPS origins and same-origin static module
 dependencies before code runs for the initial queue. With the person's
@@ -2234,7 +2235,8 @@ http-equiv>` policy and enforces, as CSP3 has them:
   `'unsafe-eval'`, `'strict-dynamic'`, and `'unsafe-hashes'`, which
   lets a hash allow a handler) for both, and for every string compiled
   as code: `eval`, `new Function`, and a string given to `setTimeout`
-  or `setInterval`, each run only under `'unsafe-eval'`;
+  or `setInterval`. Each policy with an effective `script-src` or
+  `default-src` must include `'unsafe-eval'` in the applicable list.
 - `connect-src` for `fetch` and `XMLHttpRequest`, falling back to
   `default-src`;
 - `base-uri`: a `<base>` whose URL it does not allow leaves the

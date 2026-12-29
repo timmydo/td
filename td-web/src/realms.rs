@@ -34,7 +34,8 @@ struct EngineHost<'a, 'b> {
 impl Host for EngineHost<'_, '_> {
     fn print(&mut self, _: StrView<'_>) {}
     fn allow_compile_strings(&self) -> bool {
-        false
+        // Relay also requires the page slot and the current command's grant.
+        true
     }
     fn random_u64(&mut self) -> u64 {
         RandomState::new().hash_one("random")

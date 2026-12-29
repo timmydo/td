@@ -104,7 +104,8 @@ impl<'a> Clock<'a> {
 }
 impl Host for Clock<'_> {
     fn allow_compile_strings(&self) -> bool {
-        false
+        // The bindings intersect this grant with every document policy.
+        true
     }
     fn print(&mut self, _: StrView<'_>) {}
     fn binding(&mut self, call: &mut Binding<'_>) -> Result<Reply<'_>, BindingError> {

@@ -33,8 +33,15 @@ The caller supplies clocks and engine random words inside the child.
 Web Crypto draws use a separate host binding (Navigator and randomness).
 String compilation stays off. The normal VM slice and job rules apply.
 
-Each command has one realm index, operation, dynamic-import permission
-and 64-bit fuel count. The parent supplies admitted module graphs with
+Only a page command may override that default. Each command has
+one realm index, operation, dynamic-import flag, string compilation
+flag and 64-bit fuel count. Each flag takes one byte, zero or one.
+The renderer intersects the host grant with the document's policy
+before setting the string flag. The child checks the current flag
+and its own host's grant. Neither permission carries to the next
+command. Both are denied in worker slots and absent a host.
+
+The parent supplies admitted module graphs with
 their resolved edges. A realm retains a module table in a 32 MiB
 child of the site budget. Before execution the parent sends only new
 identities, in order, each with its resolved edges and the length of

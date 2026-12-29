@@ -198,7 +198,8 @@ impl Remote {
     ) -> Result<Option<Outcome>> {
         let mut msg = td_alloc::BudgetVec::with_capacity(&self.budget, 64)?;
         let dynamic = host.as_ref().is_some_and(|h| h.allow_dynamic_import());
-        put(&mut msg, &[self.slot, op, dynamic as u8])?;
+        let strings = host.as_ref().is_some_and(|h| h.allow_compile_strings());
+        put(&mut msg, &[self.slot, op, dynamic as u8, strings as u8])?;
         put(&mut msg, &fuel.to_le_bytes())?;
         write(&mut msg)?;
         let mut failure = None;

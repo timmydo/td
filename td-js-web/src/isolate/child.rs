@@ -11,6 +11,7 @@ struct Relay<'a> {
     peer: &'a mut dyn Peer,
     page: bool,
     dynamic: bool,
+    strings: bool,
     request: Bytes,
     text: BudgetVec<u16>,
 }
@@ -20,7 +21,7 @@ impl Host for Relay<'_> {
         self.page && self.dynamic
     }
     fn allow_compile_strings(&self) -> bool {
-        false
+        self.page && self.strings && self.peer.allow_compile_strings()
     }
     fn print(&mut self, _: StrView<'_>) {}
     fn random_u64(&mut self) -> u64 {
@@ -142,6 +143,7 @@ impl Child {
         }
         let op = input.byte()?;
         let dynamic = input.flag()?;
+        let strings = input.flag()?;
         let fuel = input.long()?;
         let b = self.realms.budget().try_clone()?;
         let index = self
@@ -176,6 +178,7 @@ impl Child {
             peer,
             page: slot == 0,
             dynamic,
+            strings,
             request: Bytes::new(&b)?,
             text: BudgetVec::new(&b)?,
         };

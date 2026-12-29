@@ -54,7 +54,7 @@ fn missing_static_dependencies_and_dynamic_imports_do_not_execute() {
         <script type=module>
             const x=document.getElementById('x');
             try {await import('./other.js')} catch {x.textContent+='i'}
-            try {eval('throw 3')} catch(e) {if(e instanceof EvalError)x.textContent+='e'}
+            try {eval('throw 3')} catch(e) {if(e===3)x.textContent+='e'}
         </script>
         <script>document.getElementById('x').textContent+='!'</script>"#;
     let table = Arc::new(Table::default().page(PAGE, "text/html", markup));

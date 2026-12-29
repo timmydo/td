@@ -2710,8 +2710,20 @@ SHA-256, SHA-384 or SHA-512 of the exact UTF-8 source with td-primitives
 and writes standard padded base64 with td-encoding into a stack buffer
 of 44, 64 or 88 bytes respectively.
 The ordinary origin, redirect, blocking, MIME and decoding checks
-still apply. A policy cannot enable string compilation or override
-the site switch. This subset does not enforce CSP on ordinary browsing.
+still apply. A policy cannot override the site switch. This subset
+does not enforce CSP on ordinary browsing.
+
+An admitted page can compile strings with `eval`, function
+constructors and string handlers for timers. Every enforcing
+policy that has `script-src` (or, in its absence, `default-src`)
+must list `'unsafe-eval'` there. A nonce or a permission for script
+elements alone cannot override a refusal. A policy with neither
+directive places no restriction on strings. The renderer sends
+the effective permission with each call into the page engine.
+The code uses the page's heap, time and host permissions. It
+cannot read private fields or visit records. Workers still have
+no permission to compile strings. Handler attributes stay inert.
+
 On a page with script the browser also applies:
 
 - `base-uri`: the first `base` element with an `href` counts only when

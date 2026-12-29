@@ -9,7 +9,7 @@ struct Window<'a> {
 }
 impl Host for Window<'_> {
     fn allow_compile_strings(&self) -> bool {
-        false
+        true
     }
     fn print(&mut self, _: StrView<'_>) {}
     fn now(&mut self) -> u64 {
@@ -58,6 +58,44 @@ pub(super) fn relay(key: u64, req: &[u8], service: &mut Service<'_>) -> Option<B
     SITE.with(|site| site.borrow_mut().handle(key, req, &mut peer, &mut answer))
         .ok()?;
     Some(answer.freeze())
+}
+
+#[test]
+fn permission_to_compile_strings_is_checked_on_each_task() {
+    for isolated in [false, true] {
+        for initial in [false, true] {
+            let b = Budget::new(32 << 20).unwrap();
+            let mut host = Clock {
+                strings: initial,
+                ..Clock::default()
+            };
+            let markup = r#"<p id=x>.</p><script>
+                const x=document.getElementById('x');
+                function check() { try { x.textContent+=eval("'y'"); } catch(e) { x.textContent+= e.name==='EvalError'?'n':e.name; } }
+                check(); setTimeout(check,0);
+                const id=setInterval("x.textContent+='i'",0);
+                setTimeout(()=>clearInterval(id),0);
+            </script>"#;
+            let mut queue =
+                Session::prepare_scripts(markup, &b, &mut host, false, "https://app.test/")
+                    .unwrap()
+                    .unwrap();
+            let key = 0xE7A1;
+            if isolated {
+                queue.isolate(Link { key, call: relay });
+            }
+            let mut s = queue.start(options(), &mut host).unwrap();
+            host.strings = !initial;
+            for _ in 0..3 {
+                assert!(s.run_due_timer(&mut host).unwrap());
+            }
+            assert_eq!(s.next_timer_ms(), None);
+            assert_timer_text(&mut s, if initial { ".yn" } else { ".nyi" });
+            if isolated {
+                release(key);
+            }
+        }
+    }
 }
 
 fn begin(key: u64, body: &str) -> Session {

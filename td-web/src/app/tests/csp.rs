@@ -2,6 +2,7 @@
 use super::*;
 
 mod integrity;
+mod strings;
 
 const DOC: &str = "https://example.org/app";
 const MAIN: &str = "https://example.org/main.js";
@@ -143,7 +144,7 @@ fn report_only_is_ignored_and_no_report_is_sent() {
 }
 
 #[test]
-fn policy_may_narrow_both_connect_and_script_without_enabling_eval() {
+fn policy_can_grant_eval_without_connect_or_inline_execution() {
     let html = br#"<p id=x>.</p>
         <script src="/main.js"></script>
         <script type=module src="https://example.org:444/foreign.js"></script>
@@ -153,7 +154,7 @@ fn policy_may_narrow_both_connect_and_script_without_enabling_eval() {
     let main = r#"
         const x=document.getElementById('x');
         x.textContent=typeof fetch;
-        try{eval('1')}catch(e){x.textContent+=':'+e.name}
+        x.textContent+=':'+eval('1')
         import('./lib.js').then(m=>x.textContent+=m.value);
     "#;
     let (app, table) = visit(
@@ -162,7 +163,7 @@ fn policy_may_narrow_both_connect_and_script_without_enabling_eval() {
             .page(MAIN, JS, main)
             .page(LIB, JS, "export const value=':ok'"),
     );
-    assert_eq!(page_text(&app).trim(), "undefined:EvalError:ok");
+    assert_eq!(page_text(&app).trim(), "undefined:1:ok");
     assert_eq!(table.urls(), [DOC, MAIN, LIB]);
 }
 
