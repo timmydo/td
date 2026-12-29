@@ -284,17 +284,19 @@ impl<A: Reservations, W: Write> Teller<'_, A, W> {
         Ok(())
     }
 
-    fn comments(&mut self, branch: &Branch<'_>, said: &[remarks::Remark]) -> Result<(), Failure> {
+    /// `item` is the push in the queue, if it is open.
+    fn comments(
+        &mut self,
+        branch: &Branch<'_>,
+        said: &[remarks::Remark],
+        item: Option<&queue::Item>,
+    ) -> Result<(), Failure> {
         let name = branch.name;
         // A hold ends with the push it is of.
         let holds = |r: &remarks::Remark| {
             matches!(branch.end, End::Open)
                 && r.at.revision == branch.revision
                 && r.hold == remarks::Hold::Held
-        };
-        let open = matches!(branch.end, End::Open);
-        let accepts = |r: &remarks::Remark| {
-            open && r.at.revision == branch.revision && r.hold == remarks::Hold::Accepted
         };
         let (mut count, mut newest, mut held, mut accepted) = (0, None, None, false);
         if let Some(last) = said.first() {
@@ -313,21 +315,23 @@ impl<A: Reservations, W: Write> Teller<'_, A, W> {
             count += 1;
             newest = newest.or(Some(remark));
             held = held.or(Some(remark).filter(|r| holds(r)));
-            accepted |= accepts(remark);
+            accepted |= item.is_some_and(|i| remark.counts(branch.revision, i.gate));
         }
-        // Told also to a caller that knew the comment, which the way back
-        // does not change.
+        // Told also to a caller that knew the comment, which this does not
+        // change. Until the push is prepared again its gate says nothing.
+        let sent_back = item.is_some_and(|i| {
+            let stale = i.prepared.as_ref().is_none_or(|p| p.state == "stale");
+            i.disposition == "pending" && !stale && i.gate.wait
+        });
         let back = said
             .iter()
-            .find(|r| r.at.revision == branch.revision && r.hold == remarks::Hold::TakenBack)
-            .filter(|_| open && !said.iter().any(accepts));
+            .find(|r| r.at.revision == branch.revision && r.accepts())
+            .filter(|_| sent_back);
         if let Some(back) = back {
             self.say(
                 name,
                 format_args!("back {} {}", back.at.revision, back.at.ordinal),
-                format_args!(
-                    "the owner no longer accepts the push despite its review: push the fix"
-                ),
+                format_args!("the push is no longer accepted despite its review: push the fix"),
             )?;
         }
         let Some(newest) = newest else {
@@ -361,8 +365,11 @@ impl<A: Reservations, W: Write> Teller<'_, A, W> {
         if branch.of == Of::Pushes {
             self.pushed(branch)?;
         }
+        // The queue is of a moment later, so it can have another push.
+        let item = look.filter(|_| branch.of == Of::All && matches!(branch.end, End::Open));
+        let item = item.and_then(|l| l.queue.items.iter().find(|i| i.revision == revision));
         for said in &branch.said {
-            self.comments(branch, said)?;
+            self.comments(branch, said, item)?;
         }
         for r in branch.reviews.iter().filter(|r| r.latest) {
             let reviewer = r.reviewer.as_str();

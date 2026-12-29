@@ -1113,7 +1113,9 @@ query review_gate(ticket bytes(32)) for forge {
         exists(select h.ordinal from remarks as h using held
             where h.revision = c.revision and h.owner = false and h.hold = 'held'),
         exists(select w.number from candidate_waits as w where w.ticket = c.ticket),
-        exists(select r.ordinal from remarks as r using accepted
+        exists(select b.name from branches as b where b.name = c.topic
+            and b.submission = c.revision and b.disposition = 'pending')
+        and exists(select r.ordinal from remarks as r using accepted
             join candidates as a using by_ticket on a.ticket = r.accepts
             where r.revision = c.revision and r.hold = 'accept' and a.epoch = c.epoch
                 and a.through = c.through and a.source_base = c.source_base scan 64)
@@ -1134,7 +1136,8 @@ query review_gates() for forge {
         exists(select h.ordinal from remarks as h using held
             where h.revision = c.revision and h.owner = false and h.hold = 'held'),
         exists(select w.number from candidate_waits as w where w.ticket = c.ticket),
-        exists(select r.ordinal from remarks as r using accepted
+        b.disposition = 'pending'
+        and exists(select r.ordinal from remarks as r using accepted
             join candidates as a using by_ticket on a.ticket = r.accepts
             where r.revision = c.revision and r.hold = 'accept' and a.epoch = c.epoch
                 and a.through = c.through and a.source_base = c.source_base scan 64)

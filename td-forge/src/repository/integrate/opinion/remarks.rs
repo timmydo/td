@@ -59,8 +59,9 @@ pub(in super::super) enum Hold {
     None,
     Held,
     Lifted,
-    /// The owner accepts the push with it, despite its reviews.
-    Accepted,
+    /// The owner said with it that they accept the push despite its reviews.
+    /// Whether that counts is the gate's to say: `Remark::counts`.
+    SaysAccepted,
     /// They did, and took that back.
     TakenBack,
 }
@@ -93,7 +94,7 @@ impl Remark {
                 ("none", false) => Hold::None,
                 ("held", false) => Hold::Held,
                 ("lifted", false) => Hold::Lifted,
-                ("accept", true) => Hold::Accepted,
+                ("accept", true) => Hold::SaysAccepted,
                 ("lifted", true) => Hold::TakenBack,
                 _ => return Err(invalid().into()),
             },
@@ -131,14 +132,20 @@ impl Remark {
         by(self.owner)
     }
 
-    /// Whether it says that the push is accepted, or was.
-    fn accepts(&self) -> bool {
-        matches!(self.hold, Hold::Accepted | Hold::TakenBack)
+    /// Whether the owner said with it that they accept the push, also if they
+    /// took that back.
+    pub(in super::super) fn accepts(&self) -> bool {
+        matches!(self.hold, Hold::SaysAccepted | Hold::TakenBack)
+    }
+
+    /// Whether the push `revision` is accepted with it, by that push's gate.
+    pub(in super::super) fn counts(&self, revision: u64, gate: Gate) -> bool {
+        gate.accepted && self.hold == Hold::SaysAccepted && self.at.revision == revision
     }
 }
 
 /// What the owner said when they accepted a push, if they did not take that
-/// back.
+/// back. It may count no more: `Gate::accepted` says that.
 pub(in super::super) fn acceptance(
     db: &mut Db<'_>,
     revision: u64,
@@ -763,11 +770,12 @@ pub(in super::super) fn run(
 }
 
 /// What `reviews` prints of a page: the oldest first, as a conversation
-/// reads, and how to ask for what came before.
+/// reads, and how to ask for what came before. `newest` is the branch's
+/// newest push with its gate.
 pub(super) fn print(
     admission: &impl Reservations,
     objects: &Objects,
-    topic: &str,
+    (topic, newest): (&str, (u64, Gate)),
     page: &Page,
     out: &mut impl Write,
 ) -> Result<(), Failure> {
@@ -784,8 +792,8 @@ pub(super) fn print(
             // A hold ends with its push, unless it is lifted before.
             Hold::Held => b" hold\n",
             Hold::Lifted => b" lifted\n",
-            Hold::Accepted => b" accepted\n",
-            Hold::TakenBack => b" accepted-before\n",
+            Hold::SaysAccepted if r.counts(newest.0, newest.1) => b" accepted\n",
+            Hold::SaysAccepted | Hold::TakenBack => b" accepted-before\n",
         })?;
         let data = r.load(admission, objects)?;
         quoted(std::str::from_utf8(&data).map_err(|_| invalid())?, out)?;

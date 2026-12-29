@@ -91,7 +91,8 @@ pub(super) struct Gate {
     pub(super) held: Option<Holder>,
     /// A review allows this very candidate, or the owner accepted it.
     pub(super) allowed: bool,
-    /// The owner accepted it despite its reviews.
+    /// The owner accepted it despite its reviews, and that counts: for these
+    /// commits of a push that is open. Nothing else says so.
     pub(super) accepted: bool,
     /// The issues that it waits for.
     pub(super) awaits: Awaited,
@@ -520,7 +521,7 @@ pub(in crate::repository) fn show(
     }
     let before = before.map(remarks::At::parse).transpose()?;
     // Nothing is sent while the snapshot is held: a slow reader would pin it.
-    let (objects, tip, list, state, page, accepted) = connect(|db| {
+    let (objects, tip, list, state, page, newest) = connect(|db| {
         let objects = Objects::open(path, &db.ready.store_id, false)?;
         db.snapshot(|db| {
             let (format, _) = current(db)?;
@@ -531,23 +532,22 @@ pub(in crate::repository) fn show(
                 }
             }
             let (revision, tip) = newest(db, format, topic)?;
-            let (_, state) = wanted::standing(db, topic, revision, tip)?;
+            let (gate, state) = wanted::standing(db, topic, revision, tip)?;
             let from = before.unwrap_or(remarks::At::push(revision));
             if from.revision > revision {
                 return Err(Failure::Usage);
             }
             let page = remarks::page(admission, db, format, topic, from)?;
             let list = read(admission, db, revision)?;
-            let accepted = remarks::acceptance(db, revision)?.is_some()
-                && remarks::is_open(db, topic, revision)?;
-            Ok((objects, tip, list, state, page, accepted))
+            let newest = (revision, gate.unwrap_or_default());
+            Ok((objects, tip, list, state, page, newest))
         })
     })?;
     // An older page has the comments alone.
     let latest = || list.iter().filter(|r| r.latest && before.is_none());
     let count = list.iter().filter(|r| r.latest).count();
     writeln!(out, "{topic} {tip} {count} {}", state.name())?;
-    if accepted && before.is_none() {
+    if newest.1.accepted && before.is_none() {
         writeln!(out, "{}", own::ACCEPTED)?;
     }
     if latest().next().is_some() || !page.remarks.is_empty() {
@@ -569,7 +569,7 @@ pub(in crate::repository) fn show(
         let data = r.load(admission, &objects)?;
         quoted(std::str::from_utf8(&data).map_err(|_| invalid())?, &mut out)?;
     }
-    remarks::print(admission, &objects, topic, &page, &mut out)?;
+    remarks::print(admission, &objects, (topic, newest), &page, &mut out)?;
     Ok(out.flush()?)
 }
 

@@ -17,8 +17,14 @@ pub(in super::super) struct Seen {
     pub(in super::super) page: Option<(usize, [u8; 32])>,
 }
 
+const DECIDED: Failure = Failure::Review(
+    "its newest push is deferred, rejected or sent back for changes; mark-review can undo that",
+);
 const UNPREPARED: Failure =
     Failure::Review("the forge has not prepared it on this main; try again shortly");
+const PART: Failure = Failure::Review(
+    "only a part of its newest push is prepared, and an acceptance is of all of it",
+);
 
 /// Accept the branch's current push, which must be the one `seen` with no
 /// review more, for the reason `said`.
@@ -38,11 +44,19 @@ pub(in super::super) fn accept(
             let (revision, ticket, reviews, previous) = db.snapshot(|db| {
                 let (format, _) = current(db)?;
                 let revision = remarks::open(db, topic, Some(seen.revision))?;
+                let (_, tip) = newest(db, format, topic)?;
+                let gate = wanted::standing(db, topic, revision, tip)?.0;
+                let gate = gate.ok_or(DECIDED)?;
                 let ticket = prepared(db, topic)?.ok_or(UNPREPARED)?;
-                if stack::lease(db, &ticket)?.revision != revision {
+                // As `accept_push` asks it again: this store's own candidate,
+                // of the whole push.
+                if !stack::lease(db, &ticket)?.own {
                     return Err(UNPREPARED);
                 }
-                let gate = gate(db, &ticket)?;
+                let commits = covered(db, format, &ticket)?;
+                if commits.is_none_or(|[through, _]| through != tip) {
+                    return Err(PART);
+                }
                 if gate.accepted {
                     return Err(Failure::Review("it is accepted already"));
                 }
@@ -53,9 +67,7 @@ pub(in super::super) fn accept(
                 }
                 let reviews = read(admission, db, revision)?.len();
                 if let Some((count, shown)) = seen.page {
-                    let same = count == reviews
-                        && covered(db, format, &shown)? == covered(db, format, &ticket)?;
-                    if !same {
+                    if count != reviews || covered(db, format, &shown)? != commits {
                         return Err(refs::Error::Stale.into());
                     }
                 }
@@ -92,7 +104,8 @@ pub(in super::super) fn accept(
     })
 }
 
-/// Take that back while the push is open, `shown` if it is given.
+/// Take that back while the push is open, `shown` if it is given. Also one
+/// that does not count now: the same commits may come back.
 pub(in super::super) fn take_back(
     path: &Path,
     actor: &str,

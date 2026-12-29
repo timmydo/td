@@ -385,7 +385,7 @@ fn an_accepted_push_is_news_and_so_is_its_end() {
     let comment = "work/topic: a comment by owner operator";
     let more = "the owner accepted the push despite its review, so its findings need no push";
     w.once(&[&format!("{comment}; {more}")]);
-    let back = "work/topic: the owner no longer accepts the push despite its review: push the fix";
+    let back = "work/topic: the push is no longer accepted despite its review: push the fix";
     f.run(&["unaccept-review", "repo", TOPIC]);
     w.once(&[back]);
     accepted(&f, TOPIC);

@@ -1712,6 +1712,61 @@ fn a_stack_lands_with_one_push_accepted_despite_its_review() {
     }
 }
 
+/// Without the PR below, the upper one has that one's commits too, which the
+/// owner never accepted: no place says that they did.
+#[test]
+#[ignore = "requires host Git"]
+fn an_acceptance_counts_nowhere_for_the_commits_of_a_pr_below() {
+    let pile = Pile::two("branch");
+    let f = &pile.f;
+    approved(&pile, &[LOWER, UPPER]);
+    let (tip, under) = (pile.tip(UPPER), pile.under(UPPER));
+    let line = format!("review td.git {UPPER} {tip} {under} wait m high");
+    assert!(opinion::posted(f, "critic", &line, "Fix it."));
+    opinion::remarks::accept::accepted(f, UPPER);
+    let says = |ask: &str| {
+        let mut ssh = f.command(&["ssh", "repo", "td.git", "alpha"]);
+        let out = ssh.env("SSH_ORIGINAL_COMMAND", ask).output().unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let reviews = format!("reviews td.git {UPPER}");
+    let places = || {
+        [
+            says(&reviews).contains("The owner accepted this push"),
+            says(&reviews).contains(" accepted\n"),
+            says("checks td.git").contains("The owner accepted this push"),
+            says("approvals td.git").contains("the owner accepted it"),
+            says("news td.git work/upper").contains("the owner accepted the push"),
+            pile.page(UPPER)
+                .contains("<strong>Accepted despite the review</strong>"),
+        ]
+    };
+    assert_eq!(places(), [true; 6]);
+    let news = says("news td.git work/upper");
+    let mark = news.lines().find_map(|l| l.strip_prefix("mark ")).unwrap();
+    f.run(&["update-refs", "repo", LOWER, &pile.tip(LOWER), "-"]);
+    pile.prepare();
+    assert_eq!(pile.own(UPPER).len(), 2);
+    assert_eq!(places(), [false; 6]);
+    assert!(says(&reviews).contains(" accepted-before\n"));
+    let page = pile.page(UPPER);
+    assert!(
+        page.contains("despite the review, as it was then"),
+        "{page}"
+    );
+    // Who was told to push nothing hears that this is over, once.
+    let again = says(&format!("news td.git since={mark} work/upper"));
+    let back = "work/upper: the push is no longer accepted despite its review: push the fix\n";
+    assert!(again.contains(back), "{again}");
+    let mark = again.lines().find_map(|l| l.strip_prefix("mark ")).unwrap();
+    let again = says(&format!("news td.git since={mark} work/upper"));
+    assert!(!again.contains("no longer accepted"), "{again}");
+    assert_eq!(pile.line.land(), Vec::<String>::new());
+    // The owner accepts it as it is now.
+    opinion::remarks::accept::accepted(f, UPPER);
+    assert_eq!(places(), [true; 6]);
+}
+
 /// The PRs of a stack stay in order: one goes into a half only with those
 /// below it, and those on top of the bad one wait for it.
 #[test]

@@ -456,7 +456,7 @@ fn awaits(db: &mut Db<'_>, topic: &str, revision: u64, tip: Id) -> Result<bool, 
 /// What a branch's push at `revision` says of itself: its gate, none if it
 /// is no longer the branch's current one or the owner has decided on it,
 /// and how its review stands.
-pub(super) fn standing(
+pub(in super::super) fn standing(
     db: &mut Db<'_>,
     topic: &str,
     revision: u64,

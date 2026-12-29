@@ -4031,10 +4031,14 @@ always. It ends the review that is asked for or under way; one that the owner
 asks for later is waited for, as with a push that a review allows, but its
 `wait` changes nothing.
 
-`review_gate` answers for the scheduler, the pages and the commands, and
-`land_standing` in the landing's transaction by the same rule. The page,
-`checks`, `reviews`, `approvals` and `standing-approvals` say that the owner
-accepted the push, and that its agent need not push for the findings.
+Whether it counts is for `review_gate` alone to say, which the scheduler, the
+pages and the commands all ask, and `land_standing` asks the same in the
+landing's transaction. The comment says only that the owner once said so: it
+counts for no other commits, as when the PR below is closed and this one has
+that one's too, and not while the owner has deferred or rejected the push or
+asked for changes. The page, `checks`, `reviews`, `approvals`,
+`standing-approvals` and `pr-news` say while it counts that the owner accepted
+the push, and that its agent need not push for the findings.
 
 The findings are not lost. Once the push landed, the pass that closes issues
 files one in the area `other`: which PR and commit, the reason, and what each
@@ -4367,7 +4371,8 @@ said owner|agent NAME AT_MS BYTES TIP [hold|lifted|accepted|accepted-before]
 with its text indented as a review's, under the same line that calls it
 untrusted. TIP is that of the push it belongs to. `accepted` is the owner's
 [acceptance](#accepting-a-push-despite-its-review) of it, `accepted-before` one
-that they took back. If there are more, `older
+that does not count: they took it back, or the push has other commits or is
+over. If there are more, `older
 comments: reviews BRANCH PLACE` names the command for the page before.
 `checks` says below a branch how many comments its newest push has and who
 wrote the newest when, and whether the owner or else an agent holds it. A push of an agent
@@ -4429,7 +4434,8 @@ News of a branch is:
   that one written at the time of a push is not lost with the replaced push.
   It says that the push is on hold, and by whom, only while that is so, and
   the same of an [acceptance](#accepting-a-push-despite-its-review);
-- that the owner took back an acceptance of the newest push;
+- that an acceptance of the newest push counts no longer, so that its review
+  does: the owner took it back, or the push has other commits;
 - a finished review of the newest push, whatever it says: each reviewer's
   latest;
 - a full or result check of the branch itself that failed or was lost too

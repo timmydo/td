@@ -223,6 +223,47 @@ fn a_push_ends_an_acceptance_and_is_reviewed_anew() {
     assert!(!lands(&f));
 }
 
+/// The owner's later word on the push goes before: no place says then that
+/// it is accepted, and it is not accepted either.
+#[test]
+#[ignore = "requires host Git"]
+fn a_push_that_is_decided_on_is_not_accepted() {
+    for (n, says) in ["changes", "deferred", "rejected"].iter().enumerate() {
+        let (f, ..) = sent_back();
+        accepted(&f, TOPIC);
+        f.run(&["mark-review", "repo", TOPIC, &pin(&f), "0", says]);
+        let told = "The owner accepted this push";
+        assert!(!reviews(&f).contains(told) && !checks(&f).contains(told));
+        assert_eq!(heads(&reviews(&f)), ["owner operator accepted-before"]);
+        let said = not_accepted(&f, &[TOPIC]);
+        let why = "its newest push is deferred, rejected or sent back for changes";
+        assert!(said.contains(why), "{said}");
+        // It is the same push again once that is undone.
+        if n == 0 {
+            f.run(&["mark-review", "repo", TOPIC, &pin(&f), "1", "pending"]);
+            ready(&f);
+            assert!(reviews(&f).contains(told) && checks(&f).contains(told));
+        }
+    }
+}
+
+/// A review reads a whole push, and so does who accepts it.
+#[test]
+#[ignore = "requires host Git"]
+fn a_part_of_a_push_is_not_accepted() {
+    let (f, base) = world("branch", RULES);
+    change(&f);
+    let first = f.git(&["rev-parse", "HEAD"]);
+    edit(&f, "a/x.rs", lines("a/x.rs", 11));
+    ready(&f);
+    review(&f, "wait", FOUND);
+    accepted(&f, TOPIC);
+    prepare(&f, &pin(&f), &base, &first, "1");
+    assert_eq!(heads(&reviews(&f)), ["owner operator accepted-before"]);
+    let said = not_accepted(&f, &[TOPIC]);
+    assert!(said.contains("only a part of its newest push"), "{said}");
+}
+
 /// The forge puts the same commits on another main.
 #[test]
 #[ignore = "requires host Git"]

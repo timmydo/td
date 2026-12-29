@@ -162,12 +162,22 @@ fn reason<A: Reservations>(
     said: &Remark,
 ) -> Result<(), Failure> {
     let data = said.load(text.admission, objects)?;
-    let said = std::str::from_utf8(&data).map_err(|_| invalid())?.trim();
-    let end = text.out.len() + REASON;
-    clean(text, said, end + 1)?;
+    within(
+        text,
+        std::str::from_utf8(&data).map_err(|_| invalid())?.trim(),
+        REASON,
+    )
+}
+
+/// Add what an issue takes of a text, in at most `room` bytes with the mark
+/// of a cut.
+fn within<A: Reservations>(text: &mut Text<'_, A>, said: &str, room: usize) -> Result<(), Failure> {
+    const CUT: &str = "…";
+    let end = text.out.len().saturating_add(room);
+    clean(text, said, end.saturating_add(1))?;
     if text.out.len() > end {
-        shorten(&mut text.out, end);
-        text.add(&["…"])?;
+        shorten(&mut text.out, end.saturating_sub(CUT.len()));
+        text.add(&[CUT])?;
     }
     Ok(())
 }
@@ -217,5 +227,25 @@ mod tests {
         shorten(&mut text.out, 19);
         assert_eq!(text.out.len(), 18);
         assert!(std::str::from_utf8(&text.out).is_ok());
+    }
+
+    #[test]
+    fn a_reason_has_its_room_and_no_more() {
+        let admission = td_alloc::Alloc::UNLIMITED;
+        let long = "é".repeat(REASON);
+        for (said, len, cut) in [
+            (long.get(..REASON).unwrap(), REASON, false),
+            (long.get(..REASON + 2).unwrap(), REASON - 1, true),
+            (&*"a".repeat(REASON + 1), REASON, true),
+        ] {
+            let mut text = Text {
+                admission: &admission,
+                out: b"before".to_vec(),
+            };
+            within(&mut text, said, REASON).ok().unwrap();
+            let added = std::str::from_utf8(&text.out).unwrap();
+            let added = added.strip_prefix("before").unwrap();
+            assert_eq!((added.len(), added.ends_with('…')), (len, cut));
+        }
     }
 }

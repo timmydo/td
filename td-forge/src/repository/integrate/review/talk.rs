@@ -22,7 +22,9 @@ pub(super) struct Talk {
     /// The page's own push takes comments: it is its branch's current one.
     open: bool,
     held: Option<Held>,
+    /// The page's own push, and what its gate says.
     revision: u64,
+    gate: Gate,
 }
 
 /// Who holds the page's own push.
@@ -67,7 +69,7 @@ fn short(_: td_alloc::Error) -> Failure {
 /// Which page shows what was said.
 pub(super) enum Of {
     /// An open PR's, which read these of its push before.
-    Pr { nth: Option<u64>, held: bool },
+    Pr { nth: Option<u64>, gate: Gate },
     /// The history of a push.
     History,
     /// A push's, or one of what was said before; whether it has the form.
@@ -98,13 +100,14 @@ impl Talk {
             open: false,
             held: None,
             revision,
+            gate: Gate::default(),
             page,
             reviews,
         };
         match of {
-            Of::Pr { nth, held } => {
-                (talk.nth, talk.open) = (nth, true);
-                if held {
+            Of::Pr { nth, gate } => {
+                (talk.nth, talk.open, talk.gate) = (nth, true, gate);
+                if gate.held.is_some() {
                     talk.held = Held::load(db, revision)?;
                 }
             }
@@ -115,10 +118,21 @@ impl Talk {
                 talk.open = remarks::is_open(db, topic, revision)?;
                 if talk.open {
                     talk.held = Held::load(db, revision)?;
+                    let own = talk.page.pushes.iter().find(|p| p.revision == revision);
+                    if let Some(own) = own.filter(|_| talk.accepts()) {
+                        let gate = opinion::wanted::standing(db, topic, revision, own.tip)?.0;
+                        talk.gate = gate.unwrap_or_default();
+                    }
                 }
             }
         }
         Ok(talk)
+    }
+
+    /// Whether the owner said here that they accept the page's own push.
+    fn accepts(&self) -> bool {
+        let mut said = self.page.remarks.iter();
+        said.any(|r| r.at.revision == self.revision && r.accepts())
     }
 
     fn silent(&self) -> bool {
@@ -181,7 +195,10 @@ fn remark(
         }
         Hold::Held => " &middot; Held that push",
         Hold::Lifted => " &middot; Hold lifted",
-        Hold::Accepted => " &middot; <strong>Accepted despite the review</strong>",
+        Hold::SaysAccepted if said.counts(talk.revision, talk.gate) => {
+            " &middot; <strong>Accepted despite the review</strong>"
+        }
+        Hold::SaysAccepted => " &middot; Accepted that push despite the review, as it was then",
         Hold::TakenBack => " &middot; Accepted despite the review, then taken back",
     })?;
     page.text("</span></article>")?;

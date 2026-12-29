@@ -800,7 +800,8 @@ pub(super) struct Lease {
     pub(super) split: bool,
     /// It can be decided: main is under it.
     pub(super) current: bool,
-    own: bool,
+    /// The same but for that main.
+    pub(super) own: bool,
     fits: bool,
     prepared_on: Option<[u8; 32]>,
     carried: Option<[u8; 32]>,

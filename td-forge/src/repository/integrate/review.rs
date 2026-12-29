@@ -1305,10 +1305,7 @@ fn detail(
             progress = opinion::wanted::progress(db, revision, gate)?;
             let topic = (format, lease.topic.as_str());
             let from = opinion::remarks::At::push(revision);
-            let of = talk::Of::Pr {
-                nth: push,
-                held: gate.held.is_some(),
-            };
+            let of = talk::Of::Pr { nth: push, gate };
             talk = Some(talk::Talk::load(page.admission, db, topic, from, of)?);
             let full = origin::read(
                 page.admission,
