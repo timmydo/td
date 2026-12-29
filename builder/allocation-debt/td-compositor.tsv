@@ -29,10 +29,10 @@ td-compositor/src/conn.rs	allocating-constructor	1
 td-compositor/src/conn.rs	allocating-conversion	20
 td-compositor/src/conn.rs	allocation-macro	35
 td-compositor/src/conn.rs	unchecked-growth-or-clone	4
-td-compositor/src/control.rs	allocating-conversion	24
-td-compositor/src/control.rs	allocation-macro	76
+td-compositor/src/control.rs	allocating-conversion	14
+td-compositor/src/control.rs	allocation-macro	36
 td-compositor/src/control.rs	heap-owner	2
-td-compositor/src/control.rs	unchecked-growth-or-clone	16
+td-compositor/src/control.rs	unchecked-growth-or-clone	15
 td-compositor/src/copier.rs	allocating-conversion	1
 td-compositor/src/copier.rs	allocation-macro	2
 td-compositor/src/copier.rs	heap-owner	1

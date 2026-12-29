@@ -7516,6 +7516,15 @@ the newline that ends it is REQUIRED: without that rule a truncated `ok` — a
 compositor killed mid-write, or something else entirely on the path — reads as
 a success carrying no report.
 
+The compositor reads into a caller buffer with room for the longest
+request (2,048 bytes for `grant` and `revoke`, 1,024 for other verbs)
+and one byte to distinguish a newline from overflow. Parsing borrows
+the line. If a diagnostic cannot reserve space, the compositor sends
+`unavailable out of memory` without allocating and closes the connection
+before dispatch. The next caller has a fresh allowance. Status framing
+writes the existing report separately under the same deadline, after
+the runtime lock has been released.
+
 The BODY is terminated on the same argument, one level down. Every record the
 report writes ends in a newline, so a body that does not is one the compositor
 abandoned part way through — which either the deadline or the socket's write

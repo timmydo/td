@@ -19,6 +19,7 @@
 //! the compositor-owned runtime directory. Direct development sessions retain
 //! mode-0600 sockets in their private runtime directories.
 
+use crate::allocation::{self, Alloc};
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -197,6 +198,46 @@ pub enum Request {
     },
 }
 
+/// Borrow the offending word until the caller renders one diagnostic.
+/// Parsing never builds an owned string or copies the rest of a line.
+#[derive(Debug)]
+enum Invalid<'a> {
+    Text(&'static str),
+    Needs(&'a str, &'static str),
+    Wrong(&'a str, &'static str),
+    Unknown(&'a str),
+    Extra(&'a str, &'a str),
+    PointerMissing(&'static str),
+    Pointer(&'static str, &'static str),
+    PointerRange(&'static str, u32),
+    Workspace(u8),
+}
+
+impl From<&'static str> for Invalid<'_> {
+    fn from(text: &'static str) -> Self {
+        Self::Text(text)
+    }
+}
+
+impl std::fmt::Display for Invalid<'_> {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Text(reason) => out.write_str(reason),
+            Self::Needs(verb, operand) => write!(out, "'{verb}' needs {operand}"),
+            Self::Wrong(word, reason) => write!(out, "'{word}' {reason}"),
+            Self::Unknown(word) => write!(out, "no such request '{word}'; try 'help'"),
+            Self::Extra(verb, extra) => write!(out, "'{verb}' takes no argument '{extra}'"),
+            Self::PointerMissing(field) => write!(out, "pointer needs {field}"),
+            Self::Pointer(field, why) => write!(out, "pointer {field} {why}"),
+            Self::PointerRange(field, max) => write!(out, "pointer {field} outside 0..={max}"),
+            Self::Workspace(number) => write!(
+                out,
+                "workspace {number} is outside {INITIAL_WORKSPACE}-{FINAL_WORKSPACE}"
+            ),
+        }
+    }
+}
+
 /// A directory below the human's home as a grant request carries it:
 /// one to 1024 bytes, held by value so a request stays `Copy`. Its rules
 /// (no reserved tree, no `..`, no control or reordering character) are
@@ -208,14 +249,14 @@ pub struct GrantPath {
 }
 
 impl GrantPath {
-    fn parse(text: &str) -> Result<Self, String> {
+    fn parse(text: &str) -> Result<Self, &'static str> {
         if text.is_empty() {
-            return Err("a grant needs a directory below your home".into());
+            return Err("a grant needs a directory below your home");
         }
         // A newline or another control character would be cut or kept by
         // whichever end reads it: refused here, before anything is sent.
         if text.chars().any(char::is_control) {
-            return Err("the directory holds a control character".into());
+            return Err("the directory holds a control character");
         }
         let mut bytes = [0; GRANT_PATH_BYTES];
         bytes
@@ -237,46 +278,31 @@ impl GrantPath {
 /// The account kind a grant request names: `application` or `sandbox`;
 /// a workspace takes no grants, its views coming from its launches' plans
 /// (WORKLOADS.md, "Grants").
-fn grant_kind(word: Option<&str>, verb: &str) -> Result<GrantKind, String> {
+fn grant_kind<'a>(word: Option<&'a str>, verb: &'a str) -> Result<GrantKind, Invalid<'a>> {
     match word {
         Some("application") => Ok(GrantKind::Application),
         Some("sandbox") => Ok(GrantKind::Sandbox),
         Some("workspace") => Err(
             "workspace accounts take no grants: their views come from their launches' plans".into(),
         ),
-        Some(other) => Err(format!(
-            "'{other}' is not an account kind; try application or sandbox"
+        Some(other) => Err(Invalid::Wrong(
+            other,
+            "is not an account kind; try application or sandbox",
         )),
-        None => Err(format!(
-            "'{verb}' needs an account kind: application or sandbox"
+        None => Err(Invalid::Needs(
+            verb,
+            "an account kind: application or sandbox",
         )),
     }
 }
 
-/// The name of the `kind` account a grant request names, in the
-/// registry's grammar, which the ledger's shares.
-fn account_name(
-    kind: GrantKind,
-    word: Option<&str>,
-    verb: &str,
-) -> Result<ApplicationName, String> {
-    let whose = match kind {
-        GrantKind::Application => "an application",
-        GrantKind::Sandbox => "a sandbox",
-    };
-    ApplicationName::parse_named(word, verb, whose)
-}
-
-/// What `grant` or `revoke` alone is told.
-fn grant_operands(verb: &str) -> String {
-    format!("'{verb}' needs an account kind, its name and a directory")
-}
+const GRANT_OPERANDS: &str = "an account kind, its name and a directory";
 
 /// `network KIND NAME off|host`, whose kind can only be `sandbox`.
 fn network_request<'a>(
     mut words: impl Iterator<Item = &'a str>,
-    verb: &str,
-) -> Result<Request, String> {
+    verb: &'a str,
+) -> Result<Request, Invalid<'a>> {
     match grant_kind(words.next(), verb)? {
         GrantKind::Sandbox => {}
         GrantKind::Application => {
@@ -285,7 +311,7 @@ fn network_request<'a>(
             )
         }
     }
-    let name = account_name(GrantKind::Sandbox, words.next(), verb)?;
+    let name = ApplicationName::parse_named(words.next(), verb, GrantKind::Sandbox)?;
     let network = words
         .next()
         .and_then(GrantNetwork::from_word)
@@ -295,12 +321,12 @@ fn network_request<'a>(
 
 /// `grant` and `revoke`, whose directory is the rest of the line after
 /// one space, spaces and all; `None` for any other line.
-fn grant_change(line: &str) -> Option<Result<Request, String>> {
+fn grant_change(line: &str) -> Option<Result<Request, Invalid<'_>>> {
     let (verb, rest) = line.split_once(' ')?;
-    let parse = |verb: &str| -> Result<Request, String> {
+    let parse = || -> Result<Request, Invalid<'_>> {
         let mut fields = rest.splitn(if verb == "grant" { 4 } else { 3 }, ' ');
         let kind = grant_kind(fields.next(), verb)?;
-        let name = account_name(kind, fields.next(), verb)?;
+        let name = ApplicationName::parse_named(fields.next(), verb, kind)?;
         if verb == "grant" {
             let access = fields
                 .next()
@@ -318,7 +344,7 @@ fn grant_change(line: &str) -> Option<Result<Request, String>> {
         Ok(Request::Revoke { kind, name, path })
     };
     match verb {
-        "grant" | "revoke" => Some(parse(verb)),
+        "grant" | "revoke" => Some(parse()),
         _ => None,
     }
 }
@@ -334,16 +360,22 @@ pub struct ApplicationName {
 }
 
 impl ApplicationName {
-    fn parse(word: Option<&str>, verb: &str) -> Result<Self, String> {
-        Self::parse_named(word, verb, "an application")
+    fn parse<'a>(word: Option<&'a str>, verb: &'a str) -> Result<Self, Invalid<'a>> {
+        Self::parse_named(word, verb, GrantKind::Application)
     }
 
-    /// A name in the registry's grammar, called `whose` name, such as "a
-    /// sandbox", in what a caller is told.
-    fn parse_named(word: Option<&str>, verb: &str, whose: &str) -> Result<Self, String> {
-        let word = word.ok_or_else(|| format!("'{verb}' needs {whose} name"))?;
+    fn parse_named<'a>(
+        word: Option<&'a str>,
+        verb: &'a str,
+        kind: GrantKind,
+    ) -> Result<Self, Invalid<'a>> {
+        let (needed, wrong) = match kind {
+            GrantKind::Application => ("an application name", "is not an application name"),
+            GrantKind::Sandbox => ("a sandbox name", "is not a sandbox name"),
+        };
+        let word = word.ok_or(Invalid::Needs(verb, needed))?;
         if !crate::authority::consent::application_name(word) {
-            return Err(format!("'{word}' is not {whose} name"));
+            return Err(Invalid::Wrong(word, wrong));
         }
         let mut bytes = [0; 64];
         bytes
@@ -513,14 +545,32 @@ impl Request {
 
     /// Parse one request line. Errors are the caller's to read, so they name
     /// what was wrong rather than restating the whole grammar.
-    pub fn parse_in(admission: &crate::allocation::Alloc, line: &str) -> Result<Request, String> {
+    pub fn parse_in(admission: &Alloc, line: &str) -> Result<Request, String> {
+        Self::parse_line(line).map_err(|error| {
+            let mut reason = String::new();
+            // The two-token refusal fits one reservation even on the CLI.
+            if let Invalid::Extra(verb, extra) = error {
+                let length = verb
+                    .len()
+                    .saturating_add(extra.len())
+                    .saturating_add("'' takes no argument ''".len());
+                if allocation::reserve_string_in(admission, &mut reason, length).is_err() {
+                    return String::new();
+                }
+            }
+            if allocation::write_fmt_in(admission, &mut reason, format_args!("{error}")).is_err() {
+                return String::new();
+            }
+            reason
+        })
+    }
+
+    fn parse_line(line: &str) -> Result<Request, Invalid<'_>> {
         if let Some(change) = grant_change(line) {
             return change;
         }
         let mut words = line.split_whitespace();
-        let verb = words
-            .next()
-            .ok_or_else(|| "empty request; try 'help'".to_string())?;
+        let verb = words.next().ok_or("empty request; try 'help'")?;
         let request = match verb {
             "layout" => Request::Layout,
             "lock-state" => Request::LockState,
@@ -579,33 +629,19 @@ impl Request {
                 let kind = grant_kind(words.next(), verb)?;
                 Request::Grants {
                     kind,
-                    name: account_name(kind, words.next(), verb)?,
+                    name: ApplicationName::parse_named(words.next(), verb, kind)?,
                 }
             }
             "network" => network_request(&mut words, verb)?,
             // With operands these are `grant_change`'s.
-            "grant" | "revoke" => return Err(grant_operands(verb)),
-            other => return Err(format!("no such request '{other}'; try 'help'")),
+            "grant" | "revoke" => return Err(Invalid::Needs(verb, GRANT_OPERANDS)),
+            other => return Err(Invalid::Unknown(other)),
         };
         // Refused rather than ignored: a caller spelling an argument this verb
         // does not take has asked for something, and answering `ok` to a
         // request nobody made is the worst of the three answers available.
         if let Some(extra) = words.next() {
-            let mut error = String::new();
-            let len = verb
-                .len()
-                .checked_add(extra.len())
-                .and_then(|n| n.checked_add("'' takes no argument ''".len()))
-                .ok_or_else(String::new)?;
-            crate::allocation::reserve_string_in(admission, &mut error, len)
-                .map_err(|_| String::new())?;
-            crate::allocation::write_fmt_in(
-                admission,
-                &mut error,
-                format_args!("'{verb}' takes no argument '{extra}'"),
-            )
-            .map_err(|_| String::new())?;
-            return Err(error);
+            return Err(Invalid::Extra(verb, extra));
         }
         Ok(request)
     }
@@ -753,12 +789,12 @@ fn handle_word(handle: u64) -> String {
     format!("@{handle}")
 }
 
-fn key_time(word: Option<&str>) -> Result<u32, String> {
+fn key_time(word: Option<&str>) -> Result<u32, &'static str> {
     let word = word.ok_or("input request needs time-ms")?;
     if word.is_empty() || !word.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err("time-ms must be an unsigned decimal u32".into());
+        return Err("time-ms must be an unsigned decimal u32");
     }
-    word.parse().map_err(|_| "time-ms outside u32".into())
+    word.parse().map_err(|_| "time-ms outside u32")
 }
 
 fn parse_session(word: &str) -> Option<u128> {
@@ -772,26 +808,26 @@ fn parse_session(word: &str) -> Option<u128> {
     u128::from_str_radix(word, 16).ok()
 }
 
-fn input_session(word: Option<&str>) -> Result<u128, String> {
+fn input_session(word: Option<&str>) -> Result<u128, &'static str> {
     word.and_then(parse_session)
-        .ok_or_else(|| "request needs the 32-lowercase-hex session identity".into())
+        .ok_or("request needs the 32-lowercase-hex session identity")
 }
 
-fn key_request<'a>(words: &mut impl Iterator<Item = &'a str>) -> Result<Request, String> {
+fn key_request<'a>(words: &mut impl Iterator<Item = &'a str>) -> Result<Request, &'static str> {
     let session = input_session(words.next())?;
     let time = key_time(words.next())?;
     let word = words.next().ok_or("key needs an evdev code")?;
     if word.is_empty() || !word.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err("key code must be an unsigned decimal in 1..=247".into());
+        return Err("key code must be an unsigned decimal in 1..=247");
     }
     let code: u16 = word.parse().map_err(|_| "key code outside 1..=247")?;
     if !(1..=247).contains(&code) {
-        return Err("key code outside 1..=247".into());
+        return Err("key code outside 1..=247");
     }
     let pressed = match words.next() {
         Some("down") => true,
         Some("up") => false,
-        _ => return Err("key state must be 'down' or 'up'".into()),
+        _ => return Err("key state must be 'down' or 'up'"),
     };
     Ok(Request::Key {
         session,
@@ -801,38 +837,45 @@ fn key_request<'a>(words: &mut impl Iterator<Item = &'a str>) -> Result<Request,
     })
 }
 
-fn pointer_unsigned(word: Option<&str>, field: &str, max: u32) -> Result<u32, String> {
-    let word = word.ok_or_else(|| format!("pointer needs {field}"))?;
+fn pointer_unsigned(
+    word: Option<&str>,
+    field: &'static str,
+    max: u32,
+) -> Result<u32, Invalid<'static>> {
+    let word = word.ok_or(Invalid::PointerMissing(field))?;
     if word.is_empty() || !word.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err(format!("pointer {field} must be unsigned decimal"));
+        return Err(Invalid::Pointer(field, "must be unsigned decimal"));
     }
     let value = word
         .parse::<u32>()
-        .map_err(|_| format!("pointer {field} outside u32"))?;
+        .map_err(|_| Invalid::Pointer(field, "outside u32"))?;
     if value > max {
-        return Err(format!("pointer {field} outside 0..={max}"));
+        return Err(Invalid::PointerRange(field, max));
     }
     Ok(value)
 }
 
-fn pointer_wheel(word: Option<&str>, field: &str) -> Result<i32, String> {
-    let word = word.ok_or_else(|| format!("pointer needs {field}"))?;
+fn pointer_wheel(word: Option<&str>, field: &'static str) -> Result<i32, Invalid<'static>> {
+    let word = word.ok_or(Invalid::PointerMissing(field))?;
     let digits = word.strip_prefix('-').unwrap_or(word);
     if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err(format!(
-            "pointer {field} must be signed decimal without '+'"
+        return Err(Invalid::Pointer(
+            field,
+            "must be signed decimal without '+'",
         ));
     }
     let value = word
         .parse::<i32>()
-        .map_err(|_| format!("pointer {field} outside i32"))?;
+        .map_err(|_| Invalid::Pointer(field, "outside i32"))?;
     if !(-120..=120).contains(&value) {
-        return Err(format!("pointer {field} outside -120..=120 detents"));
+        return Err(Invalid::Pointer(field, "outside -120..=120 detents"));
     }
     Ok(value)
 }
 
-fn pointer_request<'a>(words: &mut impl Iterator<Item = &'a str>) -> Result<Request, String> {
+fn pointer_request<'a>(
+    words: &mut impl Iterator<Item = &'a str>,
+) -> Result<Request, Invalid<'static>> {
     let session = input_session(words.next())?;
     let time = key_time(words.next())?;
     let x = pointer_unsigned(words.next(), "x", 16383)?;
@@ -876,9 +919,9 @@ fn names_window(word: Option<&str>) -> bool {
     word.is_some_and(|word| word.starts_with('@'))
 }
 
-fn window(word: Option<&str>, verb: &str) -> Result<u64, String> {
-    let word = word.ok_or_else(|| format!("'{verb}' needs a window id"))?;
-    let bad = || format!("'{word}' is not a window id; ids look like @12");
+fn window<'a>(word: Option<&'a str>, verb: &'a str) -> Result<u64, Invalid<'a>> {
+    let word = word.ok_or(Invalid::Needs(verb, "a window id"))?;
+    let bad = || Invalid::Wrong(word, "is not a window id; ids look like @12");
     let digits = word.strip_prefix('@').ok_or_else(bad)?;
     // ONE spelling, which `u64::from_str` alone does not give: it accepts a
     // leading `+` and any number of leading zeros, so `@+5`, `@05` and `@5`
@@ -903,8 +946,8 @@ fn window(word: Option<&str>, verb: &str) -> Result<u64, String> {
 /// decided here.
 fn focus_request<'a>(
     words: &mut impl Iterator<Item = &'a str>,
-    verb: &str,
-) -> Result<Request, String> {
+    verb: &'a str,
+) -> Result<Request, Invalid<'a>> {
     let word = words.next();
     if names_window(word) {
         return Ok(Request::FocusWindow(window(word, verb)?));
@@ -915,8 +958,8 @@ fn focus_request<'a>(
 
 fn send_request<'a>(
     words: &mut impl Iterator<Item = &'a str>,
-    verb: &str,
-) -> Result<Request, String> {
+    verb: &'a str,
+) -> Result<Request, Invalid<'a>> {
     let word = words.next();
     if names_window(word) {
         let handle = window(word, verb)?;
@@ -928,8 +971,8 @@ fn send_request<'a>(
 
 fn move_request<'a>(
     words: &mut impl Iterator<Item = &'a str>,
-    verb: &str,
-) -> Result<Request, String> {
+    verb: &'a str,
+) -> Result<Request, Invalid<'a>> {
     let word = words.next();
     if names_window(word) {
         let handle = window(word, verb)?;
@@ -948,7 +991,7 @@ fn move_request<'a>(
 /// parsers, because `send @1 1:5` and `workspace 1:5` never held an address
 /// in that position — telling THEM about a retired form would be the same
 /// misdirection the other way round.
-fn retired_here(word: Option<&str>) -> Result<(), String> {
+fn retired_here(word: Option<&str>) -> Result<(), Invalid<'_>> {
     match word.and_then(retired_address) {
         Some(retired) => Err(retired),
         None => Ok(()),
@@ -959,7 +1002,7 @@ fn retired_here(word: Option<&str>) -> Result<(), String> {
 /// halves must be there and both must be digits: an empty half makes the
 /// digit check vacuously true, and a word that never looked like an address
 /// keeps its own complaint.
-fn retired_address(word: &str) -> Option<String> {
+fn retired_address(word: &str) -> Option<Invalid<'_>> {
     let (client, object) = word.split_once(':')?;
     if client.is_empty() || object.is_empty() {
         return None;
@@ -971,46 +1014,47 @@ fn retired_address(word: &str) -> Option<String> {
     {
         return None;
     }
-    Some(format!(
-        "'{word}' is the retired client:object address; windows are named \
-         @12 now, and `layout` prints the one to use"
+    Some(Invalid::Wrong(
+        word,
+        "is the retired client:object address; windows are named \
+         @12 now, and `layout` prints the one to use",
     ))
 }
 
-fn workspace(word: Option<&str>, verb: &str) -> Result<u8, String> {
-    let word = word.ok_or_else(|| format!("'{verb}' needs a workspace number"))?;
+fn workspace<'a>(word: Option<&'a str>, verb: &'a str) -> Result<u8, Invalid<'a>> {
+    let word = word.ok_or(Invalid::Needs(verb, "a workspace number"))?;
     let number: u8 = word
         .parse()
-        .map_err(|_| format!("'{word}' is not a workspace number"))?;
+        .map_err(|_| Invalid::Wrong(word, "is not a workspace number"))?;
     if !(INITIAL_WORKSPACE..=FINAL_WORKSPACE).contains(&number) {
-        return Err(format!(
-            "workspace {number} is outside {INITIAL_WORKSPACE}-{FINAL_WORKSPACE}"
-        ));
+        return Err(Invalid::Workspace(number));
     }
     Ok(number)
 }
 
-fn direction(word: Option<&str>, verb: &str) -> Result<Direction, String> {
-    let word = word.ok_or_else(|| format!("'{verb}' needs a direction"))?;
+fn direction<'a>(word: Option<&'a str>, verb: &'a str) -> Result<Direction, Invalid<'a>> {
+    let word = word.ok_or(Invalid::Needs(verb, "a direction"))?;
     match word {
         "left" => Ok(Direction::Left),
         "right" => Ok(Direction::Right),
         "up" => Ok(Direction::Up),
         "down" => Ok(Direction::Down),
-        other => Err(format!(
-            "'{other}' is not a direction; try left, right, up or down"
+        other => Err(Invalid::Wrong(
+            other,
+            "is not a direction; try left, right, up or down",
         )),
     }
 }
 
-fn presentation(word: Option<&str>) -> Result<Presentation, String> {
-    let word = word.ok_or_else(|| "'present' needs a presentation".to_string())?;
+fn presentation(word: Option<&str>) -> Result<Presentation, Invalid<'_>> {
+    let word = word.ok_or("'present' needs a presentation")?;
     match word {
         "split" => Ok(Presentation::Split),
         "stacked" => Ok(Presentation::Stacked),
         "tabbed" => Ok(Presentation::Tabbed),
-        other => Err(format!(
-            "'{other}' is not a presentation; try split, stacked or tabbed"
+        other => Err(Invalid::Wrong(
+            other,
+            "is not a presentation; try split, stacked or tabbed",
         )),
     }
 }
@@ -1552,10 +1596,16 @@ fn apply_parsed(
     runtime: &Mutex<Runtime>,
     parsed: Result<Request, String>,
     seat: Option<&mut crate::input::AutomationSeat>,
-) -> String {
+    mut send: impl FnMut(&str) -> Result<(), ControlIo>,
+) -> Result<(), ControlIo> {
     let request = match parsed {
         Ok(request) => request,
-        Err(error) => return format!("error {error}\n"),
+        Err(error) if error.is_empty() => return send(NO_MEMORY),
+        Err(error) => {
+            send("error ")?;
+            send(&error)?;
+            return send("\n");
+        }
     };
     // A poisoned runtime is a compositor that has already lost; say so rather
     // than take this thread down after it.
@@ -1566,45 +1616,63 @@ fn apply_parsed(
             }
             _ => apply(&mut runtime, request),
         },
-        Err(_) => Err("compositor runtime is poisoned".to_string()),
+        Err(poisoned) => {
+            drop(poisoned);
+            return send("unavailable compositor runtime is poisoned\n");
+        }
     };
-    match outcome {
-        Ok(Answer::Ok) => "ok\n".to_string(),
-        Ok(Answer::GpuStartFailed) => "unavailable GPU test worker could not start\n".into(),
+    // Each window reply names at most two 20-digit handles.
+    let mut storage = [0; 128];
+    let reply = match outcome {
+        Ok(Answer::Ok) => "ok\n",
+        Ok(Answer::GpuStartFailed) => "unavailable GPU test worker could not start\n",
         Ok(Answer::GpuUnavailable) => {
-            "unavailable GPU test needs an unlocked amdgpu session and runs once\n".into()
+            "unavailable GPU test needs an unlocked amdgpu session and runs once\n"
         }
-        Ok(Answer::InputDisabled) => "error input automation is disabled\n".into(),
-        Ok(Answer::CaptureDisabled) => "error capture automation is disabled\n".into(),
-        Ok(Answer::NoSuchRequest(line)) => line.into(),
+        Ok(Answer::InputDisabled) => "error input automation is disabled\n",
+        Ok(Answer::CaptureDisabled) => "error capture automation is disabled\n",
+        Ok(Answer::NoSuchRequest(line)) => line,
         Ok(Answer::ApplicationsDisabled) => {
-            "error application requests need the paired authority\n".into()
+            "error application requests need the paired authority\n"
         }
-        Ok(Answer::InputRefused(error)) => format!("error {error}\n"),
-        Ok(Answer::Report(report)) => format!("ok\n{report}"),
+        Ok(Answer::InputRefused(error)) => {
+            send("error ")?;
+            send(&error)?;
+            return send("\n");
+        }
+        Ok(Answer::Report(report)) => {
+            send("ok\n")?;
+            return send(&report);
+        }
         Ok(Answer::NoSuchWindow(handle)) => {
-            format!("error no window {}\n", handle_word(handle))
+            allocation::format_into(&mut storage, format_args!("error no window @{handle}\n"))
+                .unwrap_or(NO_MEMORY)
         }
-        Ok(Answer::NotArrangeable(handle)) => format!(
-            "error window {} is floating and cannot be arranged\n",
-            handle_word(handle)
-        ),
-        Ok(Answer::FollowsParent(child, root)) => format!(
-            "error window {} follows {}; send that one\n",
-            handle_word(child),
-            handle_word(root)
-        ),
-        Ok(Answer::FamilyStuck(child, root)) => format!(
-            "error window {} follows {}, which is floating and cannot be \
-             arranged\n",
-            handle_word(child),
-            handle_word(root)
-        ),
-        // A refused reservation's empty reason: the caller writes the
-        // fixed out-of-memory reply, allocating nothing more.
-        Err(error) if error.is_empty() => String::new(),
-        Err(error) => format!("unavailable {error}\n"),
-    }
+        Ok(Answer::NotArrangeable(handle)) => allocation::format_into(
+            &mut storage,
+            format_args!("error window @{handle} is floating and cannot be arranged\n"),
+        )
+        .unwrap_or(NO_MEMORY),
+        Ok(Answer::FollowsParent(child, root)) => allocation::format_into(
+            &mut storage,
+            format_args!("error window @{child} follows @{root}; send that one\n"),
+        )
+        .unwrap_or(NO_MEMORY),
+        Ok(Answer::FamilyStuck(child, root)) => allocation::format_into(
+            &mut storage,
+            format_args!(
+                "error window @{child} follows @{root}, which is floating and cannot be arranged\n"
+            ),
+        )
+        .unwrap_or(NO_MEMORY),
+        Err(error) if error.is_empty() => NO_MEMORY,
+        Err(error) => {
+            send("unavailable ")?;
+            send(&error)?;
+            return send("\n");
+        }
+    };
+    send(reply)
 }
 
 fn take_diagnostic_card(runtime: &mut Runtime) -> Option<crate::drm::Diagnostic> {
@@ -1740,10 +1808,29 @@ fn accept_with_input(
             capture,
             authority,
         ) {
-            eprintln!("td-compositor: control: {error}");
+            let _ = writeln!(io::stderr(), "td-compositor: control: {error}");
         }
         Ok(())
     });
+}
+
+const NO_MEMORY: &str = "unavailable out of memory\n";
+
+#[derive(Debug)]
+enum ControlIo {
+    Reason(&'static str),
+    Limit(usize),
+    Io(&'static str, ErrorKind),
+}
+
+impl std::fmt::Display for ControlIo {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Reason(reason) => out.write_str(reason),
+            Self::Limit(limit) => write!(out, "control request exceeds {limit} bytes"),
+            Self::Io(operation, kind) => write!(out, "{operation}: {kind}"),
+        }
+    }
 }
 
 fn converse(
@@ -1753,42 +1840,45 @@ fn converse(
     seat: Option<&mut crate::input::AutomationSeat>,
     capture: bool,
     authority: Option<&crate::authority::Launcher>,
-) -> Result<(), String> {
+) -> Result<(), ControlIo> {
     // One deadline for the whole exchange. The socket timeouts stay, because
     // they are what unblocks a single stalled syscall; the deadline is what
     // bounds a caller whose every syscall returns promptly and slowly.
     let deadline = Instant::now()
         .checked_add(IO_TIMEOUT)
-        .ok_or_else(|| "control deadline is beyond the clock".to_string())?;
-    stream
-        .set_read_timeout(Some(IO_TIMEOUT))
-        .map_err(|error| format!("set control read timeout: {error}"))?;
-    stream
-        .set_write_timeout(Some(IO_TIMEOUT))
-        .map_err(|error| format!("set control write timeout: {error}"))?;
+        .ok_or(ControlIo::Reason("control deadline is beyond the clock"))?;
     // A request that could not be READ is answered too, not just dropped: a
     // caller whose line was too long otherwise sees an empty answer and has to
     // guess between "the compositor refused me" and "there was no compositor".
     // Its fault, so `error` — the limit and the encoding are both the caller's
     // to get right — and the write below is bounded by the same deadline, so
     // answering a caller still mid-flood cannot park this thread.
-    let line = match read_request(&mut stream, deadline) {
+    let mut storage = [0; GRANT_REQUEST_LIMIT + 1];
+    let line = match read_request(&mut stream, deadline, &mut storage) {
         Ok(line) => line,
         Err(error) => {
-            return write_answer(&mut stream, format!("error {error}\n").as_bytes(), deadline);
+            let reason = allocation::format_into(&mut storage, format_args!("error {error}\n"))
+                .unwrap_or(NO_MEMORY);
+            return write_before(&mut stream, reason.as_bytes(), deadline);
         }
     };
-    let request = Request::parse_in(admission, &line);
+    let request = Request::parse_in(admission, line);
     if capture
         && matches!(
             request,
             Ok(Request::Capture | Request::Observe | Request::ObserveClient { .. })
         )
     {
-        let outcome = runtime
-            .lock()
-            .map_err(|_| "compositor runtime is poisoned".to_string())
-            .and_then(|mut runtime| {
+        let outcome = match runtime.lock() {
+            Err(poisoned) => {
+                drop(poisoned);
+                return write_before(
+                    &mut stream,
+                    b"unavailable compositor runtime is poisoned\n",
+                    deadline,
+                );
+            }
+            Ok(mut runtime) => {
                 if request == Ok(Request::Capture) {
                     runtime.capture_public_ppm()
                 } else if let Ok(Request::ObserveClient { session, window }) = request {
@@ -1798,17 +1888,21 @@ fn converse(
                 } else {
                     runtime.observe_output().map(String::into_bytes)
                 }
-            });
+            }
+        };
         return match outcome {
             Ok(body) => {
-                write_answer(&mut stream, b"ok\n", deadline)?;
-                write_answer(&mut stream, &body, deadline)
+                write_before(&mut stream, b"ok\n", deadline)?;
+                write_before(&mut stream, &body, deadline)
             }
-            Err(error) => write_answer(
-                &mut stream,
-                format!("unavailable {error}\n").as_bytes(),
-                deadline,
-            ),
+            Err(error) if error.is_empty() => {
+                write_before(&mut stream, NO_MEMORY.as_bytes(), deadline)
+            }
+            Err(error) => {
+                write_before(&mut stream, b"unavailable ", deadline)?;
+                write_before(&mut stream, error.as_bytes(), deadline)?;
+                write_before(&mut stream, b"\n", deadline)
+            }
         };
     }
     // An application request is answered beside the authority, never
@@ -1826,26 +1920,19 @@ fn converse(
     ) = (&request, authority)
     {
         let reply = application_answer_in(admission, runtime, authority, *request, deadline);
-        return write_answer(
+        return write_before(
             &mut stream,
             if reply.is_empty() {
-                b"unavailable out of memory\n"
+                NO_MEMORY.as_bytes()
             } else {
                 reply.as_bytes()
             },
             deadline,
         );
     }
-    if matches!(&request, Err(why) if why.is_empty()) {
-        return write_answer(&mut stream, b"unavailable out of memory\n", deadline);
-    }
-    let reply = apply_parsed(runtime, request, seat);
-    let reply = if reply.is_empty() {
-        &b"unavailable out of memory\n"[..]
-    } else {
-        reply.as_bytes()
-    };
-    write_answer(&mut stream, reply, deadline)
+    apply_parsed(runtime, request, seat, |part| {
+        write_before(&mut stream, part.as_bytes(), deadline)
+    })
 }
 
 /// How long an application request waits for the authority worker's
@@ -2048,41 +2135,51 @@ pub(crate) fn cache_answer(name: &str, answer: CacheAnswer) -> String {
 /// `deadline`. Ends at the first newline or at end of input, so a caller that
 /// writes its request and shuts down is answered exactly as one that
 /// terminates its request.
-fn read_request(stream: &mut UnixStream, deadline: Instant) -> Result<String, String> {
-    let mut buffer = Vec::new();
-    let mut chunk = [0u8; 256];
+fn read_request<'a>(
+    stream: &mut UnixStream,
+    deadline: Instant,
+    storage: &'a mut [u8; GRANT_REQUEST_LIMIT + 1],
+) -> Result<&'a str, ControlIo> {
+    // A full line still needs one byte to distinguish newline from overflow.
+    let mut used = 0usize;
     loop {
         let remaining = deadline
             .checked_duration_since(Instant::now())
             .filter(|time| !time.is_zero())
-            .ok_or_else(|| "control request timed out".to_string())?;
+            .ok_or(ControlIo::Reason("control request timed out"))?;
         stream
             .set_read_timeout(Some(remaining))
-            .map_err(|error| format!("set control read timeout: {error}"))?;
-        match stream.read(&mut chunk) {
+            .map_err(|error| ControlIo::Io("set control read timeout", error.kind()))?;
+        let chunk = storage
+            .get_mut(used..)
+            .ok_or(ControlIo::Limit(GRANT_REQUEST_LIMIT))?;
+        match stream.read(chunk) {
             Ok(0) => break,
             Ok(count) => {
-                let Some(read) = chunk.get(..count) else {
-                    break;
-                };
-                let (line, done) = match read.iter().position(|byte| *byte == b'\n') {
-                    Some(end) => (read.get(..end).unwrap_or_default(), true),
-                    None => (read, false),
-                };
-                buffer.extend_from_slice(line);
-                let limit = request_limit(&buffer);
-                if buffer.len() > limit {
-                    return Err(format!("control request exceeds {limit} bytes"));
+                let read = chunk
+                    .get(..count)
+                    .ok_or(ControlIo::Limit(GRANT_REQUEST_LIMIT))?;
+                let end = read.iter().position(|byte| *byte == b'\n');
+                used += end.unwrap_or(count);
+                let line = storage
+                    .get(..used)
+                    .ok_or(ControlIo::Limit(GRANT_REQUEST_LIMIT))?;
+                let limit = request_limit(line);
+                if used > limit {
+                    return Err(ControlIo::Limit(limit));
                 }
-                if done {
+                if end.is_some() {
                     break;
                 }
             }
             Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-            Err(error) => return Err(format!("read control request: {error}")),
+            Err(error) => return Err(ControlIo::Io("read control request", error.kind())),
         }
     }
-    String::from_utf8(buffer).map_err(|_| "control request is not UTF-8".to_string())
+    let line = storage
+        .get(..used)
+        .ok_or(ControlIo::Limit(GRANT_REQUEST_LIMIT))?;
+    std::str::from_utf8(line).map_err(|_| ControlIo::Reason("control request is not UTF-8"))
 }
 
 /// Write the answer under the same deadline. Not `write_all`, which loops over
@@ -2093,23 +2190,34 @@ pub(crate) fn write_answer(
     answer: &[u8],
     deadline: Instant,
 ) -> Result<(), String> {
+    write_before(stream, answer, deadline).map_err(|error| {
+        let admission = Alloc::UNLIMITED;
+        allocation::format_in(&admission, format_args!("{error}")).unwrap_or_default()
+    })
+}
+
+fn write_before(
+    stream: &mut UnixStream,
+    answer: &[u8],
+    deadline: Instant,
+) -> Result<(), ControlIo> {
     let mut written = 0;
     while written < answer.len() {
         let remaining = deadline
             .checked_duration_since(Instant::now())
             .filter(|time| !time.is_zero())
-            .ok_or_else(|| "control answer timed out".to_string())?;
+            .ok_or(ControlIo::Reason("control answer timed out"))?;
         stream
             .set_write_timeout(Some(remaining))
-            .map_err(|error| format!("set control write timeout: {error}"))?;
+            .map_err(|error| ControlIo::Io("set control write timeout", error.kind()))?;
         let Some(rest) = answer.get(written..) else {
             break;
         };
         match stream.write(rest) {
-            Ok(0) => return Err("control answer went nowhere".to_string()),
+            Ok(0) => return Err(ControlIo::Reason("control answer went nowhere")),
             Ok(count) => written = written.saturating_add(count),
             Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-            Err(error) => return Err(format!("write control answer: {error}")),
+            Err(error) => return Err(ControlIo::Io("write control answer", error.kind())),
         }
     }
     Ok(())
@@ -3004,7 +3112,13 @@ mod tests {
         line: &str,
         seat: Option<&mut crate::input::AutomationSeat>,
     ) -> String {
-        apply_parsed(runtime, Request::parse(line), seat)
+        let mut answer = String::new();
+        apply_parsed(runtime, Request::parse(line), seat, |part| {
+            answer.push_str(part);
+            Ok(())
+        })
+        .unwrap();
+        answer
     }
     fn application_answer(
         runtime: &Mutex<Runtime>,
@@ -3741,7 +3855,12 @@ mod tests {
             .set_read_timeout(Some(Duration::from_millis(200)))
             .unwrap();
         client.write_all(b"capt").unwrap();
-        assert!(read_request(&mut server, Instant::now() + budget).is_err());
+        assert!(read_request(
+            &mut server,
+            Instant::now() + budget,
+            &mut [0; GRANT_REQUEST_LIMIT + 1]
+        )
+        .is_err());
         assert!(server.read_timeout().unwrap().unwrap() <= budget);
     }
 
@@ -5578,6 +5697,97 @@ mod tests {
     }
 
     #[test]
+    fn request_storage_preserves_exact_byte_limits_and_the_first_line() {
+        for (prefix, limit) in [
+            ("layout", REQUEST_LIMIT),
+            ("grant ", GRANT_REQUEST_LIMIT),
+            ("revoke ", GRANT_REQUEST_LIMIT),
+        ] {
+            let line = format!("{prefix}{}", " ".repeat(limit - prefix.len()));
+            for suffix in ["", "\n", "\nignored", "x"] {
+                let (mut server, mut client) = UnixStream::pair().unwrap();
+                client.write_all(line.as_bytes()).unwrap();
+                client.write_all(suffix.as_bytes()).unwrap();
+                client.shutdown(std::net::Shutdown::Write).unwrap();
+                let mut storage = [0; GRANT_REQUEST_LIMIT + 1];
+                let result = read_request(&mut server, Instant::now() + IO_TIMEOUT, &mut storage);
+                if suffix == "x" {
+                    assert!(matches!(result, Err(ControlIo::Limit(bytes)) if bytes == limit));
+                } else {
+                    assert_eq!(result.unwrap(), line);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn parser_diagnostics_use_the_request_allowance() {
+        let none = allocation::Alloc::new(0);
+        for line in [
+            "",
+            "bad-verb",
+            "launch Firefox",
+            "grants workspace x",
+            "grant sandbox default rw",
+            "pointer 00000000000000000000000000000000 1 17000",
+            "key bad",
+            "workspace 10",
+            "focus 2:3",
+            "move @x left",
+            "send",
+            "present flat",
+            "group extra",
+        ] {
+            assert_eq!(Request::parse_in(&none, line).unwrap_err(), "", "{line:?}");
+            assert!(!Request::parse(line).unwrap_err().is_empty(), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn a_control_refusal_can_run_out_of_room_then_serve_the_next_request() {
+        let dir = crate::temp_dir::TempDir::new("td-ctl-refusal").unwrap();
+        let frame =
+            crate::framebuffer::Framebuffer::test_file(&dir.path().join("fb"), 8, 8, 32).unwrap();
+        let runtime = Mutex::new(Runtime::headless(frame, 7));
+        let exchange = |line: &[u8], attempts| {
+            let (server, mut client) = UnixStream::pair().unwrap();
+            client.write_all(line).unwrap();
+            client.shutdown(std::net::Shutdown::Write).unwrap();
+            let policy = crate::allocation::Alloc::new(attempts);
+            converse(&policy, server, &runtime, None, false, None).unwrap();
+            let mut body = String::new();
+            client.read_to_string(&mut body).unwrap();
+            body
+        };
+        // Enough room for the opening quote but not the offending word.
+        let word = "x".repeat(800);
+        let line = format!("workspace {word}\n");
+        let expected = format!("error '{word}' is not a workspace number\n");
+        for attempts in 0..=3 {
+            let body = exchange(line.as_bytes(), attempts);
+            if attempts < 2 {
+                assert_eq!(body, "unavailable out of memory\n");
+            } else {
+                assert!(body == "unavailable out of memory\n" || body == expected);
+            }
+        }
+        assert_eq!(exchange(line.as_bytes(), usize::MAX), expected);
+        assert_eq!(
+            exchange(&[255, b'\n'], 0),
+            "error control request is not UTF-8\n"
+        );
+        assert_eq!(
+            runtime.lock().unwrap().control_snapshot().active_workspace,
+            1
+        );
+        assert_eq!(exchange(b"workspace 2", 0), "ok\n");
+        assert_eq!(
+            runtime.lock().unwrap().control_snapshot().active_workspace,
+            2
+        );
+    }
+
+    #[test]
     fn a_request_longer_than_the_limit_is_refused_rather_than_read() {
         let window = SurfaceKey {
             client: 1,
@@ -5646,9 +5856,11 @@ mod tests {
         let spent = Instant::now()
             .checked_sub(Duration::from_secs(1))
             .expect("a clock before the epoch of this process");
-        let refused = read_request(&mut theirs, spent).expect_err("a spent deadline was read past");
+        let mut storage = [0; GRANT_REQUEST_LIMIT + 1];
+        let refused = read_request(&mut theirs, spent, &mut storage)
+            .expect_err("a spent deadline was read past");
         assert!(
-            refused.contains("timed out"),
+            refused.to_string().contains("timed out"),
             "the deadline refused for the wrong reason: {refused}"
         );
         // With time left, the partial request waits for more bytes. The
@@ -5656,8 +5868,9 @@ mod tests {
         let live = Instant::now()
             .checked_add(Duration::from_millis(200))
             .expect("clock");
-        let waited = read_request(&mut theirs, live).expect_err("a partial line ended a request");
-        assert!(!waited.is_empty());
+        let waited = read_request(&mut theirs, live, &mut storage)
+            .expect_err("a partial line ended a request");
+        assert!(!waited.to_string().is_empty());
     }
 
     #[test]
