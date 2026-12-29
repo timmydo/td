@@ -121,7 +121,11 @@ impl Dom {
                     .node(id)
                     .and_then(|n| n.element())
                     .is_some_and(|e| {
-                        matches!(e.name.as_str(), "a" | "area") && e.attribute("href").is_some()
+                        if !matches!(e.name.as_str(), "a" | "area") {
+                            return false;
+                        }
+                        call.charge(e.attributes.len() as u32);
+                        e.attribute("href").is_some()
                     });
                 if focus {
                     if link || self.controls.read(id).is_some() {

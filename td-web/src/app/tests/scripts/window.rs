@@ -1,4 +1,5 @@
 use super::*;
+mod click;
 mod scroll;
 
 fn done(app: &mut App) {

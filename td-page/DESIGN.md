@@ -350,6 +350,8 @@ page if none moves. Supply CSS pixels. Page travel excludes descendants
 of scrolling boxes. `reveal_element` brings a block's border into view.
 
 On scripted layouts, `Laid::scroll_target` locates a block directly.
+A zero-size border still gives a position. Return no rectangle for
+a pinned target or an element with no layout pieces.
 For inline targets the shared geometry indexes text and replaced
 fragments by their containing block and enclosing element's tree
 rank. An interrupting in-flow block contributes its border to the

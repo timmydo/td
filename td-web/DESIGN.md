@@ -3519,9 +3519,12 @@ or link in the displayed focus ring. A blur request must name the
 focused element. The window shares only that public focus and the
 page offsets in CSS pixels as of the start of the task. A password,
 other private editor, draft prompt, menu, drag, address row or other
-window interaction prevents a script from taking the keys. A click on a
-plain button can focus a public field. A click on an editor keeps
-its own default action. A synthetic click delivers an untrusted event
+window interaction prevents a script from taking the keys. Check
+the original click target when its handler finishes. A button with
+no form action, or a link or button whose default was cancelled, can
+focus a public field and scroll. A fragment jump, form action or
+validation takes precedence. A click on an editor keeps its own
+default action. A synthetic click delivers an untrusted event
 with no permission to navigate, send a form, choose files or request
 a credential.
 
@@ -3541,7 +3544,8 @@ horizontally to reveal the target. It looks up block geometry directly.
 For an inline, look up only the target subtree's fragments in the
 layout index. Report an omission if that one request would measure
 more than 16,384 candidates. Align a wide target at the left and
-leave pinned targets in place. Neither request moves a nested
+leave pinned targets in place. A laid block of zero width and
+height still supplies a position. Neither request moves a nested
 scrolling box. Scrolling by the person never waits for a script.
 
 On a scripted page, the document or a focused link can receive

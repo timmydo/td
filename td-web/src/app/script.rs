@@ -345,7 +345,7 @@ impl App {
             self.current.again = true;
         }
         self.current.task = Some(PageTask {
-            allow_window_requests: self.window_available() && self.allows_click_request(&click),
+            allow_window_requests: self.window_available(),
             task,
             origin: Origin::Click(click),
         });
@@ -787,6 +787,10 @@ impl App {
             && stable
             && self.window_available()
             && blur.is_none()
+            && follow
+                .click
+                .as_ref()
+                .is_none_or(|click| self.allows_click_request(click, prevented))
             && submission.is_none()
             && direct.is_none()
             && passkey.is_none();

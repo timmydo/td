@@ -17,7 +17,7 @@ impl App {
             ScrollRequest::By(x, y) => (px(x), px(y)),
             ScrollRequest::IntoView(id, top) => {
                 let mut remaining = 16_384_u32;
-                let Ok(rect) = laid.scroll_target(id, view.fixed_scrolls, || {
+                let Ok(target) = laid.scroll_target(id, view.fixed_scrolls, || {
                     remaining = remaining.checked_sub(1).ok_or(())?;
                     Ok::<_, ()>(())
                 }) else {
@@ -25,9 +25,9 @@ impl App {
                     self.redraw = true;
                     return;
                 };
-                if rect.width == 0. && rect.height == 0. {
+                let Some(rect) = target else {
                     return;
-                }
+                };
                 let x = px(rect.x);
                 let right = px(rect.x + rect.width);
                 let dx = if x < view.x || right.saturating_sub(x) > pane.width() {

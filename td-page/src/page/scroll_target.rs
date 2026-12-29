@@ -87,7 +87,7 @@ impl Laid {
         node: NodeId,
         fixed_scrolls: bool,
         mut visit: impl FnMut() -> Result<(), E>,
-    ) -> Result<Rect, E> {
+    ) -> Result<Option<Rect>, E> {
         let stays = |at| !fixed_scrolls && self.pinned(at);
         let border = |at| {
             let mut rect = self.geometry(at)?.border;
@@ -97,15 +97,11 @@ impl Laid {
             Some(rect)
         };
         if let Some(at) = self.geometry_of(node) {
-            return Ok(if stays(at) {
-                Rect::default()
-            } else {
-                border(at).unwrap_or_default()
-            });
+            return Ok(if stays(at) { None } else { border(at) });
         }
         let tree = self.tree();
         if self.styled.box_of(node).is_none() {
-            return Ok(Rect::default());
+            return Ok(None);
         }
         let start = tree.rank(node);
         let end = tree.rank(tree.last_within(node));
@@ -120,7 +116,7 @@ impl Laid {
             ancestor = parent;
         }
         if flow.is_some_and(stays) {
-            return Ok(Rect::default());
+            return Ok(None);
         }
         let (dx, dy) = self.motion(flow);
         let key = flow.unwrap_or(NONE);
@@ -174,7 +170,7 @@ impl Laid {
             };
             bounds.include(order, rect);
         }
-        Ok(bounds.rect())
+        Ok(bounds.first.map(|_| bounds.rect()))
     }
 }
 
@@ -198,6 +194,19 @@ mod tests {
             None,
             None,
         )
+    }
+
+    #[test]
+    fn an_empty_border_at_the_origin_is_distinct_from_no_box() {
+        let laid = scripted(
+            r#"<body style="margin:0"><div id=empty style="width:0;height:0"></div>
+            <div id=hidden style="display:none"></div>"#,
+        );
+        let target = |id| {
+            let node = laid.tree().target(id).unwrap();
+            laid.scroll_target(node, false, || Ok::<_, ()>(())).unwrap()
+        };
+        assert_ne!(target("empty"), target("hidden"));
     }
 
     #[test]
@@ -241,14 +250,18 @@ mod tests {
                         Ok(())
                     }
                 });
-                assert_eq!(result, Ok(expected), "{id} in {style}");
+                assert_eq!(
+                    result,
+                    Ok((count > 0).then_some(expected)),
+                    "{id} in {style}"
+                );
                 assert_eq!(used, count, "{id} in {style}");
                 if id == "child" {
                     assert!(expected.width > 0.);
                     if style == "position:fixed" {
                         assert_eq!(
                             laid.scroll_target(node, false, || Ok::<_, ()>(())).unwrap(),
-                            Rect::default()
+                            None
                         );
                     }
                 }
@@ -267,6 +280,7 @@ mod tests {
                 visits += 1;
                 Ok::<_, ()>(())
             })
+            .unwrap()
             .unwrap();
         assert_eq!(visits, 1);
         assert!(rect.width > 0.);
@@ -282,6 +296,7 @@ mod tests {
         let target = laid.tree().target("a").unwrap();
         let rect = laid
             .scroll_target(target, false, || Ok::<_, ()>(()))
+            .unwrap()
             .unwrap();
         assert_eq!(rect.width, 17.);
     }
@@ -299,8 +314,8 @@ mod tests {
             let node = laid.tree().target(id).unwrap();
             let want = laid.client_box(node, (0., 0.), || Ok::<_, ()>(())).unwrap();
             let got = laid.scroll_target(node, true, || Ok::<_, ()>(())).unwrap();
-            assert_eq!(got, want.border, "{id}");
-            assert_eq!(got.height > 0., id != "h", "{id}");
+            assert_eq!(got, (id != "h").then_some(want.border), "{id}");
+            assert_eq!(got.is_some_and(|rect| rect.height > 0.), id != "h", "{id}");
         }
     }
 }

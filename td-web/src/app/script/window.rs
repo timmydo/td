@@ -35,17 +35,33 @@ impl App {
         }
     }
 
-    fn plain_button(&self, id: NodeId) -> bool {
+    fn button_without_default(&self, id: NodeId, prevented: bool) -> bool {
         self.current.doc.page().is_some_and(|page| {
-            controls::press(page.tree.document(), id) == Some(controls::Press::Nothing)
-                && !controls::disabled(&page.tree, id)
+            let tree = &page.tree;
+            controls::press(tree.document(), id).is_some_and(|press| {
+                !controls::disabled(tree, id)
+                    && (prevented
+                        || press == controls::Press::Nothing
+                        || controls::form_owner(tree, id).is_none())
+            })
         })
     }
 
-    pub(super) fn allows_click_request(&self, click: &super::Hit) -> bool {
+    // Check the original target once cancellation is known, before a
+    // handler that removes or disables itself publishes the new tree.
+    pub(super) fn allows_click_request(&self, click: &super::Hit, prevented: bool) -> bool {
         match click.action {
             super::Action::Plain => !click.hold_input,
-            super::Action::Link(id, _) | super::Action::Forwarded(id) => self.plain_button(id),
+            super::Action::Link(id, false) | super::Action::Forwarded(id) => {
+                self.button_without_default(id, prevented)
+                    || prevented
+                        && self
+                            .current
+                            .doc
+                            .page()
+                            .is_some_and(|p| p.tree.href(id).is_some())
+            }
+            super::Action::Link(_, true) => false,
             super::Action::Label(_) => false,
         }
     }
@@ -60,7 +76,9 @@ impl App {
             && self.pressed.is_none()
             && (self.current.view.focus.is_none()
                 || self.public_focus().is_some()
-                || self.focused().is_some_and(|id| self.plain_button(id)))
+                || self
+                    .focused()
+                    .is_some_and(|id| self.button_without_default(id, false)))
             && self.current.field.as_ref().is_none_or(|field| {
                 field.draft.is_none() && !field.password && Some(field.node) == self.public_focus()
             })
@@ -75,8 +93,9 @@ impl App {
         if let Some(request) = requests.focus {
             self.request_focus(request);
         }
+        let after_focus = (self.current.view.x, self.current.view.y);
         if let Some(request) = requests.scroll {
-            if old != (self.current.view.x, self.current.view.y) {
+            if old != after_focus {
                 self.position_sticky_boxes();
             }
             self.request_scroll(request);
@@ -87,7 +106,7 @@ impl App {
             self.track_field();
             self.redraw = true;
         }
-        if old != (self.current.view.x, self.current.view.y) {
+        if old != after_focus || after_focus != (self.current.view.x, self.current.view.y) {
             self.refresh_hover();
             self.redraw = true;
         }

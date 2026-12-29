@@ -1,6 +1,27 @@
 use super::*;
 
 #[test]
+fn focusing_a_link_pays_for_finding_its_destination() {
+    let [short, wide] = [0, 240].map(|count| {
+        let attrs = (0..count).map(|i| format!(" a{i}")).collect::<String>();
+        let mut p = page(&format!("<a id=b{attrs} href=/>link</a>"), false);
+        run(&mut p, "const b=document.getElementById('b')");
+        let mut host = Clock::default();
+        let mut slices = 1;
+        let mut out = p
+            .run_script(&mut host, b"for(let i=0;i<200;i++)b.focus()", 2000)
+            .unwrap();
+        while out == Outcome::Suspended {
+            out = p.resume(&mut host, 2000).unwrap();
+            slices += 1;
+        }
+        assert_eq!(out, Outcome::Normal);
+        slices
+    });
+    assert!(wide > short + 10, "short {short}, wide {wide}");
+}
+
+#[test]
 fn window_requests_keep_the_published_view_during_script() {
     let mut p = page("<input id=q><button id=b></button>", false);
     run(
