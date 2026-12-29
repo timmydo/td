@@ -93,7 +93,7 @@ fn run(there: &[There<'_>], here: &[Kept], most: usize) -> Result<Ran, String> {
             None => Of::Own,
             Some((id, state)) => match ids.get(&**id) {
                 Some(at) => Of::There(*at, *state),
-                None => Of::Gone(text(id)),
+                None => Of::Gone(text(id), *state),
             },
         };
         let one = Here {
@@ -104,15 +104,21 @@ fn run(there: &[There<'_>], here: &[Kept], most: usize) -> Result<Ran, String> {
             order: 0,
             subscribed: true,
             of,
+            edited: false,
         };
         tree.put(None, one).unwrap();
     }
     let mut changes = 0;
     let mut wrong = None;
+    let inbox = |tree: &Tree<'_>| tree.here.iter().any(|one| one.has_role(Some("inbox")));
+    let had_inbox = inbox(&tree);
     let mut next = here.iter().map(|one| one.id[0]).max().unwrap_or(0);
     let tree = settle(tree, &order, |tree, change| {
         // The one before this was made by now.
         wrong = wrong.take().or(is_in_order(tree).err());
+        if had_inbox && !inbox(tree) {
+            wrong = Some("there was no inbox for a while".into());
+        }
         changes += 1;
         if change.at.is_none() {
             next += 1;
@@ -141,7 +147,7 @@ fn run(there: &[There<'_>], here: &[Kept], most: usize) -> Result<Ran, String> {
         of: match &one.of {
             Of::Own => None,
             Of::There(at, state) => Some((said[*at].id.to_owned(), *state)),
-            Of::Gone(id) => Some((id.to_string(), [0; 32])),
+            Of::Gone(id, state) => Some((id.to_string(), *state)),
         },
     });
     Ok(Ran {
@@ -365,6 +371,8 @@ enum Do {
     MakeHere(usize, usize),
     RenameHere(usize, usize),
     MoveHere(usize, usize),
+    /// The one with that role loses it, but no inbox does.
+    RoleHere(usize, usize),
     DeleteHere(usize),
     Run,
 }
@@ -386,8 +394,10 @@ struct Account {
     there: Vec<ThereOwn>,
     here: Vec<Kept>,
     next: u32,
-    /// Those that somebody changed here after they were copied.
+    /// Those that somebody changed here at some time.
     edited: Vec<Id>,
+    /// How those are that were copied, as the copy left them.
+    copied: Vec<Kept>,
 }
 
 impl Account {
@@ -476,11 +486,23 @@ impl Account {
                     self.edited.push(id);
                 }
             }
+            Do::RoleHere(at, role) => {
+                let role = [None, Some("sent"), Some("junk")][role % 3];
+                let at = at % ours;
+                let is_free = |one: &Kept| role.is_none() || one.role.as_deref() != role;
+                if self.here[at].role.as_deref() != Some("inbox") && self.here.iter().all(is_free) {
+                    self.here[at].role = role.map(str::to_owned);
+                    self.edited.push(self.here[at].id);
+                }
+            }
             Do::DeleteHere(at) => {
                 let one = &self.here[at % ours];
                 let is_empty = self.here.iter().all(|other| other.parent != Some(one.id));
                 if is_empty && one.role.is_none() {
-                    self.here.remove(at % ours);
+                    // The next one made here may get its id.
+                    let id = self.here.remove(at % ours).id;
+                    self.copied.retain(|one| one.id != id);
+                    self.edited.retain(|one| *one != id);
                 }
             }
             Do::Run => return self.run(),
@@ -506,9 +528,14 @@ impl Account {
         }
         for old in &self.here {
             let new = find(old.id).ok_or(format!("{old:?} is gone"))?;
-            let stays = (&new.name, new.parent) == (&old.name, old.parent);
-            if old.of.is_none() && new.of.is_none() && !stays {
+            let is = |one: &Kept| (one.name.clone(), one.parent, one.role.clone());
+            if old.of.is_none() && new.of.is_none() && is(new) != is(old) {
                 return Err(format!("{old:?} became {new:?}"));
+            }
+            // What somebody did to it here stays, whatever happens there.
+            let was = self.copied.iter().find(|one| one.id == old.id);
+            if was.is_some_and(|was| is(was) != is(old)) && is(new) != is(old) {
+                return Err(format!("{old:?} was changed here and became {new:?}"));
             }
             // Only a role makes a folder of this side one of the other.
             if old.of.is_none() && new.of.is_some() && old.role.is_none() {
@@ -565,6 +592,17 @@ impl Account {
         if (again.changes, &again.report) != (0, &ran.report) {
             return Err(format!("another run changed something: {:?}", again.report));
         }
+        // One that was changed here stays that for ever.
+        for new in ran.here.iter().filter(|one| one.of.is_some()) {
+            let old = self.copied.iter().find(|one| one.id == new.id);
+            let now = self.here.iter().find(|one| one.id == new.id);
+            let is = |one: &Kept| (one.name.clone(), one.parent, one.role.clone());
+            let is_edited = old.zip(now).is_some_and(|(old, now)| is(old) != is(now));
+            if !is_edited {
+                self.copied.retain(|one| one.id != new.id);
+                self.copied.push(new.clone());
+            }
+        }
         self.here = ran.here;
         Ok(())
     }
@@ -579,6 +617,7 @@ fn play(steps: &[Do]) -> Result<(), String> {
         ],
         next: 0,
         edited: Vec::new(),
+        copied: Vec::new(),
     };
     for step in steps.iter().copied().chain([Do::Run]) {
         account.step(step)?;
@@ -601,7 +640,7 @@ fn whatever_happens_to_folders_each_there_is_one_here() {
         let steps: Vec<_> = (0..2 + case * 18 / CASES)
             .map(|_| {
                 let (a, b, c) = (draw(60), draw(60), draw(60));
-                match draw(16) {
+                match draw(17) {
                     0..4 => Do::Make(a, b, c),
                     4 => Do::Rename(a, b),
                     5 | 6 => Do::Move(a, b),
@@ -612,6 +651,7 @@ fn whatever_happens_to_folders_each_there_is_one_here() {
                     11 => Do::RenameHere(a, b),
                     12 => Do::MoveHere(a, b),
                     13 => Do::DeleteHere(a),
+                    14 => Do::RoleHere(a, b),
                     _ => Do::Run,
                 }
             })

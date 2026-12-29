@@ -4288,10 +4288,12 @@ command copied_drop(account bytes(16), next u64, kind u8,
 -- One folder as it is there, made here or changed to it, after copy_begin.
 -- td-mta decides in the snapshot which folder here it is, by copied_rows, the
 -- role or the parent and name, and holds that no two have one role or place
--- and that none lies in itself.
-command copy_mailbox(account bytes(16), next u64, mailbox bytes(16),
-                     made bool, name text(1024), parent bytes(16)?,
-                     role text(64)?, sort_order u32, subscribed bool)
+-- and that none lies in itself. `operation` counts those of one Txn: a folder
+-- takes a role in the one in which another loses it.
+command copy_mailbox(account bytes(16), next u64, operation u32,
+                     mailbox bytes(16), made bool, name text(1024),
+                     parent bytes(16)?, role text(64)?, sort_order u32,
+                     subscribed bool)
         for copy {
     require one accounts where id = $account and sequence = $next else stale;
     require none mailboxes
@@ -4314,8 +4316,8 @@ command copy_mailbox(account bytes(16), next u64, mailbox bytes(16),
             changed = $next
         where account = $account and id = $mailbox and not $made;
     insert changes (account, sequence, operation, kind, action, object)
-        values ($account, $next, 0, 1, case when $made then 1 else 2 end,
-            $mailbox);
+        values ($account, $next, $operation, 1,
+            case when $made then 1 else 2 end, $mailbox);
 }
 
 -- One message as it is there, after copy_begin: its body, its thread made or

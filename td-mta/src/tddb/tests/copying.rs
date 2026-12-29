@@ -724,8 +724,8 @@ fn a_message_comes_without_what_cannot_be_stored_of_it() {
         let report = report(&site);
         let mut lines: Vec<_> = report.lines().skip(5).collect();
         lines.sort_unstable();
-        let folder = "is here without its place in the folder with the id \"nowhere\", \
-                      which is not in the list of folders there";
+        let folder = "is here without its place in the folder with the id \"nowhere\": \
+                      there is none here for that";
         assert_eq!(
             lines,
             [
@@ -743,15 +743,64 @@ fn a_message_comes_without_what_cannot_be_stored_of_it() {
 }
 
 #[test]
-fn a_message_with_more_flags_than_one_change_takes_is_copied() {
+fn a_message_with_more_flags_or_folders_than_one_change_takes_is_copied() {
     let site = Site::new();
     open(&site);
     let mut account = account();
     account.mail[0].keywords = (0..300).map(|n| format!("w{n:03}")).collect();
+    let many = (0..210).map(|n| format!("f{n:03}"));
+    account.mail[2].folders = many.clone().collect();
+    account
+        .folders
+        .extend(many.map(|id| there(&id, &id, None, None)));
     let fake = RefCell::new(account);
-    assert_eq!(copy(&site, &fake).unwrap().here, 4);
-    let most = seen(&site).iter().map(|one| one.2.len()).max();
-    assert_eq!(most, Some(200));
+    let count = copy(&site, &fake).unwrap();
+    assert_eq!((count.here, count.less), (4, 2));
+    let held = seen(&site);
+    assert_eq!(held.iter().map(|one| one.2.len()).max(), Some(200));
+    assert_eq!(held.iter().map(|one| one.1.len()).max(), Some(200));
+    let text = report(&site);
+    for (id, all) in [
+        ("m1", "1 folders and 300 flags"),
+        ("m3", "210 folders and 0"),
+    ] {
+        let line = text.lines().find(|one| one.contains(&format!("{id:?}")));
+        let part = format!("with at most 200 of its {all}");
+        assert!(line.is_some_and(|line| line.contains(&part)), "{text}");
+    }
+}
+
+/// Whatever is left out of a message is named, whether the first pass
+/// brings it, the second, or a run before, and none of it hides the rest.
+#[test]
+fn what_a_message_comes_without_is_said_whenever_it_comes() {
+    let mut first = None;
+    for moves in [None, Some((6, "m4".into(), 0))] {
+        let site = Site::new();
+        open(&site);
+        let mut account = Fake {
+            most: 2,
+            moves,
+            ..account()
+        };
+        let last = account.mail.iter_mut().find(|one| one.id == "m4").unwrap();
+        last.keywords = (0..300).map(|n| format!("w{n:03}")).collect();
+        last.keywords.push("Two words".into());
+        last.folders.push("nowhere".into());
+        let fake = RefCell::new(account);
+        for run in 0..2 {
+            assert_eq!(copy(&site, &fake).unwrap().less, 1, "{run}");
+            assert_eq!(fake.borrow().moves, None);
+            let text = report(&site);
+            let lines: Vec<_> = text.lines().filter(|one| one.contains("\"m4\"")).collect();
+            assert_eq!(lines.len(), 3, "{text}");
+            for part in ["\"Two words\"", "\"nowhere\"", "at most 200 of its"] {
+                assert!(lines.iter().any(|line| line.contains(part)), "{text}");
+            }
+            assert_eq!(*first.get_or_insert_with(|| text.clone()), text, "{run}");
+            open(&site);
+        }
+    }
 }
 
 #[test]
@@ -921,21 +970,61 @@ fn a_message_is_copied_whatever_the_ids_of_its_folders_are() {
     assert_eq!(late.count(), 2, "{text}");
 }
 
-/// Until a run also takes over what changes there, its report names it.
+/// What changes there is named, and what is deleted there or was changed
+/// here stays as it is here.
 #[test]
-fn a_message_that_changed_there_is_not_called_the_same() {
+fn messages_here_stay_as_they_are_whatever_happens_to_those_there() {
     let site = Site::new();
     open(&site);
     let fake = RefCell::new(account());
     assert_eq!(copy(&site, &fake).unwrap().less, 0);
-    fake.borrow_mut().mail[0].keywords.push("$flagged".into());
+    for id in emails(&site) {
+        let update = json!({"update": {id.as_str(): {"keywords/$flagged": true}}});
+        let done = set(&site, &site.password, update);
+        assert!(done["notUpdated"].is_null(), "{done:?}");
+    }
+    let held = seen(&site);
+    assert!(held.iter().all(|one| one.2.contains(&"$flagged".into())));
+    fake.borrow_mut().mail[0].keywords.push("late".into());
+    fake.borrow_mut().mail.remove(1);
     open(&site);
-    assert_eq!(copy(&site, &fake).unwrap().less, 1);
+    let count = copy(&site, &fake).unwrap();
+    assert_eq!((count.there, count.less), (3, 1));
+    assert_eq!(seen(&site), held);
     let line = report(&site).lines().last().unwrap().to_owned();
     assert!(
         line.starts_with("message \"m1\" in \"Eingang\" is not in"),
         "{line}"
     );
+}
+
+/// The message comes all the same, and both are named.
+#[test]
+fn a_message_whose_folder_has_no_room_goes_to_the_inbox() {
+    let mut site = Site::new();
+    // The inbox and two more. In order those there are deep, in, spam, work.
+    site.mail.folders = 3;
+    open(&site);
+    let mut account = account();
+    account.folders.push(there("z", "Late", None, None));
+    account.mail.push(Mail {
+        folders: vec!["z".into()],
+        ..mail("m5", 2_000)
+    });
+    let fake = RefCell::new(account);
+    for _ in 0..2 {
+        let count = copy(&site, &fake).unwrap();
+        assert_eq!((count.here, count.failed), (5, 0));
+        let text = report(&site);
+        for line in [
+            "the folder \"Late\" is not here: the account has as many folders",
+            "message \"m5\" is here without a folder of its own: it went to the inbox",
+            "message \"m5\" is here without its place in the folder with the id \"z\"",
+        ] {
+            assert!(text.contains(line), "{text}");
+        }
+        open(&site);
+    }
 }
 
 /// A run that ends early says so in its state alone.
@@ -977,8 +1066,34 @@ fn places(site: &Site) -> Vec<(String, Vec<String>)> {
     all
 }
 
-/// Folders change on both sides between the runs. Each folder there has a
-/// message that is in no other, which shows which one it is here.
+/// Somebody renames or moves one of the folders here, if that can be. It
+/// says how it is then.
+fn change_here(site: &Site, (what, a, b): (usize, usize, usize)) -> Option<Json> {
+    let get = json!({"ids": null});
+    let list = ask(site.service(), &site.password, "Mailbox/get", get);
+    let list = list["list"].as_array().unwrap();
+    let id = list[a % list.len()]["id"].as_str().unwrap().to_owned();
+    let to = list.get(b % (list.len() + 1));
+    let change = match what {
+        0 => json!({"name": format!("Mine {b}")}),
+        _ => json!({"parentId": to.map_or(Json::Null, |one| one["id"].clone())}),
+    };
+    let update = json!({"update": {id.as_str(): change}});
+    let old = as_it_is(site, &id);
+    ask(site.service(), &site.password, "Mailbox/set", update);
+    Some(as_it_is(site, &id)).filter(|new| *new != old)
+}
+
+fn as_it_is(site: &Site, id: &str) -> Json {
+    let properties = ["name", "parentId", "role", "sortOrder", "isSubscribed"];
+    let get = json!({"ids": [id], "properties": properties.to_vec()});
+    let one = ask(site.service(), &site.password, "Mailbox/get", get);
+    one["list"][0].clone()
+}
+
+/// Folders change on both sides between the runs, and others write to the
+/// account while the store is busy. Each folder there has a message that is
+/// in no other, which shows which one it is here.
 #[test]
 fn messages_are_in_their_folders_whatever_happens_to_these() {
     let mut seed = 0x6d61_696c_u64;
@@ -990,8 +1105,8 @@ fn messages_are_in_their_folders_whatever_happens_to_these() {
     };
     let names = ["A", "B", "Sent"];
     let roles = [None, None, Some("inbox"), Some("sent"), Some("junk")];
-    for case in 0..2 {
-        let site = Site::new();
+    for case in 0..RUNS {
+        let site = Arc::new(Site::new());
         let own = folder(&site, names[draw(names.len())]);
         deliver(site.service(), &["alice@example.test"], MESSAGE);
         let mine = emails(&site).remove(0);
@@ -1006,7 +1121,42 @@ fn messages_are_in_their_folders_whatever_happens_to_these() {
         // Those copied, and those of them that changed there since.
         let (mut next, mut known, mut changed) = (0, Vec::<String>::new(), Vec::new());
         let mut steps = Vec::new();
+        // The folders that were changed here, and how they are since.
+        let mut kept = vec![as_it_is(&site, &own)];
+        let mut copied = Vec::<String>::new();
+        let (other, flagged) = (site.clone(), mine.clone());
+        // Of three transactions, one finds a change before it, and of four
+        // one loses its connection.
+        let relay = Relay::with(&site.run, Role::Copy, move |before| {
+            let chance = (before * 7919 + case) % 12;
+            if chance % 3 == 0 {
+                let flag = if before % 2 == 0 {
+                    json!(true)
+                } else {
+                    Json::Null
+                };
+                let update = json!({"update": {flagged.as_str(): {"keywords/$flagged": flag}}});
+                let done = set(&other, &other.password, update);
+                assert!(done["notUpdated"].is_null(), "{done:?}");
+            }
+            match chance {
+                1 | 6 => Some(Cut::Before),
+                4 => Some(Cut::After),
+                _ => None,
+            }
+        });
         for run in 0..3 {
+            for _ in 0..if run > 0 { draw(3) } else { 0 } {
+                let step = (draw(2), draw(60), draw(60));
+                if let Some(new) = change_here(&site, step) {
+                    kept.retain(|one| one["id"] != new["id"]);
+                    // The first one there with its role gets one of here.
+                    let is_copied = copied.iter().any(|id| new["id"] == json!(&**id));
+                    if is_copied || new["role"].is_null() {
+                        kept.push(new);
+                    }
+                }
+            }
             for _ in 0..6 {
                 let mut fake = fake.borrow_mut();
                 let Fake {
@@ -1065,7 +1215,12 @@ fn messages_are_in_their_folders_whatever_happens_to_these() {
             }
             open(&site);
             let what = format!("case {case} run {run}: {steps:?}");
-            let count = copy(&site, &fake).unwrap_or_else(|halt| panic!("{halt:?} {what}"));
+            let count = copy_by(&site, &relay.run(), &fake, usize::MAX);
+            let count = count.unwrap_or_else(|halt| panic!("{halt:?} {what}"));
+            for one in &kept {
+                let now = as_it_is(&site, one["id"].as_str().unwrap());
+                assert_eq!(now, *one, "{what}");
+            }
             let fake = fake.borrow();
             assert_eq!(count.here, fake.mail.len() as u64, "{what}");
             known = fake.mail.iter().map(|one| one.id.clone()).collect();
@@ -1101,6 +1256,7 @@ fn messages_are_in_their_folders_whatever_happens_to_these() {
             }
             homes.sort();
             homes.dedup();
+            copied = homes.clone();
             assert_eq!(homes.len(), fake.folders.len(), "{what}");
             assert!(!homes.contains(&own), "{what}");
             let args = json!({"ids": [mine.as_str()], "properties": ["mailboxIds"]});
@@ -1111,6 +1267,8 @@ fn messages_are_in_their_folders_whatever_happens_to_these() {
         }
     }
 }
+
+const RUNS: usize = 3;
 
 /// What a run of before does, whose process does not know of it.
 #[test]

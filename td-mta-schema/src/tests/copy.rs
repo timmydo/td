@@ -233,6 +233,7 @@ fn a_message_is_copied_with_its_folders_flags_time_and_thread() {
             let args = vec![
                 acct(),
                 u(11 + u64::from(!made)),
+                u(0),
                 a(id(0x60)),
                 flag(made),
                 s(name),
@@ -535,5 +536,43 @@ fn a_copy_that_stands_still_shows_since_when() {
         assert_eq!(at(1), (first + 1_000, moved));
         assert_eq!(at(1), (first + 2_000, moved));
         assert_eq!(at(2), (first + 3_000, first + 3_000));
+    });
+}
+
+/// No reader ever sees the account without its inbox.
+#[test]
+fn a_role_goes_from_one_folder_to_another_in_one_change() {
+    with_world(|m, _, e, _| {
+        ok(m.txn(e, OWNER, &open("there.test", false, false)));
+        let folder = |operation, mailbox, made: bool, name: &str, role: Option<&str>| {
+            let args = vec![
+                acct(),
+                u(11),
+                u(operation),
+                a(id(mailbox)),
+                flag(made),
+                s(name),
+                null(),
+                role.map_or_else(null, s),
+                u(0),
+                flag(true),
+            ];
+            ("copy_mailbox", args)
+        };
+        let calls = [
+            begin(10),
+            folder(0, INBOX, false, "Old", None),
+            folder(1, 0x60, true, "Inbox", Some("inbox")),
+        ];
+        ok(m.txn(e, COPY, &calls));
+        let mut role = |mailbox| {
+            let row = &m.query(e, FRONTEND, "mailbox_list", &[acct(), a(id(mailbox))])[0];
+            row[3].clone()
+        };
+        assert_eq!(role(0x60), V::S("inbox".into()));
+        assert_eq!(role(INBOX), V::N);
+        let changes = m.query(e, OWNER, "x_changes", &[acct(), u(11)]);
+        let change = |action, mailbox| vec![V::U(1), V::U(action), id(mailbox)];
+        assert_eq!(changes, [change(2, INBOX), change(1, 0x60)]);
     });
 }

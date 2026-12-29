@@ -529,7 +529,9 @@ fn the_state_of_a_message_changes_with_its_flags_and_folders() {
         let mut room = Room::new(&budget).unwrap();
         let mut source = Source::open(&fake, SESSION, &mut room).unwrap();
         let (page, _) = source.page(Mark::default(), PAGE, &mut room).unwrap();
-        page[0].state().unwrap()
+        assert_eq!(page[0].folders().count(), folders.len());
+        let folders: Vec<_> = page[0].folders().map(|id| [id.as_bytes()[0]; 16]).collect();
+        message_state(&folders, page[0].keywords()).unwrap()
     };
     let one = state(&["a", "b"], &["c"]);
     assert_eq!(state(&["b", "a"], &["c"]), one);
@@ -537,7 +539,6 @@ fn the_state_of_a_message_changes_with_its_flags_and_folders() {
         (&["a", "b"][..], &["d"][..]),
         (&["a", "b"], &[]),
         (&["a"], &["b", "c"]),
-        (&["ab"], &["c"]),
         (&["a", "b", "c"], &[]),
     ] {
         assert_ne!(state(folders, keywords), one);
@@ -570,27 +571,34 @@ fn folders_come_all_at_once_with_all_that_is_copied() {
     };
     assert_eq!(all[300], inbox);
     assert_eq!(all[7].parent, Some("in"));
-    let state = inbox.state().unwrap();
+}
+
+#[test]
+fn a_folder_that_is_another_way_has_another_state() {
+    let role = Some("inbox");
+    let state = folder_state("Inbox", None, role, 3, true).unwrap();
     for other in [
-        Folder {
-            name: "Inbo",
-            ..inbox
-        },
-        Folder {
-            parent: Some(""),
-            ..inbox
-        },
-        Folder {
-            role: None,
-            ..inbox
-        },
-        Folder { order: 4, ..inbox },
-        Folder {
-            subscribed: false,
-            ..inbox
-        },
+        folder_state("Inbo", None, role, 3, true),
+        folder_state("Inbox", Some(&[0; 16]), role, 3, true),
+        folder_state("Inbox", None, None, 3, true),
+        folder_state("Inbox", None, role, 4, true),
+        folder_state("Inbox", None, role, 3, false),
     ] {
-        assert_ne!(other.state().unwrap(), state);
+        assert_ne!(other.unwrap(), state);
+    }
+}
+
+/// What is asked for reading an answer goes by its values, not by what its
+/// texts are full of.
+#[test]
+fn what_is_in_a_text_takes_no_room_for_values() {
+    for (text, places) in [
+        (r#"{"a":[1,2]}"#, 4),
+        (r#"{",,,[{::":"\",,\\"}"#, 2),
+        (r#"["\\",":"]"#, 2),
+        ("", 0),
+    ] {
+        assert_eq!(marks(text.as_bytes()), places, "{text}");
     }
 }
 

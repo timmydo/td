@@ -632,18 +632,21 @@ the new mail has to be copied back first.
 ### What a copy does
 
 Every source message and folder has a durable receipt, so a repeated copy
-never duplicates it. Each run compares the source with the receipts:
+never duplicates it. The receipt says how the copy left the object here. Each
+run compares the source with the receipts:
 
 - something new at the source is added;
-- a changed folder, keyword or folder membership is applied, if the local
-  object has not changed since it was copied;
-- a message the source confirms as deleted is deleted here under the same
-  condition;
-- an object changed here is left alone and counted in the report;
-- an object that did not come from the source is never touched, so mail that
-  already arrives here is safe.
+- a folder that changed there is changed here, if nobody changed it here
+  since it was copied;
+- a message that changed there stays as it is here, and the report names it;
+- a folder or message that was changed here stays as it is here, whatever it
+  is there. The report names such a folder if it is another way there;
+- a message that was deleted here is not brought back;
+- a folder or message that was deleted there stays here;
+- what did not come from the source is never touched, so mail that already
+  arrives here is safe. Only a folder with a role, such as the inbox, becomes
+  that of the first folder there with this role.
 
-A run refuses a source that lists no messages when an earlier run found some.
 Message bytes, received dates, folders, memberships, keywords, read state,
 drafts and sent mail are kept exactly.
 
@@ -656,19 +659,21 @@ what is missing.
 | There | Here |
 | --- | --- |
 | A flag that JMAP does not allow | the message without it |
-| A folder that is not in the list | the message in its other folders, else in the inbox |
+| A folder that is not in the list, or that the account has no room for | the message in its other folders, else in the inbox |
+| More than 200 flags or more than 200 folders | the message with the first 200 |
 | No time that can be read | that of the message before it |
 | No thread id | a thread of its own |
 | A folder name that is not allowed, or that two folders in one place have | another name: without what is not allowed, or with a number |
 | A role or a place in the order that no folder may have, or a role that two folders have | the folder without the role, or behind the others |
+| A role that a folder made or changed here has | the folder with the role it has here already, or with none |
 | A folder in one that is not there, or in itself | at the top |
 | A name that a folder made here has | the name it has here already, or one with a number, until its own is free |
 | A folder in one that lies in it here, as it was moved here | at the top, until that is no longer so |
 | Another role for the folder that is the inbox here | still the inbox, unless another folder there is it |
 
 Every folder there has one of its own here: the one with its role, else a new
-one. A folder that was made here is never taken for one of there because of
-its name. A message that changed there after it was copied is named too.
+one. If somebody deleted that here, it is made again. A folder that was made
+here is never taken for one of there because of its name.
 A run that does not come to its end leaves the report of the last one that
 did.
 

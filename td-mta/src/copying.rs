@@ -200,17 +200,39 @@ pub struct FolderLess<'a> {
     pub parent: bool,
 }
 
-impl Folder<'_> {
-    /// What tells this state of the folder from another one.
-    pub fn state(&self) -> Result<[u8; 32], Error> {
-        let mut state = State::new(b"folder")?;
-        state.text(Some(self.name))?;
-        state.text(self.parent)?;
-        state.text(self.role)?;
-        state.part(&self.order.to_be_bytes())?;
-        state.part(&[u8::from(self.subscribed)])?;
-        state.done()
+/// What tells how a folder here is from how it was, or is to be.
+pub fn folder_state(
+    name: &str,
+    parent: Option<&[u8; 16]>,
+    role: Option<&str>,
+    order: u32,
+    subscribed: bool,
+) -> Result<[u8; 32], Error> {
+    let mut state = State::new(b"folder")?;
+    state.text(Some(name))?;
+    state.part(&[u8::from(parent.is_some())])?;
+    state.part(parent.map_or(&[], |parent| parent))?;
+    state.text(role)?;
+    state.part(&order.to_be_bytes())?;
+    state.part(&[u8::from(subscribed)])?;
+    state.done()
+}
+
+/// The same for a message in these `folders`, in the order of their ids,
+/// with these `flags`.
+pub fn message_state<'a>(
+    folders: &[[u8; 16]],
+    flags: impl Iterator<Item = &'a str>,
+) -> Result<[u8; 32], Error> {
+    let mut state = State::new(b"message")?;
+    state.part(&(folders.len() as u64).to_be_bytes())?;
+    for folder in folders {
+        state.part(folder)?;
     }
+    for flag in flags {
+        state.text(Some(flag))?;
+    }
+    state.done()
 }
 
 /// A message there, as the list shows it. Whatever of it cannot be used is
@@ -260,10 +282,6 @@ impl<'a> Message<'a> {
     pub fn folders(&self) -> impl Iterator<Item = &'a str> {
         names(self.folders).filter(|id| is_id(id))
     }
-    /// Whether it is in so many folders, those included that have no id.
-    pub fn is_only_in(&self, folders: usize) -> bool {
-        names(self.folders).count() == folders
-    }
     /// Its flags that can be stored, in order.
     pub fn keywords(&self) -> impl Iterator<Item = &'a str> {
         names(self.keywords).filter(|word| is_keyword(word))
@@ -285,18 +303,6 @@ impl<'a> Message<'a> {
         whole
             .chain(flags.map(Less::Flag))
             .chain(folders.map(Less::Folder))
-    }
-    /// What tells this state of the message from another one. Its bytes,
-    /// size and time are always the same.
-    pub fn state(&self) -> Result<[u8; 32], Error> {
-        let mut state = State::new(b"message")?;
-        for list in [self.folders, self.keywords] {
-            state.part(&(names(list).count() as u64).to_be_bytes())?;
-            for one in names(list) {
-                state.text(Some(one))?;
-            }
-        }
-        state.done()
     }
 }
 
@@ -350,9 +356,7 @@ impl<'b> Room<'b> {
     }
 
     fn document(&mut self) -> Result<Document<'_>, Error> {
-        // Each value but the first follows one of these.
-        let marks = |byte: &&u8| matches!(byte, b'[' | b'{' | b',' | b':');
-        let most = self.bytes.iter().filter(marks).count() + 1;
+        let most = marks(&self.bytes) + 1;
         let tokens = Buffer::filled(self.budget, most, Token::EMPTY);
         self.tokens = Some(tokens.map_err(|_| Error::Capacity)?);
         let tokens = self.tokens.as_mut().ok_or(Error::Capacity)?;
@@ -363,6 +367,22 @@ impl<'b> Room<'b> {
         };
         parse(&mut self.bytes, tokens, limits).map_err(|_| Error::Answer("json"))
     }
+}
+
+/// How many places of a JSON text a value can follow. Each value but the
+/// first follows one, and none is in a string.
+fn marks(text: &[u8]) -> usize {
+    let (mut inside, mut escaped) = (false, false);
+    let is_mark = |byte: &&u8| {
+        let plain = !std::mem::take(&mut escaped);
+        match byte {
+            b'"' if plain => inside = !inside,
+            b'\\' if plain && inside => escaped = true,
+            _ => {}
+        }
+        !inside && matches!(byte, b'[' | b'{' | b',' | b':')
+    };
+    text.iter().filter(is_mark).count()
 }
 
 /// Put `part` behind `bytes`, of which there may be at `most` so many.

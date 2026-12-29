@@ -15,6 +15,8 @@ const MOST: usize = 8 << 20;
 #[derive(Clone, Copy)]
 pub(super) enum Why {
     There(copying::Error),
+    /// The other server says too much of it.
+    Listed,
     /// The account here has no folder at all.
     NoFolder,
     /// There is no memory for it.
@@ -28,6 +30,9 @@ impl fmt::Display for Why {
             Self::There(There::Gone) => "its bytes are not there",
             Self::There(There::Answer("length")) => {
                 "it is longer than the 64 MiB that a message may have here"
+            }
+            Self::Listed => {
+                "what the other server says of it is longer than the 1 MiB that is read of it"
             }
             Self::There(There::Answer("nothing")) => "it has no bytes there",
             Self::There(There::Answer("fails")) => "the other server fails at it each time",
@@ -50,7 +55,7 @@ impl fmt::Display for Less<'_> {
             Self::Flags => out.write_str("its flags, which were not understood"),
             Self::Folder(id) => write!(
                 out,
-                "its place in the folder with the id {id:?}, which is not in the list of folders there"
+                "its place in the folder with the id {id:?}: there is none here for that"
             ),
             Self::Folders => out.write_str("a folder of its own: it went to the inbox"),
             Self::Time => out.write_str(
