@@ -185,12 +185,12 @@ fn a_moved_link_is_not_activated_from_the_menu() {
 }
 
 #[test]
-fn a_context_press_cancels_an_unpublished_script_click() {
+fn a_context_press_cancels_only_the_default_of_a_running_click() {
     for toolbar in [false, true] {
         let mut a = app(Table::default().page(
             "https://example.org/",
             "text/html",
-            "<a href=/a>link</a><script>1</script>",
+            "<a href=/a>link</a><p id=t>.</p><script>document.onclick=()=>document.getElementById('t').textContent='handled'</script>",
         ));
         a.script = true;
         typed(&mut a, "example.org/");
@@ -198,7 +198,11 @@ fn a_context_press_cancels_an_unpublished_script_click() {
         a.click_at(link, 5000);
         assert!(a.current.task.is_some());
         context(&mut a, if toolbar { (0, 0) } else { link });
-        assert!(a.current.task.is_none());
+        wait(&mut a, |a| a.current.task.is_none());
+        relaid(&mut a);
+        assert!(a.loading.is_none());
+        assert!(a.current.doc.script.as_ref().unwrap().running());
+        assert!(page_text(&a).contains("handled"));
     }
 }
 

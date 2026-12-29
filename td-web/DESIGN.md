@@ -3400,9 +3400,11 @@ to certify this case. There is no
 image activation or image preview on this path. A link under an
 overlay has no hover preview and its unprevented click blurs focus
 as a click on plain text does.
-A superseding key or press, wheel, paste, context action, cancelled
-gesture, navigation or tab switch cancels an outstanding click.
-Cancellation, termination or refusal to publish leaves the last
+A superseding key or press, wheel turn, paste, context action or
+cancelled gesture drops a click's default action. Its running script
+still publishes, but cannot send a form or open a passkey prompt with
+a later gesture. Navigation or a tab switch can cancel the task.
+Task cancellation, termination or refusal to publish leaves the last
 layout in place and stops that session. The person can stop the
 load, click, keydown, timers, Fetch or import with Escape.
 
@@ -3444,8 +3446,14 @@ character supplies input data. A deletion, cut or deliberate paste
 supplies the resulting value alone. No clipboard object or raw paste
 reaches the page. Leaving a field whose value differs from before
 the first edit commits change. A checkbox
-toggle dispatches input then change. If another local edit overtakes
-a task, the session stops and the window keeps the person's edit.
+toggle dispatches input then change. Up to 32 public edits can wait
+on a running task, with one more place for a final change event.
+The window pays for the queue. At capacity, successive edits to the
+last text field combine into its newest value with a notice. Another
+field's edit is refused with a notice before changing it. An earlier
+publication cannot replace a later waiting edit. Each edit runs in
+order before pending presses and same-document traversal, only if
+its original control is still connected and public.
 Passwords, files, autocomplete purposes other than on or off, text
 areas and all other control types stay local on every transport.
 

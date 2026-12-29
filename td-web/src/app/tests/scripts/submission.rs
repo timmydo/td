@@ -1,6 +1,87 @@
 use super::*;
 
 #[test]
+fn during_task_passkey_does_not_exempt_a_queued_link_from_revalidation() {
+    let (mut app, table) = visit(
+        true,
+        200,
+        &[
+            ("content-type", "text/html"),
+            (
+                "content-security-policy",
+                "base-uri 'none'; form-action 'self'",
+            ),
+        ],
+        r#"<a href="/before" id=a>link</a>
+        <form method=post action="/" data-challenge="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=">
+        <input type=hidden name=passkey><button type=button id=b>Go</button></form>
+        <p id=t>.</p><script>
+        const t=document.getElementById("t"), a=document.getElementById("a");
+        a.onclick=()=>{t.textContent+="clicked"};
+        document.getElementById("b").addEventListener("click", async () => {
+            a.href="/after";
+            try {
+                const challenge = new Uint8Array(32);
+                await navigator.credentials.get({publicKey:{challenge,rpId:location.hostname,
+                      userVerification:"required",timeout:120000}});
+            } catch {t.textContent+="denied"}
+        });</script>"#,
+    );
+    let link = point(&app, 0, 1);
+    app.click_at(on_control(&app, by_id(&app, "b")), 5000);
+    app.click_at(link, 6000);
+    wait(&mut app, |app| app.current.task.is_none());
+    assert!(app.loading.is_none());
+    assert_eq!(table.urls(), [HERE]);
+    assert!(app.passkey.is_none());
+    assert!(
+        page_text(&app).contains(".deniedclicked"),
+        "{}",
+        page_text(&app)
+    );
+}
+
+#[test]
+fn during_task_a_later_press_cannot_authorize_an_earlier_passkey_request() {
+    let (mut app, table) = visit(
+        true,
+        200,
+        &[
+            ("content-type", "text/html"),
+            (
+                "content-security-policy",
+                "base-uri 'none'; form-action 'self'",
+            ),
+        ],
+        r#"<form method=post action="/" data-challenge="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=">
+        <input type=hidden name=passkey><button type=button id=b>Go</button></form>
+        <p id=t>.</p><script>
+        const t=document.getElementById("t");
+        document.getElementById("b").addEventListener("click", async () => {
+            if(t.textContent!=="."){t.textContent+="again";return}
+            t.textContent+="start";
+            try {
+                const challenge = new Uint8Array(32);
+                await navigator.credentials.get({publicKey:{challenge,rpId:location.hostname,
+                      userVerification:"required",timeout:120000}});
+            } catch {t.textContent+="denied"}
+        });</script>"#,
+    );
+    let at = on_control(&app, by_id(&app, "b"));
+    app.click_at(at, 5000);
+    app.click_at(at, 6000);
+    wait(&mut app, |app| app.current.task.is_none());
+    relaid(&mut app);
+    assert!(app.passkey.is_none());
+    assert!(table.posts.lock().unwrap().is_empty());
+    assert!(
+        page_text(&app).contains(".startdeniedagain"),
+        "{}",
+        page_text(&app)
+    );
+}
+
+#[test]
 fn passkey_script_returns_only_the_prompt_answer_to_the_live_form() {
     let script = r#"
 const f = document.querySelector("form"), b = f.querySelector("button");
@@ -32,7 +113,7 @@ b.addEventListener("click", async () => {
         let html = format!(
             r#"<form method=post action="/" id=passkey data-challenge="{challenge}" data-handle="{handle}">
         <input type=hidden name=passkey><button type=button id=b>Go</button></form>
-        <p id=status></p><script>{script}</script>"#
+        <input id=other><p id=status></p><script>{script}</script>"#
         );
         let (mut app, table) = visit(
             true,
@@ -126,6 +207,10 @@ b.addEventListener("click", async () => {
         );
         assert!(answer.matches(b"passkey=modified").is_none());
         app.finish_key_prompt(Some(answer));
+        if handle.is_empty() {
+            app.focus_control(by_id(&app, "other"));
+            app.input(Input::Paste("unrelated"), &mut Board::default());
+        }
         wait(&mut app, |app| app.current.task.is_none());
         settle(&mut app);
         let posts = table.posts.lock().unwrap();

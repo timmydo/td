@@ -421,7 +421,7 @@ impl Forms {
 
     /// A public input task reports its final value including any writes
     /// by handlers. Its snapshot now owns the value for those controls.
-    pub fn published(&mut self, tree: &Tree) {
+    pub fn published(&mut self, tree: &Tree, pending: impl Fn(NodeId) -> bool) {
         if let Some(list) = self.picked.as_mut() {
             // Projection can hide picks or move them into one group.
             // Keep the last pick in tree order.
@@ -446,14 +446,16 @@ impl Forms {
             });
         }
         if let Some(list) = self.changed.as_mut() {
-            keep(list, |&(node, _)| tree.public(node).is_none());
+            keep(list, |&(node, _)| {
+                pending(node) || tree.public(node).is_none()
+            });
         }
         if let Some(list) = self.typed.as_mut() {
             // Retain the edit marker for length validation until a script
             // replaces that value or the form is reset.
             keep(list, |(node, text)| match tree.public(*node) {
                 Some(controls::Public::Text(public)) => {
-                    tree.edited_text(*node) && text.text() == Some(public)
+                    pending(*node) || tree.edited_text(*node) && text.text() == Some(public)
                 }
                 _ => true,
             });
@@ -636,7 +638,7 @@ mod tests {
             .snapshot_with_fragments(&budget, &[(a, first), (b, second)], None, &mut fuel)
             .unwrap();
         let tree = Tree::from_snapshot(doc, &budget).unwrap();
-        forms.published(&tree);
+        forms.published(&tree, |_| false);
         assert_eq!(forms.checked(&tree, x), Some(false));
         assert_eq!(forms.checked(&tree, y), Some(true));
         forms.pick(&budget, &tree, x).unwrap();
@@ -654,7 +656,7 @@ mod tests {
             )
             .unwrap();
         let tree = Tree::from_snapshot(doc, &budget).unwrap();
-        forms.published(&tree);
+        forms.published(&tree, |_| false);
         assert_eq!(forms.checked(&tree, l), None);
         forms.pick(&budget, &tree, l).unwrap();
         assert_eq!(forms.count(), 2);
@@ -668,7 +670,7 @@ mod tests {
             )
             .unwrap();
         let tree = Tree::from_snapshot(doc, &budget).unwrap();
-        forms.published(&tree);
+        forms.published(&tree, |_| false);
         assert_eq!(forms.checked(&tree, l), Some(true));
         assert_eq!(forms.checked(&tree, x), Some(true));
     }

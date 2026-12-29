@@ -48,9 +48,12 @@ pub(super) fn cancel_request(doc: &super::Document) {
     }
 }
 
+mod edits;
 mod forms;
 mod history;
 mod keys;
+pub(super) use edits::edit_queue_full;
+use edits::{Edit, Edits};
 use keys::Keys;
 
 pub(super) fn admit(reply: &Reply, budget: &td_alloc::Budget, mut grant: Grant) -> Option<Grant> {
@@ -106,7 +109,7 @@ impl super::Field {
 }
 
 enum Origin {
-    Click(Option<Hit>),
+    Click(Hit),
     Reset(NodeId),
     // A timer, worker reply or keydown can finish after more input.
     Background(Follow),
@@ -116,7 +119,7 @@ enum Origin {
 struct Follow {
     click: Option<Hit>,
     keys: Keys,
-    commit: Option<NodeId>,
+    edits: Edits,
 }
 
 struct Hit {
@@ -130,6 +133,17 @@ struct Hit {
 }
 
 impl PageTask {
+    // A later gesture cannot authorize a request from a superseded click.
+    fn background(&mut self) -> Option<&mut Follow> {
+        if matches!(self.origin, Origin::Click(_)) {
+            self.origin = Origin::Background(Follow::default());
+        }
+        match &mut self.origin {
+            Origin::Background(next) => Some(next),
+            _ => None,
+        }
+    }
+
     pub(super) fn cancel(self, renderer: &Renderer) {
         self.task.cancel(renderer);
     }
@@ -296,7 +310,7 @@ impl App {
         }
         self.current.task = Some(PageTask {
             task,
-            origin: Origin::Click(Some(click)),
+            origin: Origin::Click(click),
         });
     }
 
@@ -353,24 +367,10 @@ impl App {
         }
     }
 
-    /// Drop the default action now, keeping the renderer for traversal.
-    pub(super) fn suppress_click(&mut self) {
-        match self.current.task.as_mut().map(|task| &mut task.origin) {
-            Some(Origin::Click(click)) => *click = None,
-            _ => self.supersede_click(),
-        }
-    }
-
     pub(super) fn supersede_click(&mut self) {
-        match self.current.task.as_mut().map(|task| &mut task.origin) {
-            Some(Origin::Background(queued)) => {
-                queued.click = None;
-                queued.keys = Keys::default();
-            }
-            Some(Origin::Click(_)) => {
-                self.stop_task();
-            }
-            Some(Origin::Reset(_)) | None => {}
+        if let Some(queued) = self.current.task.as_mut().and_then(PageTask::background) {
+            queued.click = None;
+            queued.keys = Keys::default();
         }
     }
 
@@ -646,19 +646,19 @@ impl App {
                         || !self.same_display(updated)
                 });
         }
-        let submission = submission.filter(|_| history.is_none());
+        let submission = submission.filter(|_| !background && history.is_none());
         let stable = history.is_none();
         // Public writes cannot remove the editor. Keep it during a
         // direct request so a synthetic blur cannot consume the click.
         let keep_editor = controls_only
             && submission.is_some()
             && self.current.field.as_ref().is_some_and(
-                |field| matches!(&origin, Origin::Click(Some(hit)) if field.node == hit.target),
+                |field| matches!(&origin, Origin::Click(hit) if field.node == hit.target),
             );
-        let (mut click, keys, commit) = match origin {
+        let (mut follow, blur) = match origin {
             Origin::Reset(form) => {
                 self.finish_reset(form);
-                (None, None, None)
+                (Follow::default(), None)
             }
             Origin::Click(c) => {
                 // A click that replaces the layout also drops the editor.
@@ -677,10 +677,17 @@ impl App {
                         };
                         (start.as_str() != value).then_some(f.node)
                     });
-                (c.filter(|_| blur.is_none()), None, blur)
+                (
+                    Follow {
+                        click: blur.is_none().then_some(c),
+                        ..Follow::default()
+                    },
+                    blur,
+                )
             }
-            Origin::Background(queued) => (queued.click, Some(queued.keys), queued.commit),
+            Origin::Background(queued) => (queued, None),
         };
+        let mut click = follow.click.take();
         let move_to = history.map(|p| {
             let top = crate::document::script::history::Scroll {
                 anchor: self.anchor(),
@@ -721,13 +728,14 @@ impl App {
                 && !prevented;
             let safe = self.publish(
                 page,
-                if form_click || passkey.is_some() {
+                if form_click || !background && passkey.is_some() {
                     &Action::Plain
                 } else {
                     action
                 },
                 background || keep_editor,
                 follow_link,
+                &follow.edits,
             );
             if images_changed {
                 self.start_pictures();
@@ -755,49 +763,58 @@ impl App {
             }
             self.publish_history(position, top);
         }
-        if self
+        let traversing = self
             .current
             .doc
             .script
             .as_ref()
             .and_then(|s| s.history.as_ref())
-            .is_some_and(|h| h.queued.is_some())
-        {
-            // A browser traversal supersedes queued keys and default clicks.
-            return;
-        }
-        if let Some(request) = passkey {
-            let offer = click
-                .as_ref()
-                .filter(|c| !c.driven && safe && stable && submission.is_none())
-                .filter(|c| self.script_hit(c.x, c.y) == Some(c.target))
-                .and_then(|c| self.offer_key(request, c.target));
-            if offer.is_none() {
-                self.finish_key_prompt(None);
-            }
-            return;
-        }
-        if let Some((form, answer)) = direct {
-            if safe && stable {
-                let _ = self.key_post(form, &answer);
-            }
-            return;
+            .is_some_and(|h| h.queued.is_some());
+        if traversing {
+            click = None;
+            follow.keys = Keys::default();
         }
         if !safe && background {
             if let Some(c) = click.as_mut() {
                 c.action = Action::Plain;
             }
         }
-        if let Some(node) = commit {
-            self.post_background(
-                Event::Change(node),
-                Follow {
-                    click,
-                    keys: keys.unwrap_or_default(),
-                    commit: None,
-                },
-            );
-        } else if let Some(click) = click {
+        if let Some(request) = passkey {
+            let offer = click
+                .as_ref()
+                .filter(|c| !background && !c.driven && safe && stable && submission.is_none())
+                .filter(|c| self.script_hit(c.x, c.y) == Some(c.target))
+                .and_then(|c| self.offer_key(request, c.target));
+            if offer.is_none() {
+                if background {
+                    follow.click = click;
+                }
+                self.post_background(Event::Passkey(None), follow);
+            }
+            return;
+        }
+        if let Some((form, answer)) = direct {
+            // The one-shot response is independent of other editors.
+            if !traversing && safe && stable && self.key_post(form, &answer).is_some() {
+                return;
+            }
+        }
+        if let Some(event) = self
+            .current
+            .doc
+            .page()
+            .and_then(|page| follow.edits.next(&page.tree))
+        {
+            follow.click = click;
+            return self.post_background(event, follow);
+        }
+        if let Some(node) = blur {
+            return self.post_background(Event::Change(node), follow);
+        }
+        if traversing {
+            return;
+        }
+        if let Some(click) = click {
             if background {
                 if self.script_hit(click.x, click.y) == Some(click.target) {
                     self.post_click(click);
@@ -809,8 +826,8 @@ impl App {
             } else if safe && !prevented {
                 self.script_default(click)
             }
-        } else if let Some(keys) = keys {
-            self.finish_key(keys, prevented);
+        } else {
+            self.finish_key(follow.keys, prevented);
         }
     }
 
@@ -820,6 +837,7 @@ impl App {
         action: &Action,
         background: bool,
         follow_link: bool,
+        edits: &Edits,
     ) -> bool {
         self.discard_draft();
         let focused = self.focused().filter(|_| background);
@@ -860,9 +878,16 @@ impl App {
         // The old tree cannot replace this publication. Remember its
         // input until any queued click, edit or key tasks settle.
         self.current.pending_hit_test |= self.current.pending_style.take().is_some();
-        self.current.forms.published(&page.tree);
+        self.current
+            .forms
+            .published(&page.tree, |id| edits.pending(id));
         let mut refreshed = false;
-        if let Some(field) = self.current.field.as_mut() {
+        if let Some(field) = self
+            .current
+            .field
+            .as_mut()
+            .filter(|f| !edits.pending(f.node))
+        {
             if let Some(td_page::controls::Public::Text(value)) = page.tree.public(field.node) {
                 if field.entry.text() != value {
                     super::refill(&mut field.entry, value, false);
@@ -925,13 +950,7 @@ impl App {
         if !self.live_edit() {
             return;
         }
-        if let Some(task) = self.current.task.as_mut() {
-            if let Origin::Background(follow) = &mut task.origin {
-                follow.commit = Some(node);
-            }
-            return;
-        }
-        self.post_background(Event::Change(node), Follow::default());
+        self.send_edit(Edit::Change(node));
     }
 
     pub(super) fn changed_text(&mut self, inserted: Option<char>) {
@@ -940,7 +959,7 @@ impl App {
         else {
             return;
         };
-        let Some(Public::Text(old)) = page.tree.public(field.node) else {
+        let Some(Public::Text(_)) = page.tree.public(field.node) else {
             return;
         };
         let Some(value) = self.current.forms.typed(field.node) else {
@@ -956,13 +975,10 @@ impl App {
             return;
         }
         if field.before_edit.is_none() {
-            let Ok(start) = td_alloc::BudgetString::copy(&page.budget, old) else {
-                self.stop_task();
-                self.stop_script();
-                self.message = Some(Cow::Borrowed("script stopped: no memory for edit"));
-                return;
-            };
-            field.before_edit = Some(start);
+            self.stop_task();
+            self.stop_script();
+            self.message = Some(Cow::Borrowed("script stopped: no memory for edit"));
+            return;
         }
         let node = field.node;
         let Ok(copy) = td_alloc::BudgetString::copy(&page.budget, value) else {
@@ -971,7 +987,7 @@ impl App {
             self.message = Some(Cow::Borrowed("script stopped: no memory for edit"));
             return;
         };
-        self.send_edit(Event::Text(node, copy, inserted));
+        self.send_edit(Edit::Text(node, copy, inserted));
     }
 
     pub(super) fn changed_checkbox(&mut self, node: NodeId, checked: bool) {
@@ -982,17 +998,31 @@ impl App {
             .as_ref()
             .is_some_and(|s| s.running())
         {
-            self.send_edit(Event::Check(node, checked));
+            self.send_edit(Edit::Check(node, checked));
         }
     }
 
-    fn send_edit(&mut self, event: Event) {
-        if self.stop_task() || !self.live_edit() {
+    fn send_edit(&mut self, edit: Edit) {
+        if !self.live_edit() {
             self.stop_script();
-            self.message = Some(Cow::Borrowed("script stopped: overlapping edit"));
             return;
         }
-        self.post_background(event, Follow::default());
+        let Some(task) = self.current.task.as_mut() else {
+            return self.post_background(edit.event(), Follow::default());
+        };
+        let Some(next) = task.background() else {
+            return;
+        };
+        match next.edits.enqueue(edit, &self.window_budget) {
+            Some(false) => {}
+            Some(true) => {
+                self.message = Some(Cow::Borrowed("page busy: successive edits combined"))
+            }
+            None => {
+                self.stop_task();
+                self.message = Some(Cow::Borrowed("script stopped: no memory for edit"));
+            }
+        }
     }
 }
 
@@ -1022,7 +1052,7 @@ impl App {
             self.message = Some(Cow::Borrowed("form not reset: no memory"));
             return;
         };
-        self.send_edit(Event::Reset(form, tree));
+        self.post_background(Event::Reset(form, tree), Follow::default());
     }
 }
 

@@ -141,7 +141,7 @@ impl App {
         };
         let click = match &task.origin {
             Origin::Reset(_) => None,
-            Origin::Click(c) => c.as_ref(),
+            Origin::Click(c) => Some(c),
             Origin::Background(next) => next.click.as_ref(),
         };
         let Some(click) = click else {
@@ -223,7 +223,7 @@ impl App {
             return false;
         };
         if let Some(task) = self.current.task.as_mut() {
-            let Origin::Background(next) = &mut task.origin else {
+            let Some(next) = task.background() else {
                 return false;
             };
             next.click = None;
@@ -247,9 +247,8 @@ impl App {
         self.post_background(
             Event::Key(key.target, key.key),
             Follow {
-                click: None,
                 keys,
-                commit: None,
+                ..Follow::default()
             },
         );
     }

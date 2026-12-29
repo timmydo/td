@@ -576,16 +576,217 @@ fn mutating_click_in_the_current_editor_commits_on_blur() {
 }
 
 #[test]
-fn overlapping_paste_keeps_the_user_value_and_stops_the_session() {
-    use td_page::controls::State;
-    let mut app = page("<input id=q><script>0</script>");
+fn during_task_refocus_uses_the_visible_local_value_for_change() {
+    let mut app = page(
+        r#"<input id=q value=x><input id=r><p id=t>.</p><script>
+        const t=document.getElementById('t');
+        document.addEventListener("change",e=>t.textContent+="!"+e.target.value);
+    </script>"#,
+    );
+    key(&mut app, "Tab");
+    app.input(Input::Paste("y"), &mut Board::default());
+    key(&mut app, "Tab");
+    key(&mut app, "S-Tab");
+    key(&mut app, "C-a");
+    app.input(Input::Paste("x"), &mut Board::default());
+    key(&mut app, "Tab");
+    drain(&mut app);
+    assert!(page_text(&app).contains(".!xy!x"), "{}", page_text(&app));
+}
+
+#[test]
+fn during_task_a_full_edit_queue_does_not_intercept_scrolling() {
+    let mut app =
+        page(r#"<body style="height:4000px"><input id=q><input id=r readonly><script>1</script>"#);
+    key(&mut app, "Tab");
+    for _ in 0..33 {
+        app.input(Input::Paste("x"), &mut Board::default());
+    }
+    key(&mut app, "Tab");
+    key(&mut app, "Down");
+    assert!(app.current.view.y > 0, "{}", app.status_text());
+    key(&mut app, "C-x");
+    assert!(!app.status_text().contains("queue full"));
+    drain(&mut app);
+}
+
+#[test]
+fn during_task_burst_joins_the_tail_and_leaves_room_for_blur() {
+    let mut app = page(
+        r#"<input id=q><input id=r><p id=t>.</p><script>
+        const t=document.getElementById('t');
+        let n=0;
+        document.addEventListener('input',()=>n++);
+        document.addEventListener('change',e=>t.textContent=n+":"+e.target.value);
+    </script>"#,
+    );
+    key(&mut app, "Tab");
+    for _ in 0..36 {
+        app.input(Input::Paste("a"), &mut Board::default());
+    }
+    assert!(app.status_text().contains("combined"));
+    key(&mut app, "Tab");
+    app.input(Input::Paste("b"), &mut Board::default());
+    assert!(app.status_text().contains("queue full"));
+    assert_eq!(app.current.field.as_ref().unwrap().entry.text(), "");
+    drain(&mut app);
+    assert!(
+        page_text(&app).contains(&format!("33:{}", "a".repeat(36))),
+        "{}",
+        page_text(&app)
+    );
+    assert!(app.current.doc.script.as_ref().unwrap().running());
+    app.input(Input::Paste("b"), &mut Board::default());
+    drain(&mut app);
+    assert_eq!(app.current.forms.typed(by_id(&app, "r")), Some("b"));
+}
+
+#[test]
+fn during_task_earlier_changes_are_kept_across_fields_and_a_wheel_turn() {
+    let mut app = page(
+        r#"<input id=a><input id=b><input id=c><p id=t>.</p><script>
+        const t=document.getElementById('t');
+        document.addEventListener('input',e=>t.textContent+='+'+e.target.value);
+        document.addEventListener('change',e=>t.textContent+='!'+e.target.value);
+    </script>"#,
+    );
+    for text in ["x", "y", "z"] {
+        key(&mut app, "Tab");
+        app.input(Input::Paste(text), &mut Board::default());
+    }
+    app.input(
+        Input::Wheel {
+            rows: 1,
+            columns: 0,
+        },
+        &mut Board::default(),
+    );
+    key(&mut app, "a");
+    drain(&mut app);
+    assert!(
+        page_text(&app).contains(".+x!x+y!y+z+za"),
+        "{}",
+        page_text(&app)
+    );
+}
+
+#[test]
+fn during_task_paste_outlives_keydown_without_a_stale_default() {
+    use td_page::controls::{Public, State};
+    let mut app = page(
+        r#"<input id=q><p id=t>.</p><script>
+        const t=document.getElementById('t'), q=document.getElementById('q');
+        q.addEventListener('keydown',e=>{t.textContent+=e.key;q.value="old";});
+        q.addEventListener('input',()=>t.textContent+='='+q.value);
+    </script>"#,
+    );
     key(&mut app, "Tab");
     key(&mut app, "x");
     app.input(Input::Paste("paste"), &mut Board::default());
     drain(&mut app);
     let q = by_id(&app, "q");
     assert_eq!(app.current.forms.typed(q), Some("paste"));
-    assert!(!app.current.doc.script.as_ref().unwrap().running());
+    assert_eq!(laid(&app).tree().public(q), Some(Public::Text("paste")));
+    assert_eq!(app.current.field.as_ref().unwrap().entry.text(), "paste");
+    assert!(page_text(&app).contains(".x=paste"), "{}", page_text(&app));
+    assert!(app.current.doc.script.as_ref().unwrap().running());
+}
+
+#[test]
+fn during_task_an_old_publication_cannot_undo_newer_edits_or_leak_private_ones() {
+    use td_page::controls::{Public, State};
+    let mut app = page(
+        r#"<input id=q><input type=password id=p><p id=t>.</p><script>
+        const t=document.getElementById('t'), q=document.getElementById('q');
+        document.addEventListener("input",e=>{t.textContent+="["+e.target.value+"]";if(q.value==="a")q.value="stale";});
+        document.addEventListener("change",e=>t.textContent+="!"+e.target.value);
+    </script>"#,
+    );
+    key(&mut app, "Tab");
+    for value in ["a", "b", "c"] {
+        app.input(Input::Paste(value), &mut Board::default());
+    }
+    let q = by_id(&app, "q");
+    drained(&app.renderer);
+    app.poll(0);
+    assert_eq!(app.current.field.as_ref().unwrap().entry.text(), "abc");
+    assert_eq!(app.current.forms.typed(q), Some("abc"));
+    key(&mut app, "Tab");
+    app.input(Input::Paste("private"), &mut Board::default());
+    drain(&mut app);
+    assert_eq!(app.current.forms.typed(by_id(&app, "p")), Some("private"));
+    assert_eq!(laid(&app).tree().public(q), Some(Public::Text("abc")));
+    let text = page_text(&app);
+    assert!(
+        text.contains(".[a][ab][abc]!abc") && !text.contains("private"),
+        "{text}"
+    );
+    assert!(app.current.doc.script.as_ref().unwrap().running());
+}
+
+#[test]
+fn during_task_click_superseded_by_wheel_key_or_press_keeps_the_handler() {
+    for action in ["wheel", "key", "press"] {
+        let mut app = page(
+            r#"<body style='height:3000px'><a href=/lost>link</a><p id=t>.</p><script>
+            const t=document.getElementById('t');
+            document.addEventListener("click",e=>{t.textContent+="c";if(t.textContent.length>2)e.preventDefault()});
+            document.addEventListener("keydown",e=>t.textContent+=e.key);
+        </script>"#,
+        );
+        let at = point(&app, 0, 1);
+        app.click_at(at, 5000);
+        assert!(app.current.task.is_some());
+        let expected = match action {
+            "wheel" => {
+                app.input(
+                    Input::Wheel {
+                        rows: 1,
+                        columns: 0,
+                    },
+                    &mut Board::default(),
+                );
+                assert!(app.current.view.y > 0);
+                ".c"
+            }
+            "key" => {
+                key(&mut app, "a");
+                ".ca"
+            }
+            _ => {
+                app.click_at(at, 6000);
+                ".cc"
+            }
+        };
+        drain(&mut app);
+        assert!(app.loading.is_none());
+        assert!(
+            app.current.doc.script.as_ref().unwrap().running(),
+            "{action}"
+        );
+        assert!(
+            page_text(&app).contains(expected),
+            "{action}: {}",
+            page_text(&app)
+        );
+    }
+}
+
+#[test]
+fn during_task_detached_control_drops_the_edit_without_retargeting() {
+    let mut app = page(
+        r#"<input id=q><p id=t>.</p><script>
+        const t=document.getElementById("t"),q=document.getElementById("q");
+        q.addEventListener("keydown",()=>{q.remove();t.textContent="safe";});
+        document.addEventListener("input",()=>t.textContent="wrong");
+    </script>"#,
+    );
+    key(&mut app, "Tab");
+    key(&mut app, "x");
+    app.input(Input::Paste("visible"), &mut Board::default());
+    drain(&mut app);
+    assert!(app.current.doc.script.as_ref().unwrap().running());
+    assert_eq!(page_text(&app).trim(), "safe");
 }
 
 #[test]

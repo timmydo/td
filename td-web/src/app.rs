@@ -5474,7 +5474,13 @@ impl App {
                     checked,
                 },
                 ControlAct::Toggle | ControlAct::Click,
-            ) => forms.check(&page.budget, node, !checked),
+            ) => {
+                if script::edit_queue_full(current.task.as_ref(), Some(page), node) {
+                    self.message = Some(Cow::Borrowed("page edit queue full: try again"));
+                    return true;
+                }
+                forms.check(&page.budget, node, !checked)
+            }
             // A radio is checked, its group's others cleared, in one
             // change; checked, it stays so.
             (Control::Check { radio: true, .. }, ControlAct::Toggle | ControlAct::Click) => {
@@ -5713,6 +5719,16 @@ impl App {
             return;
         };
         let node = field.node;
+        // A refocused editor can be ahead of the published snapshot.
+        if changed
+            && field.before_edit.is_none()
+            && current.doc.script.as_ref().is_some_and(|s| s.running())
+        {
+            if let Some(controls::Public::Text(old)) = page.tree.public(node) {
+                let before = current.forms.typed(node).unwrap_or(old);
+                field.before_edit = td_alloc::BudgetString::copy(&page.budget, before).ok();
+            }
+        }
         let most = if field.area {
             controls::MAX_AREA
         } else {
@@ -5840,6 +5856,17 @@ impl App {
         if action.is_none() && !editing {
             return false;
         }
+        if editing
+            && !field.readonly
+            && script::edit_queue_full(
+                self.current.task.as_ref(),
+                self.current.doc.page(),
+                field.node,
+            )
+        {
+            self.message = Some(Cow::Borrowed("page edit queue full: try again"));
+            return true;
+        }
         // A read-only field moves and selects; a scalar that would take a
         // field past its `maxlength` is refused, a selection counted as
         // what it replaces.
@@ -5881,6 +5908,14 @@ impl App {
             return;
         };
         if field.readonly {
+            return;
+        }
+        if script::edit_queue_full(
+            self.current.task.as_ref(),
+            self.current.doc.page(),
+            field.node,
+        ) {
+            self.message = Some(Cow::Borrowed("page edit queue full: try again"));
             return;
         }
         let area = field.area;
@@ -8223,13 +8258,7 @@ impl Handler for App {
                 return self.flow();
             }
         }
-        // A toolbar gesture acts only on release. A same-document
-        // traversal must preserve the session running the click.
-        let toolbar = matches!(input,Input::Pointer{phase:PointerPhase::Press,x,y,..} if self.navigation_hit(x,y).is_some());
-        if acts && toolbar {
-            self.suppress_click();
-        } else if acts || !page_escape && matches!(input, Input::Key { .. } | Input::CancelPointer)
-        {
+        if acts || !page_escape && matches!(input, Input::Key { .. } | Input::CancelPointer) {
             self.supersede_click();
         }
         let unsent = acts && self.let_unsent();
