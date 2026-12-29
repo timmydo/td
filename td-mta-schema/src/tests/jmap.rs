@@ -9,7 +9,7 @@ use super::exec::*;
 use super::hard::SEED2;
 use super::statements::{
     a, bytes, fixture, null, ok, s, successor, t, u, ACCOUNT, ARCHIVE, DEVICE, DRAFTS, EMPTY,
-    FRONTEND, INBOX, OWNER, SEED, VERSION,
+    EPOCH, FRONTEND, INBOX, OWNER, SEED, VERSION,
 };
 use std::collections::BTreeMap;
 use td_db_server::exec::Upload;
@@ -1648,7 +1648,14 @@ fn with_clock(
 fn begin(acct: u8, old: u64) -> (&'static str, Vec<A>) {
     (
         "publish_begin",
-        vec![a(id(acct)), u(old), u(1), a(id(VERSION)), a(id(DEVICE))],
+        vec![
+            a(id(acct)),
+            u(old),
+            u(1),
+            a(id(VERSION)),
+            a(id(DEVICE)),
+            a(id(EPOCH)),
+        ],
     )
 }
 

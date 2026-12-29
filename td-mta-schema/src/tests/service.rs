@@ -8,8 +8,7 @@ use std::collections::BTreeMap;
 use td_db_server::exec::Upload;
 
 const SEED7: &str = "
-command s7_install(epoch bytes(16)) for owner {
-    insert store_identity (singleton, epoch) values (true, $epoch);
+command s7_install() for owner {
     insert runtime_barrier (singleton, blocked) values (true, false);
     insert application_log_state (singleton, next_id, window_ms, used,
             suppressed, evicted)
@@ -94,7 +93,6 @@ query d7_barrier() for owner {
 ";
 
 const ACME: &str = "acme";
-const EPOCH: u8 = 0xE0;
 
 fn source() -> String {
     format!("{}{SEED}{SEED2}{SEED7}", crate::SCHEMA)
@@ -111,7 +109,7 @@ fn with_world(
         let cat = bootstrap(e, &sch);
         let mut m = Mta::new(&sch, &p, &cat);
         fixture(&mut m, db, e);
-        ok(m.txn(e, OWNER, &[("s7_install", vec![a(id(EPOCH))])]));
+        ok(m.txn(e, OWNER, &[("s7_install", vec![])]));
         f(&mut m, db, e, clock);
     });
 }
@@ -1341,8 +1339,11 @@ fn written(end: &End) -> (u64, u64) {
 fn append_calls(next: u64, events: &[String]) -> Vec<Call> {
     let mut calls: Vec<Call> = vec![("log_sweep", vec![])];
     for (n, event) in events.iter().enumerate() {
-        let id = next + n as u64;
-        calls.push(("log_record", vec![u(id), u(id % 65536), s(event)]));
+        let at = next + n as u64;
+        calls.push((
+            "log_record",
+            vec![u(at), u(at % 65536), s(event), a(id(EPOCH))],
+        ));
     }
     calls
 }
@@ -1626,7 +1627,10 @@ fn log_appends_write_their_rows() {
         // A stored event's id out of turn (the second named as the
         // first): stale at its call, the first undone.
         let mut skewed = append_calls(st.next, &events(2, "h"));
-        skewed[2] = ("log_record", vec![u(st.next), u(st.next % 65536), s("h")]);
+        skewed[2] = (
+            "log_record",
+            vec![u(st.next), u(st.next % 65536), s("h"), a(id(EPOCH))],
+        );
         assert_eq!(m.txn(e, FRONTEND, &skewed), refused(m, 2, "stale"));
         assert_eq!(
             (
@@ -1870,6 +1874,7 @@ fn notice_call(
             s(MID),
             u(caps[0]),
             u(caps[1]),
+            a(id(EPOCH)),
         ],
     )
 }
@@ -1914,6 +1919,11 @@ fn receive_s_notice_writes_its_rows() {
             c
         };
         let cases = vec![
+            (
+                "another store",
+                txn(set(ok_call(), 14, a(id(EPOCH ^ 1)))),
+                refused(m, 0, "epoch"),
+            ),
             (
                 "another selection",
                 txn(set(ok_call(), 2, u(2))),

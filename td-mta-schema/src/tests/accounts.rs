@@ -331,7 +331,7 @@ fn a_new_account_has_an_inbox_and_accepts_changes() {
             )]
         }));
         ok(m.txn(e, OWNER, &[publish_call(0, 0x70, 0xC1)]));
-        let begin = vec![a(id(1)), u(1), u(1), a(v), a(id(0x21))];
+        let begin = vec![a(id(1)), u(1), u(1), a(v), a(id(0x21)), a(id(EPOCH))];
         assert_eq!(
             ok(m.txn(e, FRONTEND, &[("publish_begin", begin)])),
             [vec![V::U(2)]]
@@ -594,7 +594,7 @@ fn a_revoked_device_changes_nothing_from_that_commit_on() {
         let begin = || {
             (
                 "publish_begin",
-                vec![a(id(1)), u(1), u(1), a(v.clone()), a(did(3))],
+                vec![a(id(1)), u(1), u(1), a(v.clone()), a(did(3)), a(id(EPOCH))],
             )
         };
         assert_eq!(ok(m.txn(e, FRONTEND, &[begin()])), [vec![V::U(2)]]);

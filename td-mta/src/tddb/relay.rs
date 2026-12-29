@@ -176,7 +176,7 @@ impl From<Refused> for Halt {
             Refused::Aborted {
                 reason: AbortReason::Constraint(code),
                 ..
-            } if code != abort::POLICY => Self::Aborted(code),
+            } if !matches!(code, abort::POLICY | abort::EPOCH) => Self::Aborted(code),
             refused => refusal(refused).into(),
         }
     }
@@ -348,7 +348,7 @@ impl<'r, 's> Worker<'r, 's> {
                 }
                 (Err(_), _) => return Ok(false),
             };
-            let selection = self.service.selection;
+            let (epoch, selection) = (self.service.epoch, self.service.selection);
             let head = [
                 Value::Bytes(relay.account.as_bytes()),
                 Value::Text(relay.route),
@@ -357,6 +357,7 @@ impl<'r, 's> Worker<'r, 's> {
                 Value::Bytes(&operation),
                 Value::Uint(selection.generation),
                 Value::Bytes(&selection.version),
+                Value::Bytes(epoch.as_bytes()),
             ]
             .map(Arg::Value);
             let calls = Calls::new(self.service.budget, None)?;
@@ -382,7 +383,7 @@ impl<'r, 's> Worker<'r, 's> {
         let relay = self.relay;
         let lease = self.lease.ok_or(Halt::Lost)?;
         let started = Instant::now();
-        let selection = self.service.selection;
+        let (epoch, selection) = (self.service.epoch, self.service.selection);
         let head = [
             Value::Bytes(relay.account.as_bytes()),
             Value::Text(relay.route),
@@ -391,6 +392,7 @@ impl<'r, 's> Worker<'r, 's> {
             Value::Bytes(&lease.operation),
             Value::Uint(selection.generation),
             Value::Bytes(&selection.version),
+            Value::Bytes(epoch.as_bytes()),
         ]
         .map(Arg::Value);
         let calls = Calls::new(self.service.budget, None)?;
@@ -453,12 +455,14 @@ impl<'r, 's> Worker<'r, 's> {
         let Some(lease) = self.lease.take() else {
             return;
         };
+        let epoch = self.service.epoch;
         let head = [
             Value::Bytes(relay.account.as_bytes()),
             Value::Text(relay.route),
             Value::Uint(lease.generation),
             Value::Bytes(relay.boot.as_bytes()),
             Value::Bytes(&lease.operation),
+            Value::Bytes(epoch.as_bytes()),
         ]
         .map(Arg::Value);
         let Ok(calls) = Calls::new(self.service.budget, None) else {
@@ -535,7 +539,7 @@ impl<'r, 's> Worker<'r, 's> {
             if calls.is_empty() {
                 return Ok(plan);
             }
-            let selection = self.service.selection;
+            let (epoch, selection) = (self.service.epoch, self.service.selection);
             let version = Value::Bytes(&selection.version);
             let held = [
                 Value::Uint(lease.generation),
@@ -554,7 +558,9 @@ impl<'r, 's> Worker<'r, 's> {
                 false => ("relay_hold", None, None),
             };
             let values = std::iter::once(account).chain(last).chain(route);
-            let values = values.chain(selected).chain(held).chain(reserved);
+            let store = Value::Bytes(epoch.as_bytes());
+            let values = values.chain(selected).chain(held);
+            let values = values.chain(reserved).chain([store]);
             let mut head = td_alloc::with_capacity_in(budget, 11).map_err(|_| Error::Capacity)?;
             head.extend(values.map(Arg::Value));
             let next = now.last.checked_add(1).ok_or(Error::Capacity)?;

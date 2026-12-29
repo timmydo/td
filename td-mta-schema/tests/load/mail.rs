@@ -124,8 +124,8 @@ fn account_seq(c: &mut Conn<'_>) -> Result<u64, Fail> {
     Ok(r.first().and_then(|r| r.first()).map_or(0, V::u))
 }
 
-fn begin_call(old: u64) -> Vec<A> {
-    vec![acct(), u(old), u(1), by(&VERSION), by(&DEVICE)]
+fn begin_call(sh: &Shared, old: u64) -> Vec<A> {
+    vec![acct(), u(old), u(1), by(&VERSION), by(&DEVICE), epoch(sh)]
 }
 
 /// The store's first rows, as td-mta's install and administration
@@ -202,7 +202,7 @@ pub fn setup(owner: &mut Conn<'_>, front: &mut Conn<'_>, sh: &Shared) -> Result<
         let seq = account_seq(c)?;
         c.end()?;
         let next = seq + 1;
-        let mut txn = Txn::new(Role::Frontend).call("publish_begin", begin_call(seq));
+        let mut txn = Txn::new(Role::Frontend).call("publish_begin", begin_call(sh, seq));
         for (i, (name, _, _)) in MAILBOXES.iter().enumerate().skip(1) {
             txn = txn.call(
                 "mailbox_create",
@@ -273,6 +273,7 @@ fn delivery(sh: &Shared, m: &Message, old: u64, thread: [u8; 16], new_thread: bo
             s(&message_id(sh, m.n)),
             u(1 << 40),
             u(1 << 32),
+            epoch(sh),
         ],
     )
     .call(
@@ -504,7 +505,7 @@ pub fn generate(
                 let next = seq + 1;
                 Ok(Some(
                     Txn::new(Role::Frontend)
-                        .call("publish_begin", begin_call(seq))
+                        .call("publish_begin", begin_call(sh, seq))
                         .call(
                             "memberships_add",
                             vec![acct(), u(next), by(&gen::mailbox(mbox)), ids(chunk)],
@@ -544,7 +545,7 @@ pub fn generate(
                     c.begin()?;
                     let seq = account_seq(c)?;
                     c.end()?;
-                    Ok(Some(flag_txn(seq, keyword, true, &emails, &mailboxes)))
+                    Ok(Some(flag_txn(sh, seq, keyword, true, &emails, &mailboxes)))
                 })?;
             }
         }
@@ -553,6 +554,7 @@ pub fn generate(
 }
 
 fn flag_txn(
+    sh: &Shared,
     seq: u64,
     keyword: &str,
     add: bool,
@@ -561,7 +563,7 @@ fn flag_txn(
 ) -> Txn {
     let next = seq + 1;
     Txn::new(Role::Frontend)
-        .call("publish_begin", begin_call(seq))
+        .call("publish_begin", begin_call(sh, seq))
         .call(
             if add {
                 "keywords_add"
@@ -955,7 +957,7 @@ pub fn flags(c: &mut Conn<'_>, sh: &Shared, r: &mut Rng, stats: &Stats) -> Resul
             .flat_map(|(_, m)| m.iter().copied())
             .collect();
         let mailboxes: Vec<[u8; 16]> = mailboxes.into_iter().collect();
-        Ok(Some(flag_txn(seq, keyword, add, &target, &mailboxes)))
+        Ok(Some(flag_txn(sh, seq, keyword, add, &target, &mailboxes)))
     })?;
     Ok(())
 }
@@ -963,7 +965,7 @@ pub fn flags(c: &mut Conn<'_>, sh: &Shared, r: &mut Rng, stats: &Stats) -> Resul
 /// One email's `$flagged` toggled, its Txn timed alone: commit latency
 /// as td-mta's smallest publication sees it. The email is one of the
 /// Inbox's newest 50, and every mailbox it is in is touched.
-pub fn flag_one(c: &mut Conn<'_>, r: &mut Rng, stats: &Stats) -> Result<(), Fail> {
+pub fn flag_one(c: &mut Conn<'_>, sh: &Shared, r: &mut Rng, stats: &Stats) -> Result<(), Fail> {
     c.begin()?;
     let seq = account_seq(c)?;
     let page = email_query(c, gen::mailbox(0), 0, 50)?;
@@ -980,7 +982,7 @@ pub fn flag_one(c: &mut Conn<'_>, r: &mut Rng, stats: &Stats) -> Result<(), Fail
         .flat_map(|(_, m)| m)
         .collect();
     c.end()?;
-    let txn = flag_txn(seq, "$flagged", !have, &[email], &mailboxes);
+    let txn = flag_txn(sh, seq, "$flagged", !have, &[email], &mailboxes);
     let start = Instant::now();
     let end = c.txn(&txn)?;
     stats.time("one flag", start.elapsed());
@@ -1014,7 +1016,7 @@ pub fn file(c: &mut Conn<'_>, sh: &Shared, r: &mut Rng, stats: &Stats) -> Result
         let next = seq + 1;
         Ok(Some(
             Txn::new(Role::Frontend)
-                .call("publish_begin", begin_call(seq))
+                .call("publish_begin", begin_call(sh, seq))
                 .call(
                     "memberships_remove",
                     vec![acct(), u(next), by(&inbox), ids(&moved)],
@@ -1078,7 +1080,7 @@ pub fn destroy(c: &mut Conn<'_>, sh: &Shared, r: &mut Rng, stats: &Stats) -> Res
         let n = emails.len() as u64;
         Ok(Some(
             Txn::new(Role::Frontend)
-                .call("publish_begin", begin_call(seq))
+                .call("publish_begin", begin_call(sh, seq))
                 .call("email_destroy", vec![acct(), u(next), u(0), ids(&emails)])
                 .call(
                     "mailboxes_touch",
@@ -1176,7 +1178,7 @@ pub fn send(c: &mut Conn<'_>, sh: &Shared, r: &mut Rng, stats: &Stats) -> Result
             len: size,
         };
         let digest = digest_of(&body);
-        let mut txn = Txn::new(Role::Frontend).call("publish_begin", begin_call(seq));
+        let mut txn = Txn::new(Role::Frontend).call("publish_begin", begin_call(sh, seq));
         let body_arg = txn.blob(body);
         Ok(Some(
             txn.call(
@@ -1249,12 +1251,13 @@ fn own_route(c: &mut Conn<'_>, sh: &Shared, mut rotate: bool) -> Result<Option<u
                             by(&op),
                             u(1),
                             by(&VERSION),
+                            epoch(sh),
                         ],
                     )
                 } else if mine && live {
                     Txn::new(Role::Relay).call(
                         "route_release",
-                        vec![acct(), s(ROUTE), u(g), by(&boot), by(&op)],
+                        vec![acct(), s(ROUTE), u(g), by(&boot), by(&op), epoch(sh)],
                     )
                 } else if live {
                     // Another incarnation's lease: wait it out.
@@ -1264,10 +1267,10 @@ fn own_route(c: &mut Conn<'_>, sh: &Shared, mut rotate: bool) -> Result<Option<u
                     if let Ok(mut x) = sh.relay.lock() {
                         x.1 = op;
                     }
-                    claim_txn(g, boot, op)
+                    claim_txn(sh, g, boot, op)
                 }
             }
-            None => claim_txn(0, boot, op),
+            None => claim_txn(sh, 0, boot, op),
         };
         let what = txn.calls[0].0;
         match c.txn(&txn)? {
@@ -1294,7 +1297,7 @@ fn still_own(c: &mut Conn<'_>, sh: &Shared, g: u64) -> Result<bool, Fail> {
     Ok(own_route(c, sh, false)? == Some(g))
 }
 
-fn claim_txn(old: u64, boot: [u8; 16], op: [u8; 16]) -> Txn {
+fn claim_txn(sh: &Shared, old: u64, boot: [u8; 16], op: [u8; 16]) -> Txn {
     Txn::new(Role::Relay).call(
         "route_claim",
         vec![
@@ -1305,11 +1308,13 @@ fn claim_txn(old: u64, boot: [u8; 16], op: [u8; 16]) -> Txn {
             by(&op),
             u(1),
             by(&VERSION),
+            epoch(sh),
         ],
     )
 }
 
 fn relay_begin(
+    sh: &Shared,
     seq: u64,
     g: u64,
     boot: [u8; 16],
@@ -1328,6 +1333,7 @@ fn relay_begin(
         by(&op),
         t(at),
         reserved.map_or(null(), |r| by(&r)),
+        epoch(sh),
     ]
 }
 
@@ -1434,6 +1440,7 @@ pub fn relay(c: &mut Conn<'_>, sh: &Shared, stats: &Stats) -> Result<bool, Fail>
                 A::Arr(vec![V::U(1), V::U(3)]),
                 A::Arr(ords.iter().map(|o| V::U(*o)).collect()),
                 by(&encoded(&ords)),
+                epoch(sh),
             ],
         )))
     })?;
@@ -1476,8 +1483,8 @@ fn advance(
             let seq = account_seq(c)?;
             c.end()?;
             let next = seq + 1;
-            let mut txn =
-                Txn::new(Role::Relay).call("relay_begin", relay_begin(seq, g, boot, op, now, None));
+            let mut txn = Txn::new(Role::Relay)
+                .call("relay_begin", relay_begin(sh, seq, g, boot, op, now, None));
             txn = txn.call(
                 if phase == 3 {
                     "attempt_reserve"
@@ -1570,7 +1577,15 @@ fn recover(
         let reserved = (!possible.is_empty()).then(|| encoded(&possible));
         let mut txn = Txn::new(Role::Relay).call(
             "relay_begin",
-            relay_begin(seq, g, boot, op, now, reserved.as_ref().map(|_| attempt)),
+            relay_begin(
+                sh,
+                seq,
+                g,
+                boot,
+                op,
+                now,
+                reserved.as_ref().map(|_| attempt),
+            ),
         );
         txn = txn.call(
             "attempt_consume",
@@ -1663,7 +1678,7 @@ pub fn retire(c: &mut Conn<'_>, sh: &Shared, stats: &Stats) -> Result<(), Fail> 
         }
         let next = seq + 1;
         let mut txn = Txn::new(Role::Relay)
-            .call("relay_begin", relay_begin(seq, g, boot, op, now, None))
+            .call("relay_begin", relay_begin(sh, seq, g, boot, op, now, None))
             .call("attempts_retire", vec![acct(), u(next), ids(&attempts)]);
         for (i, sub) in subs.iter().enumerate() {
             txn = txn.call(

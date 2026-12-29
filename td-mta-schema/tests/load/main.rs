@@ -388,7 +388,7 @@ fn load_phase(o: &Opts) {
     ));
     drop(owner);
     mailbox_timing(o, &mut front);
-    commit_timing(o, &mut front, &fx.path);
+    commit_timing(o, &sh, &mut front, &fx.path);
     drop(front);
     // The mixed workload.
     let mix = if o.deployment {
@@ -593,12 +593,12 @@ fn mailbox_timing(o: &Opts, c: &mut conn::Conn<'_>) {
 
 /// Commit latency as td-mta sees it, a one-email flag publication on a
 /// quiet writer, and the device's 4 KiB `fdatasync` beside the store.
-fn commit_timing(o: &Opts, c: &mut conn::Conn<'_>, dir: &Path) {
+fn commit_timing(o: &Opts, sh: &Shared, c: &mut conn::Conn<'_>, dir: &Path) {
     let stats = Stats::default();
     let mut r = Rng::new(o.seed);
     let flags = o.samples.max(1);
     for _ in 0..flags {
-        mail::flag_one(c, &mut r, &stats).unwrap();
+        mail::flag_one(c, sh, &mut r, &stats).unwrap();
     }
     say(line(
         "commit: a one-email flag Txn",

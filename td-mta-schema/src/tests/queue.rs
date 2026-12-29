@@ -381,6 +381,7 @@ fn claimed(m: &mut Mta<'_>, e: &mut Eng<'_>, count: u32) {
                 A::Arr(vec![V::U(1), V::U(1)]),
                 A::Arr(ordinals.iter().map(|&o| V::U(o.into())).collect()),
                 a(enc(&ordinals)),
+                a(id(EPOCH)),
             ],
         )],
     ));
@@ -400,6 +401,7 @@ fn begin(old: u64, at: i64) -> (&'static str, Vec<A>) {
             a(id(OPER)),
             t(at),
             null(),
+            a(id(EPOCH)),
         ],
     )
 }
@@ -416,6 +418,7 @@ fn hold(at: i64) -> (&'static str, Vec<A>) {
             a(id(BOOT)),
             a(id(OPER)),
             t(at),
+            a(id(EPOCH)),
         ],
     )
 }
@@ -1039,7 +1042,14 @@ fn the_sequence_keeps_headroom_for_final_claims() {
             // publish_begin.
             let pb = (
                 "publish_begin",
-                vec![acct(), u(start), u(1), a(id(VERSION)), a(id(DEVICE))],
+                vec![
+                    acct(),
+                    u(start),
+                    u(1),
+                    a(id(VERSION)),
+                    a(id(DEVICE)),
+                    a(id(EPOCH)),
+                ],
             );
             let got = m.txn(e, FRONTEND, &[pb]);
             expect(m, got, 0);
@@ -1072,6 +1082,7 @@ fn the_sequence_keeps_headroom_for_final_claims() {
                     null(),
                     u(1 << 40),
                     u(1 << 20),
+                    a(id(EPOCH)),
                 ],
             );
             ok(m.txn(
@@ -1131,6 +1142,7 @@ fn the_sequence_keeps_headroom_for_final_claims() {
                     A::Arr(vec![V::U(1), V::U(1)]),
                     A::Arr(vec![V::U(0)]),
                     a(enc(&[0])),
+                    a(id(EPOCH)),
                 ],
             );
             let got = m.txn(e, RELAY, &[claim]);

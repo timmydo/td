@@ -238,6 +238,7 @@ fn lapse(site: &Site) {
         Value::Uint(generation),
         Value::Bytes(&boot),
         Value::Bytes(&operation),
+        Value::Bytes(&site.epoch),
     ];
     call(&mut db, "route_release", &release).unwrap();
 }

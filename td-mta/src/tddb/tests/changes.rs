@@ -321,6 +321,7 @@ fn store_folder(db: &mut Writer<'_, RoleSocket>, phone: DeviceId, id: [u8; 16], 
         Value::Uint(1),
         Value::Bytes(&VERSION),
         Value::Bytes(phone.as_bytes()),
+        Value::Bytes(&EPOCH),
     ]
     .map(Arg::Value);
     let next = Value::Uint(last + 1);
@@ -878,6 +879,7 @@ fn emails_in_very_many_folders_are_marked_and_deleted() {
         Arg::Value(Value::Uint(1)),
         Arg::Value(Value::Bytes(&VERSION)),
         Arg::Value(Value::Bytes(device.as_bytes())),
+        Arg::Value(Value::Bytes(&site.epoch)),
     ];
     let emails: Vec<_> = ids.iter().map(|id| Value::Bytes(id.as_bytes())).collect();
     let adds: Vec<_> = list

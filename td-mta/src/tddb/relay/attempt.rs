@@ -337,7 +337,7 @@ impl Worker<'_, '_> {
                 extend_from_slice_in(budget, &mut encoded, &ordinal.to_be_bytes())
                     .map_err(|_| Error::Capacity)?;
             }
-            let selection = self.service.selection;
+            let (epoch, selection) = (self.service.epoch, self.service.selection);
             let value = Arg::Value;
             let head = [
                 value(Value::Bytes(relay.account.as_bytes())),
@@ -355,6 +355,7 @@ impl Worker<'_, '_> {
                 Arg::Array(states),
                 Arg::Array(&ordinals),
                 value(Value::Bytes(&encoded)),
+                value(Value::Bytes(epoch.as_bytes())),
             ];
             let mut calls = Calls::new(budget, None)?;
             let health = [Value::Text(relay.route), Value::Uint(revision)];

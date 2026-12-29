@@ -194,7 +194,14 @@ fn blobs(length: u64, ids: A) -> Call {
 fn begin_front(old: u64) -> Call {
     (
         "publish_begin",
-        vec![acct(), u(old), u(1), a(id(VERSION)), a(id(DEVICE))],
+        vec![
+            acct(),
+            u(old),
+            u(1),
+            a(id(VERSION)),
+            a(id(DEVICE)),
+            a(id(EPOCH)),
+        ],
     )
 }
 
@@ -218,6 +225,7 @@ fn begin_reserved(old: u64, at: i64, reserved: Option<u8>) -> Call {
             a(id(OPER)),
             t(at),
             reserved.map_or(null(), |x| a(id(x))),
+            a(id(EPOCH)),
         ],
     )
 }
@@ -234,6 +242,7 @@ fn relay_hold(at: i64) -> Call {
             a(id(BOOT)),
             a(id(OPER)),
             t(at),
+            a(id(EPOCH)),
         ],
     )
 }

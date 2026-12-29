@@ -7,8 +7,8 @@
 
 use super::exec::*;
 use super::statements::{
-    a, fixture, null, ok, s, successor, t, u, ACCOUNT, ARCHIVE, DEVICE, DRAFTS, EMPTY, FRONTEND,
-    INBOX, OWNER, SEED, VERSION,
+    a, fixture, null, ok, s, successor, t, u, ACCOUNT, ARCHIVE, DEVICE, DRAFTS, EMPTY, EPOCH,
+    FRONTEND, INBOX, OWNER, SEED, VERSION,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use td_db_server::exec::Upload;
@@ -245,7 +245,14 @@ fn publication(
     let next = old + 1;
     let mut out = vec![(
         "publish_begin",
-        vec![acct(), u(old), u(1), a(id(VERSION)), a(id(DEVICE))],
+        vec![
+            acct(),
+            u(old),
+            u(1),
+            a(id(VERSION)),
+            a(id(DEVICE)),
+            a(id(EPOCH)),
+        ],
     )];
     for (name, mut args) in calls {
         args.insert(1, u(next));
@@ -308,6 +315,7 @@ fn deliver(
             null(),
             u(1 << 40),
             u(1 << 30),
+            a(id(EPOCH)),
         ],
     );
     with_body(m, db, e, "receive", &[call])

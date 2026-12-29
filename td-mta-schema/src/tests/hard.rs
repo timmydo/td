@@ -6,7 +6,7 @@
 use super::exec::*;
 use super::statements::{
     a, bytes, fixture, null, ok, s, successor, t, u, ACCOUNT, ARCHIVE, DEVICE, DRAFTS, EMPTY,
-    FRONTEND, INBOX, OWNER, RELAY, SEED, VERSION,
+    EPOCH, FRONTEND, INBOX, OWNER, RELAY, SEED, VERSION,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use td_db_server::exec::Upload;
@@ -215,9 +215,6 @@ command s2_change_run(account bytes(16), sequence u64, kind u8, first u32,
         insert changes (account, sequence, operation, kind, action, object)
             values ($account, $sequence, $first + n, $kind, 2, x);
     }
-}
-command s2_install(epoch bytes(16)) for owner {
-    insert store_identity (singleton, epoch) values (true, $epoch);
 }
 command s2_sequence(account bytes(16), sequence u64) for owner {
     update accounts set sequence = $sequence where id = $account;
@@ -1132,6 +1129,7 @@ impl Delivery {
                 self.message_id.map_or(null(), s),
                 u(self.body_cap),
                 u(self.blob_cap),
+                a(id(EPOCH)),
             ],
         )
     }
@@ -2150,6 +2148,7 @@ impl Claim {
                 states(self.st),
                 A::Arr(self.ordinals.iter().map(|&o| V::U(o)).collect()),
                 a(V::By(encoded)),
+                a(id(EPOCH)),
             ],
         )
     }
@@ -2461,7 +2460,14 @@ fn a_claim_s_guards_refuse_and_apply_nothing() {
 fn begin(old: u64) -> (&'static str, Vec<A>) {
     (
         "publish_begin",
-        vec![a(id(ACCOUNT)), u(old), u(1), a(id(VERSION)), a(id(DEVICE))],
+        vec![
+            a(id(ACCOUNT)),
+            u(old),
+            u(1),
+            a(id(VERSION)),
+            a(id(DEVICE)),
+            a(id(EPOCH)),
+        ],
     )
 }
 
@@ -3686,7 +3692,6 @@ fn a_cut_history_keeps_what_lies_past_its_floor() {
         // 569 rows of changes 11 to 15, then more than one cut deletes.
         change_world(m, e);
         ok(m.txn(e, OWNER, &[("s2_sequence", vec![a(id(ACCOUNT)), u(21)])]));
-        ok(m.txn(e, OWNER, &[("s2_install", vec![a(id(1))])]));
         for (round, seq) in (16..22u64).enumerate() {
             let objects: Vec<V> = (0..150).map(|n| nid(n, 0xF0 + round as u8)).collect();
             ok(m.txn(
@@ -3711,7 +3716,7 @@ fn a_cut_history_keeps_what_lies_past_its_floor() {
             m.query(e, OWNER, "history_excess", &[u(most)])
         };
         let cut_in = |epoch, floor| ("history_cut", vec![a(id(ACCOUNT)), u(floor), a(id(epoch))]);
-        let cut = |floor: u64| cut_in(1, floor);
+        let cut = |floor: u64| cut_in(EPOCH, floor);
         assert!(excess(m, e, last).is_empty());
         assert_eq!(
             excess(m, e, last - 1),

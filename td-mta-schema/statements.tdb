@@ -16,9 +16,10 @@
 -- such Txn with publish_begin and pass its `old` plus one, never a read
 -- sequence, as `next`.
 --
--- A write that rests on something read before, and that no such guard
--- holds, names the epoch of the store it was read from: a restored store
--- has another one and refuses it.
+-- The first call of a Txn that rests on something read before names the
+-- epoch of the store it was read from: a restored store has another one
+-- and refuses it. An account's sequence and a route's generation do not
+-- tell the two apart, since a restore keeps them.
 --
 -- The operation of a change is known only to the request that makes it,
 -- which settles a lost answer by the engine's receipt (Resolve). So no
@@ -156,8 +157,11 @@ query mailbox_rows(account bytes(16), ids [bytes(16); 256]) for frontend, owner 
 -- Txn's calls write as `next`. Not receive's: that role holds no device,
 -- so its deliveries carry their own guards.
 command publish_begin(account bytes(16), old u64,
-                      generation u64, version bytes(16), device bytes(16))
+                      generation u64, version bytes(16), device bytes(16),
+                      epoch bytes(16))
         for frontend, owner {
+    require one store_identity where singleton = true and epoch = $epoch
+        else epoch;
     require one config_selection
         where singleton = true and generation = $generation
             and version_id = $version
@@ -413,8 +417,11 @@ query route_owner(account bytes(16), route text(64)) for relay, owner {
 -- owner and expiry checks.
 command route_claim(account bytes(16), route text(64), old u64,
                     boot bytes(16), operation bytes(16), generation u64,
-                    version bytes(16))
+                    version bytes(16),
+                    epoch bytes(16))
         for relay, owner {
+    require one store_identity where singleton = true and epoch = $epoch
+        else epoch;
     require one config_selection
         where singleton = true and generation = $generation
             and version_id = $version
@@ -449,8 +456,11 @@ command route_claim(account bytes(16), route text(64), old u64,
 -- clock.
 command route_renew(account bytes(16), route text(64), generation u64,
                     boot bytes(16), operation bytes(16), selection u64,
-                    version bytes(16))
+                    version bytes(16),
+                    epoch bytes(16))
         for relay, owner {
+    require one store_identity where singleton = true and epoch = $epoch
+        else epoch;
     require one config_selection
         where singleton = true and generation = $selection
             and version_id = $version
@@ -477,8 +487,11 @@ command route_renew(account bytes(16), route text(64), generation u64,
 -- so an owner can always let go of what is still its own; the row and
 -- its generation stay.
 command route_release(account bytes(16), route text(64), generation u64,
-                      boot bytes(16), operation bytes(16))
+                      boot bytes(16), operation bytes(16),
+                      epoch bytes(16))
         for relay, owner {
+    require one store_identity where singleton = true and epoch = $epoch
+        else epoch;
     require one accounts where id = $account else integrity;
     require one route_owners where account = $account and route_name = $route
         else stale;
@@ -891,8 +904,11 @@ command receive_deliver(account bytes(16), old u64, generation u64,
                         junk_name text(1024)?, blob bytes(16), body blob,
                         bytes u64, digest bytes(32), received time,
                         recipients [text(254); 1000],
-                        message_id text(1004)?, body_cap u64, blob_cap u64)
+                        message_id text(1004)?, body_cap u64, blob_cap u64,
+                        epoch bytes(16))
         for receive, owner {
+    require one store_identity where singleton = true and epoch = $epoch
+        else epoch;
     require one config_selection
         where singleton = true and generation = $generation
             and version_id = $version
@@ -1143,8 +1159,11 @@ command attempt_claim(account bytes(16), old u64, selection u64,
                       submission bytes(16),
                       attempt bytes(16), digest bytes(32), at time,
                       states [u8; 2], ordinals [u32; 100],
-                      encoded bytes(..400))
+                      encoded bytes(..400),
+                      epoch bytes(16))
         for relay, owner {
+    require one store_identity where singleton = true and epoch = $epoch
+        else epoch;
     require one config_selection
         where singleton = true and generation = $selection
             and version_id = $version
@@ -2116,8 +2135,11 @@ command draft_create(account bytes(16), next u64, email bytes(16),
 -- commit's clock.
 command relay_hold(account bytes(16), route text(64), selection u64,
                    version bytes(16), generation u64, boot bytes(16),
-                   operation bytes(16), at time)
+                   operation bytes(16), at time,
+                   epoch bytes(16))
         for relay, owner {
+    require one store_identity where singleton = true and epoch = $epoch
+        else epoch;
     require one config_selection
         where singleton = true and generation = $selection
             and version_id = $version
@@ -2154,8 +2176,11 @@ command relay_hold(account bytes(16), route text(64), selection u64,
 command relay_begin(account bytes(16), old u64, route text(64),
                     selection u64, version bytes(16), generation u64,
                     boot bytes(16), operation bytes(16), at time,
-                    reserved bytes(16)?)
+                    reserved bytes(16)?,
+                    epoch bytes(16))
         for relay, owner {
+    require one store_identity where singleton = true and epoch = $epoch
+        else epoch;
     require one config_selection
         where singleton = true and generation = $selection
             and version_id = $version
@@ -3388,7 +3413,8 @@ command notice_publish(account bytes(16), next u64, submission bytes(16),
 -- ---- ACME, service materials, the log and maintenance -------------------
 --
 -- ACME's writes guard on the store's epoch and the row's revision, the
--- log's on its next_id, the owner's on the epoch and the selection.
+-- log's on the epoch and its next_id, the owner's on the epoch and the
+-- selection.
 
 -- ---- ACME: the acme role's, and the owner's -----------------------------
 
@@ -3688,8 +3714,10 @@ command log_sweep()
 -- service_seen, so none writes under another's name. All services share
 -- the slots: one that adds more than the others drives out their oldest
 -- events.
-command log_record(id u64, slot u16, event text(1024))
+command log_record(id u64, slot u16, event text(1024), epoch bytes(16))
         for frontend, receive, relay, acme, owner {
+    require one store_identity where singleton = true and epoch = $epoch
+        else epoch;
     let st = select case when now() > window_ms then now() else window_ms end
             as at,
             case when now() >= window_ms + 60000 then now()
@@ -3803,8 +3831,11 @@ command receive_notice(account bytes(16), old u64, generation u64,
                        version bytes(16), email bytes(16), thread bytes(16),
                        mailbox bytes(16), blob bytes(16), body blob,
                        bytes u64, digest bytes(32), message_id text(1004),
-                       body_cap u64, blob_cap u64)
+                       body_cap u64, blob_cap u64,
+                       epoch bytes(16))
         for receive, owner {
+    require one store_identity where singleton = true and epoch = $epoch
+        else epoch;
     require one config_selection
         where singleton = true and generation = $generation
             and version_id = $version

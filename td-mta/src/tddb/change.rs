@@ -238,6 +238,7 @@ impl Changes<'_> {
             Value::Uint(selection.generation),
             Value::Bytes(&selection.version),
             Value::Bytes(self.device.as_bytes()),
+            Value::Bytes(self.service.epoch.as_bytes()),
         ]
         .map(Arg::Value);
         let head = ("publish_begin", begin.as_slice());

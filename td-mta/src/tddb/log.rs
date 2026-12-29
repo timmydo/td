@@ -57,7 +57,12 @@ impl Store<'_> {
             let next = next.ok_or(Error::Corrupt)?;
             let mut rows = Vec::new();
             for (id, text) in (next..).zip(&texts) {
-                let row = [Value::Uint(id), Value::Uint(id % SLOTS), Value::Text(text)];
+                let row = [
+                    Value::Uint(id),
+                    Value::Uint(id % SLOTS),
+                    Value::Text(text),
+                    Value::Bytes(epoch.as_bytes()),
+                ];
                 push_in(self.budget, &mut rows, row.map(Arg::Value))
                     .map_err(|_| Error::Capacity)?;
             }

@@ -13,8 +13,10 @@ pub(super) const SEED: &str = "
 command seed_account(id bytes(16), sequence u64) for owner {
     insert accounts (id, sequence, floor) values ($id, $sequence, 0);
 }
-command seed_selection(generation u64, version bytes(16), content blob)
+command seed_selection(generation u64, version bytes(16), content blob,
+                       epoch bytes(16))
         for owner {
+    insert store_identity (singleton, epoch) values (true, $epoch);
     insert config_versions (id, length, checksum, content)
         values ($version, 1, x'0000000000000000000000000000000000000000000000000000000000000000',
             $content);
@@ -367,6 +369,7 @@ pub(super) fn ok(end: End) -> Vec<Vec<V>> {
 }
 
 pub(super) const ACCOUNT: u8 = 1;
+pub(super) const EPOCH: u8 = 0xE0;
 pub(super) const VERSION: u8 = 0x70;
 pub(super) const DEVICE: u8 = 30;
 const REVOKED: u8 = 31;
@@ -440,7 +443,10 @@ pub(super) fn fixture(m: &mut Mta<'_>, db: &SDb<'_>, e: &mut Eng<'_>) {
         e,
         OWNER,
         [0; 16],
-        &[("seed_selection", vec![u(1), a(id(VERSION)), a(blob)])],
+        &[(
+            "seed_selection",
+            vec![u(1), a(id(VERSION)), a(blob), a(id(EPOCH))],
+        )],
         &up,
     ));
     ok(m.txn(
@@ -884,7 +890,14 @@ fn plan_flags(m: &mut Mta<'_>, e: &Eng<'_>, device: u8, updates: &[Update]) -> P
     if advance {
         calls.push((
             "publish_begin",
-            vec![acct(), u(old), u(generation), a(version), a(id(device))],
+            vec![
+                acct(),
+                u(old),
+                u(generation),
+                a(version),
+                a(id(device)),
+                a(id(EPOCH)),
+            ],
         ));
         calls.push(("emails_touch", vec![acct(), u(next), ids(&changed)]));
         // The membership calls, then the keyword calls, as the fit
@@ -1140,6 +1153,7 @@ fn the_largest_flag_batch_is_one_txn() {
                     u(sel[0][0].u()),
                     a(sel[0][1].clone()),
                     a(id(DEVICE)),
+                    a(id(EPOCH)),
                 ],
             ),
             (
@@ -1767,6 +1781,7 @@ fn claim(route: &str, old: u64, c: Claimant) -> Vec<(&'static str, Vec<A>)> {
             a(id(c.op)),
             u(1),
             a(id(VERSION)),
+            a(id(EPOCH)),
         ],
     )]
 }
@@ -1782,6 +1797,7 @@ fn renew(generation: u64, c: Claimant) -> Vec<(&'static str, Vec<A>)> {
             a(id(c.op)),
             u(1),
             a(id(VERSION)),
+            a(id(EPOCH)),
         ],
     )]
 }
@@ -1795,6 +1811,7 @@ fn release(generation: u64, c: Claimant) -> Vec<(&'static str, Vec<A>)> {
             u(generation),
             a(id(c.boot)),
             a(id(c.op)),
+            a(id(EPOCH)),
         ],
     )]
 }
@@ -2176,7 +2193,14 @@ fn submit(
     let next = old + 1;
     let mut calls = vec![(
         "publish_begin",
-        vec![a(id(ACCOUNT)), u(old), u(1), a(id(VERSION)), a(id(DEVICE))],
+        vec![
+            a(id(ACCOUNT)),
+            u(old),
+            u(1),
+            a(id(VERSION)),
+            a(id(DEVICE)),
+            a(id(EPOCH)),
+        ],
     )];
     for (i, chunk) in recipients.chunks(256).enumerate() {
         calls.push(recipients_call(next, submission, i as u64 * 256, chunk));
@@ -2357,7 +2381,14 @@ fn recipients_are_their_publication_s_and_counted() {
         let late = [
             (
                 "publish_begin",
-                vec![acct(), u(11), u(1), a(id(VERSION)), a(id(DEVICE))],
+                vec![
+                    acct(),
+                    u(11),
+                    u(1),
+                    a(id(VERSION)),
+                    a(id(DEVICE)),
+                    a(id(EPOCH)),
+                ],
             ),
             recipients_call(12, SUBMISSION, 300, &["late@x.org"]),
         ];
@@ -2862,26 +2893,11 @@ const STATEMENTS: &[(&str, &str)] = &[
 
 /// The commands that change the store without naming its epoch, by the
 /// reason. Those with a `next` need no place here: they follow one that made
-/// it in the same transaction.
+/// it in the same transaction. What a recovery leaves as it was, such as an
+/// account's sequence or a route's generation, is no reason.
 const WITHOUT_EPOCH: &[(&str, &[&str])] = &[
     (
-        // Only a store without an account is replaced by a restored one, so
-        // nothing read of an account before is about one there.
-        "hold the account's sequence or its route's lease as they were read",
-        &[
-            "publish_begin",
-            "receive_deliver",
-            "receive_notice",
-            "route_claim",
-            "route_renew",
-            "route_release",
-            "attempt_claim",
-            "relay_hold",
-            "relay_begin",
-        ],
-    ),
-    (
-        "follow one of those, or one that names the epoch, in one transaction",
+        "follow one that names the epoch in the same transaction",
         &[
             "receive_authentication",
             "receive_signature",
@@ -2906,11 +2922,6 @@ const WITHOUT_EPOCH: &[(&str, &[&str])] = &[
             "log_sweep",
             "service_seen",
         ],
-    ),
-    (
-        // The number is held, and the event is true in any store.
-        "say what happened to a service",
-        &["log_record"],
     ),
 ];
 

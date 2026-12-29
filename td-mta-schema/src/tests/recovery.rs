@@ -7,7 +7,7 @@ use td_db_server::exec::Upload;
 
 const SEED8: &str = "
 command s8_install(epoch bytes(16), blocked bool) for owner {
-    insert store_identity (singleton, epoch) values (true, $epoch);
+    update store_identity set epoch = $epoch where singleton = true;
     insert runtime_barrier (singleton, blocked) values (true, $blocked);
     insert queue_expiry_progress (singleton, published_at)
         values (true, 77);
@@ -562,6 +562,28 @@ fn the_release_clears_what_relays_held() {
         assert_eq!(report, (6, 2));
         assert_eq!(release_port(m, e, OLD_EPOCH, NEW_EPOCH), Ok(report));
         assert_eq!(world(m, e), want);
+    });
+}
+
+/// A release keeps an account's sequence and a route's generation, so only
+/// the epoch tells that what was read of them is of another store.
+#[test]
+fn what_was_read_before_a_release_is_not_written_after() {
+    with_world(32, |m, db, e, _| {
+        seed_queues(m, e, db);
+        let route = [a(id(ACCOUNT)), s("smtp")];
+        let old = m.query(e, OWNER, "route_owner", &route);
+        let old = old.first().map_or(0, |row| row[0].u());
+        release_port(m, e, OLD_EPOCH, NEW_EPOCH).unwrap();
+        let claim = |epoch| {
+            let own = [u(old), a(id(0xB1)), a(id(0xB2)), u(1), a(id(VERSION))];
+            let args = route.iter().cloned().chain(own).chain([a(id(epoch))]);
+            ("route_claim", args.collect())
+        };
+        let before = world(m, e);
+        assert_eq!(m.txn(e, RELAY, &[claim(OLD_EPOCH)]), refused(m, 0, "epoch"));
+        assert_eq!(world(m, e), before);
+        ok(m.txn(e, RELAY, &[claim(NEW_EPOCH)]));
     });
 }
 

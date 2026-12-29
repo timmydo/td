@@ -551,6 +551,7 @@ impl Delivery<'_> {
         let count = self.targets.len();
         let service = &self.backend.service;
         let (email, blob) = (Bytes(&self.email), Bytes(self.blob.as_bytes()));
+        let epoch = Bytes(service.epoch.as_bytes());
         let own = Some(self.content.message_id.as_str()).filter(|own| !own.is_empty());
 
         let mut accounts = td_alloc::with_capacity_in(self.admission, count)?;
@@ -579,6 +580,7 @@ impl Delivery<'_> {
                         Text(&notice.message_id),
                         Uint(over.0),
                         Uint(over.1),
+                        epoch,
                     ]
                     .map(Arg::Value),
                 );
@@ -606,6 +608,7 @@ impl Delivery<'_> {
                 Arg::Value(text(own)),
                 Arg::Value(Uint(service.quotas.body_bytes)),
                 Arg::Value(Uint(service.quotas.blob_count)),
+                Arg::Value(epoch),
             ]);
         }
 
