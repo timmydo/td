@@ -86,6 +86,12 @@ pub struct EmailListView {
     active_search: Option<String>,
     search_id: Option<u64>,
     search_skipped: u32,
+    /// Where the search goes on, unless it has looked at everything.
+    search_next: Option<String>,
+    /// It goes on by itself until the list holds this many of its results.
+    search_wanted: u32,
+    /// It was asked to, and has not answered.
+    searching_on: bool,
     status_message: Option<String>,
     pending_write_ops: HashMap<u64, PendingWriteOp>,
     thread_counts: HashMap<String, (usize, usize)>,
@@ -140,6 +146,9 @@ impl EmailListView {
             active_search: None,
             search_id: None,
             search_skipped: 0,
+            search_next: None,
+            search_wanted: 0,
+            searching_on: false,
             status_message: None,
             pending_write_ops: HashMap::new(),
             thread_counts: HashMap::new(),
@@ -154,6 +163,8 @@ impl EmailListView {
     pub fn apply_cached_state(&mut self, state: &CachedEmailListState) {
         self.emails = state.emails.clone();
         self.search_skipped = 0;
+        self.search_next = None;
+        self.searching_on = false;
         self.total = state.total;
         self.next_query_position = state.next_query_position;
         self.last_loaded_count = state.last_loaded_count;
@@ -183,9 +194,12 @@ impl EmailListView {
         if origin != crate::backend::CHANGED_EMAILS {
             self.next_query_position = 0;
             self.last_loaded_count = 0;
+            self.search_next = None;
+            self.search_wanted = page_size;
         }
         self.loading = true;
         self.loading_more = false;
+        self.searching_on = false;
         let _ = self.cmd_tx.send(BackendCommand::QueryEmails {
             origin: origin.to_string(),
             mailbox_id: self.mailbox_id.clone(),
@@ -193,13 +207,20 @@ impl EmailListView {
             position: 0,
             search_id: self.search_id,
             search_query: self.active_search.clone(),
+            search_from: None,
             received_after: None,
             received_before: None,
         });
     }
 
     fn can_load_more(&self) -> bool {
-        if self.loading || self.emails.is_empty() {
+        if self.loading || self.searching_on {
+            return false;
+        }
+        if self.search_next.is_some() {
+            return true;
+        }
+        if self.emails.is_empty() {
             return false;
         }
 
@@ -215,26 +236,38 @@ impl EmailListView {
             return false;
         }
 
-        self.loading = true;
-        self.loading_more = true;
-        match self.cmd_tx.send(BackendCommand::QueryEmails {
-            origin: "email_list.load_more".to_string(),
+        self.search_wanted = self.next_query_position.saturating_add(self.page_size);
+        let sent = self.ask_for_more("email_list.load_more", self.page_size);
+        self.loading = sent;
+        self.loading_more = sent;
+        sent
+    }
+
+    /// Ask for the rest of what is wanted of a search that has not looked at
+    /// everything. What it found so far can be used meanwhile.
+    fn search_on(&mut self) {
+        let wanted = self.search_wanted.saturating_sub(self.next_query_position);
+        if self.search_next.is_some() && wanted > 0 {
+            self.searching_on = self.ask_for_more("email_list.search_on", wanted);
+        }
+    }
+
+    fn ask_for_more(&mut self, origin: &str, page_size: u32) -> bool {
+        let sent = self.cmd_tx.send(BackendCommand::QueryEmails {
+            origin: origin.to_string(),
             mailbox_id: self.mailbox_id.clone(),
-            page_size: self.page_size,
+            page_size,
             position: self.next_query_position,
             search_id: self.search_id,
             search_query: self.active_search.clone(),
+            search_from: self.search_next.as_deref().map(copy),
             received_after: None,
             received_before: None,
-        }) {
-            Ok(()) => true,
-            Err(e) => {
-                self.loading = false;
-                self.loading_more = false;
-                self.status_message = Some(format!("Load more failed: {}", e));
-                false
-            }
+        });
+        if let Err(e) = &sent {
+            self.status_message = Some(format!("Load more failed: {}", e));
         }
+        sent.is_ok()
     }
 
     fn is_unread(email: &Email) -> bool {
@@ -305,6 +338,12 @@ impl EmailListView {
                     "{} [search: {}] ({} results)",
                     self.mailbox_name, query, total
                 ),
+                None if self.searching_on => made(format_args!(
+                    "{} [search: {}] (searching, {} found so far)",
+                    self.mailbox_name,
+                    query,
+                    self.emails.len()
+                )),
                 None => format!("{} [search: {}]", self.mailbox_name, query),
             }
         } else {
@@ -352,7 +391,11 @@ impl EmailListView {
         }
         if self.emails.is_empty() {
             return Body::message(
-                if self.search_skipped != 0 {
+                if self.searching_on {
+                    "Searching... nothing found so far."
+                } else if self.search_next.is_some() {
+                    "Nothing found so far. Press l to search on."
+                } else if self.search_skipped != 0 {
                     "No matches found among searchable messages."
                 } else {
                     "No messages."
@@ -1198,9 +1241,13 @@ impl View for EmailListView {
                 loaded,
                 thread_counts,
                 search_skipped,
+                search_next,
                 search_id,
                 ..
             } if *mailbox_id == self.mailbox_id && *search_id == self.search_id => {
+                // Its messages come behind those that are here.
+                let on = self.searching_on || (self.loading_more && self.search_next.is_some());
+                self.searching_on = false;
                 self.loading = false;
                 self.loading_more = false;
                 if *pushed {
@@ -1221,11 +1268,14 @@ impl View for EmailListView {
                 self.next_query_position = position.saturating_add(*loaded);
                 match emails {
                     Ok(emails) => {
-                        self.search_skipped = if *position == 0 {
+                        self.search_skipped = if on {
+                            self.search_skipped.saturating_add(*search_skipped)
+                        } else if *position == 0 {
                             *search_skipped
                         } else {
                             self.search_skipped.max(*search_skipped)
                         };
+                        self.search_next = search_next.as_deref().map(copy);
                         self.last_refreshed = Some(SystemTime::now());
                         if *position == 0 {
                             // A list response can precede mutations queued from its preview.
@@ -1300,6 +1350,12 @@ impl View for EmailListView {
                         if self.cursor >= self.emails.len() && !self.emails.is_empty() {
                             self.cursor = self.emails.len() - 1;
                         }
+                        if !*pushed {
+                            self.search_on();
+                        }
+                    }
+                    Err(e) if on => {
+                        self.status_message = Some(made(format_args!("Search stopped: {}", e)));
                     }
                     Err(e) => {
                         if *position == 0 {
@@ -1455,6 +1511,7 @@ impl View for EmailListView {
 
     fn refresh_changed_emails(&mut self) -> bool {
         if !self.changed
+            || self.searching_on
             || self.loading
             || self.search_mode
             || self.move_source.is_some()
@@ -1475,6 +1532,16 @@ impl View for EmailListView {
         self.request_prefix(crate::backend::CHANGED_EMAILS, size.min(cap));
         true
     }
+}
+
+/// The text of `args`, or none without the memory for it.
+fn made(args: std::fmt::Arguments<'_>) -> String {
+    td_alloc::format_in(&td_alloc::Alloc::UNLIMITED, args).unwrap_or_default()
+}
+
+/// Of a place in a search. Without the memory for it none that a server takes.
+fn copy(place: &str) -> String {
+    made(format_args!("{place}"))
 }
 
 #[cfg(test)]
@@ -1617,6 +1684,7 @@ mod tests {
             position: 0,
             loaded: 3,
             search_skipped: 0,
+            search_next: None,
             filtered: false,
             search_id: None,
             thread_counts: HashMap::new(),
@@ -1652,6 +1720,7 @@ mod tests {
                 position: 0,
                 loaded: 1,
                 search_skipped: 0,
+                search_next: None,
                 filtered: false,
                 search_id: None,
                 thread_counts: HashMap::new(),
@@ -1887,6 +1956,7 @@ mod tests {
             position: 0,
             loaded: 2,
             search_skipped: 0,
+            search_next: None,
             filtered: false,
             search_id: None,
             thread_counts: HashMap::new(),
@@ -2324,6 +2394,7 @@ mod tests {
             loaded: 1,
             thread_counts: HashMap::new(),
             search_skipped: 0,
+            search_next: None,
             filtered: search_id.is_some(),
             search_id,
         };
@@ -2354,6 +2425,7 @@ mod tests {
             loaded: 1,
             thread_counts: HashMap::new(),
             search_skipped: 0,
+            search_next: None,
             filtered: true,
             search_id,
         };
@@ -2473,6 +2545,7 @@ mod tests {
             filtered: false,
             search_id: None,
             search_skipped: 0,
+            search_next: None,
             mailbox_id: view.mailbox_id.clone(),
             emails: Ok(vec![make_email("final", "final-thread")]),
             total: Some(100),
@@ -2628,6 +2701,7 @@ mod tests {
                 filtered: false,
                 search_id: None,
                 search_skipped: 0,
+                search_next: None,
                 mailbox_id: view.mailbox_id.clone(),
                 emails: Ok(vec![make_email("preview", "preview-thread")]),
                 total: Some(1),
@@ -2670,6 +2744,118 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn a_search_in_steps_shows_what_is_found_and_goes_on_by_itself() {
+        let (mut view, commands) = make_view();
+        view.page_size = 3;
+        view.total = None;
+        view.emails.clear();
+        assert!(view.desktop_filter("in".into()));
+        let asked = || {
+            let Some(BackendCommand::QueryEmails {
+                page_size,
+                position,
+                search_from,
+                ..
+            }) = commands.try_iter().last()
+            else {
+                return None;
+            };
+            Some((page_size, position, search_from))
+        };
+        let id = view.search_id;
+        let answer = move |position, ids: &[&str], skipped, next: Option<&str>| {
+            let emails = ids.iter().map(|id| make_email(id, id)).collect();
+            BackendResponse::Emails {
+                pushed: false,
+                mailbox_id: "mbox-inbox".into(),
+                emails: Ok(emails),
+                total: None,
+                position,
+                loaded: ids.len() as u32,
+                thread_counts: HashMap::new(),
+                search_skipped: skipped,
+                search_next: next.map(str::to_string),
+                filtered: true,
+                search_id: id,
+            }
+        };
+        let place = |place: &str| Some(place.to_string());
+        assert_eq!(asked(), Some((3, 0, None)));
+        // Nothing yet is not nothing at all.
+        assert!(view.on_response(&answer(0, &[], 1, Some("a"))));
+        assert_eq!(asked(), Some((3, 0, place("a"))));
+        let body = |view: &EmailListView| match view.scene().body {
+            Body::Text { text, .. } => text(10_000),
+            _ => panic!("expected a text body"),
+        };
+        assert!(body(&view).contains("nothing found so far"));
+        assert!(!view.can_load_more());
+        assert!(view.on_response(&answer(0, &["one"], 0, Some("b"))));
+        assert_eq!(asked(), Some((2, 1, place("b"))));
+        // What is there can be read, and says what is missing.
+        assert!(view.desktop_row_available());
+        assert!(view.title().contains("(searching, 1 found so far)"));
+        assert!(view.title().starts_with("Results incomplete: 1"));
+        view.changed = true;
+        assert!(!view.refresh_changed_emails());
+        assert!(view.on_response(&answer(1, &["two", "three"], 2, Some("c"))));
+        // The page is there, so the next is asked for by the person.
+        assert_eq!(asked(), None);
+        assert!(!view.title().contains("searching"));
+        assert!(view.title().starts_with("Results incomplete: 3"));
+        assert!(view.request_load_more());
+        assert_eq!(asked(), Some((3, 3, place("c"))));
+        assert!(view.on_response(&answer(3, &["four"], 0, Some("d"))));
+        assert_eq!(asked(), Some((2, 4, place("d"))));
+        // A failure leaves what was found, and the place to go on from.
+        let mut failed = answer(4, &[], 0, None);
+        if let BackendResponse::Emails { emails, .. } = &mut failed {
+            *emails = Err("offline".into());
+        }
+        assert!(view.on_response(&failed));
+        assert_eq!((asked(), view.emails.len()), (None, 4));
+        assert!(view.status().contains("Search stopped: offline"));
+        assert!(view.request_load_more());
+        assert_eq!(asked(), Some((3, 4, place("d"))));
+        assert!(view.on_response(&answer(4, &[], 0, None)));
+        assert_eq!((asked(), view.can_load_more()), (None, false));
+        assert_eq!(view.emails.len(), 4);
+        // An answer to a search that was left does not go on with it.
+        view.active_search = None;
+        view.request_refresh("test");
+        assert_eq!(asked(), Some((3, 0, None)));
+        assert!(!view.on_response(&answer(4, &["five"], 0, Some("e"))));
+        assert_eq!(asked(), None);
+    }
+
+    #[test]
+    fn a_refresh_that_is_not_finished_leaves_the_list() {
+        let (mut view, commands) = make_view();
+        view.active_search = Some("in".into());
+        view.next_query_position = 3;
+        view.last_loaded_count = 3;
+        view.changed = true;
+        assert!(view.refresh_changed_emails());
+        let reply = BackendResponse::Emails {
+            pushed: true,
+            mailbox_id: "mbox-inbox".into(),
+            emails: Ok(vec![make_email("new", "new")]),
+            total: None,
+            position: 0,
+            loaded: 1,
+            thread_counts: HashMap::new(),
+            search_skipped: 0,
+            search_next: Some("a".into()),
+            filtered: true,
+            search_id: view.search_id,
+        };
+        assert_eq!(commands.try_iter().count(), 1);
+        assert!(view.on_response(&reply));
+        assert_eq!((view.emails.len(), view.total), (3, Some(3)));
+        assert_eq!(commands.try_iter().count(), 0);
+    }
     #[test]
     fn incomplete_search_keeps_matches_and_warning_across_pages() {
         let (mut view, _) = make_view();
@@ -2683,6 +2869,7 @@ mod tests {
             loaded: 1,
             thread_counts: HashMap::new(),
             search_skipped: skipped,
+            search_next: None,
             filtered: true,
             search_id: None,
         };

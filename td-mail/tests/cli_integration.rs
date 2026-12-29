@@ -2730,3 +2730,33 @@ unix_socket = "/absent-server/socket"
     assert!(!root.path().join("state").exists());
     assert!(!root.path().join("cache").exists());
 }
+
+#[test]
+fn a_search_that_is_answered_in_steps_is_asked_for_until_the_page_is_there() {
+    let mut h = CliHarness::start();
+    h.server().search_in_steps();
+    assert!(h.send(json!({"command":"connect", "account":"test"}))["ok"].is_true());
+    let mut search = |limit: u32| {
+        let before = h.server().query_calls().len();
+        let response = h.send(json!({
+            "command":"query_emails", "mailbox_id":"mbox-inbox",
+            "search":"example", "limit":limit, "headers_only":true
+        }));
+        assert!(response["ok"].is_true(), "{response}");
+        assert!(!response["results_incomplete"].is_true(), "{response}");
+        let emails = response["emails"].as_array().unwrap().len();
+        assert_eq!(number(&response["loaded"]), emails as i64);
+        (emails, h.server().query_calls().len() - before)
+    };
+    let (all, asked) = search(50);
+    assert!(all > 2, "{all}");
+    // The last answer has nothing and says that there is no more.
+    assert_eq!(asked, all + 1);
+    assert_eq!(search(2), (2, 2));
+    // One that stays where it is ends too.
+    let stuck = h.send(json!({
+        "command":"query_emails", "mailbox_id":"mbox-inbox",
+        "search":"stuck", "limit":2, "headers_only":true
+    }));
+    assert!(stuck.to_string().contains("Wrong place"), "{stuck}");
+}

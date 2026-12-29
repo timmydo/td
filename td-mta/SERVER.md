@@ -78,6 +78,13 @@ left to read. Another program, which has not said that it can take a part,
 gets an error. So one message, whatever is in it, costs a search or the index
 only so much, and hides no other.
 
+A search for one or two letters has to look at every message, and so has one
+for a word that is in very many of them, if all are to be counted. Neither
+fails for the size of the account. td-mail takes the answer in steps of about
+five seconds, shows what each found and goes on by itself until it has a
+screenful. Where the count of all matches is not finished in that time, the
+answer comes without it.
+
 When a list of messages needs only their header fields, the server reads no
 more than that of a message longer than 64 KiB. The digest it keeps covers the
 whole message, so it is not compared then, as it is whenever a message is

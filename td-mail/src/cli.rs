@@ -491,6 +491,7 @@ fn cmd_query_emails(state: &mut CliState, input: &Value) -> Value {
         position,
         search_id: None,
         search_query: search,
+        search_from: None,
         received_after,
         received_before,
     }) {
@@ -1044,6 +1045,7 @@ fn cmd_triage_suggest(state: &mut CliState, input: &Value) -> Value {
         position,
         search_id: None,
         search_query: search,
+        search_from: None,
         received_after,
         received_before,
     }) {

@@ -665,6 +665,7 @@ impl MailboxListView {
             position: 0,
             search_id: None,
             search_query: None,
+            search_from: None,
             received_after: None,
             received_before: None,
         });
@@ -1856,6 +1857,7 @@ mod tests {
             loaded: 0,
             thread_counts: HashMap::new(),
             search_skipped: skipped,
+            search_next: None,
             filtered,
             search_id: None,
         };

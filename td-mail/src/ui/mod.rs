@@ -4177,6 +4177,7 @@ mod frame_tests {
         let answer = |inbox: &str, email| BackendResponse::Emails {
             pushed: false,
             search_skipped: 0,
+            search_next: None,
             filtered: false,
             search_id: None,
             mailbox_id: inbox.to_string(),

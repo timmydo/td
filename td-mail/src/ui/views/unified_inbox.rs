@@ -210,6 +210,7 @@ impl UnifiedInboxView {
             position,
             search_id: None,
             search_query: None,
+            search_from: None,
             received_after: None,
             received_before: None,
         });
@@ -993,6 +994,7 @@ mod tests {
         BackendResponse::Emails {
             pushed: false,
             search_skipped: 0,
+            search_next: None,
             filtered: false,
             search_id: None,
             mailbox_id: mailbox_id.to_string(),
@@ -1268,6 +1270,7 @@ mod tests {
         BackendResponse::Emails {
             pushed: false,
             search_skipped: 0,
+            search_next: None,
             filtered: false,
             search_id: None,
             mailbox_id: mailbox_id.to_string(),
@@ -1325,6 +1328,7 @@ mod tests {
                 position: 0,
                 loaded: 2,
                 search_skipped: 0,
+                search_next: None,
                 filtered: false,
                 search_id: None,
                 thread_counts: HashMap::new(),

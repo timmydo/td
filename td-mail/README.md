@@ -40,6 +40,16 @@ behavior. Corruption, database failures and exhausted work/deadline limits
 remain explicit errors even with partial search; they never become empty or
 partial successful results.
 
+A server that offers it, as td-mta does, answers a long search in steps. The
+list shows what was found so far and the title says `searching, N found so
+far`, while td-mail asks on until it has a page. Found messages can be read
+meanwhile, `l` asks for the next page and Escape ends the search. If the search
+stops with an error, what it found stays, and `l` goes on from there. A list
+found in more than one step is not brought up to date when mail arrives; `g`
+searches again. The CLI waits until it has the page it was asked for.
+A server may leave out the number of all results when counting them takes too
+long; the title then has none.
+
 ## Reading attachments
 
 Press A or click Attachments in a message to open its attachment list.

@@ -1,6 +1,6 @@
 use crate::cache::Cache;
 use crate::config::{RetentionPolicyConfig, SpamConfig};
-use crate::jmap::client::{Deletion, JmapClient, JmapError};
+use crate::jmap::client::{Deletion, JmapClient, JmapError, Search};
 use crate::jmap::types::{Email, Identity, Mailbox};
 use crate::regex::UserRegex;
 use crate::rules::{self, CompiledRule};
@@ -52,6 +52,9 @@ pub enum BackendCommand {
         position: u32,
         search_id: Option<u64>,
         search_query: Option<String>,
+        /// Where the search goes on, and its first result is the one at
+        /// `position`.
+        search_from: Option<String>,
         received_after: Option<String>,
         received_before: Option<String>,
     },
@@ -226,6 +229,8 @@ pub enum BackendResponse {
         position: u32,
         loaded: u32,
         search_skipped: u32,
+        /// Where the search goes on, if more may be found.
+        search_next: Option<String>,
         filtered: bool,
         search_id: Option<u64>,
         thread_counts: HashMap<String, (usize, usize)>,
@@ -1285,6 +1290,7 @@ fn handle_offline_command(
                 let _ = resp_tx.send(BackendResponse::Emails {
                     pushed,
                     search_skipped: 0,
+                    search_next: None,
                     filtered: search_query.is_some()
                         || received_after.is_some()
                         || received_before.is_some(),
@@ -1320,6 +1326,7 @@ fn handle_offline_command(
                     let _ = resp_tx.send(BackendResponse::Emails {
                         pushed: false,
                         search_skipped: 0,
+                        search_next: None,
                         filtered: false,
                         search_id: *search_id,
                         mailbox_id: mailbox_id.clone(),
@@ -1333,6 +1340,7 @@ fn handle_offline_command(
                     let _ = resp_tx.send(BackendResponse::Emails {
                         pushed: false,
                         search_skipped: 0,
+                        search_next: None,
                         filtered: false,
                         search_id: *search_id,
                         mailbox_id: mailbox_id.clone(),
@@ -1347,6 +1355,7 @@ fn handle_offline_command(
                 let _ = resp_tx.send(BackendResponse::Emails {
                     pushed: false,
                     search_skipped: 0,
+                    search_next: None,
                     filtered: false,
                     search_id: *search_id,
                     mailbox_id: mailbox_id.clone(),
@@ -2488,6 +2497,7 @@ fn backend_loop(
                 page_size,
                 position,
                 search_query,
+                search_from,
                 received_after,
                 received_before,
             } => {
@@ -2522,6 +2532,7 @@ fn backend_loop(
                             let _ = resp_tx.send(BackendResponse::Emails {
                                 pushed: false,
                                 search_skipped: 0,
+                                search_next: None,
                                 filtered: false,
                                 search_id,
                                 mailbox_id: mailbox_id.clone(),
@@ -2538,18 +2549,38 @@ fn backend_loop(
                 let mut rule_failure = None;
                 let query_started = std::time::Instant::now();
                 let result = (|| {
-                    let query = client
-                        .query_emails(
-                            &mailbox_id,
-                            page_size,
-                            position,
-                            search_query.as_deref(),
-                            (received_after.as_deref(), received_before.as_deref()),
-                            origin == CHANGED_EMAILS,
-                        )
-                        .map_err(|e| e.to_string())?;
+                    let ask = |limit, position, from: Option<&str>| {
+                        let search = search_query.as_deref().map(|text| Search { text, from });
+                        let received = (received_after.as_deref(), received_before.as_deref());
+                        let total = origin == CHANGED_EMAILS;
+                        client.query_emails(&mailbox_id, limit, position, search, received, total)
+                    };
+                    let page = || {
+                        let mut query = ask(page_size, position, search_from.as_deref())?;
+                        // The command line waits for the whole page, however long
+                        // the search takes. A window shows what there is and asks on.
+                        while origin.starts_with("cli") {
+                            let loaded = query.ids.len() as u32;
+                            let Some(from) = query.search_next.take_if(|_| loaded < page_size)
+                            else {
+                                break;
+                            };
+                            let at = query.position.saturating_add(loaded);
+                            let more = ask(page_size - loaded, at, Some(&from))?;
+                            for id in more.ids {
+                                td_alloc::push_in(&td_alloc::Alloc::UNLIMITED, &mut query.ids, id)
+                                    .map_err(|_| JmapError::Memory)?;
+                            }
+                            query.search_skipped =
+                                query.search_skipped.saturating_add(more.search_skipped);
+                            query.search_next = more.search_next;
+                        }
+                        Ok(query)
+                    };
+                    let query = page().map_err(|e: JmapError| e.to_string())?;
                     let total = query.total;
                     let search_skipped = query.search_skipped;
+                    let search_next = query.search_next;
                     let position = query.position;
                     let loaded = query.ids.len() as u32;
                     let mailbox_name = cached_mailboxes
@@ -2812,21 +2843,31 @@ fn backend_loop(
                         loaded,
                         thread_counts,
                         search_skipped,
+                        search_next,
                     ))
                 })();
 
-                let (emails, total, position, loaded, thread_counts, search_skipped) = match result
-                {
-                    Ok((emails, total, position, loaded, thread_counts, search_skipped)) => (
-                        Ok(emails),
-                        total,
-                        position,
-                        loaded,
-                        thread_counts,
-                        search_skipped,
-                    ),
-                    Err(e) => (Err(e), None, position, 0, HashMap::new(), 0),
-                };
+                let (emails, total, position, loaded, thread_counts, search_skipped, search_next) =
+                    match result {
+                        Ok((
+                            emails,
+                            total,
+                            position,
+                            loaded,
+                            thread_counts,
+                            search_skipped,
+                            search_next,
+                        )) => (
+                            Ok(emails),
+                            total,
+                            position,
+                            loaded,
+                            thread_counts,
+                            search_skipped,
+                            search_next,
+                        ),
+                        Err(e) => (Err(e), None, position, 0, HashMap::new(), 0, None),
+                    };
 
                 if !origin.starts_with("cli") && cache.is_some() {
                     if let Ok(emails) = &emails {
@@ -2841,6 +2882,7 @@ fn backend_loop(
                         || received_before.is_some(),
                     search_id,
                     search_skipped,
+                    search_next,
                     mailbox_id: mailbox_id.clone(),
                     emails,
                     total,
@@ -5398,6 +5440,7 @@ mod tests {
                 position: 0,
                 search_id: None,
                 search_query: None,
+                search_from: None,
                 received_after: None,
                 received_before: None,
             })

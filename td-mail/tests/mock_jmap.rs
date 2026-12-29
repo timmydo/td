@@ -8,6 +8,8 @@ use td_json::json;
 use td_json::Json as Value;
 use td_json::ObjectBuilder;
 
+const SEARCH_STEPS: &str = "https://timmydouglas.com/ns/mail-search-steps";
+
 /// Now as JMAP's `UTCDate`, so what the mock makes is inside the window
 /// a client asks about.
 fn now_rfc3339() -> String {
@@ -82,6 +84,8 @@ struct MockState {
     refuse_stored: bool,
     read_calls: Vec<Value>,
     query_refusal: Option<(String, String)>,
+    /// Answers a search with one message at a time.
+    search_steps: bool,
     query_calls: Vec<Value>,
     flag_refusal: Option<String>,
     move_refusal: Option<String>,
@@ -254,6 +258,7 @@ impl MockState {
             refuse_stored: false,
             read_calls: Vec::new(),
             query_refusal: None,
+            search_steps: false,
             query_calls: Vec::new(),
             flag_refusal: None,
             move_refusal: None,
@@ -882,6 +887,11 @@ impl MockJmapServer {
         self.state.lock().unwrap().query_refusal = Some((kind.into(), description.into()));
     }
 
+    #[allow(dead_code)]
+    pub fn search_in_steps(&self) {
+        self.state.lock().unwrap().search_steps = true;
+    }
+
     pub fn query_calls(&self) -> Vec<Value> {
         self.state.lock().unwrap().query_calls.clone()
     }
@@ -1124,7 +1134,12 @@ impl MockJmapServer {
         let (status, response_body, content_type) =
             if method == "GET" && path.contains("/.well-known/jmap") {
                 let guard = state.lock().unwrap();
-                let (s, b) = Self::handle_session(port, guard.read_only, guard.max_objects_in_get);
+                let (s, b) = Self::handle_session(
+                    port,
+                    guard.read_only,
+                    guard.max_objects_in_get,
+                    guard.search_steps,
+                );
                 (s, b, "application/json")
             } else if method == "POST" && path.contains("/api") {
                 let (s, b) = Self::handle_api(&body, state);
@@ -1211,7 +1226,19 @@ impl MockJmapServer {
         }
     }
 
-    fn handle_session(port: u16, read_only: bool, max_get: Option<usize>) -> (String, String) {
+    fn handle_session(
+        port: u16,
+        read_only: bool,
+        max_get: Option<usize>,
+        steps: bool,
+    ) -> (String, String) {
+        let mut capabilities = json!({
+            "urn:ietf:params:jmap:mail": {},
+            "urn:ietf:params:jmap:submission": { "maxDelayedSend": 0 }
+        });
+        if let (true, Value::Obj(fields)) = (steps, &mut capabilities) {
+            fields.push((SEARCH_STEPS.into(), json!({})));
+        }
         let session = json!({
             "username": "test@example.com",
             "apiUrl": format!("http://127.0.0.1:{}/api", port),
@@ -1231,10 +1258,7 @@ impl MockJmapServer {
                     "name": "Test Account",
                     "isPersonal": true,
                     "isReadOnly": read_only,
-                    "accountCapabilities": {
-                        "urn:ietf:params:jmap:mail": {},
-                        "urn:ietf:params:jmap:submission": { "maxDelayedSend": 0 }
-                    }
+                    "accountCapabilities": capabilities
                 }
             }
         });
@@ -1319,8 +1343,15 @@ impl MockJmapServer {
                     let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(50) as usize;
                     let position =
                         args.get("position").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                    let steps = state.lock().unwrap().search_steps
+                        && filter.to_string().contains("\"text\"");
+                    if let Some(from) = args.get("searchFrom").and_then(|v| v.as_str()) {
+                        assert!(steps && request["using"].to_string().contains(SEARCH_STEPS));
+                        assert_eq!(from, format!("behind {position}"));
+                    }
                     let (ids, total) = {
                         let guard = state.lock().expect("state lock");
+                        let limit = if steps { limit.min(1) } else { limit };
                         let ids = guard.query_email_ids(&filter, limit, position);
                         let total = args
                             .get("calculateTotal")
@@ -1328,6 +1359,8 @@ impl MockJmapServer {
                             .then(|| guard.query_email_ids(&filter, usize::MAX, 0).len());
                         (ids, total)
                     };
+                    let next = (steps && (!ids.is_empty() || filter.to_string().contains("stuck")))
+                        .then(|| format!("behind {}", position + ids.len()));
                     json!([
                         "Email/query",
                         {
@@ -1335,7 +1368,8 @@ impl MockJmapServer {
                             "queryState": "qstate-001",
                             "ids": ids,
                             "position": position,
-                            "total": total
+                            "total": total,
+                            "searchNext": next
                         },
                         call_id
                     ])

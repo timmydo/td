@@ -380,6 +380,7 @@ pub struct JmapClient {
     /// Whether the session lists mail submission for the account.
     submission: bool,
     partial_search: bool,
+    search_steps: bool,
     read_only: bool,
 }
 
@@ -424,6 +425,7 @@ impl JmapClient {
             max_objects_in_get: METADATA_GET_BATCH_MAX,
             submission: false,
             partial_search: false,
+            search_steps: false,
             read_only: false,
         }
     }
@@ -437,6 +439,14 @@ pub enum Deletion {
     Gone,
     /// It is not in the folder, or no draft, and stays.
     Kept(Email),
+}
+
+/// What the messages of a query say.
+#[derive(Clone, Copy)]
+pub struct Search<'a> {
+    pub text: &'a str,
+    /// Where the last answer said the search goes on.
+    pub from: Option<&'a str>,
 }
 
 #[derive(Debug)]
@@ -697,12 +707,14 @@ impl JmapClient {
             .ok_or_else(|| JmapError::Api("Selected mail account is absent".into()))?
             .is_read_only;
         let submission = session.submits(&account_id);
-        let partial_search = session.accounts.get(&account_id).is_some_and(|account| {
-            account
-                .capabilities
-                .iter()
-                .any(|uri| uri == PARTIAL_SEARCH_CAPABILITY)
-        });
+        let lists = |capability: &str| {
+            session
+                .accounts
+                .get(&account_id)
+                .is_some_and(|account| account.capabilities.iter().any(|uri| uri == capability))
+        };
+        let partial_search = lists(PARTIAL_SEARCH_CAPABILITY);
+        let search_steps = lists(SEARCH_STEPS_CAPABILITY);
         log_info!(
             "[JMAP] Mail submission for account {}: {}",
             account_id,
@@ -750,6 +762,7 @@ impl JmapClient {
                 .clamp(1, METADATA_GET_BATCH_MAX as u64) as usize,
             submission,
             partial_search,
+            search_steps,
             read_only,
         };
 
@@ -992,12 +1005,15 @@ impl JmapClient {
         Ok(())
     }
 
+    /// Up to `limit` messages of the folder, the newest first. A search may
+    /// answer with fewer and say where it goes on; one that is told where begins
+    /// with the result at `position`.
     pub fn query_emails(
         &self,
         mailbox_id: &str,
         limit: u32,
         position: u32,
-        search_text: Option<&str>,
+        search: Option<Search<'_>>,
         received_range: (Option<&str>, Option<&str>),
         calculate_total: bool,
     ) -> Result<EmailQueryResult, JmapError> {
@@ -1007,13 +1023,13 @@ impl JmapClient {
             mailbox_id,
             limit,
             position,
-            search_text.is_some(),
+            search.is_some(),
             received_after,
             received_before
         );
 
         let mut conditions = vec![json!({ "inMailbox": mailbox_id })];
-        if let Some(text) = search_text {
+        if let Some(Search { text, .. }) = search {
             conditions.push(json!({ "text": text }));
         }
         if let Some(after) = received_after {
@@ -1035,26 +1051,40 @@ impl JmapClient {
             })
         };
 
-        let partial = self.partial_search && search_text.is_some();
+        let partial = self.partial_search && search.is_some();
+        let steps = self.search_steps && search.is_some();
         let mut using = vec!["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"];
         if partial {
             using.push(PARTIAL_SEARCH_CAPABILITY);
         }
+        if steps {
+            td_alloc::push_in(
+                &td_alloc::Alloc::UNLIMITED,
+                &mut using,
+                SEARCH_STEPS_CAPABILITY,
+            )
+            .map_err(|_| JmapError::Memory)?;
+        }
+        let mut arguments = json!({
+            "accountId": self.account_id,
+            "filter": filter,
+            "sort": [{ "property": "receivedAt", "isAscending": false }],
+            "collapseThreads": false,
+            "calculateTotal": calculate_total,
+            "limit": limit,
+            "position": position
+        });
+        if let (Some(from), Json::Obj(fields)) =
+            (search.and_then(|search| search.from), &mut arguments)
+        {
+            let name = td_alloc::string_in(&td_alloc::Alloc::UNLIMITED, "searchFrom")
+                .map_err(|_| JmapError::Memory)?;
+            td_alloc::push_in(&td_alloc::Alloc::UNLIMITED, fields, (name, from.into()))
+                .map_err(|_| JmapError::Memory)?;
+        }
         let request = JmapRequest {
             using,
-            method_calls: vec![MethodCall(
-                "Email/query",
-                json!({
-                    "accountId": self.account_id,
-                    "filter": filter,
-                    "sort": [{ "property": "receivedAt", "isAscending": false }],
-                    "collapseThreads": false,
-                    "calculateTotal": calculate_total,
-                    "limit": limit,
-                    "position": position
-                }),
-                "0".to_string(),
-            )],
+            method_calls: vec![MethodCall("Email/query", arguments, "0".to_string())],
         };
 
         let response = self.call(request)?;
@@ -1063,6 +1093,11 @@ impl JmapClient {
             if method_response.0 == "Email/query" {
                 let query_response =
                     EmailQueryResponse::from_json(&method_response.1).map_err(JmapError::Parse)?;
+                let next = query_response.search_next.as_deref();
+                // To ask on from the same place would never end.
+                if next.is_some() && (!steps || next == search.and_then(|search| search.from)) {
+                    return Err(JmapError::Api("Wrong place for the search to go on".into()));
+                }
                 if query_response.search_skipped != 0 {
                     if !partial {
                         return Err(JmapError::Api(
@@ -1089,6 +1124,7 @@ impl JmapClient {
                     total,
                     position: query_response.position,
                     search_skipped: query_response.search_skipped,
+                    search_next: query_response.search_next,
                 });
             }
             return Err(Self::method_error("Email/query", method_response));
@@ -1140,6 +1176,7 @@ impl JmapClient {
                     total: query_response.total,
                     position: query_response.position,
                     search_skipped: 0,
+                    search_next: None,
                 });
             }
             return Err(Self::method_error("Email/query", method_response));

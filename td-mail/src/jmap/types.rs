@@ -182,6 +182,8 @@ fn opt_list<T>(
 /// The capability an account that sends mail carries (RFC 8621 §7).
 pub const SUBMISSION_CAPABILITY: &str = "urn:ietf:params:jmap:submission";
 pub const PARTIAL_SEARCH_CAPABILITY: &str = "https://timmydouglas.com/ns/mail-search-partial";
+/// A search may be answered in parts: `searchNext` says where it goes on.
+pub const SEARCH_STEPS_CAPABILITY: &str = "https://timmydouglas.com/ns/mail-search-steps";
 const CORE_CAPABILITY: &str = "urn:ietf:params:jmap:core";
 
 // JMAP Session (from .well-known/jmap)
@@ -515,6 +517,7 @@ pub struct EmailQueryResponse {
     pub total: Option<u32>,
     pub limit: Option<u32>,
     pub search_skipped: u32,
+    pub search_next: Option<String>,
 }
 
 impl EmailQueryResponse {
@@ -523,7 +526,8 @@ impl EmailQueryResponse {
         self.total.or_else(|| {
             let loaded = u32::try_from(self.ids.len()).ok()?;
             let limit = self.limit.unwrap_or(requested).min(requested);
-            (self.position == 0 && self.search_skipped == 0 && loaded < limit).then_some(loaded)
+            let whole = self.search_skipped == 0 && self.search_next.is_none();
+            (self.position == 0 && whole && loaded < limit).then_some(loaded)
         })
     }
 
@@ -543,6 +547,7 @@ impl EmailQueryResponse {
             total,
             limit: opt_u32(obj, "limit")?,
             search_skipped,
+            search_next: opt_str(obj, "searchNext")?,
         })
     }
 }
@@ -552,6 +557,8 @@ pub struct EmailQueryResult {
     pub ids: Vec<String>,
     pub total: Option<u32>,
     pub search_skipped: u32,
+    /// Set if the search has not looked at everything: where it goes on.
+    pub search_next: Option<String>,
     pub position: u32,
 }
 
@@ -1386,6 +1393,20 @@ mod tests {
         };
         assert_eq!(format!("{}", addr), "(unknown)");
     }
+    #[test]
+    fn a_short_page_that_is_not_finished_is_no_total() {
+        let page = |next: Json| {
+            let value =
+                json!({"accountId":"a", "queryState":"q", "ids":["one"], "searchNext":next});
+            EmailQueryResponse::from_json(&value)
+        };
+        assert_eq!(page(json!(null)).unwrap().prefix_total(5), Some(1));
+        let unfinished = page(json!("place")).unwrap();
+        assert_eq!(unfinished.prefix_total(5), None);
+        assert_eq!(unfinished.search_next.as_deref(), Some("place"));
+        assert!(page(json!(1)).is_err());
+    }
+
     #[test]
     fn incomplete_query_reports_are_typed_and_cannot_claim_a_total() {
         let base = json!({"accountId":"a", "queryState":"q", "ids":["one"], "position":0});

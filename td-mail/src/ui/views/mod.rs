@@ -961,6 +961,7 @@ fn pushed_page(
         loaded: query.ids.len() as u32,
         position: query.position,
         search_skipped: query.search_skipped,
+        search_next: query.search_next,
         emails: Ok(emails),
         filtered: false,
         search_id: None,
