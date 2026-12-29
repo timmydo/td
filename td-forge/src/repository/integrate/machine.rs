@@ -171,11 +171,12 @@ fn add(
 }
 
 /// Writes the report of this machine and of the account that runs this, with
-/// the disk that `dir` is on. What cannot be told is left out, and what a
-/// program had not said when all this is `over`.
+/// the disk that `dir` is on and the build `folders`. What cannot be told is
+/// left out, and what a program had not said when all this is `over`.
 fn gather<'a>(
     name: Option<&str>,
     dir: &Path,
+    folders: &ready::Largest,
     over: impl Fn() -> bool,
     buf: &'a mut [u8; LIMIT],
 ) -> Result<&'a str, Failure> {
@@ -210,7 +211,7 @@ fn gather<'a>(
         let (free, all) = (free >> 30, all >> 30);
         add(&mut out, |out| writeln!(out, "disk {free} {all}"));
     }
-    for folder in ready::largest().iter().flatten() {
+    for folder in folders.iter().flatten() {
         let (mib, name) = (folder.mib, folder.name.as_str());
         add(&mut out, |out| writeln!(out, "build-folders {mib} {name}"));
     }
@@ -294,7 +295,7 @@ pub(super) fn keep_telling(
     let mut told = true;
     while !over() {
         let mut buf = [0; LIMIT];
-        let text = gather(name, dir, &over, &mut buf);
+        let text = gather(name, dir, &ready::largest(), &over, &mut buf);
         // It may lack what there was no time for.
         if over() {
             break;
@@ -349,7 +350,16 @@ pub(crate) fn run(
     }
     let dir = first.unwrap_or_else(|| ".".into());
     let mut buf = [0; LIMIT];
-    out.write_all(gather(name.as_deref(), Path::new(&dir), || false, &mut buf)?.as_bytes())?;
+    // Only a worker looks for build folders.
+    let folders = Default::default();
+    let text = gather(
+        name.as_deref(),
+        Path::new(&dir),
+        &folders,
+        || false,
+        &mut buf,
+    )?;
+    out.write_all(text.as_bytes())?;
     Ok(out.flush()?)
 }
 
@@ -524,11 +534,28 @@ mod tests {
     #[test]
     fn this_machine_can_report() {
         let mut buf = [0; LIMIT];
-        let text = gather(Some("box"), Path::new("."), || false, &mut buf)
+        let folder = |mib, name| {
+            let name = td_alloc::SmallText::copy(name).unwrap();
+            Some(ready::Folder {
+                mib,
+                name,
+                clone: 0,
+            })
+        };
+        let mut folders: ready::Largest = Default::default();
+        for (slot, folder) in folders
+            .iter_mut()
+            .zip([folder(900, "work/big"), folder(7, "small")])
+        {
+            *slot = folder;
+        }
+        let text = gather(Some("box"), Path::new("."), &folders, || false, &mut buf)
             .ok()
             .unwrap();
         let report = Report::parse(text).unwrap();
         assert_eq!(report.name, Some("box"));
+        let folders: Vec<_> = report.folders().collect();
+        assert_eq!(folders, [(900, "work/big"), (7, "small")]);
         assert!(report.load.is_some() && report.memory.is_some() && report.disk.is_some());
     }
 }

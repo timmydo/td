@@ -9,7 +9,9 @@ mod log;
 mod manifest;
 pub(in crate::repository::integrate) use clean::{Finding, Verdict, LIMIT as FINDING_LIMIT};
 pub(super) use clones::keep_clear;
-pub(in crate::repository::integrate) use clones::largest;
+#[cfg(test)]
+pub(in crate::repository::integrate) use clones::Folder;
+pub(in crate::repository::integrate) use clones::{largest, Largest};
 #[cfg(test)]
 pub(in crate::repository::integrate) use manifest::counted;
 pub(in crate::repository::integrate) use manifest::{

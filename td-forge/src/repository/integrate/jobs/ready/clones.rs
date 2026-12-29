@@ -3,6 +3,7 @@
 //! what may go; this says where and when it runs.
 use super::*;
 use machine::{FOLDERS, FOLDER_NAME};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Read;
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, PoisonError};
@@ -14,7 +15,8 @@ use td_alloc::SmallText;
 const CLONES: &str = "./worktrees";
 const LIST: u64 = 48 * 1024;
 const EVERY: Duration = Duration::from_secs(60 * 60);
-/// The same without room for a check, when the slots look twice a minute.
+/// The same without room for a check, when the slots look twice a minute, and
+/// after a pass that got nowhere.
 const SHORT: Duration = Duration::from_secs(5 * 60);
 /// One that hangs, in Git or on a dead disk, gives the slot back.
 const LONGEST: Duration = Duration::from_secs(30 * 60);
@@ -26,10 +28,12 @@ static SWEEPER: Sweeper = Sweeper::new();
 pub(in crate::repository::integrate) struct Folder {
     pub mib: u64,
     pub name: SmallText<FOLDER_NAME>,
+    /// The clone it is in, told by its line in the list.
+    pub clone: u64,
 }
 
 /// The largest first.
-type Largest = [Option<Folder>; FOLDERS];
+pub(in crate::repository::integrate) type Largest = [Option<Folder>; FOLDERS];
 
 impl Folder {
     /// A line of td-builder, a long name cut.
@@ -48,7 +52,8 @@ impl Folder {
             _ => name,
         };
         let name = SmallText::copy(name)?;
-        Some(Self { mib, name })
+        let clone = 0;
+        Some(Self { mib, name, clone })
     }
 
     /// Puts it in its place among the largest, if it is one.
@@ -66,25 +71,38 @@ impl Folder {
     }
 }
 
+/// How the last pass went.
+struct Last {
+    ended: Option<Instant>,
+    /// It ended in at least one clone as it should.
+    good: bool,
+    /// The log says that there is no td-builder yet.
+    noted: bool,
+}
+
 /// Runs one pass at a time, whichever slot asks for it.
 struct Sweeper {
-    /// When the last pass ended. Locked while one runs.
-    ended: Mutex<Option<Instant>>,
-    /// What the last pass left. Never locked for long: who reports the
-    /// machine waits for no pass.
+    /// Locked while one runs.
+    last: Mutex<Last>,
+    /// What the passes left. Never locked for long: who reports the machine
+    /// waits for no pass.
     largest: Mutex<Largest>,
 }
 
 impl Sweeper {
     const fn new() -> Self {
         Self {
-            ended: Mutex::new(None),
+            last: Mutex::new(Last {
+                ended: None,
+                good: false,
+                noted: false,
+            }),
             largest: Mutex::new([None; FOLDERS]),
         }
     }
 
-    /// Waits for a pass that runs, and begins one if the last ended `due` ago.
-    /// Whether any clone is named.
+    /// Waits for a pass that runs, and begins one if the last ended `due` ago,
+    /// or `SHORT` after one that was no good. Whether any clone is named.
     fn clear(
         &self,
         clones: &Path,
@@ -92,8 +110,9 @@ impl Sweeper {
         due: Duration,
         over: &impl Fn() -> bool,
     ) -> bool {
-        let mut ended = self.ended.lock().unwrap_or_else(PoisonError::into_inner);
-        if ended.is_some_and(|at| at.elapsed() < due) {
+        let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
+        let due = if last.good { due } else { due.min(SHORT) };
+        if last.ended.is_some_and(|at| at.elapsed() < due) {
             return true;
         }
         let list = match td_fs::read_bounded_real_file(clones, "list of clones", LIST) {
@@ -104,15 +123,35 @@ impl Sweeper {
             }
             list => list,
         };
-        let mut largest = [None; FOLDERS];
-        if let Err(e) = list.and_then(|list| pass(&list, builder, over, &mut largest)) {
+        let mut buf = [0; 4096];
+        let builder = match builder.is_dir() {
+            true => tool::latest(builder, &mut buf).transpose(),
+            false => Some(Ok(builder)),
+        };
+        // This too: the first check builds one.
+        let Some(builder) = builder else {
+            if !std::mem::replace(&mut last.noted, true) {
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "td-forge: build folders of landed branches stay until a check has built a td-builder of main here"
+                );
+            }
+            return true;
+        };
+        let mut largest = self.largest();
+        let good = list.and_then(|list| pass(&list, builder?, over, &mut largest));
+        if let Err(e) = &good {
             let _ = writeln!(
                 io::stderr().lock(),
                 "td-forge: cannot clear build folders of landed branches: {e}"
             );
         }
         self.keep(largest);
-        *ended = Some(Instant::now());
+        *last = Last {
+            ended: Some(Instant::now()),
+            good: good.unwrap_or(false),
+            noted: false,
+        };
         true
     }
 
@@ -125,32 +164,47 @@ impl Sweeper {
     }
 }
 
+/// Whether any clone was gone through. `largest` has what earlier passes
+/// found, of which that of a clone that fails stays.
 fn pass(
     list: &[u8],
     builder: &Path,
     over: &impl Fn() -> bool,
     largest: &mut Largest,
-) -> io::Result<()> {
+) -> io::Result<bool> {
     let list = std::str::from_utf8(list).map_err(|_| invalid())?;
-    let mut buf = [0; 4096];
-    let builder = if builder.is_dir() {
-        tool::latest(builder, &mut buf)?
-            .ok_or_else(|| io::Error::other("no td-builder of main has been built here yet"))?
-    } else {
-        builder
-    };
+    let earlier = std::mem::replace(largest, [None; FOLDERS]);
+    let mut good = false;
     for clone in list.lines().filter(|line| !line.is_empty()) {
-        if over() {
-            break;
+        let mut key = DefaultHasher::new();
+        clone.hash(&mut key);
+        let key = key.finish();
+        let mut found = [None; FOLDERS];
+        let swept = match over() {
+            true => Err(io::Error::other("the worker stops")),
+            false => sweep(Path::new(clone), builder, over, &mut found),
+        };
+        match swept {
+            Ok(()) => good = true,
+            Err(e) => {
+                found = earlier.map(|folder| folder.filter(|f| f.clone == key));
+                if !over() {
+                    let _ = writeln!(
+                        io::stderr().lock(),
+                        "td-forge: cannot clear build folders of landed branches in {clone:?}: {e}"
+                    );
+                }
+            }
         }
-        if let Err(e) = sweep(Path::new(clone), builder, over, largest) {
-            let _ = writeln!(
-                io::stderr().lock(),
-                "td-forge: cannot clear build folders of landed branches in {clone:?}: {e}"
-            );
+        for folder in found.into_iter().flatten() {
+            Folder {
+                clone: key,
+                ..folder
+            }
+            .rank(largest);
         }
     }
-    Ok(())
+    Ok(good)
 }
 
 /// td-builder says on stderr, this worker's log, what it did or why not, and on
@@ -183,7 +237,7 @@ fn sweep(
         machine::ended(&mut child, LONGEST, over)
     });
     // Stopped halfway, it leaves a folder that the next pass removes.
-    if !ended && !over() {
+    if !ended {
         return Err(io::Error::other("td-builder failed or did not end"));
     }
     Ok(())
@@ -213,7 +267,7 @@ fn listed(mut said: impl Read, largest: &mut Largest) {
     }
 }
 
-/// The build folders that the last pass found largest, if clones are named.
+/// The build folders that passes found largest, if clones are named.
 pub(in crate::repository::integrate) fn largest() -> Largest {
     SWEEPER.largest()
 }
@@ -371,7 +425,10 @@ mod tests {
         let made = Made::new("");
         let bench = made.dir.join("checker");
         fs::create_dir_all(bench.join("tools")).unwrap();
-        assert!(pass(b"", &bench, &|| false, &mut [None; FOLDERS]).is_err());
+        let sweeper = Sweeper::new();
+        // Without one no pass begins, nor is an hour waited for the next.
+        assert!(sweeper.clear(&made.list, &bench, EVERY, &|| false));
+        assert!(made.has("one/landed/target"));
         for id in ["a".repeat(40), "b".repeat(64)] {
             fs::write(bench.join("latest"), &id).unwrap();
             let mut buf = [0; 4096];
@@ -379,7 +436,7 @@ mod tests {
             assert_eq!(path, bench.join("tools").join(id));
         }
         fs::rename(&made.builder, bench.join("tools").join("b".repeat(64))).unwrap();
-        assert!(Sweeper::new().clear(&made.list, &bench, EVERY, &|| false));
+        assert!(sweeper.clear(&made.list, &bench, EVERY, &|| false));
         assert!(!made.has("one/landed/target"));
     }
 
@@ -430,23 +487,70 @@ mod tests {
         assert_eq!(sizes, (11..=19).rev().collect::<Vec<_>>());
     }
 
+    /// The last pass, as if it had ended `by` earlier.
+    fn age(sweeper: &Sweeper, by: Duration) {
+        let mut last = sweeper.last.lock().unwrap();
+        last.ended = Some(last.ended.unwrap().checked_sub(by).unwrap());
+    }
+
     #[test]
-    fn the_machine_s_report_names_them() {
-        let folder = |line: &str| Folder::parse(line.as_bytes());
-        let mut largest = [None; FOLDERS];
-        for (slot, line) in largest
-            .iter_mut()
-            .zip(["build-folders 900 work/big", "build-folders 7 small"])
-        {
-            *slot = folder(line);
-        }
-        // No other test looks at this one.
-        SWEEPER.keep(largest);
-        let mut report = Vec::new();
-        let dir = std::iter::once(".".into());
-        assert!(machine::run("report", dir, &mut report).is_ok());
-        let report = String::from_utf8(report).unwrap();
-        let lines = "\nbuild-folders 900 work/big\nbuild-folders 7 small\n";
-        assert!(report.contains(lines), "{report}");
+    fn a_pass_that_no_clone_let_through_is_tried_again_and_forgets_nothing() {
+        let made = Made::new(
+            "echo 'build-folders 5 torn'; [ ! -e ../busy ] || exit 1\n\
+             echo 'build-folders 900 work/big'; mkdir -p landed/target",
+        );
+        let sweeper = Sweeper::new();
+        let clear = || sweeper.clear(&made.list, &made.builder, EVERY, &|| false);
+        clear();
+        let before = names(&sweeper.largest());
+        assert_eq!(before.first().unwrap(), &(900, "work/big".to_owned()));
+        // Not before the hour after a good one.
+        age(&sweeper, SHORT);
+        clear();
+        assert_eq!(made.runs(), 1);
+        fs::write(made.dir.join("busy"), "").unwrap();
+        age(&sweeper, EVERY);
+        clear();
+        clear();
+        assert_eq!(made.runs(), 2);
+        assert_eq!(names(&sweeper.largest()), before);
+        fs::remove_file(made.dir.join("busy")).unwrap();
+        age(&sweeper, SHORT);
+        clear();
+        assert_eq!(made.runs(), 3);
+        age(&sweeper, SHORT);
+        clear();
+        assert_eq!(made.runs(), 3);
+    }
+
+    #[test]
+    fn a_clone_that_fails_keeps_its_folders_beside_those_of_the_others() {
+        let made = Made::new(
+            "mkdir -p landed/target; name=$(basename \"$PWD\")\n\
+             size=1; [ ! -e ../later ] || size=2\n\
+             echo \"build-folders $size $name\"\n\
+             [ \"$name$size\" != one2 ]",
+        );
+        // Its exit status is that of the last command.
+        let text = fs::read_to_string(&made.builder).unwrap();
+        script(
+            &made.builder,
+            text.strip_prefix("#!/bin/sh\n")
+                .unwrap()
+                .strip_suffix("rm -r landed/target\n")
+                .unwrap(),
+        );
+        let sweeper = Sweeper::new();
+        let clear = || sweeper.clear(&made.list, &made.builder, Duration::ZERO, &|| false);
+        clear();
+        let named = |all: [(u64, &str); 2]| all.map(|(n, s)| (n, s.to_owned()));
+        assert_eq!(names(&sweeper.largest()), named([(1, "one"), (1, "two")]));
+        fs::write(made.dir.join("later"), "").unwrap();
+        clear();
+        assert_eq!(names(&sweeper.largest()), named([(2, "two"), (1, "one")]));
+        // One that the list names no more goes.
+        fs::write(&made.list, made.dir.join("two").to_str().unwrap()).unwrap();
+        clear();
+        assert_eq!(names(&sweeper.largest()), [(2, "two".to_owned())]);
     }
 }

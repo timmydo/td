@@ -2371,6 +2371,12 @@ after 30 minutes is stopped, so that Git or a disk that hangs cannot hold a
 slot for good. Disabling the worker stops it too. What was half removed goes
 in a later one.
 
+A pass that went through no clone as it should, as while another cleanup runs
+there, does not count: the next comes after five minutes, not an hour. One
+that went through at least one counts, and a clone that failed waits for the
+next. Where there is no td-builder yet, the worker looks each minute, so the
+first pass follows the check that builds one.
+
 If that is not enough, the slot sends the forge `td-forge check 6` and LF
 over its transport, the 32 suite bytes, and the free and needed GiB as two
 big-endian 16-bit numbers, then closes and looks again after 30 seconds.
@@ -2385,9 +2391,10 @@ the worker logs; it waits all the same.
 td-builder ends with a line `build-folders MIB BRANCH` for each worktree that
 keeps such folders, landed or not. The worker keeps the ten largest over all
 clones, a name of more than 100 characters cut, and sends them with [the
-machine's report](#what-a-machine-reports) until the next pass. An older
-td-builder prints no such line and an older forge passes over them. So who may
-read `machines` also learns the names of branches that were never pushed.
+machine's report](#what-a-machine-reports) until the next pass. Of a clone
+where that fails, those sent before stay. An older td-builder prints no such
+line and an older forge passes over them. So who may read `machines` also
+learns the names of branches that were never pushed.
 
 A check that ends with less than 2 GiB free, in an error or as a `fail`,
 has no verdict. The worker breaks the assignment's transport, the forge
