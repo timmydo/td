@@ -943,6 +943,8 @@ fn an_unread_response_holds_back_its_own_stream_alone() {
                 other => panic!("{other:?}"),
             }
         }
+        // Closing with unread WINDOW_UPDATEs can reset the last DATA in flight.
+        while !matches!(peer.hear(), Heard::Closed | Heard::GoAway) {}
     });
     let pool = Arc::new(Pool::default());
     let client = client(&pool, b"a");
@@ -958,6 +960,8 @@ fn an_unread_response_holds_back_its_own_stream_alone() {
     assert_eq!(first_sent.recv().unwrap(), STREAM_WINDOW as usize);
     let held = reader.join().unwrap();
     assert_eq!(body(held).unwrap(), expected);
+    drop(client);
+    drop(pool);
     server.join();
 }
 
