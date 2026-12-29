@@ -350,7 +350,7 @@ fn execute(options: &Options) -> Result<Option<Answer>, Refusal> {
         (["status", "", ..], _) => context.status()?,
         (["logs", count, "", _], _) => context.logs(count)?,
         (["backup", "", ..], _) => {
-            context.backup()?;
+            context.backup(&mut io::stdout().lock())?;
             return Ok(None);
         }
         (["backup-key-set", "", ..], _) => context.backup_key()?,
@@ -388,8 +388,12 @@ impl<'a> Context<'a> {
     }
 
     /// The store for a command that changes it, which no restore replaces
-    /// while the lock is held.
+    /// while the lock is held. The clock may have become wrong since the
+    /// command began.
     fn changing(&self) -> Result<(File, Owner<'a>), Refusal> {
+        if !network_time::usable(&self.options.time) {
+            return Err(Refusal::clock());
+        }
         let place = self.options.place()?;
         place.try_lock_shared().map_err(|_| {
             Refusal::new("store", "busy", "a restore is taking its place: try again")

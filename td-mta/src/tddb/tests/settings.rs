@@ -235,6 +235,32 @@ fn what_no_service_could_load_is_not_selected() {
 }
 
 #[test]
+fn a_configuration_from_before_a_restore_is_not_selected_after_it() {
+    let _alone = alone();
+    let budget = budget();
+    let mail = MailSchema::load(&budget).unwrap();
+    let mut server = Server::create(td_mta_schema::SCHEMA);
+    server.start();
+    let store = Store {
+        schema: &mail,
+        run: &server.run(),
+        budget: &budget,
+    };
+    let machine = machine(&budget, "mx.example.test");
+    let mut owner = Owner::open(store, soon(), true).unwrap();
+    let old = owner.selected().unwrap();
+    // The store of a backup, whose configuration has the same number.
+    renew_epoch(store, &[]);
+    let mut owner = Owner::open(store, soon(), true).unwrap();
+    let new = owner.selected().unwrap();
+    assert_eq!(new.generation, old.generation);
+    assert!(!new.is(&old));
+    let refused = owner.select(&old, &old.text, &machine);
+    assert!(matches!(refused, Err(Unchanged::Superseded)), "{refused:?}");
+    owner.select(&new, &new.text, &machine).unwrap();
+}
+
+#[test]
 fn an_empty_store_gets_a_configuration_step_by_step() {
     let _alone = alone();
     let budget = budget();

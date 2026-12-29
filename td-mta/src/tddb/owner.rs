@@ -40,15 +40,18 @@ account = \"00000000000000000000000000000000\"\n\
 [identity \"00000000000000000000000000000000\"]\n\
 account = \"00000000000000000000000000000000\"\nemail = \"none@none.invalid\"\n";
 
-/// The text of the selected configuration, and its number: 0 if none is.
+/// The text of the selected configuration, and its number in this store: 0
+/// if none is.
 pub struct Selected {
     pub text: Buffer<u8>,
-    generation: u64,
+    pub(super) generation: u64,
+    /// A store that took this one's place counts for itself.
+    epoch: StoreEpoch,
 }
 impl Selected {
-    /// Whether nothing was selected between the two.
+    /// Whether nothing was selected between the two, in the same store.
     pub fn is(&self, other: &Self) -> bool {
-        self.generation == other.generation
+        (self.epoch, self.generation) == (other.epoch, other.generation)
     }
 }
 
@@ -196,7 +199,7 @@ impl<'a> Owner<'a> {
     }
 
     pub fn selected(&mut self) -> Result<Selected, Error> {
-        let budget = self.store.budget;
+        let (budget, epoch) = (self.store.budget, self.epoch);
         let found = self.read(|db| {
             let Some(selection) = selection(db)? else {
                 return Ok(None);
@@ -205,6 +208,7 @@ impl<'a> Owner<'a> {
             Ok(Some(Selected {
                 text,
                 generation: selection.generation,
+                epoch,
             }))
         })?;
         if let Some(found) = found {
@@ -215,6 +219,7 @@ impl<'a> Owner<'a> {
         Ok(Selected {
             text,
             generation: 0,
+            epoch,
         })
     }
 
@@ -411,6 +416,10 @@ impl<'a> Owner<'a> {
         new: Option<AccountId>,
         first: &[(&'static str, &[Arg<'_>])],
     ) -> Result<(), Failure> {
+        // The generation alone may be the same in a store that was restored.
+        if old.epoch != self.epoch {
+            return Err(Failure::Superseded);
+        }
         let budget = self.store.budget;
         let configuration = self.check(text, machine, new)?;
         let outbound = configuration.candidate().outbound();

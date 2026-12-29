@@ -413,8 +413,9 @@ of each of the last eight weeks, so that a fault noticed late can be undone. The
 backup contains all mail and all credentials, so that machine is trusted as
 the server is. A backup is taken while the server works. It is first written
 whole to the data disk, which therefore needs as much free space as the store
-uses, and every block of it is checked before the first byte leaves. So a slow
-connection does not hold the store. `status` alarms when the last backup that
+uses and one GiB more. If there is less, `backup` refuses at once and leaves the
+room to the mail. Every block of the copy is checked before the first byte
+leaves. So a slow connection does not hold the store. `status` alarms when the last backup that
 left whole is older than a day and a half.
 
 **A provider's snapshot of the disk is not a backup.** A server started from

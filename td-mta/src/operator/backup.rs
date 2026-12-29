@@ -2,7 +2,7 @@
 use super::{Answer, Context, Options, Refusal};
 use std::{
     fs::{self, File},
-    io::{self, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     thread,
@@ -17,6 +17,9 @@ use td_mta::{
 const RELEASE: Duration = Duration::from_secs(15 * 60);
 /// How long a store server may take to start.
 const START: Duration = Duration::from_secs(60);
+/// Room on the disk that nothing should need. The server works on while a
+/// copy is made.
+const SPARE: u64 = 1 << 30;
 /// The longest public key with its comment.
 const MAX_KEY: u64 = 1024;
 
@@ -80,6 +83,29 @@ pub(super) struct Space {
     pub most: u64,
     /// What the disk has left.
     pub free: u64,
+}
+impl Space {
+    /// Whether a backup has room, which is first written whole to the same
+    /// disk.
+    pub fn fits_backup(&self) -> bool {
+        self.free >= self.used.saturating_add(SPARE)
+    }
+}
+
+fn full(help: &'static str) -> Refusal {
+    Refusal::new("disk", "full", help)
+}
+
+/// Write all of `input`, a backup, to `file`, unless it needs more than what
+/// the disk has `free`.
+fn take_in(input: impl Read, file: &mut File, free: u64) -> Result<(), Refusal> {
+    let most = free.saturating_sub(SPARE);
+    if io::copy(&mut input.take(most.saturating_add(1)), file)? > most {
+        return Err(full(
+            "the backup is longer than what the data disk has room for, less 1 GiB",
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn space(options: &Options) -> Result<Space, Refusal> {
@@ -183,11 +209,29 @@ impl Drop for Private {
 }
 
 impl Context<'_> {
-    /// Write a whole, verified backup to standard output, and nothing else.
-    pub(super) fn backup(&self) -> Result<(), Refusal> {
+    /// Write a whole, verified backup to `out`, and nothing else.
+    pub(super) fn backup(&self, out: &mut dyn Write) -> Result<(), Refusal> {
+        self.give_out(out)?;
+        // The copy is out and whole, which only `status` does not know then.
+        if let Err(error) = fs::write(mark(self.options), b"") {
+            let _ = writeln!(
+                io::stderr(),
+                "the backup is whole, but status cannot note it: {error}"
+            );
+        }
+        Ok(())
+    }
+
+    /// Without the mark. The copy on the disk is gone afterwards.
+    fn give_out(&self, out: &mut dyn Write) -> Result<(), Refusal> {
         let options = self.options;
         // Without the data disk the copy would go to the system's.
-        space(options)?;
+        if !space(options)?.fits_backup() {
+            return Err(full(
+                "the copy is first written to the data disk, which needs disk_free_bytes of \
+                 store_bytes and 1 GiB more: status shows both",
+            ));
+        }
         let stage = Stage::new(options)?;
         let copy = stage.file("backup");
         let mut take = database(options, "backup");
@@ -195,16 +239,8 @@ impl Context<'_> {
         succeed(&mut take, "backup")?;
         let mut verify = database(options, "verify-backup");
         succeed(verify.arg("--in").arg(&copy), "verify")?;
-        let mut out = io::stdout().lock();
-        io::copy(&mut File::open(&copy)?, &mut out)?;
+        io::copy(&mut File::open(&copy)?, out)?;
         out.flush()?;
-        // The copy is out and whole, which only `status` does not know then.
-        if let Err(error) = fs::write(mark(options), b"") {
-            let _ = writeln!(
-                io::stderr(),
-                "the backup is whole, but status cannot note it: {error}"
-            );
-        }
         Ok(())
     }
 
@@ -245,7 +281,7 @@ impl Context<'_> {
         let stage = Stage::new(options)?;
         let (copy, store) = (stage.file("backup"), stage.file("store"));
         let mut file = File::create_new(&copy)?;
-        io::copy(&mut io::stdin().lock(), &mut file)?;
+        take_in(io::stdin().lock(), &mut file, space(options)?.free)?;
         drop(file);
         let mut restore = database(options, "restore");
         restore.arg("--in").arg(&copy).arg("--store").arg(&store);
@@ -295,5 +331,87 @@ impl Context<'_> {
             released.devices, released.undecided
         )
         .into())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use td_mta::tddb::MailSchema;
+
+    /// A store command that says how full the disk is, and makes copies.
+    const DATABASE: &str = r#"#!/bin/sh
+case "$1" in
+stats) printf 'used_bytes 1000\nsize_max_bytes 2000\ndisk_free_bytes %s\n' FREE ;;
+backup) printf whole > "$5" ;;
+esac
+"#;
+
+    /// What `backup` gives out on a disk with so much room, whether that is
+    /// noted, and whether the stage is empty.
+    fn given(free: u64) -> (Result<(), &'static str>, Vec<u8>, bool, bool) {
+        let dir = td_fs::TempDir::new("mail-backup").unwrap();
+        let file = |name: &str| dir.path().join(name);
+        let database = file("database");
+        fs::write(&database, DATABASE.replace("FREE", &free.to_string())).unwrap();
+        fs::set_permissions(&database, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(
+            file("mail"),
+            "mx.example.test postmaster@example.test https://ca.example.test/directory\n",
+        )
+        .unwrap();
+        let options = Options {
+            mail: file("mail"),
+            store: file("mail.store"),
+            database,
+            ..Options::image()
+        };
+        let budget = td_alloc::Budget::new(super::super::BUDGET).unwrap();
+        let schema = MailSchema::load(&budget).unwrap();
+        let machine = super::super::machine(&options, &budget, false);
+        let context = Context {
+            options: &options,
+            machine: machine.map_err(|why| why.help).unwrap(),
+            store: Store {
+                schema: &schema,
+                run: &options.run,
+                budget: &budget,
+            },
+        };
+        let mut out = Vec::new();
+        let result = context.backup(&mut out).map_err(|why| why.code);
+        let noted = mark(&options).exists();
+        out.push(b'.');
+        // And without the mark, which comes after.
+        let again = context.give_out(&mut Vec::new());
+        assert_eq!(again.is_ok(), result.is_ok());
+        let left = fs::read_dir(file("mail.stage"));
+        let empty = left.map_or(true, |mut left| left.next().is_none());
+        (result, out, noted, empty)
+    }
+
+    #[test]
+    fn a_backup_leaves_room_on_the_disk() {
+        let enough = 1000 + SPARE;
+        assert_eq!(given(enough), (Ok(()), b"whole.".to_vec(), true, true));
+        let refused = (Err("full"), b".".to_vec(), false, true);
+        assert_eq!(given(enough - 1), refused);
+    }
+
+    #[test]
+    fn a_restore_takes_no_more_than_the_disk_has_room_for() {
+        let dir = td_fs::TempDir::new("mail-restore").unwrap();
+        let take = |free| {
+            let path = dir.path().join("backup");
+            let mut file = File::create(&path).unwrap();
+            let result = take_in(&b"backup"[..], &mut file, free);
+            let length = fs::metadata(&path).unwrap().len();
+            (result.map_err(|why| why.code), length)
+        };
+        assert_eq!(take(SPARE + 6), (Ok(()), 6));
+        assert_eq!(take(SPARE + 5), (Err("full"), 6));
+        assert_eq!(take(0), (Err("full"), 1));
     }
 }

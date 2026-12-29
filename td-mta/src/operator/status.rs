@@ -27,15 +27,21 @@ const START_MS: i64 = 5 * 60_000;
 /// update, a reboot or a changed setting.
 const STARTS: u64 = 5;
 const RESTLESS_MS: i64 = 10 * 60_000;
-/// Room on the disk that nothing should need.
-const SPARE: u64 = 1 << 30;
+
+/// Connect to a listener of this machine, which may serve nobody.
+fn dial(at: SocketAddr) -> io::Result<TcpStream> {
+    let patience = Duration::from_secs(5);
+    let socket = TcpStream::connect_timeout(&at, patience)?;
+    socket.set_read_timeout(Some(patience))?;
+    socket.set_write_timeout(Some(patience))?;
+    Ok(socket)
+}
 
 /// Whether the listener for mail at `at` greets who comes.
 fn greets(at: SocketAddr) -> bool {
     let mut greeting = [0; 4];
     let heard = || -> io::Result<()> {
-        let mut socket = TcpStream::connect_timeout(&at, Duration::from_secs(5))?;
-        socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+        let mut socket = dial(at)?;
         socket.read_exact(&mut greeting)?;
         socket.write_all(b"QUIT\r\n")
     }();
@@ -54,9 +60,7 @@ fn negotiates(at: SocketAddr, name: &str) -> bool {
             TlsProtocol::Http1,
         );
         let mut session = TlsSession::client(Arc::new(config.ok()?), name).ok()?;
-        let patience = Duration::from_secs(5);
-        let mut socket = TcpStream::connect_timeout(&at, patience).ok()?;
-        socket.set_read_timeout(Some(patience)).ok()?;
+        let mut socket = dial(at).ok()?;
         let mut hello = [0; 4096];
         loop {
             let length = session.drain_ciphertext(&mut hello).ok()?;
@@ -174,8 +178,7 @@ impl Context<'_> {
         report.field("store_bytes", format_args!("{}", space.used));
         report.field("store_most_bytes", format_args!("{}", space.most));
         report.field("disk_free_bytes", format_args!("{}", space.free));
-        // A backup is first written whole to the same disk.
-        let full = space.used > space.most / 5 * 4 || space.free < space.used.saturating_add(SPARE);
+        let full = space.used > space.most / 5 * 4 || !space.fits_backup();
         report.attend(full, "store-nearly-full");
 
         let backup = backup::last(self.options);
@@ -260,10 +263,24 @@ impl Context<'_> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
     const MINUTE: i64 = 60_000;
+
+    #[test]
+    fn a_listener_that_serves_nobody_holds_status_for_seconds_only() {
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut socket = dial(listener.local_addr().unwrap()).unwrap();
+        for limit in [socket.read_timeout(), socket.write_timeout()] {
+            assert_eq!(limit.unwrap(), Some(Duration::from_secs(5)));
+        }
+        // More than the kernel takes for somebody who never reads.
+        let begun = std::time::Instant::now();
+        let refused = socket.write_all(&vec![0; 64 << 20]).unwrap_err();
+        assert!(begun.elapsed() >= Duration::from_secs(4), "{refused}");
+    }
 
     fn sign(state: &str, started_at: i64, starts: u64) -> Sign {
         Sign {
