@@ -4,7 +4,7 @@ use td_h1::{is_forbidden_control, is_token, trim_ows};
 use td_html::document::{Document, Element, Namespace, NodeId};
 mod policy;
 mod sources;
-pub use policy::{InlineHash, Policy, ScriptAccess, ScriptRules};
+pub use policy::{InlineHash, Policy, ScriptAccess, ScriptNeeds, ScriptRules};
 pub use sources::{Resource, Resources};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -304,6 +304,17 @@ pub struct Digests {
 /// untrusted. The host checks origin, every redirect and response, and
 /// enforces its own transfer, time and request limits.
 pub trait ModuleSource {
+    /// Require the site's per-hop checks on the next resolution and
+    /// fetch. A host without support must refuse the trial.
+    fn begin_script(&mut self, _access: ScriptAccess) -> Result<(), Loss> {
+        Err(Loss::Left(LeftOut::Policy))
+    }
+    /// What that module fetch required, redirects included.
+    /// Without this record a trial module cannot enter the map.
+    fn needs(&self) -> Option<ScriptNeeds> {
+        None
+    }
+
     /// Write a canonical request URL. None uses the document base.
     /// Only a script element's src sets entry. A refusal for its origin
     /// writes that origin instead.

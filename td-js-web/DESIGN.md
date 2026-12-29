@@ -272,7 +272,8 @@ checks. Inline text may match a SHA-256, SHA-384 or SHA-512 source.
 Compute each requested algorithm once per script across all active
 policies. Each policy must independently allow it. The host callback
 writes the standard padded base64 digest of the exact UTF-8 bytes to
-be executed. Other hashes and host patterns never grant access.
+be executed. Other hashes never grant access. Host patterns
+apply only in the site trial below.
 Nonces, hashes and strict-dynamic disable unsafe-inline. Strict-dynamic
 also disables URL matches. The binding grants no transitive trust.
 An element nonce cannot by itself admit any dependency. The document
@@ -313,17 +314,26 @@ the most recently requested node can receive its checked source.
 
 For an HTTPS document with site permission the browser instead calls
 `Session::prepare_cross_site`.
-Each external classic in the markup, including async, gets a
+Each external classic or module in markup, including async, gets a
 snapshot of its CORS mode and which policies its nonce satisfied
 before the nonce is hidden. The two sets of at most 32 policies fit
 one 64-bit mask. ScriptRules keeps the URL part of each rule on the
 page budget. Each policy not satisfied by the nonce must admit the
-origin via self, wildcard, HTTPS scheme or a canonical HTTPS origin.
-Strict-dynamic disables URL grants. The browser rechecks all policies
+URL via the same CSP3 matcher as for pictures. This includes bare
+hosts, subdomain wildcards, ports and paths. Paths apply only on
+the initial request. Strict-dynamic disables URL grants. The browser rechecks all policies
 on each redirect, including redirects back to the document's origin.
 The browser still enforces integrity, CORS, public reach, blocking,
 redirect limits and response checks (td-web/DESIGN.md, "Page scripts").
-Module imports inherit no classic's permission.
+Before resolution of an async classic, a module or any import the
+host must accept the per-hop checks via `ModuleSource::begin_script`.
+An import uses anonymous CORS and no nonce. Each entry in the module
+map keeps the union of policies for which the chain needed a nonce
+and whether any hop left the document's origin. A hit cannot borrow
+a nonce or the right to cross origins from an earlier fetch.
+Without this record the module cannot enter the map. A redirect
+refused for this element's nonce or credential mode cannot cache
+a failure for another element.
 
 A denied element stays out of both queues. If connect-src or its
 default disallows the origin, no Fetch binding is installed. String

@@ -5,7 +5,9 @@ use super::{
     SLICE,
 };
 mod elements;
-use crate::script::{Digests, Kind, LeftOut, Loss, ModuleSource, ScriptAccess, ScriptRules, Step};
+use crate::script::{
+    Digests, Kind, LeftOut, Loss, ModuleSource, ScriptAccess, ScriptNeeds, ScriptRules, Step,
+};
 use elements::{ElementTask, Pending};
 use td_alloc::BudgetShared;
 use td_js::{Ast, ModuleLoader, ParseErrorKind, ParseOptions, Scratch};
@@ -35,6 +37,7 @@ pub(crate) struct Graph {
 }
 
 struct Unit {
+    needs: ScriptNeeds,
     next: Option<usize>,
     request: Option<BudgetString>,
     response: Option<BudgetString>,
@@ -143,6 +146,7 @@ impl Graph {
         }
         self.units.try_push(Unit {
             next: None,
+            needs: ScriptNeeds::default(),
             request: None,
             response: None,
             edges: BudgetVec::new(body.budget())?,
@@ -182,7 +186,7 @@ impl Graph {
             if let Source::Module(node, id) = *slot {
                 if let Some(failure) = &self.unit(id)?.failed {
                     self.tell(source, failure);
-                    *slot = Source::RemoteModule(node);
+                    *slot = Source::RemoteModule(node, None);
                 }
             }
         }
@@ -197,10 +201,10 @@ impl Graph {
     ) -> Result<(), Termination> {
         check(source)?;
         for slot in entries {
-            if let Source::RemoteModule(node) = *slot {
+            if let Source::RemoteModule(node, access) = *slot {
                 let (_, reference, integrity) =
                     Prepared::reference(doc, node).ok_or(Fault::Corrupt)?;
-                match self.load(source, None, reference, true, integrity)? {
+                match self.load(source, None, reference, true, integrity, access)? {
                     Ok(id) => *slot = Source::Module(node, id),
                     Err(failure) => self.tell(source, &failure),
                 }
@@ -257,7 +261,7 @@ impl Graph {
                 for &atom in names.iter() {
                     let name = ast.atom(atom);
                     specifier(name.iter().copied(), &mut reference)?;
-                    let target = match self.load(source, Some(id), &reference, false, None)? {
+                    let target = match self.load(source, Some(id), &reference, false, None, None)? {
                         Ok(target) => target,
                         Err(failure) => {
                             failed = Some(failure);
@@ -336,6 +340,7 @@ impl Graph {
         reference: &str,
         entry: bool,
         integrity: Option<&str>,
+        access: Option<ScriptAccess>,
     ) -> Result<Result<usize, Failure>, Termination> {
         check(source)?;
         if integrity.is_some_and(|value| !source.readable(value)) {
@@ -346,6 +351,18 @@ impl Graph {
         }
         if reference.len() > MAX_URL {
             return Ok(Err(Failure::own(Loss::Failed)));
+        }
+        let access = if entry {
+            access
+        } else {
+            self.script_rules
+                .as_ref()
+                .map(|_| ScriptAccess::dependency())
+        };
+        if let Some(access) = access {
+            if let Err(why) = source.begin_script(access) {
+                return Ok(Err(Failure::own(why)));
+            }
         }
         let b = self.document.budget();
         let mut request = BudgetString::new(b)?;
@@ -378,6 +395,11 @@ impl Graph {
             check(source)?;
             let unit = self.units.get_mut(id).ok_or(Fault::Corrupt)?;
             if unit.request.as_deref() == Some(request.as_str()) {
+                if let Some(access) = access {
+                    if let Err(why) = access.check(unit.needs) {
+                        return Ok(Err(Failure::own(Loss::Left(why))));
+                    }
+                }
                 if unit.failed.is_none()
                     && integrity.is_some_and(|value| {
                         !source.verifies(value, unit.body.as_bytes(), &mut unit.digests)
@@ -412,7 +434,20 @@ impl Graph {
         let (response, failed) = match came {
             Ok(()) => (Some(response), None),
             Err(Loss::Memory) => return Err(Termination::OutOfMemory),
+            // A redirect refused for this element says nothing about
+            // another element's nonce or CORS mode. Leave the URL free.
+            Err(why @ Loss::Left(LeftOut::Policy | LeftOut::Site)) if access.is_some() => {
+                return Ok(Err(Failure::of(why, response)));
+            }
             Err(why) => (None, Some(Failure::of(why, response))),
+        };
+        let needs = if failed.is_none() && access.is_some() {
+            let Some(needs) = source.needs() else {
+                return Ok(Err(Failure::own(Loss::Left(LeftOut::Policy))));
+            };
+            needs
+        } else {
+            ScriptNeeds::default()
         };
         if failed.is_some() {
             body = BudgetString::new(b)?;
@@ -443,6 +478,7 @@ impl Graph {
         let bucket = self.buckets.get_mut(index).ok_or(Fault::Corrupt)?;
         self.units.try_push(Unit {
             next: *bucket,
+            needs,
             request: Some(request),
             response,
             body,
@@ -598,9 +634,9 @@ impl ImportRequest {
         self.reference.is_none() && self.target.is_none() && self.classic.is_none()
     }
 
-    /// Browser's per-hop checks for an async external classic.
-    pub fn classic_rules(&self) -> Option<(&BudgetShared<ScriptRules>, ScriptAccess)> {
-        Some((self.graph.script_rules.as_ref()?, self.element?.access?))
+    /// Original document policy for async scripts and imports.
+    pub fn script_rules(&self) -> Option<&BudgetShared<ScriptRules>> {
+        self.graph.script_rules.as_ref()
     }
 
     /// Whether an `http` source is asked for over `https`.
@@ -669,6 +705,7 @@ impl ImportRequest {
                 &reference,
                 self.element.is_some(),
                 self.integrity.as_deref(),
+                self.element.and_then(|e| e.access),
             )? {
                 Ok(id) => id,
                 Err(failure) => return Ok(Err(failure)),

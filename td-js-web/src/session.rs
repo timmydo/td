@@ -32,7 +32,7 @@ enum Admission<'a> {
 enum Source {
     Ready(BudgetString, Option<usize>),
     Module(NodeId, usize),
-    RemoteModule(NodeId),
+    RemoteModule(NodeId, Option<ScriptAccess>),
     Missing(NodeId, Option<ScriptAccess>),
 }
 
@@ -703,7 +703,7 @@ impl Session {
     }
 
     /// As prepare_with_policy, for a site where the person opted in
-    /// to cross-origin classic scripts. Use the per-element access with
+    /// to cross-origin scripts. Use the per-element access with
     /// script_rules on every hop. No other entry point widens access.
     pub fn prepare_cross_site(
         markup: &str,
@@ -842,7 +842,7 @@ impl Session {
             let away = origins.away(source.as_ref());
             let access = script_rules
                 .as_ref()
-                .filter(|_| candidate.kind == Kind::Classic && candidate.src.is_some())
+                .filter(|_| candidate.src.is_some())
                 .map(|_| ScriptAccess::for_element(&policies, e, candidate.mode));
             let why = if candidate.src.is_some() && !external {
                 Some(away.unwrap_or(LeftOut::Insecure))
@@ -857,10 +857,10 @@ impl Session {
             {
                 if e.attribute("charset").is_some() {
                     Some(LeftOut::Form)
-                } else if !at.https {
-                    Some(LeftOut::Insecure)
                 } else {
-                    (!checks.admits(access, at)).then_some(LeftOut::Policy)
+                    checks
+                        .check(access, at, false, &mut Default::default())
+                        .err()
                 }
             } else {
                 candidate.src.and_then(|src| {
@@ -896,7 +896,7 @@ impl Session {
                 }
                 sources.try_push(match candidate.kind {
                     Kind::Classic => Source::Missing(id, access),
-                    Kind::Module => Source::RemoteModule(id),
+                    Kind::Module => Source::RemoteModule(id, access),
                 })?;
                 has_external = true;
                 continue;
@@ -947,7 +947,8 @@ impl Session {
         }
         if let Some(graph) = &mut graph {
             graph.script_rules = script_rules;
-            graph.dependencies = policies.iter().flatten().all(|p| p.external(None));
+            graph.dependencies =
+                graph.script_rules.is_some() || policies.iter().flatten().all(|p| p.external(None));
             graph.upgrades = rules.as_ref().is_some_and(|r| r.upgrades());
         }
         if digest.is_some() {
@@ -1042,7 +1043,7 @@ impl Session {
         // elements, including any detached by an earlier script.
         let last_error = sources
             .iter()
-            .rposition(|s| matches!(s, Source::Missing(..) | Source::RemoteModule(_)));
+            .rposition(|s| matches!(s, Source::Missing(..) | Source::RemoteModule(..)));
         for (i, src) in sources.into_iter().enumerate() {
             session.page.defer_collection = last_error.is_some_and(|last| i < last);
             match src {
@@ -1062,7 +1063,7 @@ impl Session {
                             .step(host, Task::Graph(loader, Some(id), false), SLICE)?;
                     session.element(host, out)?;
                 }
-                Source::Missing(node, _) | Source::RemoteModule(node) => {
+                Source::Missing(node, _) | Source::RemoteModule(node, _) => {
                     let out = session
                         .page
                         .step(host, Task::Dispatch("error", node), SLICE)?;

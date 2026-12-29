@@ -1613,7 +1613,8 @@ The classic and module queue, DOM bindings, event dispatch
 and snapshot API are built. td-js-web/DESIGN.md defines their current
 scope. td-web/DESIGN.md, "Page scripts", narrows external sources
 to same-origin HTTPS and integrity-pinned anonymous HTTPS classics
-unless the person opts a site into cross-origin classics.
+unless the person opts a site into cross-origin classics, modules
+and imports.
 The rest of this
 section describes the target platform.
 
@@ -1886,7 +1887,8 @@ also gathers same-origin external scripts, anonymous integrity-pinned
 classics from other HTTPS origins and same-origin static module
 dependencies before code runs for the initial queue. With the person's
 permission for this site, it also admits unpinned cross-origin
-classics under its HTTPS, policy and response checks. These scripts
+classics and CORS modules and imports under its HTTPS, policy and
+response checks. These scripts
 run in the page's realm with its rights. Dynamic imports and parser
 async scripts use later worker tasks with the same page-wide limit
 and module map. Browser Fetch admits all seven methods over public

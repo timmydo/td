@@ -1,7 +1,7 @@
 //! A restrictive subset of CSP3 for parser-inserted scripts and the
 //! browser's same-origin HTTPS workers, and the lists of what else a page
 //! loads (`sources`). No URL source can widen a grant.
-use super::sources::Lists;
+use super::{sources::Lists, LeftOut};
 use td_alloc::{Budget, BudgetString, BudgetVec};
 use td_js::Termination;
 
@@ -24,6 +24,7 @@ pub struct Policy {
 }
 
 struct Rule {
+    destinations: Option<BudgetString>,
     inline: bool,
     same_origin: bool,
     any_https: bool,
@@ -42,6 +43,24 @@ pub struct ScriptAccess {
 }
 
 impl ScriptAccess {
+    pub(crate) fn dependency() -> Self {
+        Self {
+            mode: super::Mode::Anonymous,
+            nonce: 0,
+            integrity: false,
+        }
+    }
+
+    pub(crate) fn check(self, needs: ScriptNeeds) -> Result<(), LeftOut> {
+        if needs.foreign && self.mode == super::Mode::UseCredentials {
+            return Err(LeftOut::Site);
+        }
+        if needs.nonce & !self.nonce != 0 {
+            return Err(LeftOut::Policy);
+        }
+        Ok(())
+    }
+
     pub(crate) fn for_element(
         policies: &[Option<&Policy>],
         element: &td_html::document::Element,
@@ -67,17 +86,19 @@ impl ScriptAccess {
     }
 }
 
-struct Destinations {
-    same_origin: bool,
-    any_https: bool,
-    origins: BudgetVec<BudgetString>,
+/// What a whole chain of redirects needed. Reuse in the module map
+/// must not borrow another element's nonce or anonymous mode.
+#[derive(Default, Clone, Copy)]
+pub struct ScriptNeeds {
+    nonce: u64,
+    foreign: bool,
 }
 
 /// The original response and meta policies for the browser to consult
 /// again on redirects. Only the URL checks outlive the parse.
 pub struct ScriptRules {
-    page: BudgetString,
-    destinations: BudgetVec<Destinations>,
+    page: td_url::Url,
+    destinations: BudgetVec<Option<BudgetString>>,
 }
 
 impl ScriptRules {
@@ -90,33 +111,38 @@ impl ScriptRules {
         const _: () = assert!(MAX_POLICIES * 2 <= u64::BITS as usize);
         let mut destinations = BudgetVec::new(b)?;
         for rule in policies.iter().flatten().flat_map(|p| p.rules.iter()) {
-            let mut origins = BudgetVec::new(b)?;
-            for origin in rule.origins.iter() {
-                origins.try_push(BudgetString::copy(b, origin)?)?;
-            }
-            destinations.try_push(Destinations {
-                same_origin: rule.same_origin,
-                any_https: rule.any_https,
-                origins,
-            })?;
+            let list = rule
+                .destinations
+                .as_ref()
+                .map(|list| BudgetString::copy(b, list))
+                .transpose()?;
+            destinations.try_push(list)?;
         }
         Ok(Self {
-            page: BudgetString::copy(b, page.origin())?,
+            page: super::sources::copy_url(b, page)?,
             destinations,
         })
     }
 
-    pub fn admits(&self, access: ScriptAccess, url: &td_url::Url) -> bool {
-        url.https
-            && self.destinations.iter().enumerate().all(|(i, rule)| {
-                access.nonce & 1u64.checked_shl(i as u32).unwrap_or(0) != 0
-                    || rule.any_https
-                    || (rule.same_origin && url.origin() == self.page.as_str())
-                    || rule
-                        .origins
-                        .binary_search_by(|v| v.as_str().cmp(url.origin()))
-                        .is_ok()
-            })
+    pub fn check(
+        &self,
+        access: ScriptAccess,
+        url: &td_url::Url,
+        redirected: bool,
+        needs: &mut ScriptNeeds,
+    ) -> Result<(), LeftOut> {
+        if !url.https {
+            return Err(LeftOut::Insecure);
+        }
+        needs.foreign |= self.page.origin() != url.origin();
+        for (i, list) in self.destinations.iter().enumerate() {
+            if let Some(list) = list {
+                if !super::sources::matches(list, &self.page, url, redirected) {
+                    needs.nonce |= 1u64.checked_shl(i as u32).unwrap_or(0);
+                }
+            }
+        }
+        access.check(*needs)
     }
 }
 
@@ -319,6 +345,7 @@ impl Policy {
 
         let b = self.rules.budget();
         let mut rule = Rule {
+            destinations: None,
             inline: true,
             same_origin: true,
             any_https: true,
@@ -328,6 +355,18 @@ impl Policy {
         };
         if let Some(list) = element.or(script).or(default) {
             let strict = has(list, "'strict-dynamic'");
+            // Keep only URL expressions. The nonce must not survive
+            // preparation and strict-dynamic disables all URL grants.
+            let mut destinations = BudgetString::new(b).ok()?;
+            if !strict {
+                for token in list.split_ascii_whitespace() {
+                    if !token.starts_with('\'') || token.eq_ignore_ascii_case("'self'") {
+                        destinations.try_push_str(token).ok()?;
+                        destinations.try_push(' ').ok()?;
+                    }
+                }
+            }
+            rule.destinations = Some(destinations);
             rule.inline = !strict && has(list, "'unsafe-inline'");
             rule.same_origin = !strict && same_origin(list);
             rule.any_https = !strict && (has(list, "*") || has(list, "https:"));

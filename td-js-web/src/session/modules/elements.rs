@@ -87,6 +87,11 @@ impl ImportRequest {
         if reference.len() > MAX_URL {
             return Ok(Err(Failure::own(Loss::Failed)));
         }
+        if let Some(access) = self.element.and_then(|e| e.access) {
+            if let Err(why) = source.begin_script(access) {
+                return Ok(Err(Failure::own(why)));
+            }
+        }
         if let Err(why) = source.resolve(None, reference, true, &mut url) {
             if why == Loss::Memory {
                 return Err(Termination::OutOfMemory);

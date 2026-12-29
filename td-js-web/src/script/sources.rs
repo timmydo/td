@@ -1,5 +1,5 @@
-//! CSP3 source lists for what a scripted page asks for without running
-//! it: pictures, style sheets and fonts, its base and where its forms go.
+//! CSP3 URL matching for scripts, pictures, style sheets, fonts,
+//! the document base and form submissions.
 use super::Policy;
 use td_alloc::{Budget, BudgetString, BudgetVec};
 use td_js::Termination;
@@ -163,7 +163,7 @@ impl Resources {
     }
 }
 
-fn copy_url(b: &Budget, url: &Url) -> Result<Url, Termination> {
+pub(super) fn copy_url(b: &Budget, url: &Url) -> Result<Url, Termination> {
     url.copy_with(|len| {
         let mut text = Default::default();
         td_alloc::reserve_string_in(b, &mut text, len).ok()?;
@@ -175,7 +175,7 @@ fn copy_url(b: &Budget, url: &Url) -> Result<Url, Termination> {
 /// CSP3 "Does url match source list in origin with redirect count?". An
 /// expression that does not read, a keyword, a nonce and a hash match
 /// nothing.
-fn matches(list: &str, page: &Url, url: &Url, redirected: bool) -> bool {
+pub(super) fn matches(list: &str, page: &Url, url: &Url, redirected: bool) -> bool {
     list.split_ascii_whitespace()
         .any(|one| expression(one, page, url, redirected).unwrap_or(false))
 }

@@ -9,7 +9,7 @@ use td_charset::Encoding;
 use td_js_web::{
     script::{
         check_strict_response, resolve, Digests, LeftOut, Loss, Mode, ModuleSource, ScriptAccess,
-        ScriptRules,
+        ScriptNeeds, ScriptRules,
     },
     ImportRequest, Prepared,
 };
@@ -88,7 +88,8 @@ struct Loader<'a> {
     tally: &'a Tally,
     upgrades: bool,
     rules: Option<&'a ScriptRules>,
-    async_classic: Option<ScriptAccess>,
+    access: Option<ScriptAccess>,
+    needs: ScriptNeeds,
 }
 
 /// Why a script is not had, and the address refused, if that is why.
@@ -106,7 +107,9 @@ struct Classic {
 impl Classic {
     fn run(&mut self, loader: &Loader<'_>) {
         if let Some((url, deadline)) = self.request.take() {
-            self.answer = loader.download(url, deadline, self.access);
+            self.answer = loader
+                .download(url, deadline, self.access)
+                .map(|(loaded, _)| loaded);
         }
     }
 }
@@ -250,7 +253,7 @@ impl Loader<'_> {
         url: Url,
         deadline: Instant,
         access: Option<ScriptAccess>,
-    ) -> Result<fetch::Loaded, Refused> {
+    ) -> Result<(fetch::Loaded, ScriptNeeds), Refused> {
         let foreign = url.origin() != self.page.origin();
         let expired = || self.cancelled() || Instant::now() >= deadline;
         let ask = Ask {
@@ -259,8 +262,16 @@ impl Loader<'_> {
             limit: MAX_SOURCE,
             deadline: Some(deadline),
         };
-        let admits =
-            |at: &Url, _: bool| self.rules.zip(access).is_some_and(|(r, a)| r.admits(a, at));
+        let needs = std::cell::Cell::new(ScriptNeeds::default());
+        let admits = |at: &Url, redirected: bool| {
+            let mut checked = needs.get();
+            let admitted = self
+                .rules
+                .zip(access)
+                .is_some_and(|(r, a)| r.check(a, at, redirected, &mut checked).is_ok());
+            needs.set(checked);
+            admitted
+        };
         let origin = self.page.origin();
         let policy = if let Some(access) = access {
             match access.mode {
@@ -299,7 +310,7 @@ impl Loader<'_> {
         if expired() {
             return Err((Loss::Late, None));
         }
-        Ok(loaded)
+        Ok((loaded, needs.get()))
     }
 
     /// Whether `url` is of the page's origin.
@@ -316,7 +327,7 @@ impl Loader<'_> {
     ) -> Result<(), Loss> {
         let at = self.asked(Url::parse(url).map_err(|_| Loss::Failed)?);
         let came = (|| {
-            if self.async_classic.is_none() {
+            if self.access.is_none() {
                 if let Err(why) = self.home(&at) {
                     return Err((why, Some(at)));
                 }
@@ -326,7 +337,8 @@ impl Loader<'_> {
                 .take()
                 .unwrap_or_else(|| Instant::now() + wait(self.page));
             let _slot = self.slot(deadline)?;
-            let loaded = self.download(at, deadline, self.async_classic)?;
+            let (loaded, needs) = self.download(at, deadline, self.access)?;
+            self.needs = needs;
             let text = original(&loaded.reply, encoding).ok_or((Loss::Failed, None))?;
             if self.cancelled() {
                 return Err((Loss::Late, None));
@@ -354,6 +366,19 @@ fn serialize(url: &Url, out: &mut BudgetString) -> bool {
 }
 
 impl ModuleSource for Loader<'_> {
+    fn begin_script(&mut self, access: ScriptAccess) -> Result<(), Loss> {
+        if self.rules.is_none() {
+            return Err(Loss::Left(LeftOut::Policy));
+        }
+        self.access = Some(access);
+        self.needs = ScriptNeeds::default();
+        Ok(())
+    }
+
+    fn needs(&self) -> Option<ScriptNeeds> {
+        Some(self.needs)
+    }
+
     fn cancelled(&self) -> bool {
         self.stopped.load(Ordering::SeqCst)
     }
@@ -378,12 +403,17 @@ impl ModuleSource for Loader<'_> {
             None => self.base,
         };
         let url = self.asked(resolve(base, reference).ok_or(Loss::Failed)?);
-        if self.async_classic.is_none() {
-            if let Err(why) = self.home(&url) {
-                out.clear();
-                let _ = out.try_push_str(url.origin());
-                return Err(why);
-            }
+        let admitted = if let Some((rules, access)) = self.rules.zip(self.access) {
+            rules
+                .check(access, &url, false, &mut ScriptNeeds::default())
+                .map_err(Loss::Left)
+        } else {
+            self.home(&url)
+        };
+        if let Err(why) = admitted {
+            out.clear();
+            let _ = out.try_push_str(url.origin());
+            return Err(why);
         }
         if !serialize(&url, out) {
             return Err(Loss::Memory);
@@ -481,7 +511,8 @@ pub(super) fn gather(
         encoding,
         first: None,
         rules: rules.as_deref(),
-        async_classic: None,
+        access: None,
+        needs: ScriptNeeds::default(),
         stopped,
         tally,
         upgrades,
@@ -514,15 +545,13 @@ pub(super) fn import(
     }
     let site = Site::of(page, request.budget()).ok()?;
     let upgrades = request.upgrades();
-    let (rules, async_classic) = match request.classic_rules() {
-        Some((rules, access)) => {
-            let Ok(rules) = rules.try_clone() else {
-                tally.scripts().memory();
-                return None;
-            };
-            (Some(rules), Some(access))
-        }
-        None => (None, None),
+    let Ok(rules) = request
+        .script_rules()
+        .map(BudgetShared::try_clone)
+        .transpose()
+    else {
+        tally.scripts().memory();
+        return None;
     };
     let screen = Screen::subresource(blocking, Some(tally), Kind::Script, text, site.host());
     let judged = request.base().map(BudgetShared::try_clone);
@@ -539,7 +568,8 @@ pub(super) fn import(
         encoding,
         first: Some(deadline),
         rules: rules.as_deref(),
-        async_classic,
+        access: None,
+        needs: ScriptNeeds::default(),
         stopped,
         tally,
         upgrades,

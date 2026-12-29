@@ -24,8 +24,9 @@ portal. A site can be disabled separately with `Ctrl+Shift+J`.
 The browser admits inline classics and modules and same-origin
 HTTPS sources, including imports, async scripts and dedicated
 workers. A page may opt into pinned anonymous classics from another
-HTTPS origin. The person may allow more classics from other sites
-for one HTTPS site (§10, "Page scripts"). The browser grants Web Storage, IndexedDB,
+HTTPS origin. The person may allow classics, modules and imports
+from other sites for one HTTPS site (§10, "Page scripts"). The
+browser grants Web Storage, IndexedDB,
 public HTTPS Fetch with CORS and same-origin secure WebSockets.
 Page scripts and workers run
 in separate site processes through td-js, td's own interpreter
@@ -510,12 +511,12 @@ by who chose them:
   Editing, pending prompts, selection and active gestures inhibit it.
   Stop or Escape cancels it. Each fresh reply sets its own timer without
   adding a back entry.
-- A parser-inserted **script source** or any of its static imports
-  (§10, "Page scripts") stays on the HTTPS origin of the final
-  document at every hop except for a pinned anonymous classic,
-  which may make one CORS request to its declared HTTPS origin
-  without cookies or redirects. Both use `public` reach, even on a
-  local page.
+- A parser-inserted **script source** or import (§10, "Page scripts")
+  uses HTTPS and `public` reach, even on a local page. Every hop
+  stays on the final document's origin unless the person has enabled
+  other origins for this site. A pinned anonymous classic can also
+  make one CORS request to its declared HTTPS origin without cookies
+  or redirects. Modules and imports always need CORS off origin.
 - A **script's request** uses HTTPS and `public` reach at every hop.
   All seven script methods can use CORS as described in §10. The broader reach
   below requires service support that is still to come. A
@@ -2809,8 +2810,11 @@ can load from another origin. A plain script uses a public GET with
 no Origin and observes Cross-Origin-Resource-Policy as for a picture.
 An anonymous crossorigin script needs CORS as for a font. A foreign
 script with integrity must use that CORS path. Never send a credentialed
-request across origins. Other origins' modules, imports and scripts
-created by the page remain out of scope.
+request across origins. The site permission also covers modules
+in markup, including async, and static and dynamic imports. Each
+module request uses anonymous CORS off origin, even without a
+crossorigin attribute. An element asking for credentials stays on
+origin. A script element added by script still makes no request.
 
 The initial URL and up to five redirects each require HTTPS after
 any policy upgrade, public reach, a pass through script blocking and
@@ -2835,7 +2839,10 @@ show the first layout and run timers while a script loads. An inline
 classic ignores `async`.
 
 An external module is identified by its resolved request URL, shared
-across the page. Inline modules remain distinct. `import.meta.url`
+across the page. Reuse requires permission for the whole redirect
+chain, including intermediate hops, under the new request's own
+policy and credential mode. Imports inherit no element nonce.
+Inline modules remain distinct. `import.meta.url`
 gives the final URL of the module or, for an inline module, the
 document. It includes the query and excludes the fragment. A module
 reference naming a fragment, bare specifiers and import maps are
