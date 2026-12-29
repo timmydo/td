@@ -4,8 +4,8 @@
 //! on top of them (`resolve`, `address`), which take what a document or a
 //! person wrote and either reduce it to that strict form or say why not.
 //! A reference is never read one way here and another by the fetch
-//! service: everything this crate hands back parses again through
-//! `Url::parse`. A URL's host may hold underscores, a destination's may
+//! service. Browser callers can set their byte bound and supply storage
+//! through `Addresses`. A URL's host may hold underscores, a destination's may
 //! not: a URL whose `destination` must be named by an allowlist or a rule
 //! (td-agent's `web_fetch`) is also held to `Destination::parse`, which
 //! refuses such a host. A client that sends credentials takes a
@@ -29,8 +29,72 @@
 
 use td_std::prelude::*;
 
-/// The longest URL taken.
+/// Default URL limit for callers which do not supply their own.
 pub const MAX_URL: usize = 2048;
+
+/// A byte limit for browser-style addresses. Absolute DNS names lose
+/// their trailing dot here, as in `Url::parse`. Network clients which
+/// preserve the dot use `Url::parse_within` and `Url::join_within`.
+///
+/// Each operation asks the caller for both scratch and retained strings
+/// as in `Url::copy_with`. Supply at least the requested capacity or
+/// return None. Previous buffer contents are discarded. Callers holding
+/// a result account for its storage for as long as they keep it.
+#[derive(Clone, Copy, Debug)]
+pub struct Addresses {
+    max: usize,
+}
+
+/// Refusals carry no address text or credentials.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AddressError {
+    Length { bytes: usize, max: usize },
+    Invalid(&'static str),
+    Storage,
+}
+
+impl core::fmt::Display for AddressError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Length { bytes, max } => write!(f, "the URL is {bytes} bytes; at most {max}"),
+            Self::Invalid(why) => f.write_str(why),
+            Self::Storage => f.write_str("not enough room for the address"),
+        }
+    }
+}
+
+use AddressError::{Invalid, Storage};
+type Buffers<'a> = dyn FnMut(usize) -> Option<String> + 'a;
+
+fn buffer(supply: &mut Buffers<'_>, capacity: usize) -> Result<String, AddressError> {
+    let mut out = supply(capacity)
+        .filter(|s| s.capacity() >= capacity)
+        .ok_or(Storage)?;
+    out.clear();
+    Ok(out)
+}
+
+fn append(out: &mut String, text: &str) -> Result<(), AddressError> {
+    if text.len() > out.capacity() - out.len() {
+        return Err(Storage);
+    }
+    out.push_str(text);
+    Ok(())
+}
+
+fn copy(supply: &mut Buffers<'_>, text: &str) -> Result<String, AddressError> {
+    let mut out = buffer(supply, text.len())?;
+    append(&mut out, text)?;
+    Ok(out)
+}
+
+fn legacy(capacity: usize) -> Option<String> {
+    Some(String::with_capacity(capacity))
+}
+
+fn why(error: AddressError) -> String {
+    error.to_string()
+}
 
 /// A destination on an allowlist: a host, a DNS name in lower case or
 /// an IP address, and a port.
@@ -44,36 +108,54 @@ impl Destination {
     /// `host`, `host:port`, `[v6]` or `[v6]:port`; 443 when no port is
     /// named. A name is held to `dns_or_v4`, as an allowlist names one.
     pub fn parse(text: &str) -> Result<Self, String> {
-        Self::parse_with(text, Names::Strict)
+        Self::read(text, Names::Strict, 443, &mut legacy)
+            .map(|(destination, _)| destination)
+            .map_err(|_| format!("{text:?} is not a host with an optional port"))
     }
 
-    fn parse_with(text: &str, names: Names) -> Result<Self, String> {
-        let wrong = || format!("{text:?} is not a host with an optional port");
+    fn read(
+        text: &str,
+        names: Names,
+        default: u16,
+        supply: &mut Buffers<'_>,
+    ) -> Result<(Self, bool), AddressError> {
+        use core::fmt::Write;
+        let wrong = Invalid("the authority is not a host with an optional port");
         let (host, port) = if let Some(rest) = text.strip_prefix('[') {
-            let (inner, after) = rest.split_once(']').ok_or_else(wrong)?;
-            let v6 = inner.parse::<core::net::Ipv6Addr>().map_err(|_| wrong())?;
+            let (inner, after) = rest.split_once(']').ok_or(wrong)?;
+            let v6 = inner.parse::<core::net::Ipv6Addr>().map_err(|_| wrong)?;
             let port = match after {
                 "" => None,
-                after => Some(after.strip_prefix(':').ok_or_else(wrong)?),
+                after => Some(
+                    after
+                        .strip_prefix(':')
+                        .ok_or(Invalid("the URL's host is not followed by a port"))?,
+                ),
             };
-            (format!("[{v6}]"), port)
+            // Eight four-digit groups, seven colons and the brackets.
+            let mut host = buffer(supply, 41)?;
+            write!(host, "[{v6}]").map_err(|_| Storage)?;
+            (host, port)
         } else {
             let (host, port) = match text.rsplit_once(':') {
                 Some((host, port)) => (host, Some(port)),
                 None => (text, None),
             };
-            (name_or_v4(host, names).ok_or_else(wrong)?, port)
+            let mut host = copy(supply, name_or_v4(host, names).ok_or(wrong)?)?;
+            host.make_ascii_lowercase();
+            (host, port)
         };
+        let named = port.is_some();
         let port = match port {
-            None => 443,
+            None => default,
             Some(port) => Some(port)
                 .filter(|port| (1..=5).contains(&port.len()))
                 .filter(|port| port.bytes().all(|b| b.is_ascii_digit()))
                 .and_then(|port| port.parse::<u16>().ok())
                 .filter(|port| *port != 0)
-                .ok_or_else(wrong)?,
+                .ok_or(wrong)?,
         };
-        Ok(Self { host, port })
+        Ok((Self { host, port }, named))
     }
 
     /// As configuration writes it: the port left off when it is 443.
@@ -107,12 +189,12 @@ enum Names {
 /// and some hosts' names do; such a host is never a destination an
 /// allowlist names.
 pub fn dns_or_v4(host: &str) -> Option<String> {
-    name_or_v4(host, Names::Strict)
+    name_or_v4(host, Names::Strict).map(str::to_ascii_lowercase)
 }
 
-fn name_or_v4(host: &str, names: Names) -> Option<String> {
+fn name_or_v4(host: &str, names: Names) -> Option<&str> {
     if host.parse::<core::net::Ipv4Addr>().is_ok() {
-        return Some(host.to_string());
+        return Some(host);
     }
     let name = host.strip_suffix('.').unwrap_or(host);
     let label_ok = |label: &str| {
@@ -134,7 +216,7 @@ fn name_or_v4(host: &str, names: Names) -> Option<String> {
     });
     let kept = if names == Names::Absolute { host } else { name };
     (!name.is_empty() && name.len() <= 253 && name.split('.').all(label_ok) && !numeric)
-        .then(|| kept.to_ascii_lowercase())
+        .then_some(kept)
 }
 
 /// A URL as it is fetched: its origin, `scheme://host[:port]` with the
@@ -192,20 +274,22 @@ impl Url {
     /// without its scheme, a path, a query or a path relative to this
     /// one's directory; then taken as `parse` takes any.
     pub fn join(&self, location: &str) -> Result<Self, String> {
-        Self::parse(&self.joined(location)?)
+        let parts = self.joined(location).map_err(why)?;
+        Self::parse(&assemble(&parts, Addresses::new(MAX_URL), &mut legacy).map_err(why)?)
     }
 
     /// `join`, the result taken as `parse_within` takes any: up to `max`
     /// bytes, an absolute name's trailing dot kept.
     pub fn join_within(&self, location: &str, max: usize) -> Result<Self, String> {
-        Self::parse_within(&self.joined(location)?, max)
+        let parts = self.joined(location).map_err(why)?;
+        let text = assemble(&parts, Addresses::new(max), &mut legacy).map_err(why)?;
+        Self::parse_within(&text, max)
     }
 
     /// The base a document at this address has for the `href` of its
     /// `base` element, read as `resolve` reads any; none where that gives
     /// no address, and then this one is the base.
     pub fn base(&self, href: &str) -> Option<Self> {
-        // `resolve` copies it before it looks at the length.
         if href.len() > MAX_URL {
             return None;
         }
@@ -217,8 +301,8 @@ impl Url {
         }
     }
 
-    /// `location` joined against this URL, as text.
-    fn joined(&self, location: &str) -> Result<String, String> {
+    /// Parts of the redirect in order, measured before concatenation.
+    fn joined<'a>(&'a self, location: &'a str) -> Result<[&'a str; 4], AddressError> {
         let location = location.trim_matches(|c: char| c <= ' ');
         // `http:/x` or `https:x` is read differently by each parser; only
         // a scheme followed by `//` is taken as one.
@@ -232,7 +316,7 @@ impl Url {
                 && !rest.starts_with("//")
         });
         if named {
-            return Err("it names a scheme without `//`".into());
+            return Err(Invalid("it names a scheme without `//`"));
         }
         let scheme = location
             .split_once("://")
@@ -243,23 +327,27 @@ impl Url {
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
             });
-        let joined = if scheme.is_some() {
-            location.to_string()
-        } else if let Some(rest) = location.strip_prefix("//") {
-            format!("{}://{rest}", if self.https { "https" } else { "http" })
+        if scheme.is_some() {
+            Ok(["", "", "", location])
+        } else if location.starts_with("//") {
+            Ok([
+                if self.https { "https:" } else { "http:" },
+                "",
+                "",
+                location,
+            ])
         } else if location.starts_with('/') {
-            format!("{}{location}", self.origin)
+            Ok([&self.origin, "", "", location])
         } else if location.starts_with('?') {
             let path = self.path.split('?').next().unwrap_or_default();
-            format!("{}{path}{location}", self.origin)
+            Ok([&self.origin, path, "", location])
         } else if location.is_empty() || location.starts_with('#') {
-            self.text()
+            Ok([&self.origin, &self.path, "", ""])
         } else {
             let path = self.path.split('?').next().unwrap_or_default();
             let directory = path.rsplit_once('/').map_or("", |(directory, _)| directory);
-            format!("{}{directory}/{location}", self.origin)
-        };
-        Ok(joined)
+            Ok([&self.origin, directory, "/", location])
+        }
     }
 }
 
@@ -295,26 +383,34 @@ fn check_text(text: &str, max: usize) -> Result<(), String> {
     if text.len() > max {
         return Err(format!("the URL is {} bytes; at most {max}", text.len()));
     }
+    printable(text)?;
+    Ok(())
+}
+
+fn printable(text: &str) -> Result<(), &'static str> {
     if !text.bytes().all(|b| b.is_ascii_graphic()) {
-        return Err("the URL has a space, a control character or a character outside ASCII; percent-encode it".into());
+        return Err("the URL has a space, a control character or a character outside ASCII; percent-encode it");
     }
     if text.contains('\\') {
-        return Err("the URL has a backslash".into());
+        return Err("the URL has a backslash");
     }
     Ok(())
 }
 
 /// Whether `scheme` is `https` rather than `http`; any other is refused.
-fn scheme_is_https(scheme: &str) -> Result<bool, String> {
+fn web_scheme(scheme: &str) -> Option<bool> {
     if scheme.eq_ignore_ascii_case("https") {
-        Ok(true)
+        Some(true)
     } else if scheme.eq_ignore_ascii_case("http") {
-        Ok(false)
+        Some(false)
     } else {
-        Err(format!(
-            "the URL's scheme is {scheme:?}; only http and https are fetched"
-        ))
+        None
     }
+}
+
+fn scheme_is_https(scheme: &str) -> Result<bool, String> {
+    web_scheme(scheme)
+        .ok_or_else(|| format!("the URL's scheme is {scheme:?}; only http and https are fetched"))
 }
 
 fn parse_parts(text: &str, max: usize, names: Names) -> Result<Parts, String> {
@@ -345,55 +441,62 @@ fn origin_text(https: bool, destination: &Destination) -> String {
 
 /// The authority, path and query after `scheme://`, already checked as
 /// `check_text` checks them.
-fn parse_after_scheme(https: bool, rest: &str, names: Names) -> Result<Parts, String> {
+fn split_authority(rest: &str) -> Result<(&str, &str), AddressError> {
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let (authority, tail) = rest
-        .split_at_checked(end)
-        .ok_or("the URL could not be split")?;
+    rest.split_at_checked(end)
+        .ok_or(Invalid("the URL could not be split"))
+}
+
+fn parse_after_scheme(https: bool, rest: &str, names: Names) -> Result<Parts, String> {
+    let (authority, tail) = split_authority(rest).map_err(why)?;
     let (userinfo, authority) = match authority.rsplit_once('@') {
         Some((userinfo, host)) => (Some(decode_userinfo(userinfo)?), host),
         None => (None, authority),
     };
+    let (url, named_port) = components(https, authority, tail, names, &mut legacy).map_err(why)?;
+    Ok(Parts {
+        url,
+        userinfo,
+        named_port,
+    })
+}
+
+fn components(
+    https: bool,
+    authority: &str,
+    tail: &str,
+    names: Names,
+    supply: &mut Buffers<'_>,
+) -> Result<(Url, bool), AddressError> {
+    use core::fmt::Write;
     if authority.contains('%') {
-        return Err("the URL's host is percent-encoded".into());
+        return Err(Invalid("the URL's host is percent-encoded"));
     }
     let default = if https { 443 } else { 80 };
-    // The scheme's port where none is named; an unclosed bracket is
-    // left for the destination to refuse.
-    let (with_port, named_port) = match authority.strip_prefix('[') {
-        Some(inner) => match inner.split_once(']').map(|(_, after)| after) {
-            Some("") => (format!("{authority}:{default}"), false),
-            Some(after) if !after.starts_with(':') => {
-                return Err("the URL's host is not followed by a port".into())
-            }
-            _ => (authority.to_string(), true),
-        },
-        None if authority.contains(':') => (authority.to_string(), true),
-        None => (format!("{authority}:{default}"), false),
-    };
-    let destination = Destination::parse_with(&with_port, names)
-        .map_err(|_| format!("{authority:?} is not a host with an optional port"))?;
-    let origin = origin_text(https, &destination);
-    let tail = tail.split('#').next().unwrap_or_default();
-    let (path, query) = match tail.split_once('?') {
-        Some((path, query)) => (path, Some(query)),
-        None => (tail, None),
-    };
-    let mut path = without_dots(path);
-    if let Some(query) = query {
-        path.push('?');
-        path.push_str(query);
+    let (destination, named) = Destination::read(authority, names, default, supply)?;
+    let scheme = if https { "https://" } else { "http://" };
+    // The optional colon and at most five decimal port digits.
+    let port = other_port(https, destination.port);
+    let mut origin = buffer(
+        supply,
+        scheme.len() + destination.host.len() + if port.is_some() { 6 } else { 0 },
+    )?;
+    append(&mut origin, scheme)?;
+    append(&mut origin, &destination.host)?;
+    if let Some(port) = port {
+        write!(origin, ":{port}").map_err(|_| Storage)?;
     }
-    Ok(Parts {
-        url: Url {
+    let tail = tail.split('#').next().unwrap_or_default();
+    let path = without_dots(tail, supply)?;
+    Ok((
+        Url {
             https,
             destination,
             origin,
             path,
         },
-        userinfo,
-        named_port,
-    })
+        named,
+    ))
 }
 
 /// A URL's user and password, percent-decoded, as
@@ -504,27 +607,34 @@ impl Proxy {
 /// removed as the fetch service's parser removes them (RFC 3986 §5.2.4,
 /// WHATWG's URL standard), so that the URL said and joined against is
 /// the one fetched; it begins with `/`.
-fn without_dots(path: &str) -> String {
-    let segments: Vec<&str> = path.strip_prefix('/').unwrap_or(path).split('/').collect();
-    let count = segments.len();
-    let mut kept: Vec<&str> = Vec::with_capacity(count);
-    for (at, segment) in segments.into_iter().enumerate() {
-        let last = at + 1 == count;
-        let lower = segment.to_ascii_lowercase();
-        let up = matches!(lower.as_str(), ".." | ".%2e" | "%2e." | "%2e%2e");
-        let here = matches!(lower.as_str(), "." | "%2e");
+fn without_dots(tail: &str, supply: &mut Buffers<'_>) -> Result<String, AddressError> {
+    let query_at = tail.find('?').unwrap_or(tail.len());
+    let (path, query) = tail
+        .split_at_checked(query_at)
+        .ok_or(Invalid("the URL could not be split"))?;
+    // Use the result as the segment stack. Each reverse search removes
+    // the bytes it scanned, even for thousands of consecutive slashes.
+    let mut out = buffer(supply, tail.len() + usize::from(!path.starts_with('/')))?;
+    let mut segments = path.strip_prefix('/').unwrap_or(path).split('/').peekable();
+    while let Some(segment) = segments.next() {
+        let up = ["..", ".%2e", "%2e.", "%2e%2e"]
+            .iter()
+            .any(|dot| segment.eq_ignore_ascii_case(dot));
+        let here = segment == "." || segment.eq_ignore_ascii_case("%2e");
         if up {
-            kept.pop();
+            out.truncate(out.rfind('/').unwrap_or(0));
         }
         if up || here {
-            if last {
-                kept.push("");
+            if segments.peek().is_none() {
+                append(&mut out, "/")?;
             }
         } else {
-            kept.push(segment);
+            append(&mut out, "/")?;
+            append(&mut out, segment)?;
         }
     }
-    format!("/{}", kept.join("/"))
+    append(&mut out, query)?;
+    Ok(out)
 }
 
 impl Url {
@@ -646,18 +756,9 @@ const NAMED_ONLY: &[&str] = &[
 /// port and `http:` or `https:` without `//`, which WHATWG reads by the
 /// base, are refused.
 pub fn resolve(base: &Url, href: &str) -> Result<Reference, String> {
-    let cleaned = clean(href)?;
-    if let Some(scheme) = scheme_of(&cleaned) {
-        if !matches!(scheme.as_str(), "http" | "https") {
-            return Ok(Reference::Other { scheme });
-        }
-    }
-    let (reference, fragment) = split_fragment(&cleaned);
-    let encoded = encode(&reference)?;
-    Ok(Reference::Fetch {
-        url: base.join(&encoded)?,
-        fragment,
-    })
+    Addresses::new(MAX_URL)
+        .reference(Some(base), href, &mut legacy, false)
+        .map_err(why)
 }
 
 /// What a person typed as an address, its fragment set aside first: a
@@ -667,59 +768,232 @@ pub fn resolve(base: &Url, href: &str) -> Result<Reference, String> {
 /// or `example.org/?next=https://x` say, is a host and path taken as
 /// `https://`. The result is encoded as `resolve` encodes a reference.
 pub fn address(text: &str) -> Result<Reference, String> {
-    let cleaned = clean(text)?;
-    if cleaned.is_empty() {
-        return Err("no address was given".into());
+    Addresses::new(MAX_URL)
+        .reference(None, text, &mut legacy, false)
+        .map_err(why)
+}
+
+impl Addresses {
+    /// Bound each of the cleaned input, encoded and joined URL, and
+    /// final address including its normalized path, query, '#' and
+    /// fragment. A length refusal names the first representation over
+    /// the limit. A document base also checks its raw attribute length.
+    pub const fn new(max: usize) -> Self {
+        Self { max }
     }
-    let (reference, fragment) = split_fragment(&cleaned);
-    let absolute = match scheme_of(&reference) {
-        Some(scheme) if slashed(after_colon(&reference)) => {
-            if !matches!(scheme.as_str(), "http" | "https") {
-                return Ok(Reference::Other { scheme });
+
+    /// Inclusive upper bound in bytes.
+    pub const fn max_bytes(self) -> usize {
+        self.max
+    }
+
+    fn check(self, bytes: usize) -> Result<(), AddressError> {
+        if bytes > self.max {
+            return Err(AddressError::Length {
+                bytes,
+                max: self.max,
+            });
+        }
+        Ok(())
+    }
+
+    /// Strict form, dropping the fragment as `Url::parse` does.
+    pub fn parse(
+        self,
+        text: &str,
+        mut supply: impl FnMut(usize) -> Option<String>,
+    ) -> Result<Url, AddressError> {
+        self.read(text, 0, &mut supply, true)
+    }
+
+    /// Strict redirect, as `Url::join` but also checking the final size.
+    pub fn join(
+        self,
+        base: &Url,
+        location: &str,
+        mut supply: impl FnMut(usize) -> Option<String>,
+    ) -> Result<Url, AddressError> {
+        let location = location.trim_matches(|c: char| c <= ' ');
+        self.check(location.len())?;
+        let parts = base.joined(location)?;
+        let text = assemble(&parts, self, &mut supply)?;
+        let fragment = if location.starts_with('#') {
+            location.len()
+        } else {
+            0
+        };
+        self.read(&text, fragment, &mut supply, true)
+    }
+
+    /// A reference in a document, as in `resolve`.
+    pub fn resolve(
+        self,
+        base: &Url,
+        href: &str,
+        mut supply: impl FnMut(usize) -> Option<String>,
+    ) -> Result<Reference, AddressError> {
+        self.reference(Some(base), href, &mut supply, true)
+    }
+
+    /// A typed address, as in `address`.
+    pub fn address(
+        self,
+        text: &str,
+        mut supply: impl FnMut(usize) -> Option<String>,
+    ) -> Result<Reference, AddressError> {
+        self.reference(None, text, &mut supply, true)
+    }
+
+    /// A document base. A caller can distinguish a refused base from a
+    /// failure to reserve memory before falling back to the page URL.
+    pub fn base(
+        self,
+        base: &Url,
+        href: &str,
+        supply: impl FnMut(usize) -> Option<String>,
+    ) -> Result<Url, AddressError> {
+        self.check(href.len())?;
+        match self.resolve(base, href, supply)? {
+            Reference::Fetch { url, .. } => Ok(url),
+            Reference::Other { .. } => Err(Invalid("the base is not HTTP or HTTPS")),
+        }
+    }
+
+    fn read(
+        self,
+        text: &str,
+        fragment: usize,
+        supply: &mut Buffers<'_>,
+        whole: bool,
+    ) -> Result<Url, AddressError> {
+        self.check(text.len())?;
+        printable(text).map_err(Invalid)?;
+        let (scheme, rest) = text.split_once("://").ok_or(Invalid(
+            "the URL has no scheme; it begins http:// or https://",
+        ))?;
+        let https = web_scheme(scheme).ok_or(Invalid("only http and https are fetched"))?;
+        let (authority, tail) = split_authority(rest)?;
+        if authority.contains('@') {
+            return Err(Invalid(
+                "the URL names a user or a password, which are not sent",
+            ));
+        }
+        let (url, _) = components(https, authority, tail, Names::Url, supply)?;
+        if whole {
+            let hash = tail.find('#').map_or(0, |at| tail.len() - at);
+            let bytes = url
+                .origin
+                .len()
+                .checked_add(url.path.len())
+                .and_then(|n| n.checked_add(hash))
+                .and_then(|n| n.checked_add(fragment))
+                .ok_or(Storage)?;
+            self.check(bytes)?;
+        }
+        Ok(url)
+    }
+
+    // Legacy callers bound the cleaned reference and joined request
+    // independently. Explicit policies also check the whole result.
+    fn reference(
+        self,
+        base: Option<&Url>,
+        text: &str,
+        supply: &mut Buffers<'_>,
+        whole: bool,
+    ) -> Result<Reference, AddressError> {
+        let trimmed = text.trim_matches(|c: char| c <= ' ');
+        let removed = trimmed
+            .bytes()
+            .filter(|b| matches!(b, b'\t' | b'\n' | b'\r'))
+            .count();
+        let len = trimmed.len() - removed;
+        self.check(len)?;
+        let mut cleaned;
+        let text = if removed == 0 {
+            trimmed
+        } else {
+            cleaned = buffer(supply, len)?;
+            for run in trimmed.split(['\t', '\n', '\r']) {
+                append(&mut cleaned, run)?;
             }
-            reference
+            &cleaned
+        };
+        if base.is_none() && text.is_empty() {
+            return Err(Invalid("no address was given"));
         }
-        Some(scheme) if matches!(scheme.as_str(), "http" | "https") => {
-            format!("{scheme}://{}", after_colon(&reference))
-        }
-        Some(scheme) if NAMED_ONLY.contains(&scheme.as_str()) => {
-            return Ok(Reference::Other { scheme });
-        }
-        _ => format!("https://{reference}"),
-    };
-    let encoded = encode(&absolute)?;
-    Ok(Reference::Fetch {
-        url: Url::parse(&encoded)?,
-        fragment,
-    })
-}
-
-/// `text` without its leading and trailing spaces and C0 controls and
-/// without any tab or line break, at most `MAX_URL` bytes.
-fn clean(text: &str) -> Result<String, String> {
-    let trimmed = text.trim_matches(|c: char| c <= ' ');
-    let cleaned: String = trimmed
-        .chars()
-        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
-        .collect();
-    if cleaned.len() > MAX_URL {
-        return Err(format!(
-            "the reference is {} bytes; at most {MAX_URL}",
-            cleaned.len()
-        ));
+        let (reference, fragment) = text
+            .split_once('#')
+            .map_or((text, None), |(r, f)| (r, Some(f)));
+        let scheme = scheme_of(reference);
+        let absolute;
+        let target = match scheme {
+            Some(s) if base.is_some() || slashed(after_colon(reference)) => {
+                if web_scheme(s).is_none() {
+                    return other(s, supply);
+                }
+                reference
+            }
+            _ if base.is_some() => reference,
+            Some(s) if web_scheme(s).is_some() => {
+                absolute = assemble(&[s, "://", after_colon(reference)], self, supply)?;
+                &absolute
+            }
+            Some(s) if NAMED_ONLY.iter().any(|name| s.eq_ignore_ascii_case(name)) => {
+                return other(s, supply)
+            }
+            _ => {
+                absolute = assemble(&["https://", reference], self, supply)?;
+                &absolute
+            }
+        };
+        let encoded = encode(target, self, supply)?;
+        let joined;
+        let text = if let Some(base) = base {
+            joined = assemble(&base.joined(&encoded)?, self, supply)?;
+            &joined
+        } else {
+            &encoded
+        };
+        let bytes = fragment.map_or(0, |f| f.len() + 1);
+        let url = self.read(text, bytes, supply, whole)?;
+        let fragment = fragment.map(|f| copy(supply, f)).transpose()?;
+        Ok(Reference::Fetch { url, fragment })
     }
-    Ok(cleaned)
 }
 
-/// The scheme `text` begins with, in lower case: a letter, then letters,
+fn other(scheme: &str, supply: &mut Buffers<'_>) -> Result<Reference, AddressError> {
+    let mut scheme = copy(supply, scheme)?;
+    scheme.make_ascii_lowercase();
+    Ok(Reference::Other { scheme })
+}
+
+fn assemble(
+    parts: &[&str],
+    policy: Addresses,
+    supply: &mut Buffers<'_>,
+) -> Result<String, AddressError> {
+    let len = parts
+        .iter()
+        .try_fold(0usize, |n, s| n.checked_add(s.len()))
+        .ok_or(Storage)?;
+    policy.check(len)?;
+    let mut text = buffer(supply, len)?;
+    for part in parts {
+        append(&mut text, part)?;
+    }
+    Ok(text)
+}
+
+/// The scheme `text` begins with: a letter, then letters,
 /// digits, `+`, `-` or `.`, then `:`.
-fn scheme_of(text: &str) -> Option<String> {
+fn scheme_of(text: &str) -> Option<&str> {
     let (scheme, _) = text.split_once(':')?;
     let named = scheme.starts_with(|c: char| c.is_ascii_alphabetic())
         && scheme
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'));
-    named.then(|| scheme.to_ascii_lowercase())
+    named.then_some(scheme)
 }
 
 /// What follows the first `:`, all of `text` when there is none.
@@ -791,51 +1065,13 @@ pub fn form_component<E>(text: &str, out: &mut dyn FnMut(&str) -> Result<(), E>)
     Ok(())
 }
 
-fn split_fragment(text: &str) -> (String, Option<String>) {
-    match text.split_once('#') {
-        Some((reference, fragment)) => (reference.to_string(), Some(fragment.to_string())),
-        None => (text.to_string(), None),
-    }
-}
-
 const HEX: &[u8] = b"0123456789ABCDEF";
 
-/// `reference`, its fragment already set aside, as `Url::parse` and
-/// `Url::join` take it.
-fn encode(reference: &str) -> Result<String, String> {
-    // Where the authority begins, when the reference names one: right
-    // after `scheme:` and two slashes, or after two slashes at the start.
-    let authority_at = match scheme_of(reference) {
-        Some(scheme) if slashed(after_colon(reference)) => Some(scheme.len() + 3),
-        Some(_) => None,
-        None if slashed(reference) => Some(2),
-        None => None,
-    };
-    let mut out = String::with_capacity(reference.len());
-    let mut rest = reference;
-    if let Some(at) = authority_at {
-        let (head, tail) = reference
-            .split_at_checked(at)
-            .ok_or("the reference could not be split")?;
-        let end = tail.find(['/', '\\', '?']).unwrap_or(tail.len());
-        let (authority, after) = tail
-            .split_at_checked(end)
-            .ok_or("the reference could not be split")?;
-        if !authority.is_ascii() {
-            return Err(
-                "the host is written outside ASCII; internationalized names are not supported yet"
-                    .into(),
-            );
-        }
-        if !authority.bytes().all(|b| b.is_ascii_graphic()) {
-            return Err("the host has a space or a control character".into());
-        }
-        out.push_str(&head.replace('\\', "/"));
-        out.push_str(authority);
-        rest = after;
-    }
+/// Keep the measure and write passes in lockstep. An escaped byte
+/// takes three characters, every other byte one.
+fn encoded_bytes(rest: &str) -> impl Iterator<Item = (u8, bool)> + '_ {
     let mut query = false;
-    for byte in rest.bytes() {
+    rest.bytes().map(move |byte| {
         if byte == b'?' {
             query = true;
         }
@@ -844,6 +1080,60 @@ fn encode(reference: &str) -> Result<String, String> {
             || matches!(byte, b'"' | b'<' | b'>')
             || (!query && matches!(byte, b'`' | b'{' | b'}'))
             || (query && matches!(byte, b'\'' | b'\\'));
+        (byte, escaped)
+    })
+}
+
+/// `reference`, its fragment already set aside, as `Url::parse` and
+/// `Url::join` take it.
+fn encode(
+    reference: &str,
+    policy: Addresses,
+    supply: &mut Buffers<'_>,
+) -> Result<String, AddressError> {
+    // Where the authority begins, when the reference names one: right
+    // after `scheme:` and two slashes, or after two slashes at the start.
+    let authority_at = match scheme_of(reference) {
+        Some(scheme) if slashed(after_colon(reference)) => Some(scheme.len() + 3),
+        Some(_) => None,
+        None if slashed(reference) => Some(2),
+        None => None,
+    };
+    let mut prefix = "";
+    let mut host = "";
+    let mut rest = reference;
+    if let Some(at) = authority_at {
+        let (head, tail) = reference
+            .split_at_checked(at)
+            .ok_or(Invalid("the reference could not be split"))?;
+        let end = tail.find(['/', '\\', '?']).unwrap_or(tail.len());
+        let (authority, after) = tail
+            .split_at_checked(end)
+            .ok_or(Invalid("the reference could not be split"))?;
+        if !authority.is_ascii() {
+            return Err(Invalid(
+                "the host is written outside ASCII; internationalized names are not supported yet",
+            ));
+        }
+        if !authority.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(Invalid("the host has a space or a control character"));
+        }
+        prefix = head;
+        host = authority;
+        rest = after;
+    }
+    let escapes = encoded_bytes(rest).filter(|(_, escaped)| *escaped).count();
+    let size = escapes
+        .checked_mul(2)
+        .and_then(|extra| reference.len().checked_add(extra))
+        .ok_or(Storage)?;
+    policy.check(size)?;
+    let mut out = buffer(supply, size)?;
+    for ch in prefix.chars() {
+        out.push(if ch == '\\' { '/' } else { ch });
+    }
+    append(&mut out, host)?;
+    for (byte, escaped) in encoded_bytes(rest) {
         if escaped {
             let digit =
                 |nibble: u8| char::from(HEX.get(usize::from(nibble)).copied().unwrap_or(b'0'));
@@ -861,6 +1151,222 @@ fn encode(reference: &str) -> Result<String, String> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::panic)]
     use super::*;
+
+    fn room(n: usize) -> Option<String> {
+        Some(String::with_capacity(n))
+    }
+
+    #[test]
+    fn selected_limit_applies_to_links_redirects_and_bases() {
+        let limit = 64 << 10;
+        let policy = Addresses::new(limit);
+        let base = Url::parse("https://h/root").unwrap();
+        let path = format!("/{}", "a".repeat(limit - "https://h/".len()));
+        let absolute = format!("https://h{path}");
+        let long = format!("{absolute}b");
+        let too_long = AddressError::Length {
+            bytes: limit + 1,
+            max: limit,
+        };
+        let expected = policy.parse(&absolute, room).unwrap();
+        assert_eq!(expected.text(), absolute);
+        assert_eq!(policy.join(&base, &path, room).unwrap(), expected);
+        assert_eq!(policy.base(&base, &path, room).unwrap(), expected);
+        assert_eq!(
+            fetched(policy.resolve(&base, &path, room).unwrap()).0,
+            absolute
+        );
+        assert_eq!(
+            fetched(policy.address(&absolute, room).unwrap()).0,
+            absolute
+        );
+        assert_eq!(policy.parse(&long, room).unwrap_err(), too_long);
+        assert_eq!(
+            policy.join(&base, &format!("{path}b"), room).unwrap_err(),
+            too_long
+        );
+        assert_eq!(policy.address(&long, room).unwrap_err(), too_long);
+        assert_eq!(
+            policy
+                .resolve(&base, &format!("{path}b"), room)
+                .unwrap_err(),
+            too_long
+        );
+        assert!(policy.base(&base, &format!("{path}b"), room).is_err());
+        assert!(Url::parse(&absolute).is_err());
+        assert!(base.join(&path).is_err());
+        assert!(address(&absolute).is_err());
+        assert!(resolve(&base, &path).is_err());
+        assert_eq!(base.base(&path), None);
+    }
+
+    #[test]
+    fn selected_limit_counts_the_whole_serialized_address() {
+        let base = Url::parse("https://h/a/").unwrap();
+        for (href, expected) in [
+            ("x#top", "https://h/a/x#top"),
+            ("a b#x", "https://h/a/a%20b#x"),
+            ("#last", "https://h/a/#last"),
+            ("//h?q", "https://h/?q"),
+            ("//h#x", "https://h/#x"),
+            ("é", "https://h/a/%C3%A9"),
+        ] {
+            let bytes = expected.len();
+            assert!(
+                Addresses::new(bytes).resolve(&base, href, room).is_ok(),
+                "{href}"
+            );
+            let error = Addresses::new(bytes - 1)
+                .resolve(&base, href, room)
+                .unwrap_err();
+            assert_eq!(
+                error,
+                AddressError::Length {
+                    bytes,
+                    max: bytes - 1
+                },
+                "{href}"
+            );
+        }
+        let policy = Addresses::new(10);
+        assert_eq!(
+            policy.address("h#z", room).unwrap_err(),
+            AddressError::Length { bytes: 12, max: 10 }
+        );
+        assert_eq!(
+            policy.parse("https://h?", room).unwrap_err(),
+            AddressError::Length { bytes: 11, max: 10 }
+        );
+        assert_eq!(
+            policy
+                .resolve(&base, &"\tq".repeat(10000), room)
+                .unwrap_err(),
+            AddressError::Length {
+                bytes: 10000,
+                max: 10
+            }
+        );
+        assert!(Addresses::new(0).address("h", room).is_err());
+    }
+
+    #[test]
+    fn selected_limit_retains_browser_host_rules_and_the_dns_limit() {
+        let policy = Addresses::new(8192);
+        let base = policy.parse("https://Example.ORG./", room).unwrap();
+        assert_eq!(base.origin(), "https://example.org");
+        assert_eq!(
+            policy
+                .join(&base, "//Example.ORG./a", room)
+                .unwrap()
+                .origin(),
+            base.origin()
+        );
+        assert_eq!(
+            base.join_within("//Example.ORG./a", 8192).unwrap().origin(),
+            "https://example.org."
+        );
+        let label = "a".repeat(63);
+        let host = format!("{label}.{label}.{label}.{}", "a".repeat(61));
+        assert_eq!(host.len(), 253);
+        assert!(policy.address(&host, room).is_ok());
+        assert!(policy.address(&format!("{host}b"), room).is_err());
+        for bad in [
+            "http://name:secret@h/",
+            "http://1.2.3/",
+            "https://%68/",
+            "https://h:/",
+            "http://x:99999/",
+        ] {
+            assert!(policy.parse(bad, room).is_err(), "{bad}");
+        }
+        assert_eq!(
+            policy
+                .parse("https://H/a//%2E/b/%2e%2E/c/..", room)
+                .unwrap()
+                .text(),
+            "https://h/a//"
+        );
+        let text = format!("https://h/{}", "/".repeat(6000));
+        assert_eq!(policy.parse(&text, room).unwrap().text(), text);
+    }
+
+    #[test]
+    fn selected_limit_does_not_widen_or_tighten_default_references() {
+        let base = Url::parse("https://h/").unwrap();
+        let href = format!("#{}", "x".repeat(MAX_URL - 1));
+        // Legacy calls count the reference and request separately.
+        assert!(resolve(&base, &href).is_ok());
+        assert!(base.join(&href).is_ok());
+        let policy = Addresses::new(MAX_URL);
+        let length = AddressError::Length {
+            bytes: MAX_URL + base.text().len(),
+            max: MAX_URL,
+        };
+        assert_eq!(policy.resolve(&base, &href, room).unwrap_err(), length);
+        assert_eq!(policy.join(&base, &href, room).unwrap_err(), length);
+        assert!(Addresses::new(MAX_URL + 10)
+            .resolve(&base, &href, room)
+            .is_ok());
+        // Neither a huge limit nor a much larger rejected input
+        // should be used as a storage request.
+        let short = Addresses::new(usize::MAX)
+            .resolve(&base, "x", |n| {
+                assert!(n < 32);
+                room(n)
+            })
+            .unwrap();
+        assert_eq!(fetched(short).0, "https://h/x");
+        assert_eq!(
+            policy
+                .resolve(&base, &"é".repeat(MAX_URL / 2), |_| None)
+                .unwrap_err(),
+            AddressError::Length {
+                bytes: 3 * MAX_URL,
+                max: MAX_URL
+            }
+        );
+    }
+
+    #[test]
+    fn selected_limit_rejects_missing_or_short_storage() {
+        let policy = Addresses::new(usize::MAX);
+        let base = Url::parse("https://h/").unwrap();
+        for href in [
+            "//[::1]:8080/pa th?q#last",
+            "/a\tb#x",
+            "mailto:user@example.org",
+        ] {
+            let mut calls = 0;
+            let got = policy
+                .resolve(&base, href, |n| {
+                    calls += 1;
+                    room(n)
+                })
+                .unwrap();
+            assert_eq!(got, resolve(&base, href).unwrap());
+            assert!(calls > 0);
+            for fail in 0..calls {
+                let mut at = 0;
+                let error = policy
+                    .resolve(&base, href, |n| {
+                        at += 1;
+                        if at == fail + 1 {
+                            None
+                        } else {
+                            room(n)
+                        }
+                    })
+                    .unwrap_err();
+                assert_eq!(error, AddressError::Storage);
+            }
+        }
+        assert_eq!(
+            policy
+                .address("example.org", |_| Some(String::new()))
+                .unwrap_err(),
+            AddressError::Storage
+        );
+    }
 
     fn urlencoded(pairs: &[(&str, &str)]) -> String {
         let mut out = String::new();
