@@ -1219,7 +1219,9 @@ mod tests {
             let heard = waiting::Heard::new();
             let hear = |answer: Option<&str>| heard.take(answer, Instant::now());
             let taken = tell_state(&[7; 32], &transport, "host a\n", || false, hear);
-            (taken, heard.lines(Instant::now()))
+            let mut buf = [0; waiting::LIMIT];
+            let lines = heard.lines(Instant::now(), &mut buf);
+            (taken, lines.map(str::to_owned))
         };
         let said = format!("printf '{line}end\\n'");
         assert_eq!(ask(&said), (true, Some(line.clone())));

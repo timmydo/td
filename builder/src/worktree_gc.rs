@@ -2024,8 +2024,11 @@ mod cargo_cache {
                 return Ok(false);
             }
             let head = text(root, &["rev-parse", "--verify", "HEAD^{commit}"])?;
-            // Empty where no branch is checked out.
             let branch = text(root, &["branch", "--show-current"])?;
+            // HEAD is detached.
+            if branch.is_empty() {
+                return Ok(false);
+            }
             let listed = self.waiting.lines().any(|line| {
                 line.split_once(' ').is_some_and(|(id, name)| {
                     id == head && name.strip_prefix("refs/heads/") == Some(&branch)
@@ -2078,12 +2081,17 @@ mod cargo_cache {
             }
             let open = self.open(row, &admin)?;
             let waits = open.is_some() && self.waits(root, &admin)?;
+            let why = if waits {
+                Some("waits for its check")
+            } else {
+                open
+            };
             let idle = if open.is_some() && !waits {
                 self.open
             } else {
                 self.landed
             };
-            if let Some(recent) = recent(used, idle, open) {
+            if let Some(recent) = recent(used, idle, why) {
                 return Ok(recent);
             }
             if !ignored(root)? {
@@ -2095,7 +2103,7 @@ mod cargo_cache {
                     used = used.or(last_run(path)?, "a program in its output");
                 }
             }
-            if let Some(recent) = recent(used, idle, open) {
+            if let Some(recent) = recent(used, idle, why) {
                 return Ok(recent);
             }
             let locked = child(admission, &admin, "locked")?;
@@ -3208,7 +3216,7 @@ mod cargo_cache {
                 let rows = worktrees(repo).unwrap();
                 rows.into_iter().find(|row| row.path == tree).unwrap()
             };
-            let why = |hours: u64| {
+            let judged = |hours: u64, waiting: &str| {
                 let common = repo.join(".git");
                 let pass = Pass {
                     admission: allocation::Alloc::UNLIMITED,
@@ -3219,7 +3227,7 @@ mod cargo_cache {
                     upstream: Upstream::default(),
                     now: after(hours).now,
                     landed: LANDED_IDLE,
-                    waiting: "",
+                    waiting,
                     open: SHORT_IDLE,
                 };
                 match pass.judge(&row(&repo)).unwrap() {
@@ -3228,6 +3236,7 @@ mod cargo_cache {
                     _ => "goes".to_owned(),
                 }
             };
+            let why = |hours| judged(hours, "");
             assert_eq!(why(0), "used 0 hour(s) ago by Git, kept for 1");
             let open = "kept for 24: no work that has landed";
             assert_eq!(why(5), format!("used 5 hour(s) ago by Git, {open}"));
@@ -3236,6 +3245,13 @@ mod cargo_cache {
                 why(25),
                 format!("used 5 hour(s) ago by a program in its output, {open}")
             );
+            let head = text(&tree, &["rev-parse", "HEAD"]).unwrap();
+            let waits = format!("{head} refs/heads/open\n");
+            assert_eq!(
+                judged(20, &waits),
+                "used 0 hour(s) ago by a program in its output, kept for 1: waits for its check"
+            );
+            assert_eq!(judged(25, &waits), "goes");
             // Written later than the Git files, by a build.
             let times = fs::FileTimes::new().set_modified(after(10).now);
             let file = fs::File::open(tree.join("target/debug/build/a/out/file")).unwrap();
@@ -3333,12 +3349,12 @@ mod cargo_cache {
             );
         }
 
-        /// Ten checkouts used five hours before `after(30)`, but for the
+        /// Eleven checkouts used five hours before `after(30)`, but for the
         /// first, which nobody used for 30, and the last, used just then.
-        fn waiting_checkouts(repo: &Path) -> ([(&'static str, PathBuf); 10], String) {
+        fn waiting_checkouts(repo: &Path) -> ([(&'static str, PathBuf); 11], String) {
             let names = [
                 "idle", "small", "large", "moved", "renamed", "changed", "merging", "locked",
-                "unlisted", "used",
+                "unlisted", "detached", "used",
             ];
             let mut list = String::new();
             let trees = names.map(|name| {
@@ -3352,6 +3368,7 @@ mod cargo_cache {
                         let path = tree.to_str().unwrap();
                         drop(git(repo, &["worktree", "lock", path]).unwrap());
                     }
+                    "detached" => drop(git(&tree, &["switch", "--detach"]).unwrap()),
                     "merging" => {
                         let admin = text(&tree, &["rev-parse", "--absolute-git-dir"]).unwrap();
                         fs::write(Path::new(&admin).join("MERGE_HEAD"), &head).unwrap();
@@ -3361,6 +3378,7 @@ mod cargo_cache {
                 let line = match name {
                     "unlisted" => String::new(),
                     "renamed" => format!("{head} refs/heads/other\n"),
+                    "detached" => format!("{head} refs/heads/\n"),
                     "moved" => format!("{} refs/heads/moved\n", "0".repeat(40)),
                     _ => format!("{head} refs/heads/{name}\n"),
                 };

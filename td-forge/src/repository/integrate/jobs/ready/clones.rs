@@ -177,7 +177,7 @@ impl Sweeper {
 fn pass(
     list: &[u8],
     builder: &Path,
-    waiting: &Heard,
+    heard: &Heard,
     over: &impl Fn() -> bool,
     largest: &mut Largest,
 ) -> io::Result<bool> {
@@ -191,7 +191,7 @@ fn pass(
         let mut found = [None; FOLDERS];
         let swept = match over() {
             true => Err(io::Error::other("the worker stops")),
-            false => sweep(Path::new(clone), builder, waiting, over, &mut found),
+            false => sweep(Path::new(clone), builder, heard, over, &mut found),
         };
         match swept {
             Ok(()) => good = true,
@@ -221,13 +221,15 @@ fn pass(
 fn sweep(
     clone: &Path,
     builder: &Path,
-    waiting: &Heard,
+    heard: &Heard,
     over: &impl Fn() -> bool,
     largest: &mut Largest,
 ) -> io::Result<()> {
     if !clone.is_absolute() || !clone.is_dir() {
         return Err(io::Error::other("it is not the absolute path of a folder"));
     }
+    let mut buf = [0; waiting::LIMIT];
+    let pushes = heard.lines(Instant::now(), &mut buf);
     let mut child = Command::new(builder)
         .args(["worktree-gc", "--landed-caches"])
         .current_dir(clone)
@@ -237,11 +239,7 @@ fn sweep(
                 .into_iter()
                 .filter_map(|k| Some((k, std::env::var_os(k)?))),
         )
-        .envs(
-            waiting
-                .lines(Instant::now())
-                .map(|pushes| (WAITING, pushes)),
-        )
+        .envs(pushes.map(|pushes| (WAITING, pushes)))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .spawn()?;

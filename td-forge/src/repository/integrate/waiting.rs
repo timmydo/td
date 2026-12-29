@@ -58,29 +58,45 @@ fn lines(answer: &str) -> Option<&str> {
 }
 
 /// What the forge last said to this worker.
-pub(super) struct Heard(Mutex<Option<(Instant, String)>>);
+pub(super) struct Heard(Mutex<Kept>);
+
+struct Kept {
+    /// When it came, if it counts at all.
+    at: Option<Instant>,
+    len: usize,
+    lines: [u8; LIMIT],
+}
 
 impl Heard {
     pub(super) const fn new() -> Self {
-        Self(Mutex::new(None))
+        Self(Mutex::new(Kept {
+            at: None,
+            len: 0,
+            lines: [0; LIMIT],
+        }))
     }
 
     /// Takes an answer in place of the last. One that is not whole, or that
     /// a forge from before it leaves out, is none.
     pub(super) fn take(&self, answer: Option<&str>, at: Instant) {
-        let lines = answer.and_then(lines);
-        let kept = lines.and_then(|l| td_alloc::string_in(&td_alloc::Alloc::UNLIMITED, l).ok());
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = kept.map(|kept| (at, kept));
+        let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        kept.at = None;
+        let lines = answer.and_then(lines).unwrap_or_default();
+        if let Some(room) = kept.lines.get_mut(..lines.len()) {
+            room.copy_from_slice(lines.as_bytes());
+            (kept.at, kept.len) = (Some(at), lines.len());
+        }
     }
 
     /// The lines, if there are any and they still count.
-    pub(super) fn lines(&self, now: Instant) -> Option<String> {
+    pub(super) fn lines<'a>(&self, now: Instant, buf: &'a mut [u8; LIMIT]) -> Option<&'a str> {
         let kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let (at, lines) = kept.as_ref()?;
-        if lines.is_empty() || now.saturating_duration_since(*at) > FRESH {
+        if kept.len == 0 || now.saturating_duration_since(kept.at?) > FRESH {
             return None;
         }
-        td_alloc::string_in(&td_alloc::Alloc::UNLIMITED, lines).ok()
+        let lines = buf.get_mut(..kept.len)?;
+        lines.copy_from_slice(kept.lines.get(..kept.len)?);
+        std::str::from_utf8(lines).ok()
     }
 }
 
@@ -97,7 +113,9 @@ mod tests {
         let hear = |answer: &str, later| {
             let heard = Heard::new();
             heard.take(Some(answer), now);
-            heard.lines(now + Duration::from_secs(later))
+            let mut buf = [0; LIMIT];
+            let lines = heard.lines(now + Duration::from_secs(later), &mut buf);
+            lines.map(str::to_owned)
         };
         let whole = format!("{two}end\n");
         assert_eq!(hear(&whole, 0), Some(two.clone()));
@@ -118,11 +136,18 @@ mod tests {
         ] {
             assert_eq!(hear(&format!("{one}{bad}\nend\n"), 0), None, "{bad}");
         }
+        // The longest that is kept, and one that is longer.
+        let name = |len| format!("{} refs/heads/{}\n", "a1".repeat(20), "n".repeat(len));
+        let many = name(100).repeat(LIMIT / name(100).len() - 1);
+        let full = many.clone() + &name(LIMIT - many.len() - name(0).len() - END.len());
+        assert_eq!(full.len() + END.len(), LIMIT);
+        assert_eq!(hear(&format!("{full}end\n"), 0), Some(full.clone()));
+        assert_eq!(hear(&format!("{full}{one}end\n"), 0), None);
         // The next answer counts, whatever it is.
         let heard = Heard::new();
-        assert_eq!(heard.lines(now), None);
+        assert_eq!(heard.lines(now, &mut [0; LIMIT]), None);
         heard.take(Some(&whole), now);
         heard.take(None, now);
-        assert_eq!(heard.lines(now), None);
+        assert_eq!(heard.lines(now, &mut [0; LIMIT]), None);
     }
 }
