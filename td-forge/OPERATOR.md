@@ -1326,7 +1326,8 @@ build makes again by itself, never code or a branch
 ([BUILD-CACHE.md](../BUILD-CACHE.md#build-output-of-idle-worktrees)): an hour
 after the last use if a worktree's work landed, and otherwise after three days
 in which nobody used it. While the disk has less than 40 GiB free, the longest
-unused go first, after one day.
+unused go first, after one day, and then, after an hour, the largest whose push
+is in the line and only waits for its check.
 A landing counts once the clone has fetched it. The worker must run as the
 account that owns the clones. Its log names what was removed. The devboxes page
 and `ssh td-forge machines` then name the branches whose build output takes

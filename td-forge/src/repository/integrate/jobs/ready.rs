@@ -11,7 +11,7 @@ pub(in crate::repository::integrate) use clean::{Finding, Verdict, LIMIT as FIND
 pub(super) use clones::keep_clear;
 #[cfg(test)]
 pub(in crate::repository::integrate) use clones::Folder;
-pub(in crate::repository::integrate) use clones::{largest, Largest};
+pub(in crate::repository::integrate) use clones::{hear, largest, Largest};
 #[cfg(test)]
 pub(in crate::repository::integrate) use manifest::counted;
 pub(in crate::repository::integrate) use manifest::{

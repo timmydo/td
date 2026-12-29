@@ -32,6 +32,7 @@ mod set_main;
 mod size;
 mod stack;
 mod standing;
+mod waiting;
 
 #[derive(Clone, Copy)]
 enum Scope {

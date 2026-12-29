@@ -759,7 +759,8 @@ pub(super) fn run(
             pull::Request::State => {
                 let mut buf = [0; machine::LIMIT];
                 let text = pull::said(&mut buf)?;
-                return own::machines::builder(path, arg(&first)?, &suite, text);
+                own::machines::builder(path, arg(&first)?, &suite, text)?;
+                return waiting::write(admission, path, out);
             }
             pull::Request::Full { free, needed } => {
                 return pool::full(path, arg(&first)?, &suite, free, needed);

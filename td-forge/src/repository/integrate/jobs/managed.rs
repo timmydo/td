@@ -344,7 +344,7 @@ fn describe(name: Option<&str>, profile: &[u8]) -> Result<(), Failure> {
             .map_err(|_| refs::Error::Allocation)?;
     }
     let over = || !enabled().unwrap_or(false);
-    let tell = |text: &str| pull::tell_state(&suite, &transport, text, over);
+    let tell = |text: &str| pull::tell_state(&suite, &transport, text, over, ready::hear);
     machine::keep_telling(name, Path::new(scratch), tell, over);
     Ok(())
 }

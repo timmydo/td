@@ -275,3 +275,59 @@ fn the_site_shows_the_line_and_moves_it() {
         post(&f, bad, 400);
     }
 }
+
+/// Runs a builder's report, and what the forge answers to `out`.
+fn reported(f: &Fixture, out: std::process::Stdio) -> (bool, String) {
+    use std::io::Write;
+    let who = "Scheduler <s@example.test>";
+    let mut cmd = f.command(&["serve-ready", "repo", "box", who, SUITE]);
+    let text = b"machine box2\n";
+    let len = (text.len() as u16).to_be_bytes();
+    let input = [b"td-forge state 1\n", &[0xaa; 32][..], &len, text].concat();
+    let cmd = cmd.stdin(std::process::Stdio::piped()).stdout(out);
+    let mut child = cmd.spawn().unwrap();
+    child.stdin.take().unwrap().write_all(&input).unwrap();
+    let out = child.wait_with_output().unwrap();
+    (out.status.success(), String::from_utf8(out.stdout).unwrap())
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn a_builder_s_report_is_answered_with_the_pushes_in_the_line() {
+    let (f, base) = world("split", RULES);
+    let told = || reported(&f, std::process::Stdio::piped());
+    assert_eq!(told(), (false, String::new()), "not enrolled");
+    f.run(&["set-builder", "repo", "box", "0", "10", "1"]);
+    let none = (true, "end\n".to_owned());
+    assert_eq!(told(), none);
+    change(&f);
+    let p = ready(&f);
+    allow(&f);
+    assert_eq!(told(), none, "not approved");
+    stand(&f, &p);
+    let first = |p: &Plan| format!("{} {TOPIC}\n", p.tip);
+    assert_eq!(told().1, first(&p) + "end\n");
+    edit(&f, "a/x.rs", lines("a/x.rs", 11));
+    assert_eq!(told(), none, "pushed again");
+    let p = ready(&f);
+    assert_eq!(told(), none, "not reviewed");
+    allow(&f);
+
+    let (pin, tip) = pushed(&f, &base, "b/y.rs", "other\n");
+    f.run(PREPARE);
+    let q = schedule::latest_on(&f, OTHER, &pin);
+    stand(&f, &q);
+    opinion::review_on(&f, OTHER, "approve", "");
+    let second = format!("{tip} {OTHER}\n");
+    assert_eq!(told().1, format!("{}{second}end\n", first(&p)));
+    // A worker from before the answer reads none of it.
+    let note = f.scratch.join("repo/machine-builder-box");
+    fs::remove_file(&note).unwrap();
+    assert!(reported(&f, std::process::Stdio::null()).0);
+    assert_eq!(fs::read_to_string(&note).unwrap(), "machine box2\n");
+
+    act(&f, "hold-landing", TOPIC);
+    assert_eq!(told().1, format!("{second}end\n"), "on hold");
+    opinion::review_on(&f, OTHER, "wait", "Fix it.");
+    assert_eq!(told(), none, "sent back");
+}

@@ -9,6 +9,7 @@ use std::process::{Command, Stdio};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use td_alloc::SmallText;
+use waiting::Heard;
 
 /// In the worker's private directory: the folder of a clone on each line.
 /// A file of its own, so a worker from before it reads its profile as ever.
@@ -20,6 +21,10 @@ const EVERY: Duration = Duration::from_secs(60 * 60);
 const SHORT: Duration = Duration::from_secs(5 * 60);
 /// One that hangs, in Git or on a dead disk, gives the slot back.
 const LONGEST: Duration = Duration::from_secs(30 * 60);
+
+/// td-builder reads the pushes from it (`../BUILD-CACHE.md`, "Build output of
+/// idle worktrees"). One from before that passes over it.
+const WAITING: &str = "TD_WAITING_PUSHES";
 
 static SWEEPER: Sweeper = Sweeper::new();
 
@@ -87,6 +92,8 @@ struct Sweeper {
     /// What the passes left. Never locked for long: who reports the machine
     /// waits for no pass.
     largest: Mutex<Largest>,
+    /// The pushes that only wait, for td-builder.
+    waiting: Heard,
 }
 
 impl Sweeper {
@@ -98,6 +105,7 @@ impl Sweeper {
                 noted: false,
             }),
             largest: Mutex::new([None; FOLDERS]),
+            waiting: Heard::new(),
         }
     }
 
@@ -139,7 +147,7 @@ impl Sweeper {
             return true;
         };
         let mut largest = self.largest();
-        let good = list.and_then(|list| pass(&list, builder?, over, &mut largest));
+        let good = list.and_then(|list| pass(&list, builder?, &self.waiting, over, &mut largest));
         if let Err(e) = &good {
             let _ = writeln!(
                 io::stderr().lock(),
@@ -169,6 +177,7 @@ impl Sweeper {
 fn pass(
     list: &[u8],
     builder: &Path,
+    waiting: &Heard,
     over: &impl Fn() -> bool,
     largest: &mut Largest,
 ) -> io::Result<bool> {
@@ -182,7 +191,7 @@ fn pass(
         let mut found = [None; FOLDERS];
         let swept = match over() {
             true => Err(io::Error::other("the worker stops")),
-            false => sweep(Path::new(clone), builder, over, &mut found),
+            false => sweep(Path::new(clone), builder, waiting, over, &mut found),
         };
         match swept {
             Ok(()) => good = true,
@@ -212,6 +221,7 @@ fn pass(
 fn sweep(
     clone: &Path,
     builder: &Path,
+    waiting: &Heard,
     over: &impl Fn() -> bool,
     largest: &mut Largest,
 ) -> io::Result<()> {
@@ -226,6 +236,11 @@ fn sweep(
             ["PATH", "HOME"]
                 .into_iter()
                 .filter_map(|k| Some((k, std::env::var_os(k)?))),
+        )
+        .envs(
+            waiting
+                .lines(Instant::now())
+                .map(|pushes| (WAITING, pushes)),
         )
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -265,6 +280,11 @@ fn listed(mut said: impl Read, largest: &mut Largest) {
             }
         }
     }
+}
+
+/// Takes what the forge answered to the last report.
+pub(in crate::repository::integrate) fn hear(answer: Option<&str>) {
+    SWEEPER.waiting.take(answer, Instant::now());
 }
 
 /// The build folders that passes found largest, if clones are named.
@@ -371,6 +391,31 @@ mod tests {
         assert_eq!(made.runs(), 1);
         assert!(clear(Duration::ZERO));
         assert_eq!(made.runs(), 2);
+    }
+
+    /// Both a td-builder that takes the pushes and one from before them run.
+    #[test]
+    fn td_builder_gets_the_pushes_that_the_forge_named() {
+        let made = Made::new("env | sed -n 's/^TD_WAITING_PUSHES=//p' > said");
+        let sweeper = Sweeper::new();
+        let said = |answer: Option<&str>, at| {
+            sweeper.waiting.take(answer, at);
+            sweeper.clear(&made.list, &made.builder, Duration::ZERO, &|| false);
+            for clone in ["one", "two"] {
+                fs::create_dir_all(made.dir.join(clone).join("landed/target")).unwrap();
+            }
+            fs::read_to_string(made.dir.join("two/said")).unwrap()
+        };
+        let line = format!("{} refs/heads/work/a\n", "a1".repeat(20));
+        let answer = format!("{line}end\n");
+        let now = Instant::now();
+        assert_eq!(said(None, now), "");
+        assert_eq!(said(Some(&answer), now), line);
+        assert_eq!(said(Some(&line), now), "", "cut");
+        assert_eq!(made.runs(), 3);
+        if let Some(old) = now.checked_sub(Duration::from_secs(200)) {
+            assert_eq!(said(Some(&answer), old), "");
+        }
     }
 
     #[test]

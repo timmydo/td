@@ -2295,6 +2295,32 @@ these requests refuses them. The program logs that once, goes on with its
 work, and tries again each minute, so an updated forge gets the next one. A
 program from before them sends none, and the page says so.
 
+The forge answers a worker's report, and no other, with the pushes in
+[the line](#the-line), whose next step is a check or the landing:
+
+```text
+COMMIT refs/heads/BRANCH
+end
+```
+
+There is one such line for each, in the line's order, with the full commit
+of the branch's last push. A push that is not approved, on hold, in conflict or
+failed, or that a review sent back or none allows and the owner did not accept,
+has no place in the line and is not named, nor is one whose last push is not
+prepared yet. The answer has at
+most 48 KiB, which a pipe holds and one environment variable may take. That
+is room for about 500 pushes. More are left out from the end of the line, and
+their worktrees only keep their build output. A builder's key gets it alone,
+and learns no more than it does from the jobs it is given for these pushes.
+
+The worker waits for the answer for at most a minute. It drops the whole of it
+if it is longer, lacks the last line `end`, as when it was cut, or has a line
+that is not a full lower-case commit ID and a branch that the forge would
+accept. It uses the last answer for its [cleanup](#room-on-the-disk) alone and
+keeps it in memory for three minutes, like the forge the report. A forge
+from before the answer sends an empty one, which names no push, and a worker
+from before it does not read it.
+
 The forge keeps the last report of each key as a file beside the slot
 markers, `machine-builder-NAME`, `machine-reviewer-NAME` or
 `machine-agent-NAME`, replaced whole. The store has none of it. The time of
@@ -2362,6 +2388,14 @@ main ([the check tool](#the-check-tool)); until it has built one, only its log
 says that nothing was cleared. Without the file nothing runs. It is no part of
 the profile, so a worker from before it goes on unchanged, and it is read at
 each pass, so a change needs no restart.
+
+While the disk is short of those 40 GiB, td-builder may also clear worktrees
+used within a day whose push only waits for its check. Which those are it
+learns from the worker, which sets `TD_WAITING_PUSHES` for this command alone to
+the pushes that the forge [last named](#what-a-machine-reports), if it did so in
+the last three minutes. They are only a hint, and td-builder compares each with
+the worktree itself. The first pass after the worker started may come before
+the first answer and then does without.
 
 A pass runs when the worker starts and once an hour, beside the slots: no
 check waits for it. A slot without room runs one before it removes the above, as

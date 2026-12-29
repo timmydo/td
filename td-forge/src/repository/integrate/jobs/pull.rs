@@ -68,7 +68,7 @@ pub(super) enum Request {
     Full { free: u16, needed: u16 },
     /// Nothing: a clean check has ended, and what it found follows.
     Clean,
-    /// Nothing: the machine's report follows.
+    /// The pushes in the line: the machine's report follows.
     State,
 }
 
@@ -238,17 +238,28 @@ fn tell_clean(
     })
 }
 
-/// Tells the forge what this machine says of itself.
+/// Tells the forge what this machine says of itself, and lets `hear` have
+/// the answer, if there is one.
 pub(super) fn tell_state(
     suite: &[u8; 32],
     transport: &[OsString],
     text: &str,
     given_up: impl Fn() -> bool,
+    hear: impl FnOnce(Option<&str>),
 ) -> bool {
-    u16::try_from(text.len()).is_ok_and(|len| {
-        let fields: &[&[u8]] = &[&len.to_be_bytes(), text.as_bytes()];
-        tell(suite, transport, STATE, fields, given_up)
-    })
+    let Ok(len) = u16::try_from(text.len()) else {
+        return false;
+    };
+    let fields: &[&[u8]] = &[&len.to_be_bytes(), text.as_bytes()];
+    let Ok(mut child) = request(suite, transport, STATE, fields, Stdio::piped()) else {
+        return false;
+    };
+    // A pipe holds what `waiting::write` may write, so it is read at the end.
+    let taken = machine::ended(&mut child, TELL, given_up);
+    let mut buf = [0; waiting::LIMIT + 1];
+    let answer = child.stdout.take().filter(|_| taken);
+    hear(answer.and_then(|answer| crate::memory::read_text(answer, &mut buf).ok()));
+    taken
 }
 
 /// Whether the forge took it, at once and before `given_up`.
@@ -1195,6 +1206,29 @@ mod tests {
             assert!(valid(&[flag, &format!("/{}", "a".repeat(1023))]));
             assert!(!valid(&[flag, &format!("/{}", "a".repeat(1024))]));
         }
+    }
+
+    /// A forge that names the line, one from before that, and transports
+    /// that end badly.
+    #[test]
+    fn a_report_brings_the_line_where_the_forge_tells_it() {
+        let line = format!("{} refs/heads/work/a\n", "a1".repeat(20));
+        let ask = |then: &str| {
+            let script = format!("cat > /dev/null; {then}");
+            let transport = ["/bin/sh", "-c", &script].map(OsString::from);
+            let heard = waiting::Heard::new();
+            let hear = |answer: Option<&str>| heard.take(answer, Instant::now());
+            let taken = tell_state(&[7; 32], &transport, "host a\n", || false, hear);
+            (taken, heard.lines(Instant::now()))
+        };
+        let said = format!("printf '{line}end\\n'");
+        assert_eq!(ask(&said), (true, Some(line.clone())));
+        assert_eq!(ask(":"), (true, None), "an older forge");
+        assert_eq!(ask(&format!("{said}; exit 1")), (false, None));
+        assert_eq!(ask(&format!("printf '{line}'")), (true, None), "cut");
+        let long =
+            format!("i=0; while [ $i -lt 900 ]; do printf '{line}'; i=$((i+1)); done; echo end");
+        assert_eq!(ask(&long), (true, None), "too long");
     }
 
     #[test]
