@@ -29,6 +29,15 @@ pub(crate) struct ServerClock {
     ahead_ms: &'static AtomicI64,
 }
 
+impl Reading {
+    /// Longer than this in milliseconds, and the thread had to wait.
+    const LONG: i64 = 10;
+
+    fn is_long(&self) -> bool {
+        self.after.saturating_sub(self.before) > Self::LONG
+    }
+}
+
 /// What the readings so far say.
 #[derive(Debug, Eq, PartialEq)]
 struct Seen {
@@ -63,6 +72,10 @@ impl Seen {
         self.jumped |= new.least > self.most.saturating_add(jump_ms);
         if self.jumped {
             return read.before.saturating_add(self.least);
+        }
+        // It may hide a jump, which the next one shows.
+        if read.is_long() {
+            return read.wall.min(read.after.saturating_add(self.most));
         }
         let (least, most) = (self.least.max(new.least), self.most.min(new.most));
         *self = if least <= most {
@@ -102,15 +115,27 @@ impl ServerClock {
         i64::try_from(self.system.monotonic_ns() / 1_000_000).unwrap_or(i64::MAX)
     }
 
+    /// Read both, again if the thread had to wait meanwhile. On a machine
+    /// with too much work the last one is long too.
     fn read(&self) -> Reading {
-        // In this order.
-        let before = self.passed();
-        let wall = self.wall();
-        Reading {
-            before,
-            wall,
-            after: self.passed(),
+        let read = || {
+            // In this order.
+            let before = self.passed();
+            let wall = self.wall();
+            Reading {
+                before,
+                wall,
+                after: self.passed(),
+            }
+        };
+        let mut last = read();
+        for _ in 0..10 {
+            if !last.is_long() {
+                break;
+            }
+            last = read();
         }
+        last
     }
 
     /// What the wall clock says, and whether it never jumped ahead.
@@ -197,6 +222,25 @@ mod tests {
     }
 
     #[test]
+    fn a_jump_during_or_after_a_long_reading_is_seen() {
+        // It came right before the wall clock was read.
+        let mut s = seen();
+        let ahead = 1_000_000 + JUMP + 50;
+        let told = s.follow(&read(1_000, 1_000 + ahead, 1_100), JUMP);
+        assert_eq!((told, s.jumped), (1_001_100, false));
+        assert_eq!(
+            s.follow(&read(1_200, 1_200 + ahead, 1_200), JUMP),
+            1_001_200
+        );
+        assert!(s.jumped);
+        // It came after one that a millisecond's rounding made another.
+        let mut s = seen();
+        s.follow(&read(0, 1_000_000 + 101, 100), JUMP);
+        s.follow(&read(200, 200 + ahead, 200), JUMP);
+        assert!(s.jumped);
+    }
+
+    #[test]
     fn a_clock_without_a_limit_is_followed_anywhere() {
         let c = ServerClock::new(0);
         let wall = SystemClock::new().wall_ms();
@@ -217,8 +261,9 @@ mod tests {
     #[test]
     fn no_thread_brings_the_time_after_a_jump_back() {
         static AHEAD: AtomicI64 = AtomicI64::new(0);
-        AHEAD_MS.set(&AHEAD);
+        let old = AHEAD_MS.replace(&AHEAD);
         let c = ServerClock::new(300_000);
+        AHEAD_MS.set(old);
         let before = c.wall_ms();
         std::thread::scope(|scope| {
             for _ in 0..4 {
