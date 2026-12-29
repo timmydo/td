@@ -5441,6 +5441,15 @@ For a modifier key, the forwarded key transition precedes the resulting
 modifier snapshot, matching the ordering established by wlroots.
 After `SYN_DROPPED`, the adapter releases that node's state, discards records
 through the next `SYN_REPORT`, and resumes without guessing the lost state.
+
+Each reader owns a slot in the seat for its pressed, forwarded and
+consumed XKB key codes (zero through 247), eight mouse buttons, pending
+report and secure attention classification. The slot holds fixed masks.
+A pointer report carries its 64 possible button transitions inline, in
+order. Delivery produces at most one change per transition in caller
+storage, and release walks the masks in code order. Updating that state
+and assembling a frame require no heap growth.
+
 Before a surface id is released, its `wl_display.delete_id` is placed in the
 bounded seat queue after the focus update. The worker therefore writes
 the queued leave first without making request dispatch wait for socket
@@ -8834,7 +8843,11 @@ one. Each tick, in order:
    dropped-report path discards through the next `SYN_REPORT`: keys
    typed between the open and the selection are lost, not delivered
    late.
-4. Inserts its roster entry, then, under the bindings lock, records its
+4. Reserves space for the seat slot and roster entry under separate
+   locks. If either reservation fails the candidate waits for the next
+   poll, without publishing a device or consuming an id. The poller is
+   the only thread that adds readers. It inserts the roster entry, then,
+   under the bindings lock, records the device's state including its
    exclusion and its lifetime status ("Secure attention" below). If the
    cutoff generation is the one step 1 noted, it adopts that cutoff as
    its own timeline's; if a close has set a new one since, its timeline

@@ -318,19 +318,92 @@ enum AttentionState {
     Draining,
 }
 
+// Evdev key codes include zero. Buttons occupy a separate eight-code range.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Keys([u64; MAX_XKB_EVDEV_KEY as usize / 64 + 1]);
+
+impl Keys {
+    fn down(&self, code: u16) -> bool {
+        self.0
+            .get(usize::from(code / 64))
+            .is_some_and(|word| word & (1 << (code % 64)) != 0)
+    }
+
+    fn set(&mut self, code: u16, down: bool) -> bool {
+        let Some(word) = self.0.get_mut(usize::from(code / 64)) else {
+            return false;
+        };
+        let bit = 1 << (code % 64);
+        let changed = (*word & bit != 0) != down;
+        if down {
+            *word |= bit;
+        } else {
+            *word &= !bit;
+        }
+        changed
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.iter().all(|word| *word == 0)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct Buttons(u8);
+
+impl Buttons {
+    fn bit(code: u16) -> u8 {
+        1u8.checked_shl(u32::from(code.wrapping_sub(BTN_MOUSE)))
+            .unwrap_or(0)
+    }
+
+    fn down(self, code: u16) -> bool {
+        self.0 & Self::bit(code) != 0
+    }
+
+    fn set(&mut self, code: u16, down: bool) -> bool {
+        let before = self.0;
+        if down {
+            self.0 |= Self::bit(code);
+        } else {
+            self.0 &= !Self::bit(code);
+        }
+        self.0 != before
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Held {
+    device: usize,
+    pressed: Keys,
+    forwarded: Keys,
+    consumed: Keys,
+    buttons: Buttons,
+    pending: bool,
+    /// A security key's own keyboard can cancel but never confirm.
+    attention_excluded: bool,
+    /// Recorded while the current attention lifetime was open or draining.
+    attention_late: bool,
+}
+
+impl Held {
+    fn excluded(&self, attention: AttentionState) -> bool {
+        self.attention_excluded || (attention != AttentionState::Closed && self.attention_late)
+    }
+}
+
+fn input_storage_failure() -> String {
+    let _ = std::io::stderr()
+        .lock()
+        .write_all(b"td-compositor: no memory for input state\n");
+    String::new()
+}
+
 #[derive(Default)]
 struct KeyBindings {
     attention_enabled: bool,
     attention: AttentionState,
-    /// Devices whose keys secure attention drains, and whose Escape cancels,
-    /// but never selects or confirms with: a security key's own keyboard
-    /// (`security_key_keyboard`).
-    attention_excluded: BTreeSet<usize>,
-    /// Devices recorded while the current attention lifetime was open or
-    /// draining, which read in it as excluded devices do
-    /// (td-compositor/DESIGN.md, "Input hotplug"). Read only while
-    /// attention is not closed, and emptied when a lifetime opens.
-    attention_late: BTreeSet<usize>,
+
     /// One operation per attention lifetime: set once one is selected, or
     /// once a refusal or a failed screen consumed the lifetime.
     secret_selected: bool,
@@ -361,8 +434,7 @@ struct KeyBindings {
     /// The reports that window dropped, until the first past it says how
     /// many (`SETTLED_MARKER`).
     settle_dropped: Option<u32>,
-    pressed: BTreeSet<(usize, u16)>,
-    forwarded: BTreeSet<(usize, u16)>,
+    devices: Vec<Held>,
     caps_lock: bool,
     num_lock: bool,
     launcher_open: bool,
@@ -370,11 +442,8 @@ struct KeyBindings {
     /// Print's chooser card is up and owns every non-modifier key.
     screenshot_open: bool,
     asking: bool,
-    consumed: BTreeSet<(usize, u16)>,
     last_typing: Option<u128>,
-    pointer_pending: BTreeSet<usize>,
-    pointer_pressed: BTreeSet<(usize, u16)>,
-    pointer_forwarded: BTreeSet<u16>,
+    pointer_forwarded: Buttons,
     /// Tests only: this build read as a production one, whose
     /// `DISK_PROOFS` is false.
     #[cfg(test)]
@@ -457,7 +526,13 @@ struct KeyDecision {
 impl KeyBindings {
     #[cfg(test)]
     fn feed(&mut self, event: Event) -> KeyDecision {
-        self.feed_device(0, event)
+        self.feed_test_device(0, event)
+    }
+
+    #[cfg(test)]
+    fn feed_test_device(&mut self, device: usize, event: Event) -> KeyDecision {
+        assert!(self.track(device).is_ok());
+        self.feed_device(device, event)
     }
 
     /// After a self-close, counts each report its settle window dropped
@@ -546,11 +621,9 @@ impl KeyBindings {
         let before = self.modifiers();
         let logical_pressed = self.pressed(event.code);
         let attention_held = self.attention_pressed(event.code);
-        let changed = if event.value == KEY_PRESS {
-            self.pressed.insert(physical)
-        } else {
-            self.pressed.remove(&physical)
-        };
+        let changed = self
+            .held_mut(device)
+            .is_some_and(|held| held.pressed.set(event.code, event.value == KEY_PRESS));
         if !changed {
             return decision;
         }
@@ -614,15 +687,17 @@ impl KeyBindings {
                 && !attention_held
                 && held(KEY_LEFTCTRL, KEY_RIGHTCTRL)
                 && held(KEY_LEFTALT, KEY_RIGHTALT);
-            self.attention_late.clear();
             self.attention = AttentionState::Open;
             self.keyless_close = None;
             self.secret_selected = false;
             self.login_screen = LoginScreen::Closed;
             self.login_shown = None;
-            self.forwarded.clear();
-            self.pointer_forwarded.clear();
-            self.consumed.clear();
+            for held in &mut self.devices {
+                held.attention_late = false;
+                held.forwarded = Keys::default();
+                held.consumed = Keys::default();
+            }
+            self.pointer_forwarded = Buttons::default();
             self.launcher_open = false;
             self.help_open = false;
             self.screenshot_open = false;
@@ -631,14 +706,20 @@ impl KeyBindings {
             return decision;
         }
         if event.value == KEY_PRESS && logical_pressed {
-            let consumed = self.consumed.iter().any(|(_, code)| *code == event.code);
-            let forwarded = self.forwarded.iter().any(|(_, code)| *code == event.code);
+            let consumed = self
+                .devices
+                .iter()
+                .any(|held| held.consumed.down(event.code));
+            let forwarded = self
+                .devices
+                .iter()
+                .any(|held| held.forwarded.down(event.code));
             if consumed {
-                self.consumed.insert(physical);
+                self.consume(physical);
             } else if forwarded {
                 decision.forward = self.forward(physical, event);
             } else {
-                self.consumed.insert(physical);
+                self.consume(physical);
             }
             return decision;
         }
@@ -651,7 +732,11 @@ impl KeyBindings {
         if before != after {
             decision.modifiers = Some(after);
         }
-        if event.value == KEY_RELEASE && self.consumed.remove(&physical) {
+        if event.value == KEY_RELEASE
+            && self
+                .held_mut(device)
+                .is_some_and(|held| held.consumed.set(event.code, false))
+        {
             return decision;
         }
         if matches!(
@@ -683,7 +768,7 @@ impl KeyBindings {
             && event.code == KEY_L
             && (self.pressed(KEY_LEFTMETA) || self.pressed(KEY_RIGHTMETA))
         {
-            self.consumed.insert(physical);
+            self.consume(physical);
             decision.lock = self.locks();
             return decision;
         }
@@ -694,12 +779,12 @@ impl KeyBindings {
         // Checked before the chords so `Super+t` closes rather than launching,
         // and before the launcher so a sheet is always dismissable.
         if self.help_open {
-            self.consumed.insert(physical);
+            self.consume(physical);
             decision.help = Some(HelpAction::Close);
             return decision;
         }
         if self.launcher_open {
-            self.consumed.insert(physical);
+            self.consume(physical);
             let control = self.pressed(KEY_LEFTCTRL) || self.pressed(KEY_RIGHTCTRL);
             let alt = self.pressed(KEY_LEFTALT) || self.pressed(KEY_RIGHTALT);
             let meta = self.pressed(KEY_LEFTMETA) || self.pressed(KEY_RIGHTMETA);
@@ -723,7 +808,7 @@ impl KeyBindings {
         // Control+g or Print again to cancel; any other key is swallowed
         // rather than dismissing it, since the capture is lost with it.
         if self.screenshot_open {
-            self.consumed.insert(physical);
+            self.consume(physical);
             let control = self.pressed(KEY_LEFTCTRL) || self.pressed(KEY_RIGHTCTRL);
             if self.asking {
                 let meta = self.pressed(KEY_LEFTMETA) || self.pressed(KEY_RIGHTMETA);
@@ -745,9 +830,7 @@ impl KeyBindings {
                         self.pressed(KEY_LEFTSHIFT) || self.pressed(KEY_RIGHTSHIFT),
                         control,
                     )
-                    .filter(|action| {
-                        *action != ScreenshotAction::Submit || self.pointer_pressed.is_empty()
-                    })
+                    .filter(|action| *action != ScreenshotAction::Submit || !self.any_buttons())
                 } else {
                     None
                 };
@@ -773,7 +856,7 @@ impl KeyBindings {
             && !self.pressed(KEY_LEFTALT)
             && !self.pressed(KEY_RIGHTALT);
         if share || event.code == KEY_SYSRQ || event.code == KEY_PRINT {
-            self.consumed.insert(physical);
+            self.consume(physical);
             decision.screenshot = Some(if share {
                 ScreenshotAction::Ask
             } else {
@@ -797,14 +880,14 @@ impl KeyBindings {
             _ => None,
         };
         if let Some(command) = chord {
-            self.consumed.insert(physical);
+            self.consume(physical);
             decision.command = Some(command);
             return decision;
         }
         // Both Enters, because the OPEN overlay already activates on either
         // and a keypad that opens nothing while it activates is a coin toss.
         if event.code == KEY_ENTER || event.code == KEY_KPENTER {
-            self.consumed.insert(physical);
+            self.consume(physical);
             decision.launcher = Some(LauncherAction::Open);
             return decision;
         }
@@ -812,21 +895,21 @@ impl KeyBindings {
         // is what someone reaches for when they do not know the bindings, so
         // demanding an exact one to see them would be the wrong way round.
         if event.code == KEY_SLASH {
-            self.consumed.insert(physical);
+            self.consume(physical);
             decision.help = Some(HelpAction::Toggle);
             return decision;
         }
         // The terminal without going through the launcher: it is the one entry
         // anybody opens repeatedly, and the registry still carries it.
         if event.code == KEY_T {
-            self.consumed.insert(physical);
+            self.consume(physical);
             decision.launch = Some(LaunchRequest::Terminal);
             return decision;
         }
         // A polite close of the focused window, which the runtime resolves
         // and the client may refuse; nothing is ever killed.
         if event.code == KEY_Q {
-            self.consumed.insert(physical);
+            self.consume(physical);
             if shift && self.attention_enabled {
                 let eligible = |a, b| self.attention_pressed(a) || self.attention_pressed(b);
                 decision.force_quit = !self.excluded(device)
@@ -838,7 +921,7 @@ impl KeyBindings {
             return decision;
         }
         if let Some(direction) = direction(event.code) {
-            self.consumed.insert(physical);
+            self.consume(physical);
             decision.command = if shift {
                 Some(Command::Move(direction))
             } else {
@@ -854,7 +937,7 @@ impl KeyBindings {
             }
         });
         if decision.command.is_some() {
-            self.consumed.insert(physical);
+            self.consume(physical);
         } else {
             decision.forward = self.forward(physical, event);
         }
@@ -1235,37 +1318,67 @@ impl KeyBindings {
         }
     }
 
-    fn forward(&mut self, physical: (usize, u16), event: Event) -> Option<KeyInput> {
-        if event.value == KEY_PRESS {
-            let already_forwarded = self.forwarded.iter().any(|(_, code)| *code == event.code);
-            self.forwarded.insert(physical);
-            (!already_forwarded).then(|| event.key_input())
-        } else if self.forwarded.remove(&physical)
-            && !self.forwarded.iter().any(|(_, code)| *code == event.code)
-        {
-            Some(event.key_input())
-        } else {
-            None
+    /// A real reader has its slot before starting. Synthetic devices
+    /// arrive one at a time and have no hotplug roster.
+    fn track(&mut self, device: usize) -> Result<&mut Held, String> {
+        if let Some(at) = self.devices.iter().position(|held| held.device == device) {
+            return self.devices.get_mut(at).ok_or_else(String::new);
+        }
+        let admission = crate::allocation::Alloc::UNLIMITED;
+        crate::allocation::push_in(
+            &admission,
+            &mut self.devices,
+            Held {
+                device,
+                ..Held::default()
+            },
+        )
+        .map_err(|_| input_storage_failure())?;
+        self.devices.last_mut().ok_or_else(String::new)
+    }
+
+    fn held(&self, device: usize) -> Option<&Held> {
+        self.devices.iter().find(|held| held.device == device)
+    }
+
+    fn held_mut(&mut self, device: usize) -> Option<&mut Held> {
+        self.devices.iter_mut().find(|held| held.device == device)
+    }
+
+    fn consume(&mut self, (device, code): (usize, u16)) {
+        if let Some(held) = self.held_mut(device) {
+            held.consumed.set(code, true);
         }
     }
 
+    fn forward(&mut self, (device, code): (usize, u16), event: Event) -> Option<KeyInput> {
+        let down = event.value == KEY_PRESS;
+        let changed = self.held_mut(device)?.forwarded.set(code, down);
+        (changed
+            && !self
+                .devices
+                .iter()
+                .any(|held| held.device != device && held.forwarded.down(code)))
+        .then(|| event.key_input())
+    }
+
     fn pressed(&self, code: u16) -> bool {
-        self.pressed.iter().any(|(_, pressed)| *pressed == code)
+        self.devices.iter().any(|held| held.pressed.down(code))
     }
 
     /// Held on a device secure attention reads.
     fn attention_pressed(&self, code: u16) -> bool {
-        self.pressed
+        self.devices
             .iter()
-            .any(|(device, pressed)| *pressed == code && !self.excluded(*device))
+            .any(|held| held.pressed.down(code) && !held.excluded(self.attention))
     }
 
     /// Whether secure attention reads `device` as excluded now: a security
     /// key's own keyboard, or, while a lifetime is open or draining, a
     /// device recorded during it.
     fn excluded(&self, device: usize) -> bool {
-        self.attention_excluded.contains(&device)
-            || (self.attention != AttentionState::Closed && self.attention_late.contains(&device))
+        self.held(device)
+            .is_some_and(|held| held.excluded(self.attention))
     }
 
     fn settle_launcher(&mut self, visible: Option<bool>) {
@@ -1337,133 +1450,72 @@ impl KeyBindings {
         }
     }
 
-    fn pointer_changes(&self, time: u32) -> Vec<PointerButtonInput> {
-        self.pointer_changes_with(time, |code| {
-            self.pointer_pressed
-                .iter()
-                .any(|(_, pressed)| *pressed == code)
-        })
+    fn any_buttons(&self) -> bool {
+        self.devices.iter().any(|held| held.buttons.0 != 0)
     }
 
-    fn pointer_device_changes(
+    fn other_buttons(&self, device: usize) -> Buttons {
+        Buttons(
+            self.devices
+                .iter()
+                .filter(|held| held.device != device)
+                .fold(0, |buttons, held| buttons | held.buttons.0),
+        )
+    }
+
+    // At most one output per transition. A tap has exactly two.
+    fn pointer_device_changes<'a>(
         &self,
         device: usize,
         transitions: &[PointerButtonTransition],
         time: u32,
-    ) -> Vec<PointerButtonInput> {
-        if transitions.is_empty() {
-            return Vec::new();
-        }
-        let mut device_pressed: BTreeSet<u16> = self
-            .pointer_pressed
-            .iter()
-            .filter_map(|(owner, code)| (*owner == device).then_some(*code))
-            .collect();
-        let mut forwarded = self.pointer_forwarded.clone();
-        let mut changes = Vec::new();
-        for transition in transitions {
-            if transition.pressed {
-                device_pressed.insert(transition.code);
-            } else {
-                device_pressed.remove(&transition.code);
+        out: &'a mut ButtonChanges,
+    ) -> &'a [PointerButtonInput] {
+        let mut forwarded = self.pointer_forwarded;
+        let other = self.other_buttons(device);
+        let filtered = self.launcher_open || self.help_open || self.screenshot_open;
+        out.write(transitions.iter().filter_map(|transition| {
+            let code = transition.code;
+            // This transition says exactly how this device now holds this
+            // button. Other devices cannot change during the frame.
+            let down = transition.pressed || other.down(code);
+            if !forwarded.set(code, down) {
+                return None;
             }
-            let physical = device_pressed.contains(&transition.code)
-                || self
-                    .pointer_pressed
-                    .iter()
-                    .any(|(owner, code)| *owner != device && *code == transition.code);
-            if physical == forwarded.contains(&transition.code) {
-                continue;
+            if filtered && (down || !self.pointer_forwarded.down(code)) {
+                return None;
             }
-            let state = if physical {
-                forwarded.insert(transition.code);
-                PointerButtonState::Pressed
-            } else {
-                forwarded.remove(&transition.code);
-                PointerButtonState::Released
-            };
-            changes.push(PointerButtonInput {
-                time,
-                button: u32::from(transition.code),
-                state,
-            });
-        }
-        changes
-    }
-
-    fn pointer_changes_with(
-        &self,
-        time: u32,
-        mut physical: impl FnMut(u16) -> bool,
-    ) -> Vec<PointerButtonInput> {
-        let mut changes = Vec::new();
-        for code in BTN_MOUSE..=BTN_TASK {
-            let pressed = physical(code);
-            if pressed == self.pointer_forwarded.contains(&code) {
-                continue;
-            }
-            changes.push(PointerButtonInput {
+            Some(PointerButtonInput {
                 time,
                 button: u32::from(code),
-                state: if pressed {
+                state: if down {
                     PointerButtonState::Pressed
                 } else {
                     PointerButtonState::Released
                 },
-            });
-        }
-        changes
+            })
+        }))
     }
 
     fn commit_pointer(&mut self, buttons: &[PointerButtonInput]) {
         for button in buttons {
-            let Ok(code) = u16::try_from(button.button) else {
-                continue;
-            };
-            match button.state {
-                PointerButtonState::Pressed => {
-                    self.pointer_forwarded.insert(code);
-                }
-                PointerButtonState::Released => {
-                    self.pointer_forwarded.remove(&code);
-                }
+            if let Ok(code) = u16::try_from(button.button) {
+                self.pointer_forwarded
+                    .set(code, button.state == PointerButtonState::Pressed);
             }
         }
     }
 
-    fn commit_pointer_device(
-        &mut self,
-        device: usize,
-        pressed: &BTreeSet<u16>,
-        buttons: &[PointerButtonInput],
-    ) {
-        self.remove_pointer_device(device);
-        self.pointer_pressed
-            .extend(pressed.iter().map(|code| (device, *code)));
-        self.commit_pointer(buttons);
-    }
-
     fn attention_can_close(&self) -> bool {
         self.attention == AttentionState::Draining
-            && self.pressed.is_empty()
-            && self.pointer_pressed.is_empty()
-            && self.pointer_pending.is_empty()
+            && self
+                .devices
+                .iter()
+                .all(|held| held.pressed.is_empty() && held.buttons.0 == 0 && !held.pending)
     }
 
-    fn remove_pointer_device(&mut self, device: usize) {
-        self.pointer_pressed.retain(|(owner, _)| *owner != device);
-    }
-
-    /// A reader ended after its release: its id leaves every set, though
-    /// no later device is ever given it.
     fn forget_device(&mut self, device: usize) {
-        self.attention_excluded.remove(&device);
-        self.attention_late.remove(&device);
-        self.pressed.retain(|(owner, _)| *owner != device);
-        self.consumed.retain(|(owner, _)| *owner != device);
-        self.forwarded.retain(|(owner, _)| *owner != device);
-        self.pointer_pending.remove(&device);
-        self.remove_pointer_device(device);
+        self.devices.retain(|held| held.device != device);
     }
 }
 
@@ -2072,8 +2124,8 @@ struct PointerMotion {
     /// inside one meant the difference.
     wheel: i32,
     hwheel: i32,
-    pressed: BTreeSet<u16>,
-    buttons: Vec<PointerButtonTransition>,
+    pressed: Buttons,
+    buttons: Transitions,
     overflowed: bool,
     /// `Some` for a touchpad, whose declared axes are read as finger motion.
     touchpad: Option<TouchTrack>,
@@ -2083,6 +2135,78 @@ struct PointerMotion {
 struct PointerButtonTransition {
     code: u16,
     pressed: bool,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct Transitions {
+    records: [PointerButtonTransition; MAX_POINTER_BUTTON_TRANSITIONS_PER_FRAME],
+    used: usize,
+}
+
+impl Default for Transitions {
+    fn default() -> Self {
+        Self {
+            records: [PointerButtonTransition {
+                code: 0,
+                pressed: false,
+            }; MAX_POINTER_BUTTON_TRANSITIONS_PER_FRAME],
+            used: 0,
+        }
+    }
+}
+
+impl Transitions {
+    fn record(&mut self, transition: PointerButtonTransition) -> bool {
+        let Some(slot) = self.records.get_mut(self.used) else {
+            return false;
+        };
+        *slot = transition;
+        self.used += 1;
+        true
+    }
+}
+
+impl std::ops::Deref for Transitions {
+    type Target = [PointerButtonTransition];
+
+    fn deref(&self) -> &[PointerButtonTransition] {
+        self.records.get(..self.used).unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+impl<const N: usize> From<[PointerButtonTransition; N]> for Transitions {
+    fn from(transitions: [PointerButtonTransition; N]) -> Self {
+        let mut batch = Self::default();
+        for transition in transitions {
+            assert!(batch.record(transition));
+        }
+        batch
+    }
+}
+
+struct ButtonChanges([PointerButtonInput; MAX_POINTER_BUTTON_TRANSITIONS_PER_FRAME]);
+
+impl ButtonChanges {
+    const EMPTY: Self = Self(
+        [PointerButtonInput {
+            time: 0,
+            button: 0,
+            state: PointerButtonState::Released,
+        }; MAX_POINTER_BUTTON_TRANSITIONS_PER_FRAME],
+    );
+
+    fn write(
+        &mut self,
+        changes: impl Iterator<Item = PointerButtonInput>,
+    ) -> &[PointerButtonInput] {
+        let mut used = 0;
+        for (out, change) in self.0.iter_mut().zip(changes) {
+            *out = change;
+            used += 1;
+        }
+        self.0.get(..used).unwrap_or_default()
+    }
 }
 
 /// Where a frame says the pointer is. A relative device can only say how far
@@ -2101,7 +2225,7 @@ struct PointerFrame {
     tap: bool,
     time: u32,
     place: PointerPlace,
-    buttons: Vec<PointerButtonTransition>,
+    buttons: Transitions,
     scroll: PointerScroll,
 }
 
@@ -2935,6 +3059,7 @@ impl AutomationSeat {
         if !(1..=MAX_XKB_EVDEV_KEY).contains(&code) {
             return Err("automation key outside 1..=247".into());
         }
+        self.bindings.track(Self::KEYBOARD)?;
         let decision = self.bindings.feed_device(
             Self::KEYBOARD,
             Event {
@@ -2975,26 +3100,18 @@ impl AutomationSeat {
             u32::try_from(runtime.width()).map_err(|_| "output width outside u32".to_string())?;
         let height =
             u32::try_from(runtime.height()).map_err(|_| "output height outside u32".to_string())?;
-        let mut pressed = BTreeSet::new();
-        let mut buttons = Vec::new();
+        let pressed = Buttons(report.buttons);
+        let previous = self.bindings.track(Self::POINTER)?.buttons;
+        let mut buttons = Transitions::default();
         for code in BTN_MOUSE..=BTN_TASK {
-            let bit = 1u8
-                .checked_shl(u32::from(code - BTN_MOUSE))
-                .ok_or_else(|| "automation button code exceeds its mask".to_string())?;
-            let down = report.buttons & bit != 0;
-            if down {
-                pressed.insert(code);
-            }
-            if down
-                != self
-                    .bindings
-                    .pointer_pressed
-                    .contains(&(Self::POINTER, code))
-            {
-                buttons.push(PointerButtonTransition {
+            let down = pressed.down(code);
+            if down != previous.down(code)
+                && !buttons.record(PointerButtonTransition {
                     code,
                     pressed: down,
-                });
+                })
+            {
+                return Err("automation button batch overflow".to_string().into());
             }
         }
         let frame = PointerFrame {
@@ -3528,26 +3645,14 @@ impl PointerMotion {
                 if event.value == KEY_PRESS || event.value == KEY_RELEASE =>
             {
                 let pressed = event.value == KEY_PRESS;
-                let changed = if pressed {
-                    self.pressed.insert(event.code)
-                } else {
-                    self.pressed.remove(&event.code)
-                };
-                if changed {
-                    if self.buttons.len() >= MAX_POINTER_BUTTON_TRANSITIONS_PER_FRAME {
-                        // Through `reset` rather than clearing the fields
-                        // here: an overflow abandons the frame, which is what
-                        // `reset` means, and a second copy of that list is a
-                        // field somebody forgets. The wheel was exactly that
-                        // — added to the frame and not to the copy.
-                        self.reset();
-                        self.overflowed = true;
-                    } else {
-                        self.buttons.push(PointerButtonTransition {
-                            code: event.code,
-                            pressed,
-                        });
-                    }
+                if self.pressed.set(event.code, pressed)
+                    && !self.buttons.record(PointerButtonTransition {
+                        code: event.code,
+                        pressed,
+                    })
+                {
+                    self.reset();
+                    self.overflowed = true;
                 }
             }
             (EV_KEY, BTN_TOOL_FINGER..=BTN_TOOL_QUADTAP)
@@ -3632,7 +3737,7 @@ impl PointerMotion {
                 let (x, y) = self.touchpad.as_mut().map_or((0, 0), |track| {
                     let motion = track.motion(axes, raw_x, raw_y, &mut scroll);
                     let clean = buttons.is_empty()
-                        && self.pressed.is_empty()
+                        && self.pressed.0 == 0
                         && scroll.is_still()
                         && dx == 0
                         && dy == 0;
@@ -4022,13 +4127,20 @@ impl Roster {
         announcement: Option<Announcement>,
     ) -> Result<usize, String> {
         let device = self.next_device;
-        self.next_device = device.checked_add(1).ok_or("input device ids exhausted")?;
-        self.entries.push(RosterEntry {
-            name,
-            inode,
-            device,
-            announcement,
-        });
+        let next = device.checked_add(1).ok_or("input device ids exhausted")?;
+        let admission = crate::allocation::Alloc::UNLIMITED;
+        crate::allocation::push_in(
+            &admission,
+            &mut self.entries,
+            RosterEntry {
+                name,
+                inode,
+                device,
+                announcement,
+            },
+        )
+        .map_err(|_| input_storage_failure())?;
+        self.next_device = next;
         Ok(device)
     }
 
@@ -4366,6 +4478,7 @@ struct Hotplug {
     sysfs: PathBuf,
     attention_enabled: bool,
     lid: bool,
+    storage: crate::allocation::Alloc,
     candidates: std::collections::BTreeMap<u64, Candidate>,
     /// The directory read's last failure or overflow was said.
     directory_said: bool,
@@ -4382,6 +4495,7 @@ impl Hotplug {
             sysfs: sysfs.to_path_buf(),
             attention_enabled,
             lid,
+            storage: crate::allocation::Alloc::UNLIMITED,
             candidates: std::collections::BTreeMap::new(),
             directory_said: false,
         }
@@ -4649,6 +4763,24 @@ impl Hotplug {
                 }
             }
         }
+        // The poller alone adds readers. Reserve both slots before
+        // publishing either, without holding the two locks together.
+        let storage = {
+            let mut seat = lock(bindings, "input bindings")?;
+            crate::allocation::reserve_vec_exact(&self.storage, &mut seat.devices, 1)
+        };
+        if storage.is_err() || {
+            let mut roster = lock(roster, "input roster")?;
+            crate::allocation::reserve_vec_exact(&self.storage, &mut roster.entries, 1).is_err()
+        } {
+            if !state.transient_said {
+                let _ = std::io::stderr()
+                    .lock()
+                    .write_all(b"td-compositor: input reader waiting for memory\n");
+                self.mark(listed, |state| state.transient_said = true);
+            }
+            return Ok(Outcome::Wait);
+        }
         // 4. The roster entry, then the seat's record, then the reader.
         let device = lock(roster, "input roster")?.admit(
             name.to_os_string(),
@@ -4657,12 +4789,10 @@ impl Hotplug {
         )?;
         let (timeline, closed) = {
             let mut bindings = lock(bindings, "input bindings")?;
-            if excluded {
-                bindings.attention_excluded.insert(device);
-            }
-            if bindings.attention != AttentionState::Closed {
-                bindings.attention_late.insert(device);
-            }
+            let late = bindings.attention != AttentionState::Closed;
+            let held = bindings.track(device)?;
+            held.attention_excluded = excluded;
+            held.attention_late = late;
             let timeline = if bindings.cutoff_generation == generation {
                 EventTimeline {
                     cutoff: bindings.cutoff,
@@ -4866,15 +4996,16 @@ fn apply_locked<T: InputTarget>(
             track.blocked = true;
         }
     }
+    let held = bindings.track(device)?;
     let frame = pointer.feed(event, axes);
     if event.kind == EV_REL
         || event.kind == EV_ABS
         || (event.kind == EV_KEY && (BTN_MOUSE..=BTN_TASK).contains(&event.code))
     {
-        bindings.pointer_pending.insert(device);
+        held.pending = true;
     }
     if event.kind == EV_SYN && event.code == SYN_REPORT {
-        bindings.pointer_pending.remove(&device);
+        held.pending = false;
     }
     // Any key, and a report that moved, pressed or scrolled: the display's
     // activity (td-compositor/DESIGN.md, "Display sleep"). Taken before the
@@ -4955,10 +5086,10 @@ fn deliver_pointer_frame<T: InputTarget>(
     bindings: &mut KeyBindings,
     device: usize,
     frame: &PointerFrame,
-    pressed: &BTreeSet<u16>,
+    pressed: &Buttons,
 ) -> Result<(), String> {
     if bindings.attention != AttentionState::Closed {
-        bindings.commit_pointer_device(device, pressed, &[]);
+        bindings.track(device)?.buttons = *pressed;
         return finish_attention(runtime, bindings);
     }
     bindings.sync_prompt(runtime.asking());
@@ -4972,12 +5103,18 @@ fn deliver_pointer_frame<T: InputTarget>(
             pressed: false,
         },
     ];
-    let transitions = if frame.tap && bindings.pointer_pressed.is_empty() {
+    let transitions = if frame.tap && !bindings.any_buttons() {
         TAP
     } else {
         &frame.buttons
     };
-    let mut buttons = bindings.pointer_device_changes(device, transitions, frame.time);
+    let mut storage;
+    let buttons = if transitions.is_empty() {
+        &[][..]
+    } else {
+        storage = ButtonChanges::EMPTY;
+        bindings.pointer_device_changes(device, transitions, frame.time, &mut storage)
+    };
     // The launcher is asked only about THIS device's own presses. The seat's
     // changes are no guide while an overlay withholds presses: those never
     // reach the forwarded set, so another device's release can read there
@@ -4993,14 +5130,7 @@ fn deliver_pointer_frame<T: InputTarget>(
         && transitions
             .iter()
             .any(|button| button.pressed && button.code == BTN_LEFT);
-    if bindings.launcher_open || bindings.help_open || bindings.screenshot_open {
-        // Only pair a release with a press that reached the client.
-        buttons.retain(|button| {
-            button.state == PointerButtonState::Released
-                && u16::try_from(button.button)
-                    .is_ok_and(|code| bindings.pointer_forwarded.contains(&code))
-        });
-    }
+
     let delivery = match frame.place {
         // The wheel joins this silence test for the reason it joined the
         // reader's: a notch is the one thing in a report that leaves no
@@ -5012,13 +5142,14 @@ fn deliver_pointer_frame<T: InputTarget>(
             Ok(())
         }
         PointerPlace::By { dx, dy } => {
-            runtime.pointer_frame(frame.time, dx, dy, &buttons, frame.scroll)
+            runtime.pointer_frame(frame.time, dx, dy, buttons, frame.scroll)
         }
         PointerPlace::At { x, y } => {
-            runtime.pointer_frame_at(frame.time, x, y, &buttons, frame.scroll)
+            runtime.pointer_frame_at(frame.time, x, y, buttons, frame.scroll)
         }
     };
-    bindings.commit_pointer_device(device, pressed, &buttons);
+    bindings.track(device)?.buttons = *pressed;
+    bindings.commit_pointer(buttons);
     // The modal filter above keeps new button presses out of seat state.
     if bindings.asking && pressed_here {
         deliver_screenshot(runtime, bindings, ScreenshotAction::PointerPress)?;
@@ -5310,19 +5441,11 @@ fn release_device_locked<T: InputTarget>(
     bindings: &mut KeyBindings,
     time: u32,
 ) -> Result<(), String> {
-    let codes: Vec<u16> = bindings
-        .pressed
-        .iter()
-        .filter_map(|(owner, code)| (*owner == device).then_some(*code))
-        .collect();
-    let had_pointer_state = bindings
-        .pointer_pressed
-        .iter()
-        .any(|(owner, _)| *owner == device);
+    let state = bindings.held(device);
+    let codes = state.map_or_else(Keys::default, |held| held.pressed);
     if codes.is_empty()
-        && !had_pointer_state
-        && bindings.pointer_forwarded.is_empty()
-        && !bindings.pointer_pending.contains(&device)
+        && !state.is_some_and(|held| held.buttons.0 != 0 || held.pending)
+        && bindings.pointer_forwarded.0 == 0
     {
         return Ok(());
     }
@@ -5334,7 +5457,7 @@ fn release_device_locked<T: InputTarget>(
             None
         }
     };
-    for code in codes {
+    for code in (0..=MAX_XKB_EVDEV_KEY).filter(|code| codes.down(*code)) {
         let decision = bindings.feed_device(
             device,
             Event {
@@ -5351,8 +5474,10 @@ fn release_device_locked<T: InputTarget>(
     }
     // Settle attention after both keyboard and pointer cleanup; a key
     // decision alone cannot account for this device's pending mouse report.
-    bindings.remove_pointer_device(device);
-    bindings.pointer_pending.remove(&device);
+    if let Some(held) = bindings.held_mut(device) {
+        held.buttons = Buttons::default();
+        held.pending = false;
+    }
     if bindings.attention != AttentionState::Closed {
         if let Some(target) = runtime.as_deref_mut() {
             if let Err(error) = finish_attention(target, bindings) {
@@ -5360,13 +5485,22 @@ fn release_device_locked<T: InputTarget>(
             }
         }
     }
-    let mut buttons = bindings.pointer_changes(time);
-    buttons.retain(|button| button.state == PointerButtonState::Released);
+    let mut out = ButtonChanges::EMPTY;
+    let held = bindings.other_buttons(device);
+    let buttons = out.write(
+        (BTN_MOUSE..=BTN_TASK)
+            .filter(|code| bindings.pointer_forwarded.down(*code) && !held.down(*code))
+            .map(|code| PointerButtonInput {
+                time,
+                button: u32::from(code),
+                state: PointerButtonState::Released,
+            }),
+    );
     if !buttons.is_empty() {
         let delivery = runtime
             .as_deref_mut()
-            .map(|target| target.pointer_frame(time, 0, 0, &buttons, PointerScroll::default()));
-        bindings.commit_pointer(&buttons);
+            .map(|target| target.pointer_frame(time, 0, 0, buttons, PointerScroll::default()));
+        bindings.commit_pointer(buttons);
         if let Some(Err(error)) = delivery {
             retain_failure(&mut failure, error);
         }
@@ -5440,7 +5574,7 @@ impl DeviceState<'_> {
                 x: AbsoluteAxes::fraction(fresh.x, fresh.x.value),
                 y: AbsoluteAxes::fraction(fresh.y, fresh.y.value),
             },
-            buttons: Vec::new(),
+            buttons: Transitions::default(),
             // A recovery frame reports a PLACE and nothing else. Whatever the
             // wheel did inside the gap is among the reports the kernel
             // dropped, and inventing a notch here would scroll a surface by a
@@ -5693,21 +5827,37 @@ fn absolute_axes(device: &File) -> Option<AbsoluteAxes> {
     AbsoluteAxes::declared(x, y)
 }
 
-/// The device ids secure attention never selects or confirms with, each
-/// named once.
-fn attention_exclusions<T>(sysfs: &Path, devices: &[(PathBuf, T, usize)]) -> BTreeSet<usize> {
-    let mut excluded = BTreeSet::new();
+/// Reserve once, before classifying the startup devices.
+fn startup_states<T>(
+    sysfs: &Path,
+    devices: &[(PathBuf, T, usize)],
+    attention_enabled: bool,
+    states: &mut Vec<Held>,
+) -> Result<(), String> {
+    let admission = crate::allocation::Alloc::UNLIMITED;
+    crate::allocation::reserve_vec_exact(&admission, states, devices.len())
+        .map_err(|_| input_storage_failure())?;
     for (path, _, device) in devices {
-        if security_key_keyboard(sysfs, path) {
+        let excluded = attention_enabled && security_key_keyboard(sysfs, path);
+        if excluded {
             eprintln!(
                 "td-compositor: {} shares a USB device with a FIDO interface; \
                  secure attention never selects or confirms with it",
                 path.display()
             );
-            excluded.insert(*device);
         }
+        crate::allocation::push_in(
+            &admission,
+            states,
+            Held {
+                device: *device,
+                attention_excluded: excluded,
+                ..Held::default()
+            },
+        )
+        .map_err(|_| input_storage_failure())?;
     }
-    excluded
+    Ok(())
 }
 
 pub fn start(
@@ -5744,20 +5894,14 @@ pub fn start(
         lids,
     )?;
     // Decided once per device, at its admission.
-    let attention_excluded = if attention_enabled {
-        attention_exclusions(sysfs, &devices)
-    } else {
-        BTreeSet::new()
-    };
+    let mut states = Vec::new();
+    startup_states(sysfs, &devices, attention_enabled, &mut states)?;
     if attention_enabled {
         let mut roster = roster
             .lock()
             .map_err(|_| "input roster lock poisoned".to_string())?;
-        for (path, _, device) in &devices {
-            roster.describe(
-                *device,
-                describe(sysfs, path, attention_excluded.contains(device)),
-            );
+        for ((path, _, device), state) in devices.iter().zip(&states) {
+            roster.describe(*device, describe(sysfs, path, state.attention_excluded));
         }
     }
     let resume = attention_enabled.then(|| {
@@ -5777,7 +5921,7 @@ pub fn start(
     }
     let bindings = Arc::new(Mutex::new(KeyBindings {
         attention_enabled,
-        attention_excluded,
+        devices: states,
         login,
         resume: resume.clone(),
         ..KeyBindings::default()
@@ -6023,17 +6167,32 @@ mod tests {
         assert_eq!(roster.entries.len(), 2);
     }
 
+    fn excluded_devices(devices: &[usize]) -> Vec<Held> {
+        devices
+            .iter()
+            .map(|device| Held {
+                device: *device,
+                attention_excluded: true,
+                ..Held::default()
+            })
+            .collect()
+    }
+
     #[test]
     fn a_retired_reader_leaves_every_set_then_the_roster() {
-        let bindings = Mutex::new(KeyBindings {
-            attention_excluded: BTreeSet::from([4, 5]),
-            pressed: BTreeSet::from([(4, KEY_A), (5, KEY_A)]),
-            consumed: BTreeSet::from([(4, KEY_B)]),
-            forwarded: BTreeSet::from([(4, KEY_C), (5, KEY_C)]),
-            pointer_pending: BTreeSet::from([4]),
-            pointer_pressed: BTreeSet::from([(4, BTN_LEFT)]),
-            ..KeyBindings::default()
-        });
+        let mut state = KeyBindings::default();
+        for device in [4, 5] {
+            let held = state.track(device).unwrap();
+            held.attention_excluded = true;
+            held.pressed.set(KEY_A, true);
+            held.forwarded.set(KEY_C, true);
+            if device == 4 {
+                held.consumed.set(KEY_B, true);
+                held.pending = true;
+                held.buttons.set(BTN_LEFT, true);
+            }
+        }
+        let bindings = Mutex::new(state);
         let roster = Mutex::new(Roster::default());
         // Ids 0 to 5, id 4 the reader of inode 10.
         for inode in 6..12 {
@@ -6045,12 +6204,14 @@ mod tests {
         }
         retire_reader(&bindings, &roster, 4, false);
         let held = bindings.lock().unwrap();
-        assert_eq!(held.attention_excluded, BTreeSet::from([5]));
-        assert_eq!(held.pressed, BTreeSet::from([(5, KEY_A)]));
-        assert!(held.consumed.is_empty());
-        assert_eq!(held.forwarded, BTreeSet::from([(5, KEY_C)]));
-        assert!(held.pointer_pending.is_empty());
-        assert!(held.pointer_pressed.is_empty());
+        assert!(held.excluded(5));
+        assert_eq!(held.devices.len(), 1);
+        let remaining = held.held(5).unwrap();
+        assert!(remaining.pressed.down(KEY_A));
+        assert!(remaining.consumed.is_empty());
+        assert!(remaining.forwarded.down(KEY_C));
+        assert!(!remaining.pending);
+        assert_eq!(remaining.buttons, Buttons::default());
         drop(held);
         {
             let roster = roster.lock().unwrap();
@@ -6061,8 +6222,7 @@ mod tests {
         // A lost device's reader leaves its sets and entry and retires
         // nothing.
         retire_reader(&bindings, &roster, 5, true);
-        assert!(bindings.lock().unwrap().attention_excluded.is_empty());
-        assert!(bindings.lock().unwrap().pressed.is_empty());
+        assert!(bindings.lock().unwrap().devices.is_empty());
         let roster = roster.lock().unwrap();
         assert_eq!(roster.retired, BTreeSet::from([10]));
         assert_eq!(roster.entries.len(), 4);
@@ -6281,15 +6441,15 @@ mod tests {
     fn an_excluded_keyboards_volume_keys_do_nothing() {
         const KEY: usize = 1;
         let mut bindings = KeyBindings {
-            attention_excluded: BTreeSet::from([KEY]),
+            devices: excluded_devices(&[KEY]),
             ..KeyBindings::default()
         };
         for code in [KEY_VOLUMEUP, KEY_VOLUMEDOWN, KEY_MUTE, KEY_MICMUTE] {
-            let decision = bindings.feed_device(KEY, key(code, KEY_PRESS));
+            let decision = bindings.feed_test_device(KEY, key(code, KEY_PRESS));
             assert!(decision.volume.is_none());
             assert!(decision.forward.is_none());
             assert!(bindings
-                .feed_device(0, key(code, KEY_PRESS))
+                .feed_test_device(0, key(code, KEY_PRESS))
                 .volume
                 .is_some());
         }
@@ -6477,12 +6637,12 @@ mod tests {
         );
         seat.key(&mut runtime, 11, KEY_LEFTSHIFT, true).unwrap();
         seat.release_keys(&mut runtime, 12).unwrap();
-        assert!(seat.bindings.pointer_forwarded.contains(&272));
+        assert!(seat.bindings.pointer_forwarded.down(272));
         assert!(!pointer_events(&events).iter().any(|event| matches!(event,
             PointerEvent::Button { input, .. } if input.state == PointerButtonState::Released)));
         seat.release_all(&mut runtime, 13).unwrap();
-        assert!(seat.bindings.pointer_pressed.is_empty());
-        assert!(seat.bindings.pointer_forwarded.is_empty());
+        assert!(!seat.bindings.any_buttons());
+        assert!(seat.bindings.pointer_forwarded.0 == 0);
         let released = pointer_events(&events);
         assert_eq!(
             released
@@ -6504,7 +6664,7 @@ mod tests {
         seat.pointer(&mut runtime, pointer_report(70, 90, 1))
             .unwrap();
         let before = runtime.pointer_snapshot();
-        let owned = seat.bindings.pointer_pressed.clone();
+        let owned = seat.bindings.held(AutomationSeat::POINTER).unwrap().buttons;
         for report in [
             pointer_report(320, 0, 0),
             pointer_report(0, 200, 0),
@@ -6520,13 +6680,19 @@ mod tests {
         ] {
             assert!(seat.pointer(&mut runtime, report).is_err());
             assert_eq!(runtime.pointer_snapshot(), before);
-            assert_eq!(seat.bindings.pointer_pressed, owned);
+            assert_eq!(
+                seat.bindings.held(AutomationSeat::POINTER).unwrap().buttons,
+                owned
+            );
         }
         runtime.enable_attention(true);
         assert!(seat.pointer(&mut runtime, pointer_report(3, 3, 0)).is_err());
         assert!(seat.release_all(&mut runtime, 20).is_err());
         assert_eq!(runtime.pointer_snapshot(), before);
-        assert_eq!(seat.bindings.pointer_pressed, owned);
+        assert_eq!(
+            seat.bindings.held(AutomationSeat::POINTER).unwrap().buttons,
+            owned
+        );
         runtime.enable_attention(false);
         seat.release_all(&mut runtime, 21).unwrap();
         for (x, y) in [(0, 0), (319, 0), (0, 199), (319, 199)] {
@@ -6542,12 +6708,20 @@ mod tests {
         assert!(seat
             .pointer(&mut runtime, pointer_report(70, 90, 255))
             .is_err());
-        assert_eq!(seat.bindings.pointer_pressed.len(), 8);
-        assert_eq!(seat.bindings.pointer_forwarded.len(), 8);
+        assert_eq!(
+            seat.bindings
+                .held(AutomationSeat::POINTER)
+                .unwrap()
+                .buttons
+                .0
+                .count_ones(),
+            8
+        );
+        assert_eq!(seat.bindings.pointer_forwarded.0.count_ones(), 8);
         runtime.clear_repaint_failure();
         seat.release_all(&mut runtime, 11).unwrap();
-        assert!(seat.bindings.pointer_pressed.is_empty());
-        assert!(seat.bindings.pointer_forwarded.is_empty());
+        assert!(!seat.bindings.any_buttons());
+        assert!(seat.bindings.pointer_forwarded.0 == 0);
     }
 
     #[test]
@@ -6627,7 +6801,11 @@ mod tests {
         assert!(keys.key(&mut runtime, 3, KEY_A, true).is_err());
         assert!(keys.release_keys(&mut runtime, 3).is_err());
         assert_eq!(runtime.keyboard_snapshot(), before);
-        assert!(keys.bindings.pressed.is_empty());
+        assert!(keys
+            .bindings
+            .devices
+            .iter()
+            .all(|held| held.pressed.is_empty()));
         runtime.enable_attention(false);
         for code in [0, 248, u16::MAX] {
             assert!(keys.key(&mut runtime, 4, code, true).is_err());
@@ -7088,7 +7266,7 @@ mod tests {
         pointer.feed(key(BTN_MOUSE, KEY_PRESS), axes);
         pointer.reset();
         assert!(pointer.buttons.is_empty());
-        assert!(pointer.pressed.is_empty());
+        assert!(pointer.pressed.0 == 0);
         assert_eq!(pointer.abs_x, None);
         // The row the stylus is on survived, so an X-only report still names
         // it rather than the 0 the range was opened at.
@@ -7628,11 +7806,11 @@ mod tests {
         assert!(frame.tap);
         let mut runtime = RecordingTarget::default();
         let mut bindings = KeyBindings::default();
-        bindings.pointer_pressed.insert((2, BTN_LEFT));
-        deliver_pointer_frame(&mut runtime, &mut bindings, 1, &frame, &BTreeSet::new()).unwrap();
-        bindings.pointer_pressed.clear();
+        bindings.track(2).unwrap().buttons.set(BTN_LEFT, true);
+        deliver_pointer_frame(&mut runtime, &mut bindings, 1, &frame, &Buttons::default()).unwrap();
+        bindings.track(2).unwrap().buttons = Buttons::default();
         bindings.help_open = true;
-        deliver_pointer_frame(&mut runtime, &mut bindings, 1, &frame, &BTreeSet::new()).unwrap();
+        deliver_pointer_frame(&mut runtime, &mut bindings, 1, &frame, &Buttons::default()).unwrap();
         assert!(runtime.pointer_frames.is_empty());
     }
 
@@ -8046,21 +8224,11 @@ mod tests {
 
     /// A temporary sysfs: `devices/...` trees and `class/input/eventN/device`
     /// links into them, as the kernel lays them out.
-    struct SysfsTree(PathBuf);
-
-    impl Drop for SysfsTree {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
+    struct SysfsTree(crate::temp_dir::TempDir);
 
     impl SysfsTree {
         fn new() -> Self {
-            Self(std::env::temp_dir().join(format!(
-                "td-input-usb-{}-{}",
-                std::process::id(),
-                TEST_SEQ.fetch_add(1, Ordering::Relaxed)
-            )))
+            Self(crate::temp_dir::TempDir::new("td-input-usb").unwrap())
         }
 
         fn class(&self) -> PathBuf {
@@ -8260,6 +8428,48 @@ mod tests {
     }
 
     #[test]
+    fn input_storage_refusal_defers_only_the_new_reader() {
+        for attempts in [1, 0, 2] {
+            let mut poll = Poll::new(false, false);
+            poll.node("event1");
+            poll.tick_at(0);
+            assert_eq!(poll.ids(), [0]);
+            let held = poll
+                .bindings
+                .lock()
+                .unwrap()
+                .feed_device(0, key(KEY_A, KEY_PRESS));
+            assert!(held.forward.is_some());
+            poll.hotplug.storage = crate::allocation::Alloc::new(attempts);
+            poll.node("event2");
+            poll.tick_at(1);
+            if attempts < 2 {
+                assert_eq!(poll.ids(), [0]);
+                assert!(poll.hotplug.candidates.contains_key(&poll.inode("event2")));
+                assert_eq!(poll.bindings.lock().unwrap().devices.len(), 1);
+                let roster = poll.roster.lock().unwrap();
+                assert_eq!(roster.entries.len(), 1);
+                assert!(roster.retired.is_empty());
+            }
+            let released = poll
+                .bindings
+                .lock()
+                .unwrap()
+                .feed_device(0, key(KEY_A, KEY_RELEASE));
+            assert_eq!(released.forward.unwrap().state, KeyState::Released);
+            poll.hotplug.storage = crate::allocation::Alloc::UNLIMITED;
+            poll.tick_at(2);
+            assert_eq!(poll.ids(), [0, 1]);
+            let press = poll
+                .bindings
+                .lock()
+                .unwrap()
+                .feed_device(1, key(KEY_A, KEY_PRESS));
+            assert!(press.forward.is_some());
+        }
+    }
+
+    #[test]
     fn a_refused_node_is_admitted_once_root_assigns_it() {
         let mut poll = Poll::new(true, false);
         poll.node("event3");
@@ -8402,8 +8612,11 @@ mod tests {
             assert_eq!(roster.retired, BTreeSet::from([inode]));
         }
         let bindings = poll.bindings.lock().unwrap();
-        assert!(bindings.attention_late.is_empty());
-        assert!(bindings.attention_excluded.is_empty());
+        assert!(bindings.devices.iter().all(|state| !state.attention_late));
+        assert!(bindings
+            .devices
+            .iter()
+            .all(|state| !state.attention_excluded));
         drop(bindings);
         let opens = poll.opens;
         poll.spawn_fails = false;
@@ -8473,12 +8686,14 @@ mod tests {
         assert!(probe_complete(&poll.tree.class(), node));
         poll.tick_at(4);
         assert_eq!(poll.ids(), [0]);
-        assert!(poll
-            .bindings
-            .lock()
-            .unwrap()
-            .attention_excluded
-            .contains(&0));
+        assert!(
+            poll.bindings
+                .lock()
+                .unwrap()
+                .held(0)
+                .unwrap()
+                .attention_excluded
+        );
         // Startup leaves the same node to the poll while it reads
         // incomplete, and keeps a complete one.
         let mut startup: Opened<()> = vec![(node.to_path_buf(), ((), 1))];
@@ -8510,7 +8725,13 @@ mod tests {
         assert!(poll.spawned.is_empty());
         poll.tick_at(5);
         assert_eq!(poll.ids(), [0]);
-        assert!(poll.bindings.lock().unwrap().attention_excluded.is_empty());
+        assert!(poll
+            .bindings
+            .lock()
+            .unwrap()
+            .devices
+            .iter()
+            .all(|state| !state.attention_excluded));
         // The direct profile has no exclusion to protect, so no wait.
         let mut direct = Poll::new(false, false);
         direct.tree.device(HUB, true);
@@ -8571,7 +8792,14 @@ mod tests {
         poll.bindings.lock().unwrap().attention = AttentionState::Draining;
         poll.node("event4");
         poll.tick_at(0);
-        assert!(poll.bindings.lock().unwrap().attention_late.contains(&1));
+        assert!(
+            poll.bindings
+                .lock()
+                .unwrap()
+                .held(1)
+                .unwrap()
+                .attention_late
+        );
         poll.bindings.lock().unwrap().attention = AttentionState::Open;
         read_reports(&target, &poll.bindings, 0, &presses(&[KEY_ESC], 40));
         assert_eq!(target.lock().unwrap().attention_events, [true, false]);
@@ -8597,7 +8825,13 @@ mod tests {
         poll.node("event3");
         poll.tick_at(1);
         assert_eq!(poll.notices, [InputKind::Keyboard]);
-        assert!(poll.bindings.lock().unwrap().attention_late.is_empty());
+        assert!(poll
+            .bindings
+            .lock()
+            .unwrap()
+            .devices
+            .iter()
+            .all(|state| !state.attention_late));
     }
 
     #[test]
@@ -8752,9 +8986,14 @@ mod tests {
             .zip([3, 4, 7])
             .map(|(event, id)| (Path::new("/dev/input").join(event), (), id))
             .collect();
+        let mut states = Vec::new();
+        startup_states(&tree.class(), &roster, true, &mut states).unwrap();
         assert_eq!(
-            attention_exclusions(&tree.class(), &roster),
-            BTreeSet::from([3, 7])
+            states
+                .iter()
+                .filter_map(|state| state.attention_excluded.then_some(state.device))
+                .collect::<Vec<_>>(),
+            [3, 7]
         );
     }
 
@@ -9609,7 +9848,7 @@ mod tests {
             &mut || None,
         );
         assert_eq!(result, Err("paint refused".to_string()));
-        assert!(bindings.lock().unwrap().pointer_pressed.is_empty());
+        assert!(!bindings.lock().unwrap().any_buttons());
         let target = target.into_inner().unwrap();
         let released = target
             .pointer_frames
@@ -10412,10 +10651,10 @@ mod tests {
             screenshot_open: true,
             ..KeyBindings::default()
         };
-        bindings.pointer_pressed.insert((1, 275));
+        bindings.track(1).unwrap().buttons.set(275, true);
         assert_eq!(bindings.feed(key(KEY_ENTER, KEY_PRESS)).screenshot, None);
         bindings.feed(key(KEY_ENTER, KEY_RELEASE));
-        bindings.pointer_pressed.clear();
+        bindings.track(1).unwrap().buttons = Buttons::default();
         assert_eq!(
             bindings.feed(key(KEY_ENTER, KEY_PRESS)).screenshot,
             Some(ScreenshotAction::Submit)
@@ -10477,10 +10716,11 @@ mod tests {
             tap: false,
             time: 1,
             place: PointerPlace::By { dx: 0, dy: 0 },
-            buttons: vec![PointerButtonTransition {
+            buttons: [PointerButtonTransition {
                 code: 275,
                 pressed: true,
-            }],
+            }]
+            .into(),
             scroll: PointerScroll::default(),
         };
         assert!(deliver_pointer_frame(
@@ -10488,7 +10728,7 @@ mod tests {
             &mut bindings,
             1,
             &frame,
-            &BTreeSet::from([275])
+            &Buttons(Buttons::bit(275))
         )
         .is_err());
         assert_eq!(target.screenshots, [ScreenshotAction::PointerPress]);
@@ -10627,12 +10867,12 @@ mod tests {
         for delete in [KEY_DELETE, KEY_KPDOT] {
             let mut bindings = KeyBindings {
                 attention_enabled: true,
-                attention_excluded: BTreeSet::from([KEY]),
+                devices: excluded_devices(&[KEY]),
                 ..KeyBindings::default()
             };
-            bindings.feed_device(KEY, key(KEY_LEFTCTRL, KEY_PRESS));
-            bindings.feed_device(KEY, key(KEY_LEFTALT, KEY_PRESS));
-            let decision = bindings.feed_device(KEY, key(delete, KEY_PRESS));
+            bindings.feed_test_device(KEY, key(KEY_LEFTCTRL, KEY_PRESS));
+            bindings.feed_test_device(KEY, key(KEY_LEFTALT, KEY_PRESS));
+            let decision = bindings.feed_test_device(KEY, key(delete, KEY_PRESS));
             assert!(!decision.unlock, "{delete}");
             assert!(decision.secret.is_none(), "{delete}");
             assert!(decision.forward.is_none(), "{delete}");
@@ -11237,7 +11477,7 @@ mod tests {
                     dx: i32::MAX,
                     dy: -7
                 },
-                buttons: Vec::new(),
+                buttons: Transitions::default(),
                 scroll: PointerScroll::default(),
             })
         );
@@ -11305,6 +11545,44 @@ mod tests {
             Some(&(9, over(20000, 32767), over(30000, 40000), Vec::new())),
             "an overflow left the cursor where the device used to be"
         );
+    }
+
+    #[test]
+    fn held_codes_span_all_words_and_release_independently() {
+        let mut keys = Keys::default();
+        for code in 0..=MAX_XKB_EVDEV_KEY {
+            assert!(keys.set(code, true));
+            assert!(!keys.set(code, true));
+        }
+        for code in 0..=MAX_XKB_EVDEV_KEY {
+            assert!(keys.down(code));
+            assert!(keys.set(code, false));
+            assert!(!keys.down(code));
+        }
+        assert!(keys.is_empty());
+    }
+
+    #[test]
+    fn a_full_report_keeps_every_button_change_in_order() {
+        let mut motion = PointerMotion::default();
+        for index in 0..MAX_POINTER_BUTTON_TRANSITIONS_PER_FRAME {
+            let code = BTN_MOUSE + (index % 8) as u16;
+            let value = if index % 16 < 8 {
+                KEY_PRESS
+            } else {
+                KEY_RELEASE
+            };
+            assert!(motion.feed(key(code, value), None).is_none());
+        }
+        let report = motion.feed(syn(1), None).unwrap();
+        let mut out = ButtonChanges::EMPTY;
+        let bindings = KeyBindings::default();
+        let changes = bindings.pointer_device_changes(0, &report.buttons, 1, &mut out);
+        assert_eq!(changes.len(), MAX_POINTER_BUTTON_TRANSITIONS_PER_FRAME);
+        for (index, change) in changes.iter().enumerate() {
+            assert_eq!(change.button, u32::from(BTN_MOUSE) + (index % 8) as u32);
+            assert_eq!(change.state == PointerButtonState::Pressed, index % 16 < 8);
+        }
     }
 
     #[test]
@@ -12057,15 +12335,15 @@ mod tests {
         assert!(runtime.lock().unwrap().paint_pending());
         {
             let bindings = bindings.lock().unwrap();
-            assert!(bindings.pointer_pressed.contains(&(0, BTN_MOUSE)));
-            assert!(bindings.pointer_forwarded.contains(&BTN_MOUSE));
+            assert!(bindings.held(0).unwrap().buttons.down(BTN_MOUSE));
+            assert!(bindings.pointer_forwarded.down(BTN_MOUSE));
         }
 
         release_device(&target, 0, &bindings, 5).unwrap();
 
         let bindings = bindings.lock().unwrap();
-        assert!(bindings.pointer_pressed.is_empty());
-        assert!(bindings.pointer_forwarded.is_empty());
+        assert!(!bindings.any_buttons());
+        assert!(bindings.pointer_forwarded.0 == 0);
     }
 
     #[test]
@@ -12131,7 +12409,7 @@ mod tests {
                 tap: false,
                 time: 9,
                 place: PointerPlace::By { dx: 0, dy: 0 },
-                buttons: vec![
+                buttons: [
                     PointerButtonTransition {
                         code: BTN_MOUSE,
                         pressed: true,
@@ -12140,7 +12418,8 @@ mod tests {
                         code: BTN_MOUSE,
                         pressed: false,
                     },
-                ],
+                ]
+                .into(),
                 scroll: PointerScroll::default(),
             })
         );
@@ -12222,7 +12501,7 @@ mod tests {
     #[test]
     fn event_devices_contribute_to_one_logical_keyboard_state() {
         let mut bindings = KeyBindings::default();
-        let first_shift = bindings.feed_device(3, key(KEY_LEFTSHIFT, KEY_PRESS));
+        let first_shift = bindings.feed_test_device(3, key(KEY_LEFTSHIFT, KEY_PRESS));
         assert!(first_shift.forward.is_some());
         assert_eq!(
             first_shift.modifiers,
@@ -12231,11 +12510,11 @@ mod tests {
                 ..ModifierState::default()
             })
         );
-        let second_shift = bindings.feed_device(8, key(KEY_LEFTSHIFT, KEY_PRESS));
+        let second_shift = bindings.feed_test_device(8, key(KEY_LEFTSHIFT, KEY_PRESS));
         assert_eq!(second_shift.forward, None);
         assert_eq!(second_shift.modifiers, None);
 
-        let alt = bindings.feed_device(8, key(KEY_RIGHTALT, KEY_PRESS));
+        let alt = bindings.feed_test_device(8, key(KEY_RIGHTALT, KEY_PRESS));
         assert!(alt.forward.is_some());
         assert_eq!(
             alt.modifiers,
@@ -12244,10 +12523,10 @@ mod tests {
                 ..ModifierState::default()
             })
         );
-        let first_release = bindings.feed_device(3, key(KEY_LEFTSHIFT, KEY_RELEASE));
+        let first_release = bindings.feed_test_device(3, key(KEY_LEFTSHIFT, KEY_RELEASE));
         assert_eq!(first_release.forward, None);
         assert_eq!(first_release.modifiers, None);
-        let last_release = bindings.feed_device(8, key(KEY_LEFTSHIFT, KEY_RELEASE));
+        let last_release = bindings.feed_test_device(8, key(KEY_LEFTSHIFT, KEY_RELEASE));
         assert!(last_release.forward.is_some());
         assert_eq!(
             last_release.modifiers,
@@ -12262,13 +12541,19 @@ mod tests {
     fn duplicate_and_unmatched_device_transitions_are_suppressed() {
         let mut bindings = KeyBindings::default();
         let press = key(30, KEY_PRESS);
-        assert!(bindings.feed_device(1, press).forward.is_some());
-        assert_eq!(bindings.feed_device(1, press).forward, None);
-        assert_eq!(bindings.feed_device(2, press).forward, None);
-        assert_eq!(bindings.feed_device(9, key(31, KEY_RELEASE)).forward, None);
-        assert_eq!(bindings.feed_device(1, key(30, KEY_RELEASE)).forward, None);
+        assert!(bindings.feed_test_device(1, press).forward.is_some());
+        assert_eq!(bindings.feed_test_device(1, press).forward, None);
+        assert_eq!(bindings.feed_test_device(2, press).forward, None);
+        assert_eq!(
+            bindings.feed_test_device(9, key(31, KEY_RELEASE)).forward,
+            None
+        );
+        assert_eq!(
+            bindings.feed_test_device(1, key(30, KEY_RELEASE)).forward,
+            None
+        );
         assert!(bindings
-            .feed_device(2, key(30, KEY_RELEASE))
+            .feed_test_device(2, key(30, KEY_RELEASE))
             .forward
             .is_some());
     }
@@ -12276,29 +12561,33 @@ mod tests {
     #[test]
     fn a_second_physical_press_cannot_retrigger_a_logical_chord() {
         let mut bindings = KeyBindings::default();
-        bindings.feed_device(1, key(KEY_LEFTMETA, KEY_PRESS));
+        bindings.feed_test_device(1, key(KEY_LEFTMETA, KEY_PRESS));
         assert_eq!(
-            bindings.feed_device(1, key(KEY_F, KEY_PRESS)).command,
+            bindings.feed_test_device(1, key(KEY_F, KEY_PRESS)).command,
             Some(Command::ToggleFullscreen)
         );
-        let duplicate = bindings.feed_device(2, key(KEY_F, KEY_PRESS));
+        let duplicate = bindings.feed_test_device(2, key(KEY_F, KEY_PRESS));
         assert_eq!(duplicate.command, None);
         assert_eq!(duplicate.forward, None);
         assert_eq!(
-            bindings.feed_device(1, key(KEY_F, KEY_RELEASE)).forward,
+            bindings
+                .feed_test_device(1, key(KEY_F, KEY_RELEASE))
+                .forward,
             None
         );
         assert_eq!(
-            bindings.feed_device(2, key(KEY_F, KEY_RELEASE)).forward,
+            bindings
+                .feed_test_device(2, key(KEY_F, KEY_RELEASE))
+                .forward,
             None
         );
 
-        bindings.feed_device(1, key(KEY_2, KEY_PRESS));
-        let duplicate = bindings.feed_device(2, key(KEY_2, KEY_PRESS));
+        bindings.feed_test_device(1, key(KEY_2, KEY_PRESS));
+        let duplicate = bindings.feed_test_device(2, key(KEY_2, KEY_PRESS));
         assert_eq!(duplicate.command, None);
         assert_eq!(duplicate.forward, None);
         assert_eq!(
-            bindings.feed_device(2, key(KEY_3, KEY_PRESS)).command,
+            bindings.feed_test_device(2, key(KEY_3, KEY_PRESS)).command,
             Some(Command::SwitchWorkspace(3))
         );
     }
@@ -12370,8 +12659,8 @@ mod tests {
             launcher_open: true,
             ..KeyBindings::default()
         };
-        state.pointer_pressed.insert((1, BTN_MOUSE));
-        state.pointer_pressed.insert((2, BTN_MOUSE));
+        state.track(1).unwrap().buttons.set(BTN_MOUSE, true);
+        state.track(2).unwrap().buttons.set(BTN_MOUSE, true);
         state.settle_launcher(Some(false));
         let bindings = Mutex::new(state);
 
@@ -12379,8 +12668,9 @@ mod tests {
 
         assert!(target.lock().unwrap().pointer_frames.is_empty());
         let bindings = bindings.lock().unwrap();
-        assert_eq!(bindings.pointer_pressed, BTreeSet::from([(2, BTN_MOUSE)]));
-        assert!(bindings.pointer_forwarded.is_empty());
+        assert!(bindings.held(2).unwrap().buttons.down(BTN_MOUSE));
+        assert!(!bindings.held(1).unwrap().buttons.down(BTN_MOUSE));
+        assert!(bindings.pointer_forwarded.0 == 0);
     }
 
     #[test]
@@ -12391,10 +12681,10 @@ mod tests {
             ..RecordingTarget::default()
         });
         let mut state = KeyBindings::default();
-        state.pressed.insert((1, KEY_LEFTSHIFT));
-        state.forwarded.insert((1, KEY_LEFTSHIFT));
-        state.pointer_pressed.insert((1, BTN_MOUSE));
-        state.pointer_forwarded.insert(BTN_MOUSE);
+        state.track(1).unwrap().pressed.set(KEY_LEFTSHIFT, true);
+        state.track(1).unwrap().forwarded.set(KEY_LEFTSHIFT, true);
+        state.track(1).unwrap().buttons.set(BTN_MOUSE, true);
+        state.pointer_forwarded.set(BTN_MOUSE, true);
         let bindings = Mutex::new(state);
 
         let error = release_device(&target, 1, &bindings, 77).unwrap_err();
@@ -12426,10 +12716,13 @@ mod tests {
         assert_eq!(target.modifiers.last(), Some(&ModifierState::default()));
         drop(target);
         let bindings = bindings.lock().unwrap();
-        assert!(bindings.pressed.is_empty());
-        assert!(bindings.forwarded.is_empty());
-        assert!(bindings.pointer_pressed.is_empty());
-        assert!(bindings.pointer_forwarded.is_empty());
+        assert!(bindings.devices.iter().all(|held| held.pressed.is_empty()));
+        assert!(bindings
+            .devices
+            .iter()
+            .all(|held| held.forwarded.is_empty()));
+        assert!(!bindings.any_buttons());
+        assert!(bindings.pointer_forwarded.0 == 0);
     }
 
     #[test]
@@ -12654,20 +12947,20 @@ mod tests {
     fn lock_keys_toggle_once_across_multiple_event_devices() {
         for (code, mask) in [(KEY_CAPSLOCK, MOD_CAPS), (KEY_NUMLOCK, MOD_NUM)] {
             let mut bindings = KeyBindings::default();
-            let first = bindings.feed_device(1, key(code, KEY_PRESS));
+            let first = bindings.feed_test_device(1, key(code, KEY_PRESS));
             assert!(first.forward.is_some());
             assert_eq!(first.modifiers.unwrap().locked, mask);
-            let second = bindings.feed_device(2, key(code, KEY_PRESS));
+            let second = bindings.feed_test_device(2, key(code, KEY_PRESS));
             assert_eq!(second.forward, None);
             assert_eq!(second.modifiers, None);
-            let first_release = bindings.feed_device(1, key(code, KEY_RELEASE));
+            let first_release = bindings.feed_test_device(1, key(code, KEY_RELEASE));
             assert_eq!(first_release.forward, None);
             assert_eq!(first_release.modifiers, None);
-            let second_release = bindings.feed_device(2, key(code, KEY_RELEASE));
+            let second_release = bindings.feed_test_device(2, key(code, KEY_RELEASE));
             assert!(second_release.forward.is_some());
             assert_eq!(second_release.modifiers, None);
 
-            bindings.feed_device(1, key(code, KEY_PRESS));
+            bindings.feed_test_device(1, key(code, KEY_PRESS));
             assert_eq!(bindings.modifiers().locked, 0);
         }
     }
@@ -12896,7 +13189,7 @@ mod tests {
         let target = Mutex::new(RecordingTarget::default());
         let bindings = Mutex::new(KeyBindings {
             attention_enabled: true,
-            attention_excluded: BTreeSet::from([KEY]),
+            devices: excluded_devices(&[KEY]),
             ..KeyBindings::default()
         });
         let mut resync = || None;
@@ -12940,7 +13233,7 @@ mod tests {
         let target = Mutex::new(RecordingTarget::default());
         let bindings = Mutex::new(KeyBindings {
             attention_enabled: true,
-            attention_excluded: BTreeSet::from([KEY]),
+            devices: excluded_devices(&[KEY]),
             ..KeyBindings::default()
         });
         let (mut keyboard_resync, mut key_resync) = (|| None, || None);
@@ -13096,10 +13389,10 @@ mod tests {
             }
             assert!(bindings.feed(key(code, KEY_REPEAT)).secret.is_none());
             assert!(bindings
-                .feed_device(1, key(code, KEY_PRESS))
+                .feed_test_device(1, key(code, KEY_PRESS))
                 .secret
                 .is_none());
-            bindings.feed_device(1, key(code, KEY_RELEASE));
+            bindings.feed_test_device(1, key(code, KEY_RELEASE));
             bindings.feed(key(code, KEY_RELEASE));
             for event in [
                 key(code, KEY_PRESS),
@@ -13658,8 +13951,11 @@ mod tests {
         {
             let bindings = bindings.lock().unwrap();
             assert_eq!(bindings.settle_dropped, None);
-            assert!(bindings.pressed.is_empty());
-            assert!(bindings.forwarded.is_empty());
+            assert!(bindings.devices.iter().all(|held| held.pressed.is_empty()));
+            assert!(bindings
+                .devices
+                .iter()
+                .all(|held| held.forwarded.is_empty()));
         }
         assert!(target.lock().unwrap().keys.is_empty());
         let next = stamped(key(KEY_B, KEY_PRESS), cutoff + 3 * SELF_CLOSE_SETTLE);
@@ -13668,7 +13964,12 @@ mod tests {
         let keys = target.lock().unwrap().keys.clone();
         assert_eq!(keys.len(), 2);
         assert_eq!(keys.first(), Some(&next.key_input()));
-        assert!(bindings.lock().unwrap().pressed.is_empty());
+        assert!(bindings
+            .lock()
+            .unwrap()
+            .devices
+            .iter()
+            .all(|held| held.pressed.is_empty()));
     }
 
     /// The settle evidence counts only reports after the cutoff that the
@@ -13719,15 +14020,21 @@ mod tests {
             attention_enabled: true,
             ..KeyBindings::default()
         };
-        bindings.feed_device(0, key(KEY_ESC, KEY_PRESS));
-        bindings.feed_device(1, key(KEY_LEFTCTRL, KEY_PRESS));
-        bindings.feed_device(1, key(KEY_LEFTALT, KEY_PRESS));
+        bindings.feed_test_device(0, key(KEY_ESC, KEY_PRESS));
+        bindings.feed_test_device(1, key(KEY_LEFTCTRL, KEY_PRESS));
+        bindings.feed_test_device(1, key(KEY_LEFTALT, KEY_PRESS));
         assert_eq!(
-            bindings.feed_device(1, key(KEY_ESC, KEY_PRESS)).attention,
+            bindings
+                .feed_test_device(1, key(KEY_ESC, KEY_PRESS))
+                .attention,
             Some(true)
         );
-        bindings.feed_device(1, key(KEY_ESC, KEY_RELEASE));
-        assert!(bindings.feed_device(1, key(KEY_ESC, KEY_PRESS)).draining);
+        bindings.feed_test_device(1, key(KEY_ESC, KEY_RELEASE));
+        assert!(
+            bindings
+                .feed_test_device(1, key(KEY_ESC, KEY_PRESS))
+                .draining
+        );
         assert!(bindings.attention == AttentionState::Draining);
     }
 
@@ -13752,7 +14059,12 @@ mod tests {
         assert_eq!(target.lock().unwrap().attention_events, [true]);
         release_device(&target, 0, &bindings, 1).unwrap();
         assert_eq!(target.lock().unwrap().attention_events, [true, false]);
-        assert!(bindings.lock().unwrap().pointer_pending.is_empty());
+        assert!(bindings
+            .lock()
+            .unwrap()
+            .devices
+            .iter()
+            .all(|held| !held.pending));
     }
     #[test]
     fn a_report_timestamped_after_close_must_cross_the_first_report_fence() {
@@ -13851,8 +14163,8 @@ mod tests {
                     "cutoff lost absolute state: dropped={dropped}, reopened={reopened}"
                 );
                 assert!(!state.dropped);
-                assert!(state.pointer.pressed.is_empty());
-                assert!(bindings.lock().unwrap().pointer_pressed.is_empty());
+                assert!(state.pointer.pressed.0 == 0);
+                assert!(!bindings.lock().unwrap().any_buttons());
                 assert!(target.lock().unwrap().keys.is_empty());
                 let places = target.lock().unwrap().pointer_places.clone();
                 if reopened {
@@ -13951,15 +14263,31 @@ mod tests {
         for event in [key(KEY_ESC, KEY_PRESS), key(KEY_ESC, KEY_RELEASE)] {
             apply(&target, event, 0, &bindings, &mut keyboard, None).unwrap();
         }
-        assert!(bindings.lock().unwrap().pressed.is_empty());
-        assert!(bindings.lock().unwrap().pointer_pressed.is_empty());
+        assert!(bindings
+            .lock()
+            .unwrap()
+            .devices
+            .iter()
+            .all(|held| held.pressed.is_empty()));
+        assert!(!bindings.lock().unwrap().any_buttons());
         assert_eq!(
-            bindings.lock().unwrap().pointer_pending,
-            BTreeSet::from([7])
+            bindings
+                .lock()
+                .unwrap()
+                .devices
+                .iter()
+                .filter_map(|held| held.pending.then_some(held.device))
+                .collect::<Vec<_>>(),
+            [7]
         );
         assert_eq!(target.lock().unwrap().attention_events, [true]);
         release_device(&target, 7, &bindings, 1).unwrap();
-        assert!(bindings.lock().unwrap().pointer_pending.is_empty());
+        assert!(bindings
+            .lock()
+            .unwrap()
+            .devices
+            .iter()
+            .all(|held| !held.pending));
         assert_eq!(target.lock().unwrap().attention_events, [true, false]);
     }
 
@@ -14354,7 +14682,12 @@ mod tests {
             // Already queued before painting, though processed after completion.
             read_reports(&target, &bindings, 0, &presses(&[KEY_ENTER], 31));
             assert!(target.lock().unwrap().secret_roles.is_empty());
-            bindings.lock().unwrap().attention_excluded.insert(1);
+            bindings
+                .lock()
+                .unwrap()
+                .track(1)
+                .unwrap()
+                .attention_excluded = true;
             read_reports(&target, &bindings, 1, &presses(&[KEY_ENTER], 35));
             assert!(target.lock().unwrap().secret_roles.is_empty());
             read_reports(&target, &bindings, 0, &presses(&[KEY_ENTER], 40));
@@ -14389,7 +14722,12 @@ mod tests {
         // Already queued before painting, though processed after completion.
         read_reports(&target, &bindings, 0, &presses(&[KEY_ENTER], 31));
         assert!(target.lock().unwrap().secret_roles.is_empty());
-        bindings.lock().unwrap().attention_excluded.insert(1);
+        bindings
+            .lock()
+            .unwrap()
+            .track(1)
+            .unwrap()
+            .attention_excluded = true;
         read_reports(&target, &bindings, 1, &presses(&[KEY_ENTER], 35));
         assert!(target.lock().unwrap().secret_roles.is_empty());
         read_reports(&target, &bindings, 0, &presses(&[KEY_ENTER], 40));
@@ -14581,7 +14919,7 @@ mod tests {
             assert_eq!(bindings.field_key(code), digit(value, value));
         }
         assert_eq!(bindings.field_key(KEY_KPMINUS), Some(FieldKey::Byte(b'-')));
-        bindings.pressed.insert((0, KEY_LEFTSHIFT));
+        bindings.track(0).unwrap().pressed.set(KEY_LEFTSHIFT, true);
         assert_eq!(bindings.field_key(KEY_1), digit(b'!', b'1'));
         assert_eq!(bindings.field_key(KEY_0), digit(b')', b'0'));
         assert_eq!(bindings.field_key(KEY_MINUS), Some(FieldKey::Byte(b'_')));
@@ -14828,7 +15166,7 @@ mod tests {
         device: usize,
         event: Event,
     ) {
-        let decision = bindings.feed_device(device, event);
+        let decision = bindings.feed_test_device(device, event);
         deliver_key_decision(target, bindings, decision).unwrap();
     }
 
@@ -14974,7 +15312,7 @@ mod tests {
         use crate::secret_client::{Elevation, Selection};
         const KEY: usize = 2;
         let mut bindings = KeyBindings {
-            attention_excluded: BTreeSet::from([KEY]),
+            devices: excluded_devices(&[KEY]),
             ..rollback_bindings().into_inner().unwrap()
         };
         let mut target = RecordingTarget::default();
@@ -15151,7 +15489,7 @@ mod tests {
         let target = Mutex::new(RecordingTarget::default());
         let bindings = Mutex::new(KeyBindings {
             attention_enabled: true,
-            attention_excluded: BTreeSet::from([KEY]),
+            devices: excluded_devices(&[KEY]),
             ..KeyBindings::default()
         });
         read_reports(&target, &bindings, 0, &chord_reports(10));
@@ -15216,7 +15554,7 @@ mod tests {
         let target = Mutex::new(RecordingTarget::default());
         let bindings = Mutex::new(KeyBindings {
             attention_enabled: true,
-            attention_excluded: BTreeSet::from([KEY]),
+            devices: excluded_devices(&[KEY]),
             login: login_answer(&ENROLLED),
             ..KeyBindings::default()
         });
@@ -15503,7 +15841,12 @@ mod tests {
         for code in [KEY_U, KEY_C] {
             let target = Mutex::new(RecordingTarget::default());
             let bindings = attention_bindings(None);
-            bindings.lock().unwrap().attention_excluded.insert(KEY);
+            bindings
+                .lock()
+                .unwrap()
+                .track(KEY)
+                .unwrap()
+                .attention_excluded = true;
             read_reports(&target, &bindings, 0, &chord_reports(10));
             read_reports(&target, &bindings, KEY, &presses(&[code], 600));
             let target = target.lock().unwrap();
@@ -15571,7 +15914,12 @@ mod tests {
         for (code, _) in store {
             let target = Mutex::new(RecordingTarget::default());
             let bindings = attention_bindings(None);
-            bindings.lock().unwrap().attention_excluded.insert(KEY);
+            bindings
+                .lock()
+                .unwrap()
+                .track(KEY)
+                .unwrap()
+                .attention_excluded = true;
             read_reports(&target, &bindings, 0, &chord_reports(10));
             read_reports(&target, &bindings, 0, &presses(&[KEY_V], 20));
             read_reports(&target, &bindings, KEY, &presses(&[code], 30));
@@ -15654,7 +16002,12 @@ mod tests {
         for code in [KEY_A, KEY_R, KEY_X, KEY_N, KEY_T, KEY_E] {
             let target = Mutex::new(RecordingTarget::default());
             let bindings = attention_bindings(None);
-            bindings.lock().unwrap().attention_excluded.insert(KEY);
+            bindings
+                .lock()
+                .unwrap()
+                .track(KEY)
+                .unwrap()
+                .attention_excluded = true;
             read_reports(&target, &bindings, 0, &chord_reports(10));
             read_reports(&target, &bindings, 0, &presses(&[KEY_S], 20));
             read_reports(&target, &bindings, KEY, &presses(&[code], 30));
@@ -15664,7 +16017,12 @@ mod tests {
         }
         let target = Mutex::new(RecordingTarget::default());
         let bindings = attention_bindings(None);
-        bindings.lock().unwrap().attention_excluded.insert(KEY);
+        bindings
+            .lock()
+            .unwrap()
+            .track(KEY)
+            .unwrap()
+            .attention_excluded = true;
         read_reports(&target, &bindings, 0, &chord_reports(10));
         read_reports(&target, &bindings, 0, &presses(&[KEY_S], 20));
         read_reports(&target, &bindings, 0, &presses(&[KEY_R], 40));
@@ -15857,7 +16215,7 @@ mod tests {
         let target = Mutex::new(RecordingTarget::default());
         let bindings = Mutex::new(KeyBindings {
             attention_enabled: true,
-            attention_excluded: excluded.iter().copied().collect(),
+            devices: excluded_devices(excluded),
             ..KeyBindings::default()
         });
         read_reports(&target, &bindings, 0, &chord_reports(10));
@@ -16234,7 +16592,7 @@ mod tests {
         let target = locked_target();
         let bindings = Mutex::new(KeyBindings {
             attention_enabled: true,
-            attention_excluded: BTreeSet::from([KEY]),
+            devices: excluded_devices(&[KEY]),
             login: login_answer(&ENROLLED),
             ..KeyBindings::default()
         });
@@ -16478,7 +16836,7 @@ mod tests {
                 .unwrap();
             let bindings = Arc::new(Mutex::new(KeyBindings {
                 attention_enabled: true,
-                attention_excluded: excluded.iter().copied().collect(),
+                devices: excluded_devices(excluded),
                 login: login.clone(),
                 ..KeyBindings::default()
             }));
@@ -16974,15 +17332,24 @@ mod tests {
         {
             let bindings = seat.bindings.lock().unwrap();
             assert_eq!(bindings.settle_dropped, None);
-            assert!(bindings.pressed.is_empty());
-            assert!(bindings.forwarded.is_empty());
+            assert!(bindings.devices.iter().all(|held| held.pressed.is_empty()));
+            assert!(bindings
+                .devices
+                .iter()
+                .all(|held| held.forwarded.is_empty()));
         }
         assert!(LockedSeat::client_keys(&events).is_empty());
         report(KEY_B, KEY_PRESS, cutoff + 3 * SELF_CLOSE_SETTLE);
         report(KEY_B, KEY_RELEASE, cutoff + 4 * SELF_CLOSE_SETTLE);
         let b = u32::from(KEY_B);
         assert_eq!(LockedSeat::client_keys(&events), [b, b]);
-        assert!(seat.bindings.lock().unwrap().pressed.is_empty());
+        assert!(seat
+            .bindings
+            .lock()
+            .unwrap()
+            .devices
+            .iter()
+            .all(|held| held.pressed.is_empty()));
     }
 
     /// Escape's close keeps the first-report discard: the Escape
@@ -18151,8 +18518,10 @@ mod tests {
         assert!(LockedSeat::client_keys(&events).is_empty());
         assert_eq!(seat.runtime.lock().unwrap().pointer_snapshot(), pointer);
         let bindings = seat.bindings.lock().unwrap();
-        assert!(bindings.pressed.is_empty() && bindings.consumed.is_empty());
-        assert!(bindings.forwarded.is_empty() && bindings.pointer_pressed.is_empty());
+        assert!(bindings.devices.iter().all(|held| held.pressed.is_empty()
+            && held.consumed.is_empty()
+            && held.forwarded.is_empty()));
+        assert!(!bindings.any_buttons());
         assert!(bindings.attention == AttentionState::Closed);
         drop(bindings);
         assert!(!seat.locked() && seat.client_shown());
@@ -18910,7 +19279,7 @@ mod tests {
             {
                 let bindings = seat.bindings.lock().unwrap();
                 assert_eq!(bindings.settle_dropped, Some(2), "{trigger:?}");
-                assert!(bindings.pressed.is_empty());
+                assert!(bindings.devices.iter().all(|held| held.pressed.is_empty()));
             }
             let mut resync = || None;
             let mut other = DeviceState::new(None, AbsoluteKind::Tablet, &mut resync, true);

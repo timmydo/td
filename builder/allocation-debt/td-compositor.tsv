@@ -57,10 +57,10 @@ td-compositor/src/headless.rs	allocation-macro	23
 td-compositor/src/headless.rs	heap-owner	1
 td-compositor/src/headless.rs	unchecked-growth-or-clone	7
 td-compositor/src/input.rs	allocating-constructor	4
-td-compositor/src/input.rs	allocating-conversion	92
+td-compositor/src/input.rs	allocating-conversion	90
 td-compositor/src/input.rs	allocation-macro	46
 td-compositor/src/input.rs	heap-owner	6
-td-compositor/src/input.rs	unchecked-growth-or-clone	63
+td-compositor/src/input.rs	unchecked-growth-or-clone	31
 td-compositor/src/keyboard.rs	allocating-constructor	1
 td-compositor/src/keyboard.rs	allocating-conversion	4
 td-compositor/src/keyboard.rs	unchecked-growth-or-clone	4

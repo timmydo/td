@@ -4485,7 +4485,7 @@ pub struct MappedRegion {
             .0;
         let super_l = "        if self.attention_enabled\n            && event.code == KEY_L\n            \
                        && (self.pressed(KEY_LEFTMETA) || self.pressed(KEY_RIGHTMETA))\n        {\n            \
-                       self.consumed.insert(physical);\n            decision.lock = self.locks();\n";
+                       self.consume(physical);\n            decision.lock = self.locks();\n";
         let at = |needle: &str| feed.find(needle).unwrap();
         assert!(at(super_l) < at("        if self.help_open {"));
         assert!(at(super_l) < at("        if self.launcher_open {"));
