@@ -1751,8 +1751,7 @@ mod cargo_cache {
             if admin.parent() != Some(child(admission, self.common, "worktrees")?.as_path()) {
                 return Ok(Err("not a linked checkout"));
             }
-            let runs = child(admission, root, ".td-build-cache/runs")?;
-            if !inactive_runs(&runs, None)? {
+            if crate::run_record::any_live(root)? {
                 return Ok(Err("a recorded run"));
             }
             let now = SystemTime::now();
@@ -2480,7 +2479,14 @@ mod cargo_cache {
             fs::create_dir_all(&runs).unwrap();
             fs::write(runs.join("1.run"), "").unwrap();
             stays("a recorded run");
-            fs::remove_file(runs.join("1.run")).unwrap();
+            // One that was killed left its record, which holds nothing.
+            let id = i64::from(std::process::id());
+            let start = crate::run_record::starttime_of(id).unwrap().unwrap();
+            let boot = crate::run_record::boot_id().unwrap();
+            let record = |start| format!("pid {id}\nstarttime {start}\nverb ready\nboot {boot}\n");
+            fs::write(runs.join("1.run"), record(start)).unwrap();
+            stays("a run that goes on");
+            fs::write(runs.join("1.run"), record(start + 1)).unwrap();
 
             sweep_landed(&tree, &proc, Duration::ZERO, false, false, || true).unwrap();
             assert!(tree.join("target").exists(), "current");

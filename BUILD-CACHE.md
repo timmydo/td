@@ -373,7 +373,7 @@ loses them when
 
 - its work has landed, by the rule below;
 - it is clean, with no Git operation in progress, no Git lock and no
-  recorded run;
+  recorded run that still goes on;
 - nothing in it or in its private Git metadata changed for an hour;
 - no process of its owner uses it, looked for as above.
 
