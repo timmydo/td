@@ -9,7 +9,11 @@ use crate::copying::{
     tests::{folder as there, mail, Fake, Mail, SESSION},
     Ask, Error as There, Remote,
 };
-use std::cell::{Cell, RefCell};
+use std::{
+    cell::{Cell, RefCell},
+    cmp::Ordering,
+    sync,
+};
 
 /// The operator opens a copy of Alice's account.
 fn open(site: &Site) {
@@ -238,6 +242,7 @@ fn an_account_is_copied_with_all_that_belongs_to_it() {
         here: 4,
         failed: 0,
         less: 0,
+        unseen: Some(0),
     };
     assert_eq!(copy(&site, &fake), Ok(all));
     assert_eq!(state(&site), ("complete".into(), 4, 4, false));
@@ -315,10 +320,12 @@ fn an_account_is_copied_with_all_that_belongs_to_it() {
         here: 5,
         failed: 0,
         less: 0,
+        unseen: Some(0),
     };
     assert_eq!(copy(&site, &fake), Ok(all));
-    // The session, and twice the folders, a page and the end; one body.
-    assert_eq!(fake.borrow().asked, asked + 1 + 2 * 3 + 1);
+    // The session, twice the folders, a page and the end, the number, the
+    // receipts, and one body.
+    assert_eq!(fake.borrow().asked, asked + 1 + 2 * 3 + 2 + 1);
     assert_eq!(seen(&site).len(), 6);
     assert!(folders(&site).iter().any(|(name, _)| name == "Own"));
     let gone = ask(
@@ -375,11 +382,11 @@ fn a_copy_that_the_store_cuts_off_stores_nothing_twice() {
     let sent = Arc::new(AtomicU64::new(0));
     let counted = sent.clone();
     let relay = Relay::with(&whole.run, Role::Copy, move |_| {
-        counted.fetch_add(1, Ordering::SeqCst);
+        counted.fetch_add(1, sync::atomic::Ordering::SeqCst);
         None
     });
     copy_by(&whole, &relay.run(), &RefCell::new(account()), 0).unwrap();
-    let sent = sent.load(Ordering::SeqCst) as usize;
+    let sent = sent.load(sync::atomic::Ordering::SeqCst) as usize;
     // Each folder and message, and at least the beginning and the end.
     assert!(sent >= 4 + 4 + 2, "{sent}");
     let expected = (folders(&whole), seen(&whole), usage(&whole));
@@ -394,6 +401,155 @@ fn a_copy_that_the_store_cuts_off_stores_nothing_twice() {
             assert_eq!(done.map(|count| count.here), Ok(4), "{cut:?} {at}");
             let held = (folders(&site), seen(&site), usage(&site));
             assert_eq!(held, expected, "{cut:?} {at}");
+        }
+    }
+}
+
+/// What the other server counts and does not list is looked for again, and
+/// if no pass finds it, the run is not complete and says so.
+#[test]
+fn a_message_that_is_counted_there_and_not_listed_is_missed() {
+    let missed = |unseen| Count {
+        there: 4,
+        here: 4 - unseen,
+        failed: 0,
+        less: 0,
+        unseen: Some(unseen),
+    };
+    // The first pass asks for the folders, a page, three messages and the
+    // end, and each other for the folders, a page, the end, the number and
+    // the receipts. So the second lists it, the third, the fourth or none.
+    let second = 1 + 2 + 3 + 1 + 2;
+    for (until, unseen) in [
+        (second, 0),
+        (second + 5, 0),
+        (second + 10, 0),
+        (usize::MAX, 1),
+    ] {
+        let site = Site::new();
+        open(&site);
+        let fake = RefCell::new(Fake {
+            hidden: vec![("m3".into(), until)],
+            ..account()
+        });
+        let count = copy(&site, &fake);
+        assert_eq!(count, Ok(missed(unseen)), "{until}");
+        let said = match unseen {
+            0 => "complete",
+            _ => "not complete, see the report",
+        };
+        assert_eq!(state(&site), (said.into(), 4, 4 - unseen, false));
+        let line = format!("\n{unseen} more are there, and not in the list");
+        assert!(report(&site).contains(&line), "{}", report(&site));
+        fake.borrow_mut().hidden.clear();
+        open(&site);
+        assert_eq!(copy(&site, &fake), Ok(missed(0)));
+        assert_eq!(state(&site), ("complete".into(), 4, 4, false));
+    }
+}
+
+/// One that was deleted there counts neither there nor here, and one that
+/// failed is not said to be missing as well.
+#[test]
+fn what_failed_or_went_is_not_missed() {
+    let site = Site::new();
+    open(&site);
+    let fake = RefCell::new(account());
+    copy(&site, &fake).unwrap();
+    fake.borrow_mut().mail.remove(0);
+    fake.borrow_mut().mail.push(Mail {
+        breaks: Some(There::Gone),
+        ..mail("bad", 2_000)
+    });
+    open(&site);
+    let count = Count {
+        there: 4,
+        here: 3,
+        failed: 1,
+        less: 0,
+        unseen: Some(0),
+    };
+    assert_eq!(copy(&site, &fake), Ok(count));
+}
+
+/// Without the number, or the memory to compare it, nobody knows whether all
+/// is here, so the run does not say so.
+#[test]
+fn a_run_that_cannot_count_is_not_complete() {
+    for (total, unseen) in [("null", None), ("\"4\"", None), ("9", Some(5))] {
+        let site = Site::new();
+        open(&site);
+        let fake = RefCell::new(Fake {
+            total: Some(total),
+            ..account()
+        });
+        let count = copy(&site, &fake).unwrap();
+        assert_eq!((count.here, count.unseen), (4, unseen), "{total}");
+        assert_eq!(state(&site).0, "not complete, see the report");
+        let text = report(&site);
+        let said = text.contains("did not say how many messages there are");
+        assert_eq!(said, unseen.is_none(), "{text}");
+    }
+    // It fails at the number or at the receipts, once or each time.
+    for asked in ["Email/query", "Email/get"] {
+        for (times, unseen) in [(1, Some(0)), (1000, None)] {
+            let site = Site::new();
+            open(&site);
+            let fake = RefCell::new(account());
+            fake.borrow_mut().uncounted = (times, asked);
+            let count = copy_by(&site, &site.run, &fake, 10).unwrap();
+            assert_eq!((count.here, count.unseen), (4, unseen), "{asked} {times}");
+        }
+    }
+    let budget = Budget::new(16 << 20).unwrap();
+    for when in ["calculateTotal", "\"properties\":[\"id\"]"] {
+        let site = Site::new();
+        let fake = RefCell::new(account());
+        let when = |ask: &Ask<'_>| {
+            let body = ask.body.unwrap_or_default();
+            std::str::from_utf8(body).unwrap().contains(when)
+        };
+        let count = copy_tightly(&site, &budget, &fake, (&when, 0, true)).unwrap();
+        assert_eq!((count.here, count.unseen), (4, None));
+        assert_eq!(state(&site).0, "not complete, see the report");
+        let line = "\nan unknown number of more are there, and not in the list";
+        assert!(report(&site).contains(line), "{}", report(&site));
+        open(&site);
+        assert_eq!(copy(&site, &fake).unwrap().unseen, Some(0));
+        assert_eq!(state(&site).0, "complete");
+    }
+}
+
+/// Wherever the other server lists messages without a time, and whatever its
+/// filters do with them, all of them come.
+#[test]
+fn messages_without_a_time_hide_no_others() {
+    for undated in [Ordering::Less, Ordering::Equal, Ordering::Greater] {
+        for most in [1, 2, 256] {
+            let site = Site::new();
+            open(&site);
+            let mut account = Fake {
+                undated,
+                lets_in: false,
+                most,
+                ..account()
+            };
+            account.mail.push(mail("early", -60_000));
+            for id in ["u1", "u2", "u3"] {
+                account.mail.push(Mail {
+                    wrong: vec![("receivedAt", "null".into())],
+                    ..mail(id, 1_200)
+                });
+            }
+            let count = Count {
+                there: 8,
+                here: 8,
+                failed: 0,
+                less: 3,
+                unseen: Some(0),
+            };
+            assert_eq!(copy(&site, &RefCell::new(account)), Ok(count), "{most}");
+            assert_eq!(seen(&site).len(), 8);
         }
     }
 }
@@ -416,6 +572,7 @@ fn a_message_whose_time_changes_there_is_copied_once() {
             here: 4,
             failed: 0,
             less: 0,
+            unseen: Some(0),
         };
         assert_eq!(copy(&site, &fake), Ok(all), "{id}");
         assert_eq!(fake.borrow().moves, None);
@@ -449,6 +606,7 @@ fn a_message_that_cannot_be_copied_does_not_stop_the_others() {
         here: 4,
         failed: 5,
         less: 0,
+        unseen: Some(0),
     };
     assert_eq!(copy_by(&site, &site.run, &fake, 1000), Ok(count));
     let ended = "not complete, see the report";
@@ -456,7 +614,7 @@ fn a_message_that_cannot_be_copied_does_not_stop_the_others() {
     assert_eq!(seen(&site).len(), 4);
     let report = report(&site);
     let mut lines: Vec<_> = report.lines().collect();
-    lines[5..].sort_unstable();
+    lines[6..].sort_unstable();
     assert_eq!(
         lines,
         [
@@ -464,6 +622,7 @@ fn a_message_that_cannot_be_copied_does_not_stop_the_others() {
             "9 messages there",
             "4 of them are here",
             "5 could not be copied",
+            "0 more are there, and not in the list that the other server gives",
             "0 messages and folders are not the same here",
             "message \"empty\" in \"Eingang\" is not copied: it has no bytes there",
             "message \"fails\" in \"Eingang\" is not copied: \
@@ -485,6 +644,7 @@ fn a_message_that_cannot_be_copied_does_not_stop_the_others() {
         here: 7,
         failed: 2,
         less: 0,
+        unseen: Some(0),
     };
     assert_eq!(copy(&site, &fake), Ok(count));
 }
@@ -1032,6 +1192,7 @@ fn a_message_comes_without_what_cannot_be_stored_of_it() {
         here: 4,
         failed: 0,
         less: 4,
+        unseen: Some(0),
     };
     let expected = [
         ("flag", "Work", "1970-01-01T00:00:01Z"),
@@ -1053,7 +1214,7 @@ fn a_message_comes_without_what_cannot_be_stored_of_it() {
             assert_eq!(one.3, time, "{id}");
         }
         let report = report(&site);
-        let mut lines: Vec<_> = report.lines().skip(5).collect();
+        let mut lines: Vec<_> = report.lines().skip(6).collect();
         lines.sort_unstable();
         let folder = "is here without its place in the folder with the id \"nowhere\": \
                       there is none here for that";
@@ -1221,6 +1382,7 @@ fn a_folder_whose_new_name_is_taken_here_keeps_the_old_one() {
         here: 5,
         failed: 0,
         less: 1,
+        unseen: Some(0),
     };
     open(&site);
     assert_eq!(copy(&site, &fake), Ok(count));
@@ -1275,8 +1437,9 @@ fn a_message_is_copied_whatever_the_ids_of_its_folders_are() {
     let count = copy(&site, &fake).unwrap();
     assert_eq!((count.here, count.failed, count.less), (12, 0, 8));
     // The unknown one is looked for once, whoever is in it: beside the
-    // session, and twice the folders, a page and the end, and 12 bodies.
-    assert_eq!(fake.borrow().asked, asked + 1 + 2 * 3 + 12 + 1);
+    // session, twice the folders, a page and the end, the number, the
+    // receipts, and 12 bodies.
+    assert_eq!(fake.borrow().asked, asked + 1 + 2 * 3 + 2 + 12 + 1);
     for (bytes, places, ..) in seen(&site).iter().filter(|one| one.0.contains(": n")) {
         assert!(
             *places == ["Eingang"] || *places == ["Work"],

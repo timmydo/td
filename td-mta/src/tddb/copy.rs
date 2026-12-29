@@ -10,6 +10,7 @@ use super::{
 };
 use crate::{
     copying::{self, Ask, Mark, Message, Remote, Room, Source, FAILS, PAGE},
+    format::key::MAX_ANCHOR_BYTES,
     ids::{AccountId, StoreEpoch},
     outbound_http,
     ports::Error,
@@ -24,7 +25,7 @@ use td_db_client::wire::{AbortReason, Arg, CallIn};
 use td_db_types::Value;
 use td_mta_schema::{
     abort,
-    snapshot::{self, singleton},
+    snapshot::{self, singleton, Extent},
     write::{Failure as Refused, Role, Writer},
 };
 
@@ -32,7 +33,7 @@ mod folders;
 mod report;
 #[cfg(test)]
 mod tests;
-use report::{Place, Report, Why};
+use report::{Known, Place, Report, Why};
 
 /// The kinds of `copied`, which are those of changes.
 const FOLDER: u64 = 1;
@@ -45,6 +46,11 @@ const STEP: Duration = Duration::from_secs(600);
 /// most. How often they are asked again has no limit.
 const PAUSE: Duration = Duration::from_secs(1);
 const PAUSE_MAX: Duration = Duration::from_secs(300);
+/// How often a run goes over the list there: twice, and again while the
+/// other server counts more messages than it listed. A list from which mail
+/// is deleted all the time gets no better by more of them, and what it did
+/// not show is said.
+const PASSES: usize = 4;
 /// How often the store is told how far a copy is, at least while it moves.
 const TELL: Duration = Duration::from_secs(5);
 
@@ -67,7 +73,7 @@ pub struct Copy<'a> {
     pub wait: &'a dyn Fn(Duration) -> bool,
 }
 
-/// What one pass over the list there found.
+/// What one pass over the list there found, and the comparison behind it.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Count {
     /// The messages there, and those of them that are here.
@@ -78,6 +84,9 @@ pub struct Count {
     /// The messages that are here without something that they have there,
     /// and the folders that are not the same here.
     pub less: u64,
+    /// Those that the other server counts, and that were neither copied nor
+    /// failed: it did not list them. None if nobody knows.
+    pub unseen: Option<u64>,
 }
 
 /// Why a copy ended before its end.
@@ -219,9 +228,11 @@ impl Copy<'_> {
         let run = Run::new(*self).map_err(|_| Error::Capacity)?;
         let state = |done| match done {
             Ok(Count {
-                failed: 0, less: 0, ..
-            }) => Some(COMPLETE),
-            Ok(Count { failed: 0, .. }) => Some(LESS),
+                failed: 0,
+                unseen: Some(0),
+                less,
+                ..
+            }) => Some(if less == 0 { COMPLETE } else { LESS }),
             Ok(_) => Some(PART),
             Err(halt) => Halt::state(halt),
         };
@@ -272,10 +283,10 @@ impl Run<'_> {
         let mut source = Source::open(patient, session, &mut room)?;
         self.patiently(|| self.tell(Some(source.account()), COPYING, true))?;
         // What is deleted or gets another time there meanwhile moves the
-        // list, so a message may slip through the first pass. One that slips
-        // through both waits for the next run, and is not taken for deleted:
+        // list, so a message may slip through a pass. One that slips through
+        // all of them waits for the next run, and is not taken for deleted:
         // the list alone never says that.
-        for _ in 0..2 {
+        for pass in 1..=PASSES {
             if self.count.get() != Count::default() {
                 self.moves.set((AGAIN, self.count.get(), self.bytes.get()));
             }
@@ -286,6 +297,9 @@ impl Run<'_> {
                 .map_err(|_| Error::Busy)?
                 .clear();
             self.pass(&mut source, &mut room)?;
+            if pass > 1 && self.compare(&mut source, &mut room)? {
+                break;
+            }
         }
         // The last pass has the right numbers, also where they are lower.
         self.moves.set((AGAIN, Count::default(), 0));
@@ -325,6 +339,7 @@ impl Run<'_> {
     /// Say in the store how far the copy is.
     fn tell(&self, remote: Option<&str>, state: &str, running: bool) -> Result<(), Error> {
         let (count, (_, before, all)) = (self.count.get(), self.moves.get());
+        let failed = |count: Count| count.failed + count.unseen.unwrap_or(0);
         let mut entropy = SystemEntropy::try_new()?;
         let job = self.job();
         let mut db = self.copy.store.connect(Role::Copy, job, &mut entropy)?;
@@ -335,7 +350,7 @@ impl Run<'_> {
             Value::Text(state),
             Value::Uint(count.there.max(before.there)),
             Value::Uint(count.here.max(before.here)),
-            Value::Uint(count.failed.max(before.failed)),
+            Value::Uint(failed(count).max(failed(before))),
             Value::Uint(self.bytes.get().max(all)),
             // Nothing is deleted yet.
             Value::Uint(0),
@@ -385,10 +400,13 @@ impl Run<'_> {
             here,
             failed,
             less,
+            unseen,
         } = count;
+        let unseen = Known(unseen);
         let head = format_args!(
             "{state}\n{there} messages there\n{here} of them are here\n\
              {failed} could not be copied\n\
+             {unseen} more are there, and not in the list that the other server gives\n\
              {less} messages and folders are not the same here\n"
         );
         report::write(&mut text, format_args!("{head}{folders}{messages}"))?;
@@ -497,6 +515,91 @@ impl Run<'_> {
         Ok(())
     }
 
+    /// Compare how many messages the other server says there are with those
+    /// that have a receipt, each of which is asked for there by its id. So a
+    /// message that no list showed is noticed, whatever the reason. Says
+    /// whether there is none.
+    fn compare(&self, source: &mut Source<impl Remote>, room: &mut Room<'_>) -> Result<bool, Halt> {
+        use copying::Error as There;
+        // What comes in from here on is not in this number, and is for the
+        // next run.
+        let known = match insist(source, |source| source.total(room)) {
+            Ok(Some(total)) => self
+                .receipts(source, room)
+                .map(|known| Some((total, known))),
+            Ok(None) => Ok(None),
+            Err(error) => Err(error.into()),
+        };
+        let mut count = self.count.get();
+        let why = match known {
+            Ok(Some((total, known))) => {
+                count.here = known.min(total);
+                count.there = total.max(count.here + count.failed);
+                let unseen = count.there - count.here - count.failed;
+                count.unseen = Some(unseen);
+                self.count.set(count);
+                return Ok(unseen == 0);
+            }
+            Ok(None) | Err(Halt::There(There::Answer(_))) => {
+                "the other server did not say how many messages there are, or which"
+            }
+            Err(Halt::There(There::Capacity) | Halt::Store(Error::Capacity)) => {
+                "there was no memory to compare the messages here with those there"
+            }
+            Err(halt) => return Err(halt),
+        };
+        let mut report = self.messages.try_borrow_mut().map_err(|_| Error::Busy)?;
+        report.line(format_args!(
+            "{why}, so nobody knows whether its list showed all"
+        ));
+        Ok(true)
+    }
+
+    /// How many of the messages that have a receipt are still there.
+    fn receipts(&self, source: &mut Source<impl Remote>, room: &mut Room<'_>) -> Result<u64, Halt> {
+        let budget = self.copy.store.budget;
+        let full = |_| Error::Capacity;
+        let (mut known, mut after) = (0, BudgetString::new(budget).map_err(full)?);
+        loop {
+            let (page, extent) = self.patiently(|| {
+                self.read(|db, _| {
+                    let mut page = BudgetVec::new(budget).map_err(|_| CAPACITY)?;
+                    let args = [
+                        Value::Bytes(self.copy.account.as_bytes()),
+                        Value::Uint(EMAIL),
+                        Value::Text(&after),
+                    ]
+                    .map(Arg::Value);
+                    let extent = snapshot::page(db, "copied_page", &args, |row| {
+                        let Some(Value::Text(source)) = row.get(0) else {
+                            return Err(snapshot::Error::Integrity);
+                        };
+                        let source = BudgetString::copy(budget, source).map_err(|_| CAPACITY)?;
+                        page.try_push(source).map_err(|_| CAPACITY)
+                    })?;
+                    Ok((page, extent))
+                })
+            })?;
+            let mut ids = BudgetVec::new(budget).map_err(full)?;
+            for id in &page {
+                ids.try_push(&**id).map_err(full)?;
+            }
+            let mut rest = ids.as_slice();
+            while !rest.is_empty() {
+                let (asked, found) = insist(source, |source| source.count(rest, room))?;
+                known += found as u64;
+                rest = rest.get(asked.max(1)..).unwrap_or_default();
+                self.moving()?;
+            }
+            match page.last() {
+                Some(last) if extent == Extent::Cut => {
+                    after = BudgetString::copy(budget, last).map_err(full)?;
+                }
+                _ => return Ok(known),
+            }
+        }
+    }
+
     /// One pass over the folders and messages there.
     fn pass(&self, source: &mut Source<impl Remote>, room: &mut Room<'_>) -> Result<(), Halt> {
         use copying::Error as There;
@@ -592,9 +695,10 @@ impl Run<'_> {
         &self,
         source: &mut Source<impl Remote>,
         message: &Message<'_>,
-        looked: bool,
+        mut looked: bool,
     ) -> Result<Result<[u8; 32], Why>, Halt> {
         use copying::Error as There;
+        let mut own = [0; MAX_ANCHOR_BYTES];
         for all in [true, false] {
             if self.is_early(message, looked)? {
                 return Ok(Err(Why::Folder));
@@ -607,9 +711,9 @@ impl Run<'_> {
                 Err(why @ (There::Gone | There::Answer(_))) => return Ok(Err(Why::There(why))),
                 Err(error) => return Err(error.into()),
             };
-            let own = copying::message_id(&bytes, self.job());
+            let own = copying::message_id(&bytes, self.job(), &mut own);
             let content = Content::of(&bytes).map_err(Halt::from);
-            let put = |content| self.patiently(|| self.put(message, content, own.as_deref(), all));
+            let put = |content| self.patiently(|| self.put(message, content, own, all));
             match content.and_then(put) {
                 Ok(Some(state)) => return Ok(Ok(state)),
                 Ok(None) => {}
@@ -622,6 +726,7 @@ impl Run<'_> {
             if all && !self.look_again(source)? {
                 return Ok(Err(Why::Folder));
             }
+            looked = true;
         }
         Ok(Err(Why::NoFolder))
     }
@@ -911,6 +1016,26 @@ impl Run<'_> {
 
 const CAPACITY: snapshot::Error = snapshot::Error::Capacity;
 
+/// Ask until the other server is there. If it is and fails each time, that
+/// is its answer.
+fn insist<R: Remote, V>(
+    source: &mut Source<R>,
+    mut ask: impl FnMut(&mut Source<R>) -> Result<V, copying::Error>,
+) -> Result<V, copying::Error> {
+    use copying::Error as There;
+    let mut fails = 0;
+    loop {
+        match ask(source) {
+            Err(There::Away) => {}
+            Err(There::Fails) => fails += 1,
+            done => return done,
+        }
+        if fails == FAILS {
+            return Err(There::Answer("fails"));
+        }
+        source.wait()?;
+    }
+}
 /// What of a message is here.
 enum Found {
     /// It is, in this state.

@@ -46,6 +46,7 @@ fn a_message_that_is_here_needs_no_memory() {
         here: 1,
         less: 1,
         failed: 0,
+        unseen: None,
     };
     assert_eq!(run.count(), expected);
     let text = run.messages.borrow().to_string();

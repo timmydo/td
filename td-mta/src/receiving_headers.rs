@@ -298,19 +298,12 @@ impl<'a> Headers<'a> {
             }
         }
     }
-    /// The identifier that the message gives itself.
-    fn own(
-        &self,
-        admission: &td_alloc::Alloc,
-        work: &mut Work<'_>,
-    ) -> Result<Option<String>, Error> {
-        let mut scratch = [0; crate::format::key::MAX_ANCHOR_BYTES];
-        let Some(item) = self.identifiers.own else {
-            return Ok(None);
-        };
-        candidate(self.source, item, &mut scratch, work)?
-            .map(|id| copy_identifier(admission, id, work))
-            .transpose()
+    /// The identifier that the message gives itself, held in `room`.
+    fn own<'r>(&self, room: &'r mut [u8], work: &mut Work<'_>) -> Result<Option<&'r str>, Error> {
+        match self.identifiers.own {
+            Some(item) => candidate(self.source, item, room, work),
+            None => Ok(None),
+        }
     }
     /// Shared nearest-first thread evidence from original root headers.
     pub fn thread_identifiers(
@@ -336,7 +329,10 @@ impl<'a> Headers<'a> {
                 }
             }
         }
-        let own = self.own(admission, work)?.unwrap_or_default();
+        let own = match self.own(&mut scratch, work)? {
+            Some(id) => copy_identifier(admission, id, work)?,
+            None => String::new(),
+        };
         if !own.is_empty() {
             td_alloc::push_in(
                 admission,
@@ -553,13 +549,13 @@ pub(crate) fn trace(
 }
 
 /// The identifier that a whole message gives itself, in a header of at most
-/// `limit` bytes.
-pub(crate) fn own_identifier(
-    admission: &td_alloc::Alloc,
+/// `limit` bytes, held in `room`.
+pub(crate) fn own_identifier<'r>(
     message: &[u8],
     limit: usize,
+    room: &'r mut [u8; crate::format::key::MAX_ANCHOR_BYTES],
     work: &mut Work<'_>,
-) -> Result<Option<String>, HeaderError> {
+) -> Result<Option<&'r str>, HeaderError> {
     let mut header = Headers::resident(message, limit);
     for part in message.chunks(1000) {
         if Headers::push(&mut header, part, false, work)? {
@@ -569,7 +565,7 @@ pub(crate) fn own_identifier(
     if !header.complete() && !Headers::push(&mut header, &[], true, work)? {
         return Ok(None);
     }
-    Ok(header.own(admission, work)?)
+    Ok(header.own(room, work)?)
 }
 
 fn copy_identifier(

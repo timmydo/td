@@ -7,7 +7,7 @@ use crate::{
     admission::work::Meter,
     clock::RuntimeClock,
     format::{
-        key::is_keyword,
+        key::{is_keyword, MAX_ANCHOR_BYTES},
         row::{is_role, MAX_SORT_ORDER},
     },
     limits::MIB,
@@ -15,8 +15,8 @@ use crate::{
     ports::Tick,
     receiving_headers::{own_identifier, Work},
 };
-use std::time::Instant;
-use td_alloc::{Alloc, Budget, BudgetString, BudgetVec, Buffer};
+use std::{fmt::Write as _, time::Instant};
+use td_alloc::{Budget, BudgetString, BudgetVec, Buffer};
 use td_crypto::{Crypto, Digest, Provider};
 use td_json::arena::{parse, Document, Object, ParseLimits, Token, Value};
 
@@ -33,6 +33,9 @@ const FOLDERS: usize = 8 << 20;
 /// account three times.
 const ADDRESS: usize = 8 << 10;
 const REQUEST: usize = 8 << 10;
+/// How much of it the ids of messages take that it asks about: the rest has
+/// room for the account, and this for any id.
+const NAMED: usize = 6 << 10;
 /// How often the other server may fail at one message, while it answers
 /// otherwise, until that one is left to the next pass. The pauses between
 /// add up to seconds, so a thousand such messages take hours and not days.
@@ -76,7 +79,9 @@ pub struct Ask<'a> {
 /// How a request gets to the other server.
 pub trait Remote {
     /// Ask, and give `take` the answer in parts. They count only if this
-    /// succeeds. An answer that `take` refuses is too long.
+    /// succeeds. What `take` refuses ends the request with its error, which
+    /// [`refused`] translates: `Sink` says that the answer is too long, and
+    /// `Crypto` that there is no memory for it.
     fn ask(
         &mut self,
         ask: Ask<'_>,
@@ -109,7 +114,8 @@ fn ask(remote: &mut dyn Remote, ask: Ask<'_>, take: &mut Take<'_>) -> Result<(),
     }
 }
 
-fn refused(error: outbound_http::Error) -> Error {
+/// What an error of a request means to a copy, for every [`Remote`].
+pub fn refused(error: outbound_http::Error) -> Error {
     use outbound_http::Error as E;
     match error {
         E::Status(401 | 403) => Error::SignIn,
@@ -124,57 +130,22 @@ fn refused(error: outbound_http::Error) -> Error {
     }
 }
 
-/// Where the list of messages goes on: they come in the order in which they
-/// were received, so what is deleted meanwhile moves only those of the same
-/// second, and the next pass over the list finds what this one missed. One
-/// pass may show a message twice.
+/// Where the list of messages goes on: behind so many of them. Their times
+/// are not asked about, as nobody says where one without a time is, or
+/// whether a filter by time shows it. What is deleted meanwhile moves the
+/// list, so a pass over it may miss a message, or show one twice.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Mark {
-    /// The second from which it is counted, if there was a message.
-    second: Option<i64>,
-    /// How many there were from then on: more than those of that second only
-    /// while one is among them whose time nobody knows.
-    seen: u64,
-    skipped: Skipped,
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-enum Skipped {
-    #[default]
-    None,
-    /// One, and none came behind it yet.
-    Last,
-    /// One is before a message of this second, so it is none of a later one.
-    Until(i64),
+    position: u64,
+    /// The time of the last one that has one.
+    received: i64,
 }
 
 impl Mark {
     /// Behind one more message, of which nothing is known.
     pub fn skip(self) -> Self {
         Self {
-            seen: self.seen + 1,
-            skipped: Skipped::Last,
-            ..self
-        }
-    }
-
-    /// Behind one more message, which came in this `second`.
-    fn behind(self, second: i64) -> Self {
-        let skipped = match self.skipped {
-            _ if self.second == Some(second) => Skipped::None,
-            Skipped::Last => Skipped::Until(second),
-            Skipped::Until(last) if second <= last => self.skipped,
-            _ => {
-                return Self {
-                    second: Some(second),
-                    seen: 1,
-                    skipped: Skipped::None,
-                }
-            }
-        };
-        Self {
-            seen: self.seen + 1,
-            skipped,
+            position: self.position + 1,
             ..self
         }
     }
@@ -522,53 +493,81 @@ impl<R: Remote> Source<R> {
         let listed = result(root, "Email/query", 0, &self.account)?;
         let listed = listed.get("ids").and_then(Value::as_array);
         let listed = listed.ok_or(Error::Answer("list"))?;
-        let ids = listed;
-        let listed = listed.len();
         let mut messages = BudgetVec::new(budget).map_err(|_| Error::Capacity)?;
-        let mut next = mark;
         let list = self.list(root, "Email/get", 1)?;
-        if list.len() > listed {
+        if list.len() > listed.len() {
             return Err(Error::Answer("list"));
         }
         self.remote.answered();
-        if listed == 0 {
+        if listed.len() == 0 {
             return Ok((messages, None));
         }
         for one in list {
             let message = message(one)?;
             messages.try_push(message).map_err(|_| Error::Capacity)?;
         }
-        for at in 0..messages.len() {
-            let undated = messages.get(at).filter(|one| !one.dated);
-            let Some(id) = undated.map(|one| one.id) else {
-                continue;
-            };
-            // Whoever knows the order knows its place in it.
-            let before = ids.take_while(|one| one.as_str() != Some(id));
-            let time = |id: Value<'_>| {
-                let mut dated = messages.iter().filter(|one| one.dated);
-                dated.find(|one| Some(one.id) == id.as_str())
-            };
-            let time = before.filter_map(time).map(|one| one.received).last();
-            let time = time.unwrap_or(mark.second.unwrap_or(0).saturating_mul(1000));
-            if let Some(message) = messages.get_mut(at) {
-                message.received = time;
+        // The answer may have another order than the list, and lacks what
+        // went meanwhile.
+        let mut place = 0;
+        for id in listed {
+            let mut rest = messages.iter().skip(place);
+            if let Some(ahead) = rest.position(|one| Some(one.id) == id.as_str()) {
+                messages.swap(place, place + ahead);
+                place += 1;
             }
         }
-        // The answer may have another order, and lacks what went meanwhile.
-        messages.sort_unstable_by_key(|one| (one.received, one.id));
-        for message in &messages {
-            let second = message.received.div_euclid(1000);
-            if Some(second) < mark.second {
-                return Err(Error::Answer("order"));
+        let mut received = mark.received;
+        for message in messages.iter_mut() {
+            if message.dated {
+                received = message.received;
             }
-            next = next.behind(second);
+            message.received = received;
         }
         // It must not show the same again if all of these went meanwhile.
-        if messages.is_empty() {
-            next.seen += listed as u64;
-        }
+        let shown = match messages.len() {
+            0 => listed.len(),
+            shown => shown,
+        };
+        let next = Mark {
+            position: mark.position + shown as u64,
+            received,
+        };
         Ok((messages, Some(next)))
+    }
+
+    /// How many messages it says there are. None if it does not say.
+    pub fn total(&mut self, room: &mut Room<'_>) -> Result<Option<u64>, Error> {
+        let account = Text(&self.account);
+        let calls = format_args!(
+            "[[\"Email/query\",{{\"accountId\":{account},\"position\":0,\"limit\":1,\
+             \"calculateTotal\":true}},\"q\"]]"
+        );
+        call(&mut self.remote, &self.api, room, ANSWER, calls)?;
+        let said = result(room.document()?.root(), "Email/query", 0, &self.account)?;
+        self.remote.answered();
+        Ok(said.get("total").and_then(number))
+    }
+
+    /// Ask about as many of these ids as one request takes, from the first
+    /// on: how many those are, and how many of them are messages there.
+    pub fn count(&mut self, ids: &[&str], room: &mut Room<'_>) -> Result<(usize, usize), Error> {
+        let mut length = Length(0);
+        let fits = |id: &&&str| write!(length, "{},", Text(id)).is_ok() && length.0 <= NAMED;
+        let asked = ids.iter().take_while(fits).count();
+        let ids = ids.get(..asked).ok_or(Error::Answer("message"))?;
+        let (account, names) = (Text(&self.account), Names(ids));
+        let calls = format_args!(
+            "[[\"Email/get\",{{\"accountId\":{account},\"ids\":[{names}],\
+             \"properties\":[\"id\"]}},\"g\"]]"
+        );
+        call(&mut self.remote, &self.api, room, ANSWER, calls)?;
+        let list = self.list(room.document()?.root(), "Email/get", 0)?;
+        self.remote.answered();
+        let is_there = |id: &&&str| {
+            let mut list = list;
+            list.any(|one| text(one.get("id")) == Some(**id))
+        };
+        Ok((asked, ids.iter().filter(is_there).count()))
     }
 
     /// The id of the message behind `mark`, if there is one. That much is
@@ -768,8 +767,13 @@ fn message(one: Value<'_>) -> Result<Message<'_>, Error> {
 }
 
 /// The message id that a message gives itself, by which an answer finds its
-/// thread. None if its header cannot be read: it is copied all the same.
-pub(crate) fn message_id(bytes: &[u8], end: Instant) -> Option<String> {
+/// thread, held in `room`. None if its header cannot be read: it is copied
+/// all the same.
+pub(crate) fn message_id<'r>(
+    bytes: &[u8],
+    end: Instant,
+    room: &'r mut [u8; MAX_ANCHOR_BYTES],
+) -> Option<&'r str> {
     let clock = RuntimeClock::new();
     let deadline = clock.deadline_before(end).ok()?;
     let mut meter = Meter::new(deadline, crate::search_index::MESSAGE);
@@ -780,10 +784,7 @@ pub(crate) fn message_id(bytes: &[u8], end: Instant) -> Option<String> {
         meter: &mut meter,
         last: &mut last,
     };
-    let admission = Alloc::UNLIMITED;
-    own_identifier(&admission, bytes, MIB, &mut work)
-        .ok()
-        .flatten()
+    own_identifier(bytes, MIB, room, &mut work).ok().flatten()
 }
 
 fn text(value: Option<Value<'_>>) -> Option<&str> {
@@ -821,6 +822,27 @@ fn time(date: &str) -> Option<i64> {
     seconds.checked_mul(1000)?.checked_add(milliseconds)
 }
 
+/// Counts what is written to it.
+struct Length(usize);
+impl std::fmt::Write for Length {
+    fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        self.0 += text.len();
+        Ok(())
+    }
+}
+
+/// JSON strings, as they are in a list.
+struct Names<'a>(&'a [&'a str]);
+impl std::fmt::Display for Names<'_> {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (at, name) in self.0.iter().enumerate() {
+            let comma = if at == 0 { "" } else { "," };
+            write!(out, "{comma}{}", Text(name))?;
+        }
+        Ok(())
+    }
+}
+
 /// A JSON string.
 struct Text<'a>(&'a str);
 impl std::fmt::Display for Text<'_> {
@@ -838,28 +860,12 @@ struct Query<'a> {
 impl std::fmt::Display for Query<'_> {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let Self { mark, limit, .. } = self;
-        let (account, after, position) = (Text(self.account), After(mark.second), mark.seen);
+        let (account, position) = (Text(self.account), mark.position);
         write!(
             out,
-            "[\"Email/query\",{{\"accountId\":{account},{after}\"sort\":[{{\"property\":\
+            "[\"Email/query\",{{\"accountId\":{account},\"sort\":[{{\"property\":\
              \"receivedAt\",\"isAscending\":true}}],\"position\":{position},\
              \"limit\":{limit}}},\"q\"]"
-        )
-    }
-}
-
-/// The filter for what came in this second or later.
-struct After(Option<i64>);
-impl std::fmt::Display for After {
-    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Some(second) = self.0 else {
-            return Ok(());
-        };
-        let date = td_civil::unix_to_civil_utc_checked(second).ok_or(std::fmt::Error)?;
-        write!(
-            out,
-            "\"filter\":{{\"after\":\"{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z\"}},",
-            date.year, date.month, date.day, date.hour, date.minute, date.second
         )
     }
 }

@@ -1,7 +1,7 @@
 //! A made-up server, and what is taken from it.
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 use super::*;
-use std::{cell::RefCell, time::Duration};
+use std::{cell::RefCell, cmp::Ordering, time::Duration};
 use td_json::{json, Json};
 
 pub(crate) const SESSION: &str = "https://old.test/.well-known/jmap";
@@ -41,6 +41,18 @@ pub(crate) struct Fake {
     pub errs: (usize, &'static str),
     /// Messages that go away between the list and what it says of them.
     pub vanish: Vec<String>,
+    /// Where it lists messages without a time: before all others, or behind
+    /// them, or in the place of the time that it keeps to itself.
+    pub undated: Ordering,
+    /// Whether a filter by time lets these in.
+    pub lets_in: bool,
+    /// Messages that it counts and does not list before the request of this
+    /// number.
+    pub hidden: Vec<(String, usize)>,
+    /// What it says as the number of all messages, if that is another.
+    pub total: Option<&'static str>,
+    /// How often it fails at this call when that is asked to count.
+    pub uncounted: (usize, &'static str),
 }
 
 impl Default for Fake {
@@ -57,6 +69,11 @@ impl Default for Fake {
             says: None,
             errs: (0, ""),
             vanish: Vec::new(),
+            undated: Ordering::Equal,
+            lets_in: true,
+            hidden: Vec::new(),
+            total: None,
+            uncounted: (0, ""),
         }
     }
 }
@@ -99,6 +116,13 @@ fn set(names: &[String]) -> String {
     let one = |name| format!("{}:true", Text(name));
     let all: Vec<_> = names.iter().map(|name| one(name)).collect();
     format!("{{{}}}", all.join(","))
+}
+
+impl Mail {
+    fn is_dated(&self) -> bool {
+        let mut wrong = self.wrong.iter();
+        !wrong.any(|(field, _)| *field == "receivedAt")
+    }
 }
 
 impl Fake {
@@ -151,18 +175,61 @@ impl Fake {
             .to_string()
             .into_bytes());
         }
+        let counts = first[0] == json!("Email/get") || !first[1]["calculateTotal"].is_null();
+        if counts && self.uncounted.0 > 0 && first[0] == json!(self.uncounted.1) {
+            self.uncounted.0 -= 1;
+            return Err(Error::Fails);
+        }
+        if first[0] == json!("Email/get") {
+            let asked = first[1]["ids"].as_array().unwrap();
+            let is_there = |id: &&Json| {
+                self.mail.iter().any(|one| {
+                    let wrong = one.wrong.iter().find(|(field, _)| *field == "id");
+                    let own = Text(&one.id).to_string();
+                    wrong.map_or(&own, |(_, said)| said) == &id.to_string()
+                })
+            };
+            let list = asked.iter().filter(is_there);
+            let list: Vec<_> = list.map(|id| json!({"id": id.clone()})).collect();
+            return Ok(json!({"methodResponses": [["Email/get", {
+                "accountId": self.account.as_str(), "state": "s", "list": list
+            }, "g"]]})
+            .to_string()
+            .into_bytes());
+        }
         assert_eq!(first[0], json!("Email/query"));
         let after = first[1]["filter"]["after"].as_str();
         let after = after.map_or(i64::MIN, |date| time(date).unwrap());
+        let undated = self.undated;
+        let place = |one: &Mail| match one.is_dated() {
+            true => Ordering::Equal,
+            false => undated,
+        };
         self.mail
-            .sort_by(|a, b| (a.received, &a.id).cmp(&(b.received, &b.id)));
-        let listed = self.mail.iter().filter(|one| one.received >= after);
+            .sort_by(|a, b| (place(a), a.received, &a.id).cmp(&(place(b), b.received, &b.id)));
+        let is_in = |one: &&Mail| match one.is_dated() {
+            true => one.received >= after,
+            false => self.lets_in || after == i64::MIN,
+        };
+        let asked = self.asked;
+        let is_shown = |one: &&Mail| {
+            let mut hidden = self.hidden.iter();
+            !hidden.any(|(id, until)| *id == one.id && asked < *until)
+        };
+        let listed = self.mail.iter().filter(is_in);
+        let all = listed.clone().count().to_string();
         let listed: Vec<_> = listed
+            .filter(is_shown)
             .skip(first[1]["position"].as_u64().unwrap() as usize)
             .take(self.most.min(first[1]["limit"].as_u64().unwrap() as usize))
             .collect();
         let ids: Vec<_> = listed.iter().map(|one| Text(&one.id).to_string()).collect();
-        let query = format!("{{\"accountId\":\"one\",\"ids\":[{}]}}", ids.join(","));
+        let total = match first[1]["calculateTotal"] == json!(true) {
+            true => format!("\"total\":{},", self.total.unwrap_or(&all)),
+            false => String::new(),
+        };
+        let ids = ids.join(",");
+        let query = format!("{{\"accountId\":\"one\",{total}\"ids\":[{ids}]}}");
         if request["methodCalls"][1].is_null() {
             let answer = format!("{{\"methodResponses\":[[\"Email/query\",{query},\"q\"]]}}");
             return Ok(answer.into_bytes());
@@ -269,6 +336,50 @@ fn the_list_shows_every_message_once_however_many_came_in_one_second() {
     }
 }
 
+/// Nobody says where the messages without a time are in the list, nor
+/// whether a filter by time lets them in.
+#[test]
+fn the_list_shows_every_message_once_whatever_times_they_have() {
+    let mut state = 0x2545_f491_4f6c_dd1d_u64;
+    let mut any = |below: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 33) as usize % below
+    };
+    let (mut lost, mut moved) = (Vec::new(), Vec::new());
+    for case in 0..600 {
+        // Few seconds, some of them before 1970, so that many are the same.
+        let count = if case % 10 == 0 { any(300) } else { any(12) };
+        let mut all = Vec::new();
+        for n in 0..count {
+            let mut one = mail(&format!("m{n:03}"), (any(9) * 700) as i64 - 2_800);
+            if any(3) == 0 {
+                let wrong = ["null", "\"soon\"", "7"][any(3)];
+                one.wrong.push(("receivedAt", wrong.into()));
+            }
+            all.push(one);
+        }
+        let fake = RefCell::new(Fake {
+            mail: all,
+            undated: [Ordering::Less, Ordering::Equal, Ordering::Greater][any(3)],
+            lets_in: any(2) == 0,
+            most: 1 + any(300),
+            ..Fake::default()
+        });
+        let limit = [1, 2, 5, 64, 1 + any(256)][any(5)];
+        let shown = pages(&fake, limit).unwrap().concat();
+        let mail = &fake.borrow().mail;
+        let expected: Vec<_> = mail.iter().map(|one| one.id.clone()).collect();
+        if expected.iter().any(|id| !shown.contains(id)) {
+            lost.push(case);
+        } else if shown != expected {
+            moved.push(case);
+        }
+    }
+    assert!(lost.is_empty() && moved.is_empty(), "{lost:?} {moved:?}");
+}
+
 #[test]
 fn a_page_whose_messages_all_went_is_not_the_end() {
     let fake = RefCell::new(Fake {
@@ -278,7 +389,7 @@ fn a_page_whose_messages_all_went_is_not_the_end() {
     });
     // What moved up past the mark may be left for the next pass.
     let listed = pages(&fake, 2).unwrap();
-    assert_eq!(listed, [vec![], vec!["m4"], vec!["m3", "m4"]]);
+    assert_eq!(listed, [vec![], vec!["m4"]]);
     let listed = pages(&fake, 2).unwrap();
     assert_eq!(listed, [vec!["m2", "m3"], vec!["m4"]]);
 }
@@ -348,29 +459,6 @@ fn a_message_without_a_time_has_that_of_the_one_listed_before_it() {
         assert_eq!(ids, ["a", "b", "c", "d", "e", "f"], "{limit}");
         let seconds: Vec<_> = all.iter().map(|(_, at)| at / 1000).collect();
         assert_eq!(seconds, [0, 1, 1, 1, 3, 3], "{limit}");
-    }
-}
-
-/// What is skipped is in no second that anybody knows, so the place in the
-/// list has to be right whatever it was.
-#[test]
-fn the_place_in_the_list_is_right_behind_what_was_skipped() {
-    // Four messages in each second, but for a second that has one.
-    let seconds = [0, 0, 0, 0, 1, 1, 1, 1, 2, 3, 3, 3, 3, 5, 5];
-    for skipped in 0..1_usize << seconds.len() {
-        let mut mark = Mark::default();
-        for (at, second) in seconds.into_iter().enumerate() {
-            let is_skipped = skipped & (1 << at) != 0;
-            mark = if is_skipped {
-                mark.skip()
-            } else {
-                mark.behind(second)
-            };
-            // The list is asked for from this second on, without these.
-            let from = mark.second.unwrap_or(i64::MIN);
-            let before = seconds.iter().filter(|second| **second < from).count();
-            assert_eq!(before as u64 + mark.seen, at as u64 + 1, "{skipped:b} {at}");
-        }
     }
 }
 
@@ -471,9 +559,8 @@ fn a_message_is_taken_without_what_is_wrong_with_it() {
         let mut room = Room::new(&budget).unwrap();
         let mut source = Source::open(&fake, SESSION, &mut room).unwrap();
         let mark = Mark {
-            second: Some(7),
-            seen: 1,
-            skipped: Skipped::None,
+            position: 1,
+            received: 7_500,
         };
         let (page, next) = source.page(mark, PAGE, &mut room).unwrap();
         let [message] = &page[..] else {
@@ -770,31 +857,6 @@ fn what_no_server_says_is_refused_and_says_about_what() {
 }
 
 #[test]
-fn a_list_that_goes_back_in_time_is_refused() {
-    let fake = RefCell::new(Fake {
-        mail: vec![mail("a", 5000), mail("b", 6000)],
-        ..Fake::default()
-    });
-    let budget = budget();
-    let mut room = Room::new(&budget).unwrap();
-    let mut source = Source::open(&fake, SESSION, &mut room).unwrap();
-    let mark = Mark {
-        second: Some(7),
-        seen: 0,
-        skipped: Skipped::None,
-    };
-    fake.borrow_mut().says = Some(
-        "{\"methodResponses\":[[\"Email/query\",{\"accountId\":\"one\",\"ids\":[\"m\"]},\"q\"],\
-         [\"Email/get\",{\"accountId\":\"one\",\"list\":[{\"id\":\"m\",\"blobId\":\"b\",\
-         \"threadId\":\"t\",\"mailboxIds\":{},\"keywords\":{},\"size\":5,\
-         \"receivedAt\":\"1970-01-01T00:00:06.999Z\"}]},\"g\"]]}"
-            .into(),
-    );
-    let refused = source.page(mark, 4, &mut room).err();
-    assert_eq!(refused, Some(Error::Answer("order")));
-}
-
-#[test]
 fn a_server_without_a_mail_account_or_with_strange_addresses_is_refused() {
     let budget = budget();
     for said in [
@@ -838,7 +900,10 @@ fn a_server_without_a_mail_account_or_with_strange_addresses_is_refused() {
 #[test]
 fn a_message_is_known_by_the_first_id_that_it_gives_itself() {
     let end = Instant::now() + Duration::from_secs(60);
-    let id = |bytes: &[u8]| message_id(bytes, end);
+    let id = |bytes: &[u8]| {
+        let mut room = [0; MAX_ANCHOR_BYTES];
+        message_id(bytes, end, &mut room).map(str::to_owned)
+    };
     let long = format!("Message-ID: <{}@a>\r\n\r\n", "x".repeat(1003));
     let far = format!("X: {}\r\nMessage-ID: <a@b>\r\n\r\n", "x".repeat(5000));
     for (bytes, expected) in [
@@ -905,7 +970,7 @@ fn an_address_takes_no_field_that_is_not_known() {
             template,
             fields: [("a", "1/2"), ("b", "\u{e9}"), ("c", "~"), ("d", "")],
         };
-        let admission = Alloc::UNLIMITED;
+        let admission = td_alloc::Alloc::UNLIMITED;
         td_alloc::format_in(&admission, format_args!("{template}")).ok()
     };
     assert_eq!(

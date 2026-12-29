@@ -650,6 +650,14 @@ run compares the source with the receipts:
 Message bytes, received dates, folders, memberships, keywords, read state,
 drafts and sent mail are kept exactly.
 
+A run goes through the source's list of messages twice, as mail that is
+deleted there meanwhile moves the others. Then it compares the number of
+messages that the source says it has with those that have a receipt, and asks
+for each of these by its id. If the source has more than were copied or
+failed, the list did not show them: the run goes through it again, four times
+at most in all. A run is complete only if that number is right. Otherwise the
+report says how many are missing, or that the source gave no number.
+
 ### What comes changed or not at all
 
 What this server cannot hold of a message or folder is left out, and the

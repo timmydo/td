@@ -404,8 +404,8 @@ enum Do {
     Run,
 }
 
-const NAMES: [&str; 5] = ["A", "B", "Sent", "A (2)", "a\n"];
-const ROLES: [Option<&str>; 5] = [None, None, Some("inbox"), Some("sent"), Some("junk")];
+const NAMES: &[&str] = &["A", "B", "Sent", "A (2)", "a\n"];
+const ROLES: &[Option<&str>] = &[None, None, Some("inbox"), Some("sent"), Some("junk")];
 /// The most folders on each side that a case makes.
 const FEW: usize = 5;
 

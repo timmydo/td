@@ -72,6 +72,18 @@ impl fmt::Display for Less<'_> {
     }
 }
 
+/// A number that may be unknown.
+pub(super) struct Known(pub(super) Option<u64>);
+
+impl fmt::Display for Known {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Some(number) => write!(out, "{number}"),
+            None => out.write_str("an unknown number of"),
+        }
+    }
+}
+
 /// Write `more` behind `text`.
 pub(super) fn write(text: &mut BudgetString, more: fmt::Arguments<'_>) -> Result<(), Error> {
     struct Writer<'a>(&'a mut BudgetString);
