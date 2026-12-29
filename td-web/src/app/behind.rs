@@ -65,6 +65,7 @@ impl App {
         let first = entry.resume.as_ref()?.share();
         let budget = &self.window_budget;
         let url = copy_url(budget, &entry.url)?;
+        let fragment_bytes = entry.fragment.as_ref().map_or(0, |s| s.len() + 1);
         let site = td_alloc::string_in(budget, &url.destination.host).ok()?;
         let cookies = self.cookies.try_clone().ok()?;
         let blocking = self.blocking.try_clone().ok()?;
@@ -88,6 +89,7 @@ impl App {
                 let _worker = worker;
                 let screen = Screen::navigation(&blocking, &count, &site);
                 let mut navigation = fetch::Navigation::new(&memory);
+                navigation.fragment_bytes = fragment_bytes;
                 let response = fetch::navigate_with_cache(
                     &screen,
                     fetcher.as_ref(),

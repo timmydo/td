@@ -42,7 +42,7 @@ impl Lists {
 /// What every enforced policy of one page allows it to ask for. It
 /// outlives the parse, for the requests made once scripts have run.
 pub struct Resources {
-    page: Url,
+    page: td_alloc::Resident<Url>,
     lists: BudgetVec<Lists>,
     upgrades: bool,
 }
@@ -132,9 +132,11 @@ impl Resources {
 
     /// The base that the `href` of a `base` element gives `page`, the
     /// page's address now; none where it does not count.
-    pub fn base(&self, page: &Url, href: &str) -> Option<Url> {
-        page.base(href)
-            .filter(|url| self.admits(Resource::Base, url, false))
+    pub fn base(&self, page: &Url, href: &str) -> Result<Option<Url>, Termination> {
+        Ok(
+            crate::address::optional(crate::address::base(self.lists.budget(), page, href))?
+                .filter(|url| self.admits(Resource::Base, url, false)),
+        )
     }
 
     /// Whether the page's own requests and forms go to `https` instead of
@@ -163,13 +165,14 @@ impl Resources {
     }
 }
 
-pub(super) fn copy_url(b: &Budget, url: &Url) -> Result<Url, Termination> {
-    url.copy_with(|len| {
-        let mut text = Default::default();
-        td_alloc::reserve_string_in(b, &mut text, len).ok()?;
-        Some(text)
-    })
-    .ok_or(Termination::OutOfMemory)
+pub(super) fn copy_url(b: &Budget, url: &Url) -> Result<td_alloc::Resident<Url>, Termination> {
+    let charge =
+        b.charge(url.origin().len() + url.path_and_query().len() + url.destination.host.len())?;
+    let url = url
+        .copy_with(|len| td_alloc::string_with_capacity_in(b, len).ok())
+        .ok_or(Termination::OutOfMemory)?;
+    let bytes = url.retained_bytes();
+    Ok(td_alloc::Resident::new(url, charge, bytes)?)
 }
 
 /// CSP3 "Does url match source list in origin with redirect count?". An

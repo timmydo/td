@@ -1,9 +1,10 @@
 //! Bounded browser URL parsing and form coding. The page keeps only
 //! strings and pairs, never a native URL or a network capability.
 use super::dom::{bounded_string, check};
+use crate::address::{self, MAX_URL};
 use td_alloc::BudgetString;
 use td_js::{Binding, BindingError, Host, Reply, StrView, Termination};
-use td_url::{Reference, Url, MAX_URL};
+use td_url::{Reference, Url};
 
 const COMPONENT: usize = 64 << 10;
 
@@ -14,7 +15,7 @@ pub(super) fn document_address(value: &str) -> bool {
 }
 
 pub(super) fn canonical_document(value: &str) -> Option<Url> {
-    if value.len() > MAX_URL {
+    if value.len() > td_url::MAX_URL {
         return None;
     }
     Url::parse(value)
@@ -67,6 +68,7 @@ pub(super) fn call<'a>(
         };
     }
     out.clear();
+    call.charge(input.len() as u32);
     if parse {
         let reference = if join {
             // The closure passes an already canonical absolute base.
@@ -76,13 +78,15 @@ pub(super) fn call<'a>(
             // A fragment can contain a literal backslash, forbidden
             // in a fetch URL and irrelevant to reference resolution.
             let base = out.split_once('#').map_or(out.as_str(), |(base, _)| base);
-            Url::parse(base).and_then(|base| td_url::resolve(&base, &input))
+            call.charge(base.len() as u32);
+            address::parse(out.budget(), base)
+                .and_then(|base| address::resolve(out.budget(), &base, &input))
         } else if absolute(&input) {
-            td_url::address(&input)
+            address::address(out.budget(), &input)
         } else {
             return Ok(Reply::Null);
         };
-        let Ok(Reference::Fetch { url, fragment }) = reference else {
+        let Some(Reference::Fetch { url, fragment }) = address::optional(reference)? else {
             return Ok(Reply::Null);
         };
         serialize(host, out, &url, fragment.as_deref())?;
@@ -171,13 +175,13 @@ pub fn escaped_fragment(
     fragment: &str,
     budget: &td_alloc::Budget,
 ) -> Result<Option<BudgetString>, td_alloc::BudgetError> {
-    if fragment.len() > td_url::MAX_URL {
+    if fragment.len() > MAX_URL {
         return Ok(None);
     }
     let mut out = BudgetString::new(budget)?;
     for byte in fragment.bytes() {
         escape_byte(&mut out, byte, Part::Fragment)?;
-        if out.len() > td_url::MAX_URL {
+        if out.len() > MAX_URL {
             return Ok(None);
         }
     }

@@ -739,9 +739,13 @@ impl Session {
         admission: Admission<'_>,
     ) -> Result<Option<Prepared>, Termination> {
         dom::check(host)?;
-        if url.is_some_and(|s| !super::url::document_address(s)) {
-            return Ok(None);
-        }
+        let page = match url {
+            Some(text) => match crate::address::canonical(script, text)? {
+                Some(page) => Some(page),
+                None => return Ok(None),
+            },
+            None => None,
+        };
         let external_modules = external && !matches!(admission, Admission::Inline);
         let asynchronous =
             external && matches!(admission, Admission::Async | Admission::Enforced(..));
@@ -793,7 +797,6 @@ impl Session {
         }
         let policies = [header, Some(&meta)];
         let local_forms = policies.iter().flatten().any(|p| p.local_forms());
-        let page = url.and_then(super::url::canonical_document);
         let rules = page
             .as_ref()
             .filter(|_| digest.is_some())
@@ -803,17 +806,23 @@ impl Session {
                 Ok::<_, Termination>(BudgetShared::new(script, rules)?)
             })
             .transpose()?;
-        let base = if has_base {
+        let href = if has_base {
             dom::page_base(&doc, host)?
-                .and_then(|(_, href)| match rules.as_deref() {
-                    Some(rules) => rules.base(page.as_ref()?, href),
-                    None => page.as_ref()?.base(href),
-                })
-                .map(|base| BudgetShared::new(script, base))
-                .transpose()?
         } else {
             None
         };
+        let base = match (page.as_ref(), href) {
+            (Some(page), Some((_, href))) => match rules.as_deref() {
+                Some(rules) => rules.base(page, href)?,
+                None => crate::address::optional(crate::address::base(script, page, href))?,
+            },
+            _ => None,
+        }
+        .map(|base| {
+            let bytes = base.retained_bytes();
+            BudgetShared::with_retained_bytes(script, base, bytes)
+        })
+        .transpose()?;
         let script_rules = page
             .as_ref()
             .filter(|page| {

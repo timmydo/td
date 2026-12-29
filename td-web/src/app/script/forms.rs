@@ -132,6 +132,7 @@ impl App {
         if entries.password {
             return;
         }
+        let (reference, _room) = reference.into_charged();
         match self.form_target(reference) {
             Some(to) if was_own || own(&to) => self.follow_as(to, Chooser::Page, Motion::Form),
             Some(_) => {}

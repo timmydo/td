@@ -576,7 +576,21 @@ td-inflate for content decoding. So:
    `status 200`, `header` lines, `body N`, a blank line and N bytes, or
    `td-fetch 1`, `error reason`, a blank line. A line is at most 8 KiB
    and a head at most 64 headers, in either direction; an `error` line
-   is cut at the bound, not refused. The service refuses any scheme but
+   is cut at the bound, not refused.
+
+   Only the browser's service (`--websockets`) allows a longer HTTP
+   address. With `redirects 0`, the standard roots, no Unix endpoint
+   and no transcription, the `url` and the first `location` value in
+   the final response head can each hold 64 KiB before line framing.
+   Any further Location must fit the ordinary limits and stays visible
+   for redirect checks. The origin worker gets the same allowance for
+   a stream with those same restrictions. The browser supplies scratch from its
+   budget when a Location line outgrows 8 KiB and judges each hop.
+   Other fields, WebSocket requests and all other services keep the
+   ordinary bounds. The browser allowance is part of both connection
+   pool keys.
+
+   The service refuses any scheme but
    `http` and `https`; a host that names, or resolves to, a loopback,
    unspecified, link-local, broadcast or multicast address, the
    v4-mapped and v4-compatible v6 forms and all of 0.0.0.0/8 included,
@@ -615,7 +629,8 @@ td-inflate for content decoding. So:
    `build`), for every connection it makes, the first
    hop's and every redirect's, and connects only to the addresses it
    judged and returned; a URL td-url refuses is refused before anything
-   is looked up, as a transport error naming the URL. It follows at
+   is looked up, as a transport error. The error names the URL only
+   if it fits the ordinary request line. It follows at
    most five redirects for `GET`, as many as asked when fewer, and none
    for other methods. Beyond a count of one or more is a transport error,
    beyond none the `3xx` itself, and a redirect with several `location`
@@ -902,12 +917,14 @@ td-inflate for content decoding. So:
    decoder tables. There are at most eight HTTP/2 connections kept and,
    beside them, those carrying requests no kept one could take, at most
    one for each counted request in flight. Each holds about 90 KiB of
-   protocol state, TLS's buffers, about 96 KiB read ahead, 32 KiB of
+   protocol state (about 205 KiB for a browser connection), TLS's
+   buffers, about 96 KiB read ahead, 32 KiB of
    plaintext and its driver's output buffer (one pass over the board,
    its control output beside it small: heads opened
    while it is below 256 KiB, so that and one head more, about 0.5 MiB
-   for 64 lines of 8 KiB, and 64 KiB of each of sixteen bodies; about
-   1.9 MiB at most, let go after a pass that grew it past 128 KiB), and
+   for 64 lines of 8 KiB plus up to 64 KiB of browser address,
+   and 64 KiB of each of sixteen bodies, about 2 MiB at most, let go
+   after a pass that grew it past 128 KiB), and
    per request on it at most 64 KiB of its body ahead of the windows
    and 256 KiB of its
    response not yet read, with two threads. The service also holds its

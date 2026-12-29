@@ -93,7 +93,7 @@ struct Loader<'a> {
 }
 
 /// Why a script is not had, and the address refused, if that is why.
-type Refused = (Loss, Option<Url>);
+type Refused = (Loss, Option<crate::address::Held<Url>>);
 
 struct Classic {
     node: td_html::document::NodeId,
@@ -115,6 +115,18 @@ impl Classic {
 }
 
 impl Loader<'_> {
+    fn refused(&self, why: Loss, url: Url) -> Refused {
+        match self
+            .fetcher
+            .address_budget()
+            .ok()
+            .and_then(|memory| crate::address::Held::url(&memory, url, None).ok())
+        {
+            Some(held) => (why, Some(held)),
+            None => (Loss::Memory, None),
+        }
+    }
+
     fn classic(
         &self,
         reference: &str,
@@ -128,7 +140,7 @@ impl Loader<'_> {
         if let Err(why) = self.home(&url) {
             // Outside the trial only the anonymous CDN exception applies.
             if (access.is_none() && pin.is_none()) || !url.https {
-                return Err((why, Some(url)));
+                return Err(self.refused(why, url));
             }
         }
         Ok(url)
@@ -219,7 +231,7 @@ impl Loader<'_> {
                         return false;
                     }
                 }
-                Err((why, at)) => self.lost(why, at.as_ref().map(Url::origin)),
+                Err((why, at)) => self.lost(why, at.as_deref().map(Url::origin)),
             }
         }
         true
@@ -329,7 +341,7 @@ impl Loader<'_> {
         let came = (|| {
             if self.access.is_none() {
                 if let Err(why) = self.home(&at) {
-                    return Err((why, Some(at)));
+                    return Err(self.refused(why, at));
                 }
             }
             let deadline = self

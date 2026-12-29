@@ -42,6 +42,27 @@ const READY: Option<Message<'static>> = Some(Message::Done {
 });
 
 #[test]
+fn long_browser_address_keeps_the_site_bound_to_the_host() {
+    let root = Budget::new(64 << 20).unwrap();
+    let mut site = Site::new(&root, 2, 56 << 20, pane()).unwrap();
+    let mut host = Clock::new();
+    let url = format!("https://site.test/{}", "x".repeat(6000));
+    assert_eq!(
+        step(&mut site, load(1, &url, HTML), &mut host, &mut []),
+        Ok(READY)
+    );
+    assert_eq!(
+        step(
+            &mut site,
+            load(2, "https://other.test/", HTML),
+            &mut host,
+            &mut []
+        ),
+        Err(Error::Direction)
+    );
+}
+
+#[test]
 fn one_site_until_exit_even_after_release() {
     let root = Budget::new(64 << 20).unwrap();
     for other in ["http://site.test/", "https://different.test/"] {

@@ -4,27 +4,113 @@ use super::navigation::Hit;
 use super::*;
 use td_ui::chrome::Field;
 
+/// Cover the extra storage of long addresses even while the tab is
+/// active. Short addresses keep their existing parked-tab accounting.
+#[derive(Default)]
+pub(super) struct Retained(Option<td_alloc::Charge>);
+
+impl Retained {
+    pub(super) fn new(
+        budget: &Budget,
+        url: &Url,
+        fragment: Option<&String>,
+    ) -> Result<Self, td_url::AddressError> {
+        Self::for_page(budget, url, url, fragment)
+    }
+
+    // A history API change can leave the document's network address
+    // distinct from the one a fragment is being added to.
+    pub(super) fn for_page(
+        budget: &Budget,
+        fetched: &Url,
+        visible: &Url,
+        fragment: Option<&String>,
+    ) -> Result<Self, td_url::AddressError> {
+        fetch::check_address(visible, fragment.map(String::as_str))?;
+        let bytes = address_bytes(fetched, fragment);
+        if bytes <= td_url::MAX_URL {
+            return Ok(Self::default());
+        }
+        let room = budget
+            .charge(bytes)
+            .map_err(|_| td_url::AddressError::Storage)?;
+        Ok(Self(Some(room)))
+    }
+
+    pub(super) fn charged(&self) -> bool {
+        self.0.is_some()
+    }
+}
+
+impl fmt::Debug for Retained {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Retained")
+            .field(&self.0.as_ref().map(td_alloc::Charge::bytes))
+            .finish()
+    }
+}
+
+impl PartialEq for Retained {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.as_ref().map(td_alloc::Charge::bytes)
+            == other.0.as_ref().map(td_alloc::Charge::bytes)
+    }
+}
+
 /// The most cells of an address the row paints, and the bytes they take.
 const PAINTED: usize = 1000;
 const PAINTED_BYTES: usize = PAINTED * 4;
 
 /// `url` with its fragment as the window shows it. A fragment too long
-/// for the buffers goes, marked; the page it is in stays named.
-pub(super) fn address_text<'a>(
+/// for the row is omitted, with a marker if it fits. Preserve the page.
+pub(super) fn address_text(
     url: &Url,
     fragment: Option<&str>,
-    whole: &'a mut [u8; MAX_ADDRESS],
-    cut: &'a mut [u8; MAX_ADDRESS],
-) -> &'a str {
+    budget: &Budget,
+) -> Result<td_alloc::BudgetString, td_alloc::BudgetError> {
     let (origin, path) = (url.origin(), url.path_and_query());
-    let hash = if fragment.is_some() { "#" } else { "" };
-    let fragment = document::visible(fragment.unwrap_or_default());
-    td_alloc::format_into(whole, format_args!("{origin}{path}{hash}{fragment}"))
-        .or_else(|_| td_alloc::format_into(cut, format_args!("{origin}{path}#{}", shown::CUT)))
-        .unwrap_or_default()
+    let len = origin.len() + path.len();
+    let escaped = || document::visible_parts(fragment.unwrap_or_default());
+    let whole = len + usize::from(fragment.is_some()) + escaped().map(str::len).sum::<usize>();
+    let cut = whole > MAX_ADDRESS;
+    let marked = len + 1 + shown::CUT.len();
+    let size = if !cut {
+        whole
+    } else if marked <= MAX_ADDRESS {
+        marked
+    } else {
+        len
+    };
+    let mut text = td_alloc::BudgetString::with_capacity(budget, size)?;
+    text.push_str_within_capacity(origin)?;
+    text.push_str_within_capacity(path)?;
+    if size > len {
+        text.push_str_within_capacity("#")?;
+        if cut {
+            text.push_str_within_capacity(shown::CUT)?;
+        } else {
+            for part in escaped() {
+                text.push_str_within_capacity(part)?;
+            }
+        }
+    }
+    Ok(text)
 }
 
 impl App {
+    pub(super) fn address_refused(&mut self, why: td_url::AddressError) {
+        self.message = Some(match why {
+            td_url::AddressError::Storage => {
+                Cow::Borrowed("the page could not be started: memory exhausted")
+            }
+            _ => status_message(
+                &self.window_budget,
+                format_args!("{why}"),
+                "address refused",
+            ),
+        });
+    }
+
     /// The address the row names: the page's shown, or that of a load the
     /// person chose until they use the page still shown. With no page
     /// shown there is only what loads, or the entry held on the paper.
@@ -45,13 +131,16 @@ impl App {
             self.pressed = Some(Hit::Disabled);
         }
         self.let_suggestions_go();
-        let (mut whole, mut cut) = ([0u8; MAX_ADDRESS], [0u8; MAX_ADDRESS]);
         let text = match self.named_address() {
-            (Some(url), fragment) => address_text(url, fragment, &mut whole, &mut cut),
-            (None, _) => "",
+            (Some(url), fragment) => address_text(url, fragment, &self.window_budget).ok(),
+            (None, _) => None,
         };
         // Refused, the row says nothing rather than what it said before.
-        if self.address.set_text(text).is_err() {
+        if self
+            .address
+            .set_text(text.as_deref().unwrap_or_default())
+            .is_err()
+        {
             let _ = self.address.clear();
         }
         // Still being edited it is selected whole, its site in view.
@@ -129,7 +218,34 @@ impl App {
         entry.emit(field, bounds, &mut |draw| canvas.draw(draw));
     }
 
+    pub(super) fn address_room(&mut self, inserted: usize) -> bool {
+        let replaced = self
+            .address
+            .selected_text()
+            .ok()
+            .flatten()
+            .map_or(0, str::len);
+        let bytes = self
+            .address
+            .text()
+            .len()
+            .saturating_sub(replaced)
+            .saturating_add(inserted);
+        if bytes > MAX_ADDRESS {
+            self.address_refused(td_url::AddressError::Length {
+                bytes,
+                max: MAX_ADDRESS,
+            });
+            self.let_suggestions_go();
+            return false;
+        }
+        true
+    }
+
     pub(super) fn paste_address(&mut self, line: &str) {
+        if !self.address_room(line.len()) {
+            return;
+        }
         if self.address.paste(line) == Ok(Outcome::Changed) {
             self.suggest(td_alloc::Alloc::UNLIMITED);
         } else {

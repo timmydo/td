@@ -1,6 +1,5 @@
 use super::{Error, Frame, Header, Message, Packet};
 use td_alloc::{Budget, BudgetError, BudgetShared, BudgetString, BudgetVec};
-use td_url::Url;
 
 impl From<BudgetError> for Error {
     fn from(_: BudgetError) -> Self {
@@ -133,7 +132,10 @@ impl<P> Sites<P> {
             message: Message::Load { url, markup },
         }
         .encode()?;
-        let address = Url::parse(url).map_err(|_| Error::Format)?;
+        let address = crate::address::parse(self.sites.budget(), url).map_err(|e| match e {
+            td_url::AddressError::Storage => Error::Memory,
+            _ => Error::Format,
+        })?;
         let peer = if let Some(s) = self.sites.iter().find(|s| {
             s.https == address.https && s.host.as_str() == address.destination.host.as_str()
         }) {

@@ -69,7 +69,7 @@ impl App {
         })
     }
 
-    fn hit_link(&mut self, x: i64, y: i64) -> Option<(NodeId, Reference)> {
+    fn hit_link(&mut self, x: i64, y: i64) -> Option<(NodeId, crate::address::Held<Reference>)> {
         let index = self.link_at(x, y)?;
         if self.current.doc.script.is_some() && !self.link_on_path(index, x, y) {
             return None;
@@ -77,7 +77,7 @@ impl App {
         let laid = self.current.laid()?;
         let &(node, _) = self.current.view.ring(laid).get(index)?;
         let target = self.link_target(index)?.ok()?;
-        matches!(target, Reference::Fetch { .. }).then_some((node, target))
+        matches!(*target, Reference::Fetch { .. }).then_some((node, target))
     }
 
     pub(in crate::app) fn page_menu(&mut self, x: i64, y: i64) {
@@ -92,10 +92,13 @@ impl App {
         }
         self.page_used();
         let link = match self.hit_link(x, y) {
-            Some((node, Reference::Fetch { url, fragment })) => {
-                let bytes = address_bytes(&url, fragment.as_deref());
-                let target = Reference::Fetch { url, fragment };
-                let Ok(charge) = self.window_budget.charge(bytes) else {
+            Some((node, held)) => {
+                let (target, room) = held.into_charged();
+                let Reference::Fetch { url, fragment } = &target else {
+                    return;
+                };
+                let bytes = address_bytes(url, fragment.as_ref());
+                let Ok(charge) = room.map_or_else(|| self.window_budget.charge(bytes), Ok) else {
                     self.message = Some(Cow::Borrowed("no memory for the link"));
                     return;
                 };
@@ -292,14 +295,15 @@ impl App {
                 let Some(link) = menu.link else { return };
                 let Some((_, target)) = self
                     .hit_link(link.at.0, link.at.1)
-                    .filter(|(node, target)| *node == link.node && *target == link.target)
+                    .filter(|(node, target)| *node == link.node && **target == link.target)
                 else {
                     self.message = Some(Cow::Borrowed("link changed, open the menu again"));
                     return;
                 };
+                let (target, room) = target.into_charged();
                 if matches!(command, PageAction::CopyLink) {
                     if let Reference::Fetch { url, fragment } = target {
-                        let address = ShownAddress::Fetched(url, fragment);
+                        let address = ShownAddress::Fetched(url, fragment, room);
                         self.offer_copy(
                             OwnedText::from_pieces(&self.window_budget, address.pieces(), MAX_COPY),
                             clipboard,

@@ -90,7 +90,7 @@
             if(normalized==="TRACE"||normalized==="TRACK"||normalized==="CONNECT")
                 throw new Failure("Forbidden method","SecurityError");
             methodId(verb);
-            if(ref.length>2048)throw new Failure("URL length limit","SyntaxError");
+            if(ref.length>65536)throw new Failure("URL length limit","SyntaxError");
             if(!async)throw new Failure("Expected asynchronous request","InvalidAccessError");
             const old=state(this);
             stop(old);

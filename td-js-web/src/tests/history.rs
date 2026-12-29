@@ -34,6 +34,56 @@ impl PageHost for Site {
     }
 }
 
+#[test]
+fn address_storage_history_errors_are_uncatchable() {
+    let long = format!("https://app.test/{}/page", "p".repeat(12000));
+    let with_base = format!("<base href='{long}'>");
+    let results = [
+        ("", long.as_str(), "location.assign('next')"),
+        (
+            with_base.as_str(),
+            "https://app.test/page",
+            "location.replace('next')",
+        ),
+        ("", long.as_str(), "history.pushState(null,'','/short')"),
+    ]
+    .map(|(markup, url, op)| {
+        let b = Budget::new(32 << 20).unwrap();
+        // Isolate history's scratch so the engine can still run the catch.
+        let history = b.child(512 << 10).unwrap();
+        let limits = ParseLimits::default();
+        let (doc, _) = parse_with_options(markup, limits, &b, ParseOptions { scripting: true });
+        let mut host = Site::default();
+        let grants = Grants {
+            address: Some(td_alloc::BudgetString::copy(&history, url).unwrap()),
+            ..Grants::default()
+        };
+        let mut page = Page::new_inner(
+            doc.unwrap(),
+            limits,
+            EngineOptions {
+                print: false,
+                hash_key: [31, 17],
+                verify: false,
+                stress: false,
+            },
+            &mut host,
+            grants,
+        )
+        .unwrap();
+        let _hold = history
+            .charge(history.limit() - history.used() - 2048)
+            .unwrap();
+        let src = format!("try{{{op}}}catch(e){{}}");
+        let result = page.run_script(&mut host, src.as_bytes(), u64::MAX);
+        let h = page.dom.history.as_mut().unwrap();
+        assert!(h.take_navigation().is_none());
+        assert_eq!(h.state().unwrap().revision, 0);
+        result
+    });
+    assert_eq!(results, [Err(Termination::OutOfMemory); 3]);
+}
+
 fn start(src: &str) -> (Site, Storage, StoredSession) {
     start_on(src, false, true)
 }
@@ -90,6 +140,25 @@ fn both(mut run: impl FnMut(bool)) {
 }
 
 #[test]
+fn long_browser_address_in_location_assign() {
+    both(|isolated| {
+        let (_, _, mut page) = start_on(
+            r#"<script>
+            const url="https://app.test/"+"a".repeat(65536-17);
+            location.assign(url);
+            try{location.assign(url+"x");throw 1}catch(e){if(!(e instanceof TypeError))throw e}
+            </script>"#,
+            isolated,
+            true,
+        );
+        assert_eq!(page.errors(), 0);
+        let navigation = page.take_navigation().unwrap();
+        assert_eq!(navigation.url.len(), 65536);
+        assert_eq!(navigation.kind, crate::NavigationKind::Assign);
+    });
+}
+
+#[test]
 fn location_assign_and_replace_are_local_for_fragments() {
     both(|isolated| {
         let (mut host, mut store, mut page) = start_on(
@@ -139,7 +208,7 @@ fn location_setters_share_local_history_and_reject_invalid_inputs() {
             r##"<script>
             const loc=location;
             for(const text of ["javascript:alert(1)","data:text/html,test","file:///a","https://name@host/x",
-                 "ftp://example.org/x","x".repeat(2049),"☀".repeat(700)]) {
+                 "ftp://example.org/x","x".repeat(65537),"☀".repeat(22000)]) {
                 try{loc.assign(text);throw 1}catch(e){if(!(e instanceof TypeError))throw e}
             }
             for(const fail of [()=>loc.assign(),()=>loc.replace(),()=>loc.assign.call({},"/"),
@@ -436,7 +505,7 @@ fn pending_limit_counts_only_actual_requests() {
     let (mut site, mut store, mut page) = start(
         r##"<script>
     for(let i=0;i<64;i++)history.back();
-    history.go(0);history.go();history.go(NaN);location.hash="☀".repeat(700);
+    history.go(0);history.go();history.go(NaN);location.hash="☀".repeat(22000);
     try{history.go(-1);throw 0}catch(e){if(!(e instanceof RangeError))throw e}
     onpopstate=()=>{throw 1};
     </script>"##,
@@ -467,7 +536,7 @@ fn history_addresses_keep_module_identity_and_require_a_grant() {
             try{f();throw 2}catch(e){if(!(e instanceof TypeError))throw e}
         }
         if("prototype" in Object.getOwnPropertyDescriptor(location,"hash").set)throw 3;
-        try{history.pushState(2,"","x".repeat(4096));throw 4}catch(e){if(e.name!=="SecurityError")throw e}
+        try{history.pushState(2,"","x".repeat(65537));throw 4}catch(e){if(e.name!=="SecurityError")throw e}
         history.pushState(3,"","x#id");
     </script><script type=module>
         if(import.meta.url!=="https://app.test/a/home" || location.href!=="https://app.test/assets/x#id")throw 5;
@@ -686,7 +755,8 @@ fn a_base_is_judged_as_the_host_resolves_it() {
         ("/second/#top", true),
         ("/a b/", true),
         ("https://cdn.test/#top", false),
-        (&"a".repeat(2049), false),
+        (&"a".repeat(6000), true),
+        (&"a".repeat(65537), false),
     ] {
         let markup = format!("<base href='{href}'><script>1</script>");
         let (_, page) = under("base-uri 'self'; script-src 'unsafe-inline'", &markup);

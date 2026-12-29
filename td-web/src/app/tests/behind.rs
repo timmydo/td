@@ -1,6 +1,31 @@
 use super::*;
 
 #[test]
+fn background_redirect_includes_the_inherited_fragment_before_fetching() {
+    let start = "https://example.org/start";
+    for excess in [0, 1] {
+        let target = format!(
+            "{start}{}",
+            "x".repeat(crate::address::MAX_URL - start.len() - 2 + excess)
+        );
+        let table = Arc::new(
+            site()
+                .redirect(start, &target)
+                .page(&target, "text/html", "ok"),
+        );
+        let mut app = app_over(table.clone());
+        app.open_tab(
+            td_url::address(&format!("{start}#x")).unwrap(),
+            false,
+            crate::app::Chooser::Page,
+        );
+        app.poll_behind();
+        idle(&app);
+        assert_eq!(table.urls().len(), 2 - excess);
+    }
+}
+
+#[test]
 fn stopping_an_adopted_request_drops_late_response_cookies_and_redirects() {
     let home = "https://example.org/held";
     let table = site().reply(

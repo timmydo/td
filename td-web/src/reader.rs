@@ -369,13 +369,14 @@ impl Out {
             }
             out.id(element);
             out.put(" href=\"");
-            match td_url::resolve(base, href) {
+            let resolved = crate::address::resolve(out.text.budget(), base, href);
+            match resolved.as_deref() {
                 Ok(Reference::Fetch { url, fragment }) => {
                     out.escaped(url.origin(), true);
                     out.escaped(url.path_and_query(), true);
                     if let Some(fragment) = fragment {
                         out.put("#");
-                        out.escaped(&fragment, true);
+                        out.escaped(fragment, true);
                     }
                 }
                 _ => out.escaped(href, true),

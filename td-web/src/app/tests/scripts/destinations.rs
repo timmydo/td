@@ -5,6 +5,31 @@ const SECOND: &str = "https://example.org/b";
 const LOCAL: &str = "https://10.0.0.1/private";
 
 #[test]
+fn long_browser_address_from_location_assign() {
+    let prefix = "https://example.org/";
+    let next = format!("{prefix}{}", "a".repeat(6000 - prefix.len()));
+    let body = format!(
+        r#"<p>next</p><script>
+        document.onclick=()=>location.assign('{next}');
+        </script>"#
+    );
+    let table = Arc::new(site().reply(HERE, 200, HTML, body.as_bytes()).reply(
+        &next,
+        200,
+        HTML,
+        b"<p>arrived</p>",
+    ));
+    let mut app = app_over(table.clone());
+    app.script = true;
+    app.open(HERE);
+    settle(&mut app);
+    dispatch(&mut app);
+    assert_eq!(table.urls(), [HERE, next.as_str()]);
+    assert_eq!(app.address.text(), next);
+    assert_eq!(page_text(&app).trim(), "arrived");
+}
+
+#[test]
 fn next_uses_script_authority_even_on_a_link_to_the_same_site() {
     for call in [
         "location.assign('/b')",

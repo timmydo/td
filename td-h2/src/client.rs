@@ -13,7 +13,7 @@ use crate::{Error, ErrorCode, TooSmall};
 /// The dynamic table size each side advertises and keeps: the default,
 /// so neither side's table changes size when SETTINGS are exchanged.
 pub const HEADER_TABLE: usize = hpack::DEFAULT_TABLE_SIZE;
-/// The largest response field, name and value decoded, a connection
+/// The largest response field, name and value decoded, an inline client
 /// takes; a larger one refuses its response.
 pub const MAX_FIELD: usize = 16 * 1024;
 /// Control frames waiting to be written. Receiving stops while less than
@@ -241,7 +241,12 @@ struct Block {
 /// most, a received header block at most `BLOCK` octets. Everything is
 /// held inline: the two HPACK tables, the block, a field scratch of
 /// `MAX_FIELD` and the control output, about `BLOCK` + 26 KiB.
-pub struct Client<const STREAMS: usize, const BLOCK: usize> {
+pub type Client<const STREAMS: usize, const BLOCK: usize> =
+    Connection<STREAMS, [u8; BLOCK], [u8; MAX_FIELD]>;
+
+/// Protocol state with caller-sized storage for a received header block
+/// and the HPACK decoder's field scratch. No storage grows in use.
+pub struct Connection<const STREAMS: usize, B, S> {
     config: Config,
     encoder: Encoder<HEADER_TABLE>,
     decoder: Decoder<HEADER_TABLE>,
@@ -258,10 +263,10 @@ pub struct Client<const STREAMS: usize, const BLOCK: usize> {
     /// This side sent GOAWAY.
     closing: bool,
     failed: Option<Error>,
-    block: [u8; BLOCK],
+    block: B,
     block_len: usize,
     open_block: Option<Block>,
-    scratch: [u8; MAX_FIELD],
+    scratch: S,
     outbox: [u8; OUTBOX],
     outbox_len: usize,
     /// RST_STREAM frames owed for streams `cancel` forgot: never more than
@@ -277,8 +282,29 @@ impl<const STREAMS: usize, const BLOCK: usize> Client<STREAMS, BLOCK> {
     /// are already waiting in its output.
     #[must_use]
     pub fn new(config: Config) -> Self {
-        let config = config.clamped(STREAMS, BLOCK);
-        let mut client = Client {
+        Self::start(config, [0; BLOCK], [0; MAX_FIELD])
+    }
+}
+
+impl<'a, const STREAMS: usize> Connection<STREAMS, &'a mut [u8], &'a mut [u8]> {
+    /// Borrow the caller's buffers for the life of the connection.
+    /// HPACK needs room for at least its dynamic table in scratch.
+    pub fn with_buffers(
+        config: Config,
+        block: &'a mut [u8],
+        scratch: &'a mut [u8],
+    ) -> Option<Self> {
+        if scratch.len() < HEADER_TABLE || block.is_empty() {
+            return None;
+        }
+        Some(Self::start(config, block, scratch))
+    }
+}
+
+impl<const STREAMS: usize, B: AsRef<[u8]> + AsMut<[u8]>, S: AsMut<[u8]>> Connection<STREAMS, B, S> {
+    fn start(config: Config, block: B, scratch: S) -> Self {
+        let config = config.clamped(STREAMS, block.as_ref().len());
+        let mut client = Self {
             config,
             encoder: Encoder::new(true),
             decoder: Decoder::new(HEADER_TABLE),
@@ -297,10 +323,10 @@ impl<const STREAMS: usize, const BLOCK: usize> Client<STREAMS, BLOCK> {
             goaway: None,
             closing: false,
             failed: None,
-            block: [0; BLOCK],
+            block,
             block_len: 0,
             open_block: None,
-            scratch: [0; MAX_FIELD],
+            scratch,
             outbox: [0; OUTBOX],
             outbox_len: 0,
             resets: [None; STREAMS],
@@ -1193,6 +1219,7 @@ impl<const STREAMS: usize, const BLOCK: usize> Client<STREAMS, BLOCK> {
             .checked_add(fragment.len())
             .ok_or_else(|| calm("header block over its bound"))?;
         self.block
+            .as_mut()
             .get_mut(self.block_len..end)
             .ok_or_else(|| calm("header block over its bound"))?
             .copy_from_slice(fragment);
@@ -1216,7 +1243,11 @@ impl<const STREAMS: usize, const BLOCK: usize> Client<STREAMS, BLOCK> {
             Some(s) => (Some(s.phase), s.remote_end),
             None => (None, false),
         };
-        let input = self.block.get(..self.block_len).unwrap_or_default();
+        let input = self
+            .block
+            .as_ref()
+            .get(..self.block_len)
+            .unwrap_or_default();
         let mut check = HeadCheck {
             trailer: phase == Some(Phase::Body),
             ..HeadCheck::default()
@@ -1226,14 +1257,14 @@ impl<const STREAMS: usize, const BLOCK: usize> Client<STREAMS, BLOCK> {
             // table's sake and dropped.
             None => self
                 .decoder
-                .decode(input, &mut self.scratch, limits, |_, _| Ok(())),
+                .decode(input, self.scratch.as_mut(), limits, |_, _| Ok(())),
             Some(_) if remote_end => {
                 self.decoder
-                    .decode(input, &mut self.scratch, limits, |_, _| Ok(()))
+                    .decode(input, self.scratch.as_mut(), limits, |_, _| Ok(()))
             }
             Some(_) => self
                 .decoder
-                .decode(input, &mut self.scratch, limits, |name, value| {
+                .decode(input, self.scratch.as_mut(), limits, |name, value| {
                     check.field(name, value, &mut |name, value| {
                         handler.field(stream, name, value)
                     })
@@ -1678,6 +1709,52 @@ mod tests {
 
     fn refused(stream: u32, code: ErrorCode) -> impl Fn(&Event) -> bool {
         move |event| matches!(event, Event::Ended(s, Ended::Refused(Error::Stream { code: c, .. })) if *s == stream && *c == code)
+    }
+
+    #[test]
+    fn browser_address_spans_continuations_in_caller_storage() {
+        let config = Config {
+            max_header_list: 131072,
+            ..CONFIG
+        };
+        let mut storage = vec![0; 131072];
+        let mut scratch = vec![0; 65536 + "location".len()];
+        assert!(Connection::<4, _, _>::with_buffers(
+            config,
+            &mut storage,
+            &mut scratch[..HEADER_TABLE - 1]
+        )
+        .is_none());
+        let mut client =
+            Connection::<4, _, _>::with_buffers(config, &mut storage, &mut scratch).unwrap();
+        let mut events = Events::default();
+        let mut out = vec![0; 1024];
+        let _ = client.poll_output(&mut out);
+        let initial = settings(&[]);
+        assert_eq!(client.receive(&initial, &mut events), Ok(initial.len()));
+        let target = format!("/{}", "X".repeat(65535));
+        let request = get(&target, &[]);
+        out.resize(client.open_bound(&request), 0);
+        let (id, written) = client.open(&request, &mut out).unwrap();
+        assert!(written > 16384);
+        let mut server = Server::new();
+        let block = server.block(&[(":status", "302"), ("location", &target)]);
+        let mut fragments = block.chunks(16384).peekable();
+        let mut kind = HEADERS;
+        while let Some(fragment) = fragments.next() {
+            let flags = if fragments.peek().is_none() {
+                FLAG_END_HEADERS
+            } else {
+                0
+            };
+            let bytes = raw(kind, flags, id, fragment);
+            assert_eq!(client.receive(&bytes, &mut events), Ok(bytes.len()));
+            kind = CONTINUATION;
+        }
+        assert!(events
+            .log
+            .contains(&Event::Field(id, "location".to_string(), target)));
+        assert!(events.log.contains(&Event::Head(id, 302)));
     }
 
     #[test]

@@ -50,6 +50,33 @@ fn restore_is_opt_in_and_keeps_pin_order_and_active_page() {
 }
 
 #[test]
+fn a_long_address_leaves_short_tabs_and_visits_restorable() {
+    let dir = td_fs::TempDir::new("td-web-long-restore").unwrap();
+    let long = format!("https://example.org/{}", "x".repeat(6000));
+    let short = "https://example.org/a";
+    {
+        let index = Arc::new(site().page(&long, "text/html", "<p>long</p>"));
+        let mut app = app_with_profile(index, &dir);
+        app.toggle_restore();
+        app.open(short);
+        settle(&mut app);
+        key(&mut app, "C-t");
+        app.open(&long);
+        settle(&mut app);
+        assert_eq!(page_text(&app).trim(), "long");
+        app.save_tabs().unwrap();
+    }
+    let mut app = app_with_profile(Arc::new(site()), &dir);
+    app.resume_tabs(false);
+    key(&mut app, "C-1");
+    settle(&mut app);
+    assert_eq!(app.address.text(), short);
+    assert!(history_rows(&app)
+        .iter()
+        .any(|visit| visit.starts_with(short)));
+}
+
+#[test]
 fn a_launch_address_gets_a_fresh_tab_without_fetching_the_saved_page() {
     let dir = td_fs::TempDir::new("td-web-resume-arg").unwrap();
     {

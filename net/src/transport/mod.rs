@@ -57,8 +57,16 @@ pub(crate) fn direct_tls(
     plain.tls(tls, &peer.host)
 }
 
-/// The longest response head taken, status line through blank line.
+/// The ordinary response head, status line through blank line.
 const MAX_HEAD: usize = 64 * 1024;
+/// The browser needs room for one full-size Location beside the head.
+fn head_limit(browser: bool) -> usize {
+    if browser {
+        MAX_HEAD.saturating_add(td_url::BROWSER.max_bytes())
+    } else {
+        MAX_HEAD
+    }
+}
 /// The most field lines in one response head.
 const MAX_FIELDS: usize = 128;
 /// A chunk-size line, extensions included, and a body's trailers.
@@ -251,6 +259,7 @@ pub(crate) struct Client {
     connect: Duration,
     /// The longest URL taken (td-url's bound).
     max_url: usize,
+    browser: bool,
     /// The HTTP proxy every exchange tunnels through, if any.
     proxy: Option<td_url::Proxy>,
     family: conn::Family,
@@ -288,6 +297,7 @@ impl Client {
             tls,
             connect,
             max_url: td_url::MAX_URL,
+            browser: false,
             proxy: None,
             family: conn::Family::Any,
             lookup: conn::platform_lookup,
@@ -366,6 +376,16 @@ impl Client {
         Client { lookup, ..self }
     }
 
+    /// One-hop browser exchanges use separate connection pools and
+    /// allow a full browser address in Location.
+    pub(crate) fn with_browser(self) -> Client {
+        Client {
+            max_url: td_url::BROWSER.max_bytes(),
+            browser: true,
+            ..self
+        }
+    }
+
     /// This client with URLs, redirect targets included, of at most `max`
     /// bytes in place of td-url's `MAX_URL`.
     pub(crate) fn with_max_url(self, max: usize) -> Client {
@@ -423,6 +443,9 @@ impl Client {
         timing: Timing,
         redirects: Redirects,
     ) -> Result<Response, Error> {
+        if redirects.follow == 0 && !redirects.past_is_error {
+            return self.send(request, timing);
+        }
         let mut method = request.method;
         let mut current = request.url.clone();
         // What crosses a redirect: no credential, no host named for the
@@ -572,7 +595,12 @@ impl Client {
         }
         // Written before connecting, so a head td-h1 refuses costs nothing,
         // whichever version carries the exchange.
-        let mut out = vec![0u8; td_h1::request::bound(&head)];
+        let mut out = td_alloc::filled_vec(
+            &td_alloc::Alloc::UNLIMITED,
+            td_h1::request::bound(&head),
+            0u8,
+        )
+        .map_err(|_| Error::Io(io::ErrorKind::OutOfMemory.into()))?;
         let written = td_h1::request::write(&head, &mut out).map_err(unwritten)?;
         out.truncate(written);
         let reach = Reach {
@@ -636,7 +664,10 @@ impl Client {
     ) -> Result<Response, Error> {
         let sending = |error| io_error(error, "sending the request");
         conn.write_all(out).map_err(sending)?;
-        let mut heads = Heads::default();
+        let mut heads = Heads {
+            browser: self.browser,
+            ..Heads::default()
+        };
         if let Some(deadline) = expect {
             conn.flush().map_err(sending)?;
             if let Some(head) = await_continue(&mut conn, asked, deadline, &mut heads)? {
@@ -699,6 +730,7 @@ impl Client {
         deadline: Deadline,
     ) -> Result<Via<'b>, Error> {
         let key = h2::Key {
+            browser: self.browser,
             reach: reach.clone(),
             share: Arc::clone(&h2.share),
         };
@@ -1262,6 +1294,7 @@ pub(crate) fn header_text(value: &[u8]) -> Option<&str> {
 /// 100 and the final head.
 #[derive(Default)]
 struct Heads {
+    browser: bool,
     input: Vec<u8>,
     interims: usize,
 }
@@ -1287,21 +1320,45 @@ enum Next {
 /// 100s included, in one exchange.
 fn next_head(conn: &mut Conn, asked: Asked, heads: &mut Heads) -> Result<Next, Error> {
     let limits = td_h1::response::Limits {
-        max_head: MAX_HEAD,
+        max_head: head_limit(heads.browser),
         max_fields: MAX_FIELDS,
     };
     let mut chunk = [0u8; READ_SIZE];
     loop {
         let mut headers = Vec::new();
+        let mut location = None;
         let parsed = td_h1::response::parse(&heads.input, asked, limits, |name, value| {
             let name = std::str::from_utf8(name).map_err(|_| "a field name not ASCII")?;
-            headers.push((name.to_ascii_lowercase(), value.to_vec()));
+            if heads.browser && name.eq_ignore_ascii_case("location") {
+                if location.is_none() {
+                    if value.len() > td_url::BROWSER.max_bytes() {
+                        return Err("redirect address over browser bound");
+                    }
+                    location = Some(value.len());
+                } else if value.len()
+                    > td_fetch_protocol::protocol::MAX_LINE - "header location: \n".len()
+                {
+                    return Err("repeated redirect address over line bound");
+                }
+            }
+            let copy = td_alloc::copy_vec(&td_alloc::Alloc::UNLIMITED, value)
+                .map_err(|_| "no room for response header")?;
+            headers.push((name.to_ascii_lowercase(), copy));
             Ok(())
         })
         .map_err(|error| Error::Protocol(unread(error)))?;
+        let ordinary = match &parsed {
+            Parsed::Incomplete => 0,
+            Parsed::Interim { consumed, .. } => *consumed,
+            Parsed::Final { consumed, .. } => consumed.saturating_sub(location.unwrap_or(0)),
+        };
+        if ordinary > MAX_HEAD {
+            return Err(Error::Protocol("too large: response head".into()));
+        }
         match parsed {
             Parsed::Incomplete => {
-                let room = MAX_HEAD
+                let room = limits
+                    .max_head
                     .saturating_sub(heads.input.len())
                     .clamp(1, READ_SIZE);
                 let buf = chunk.get_mut(..room).unwrap_or_default();
@@ -1313,6 +1370,8 @@ fn next_head(conn: &mut Conn, asked: Asked, heads: &mut Heads) -> Result<Next, E
                         "the connection closed before the response head ended".into(),
                     ));
                 }
+                td_alloc::reserve_vec(&td_alloc::Alloc::UNLIMITED, &mut heads.input, n)
+                    .map_err(|_| Error::Io(io::ErrorKind::OutOfMemory.into()))?;
                 heads
                     .input
                     .extend_from_slice(buf.get(..n).unwrap_or_default());

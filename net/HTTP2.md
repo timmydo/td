@@ -138,16 +138,31 @@ plaintext; the driver's output buffer, which holds one pass over the
 board (what it writes as it takes input in, acknowledgements and
 updates, stays small): request
 heads, opened while the pass's output is below 256 KiB, so at most that
-and one head more (a td-fetchd head is at most 64 lines of 8 KiB, about
-0.5 MiB), the rest waiting for the pass straight after, and 64 KiB of
-each request's body with its frames, 1 MiB for sixteen: about 1.9 MiB
+and one head more (a td-fetchd head is at most 64 lines of 8 KiB plus
+an address of up to 64 KiB for the browser), the rest waiting for the
+pass straight after, and 64 KiB of
+each request's body with its frames, 1 MiB for sixteen: about 2 MiB
 at most, let go after its pass when it grew past 128 KiB; and per
 request at most 64 KiB of
 its body handed over ahead of the windows and at most one stream window,
 256 KiB, of its response received and not yet read, since the driver
 gives a window back only as the request reads. The connection's window is
 sixteen stream windows, so responses held unread cannot stall another.
-A response head is bounded as over HTTP/1.1: 64 KiB, 128 fields.
+An ordinary response head holds at most 64 KiB and 128 fields.
+
+A browser connection for requests with redirects disabled can take a
+64 KiB Location. Its key includes this choice. The driver borrows its
+block and field scratch from a byte budget per connection. Browser
+connections allow 128 KiB for the encoded block and decoded header
+list, with 64 KiB plus the name for Location scratch, about 205 KiB
+of protocol state altogether. Only the first Location value can use
+the extra room in a delivered response head. Each subsequent Location
+counts toward the ordinary 16 KiB per field and 64 KiB aggregate
+bounds, as do other fields. The fetch service also checks its own
+line limits before relaying these fields. Field counts, dynamic tables,
+frame limits and the server's own request limits are unchanged.
+Interim heads and trailers use the same bounded connection scratch
+and are discarded without copying fields into a delivered head.
 
 ## The retry rule
 

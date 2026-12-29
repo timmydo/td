@@ -424,17 +424,16 @@ impl Dom {
             }
             Ok(())
         })?;
-        let initial = self.settled.is_none();
+        if first != self.base.as_ref().map(|base| base.id) {
+            let base = first
+                .map(|id| self.judge_base(id, &mut charge))
+                .transpose()?;
+            if self.settled.is_some() {
+                self.tree.mark_base_edited();
+            }
+            self.base = base;
+        }
         self.settled = moves;
-        if first == self.base.as_ref().map(|base| base.id) {
-            return Ok(());
-        }
-        if !initial {
-            self.tree.mark_base_edited();
-        }
-        self.base = first
-            .map(|id| self.judge_base(id, &mut charge))
-            .transpose()?;
         Ok(())
     }
 
@@ -453,21 +452,22 @@ impl Dom {
             charge(e.attributes.len() as u32);
             base_href(e)
         });
-        let own = self.address();
-        let page = own
-            .map(super::history::without_hash)
-            .and_then(super::url::canonical_document);
-        let (Some(href), Some(own), Some(page)) = (href, own, page) else {
+        let (Some(href), Some(own)) = (href, self.address()) else {
+            return Ok(base);
+        };
+        let Some(page) = crate::address::canonical(b, super::history::without_hash(own))? else {
             return Ok(base);
         };
         let judged = match self.rules.as_deref() {
-            Some(rules) => rules.base(&page, href),
-            None => page.base(href),
+            Some(rules) => rules.base(&page, href)?,
+            None => crate::address::optional(crate::address::base(b, &page, href))?,
         };
         if judged.is_none() {
             base.own = Some(BudgetString::copy(b, own)?);
         }
-        base.url = Some(BudgetShared::new(b, judged.unwrap_or(page))?);
+        let url = judged.unwrap_or(page);
+        let bytes = url.retained_bytes();
+        base.url = Some(BudgetShared::with_retained_bytes(b, url, bytes)?);
         Ok(base)
     }
 
@@ -972,7 +972,7 @@ impl Host for Environment<'_> {
                 return Ok(Reply::Bool(false));
             };
             call.charge((address.len() + 512) as u32);
-            let Some(url) = crate::url::canonical_document(address) else {
+            let Some(url) = crate::address::canonical(dom.tree.budget(), address)? else {
                 return Ok(Reply::Bool(false));
             };
             let host = url.destination.host.as_str();
@@ -1134,7 +1134,9 @@ impl Host for Environment<'_> {
             if let Some(page) = dom
                 .address()
                 .map(super::history::without_hash)
-                .and_then(super::url::canonical_document)
+                .map(|url| crate::address::canonical(dom.tree.budget(), url))
+                .transpose()?
+                .flatten()
             {
                 let base = dom
                     .base

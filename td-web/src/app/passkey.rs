@@ -581,22 +581,22 @@ impl App {
         let tree = &self.current.doc.page()?.tree;
         owns_response(tree, form)?;
         let url = self.current.doc.url.as_ref()?;
-        let crate::submit::Submission::Post(
-            Reference::Fetch {
-                url: to,
-                fragment: None,
-            },
-            body,
-            entries,
-        ) = crate::submit::submission(
+        let crate::submit::Submission::Post(target, body, entries) = crate::submit::submission(
             tree,
             form,
             None,
             &self.current.forms.displayed(tree),
-            (url, &self.base()?),
+            (url, self.base().as_deref()?),
             (self.renderer.budget(), &()),
         )
         .ok()?
+        else {
+            return None;
+        };
+        let Reference::Fetch {
+            url: to,
+            fragment: None,
+        } = &*target
         else {
             return None;
         };
@@ -610,7 +610,7 @@ impl App {
             return None;
         }
         answer.matches(body.bytes())?;
-        self.do_pending(Pending::Post(to, None, body, Context::SameSite));
+        self.do_pending(Pending::Post(target, body, Context::SameSite));
         if let Some(post) = self.loading.as_mut()?.posted.as_mut() {
             post.once = true;
         }

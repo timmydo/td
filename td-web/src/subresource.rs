@@ -816,7 +816,8 @@ mod tests {
 
     fn loaded(status: u16, kind: Option<&str>) -> Loaded {
         Loaded {
-            url: Url::parse("https://example.org/a.css").unwrap(),
+            url: crate::address::parse(&Budget::new(1 << 20).unwrap(), "https://example.org/a.css")
+                .unwrap(),
             fragment: None,
             inherit_fragment: false,
             reply: Reply {
@@ -825,7 +826,7 @@ mod tests {
                     .map(|kind| ("content-type".to_string(), kind.to_string()))
                     .into_iter()
                     .collect(),
-                body: Vec::new(),
+                ..Reply::default()
             },
             off_site: false,
             posted: None,

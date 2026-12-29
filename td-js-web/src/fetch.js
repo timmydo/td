@@ -358,11 +358,11 @@
         if(count===0) throw new Bad("Missing URL");
         const options=optionsOf(init), old=apply(get,requests,[input])?.data;
         let url=old?old.url:string(input);
-        if(url.length>2048) throw new Bad("Fetch failed");
+        if(url.length>65536) throw new Bad("Fetch failed");
         if(target && !old) {
             const base=native("documentURL");
             url=base===null?native("url","parse",url):native("url","join",url,base);
-            if(url===null || url.length>2048) throw new Bad("Invalid URL");
+            if(url===null || url.length>65536) throw new Bad("Invalid URL");
         }
         const option=options.method, verb=option===undefined ? (old?old.verb:"GET") : string(option);
         const method=methodId(verb);

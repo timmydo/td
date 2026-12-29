@@ -175,6 +175,19 @@ pub fn push_back<T>(
     Ok(())
 }
 
+/// An empty string with no speculative growth. Adopt the buffer
+/// directly, just as BudgetString does.
+pub fn string_with_capacity_in(
+    admission: &(impl Reservations + ?Sized),
+    capacity: usize,
+) -> Result<String, Error> {
+    let bytes = with_capacity_in(admission, capacity)?;
+    if bytes.capacity() != capacity {
+        return Err(Error);
+    }
+    String::from_utf8(bytes).map_err(|_| Error)
+}
+
 pub fn reserve_string_in(
     admission: &(impl Reservations + ?Sized),
     out: &mut String,

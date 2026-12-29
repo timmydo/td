@@ -3,6 +3,8 @@
 //! service and shown in a td-ui window. Use --no-script to disable JavaScript.
 #![forbid(unsafe_code)]
 
+mod address;
+
 mod app;
 mod blocking;
 mod bookmarks;

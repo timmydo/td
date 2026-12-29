@@ -72,7 +72,7 @@ pub(super) struct Queue {
 
 impl Queue {
     pub fn new(b: &Budget, url: &str) -> Result<Option<Self>, Termination> {
-        let Ok(doc) = Url::parse(url) else {
+        let Some(doc) = crate::address::optional(crate::address::parse(b, url))? else {
             return Ok(None);
         };
         if !doc.origin().starts_with("https://") {

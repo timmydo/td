@@ -10,7 +10,7 @@ use crate::pattern::{self, Exhausted, Pattern, Work};
 pub const MAX_LISTS: usize = 8;
 /// The most bytes of one list read.
 pub const MAX_LIST_BYTES: usize = 16 << 20;
-/// The longest URL, or page URL, checked; a longer one is undecided.
+/// The longest URL or page URL checked without scratch storage.
 pub const MAX_URL: usize = 4096;
 /// What one check may spend: byte comparisons, and the bytes of the
 /// rules it reads again. Past it the check is undecided.
@@ -117,7 +117,7 @@ pub enum Verdict<'a> {
     /// No blocking rule matched, or an exception did too.
     Allowed,
     Blocked(Hit<'a>),
-    /// The URL was past `MAX_URL`, or the check spent `MAX_WORK`.
+    /// The URL, scratch storage, or comparison work passed its bound.
     Undecided,
 }
 
@@ -241,8 +241,35 @@ impl<'a> Filters<'a> {
     /// either to it or, as `$document`, to its page. A navigation is
     /// its own page.
     pub fn check(&self, url: &str, page: &str, kind: Kind) -> Verdict<'a> {
-        let mut work = Work::new(MAX_WORK);
-        self.decide(url.as_bytes(), page.as_bytes(), kind, &mut work)
+        if url.len() > MAX_URL || page.len() > MAX_URL {
+            return Verdict::Undecided;
+        }
+        let mut tokens = [Token::default(); MAX_TOKENS];
+        self.decide(url.as_bytes(), page.as_bytes(), kind, &mut tokens)
+            .unwrap_or(Verdict::Undecided)
+    }
+
+    /// Check longer addresses within the caller's limit. The request and
+    /// its page share a single token buffer and comparison allowance.
+    pub fn check_within(
+        &self,
+        url: &str,
+        page: &str,
+        kind: Kind,
+        limit: usize,
+        budget: &Budget,
+    ) -> Verdict<'a> {
+        let len = url.len().max(page.len());
+        if len > limit || u32::try_from(len).is_err() {
+            return Verdict::Undecided;
+        }
+        if len <= MAX_URL {
+            return self.check(url, page, kind);
+        }
+        let Ok(mut tokens) = BudgetVec::filled(budget, len / 2 + 1, Token::default()) else {
+            return Verdict::Undecided;
+        };
+        self.decide(url.as_bytes(), page.as_bytes(), kind, &mut tokens)
             .unwrap_or(Verdict::Undecided)
     }
 
@@ -251,16 +278,13 @@ impl<'a> Filters<'a> {
         url: &[u8],
         page: &[u8],
         kind: Kind,
-        work: &mut Work,
+        tokens: &mut [Token],
     ) -> Result<Verdict<'a>, Exhausted> {
-        if url.len() > MAX_URL || page.len() > MAX_URL {
-            return Ok(Verdict::Undecided);
-        }
+        let work = &mut Work::new(MAX_WORK);
         let (blocking, exceptions) = self.rules.split_at(self.blocking.min(self.rules.len()));
-        let mut tokens = [Token::default(); MAX_TOKENS];
         let mut host_keys = [0u32; MAX_HOST_KEYS];
         let hit = {
-            let request = Request::new(url, page, kind, &mut tokens, &mut host_keys);
+            let request = Request::new(url, page, kind, tokens, &mut host_keys);
             let Some(hit) = self.first(blocking, &request, work)? else {
                 return Ok(Verdict::Allowed);
             };
@@ -270,7 +294,7 @@ impl<'a> Filters<'a> {
             hit
         };
         if kind != Kind::Document {
-            let whole = Request::new(page, page, Kind::Document, &mut tokens, &mut host_keys);
+            let whole = Request::new(page, page, Kind::Document, tokens, &mut host_keys);
             if self.first(exceptions, &whole, work)?.is_some() {
                 return Ok(Verdict::Allowed);
             }
@@ -407,7 +431,7 @@ impl<'r> Request<'r> {
         url: &'r [u8],
         page: &'r [u8],
         kind: Kind,
-        tokens: &'r mut [Token; MAX_TOKENS],
+        tokens: &'r mut [Token],
         host_keys: &'r mut [u32; MAX_HOST_KEYS],
     ) -> Self {
         let host = host_of(url);
@@ -947,6 +971,20 @@ mod tests {
         let f = index(text);
         let url = format!("https://x.example/{}", "a/b/c/d/e/f/g/h/".repeat(200));
         assert_eq!(f.check(&url, PAGE, Kind::Image), Verdict::Undecided);
+    }
+
+    #[test]
+    fn long_checks_require_room_for_all_tokens_and_release_it() {
+        let filters = index("/blocked^\n");
+        let url = format!("https://x.example/{}blocked/", "x/".repeat(3000));
+        let limit = url.len();
+        let budget = Budget::new(1 << 20).unwrap();
+        let tiny = Budget::new(128).unwrap();
+        let check = |n, b| filters.check_within(&url, PAGE, Kind::Image, n, b);
+        assert_eq!(check(limit - 1, &budget), Verdict::Undecided);
+        assert_eq!(check(limit, &tiny), Verdict::Undecided);
+        assert!(matches!(check(limit, &budget), Verdict::Blocked(_)));
+        assert_eq!(budget.used(), Budget::metadata_bytes());
     }
 
     #[test]

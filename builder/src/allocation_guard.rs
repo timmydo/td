@@ -489,6 +489,7 @@ const STD_COLLECTION_HELPERS: &[&str] = &[
     "resize_in",
     "push_back",
     "reserve_string_in",
+    "string_with_capacity_in",
     "push_str_in",
     "string_in",
     "format_into",

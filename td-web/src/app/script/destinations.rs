@@ -4,7 +4,7 @@ use super::{on_path, Action, App, Hit};
 use crate::app::{Chooser, Focus, Motion};
 use std::borrow::Cow;
 use td_js_web::{Navigation, NavigationKind};
-use td_url::{Reference, Url};
+use td_url::Reference;
 
 impl App {
     fn location_ready(&self) -> bool {
@@ -73,18 +73,18 @@ impl App {
             return;
         };
         let text = destination.url.as_str();
-        if text.len() > td_url::MAX_URL || history.queued.is_some() {
+        if text.len() > crate::address::MAX_URL || history.queued.is_some() {
             return;
         }
         let (absolute, fragment) = text
             .split_once('#')
             .map_or((text, None), |(u, f)| (u, Some(f)));
-        let Ok(url) = Url::parse(absolute) else {
+        let Ok(url) = crate::address::parse(&self.window_budget, absolute) else {
             return;
         };
         if absolute.strip_prefix(url.origin()) != Some(url.path_and_query())
             || destination.kind == NavigationKind::Reload
-                && (url != history.position.current.url
+                && (*url != history.position.current.url
                     || fragment != self.current.fragment.as_deref())
         {
             return;
@@ -97,6 +97,7 @@ impl App {
             self.redraw = true;
             return;
         };
+        let (url, _room) = url.into_charged();
         let Some(Reference::Fetch { url, fragment }) =
             self.form_target(Reference::Fetch { url, fragment })
         else {

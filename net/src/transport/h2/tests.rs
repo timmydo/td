@@ -389,7 +389,12 @@ impl Peer {
     /// one whose body is to come.
     fn head_done(&mut self) -> Heard {
         let mut fields = Vec::new();
-        let mut scratch = [0u8; 16 * 1024];
+        let mut scratch = td_alloc::filled_vec(
+            &td_alloc::Alloc::UNLIMITED,
+            td_url::BROWSER.max_bytes(),
+            0u8,
+        )
+        .unwrap();
         let block = std::mem::take(&mut self.block);
         self.decoder
             .decode(
@@ -458,9 +463,14 @@ impl Peer {
         }));
         let mut block = vec![0u8; Encoder::<4096>::block_bound(&[&all])];
         let n = self.encoder.encode(&[&all], &mut block).unwrap();
-        let mut out = vec![0u8; n + 9];
-        let m = frame::write_headers(&mut out, stream, &block[..n], true, end, true).unwrap();
-        self.send(&out[..m]);
+        let mut out = vec![0u8; n.min(16384) + 9];
+        let mut parts = block[..n].chunks(16384).enumerate().peekable();
+        while let Some((i, part)) = parts.next() {
+            let m =
+                frame::write_headers(&mut out, stream, part, i == 0, end, parts.peek().is_none())
+                    .unwrap();
+            self.send(&out[..m]);
+        }
     }
 
     /// As much of `data` as the windows let go now, ending the stream with
@@ -1206,6 +1216,7 @@ fn a_connection_takes_no_new_stream_once_old() {
     let response = get(&client(&pool, b"a"), &url, &[], 5000).unwrap();
     assert_eq!(body(response).unwrap(), b"/");
     let key = Key {
+        browser: false,
         reach: Reach {
             origin: td_url::Url::parse(&url).unwrap().origin().to_string(),
             proxy: None,
@@ -1409,7 +1420,8 @@ fn requests_gone_unanswered_stall_a_silent_connection() {
 /// the rest are left, said to be left, for the next pass.
 #[test]
 fn heads_past_the_room_of_one_pass_wait_for_the_next() {
-    let mut client = Box::new(H2::new(config()));
+    let (mut block, mut field) = buffers(false).unwrap();
+    let mut client = H2::with_buffers(config(false), &mut block, &mut field).unwrap();
     let url = td_url::Url::parse("https://localhost/").unwrap();
     let big = vec![b'v'; 100 * 1024];
     let fields: &[(&[u8], &[u8])] = &[(b"x-big", &big)];
@@ -1435,6 +1447,7 @@ fn heads_past_the_room_of_one_pass_wait_for_the_next() {
                 body_done: true,
                 sent_end: false,
                 fields: Vec::new(),
+                ordinary_bytes: STATUS_BYTES,
                 status: None,
                 inbound: Vec::new(),
                 released: 0,

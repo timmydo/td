@@ -215,11 +215,13 @@ impl App {
     }
 
     pub(super) fn launch(&mut self, start: Option<&str>) {
-        let target = start.map(td_url::address);
-        self.resume_tabs(matches!(target, Some(Ok(Reference::Fetch { .. }))));
+        let target = start.map(|s| crate::address::address(&self.window_budget, s));
+        self.resume_tabs(
+            matches!(target.as_ref(),Some(Ok(to)) if matches!(**to,Reference::Fetch { .. })),
+        );
         match target {
-            Some(Ok(reference)) => self.follow(reference, Chooser::Person),
-            Some(Err(why)) => self.message = Some(why.into()),
+            Some(Ok(reference)) => self.follow_address(reference, Chooser::Person),
+            Some(Err(why)) => self.address_refused(why),
             None => {}
         }
     }
@@ -277,6 +279,7 @@ fn restored(budget: &Budget, value: &[u8], flags: u8) -> Option<Parked> {
         Context::SameSite
     };
     let entry = Entry {
+        retained: address::Retained::default(),
         url,
         fragment,
         top: None,

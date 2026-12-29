@@ -113,26 +113,17 @@ impl App {
                 self.message = Some(Cow::Borrowed("enter search terms"));
                 return;
             }
-            let mut buffer = [0u8; td_url::MAX_URL];
-            let mut out = buffer.as_mut_slice();
-            if out.write_all(base.as_bytes()).is_err()
-                || td_url::form_urlencoded([("q", term)], &mut |s| out.write_all(s.as_bytes()))
-                    .is_err()
-            {
-                self.message = Some(Cow::Borrowed("search is too long"));
-                return;
-            }
-            let len = td_url::MAX_URL - out.len();
-            let Some(url) = buffer.get(..len).and_then(|s| std::str::from_utf8(s).ok()) else {
-                return;
-            };
-            td_url::address(url)
+            crate::submit::encoded_address(&self.window_budget, None, |put| {
+                put(base)?;
+                td_url::form_urlencoded([("q", term)], put)
+            })
+            .and_then(|(url, ())| crate::address::address(&self.window_budget, &url))
         } else {
-            td_url::address(text)
+            crate::address::address(&self.window_budget, text)
         };
         match reference {
-            Ok(reference) => self.follow(reference, Chooser::Person),
-            Err(why) => self.message = Some(why.into()),
+            Ok(reference) => self.follow_address(reference, Chooser::Person),
+            Err(why) => self.address_refused(why),
         }
     }
 

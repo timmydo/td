@@ -671,10 +671,22 @@ limit on input or output. The host checks the complete address too.
 
 `Session::prepare_scripts` and `Session::prepare_module_graph` accept
 the host's final fetched URL as the document address. Supply td-url's
-canonical HTTP(S) origin, path and query, at most 2048 bytes. An
+canonical HTTP(S) origin, path and query, at most 64 KiB. An
 invalid or noncanonical input, credentials or a fragment declines the
 session before script collection. The script budget owns the address.
 Without a supplied address the following bindings are absent.
+
+The page and window use the same address parser. Charge its temporary
+strings together, and keep the stored base charged once across shared
+handles. Policy copies keep their own charges. Check a borrowed Load
+message for a canonical origin and normalized path before dispatch.
+A long path leaves the scheme and host checks unchanged.
+
+If parsing or resolving a browser address exhausts storage, stop
+preparation or execution with `Termination::OutOfMemory`. This includes
+policy and live base selection, navigation and history, and worker
+and socket grants. Only a completed base decision may be cached.
+An invalid address or a policy refusal keeps its usual behavior.
 
 Classic scripts and modules see the same address on document.URL,
 document.documentURI and the Location shared by window and document.
@@ -687,10 +699,10 @@ the current document tree. As for td-web links, take the first HTML
 base with href outside foreign subtrees, ignoring detached template
 contents. Both the original script queue and the live base getter use
 this selection rule. The reference is joined as above, by td-url's
-`Url::base`, which reads it as `td_url::resolve` does. Without a `base`
+`BROWSER.base`, which reads it as `BROWSER.resolve` does. Without a `base`
 element the base is the document address, its fragment included; an
 invalid or refused reference, or either input or serialization over
-2048 bytes, gives that address too, as it was, fragment and all, when
+64 KiB, gives that address too, as it was, fragment and all, when
 the element came to be the first. An admitted base is given without the
 fragment of its reference. Reading the base walks nothing; finding
 another first one charges the engine for its steps. The base
@@ -702,7 +714,7 @@ authority over storage, cookies and network requests.
 PageHost can grant history at startup on a GET document with a
 canonical address and supply an optional initial fragment without
 the leading #. The raw fragment and the final serialization including the escaped
-fragment must fit 2048 UTF-8 bytes or the initial fragment is
+fragment must fit 64 KiB in UTF-8 or the initial fragment is
 ignored. The opt-in survives with the live session only. No entry
 grants an ability to navigate to a different document or reveals a
 previous visit.
@@ -741,7 +753,7 @@ resolves a reference against the judged base at the time of the call.
 Without a base element it takes the current document URL. Reject
 credentials, other schemes and invalid references with TypeError. Both
 the input and the canonical HTTP(S) address including its escaped
-fragment must fit 2048 UTF-8 bytes. `reload` takes the current document
+fragment must fit 64 KiB in UTF-8. `reload` takes the current document
 URL including its fragment, ignoring any base or argument.
 
 A non-reload destination with a fragment and the same fetch URL
@@ -770,7 +782,7 @@ URL.parse and URL.canParse use td-url's browser rules with an explicit
 HTTP(S) scheme and two slashes for absolute addresses. The host is
 ASCII, with the final dot removed. Credentials, other schemes and
 empty ports are refused. Each input and the complete serialization,
-including any fragment, fit td-url's 2048-byte limit. URL.parse
+including any fragment, fit the browser's 64 KiB limit. URL.parse
 returns null on refusal, URL.canParse returns false and construction
 or href assignment throws TypeError. Invalid component writes and
 credential setters leave the URL alone.
@@ -856,7 +868,7 @@ Request inputs support a URL string or a Request, the seven script methods,
 credentials capped at same-origin, cors or same-origin mode, follow
 or error redirects, headers and AbortSignal. Unsupported methods
 and integrity options reject. The reference is bounded to
-2048 bytes and the upload to 1 MiB. A full queue or a refused request
+64 KiB and the upload to 1 MiB. A full queue or a refused request
 allocation rejects too.
 Only uppercase PATCH is supported for that method.
 
@@ -947,7 +959,7 @@ The same grant exposes asynchronous XMLHttpRequest. open admits
 the same methods. Following [the XHR standard](https://xhr.spec.whatwg.org/#the-open()-method),
 it rejects malformed method tokens with SyntaxError and forbidden
 methods with SecurityError. Synchronous requests raise InvalidAccessError
-and URLs over 2048 code units raise SyntaxError. Other unsupported
+and URLs over 65,536 code units raise SyntaxError. Other unsupported
 methods raise TypeError. send queues a ticket and ignores GET/HEAD bodies.
 Other methods take the same body types as Fetch. Queue and body
 refusals dispatch error on a later task. A new open cancels
@@ -964,7 +976,7 @@ the request list between open and send. getResponseHeader and
 getAllResponseHeaders read the filtered response list from
 HEADERS_RECEIVED. A new open clears both lists.
 
-The host supplies the final URL (at most 2048 bytes), HTTP status,
+The host supplies the final URL (at most 64 KiB), HTTP status,
 redirect flag, filtered header lines and body bytes after transport
 decoding. No raw headers cross the boundary. A reply and the request's retained
 upload together have at most 4 MiB. The host enforces the wire

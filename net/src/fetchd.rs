@@ -212,7 +212,7 @@ pub fn run(args: &[String]) {
         // A streamed request's exchange with its origin, run by the service
         // and never by hand: the request on stdin, the reply on stdout.
         Some("origin") => match parse_origin_args(args.get(2..).unwrap_or(&[])) {
-            Ok(given) => origin(given.policy, given.parent, given.idle, given.memory),
+            Ok(given) => origin(given),
             Err(e) => {
                 eprintln!("td-fetchd origin: {e}");
                 2
@@ -334,6 +334,7 @@ fn parse_run_args(args: &[String]) -> Result<RunArgs, String> {
 
 #[derive(Debug)]
 struct OriginArgs {
+    browser: bool,
     policy: Policy,
     parent: u32,
     idle: Duration,
@@ -341,12 +342,12 @@ struct OriginArgs {
 }
 
 /// `origin --exit-with-parent PID --idle-ms N --memory-bytes N
-/// [--allow-loopback | --allow-private-loopback]`, as the service starts it; every part but the flag
-/// is required.
+/// [--allow-loopback | --allow-private-loopback] [--browser]`, as the service starts it.
 fn parse_origin_args(args: &[String]) -> Result<OriginArgs, String> {
     let mut parent = None;
     let mut idle = None;
     let mut memory = None;
+    let mut browser = false;
     let mut policy = Policy {
         allow_loopback: false,
         allow_private_loopback: false,
@@ -358,11 +359,13 @@ fn parse_origin_args(args: &[String]) -> Result<OriginArgs, String> {
             "--allow-private-loopback" => policy.allow_private_loopback = true,
             "--exit-with-parent" => parent = Some(pid_arg(arg, it.next())?),
             "--idle-ms" => idle = Some(millis_arg(arg, it.next())?),
+            "--browser" => browser = true,
             "--memory-bytes" => memory = Some(number_arg(arg, it.next())?),
             other => return Err(format!("unknown argument {other:?}")),
         }
     }
     Ok(OriginArgs {
+        browser,
         policy,
         parent: parent.ok_or_else(|| "--exit-with-parent is required".to_string())?,
         idle: idle.ok_or_else(|| "--idle-ms is required".to_string())?,
@@ -431,6 +434,8 @@ const LIMITS: Limits = Limits {
 
 #[derive(Debug)]
 struct Request {
+    /// Browser service, single hop, public roots, no Unix endpoint.
+    browser: bool,
     unix_socket: Option<td_fs::SocketPath>,
     tls_ca: Option<Vec<u8>>,
     method: Method,
@@ -749,7 +754,7 @@ fn handle(
             return;
         }
     }
-    let outcome = match lead.and_then(|line| http_request(line, &mut reader)) {
+    let outcome = match lead.and_then(|line| http_request(line, &mut reader, limits.websockets)) {
         Ok(request) if request.stream => {
             let mut writer = Bounded::new(writer, limits.client);
             match serve_stream(request, reader, policy, limits, origins, slot, &mut writer) {
@@ -782,6 +787,11 @@ fn handle(
 }
 
 fn read_line(reader: &mut impl BufRead) -> Result<Option<String>, Fault> {
+    address_line(reader, None)
+}
+
+/// Only extend a line after its exact framing prefix has arrived.
+fn address_line(reader: &mut impl BufRead, prefix: Option<&[u8]>) -> Result<Option<String>, Fault> {
     let mut raw = Vec::with_capacity(128);
     let read = reader
         .by_ref()
@@ -791,9 +801,23 @@ fn read_line(reader: &mut impl BufRead) -> Result<Option<String>, Fault> {
     if read == 0 {
         return Ok(None);
     }
+    let mut bound = MAX_LINE;
+    if read == MAX_LINE && raw.last() != Some(&b'\n') {
+        if let Some(prefix) = prefix.filter(|p| raw.starts_with(p)) {
+            bound = td_url::BROWSER.max_bytes().saturating_add(prefix.len() + 1);
+            let remaining = bound.saturating_sub(read);
+            td_alloc::reserve_vec_exact(&td_alloc::Alloc::UNLIMITED, &mut raw, remaining)
+                .map_err(|_| Fault::Refused("no room for address".into()))?;
+            reader
+                .by_ref()
+                .take(remaining as u64)
+                .read_until(b'\n', &mut raw)
+                .map_err(|_| Fault::Malformed("cannot read address".into()))?;
+        }
+    }
     if raw.last() != Some(&b'\n') {
         return Err(Fault::Malformed(format!(
-            "a line past {MAX_LINE} bytes, or unterminated"
+            "a line past {bound} bytes, or unterminated"
         )));
     }
     raw.pop();
@@ -805,11 +829,16 @@ fn read_line(reader: &mut impl BufRead) -> Result<Option<String>, Fault> {
         .map_err(|_| Fault::Malformed("a head line that is not UTF-8".into()))
 }
 
+#[cfg(test)]
 fn read_request(reader: &mut impl BufRead) -> Result<Request, Fault> {
-    http_request(read_line(reader)?, reader)
+    http_request(read_line(reader)?, reader, false)
 }
 
-fn http_request(first: Option<String>, reader: &mut impl BufRead) -> Result<Request, Fault> {
+fn http_request(
+    first: Option<String>,
+    reader: &mut impl BufRead,
+    browser: bool,
+) -> Result<Request, Fault> {
     match first {
         Some(line) if line == PROTOCOL => {}
         None => return Err(Fault::Closed),
@@ -829,7 +858,7 @@ fn http_request(first: Option<String>, reader: &mut impl BufRead) -> Result<Requ
     let mut body_len = 0u64;
     let mut seen = std::collections::BTreeSet::new();
     loop {
-        let line = read_line(reader)?
+        let mut line = address_line(reader, (browser && url.is_none()).then_some(b"url "))?
             .ok_or_else(|| Fault::Malformed("head ended without a blank line".into()))?;
         if line.is_empty() {
             break;
@@ -849,7 +878,8 @@ fn http_request(first: Option<String>, reader: &mut impl BufRead) -> Result<Requ
                 if value.is_empty() {
                     return Err(Fault::Malformed("url is empty".into()));
                 }
-                url = Some(value.to_string());
+                line.replace_range(.."url ".len(), "");
+                url = Some(line);
             }
             "header" => {
                 if headers.len() >= MAX_HEADERS {
@@ -927,6 +957,14 @@ fn http_request(first: Option<String>, reader: &mut impl BufRead) -> Result<Requ
     }
     let method = method.ok_or_else(|| Fault::Malformed("no method".into()))?;
     let url = url.ok_or_else(|| Fault::Malformed("no url".into()))?;
+    let browser = browser
+        && redirects == Some(0)
+        && unix_socket.is_none()
+        && tls_ca_len.is_none()
+        && method != Method::Transcribe;
+    if !browser && url.len() > MAX_LINE - "url \n".len() {
+        return Err(Fault::Malformed("URL past the ordinary line bound".into()));
+    }
     if bulk && !bulk_scope(method, stream, redirects, deadline.is_some()) {
         return Err(Fault::Malformed(
             "bulk requires a streamed GET or POST with redirects 0 and no deadline".into(),
@@ -957,7 +995,7 @@ fn http_request(first: Option<String>, reader: &mut impl BufRead) -> Result<Requ
         method,
         Method::Head | Method::Put | Method::Patch | Method::Delete | Method::Options
     ) && (!public
-        || !td_url::Url::parse_within(&url, MAX_LINE)
+        || !target_url(&url, browser)
             .map_err(|why| origin_fault(&url, transport::Error::Url(why)))?
             .https
         || redirects != Some(0)
@@ -977,7 +1015,7 @@ fn http_request(first: Option<String>, reader: &mut impl BufRead) -> Result<Requ
     }
     if stream
         && deadline.is_some()
-        && !(method == Method::Get && public && redirects == Some(0) && https(&url))
+        && !(method == Method::Get && public && redirects == Some(0) && https(&url, browser))
     {
         return Err(Fault::Malformed(
             "a stream has the service's deadlines, not its own".into(),
@@ -1009,6 +1047,7 @@ fn http_request(first: Option<String>, reader: &mut impl BufRead) -> Result<Requ
         .read_exact(&mut body)
         .map_err(|e| Fault::Malformed(format!("body short: {e}")))?;
     Ok(Request {
+        browser,
         unix_socket,
         tls_ca,
         method,
@@ -1285,9 +1324,28 @@ fn custom_tls(pem: &[u8]) -> Result<Arc<rustls::ClientConfig>, Fault> {
     transport::with_roots(roots).map_err(tls_fault)
 }
 
-/// Whether `url` is an `https` URL as td-url reads it.
-fn https(url: &str) -> bool {
-    td_url::Url::parse_within(url, MAX_LINE).is_ok_and(|url| url.https)
+/// Preserve absolute DNS names for the resolver, and account for
+/// normalization (including an implicit slash) before connecting.
+fn target_url(text: &str, browser: bool) -> Result<td_url::Url, String> {
+    let max = if browser {
+        td_url::BROWSER.max_bytes()
+    } else {
+        MAX_LINE
+    };
+    let url = td_url::Url::parse_within(text, max)?;
+    let len = url
+        .origin()
+        .len()
+        .saturating_add(url.path_and_query().len())
+        .saturating_add(text.find('#').map_or(0, |i| text.len() - i));
+    if browser && len > max {
+        return Err("normalized URL over browser bound".into());
+    }
+    Ok(url)
+}
+
+fn https(url: &str, browser: bool) -> bool {
+    target_url(url, browser).is_ok_and(|url| url.https)
 }
 
 /// The origin's status and the headers relayed from it.
@@ -1380,6 +1438,9 @@ fn build_agent(
         .with_max_url(MAX_LINE)
         .with_user_agent(Some(USER_AGENT.to_string()))
         .with_resolver(resolver);
+    if request.browser {
+        client = client.with_browser();
+    }
     if let Some(path) = request.unix_socket {
         client = client.with_unix(path);
     }
@@ -1411,8 +1472,14 @@ fn h2_share(request: &Request, policy: Policy) -> Vec<u8> {
 }
 
 /// A failed exchange as the reply's fault: the address policy's refusal
-/// as itself, anything else the network's, naming the URL.
+/// as itself, anything else the network's. A long browser URL would
+/// echo a signed query and crowd the actual failure off the line.
 fn origin_fault(url: &str, error: transport::Error) -> Fault {
+    let url = if url.len() > MAX_LINE - "url \n".len() {
+        "browser request"
+    } else {
+        url
+    };
     match error {
         transport::Error::Refused(reason) => Fault::Refused(reason),
         other => Fault::Transport(format!("{url}: {other}")),
@@ -1426,6 +1493,7 @@ fn send_origin(
     from: &mut dyn Read,
 ) -> Result<(OriginHead, Response), Fault> {
     let Request {
+        browser,
         unix_socket: _,
         tls_ca: _,
         method,
@@ -1440,8 +1508,8 @@ fn send_origin(
         body: request_body,
         rest,
     } = request;
-    let target = td_url::Url::parse_within(&url, MAX_LINE)
-        .map_err(|why| origin_fault(&url, transport::Error::Url(why)))?;
+    let target =
+        target_url(&url, browser).map_err(|why| origin_fault(&url, transport::Error::Url(why)))?;
     let fields = fields(&headers, stream);
     let mut from = from.take(rest);
     let response = owner.client.send_following(
@@ -1499,22 +1567,28 @@ fn send_origin(
             };
             return Err(Fault::Refused(reason.into()));
         }
-        for value in response
+        for (index, value) in response
             .header_values(name)
             .filter_map(|value| std::str::from_utf8(value).ok())
+            .enumerate()
         {
             if relayed.len() >= MAX_HEADERS {
                 return Err(Fault::Refused(format!(
                     "response over {MAX_HEADERS} headers"
                 )));
             }
-            // The reply keeps the request's line bound: `header name: value\n`.
-            if "header ".len() + name.len() + ": ".len() + value.len() + 1 > MAX_LINE {
+            let address = browser && name == "location" && index == 0;
+            if address && value.len() > td_url::BROWSER.max_bytes() {
+                return Err(Fault::Refused("redirect address over browser bound".into()));
+            }
+            if !address && "header ".len() + name.len() + ": ".len() + value.len() + 1 > MAX_LINE {
                 return Err(Fault::Refused(format!(
                     "response header over {MAX_LINE} bytes"
                 )));
             }
-            relayed.push((name.to_string(), value.to_string()));
+            let value = td_alloc::string_in(&td_alloc::Alloc::UNLIMITED, value)
+                .map_err(|_| Fault::Refused("no room for response header".into()))?;
+            relayed.push((name.to_string(), value));
         }
     }
     drop(named);
@@ -1634,6 +1708,25 @@ impl OriginProcess {
     }
 }
 
+fn stream_limits(request: &Request, limits: Limits) -> (Limits, bool) {
+    let limits = Limits {
+        total: if request.bulk {
+            BULK_TOTAL
+        } else {
+            request.budget(limits.total)
+        },
+        // The last byte of an upload is followed by the origin's work on
+        // it, as a counted POST's is.
+        idle: if request.bulk && request.method == Method::Post {
+            limits.idle.max(limits.origin)
+        } else {
+            limits.idle
+        },
+        ..limits
+    };
+    (limits, request.browser)
+}
+
 /// A streamed request. A blocking read is not interrupted from outside, and
 /// an origin can keep one exchange going as long as it likes, a byte within
 /// each idle bound at a time; so the exchange
@@ -1661,25 +1754,11 @@ fn serve_stream(
         );
     };
     drop(slot);
-    let limits = Limits {
-        total: if request.bulk {
-            BULK_TOTAL
-        } else {
-            request.budget(limits.total)
-        },
-        // The last byte of an upload is followed by the origin's work on
-        // it, as a counted POST's is.
-        idle: if request.bulk && request.method == Method::Post {
-            limits.idle.max(limits.origin)
-        } else {
-            limits.idle
-        },
-        ..limits
-    };
+    let (limits, browser) = stream_limits(&request, limits);
     let ends = Instant::now()
         .checked_add(limits.total)
         .unwrap_or_else(Instant::now);
-    let mut process = match spawn_origin(policy, limits) {
+    let mut process = match spawn_origin(policy, limits, browser) {
         Ok(child) => OriginProcess(child),
         Err(e) => {
             return write_fault(
@@ -1723,7 +1802,7 @@ fn serve_stream(
             sent.store(false, Ordering::Release);
         }
     };
-    let listen = move || hear_origin(&mut BufReader::new(output), &head_tx, &body_tx);
+    let listen = move || hear_origin(&mut BufReader::new(output), &head_tx, &body_tx, browser);
     let threads = std::thread::Builder::new;
     let spawned = if passing {
         threads().spawn(hand).and_then(|_| threads().spawn(listen))
@@ -1761,7 +1840,7 @@ fn serve_stream(
 }
 
 /// `td-fetchd origin` from this very binary, its parent this process.
-fn spawn_origin(policy: Policy, limits: Limits) -> io::Result<Child> {
+fn spawn_origin(policy: Policy, limits: Limits, browser: bool) -> io::Result<Child> {
     let mut command = Command::new(crate::launch::SELF);
     command
         .arg0("td-fetchd")
@@ -1772,6 +1851,9 @@ fn spawn_origin(policy: Policy, limits: Limits) -> io::Result<Child> {
         .arg(limits.idle.as_millis().to_string())
         .arg("--memory-bytes")
         .arg(limits.memory.to_string());
+    if browser {
+        command.arg("--browser");
+    }
     if policy.allow_loopback {
         command.arg("--allow-loopback");
     }
@@ -1793,6 +1875,7 @@ fn hand_over(
     // Whole, so that a field added to a request is handed over or said
     // not to be.
     let Request {
+        browser: _,
         unix_socket: _,
         tls_ca: _,
         method,
@@ -1873,8 +1956,9 @@ fn hear_origin(
     output: &mut impl BufRead,
     head: &std::sync::mpsc::SyncSender<StreamHead>,
     body: &std::sync::mpsc::SyncSender<StreamBody>,
+    browser: bool,
 ) {
-    match read_origin_head(output) {
+    match read_origin_head(output, browser) {
         Ok(text) => {
             if head.send(Ok(text)).is_err() {
                 return;
@@ -1916,7 +2000,7 @@ fn blank(output: &mut impl BufRead) -> Result<(), Unheard> {
     }
 }
 
-fn read_origin_head(output: &mut impl BufRead) -> Result<String, Unheard> {
+fn read_origin_head(output: &mut impl BufRead, browser: bool) -> Result<String, Unheard> {
     if origin_line(output)? != PROTOCOL {
         return Err(broken());
     }
@@ -1930,16 +2014,23 @@ fn read_origin_head(output: &mut impl BufRead) -> Result<String, Unheard> {
         return Err(broken());
     }
     let mut text = format!("{PROTOCOL}\n{status}\n");
-    for _ in 0..=MAX_HEADERS {
-        let line = origin_line(output)?;
+    let mut location = false;
+    for count in 0..=MAX_HEADERS {
+        let extend = browser && !location && count < MAX_HEADERS;
+        let line = address_line(output, extend.then_some(b"header location: "))
+            .map_err(|_| broken())?
+            .ok_or(None)?;
         if line == "stream" {
             blank(output)?;
             text.push_str("stream\n\n");
             return Ok(text);
         }
-        if !line.starts_with("header ") {
+        let Some(field) = line.strip_prefix("header ") else {
             return Err(broken());
-        }
+        };
+        location |= field
+            .split_once(':')
+            .is_some_and(|(name, _)| name.eq_ignore_ascii_case("location"));
         text.push_str(&line);
         text.push('\n');
     }
@@ -2204,7 +2295,15 @@ fn relay(
 /// it too: its pipes close, and a read the origin keeps going, which
 /// nothing else would end, ends at the next look at the parent, td-net
 /// forbidding `unsafe` and so a parent-death signal.
-fn origin(policy: Policy, parent: u32, idle: Duration, memory: u64) -> i32 {
+fn origin(
+    OriginArgs {
+        policy,
+        parent,
+        idle,
+        memory,
+        browser,
+    }: OriginArgs,
+) -> i32 {
     if std::os::unix::process::parent_id() != parent {
         return 1;
     }
@@ -2226,11 +2325,12 @@ fn origin(policy: Policy, parent: u32, idle: Duration, memory: u64) -> i32 {
     }
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
-    let written = match read_request(&mut input) {
-        Ok(request) => stream_from_origin(request, policy, idle, &mut input, &mut output),
-        Err(Fault::Closed) => return 1,
-        Err(fault) => write_fault(&mut output, &fault),
-    };
+    let written =
+        match read_line(&mut input).and_then(|first| http_request(first, &mut input, browser)) {
+            Ok(request) => stream_from_origin(request, policy, idle, &mut input, &mut output),
+            Err(Fault::Closed) => return 1,
+            Err(fault) => write_fault(&mut output, &fault),
+        };
     i32::from(written.is_err())
 }
 
@@ -2817,6 +2917,292 @@ mod tests {
 
     fn parse(bytes: &[u8]) -> Result<Request, String> {
         read_request(&mut BufReader::new(bytes)).map_err(|f| f.line())
+    }
+
+    fn browser_request(bytes: &[u8]) -> Result<Request, Fault> {
+        let mut reader = BufReader::new(bytes);
+        http_request(read_line(&mut reader)?, &mut reader, true)
+    }
+
+    #[test]
+    fn browser_address_worker_and_relay_take_only_the_request_scope() {
+        let limits = Limits {
+            websockets: true,
+            ..LIMITS
+        };
+        let long = "x".repeat(MAX_LINE);
+        let head = format!("{PROTOCOL}\nstatus 302\nheader location: {long}\nstream\n\n");
+        for (redirects, allowed) in [
+            ("", false),
+            ("redirects 1\n", false),
+            ("redirects 0\n", true),
+        ] {
+            let wire = request_bytes(
+                &format!("method GET\nurl https://h/\nstream\n{redirects}"),
+                b"",
+            );
+            let request = browser_request(&wire).unwrap();
+            let (_, browser) = stream_limits(&request, limits);
+            assert_eq!(browser, allowed, "{redirects:?}");
+            assert_eq!(
+                read_origin_head(&mut head.as_bytes(), browser).is_ok(),
+                allowed
+            );
+            let ordinary = parse(&wire).unwrap();
+            assert!(!stream_limits(&ordinary, LIMITS).1);
+        }
+    }
+
+    #[test]
+    fn browser_address_only_first_location_gets_a_long_line_from_the_worker() {
+        let long = "x".repeat(td_url::BROWSER.max_bytes());
+        for (first, second, allowed) in [
+            ("short", long.as_str(), false),
+            (long.as_str(), long.as_str(), false),
+            (long.as_str(), "short", true),
+        ] {
+            let head = format!("{PROTOCOL}\nstatus 302\nheader location: {first}\nheader location: {second}\nstream\n\n");
+            let mut input = head.as_bytes();
+            assert_eq!(read_origin_head(&mut input, true).is_ok(), allowed);
+            if !allowed {
+                assert!(input.len() > long.len() - MAX_LINE);
+            }
+        }
+    }
+
+    fn browser_head(reply: String) -> Result<transport::Response, transport::Error> {
+        let (port, server) = origin(1, vec![("/", reply)]).unwrap();
+        let client =
+            transport::Client::new(transport::public_tls().unwrap(), Duration::from_secs(5))
+                .with_browser();
+        let response = client.get(
+            &format!("http://127.0.0.1:{port}/"),
+            Some(Instant::now() + Duration::from_secs(5)),
+        );
+        assert_eq!(server.join().unwrap().len(), 1);
+        response
+    }
+
+    #[test]
+    fn browser_address_only_the_first_location_can_extend_a_final_head() {
+        let long = "x".repeat(63 << 10);
+        let full = "y".repeat(td_url::BROWSER.max_bytes());
+        for (why, head, ok) in [
+            (
+                "multiple",
+                format!("Location: {long}\r\nlocation: {long}"),
+                false,
+            ),
+            ("over", format!("Location: {full}x"), false),
+            (
+                "second",
+                format!("Location: /ok\r\nLocation: {long}"),
+                false,
+            ),
+            ("aggregate", format!("Location: /ok\r\nx: {full}"), false),
+            (
+                "ordinary extra",
+                format!("Location: {full}\r\nLocation: /ok"),
+                true,
+            ),
+        ] {
+            let reply = format!("HTTP/1.1 302 Found\r\n{head}\r\nContent-Length: 0\r\n\r\n");
+            let response = browser_head(reply);
+            assert_eq!(response.is_ok(), ok, "{why}");
+            if let Ok(response) = response {
+                assert!(response.location().is_none(), "both headers survive");
+            }
+        }
+    }
+
+    #[test]
+    fn browser_address_no_extra_room_for_interim_heads() {
+        let long = "x".repeat(td_url::BROWSER.max_bytes());
+        let reply = format!("HTTP/1.1 103 Early Hints\r\nLocation: {long}\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        assert!(browser_head(reply).is_err());
+    }
+
+    fn repeated_h2_location(len: usize) -> transport::h2::tests::Server {
+        use crate::transport::h2::tests::{Server, Spoken, ONLY_H2};
+        Server::start(ONLY_H2, 1, move |_, spoken| {
+            let Spoken::H2(mut peer) = spoken else {
+                panic!("expected h2");
+            };
+            let request = peer.request().unwrap();
+            let second = "x".repeat(len);
+            peer.head(
+                request.stream,
+                302,
+                &[("location", b"/short"), ("location", second.as_bytes())],
+                true,
+            );
+            peer.echo();
+        })
+    }
+
+    #[test]
+    fn browser_address_second_location_keeps_the_ordinary_field_bound() {
+        for extra in [0, 1] {
+            let server = repeated_h2_location(td_h2::client::MAX_FIELD - "location".len() + extra);
+            let client =
+                transport::Client::new(transport::h2::tests::roots(), Duration::from_secs(5))
+                    .with_h2(Arc::default(), b"a")
+                    .with_browser();
+            let result = client.get(
+                &server.url("/"),
+                Some(Instant::now() + Duration::from_secs(5)),
+            );
+            assert_eq!(result.is_ok(), extra == 0);
+            if let Ok(response) = result {
+                assert!(response.location().is_none());
+            }
+            drop(client);
+            server.join();
+        }
+    }
+
+    #[test]
+    fn browser_address_origin_relay_checks_the_second_line_even_within_http_limits() {
+        let max = MAX_LINE - "header location: \n".len();
+        for extra in [0, 1] {
+            // The field fits HTTP/2 but the fetch protocol also counts line framing.
+            let server = repeated_h2_location(max + extra);
+            TEST_ROOTS.with(|roots| *roots.borrow_mut() = Some(transport::h2::tests::roots()));
+            let wire = request_bytes(
+                &format!(
+                    "method GET\nurl https://localhost:{}/\nredirects 0\n",
+                    server.port
+                ),
+                b"",
+            );
+            let reply = perform(
+                browser_request(&wire).unwrap(),
+                LENIENT,
+                Duration::from_secs(5),
+            );
+            server.join();
+            assert_eq!(reply.is_ok(), extra == 0);
+            if let Ok(reply) = reply {
+                assert_eq!(
+                    reply
+                        .headers
+                        .iter()
+                        .filter(|(name, _)| name == "location")
+                        .count(),
+                    2
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn browser_address_at_the_bound_keeps_scope_and_other_line_limits() {
+        let url = format!(
+            "https://h/{}",
+            "x".repeat(td_url::BROWSER.max_bytes() - "https://h/".len())
+        );
+        let needs_slash = url.replacen("h/", "h?", 1);
+        assert!(target_url(&needs_slash, true).is_err());
+        assert_eq!(
+            target_url("https://h./", true).unwrap().destination.host,
+            "h."
+        );
+        let wire = |tail: &str| request_bytes(&format!("method GET\nurl {url}{tail}\n"), b"");
+        let bytes = wire("\nredirects 0");
+        assert!(parse(&bytes).is_err());
+        let request = browser_request(&bytes).unwrap();
+        assert_eq!(request.url, url);
+        assert!(fetch_pool::can_reuse(&request));
+
+        for tail in [
+            "x\nredirects 0",
+            "\nredirects 1",
+            "",
+            "\nredirects 0\ntls-ca 1",
+            "\nredirects 0\nunix-socket /tmp/x",
+            "\nredirects 0\nurl https://h/",
+        ] {
+            assert!(browser_request(&wire(tail)).is_err(), "{tail}");
+        }
+        let bad = request_bytes(
+            &format!("method GET\nurl https://h/\nheader x: {url}\nredirects 0\n"),
+            b"",
+        );
+        assert!(browser_request(&bad).is_err());
+        let script = request_bytes(
+            &format!("method HEAD\nurl {url}\npublic\ndeadline 1000\nredirects 0\n"),
+            b"",
+        );
+        assert!(browser_request(&script).is_ok());
+        let stream = wire("\nredirects 0\nstream\npublic\ndeadline 1000");
+        let mut handed = Vec::new();
+        assert!(hand_over(
+            &mut handed,
+            browser_request(&stream).unwrap(),
+            |_| Ok(0)
+        ));
+        assert_eq!(browser_request(&handed).unwrap().url, url);
+    }
+
+    #[test]
+    fn browser_address_refusals_do_not_repeat_long_queries() {
+        let bytes = td_url::BROWSER.max_bytes();
+        let query = format!(
+            "https://h/?secret={}",
+            "x".repeat(bytes - "https://h/?secret=".len())
+        );
+        let error = origin_fault(&query, transport::Error::Timeout("reading the reply")).line();
+        assert!(!error.contains("secret"));
+        assert!(error.contains("reading the reply"));
+
+        let location = format!("/secret={}", "x".repeat(bytes + 1 - "/secret=".len()));
+        let response =
+            format!("HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\n\r\n");
+        let Some((port, server)) = origin(1, vec![("/", response)]) else {
+            return;
+        };
+        let wire = request_bytes(
+            &format!("method GET\nurl http://127.0.0.1:{port}/\nredirects 0\n"),
+            b"",
+        );
+        let error = perform(browser_request(&wire).unwrap(), LENIENT, TEST_BUDGET)
+            .err()
+            .unwrap()
+            .line();
+        assert!(!error.contains("secret"));
+        assert!(error.contains("redirect address"), "{error}");
+        assert_eq!(server.join().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn browser_address_in_counted_and_streamed_redirects() {
+        let location = format!("/{}", "x".repeat(td_url::BROWSER.max_bytes() - 1));
+        let response = format!("HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nSet-Cookie: seen=yes\r\n\r\n");
+        let Some((port, server)) = origin(1, vec![("/", response)]) else {
+            return;
+        };
+        let wire = request_bytes(
+            &format!("method GET\nurl http://127.0.0.1:{port}/\nredirects 0\n"),
+            b"",
+        );
+        let reply = perform(browser_request(&wire).unwrap(), LENIENT, TEST_BUDGET).unwrap();
+        assert_eq!(server.join().unwrap().len(), 1);
+        assert_eq!(reply.status, 302);
+        assert!(reply
+            .headers
+            .contains(&("location".into(), location.clone())));
+        assert!(reply
+            .headers
+            .contains(&("set-cookie".into(), "seen=yes".into())));
+        let head = format!("{PROTOCOL}\nstatus 302\nheader location: {location}\nstream\n\n");
+        assert_eq!(read_origin_head(&mut head.as_bytes(), true).unwrap(), head);
+        assert!(read_origin_head(&mut head.as_bytes(), false).is_err());
+        for bad in [
+            head.replace("location", "x"),
+            head.replace("location: ", "location: x"),
+        ] {
+            assert!(read_origin_head(&mut bad.as_bytes(), true).is_err());
+        }
     }
 
     #[test]
@@ -4535,7 +4921,7 @@ mod tests {
         let heard = |wire: &[u8]| {
             let (head_tx, head_rx) = std::sync::mpsc::sync_channel(1);
             let (body_tx, body_rx) = std::sync::mpsc::sync_channel(64);
-            hear_origin(&mut BufReader::new(wire), &head_tx, &body_tx);
+            hear_origin(&mut BufReader::new(wire), &head_tx, &body_tx, false);
             drop((head_tx, body_tx));
             let head = head_rx.recv().ok();
             let body: Vec<StreamBody> = body_rx.iter().collect();
@@ -4649,6 +5035,73 @@ mod tests {
             b"",
         )
         .unwrap()
+    }
+
+    #[test]
+    fn browser_address_room_does_not_extend_other_response_headers() {
+        use crate::transport::h2::tests::{Server, Spoken, ONLY_H2};
+        let server = Server::start(ONLY_H2, 1, |_, spoken| {
+            let Spoken::H2(mut peer) = spoken else {
+                panic!("expected h2");
+            };
+            let asked = peer.request().unwrap();
+            let value = "x".repeat(7000);
+            let headers = [("x-ordinary", value.as_bytes()); 10];
+            peer.head(asked.stream, 200, &headers, true);
+            peer.echo();
+        });
+        TEST_ROOTS.with(|roots| *roots.borrow_mut() = Some(transport::h2::tests::roots()));
+        let wire = request_bytes(
+            &format!(
+                "method GET\nurl https://localhost:{}/\nredirects 0\n",
+                server.port
+            ),
+            b"",
+        );
+        assert!(perform(
+            browser_request(&wire).unwrap(),
+            LENIENT,
+            Duration::from_secs(5)
+        )
+        .is_err());
+        server.join();
+    }
+
+    #[test]
+    fn browser_address_keeps_https_on_h2_for_a_full_size_location() {
+        use crate::transport::h2::tests::{Server, Spoken, ONLY_H2};
+        let limit = td_url::BROWSER.max_bytes();
+        let target = format!("/{}", "X".repeat(limit - 1));
+        let response = target.clone();
+        let (sent, heard) = std::sync::mpsc::channel();
+        let server = Server::start(ONLY_H2, 1, move |_, spoken| {
+            let Spoken::H2(mut peer) = spoken else {
+                panic!("expected h2");
+            };
+            let request = peer.request().unwrap();
+            sent.send(request.field(":path").unwrap().len()).unwrap();
+            peer.head(
+                request.stream,
+                302,
+                &[("location", response.as_bytes())],
+                true,
+            );
+            peer.echo();
+        });
+        TEST_ROOTS.with(|roots| *roots.borrow_mut() = Some(transport::h2::tests::roots()));
+        let host = format!("https://localhost:{}", server.port);
+        let path = &target[..limit - host.len()];
+        let wire = request_bytes(&format!("method GET\nurl {host}{path}\nredirects 0\n"), b"");
+        let reply = perform(
+            browser_request(&wire).unwrap(),
+            LENIENT,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(reply.status, 302);
+        assert_eq!(heard.recv().unwrap(), path.len());
+        assert_eq!(reply.headers, [("location".to_string(), target)]);
+        server.join();
     }
 
     /// Counted HTTPS requests go over HTTP/2 when the origin chooses it,

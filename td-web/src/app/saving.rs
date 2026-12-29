@@ -48,7 +48,7 @@ impl Saves {
 
     /// Whether a file from `url` is being saved already.
     pub(super) fn has(&self, url: &Url) -> bool {
-        self.iter().any(|job| job.visible && job.url == *url)
+        self.iter().any(|job| job.visible && *job.url == *url)
     }
 
     /// Whether closing the window would lose more than `LONG` bytes: of one
@@ -236,7 +236,14 @@ pub(super) fn saved(
         Payload::Held(body, disposition) => (
             save::name(admission, disposition.as_deref(), &url),
             body.as_slice(),
-            url,
+            match fetcher
+                .address_budget()
+                .ok()
+                .and_then(|b| crate::address::Held::url(&b, url, None).ok())
+            {
+                Some(held) => held,
+                None => return Some(Cow::Borrowed("not saved: no memory")),
+            },
             None,
             Some(body.len()),
         ),

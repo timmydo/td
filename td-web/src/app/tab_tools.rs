@@ -535,9 +535,9 @@ impl App {
                 self.track_field();
                 if let Some(library) = &picker.library {
                     if let Some(place) = library.rows.get(index) {
-                        match td_url::address(place.url.as_str()) {
-                            Ok(reference) => self.follow(reference, Chooser::Person),
-                            Err(why) => self.message = Some(why.into()),
+                        match crate::address::address(&self.window_budget, place.url.as_str()) {
+                            Ok(reference) => self.follow_address(reference, Chooser::Person),
+                            Err(why) => self.address_refused(why),
                         }
                     }
                 } else {

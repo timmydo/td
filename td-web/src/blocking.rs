@@ -246,9 +246,13 @@ impl<'a> Screen<'a> {
     /// decide (td-adblock/DESIGN.md, "A check"), which lets the request
     /// go.
     pub fn blocks(&self, url: &Url) -> Option<Hit<'static>> {
-        self.blocking?;
+        let blocking = self.blocking?;
         let mut text = [0u8; td_adblock::MAX_URL];
-        self.blocks_text(written(url, &mut text)?)
+        if let Some(short) = written(url, &mut text) {
+            return self.blocks_text(short);
+        }
+        let long = page_text(url, blocking.0.budget()).ok()?;
+        self.blocks_text(&long)
     }
 
     pub fn blocks_text(&self, url: &str) -> Option<Hit<'static>> {
@@ -261,7 +265,13 @@ impl<'a> Screen<'a> {
             Kind::Document => url,
             _ => self.page,
         };
-        let Verdict::Blocked(hit) = filters.check(url, page, self.kind) else {
+        let Verdict::Blocked(hit) = filters.check_within(
+            url,
+            page,
+            self.kind,
+            crate::address::MAX_URL,
+            blocking.0.budget(),
+        ) else {
             return None;
         };
         if let Some(tally) = self.tally {
@@ -394,6 +404,27 @@ pub mod tests {
         let nothing = Screen::subresource(&none, Some(&tally), Kind::Image, page, "x");
         assert!(nothing.blocks(&url("https://ads.example/a.png")).is_none());
         assert!(Screen::NONE.blocks(&url("https://ads.example/")).is_none());
+    }
+
+    #[test]
+    fn long_requests_and_pages_still_apply_rules_and_exceptions() {
+        let budget = budget();
+        let blocking = Blocking::new(
+            given("||ads.example^\n@@||allowed.example^$document\n"),
+            &budget,
+        )
+        .unwrap();
+        let page = format!("https://news.example/{}", "x/".repeat(3000));
+        let allowed = format!("https://allowed.example/{}", "x/".repeat(3000));
+        let target = format!("https://ads.example/{}", "y/".repeat(3000));
+        let request = Url::parse_within(&target, target.len()).unwrap();
+        let idle = budget.used();
+        let check = |page| {
+            Screen::subresource(&blocking, None, Kind::Image, page, "news.example").blocks(&request)
+        };
+        assert!(check(&page).is_some());
+        assert!(check(&allowed).is_none());
+        assert_eq!(budget.used(), idle);
     }
 
     #[test]

@@ -28,7 +28,7 @@ use td_ui::driven::{self, Payload};
 use td_ui::entry_model::{Action, EntryModel, Outcome};
 use td_ui::keys::Section;
 use td_ui::picture::Fitted;
-use td_ui::prose::{Faces, FontData, Metrics};
+use td_ui::prose::{Faces, Metrics};
 use td_ui::raster::{
     fill, Draw, Primitive, Raster, Rect, Scale, Surface, TextFamily, CHROME, PAPER,
 };
@@ -89,7 +89,7 @@ mod session_link;
 mod tab_tools;
 mod zoom;
 
-const MAX_ADDRESS: usize = 4096;
+const MAX_ADDRESS: usize = crate::address::MAX_URL;
 const MAX_QUERY: usize = td_page::search::MAX_QUERY;
 /// The most bytes of an encoding's label the encoding row takes.
 const MAX_LABEL: usize = 64;
@@ -135,6 +135,7 @@ enum Focus {
 /// sends again, asked first (DESIGN.md §11, "Forms").
 #[derive(Debug, PartialEq)]
 struct Entry {
+    retained: address::Retained,
     url: Url,
     fragment: Option<String>,
     top: Option<Anchor>,
@@ -212,10 +213,18 @@ impl Posted {
 }
 
 impl Entry {
+    fn retain_address(&mut self, budget: &Budget) -> Result<(), td_url::AddressError> {
+        if !self.retained.charged() {
+            self.retained = address::Retained::new(budget, &self.url, self.fragment.as_ref())?;
+        }
+        Ok(())
+    }
+
     /// A copy to go to: its URL and fragment in `admission`'s storage,
     /// its form's body shared; none past it.
     fn try_copy(&self, admission: &impl td_alloc::Reservations) -> Option<Self> {
         Some(Self {
+            retained: Default::default(),
             url: copy_url(admission, &self.url)?,
             fragment: match &self.fragment {
                 Some(name) => Some(td_alloc::string_in(admission, name).ok()?),
@@ -242,15 +251,16 @@ impl Entry {
     /// The bytes it holds beside itself: its URL's text and its fragment
     /// (a form's body is charged where it is made).
     fn held_bytes(&self) -> usize {
-        address_bytes(&self.url, self.fragment.as_deref())
+        if self.retained.charged() {
+            0
+        } else {
+            address_bytes(&self.url, self.fragment.as_ref())
+        }
     }
 }
 
-fn address_bytes(url: &Url, fragment: Option<&str>) -> usize {
-    url.origin().len()
-        + url.path_and_query().len()
-        + url.destination.host.len()
-        + fragment.map_or(0, str::len)
+fn address_bytes(url: &Url, fragment: Option<&String>) -> usize {
+    url.retained_bytes() + fragment.map_or(0, String::capacity)
 }
 
 /// The bytes a history list holds: its places and its entries' text.
@@ -388,28 +398,15 @@ const PASSWORD_PROMPT: &str =
 const RESEND_PROMPT: &str =
     "this page is a form's answer: Enter sends the form again, any other key does not";
 
-impl Pending {
-    /// `Ok`, to wait on the person, where `waits`; else `Err`, to be done
-    /// at once.
-    fn wait_if(self, waits: bool) -> Result<Self, Self> {
-        if waits {
-            Ok(self)
-        } else {
-            Err(self)
-        }
-    }
-}
-
 /// What waits on the person's `Enter` under a prompt.
 #[derive(Debug)]
 enum Pending {
     /// A form's GET, carrying a password over plain http.
-    Get(Reference),
+    Get(crate::address::Held<Reference>),
     /// A form's POST, carrying a password over plain http: its URL, the
     /// fragment its action named, its body, and its cookies' context.
     Post(
-        Url,
-        Option<String>,
+        crate::address::Held<Reference>,
         BudgetShared<crate::submit::Body>,
         Context,
     ),
@@ -524,7 +521,7 @@ enum Motion {
     Reader,
 }
 
-type Arrival = (Document, Option<String>);
+pub(crate) type Arrival = (Document, Option<String>, Option<td_alloc::Charge>);
 
 const FETCHING: u8 = 0;
 const WRITING: u8 = 1;
@@ -549,13 +546,14 @@ struct Saving {
     id: u32,
     /// Its number in the list, while it runs: one of `1..=MAX_SAVES`.
     number: usize,
-    url: Url,
+    url: crate::address::Held<Url>,
     answer: Receiver<Option<Cow<'static, str>>>,
     state: Arc<SaveState>,
     thread: JoinHandle<()>,
 }
 
 struct Loading {
+    retained: address::Retained,
     allow_window_requests: bool,
     activity: Option<BudgetShared<document::script::Activity>>,
     url: Url,
@@ -846,6 +844,7 @@ fn refill(entry: &mut EntryModel, value: &str, area: bool) {
 }
 
 struct Current {
+    retained: address::Retained,
     ui: script::Ui,
     inner: scroll::Inner,
     refresh: Option<u64>,
@@ -934,6 +933,7 @@ impl Current {
             None => fragment,
         };
         Self {
+            retained: Default::default(),
             inner: scroll::Inner::default(),
             ui: script::Ui::default(),
             refresh: None,
@@ -1230,6 +1230,7 @@ pub struct App {
     /// The load or script turn still precedes the next user action.
     allow_location: bool,
     address: EntryModel,
+    _address_room: td_alloc::Charge,
     query: EntryModel,
     /// The encoding row's label, as typed.
     encodings: EntryModel,
@@ -1337,12 +1338,13 @@ impl Drop for Worker {
 fn arrive(
     sheets: &mut Sheets,
     renderer: &Renderer,
-    url: Url,
+    target: crate::address::Held<Url>,
     fragment: Option<String>,
     layout_for: impl FnOnce(&Url) -> Want,
     stopped: &Arc<AtomicBool>,
     told: &Told,
 ) -> Option<Arrival> {
+    let (url, worker_room) = target.into_charged();
     // A source the page shown holds, or a reader view written of it, is
     // made into its page with no fetch, in UTF-8, as its label says,
     // under the status its page was answered with.
@@ -1360,14 +1362,14 @@ fn arrive(
             document::Delivery::default(),
             stopped,
         )? {
-            Ok(Made::Document(doc)) => Some((doc, fragment)),
+            Ok(Made::Document(doc)) => Some((doc, fragment, worker_room)),
             // Not reached: markup td-web wrote or holds, which names no
             // sheet to fetch and is no picture to make room for.
             Ok(Made::Styles(styling)) => {
                 renderer.let_go(Dropped::Styling(styling));
                 None
             }
-            Err(retry) => Some((retry.refused(), fragment)),
+            Err(retry) => Some((retry.refused(), fragment, worker_room)),
         };
     }
     let fetcher = sheets.fetcher.as_ref();
@@ -1377,6 +1379,7 @@ fn arrive(
     // notice of a redirect blocked lets the navigation through.
     let screen = Screen::navigation(&sheets.blocking, &sheets.tally, &url.destination.host);
     let mut navigation = fetch::Navigation::new(renderer.budget());
+    navigation.fragment_bytes = fragment.as_ref().map_or(0, |s| s.len() + 1);
     let response = if let Some(job) = sheets.behind.take() {
         if gone() {
             return None;
@@ -1400,7 +1403,7 @@ fn arrive(
             &screen,
             fetcher,
             &sheets.cookies,
-            (url.clone(), sheets.request.share()),
+            (copy_url(renderer.budget(), &url)?, sheets.request.share()),
             &gone,
             post,
             (sheets.cache.take().as_ref(), &mut navigation),
@@ -1453,9 +1456,13 @@ fn arrive(
             let name = octets
                 .then(|| save::name(renderer.budget(), disposition.as_deref(), &loaded.url).ok())
                 .flatten();
+            let (destination, room) = loaded
+                .url
+                .delivered(renderer.budget(), fragment.as_ref())
+                .ok()?;
             let made = renderer.navigated_as(
                 renderer.budget(),
-                loaded.url,
+                destination,
                 loaded.reply.status,
                 (
                     content_type.as_deref(),
@@ -1479,15 +1486,31 @@ fn arrive(
                     if let Some(mut doc) = styling.preview.take() {
                         doc.posted = loaded.posted.as_ref().map(fetch::Resent::share);
                         doc.resume = loaded.resume.as_ref().map(fetch::Resent::share);
-                        let named = fragment
-                            .as_deref()
-                            .and_then(|f| td_alloc::string_in(renderer.budget(), f).ok());
-                        if let Err(mpsc::SendError(Some((doc, _)))) =
-                            told.send.send(Some((doc, named)))
-                        {
+                        let preview = || {
+                            let budget = renderer.budget();
+                            let named = fragment
+                                .as_deref()
+                                .map(|f| td_alloc::string_in(budget, f))
+                                .transpose()
+                                .ok()?;
+                            let bytes = doc.url.as_ref().map_or(0, Url::retained_bytes)
+                                + named.as_ref().map_or(0, String::capacity);
+                            let room = (bytes > td_url::MAX_URL)
+                                .then(|| budget.charge(bytes))
+                                .transpose()
+                                .ok()?;
+                            Some((named, room))
+                        };
+                        if let Some((named, room)) = preview() {
+                            if let Err(mpsc::SendError(Some((doc, _, _room)))) =
+                                told.send.send(Some((doc, named, room)))
+                            {
+                                renderer.let_go(Dropped::Document(doc));
+                                renderer.let_go(Dropped::Styling(styling));
+                                return None;
+                            }
+                        } else {
                             renderer.let_go(Dropped::Document(doc));
-                            renderer.let_go(Dropped::Styling(styling));
-                            return None;
                         }
                     }
                     subresource::gather(
@@ -1518,7 +1541,7 @@ fn arrive(
             // send again.
             doc.posted = loaded.posted.filter(|_| doc.url.is_some());
             doc.resume = loaded.resume;
-            Some((doc, fragment))
+            Some((doc, fragment, room))
         }
         // Stopped or overtaken: nothing is made, as for a page.
         Err(_) if gone() => None,
@@ -1545,20 +1568,20 @@ fn arrive(
             let mut doc = renderer.error(Some(url), message, want);
             doc.source = sheets.source;
             doc.refetch = refetch;
-            Some((doc, fragment))
+            Some((doc, fragment, worker_room))
         }
     }
 }
 
 enum ShownAddress<'a> {
-    Fetched(Url, Option<String>),
+    Fetched(Url, Option<String>, Option<td_alloc::Charge>),
     Written(&'a str),
 }
 
 impl ShownAddress<'_> {
     fn pieces(&self) -> impl Iterator<Item = &str> + Clone {
         let (prefix, escaped) = match self {
-            Self::Fetched(url, fragment) => {
+            Self::Fetched(url, fragment, _room) => {
                 let hash = if fragment.is_some() { "#" } else { "" };
                 (
                     [url.origin(), url.path_and_query(), hash],
@@ -1578,11 +1601,7 @@ impl fmt::Display for ShownAddress<'_> {
 }
 
 pub(crate) fn copy_url(admission: &impl td_alloc::Reservations, url: &Url) -> Option<Url> {
-    url.copy_with(|len| {
-        let mut buffer = String::new();
-        td_alloc::reserve_string_in(admission, &mut buffer, len).ok()?;
-        Some(buffer)
-    })
+    url.copy_with(|len| td_alloc::string_with_capacity_in(admission, len).ok())
 }
 
 fn status_message(
@@ -1603,10 +1622,11 @@ use saving::{saved, Saves, SAVES_FULL};
 pub(crate) use saving::{MAX_SAVES, SAVE_STACK};
 
 impl App {
+    #[cfg(test)]
     pub fn new(
         fetcher: fetch::Shared,
         surface: Surface,
-        fonts: Option<FontData>,
+        fonts: Option<td_ui::prose::FontData>,
     ) -> Result<Self, String> {
         Self::with_renderer(fetcher, surface, Renderer::start(fonts)?)
     }
@@ -1658,6 +1678,12 @@ impl App {
         let tabs = Tabs::new(renderer.budget()).map_err(|_| {
             td_alloc::string_in(renderer.budget(), "no memory for the tabs").unwrap_or_default()
         })?;
+        let address_room = renderer
+            .budget()
+            .charge(MAX_ADDRESS)
+            .map_err(|_| String::new())?;
+        let address =
+            EntryModel::new_in(MAX_ADDRESS, renderer.budget()).map_err(|_| String::new())?;
         Ok(Self {
             fetcher,
             cookies,
@@ -1713,7 +1739,8 @@ impl App {
             surface,
             focus: Focus::Address,
             allow_location: false,
-            address: entry(MAX_ADDRESS)?,
+            address,
+            _address_room: address_room,
             query: entry(MAX_QUERY)?,
             encodings: entry(MAX_LABEL)?,
             current: Current::new(Document::blank(), None),
@@ -1917,10 +1944,15 @@ impl App {
             self.open_session(named);
             return;
         }
-        match td_url::address(typed) {
-            Ok(reference) => self.follow(reference, by),
-            Err(why) => self.message = Some(why.into()),
+        match crate::address::address(&self.window_budget, typed) {
+            Ok(reference) => self.follow_address(reference, by),
+            Err(why) => self.address_refused(why),
         }
+    }
+
+    fn follow_address(&mut self, reference: crate::address::Held<Reference>, by: Chooser) {
+        let (reference, _room) = reference.into_charged();
+        self.follow(reference, by)
     }
 
     /// Goes where `reference` names, as `by` chose it.
@@ -1944,6 +1976,16 @@ impl App {
                         }
                     }
                     self.stop_task();
+                    let fetched = self.current.doc.url.as_ref().unwrap_or(&url);
+                    match address::Retained::for_page(
+                        &self.window_budget,
+                        fetched,
+                        &url,
+                        fragment.as_ref(),
+                    ) {
+                        Ok(held) => self.current.retained = held,
+                        Err(why) => return self.address_refused(why),
+                    }
                     self.current.fragment = fragment;
                     self.show_fragment();
                     self.show_address();
@@ -1997,7 +2039,7 @@ impl App {
     /// whole where it is a laid page or a picture shown with no
     /// navigation out, a relayout of it cancelled; its history and the
     /// entry of the page it shows or was going to given back.
-    fn leave_tab(&mut self, keep: bool) -> Left {
+    fn leave_tab(&mut self, keep: bool, leaving: Option<Entry>) -> Left {
         self.revoke_window_requests();
         self.leave_reader();
         self.current.ui = script::Ui::default();
@@ -2018,6 +2060,7 @@ impl App {
         // page's as it would have arrived, the page shown going back.
         let going = self.loading.take().and_then(|loading| {
             let Loading {
+                retained,
                 url,
                 fragment,
                 top,
@@ -2037,6 +2080,7 @@ impl App {
                 self.renderer.let_go(Dropped::Arrival(answer));
             }
             let entry = Entry {
+                retained,
                 url,
                 fragment,
                 top,
@@ -2054,7 +2098,10 @@ impl App {
         });
         let shown = match self.current.held.take() {
             Some(held) => Some(held),
-            None => self.leaving(),
+            None => leaving.map(|mut entry| {
+                entry.posted = self.current.posted.take();
+                entry
+            }),
         };
         let here = match going {
             Some((true, entry)) => {
@@ -2152,20 +2199,24 @@ impl App {
         if going_new {
             td_alloc::reserve_vec(budget, &mut self.back, 1).ok()?;
         }
-        let shown = match &self.current.held {
-            Some(held) => held.held_bytes(),
-            None => {
-                self.current.visible_url().map_or(0, |url| {
-                    url.origin().len() + url.path_and_query().len() + url.destination.host.len()
-                }) + self.current.fragment.as_ref().map_or(0, String::len)
-            }
+        let leaving = if self.current.held.is_none() && self.current.visible_url().is_some() {
+            Some(self.entry()?)
+        } else {
+            None
         };
-        let going = self.loading.as_ref().map_or(0, |loading| {
-            loading.url.origin().len()
-                + loading.url.path_and_query().len()
-                + loading.url.destination.host.len()
-                + loading.fragment.as_ref().map_or(0, String::len)
-        });
+        let shown = self
+            .current
+            .held
+            .as_ref()
+            .or(leaving.as_ref())
+            .map_or(0, Entry::held_bytes);
+        let going = self
+            .loading
+            .as_ref()
+            .filter(|l| !l.retained.charged())
+            .map_or(0, |loading| {
+                address_bytes(&loading.url, loading.fragment.as_ref())
+            });
         let bytes = list_bytes(&self.back, self.back.capacity())
             + list_bytes(&self.forward, self.forward.capacity())
             + shown
@@ -2176,7 +2227,7 @@ impl App {
             forward,
             here,
             page,
-        } = self.leave_tab(keep);
+        } = self.leave_tab(keep, leaving);
         self.left += 1;
         let kept = page.map(|page| Kept {
             page,
@@ -2412,6 +2463,9 @@ impl App {
             // Another scheme: named, as following it names it.
             return self.follow(reference, by);
         };
+        if let Err(why) = fetch::check_address(&url, fragment.as_deref()) {
+            return self.address_refused(why);
+        }
         let request = self.navigation_request(&url, by);
         if shown {
             if self.new_tab(true) {
@@ -2424,6 +2478,7 @@ impl App {
             return;
         }
         let entry = Entry {
+            retained: Default::default(),
             url,
             fragment,
             top: None,
@@ -2479,7 +2534,7 @@ impl App {
         self.storage.sweep(&self.renderer);
         let kept = self.park(false);
         if kept.is_none() {
-            drop(self.leave_tab(false));
+            drop(self.leave_tab(false, None));
         }
         let before = self.tabs.len();
         if let Some(next) = self.tabs.close(kept) {
@@ -2632,6 +2687,7 @@ impl App {
             return;
         }
         let entry = Entry {
+            retained: Default::default(),
             url,
             fragment: None,
             top: None,
@@ -2710,6 +2766,7 @@ impl App {
         // Under the page's status, as the status row says of the page.
         let body = (body, self.current.doc.status);
         let entry = Entry {
+            retained: Default::default(),
             url,
             fragment: None,
             top: None,
@@ -2767,7 +2824,7 @@ impl App {
         };
         let target = fragment.as_deref().and_then(|name| {
             laid.tree().target(name).or_else(|| {
-                if name.len() > td_url::MAX_URL || !name.contains('%') {
+                if name.len() > MAX_ADDRESS || !name.contains('%') {
                     return None;
                 }
                 let bytes = save::fragment_bytes(&self.window_budget, name.as_bytes()).ok()??;
@@ -2856,6 +2913,7 @@ impl App {
     fn load(&mut self, url: Url, fragment: Option<String>, motion: Motion, request: fetch::Resent) {
         let context = request.context;
         let entry = Entry {
+            retained: Default::default(),
             url,
             fragment,
             top: None,
@@ -2879,13 +2937,16 @@ impl App {
     /// the page with no fetch.
     fn start(
         &mut self,
-        entry: Entry,
+        mut entry: Entry,
         motion: Motion,
         restores: bool,
         context: Context,
         held: Option<(Vec<u8>, u16)>,
         behind: Option<behind::Job>,
     ) {
+        if let Err(why) = entry.retain_address(&self.window_budget) {
+            return self.address_refused(why);
+        }
         let forms = if motion == Motion::Form {
             self.form_rules()
         } else {
@@ -2916,6 +2977,7 @@ impl App {
         // person go, its prompt with it.
         self.let_pending_go();
         let Entry {
+            retained,
             url,
             fragment,
             top,
@@ -2933,24 +2995,26 @@ impl App {
                 && resume.as_ref().is_some_and(|r| r.public),
             tainted: false,
         };
-        let refused = |app: &mut Self, url: Url, fragment: Option<String>, top, posted| {
-            if restores {
-                app.current.held = Some(Entry {
-                    url,
-                    fragment,
-                    top,
-                    boxes: boxes.as_ref().and_then(|saved| saved.try_clone().ok()),
-                    posted,
-                    encoding,
-                    context,
-                    resume,
-                    source,
-                });
-            }
-        };
+        let refused =
+            |app: &mut Self, url: Url, fragment: Option<String>, top, posted, retained| {
+                if restores {
+                    app.current.held = Some(Entry {
+                        retained,
+                        url,
+                        fragment,
+                        top,
+                        boxes: boxes.as_ref().and_then(|saved| saved.try_clone().ok()),
+                        posted,
+                        encoding,
+                        context,
+                        resume,
+                        source,
+                    });
+                }
+            };
         if self.workers.load(Ordering::SeqCst) >= MAX_WORKERS {
             self.message = Some("earlier pages are still loading; try again shortly".into());
-            refused(self, url, fragment, top, posted);
+            refused(self, url, fragment, top, posted, retained);
             return;
         }
         if posted.is_some() || behind.is_some() {
@@ -3005,13 +3069,14 @@ impl App {
                 .map(|name| td_alloc::string_in(budget, name))
                 .transpose()
                 .ok()?;
+            let target = crate::address::Held::url(budget, target, named.as_ref()).ok()?;
             Some((renderer, sheets, target, named, tally))
         };
         let Some((renderer, mut sheets, target, named, tally)) = prepare() else {
             self.message = Some(Cow::Borrowed(
                 "the page could not be started: memory exhausted",
             ));
-            refused(self, url, fragment, top, posted);
+            refused(self, url, fragment, top, posted, retained);
             return;
         };
         let mut activity = None;
@@ -3073,7 +3138,7 @@ impl App {
             drop(sheets);
             // An answer the window no longer takes is let go on the
             // render thread.
-            if let Err(mpsc::SendError(Some((doc, _)))) = channels.send.send(arrival) {
+            if let Err(mpsc::SendError(Some((doc, _, _room)))) = channels.send.send(arrival) {
                 renderer.let_go(Dropped::Document(doc));
             }
         });
@@ -3083,13 +3148,14 @@ impl App {
                 format_args!("the page could not be fetched: {why}"),
                 "the page could not be fetched",
             ));
-            refused(self, url, fragment, top, posted);
+            refused(self, url, fragment, top, posted, retained);
             return;
         }
         self.end_loading();
         self.allow_location = true;
         script::cancel_request(&self.current.doc);
         self.loading = Some(Loading {
+            retained,
             allow_window_requests: motion == Motion::New && !restores && fragment.is_none(),
             activity,
             url,
@@ -3159,7 +3225,7 @@ impl App {
         let Some(answer) = &loading.answer else {
             return;
         };
-        let (mut doc, fragment) = match answer.try_recv() {
+        let (mut doc, fragment, _worker_room) = match answer.try_recv() {
             Ok(Some(arrival)) => arrival,
             Err(TryRecvError::Empty) => return,
             Ok(None) | Err(TryRecvError::Disconnected) if loading.previewed.is_some() => {
@@ -3177,7 +3243,13 @@ impl App {
                     },
                 ),
                 loading.fragment.clone(),
+                None,
             ),
+        };
+        let Some(retained) = self.retain_address(&doc, fragment.as_ref()) else {
+            self.renderer.let_go(Dropped::Document(doc));
+            self.end_loading();
+            return;
         };
         let Some(mut loading) = self.loading.take() else {
             return;
@@ -3234,6 +3306,7 @@ impl App {
             loading.posted.take()
         };
         self.install_at(
+            retained,
             doc,
             fragment,
             if preview { None } else { loading.top },
@@ -3348,6 +3421,20 @@ impl App {
         let private = if self.private { " (private)" } else { "" };
         let doc = &self.current.doc;
         self.title = match (&doc.title, self.current.visible_url()) {
+            (name, Some(url))
+                if (doc.source || name.is_none())
+                    && url.origin().len() + url.path_and_query().len() > td_url::MAX_URL =>
+            {
+                let prefix = if doc.source { "source of " } else { "" };
+                td_alloc::format_in(
+                    &self.window_budget,
+                    format_args!(
+                        "{prefix}{} - td-web{private}",
+                        shown::bare(url, ADDRESS_LABEL)
+                    ),
+                )
+                .unwrap_or_default()
+            }
             (_, Some(url)) if doc.source => td_alloc::format_in(
                 &self.window_budget,
                 format_args!(
@@ -3364,6 +3451,24 @@ impl App {
         };
     }
 
+    /// Reserve before changing history. Refusal leaves the old page in place.
+    fn retain_address(
+        &mut self,
+        doc: &Document,
+        fragment: Option<&String>,
+    ) -> Option<address::Retained> {
+        let Some(url) = &doc.url else {
+            return Some(address::Retained::default());
+        };
+        match address::Retained::new(&self.window_budget, url, fragment) {
+            Ok(held) => Some(held),
+            Err(why) => {
+                self.address_refused(why);
+                None
+            }
+        }
+    }
+
     /// `doc` shown in place of the page shown, which is let go, or, as a
     /// reader view's (`beside`), kept with its title to be shown again.
     fn install(
@@ -3373,11 +3478,16 @@ impl App {
         top: Option<Anchor>,
         beside: bool,
     ) {
-        self.install_at(doc, fragment, top, beside, None);
+        if let Some(retained) = self.retain_address(&doc, fragment.as_ref()) {
+            self.install_at(retained, doc, fragment, top, beside, None);
+        } else {
+            self.renderer.let_go(Dropped::Document(doc));
+        }
     }
 
     fn install_at(
         &mut self,
+        retained: address::Retained,
         doc: Document,
         fragment: Option<String>,
         top: Option<Anchor>,
@@ -3415,6 +3525,7 @@ impl App {
             site.touch();
         }
         let old = std::mem::replace(&mut self.current, Current::new(doc, fragment));
+        self.current.retained = retained;
         if let Some(page) = self.current.doc.page() {
             self.current.inner.install(page, boxes, &self.window_budget);
         }
@@ -3777,9 +3888,19 @@ impl App {
     /// The page shown's history entry, with no form's body, in the
     /// encoding the person chose for it.
     fn entry(&self) -> Option<Entry> {
+        let budget = &self.window_budget;
+        let url = copy_url(budget, self.current.visible_url()?)?;
+        let fragment = self
+            .current
+            .fragment
+            .as_deref()
+            .map(|name| td_alloc::string_in(budget, name))
+            .transpose()
+            .ok()?;
         Some(Entry {
-            url: self.current.visible_url()?.clone(),
-            fragment: self.current.fragment.clone(),
+            retained: address::Retained::new(budget, &url, fragment.as_ref()).ok()?,
+            url,
+            fragment,
             boxes: self.current.inner.save(&self.window_budget).ok().flatten(),
             top: self
                 .anchor()
@@ -3829,22 +3950,22 @@ impl App {
     /// entry still the answer's, so history past it stays reachable both
     /// ways.
     fn step_to_unsent(&mut self, motion: Motion) {
-        // A step is the page's, not its reader view's.
-        self.leave_reader();
-        let entry = match motion {
-            Motion::Back => self.back.pop(),
-            Motion::Forward => self.forward.pop(),
-            Motion::New
-            | Motion::Chosen
-            | Motion::Form
-            | Motion::Reload
-            | Motion::Replace
-            | Motion::Refresh
-            | Motion::Reader => None,
+        let list = match motion {
+            Motion::Back => &mut self.back,
+            Motion::Forward => &mut self.forward,
+            _ => return,
         };
-        let Some(entry) = entry else {
+        let Some(target) = list.last_mut() else {
             return;
         };
+        if let Err(why) = target.retain_address(&self.window_budget) {
+            return self.address_refused(why);
+        }
+        let Some(entry) = list.pop() else {
+            return;
+        };
+        // A step is the page's, not its reader view's.
+        self.leave_reader();
         self.let_pending_go();
         self.end_loading();
         let here = match self.current.held.take() {
@@ -3858,6 +3979,7 @@ impl App {
             }
         }
         let Entry {
+            retained,
             url,
             fragment,
             posted,
@@ -3866,7 +3988,7 @@ impl App {
         } = entry;
         let notice = unavailable_post(posted.as_ref());
         let doc = self.renderer.error(Some(url), notice, self.want());
-        self.install(doc, fragment, None, false);
+        self.install_at(retained, doc, fragment, None, false, None);
         // The entry stays the answer's: its body's absence and its
         // encoding, for the step that leaves it; its place is the notice
         // page's, the answer's own not shown.
@@ -4152,6 +4274,7 @@ impl App {
             self.remember_visit();
         }
         let Loading {
+            retained,
             url,
             fragment,
             top,
@@ -4171,6 +4294,7 @@ impl App {
         }
         if restores {
             self.current.held = Some(Entry {
+                retained,
                 url,
                 fragment,
                 top,
@@ -4563,7 +4687,9 @@ impl App {
             self.message = Some(Cow::Borrowed(SAVES_FULL));
             return;
         }
-        let Some(from) = copy_url(&admission, &url) else {
+        let Some(from) = copy_url(&admission, &url)
+            .and_then(|copy| crate::address::Held::url(&self.window_budget, copy, None).ok())
+        else {
             self.message = Some(Cow::Borrowed("not saved: no memory"));
             return;
         };
@@ -5213,9 +5339,14 @@ impl App {
             self.page_link_chooser(node)
         };
         match self.link_target(link) {
-            Some(Ok(reference)) if behind => self.open_tab(reference, false, by),
-            Some(Ok(reference)) if self.targets_blank(link) => self.open_tab(reference, true, by),
-            Some(Ok(reference)) => self.follow(reference, by),
+            Some(Ok(target)) => {
+                let (reference, _room) = target.into_charged();
+                if behind || self.targets_blank(link) {
+                    self.open_tab(reference, !behind, by)
+                } else {
+                    self.follow(reference, by)
+                }
+            }
             Some(Err(why)) => {
                 self.message = Some(status_message(
                     self.renderer.budget(),
@@ -5229,21 +5360,33 @@ impl App {
 
     /// The base that links and forms are joined to: the page's `base`
     /// element's, else its address now.
-    fn base(&self) -> Option<Url> {
-        Some(self.base_at(self.current.visible_url()?))
+    fn base(&self) -> Option<td_alloc::Resident<Url>> {
+        self.base_at(self.current.visible_url()?)
     }
 
     /// The base of what the page loads: that of its `base` element too,
     /// else the address it came from.
-    fn fetched_base(&self) -> Option<Url> {
-        Some(self.base_at(self.current.doc.url.as_ref()?))
+    fn fetched_base(&self) -> Option<td_alloc::Resident<Url>> {
+        self.base_at(self.current.doc.url.as_ref()?)
     }
 
-    fn base_at(&self, url: &Url) -> Url {
-        match self.current.doc.page() {
-            Some(page) => page.tree.base(url).into_owned(),
-            None => url.clone(),
-        }
+    fn base_at(&self, url: &Url) -> Option<td_alloc::Resident<Url>> {
+        let mut scratch = td_alloc::Scratch::new(&self.window_budget).ok()?;
+        let base = self
+            .current
+            .doc
+            .page()
+            .map(|page| page.tree.base(url, &mut scratch))
+            .transpose()
+            .ok()?;
+        let base = base.unwrap_or(Cow::Borrowed(url));
+        let room = self.window_budget.charge(base.retained_bytes()).ok()?;
+        let base = match base {
+            Cow::Owned(base) => base,
+            Cow::Borrowed(base) => copy_url(&self.window_budget, base)?,
+        };
+        let bytes = base.retained_bytes();
+        td_alloc::Resident::new(base, room, bytes).ok()
     }
 
     /// Whether laid link `link` names a new browsing context: its
@@ -5264,16 +5407,43 @@ impl App {
     }
 
     /// Where laid link `link` goes.
-    fn link_target(&self, link: usize) -> Option<Result<Reference, String>> {
+    fn link_target(
+        &self,
+        link: usize,
+    ) -> Option<Result<crate::address::Held<Reference>, td_url::AddressError>> {
         let laid = self.current.laid()?;
         let &(node, _) = self.current.view.ring(laid).get(link)?;
         let href = laid.tree().href(node)?;
         if self.current.doc.own_list {
             // A list td-web wrote has no URL; its links are absolute.
-            return Some(td_url::address(href));
+            return Some(crate::address::address(&self.window_budget, href));
         }
-        let base = self.base()?;
-        Some(td_url::resolve(&base, href).map(|to| self.link_from_page(to)))
+        self.page_target(href)
+    }
+
+    fn page_target(
+        &self,
+        href: &str,
+    ) -> Option<Result<crate::address::Held<Reference>, td_url::AddressError>> {
+        self.current.visible_url().map(|url| {
+            let mut scratch = td_alloc::Scratch::new(&self.window_budget)
+                .map_err(|_| td_url::AddressError::Storage)?;
+            let base = self
+                .current
+                .doc
+                .page()
+                .map(|page| page.tree.base(url, &mut scratch))
+                .transpose()
+                .map_err(|_| td_url::AddressError::Storage)?;
+            crate::address::resolve(&self.window_budget, base.as_deref().unwrap_or(url), href)
+                .and_then(|to| {
+                    if self.rules().is_none() {
+                        return Ok(to);
+                    }
+                    let (to, _room) = to.into_charged();
+                    crate::address::reference(&self.window_budget, self.link_from_page(to))
+                })
+        })
     }
 
     /// `to` as the page's policies have a link to it followed.
@@ -5302,14 +5472,18 @@ impl App {
     /// click on an image with no link does: in a tab behind the one
     /// shown when `behind`.
     fn follow_src(&mut self, image: td_html::document::NodeId, behind: bool) {
-        let target = (|| {
-            let src = self.image_address(image)?;
-            let base = self.base()?;
-            Some(td_url::resolve(&base, src).map(|to| self.link_from_page(to)))
-        })();
+        let target = self
+            .image_address(image)
+            .and_then(|src| self.page_target(src));
         match target {
-            Some(Ok(reference)) if behind => self.open_tab(reference, false, Chooser::Page),
-            Some(Ok(reference)) => self.follow(reference, Chooser::Page),
+            Some(Ok(target)) => {
+                let (reference, _room) = target.into_charged();
+                if behind {
+                    self.open_tab(reference, false, Chooser::Page)
+                } else {
+                    self.follow(reference, Chooser::Page)
+                }
+            }
             Some(Err(why)) => {
                 self.message = Some(status_message(
                     self.renderer.budget(),
@@ -5322,16 +5496,26 @@ impl App {
     }
 
     /// A link as the status row shows it.
-    fn link_shown(&self, link: usize) -> Option<ShownAddress<'_>> {
-        match self.link_target(link)? {
-            Ok(Reference::Fetch { url, fragment }) => Some(ShownAddress::Fetched(url, fragment)),
+    /// A refused resolution must not copy a different address.
+    fn try_link_shown(
+        &self,
+        link: usize,
+    ) -> Option<Result<ShownAddress<'_>, td_alloc::BudgetError>> {
+        match self
+            .link_target(link)?
+            .map(crate::address::Held::into_charged)
+        {
+            Ok((Reference::Fetch { url, fragment }, room)) => {
+                Some(Ok(ShownAddress::Fetched(url, fragment, room)))
+            }
+            Err(td_url::AddressError::Storage) => Some(Err(td_alloc::BudgetError::Allocation)),
             // Another scheme, or an href that does not resolve: as
             // written.
-            Ok(Reference::Other { .. }) | Err(_) => {
+            Ok((Reference::Other { .. }, _)) | Err(_) => {
                 let laid = self.current.laid()?;
                 let &(node, _) = self.current.view.ring(laid).get(link)?;
                 let href = laid.tree().href(node)?;
-                Some(ShownAddress::Written(href.trim()))
+                Some(Ok(ShownAddress::Written(href.trim())))
             }
         }
     }
@@ -5510,8 +5694,14 @@ impl App {
     /// not resolve.
     fn src_shown(&self, image: NodeId) -> Option<ShownAddress<'_>> {
         let src = self.image_address(image)?;
-        match td_url::resolve(&self.base()?, src).map(|to| self.link_from_page(to)) {
-            Ok(Reference::Fetch { url, .. }) => Some(ShownAddress::Fetched(url, None)),
+        match self
+            .page_target(src)?
+            .map(crate::address::Held::into_charged)
+        {
+            Ok((Reference::Fetch { url, .. }, room)) => {
+                Some(ShownAddress::Fetched(url, None, room))
+            }
+            Err(td_url::AddressError::Storage) => None,
             _ => Some(ShownAddress::Written(src.trim())),
         }
     }
@@ -6139,14 +6329,24 @@ impl App {
             (self.renderer.budget(), &self.current.forms),
         );
         use crate::submit::Submission;
-        let made = made.map(|submission| match submission {
-            Submission::Get(to, entries) => {
-                self.form_target(to).map(|to| Submission::Get(to, entries))
+        let checked = |target: crate::address::Held<Reference>| {
+            if self.rules().is_none() {
+                return Ok(Some(target));
             }
-            Submission::Post(to, body, entries) => self
-                .form_target(to)
-                .map(|to| Submission::Post(to, body, entries)),
-            Submission::Nowhere => Some(Submission::Nowhere),
+            let (to, _room) = target.into_charged();
+            self.form_target(to)
+                .map(|to| crate::address::reference(self.renderer.budget(), to))
+                .transpose()
+                .map_err(crate::submit::Refusal::from)
+        };
+        let made = made.and_then(|submission| {
+            Ok(match submission {
+                Submission::Get(to, entries) => checked(to)?.map(|to| Submission::Get(to, entries)),
+                Submission::Post(to, body, entries) => {
+                    checked(to)?.map(|to| Submission::Post(to, body, entries))
+                }
+                Submission::Nowhere => Some(Submission::Nowhere),
+            })
         });
         let Some(made) = made.transpose() else {
             self.message = Some(Cow::Borrowed(FORM_BLOCKED));
@@ -6156,46 +6356,52 @@ impl App {
         let exposed = |entries: &td_page::controls::Entries, to: &Url| {
             !to.https && (downgrade || (entries.password && !to.is_local()))
         };
-        let pending = match made {
+        let (pending, waits) = match made {
             Ok(Submission::Get(reference, entries)) => {
-                let bare = match &reference {
+                let bare = match &*reference {
                     Reference::Fetch { url, .. } => exposed(&entries, url),
                     Reference::Other { .. } => false,
                 };
-                Pending::Get(reference).wait_if(bare)
+                (Pending::Get(reference), bare)
             }
             Ok(Submission::Post(reference, body, entries)) => {
-                let Reference::Fetch { url: to, fragment } = reference else {
+                let Reference::Fetch { url: to, .. } = &*reference else {
                     return;
                 };
-                let bare = exposed(&entries, &to);
+                let bare = exposed(&entries, to);
                 // As a link the page followed: same-site only to its own
                 // site, and cross-site POSTs sending `None` cookies alone.
-                let context = if cookies::same_site(url, &to) {
+                let context = if cookies::same_site(url, to) {
                     Context::SameSite
                 } else {
                     Context::CrossSiteNavigation
                 };
-                Pending::Post(to, fragment, body, context).wait_if(bare)
+                (Pending::Post(reference, body, context), bare)
             }
             Ok(Submission::Nowhere) => return,
+            Err(crate::submit::Refusal::TooLong(bytes)) => {
+                self.address_refused(td_url::AddressError::Length {
+                    bytes,
+                    max: MAX_ADDRESS,
+                });
+                return;
+            }
             Err(refusal) => {
                 self.message = Some(Cow::Borrowed(refusal.says()));
                 return;
             }
         };
-        match pending {
-            Ok(waits) => {
-                let prompt = if downgrade {
-                    "this form sends data unencrypted (http): Enter sends it, any other key does not"
-                } else {
-                    PASSWORD_PROMPT
-                };
-                self.stop_task();
-                self.current.pending = Some((waits, prompt));
-                self.message = Some(Cow::Borrowed(prompt));
-            }
-            Err(now) => self.do_pending(now),
+        if waits {
+            let prompt = if downgrade {
+                "this form sends data unencrypted (http): Enter sends it, any other key does not"
+            } else {
+                PASSWORD_PROMPT
+            };
+            self.stop_task();
+            self.current.pending = Some((pending, prompt));
+            self.message = Some(Cow::Borrowed(prompt));
+        } else {
+            self.do_pending(pending);
         }
     }
 
@@ -6294,8 +6500,14 @@ impl App {
     /// Does what waited on the person.
     fn do_pending(&mut self, pending: Pending) {
         match pending {
-            Pending::Get(reference) => self.follow_as(reference, Chooser::Page, Motion::Form),
-            Pending::Post(url, fragment, body, context) => {
+            Pending::Get(reference) => {
+                let (reference, _room) = reference.into_charged();
+                self.follow_as(reference, Chooser::Page, Motion::Form)
+            }
+            Pending::Post(target, body, context) => {
+                let (Reference::Fetch { url, fragment }, _room) = target.into_charged() else {
+                    return;
+                };
                 // Its first hop asked as a link the page followed is.
                 let resent = fetch::Resent {
                     forms: self.form_rules(),
@@ -6304,6 +6516,7 @@ impl App {
                     tainted: false,
                 };
                 let entry = Entry {
+                    retained: Default::default(),
                     url,
                     fragment,
                     top: None,
@@ -6641,9 +6854,10 @@ impl App {
             .current
             .view
             .focus
-            .and_then(|link| self.link_shown(link))
+            .and_then(|link| self.try_link_shown(link))
         {
-            OwnedText::from_pieces(memory, link.pieces(), MAX_COPY)
+            link.map_err(TextError::Resource)
+                .and_then(|link| OwnedText::from_pieces(memory, link.pieces(), MAX_COPY))
         } else if let Some(url) = self.current.visible_url() {
             OwnedText::from_pieces(
                 memory,
@@ -7496,6 +7710,15 @@ impl App {
                     self.focus = Focus::Page;
                 }
                 _ => {
+                    if self.address.text().len() > MAX_ADDRESS - 4 {
+                        let inserted = match Action::from_chord(chord) {
+                            Some(Action::Insert(c)) => c.len_utf8(),
+                            _ => usize::from(chord == "space"),
+                        };
+                        if !self.address_room(inserted) {
+                            return;
+                        }
+                    }
                     let edited = Self::edit(
                         &mut self.address,
                         chord,
@@ -7832,13 +8055,13 @@ impl App {
         }
         if let Some(loading) = &self.loading {
             let styles = if loading.styling { "styles of " } else { "" };
-            let (mut whole, mut cut) = ([0u8; MAX_ADDRESS], [0u8; MAX_ADDRESS]);
             let target = if loading.previewed.is_some() {
                 self.current.doc.url.as_ref().unwrap_or(&loading.url)
             } else {
                 &loading.url
             };
-            let url = address::address_text(target, None, &mut whole, &mut cut);
+            let url = address::address_text(target, None, budget)
+                .map_err(|_| Cow::Borrowed("loading"))?;
             let room = columns.saturating_sub("loading ".len() + styles.len());
             if let Some(body) = loading.uploading() {
                 let (sent, all) = (save::Size(body.sent()), save::Size(body.len()));
@@ -7849,23 +8072,24 @@ impl App {
                 .map(Cow::Owned)
                 .map_err(|_| Cow::Borrowed("sending"));
             }
-            let shown = shown::address(url, room);
+            let shown = shown::address(&url, room);
             return td_alloc::format_in(budget, format_args!("loading {styles}{shown}"))
                 .map(Cow::Owned)
                 .map_err(|_| Cow::Borrowed("loading"));
         }
-        let shown = |link: Option<usize>| link.and_then(|link| self.link_shown(link));
+        let shown = |link: Option<usize>| link.and_then(|link| self.try_link_shown(link));
         // The hovered link's, else the focused one's: a control has none.
         if let Some(link) = shown(self.hover)
             .or_else(|| shown(self.current.view.focus))
+            .transpose()
+            .map_err(|_| Cow::Borrowed(""))?
             .or_else(|| self.hover_image.and_then(|image| self.src_shown(image)))
         {
-            let (mut whole, mut cut) = ([0u8; MAX_ADDRESS], [0u8; MAX_ADDRESS]);
             return match &link {
-                ShownAddress::Fetched(url, fragment) if columns != usize::MAX => {
-                    let text =
-                        address::address_text(url, fragment.as_deref(), &mut whole, &mut cut);
-                    let shown = shown::address(text, columns);
+                ShownAddress::Fetched(url, fragment, _room) if columns != usize::MAX => {
+                    let text = address::address_text(url, fragment.as_deref(), budget)
+                        .map_err(|_| Cow::Borrowed(""))?;
+                    let shown = shown::address(&text, columns);
                     td_alloc::format_in(budget, format_args!("{shown}"))
                 }
                 // Asked for whole, or an address that resolves to no page.
@@ -9154,11 +9378,9 @@ fn run_window(
     let typeface = td_ui::pinned_face::load_or_note("td-web", setting.as_deref());
     let prose = td_ui::pinned_face::prose_or_note("td-web", setting.as_deref(), typeface.as_ref())
         .map(fonts::with_wide);
-    let mut app = App::new(
-        Arc::new(fetch::Service),
-        surface,
-        prose.as_ref().map(Faces::data).cloned(),
-    )?;
+    let renderer = Renderer::start(prose.as_ref().map(Faces::data).cloned())?;
+    let service = fetch::Service(renderer.budget().try_clone().map_err(|_| String::new())?);
+    let mut app = App::with_renderer(Arc::new(service), surface, renderer)?;
     app.home = std::env::var_os("HOME").map(PathBuf::from);
     // A window started private opens no profile: it reads and writes
     // nothing of it.
@@ -10278,6 +10500,7 @@ mod tests {
             ("https://example.org/missing", "missing"),
         ] {
             let entry = Entry {
+                retained: Default::default(),
                 url: Url::parse(address).unwrap(),
                 fragment: None,
                 top: None,
@@ -10861,6 +11084,7 @@ mod tests {
             let renderer = Renderer::with_budget(&root, None).unwrap();
             let mut app = App::with_renderer(fetcher.clone(), surface(800), renderer).unwrap();
             let entry = || Entry {
+                retained: Default::default(),
                 url: Url::parse("https://example.org/a").unwrap(),
                 fragment: Some("here".into()),
                 boxes: None,
@@ -10966,10 +11190,11 @@ mod tests {
             app.message,
             Some(Cow::Borrowed("the link is not followed"))
         ));
+        // The scheme itself needs storage before it can be reported.
         app.follow_link(1, false);
         assert!(matches!(
             app.message,
-            Some(Cow::Borrowed("td-web does not open this address scheme"))
+            Some(Cow::Borrowed("the link is not followed"))
         ));
         app.open("https://example.org/next#here");
         assert!(matches!(
@@ -12418,7 +12643,7 @@ mod tests {
         let arrived = arrive(
             &mut sheets,
             &renderer,
-            late,
+            crate::address::Held::url(renderer.budget(), late, None).unwrap(),
             None,
             |_| app.want(),
             &stopped,
@@ -13122,6 +13347,7 @@ mod tests {
             let (released, given) = mpsc::channel();
             let (_ask, room) = mpsc::channel();
             app.loading = Some(Loading {
+                retained: Default::default(),
                 allow_window_requests: false,
                 activity: None,
                 url: Url::parse("https://example.org/g.gif").unwrap(),
@@ -13281,14 +13507,14 @@ mod tests {
         let loading = app2.loading.as_ref().unwrap();
         let answer = loading.answer.as_ref().unwrap();
         let arrived = answer.recv_timeout(WAIT);
-        let Ok(Some((mut doc, fragment))) = arrived else {
+        let Ok(Some((mut doc, fragment, room))) = arrived else {
             panic!("no answer");
         };
         let (told, dropped) = mpsc::channel();
         doc.recorder = Some(told);
         // Put back, as if not yet taken, then stopped.
         let (send, receive) = mpsc::channel();
-        send.send(Some((doc, fragment))).unwrap();
+        send.send(Some((doc, fragment, room))).unwrap();
         app2.loading.as_mut().unwrap().answer = Some(receive);
         key(&mut app2, "Escape");
         assert!(app2.loading.is_none());
@@ -16798,7 +17024,7 @@ mod tests {
     }
 
     #[test]
-    fn copying_addresses_reserves_only_the_clipboard_backing() {
+    fn copying_addresses_never_falls_back_when_resolution_runs_out_of_memory() {
         let long = format!("mailto:{}", "x".repeat(160));
         let mut app = app(Table::default().page(
             "https://example.org/p",
@@ -16808,20 +17034,21 @@ mod tests {
         typed(&mut app, "example.org/p");
         let mut board = Board::default();
         with_window_admission(&mut app, 0, |app| app.copy(&mut board));
-        key(&mut app, "Tab");
-        with_window_admission(&mut app, 0, |app| app.copy(&mut board));
-        assert_eq!(
-            board.copies,
-            ["https://example.org/p", "https://example.org/a#x%E2%80%A8y"]
-        );
-        key(&mut app, "Tab");
-        for attempts in 0..2 {
-            with_window_admission(&mut app, attempts, |app| app.copy(&mut board));
-            assert_eq!(app.message.as_deref(), Some("not copied: memory limit"));
-            assert_eq!(board.copies.len(), 2);
+        assert_eq!(board.copies, ["https://example.org/p"]);
+        for target in ["https://example.org/a#x%E2%80%A8y", &long] {
+            key(&mut app, "Tab");
+            let before = board.copies.len();
+            for attempts in 0..32 {
+                with_window_admission(&mut app, attempts, |app| app.copy(&mut board));
+                if board.copies.len() != before {
+                    assert!(attempts > 0);
+                    break;
+                }
+                assert_eq!(app.message.as_deref(), Some("not copied: memory limit"));
+            }
+            assert_eq!(board.copies.len(), before + 1);
+            assert_eq!(board.copies.last().map(String::as_str), Some(target));
         }
-        with_window_admission(&mut app, 2, |app| app.copy(&mut board));
-        assert_eq!(board.copies.last(), Some(&long));
         let oversized = "\x7f".repeat(MAX_COPY / 3 + 1);
         let address = ShownAddress::Written(&oversized);
         let refused = crate::memory::root(0).unwrap();

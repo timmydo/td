@@ -172,7 +172,7 @@ fn the_base_is_read_as_the_host_reads_it() {
         ("https://cdn.test/#top", "cdn.test"),
         ("https://cdn.test/a b/", "cdn.test"),
         (
-            &format!("https://cdn.test/{}", "a".repeat(2048)),
+            &format!("https://cdn.test/{}", "a".repeat(crate::address::MAX_URL)),
             "app.test",
         ),
     ] {

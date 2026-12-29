@@ -224,7 +224,8 @@ impl Sheets {
         page: &Budget,
         scripted: Option<Scripted>,
     ) -> Result<Self, BudgetError> {
-        let base = tree.base(url);
+        let mut scratch = td_alloc::Scratch::new(page)?;
+        let base = tree.base(url, &mut scratch)?;
         let base = base.as_ref();
         let texts = page.child(MAX_HELD.saturating_add(Budget::metadata_bytes()))?;
         let mut sheets = Self {

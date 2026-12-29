@@ -1,9 +1,10 @@
 //! Only the current same-document address and traversal counts pass to
 //! the window. The renderer retains the state objects and other URLs.
+use crate::address::MAX_URL;
 use td_alloc::{Budget, BudgetShared, BudgetVec, Charge};
 use td_js_web::HistoryState;
 use td_page::view::Anchor;
-use td_url::{Url, MAX_URL};
+use td_url::Url;
 
 const ENTRIES: usize = 64;
 
@@ -32,9 +33,10 @@ impl Position {
             .url
             .split_once('#')
             .map_or((state.url, None), |(u, f)| (u, Some(f)));
-        // As for parked entries, account for both copies of the host.
-        let held = budget.charge(state.url.len() + origin.len()).ok()?;
-        let url = Url::parse(address).ok()?;
+        let url = crate::address::parse(budget, address).ok()?;
+        let held = budget
+            .charge(url.retained_bytes() + fragment.map_or(0, |s| s.len().max(8)))
+            .ok()?;
         if url.origin() != origin || address.strip_prefix(origin) != Some(url.path_and_query()) {
             return None;
         }
@@ -42,6 +44,7 @@ impl Position {
             .map(|s| td_alloc::string_in(budget, s))
             .transpose()
             .ok()?;
+        let (url, _parsed) = url.into_charged();
         Some(Self {
             current: BudgetShared::new(
                 budget,

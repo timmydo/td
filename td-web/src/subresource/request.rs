@@ -90,14 +90,14 @@ impl Exchange {
 
     fn fetch(
         &self,
-        page: &str,
+        page: &BudgetString,
         fetcher: &fetch::Shared,
         blocking: &Blocking,
         tally: &Tally,
         cookies: &cookies::Shared,
         stream: &Cell<Option<td_fetch_client::Download>>,
     ) -> Option<Response> {
-        let doc = Url::parse(page).ok()?;
+        let doc = crate::address::parse(page.budget(), page).ok()?;
         let req = match &self.request {
             Job::Worker(request) => {
                 let url = Url::parse(request.url()).ok()?;
@@ -158,7 +158,10 @@ impl Exchange {
             }
             Job::Fetch(req) => req,
         };
-        let Reference::Fetch { url, .. } = td_url::resolve(&doc, req.reference.as_str()).ok()?
+        let (Reference::Fetch { url, .. }, _target_room) =
+            crate::address::resolve(req.reference.budget(), &doc, req.reference.as_str())
+                .ok()?
+                .into_charged()
         else {
             return None;
         };
@@ -390,14 +393,7 @@ impl Request {
                 };
                 let stream = Cell::new(None);
                 let response = exchange
-                    .fetch(
-                        page.as_str(),
-                        &fetcher,
-                        &blocking,
-                        &tally,
-                        &cookies,
-                        &stream,
-                    )
+                    .fetch(&page, &fetcher, &blocking, &tally, &cookies, &stream)
                     .filter(|_| !exchange.gone());
                 if let Some(body) = stream.take() {
                     let _ = exchange.answer.set(response);

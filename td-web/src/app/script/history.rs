@@ -73,7 +73,8 @@ impl App {
             .ok()
             .flatten()
             .filter(|name| {
-                url.origin().len() + url.path_and_query().len() + 1 + name.len() <= td_url::MAX_URL
+                url.origin().len() + url.path_and_query().len() + 1 + name.len()
+                    <= crate::address::MAX_URL
             });
         if let Some((cursor, name)) = address.try_clone().ok().zip(name) {
             self.post_step(Step::Fragment(cursor, name));

@@ -15,7 +15,6 @@ use td_page::page::{Laid, Want};
 use td_page::paint::{self, stream};
 use td_page::tree::Tree;
 use td_page::view::{Pane, View};
-use td_url::Url;
 
 // Restrict even a host that opts into richer bindings elsewhere.
 struct Local<'a>(&'a mut dyn PageHost, &'a AtomicBool);
@@ -220,7 +219,11 @@ impl Site {
             return Err(Error::Stale);
         }
         self.last_load = id;
-        let url_info = Url::parse(url).map_err(|_| Error::Format)?;
+        let url_info =
+            td_js_web::address::parse(self.documents.budget(), url).map_err(|e| match e {
+                td_url::AddressError::Storage => Error::Memory,
+                _ => Error::Format,
+            })?;
         let name = url_info.destination.host.as_str();
         match &self.address {
             Some((secure, old)) if url_info.https != *secure || name != old.as_str() => {

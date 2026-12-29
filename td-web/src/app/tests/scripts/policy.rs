@@ -430,7 +430,7 @@ fn an_upgrading_page_shows_its_icon_and_says_where_a_picture_leads() {
         );
         let (app, _) = load(HERE, policy, html, table);
         assert_eq!(app.tab_icon(0).is_some(), at.starts_with("https"));
-        let Some(ShownAddress::Fetched(url, _)) = app.src_shown(by_id(&app, "x")) else {
+        let Some(ShownAddress::Fetched(url, _, _room)) = app.src_shown(by_id(&app, "x")) else {
             panic!("{policy}");
         };
         assert_eq!(url.text(), at);

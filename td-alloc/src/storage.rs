@@ -26,6 +26,34 @@ fn growth_capacity<T>(budget: &Budget, current: usize, needed: usize) -> usize {
     preferred.min(available).max(needed)
 }
 
+/// Holds the charges for a single operation that asks its caller
+/// for fresh buffers. Account separately for any retained
+/// output before releasing this scratch.
+pub struct Scratch(BudgetVec<Charge>);
+
+impl Scratch {
+    pub fn new(budget: &Budget) -> Result<Self, BudgetError> {
+        Ok(Self(BudgetVec::new(budget)?))
+    }
+
+    /// The supplier must request only the given capacity in bytes.
+    pub fn buffer<T>(
+        &mut self,
+        bytes: usize,
+        supply: impl FnOnce(&Budget, usize) -> Result<T, crate::Error>,
+    ) -> Option<T> {
+        let charge = self.0.budget().charge(bytes).ok()?;
+        self.0.try_push(charge).ok()?;
+        match supply(self.0.budget(), bytes) {
+            Ok(buffer) => Some(buffer),
+            Err(_) => {
+                self.0.pop();
+                None
+            }
+        }
+    }
+}
+
 /// Owned storage whose capacity is admitted before allocating. Only slice
 /// access escapes; growth and ownership retain the original budget.
 pub struct BudgetVec<T> {
@@ -564,7 +592,20 @@ impl<T> BudgetShared<T> {
     }
 
     pub fn new(budget: &Budget, value: T) -> Result<Self, BudgetError> {
-        let charge = budget.charge(raw::Shared::<SharedValue<T>>::bytes())?;
+        Self::with_retained_bytes(budget, value, 0)
+    }
+
+    /// Keep accounting for externally allocated storage owned by the
+    /// value, including its spare capacity, until the last handle drops.
+    pub fn with_retained_bytes(
+        budget: &Budget,
+        value: T,
+        retained: usize,
+    ) -> Result<Self, BudgetError> {
+        let bytes = raw::Shared::<SharedValue<T>>::bytes()
+            .checked_add(retained)
+            .ok_or(BudgetError::Overflow)?;
+        let charge = budget.charge(bytes)?;
         Ok(Self(raw::Shared::new(
             budget,
             SharedValue { value, charge },

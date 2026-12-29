@@ -330,6 +330,15 @@ pub fn post_public_within(
 /// header or the exact body size by returning None. Discard partial
 /// writes on any error, including an early EOF after the last header.
 pub trait ReplySink {
+    /// Optional address bound for a browser request with no redirects.
+    fn address_limit(&self) -> usize {
+        0
+    }
+    /// Scratch for the first Location line if it exceeds the ordinary bound.
+    fn address_buffer(&mut self, _bytes: usize) -> Option<Vec<u8>> {
+        None
+    }
+
     fn header(&mut self, name: &str, value: &str) -> Option<()>;
     fn body(&mut self, len: usize) -> Option<&mut [u8]>;
 }
@@ -344,11 +353,35 @@ pub fn navigation_into(
     public: bool,
     storage: &mut impl ReplySink,
 ) -> Result<u16, Error> {
-    let (mut reader, written) = send(
+    browser_into(
         if post.is_some() { "POST" } else { "GET" },
         url,
         headers,
         post.unwrap_or_default(),
+        limit,
+        public,
+        None,
+        storage,
+    )
+}
+
+/// A single browser exchange. The caller follows each redirect separately.
+#[allow(clippy::too_many_arguments)]
+pub fn browser_into(
+    method: &str,
+    url: &str,
+    headers: &[(&str, &str)],
+    bytes: &[u8],
+    limit: u64,
+    public: bool,
+    within: Option<Duration>,
+    storage: &mut impl ReplySink,
+) -> Result<u16, Error> {
+    let (mut reader, written) = send_payload(
+        method,
+        url,
+        headers,
+        Payload::Held(bytes),
         limit,
         Shape {
             watch: None,
@@ -359,8 +392,9 @@ pub fn navigation_into(
             stream: false,
             bulk: false,
             public,
-            deadline: None,
+            deadline: within,
         },
+        storage.address_limit(),
     )?;
     settle(receive(&mut reader, limit, storage), written)
 }
@@ -376,25 +410,16 @@ pub fn request_public_within(
     deadline: Duration,
     storage: &mut impl ReplySink,
 ) -> Result<u16, Error> {
-    let (mut reader, written) = send(
+    browser_into(
         method,
         url,
         headers,
         body,
         limit,
-        Shape {
-            watch: None,
-            unix_socket: None,
-            tls_ca: None,
-            redirects: Some(0),
-            connect: None,
-            stream: false,
-            bulk: false,
-            public: true,
-            deadline: Some(deadline),
-        },
-    )?;
-    settle(receive(&mut reader, limit, storage), written)
+        true,
+        Some(deadline),
+        storage,
+    )
 }
 
 /// A service or framing failure, or the I/O error reading frame data.
@@ -585,8 +610,7 @@ impl Download {
                 deadline: self.deadline,
             },
         };
-        let (status, framing) =
-            parse_head(&mut checked, |name, value| storage.header(name, value))?;
+        let (status, framing) = parse_head(&mut checked, storage)?;
         if !matches!(framing, Framing::Stream) {
             return Err(Error::Io(String::new()));
         }
@@ -728,7 +752,15 @@ fn streamed(
     if deadline <= Instant::now() || stop() {
         return Err(Error::Malformed(String::new()));
     }
-    let (reader, written) = send_payload(method, url, headers, body, limit, shape)?;
+    let (reader, written) = send_payload(
+        method,
+        url,
+        headers,
+        body,
+        limit,
+        shape,
+        storage.address_limit(),
+    )?;
     if written.as_ref().is_err_and(|e| {
         matches!(
             e.kind(),
@@ -1112,7 +1144,7 @@ fn send(
     limit: u64,
     shape: Shape,
 ) -> Result<(BufReader<UnixStream>, std::io::Result<()>), Error> {
-    send_payload(method, url, headers, Payload::Held(body), limit, shape)
+    send_payload(method, url, headers, Payload::Held(body), limit, shape, 0)
 }
 
 /// Connect and write the request whole: the reader for the reply, and how
@@ -1124,6 +1156,7 @@ fn send_payload(
     body: Payload<'_>,
     limit: u64,
     shape: Shape,
+    address_limit: usize,
 ) -> Result<(BufReader<UnixStream>, std::io::Result<()>), Error> {
     let Shape {
         watch,
@@ -1148,7 +1181,7 @@ fn send_payload(
     scope
         .validate(method, url, body.len())
         .map_err(|s| Error::Malformed(s.into()))?;
-    check_head(url, headers)?;
+    check_head(url, headers, address_limit)?;
     let path = socket_path()
         .ok_or_else(|| Error::Io(no_socket(std::env::var_os("XDG_RUNTIME_DIR").as_deref())))?;
     let mut socket = match connect {
@@ -1238,9 +1271,14 @@ fn settle<T>(reply: Result<T, Error>, written: std::io::Result<()>) -> Result<T,
 /// carrying a line break would end its line early and write the next one
 /// itself; a name carrying the separators would be read as some other
 /// name with some other value.
-fn check_head(url: &str, headers: &[(&str, &str)]) -> Result<(), Error> {
+fn check_head(url: &str, headers: &[(&str, &str)], address_limit: usize) -> Result<(), Error> {
     use protocol::Invalid;
-    protocol::check_head(url, headers).map_err(|e| {
+    let checked = if address_limit == 0 {
+        protocol::check_head(url, headers)
+    } else {
+        protocol::check_head_within(url, headers, address_limit)
+    };
+    checked.map_err(|e| {
         Error::Malformed(match e {
             Invalid::Url => "empty url or control byte in url".into(),
             Invalid::Bound => "request head past the bound".into(),
@@ -1252,11 +1290,30 @@ fn check_head(url: &str, headers: &[(&str, &str)]) -> Result<(), Error> {
     })
 }
 
+fn line_text(scratch: &[u8], len: usize) -> Result<&str, Error> {
+    scratch
+        .get(..len)
+        .and_then(|s| std::str::from_utf8(s).ok())
+        .ok_or_else(|| Error::Io("a reply line that is not UTF-8".into()))
+}
+
+fn over_line() -> Error {
+    Error::Io("a reply line past the bound".into())
+}
+
 fn read_line<'a>(
     reader: &mut impl Read,
     scratch: &'a mut [u8; MAX_LINE],
 ) -> Result<&'a str, Error> {
-    let mut used = 0;
+    let len = read_part(reader, scratch, 0)?.ok_or_else(over_line)?;
+    line_text(scratch, len)
+}
+
+fn read_part(
+    reader: &mut impl Read,
+    scratch: &mut [u8],
+    mut used: usize,
+) -> Result<Option<usize>, Error> {
     while let Some(byte) = scratch.get_mut(used) {
         if let Err(e) = reader.read_exact(std::slice::from_mut(byte)) {
             if e.kind() == std::io::ErrorKind::UnexpectedEof && used == 0 {
@@ -1265,14 +1322,11 @@ fn read_line<'a>(
             return Err(Error::Io(format!("read: {e}")));
         }
         if *byte == b'\n' {
-            return scratch
-                .get(..used)
-                .and_then(|s| std::str::from_utf8(s).ok())
-                .ok_or_else(|| Error::Io("a reply line that is not UTF-8".into()));
+            return Ok(Some(used));
         }
         used += 1;
     }
-    Err(Error::Io("a reply line past the bound".into()))
+    Ok(None)
 }
 
 use reply::Framing;
@@ -1296,17 +1350,48 @@ fn fault(value: &str) -> Error {
 
 fn parse_head(
     reader: &mut impl Read,
-    mut header: impl FnMut(&str, &str) -> Option<()>,
+    storage: &mut impl ReplySink,
 ) -> Result<(u16, Framing), Error> {
     let mut scratch = [0; MAX_LINE];
     let first = read_line(reader, &mut scratch)?;
     let mut reply = reply::Reply::begin(first).map_err(reply_error)?;
+    let mut headers = 0;
+    let mut location = false;
     loop {
-        let line = read_line(reader, &mut scratch)?;
+        let mut long;
+        let line = if let Some(n) = read_part(reader, &mut scratch, 0)? {
+            line_text(&scratch, n)?
+        } else {
+            const PREFIX: &[u8] = b"header location: ";
+            if location || headers >= MAX_HEADERS || !scratch.starts_with(PREFIX) {
+                return Err(over_line());
+            }
+            let bytes = storage
+                .address_limit()
+                .checked_add(PREFIX.len() + 1)
+                .filter(|n| *n > MAX_LINE)
+                .ok_or_else(over_line)?;
+            long = storage
+                .address_buffer(bytes)
+                .filter(|buf| buf.len() == bytes)
+                .ok_or_else(|| Error::Io(String::new()))?;
+            long.get_mut(..MAX_LINE)
+                .ok_or_else(over_line)?
+                .copy_from_slice(&scratch);
+            let n = read_part(reader, &mut long, MAX_LINE)?.ok_or_else(over_line)?;
+            line_text(&long, n)?
+        };
         match reply.line(line).map_err(reply_error)? {
             reply::Line::More => {}
             reply::Line::Header(name, value) => {
-                header(name, value).ok_or_else(|| Error::Io(String::new()))?
+                if headers >= MAX_HEADERS {
+                    return Err(Error::Io("too many response headers".into()));
+                }
+                headers += 1;
+                location |= name.eq_ignore_ascii_case("location");
+                storage
+                    .header(name, value)
+                    .ok_or_else(|| Error::Io(String::new()))?;
             }
             reply::Line::Complete(status, framing) => return Ok((status, framing)),
         }
@@ -1328,14 +1413,21 @@ fn reply_error(err: reply::Invalid<'_>) -> Error {
 }
 
 fn read_head(reader: &mut impl BufRead) -> Result<Head, Error> {
-    let mut headers = Vec::new();
-    let (status, framing) = parse_head(reader, |name, value| {
-        headers.push((name.to_string(), value.to_string()));
-        Some(())
-    })?;
+    struct Headers(Vec<(String, String)>);
+    impl ReplySink for Headers {
+        fn header(&mut self, name: &str, value: &str) -> Option<()> {
+            self.0.push((name.to_string(), value.to_string()));
+            Some(())
+        }
+        fn body(&mut self, _: usize) -> Option<&mut [u8]> {
+            None
+        }
+    }
+    let mut headers = Headers(Vec::new());
+    let (status, framing) = parse_head(reader, &mut headers)?;
     Ok(Head {
         status,
-        headers,
+        headers: headers.0,
         framing,
     })
 }
@@ -1358,7 +1450,7 @@ fn receive(
     limit: u64,
     storage: &mut impl ReplySink,
 ) -> Result<u16, Error> {
-    let (status, framing) = parse_head(reader, |name, value| storage.header(name, value))?;
+    let (status, framing) = parse_head(reader, storage)?;
     let len = body_size(framing, limit)?;
     let bytes = storage
         .body(len)
@@ -1621,6 +1713,181 @@ mod tests {
                 Err(Error::Malformed(_))
             ));
         }
+    }
+
+    #[test]
+    fn browser_address_scratch_is_for_the_first_location_only() {
+        #[derive(Default)]
+        struct Sink {
+            buffers: usize,
+            fields: usize,
+        }
+        impl ReplySink for Sink {
+            fn address_limit(&self) -> usize {
+                64 << 10
+            }
+            fn address_buffer(&mut self, bytes: usize) -> Option<Vec<u8>> {
+                self.buffers += 1;
+                Some(vec![0; bytes])
+            }
+            fn header(&mut self, _: &str, _: &str) -> Option<()> {
+                self.fields += 1;
+                Some(())
+            }
+            fn body(&mut self, _: usize) -> Option<&mut [u8]> {
+                None
+            }
+        }
+        let long = "x".repeat(MAX_LINE);
+        for framing in ["body 0", "stream"] {
+            for (first, second, ok, buffers) in [
+                ("short", long.as_str(), false, 0),
+                (long.as_str(), long.as_str(), false, 1),
+                (long.as_str(), "short", true, 1),
+                ("a", "b", true, 0),
+            ] {
+                let text = format!("{PROTOCOL}\nstatus 302\nheader location: {first}\nheader location: {second}\n{framing}\n\n");
+                let mut sink = Sink::default();
+                assert_eq!(
+                    parse_head(&mut text.as_bytes(), &mut sink).is_ok(),
+                    ok,
+                    "{framing}"
+                );
+                assert_eq!(sink.buffers, buffers);
+                assert_eq!(sink.fields, if ok { 2 } else { 1 });
+            }
+        }
+        let fields = "header x: ok\n".repeat(MAX_HEADERS);
+        let text = format!("{PROTOCOL}\nstatus 302\n{fields}header location: {long}\nbody 0\n\n");
+        let mut sink = Sink::default();
+        assert!(parse_head(&mut text.as_bytes(), &mut sink).is_err());
+        assert_eq!(sink.buffers, 0);
+        assert_eq!(sink.fields, MAX_HEADERS);
+    }
+
+    #[test]
+    fn browser_address_scratch_is_only_for_long_locations() {
+        struct Sink {
+            room: bool,
+            used: bool,
+            len: usize,
+        }
+        impl ReplySink for Sink {
+            fn address_limit(&self) -> usize {
+                65536
+            }
+            fn address_buffer(&mut self, bytes: usize) -> Option<Vec<u8>> {
+                self.used = true;
+                self.room.then(|| vec![0; bytes])
+            }
+            fn header(&mut self, _: &str, value: &str) -> Option<()> {
+                self.len = value.len();
+                Some(())
+            }
+            fn body(&mut self, len: usize) -> Option<&mut [u8]> {
+                (len == 0).then_some(&mut [])
+            }
+        }
+        for (name, size, room, ok, used) in [
+            ("location", 6000, false, true, false),
+            ("location", 65536, true, true, true),
+            ("location", 65537, true, false, true),
+            ("location", 65536, false, false, true),
+            ("x", 8192, true, false, false),
+        ] {
+            let text = format!(
+                "{PROTOCOL}\nstatus 302\nheader {name}: {}\nbody 0\n\n",
+                "x".repeat(size)
+            );
+            let mut sink = Sink {
+                room,
+                used: false,
+                len: 0,
+            };
+            assert_eq!(
+                receive(&mut text.as_bytes(), 0, &mut sink).is_ok(),
+                ok,
+                "{name} {size}"
+            );
+            assert_eq!(sink.used, used);
+            assert_eq!(sink.len, if ok { size } else { 0 });
+            if size >= MAX_LINE {
+                assert!(read_head(&mut text.as_bytes()).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn browser_address_uses_both_counted_and_streamed_wires() {
+        struct Browser(usize);
+        impl ReplySink for Browser {
+            fn address_limit(&self) -> usize {
+                65536
+            }
+            fn address_buffer(&mut self, bytes: usize) -> Option<Vec<u8>> {
+                Some(vec![0; bytes])
+            }
+            fn header(&mut self, name: &str, value: &str) -> Option<()> {
+                assert_eq!(name, "location");
+                self.0 = value.len();
+                Some(())
+            }
+            fn body(&mut self, len: usize) -> Option<&mut [u8]> {
+                (len == 0).then_some(&mut [])
+            }
+        }
+
+        let _env = env_lock();
+        let dir = td_fs::TempDir::new("td-fetch-long-url").unwrap();
+        std::fs::create_dir_all(dir.join(SOCKET_DIRECTORY)).unwrap();
+        let listener =
+            std::os::unix::net::UnixListener::bind(dir.join(SOCKET_DIRECTORY).join(SOCKET_FILE))
+                .unwrap();
+        let _runtime = Runtime::at(&dir);
+        let mut sink = Browser(0);
+        let url = format!(
+            "https://h/{}",
+            "x".repeat(sink.address_limit() - "https://h/".len())
+        );
+        assert!(matches!(
+            navigation_into(&url, &[], None, 100, true, &mut Staging::default()),
+            Err(Error::Malformed(_))
+        ));
+        assert!(matches!(
+            navigation_into(&format!("{url}x"), &[], None, 100, true, &mut sink),
+            Err(Error::Malformed(_))
+        ));
+        let target = url.clone();
+        let service = std::thread::spawn(move || {
+            for framing in ["body 0\n\n", "stream\n\nend\n"] {
+                let stream = listener.accept().unwrap().0;
+                let answer =
+                    format!("{PROTOCOL}\nstatus 302\nheader location: {target}\n{framing}");
+                let (head, _) = drained(&stream, answer.as_bytes());
+                assert!(head.contains(&format!("\nurl {target}\n")));
+                assert!(head.contains("\nredirects 0\n"));
+                assert!(head.contains("\npublic\n"));
+            }
+        });
+        assert_eq!(
+            navigation_into(&url, &[], None, 100, true, &mut sink).unwrap(),
+            302
+        );
+        assert_eq!(sink.0, url.len());
+        sink.0 = 0;
+        let (status, _) = stream_within(
+            StreamRequest::Script { limit: 100 },
+            &url,
+            &[],
+            Instant::now() + Duration::from_secs(3),
+            &mut sink,
+            &|| false,
+            &|path, _| UnixStream::connect(path),
+        )
+        .unwrap();
+        assert_eq!(status, 302);
+        assert_eq!(sink.0, url.len());
+        service.join().unwrap();
     }
 
     #[derive(Default)]
@@ -1982,15 +2249,15 @@ mod tests {
     /// a control byte.
     #[test]
     fn the_head_refuses_what_would_write_its_own_line() {
-        assert!(check_head("https://h/p?q=1", &[("accept", "text/xml")]).is_ok());
-        assert!(check_head("https://h/p", &[("x-note", "a\tb")]).is_ok());
+        assert!(check_head("https://h/p?q=1", &[("accept", "text/xml")], 0).is_ok());
+        assert!(check_head("https://h/p", &[("x-note", "a\tb")], 0).is_ok());
         for (url, headers) in [
             ("https://h/x\nheader a: b", &[][..]),
             ("https://h/x", &[("a:b", "c")][..]),
             ("https://h/x", &[("a b", "c")][..]),
             ("https://h/x", &[("a", "c\r")][..]),
         ] {
-            let err = check_head(url, headers).unwrap_err();
+            let err = check_head(url, headers, 0).unwrap_err();
             assert!(
                 matches!(err, Error::Malformed(_)),
                 "{url:?} {headers:?}: {err}"

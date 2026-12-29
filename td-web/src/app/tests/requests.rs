@@ -28,6 +28,26 @@ fn wait(app: &mut App, want: &str) {
 }
 
 #[test]
+fn long_browser_address_from_script_fetch_preserves_the_origin() {
+    let prefix = "https://example.org/";
+    let doc = format!("{prefix}{}", "a".repeat(6000 - prefix.len()));
+    let api = format!("{prefix}{}", "b".repeat(65536 - prefix.len()));
+    let table = Arc::new(site()
+        .page(&doc, "text/html", r#"<p>pending</p><script>
+        fetch('/'+'b'.repeat(65536-'https://example.org/'.length))
+            .then(async r=>document.querySelector('p').textContent=r.url.length+'/'+(await r.text()))
+            .catch(()=>document.querySelector('p').textContent='refused');
+        </script>"#)
+        .reply(&api,200,&[],b"done"));
+    let mut app = app_over(table.clone());
+    app.script = true;
+    app.open(&doc);
+    settle(&mut app);
+    wait(&mut app, "65536/done");
+    assert_eq!(table.urls(), [doc.as_str(), api.as_str()]);
+}
+
+#[test]
 fn form_data_cross_origin_snapshot_has_only_public_form_data() {
     let (mut app, table) = start(
         site()

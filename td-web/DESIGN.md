@@ -449,10 +449,27 @@ timeouts and the body ceilings. td-web holds a Unix socket. Secure
 WebSockets for admitted scripts (§10, "Page scripts") require the
 service's `td-websocket 1` protocol. For `http` and `https` td-web
 uses GET or POST for navigation. Form submissions use the body and content type
-of their form encoding ("Form controls") through the client's `post`,
-or `post_public` for a hop asked `public`. Script requests use
+of their form encoding ("Form controls") through `navigation_into` or
+`upload_within`. A request marked `public` refuses a local address on
+each hop. Script requests use
 `request_public_within` for origin-bearing requests including
 preflights, with the remaining exchange deadline.
+
+**Browser addresses.** The browser takes up to `td_url::BROWSER`'s
+64 KiB per address, including the scheme, query and any fragment.
+The fragment stays in the window. The service receives the HTTP(S)
+URL without it. Address parsing, joining against a base and the final
+encoded address are bounded. An overlong address is refused whole.
+Where the length is known the window gives it and the limit in bytes.
+Host names and the desktop portal retain their own smaller bounds.
+
+The browser opts in through its reply sink. A long `Location` uses
+charged scratch for the wire line. The reply keeps the copied field
+charged until released, even on a successful response. Such responses
+bypass the page cache. A second long field is refused.
+The ordinary response line and body limits do not grow. Apply the
+address limit again after a policy upgrade or fragment inheritance,
+including a background navigation before the tab is selected.
 
 **Redirects are td-web's.** Every request asks the service to follow
 none (`redirects 0`), and td-web follows a `3xx` with a `location`
@@ -588,7 +605,9 @@ A check td-adblock cannot decide
 within its bounds (td-adblock/DESIGN.md, "A check") lets the request
 go: a check past its bound errs toward allowing. A URL of 4,000 bytes
 written of the pinned lists' commonest words is
-decided within them, which td-adblock's test holds. Saving the current
+decided within them, which td-adblock's test holds. Longer addresses,
+up to the browser bound, use charged token storage on demand. The
+comparison limit stays the same. Saving the current
 page fetches it unchecked, since blocking admitted it or was disabled.
 Save link applies the navigation rules to the target and every redirect. The status row counts what the page shown had blocked,
 its navigation's hops and its subresources: `N requests blocked;
@@ -1531,7 +1550,7 @@ a suspended window cannot extend freshness. It never enters the profile.
 
 **History.** The profile's `history` table (`history.rs`) keeps each
 page visited: its URL (origin, path and query, no fragment, at most
-td-url's `MAX_URL`, 2,048 bytes) as the key, and its last visit in
+td-url's ordinary `MAX_URL`, 2,048 bytes) as the key, and its last visit in
 seconds since the epoch (eight bytes), how many visits (four) and its
 title, cut at a character within `MAX_TITLE` (256 bytes), as the value.
 The query is kept as it was sent: a search's terms, or a token a site
@@ -1540,7 +1559,8 @@ recorded when a page arrives, by any navigation, reload or history
 step, whose answer a site gave with a 2xx status: an error page of
 td-web's own, a failed fetch and a 4xx or 5xx answer are not recorded,
 nor is a page's source (§8, "Source") or an automatic refresh.
-A visit again counts one more and takes the latest title and time. The
+An address past the profile limit is skipped whole, leaving other
+visits intact. A visit again counts one more and takes the latest title and time. The
 window's thread makes the commit, its `fdatasync` included, as the page
 arrives: a few milliseconds on a local disk, once a page. The table
 holds at most 1,000 rows and 512 KiB (`profile::HISTORY`); past either,
@@ -2003,7 +2023,21 @@ of history. A private window begins with no overrides, keeps changes
 in memory and discards them when private browsing ends. Pages without
 an origin share a separate in-memory setting for the current mode.
 
-**Address editing.** A click that focuses the address field selects
+**Address editing.** Each window charges one shared heap buffer for
+the address editor, up to the browser bound (§4). It also charges long
+addresses held by the active page, a form awaiting confirmation, a
+pending navigation, its worker, and Back and Forward entries, including
+their fragments. The renderer pays separately for its fallback address
+through a picture retry. Each preview and final answer, including a
+held source or failure page, keeps its own address and any inherited
+fragment charged until the window can take over. The same owner keeps a
+long resource or download address charged through each request and
+replaces it on each hop. The download list pays for its own copy.
+A socket releases the document address before connecting and holds
+just its origin. Parking a tab charges just the entry text that is
+not already charged.
+
+A click that focuses the address field selects
 its text on release. A click in the focused field places the caret
 and a Shift-click extends the selection. Dragging selects from the
 press even on the first click. Beyond the field's horizontal edges,
@@ -3270,8 +3304,8 @@ click with a variant that updates the text before its final geometry
 read, reporting the two sets of click timings separately.
 
 **Same-document history.** A scripted GET document starts with the
-address after redirects and its final fragment, within td-url's
-2,048-byte limit. Even with scripting off, a redirect to a different
+address after redirects and its final fragment, within the browser's
+64 KiB address limit. Even with scripting off, a redirect to a different
 origin drops any inherited fragment before it can enter the new
 origin's history. A fragment named by that redirect belongs to the
 destination. The live session owns up to 64 entries and their
@@ -6799,7 +6833,9 @@ goes to the action's URL with its query the entries urlencoded in
 UTF-8 (td-url's `form_urlencoded`, WHATWG URL §5.2), whatever its
 encoding, and the action's
 fragment kept, as a link the page followed (its cookies so, §6),
-refused past `MAX_URL`. A POST goes to the action's URL with the same
+refused past the browser's 64 KiB (§4) including that fragment.
+Searches and GET forms count the complete encoded address while
+writing to a bounded, growing buffer. A POST goes to the action's URL with the same
 entries as its body in the form's encoding (`submit.rs`), matched in
 any case, another or none urlencoded: `application/x-www-form-urlencoded`
 in UTF-8; `multipart/form-data` as HTML's "multipart/form-data

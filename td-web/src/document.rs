@@ -648,7 +648,7 @@ pub type Held = BudgetShared<Resident<Vec<u8>>>;
 pub struct Retry {
     reply: Reply,
     /// The URL an error page names, as `navigated` kept it.
-    shown: Url,
+    shown: crate::address::Held<Url>,
 }
 
 impl Retry {
@@ -1162,7 +1162,7 @@ pub enum Dropped {
     Sites(crate::sites::Pool),
     Page(Page),
     /// A navigation's answer, with whatever it holds or is yet sent it.
-    Arrival(Receiver<Option<(Document, Option<String>)>>),
+    Arrival(Receiver<Option<crate::app::Arrival>>),
     /// A page stopped while its sheets were fetched.
     Styling(Styling),
     /// The fonts of a page let go, decoded ones among them.
@@ -1547,7 +1547,9 @@ impl Renderer {
         if stopped.load(Ordering::SeqCst) {
             return None;
         }
-        let shown = url.clone();
+        let Some(shown) = crate::address::copy(self.budget(), &url) else {
+            return Some(Ok(Made::Document(Document::resources(Some(url), status))));
+        };
         let made = (|| {
             let kind = content_type
                 .map(|kind| ContentType::copy(handoff, kind))
@@ -1586,15 +1588,12 @@ impl Renderer {
         }
         let gathered = &styling.gathered;
         let (status, want) = (gathered.status, gathered.want);
-        // The address an error page names, should the job be lost with
-        // the page: its text, in the window's budget.
-        let shown = BudgetString::copy(self.budget(), &gathered.url.text()).ok();
+        let shown = crate::address::copy(self.budget(), &gathered.url);
         let ran = self.run(Job::Styles {
             styling,
             arrived,
             finish,
         });
-        let shown = shown.and_then(|text| Url::parse(text.as_str()).ok());
         self.answered(Ok(ran), shown, status, want)
     }
 
@@ -1643,10 +1642,11 @@ impl Renderer {
     fn answered(
         &self,
         made: Result<Ran, BudgetError>,
-        shown: Option<Url>,
+        shown: Option<crate::address::Held<Url>>,
         status: u16,
         want: Want,
     ) -> Option<Made> {
+        let (shown, _room) = shown.map(crate::address::Held::into_charged).unzip();
         let document = match made {
             Ok(Ran::Done(Some(Some(Ok(made))))) => return Some(made),
             // Refused for room again: §5's static notice.
@@ -2832,6 +2832,39 @@ pub(crate) mod tests {
             }
         }
         panic!("no finite page allowance rendered the fixture");
+    }
+
+    #[test]
+    fn held_addresses_retry_pays_for_its_fallback_until_refusal() {
+        let memory = Budget::new(memory::PICTURE_WORK / 2).unwrap();
+        let renderer = Renderer::with_budget(&memory, None).unwrap();
+        let going = Arc::new(AtomicBool::new(false));
+        let text = format!("https://example.org/{}", "p".repeat(16000));
+        let url = td_js_web::address::parse(&memory, &text).unwrap();
+        let bytes = url.retained_bytes();
+        let initial = memory.charge(bytes).unwrap();
+        let baseline = memory.used();
+        let Err(retry) = renderer
+            .navigated(
+                &memory,
+                url,
+                200,
+                Some("image/gif"),
+                crate::picture::tests::GIF.to_vec(),
+                WANT,
+                None,
+                &going,
+            )
+            .unwrap()
+        else {
+            panic!("expected a picture retry")
+        };
+        renderer.idle();
+        assert!(memory.used() >= baseline + bytes);
+        let refused = retry.refused();
+        assert_eq!(refused.url.as_ref().unwrap().text(), text);
+        assert_eq!(memory.used(), baseline);
+        drop((refused, initial));
     }
 
     #[test]

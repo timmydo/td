@@ -28,6 +28,143 @@ fn check_queue(queue: Prepared) {
 }
 
 #[test]
+fn address_storage_startup_never_loses_a_valid_base() {
+    let path = format!("/{}", "a".repeat(48 << 10));
+    let address = format!("https://app.test/{}", "b".repeat(8000));
+    let markup = format!("<base href='{path}'><script>1</script>");
+    let worker = WorkerScript {
+        url: "https://app.test/test.js",
+        source: "",
+    };
+    for policy in [false, true] {
+        let start = |kib| -> Result<(), Termination> {
+            let b = Budget::new(kib << 10).unwrap();
+            let mut host = Clock::default();
+            let mut prepared = if policy {
+                Session::prepare_with_policy(
+                    &markup,
+                    &b,
+                    &mut host,
+                    false,
+                    &address,
+                    None,
+                    |_, _| false,
+                )
+            } else {
+                Session::prepare_scripts(&markup, &b, &mut host, false, &address)
+            }?
+            .unwrap();
+            assert!(
+                prepared.base().is_some_and(|b| b.path_and_query() == path),
+                "{kib} KiB policy={policy}"
+            );
+            assert!(prepared.enable_workers(core::slice::from_ref(&worker))?);
+            assert!(prepared.enable_sockets()?);
+            Ok(())
+        };
+        assert_eq!(start(512usize), Ok(()));
+        for kib in (64..257).step_by(8).rev() {
+            let result = start(kib);
+            assert!(
+                matches!(result, Ok(()) | Err(Termination::OutOfMemory)),
+                "{kib} KiB {result:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn address_storage_live_base_failure_does_not_freeze_a_fallback() {
+    use td_alloc::{BudgetShared, BudgetString};
+    for (long_page, policy) in [(true, false), (false, false), (false, true)] {
+        let b = Budget::new(4 << 20).unwrap();
+        let path = format!("/{}", "a".repeat(12000));
+        let (page, href) = if long_page {
+            (format!("https://app.test{path}"), "/ok")
+        } else {
+            (ADDRESS.to_owned(), path.as_str())
+        };
+        let limits = ParseLimits::default();
+        let (doc, _) = parse_with_options(
+            &format!("<base href='{href}'>"),
+            limits,
+            &b,
+            ParseOptions { scripting: true },
+        );
+        let mut dom = Dom::new(doc.unwrap(), limits, [31, 17], false).unwrap();
+        dom.address = Some(BudgetString::copy(&b, &page).unwrap());
+        if policy {
+            let page = crate::address::parse(&b, &page).unwrap();
+            dom.rules = Some(
+                BudgetShared::new(
+                    &b,
+                    crate::script::Resources::of(&b, &page, core::iter::empty()).unwrap(),
+                )
+                .unwrap(),
+            );
+        }
+        let hold = b.charge(b.limit() - b.used() - 2048).unwrap();
+        let mut host = Clock::default();
+        assert_eq!(
+            dom.settle_base(&mut host, |_| {}),
+            Err(Termination::OutOfMemory),
+            "long page={long_page} policy={policy}"
+        );
+        assert!(dom.base().unwrap().is_none());
+        drop(hold);
+        dom.settle_base(&mut host, |_| {}).unwrap();
+        assert_eq!(dom.base().unwrap().unwrap().path_and_query(), href);
+    }
+}
+
+#[test]
+fn address_storage_worker_and_socket_grants_fail_closed_on_memory() {
+    let b = Budget::new(1024).unwrap();
+    let long = format!("https://app.test/{}", "x".repeat(8000));
+    let script = WorkerScript {
+        url: "https://app.test/test.js",
+        source: "",
+    };
+    for (url, expected) in [
+        (long.as_str(), Err(Termination::OutOfMemory)),
+        ("https://invalid host/", Ok(false)),
+    ] {
+        let grants = [
+            crate::workers::Pool::loader(&b, url).map(|v| v.is_some()),
+            crate::workers::Pool::grant(&b, url, core::slice::from_ref(&script))
+                .map(|v| v.is_some()),
+            crate::socket::Queue::new(&b, url).map(|v| v.is_some()),
+        ];
+        assert_eq!(grants, [expected; 3]);
+    }
+}
+#[test]
+fn long_browser_address_stays_charged_while_the_judged_base_survives() {
+    let b = Budget::new(32 << 20).unwrap();
+    let before = b.used();
+    let markup = format!("<base href='/{}'><script>1</script>", "x".repeat(6000));
+    let page = Session::prepare_scripts(&markup, &b, &mut Clock::default(), false, ADDRESS)
+        .unwrap()
+        .unwrap();
+    let base = page.base().unwrap().try_clone().unwrap();
+    drop(page);
+    assert!(b.used() - before >= base.retained_bytes());
+    drop(base);
+    assert_eq!(b.used(), before);
+}
+
+#[test]
+fn long_browser_address_reaches_the_document() {
+    let address = format!("https://app.test/{}", "a".repeat(65536 - 17));
+    let markup = r#"<p id=x></p><script>
+        if (location.href.length===65536 && document.URL===location.href)
+            document.getElementById('x').textContent='ok';
+        </script>"#;
+    check_queue(prepared(markup, &address).unwrap());
+    assert!(prepared(markup, &format!("{address}x")).is_none());
+}
+
+#[test]
 fn document_address_is_read_only_and_shared_with_modules() {
     check(
         r#"<base href="../assets/"><p id=x></p>
@@ -111,11 +248,13 @@ fn address_requires_a_canonical_host_supplied_fetch_url() {
 
 #[test]
 fn base_length_includes_the_normalized_leading_slash() {
-    for count in [2029, 2030] {
+    let fits = crate::address::MAX_URL - "https://other.test/?".len();
+    for count in [fits, fits + 1, fits + 2] {
         let query = "a".repeat(count);
+        let refused = count > fits;
         let html = format!(
             r#"<base href="https://other.test?{query}"><p id=x></p>
-          <script>if(document.baseURI===document.URL)
+          <script>if((document.baseURI===document.URL)==={refused})
              document.getElementById('x').textContent='ok';</script>"#
         );
         check(&html);

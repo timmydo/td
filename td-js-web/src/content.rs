@@ -1,6 +1,6 @@
 //! Bounded envelopes for a window and a site process. The window
 //! associates a physical channel with a trusted process identity.
-use td_url::MAX_URL;
+use crate::address::MAX_URL;
 mod sites;
 pub use sites::{Peer, Route, Sites};
 
@@ -144,7 +144,7 @@ impl Header {
                     .split_at_checked(self.a as usize)
                     .ok_or(Error::Format)?;
                 let url = core::str::from_utf8(address).map_err(|_| Error::Format)?;
-                if !super::url::document_address(url) {
+                if !td_url::BROWSER.is_canonical(url) {
                     return Err(Error::Format);
                 }
                 Message::Load {
@@ -190,7 +190,7 @@ impl<'a> Frame<'a> {
                 if url.len() > MAX_URL || markup.len() > MAX_MARKUP {
                     return Err(Error::Limit);
                 }
-                if !super::url::document_address(url) {
+                if !td_url::BROWSER.is_canonical(url) {
                     return Err(Error::Format);
                 }
                 packet.first = url.as_bytes();

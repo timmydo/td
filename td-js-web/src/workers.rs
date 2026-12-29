@@ -8,7 +8,7 @@ use td_js::{
     Argument, Binding, BindingError, EngineOptions, Fault, Host, Outcome, Reply, StrView,
     Termination,
 };
-use td_url::{Url, MAX_URL};
+use td_url::MAX_URL;
 
 const SETUP: &[u8] = concat!(
     "(native=>(",
@@ -145,7 +145,7 @@ fn post(
 
 impl Pool {
     pub fn loader(b: &Budget, address: &str) -> Result<Option<Self>, Termination> {
-        let Ok(doc) = Url::parse(address) else {
+        let Some(doc) = crate::address::optional(crate::address::parse(b, address))? else {
             return Ok(None);
         };
         if !doc.https {
@@ -209,7 +209,7 @@ impl Pool {
         if catalog.is_empty() || catalog.len() > SCRIPTS || !address.starts_with("https://") {
             return Ok(None);
         }
-        let Ok(doc) = Url::parse(address) else {
+        let Some(doc) = crate::address::optional(crate::address::parse(b, address))? else {
             return Ok(None);
         };
         let mut left = SOURCE_BYTES;

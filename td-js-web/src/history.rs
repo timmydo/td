@@ -3,9 +3,10 @@ use super::{
     dom::{bounded_string, check},
     HistoryState, PageHost,
 };
+use crate::address::{self, MAX_URL};
 use td_alloc::{BudgetString, BudgetVec};
 use td_js::{Binding, BindingError, Fault, Reply, StrView, Termination};
-use td_url::{Reference, Url, MAX_URL};
+use td_url::{Reference, Url};
 
 /// An untrusted request for the browser to judge as a fresh GET.
 pub struct Navigation {
@@ -47,13 +48,13 @@ pub(super) fn without_hash(url: &str) -> &str {
     url.split_once('#').map_or(url, |(base, _)| base)
 }
 
-fn same_origin(old: &str, new: &str) -> bool {
+fn same_origin(old: &BudgetString, new: &str) -> Result<bool, Termination> {
     let new = without_hash(new);
-    super::url::document_address(new)
-        && Url::parse(without_hash(old)).is_ok_and(|url| {
+    Ok(address::canonical(old.budget(), new)?.is_some()
+        && address::optional(address::parse(old.budget(), without_hash(old)))?.is_some_and(|url| {
             new.strip_prefix(url.origin())
                 .is_some_and(|tail| tail.starts_with('/'))
-        })
+        }))
 }
 
 fn target(
@@ -216,10 +217,12 @@ impl History {
             let base = if let Some(base) = base {
                 base
             } else {
-                own = super::url::canonical_document(without_hash(current)).ok_or(BAD)?;
+                own = address::canonical(current.budget(), without_hash(current))?.ok_or(BAD)?;
                 &own
             };
-            let Ok(Reference::Fetch { url, fragment }) = td_url::resolve(base, &input) else {
+            let Some(Reference::Fetch { url, fragment }) =
+                address::optional(address::resolve(current.budget(), base, &input))?
+            else {
                 return Ok(Reply::Bool(false));
             };
             super::url::serialize(host, &mut input, &url, fragment.as_deref())?;
@@ -301,7 +304,7 @@ impl History {
         if !push && !replace {
             return Err(BAD.into());
         }
-        if !same_origin(self.current()?, &url) {
+        if !same_origin(self.current()?, &url)? {
             return Ok(Reply::Bool(false));
         }
         // A forged push or replacement must not smuggle an unescaped

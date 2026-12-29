@@ -6,7 +6,7 @@ use td_alloc::{Budget, BudgetShared, BudgetString, BudgetVec};
 use td_js::{Argument, Binding, BindingError, Host, Reply, StrView, Termination};
 
 const SLOTS: usize = 4;
-const MAX_URL: usize = 2048;
+use crate::address::MAX_URL;
 const MAX_BODY: usize = 1 << 20;
 const MAX_TYPE: usize = 2048;
 // One fetch-service request has at most 64 fields of at most 8 KiB.

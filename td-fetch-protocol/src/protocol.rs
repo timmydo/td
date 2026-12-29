@@ -4,8 +4,8 @@ use core::{fmt, time::Duration};
 /// The first line of every head, both ways. A client speaking anything else
 /// gets `error malformed` and nothing more.
 pub const PROTOCOL: &str = "td-fetch 1";
-/// A head line, including its newline, in either direction. A URL or header
-/// past this is refused, not truncated.
+/// An ordinary head line including its newline. Only browser URLs and
+/// Location values can use the browser's separate address allowance.
 pub const MAX_LINE: usize = 8 * 1024;
 /// Bytes of PEM roots carried by one counted request.
 pub const MAX_TLS_CA: usize = 64 * 1024;
@@ -172,7 +172,16 @@ pub enum Invalid<'a> {
     Value(&'a str),
 }
 pub fn check_head<'a>(url: &str, headers: &[(&'a str, &str)]) -> Result<(), Invalid<'a>> {
-    if url.len() > MAX_LINE - "url \n".len() || headers.len() > MAX_HEADERS {
+    check_head_within(url, headers, MAX_LINE - "url \n".len())
+}
+
+/// Change only the URL bound. Each header line keeps the service's limit.
+pub fn check_head_within<'a>(
+    url: &str,
+    headers: &[(&'a str, &str)],
+    max: usize,
+) -> Result<(), Invalid<'a>> {
+    if url.len() > max || headers.len() > MAX_HEADERS {
         return Err(Invalid::Bound);
     }
     if url.is_empty() || url.bytes().any(|b| b.is_ascii_control()) {
@@ -253,6 +262,22 @@ impl Scope<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn browser_address_bound_does_not_change_headers_or_other_callers() {
+        let text = "x".repeat(65536);
+        assert_eq!(check_head(&text, &[]), Err(Invalid::Bound));
+        assert_eq!(check_head_within(&text, &[], text.len()), Ok(()));
+        assert_eq!(
+            check_head_within(&text, &[], text.len() - 1),
+            Err(Invalid::Bound)
+        );
+        assert_eq!(
+            check_head_within(&text, &[("x", &text)], text.len()),
+            Err(Invalid::Bound)
+        );
+        assert_eq!(check_head_within("x\n", &[], text.len()), Err(Invalid::Url));
+    }
+
     #[test]
     fn alternate_connection_and_deadline_fields_keep_wire_order() {
         let mut s = Scope {

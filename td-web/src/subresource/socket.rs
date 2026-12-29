@@ -144,7 +144,9 @@ impl Connection {
                 // on unwind. A close handler can reconnect immediately.
                 let worker = worker;
                 let _slot = slot;
-                let Ok(doc) = Url::parse(&page) else { return };
+                let Ok(doc) = crate::address::parse(page.budget(), &page) else {
+                    return;
+                };
                 let link = &worker.0;
                 let target = link.request.url.as_str();
                 let screen = Screen::subresource(
@@ -160,7 +162,12 @@ impl Connection {
                 if screen.blocks_text(target).is_some() {
                     link.blocked.store(true, Ordering::Release);
                 } else if !link.cancelled() {
-                    fetcher.socket(link, doc.origin());
+                    let Ok(origin) = td_alloc::BudgetString::copy(page.budget(), doc.origin())
+                    else {
+                        return;
+                    };
+                    drop((doc, page));
+                    fetcher.socket(link, &origin);
                 }
             })
             .ok()?;
@@ -420,6 +427,96 @@ impl Sockets {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn worker_address_socket_keeps_only_the_origin() {
+        struct Clock;
+        impl td_js::Host for Clock {
+            fn allow_compile_strings(&self) -> bool {
+                false
+            }
+            fn random_u64(&mut self) -> u64 {
+                25
+            }
+            fn print(&mut self, _: td_js::StrView<'_>) {}
+            fn wall_time_ms(&mut self) -> i64 {
+                0
+            }
+            fn now(&mut self) -> u64 {
+                0
+            }
+            fn deadline(&self) -> Option<u64> {
+                None
+            }
+            fn cancelled(&self) -> bool {
+                false
+            }
+        }
+        impl PageHost for Clock {}
+
+        struct Probe(std::sync::mpsc::SyncSender<(String, usize)>);
+        impl fetch::Fetcher for Probe {
+            fn get(&self, _: &str, _: fetch::Ask, _: &str) -> Result<fetch::Reply, String> {
+                Err("unexpected GET".into())
+            }
+            fn socket(&self, link: &Connection, origin: &str) {
+                let _ = self
+                    .0
+                    .send((origin.to_owned(), link.request.url.budget().used()));
+            }
+        }
+
+        let memory = td_alloc::Budget::new(48 << 20).unwrap();
+        let text = format!("https://example.org/?{}", "x".repeat(60 << 10));
+        let page = td_js_web::address::parse(&memory, &text).unwrap();
+        let mut prepared = td_js_web::Session::prepare_scripts(
+            "<script>new WebSocket('wss://example.org/live')</script>",
+            &memory,
+            &mut Clock,
+            false,
+            &text,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(prepared.enable_sockets().unwrap());
+        let options = td_js::EngineOptions {
+            hash_key: [5, 8],
+            stress: false,
+            verify: false,
+            print: false,
+        };
+        let mut session = prepared
+            .start_with_fetch(options, &mut Clock, &memory)
+            .unwrap();
+        let link = Connection::new(session.take_socket().unwrap()).unwrap();
+        let slots = Slots::new(&memory).unwrap();
+        let blocking = Blocking::new(blocking::Lists::None, &memory).unwrap();
+        let tally = Tally::new(&memory).unwrap();
+        let (tx, rx) = std::sync::mpsc::sync_channel(0);
+        let fetcher: fetch::Shared = Arc::new(Probe(tx));
+        let before = memory.used();
+        Connection::spawn(
+            &link,
+            &slots,
+            Some(&page),
+            &fetcher,
+            &blocking,
+            Some(&tally),
+        )
+        .unwrap();
+        let (origin, during) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        while !link.finished.load(Ordering::Acquire) && Instant::now() < until {
+            std::thread::yield_now();
+        }
+        assert!(link.finished.load(Ordering::Acquire));
+        assert_eq!(origin, page.origin());
+        assert!(
+            during <= before + td_url::MAX_URL,
+            "before {before}, during {during}"
+        );
+        assert_eq!(memory.used(), before);
+    }
 
     #[test]
     fn socket_slots_are_separate_and_release_on_drop() {

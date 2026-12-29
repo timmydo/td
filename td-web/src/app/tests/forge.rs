@@ -178,6 +178,7 @@ fn answer(status: u16, body: &[u8]) -> Reply {
         status,
         headers: vec![("content-type".into(), "text/plain".into())],
         body: body.to_vec(),
+        ..Reply::default()
     }
 }
 

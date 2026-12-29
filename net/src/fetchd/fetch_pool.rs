@@ -11,7 +11,7 @@ const LIFETIME: Duration = Duration::from_secs(60);
 const REQUESTS: usize = 16;
 
 pub(super) fn can_reuse(request: &Request) -> bool {
-    (request.unix_socket.is_some() || super::https(&request.url))
+    (request.unix_socket.is_some() || super::https(&request.url, request.browser))
         && !request.public
         && !request.stream
         && match request.method {
@@ -23,6 +23,7 @@ pub(super) fn can_reuse(request: &Request) -> bool {
 
 #[derive(PartialEq, Eq)]
 struct Key {
+    browser: bool,
     unix_socket: Option<td_fs::SocketPath>,
     roots: Option<Vec<u8>>,
     redirects: u32,
@@ -46,6 +47,7 @@ impl Key {
             return None;
         }
         Some(Self {
+            browser: request.browser,
             unix_socket: request.unix_socket,
             roots: request.tls_ca.clone(),
             redirects: match request.method {
@@ -168,6 +170,7 @@ mod tests {
     };
     fn request() -> Request {
         Request {
+            browser: false,
             unix_socket: None,
             tls_ca: None,
             method: Method::Get,
@@ -209,7 +212,11 @@ mod tests {
         let reused = acquire(&pool, &request, now, &builds);
         assert_eq!(builds.get(), 2);
         pool.completed(reused, now);
+        let ordinary = Key::for_request(&request, POLICY, Duration::from_secs(60));
         let mut changed = request;
+        changed.browser = true;
+        assert!(ordinary != Key::for_request(&changed, POLICY, Duration::from_secs(60)));
+        changed.browser = false;
         changed.tls_ca = Some(b"distinct-root-policy".to_vec());
         let different = acquire(&pool, &changed, now, &builds);
         assert_eq!(builds.get(), 3);

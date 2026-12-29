@@ -119,6 +119,8 @@ policy for the root's metadata and starts the new root's allowance
 after construction. All descendants share their ancestors' policy. The
 `filled_vec` and `copy_vec` helpers take the caller's reservation policy
 before allocating their single exact-capacity backing store.
+`string_with_capacity_in` takes the same path for an empty string.
+It refuses a capacity different from the requested byte count.
 
 The vector reserve helpers, `resize_in`, `push_in`, `extend_from_slice_in`,
 `string_in`, `reserve_string_in`, `push_str_in`, `format_in` and `write_fmt_in`
@@ -378,6 +380,13 @@ separate input, work, concurrency, descriptor and disk limits.
 
 ## Owned storage and arenas
 
+`Scratch` supplies fresh buffers to operations such as URL parsing.
+Its supplier takes the operation's budget and the exact size in bytes.
+It holds all the capacity charges together until the operation ends,
+including space for the charges themselves. A caller that keeps a result
+accounts for its retained capacity separately. Each buffer is filled
+within its reserved capacity.
+
 `BudgetVec` admits an exact requested layout before allocating and retains
 its charge alongside the vector. A grow admits the whole replacement while
 the old capacity remains charged, then requests fallible reallocation.
@@ -426,7 +435,10 @@ allocating; user-defined comparison/hash implementations remain caller code.
 `BudgetShared<T>` provides immutable strong ownership with fallible
 construction and checked, allocation-free `try_clone`. Its control block
 and inline value are charged before allocation; nested storage must retain
-its own admission. Final destruction frees the control block before dropping
+its own admission. For externally allocated storage inside the value,
+`with_retained_bytes` includes its capacity in that same charge so the
+charge follows the last handle. Count only storage the value owns and
+which has no other retained charge. Final destruction frees the control block before dropping
 the value and returning its charge. There is no weak pointer, mutable access,
 infallible Clone, or raw ownership conversion. Send/Sync require T: Send + Sync.
 ptr_eq compares retained shared values without exposing ownership.

@@ -78,6 +78,19 @@ fn provider_is_kept_and_private_changes_are_discarded() {
 }
 
 #[test]
+fn a_long_address_search_keeps_the_whole_encoded_query() {
+    let expected = format!("https://duckduckgo.com/?q={}", "%21".repeat(2000));
+    let table = Arc::new(Table::default().page(&expected, "text/html", "<p>done</p>"));
+    let mut a = app_over(table.clone());
+    key(&mut a, "C-k");
+    a.paste(&"!".repeat(2000));
+    key(&mut a, "Return");
+    settle(&mut a);
+    assert_eq!(table.urls().len(), 1);
+    assert_eq!(a.address.text(), expected);
+}
+
+#[test]
 fn searches_never_fall_back_or_truncate() {
     let table = Arc::new(Table::default());
     let mut a = app_over(table.clone());
@@ -85,9 +98,9 @@ fn searches_never_fall_back_or_truncate() {
     settle(&mut a);
     typed(&mut a, "https://bad host.example/");
     key(&mut a, "C-k");
-    a.paste(&"!".repeat(1000));
+    a.paste(&"!".repeat(23000));
     key(&mut a, "Return");
-    assert_eq!(a.status_text(), "search is too long");
+    assert!(a.status_text().contains("69026"));
     assert!(table.urls().is_empty());
 }
 

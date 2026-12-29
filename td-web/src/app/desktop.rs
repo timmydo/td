@@ -328,7 +328,10 @@ impl App {
         })
     }
 
-    fn desktop_link(&mut self, index: usize) -> Option<(Reference, bool, Chooser)> {
+    fn desktop_link(
+        &mut self,
+        index: usize,
+    ) -> Option<(crate::address::Held<Reference>, bool, Chooser)> {
         let Anchor {
             node, at: (x, y), ..
         } = (*self.desktop.links.get(index)?)?;
@@ -341,7 +344,7 @@ impl App {
             return None;
         }
         let target = self.link_target(link)?.ok()?;
-        matches!(target, Reference::Fetch { .. }).then_some((
+        matches!(*target, Reference::Fetch { .. }).then_some((
             target,
             self.targets_blank(link),
             self.page_link_chooser(node),
@@ -369,6 +372,7 @@ impl App {
         }
         let before = self.tabs.len();
         for (target, _, by) in targets.into_iter().flatten() {
+            let (target, _room) = target.into_charged();
             let len = self.tabs.len();
             self.open_tab(target, false, by);
             if self.tabs.len() == len {
@@ -438,6 +442,7 @@ impl App {
                     number(value)?
                 };
                 let (target, blank, by) = self.desktop_link(index)?;
+                let (target, _room) = target.into_charged();
                 if blank {
                     let before = self.tabs.len();
                     self.open_tab(target, true, by);

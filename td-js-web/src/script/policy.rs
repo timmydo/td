@@ -98,7 +98,7 @@ pub struct ScriptNeeds {
 /// The original response and meta policies for the browser to consult
 /// again on redirects. Keep no nonce or script text here.
 pub struct ScriptRules {
-    page: td_url::Url,
+    page: td_alloc::Resident<td_url::Url>,
     destinations: BudgetVec<Option<BudgetString>>,
     strict_dynamic: u64,
 }

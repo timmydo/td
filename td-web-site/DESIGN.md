@@ -10,6 +10,7 @@ still governs admission and rollout.
 Site handles one decoded command at a time. The trusted window
 admits only documents eligible for inline scripts without a response
 policy, sends loads in increasing order and supplies the final URL.
+Read addresses up to the browser's 64 KiB limit under the site budget.
 The first load binds the process to a scheme and host even if that
 load fails or all documents are released. Ports share a process.
 Each document has a separate Session, immutable display, timer queue

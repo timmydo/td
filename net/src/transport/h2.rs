@@ -31,7 +31,8 @@ use std::time::{Duration, Instant};
 use rustls::ClientConnection;
 use td_h2::client::{self, Ended, OpenError, SendError};
 
-use super::{Body, Error, Payload, Reach, Response, State, MAX_FIELDS, MAX_HEAD};
+use super::{head_limit, Body, Error, Payload, Reach, Response, State, MAX_FIELDS};
+use td_alloc::{Budget, BudgetVec};
 
 /// Streams one connection carries at once, at most: the most workers
 /// `--workers` may give td-fetchd (`MAX_WORKERS`, 16), above what its units
@@ -39,8 +40,6 @@ use super::{Body, Error, Payload, Reach, Response, State, MAX_FIELDS, MAX_HEAD};
 /// can carry every counted request the service holds, when the server
 /// allows as many.
 const STREAMS: usize = 16;
-/// The longest response header block taken, as an HTTP/1.1 head.
-const BLOCK: usize = MAX_HEAD;
 /// What one response may have in flight before its reader takes it: the
 /// most a connection holds of one response's body.
 const STREAM_WINDOW: u32 = 256 * 1024;
@@ -81,7 +80,26 @@ const OUT_KEPT: usize = 128 * 1024;
 /// a GOAWAY, an acknowledgement, the close.
 const CLOSING: Duration = Duration::from_secs(1);
 
-type H2 = client::Client<STREAMS, BLOCK>;
+type H2<'a> = client::Connection<STREAMS, &'a mut [u8], &'a mut [u8]>;
+
+/// Both HPACK buffers belong to, and stay charged to, this connection.
+fn buffers(browser: bool) -> Result<(BudgetVec<u8>, BudgetVec<u8>), td_alloc::BudgetError> {
+    let block = head_limit(browser);
+    let field = if browser {
+        td_url::BROWSER.max_bytes().saturating_add("location".len())
+    } else {
+        client::MAX_FIELD
+    };
+    let budget = Budget::new(
+        Budget::metadata_bytes()
+            .saturating_add(block)
+            .saturating_add(field),
+    )?;
+    Ok((
+        BudgetVec::filled(&budget, block, 0)?,
+        BudgetVec::filled(&budget, field, 0)?,
+    ))
+}
 
 /// The connections exchanges may share. Each is kept under the origin it
 /// reaches and the share key of the client that made it (`Client::with_h2`),
@@ -124,6 +142,7 @@ impl Drop for Pool {
 /// the same way, of clients giving the same share key.
 #[derive(Clone, PartialEq)]
 pub(super) struct Key {
+    pub(super) browser: bool,
     pub(super) reach: Reach,
     pub(super) share: Arc<[u8]>,
 }
@@ -195,6 +214,7 @@ impl Pool {
             stall: self.stall,
         });
         let driver = Driver {
+            browser: key.browser,
             link: Arc::clone(&link),
             tls,
             socket,
@@ -372,6 +392,9 @@ impl Board {
     }
 }
 
+/// RFC 9113 field list size includes 32 bytes per field and the status.
+const STATUS_BYTES: usize = 32 + ":status".len() + 3;
+
 /// One request on a connection, from its head to its response's end.
 struct Exchange {
     ticket: u64,
@@ -387,6 +410,7 @@ struct Exchange {
     /// server wants no more of it.
     sent_end: bool,
     fields: Vec<(String, Vec<u8>)>,
+    ordinary_bytes: usize,
     status: Option<u16>,
     /// Body octets received and not yet read, at most the stream window.
     inbound: Vec<u8>,
@@ -529,6 +553,7 @@ pub(super) fn exchange(
             body_done: !head.body,
             sent_end: false,
             fields: Vec::new(),
+            ordinary_bytes: STATUS_BYTES,
             status: None,
             inbound: Vec::new(),
             released: 0,
@@ -774,7 +799,22 @@ impl client::Handler for Deliver<'_> {
     fn field(&mut self, stream: u32, name: &[u8], value: &[u8]) -> Result<(), &'static str> {
         let exchange = self.0.stream(stream).ok_or("the request went")?;
         let name = std::str::from_utf8(name).map_err(|_| "a field name not ASCII")?;
-        exchange.fields.push((name.to_string(), value.to_vec()));
+        // The decoder also bounds the whole list and the first
+        // Location value by this connection's block and scratch.
+        let location = name == "location" && !exchange.fields.iter().any(|(n, _)| n == name);
+        if !location && name.len().saturating_add(value.len()) > client::MAX_FIELD {
+            return Err("response field over the bound");
+        }
+        exchange.ordinary_bytes = exchange
+            .ordinary_bytes
+            .saturating_add(32 + name.len())
+            .saturating_add(if location { 0 } else { value.len() });
+        if exchange.ordinary_bytes > super::MAX_HEAD {
+            return Err("response headers over the bound");
+        }
+        let copy = td_alloc::copy_vec(&td_alloc::Alloc::UNLIMITED, value)
+            .map_err(|_| "no room for response field")?;
+        exchange.fields.push((name.to_string(), copy));
         Ok(())
     }
 
@@ -836,6 +876,7 @@ impl client::Handler for Deliver<'_> {
 /// A connection's driver: the TLS session, td-h2's client and the
 /// writing side of the socket.
 struct Driver {
+    browser: bool,
     link: Arc<Link>,
     tls: Box<ClientConnection>,
     socket: TcpStream,
@@ -851,7 +892,13 @@ struct Driver {
 
 impl Driver {
     fn run(mut self) {
-        let mut client = Box::new(H2::new(config()));
+        let Ok((mut block, mut field)) = buffers(self.browser) else {
+            return;
+        };
+        let Some(mut client) = H2::with_buffers(config(self.browser), &mut block, &mut field)
+        else {
+            return;
+        };
         let why = self.serve(&mut client);
         self.finish(&mut client, why);
     }
@@ -1151,11 +1198,11 @@ impl Driver {
 }
 
 /// td-h2's client as a connection's driver runs it.
-fn config() -> client::Config {
+fn config(browser: bool) -> client::Config {
     client::Config {
         stream_window: STREAM_WINDOW,
         connection_window: STREAM_WINDOW.saturating_mul(STREAMS as u32),
-        max_header_list: u32::try_from(MAX_HEAD).unwrap_or(u32::MAX),
+        max_header_list: u32::try_from(head_limit(browser)).unwrap_or(u32::MAX),
         max_fields: MAX_FIELDS,
     }
 }

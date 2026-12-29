@@ -2,6 +2,26 @@
 use td_alloc::{Arena, Budget, BudgetError, BudgetString, BudgetVec, Buffer};
 
 #[test]
+fn string_buffers_hold_all_scratch_until_the_operation_ends() {
+    let root = Budget::new(12 << 10).unwrap();
+    let before = root.used();
+    let mut scratch = td_alloc::Scratch::new(&root).unwrap();
+    let small = scratch
+        .buffer(1, td_alloc::string_with_capacity_in)
+        .unwrap();
+    let path = scratch
+        .buffer(6000, td_alloc::string_with_capacity_in)
+        .unwrap();
+    assert!(root.used() >= before + small.capacity() + path.capacity());
+    drop((small, path));
+    assert!(scratch
+        .buffer(7000, td_alloc::string_with_capacity_in)
+        .is_none());
+    drop(scratch);
+    assert_eq!(root.used(), before);
+}
+
+#[test]
 fn shrinking_returns_only_excess_to_all_ancestors_without_allocating() {
     let meta = Budget::metadata_bytes();
     let root = Budget::with_reservation_limit(3 * meta + 100, 2).unwrap();
@@ -337,6 +357,29 @@ fn tight_budget_arena_growth_uses_one_allocation_instead_of_exact_steps() {
     assert_eq!(arena.get(2499), Some(&7));
     drop(arena);
     assert_eq!(root.used(), Budget::metadata_bytes());
+}
+
+#[test]
+fn shared_retained_bytes_follow_the_last_handle() {
+    use td_alloc::BudgetShared;
+    let budget = Budget::new(4096).unwrap();
+    let before = budget.used();
+    let owner = BudgetShared::with_retained_bytes(&budget, 0u8, 2048).unwrap();
+    let after = budget.used();
+    assert!(after >= before + 2048);
+    let other = owner.try_clone().unwrap();
+    drop(owner);
+    assert_eq!(budget.used(), after);
+    assert!(matches!(
+        BudgetShared::with_retained_bytes(&budget, 0u8, 2048),
+        Err(BudgetError::Limit)
+    ));
+    assert!(matches!(
+        BudgetShared::with_retained_bytes(&budget, 0u8, usize::MAX),
+        Err(BudgetError::Overflow)
+    ));
+    drop(other);
+    assert_eq!(budget.used(), before);
 }
 
 #[test]

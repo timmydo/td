@@ -16,6 +16,24 @@ fn load(markup: &str, h: &mut Clock) -> Result<Option<Session>, Termination> {
 }
 
 #[test]
+fn long_browser_address_in_fetch_and_xhr() {
+    let mut s = session(
+        r#"<script>
+        const url="https://app.test/"+"a".repeat(65536-17);
+        fetch(new Request(url));
+        const x=new XMLHttpRequest();
+        x.open("GET",url);x.send();
+        try{new Request(url+"a");throw 1}catch(e){if(!(e instanceof TypeError))throw e}
+        </script>"#,
+    );
+    assert_eq!(s.errors(), 0);
+    for _ in 0..2 {
+        assert_eq!(s.take_fetch().unwrap().reference.len(), 65536);
+    }
+    assert!(s.take_fetch().is_none());
+}
+
+#[test]
 fn form_data_dispatch_creates_a_fresh_event_despite_constructor_changes() {
     let mut s = session(
         r#"<p id=x>pending</p><form></form><script>
@@ -577,7 +595,7 @@ fn bounds_and_task_termination() {
         fetch("bad",{method:"POST",body:"€".repeat(349526)}).catch(denied);
         fetch("bad",{body:'no GET body'}).catch(denied);
         fetch("bad",{headers:{"bad name":"not sent"}}).catch(denied);
-        fetch("x".repeat(2049)).catch(denied);
+        fetch("x".repeat(65537)).catch(denied);
         for(let i=0;i<5;i++)fetch(i).catch(denied);
     </script>"#,
     );
@@ -1082,8 +1100,8 @@ fn xhr_checks_modes_and_preserves_recycled_slots_on_reentrant_abort() {
         }
         for(const method of ["connECT","TRACE","track"])rejected(method,"/",true,"SecurityError");
         for(const method of ["","bad name","\t","é"])rejected(method,"/",true,"SyntaxError");
-        new XMLHttpRequest().open("GET","/".repeat(2048));
-        rejected("GET","/".repeat(2049),true,"SyntaxError");
+        new XMLHttpRequest().open("GET","/".repeat(65536));
+        rejected("GET","/".repeat(65537),true,"SyntaxError");
         rejected("GET","/",false,"InvalidAccessError");
         try{x.send();throw 3}catch(e){if(!(e instanceof DOMException)||e.name!=="InvalidStateError")throw e}
         x.open("GET","/first");

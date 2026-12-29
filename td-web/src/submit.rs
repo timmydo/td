@@ -7,13 +7,14 @@
 //! `text/plain` (HTML's "submit as entity body"), written into buffers of
 //! the budget given, the window's: a POST's body outlives its page.
 
+use crate::address::{self, MAX_URL};
 use crate::files::Source;
 use std::sync::atomic::{AtomicU64, Ordering};
 use td_alloc::{Budget, BudgetError, BudgetShared, BudgetString, BudgetVec};
 use td_html::document::NodeId;
 use td_page::controls::{self, Entries, State, Value};
 use td_page::tree::Tree;
-use td_url::{Reference, Url, MAX_URL};
+use td_url::{AddressError, Reference, Url};
 
 /// The most bytes a form's fields make in a POST body, held in memory
 /// and in the history: some two hundred pages of text. Its files are
@@ -199,10 +200,10 @@ const PLAIN: &str = "text/plain";
 #[derive(Debug)]
 pub enum Submission {
     /// To this reference, by GET, its entries as said.
-    Get(Reference, Entries),
+    Get(address::Held<Reference>, Entries),
     /// To this reference's URL, the fragment its action named after, by
     /// POST, its body the entries in its encoding, in the budget given.
-    Post(Reference, BudgetShared<Body>, Entries),
+    Post(address::Held<Reference>, BudgetShared<Body>, Entries),
     /// Nowhere: a `dialog` form's method.
     Nowhere,
 }
@@ -213,7 +214,7 @@ pub enum Refusal {
     /// Its action is not an `http` or `https` URL, or is not one at all.
     Action,
     /// Its entries make a URL past `MAX_URL`.
-    TooLong,
+    TooLong(usize),
     /// Its entries make a body past `MAX_FORM_BODY`.
     TooLarge,
     /// Its files together have no length a request could name.
@@ -230,7 +231,7 @@ impl Refusal {
     pub fn says(self) -> &'static str {
         match self {
             Refusal::Action => "the form is not sent: its action is not an http or https address",
-            Refusal::TooLong => "the form is not sent: its data makes an address past 2 KiB",
+            Refusal::TooLong(_) => "the form is not sent: its address is too long",
             Refusal::TooLarge => "the form is not sent: the text in its fields is past 1 MiB",
             Refusal::Length => {
                 "the form is not sent: its files together are larger than a request can be"
@@ -242,6 +243,42 @@ impl Refusal {
             Refusal::Memory => "the form is not sent: no memory",
         }
     }
+}
+
+impl From<AddressError> for Refusal {
+    fn from(why: AddressError) -> Self {
+        match why {
+            AddressError::Storage => Self::Memory,
+            AddressError::Length { bytes, .. } => Self::TooLong(bytes),
+            AddressError::Invalid(_) => Self::Action,
+        }
+    }
+}
+
+/// Count the encoded address, even past its limit, but keep only a
+/// bounded buffer. A fragment adds its separator and is sent separately.
+pub(crate) fn encoded_address<T>(
+    budget: &Budget,
+    fragment: Option<&str>,
+    write: impl FnOnce(&mut dyn FnMut(&str) -> Result<(), BudgetError>) -> Result<T, BudgetError>,
+) -> Result<(BudgetString, T), AddressError> {
+    let mut bytes = fragment.map_or(0, |name| name.len().saturating_add(1));
+    let mut text = BudgetString::new(budget).map_err(|_| AddressError::Storage)?;
+    let entries = write(&mut |part| {
+        bytes = bytes.saturating_add(part.len());
+        if bytes <= MAX_URL {
+            text.try_push_str(part)?;
+        }
+        Ok(())
+    })
+    .map_err(|_| AddressError::Storage)?;
+    if bytes > MAX_URL {
+        return Err(AddressError::Length {
+            bytes,
+            max: MAX_URL,
+        });
+    }
+    Ok((text, entries))
 }
 
 /// What a multipart body is written into is full.
@@ -281,12 +318,13 @@ pub fn submission(
     }
     let post = method.eq_ignore_ascii_case("post");
     let action = from("formaction", "action").filter(|a| !a.is_empty());
-    let (resolved, fragment) = match action {
-        None => (None, None),
-        Some(action) => match td_url::resolve(base, action) {
-            Ok(Reference::Fetch { url, fragment }) => (Some(url), fragment),
-            Ok(Reference::Other { .. }) | Err(_) => return Err(Refusal::Action),
-        },
+    let resolved = action
+        .map(|action| address::resolve(budget, base, action))
+        .transpose()?;
+    let (url, fragment) = match resolved.as_deref() {
+        Some(Reference::Fetch { url, fragment }) => (url, fragment.as_deref()),
+        Some(Reference::Other { .. }) => return Err(Refusal::Action),
+        None => (page, None),
     };
     if post {
         let enctype = match from("formenctype", "enctype") {
@@ -302,23 +340,23 @@ pub fn submission(
         };
         let (body, sent) = body(&written, enctype, budget, sources, page.origin())?;
         let body = BudgetShared::new(budget, body).map_err(|_| Refusal::Memory)?;
-        let url = match resolved {
-            Some(url) => url,
-            None => Url::parse(&page.text()).map_err(|_| Refusal::Action)?,
+        let target = match resolved {
+            Some(target) => target,
+            None => address::reference(
+                budget,
+                Reference::Fetch {
+                    url: crate::app::copy_url(budget, page).ok_or(Refusal::Memory)?,
+                    fragment: None,
+                },
+            )?,
         };
-        return Ok(Submission::Post(
-            Reference::Fetch { url, fragment },
-            body,
-            sent,
-        ));
+        return Ok(Submission::Post(target, body, sent));
     }
-    let url = resolved.as_ref().unwrap_or(page);
-    let mut text =
-        td_alloc::BudgetString::with_capacity(budget, MAX_URL).map_err(|_| Refusal::Memory)?;
-    let entries =
-        write_get(&mut text, url, tree, form, submitter, state).map_err(|_| Refusal::TooLong)?;
-    let url = Url::parse(&text).map_err(|_| Refusal::TooLong)?;
-    Ok(Submission::Get(Reference::Fetch { url, fragment }, entries))
+    let (text, entries) = encoded_address(budget, fragment, |put| {
+        write_get(put, url, tree, form, submitter, state)
+    })?;
+    let target = address::get(budget, &text, resolved)?;
+    Ok(Submission::Get(target, entries))
 }
 
 /// A form to write: its tree, node, submitter and the person's changes.
@@ -436,9 +474,9 @@ fn body(
     ))
 }
 
-/// `url` with its query the form's entries, into `text`'s room alone.
+/// Write the URL with its query replaced by the form's entries.
 fn write_get(
-    text: &mut BudgetString,
+    put: &mut dyn FnMut(&str) -> Result<(), BudgetError>,
     url: &Url,
     tree: &Tree,
     form: NodeId,
@@ -447,16 +485,16 @@ fn write_get(
 ) -> Result<Entries, BudgetError> {
     let path = url.path_and_query();
     let path = path.split_once('?').map_or(path, |(path, _)| path);
-    text.push_str_within_capacity(url.origin())?;
-    text.push_str_within_capacity(path)?;
-    text.push_str_within_capacity("?")?;
+    put(url.origin())?;
+    put(path)?;
+    put("?")?;
     let form = Form {
         tree,
         form,
         submitter,
         state,
     };
-    urlencoded(&form, &mut |piece| text.push_str_within_capacity(piece))
+    urlencoded(&form, put)
 }
 
 /// A value's scalars as a name-value pair's (HTML's "convert to a list
@@ -747,8 +785,8 @@ mod tests {
         }
         let get = form("multipart/form-data").replace("method=post", "method=get");
         match sent(&get, None).unwrap() {
-            Submission::Get(Reference::Fetch { url, .. }, _) => assert_eq!(
-                url.text(),
+            Submission::Get(target, _) => assert_eq!(
+                get_parts(&target).0.text(),
                 "https://example.org/dir/page?a%22b=x&c%0D%0Ad%0D%0Ae=y&up=&t=l1%0D%0Al2"
             ),
             other => panic!("{other:?}"),
@@ -987,11 +1025,41 @@ mod tests {
         assert_eq!(whole(&body, 65536), whole(&body, 1 << 20));
     }
 
+    fn get_parts(target: &Reference) -> (&Url, &Option<String>) {
+        let Reference::Fetch { url, fragment } = target else {
+            panic!()
+        };
+        (url, fragment)
+    }
+
     fn get(html: &str, submitter: Option<&str>) -> (String, Option<String>) {
         match sent(html, submitter).unwrap() {
-            Submission::Get(Reference::Fetch { url, fragment }, _) => (url.text(), fragment),
+            Submission::Get(target, _) => {
+                let (url, fragment) = get_parts(&target);
+                (url.text(), fragment.clone())
+            }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn long_get_addresses_count_encoded_entries_and_the_fragment() {
+        let start = "https://example.org/dir/page?q=";
+        let form = |len| {
+            format!(
+                "<form id=f action='/dir/page#x'><input type=hidden name=q value='{}'></form>",
+                "v".repeat(len - start.len() - 2)
+            )
+        };
+        for len in [6000, MAX_URL] {
+            let (url, hash) = get(&form(len), None);
+            assert_eq!(url.len(), len - 2);
+            assert_eq!(hash.as_deref(), Some("x"));
+        }
+        assert_eq!(
+            sent(&form(MAX_URL + 1), None).err(),
+            Some(Refusal::TooLong(MAX_URL + 1))
+        );
     }
 
     /// The action: none or empty the page's URL, its old query replaced
@@ -1029,7 +1097,8 @@ mod tests {
         let posted =
             "<form id=f method=post action='/p?x=1#here'><input name=q value='a b'></form>";
         match sent(posted, None).unwrap() {
-            Submission::Post(Reference::Fetch { url, fragment }, body, _) => {
+            Submission::Post(target, body, _) => {
+                let (url, fragment) = get_parts(&target);
                 assert_eq!(url.text(), "https://example.org/p?x=1");
                 assert_eq!(fragment.as_deref(), Some("here"));
                 assert_eq!(body.bytes(), b"q=a+b");
@@ -1052,9 +1121,10 @@ mod tests {
             Some(Refusal::Action)
         );
         let long = format!(
-            "<form id=f><input name=q value='{}'></form>",
-            "x".repeat(MAX_URL)
+            "<form id=f><textarea name=q>{}</textarea></form>",
+            "!".repeat(MAX_URL / 3)
         );
-        assert_eq!(sent(&long, None).err(), Some(Refusal::TooLong));
+        let bytes = "https://example.org/dir/page?q=".len() + (MAX_URL / 3) * 3;
+        assert_eq!(sent(&long, None).err(), Some(Refusal::TooLong(bytes)));
     }
 }

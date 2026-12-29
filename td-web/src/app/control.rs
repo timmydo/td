@@ -547,11 +547,16 @@ fn facts(app: &App, budget: &Budget, out: &mut StateWriter<'_>) -> control::Resu
         u8::from(app.reading.is_some())
     )?;
     let view = &app.current.view;
-    match view.focus.and_then(|link| app.link_shown(link)) {
+    let shown = |link: Option<usize>| {
+        link.and_then(|link| app.try_link_shown(link))
+            .transpose()
+            .map_err(|_| Error::Limit)
+    };
+    match shown(view.focus)? {
         Some(address) => write!(out, "\tlink={}", Controls(address))?,
         None => write!(out, "\tlink=none")?,
     }
-    match app.hover.and_then(|link| app.link_shown(link)) {
+    match shown(app.hover)? {
         Some(address) => write!(out, "\thover={}", Controls(address))?,
         None => write!(out, "\thover=none")?,
     }

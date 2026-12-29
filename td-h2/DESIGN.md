@@ -134,6 +134,14 @@ at most `BLOCK` octets, a field scratch of `MAX_FIELD` (16 KiB), a 2 KiB
 control outbox and `STREAMS` stream records. It holds no body octet: DATA
 goes straight from the driver's input to its `Handler`.
 
+`Client` is the inline form of `Connection`. With
+`Connection::with_buffers` the caller lends a nonempty header block
+and at least 4,096 octets of field scratch until the connection drops.
+Their lengths take the place of `BLOCK` and `MAX_FIELD` throughout.
+The caller can charge these buffers to a connection without putting
+large arrays on a thread's stack. Neither buffer grows during use.
+Both forms keep identical HPACK table bounds and frame rules.
+
 **Start.** A new connection's output is the preface, a SETTINGS frame
 (`SETTINGS_ENABLE_PUSH` 0, `SETTINGS_HEADER_TABLE_SIZE` 4,096, the
 configured stream window as `SETTINGS_INITIAL_WINDOW_SIZE` and the

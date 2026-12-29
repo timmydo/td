@@ -52,13 +52,32 @@ pub const USER_AGENT: &str = concat!("td-web/", env!("CARGO_PKG_VERSION"));
 const REDIRECTS: &[u16] = &[301, 302, 303, 307, 308];
 
 /// What the origin answered.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Default)]
 pub struct Reply {
     pub status: u16,
     /// Names in lower case, in the order the origin sent them.
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+    pub(crate) location_room: Option<td_alloc::Charge>,
 }
+
+impl std::fmt::Debug for Reply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Reply")
+            .field("status", &self.status)
+            .field("headers", &self.headers)
+            .field("body", &self.body)
+            .finish()
+    }
+}
+
+impl PartialEq for Reply {
+    fn eq(&self, other: &Self) -> bool {
+        self.status == other.status && self.headers == other.headers && self.body == other.body
+    }
+}
+
+impl Eq for Reply {}
 
 impl td_fetch_client::ReplySink for Reply {
     fn header(&mut self, name: &str, value: &str) -> Option<()> {
@@ -75,6 +94,17 @@ impl td_fetch_client::ReplySink for Reply {
 }
 
 impl Reply {
+    fn redirect_room(
+        &self,
+        budget: &Budget,
+        size: usize,
+    ) -> Result<Option<td_alloc::Charge>, td_alloc::BudgetError> {
+        self.location_room
+            .is_none()
+            .then(|| budget.charge(size))
+            .transpose()
+    }
+
     /// An earlier inline header cannot mask an attachment.
     pub fn attachment(&self) -> Option<usize> {
         self.headers.iter().position(|(name, value)| {
@@ -286,6 +316,8 @@ fn preflight_headers<'a>(
 /// for an answer charged to the page root before reading its bytes, which
 /// is kept for a save and not shown.
 pub struct Navigation<'a> {
+    /// Count the inherited fragment without ever putting it on the wire.
+    pub fragment_bytes: usize,
     budget: &'a td_alloc::Budget,
     pub charge: Option<td_alloc::Charge>,
 }
@@ -294,6 +326,7 @@ impl<'a> Navigation<'a> {
     pub fn new(budget: &'a td_alloc::Budget) -> Self {
         Self {
             budget,
+            fragment_bytes: 0,
             charge: None,
         }
     }
@@ -359,6 +392,15 @@ impl td_fetch_client::ReplySink for Incoming<'_, '_> {
 /// unless it is empty; and one POST of a form's body (DESIGN.md §11,
 /// "Forms"), which a fetcher that sends none refuses.
 pub trait Fetcher: Send + Sync {
+    /// Address scratch for downloads and subresources without a navigation.
+    #[cfg(not(test))]
+    fn address_budget(&self) -> Result<Budget, td_alloc::BudgetError>;
+
+    #[cfg(test)]
+    fn address_budget(&self) -> Result<Budget, td_alloc::BudgetError> {
+        Budget::new(1 << 20)
+    }
+
     fn get(&self, url: &str, ask: Ask, cookie: &str) -> Result<Reply, String>;
 
     /// Counted fixture transports already hold the body.
@@ -495,7 +537,69 @@ pub trait Fetcher: Send + Sync {
 pub type Shared = Arc<dyn Fetcher>;
 
 /// The fetch service at `$XDG_RUNTIME_DIR/td-fetch/socket`.
-pub struct Service;
+pub struct Service(pub Budget);
+
+/// The ordinary reply line stays on the client's stack. Only a long
+/// Location uses this additional buffer, beside the retained header.
+struct BrowserSink<'a, S> {
+    inner: &'a mut S,
+    budget: &'a Budget,
+    scratch: Option<td_alloc::Charge>,
+}
+
+impl<'a, S> BrowserSink<'a, S> {
+    fn new(inner: &'a mut S, budget: &'a Budget) -> Self {
+        Self {
+            inner,
+            budget,
+            scratch: None,
+        }
+    }
+}
+
+impl AsMut<Reply> for Reply {
+    fn as_mut(&mut self) -> &mut Reply {
+        self
+    }
+}
+
+impl AsMut<Reply> for Incoming<'_, '_> {
+    fn as_mut(&mut self) -> &mut Reply {
+        &mut self.reply
+    }
+}
+
+impl<S: td_fetch_client::ReplySink + AsMut<Reply>> td_fetch_client::ReplySink
+    for BrowserSink<'_, S>
+{
+    fn address_limit(&self) -> usize {
+        crate::address::MAX_URL
+    }
+
+    fn address_buffer(&mut self, bytes: usize) -> Option<Vec<u8>> {
+        self.scratch = Some(self.budget.charge(bytes).ok()?);
+        td_alloc::filled_vec(self.budget, bytes, 0).ok()
+    }
+
+    fn header(&mut self, name: &str, value: &str) -> Option<()> {
+        if name.eq_ignore_ascii_case("location") && value.len() > td_url::MAX_URL {
+            if self.inner.as_mut().location_room.is_some() {
+                return None;
+            }
+            let room = self.budget.charge(value.len()).ok()?;
+            self.inner.header(name, value)?;
+            self.inner.as_mut().location_room = Some(room);
+        } else {
+            self.inner.header(name, value)?;
+        }
+        self.scratch = None;
+        Some(())
+    }
+
+    fn body(&mut self, len: usize) -> Option<&mut [u8]> {
+        self.inner.body(len)
+    }
+}
 
 /// A form POST's head fields, the `cookie` last so that an empty one can
 /// be left off.
@@ -542,7 +646,7 @@ fn stream(
     ask: Ask,
     cookie: &str,
     stopped: &dyn Fn() -> bool,
-    reply: &mut Reply,
+    (reply, budget): (&mut Reply, &Budget),
 ) -> Result<Option<td_fetch_client::Download>, td_fetch_client::Error> {
     let head = Head::request(ask.accept, "", cookie, fields)
         .map_err(|_| td_fetch_client::Error::Io(String::new()))?;
@@ -555,7 +659,7 @@ fn stream(
         headers,
         ask.deadline
             .ok_or_else(|| td_fetch_client::Error::Io(String::new()))?,
-        reply,
+        &mut BrowserSink::new(reply, budget),
         stopped,
         &|path, end| GET_CONNECTORS.connect_until(td_fs::SocketPath::new(path)?, end),
     )?;
@@ -564,6 +668,10 @@ fn stream(
 }
 
 impl Fetcher for Service {
+    fn address_budget(&self) -> Result<Budget, td_alloc::BudgetError> {
+        self.0.try_clone()
+    }
+
     fn document(
         &self,
         url: &str,
@@ -600,7 +708,7 @@ impl Fetcher for Service {
             bytes,
             MAX_HELD,
             ask.public,
-            &mut incoming,
+            &mut BrowserSink::new(&mut incoming, &self.0),
         )
         .map_err(|why| {
             let budget = incoming.navigation.budget;
@@ -653,7 +761,7 @@ impl Fetcher for Service {
             },
             MAX_HELD,
             ask.public,
-            &mut reply,
+            &mut BrowserSink::new(&mut reply, budget),
             stopped,
             &|path, end| GET_CONNECTORS.connect_until(td_fs::SocketPath::new(path)?, end),
         )
@@ -689,7 +797,7 @@ impl Fetcher for Service {
             ask,
             cookie,
             stopped,
-            reply,
+            (reply, &self.0),
         )
         .map_err(|why| {
             let admission = td_alloc::Alloc::UNLIMITED;
@@ -714,7 +822,7 @@ impl Fetcher for Service {
             ask,
             cookie,
             stopped,
-            reply,
+            (reply, &self.0),
         )
         .map_err(|_| Failure::Fetch)
     }
@@ -761,7 +869,13 @@ impl Fetcher for Service {
             return Err(Failure::Stopped);
         };
         storage.status = td_fetch_client::request_public_within(
-            method, url, headers, bytes, ask.limit, left, storage,
+            method,
+            url,
+            headers,
+            bytes,
+            ask.limit,
+            left,
+            &mut BrowserSink::new(storage, &self.0),
         )
         .map_err(|why| match outgrown(&why) {
             Some(LARGE) => Failure::Large,
@@ -788,11 +902,7 @@ impl Fetcher for Service {
             },
             None => None,
         };
-        reply_of(if ask.public {
-            td_fetch_client::get_public_within(url, headers, Some(ask.limit), within)
-        } else {
-            td_fetch_client::get(url, headers, Some(ask.limit), Some(0))
-        })
+        self.exchange("GET", url, headers, &[], ask, within)
     }
 
     /// A form's POST: the service follows none of its redirects, and a
@@ -810,28 +920,37 @@ impl Fetcher for Service {
             Some((_, without)) if cookie.is_empty() => without,
             _ => &all,
         };
-        reply_of(if ask.public {
-            td_fetch_client::post_public(url, headers, body.bytes, Some(ask.limit))
-        } else {
-            td_fetch_client::post(url, headers, body.bytes, Some(ask.limit))
-        })
+        self.exchange("POST", url, headers, body.bytes, ask, None)
     }
 }
 
-/// The service's answer as a `Reply`, or its refusal said.
-fn reply_of(
-    response: Result<td_fetch_client::Response, td_fetch_client::Error>,
-) -> Result<Reply, String> {
-    response
-        .map(|response| Reply {
-            status: response.status,
-            headers: response.headers,
-            body: response.body,
-        })
+impl Service {
+    fn exchange(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &[(&str, &str)],
+        bytes: &[u8],
+        ask: Ask,
+        within: Option<std::time::Duration>,
+    ) -> Result<Reply, String> {
+        let mut reply = Reply::default();
+        reply.status = td_fetch_client::browser_into(
+            method,
+            url,
+            headers,
+            bytes,
+            ask.limit,
+            ask.public,
+            within,
+            &mut BrowserSink::new(&mut reply, &self.0),
+        )
         .map_err(|why| match outgrown(&why) {
             Some(LARGE) => LARGE.into(),
-            _ => why.to_string(),
-        })
+            _ => td_alloc::format_in(&self.0, format_args!("{why}")).unwrap_or_default(),
+        })?;
+        Ok(reply)
+    }
 }
 
 /// A document as it arrived: the URL that answered, after redirects, and
@@ -839,7 +958,7 @@ fn reply_of(
 /// navigation named unless a cross-origin hop has since dropped it.
 #[derive(Debug, Eq, PartialEq)]
 pub struct Loaded {
-    pub url: Url,
+    pub url: crate::address::Held<Url>,
     pub fragment: Option<String>,
     /// Whether the initial fragment can be kept if no hop named one.
     pub inherit_fragment: bool,
@@ -968,21 +1087,47 @@ enum Journey<'a, 'b> {
     Download,
 }
 
+/// Policy upgrades and inherited fragments can lengthen an already
+/// checked address. Check the actual destination before following it.
+pub(crate) fn check_address(url: &Url, fragment: Option<&str>) -> Result<(), td_url::AddressError> {
+    check_length(url, fragment.map_or(0, |s| s.len() + 1))
+}
+
+fn check_length(url: &Url, fragment_bytes: usize) -> Result<(), td_url::AddressError> {
+    let bytes = url.origin().len() + url.path_and_query().len() + fragment_bytes;
+    let max = crate::address::MAX_URL;
+    if bytes > max {
+        return Err(td_url::AddressError::Length { bytes, max });
+    }
+    Ok(())
+}
+
 fn follow(
     screen: &Screen<'_>,
     fetcher: &dyn Fetcher,
     cookies: &Cookies,
-    mut url: Url,
+    url: Url,
     first: Resent,
     stopped: &dyn Fn() -> bool,
     mut journey: Journey<'_, '_>,
 ) -> Result<(Loaded, Option<td_fetch_client::Download>), String> {
     let refresh = matches!(journey, Journey::Refresh(_));
+    let budget = match &journey {
+        Journey::Refresh(nav) | Journey::Navigation(_, _, nav) => nav.budget.try_clone(),
+        Journey::Download => fetcher.address_budget(),
+    }
+    .map_err(|_| "no memory for the address")?;
+    let mut url =
+        crate::address::Held::url(&budget, url, None).map_err(|_| "no memory for the address")?;
     let (post, cache) = match &journey {
         Journey::Navigation(post, cache, _) => (*post, *cache),
         _ => (None, None),
     };
-    let mut fragment = None;
+    let initial_fragment = match &journey {
+        Journey::Refresh(nav) | Journey::Navigation(_, _, nav) => nav.fragment_bytes,
+        Journey::Download => 0,
+    };
+    let mut fragment: Option<String> = None;
     let mut inherit_fragment = true;
     let mut public = first.public || post.is_some_and(|p| p.public);
     let mut context = first.context;
@@ -1000,6 +1145,14 @@ fn follow(
         if stopped() {
             return Err(STOPPED.into());
         }
+        let inherited = if inherit_fragment {
+            initial_fragment
+        } else {
+            0
+        };
+        check_length(&url, fragment.as_deref().map_or(inherited, |s| s.len() + 1)).map_err(
+            |why| td_alloc::format_in(&budget, format_args!("{why}")).unwrap_or_default(),
+        )?;
         if let Some(hit) = screen.blocks(&url) {
             let notice = blocking::notice(&url, hit, screen.site());
             let admission = td_alloc::Alloc::UNLIMITED;
@@ -1025,6 +1178,7 @@ fn follow(
             return Err(STOPPED.into());
         }
         let ask = Ask::navigation(public);
+        let text = blocking::page_text(&url, &budget).map_err(|_| "no memory for the address")?;
         let (reply, stream) = match &mut journey {
             // Each hop's head, then each frame, has the wait; the whole has none.
             Journey::Download => {
@@ -1034,7 +1188,7 @@ fn follow(
                     ..ask
                 };
                 let mut reply = Reply::default();
-                let stream = fetcher.download(&url.text(), ask, cookie, stopped, &mut reply)?;
+                let stream = fetcher.download(&text, ask, cookie, stopped, &mut reply)?;
                 (reply, stream)
             }
             Journey::Navigation(_, _, nav) | Journey::Refresh(nav) => {
@@ -1042,7 +1196,6 @@ fn follow(
                 let reply = match post {
                     Some(body) => {
                         let origin = request_origin(initiator, tainted, &url);
-                        let text = url.text();
                         let result = match body.files {
                             Some(form) => {
                                 fetcher.upload(&text, ask, cookie, (origin, form), stopped, nav)
@@ -1053,7 +1206,6 @@ fn follow(
                         result?
                     }
                     None => {
-                        let text = url.text();
                         let mut load = || fetcher.document(&text, ask, cookie, None, nav);
                         if let Some(access) = cache.filter(|_| hops == 0) {
                             access.get(
@@ -1119,14 +1271,22 @@ fn follow(
         if hops > MAX_REDIRECTS {
             return Err(format!(
                 "{} redirected more than {MAX_REDIRECTS} times",
-                crate::shown::address(&url.text(), NAMED)
+                crate::shown::address(&text, NAMED)
             ));
         }
-        let next = match td_url::resolve(&url, location) {
-            Ok(Reference::Fetch {
-                url: next,
-                fragment: named,
-            }) => {
+        let _location = reply
+            .redirect_room(&budget, location.len())
+            .map_err(|_| "no memory for the redirect")?;
+        let (next, redirect_room) = match crate::address::resolve(&budget, &url, location)
+            .map(crate::address::Held::into_charged)
+        {
+            Ok((
+                Reference::Fetch {
+                    url: next,
+                    fragment: named,
+                },
+                room,
+            )) => {
                 let next = match &first.forms {
                     Some(forms) => forms
                         .hop(next)
@@ -1142,18 +1302,18 @@ fn follow(
                 if named.is_some() {
                     fragment = named;
                 }
-                next
+                (next, room)
             }
-            Ok(Reference::Other { scheme }) => {
+            Ok((Reference::Other { scheme }, _room)) => {
                 return Err(format!(
                     "{} redirected to a {scheme} address, which td-web does not open",
-                    crate::shown::address(&url.text(), NAMED)
+                    crate::shown::address(&text, NAMED)
                 ))
             }
             Err(why) => {
                 return Err(format!(
                     "{} redirected to an address td-web does not take: {why}",
-                    crate::shown::address(&url.text(), NAMED)
+                    crate::shown::address(&text, NAMED)
                 ))
             }
         };
@@ -1169,7 +1329,8 @@ fn follow(
         if !cookies::same_site(&next, &url) {
             context = Context::CrossSiteNavigation;
         }
-        url = next;
+        url = crate::address::Held::redirect(&budget, next, fragment.as_ref(), redirect_room)
+            .map_err(|_| "no memory for the redirect")?;
     }
 }
 
@@ -1185,7 +1346,7 @@ const UNENCRYPTED: &str =
     "the form was redirected from https to plain http, unencrypted: it is not sent again";
 
 /// Why a subresource was not had.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq)]
 pub enum Failure {
     /// Its body is past what was asked for.
     Large,
@@ -1197,7 +1358,7 @@ pub enum Failure {
     Redirect,
     /// A hop to this one of another origin, where only the page's own is
     /// taken.
-    Away(Url),
+    Away(crate::address::Held<Url>),
     /// Its page stopped, or its deadline passed, before a hop: no more
     /// is asked.
     Stopped,
@@ -1478,6 +1639,7 @@ impl<'a> RequestPolicy<'a> {
             return Err(Failure::Fetch);
         }
         reply.headers.clear();
+        reply.location_room = None;
         reply.body.clear();
         reply.status = 0;
         Ok(())
@@ -1558,7 +1720,9 @@ pub fn subresource_request(
         public: true,
         ..ask
     };
-    let mut url = asked(&bound, url);
+    let budget = fetcher.address_budget().map_err(|_| Failure::Fetch)?;
+    let mut url =
+        crate::address::Held::url(&budget, asked(&bound, url), None).map_err(|_| Failure::Fetch)?;
     if let Some(b) = &bound {
         b.observe(&url);
     }
@@ -1575,7 +1739,7 @@ pub fn subresource_request(
         if late || stopped() {
             return Err(Failure::Stopped);
         }
-        url = asked(&bound, url);
+        check_address(&url, None).map_err(|_| Failure::Redirect)?;
         let cross = crossed || bound.is_some_and(|b| url.origin() != b.origin);
         let granted = cross && bound.is_some_and(|b| b.others == Others::Granting);
         if cross && bound.is_none_or(|b| b.others == Others::Refused) {
@@ -1608,7 +1772,7 @@ pub fn subresource_request(
         } else {
             bound.map_or("", |b| b.origin)
         };
-        let target = url.text();
+        let target = blocking::page_text(&url, &budget).map_err(|_| Failure::Fetch)?;
         let mut download = None;
         let head = match bound.and_then(|b| b.fields) {
             Some(fields) => fields.prepare(bound.and_then(|b| b.body).map_or("", |b| b.media))?,
@@ -1713,15 +1877,21 @@ pub fn subresource_request(
             }
         };
         crossed = cross;
-        let next = match td_url::resolve(&url, location) {
-            Ok(Reference::Fetch { url, .. }) => asked(&bound, url),
-            Ok(Reference::Other { .. }) | Err(_) => return Err(Failure::Redirect),
+        let _location = reply
+            .redirect_room(&budget, location.len())
+            .map_err(|_| Failure::Fetch)?;
+        let (next, redirect_room) = match crate::address::resolve(&budget, &url, location)
+            .map(crate::address::Held::into_charged)
+        {
+            Ok((Reference::Fetch { url, .. }, room)) => (asked(&bound, url), room),
+            Ok((Reference::Other { .. }, _)) | Err(_) => return Err(Failure::Redirect),
         };
         if let Some(b) = &mut bound {
             b.observe(&next);
             b.redirect(reply.status, url.origin() != next.origin());
         }
-        url = next;
+        url = crate::address::Held::redirect(&budget, next, None, redirect_room)
+            .map_err(|_| Failure::Fetch)?;
     }
     Err(Failure::Redirect)
 }
@@ -1732,6 +1902,18 @@ pub mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex;
+
+    impl Clone for Reply {
+        fn clone(&self) -> Self {
+            assert!(self.location_room.is_none());
+            Self {
+                status: self.status,
+                headers: self.headers.clone(),
+                body: self.body.clone(),
+                location_room: None,
+            }
+        }
+    }
 
     /// Answers from a table, recording each request and what it asked.
     #[derive(Default)]
@@ -1822,8 +2004,7 @@ pub mod tests {
                 self.1.send(thread::current()).unwrap();
                 Ok(Reply {
                     status: self.0,
-                    headers: Vec::new(),
-                    body: Vec::new(),
+                    ..Reply::default()
                 })
             }
         }
@@ -1872,6 +2053,7 @@ pub mod tests {
                         .map(|(name, value)| (name.to_string(), value.to_string()))
                         .collect(),
                     body: body.to_vec(),
+                    ..Reply::default()
                 },
             ));
             self
@@ -2632,6 +2814,196 @@ pub mod tests {
             posts + 1,
             "only the first"
         );
+    }
+
+    #[test]
+    fn long_location_is_charged_until_the_reply_drops() {
+        use td_fetch_client::ReplySink;
+        let budget = Budget::new(256 << 10).unwrap();
+        let before = budget.used();
+        let mut reply = Reply::default();
+        let field = "x".repeat(crate::address::MAX_URL);
+        BrowserSink::new(&mut reply, &budget)
+            .header("location", &field)
+            .unwrap();
+        reply.status = 200;
+        assert_eq!(reply.header("location"), Some(field.as_str()));
+        assert!(budget.used() >= before + field.len());
+        drop(reply);
+        assert_eq!(budget.used(), before);
+    }
+
+    #[test]
+    fn long_location_cannot_spend_the_extra_room_twice() {
+        use td_fetch_client::ReplySink;
+        let budget = Budget::new(256 << 10).unwrap();
+        let mut reply = Reply::default();
+        let mut sink = BrowserSink::new(&mut reply, &budget);
+        let field = "x".repeat(crate::address::MAX_URL);
+        sink.header("location", &field).unwrap();
+        assert!(sink.header("location", &field).is_none());
+        assert_eq!(reply.headers.len(), 1);
+    }
+
+    #[test]
+    fn long_redirects_send_cookies_and_come_back() {
+        let start = "https://example.org/login";
+        let end = "https://example.org/end";
+        for n in [6000, crate::address::MAX_URL] {
+            let hop = format!("{start}{}", "x".repeat(n - start.len()));
+            let table = Table::default()
+                .redirect(start, &hop)
+                .reply(
+                    &hop,
+                    302,
+                    &[("location", end), ("set-cookie", "id=1; Path=/")],
+                    b"",
+                )
+                .page(end, "text/html", "<p>done</p>");
+            let loaded = navigate(
+                &Screen::NONE,
+                &table,
+                &jar(),
+                url(start),
+                Context::SameSite,
+                &going,
+                None,
+            )
+            .unwrap();
+            assert_eq!(loaded.url.text(), end);
+            assert_eq!(table.sent().last(), Some(&(end.into(), "id=1".into())));
+        }
+    }
+
+    fn worker_address_charges(saving: bool) {
+        struct Probe {
+            memory: Budget,
+            table: Table,
+            samples: Mutex<Vec<usize>>,
+        }
+
+        impl Fetcher for Probe {
+            fn address_budget(&self) -> Result<Budget, td_alloc::BudgetError> {
+                self.memory.try_clone()
+            }
+
+            fn get(&self, url: &str, ask: Ask, cookie: &str) -> Result<Reply, String> {
+                // Sample inside the blocking call, after parsing scratch is gone.
+                self.samples.lock().unwrap().push(self.memory.used());
+                self.table.get(url, ask, cookie)
+            }
+        }
+
+        let start = format!("https://example.org/?{}", "a".repeat(8192));
+        let end = format!("https://example.org/?{}", "b".repeat(60 << 10));
+        let probe = Probe {
+            memory: Budget::new(1 << 20).unwrap(),
+            table: Table::default()
+                .redirect(&start, &end)
+                .page(&end, "text/plain", ""),
+            samples: Mutex::default(),
+        };
+        let memory = &probe.memory;
+        let before = memory.used();
+        let initial = td_js_web::address::parse(memory, &start).unwrap();
+        let first = initial.retained_bytes();
+        let loaded = if saving {
+            download(
+                &Screen::NONE,
+                &probe,
+                &jar(),
+                initial,
+                Context::SameSite.into(),
+                &going,
+            )
+            .unwrap()
+            .0
+        } else {
+            subresource_request(
+                &Screen::NONE,
+                &probe,
+                &jar(),
+                &site_of("https://example.org/"),
+                false,
+                initial,
+                Ask::navigation(true),
+                &going,
+                Some(RequestPolicy::local("https://example.org", false)),
+            )
+            .unwrap()
+            .0
+        };
+        let last = loaded.url.retained_bytes();
+        drop(loaded);
+        assert_eq!(memory.used(), before);
+        // Both the request text and the parsed destination live across I/O.
+        let minimum = [before + start.len() + first, before + end.len() + last];
+        let seen = probe.samples.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(
+            seen[0] >= minimum[0] && seen[1] >= minimum[1],
+            "initial and redirected charges {seen:?}, expected at least {minimum:?}"
+        );
+    }
+
+    #[test]
+    fn worker_address_subresource_charges_each_hop() {
+        worker_address_charges(false);
+    }
+
+    #[test]
+    fn worker_address_download_charges_each_hop() {
+        worker_address_charges(true);
+    }
+
+    #[test]
+    fn long_redirects_keep_the_worker_address_charged() {
+        let start = "https://example.org/login";
+        let end = format!("{start}{}", "x".repeat(6000));
+        let table = Table::default()
+            .redirect(start, &end)
+            .page(&end, "text/plain", "");
+        let memory = Budget::new(1 << 20).unwrap();
+        let before = memory.used();
+        let mut navigation = Navigation::new(&memory);
+        let loaded = navigate_with_cache(
+            &Screen::NONE,
+            &table,
+            &jar(),
+            (url(start), Context::SameSite.into()),
+            &going,
+            None,
+            (None, &mut navigation),
+        )
+        .unwrap();
+        assert!(memory.used() >= before + loaded.url.retained_bytes());
+        drop(loaded);
+        drop(navigation);
+        assert_eq!(memory.used(), before);
+    }
+
+    #[test]
+    fn long_redirects_count_an_inherited_fragment() {
+        let start = "https://example.org/login";
+        let hop = format!(
+            "{start}{}",
+            "x".repeat(crate::address::MAX_URL - start.len())
+        );
+        let table = Table::default()
+            .redirect(start, "/next#x")
+            .redirect("https://example.org/next", &hop)
+            .page(&hop, "text/plain", "outside");
+        let result = navigate(
+            &Screen::NONE,
+            &table,
+            &jar(),
+            url(start),
+            Context::SameSite,
+            &going,
+            None,
+        );
+        assert!(result.err().is_some_and(|why| why.contains("65538")));
+        assert_eq!(table.urls().len(), 2);
     }
 
     #[test]

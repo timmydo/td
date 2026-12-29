@@ -944,7 +944,7 @@ impl Pictures {
         access: Option<subresource::assets::Access>,
     ) -> Result<Option<Self>, BudgetError> {
         let nodes = tree.pictures();
-        let icon = icon::find(tree, url, |url| match &access {
+        let icon = icon::find(tree, url, page, |url| match &access {
             Some(access) => access.asked(url),
             None => url,
         });

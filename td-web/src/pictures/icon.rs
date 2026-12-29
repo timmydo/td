@@ -70,13 +70,19 @@ pub(crate) fn same_sources(before: &Tree, after: &Tree) -> bool {
 }
 
 /// `asked` gives the address asked for a named one instead.
-pub(super) fn find(tree: &Tree, page: &Url, asked: impl Fn(Url) -> Url) -> Option<Url> {
+pub(super) fn find(
+    tree: &Tree,
+    page: &Url,
+    memory: &Budget,
+    asked: impl Fn(Url) -> Url,
+) -> Option<Url> {
     if !page.https {
         return None;
     }
     let mut candidates = candidates(tree)?.peekable();
     candidates.peek()?;
-    let base = tree.base(page);
+    let mut scratch = td_alloc::Scratch::new(memory).ok()?;
+    let base = tree.base(page, &mut scratch).ok()?;
     candidates.find_map(|href| {
         let Reference::Fetch { url, .. } = td_url::resolve(&base, href).ok()? else {
             return None;

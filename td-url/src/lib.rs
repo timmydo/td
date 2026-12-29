@@ -32,6 +32,9 @@ use td_std::prelude::*;
 /// Default URL limit for callers which do not supply their own.
 pub const MAX_URL: usize = 2048;
 
+/// Address policy for td's browser. Other callers retain their own limits.
+pub const BROWSER: Addresses = Addresses::new(64 << 10);
+
 /// A byte limit for browser-style addresses. Absolute DNS names lose
 /// their trailing dot here, as in `Url::parse`. Network clients which
 /// preserve the dot use `Url::parse_within` and `Url::join_within`.
@@ -63,8 +66,12 @@ impl core::fmt::Display for AddressError {
     }
 }
 
+impl core::error::Error for AddressError {}
+
 use AddressError::{Invalid, Storage};
-type Buffers<'a> = dyn FnMut(usize) -> Option<String> + 'a;
+
+/// Supply scratch and retained storage for one address operation.
+pub type Buffers<'a> = dyn FnMut(usize) -> Option<String> + 'a;
 
 fn buffer(supply: &mut Buffers<'_>, capacity: usize) -> Result<String, AddressError> {
     let mut out = supply(capacity)
@@ -603,6 +610,15 @@ impl Proxy {
     }
 }
 
+fn dot(segment: &str) -> bool {
+    segment == "." || segment.eq_ignore_ascii_case("%2e")
+}
+fn double_dot(segment: &str) -> bool {
+    ["..", ".%2e", "%2e.", "%2e%2e"]
+        .iter()
+        .any(|dot| segment.eq_ignore_ascii_case(dot))
+}
+
 /// `path` with its `.` and `..` segments, and their `%2e` spellings,
 /// removed as the fetch service's parser removes them (RFC 3986 §5.2.4,
 /// WHATWG's URL standard), so that the URL said and joined against is
@@ -617,10 +633,8 @@ fn without_dots(tail: &str, supply: &mut Buffers<'_>) -> Result<String, AddressE
     let mut out = buffer(supply, tail.len() + usize::from(!path.starts_with('/')))?;
     let mut segments = path.strip_prefix('/').unwrap_or(path).split('/').peekable();
     while let Some(segment) = segments.next() {
-        let up = ["..", ".%2e", "%2e.", "%2e%2e"]
-            .iter()
-            .any(|dot| segment.eq_ignore_ascii_case(dot));
-        let here = segment == "." || segment.eq_ignore_ascii_case("%2e");
+        let up = double_dot(segment);
+        let here = dot(segment);
         if up {
             out.truncate(out.rfind('/').unwrap_or(0));
         }
@@ -646,6 +660,11 @@ impl Url {
     /// The normalized request path and optional query, including the leading slash.
     pub fn path_and_query(&self) -> &str {
         &self.path
+    }
+
+    /// Heap bytes of this address, including spare capacity.
+    pub fn retained_bytes(&self) -> usize {
+        self.destination.host.capacity() + self.origin.capacity() + self.path.capacity()
     }
 
     /// Copy into caller-supplied string storage. Each buffer must have at
@@ -757,7 +776,7 @@ const NAMED_ONLY: &[&str] = &[
 /// base, are refused.
 pub fn resolve(base: &Url, href: &str) -> Result<Reference, String> {
     Addresses::new(MAX_URL)
-        .reference(Some(base), href, &mut legacy, false)
+        .reference(Some(base), href, &mut legacy, Use::Legacy)
         .map_err(why)
 }
 
@@ -769,11 +788,46 @@ pub fn resolve(base: &Url, href: &str) -> Result<Reference, String> {
 /// `https://`. The result is encoded as `resolve` encodes a reference.
 pub fn address(text: &str) -> Result<Reference, String> {
     Addresses::new(MAX_URL)
-        .reference(None, text, &mut legacy, false)
+        .reference(None, text, &mut legacy, Use::Legacy)
         .map_err(why)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Use {
+    Legacy,
+    Reference,
+    Base,
+}
+
 impl Addresses {
+    /// Check a canonical fetch URL in a borrowed frame without copying
+    /// its path. Only the authority goes through the ordinary parser.
+    pub fn is_canonical(self, text: &str) -> bool {
+        if self.check(text.len()).is_err() || printable(text).is_err() || text.contains('#') {
+            return false;
+        }
+        let Some((scheme, rest)) = text.split_once("://") else {
+            return false;
+        };
+        if !matches!(scheme, "http" | "https") {
+            return false;
+        }
+        let Ok((authority, tail)) = split_authority(rest) else {
+            return false;
+        };
+        if authority.len() > 253 + 6 || !tail.starts_with('/') {
+            return false;
+        }
+        let Some(origin) = text.strip_suffix(tail) else {
+            return false;
+        };
+        let path = tail.split_once('?').map_or(tail, |(path, _)| path);
+        !path.split('/').any(|s| dot(s) || double_dot(s))
+            && self
+                .read(origin, 0, &mut legacy, false)
+                .is_ok_and(|url| url.origin() == origin)
+    }
+
     /// Bound each of the cleaned input, encoded and joined URL, and
     /// final address including its normalized path, query, '#' and
     /// fragment. A length refusal names the first representation over
@@ -832,7 +886,7 @@ impl Addresses {
         href: &str,
         mut supply: impl FnMut(usize) -> Option<String>,
     ) -> Result<Reference, AddressError> {
-        self.reference(Some(base), href, &mut supply, true)
+        self.reference(Some(base), href, &mut supply, Use::Reference)
     }
 
     /// A typed address, as in `address`.
@@ -841,7 +895,7 @@ impl Addresses {
         text: &str,
         mut supply: impl FnMut(usize) -> Option<String>,
     ) -> Result<Reference, AddressError> {
-        self.reference(None, text, &mut supply, true)
+        self.reference(None, text, &mut supply, Use::Reference)
     }
 
     /// A document base. A caller can distinguish a refused base from a
@@ -850,10 +904,10 @@ impl Addresses {
         self,
         base: &Url,
         href: &str,
-        supply: impl FnMut(usize) -> Option<String>,
+        mut supply: impl FnMut(usize) -> Option<String>,
     ) -> Result<Url, AddressError> {
         self.check(href.len())?;
-        match self.resolve(base, href, supply)? {
+        match self.reference(Some(base), href, &mut supply, Use::Base)? {
             Reference::Fetch { url, .. } => Ok(url),
             Reference::Other { .. } => Err(Invalid("the base is not HTTP or HTTPS")),
         }
@@ -900,7 +954,7 @@ impl Addresses {
         base: Option<&Url>,
         text: &str,
         supply: &mut Buffers<'_>,
-        whole: bool,
+        usage: Use,
     ) -> Result<Reference, AddressError> {
         let trimmed = text.trim_matches(|c: char| c <= ' ');
         let removed = trimmed
@@ -930,6 +984,9 @@ impl Addresses {
         let target = match scheme {
             Some(s) if base.is_some() || slashed(after_colon(reference)) => {
                 if web_scheme(s).is_none() {
+                    if usage == Use::Base {
+                        return Err(Invalid("the base is not HTTP or HTTPS"));
+                    }
                     return other(s, supply);
                 }
                 reference
@@ -956,8 +1013,11 @@ impl Addresses {
             &encoded
         };
         let bytes = fragment.map_or(0, |f| f.len() + 1);
-        let url = self.read(text, bytes, supply, whole)?;
-        let fragment = fragment.map(|f| copy(supply, f)).transpose()?;
+        let url = self.read(text, bytes, supply, usage != Use::Legacy)?;
+        let fragment = fragment
+            .filter(|_| usage != Use::Base)
+            .map(|f| copy(supply, f))
+            .transpose()?;
         Ok(Reference::Fetch { url, fragment })
     }
 }
@@ -1154,6 +1214,54 @@ mod tests {
 
     fn room(n: usize) -> Option<String> {
         Some(String::with_capacity(n))
+    }
+
+    #[test]
+    fn canonical_frames_match_the_result_of_parsing() {
+        let long = format!("https://example.org/{}", "a".repeat(6000));
+        for text in [
+            &long[..],
+            "https://app.test",
+            "https://x:443/",
+            "https://x:44/path?../b",
+            "http://host./",
+            "https://[::1]/",
+            "https://inv@host/",
+            "https://host/../a",
+            "https://host/%2e/",
+            "https://host/.%2E/?x",
+            "https://host/%2e./",
+            "https://host//a/?x",
+            "https://host/#",
+            "http://EXAMPLE.org/a",
+            "https://x/?#",
+        ] {
+            let expected = BROWSER
+                .parse(text, room)
+                .is_ok_and(|url| url.text() == text);
+            assert_eq!(BROWSER.is_canonical(text), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_base_does_not_copy_an_unused_fragment_or_scheme() {
+        let page = Url::parse("https://example.org/").unwrap();
+        let hash = "a".repeat(6000);
+        let href = format!("item#{hash}");
+        let url = BROWSER
+            .base(&page, &href, |bytes| {
+                (bytes < 6000).then(|| String::with_capacity(bytes))
+            })
+            .unwrap();
+        assert_eq!(url.path_and_query(), "/item");
+        assert!(matches!(
+            BROWSER.base(&page, "mailto:x", |_| None),
+            Err(AddressError::Invalid(_))
+        ));
+        assert!(matches!(
+            BROWSER.base(&page, &format!("item#{}", "a".repeat(65530)), room),
+            Err(AddressError::Length { .. })
+        ));
     }
 
     #[test]

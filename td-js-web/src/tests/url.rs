@@ -1,6 +1,22 @@
 use super::*;
 
 #[test]
+fn long_browser_address_counts_the_normalized_text() {
+    let mut p = page("", false);
+    run(
+        &mut p,
+        r##"
+        const prefix="https://app.test/";
+        const limit=prefix+"a".repeat(65536-prefix.length-6);
+        if(new URL(limit+"é").href!==limit+"%C3%A9")throw 1;
+        if(URL.canParse(limit+"éx"))throw 2;
+        if(!URL.canParse(limit+"#12345") || URL.canParse(limit+"#123456"))throw 3;
+        if(URL.canParse("https://"+"a.".repeat(127)+"a/"))throw 4;
+    "##,
+    );
+}
+
+#[test]
 fn url_resolves_browser_references_and_preserves_empty_delimiters() {
     let mut p = page("", false);
     run(
@@ -18,7 +34,7 @@ fn url_resolves_browser_references_and_preserves_empty_delimiters() {
         if(u.hostname!=='[::1]' || u.host!=='[::1]:81' || u.port!=='81' ||
             u.href!=='http://[::1]:81/?#' || u.search || u.hash) throw 4;
         for (const bad of ['relative','file:///a','http://user:secret@site/',
-            'https://site:65536','https://höst/','///site','https://a/'+ 'b'.repeat(2040)]) {
+            'https://site:65536','https://höst/','///site','https://a/'+ 'b'.repeat(65530)]) {
             if(URL.canParse(bad) || URL.parse(bad)!==null) throw 5;
             let failed=false;
             try {u.href=bad} catch(e) {failed=e instanceof TypeError}
@@ -57,7 +73,7 @@ fn component_writes_link_live_params_and_keep_invalid_changes_atomic() {
         p.delete('?k'); p.delete('b');
         if(u.href!=='https://site/#') throw 7;
         let failed=false;
-        try {p.append('x','a'.repeat(2048))} catch(e) {failed=e instanceof RangeError}
+        try {p.append('x','a'.repeat(65536))} catch(e) {failed=e instanceof RangeError}
         if(!failed || p.size || u.href!=='https://site/#') throw 8;
         "#,
     );

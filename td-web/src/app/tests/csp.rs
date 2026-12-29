@@ -239,7 +239,8 @@ fn forge_policy_blocks_bases_and_foreign_form_destinations() {
             assert!(app.current.doc.script.is_some());
             assert!(page_text(&app).contains(DOC), "{}", page_text(&app));
             let page = Url::parse(DOC).unwrap();
-            assert_eq!(*laid(&app).tree().base(&page), page);
+            let mut scratch = td_alloc::Scratch::new(&app.window_budget).unwrap();
+            assert_eq!(*laid(&app).tree().base(&page, &mut scratch).unwrap(), page);
             app.submit_form(by_id(&app, "f"), Some(by_id(&app, "b")));
             assert!(app.current.pending.is_none());
             if allowed {

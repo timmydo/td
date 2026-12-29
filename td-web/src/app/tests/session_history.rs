@@ -91,6 +91,24 @@ fn fragment_navigation_scrolls_and_restores_without_reloads() {
 }
 
 #[test]
+fn long_browser_address_keeps_its_fragment_local() {
+    let table = Arc::new(site().page(
+        DOC,
+        "text/html",
+        r#"<p>loading</p><script>
+        document.querySelector('p').textContent=location.hash.length+' '+typeof location.assign;
+        </script>"#,
+    ));
+    let mut app = app_over(table.clone());
+    app.script = true;
+    app.open(&format!("{DOC}#{}", "x".repeat(6000)));
+    settle(&mut app);
+    idle(&mut app);
+    assert_eq!(page_text(&app).trim(), "6001 function");
+    assert_eq!(table.urls(), [DOC]);
+}
+
+#[test]
 fn startup_fragment_and_hashchange_tasks_use_the_current_address() {
     let table = Arc::new(site().redirect(DOC, "https://example.org/next#start").page(
         NEXT,
@@ -337,7 +355,10 @@ fn fragments_wait_for_clicks_and_repeated_names_scroll_without_a_second_push() {
     app.open("https://example.org/article#100% done");
     idle(&mut app);
     assert!(app.current.view.y > 100);
-    app.open(&format!("{DOC}#{}", "é".repeat(380)));
+    app.open(&format!(
+        "{DOC}#{}",
+        "é".repeat((crate::address::MAX_URL - DOC.len() - 1) / 6 + 1)
+    ));
     idle(&mut app);
     assert_eq!(app.message.as_deref(), Some("fragment not opened"));
     assert_eq!(

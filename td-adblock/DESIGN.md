@@ -130,15 +130,19 @@ that apply to `document` against the page's URL:
 `example.org`. A matched exception allows the request; otherwise it is
 `Blocked`, naming the rule's list and its line.
 
-A check is bounded. A URL or page URL past `MAX_URL` (4096 bytes) is
-`Undecided` unread. A check spends a unit for each rule it reads, each
+A check is bounded. `check` returns `Undecided` without reading a URL
+or page URL past `MAX_URL` (4096 bytes). `check_within` admits longer
+addresses up to the caller's byte limit and 32-bit token offsets. A check spends a unit for each rule it reads, each
 byte of a rule's line it reads again and each byte it compares, and
 past `MAX_WORK` (4 Mi) it stops `Undecided`. Reading a line costs a
 bounded number of steps a byte: each step of it passes over the line
 once, its options found in one pass from the right, an item read only
-as far as its name. The token arrays a check sorts are on its stack, at
-most `MAX_URL` / 2 + 1 tokens of 8 bytes and 256 host keys. What a
-caller does with `Undecided` is the caller's.
+as far as its name. Both paths sort up to 256 host keys on the stack. The token
+array holds at most half the larger address length plus one token of
+8 bytes. Up to `MAX_URL` the array is on the stack. For longer addresses
+`check_within` charges the caller's budget for one reusable array and
+returns `Undecided` if refused. What a caller does with `Undecided` is
+the caller's.
 
 ## The pinned lists
 

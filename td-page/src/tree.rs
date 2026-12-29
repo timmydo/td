@@ -1180,12 +1180,25 @@ impl Tree {
     }
 
     /// What the page's references are joined to, `page` its address.
-    pub fn base<'a>(&'a self, page: &'a Url) -> Cow<'a, Url> {
+    /// Keep `scratch` alive as long as the returned base.
+    pub fn base<'a>(
+        &'a self,
+        page: &'a Url,
+        scratch: &mut td_alloc::Scratch,
+    ) -> Result<Cow<'a, Url>, BudgetError> {
         if let Some(judged) = &self.tables.judged {
-            return Cow::Borrowed(judged.as_deref().unwrap_or(page));
+            return Ok(Cow::Borrowed(judged.as_deref().unwrap_or(page)));
         }
-        let base = self.written_base().and_then(|href| page.base(href));
-        base.map_or(Cow::Borrowed(page), Cow::Owned)
+        let Some(href) = self.written_base() else {
+            return Ok(Cow::Borrowed(page));
+        };
+        match td_url::BROWSER.base(page, href, |size| {
+            scratch.buffer(size, td_alloc::string_with_capacity_in)
+        }) {
+            Ok(base) => Ok(Cow::Owned(base)),
+            Err(td_url::AddressError::Storage) => Err(BudgetError::Limit),
+            Err(_) => Ok(Cow::Borrowed(page)),
+        }
     }
 
     /// The base of a document that has no address, as a message has none:

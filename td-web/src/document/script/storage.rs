@@ -287,7 +287,7 @@ impl Grant {
 
     pub(crate) fn enable_history(&mut self, budget: &Budget, fragment: Option<&str>) {
         if let Some(name) = fragment {
-            if name.len() > td_url::MAX_URL {
+            if name.len() > crate::address::MAX_URL {
                 return;
             }
             let Ok(initial) = td_alloc::BudgetString::copy(budget, name) else {

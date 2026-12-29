@@ -2,6 +2,27 @@
 use super::*;
 
 #[test]
+fn long_browser_address_crosses_the_page_channel() {
+    let url = format!("https://app.test/{}", "a".repeat(65536 - 17));
+    let packet = Frame {
+        document: 1,
+        request: 1,
+        message: Message::Load {
+            url: &url,
+            markup: ".",
+        },
+    }
+    .encode()
+    .unwrap();
+    assert_eq!(packet.first.len(), 65536);
+    let header = Header::parse(&packet.header, FromPeer::Window).unwrap();
+    let data = [packet.first, packet.second].concat();
+    assert!(
+        matches!(header.decode(&data), Ok(Frame{message:Message::Load {url: decoded,..},..}) if decoded==url)
+    );
+}
+
+#[test]
 fn directions_lengths_and_all_message_shapes() {
     use Message::*;
     let paint = [0x55; 256];
@@ -260,7 +281,7 @@ fn unused_words_and_lengths_are_validated_in_the_header() {
         (0u32, 0u32, 0u32, Error::Format),
         (11, 0, 0, Error::Format),
         (1, 0, 1, Error::Format),
-        (1, 2049, 1, Error::Limit),
+        (1, MAX_URL as u32 + 1, 1, Error::Limit),
         (1, 1, MAX_MARKUP as u32 + 1, Error::Limit),
         (3, 0, 1, Error::Format),
         (4, 1, 0, Error::Format),

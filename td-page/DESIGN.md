@@ -456,6 +456,12 @@ the ancestor's cached f32 clip. For viewport observations
 `Laid::outer_edges` instead intersects the original f64 edges along
 that same chain, charging the caller for each visit.
 
+Browser callers resolve an unjudged document base using
+`td_url::BROWSER`. Keep the caller's `Scratch` alive while using
+a base from `Tree::base`. With no base or an invalid one the
+document address applies. A storage refusal returns an error and
+a script policy decision takes precedence over the markup.
+
 `Sheets::for_script` collects styles and their imports for the
 caller's own network checks. It omits data URLs. `Sheets::link` names
 the link whose attributes say how a sheet is fetched. The caller
