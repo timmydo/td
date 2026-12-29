@@ -30,7 +30,7 @@ enum Admission<'a> {
 }
 
 enum Source {
-    Ready(BudgetString, Option<usize>),
+    Ready(BudgetString, Option<usize>, NodeId),
     Module(NodeId, usize),
     RemoteModule(NodeId, Option<ScriptAccess>),
     Missing(NodeId, Option<ScriptAccess>),
@@ -372,7 +372,7 @@ impl Prepared {
             _ => None,
         };
         self.requested = None;
-        *slot = Source::Ready(body, referrer);
+        *slot = Source::Ready(body, referrer, node);
         true
     }
 
@@ -928,7 +928,7 @@ impl Session {
                     let graph = graph.as_mut().ok_or(Fault::Corrupt)?;
                     sources.try_push(Source::Module(id, graph.inline(body)?))?;
                 } else {
-                    sources.try_push(Source::Ready(body, None))?;
+                    sources.try_push(Source::Ready(body, None, id))?;
                 }
             }
         }
@@ -1038,6 +1038,16 @@ impl Session {
         session.page.dom.dynamic_import = graph.as_ref().is_some_and(Graph::dynamic);
         if let Some(loader) = graph.as_ref().filter(|g| g.active()) {
             loader.retain_targets(&mut session.page.dom.pending_scripts)?;
+            if loader.script_rules.is_some() && loader.dynamic() {
+                session.page.dom.added_scripts =
+                    Some(modules::AddedScripts::new(session.page.dom.tree.budget())?);
+            }
+        }
+        // Root the original targets even if earlier code detaches them.
+        for source in sources.iter().rev() {
+            if let Source::Ready(_, _, node) = source {
+                session.page.dom.pending_scripts.try_push(*node)?;
+            }
         }
         // Pending resource errors still target the original script
         // elements, including any detached by an earlier script.
@@ -1047,13 +1057,18 @@ impl Session {
         for (i, src) in sources.into_iter().enumerate() {
             session.page.defer_collection = last_error.is_some_and(|last| i < last);
             match src {
-                Source::Ready(body, referrer) => {
+                Source::Ready(body, referrer, node) => {
+                    session.page.dom.current_script = Some(node);
                     let out =
                         session
                             .page
                             .step(host, Task::Script(body.as_bytes(), referrer), SLICE)?;
                     drop(body);
                     session.element(host, out)?;
+                    session.page.dom.current_script = None;
+                    if session.page.dom.pending_scripts.pop() != Some(node) {
+                        return Err(Fault::Corrupt.into());
+                    }
                 }
                 Source::Module(_, id) => {
                     let loader = graph.as_ref().ok_or(Fault::Corrupt)?;
@@ -1080,8 +1095,11 @@ impl Session {
         let out = page.step(host, Task::Dispatch("DOMContentLoaded", root), SLICE)?;
         session.dispatched(host, out)?;
         session.graph = graph.filter(Graph::active);
+        if let Some(added) = &mut session.page.dom.added_scripts {
+            added.started = true;
+        }
         host.scripts(Step::Waiting(
-            session.graph.as_ref().map_or(0, Graph::pending),
+            session.graph.as_ref().map_or(0, Graph::pending) + session.page.dom.added_count(),
         ));
         if let Some(g) = &mut session.graph {
             g.release_inline()?;

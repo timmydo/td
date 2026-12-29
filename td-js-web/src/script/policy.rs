@@ -43,6 +43,14 @@ pub struct ScriptAccess {
 }
 
 impl ScriptAccess {
+    pub(crate) fn added(mode: super::Mode, integrity: bool) -> Self {
+        Self {
+            mode,
+            nonce: 0,
+            integrity,
+        }
+    }
+
     pub(crate) fn dependency() -> Self {
         Self {
             mode: super::Mode::Anonymous,

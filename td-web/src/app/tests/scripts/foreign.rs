@@ -1,6 +1,7 @@
 //! Scripted pages loading resources from other sites.
 use super::*;
 use td_primitives::sha::{Digest, Sha384};
+mod added;
 mod modules;
 
 const CSP: &str = "content-security-policy";

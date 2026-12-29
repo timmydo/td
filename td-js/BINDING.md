@@ -8,7 +8,9 @@ The engine host may use this optional value codec for a call through
    In particular, call `collect_weak_keys` only on the private rooted
    WeakMap and Set. It fails on a remote binding. Inspect `data_kind`
    locally when only a class name is needed. This also avoids sending
-   the contents of a buffer just to test its brand.
+   the contents of a buffer just to test its brand. Check
+   `Binding::in_jobs` locally too. A relayed call always reports
+   false because the checkpoint state belongs to the local engine.
 2. `Binding::encode_request` replaces a caller-supplied byte vector
    with the arguments. The aggregate is checked before flattening any
    ropes. Only the visible bytes of an ArrayBuffer or view are copied.

@@ -1197,3 +1197,102 @@ fn worker_waits_for_an_import_and_uses_the_remaining_attempts() {
     assert!(session.run_worker_slice(&mut host).unwrap());
     assert_timer_text(&mut session, "x!");
 }
+
+#[test]
+fn added_elements_need_a_trial_host_and_a_record_of_each_module_fetch() {
+    use crate::script::{ModuleSource, ScriptAccess};
+    use td_alloc::BudgetString;
+
+    #[derive(Default)]
+    struct Untracked {
+        requests: usize,
+    }
+    impl ModuleSource for Untracked {
+        fn begin_script(&mut self, _: ScriptAccess) -> Result<(), Loss> {
+            Ok(())
+        }
+        fn resolve(
+            &mut self,
+            _: Option<&str>,
+            name: &str,
+            _: bool,
+            url: &mut BudgetString,
+        ) -> Result<(), Loss> {
+            url.try_push_str(name).unwrap();
+            Ok(())
+        }
+        fn fetch(
+            &mut self,
+            name: &str,
+            url: &mut BudgetString,
+            body: &mut BudgetString,
+        ) -> Result<(), Loss> {
+            self.requests += 1;
+            url.try_push_str(name).unwrap();
+            body.try_push_str("output.textContent='wrong'").unwrap();
+            Ok(())
+        }
+        fn cancelled(&self) -> bool {
+            false
+        }
+    }
+
+    let markup = r#"<p id=x>ok</p><script>
+        const output=document.getElementById('x');
+        for(let i=0;i<100;i++){
+            const s=document.createElement('script');
+            s.type='module';
+            s.src='https://other.test/'+i;
+            s.onerror=()=>output.textContent+=i+',';
+            document.head.append(s);
+            s.remove();
+        }
+    </script><script type=module>1</script>"#;
+    let mut host = Clock::default();
+    let mut queue = Session::prepare_cross_site(
+        markup,
+        &Budget::new(32 << 20).unwrap(),
+        &mut host,
+        true,
+        "https://app.test/",
+        None,
+        |_, _| false,
+    )
+    .unwrap()
+    .unwrap();
+    queue.enable_dynamic_import(None);
+    let mut session = queue
+        .start(
+            EngineOptions {
+                hash_key: [123, 456],
+                stress: false,
+                verify: true,
+                print: false,
+            },
+            &mut host,
+        )
+        .unwrap();
+    use crate::script::Step;
+    assert_eq!(
+        host.steps.iter().find(|s| matches!(s, Step::Waiting(_))),
+        Some(&Step::Waiting(100))
+    );
+    let mut denied = Modules::default();
+    let mut untracked = Untracked::default();
+    let mut expected = String::from("ok");
+    for i in 0..100 {
+        let mut request = session.take_import().unwrap().unwrap();
+        if i % 2 == 0 {
+            request.gather(&mut denied).unwrap();
+        } else {
+            request.gather(&mut untracked).unwrap();
+        }
+        assert!(request.unsupplied());
+        assert!(session.deliver_import(&mut host, request).unwrap());
+        expected.push_str(&format!("{i},"));
+    }
+    assert!(session.take_import().unwrap().is_none());
+    assert!(denied.requests.is_empty());
+    assert_eq!(untracked.requests, 50);
+    assert_timer_text(&mut session, &expected);
+}

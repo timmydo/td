@@ -8,6 +8,7 @@ mod elements;
 use crate::script::{
     Digests, Kind, LeftOut, Loss, ModuleSource, ScriptAccess, ScriptNeeds, ScriptRules, Step,
 };
+pub(crate) use elements::AddedScripts;
 use elements::{ElementTask, Pending};
 use td_alloc::BudgetShared;
 use td_js::{Ast, ModuleLoader, ParseErrorKind, ParseOptions, Scratch};
@@ -759,8 +760,21 @@ impl Session {
             return Ok(None);
         };
         let b = graph.document.budget();
-        let (parent, reference, element, integrity) = if let Some(pending) = graph.pending.remove(0)
+        let pending = if let Some(p) = graph.pending.remove(0) {
+            Some(p)
+        } else if let Some(p) = self
+            .page
+            .dom
+            .added_scripts
+            .as_mut()
+            .and_then(AddedScripts::take)
         {
+            self.page.dom.pending_scripts.try_push(p.element.node)?;
+            Some(p)
+        } else {
+            None
+        };
+        let (parent, reference, element, integrity) = if let Some(pending) = pending {
             (
                 None,
                 Some(pending.input),

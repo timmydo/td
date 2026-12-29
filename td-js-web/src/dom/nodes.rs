@@ -540,6 +540,11 @@ impl Dom {
                     self.tree.create_text(self.scratch.as_str(), fuel)
                 };
                 let fresh = fresh.map_err(edit)?;
+                if matches!(action, CreateElement) && self.scratch.as_str() == "script" {
+                    if let Some(added) = &mut self.added_scripts {
+                        added.created(fresh)?;
+                    }
+                }
                 if let Some(e) = self
                     .tree
                     .node(fresh)

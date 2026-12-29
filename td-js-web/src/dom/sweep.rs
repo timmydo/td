@@ -35,7 +35,7 @@ impl Sweep {
     fn plan(
         tree: &MutableDocument,
         ids: &[Option<NodeId>],
-        pending: &[NodeId],
+        pending: impl Iterator<Item = NodeId>,
         shadows: &[(NodeId, NodeId)],
         host: &mut dyn Host,
         call: &mut Binding<'_>,
@@ -90,7 +90,7 @@ impl Sweep {
         }
         // A future resource event roots the entire component of its
         // target, including wrappers that hold the original listeners.
-        for &id in pending {
+        for id in pending {
             let node = slots.get(id.index()).ok_or(Fault::Corrupt)?;
             if node.id != Some(id) {
                 return Err(Fault::Corrupt.into());
@@ -212,7 +212,10 @@ impl Dom {
             let plan = Sweep::plan(
                 &self.tree,
                 &self.ids,
-                &self.pending_scripts,
+                self.pending_scripts
+                    .iter()
+                    .copied()
+                    .chain(self.added_scripts.iter().flat_map(|added| added.targets())),
                 &self.shadows,
                 host,
                 call,

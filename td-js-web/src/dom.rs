@@ -61,6 +61,8 @@ pub(super) struct Dom {
     pub submission: Option<crate::FormRequest>,
     pub timer_level: u32,
     pub pending_scripts: BudgetVec<NodeId>,
+    pub added_scripts: Option<crate::session::modules::AddedScripts>,
+    pub current_script: Option<NodeId>,
     pub strings: bool,
     pub dynamic_import: bool,
     pub document_cookie: bool,
@@ -255,6 +257,8 @@ impl Dom {
             submission: None,
             timer_level: 0,
             pending_scripts,
+            added_scripts: None,
+            current_script: None,
             strings: true,
             dynamic_import: false,
             fetch: None,
@@ -273,9 +277,16 @@ impl Dom {
     // Detached allocation leaves no mutation record. Invalidate a private
     // snapshot even if its slot is reused before publication.
     fn free_node(&mut self, id: NodeId) -> Result<(), MutationError> {
+        if let Some(added) = &mut self.added_scripts {
+            added.forget(id);
+        }
         self.tree.free(id)?;
         self.epoch = self.epoch.saturating_add(1);
         Ok(())
+    }
+
+    pub fn added_count(&self) -> usize {
+        self.added_scripts.as_ref().map_or(0, |a| a.len())
     }
 
     pub fn clear_records(&mut self) {
@@ -855,6 +866,7 @@ impl Host for Environment<'_> {
         let dom = &mut self.dom;
         dom.trim();
         dom.settle_base(self.host, |n| call.charge(n))?;
+        let jobs = call.in_jobs();
         let op = call.text(0)?;
         let is = |name: &[u8]| op.same(StrView::Latin1(name));
         if dom.swept || dom.sweeping != is(b"sweep") {
@@ -1038,30 +1050,46 @@ impl Host for Environment<'_> {
         if is(b"documentURL") {
             return Ok(dom.address().map_or(Reply::Null, Reply::Text));
         }
+        if is(b"currentScript") {
+            return match dom.current_script.filter(|_| !jobs) {
+                Some(node) => dom.expose(node),
+                None => Ok(Reply::Null),
+            };
+        }
         if is(b"addedScript") {
             use crate::script::{self, LeftOut, Step};
             let id = dom.resolve(call.number(1)?)?;
-            let source = dom
-                .tree
-                .node(id)
-                .and_then(|n| n.element())
-                .and_then(|e| {
-                    // Charge the classifier's lookups and the values it
-                    // may trim even when there is no usable source.
-                    call.charge((e.attributes.len() as u32).saturating_mul(9));
-                    for a in &e.attributes {
-                        if matches!(a.name.as_str(), "type" | "for" | "event" | "src") {
-                            call.charge(a.value.len() as u32);
-                        }
+            let script = dom.tree.node(id).and_then(|n| n.element()).and_then(|e| {
+                // Charge the classifier's lookups and the values it
+                // may trim even when there is no usable source.
+                call.charge((e.attributes.len() as u32).saturating_mul(9));
+                for a in &e.attributes {
+                    if matches!(a.name.as_str(), "type" | "for" | "event" | "src") {
+                        call.charge(a.value.len() as u32);
                     }
-                    script::classify(e)
-                })
-                .and_then(|s| s.src);
-            let Some(source) = source else {
+                }
+                script::classify(e)
+            });
+            let Some((script, source)) = script.and_then(|s| Some((s, s.src?))) else {
                 return Ok(Reply::Bool(false));
             };
+            // Recheck the child's signal against the actual tree and the
+            // browser's own record of fresh createElement identities.
+            if dom.added_scripts.is_some() {
+                let mut at = id;
+                while at != dom.tree.root() {
+                    call.charge(65);
+                    check(self.host)?;
+                    let Some(parent) = dom.composed_parent(at) else {
+                        return Ok(Reply::Bool(false));
+                    };
+                    at = parent;
+                }
+                if !dom.added_scripts.as_mut().is_some_and(|a| a.forget(id)) {
+                    return Ok(Reply::Bool(false));
+                }
+            }
             call.charge(source.len().min(td_url::MAX_URL) as u32);
-            // Report the missing file without offering it for fetch.
             self.host.scripts(Step::Added);
             if let Some(page) = dom
                 .address()
@@ -1075,12 +1103,37 @@ impl Host for Environment<'_> {
                     .unwrap_or(&page);
                 if let Some(url) = script::resolve(base, source) {
                     let url = super::session::asked(dom.rules.as_deref(), url);
+                    if let Some(added) = &mut dom.added_scripts {
+                        // Freeze both the judged live base and the attributes.
+                        let integrity = dom
+                            .tree
+                            .node(id)
+                            .and_then(|n| n.element())
+                            .and_then(|e| e.attribute("integrity"));
+                        call.charge(integrity.map_or(0, |s| s.len() as u32));
+                        let mut input = BudgetString::copy(dom.tree.budget(), url.origin())
+                            .map_err(Termination::from)?;
+                        input
+                            .try_push_str(url.path_and_query())
+                            .map_err(Termination::from)?;
+                        // The async resolver refuses even an empty fragment.
+                        // Keep that fact, never the fragment's contents.
+                        if source.contains('#') {
+                            input.try_push('#').map_err(Termination::from)?;
+                        }
+                        added.enqueue(id, script.kind, script.mode, input, integrity)?;
+                        if added.started {
+                            self.host
+                                .scripts(Step::Waiting(dom.pending_scripts.len() + added.len()));
+                        }
+                        return Ok(Reply::Bool(true));
+                    }
                     if let Some(why) = LeftOut::away(&url, &page) {
                         self.host.left_out(why, Some(&url));
                     }
                 }
             }
-            return Ok(Reply::Bool(true));
+            return Ok(Reply::Number(1.0));
         }
         if is(b"baseURI") {
             return match &dom.base {

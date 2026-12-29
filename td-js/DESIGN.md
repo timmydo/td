@@ -1532,6 +1532,9 @@ for the host's own tables of names a page chose.
 
 An idle host can release the last task's result or uncaught exception
 with `Engine::clear_result` before running another task.
+A binding on the local engine can tell whether promise jobs are
+draining with `Binding::in_jobs`. Use it before relaying a call.
+It conveys no authority and the wire format omits it.
 For copying data graphs, `Binding::data_kind` reads a non-proxy
 argument's internal class. Its fixed names distinguish ordinary
 objects, arrays, dates, strong maps and sets, mutable fixed attached
@@ -1614,9 +1617,10 @@ and snapshot API are built. td-js-web/DESIGN.md defines their current
 scope. td-web/DESIGN.md, "Page scripts", narrows external sources
 to same-origin HTTPS and integrity-pinned anonymous HTTPS classics
 unless the person opts a site into cross-origin classics, modules
-and imports.
-The rest of this
-section describes the target platform.
+and imports. The site permission also enables external scripts
+added by scripts. Text alone on a script-created element stays
+inert. The engine cannot synchronously reenter the page from a
+DOM binding. The rest of this section describes the target platform.
 
 td-js-web gives a page's script the platform it expects, over the
 crates td-web already makes pages with. What it binds at the
@@ -1888,7 +1892,8 @@ classics from other HTTPS origins and same-origin static module
 dependencies before code runs for the initial queue. With the person's
 permission for this site, it also admits unpinned cross-origin
 classics and CORS modules and imports under its HTTPS, policy and
-response checks. These scripts
+response checks. Script-created elements can also load external
+sources with this permission. These scripts
 run in the page's realm with its rights. Dynamic imports and parser
 async scripts use later worker tasks with the same page-wide limit
 and module map. Browser Fetch admits all seven methods over public

@@ -120,8 +120,8 @@ on document and then load on window. Both events are trusted,
 non-bubbling, non-cancelable and non-composed. The legacy target
 override gives this window load event a document target. Its path
 contains only window. Each dispatch runs through a job checkpoint.
-Dynamic imports, Fetch, timers and outstanding top-level await promises
-do not hold up load. The caller delivers clicks separately.
+Script-created elements, dynamic imports, Fetch, timers and
+outstanding top-level await promises do not hold up load. The caller delivers clicks separately.
 
 Each task runs in slices of 50,000 fuel. Session resumes on the same
 thread, checking the host between slices as well as at the engine's
@@ -247,7 +247,8 @@ element. A fetched external script dispatches a non-bubbling load
 after its initial job checkpoint, even after a script exception.
 Pending targets root their detached component and its listeners until
 dispatch. A removed element can still receive its resource event.
-The last element releases the document's load delay after its own
+The last parser-inserted async element releases the document's
+load delay after its own
 resource event and pending promise jobs, also on failure.
 
 ## Policy-aware admission
@@ -1240,11 +1241,27 @@ crossOrigin. These edits leave the frozen parser queue alone. A
 script made by createElement starts with async forced on until the
 page sets the property or adds the attribute. When such an element
 first has a classified external source on insertion into a connected
-tree or on setting src there, report it to the host as an additional
-script that did not run. No request or execution follows. Dispatch one
-trusted non-bubbling error in a later task on the deadline heap. The
-creation and start flags are private to the wrapper. Fragment markup
-and moved parser scripts never take this path.
+tree or on setting src there, report it once to the host.
+Without site permission or a usable URL, schedule a trusted
+non-bubbling error on the deadline heap and make no request.
+
+With the site trial and import queue active the host independently
+checks creation, connection and the one start per node. Slot reuse
+does not transfer eligibility. At that point freeze the URL against
+the judged live base, kind, integrity and CORS mode. No nonce is
+inherited. Parser scripts, fragment markup, clones and imported
+nodes never qualify. Generated inline text remains inert because
+the binding cannot reenter the engine. The host retains the
+original targets through detachment and collection, even while
+a worker owns the graph. Serve these elements in insertion order
+after parser async scripts, through the same worker, checks and
+resource events. No second document load event follows.
+
+`document.currentScript` gives the original script element during
+a classic script, including an added classic. It is null in modules,
+promise jobs, resource events and later tasks. The site engine
+checks for promise jobs before relaying the getter, and the local
+engine makes the same check. The binding grants no other authority.
 
 HTMLAnchorElement reflects href, target and rel. The href getter
 and string conversion resolve against the live judged base, falling

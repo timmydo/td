@@ -511,7 +511,7 @@ by who chose them:
   Editing, pending prompts, selection and active gestures inhibit it.
   Stop or Escape cancels it. Each fresh reply sets its own timer without
   adding a back entry.
-- A parser-inserted **script source** or import (§10, "Page scripts")
+- An external **script source** or import (§10, "Page scripts")
   uses HTTPS and `public` reach, even on a local page. Every hop
   stays on the final document's origin unless the person has enabled
   other origins for this site. A pinned anonymous classic can also
@@ -2777,9 +2777,8 @@ module resolves its own imports against its final response URL.
 Outside the CDN exception and site trial below, each hop must match
 the document's scheme, host and effective port. These requests use the subresource
 cookie rules. Every source is checked for blocking as a script and
-sends no referrer. An external script
-with a charset attribute and any script created by the page make
-no request.
+sends no referrer. An external script with a charset attribute
+makes no request.
 
 On any admitted external classic or module, including async entries,
 an `integrity` attribute requires a matching digest of the complete
@@ -2814,7 +2813,17 @@ request across origins. The site permission also covers modules
 in markup, including async, and static and dynamic imports. Each
 module request uses anonymous CORS off origin, even without a
 crossorigin attribute. An element asking for credentials stays on
-origin. A script element added by script still makes no request.
+origin.
+
+The site trial also admits external classics and modules made by
+`document.createElement` under the same checks. This includes
+same-origin files. Capture the source and attributes the first
+time the element is connected with a usable source. Serve these
+requests on the import worker after parser async scripts. They
+do not delay or repeat the document load event. A classic sees
+its element in `document.currentScript` during execution only.
+Generated inline text, fragment markup including `innerHTML` and
+copied elements stay inert.
 
 The initial URL and up to five redirects each require HTTPS after
 any policy upgrade, public reach, a pass through script blocking and
@@ -2847,7 +2856,9 @@ gives the final URL of the module or, for an inline module, the
 document. It includes the query and excludes the fragment. A module
 reference naming a fragment, bare specifiers and import maps are
 unsupported. The same resolver refuses a fragment on an async
-classic URL. A synchronous classic strips it before fetching.
+classic URL. This includes empty fragments and both kinds of
+script-created source. A synchronous classic strips a fragment
+before fetching.
 HTTP admits inline classics and self-contained non-async inline
 modules only.
 
@@ -2989,9 +3000,10 @@ it first tries to load an external script in a connected tree
 (td-js-web/DESIGN.md, "HTMLScriptElement"). This includes modules
 added by an inline loader. Resolve the source against the page base
 and apply any HTTPS upgrade before identifying other sites in the
-panel. The browser makes no request and the
-element receives an error event. A same-site failure falls under "did
-not load or run".
+panel. With the trial off, make no request and give the element
+an error event. With the trial on, report a refusal or failure as
+for a parser async script. Load and error events expose no script
+exception text.
 
 The count is exact: a script ran only if the engine that was to run it
 says so. The reason is the best known, and "did not load or run" where

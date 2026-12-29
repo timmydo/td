@@ -56,7 +56,11 @@ impl Host for Relay<'_> {
         if self.cancelled() {
             return Err(Termination::Cancelled.into());
         }
+        let jobs = call.in_jobs();
         let op = call.text(0)?;
+        if jobs && op.same(StrView::Latin1(b"currentScript")) {
+            return Ok(Reply::Null);
+        }
         if op.same(StrView::Latin1(b"dataKind")) {
             return Ok(call.data_kind(1)?.map_or(Reply::Null, Reply::Text));
         }

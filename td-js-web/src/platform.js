@@ -1280,8 +1280,11 @@
     let hasScripts=false;
     function addedScript(id,node) {
         const script=node && apply(weakGet,createdScripts,[node]);
-        if(!script || !script.fresh || !native("addedScript",id)) return;
+        if(!script || !script.fresh) return;
+        const started=native("addedScript",id);
+        if(!started) return;
         script.fresh=false;
+        if(started===true) return;
         const handler=()=>dispatch(node,new Event("error",{__proto__:null}),true);
         repair(heap.length,{handler,args:[],id:0,level:0,repeat:false,
             due:native("timerNow"),order:++order,index:-1});
@@ -2520,6 +2523,10 @@
     }
     let readyState="interactive";
     class Document extends ParentNode {
+        get currentScript() {
+            state(this,Document);
+            return wrap(native("currentScript"));
+        }
         get defaultView() {state(this,Document);return window;}
         get readyState() {state(this,Document);return readyState;}
         createComment(data) {

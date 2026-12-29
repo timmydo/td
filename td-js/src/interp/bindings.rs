@@ -61,6 +61,7 @@ enum Backing<'a> {
 }
 
 struct Local<'a> {
+    in_jobs: bool,
     heap: &'a mut Heap,
     args: &'a Args,
 }
@@ -192,6 +193,12 @@ impl Local<'_> {
 }
 
 impl Binding<'_> {
+    /// Local checkpoint state, for operations such as currentScript.
+    /// Inspect before relay. It is never a transfer of authority.
+    pub fn in_jobs(&self) -> bool {
+        matches!(&self.backing, Backing::Local(call) if call.in_jobs)
+    }
+
     pub fn number(&self, index: u32) -> Result<f64, BindingError> {
         match &self.backing {
             Backing::Local(call) => call.value(index)?.as_number(),
@@ -328,6 +335,7 @@ impl Engine {
         self.check_host(host)?;
         let mut call = Binding {
             backing: Backing::Local(Local {
+                in_jobs: self.draining.is_some(),
                 heap: &mut self.heap,
                 args: a,
             }),

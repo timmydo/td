@@ -5,7 +5,8 @@ use td_html::document::NodeId;
 
 #[derive(Clone, Copy)]
 pub(super) struct ElementTask {
-    node: NodeId,
+    pub node: NodeId,
+    added: bool,
     pub kind: Kind,
     pub inline: bool,
     pub access: Option<ScriptAccess>,
@@ -15,6 +16,86 @@ pub(super) struct Pending {
     pub element: ElementTask,
     pub input: BudgetString,
     pub integrity: Option<BudgetString>,
+}
+
+/// Owned by the DOM even while the import worker holds the graph.
+/// The two stacks give insertion order without shifting queued sources.
+pub(crate) struct AddedScripts {
+    /// Until startup reports its own waiting count, all are pending.
+    pub(crate) started: bool,
+    fresh: BudgetVec<bool>,
+    incoming: BudgetVec<Pending>,
+    ready: BudgetVec<Pending>,
+}
+
+impl AddedScripts {
+    pub(crate) fn new(b: &Budget) -> Result<Self, Termination> {
+        Ok(Self {
+            started: false,
+            fresh: BudgetVec::new(b)?,
+            incoming: BudgetVec::new(b)?,
+            ready: BudgetVec::new(b)?,
+        })
+    }
+
+    pub(crate) fn created(&mut self, node: NodeId) -> Result<(), Termination> {
+        while self.fresh.len() <= node.index() {
+            self.fresh.try_push(false)?;
+        }
+        *self.fresh.get_mut(node.index()).ok_or(Fault::Corrupt)? = true;
+        Ok(())
+    }
+
+    pub(crate) fn forget(&mut self, node: NodeId) -> bool {
+        self.fresh
+            .get_mut(node.index())
+            .is_some_and(core::mem::take)
+    }
+
+    pub(crate) fn enqueue(
+        &mut self,
+        node: NodeId,
+        kind: Kind,
+        mode: crate::script::Mode,
+        input: BudgetString,
+        integrity: Option<&str>,
+    ) -> Result<(), Termination> {
+        let access = Some(ScriptAccess::added(mode, integrity.is_some()));
+        let integrity = integrity
+            .map(|v| BudgetString::copy(input.budget(), v))
+            .transpose()?;
+        self.incoming.try_push(Pending {
+            element: ElementTask {
+                node,
+                kind,
+                access,
+                inline: false,
+                added: true,
+            },
+            input,
+            integrity,
+        })?;
+        Ok(())
+    }
+
+    pub(crate) fn targets(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.incoming
+            .iter()
+            .chain(self.ready.iter())
+            .map(|p| p.element.node)
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.incoming.len() + self.ready.len()
+    }
+
+    pub(super) fn take(&mut self) -> Option<Pending> {
+        if self.ready.is_empty() {
+            core::mem::swap(&mut self.incoming, &mut self.ready);
+            self.ready.reverse();
+        }
+        self.ready.pop()
+    }
 }
 
 impl Graph {
@@ -29,6 +110,7 @@ impl Graph {
     ) -> Result<(), Termination> {
         self.pending.try_push(Pending {
             element: ElementTask {
+                added: false,
                 node,
                 kind,
                 inline,
@@ -139,6 +221,7 @@ impl Session {
         let outcome = if let Some((body, response)) = request.classic.take() {
             let id = CLASSIC_BASE + graph.classics.len();
             graph.classics.try_push(response)?;
+            self.page.dom.current_script = Some(element.node);
             Some(
                 self.page
                     .step(host, Task::Script(decoded(&body), Some(id)), SLICE)?,
@@ -154,7 +237,8 @@ impl Session {
         if let Some(out) = outcome {
             self.element(host, out)?;
         }
-        host.scripts(Step::Waiting(graph.pending()));
+        self.page.dom.current_script = None;
+        host.scripts(Step::Waiting(graph.pending() + self.page.dom.added_count()));
         if self.page.dom.pending_scripts.pop() != Some(element.node) {
             return Err(Fault::Corrupt.into());
         }
@@ -171,7 +255,7 @@ impl Session {
                 .engine
                 .retain_modules(graph.len(), |id| graph.retained(id))?;
         }
-        if !graph.waiting() {
+        if !element.added && !graph.waiting() {
             self.page.dom.dynamic_import = graph.dynamic();
             self.complete_document(host)?;
         }
