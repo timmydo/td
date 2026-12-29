@@ -600,6 +600,54 @@ impl Peer {
         Ok((serial, child))
     }
 
+    /// Run `init` in the peer's place, which has `disk` and no network, until
+    /// it reports `marker` and restarts.
+    pub(super) fn prepare_disk(
+        &self,
+        admission: &Alloc,
+        vmm: &Path,
+        disk: &Path,
+        files: &[(&str, u32, &[u8])],
+        marker: &str,
+    ) -> Result<(), String> {
+        let mut entries = Vec::new();
+        for (name, mode, bytes) in files {
+            let entry = file(name, *mode, bytes);
+            td_engine::allocation::push_in(admission, &mut entries, entry)
+                .map_err(|_| String::new())?;
+        }
+        self.append_archive(
+            admission,
+            &super::super::fixture_archive(admission, &entries)?,
+        )?;
+        let (mut serial, guest) =
+            UnixStream::pair().map_err(|e| error(admission, "create disk console", e))?;
+        let mut child = Guest(
+            Command::new(vmm)
+                .arg(&self.kernel)
+                .arg(&self.initrd)
+                .args(["console=ttyS0 panic=1 rdinit=/disk-init", "--acpi"])
+                .args(["--memory-mib", "1024", "--install-target"])
+                .arg(disk)
+                .stdin(Stdio::null())
+                .stdout(Stdio::from(OwnedFd::from(guest)))
+                .spawn()
+                .map_err(|e| error(admission, "start the disk's guest", e))?,
+        );
+        let start = Instant::now();
+        let timeout = super::super::boot_timeout();
+        observe(
+            admission,
+            &mut serial,
+            &[marker],
+            End::Reboot,
+            start,
+            timeout,
+            super::Checks::Fixture(None),
+        )?;
+        child.wait_reset(admission, start, timeout)
+    }
+
     pub(super) fn serve(
         &self,
         admission: &Alloc,

@@ -226,7 +226,9 @@ the time, so the store must wait for ten minutes and `status` must say why. A
 boot without the disk and one with both superblocks spoiled must reach steady
 health and answer over SSH, with the operator's commands refused and ports 25,
 80 and 443 closed. With the superblocks put back the account must be there
-again.
+again. Before all that a guest without a network makes a second disk whose
+store has an earlier version of the schema. The last boot has that one: the
+store must come to the system's own version by itself, and take an account.
 Run it with `td-recipe-eval native-boot-mail /absolute/path/to/td-vmm`.
 
 The `native-deploy-rollback` step boots a private two-deployment desktop

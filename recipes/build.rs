@@ -445,6 +445,7 @@ const HOST_CHECK_SOURCES: &[&str] = &[
     "td-fs/src/sparse.rs",
     "td-vm/src/template.rs",
     "td-nocloud/src/seed.rs",
+    "td-mta-schema/earlier.rs",
     "td-fs/src/temp_dir.rs",
     "td-authd/src/primary_account.rs",
     "td-encoding/src/encoding.rs",
@@ -835,6 +836,8 @@ fn evaluator_source_fingerprint(
         "td-vm/src/template.rs",
         // The NoCloud seed the server boot oracle attaches.
         "td-nocloud/src/seed.rs",
+        // The schema of the store that the mail server's boot oracle moves.
+        "td-mta-schema/earlier.rs",
         "td-encoding/src/encoding.rs",
         "td-coverage/src/coverage.rs",
         "td-coverage/src/std_math.rs",

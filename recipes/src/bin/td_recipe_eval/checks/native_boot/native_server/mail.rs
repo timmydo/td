@@ -4,7 +4,8 @@
 //! store is there after an orderly reboot, and after a power cut in a network
 //! without the time, for which it waits ten minutes. Without the
 //! disk, or with one that is damaged, the machine answers over SSH, takes no
-//! mail and makes no new store; the disk put right serves again.
+//! mail and makes no new store; the disk put right serves again. A disk whose
+//! store has the version before comes to this system's.
 use super::{
     child, create_persistent_volume_layout, error, line, peer::Peer, provision_selector,
     root_owned_identity, End, ImageInputs, Machine, RecipeCheckRunner, Source, TempDir, TestProbes,
@@ -12,10 +13,36 @@ use super::{
     TD_FIRSTBOOT_NEW_MARKER, TD_FIRSTBOOT_STABLE_MARKER,
 };
 use std::fs::{File, OpenOptions};
-use std::io;
+use std::io::{self, Read as _};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
+use std::process::{Command, Stdio};
 use td_recipe::td_boot_protocol as protocol;
+
+#[path = "../../../../../../../td-mta-schema/earlier.rs"]
+mod earlier;
+
+/// The mail server's schema, as td-mta-schema puts it together.
+const SCHEMA: &[&str] = &["td-mta-schema/mail.tdb", "td-mta-schema/statements.tdb"];
+/// The data disk's filesystem, which `mta-disk` mounts.
+const DATA: &str = "9c1f3b52-6f0e-4d7c-8a51-2d3f6b7e9a04";
+/// What puts a store of the version before on a disk, as `mta-disk` and
+/// `mta-db` did.
+const OLD_DISK: &[u8] = br#"#!/bin/sh
+set -e
+export PATH=/bin
+/bin/td-init mount -t devtmpfs dev /dev
+/bin/td-init mount -t proc proc /proc
+/bin/td-init mount -t sysfs sys /sys
+for disk in /dev/vd?; do :; done
+/bin/td-util mkdir -p /run/data
+/bin/td-init mount -t btrfs "$disk" /run/data
+/bin/td-db-server create --size 256M --schema /root/earlier.tdb --store /run/data/mail.store
+/bin/td-util chown 970:970 /run/data /run/data/mail.store
+/bin/td-init umount /run/data
+echo TD-MAIL-OLD-DISK
+/bin/td-init reboot -f
+"#;
 
 pub(crate) const STEM: &str = "mail-server-x86-64";
 const ACCOUNT: &str = "grace";
@@ -117,6 +144,20 @@ case "$mail_action" in
         kept
         echo TD-MAIL-KEPT
         ;;
+    moved)
+        until_true answers
+        has_not @
+        client -i /root/metadata "$account@192.0.2.2" /bin/cat /var/log/svc/mta-db.log </dev/null |
+            while IFS= read -r said; do tell "$said"; done
+        ask operator status
+        has '"store_bytes"'
+        has_not '"store_change"'
+        ask operator 'account-create eve@mail.example.test Eve Example'
+        has '"status":"ok"'
+        # Its role is one that the store did not know.
+        until_true logged upkeep ready
+        echo TD-MAIL-MOVED
+        ;;
     refused)
         until_true gave_up
         tell "$reply"
@@ -144,6 +185,8 @@ pub(super) enum Mail {
     Kept,
     /// The same where nothing answers for the time.
     KeptAlone,
+    /// The store had the version before.
+    Moved,
     Refused,
 }
 impl Mail {
@@ -156,6 +199,9 @@ impl Mail {
             Self::KeptAlone => {
                 "console=ttyS0 panic=1 rdinit=/peer-init mail_action=kept mail_time=no"
             }
+            Self::Moved => {
+                "console=ttyS0 panic=1 rdinit=/peer-init mail_action=moved mail_time=yes"
+            }
             Self::Refused => {
                 "console=ttyS0 panic=1 rdinit=/peer-init mail_action=refused mail_time=yes"
             }
@@ -166,9 +212,52 @@ impl Mail {
         match self {
             Self::Setup => "TD-MAIL-SET-UP",
             Self::Kept | Self::KeptAlone => "TD-MAIL-KEPT",
+            Self::Moved => "TD-MAIL-MOVED",
             Self::Refused => "TD-MAIL-REFUSED",
         }
     }
+}
+
+/// A data disk at `disk` with an empty store of the version before.
+fn old_disk(
+    peer: &Peer,
+    runner: &RecipeCheckRunner,
+    vmm: &Path,
+    mkfs: &Path,
+    disk: &Path,
+) -> Result<(), String> {
+    let admission = runner.admission;
+    let mut schema = String::new();
+    for file in SCHEMA {
+        File::open(child(admission, runner.repo_root(), file)?)
+            .and_then(|mut file| file.read_to_string(&mut schema))
+            .map_err(|e| error(admission, "read the mail schema", e))?;
+    }
+    let earlier = line(admission, format_args!("{}", earlier::Earlier(&schema)))
+        .map_err(|_| error(admission, "make the earlier schema", "not the one expected"))?;
+    File::create_new(disk)
+        .and_then(|file| file.set_len(DISK_BYTES))
+        .map_err(|e| error(admission, "create the old data disk", e))?;
+    let made = Command::new(mkfs)
+        .args(["--quiet", "--uuid", DATA, "--label", "td-data"])
+        .arg(disk)
+        .stdin(Stdio::null())
+        .status()
+        .map_err(|e| error(admission, "format the old data disk", e))?;
+    if !made.success() {
+        return Err(error(admission, "format the old data disk", made));
+    }
+    println!("native-boot-mail: a store of the version before");
+    peer.prepare_disk(
+        admission,
+        vmm,
+        disk,
+        &[
+            ("disk-init", 0o755, OLD_DISK),
+            ("root/earlier.tdb", 0o444, earlier.as_bytes()),
+        ],
+        "TD-MAIL-OLD-DISK",
+    )
 }
 
 /// Swap the magics on the disk with `held`.
@@ -226,6 +315,8 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
     File::create_new(&disk)
         .and_then(|file| file.set_len(DISK_BYTES))
         .map_err(|e| error(admission, "create the data disk", e))?;
+    let old = child(admission, root, "old.img")?;
+    old_disk(&peer, runner, vmm, &inputs.mkfs, &old)?;
     let selected = line(
         admission,
         format_args!(
@@ -289,5 +380,6 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
     damage(&mut held)?;
     same("a damaged data disk", Mail::Refused, Some(&disk))?;
     damage(&mut held)?;
-    same("the data disk put right", Mail::Kept, Some(&disk))
+    same("the data disk put right", Mail::Kept, Some(&disk))?;
+    same("a store of the version before", Mail::Moved, Some(&old))
 }
