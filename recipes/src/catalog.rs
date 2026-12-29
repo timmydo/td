@@ -719,6 +719,7 @@ mod tests {
                 "td-av1",
                 "td-avif",
                 "td-awk",
+                "td-brotli",
                 "td-btrfs",
                 "td-btrfs-format",
                 "td-busd",

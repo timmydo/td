@@ -375,6 +375,80 @@ fn http_admission_does_not_enable_assets() {
 }
 
 #[test]
+fn a_scripted_page_loads_only_complete_woff2_responses() {
+    let html = "<style>@font-face{font-family:Icons;src:url(/i.woff2) format('woff2')}p{font-family:Icons}</style><p>\u{e000}<script>1</script>";
+    let bytes = fonts::tests::woff2(&fonts::tests::ttf(&['\u{e000}'], 900));
+    let url = "https://example.org/i.woff2";
+    let mime = ("content-type", "font/woff2");
+    for (status, headers, accepted) in [
+        (206, &[mime][..], false),
+        (200, &[mime, mime][..], false),
+        (200, &[mime][..], true),
+    ] {
+        let (app, table) = load(
+            site()
+                .page(HERE, "text/html", html)
+                .reply(url, status, headers, &bytes),
+        );
+        assert_eq!(table.urls(), [HERE, url]);
+        assert_eq!(laid(&app).fonts().is_some(), accepted);
+    }
+}
+
+#[test]
+fn a_family_past_the_style_limit_is_named_safely_even_with_no_requests() {
+    let css =
+        "@font-face{font-family:Other;src:url(/unused)}".repeat(td_css::fonts::MAX_FONT_FACES);
+    let html = format!("<style>{css}@font-face{{font-family:'Icons\u{202e}X';src:url(/private)}}p{{font-family:'Icons\u{202e}X'}}</style><p>m<script>1</script>");
+    let (mut app, table) = load(site().page(HERE, "text/html", &html));
+    assert_eq!(table.urls(), [HERE]);
+    let said = notes(&mut app);
+    assert!(
+        !said.contains('\u{202e}') && !said.contains("/private"),
+        "{said}"
+    );
+    assert!(said.contains("Icons?X"), "{said}");
+}
+
+#[test]
+fn a_scripted_page_names_faces_past_its_network_allowance() {
+    let mut css = String::new();
+    let mut table = site();
+    for i in 0..17 {
+        css += &format!("@font-face{{font-family:Icons;src:url(/{i}.woff)}}");
+        table = table.reply(
+            &format!("https://example.org/{i}.woff"),
+            200,
+            WOFF,
+            &fonts::tests::woff(&fonts::tests::ttf(&['m'], 500)),
+        );
+    }
+    let html = format!("<style>{css}p{{font-family:Icons}}</style><p>m<script>1</script>");
+    let (mut app, table) = load(table.page(HERE, "text/html", &html));
+    assert_eq!(table.urls().len(), 17);
+    assert_eq!(app.current.fonts.as_ref().unwrap().count(), (16, 17));
+    assert!(notes(&mut app).contains("Icons"));
+}
+
+#[test]
+fn one_request_serves_multiple_rules_and_each_tries_its_own_fallback() {
+    let css = "@font-face{font-family:Icons;src:url(/broken),url(/i.woff)}".repeat(20);
+    let html = format!("<style>{css}@font-face{{font-family:Icons;src:url(/broken),url(/absent)}}p{{font-family:Icons}}</style><p>\u{e000}<script>1</script>");
+    let (app, table) = load(replies(site().page(HERE, "text/html", &html)));
+    let mut urls = table.urls();
+    urls.sort();
+    let mut expected = [
+        HERE,
+        "https://example.org/broken",
+        "https://example.org/absent",
+        FACE,
+    ];
+    expected.sort();
+    assert_eq!(urls, expected);
+    assert_eq!(app.current.fonts.as_ref().unwrap().count(), (20, 21));
+}
+
+#[test]
 fn require_complete_font_responses() {
     let html = format!("{ICONS}<script>1</script>");
     let bytes = fonts::tests::woff(&fonts::tests::ttf(&['\u{e000}'], 900));

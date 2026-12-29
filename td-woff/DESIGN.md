@@ -2,7 +2,7 @@
 
 td's reader of the containers a web font comes in: a bounded, `no_std`
 library that says which container a font's bytes are in and decodes
-WOFF 1.0 into the sfnt bytes td-font reads (td-font/DESIGN.md), in
+WOFF 1.0 and 2.0 into the sfnt bytes td-font reads (td-font/DESIGN.md), in
 storage its caller supplies. It opens no file and reads no environment;
 a caller hands over the bytes, as td-web does with a page's
 `@font-face` sources (td-css/DESIGN.md, "Font faces"). A font file is
@@ -19,8 +19,7 @@ by name, never a panic.
   refuses by name;
 - `Collection` (`ttcf`), which td-font refuses;
 - `Woff` (`wOFF`), which `Woff` decodes (below);
-- `Woff2` (`wOF2`), which td does not decode: WOFF 2.0 needs a Brotli
-  decoder and the format's table transforms;
+- `Woff2` (`wOF2`), which `Woff2` decodes (below);
 - `Unknown`: anything else, or fewer than four bytes.
 
 ## WOFF 1.0
@@ -78,10 +77,60 @@ leaves part of a font in `out`, the caller's to discard.
 Its error is `Error`: `Truncated`, `Malformed` and `Limit` naming their
 item, `Storage`, and `Inflate` carrying td-inflate's `RawError`.
 
+## WOFF 2.0
+
+[WOFF File Format 2.0](https://www.w3.org/TR/2024/REC-WOFF2-20240808/),
+one sfnt per file. Collections remain unsupported. The caller supplies
+all three slices. No allocation, filesystem access or font execution
+takes place in this path.
+
+- `Woff2::read` checks the 48-byte header, directory, compressed extent
+  and optional blocks. It accepts the known and explicit tag forms,
+  checks canonical UIntBase128 lengths, transform versions, glyf and
+  loca pairing and order, unique tags, sizes and alignment. It ignores
+  the reserved header field and advisory totalSfntSize, as §3.2
+  requires. The version numbers occupy bytes 24 through 27. Metadata
+  starts at the position given at byte 28, with a nonzero original
+  length exactly when present. Any private data must end at EOF.
+  Neither optional block's contents affect the font.
+- `stream_len` is the sum of transmitted table lengths, independently
+  bounded by MAX_SFNT_BYTES. `unpack` takes that much byte storage,
+  td-brotli scratch (WOFF2_SCRATCH u16 words suffice) and the caller's
+  per-stream work allowance. The single Brotli stream must use its
+  full input and produce exactly the sum. A scratch or work refusal
+  discards this font. Each font gets a fresh allowance.
+- `Tables::sfnt_len` uses a dry run of glyph reconstruction to count
+  output. A transformed glyf's original length can differ from the
+  reconstructed one. The calculated sfnt including directory and
+  padding is held separately to MAX_SFNT_BYTES. The caller can release
+  Brotli scratch and check this size before allocating the final slice.
+- `Tables::write` repeats the same bounded walk. A transformed glyph
+  has seven separately bounded streams and an optional overlap bitmap.
+  Empty glyphs consume no output bytes. A simple glyph's contour ends,
+  TrueType flags with repeats, x and y deltas and implicit bounding
+  box come from a constant number of passes over the point triplets.
+  Composite records copy component descriptors without following
+  references and require explicit bounds. Instructions are copied as
+  data. The loca table uses the declared index width with exactly
+  numGlyphs + 1 entries. The timestamps, hint programs and layout tables
+  are never interpreted here.
+- A transformed hmtx follows both outline tables in output storage.
+  It restores the required side bearings from each glyph's xMin, zero
+  for empty glyphs, and copies any supplied bearings. Both null and
+  transformed outlines are accepted. Directory records are written in
+  tag order with recomputed checksums and a new head adjustment.
+
+Every input field and output span must fit. The 64-table bound limits
+directory work. Glyph, metric and checksum work is linear in admitted
+stream plus sfnt bytes, with no per-glyph heap, recursion or callbacks.
+Malformed data returns a named refusal. The caller discards partial
+buffers and may try another source. The IETF license notice for the
+static dictionary accompanies any binary using this decoder.
+
 ## Trust and build
 
 A standalone `td-*` roster crate (AGENTS.md, "Rust code"): `no_std`
-over td-inflate (and through it td-alloc and td-std), no external
+over td-brotli and td-inflate (and through it td-alloc and td-std), no external
 dependency, `unsafe_code` forbidden, and Clippy denying production
 panics and unchecked indexing. td-font is a development dependency
 alone, for the tests' round trip.

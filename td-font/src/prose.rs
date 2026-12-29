@@ -477,7 +477,14 @@ impl Metrics {
         let pixels = size.pixels(self.scale);
         let (line, bitmap) = (self.line_at(size), BITMAP.line_at(pixels));
         let families = self.lines.ink_reach(line, pixels, bitmap);
-        let page = line.ink_reach(self.page_ink.iter().flatten().copied(), pixels, bitmap);
+        let page = line.ink_reach(
+            self.page_ink
+                .iter()
+                .copied()
+                .map_while(core::convert::identity),
+            pixels,
+            bitmap,
+        );
         Reach {
             above: families.above.max(page.above),
             below: families.below.max(page.below),

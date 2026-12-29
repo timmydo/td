@@ -28,6 +28,11 @@ pub fn recipe() -> Recipe {
             content: V3.into(),
             exec: false,
         },
+        Step::WriteFile {
+            path: "{out}/share/licenses/td-brotli/LICENSE-IETF".into(),
+            content: include_str!("../../../td-brotli/data/LICENSE-IETF").into(),
+            exec: false,
+        },
     ])
 }
 
@@ -50,16 +55,21 @@ mod tests {
         let unicode = include_bytes!("../../../td-unicode/unicode/17.0.0/license.txt");
         assert!(unicode.starts_with(b"UNICODE LICENSE V3"));
         assert!(!unicode.contains(&b'{'));
+        let ietf = include_bytes!("../../../td-brotli/data/LICENSE-IETF");
+        assert!(!ietf.contains(&b'{'));
         assert!(matches!(
             steps.as_slice(),
             [
                 Step::WriteFile { path, content, exec: false },
-                Step::WriteFile { path: u, content: v3, exec: false }
+                Step::WriteFile { path: u, content: v3, exec: false },
+                Step::WriteFile { path: b, content: br, exec: false }
             ]
                 if path == "{out}/share/licenses/td-charset/LICENSE-WHATWG"
                     && content.as_bytes() == retained
                     && u == "{out}/share/licenses/td-unicode/LICENSE-UNICODE"
                     && v3.as_bytes() == unicode
+                    && b == "{out}/share/licenses/td-brotli/LICENSE-IETF"
+                    && br.as_bytes() == ietf
         ));
     }
 }

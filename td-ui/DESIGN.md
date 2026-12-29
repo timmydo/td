@@ -5593,7 +5593,7 @@ a test holds two independently made `Faces` to that.
 A document may bring fonts of its own: td-web's pages do, from their
 `@font-face` rules (td-css/DESIGN.md, "Font faces"). td-font holds and
 measures them (td-font/DESIGN.md, "Page fonts"): `prose::PageFaces`,
-re-exported here, up to `MAX_PAGE_FACES` (16) of them by place, each
+re-exported here, up to `MAX_PAGE_FACES` (all u8 indices) of them by place, each
 one style of TrueType outlines, their bytes an `sfnt::FaceBytes`
 (`face::FaceBytes` here) a caller may hold in storage charged to its
 budget; a glyph names one by its place, `TextFamily::Page(n)`, and

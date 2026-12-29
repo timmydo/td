@@ -2,16 +2,24 @@
 //! fonts"): each one style of TrueType outlines, by place.
 use crate::sfnt::{Error, FaceBytes, Font};
 
-/// The most fonts of a page's own the prose faces hold at once.
-pub const MAX_PAGE_FACES: usize = 16;
+/// Every index representable in a page glyph's family.
+pub const MAX_PAGE_FACES: usize = u8::MAX as usize + 1;
 
 /// A page's own fonts, each named in a glyph's style by its place
 /// (`TextFamily::Page`). They are held, not checked at every size as a
 /// family is: a font that refuses a glyph's size or outline draws that
 /// glyph from the bitmap face, at the advance measured.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct PageFaces {
     faces: [Option<FaceBytes>; MAX_PAGE_FACES],
+}
+
+impl Default for PageFaces {
+    fn default() -> Self {
+        Self {
+            faces: core::array::from_fn(|_| None),
+        }
+    }
 }
 
 impl PageFaces {

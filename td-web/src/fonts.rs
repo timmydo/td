@@ -1,8 +1,7 @@
 //! A page's own fonts fetched as subresources and decoded on the render
 //! thread (DESIGN.md, "Web fonts"): those its text wants, each from
-//! the first of its sources td reads that loads, at most
-//! `MAX_PAGE_FACES`, in the slots pictures take, a font's body and its
-//! decoding bounded, and laid together by one relayout once they settle.
+//! the first readable source that loads, sharing picture fetch slots.
+//! Bound each stream and charge the retained faces to the page.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
@@ -45,7 +44,7 @@ pub const MAX_FONT_BODY: u64 = 4 << 20;
 /// the fonts term.
 pub const MAX_FONT_BYTES: usize = 4 << 20;
 /// What a font asks for.
-pub const ACCEPT: &str = "font/woff,font/ttf,font/otf,*/*;q=0.1";
+pub const ACCEPT: &str = "font/woff2,font/woff,font/ttf,font/otf,*/*;q=0.1";
 /// What a font asks: `public` whatever its page's reach; its deadline is
 /// set as it is asked.
 const FONT: Ask = Ask {
@@ -66,18 +65,41 @@ pub enum Why {
     /// Its fetch failed or was refused, or what came is no font that
     /// reads.
     Failed,
-    /// A font td does not draw: CFF outlines, a collection, WOFF 2.0.
+    /// A font td does not draw: CFF outlines or a collection.
     Unsupported,
     /// The fonts term had not the room for it, or it decodes past
     /// `MAX_FONT_BYTES`, or its body is past `MAX_FONT_BODY`.
     Room,
     /// Not fetched: no source of a scheme td-web fetches.
     Skipped,
+    /// The script cannot make another network request for a font.
+    Allowance,
     /// `Escape` stopped it before it came.
     Stopped,
 }
 
+/// Untrusted family names in the status row, never source URLs.
+pub fn label(name: &str) -> impl std::fmt::Display + '_ {
+    use std::fmt::Write;
+    std::fmt::from_fn(move |out| {
+        for (at, ch) in name.chars().enumerate() {
+            if at == 32 {
+                return out.write_str("…");
+            }
+            out.write_char(
+                if ch.is_alphanumeric() || matches!(ch, ' ' | '.' | '-' | '_') {
+                    ch
+                } else {
+                    '?'
+                },
+            )?;
+        }
+        Ok(())
+    })
+}
+
 /// What became of a font asked for.
+#[derive(Clone)]
 pub enum Answer {
     Font(FaceBytes),
     Refused(Why),
@@ -94,17 +116,21 @@ enum Place {
 /// before an answer is put.
 pub struct Inbox {
     access: Option<subresource::assets::Access>,
-    places: Mutex<[Place; MAX_PAGE_FACES]>,
+    places: Mutex<BudgetVec<Place>>,
     gone: AtomicBool,
 }
 
 impl Inbox {
-    fn new() -> Self {
-        Self {
-            places: Mutex::new(std::array::from_fn(|_| Place::Empty)),
+    fn new(term: &Budget, count: usize) -> Result<Self, BudgetError> {
+        let mut places = td_alloc::BudgetVec::with_capacity(term, count)?;
+        for _ in 0..count {
+            places.try_push(Place::Empty)?;
+        }
+        Ok(Self {
+            places: Mutex::new(places),
             access: None,
             gone: AtomicBool::new(false),
-        }
+        })
     }
 
     /// `answer` for font `at`, given back when the page has gone or the
@@ -178,6 +204,8 @@ impl Drop for Owed {
 enum State {
     Wanted,
     Out,
+    /// Another rule in this same collection owns the active request.
+    Joined(usize),
     Come,
     Refused(Why),
 }
@@ -237,31 +265,27 @@ impl Fonts {
     /// page from `url` whose `style` elements' URLs join against `base`
     /// and whose gathered `sheets`' URLs against the URL each answered
     /// from (`subresource::sheet_url`), in a term a child of `page` of
-    /// `term` bytes; none when it wants none.
+    /// `td_page::memory::FONTS` bytes; none when it wants none.
     pub fn new(
         styled: &Styled,
         sheets: Option<&Sheets>,
         url: &Url,
         base: &Url,
         page: &Budget,
-        term: usize,
+        wanted: faces::Selection,
         access: Option<subresource::assets::Access>,
     ) -> Result<Option<Self>, BudgetError> {
         let rules = styled.font_rules();
-        let wanted = faces::wanted(styled, rules);
-        if wanted == 0 {
+        if wanted.is_empty() {
             return Ok(None);
         }
-        let term = page.child(term.saturating_add(Budget::metadata_bytes()))?;
+        let term = page.child(td_page::memory::FONTS.saturating_add(Budget::metadata_bytes()))?;
         let site = Site::of(url, &term)?;
-        let mut entries = td_alloc::BudgetVec::with_capacity(&term, MAX_PAGE_FACES)?;
-        let mut kept = td_alloc::BudgetVec::with_capacity(&term, MAX_PAGE_FACES)?;
+        let mut entries = td_alloc::BudgetVec::with_capacity(&term, wanted.count())?;
+        let mut kept = td_alloc::BudgetVec::with_capacity(&term, wanted.count())?;
         for (at, rule) in rules.iter().enumerate() {
-            if wanted & (1 << at) == 0 {
+            if !wanted.contains(at) {
                 continue;
-            }
-            if entries.len() == MAX_PAGE_FACES {
-                break;
             }
             let from = styled.sheet_base(rule.sheet());
             if matches!(from, td_page::sheets::SheetBase::Document)
@@ -311,7 +335,7 @@ impl Fonts {
                 &term,
                 Inbox {
                     access,
-                    ..Inbox::new()
+                    ..Inbox::new(&term, entries.len())?
                 },
             )?,
             entries,
@@ -351,7 +375,7 @@ impl Fonts {
                 continue;
             };
             if self.inbox.access.as_ref().is_some_and(|a| !a.take()) {
-                entry.state = State::Refused(Why::Skipped);
+                entry.state = State::Refused(Why::Allowance);
                 continue;
             }
             let asked = (|| {
@@ -378,11 +402,27 @@ impl Fonts {
                 Ok(asked) => spawn(asker.fetcher, asked, slot),
                 Err(_) => Err(()),
             };
-            if let Some(entry) = self.entries.get_mut(at) {
+            if let Some((entry, rest)) =
+                self.entries.get_mut(at..).and_then(|e| e.split_first_mut())
+            {
                 entry.state = match spawned {
                     Ok(()) => State::Out,
                     Err(()) => State::Refused(Why::Room),
                 };
+                // Each scripted revision can share a live request between
+                // rules under the same credential policy. Never cache a
+                // response for a later source or revision.
+                if self.inbox.access.is_some() && entry.state == State::Out {
+                    for rule in rest {
+                        if rule.state == State::Wanted
+                            && rule.foreign == entry.foreign
+                            && rule.urls.get(rule.source).map(|s| s.as_str())
+                                == entry.urls.get(entry.source).map(|s| s.as_str())
+                        {
+                            rule.state = State::Joined(at);
+                        }
+                    }
+                }
             }
             self.next += 1;
         }
@@ -403,6 +443,14 @@ impl Fonts {
                     if let Place::Ready(ready) = std::mem::replace(place, Place::Taken) {
                         *answer = Some(ready);
                     }
+                }
+            }
+        }
+        for (at, entry) in self.entries.iter().enumerate() {
+            if let State::Joined(owner) = entry.state {
+                let shared = answers.get(owner).and_then(Clone::clone);
+                if let Some(slot) = answers.get_mut(at) {
+                    *slot = shared;
                 }
             }
         }
@@ -431,7 +479,7 @@ impl Fonts {
                 state,
                 State::Refused(Why::Failed | Why::Unsupported | Why::Room)
             ) && entry.source + 1 < entry.urls.len()
-                && self.inbox.rearm(at);
+                && (matches!(entry.state, State::Joined(_)) || self.inbox.rearm(at));
             if next {
                 entry.source += 1;
                 entry.state = State::Wanted;
@@ -490,7 +538,26 @@ impl Fonts {
     pub fn out(&self) -> bool {
         self.entries
             .iter()
-            .any(|entry| matches!(entry.state, State::Wanted | State::Out))
+            .any(|entry| matches!(entry.state, State::Wanted | State::Out | State::Joined(_)))
+    }
+
+    /// Final omissions only. A refusal with a fallback still in flight
+    /// is Wanted or Out until the last source has failed.
+    pub fn omitted(&self) -> impl Iterator<Item = (&str, &'static str)> {
+        self.entries
+            .iter()
+            .zip(self.rules.iter())
+            .filter_map(|(entry, rule)| {
+                let why = match entry.state {
+                    State::Refused(Why::Allowance) => "request limit",
+                    State::Refused(Why::Failed) => "failed",
+                    State::Refused(Why::Unsupported) => "unsupported",
+                    State::Refused(Why::Room) => "too large",
+                    State::Refused(Why::Skipped) if self.inbox.access.is_none() => "unavailable",
+                    _ => return None,
+                };
+                Some((rule.family(), why))
+            })
     }
 
     /// How many have no source td draws and one that was too large for the
@@ -531,7 +598,7 @@ impl Fonts {
     pub fn stop(&mut self) -> bool {
         let mut any = false;
         for entry in self.entries.iter_mut() {
-            if matches!(entry.state, State::Wanted | State::Out) {
+            if matches!(entry.state, State::Wanted | State::Out | State::Joined(_)) {
                 entry.state = State::Refused(Why::Stopped);
                 any = true;
             }
@@ -626,6 +693,7 @@ fn spawn(fetcher: &fetch::Shared, asked: Asked, slot: Slot) -> Result<(), ()> {
                 owed.answer(Answer::Refused(Why::Room));
             } else if let Ok(loaded) = fetched {
                 const TYPES: &[&str] = &[
+                    "font/woff2",
                     "font/woff",
                     "application/font-woff",
                     "font/ttf",
@@ -662,9 +730,9 @@ pub(crate) fn decode(job: Decode) {
 }
 
 /// A font's bytes as td draws them, in storage charged to `term`: a
-/// TrueType sfnt copied, WOFF 1.0 decoded (td-woff), each held to
-/// `MAX_FONT_BYTES` and read by td-font's reader before it is kept; CFF,
-/// collections and WOFF 2.0 unsupported.
+/// TrueType sfnt copied, WOFF 1.0 or 2.0 decoded (td-woff), each held to
+/// `MAX_FONT_BYTES` and read by td-font's reader before it is kept; CFF
+/// and collections unsupported.
 fn decoded(body: &[u8], term: &Budget) -> Answer {
     let bytes = match td_woff::sniff(body) {
         Container::TrueType => {
@@ -684,15 +752,47 @@ fn decoded(body: &[u8], term: &Budget) -> Answer {
             Ok(out) => out,
             Err(why) => return Answer::Refused(why),
         },
-        Container::Cff | Container::Collection | Container::Woff2 => {
-            return Answer::Refused(Why::Unsupported)
-        }
+        Container::Woff2 => match woff2(body, term) {
+            Ok(out) => out,
+            Err(why) => return Answer::Refused(why),
+        },
+        Container::Cff | Container::Collection => return Answer::Refused(Why::Unsupported),
         Container::Unknown => return Answer::Refused(Why::Failed),
     };
     if td_ui::sfnt::Font::parse(&bytes).is_err() {
         return Answer::Refused(Why::Failed);
     }
     Answer::Font(FaceBytes::charged(bytes))
+}
+
+/// Reconstruct after releasing the Brotli scratch. One stream can
+/// spend up to eight units per admitted font byte, independent of
+/// previously decoded fonts.
+fn woff2(body: &[u8], term: &Budget) -> Result<BudgetVec<u8>, Why> {
+    let reason = |error| match error {
+        td_woff::Error::Limit(_) => Why::Room,
+        _ => Why::Failed,
+    };
+    let file = td_woff::Woff2::read(body).map_err(reason)?;
+    if file.flavor() == Container::Cff {
+        return Err(Why::Unsupported);
+    }
+    if file.stream_len() > MAX_FONT_BYTES {
+        return Err(Why::Room);
+    }
+    let mut transformed = BudgetVec::filled(term, file.stream_len(), 0u8).map_err(|_| Why::Room)?;
+    let mut scratch =
+        BudgetVec::filled(term, td_woff::WOFF2_SCRATCH, 0u16).map_err(|_| Why::Room)?;
+    let tables = file
+        .unpack(&mut transformed, &mut scratch, 8 * MAX_FONT_BYTES)
+        .map_err(reason)?;
+    drop(scratch);
+    if tables.sfnt_len() > MAX_FONT_BYTES {
+        return Err(Why::Room);
+    }
+    let mut out = BudgetVec::filled(term, tables.sfnt_len(), 0u8).map_err(|_| Why::Room)?;
+    tables.write(&mut out).map_err(reason)?;
+    Ok(out)
 }
 
 /// A WOFF 1.0 font decoded into storage charged to `term`, its DEFLATE
@@ -723,6 +823,11 @@ fn woff(body: &[u8], term: &Budget) -> Result<BudgetVec<u8>, Why> {
 )]
 #[path = "../../td-font/tests/fonts/mod.rs"]
 mod encoder;
+
+#[cfg(test)]
+#[allow(clippy::indexing_slicing, clippy::unwrap_used, clippy::panic)]
+#[path = "../../td-woff/tests/fixtures/woff2.rs"]
+mod packed;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
@@ -903,6 +1008,46 @@ pub(crate) mod tests {
         }
     }
 
+    pub(crate) fn woff2(sfnt: &[u8]) -> Vec<u8> {
+        let mut tables = Vec::new();
+        for i in 0..be16(sfnt, 4) {
+            let record = 12 + i * 16;
+            let tag: [u8; 4] = sfnt[record..record + 4].try_into().unwrap();
+            let at = be32(sfnt, record + 8);
+            let n = be32(sfnt, record + 12);
+            let version = if matches!(&tag, b"glyf" | b"loca") {
+                3
+            } else {
+                0
+            };
+            tables.push((tag, sfnt[at..at + n].to_vec(), version, n));
+        }
+        tables.sort_by_key(|(tag, ..)| *tag);
+        packed::wrap(65536, &tables)
+    }
+
+    #[test]
+    fn woff2_fonts_are_requested_and_temporary_storage_released() {
+        let bytes = woff2(&ttf(&['m', '\u{e000}'], 600));
+        let term = term();
+        let base = term.used();
+        let face = font(decoded(&bytes, &term));
+        assert!(ACCEPT.starts_with("font/woff2,"));
+        assert!(td_ui::sfnt::Font::parse(&face)
+            .unwrap()
+            .glyph('\u{e000}')
+            .is_some());
+        assert_eq!(term.used(), base + face.len());
+        drop(face);
+        assert_eq!(term.used(), base);
+        let tight = Budget::new(4096).unwrap();
+        assert_eq!(refused(decoded(&bytes, &tight)), Why::Room);
+        assert_eq!(
+            refused(decoded(&bytes[..bytes.len() - 1], &term)),
+            Why::Failed
+        );
+    }
+
     #[test]
     fn a_truetype_font_is_kept_and_a_woff_one_decoded_each_charged() {
         let sfnt = ttf(&['m', '\u{e000}'], 600);
@@ -938,7 +1083,7 @@ pub(crate) mod tests {
         let mut cff_woff = woff(&sfnt);
         cff_woff[4..8].copy_from_slice(b"OTTO");
         assert_eq!(refused(decoded(&cff_woff, &term)), Why::Unsupported);
-        assert_eq!(refused(decoded(b"wOF2 and more", &term)), Why::Unsupported);
+        assert_eq!(refused(decoded(b"wOF2 and more", &term)), Why::Failed);
         assert_eq!(refused(decoded(b"ttcf and more", &term)), Why::Unsupported);
         assert_eq!(refused(decoded(b"<html>", &term)), Why::Failed);
         assert_eq!(refused(decoded(b"", &term)), Why::Failed);

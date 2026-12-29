@@ -11,7 +11,7 @@ use crate::types::Recipe;
 /// confinement, td-primitives and
 /// td-encoding for inline source hashes), td-fido for website keys, engine for td-png's
 /// checksums, td-inflate for its decoder and DEFLATE
-/// encoder, td-woff for a page's own fonts' containers, td-civil for
+/// encoder, td-woff and td-brotli for a page's own fonts' containers, td-civil for
 /// cookies' expiry dates, td-kv for its profile, td-adblock for the
 /// filter lists it blocks requests by, td-fs for bounded socket connects
 /// and test scratch, td-mux-core for the one grammar of a session's link,
@@ -26,6 +26,7 @@ pub fn recipe() -> Recipe {
             "td-adblock",
             "td-av1",
             "td-avif",
+            "td-brotli",
             "td-busd",
             "td-charset",
             "td-calendar",
@@ -123,6 +124,7 @@ mod tests {
                 "td-alloc",
                 "td-av1",
                 "td-avif",
+                "td-brotli",
                 "td-calendar",
                 "td-charset",
                 "td-civil",

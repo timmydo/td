@@ -817,11 +817,44 @@ mod tests {
     }
 
     #[test]
-    fn faces_past_the_bound_are_not_read() {
+    fn refused_sheets_never_contribute_to_omission_notices() {
+        let deep = "@media all{".repeat(17) + &"}".repeat(17);
+        let bad = format!("@font-face{{font-family:Bad;src:url(r)}}{deep}");
+        for extra in [false, true] {
+            let mut full = "@font-face{font-family:F;src:url(a)}".repeat(MAX_FONT_FACES);
+            if extra {
+                full.push_str("@font-face{font-family:Before;src:url(b)}");
+            }
+            let memory = crate::memory().unwrap();
+            let (set, refused) = StyleSet::from_sheets(
+                &[
+                    Sheet::new(Origin::Author, &full),
+                    Sheet::new(Origin::Author, &bad),
+                    Sheet::new(Origin::Author, "@font-face{font-family:After;src:url(a)}"),
+                ],
+                &Environment::default(),
+                &memory,
+            )
+            .unwrap();
+            assert_eq!(refused.len(), 1);
+            assert_eq!(
+                set.omitted_fonts(),
+                if extra {
+                    (2, Some("Before"))
+                } else {
+                    (1, Some("After"))
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn faces_past_the_bound_are_reported() {
         let css = "@font-face{font-family:F;src:url(a)}".repeat(MAX_FONT_FACES)
             + &"@font-face{font-family:G;src:url(g)}".repeat(3);
         let set = faces(&css);
         assert_eq!(set.font_faces().len(), MAX_FONT_FACES);
+        assert_eq!(set.omitted_fonts(), (3, Some("G")));
         assert!(set.font_faces().iter().all(|face| face.family() == "F"));
     }
 

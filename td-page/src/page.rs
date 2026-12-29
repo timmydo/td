@@ -116,6 +116,7 @@ struct Cascade {
     /// most `faces::MAX_RULES`, in cascade order; none without its own
     /// styles.
     rules: BudgetVec<FontFace>,
+    omitted_fonts: (usize, Option<td_alloc::BudgetString>),
 }
 
 /// A style's `opacity` as an alpha: 255 opaque, 0 clear.
@@ -220,13 +221,20 @@ impl Styled {
         }
         let bases = kept;
         let mut rules = BudgetVec::new(page)?;
+        let mut omitted_fonts = (0, None);
         if own {
+            let (count, name) = set.omitted_fonts();
+            omitted_fonts = (
+                count,
+                name.map(|s| td_alloc::BudgetString::copy(page, s))
+                    .transpose()?,
+            );
             let readable = set.font_faces().iter().filter(|face| {
                 face.sources()
                     .iter()
                     .any(|source| crate::faces::readable(source.format()))
             });
-            for face in readable.take(crate::faces::MAX_RULES) {
+            for face in readable {
                 rules.try_push(face.try_clone()?)?;
             }
         }
@@ -294,6 +302,7 @@ impl Styled {
                     decorations,
                     bases,
                     rules,
+                    omitted_fonts,
                 },
             )?,
             own,
@@ -301,6 +310,13 @@ impl Styled {
             coloured,
             translucent,
         })
+    }
+
+    pub fn omitted_fonts(&self) -> (usize, Option<&str>) {
+        (
+            self.cascade.omitted_fonts.0,
+            self.cascade.omitted_fonts.1.as_deref(),
+        )
     }
 
     /// The `@font-face` rules of its sheets with a source td reads.

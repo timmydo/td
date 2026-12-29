@@ -3,7 +3,7 @@
 //! already have been admitted independently by the receiver.
 use super::{area, covers, Draw, GlyphStyle, Primitive, Rect, Scale, BLEND, MAX_PAINT, PANES};
 use td_draw::{Surface, TextFamily, Weight};
-use td_font::prose::{Size, MAX_PAGE_FACES};
+use td_font::prose::Size;
 use td_font::style::Style;
 
 const MAGIC: &[u8] = b"TDP1";
@@ -142,11 +142,11 @@ impl<'a> Encoder<'a> {
                 } else {
                     u8::try_from(style.size.pixels(Scale::default())).map_err(|_| Error::Bounds)?
                 };
-                let family = u8::try_from(style.family.code()).map_err(|_| Error::Resource)?;
-                if usize::from(family) >= 4 + MAX_PAGE_FACES {
-                    return Err(Error::Resource);
-                }
-                self.put(&[flags, family, size])
+                // Keep the record length. Four built-in families plus every
+                // u8 page index need one high bit in the flag byte.
+                let family = style.family.code();
+                flags |= ((family >> 8) as u8) << 3;
+                self.put(&[flags, family as u8, size])
             }
             Primitive::Image { id, rect } => {
                 self.put(&[2])?;
@@ -201,16 +201,16 @@ impl Reader<'_> {
                 let ink = self.u32()?;
                 let background = self.u32()?;
                 let [flags, family, size] = self.take()?;
-                if flags > 7 {
+                if flags > 15 {
                     return Err(Error::Format);
                 }
-                let family = match family {
+                let code = u16::from(family) | (u16::from(flags >> 3) << 8);
+                let family = match code {
                     0 => TextFamily::Cell,
                     1 => TextFamily::Sans,
                     2 => TextFamily::Serif,
                     3 => TextFamily::Mono,
-                    n if usize::from(n) < 4 + MAX_PAGE_FACES => TextFamily::Page(n - 4),
-                    _ => return Err(Error::Resource),
+                    n => TextFamily::Page(u8::try_from(n - 4).map_err(|_| Error::Resource)?),
                 };
                 let size = if size == 0 {
                     Size::DEFAULT

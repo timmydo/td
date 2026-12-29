@@ -251,7 +251,8 @@ its entire visible rectangle, including for deeply scrolled fills. Image (2) car
 Rectangles have i32 origins and u32 dimensions. Glyph (1) gives an
 i32 pen pair, u32 scalar and two u32 colours followed by three bytes
 for flags (bold, italic and medium in bits 0 through 2), text family
-and size (zero for default). Page faces start at family 4. A failed
+and size (zero for default). Page faces start at family 4. Flag bit 3 carries the high
+family bit, so every u8 face index fits in the same record length. A failed
 encoder never returns a shorter valid stream from finish.
 
 Validation checks the ticket, frame, clip containment, ink sources,

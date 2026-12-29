@@ -651,3 +651,380 @@ fn mutated_files_are_read_or_refused_without_a_panic() {
     }
     assert!(decoded > 0, "some mutations leave a file that decodes");
 }
+#[path = "fixtures/woff2.rs"]
+mod packed;
+
+mod woff2 {
+    use super::{
+        packed::{wrap, Entry},
+        tables,
+    };
+    use td_font::sfnt::{Font, Outline};
+    use td_woff::{Error, Woff2, WOFF2_SCRATCH};
+
+    fn entries() -> Vec<Entry> {
+        tables(3)
+            .into_iter()
+            .map(|(tag, data)| {
+                let version = if matches!(&tag, b"glyf" | b"loca") {
+                    3
+                } else {
+                    0
+                };
+                let n = data.len();
+                (tag, data, version, n)
+            })
+            .collect()
+    }
+    fn get<'a>(tables: &'a mut [Entry], tag: &[u8; 4]) -> &'a mut Entry {
+        tables.iter_mut().find(|e| &e.0 == tag).unwrap()
+    }
+    fn decoded(bytes: &[u8]) -> Result<Vec<u8>, Error> {
+        let file = Woff2::read(bytes)?;
+        let mut packed = vec![0; file.stream_len()];
+        let unpacked = file.unpack(&mut packed, &mut vec![0; WOFF2_SCRATCH], 1 << 22)?;
+        let mut out = vec![0xcc; unpacked.sfnt_len()];
+        unpacked.write(&mut out)?;
+        Ok(out)
+    }
+    fn table<'a>(sfnt: &'a [u8], tag: &[u8; 4]) -> &'a [u8] {
+        let record = sfnt[12..]
+            .as_chunks::<16>()
+            .0
+            .iter()
+            .find(|r| &r[..4] == tag)
+            .unwrap();
+        let at = u32::from_be_bytes(record[8..12].try_into().unwrap()) as usize;
+        let len = u32::from_be_bytes(record[12..16].try_into().unwrap()) as usize;
+        &sfnt[at..at + len]
+    }
+    #[test]
+    fn stored_tables_in_stream_order_return_sorted_checksums() {
+        let mut entries = entries();
+        entries.rotate_left(1);
+        let mut bytes = wrap(65536, &entries);
+        bytes[14..20].fill(255); // reserved and totalSfntSize are advisory
+        let sfnt = decoded(&bytes).unwrap();
+        let font = Font::parse(&sfnt).unwrap();
+        assert_eq!(font.glyph('A'), Some(1));
+        assert_eq!(font.advance(2), Some(700));
+        assert_eq!(&sfnt[12..16], b"cmap");
+        let sum = sfnt
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .fold(0u32, |a, &b| a.wrapping_add(u32::from_be_bytes(b)));
+        assert_eq!(sum, 0xb1b0afba);
+        for n in 0..bytes.len() {
+            let mut bad = bytes[..n].to_vec();
+            if n >= 12 {
+                bad[8..12].copy_from_slice(&(n as u32).to_be_bytes());
+            }
+            assert!(decoded(&bad).is_err(), "{n}");
+        }
+    }
+
+    fn transformed(length_code: &[u8]) -> Vec<Entry> {
+        let mut entries = entries();
+        let mut glyf = vec![0, 0, 0, 1, 0, 3, 0, 0];
+        let mut points = vec![8, 8, 5];
+        points.extend_from_slice(length_code);
+        let streams: &[&[u8]] = &[
+            &[0, 0, 0, 1, 255, 255],
+            &[3],
+            &[11, 1, 10],
+            &points,
+            &[0, 2, 0, 1, 1, 1],
+            &[32, 0, 0, 0, 0, 4, 0, 1, 0, 9, 0, 9],
+            &[0; 506],
+        ];
+        for s in streams {
+            glyf.extend_from_slice(&(s.len() as u32).to_be_bytes());
+        }
+        for s in streams {
+            glyf.extend_from_slice(s);
+        }
+        glyf.push(64);
+        *get(&mut entries, b"glyf") = (*b"glyf", glyf, 0, 1); // origLength need not match
+        *get(&mut entries, b"loca") = (*b"loca", vec![], 0, 8);
+        *get(&mut entries, b"hmtx") = (*b"hmtx", vec![3, 1, 244, 1, 244, 2, 188], 1, 12);
+        entries
+    }
+
+    #[test]
+    fn all_three_standard_506_forms_rebuild_outlines_locations_and_metrics() {
+        for code in [&[255, 253][..], &[254, 0], &[253, 1, 250]] {
+            let bytes = wrap(65536, &transformed(code));
+            let sfnt = decoded(&bytes).unwrap();
+            let font = Font::parse(&sfnt).unwrap();
+            let mut outline = Outline::new();
+            font.outline(1, &mut outline).unwrap();
+            assert_eq!(
+                outline
+                    .points()
+                    .iter()
+                    .map(|p| (p.x, p.y))
+                    .collect::<Vec<_>>(),
+                [(8., 0.), (8., 8.), (3., 8.)]
+            );
+            assert!(outline.overlap());
+            font.outline(2, &mut outline).unwrap();
+            assert_eq!((outline.points()[0].x, outline.points()[0].y), (9., 1.));
+            assert_eq!(
+                table(&sfnt, b"hmtx"),
+                [1, 244, 0, 0, 1, 244, 0, 3, 2, 188, 0, 4]
+            );
+        }
+    }
+    #[test]
+    fn paired_triplets_of_each_width_keep_signs_and_off_curve_points() {
+        let mut entries = transformed(&[255, 253]);
+        let glyf = &mut get(&mut entries, b"glyf").1;
+        glyf[42] = 4;
+        glyf[16..20].copy_from_slice(&4u32.to_be_bytes());
+        glyf[20..24].copy_from_slice(&12u32.to_be_bytes());
+        glyf.splice(
+            43..49,
+            [
+                83,
+                119 | 128,
+                120,
+                127,
+                0x12,
+                1,
+                2,
+                0x12,
+                0x34,
+                0x56,
+                0x02,
+                0x34,
+                0x05,
+                0x67,
+            ],
+        );
+        let sfnt = decoded(&wrap(65536, &entries)).unwrap();
+        let mut outline = Outline::new();
+        Font::parse(&sfnt)
+            .unwrap()
+            .outline(1, &mut outline)
+            .unwrap();
+        assert_eq!(
+            outline
+                .points()
+                .iter()
+                .map(|p| (p.x, p.y, p.on))
+                .collect::<Vec<_>>(),
+            [
+                (50., 51., true),
+                (564., 566., false),
+                (273., -544., true),
+                (837., 839., true)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_compressed_head_table_spends_one_fonts_work_allowance() {
+        // RFC 7932 single-code trees, command 399. Insert a zero
+        // and copy from distance one until the table is 2 MiB long.
+        let n = 1usize << 21;
+        let mut stream = super::Bits {
+            out: Vec::new(),
+            at: 0,
+        };
+        for (value, width) in [
+            (0, 1),
+            (1, 2),
+            (2, 2),
+            ((n - 1) as u32, 24),
+            (0, 13),
+            (1, 4),
+            (0, 8),
+            (1, 4),
+            (399, 10),
+            (1, 4),
+            (16, 6),
+            ((n - 1 - 2118) as u32, 24),
+            (0, 1),
+        ] {
+            stream.field(value, width);
+        }
+        let mut bytes = vec![0; 48];
+        bytes[..8].copy_from_slice(b"wOF2\x00\x01\x00\x00");
+        bytes[13] = 1;
+        bytes[20..24].copy_from_slice(&(stream.out.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(&[1, 129, 128, 128, 0]);
+        bytes.extend(stream.out);
+        let size = bytes.len() as u32;
+        bytes[8..12].copy_from_slice(&size.to_be_bytes());
+        assert!(bytes.len() < 70);
+        let file = Woff2::read(&bytes).unwrap();
+        let mut packed = vec![255; n];
+        let mut scratch = vec![0; WOFF2_SCRATCH];
+        assert!(matches!(
+            file.unpack(&mut packed, &mut scratch, n - 1),
+            Err(Error::Limit("Brotli work"))
+        ));
+        let tables = file.unpack(&mut packed, &mut scratch, 2 * n).unwrap();
+        let mut sfnt = vec![0; tables.sfnt_len()];
+        tables.write(&mut sfnt).unwrap();
+        assert_eq!(table(&sfnt, b"head").len(), n);
+        assert!(table(&sfnt, b"head")[12..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn mutate_each_woff2_byte_with_fixed_output_space() {
+        let bytes = wrap(65536, &transformed(&[255, 253]));
+        let mut scratch = vec![0; WOFF2_SCRATCH];
+        let mut successes = 0;
+        for i in 0..bytes.len() {
+            let mut bad = bytes.clone();
+            bad[i] ^= 0x81;
+            let Ok(file) = Woff2::read(&bad) else {
+                continue;
+            };
+            let mut stream = [0; 4096];
+            let Some(buf) = stream.get_mut(..file.stream_len()) else {
+                continue;
+            };
+            let Ok(tables) = file.unpack(buf, &mut scratch, 1 << 18) else {
+                continue;
+            };
+            let mut sfnt = [0; 4096];
+            if let Some(out) = sfnt.get_mut(..tables.sfnt_len()) {
+                if tables.write(out).is_ok() {
+                    successes += 1;
+                    let _ = Font::parse(out);
+                }
+            }
+        }
+        assert!(successes > 0 && successes < bytes.len());
+    }
+
+    #[test]
+    fn long_locations_and_missing_tail_bearings() {
+        let mut tables = transformed(&[255, 253]);
+        get(&mut tables, b"head").1[51] = 1;
+        get(&mut tables, b"glyf").1[7] = 1;
+        get(&mut tables, b"loca").3 = 16;
+        get(&mut tables, b"hhea").1[35] = 2;
+        // The long metrics have explicit bearings. Derive the last.
+        *get(&mut tables, b"hmtx") = (*b"hmtx", vec![2, 1, 244, 2, 188, 0, 9, 0, 8], 1, 10);
+        let sfnt = decoded(&wrap(65536, &tables)).unwrap();
+        assert_eq!(table(&sfnt, b"hmtx"), [1, 244, 0, 9, 2, 188, 0, 8, 0, 4]);
+        assert_eq!(table(&sfnt, b"loca").len(), 16);
+        assert_eq!(Font::parse(&sfnt).unwrap().advance(2), Some(700));
+        *get(&mut tables, b"hmtx") = (*b"hmtx", vec![1, 1, 244, 2, 188, 0, 5], 1, 10);
+        let sfnt = decoded(&wrap(65536, &tables)).unwrap();
+        assert_eq!(table(&sfnt, b"hmtx"), [1, 244, 0, 0, 2, 188, 0, 3, 0, 5]);
+    }
+
+    #[test]
+    fn private_data_must_end_at_the_end_of_the_file() {
+        let mut bytes = wrap(65536, &entries());
+        bytes[24..28].fill(0);
+        super::pad(&mut bytes);
+        let at = bytes.len() as u32;
+        bytes[40..44].copy_from_slice(&at.to_be_bytes());
+        bytes[47] = 1;
+        bytes.extend_from_slice(&[1, 0, 0, 0]);
+        bytes[8..12].copy_from_slice(&(at + 4).to_be_bytes());
+        assert!(Woff2::read(&bytes).is_err());
+    }
+
+    #[test]
+    fn header_versions_are_independent_of_optional_blocks() {
+        let mut bytes = wrap(65536, &entries());
+        bytes[24..28].copy_from_slice(&[0, 1, 0, 9]);
+        decoded(&bytes).unwrap();
+        bytes[39] = 1;
+        assert!(Woff2::read(&bytes).is_err(), "metadata size without block");
+    }
+
+    #[test]
+    fn a_zero_table_count_is_malformed() {
+        let mut bytes = wrap(65536, &entries());
+        bytes[12..14].fill(0);
+        assert!(matches!(
+            Woff2::read(&bytes),
+            Err(Error::Malformed("table count"))
+        ));
+    }
+
+    #[test]
+    fn optional_blocks_have_checked_positions_and_padding() {
+        let mut bytes = wrap(65536, &entries());
+        bytes[24..28].copy_from_slice(&[2, 9, 1, 5]);
+        bytes[39] = 12;
+        for at in [28, 40] {
+            super::pad(&mut bytes);
+            let start = bytes.len() as u32;
+            bytes[at..at + 4].copy_from_slice(&start.to_be_bytes());
+            bytes[at + 4..at + 8].copy_from_slice(&1u32.to_be_bytes());
+            bytes.push(7);
+        }
+        let size = bytes.len() as u32;
+        bytes[8..12].copy_from_slice(&size.to_be_bytes());
+        decoded(&bytes).unwrap();
+        bytes[39] = 0;
+        assert!(
+            Woff2::read(&bytes).is_err(),
+            "no uncompressed metadata size"
+        );
+        bytes[39] = 12;
+        let n = bytes.len();
+        bytes[n - 2] = 1;
+        assert!(decoded(&bytes).is_err());
+        bytes[n - 2] = 0;
+        bytes[43] -= 1;
+        assert!(decoded(&bytes).is_err());
+    }
+
+    #[test]
+    fn bad_headers_unknown_transforms_and_stream_mismatch() {
+        let bytes = wrap(65536, &entries());
+        for (i, value) in [
+            (0, 0),
+            (11, 0),
+            (48, 64),
+            (49, 128),
+            (23, 0),
+            (28, 1),
+            (40, 1),
+        ] {
+            let mut bad = bytes.clone();
+            bad[i] = value;
+            assert!(decoded(&bad).is_err(), "{i}");
+        }
+        let file = Woff2::read(&bytes).unwrap();
+        let mut packed = vec![0; file.stream_len()];
+        assert!(matches!(
+            file.unpack(&mut packed, &mut [], 1),
+            Err(Error::Limit(_))
+        ));
+        let mut duplicate = entries();
+        duplicate.push(duplicate[0].clone());
+        assert!(decoded(&wrap(65536, &duplicate)).is_err());
+        let mut lied = entries();
+        get(&mut lied, b"cmap").3 += 1;
+        assert!(decoded(&wrap(65536, &lied)).is_err());
+    }
+    #[test]
+    fn reject_split_stream_overruns_missing_boxes_and_wrong_loca_lengths() {
+        for i in 0..9 {
+            let mut tables = transformed(&[255, 253]);
+            match i {
+                0 => get(&mut tables, b"loca").3 += 2,
+                1 => get(&mut tables, b"loca").1.push(0),
+                2 => get(&mut tables, b"glyf").1[11] += 1,
+                3 => get(&mut tables, b"glyf").1[57] = 0, // missing composite bbox
+                4 => get(&mut tables, b"glyf").1[57] |= 128, // empty glyph with bbox
+                5 => get(&mut tables, b"hmtx").1[0] = 0,
+                6 => get(&mut tables, b"hmtx").1[0] = 4,
+                7 => get(&mut tables, b"glyf").1[42] = 4, // extra point
+                _ => get(&mut tables, b"loca").2 = 3,
+            }
+            assert!(decoded(&wrap(65536, &tables)).is_err(), "{i}");
+        }
+    }
+}

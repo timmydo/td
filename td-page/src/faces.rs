@@ -18,19 +18,19 @@ use crate::page::Styled;
 pub const CHAIN: usize = 4;
 /// The `@font-face` rules a styled page keeps, in cascade order, at
 /// most: those with a source td reads.
-pub const MAX_RULES: usize = 64;
+pub const MAX_RULES: usize = td_css::fonts::MAX_FONT_FACES;
 /// Units of work `wanted` spends at most: a family name compared, a
 /// scalar of text read, a range looked at.
 pub const MAX_WANT_WORK: usize = 4 << 20;
 /// Scalars whose font `Coverage` remembers.
 const REMEMBERED: usize = 1024;
 
-/// Whether a source's format is one td reads: WOFF 1.0, TrueType,
+/// Whether a source's format is one td reads: WOFF 1.0 or 2.0, TrueType,
 /// OpenType (whose CFF flavour it then refuses), or none given.
 pub fn readable(format: Option<Format>) -> bool {
     matches!(
         format,
-        None | Some(Format::Woff | Format::TrueType | Format::OpenType)
+        None | Some(Format::Woff | Format::Woff2 | Format::TrueType | Format::OpenType)
     )
 }
 
@@ -139,19 +139,50 @@ impl PageFonts {
 /// family's fonts matching the style best, as bits. A family td draws
 /// itself (a generic, Noto Sans or Serif) ends it.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct Chain([u64; CHAIN]);
+pub struct Chain([Selection; CHAIN]);
 
 impl Chain {
     pub fn is_empty(self) -> bool {
-        self.0.iter().all(|group| *group == 0)
+        self.0.iter().all(Selection::is_empty)
     }
 }
 
-const _: () = assert!(MAX_PAGE_FACES <= MAX_RULES && MAX_RULES <= 64);
+const _: () = assert!(MAX_RULES <= MAX_PAGE_FACES && MAX_PAGE_FACES == 256);
 
-/// The places a group's bits name, lowest first.
-fn places(group: u64) -> impl Iterator<Item = u8> {
-    (0..64u8).filter(move |place| group & (1 << place) != 0)
+/// Bit positions cover all declarations admitted by CSS.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct Selection([u64; MAX_RULES.div_ceil(64)]);
+impl Selection {
+    fn include(&mut self, index: usize) {
+        if let Some(word) = self.0.get_mut(index / 64) {
+            *word |= 1 << (index % 64);
+        }
+    }
+    pub fn contains(&self, index: usize) -> bool {
+        self.0
+            .get(index / 64)
+            .is_some_and(|word| *word & (1 << (index % 64)) != 0)
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.iter().all(|&word| word == 0)
+    }
+    pub fn count(&self) -> usize {
+        self.0.iter().map(|word| word.count_ones() as usize).sum()
+    }
+}
+
+/// Iterate just the matching places, in source order.
+fn places(group: Selection) -> impl Iterator<Item = u8> {
+    group.0.into_iter().enumerate().flat_map(|(at, mut word)| {
+        core::iter::from_fn(move || {
+            if word == 0 {
+                return None;
+            }
+            let bit = word.trailing_zeros() as usize;
+            word &= word - 1;
+            u8::try_from(64 * at + bit).ok()
+        })
+    })
 }
 
 /// Whether td draws `family` itself: `fonts::family` knows it.
@@ -241,10 +272,10 @@ fn chain(fonts: &[FontFace], style: &ComputedStyle) -> Chain {
         let Some(best) = best else {
             continue;
         };
-        let mut group = 0u64;
+        let mut group = Selection::default();
         for (place, font) in fonts.iter().enumerate().take(MAX_RULES) {
             if named(font, name.as_str()) && rank(font) == best {
-                group |= 1 << place;
+                group.include(place);
             }
         }
         let Some(slot) = groups.next() else {
@@ -277,7 +308,7 @@ impl Coverage {
     }
 
     fn maps(&mut self, faces: &PageFaces, place: u8, scalar: char) -> bool {
-        // Never 0: a place is below 64 and a scalar below 2^21.
+        // Never 0: a place is a byte and a scalar below 2^21.
         let key = ((u32::from(place) + 1) << 21) | u32::from(scalar);
         let slot = (key.wrapping_mul(0x9e37_79b1) >> 22) as usize % REMEMBERED;
         let Some(remembered) = self.remembered.as_mut() else {
@@ -334,8 +365,8 @@ std::thread_local! {
 /// block of 256 scalars the box's text has, as CSS loads a font only for
 /// text in its range. Its work is bounded by `MAX_WANT_WORK`; past it,
 /// what was found is wanted.
-pub fn wanted(styled: &Styled, rules: &[FontFace]) -> u64 {
-    let mut wanted = 0u64;
+pub fn wanted(styled: &Styled, rules: &[FontFace]) -> Selection {
+    let mut wanted = Selection::default();
     if rules.is_empty() {
         return wanted;
     }
@@ -408,7 +439,7 @@ pub fn wanted(styled: &Styled, rules: &[FontFace]) -> u64 {
                         .iter()
                         .any(|&(low, high)| low <= last && first <= high)
                     {
-                        wanted |= 1 << place;
+                        wanted.include(usize::from(place));
                         found = true;
                     }
                 }
@@ -464,12 +495,12 @@ mod tests {
     fn chain_of(style: &str) -> u64 {
         let laid = laid(&format!("{RULES}<p style=\"{style}\">x"));
         let rules = laid.styled().font_rules();
-        assert_eq!(rules.len(), 6, "the WOFF 2 rule is not kept");
+        assert_eq!(rules.len(), 7);
         let fragment = &laid.lines()[0].fragments[0];
         let style = laid.styled().style(fragment.style).unwrap();
         let chain = chain(rules, style);
-        assert!(chain.0[2..].iter().all(|group| *group == 0));
-        chain.0[0] | (chain.0[1] << 32)
+        assert!(chain.0[2..].iter().all(Selection::is_empty));
+        chain.0[0].0[0] | (chain.0[1].0[0] << 32)
     }
 
     #[test]
@@ -489,7 +520,7 @@ mod tests {
             ("font-family:Nope, Icons, Fira", 0b100000 | (0b10010 << 32)),
             ("font-family:serif, Fira", 0),
             ("font-family:Fira, monospace, Icons", 0b10010),
-            ("font-family:Skipped", 0),
+            ("font-family:Skipped", 1 << 6),
         ] {
             assert_eq!(chain_of(style), want, "{style}");
         }
@@ -1010,7 +1041,7 @@ mod tests {
     fn the_fonts_a_pages_text_wants_are_those_its_styles_name_for_its_scalars() {
         let wanted_by = |markup: &str| {
             let laid = laid(&format!("{RULES}{markup}"));
-            wanted(laid.styled(), laid.styled().font_rules())
+            wanted(laid.styled(), laid.styled().font_rules()).0[0]
         };
         // Latin text in Fira at 400: the ASCII rule alone.
         assert_eq!(wanted_by("<p style=font-family:Fira>abc"), 0b10);
@@ -1037,6 +1068,43 @@ mod tests {
         assert_eq!(wanted_by("<p>abc"), 0);
         assert_eq!(wanted_by("<p style='font-family:serif, Fira'>abc"), 0);
         assert_eq!(wanted_by("<p style=font-family:Fira></p>"), 0);
+    }
+
+    #[test]
+    fn woff2_and_every_admitted_rule_can_reach_the_page() {
+        let mut markup = "<style>".to_owned();
+        for i in 0..td_css::fonts::MAX_FONT_FACES {
+            markup.push_str(&format!(
+                "@font-face{{font-family:F;src:url({i}.woff2) format('woff2')}}"
+            ));
+        }
+        markup.push_str("</style><p style=font-family:F>x");
+        let page = laid(&markup);
+        let rules = page.styled().font_rules();
+        assert_eq!(rules.len(), td_css::fonts::MAX_FONT_FACES);
+        let choices = wanted(page.styled(), rules);
+        assert_eq!(choices.count(), rules.len());
+        assert!(choices.contains(255));
+        let budget = Budget::new(16 << 20).unwrap();
+        let mut kept = PageFonts::new(&budget).unwrap();
+        let bytes = font(&['m'], 500);
+        for rule in rules {
+            kept = kept.with(rule, bytes.clone(), &budget).unwrap();
+        }
+        assert!(kept.faces().get(u8::MAX).is_some());
+    }
+    #[test]
+    fn many_truetype_fonts_are_admitted_by_bytes_not_sixteen_places() {
+        let page = laid(&format!("{RULES}<p>x"));
+        let budget = Budget::new(16 << 20).unwrap();
+        let mut kept = PageFonts::new(&budget).unwrap();
+        let bytes = font(&['m'], 500);
+        for _ in 0..70 {
+            kept = kept
+                .with(&page.styled().font_rules()[0], bytes.clone(), &budget)
+                .unwrap();
+        }
+        assert!(kept.faces().get(69).is_some());
     }
 
     #[test]
@@ -1068,17 +1136,13 @@ mod tests {
     }
 
     #[test]
-    fn readable_formats_are_woff_truetype_opentype_and_none() {
+    fn readable_formats_include_woff2() {
+        assert!(readable(Some(Format::Woff2)));
         assert!(readable(None));
         assert!(readable(Some(Format::Woff)));
         assert!(readable(Some(Format::TrueType)));
         assert!(readable(Some(Format::OpenType)));
-        for format in [
-            Format::Woff2,
-            Format::Collection,
-            Format::EmbeddedOpenType,
-            Format::Svg,
-        ] {
+        for format in [Format::Collection, Format::EmbeddedOpenType, Format::Svg] {
             assert!(!readable(Some(format)), "{format:?}");
         }
     }

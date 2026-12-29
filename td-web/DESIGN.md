@@ -3118,6 +3118,14 @@ Changes to sheet sources retire the font collection. The same page
 can still collect at most eight font sets and attempt 16 font fetches
 including retries. A refused font set leaves system fonts.
 
+A font fetch can disclose the page's origin, even before the remote
+site grants access. The scripted document's network
+allowance therefore stays in force regardless of how many fonts the
+decoder can admit. When one scripted font request starts, rules already
+waiting in the same revision for the exact same URL under the same
+cookie policy share that reply. Each can try its own next source if it
+fails. There is no cache between revisions or credential modes.
+
 Element geometry reads (td-js-web/DESIGN.md, "Synchronous
 measurements") run on the render thread. The host lays out a private
 copy of the live tree and public controls with the task's viewport,
@@ -3882,7 +3890,7 @@ through td-alloc as well. Any refusal follows "Cuts" below.
 | page | tree, styled and layout together | 224 MiB, td-layout's `MAX_PAGE_BYTES` |
 | sheets | their text, linked and imported sheets' kept for the page's life, compiled rules and scratch; referenced strings/tokens remain charged until their final owner drops | 40 MiB |
 | pictures | inline pictures' pixels, their fitted copies, the peak of the one decoding and their bookkeeping | 48 MiB |
-| fonts | the page's own fonts (below, "Web fonts"): each decoded font, at most `MAX_FONT_BYTES` (4 MiB), a WOFF's 32 KiB DEFLATE window while it decodes, the set of them (its list of their rules; each rule's descriptors stay charged to the sheets term, as computed styles' shared strings do), each measure's 16 KiB of coverage, the entries and URLs of those wanted | 8 MiB |
+| fonts | the page's own fonts (below, "Web fonts"): each decoded font, at most `MAX_FONT_BYTES` (4 MiB), a WOFF's 32 KiB DEFLATE window or WOFF2 transformed stream and Brotli scratch while it decodes, the set of them (its list of their rules; each rule's descriptors stay charged to the sheets term, as computed styles' shared strings do), each measure's 16 KiB of coverage, the entries and URLs of those wanted | 8 MiB |
 | chosen files | the names of the files the person chose for the page's file inputs and their open descriptors (`files.rs`), held beside the page in its budget | 32 a choice, `MAX_CHOSEN` |
 
 The ceilings of page, sheets, pictures and fonts sum to `PAGES`, so a
@@ -3923,11 +3931,12 @@ over the corpus for hostile sheets, which it refuses.
 
 The fonts term, 8 MiB, is taken from the sheets term rather than the
 jail's margin: the corpus's sheets need 27.2 MiB of its 40. It holds
-one font at its 4 MiB bound with room beside it for the wanted
+one TrueType font at its 4 MiB bound with room beside it for the wanted
 fonts' entries and URLs, each measure's 16 KiB of coverage and a WOFF
 decoding's 32 KiB window, and the usual web font of 20 to 200 KiB many
-times over; a font it has not the room for is refused for room and its
-text drawn in td's faces. A font's body in flight is a subresource's
+times over. A WOFF2 stream and its decoded sfnt must also fit together.
+If they do not, the browser tries the next source and otherwise draws
+the text with the remaining faces. A font's body in flight is a subresource's
 (below, "The jail"), at most `MAX_FONT_BODY` (4 MiB) of
 `MAX_SUBRESOURCE`. A page's fonts stay charged while anything holds
 them: its layouts, the render thread's measure for a relayout, the
@@ -5289,9 +5298,9 @@ individual glyphs, with joiners and variation selectors invisible.
 
 A page's `@font-face` rules (td-css/DESIGN.md, "Font faces") are kept
 with its styled document, those of its own sheets with a source td
-reads, at most `faces::MAX_RULES` (64) in cascade order
-(`Styled::font_rules`): a source of WOFF 1.0, TrueType or OpenType, or
-of no `format()`. A rule offering only WOFF 2.0, a collection, EOT or
+reads, in cascade order up to td-css's `MAX_FONT_FACES` (256)
+(`Styled::font_rules`): a source of WOFF 1.0 or 2.0, TrueType or OpenType, or
+of no `format()`. A rule offering only a collection, EOT or
 SVG is not kept. The rules' strings stay charged to the sheets term, as
 a computed style's shared strings do ("Memory"). Each rule carries the
 index of the sheet it came from (td-css's `FontFace::sheet`), whose
@@ -5300,7 +5309,7 @@ base td-page keeps as it does for a background image's URLs
 
 **Fetching** (td-web's `fonts`). Once the page shown has a layout with
 its own styles, the fonts its text wants (below, "Which are wanted")
-are looked for, once a page: at most `MAX_PAGE_FACES` (16), in their
+are looked for once a page in their
 rules' order, each from its rule's sources td reads, joined as a
 background image's URL is (`subresource::sheet_url`): against the URL
 a gathered sheet answered from, after redirects, as CSS Values 4
@@ -5314,7 +5323,7 @@ does not fetch, `data:` among them, is not fetched; a page wanting none, a text 
 its own styles (`F9`) asks for none. Each is a subresource as a picture
 is ("Subresources", "Requests"): each hop checked by the blocking
 lists as kind `font` ("Blocking"), a GET sent `public`, its redirects
-followed, mixed content refused, `accept: font/woff,font/ttf,font/otf,
+followed, mixed content refused, `accept: font/woff2,font/woff,font/ttf,font/otf,
 */*;q=0.1`, its body at most `MAX_FONT_BODY` (4 MiB), its wait
 `FONT_WAIT` (`PICTURE_WAIT`'s 30 s), and the page's own site's cookies
 sent and kept; one whose sheet is foreign, as §6 "Cookies" has it
@@ -5334,14 +5343,22 @@ while no navigation is out. A font's thread hands a
 `2xx` body to the render thread (`Renderer::font`), which decodes it
 into the fonts term ("Memory") and puts it in the page's inbox, a
 place a font: a TrueType font (`00 01 00 00` or `true`) is copied,
-WOFF 1.0 decoded by td-woff (td-woff/DESIGN.md), each held to
+WOFF 1.0 and 2.0 decoded by td-woff (td-woff/DESIGN.md), each held to
 `MAX_FONT_BYTES` (4 MiB) and read by td-font's reader before it is kept;
-CFF-flavoured OpenType (`OTTO`, bare or in WOFF), a collection and
-WOFF 2.0 are refused as fonts td does not draw, anything else as
-failed. A source refused as any of these, too large among them, gives way
+WOFF 2.0 also caps the transformed stream at 4 MiB, admits Brotli
+scratch from the fonts term and releases it before allocating the
+reconstructed sfnt. Each decode starts with 32 Mi work units
+(td-brotli/DESIGN.md). CFF-flavoured OpenType (`OTTO`, bare or in
+WOFF) and collections are refused as fonts td does not draw, anything
+else as failed. The web package carries the IETF dictionary notice.
+A source refused as any of these, too large among them, gives way
 to its rule's next. A font of which none is left leaves its text in the
-next font of its family list or td's faces; the status row counts those
-that had one too large ("Slots").
+next font of its family list or td's faces. The status row names up to
+three omitted families and counts any more. It reports the CSS rule
+limit separately, giving the first family omitted there and the count.
+Names display at most 32 characters each, with controls, directional
+overrides and delimiters replaced. No URLs reach the row. The row also
+counts families with a source too large ("Slots").
 
 **Laid as they come.** The window takes the inbox at each poll, each
 font come making a new set of the page's fonts (td-page's
@@ -5377,8 +5394,9 @@ whose character map has it (td-font's `PageFaces::maps`); none has it,
 in the style's own family (above, "Faces"). There is no bold or italic
 synthesis: a font is drawn in its one style. A page's fonts are
 td-page's `PageFonts`: td-font's `PageFaces` and a copy of each rule,
-at most `MAX_PAGE_FACES` (16), immutable, a font more being a new set
-(`with`).
+immutable, a font more being a new set (`with`). A glyph can address
+every CSS rule by its byte index. No lower rule or face cutoff applies
+after parsing. Retained font bytes still share the page's fonts term.
 
 **Measuring and drawing.** td-page's `Measure`, its wrapper of
 td-layout's measure over td-font's metrics, given a page's fonts
@@ -6934,7 +6952,7 @@ td-layout's automatic one; of generated content
 `q { quotes: none }` is not honoured; `::marker`, `::first-line` and
 `::first-letter`; and a pseudo-element's inline
 margins, borders and padding, as any inline box's; presentational
-attributes; a page's fonts beyond "Web fonts" (WOFF 2.0, CFF, shaping,
+attributes; a page's fonts beyond "Web fonts" (CFF, shaping,
 synthesis); an inline box's background picture and
 `background-attachment: fixed` (below, "Background pictures"), and
 leaving out the pictures of a box of `opacity: 0`, which paints

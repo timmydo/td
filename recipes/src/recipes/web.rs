@@ -116,6 +116,11 @@ pub fn recipe() -> Recipe {
                 to: UNICODE_NOTICE_SHIPPED.into(),
                 exec: false,
             },
+            Step::CopyFile {
+                file: "{in:td-charset-notice}/share/licenses/td-brotli/LICENSE-IETF".into(),
+                to: "{out}/files/share/licenses/td-brotli/LICENSE-IETF".into(),
+                exec: false,
+            },
             Step::validate_static_application(&declaration),
         ])
         .application(declaration)
@@ -226,6 +231,12 @@ mod tests {
             Step::CopyFile { file, to, exec: false }
                 if file == "{in:td-charset-notice}/share/licenses/td-unicode/LICENSE-UNICODE"
                     && to == "{out}/files/share/licenses/td-unicode/LICENSE-UNICODE"
+        )));
+        assert!(steps.iter().any(|step| matches!(
+            step,
+            Step::CopyFile { file, to, exec: false }
+                if file == "{in:td-charset-notice}/share/licenses/td-brotli/LICENSE-IETF"
+                    && to == "{out}/files/share/licenses/td-brotli/LICENSE-IETF"
         )));
         // So does the filter lists' (td-adblock-notice holds it to
         // td-adblock's retained copy).

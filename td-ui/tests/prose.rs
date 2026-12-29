@@ -2366,7 +2366,7 @@ fn page_fonts_are_refused_by_their_bytes_and_their_count() {
     for place in 0..MAX_PAGE_FACES {
         assert_eq!(usize::from(page.add(font.clone()).unwrap()), place);
     }
-    assert!((0..16).all(|place| page.get(place).is_some()));
+    assert!((0..=u8::MAX).all(|place| page.get(place).is_some()));
     assert_eq!(page.add(font), Err(Error::Limit("page faces")));
     let none = PageFaces::default();
     let one = none.with(shared(page_font(500, 800))).unwrap();
@@ -2377,10 +2377,10 @@ fn page_fonts_are_refused_by_their_bytes_and_their_count() {
     );
     assert!(none.with(shared(b"junk".to_vec())).is_err());
     assert!(page.with(shared(page_font(500, 800))).is_err());
-    assert!(page.maps(15, 'm'));
-    assert!(!page.maps(15, 'i'));
-    assert!(!page.maps(16, 'm'));
-    assert!(page.get(16).is_none());
+    assert!(page.maps(u8::MAX, 'm'));
+    assert!(!page.maps(u8::MAX, 'i'));
+    assert!(!one.maps(16, 'm'));
+    assert!(one.get(16).is_none());
 }
 
 /// Five letters of `MAX_POINTS` points alternating between the corners of

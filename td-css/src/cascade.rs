@@ -174,6 +174,8 @@ pub struct StyleSet {
     /// The `@font-face` rules of active groups, in cascade order, at most
     /// MAX_FONT_FACES.
     faces: BudgetVec<fonts::FontFace>,
+    omitted: usize,
+    first_omitted: Option<fonts::FontFace>,
 }
 
 /// Per-call counters, including partial work when computation is refused.
@@ -275,6 +277,15 @@ impl StyleSet {
     /// faces"); at most `fonts::MAX_FONT_FACES`.
     pub fn font_faces(&self) -> &[fonts::FontFace] {
         &self.faces
+    }
+
+    /// How many active rules the font parser could not keep and
+    /// the first omitted family.
+    pub fn omitted_fonts(&self) -> (usize, Option<&str>) {
+        (
+            self.omitted,
+            self.first_omitted.as_ref().map(fonts::FontFace::family),
+        )
     }
 
     /// Capacity a rollback can leave unused in the set's own arrays.
@@ -822,6 +833,7 @@ struct Mark {
     declarations: usize,
     walked: usize,
     faces: usize,
+    omitted: usize,
     layers: (usize, usize),
 }
 
@@ -867,6 +879,8 @@ impl<'a> Compiler<'a> {
                     height: environment.height,
                 },
                 faces: BudgetVec::new(memory)?,
+                omitted: 0,
+                first_omitted: None,
             },
             declarations: 0,
             walked: 0,
@@ -888,6 +902,7 @@ impl<'a> Compiler<'a> {
             declarations: self.declarations,
             walked: self.walked,
             faces: self.output.faces.len(),
+            omitted: self.output.omitted,
             layers: self.layers.mark(),
         }
     }
@@ -896,6 +911,10 @@ impl<'a> Compiler<'a> {
         self.output.rules.truncate(mark.rules);
         self.output.index.rollback(mark.index);
         self.output.faces.truncate(mark.faces);
+        self.output.omitted = mark.omitted;
+        if mark.omitted == 0 {
+            self.output.first_omitted = None;
+        }
         self.layers.rollback(mark.layers, mark.faces);
         self.declarations = mark.declarations;
         self.walked = mark.walked;
@@ -942,8 +961,7 @@ impl<'a> Compiler<'a> {
         )
     }
 
-    /// An active `@font-face` rule, listed while there is room; one past
-    /// it is not read.
+    /// Preserve one omitted name for diagnostics past the CSS limit.
     fn face(
         &mut self,
         rule: &syntax::Rule,
@@ -954,10 +972,14 @@ impl<'a> Compiler<'a> {
         let Some(block) = &rule.block else {
             return Ok(());
         };
-        if self.output.faces.len() == fonts::MAX_FONT_FACES {
-            return Ok(());
-        }
         if let Some(face) = fonts::face(&rule.prelude, block, self.sheet, memory)? {
+            if self.output.faces.len() == fonts::MAX_FONT_FACES {
+                if self.output.omitted == 0 {
+                    self.output.first_omitted = Some(face);
+                }
+                self.output.omitted += 1;
+                return Ok(());
+            }
             self.layers.faces.try_push((origin.rank(false), layer))?;
             self.output.faces.try_push(face)?;
         }

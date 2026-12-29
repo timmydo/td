@@ -282,7 +282,8 @@ The budgeted `prose::Metrics` cache retains at most 8192 selected glyph
 advances. A refused reservation continues with exact uncached lookup.
 Callers supply a shared budget or a provider called on first use. An
 entry names its family by `TextFamily::code` in a byte, so an entry,
-a page font's among them, stays within 16 bytes.
+a page font's among them, stays within 16 bytes. The four page
+indices whose codes exceed a byte use uncached lookup.
 
 A caller may supply an immutable 16×16 bitmap fallback with
 `FontData::with_wide`. Each 36-byte record holds a big-endian u32
@@ -308,9 +309,9 @@ records for `td-font/src/sfnt.rs`, its contents charged to the caller.
 The type lives in `sfnt.rs` because td-coverage's `face`, which every mounter
 compiles beside it, holds it (td-ui/DESIGN.md, "Page faces").
 
-`prose::PageFaces` holds up to `MAX_PAGE_FACES` (16) of them, each one
+`prose::PageFaces` holds up to `MAX_PAGE_FACES` (the full u8 range) of them, each one
 style of TrueType outlines, by place; `add` refuses bytes
-`sfnt::Font::parse` refuses, and a seventeenth (`Limit("page faces")`);
+`sfnt::Font::parse` refuses, and a place outside that range (`Limit("page faces")`);
 `maps` says whether one has a scalar; `same` compares the bytes'
 identity; `with` makes a new set of these and one more, at the first
 empty place, refused as `add` refuses it and these unchanged, so a set

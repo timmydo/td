@@ -877,6 +877,7 @@ struct Current {
     /// those its first layout wanted were looked for.
     fonts: Option<Fonts>,
     fonts_asked: bool,
+    fonts_no_room: Option<Cow<'static, str>>,
     /// A navigation cancelled the relayout that ran beside the layout
     /// shown: laid again once no navigation is out.
     relay_after: bool,
@@ -964,6 +965,7 @@ impl Current {
             pictures: None,
             fonts: None,
             fonts_asked: false,
+            fonts_no_room: None,
             relay_after: false,
             refit: None,
             refitting: false,
@@ -3637,7 +3639,10 @@ impl App {
         let pictures = self.current.pictures.as_ref();
         (
             pictures.map(|p| p.count(|_| true, |_| false)),
-            self.current.fonts.as_ref().map_or(0, Fonts::large),
+            self.current
+                .fonts
+                .as_ref()
+                .map_or(0, |f| f.omitted().count()),
         )
     }
 
@@ -3719,22 +3724,41 @@ impl App {
         } else {
             None
         };
-        if let Ok(Some(fonts)) = Fonts::new(
+        let rules = laid.styled().font_rules();
+        let wanted = td_page::faces::wanted(laid.styled(), rules);
+        match Fonts::new(
             laid.styled(),
             page.sheets.as_deref(),
             url,
             &base,
             &page.budget,
-            td_page::memory::FONTS,
+            wanted,
             access,
         ) {
-            self.current.fonts = Some(fonts);
+            Ok(fonts) => self.current.fonts = fonts,
+            Err(_) => {
+                let first = rules
+                    .iter()
+                    .enumerate()
+                    .find(|(i, _)| wanted.contains(*i))
+                    .map_or("", |(_, rule)| rule.family());
+                self.current.fonts_no_room = Some(status_message(
+                    self.renderer.budget(),
+                    format_args!(
+                        "No room for page fonts, starting with {}",
+                        fonts::label(first)
+                    ),
+                    "No room for page fonts",
+                ));
+                self.redraw = true;
+            }
         }
     }
 
     /// The page's fonts let go on the render thread, their fetches told
     /// first.
     fn let_go_fonts(&mut self) {
+        self.current.fonts_no_room = None;
         if let Some(fonts) = self.current.fonts.take() {
             fonts.leave();
             self.renderer.let_go(Dropped::Fonts(fonts));
@@ -7901,6 +7925,33 @@ impl App {
         if self.blocking.unavailable() {
             add_part(format_args!(
                 "blocking unavailable: no room for the filter lists' index"
+            ));
+        }
+        if let Some(note) = &self.current.fonts_no_room {
+            add_part(format_args!("{note}"));
+        }
+        if let Some(fonts) = &self.current.fonts {
+            let mut omitted = fonts.omitted();
+            for (family, reason) in omitted.by_ref().take(3) {
+                add_part(format_args!(
+                    "Font {} left out ({reason})",
+                    fonts::label(family)
+                ));
+            }
+            let extra = omitted.count();
+            if extra != 0 {
+                add_part(format_args!("{extra} more left out"));
+            }
+        }
+        if let Some((count, Some(family))) = self
+            .current
+            .laid()
+            .map(|laid| laid.styled().omitted_fonts())
+        {
+            let rules = if count == 1 { "rule" } else { "rules" };
+            add_part(format_args!(
+                "{count} font {rules} over the style limit, starting with {}",
+                fonts::label(family)
             ));
         }
         let large = self.current.fonts.as_ref().map_or(0, Fonts::large);
@@ -25542,21 +25593,21 @@ mod tests {
             .collect()
     }
 
-    const ICONS: &str = "<style>@font-face{font-family:Icons;src:url(/i.woff2) format('woff2'),\
-        url(/i.woff) format('woff')}\
+    const ICONS: &str = "<style>@font-face{font-family:Icons;src:url(/i.woff) format('woff')}\
         @font-face{font-family:Unused;src:url(/u.ttf)}\
         p{font-family:Icons;margin:0}</style><p>m\u{e000}";
 
     #[test]
     fn a_pages_own_font_comes_and_its_text_is_drawn_in_it() {
-        let font = fonts::tests::woff(&fonts::tests::ttf(&['\u{e000}'], 900));
+        let icons = ICONS.replacen("src:", "src:url(/i.woff2) format('woff2'),", 1);
+        let font = fonts::tests::woff2(&fonts::tests::ttf(&['\u{e000}'], 900));
         let table = Arc::new(
             Table::default()
-                .page("https://example.org/f", "text/html", ICONS)
+                .page("https://example.org/f", "text/html", &icons)
                 .reply(
-                    "https://example.org/i.woff",
+                    "https://example.org/i.woff2",
                     200,
-                    &[("content-type", "font/woff")],
+                    &[("content-type", "font/woff2")],
                     &font,
                 ),
         );
@@ -25574,14 +25625,13 @@ mod tests {
             "{drawn:?}"
         );
         assert!(drawn.contains(&('m', TextFamily::Sans)), "{drawn:?}");
-        // Asked once, public, as a font: the first source td reads, not
-        // the WOFF 2.0 one, nor the font no text names.
+        // Only the first working source, the WOFF 2.0 face.
         let asked: Vec<(String, bool)> = table
             .reach()
             .into_iter()
             .filter(|(url, _)| !url.ends_with("/f"))
             .collect();
-        assert_eq!(asked, [("https://example.org/i.woff".to_string(), true)]);
+        assert_eq!(asked, [("https://example.org/i.woff2".to_string(), true)]);
         slots_free(&app);
     }
 
@@ -25954,7 +26004,7 @@ mod tests {
                 .page(
                     "https://example.org/s",
                     "text/html",
-                    "<style>@font-face{font-family:Icons;src:url(/a.woff2),\
+                    "<style>@font-face{font-family:Icons;src:url(/a.woff2) format('woff2'),\
                      url(/gone.ttf),url(/c.otf),url(/d.ttf),url(/e.ttf)}\
                      p{font-family:Icons}</style><p>\u{e000}",
                 )
@@ -25968,6 +26018,7 @@ mod tests {
         typed(&mut app, "example.org/s");
         fonted(&mut app);
         assert!(laid(&app).fonts().is_some());
+        assert!(!notes(&mut app).contains("Icons"));
         assert_eq!(app.current.fonts.as_ref().unwrap().count(), (1, 1));
         let asked: Vec<String> = table
             .urls()
@@ -26103,6 +26154,18 @@ mod tests {
     }
 
     #[test]
+    fn no_room_for_the_font_list_names_the_first_wanted_face() {
+        let table = Arc::new(Table::default().page("https://example.org/f", "text/html", ICONS));
+        let mut app = app_at(table, 1);
+        app.picture_slots = 0;
+        typed(&mut app, "example.org/f");
+        app.let_go_fonts();
+        with_page_admission(&mut app, 0, App::start_fonts);
+        assert!(app.current.fonts.is_none());
+        assert!(notes(&mut app).contains("Icons"));
+    }
+
+    #[test]
     fn a_failed_font_leaves_the_page_in_tds_faces_and_escape_stops_those_out() {
         let table = Arc::new(Table::default().page("https://example.org/f", "text/html", ICONS));
         let mut app = app_at(Arc::clone(&table), 1);
@@ -26111,6 +26174,7 @@ mod tests {
         let fonts = app.current.fonts.as_ref().unwrap();
         assert_eq!(fonts.refused(0), Some(fonts::Why::Failed));
         assert!(laid(&app).fonts().is_none());
+        assert!(notes(&mut app).contains("Icons"));
         // A font still to come is stopped by Escape, and says so.
         let font = fonts::tests::woff(&fonts::tests::ttf(&['\u{e000}'], 900));
         let slow = Arc::new(

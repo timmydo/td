@@ -89,7 +89,7 @@ pub struct Marks<'a> {
 #[derive(Clone, Copy, Debug)]
 struct Waiting {
     /// Family, size, then the order drawn.
-    key: (u8, u16, u32),
+    key: (u16, u16, u32),
     draw: Draw,
 }
 
@@ -414,7 +414,7 @@ impl<'s, 'k> Painter<'s, 'k> {
             },
         };
         // Each page font a family of its own, so its glyphs come together.
-        let family = u8::try_from(style.family.code()).unwrap_or(u8::MAX);
+        let family = u16::try_from(style.family.code()).unwrap_or(u16::MAX);
         let size = style.size.pixels(Scale::default());
         let waiting = Waiting {
             key: (family, size, u32::try_from(self.taken).unwrap_or(u32::MAX)),
@@ -3445,6 +3445,28 @@ mod tests {
             .style(laid.lines()[0].fragments[0].style)
             .unwrap();
         measure(WANT).font(style).glyph(0, PAPER)
+    }
+
+    #[test]
+    fn every_page_family_has_its_own_glyph_order() {
+        let memory = Budget::new(16 << 20).unwrap();
+        let mut scratch = Scratch::new(&memory);
+        let mut out = Vec::new();
+        let mut sink = |d| out.push(d);
+        let mut p = Painter::new(
+            &mut sink,
+            &frame(),
+            frame().pane,
+            false,
+            scratch.glyphs.as_mut(),
+        );
+        let mut style = font_style();
+        for (id, scalar) in [(255, 'a'), (254, 'b'), (255, 'c')] {
+            style.family = TextFamily::Page(id);
+            p.glyph(0, 0, scalar, style, frame().pane);
+        }
+        p.finish();
+        assert_eq!(glyphs(&out), "bac");
     }
 
     #[test]

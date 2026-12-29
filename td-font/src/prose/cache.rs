@@ -32,7 +32,7 @@ impl Glyph {
 #[derive(Clone, Copy, Debug)]
 struct Entry {
     scalar: char,
-    /// `TextFamily::code`, a byte: a page's place is below 252.
+    /// `TextFamily::code` when it fits. Higher families use uncached lookup.
     family: u8,
     style: Style,
     glyph: Glyph,

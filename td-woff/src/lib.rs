@@ -1,5 +1,5 @@
 //! Web font containers (DESIGN.md): which container a font's bytes are
-//! in, and WOFF 1.0 decoded into the sfnt bytes td-font reads, in
+//! in, and WOFF 1.0 and 2.0 decoded into the sfnt bytes td-font reads, in
 //! storage the caller supplies. `no_std`; it opens nothing and
 //! allocates nothing of its own but td-inflate's Huffman tables.
 
@@ -35,7 +35,7 @@ pub enum Container {
     Collection,
     /// WOFF 1.0 (`wOFF`), which `Woff` decodes.
     Woff,
-    /// WOFF 2.0 (`wOF2`), which td does not decode.
+    /// WOFF 2.0 (`wOF2`), decoded by `Woff2`.
     Woff2,
     /// None of these, or fewer than four bytes.
     Unknown,
@@ -294,15 +294,7 @@ impl<'a> Woff<'a> {
             return Err(Error::Storage);
         }
         out.fill(0);
-        // In range: `read` held the table count to MAX_TABLES.
-        let count = u16::try_from(self.tables).map_err(|_| Error::Limit("table count"))?;
-        let power = 1u16 << (15 - count.leading_zeros());
-        let search = power * 16;
-        put(out, 0, &self.flavor.to_be_bytes())?;
-        put(out, 4, &count.to_be_bytes())?;
-        put(out, 6, &search.to_be_bytes())?;
-        put(out, 8, &(power.trailing_zeros() as u16).to_be_bytes())?;
-        put(out, 10, &(count * 16 - search).to_be_bytes())?;
+        sfnt_header(out, self.flavor, self.tables)?;
         let mut offset = SFNT_HEADER + RECORD * self.tables;
         for index in 0..self.tables {
             let table = Self::table_in(self.bytes, index)?;
@@ -332,6 +324,20 @@ impl<'a> Woff<'a> {
         }
         Ok(())
     }
+}
+
+fn sfnt_header(out: &mut [u8], flavor: u32, tables: usize) -> Result<(), Error> {
+    let count = u16::try_from(tables).map_err(|_| Error::Limit("table count"))?;
+    if !(1..=MAX_TABLES).contains(&tables) {
+        return Err(Error::Limit("table count"));
+    }
+    let power = 1u16 << (15 - count.leading_zeros());
+    let search = power * 16;
+    put(out, 0, &flavor.to_be_bytes())?;
+    put(out, 4, &count.to_be_bytes())?;
+    put(out, 6, &search.to_be_bytes())?;
+    put(out, 8, &(power.trailing_zeros() as u16).to_be_bytes())?;
+    put(out, 10, &(count * 16 - search).to_be_bytes())
 }
 
 fn put(out: &mut [u8], at: usize, field: &[u8]) -> Result<(), Error> {
@@ -387,3 +393,6 @@ fn inflate(
     }
     Ok(())
 }
+
+mod woff2;
+pub use woff2::{Woff2, WOFF2_SCRATCH};

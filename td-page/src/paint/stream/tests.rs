@@ -129,10 +129,20 @@ fn storage_failure_or_invalid_command_never_finishes_a_prefix() {
     };
     bad.clip = request().damage;
     assert_eq!(write(&mut buf, &[fill(), bad, fill()]), Err(Error::Format));
-    let bad = glyph(GlyphStyle::regular(0, 0).with_family(TextFamily::Page(MAX_PAGE_FACES as u8)));
-    assert_eq!(write(&mut buf, &[bad]), Err(Error::Resource));
-    let far = glyph(GlyphStyle::regular(0, 0).with_family(TextFamily::Page(255)));
-    assert_eq!(write(&mut buf, &[far]), Err(Error::Resource));
+    for place in [16, 251, 252, 255] {
+        let draw = glyph(GlyphStyle::regular(0, 0).with_family(TextFamily::Page(place)));
+        let frame = write(&mut buf, &[draw]).unwrap();
+        assert_eq!(reject(frame, request()), Error::Resource);
+        assert_eq!(
+            replay(
+                frame,
+                request(),
+                |r| matches!(r,Resource::Face(n) if n==place),
+                |d| assert_eq!(d, draw)
+            ),
+            Ok(1)
+        );
+    }
     let mut bad = glyph(GlyphStyle::regular(0, 0));
     if let Primitive::Glyph { x, .. } = &mut bad.primitive {
         *x = i64::MAX;
@@ -168,7 +178,7 @@ fn malformed_late_commands_and_stale_frames_never_dispatch() {
         (33, 0, Error::Bounds),
         (37, 3, Error::Format),
         (49, 255, Error::Format),
-        (58, 8, Error::Format),
+        (58, 16, Error::Format),
         (59, 255, Error::Resource),
         (60, 5, Error::Format),
     ] {

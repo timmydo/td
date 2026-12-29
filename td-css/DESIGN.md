@@ -517,7 +517,9 @@ normal origin and layer order, breaking ties by source order:
 `StyleSet::font_faces`, each a `fonts::FontFace`. An inactive group's
 are passed over unread, as its style rules are. A sheet `from_sheets`
 leaves out takes its faces with it. The list holds at most
-MAX_FONT_FACES; the rules past it are not read. A face is charged to
+MAX_FONT_FACES. `omitted_fonts` counts further valid rules and keeps
+one omitted family for the browser's status row. Rollback restores the
+count and that first family along with the rules. A face is charged to
 the set's budget and dropped with the set; a caller that keeps faces
 past it copies them (`try_clone`).
 
@@ -1369,7 +1371,7 @@ the bound (91.0% without them); Bootstrap 5.3's cheatsheet to 6,030,
 | MAX_SUBSTITUTION_COMPONENTS | 262,144 charged component/reference/graph visits per compute |
 | MAX_SUBSTITUTION_BYTES | 4 MiB cumulative charged payload/name bytes per compute |
 | MAX_FAMILIES | 32 names in a font-family value |
-| MAX_FONT_FACES | 256 `@font-face` rules listed per style set; those past it are not read |
+| MAX_FONT_FACES | 256 `@font-face` rules listed per style set; report further valid rules |
 | MAX_FACE_SOURCES | 8 sources kept per face; later ones are passed over |
 | MAX_UNICODE_RANGES | 256 ranges kept per face; later ones are passed over |
 | MAX_GRID_TRACKS | 1,000 explicit tracks per track list, integer `repeat()`s expanded and an automatic repeat's tracks counted once; 1,000 line names per list as written; 1,000 rows and 1,000 columns per `grid-template-areas`; past it the declaration is invalid, not a refusal |
