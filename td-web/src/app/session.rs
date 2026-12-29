@@ -110,13 +110,7 @@ impl App {
         ))
     }
 
-    /// What tab `at` is saved as, its text written in `buffer`: none for
-    /// one with no address to save.
-    pub(super) fn session_row<'b>(
-        &self,
-        at: usize,
-        buffer: &'b mut [u8; td_url::MAX_URL],
-    ) -> Option<(u8, &'b str)> {
+    fn session_parts(&self, at: usize) -> Option<(u8, [&str; 4])> {
         let tab = self.tabs.get(at)?;
         let (url, fragment, request) = match tab {
             Some(tab) => tab.here.as_ref().and_then(entry_to_save),
@@ -139,30 +133,22 @@ impl App {
             Context::CrossSitePost => return None,
         }
         let hash = if fragment.is_some() { "#" } else { "" };
-        let text = td_alloc::format_into(
-            buffer,
-            format_args!(
-                "{}{}{}{}",
+        Some((
+            flags,
+            [
                 url.origin(),
                 url.path_and_query(),
                 hash,
-                fragment.unwrap_or("")
-            ),
-        )
-        .ok()?;
-        Some((flags, text))
+                fragment.unwrap_or(""),
+            ],
+        ))
     }
 
-    /// Whether the saved row `key` is a tab's as it is now, but for its
-    /// address.
-    fn session_holds(&self, key: &[u8], wide: bool) -> bool {
-        let mut buffer = [0; td_url::MAX_URL];
-        place(key).is_some_and(|(at, flags)| {
-            wide == (key.len() == 3)
-                && self
-                    .session_row(at, &mut buffer)
-                    .is_some_and(|(now, _)| now == flags)
-        })
+    pub(super) fn session_row<'b>(&self, at: usize, buffer: &'b mut [u8]) -> Option<(u8, &'b str)> {
+        let (flags, [origin, path, hash, fragment]) = self.session_parts(at)?;
+        let text =
+            td_alloc::format_into(buffer, format_args!("{origin}{path}{hash}{fragment}")).ok()?;
+        Some((flags, text))
     }
 
     pub(super) fn checkpoint(&mut self, now: u64) {
@@ -170,7 +156,7 @@ impl App {
             return;
         }
         self.checkpoint_at = now;
-        let failed = self.save_tabs().is_err();
+        let failed = !matches!(self.save_tabs(), Ok(true));
         if failed && self.message.as_deref() == Some(ENABLED) {
             self.message = None;
         }
@@ -178,23 +164,58 @@ impl App {
         self.checkpoint_failed = failed;
     }
 
-    pub(super) fn save_tabs(&self) -> Result<(), Unkept> {
+    /// On success, whether all eligible tabs fit in the snapshot.
+    pub(super) fn save_tabs(&self) -> Result<bool, Unkept> {
         if self.resume_failed || !self.restores_tabs() {
-            return Ok(());
+            return Ok(true);
         }
         let profile = self.profile.as_ref().map_err(|e| *e)?;
         let wide = self.tabs.len() > NARROW_TABS;
+        let table = &profile::SESSION;
+        let mut selected = td_alloc::BudgetVec::filled(&self.window_budget, self.tabs.len(), None)
+            .map_err(|_| Unkept::Memory)?;
+        let mut bytes = profile::entry_bytes(table, ON, YES);
+        let overhead = profile::entry_bytes(table, if wide { &[0; 3] } else { &[0; 2] }, &[]);
+        let mut rows = 1usize;
+        let mut largest = 0;
+        let mut complete = true;
+        // Reserve ordinary addresses first, preserving each tab's actual position.
+        for long in [false, true] {
+            for (at, slot) in selected.iter_mut().enumerate() {
+                let Some((flags, parts)) = self.session_parts(at) else {
+                    continue;
+                };
+                let size = parts.into_iter().map(str::len).sum::<usize>();
+                if (size > td_url::MAX_URL) != long {
+                    continue;
+                }
+                let next = bytes.saturating_add(overhead).saturating_add(size);
+                if size > crate::address::MAX_URL || rows >= table.rows || next > table.bytes {
+                    complete = false;
+                    continue;
+                }
+                *slot = Some(flags);
+                rows += 1;
+                bytes = next;
+                largest = largest.max(size);
+            }
+        }
+        let mut buffer = td_alloc::BudgetVec::filled(&self.window_budget, largest, 0u8)
+            .map_err(|_| Unkept::Memory)?;
         let mut write = profile.writing();
         // Only what changed is written, a list of many tabs being long.
         write.retain(&profile::SESSION, |key, _| {
-            key == ON || self.session_holds(key, wide)
+            key == ON
+                || place(key).is_some_and(|(at, flags)| {
+                    wide == (key.len() == 3) && selected.get(at) == Some(&Some(flags))
+                })
         });
-        let mut buffer = [0; td_url::MAX_URL];
         let mut changed = write.usage(&profile::SESSION).0 != write.rows(&profile::SESSION);
-        for at in 0..self.tabs.len() {
-            let Some((flags, text)) = self.session_row(at, &mut buffer) else {
+        for (at, slot) in selected.iter().enumerate() {
+            if slot.is_none() {
                 continue;
-            };
+            }
+            let (flags, text) = self.session_row(at, &mut buffer).ok_or(Unkept::TooLarge)?;
             let [high, low] = u16::try_from(at).unwrap_or(u16::MAX).to_be_bytes();
             let (narrow, long) = ([low, flags], [high, low, flags]);
             let key: &[u8] = if wide { &long } else { &narrow };
@@ -204,14 +225,15 @@ impl App {
             }
         }
         if !changed {
-            return Ok(());
+            return Ok(complete);
         }
         let (rows, bytes) = write.usage(&profile::SESSION);
         if rows > profile::SESSION.rows || bytes > profile::SESSION.bytes {
             return Err(Unkept::TooLarge);
         }
         write.owe_rewrite();
-        write.commit()
+        write.commit()?;
+        Ok(complete)
     }
 
     pub(super) fn launch(&mut self, start: Option<&str>) {
@@ -264,7 +286,7 @@ impl App {
 }
 
 fn restored(budget: &Budget, value: &[u8], flags: u8) -> Option<Parked> {
-    if value.len() > td_url::MAX_URL {
+    if value.len() > crate::address::MAX_URL {
         return None;
     }
     let text = std::str::from_utf8(value).ok()?;
@@ -272,14 +294,15 @@ fn restored(budget: &Budget, value: &[u8], flags: u8) -> Option<Parked> {
         Some((base, name)) => (base, Some(td_alloc::string_in(budget, name).ok()?)),
         None => (text, None),
     };
-    let url = Url::parse(base).ok()?;
+    let parsed = crate::address::parse(budget, base).ok()?;
+    let (url, retained) = address::Retained::from_held(budget, parsed, fragment.as_ref()).ok()?;
     let context = if flags & CROSS_SITE != 0 {
         Context::CrossSiteNavigation
     } else {
         Context::SameSite
     };
     let entry = Entry {
-        retained: address::Retained::default(),
+        retained,
         url,
         fragment,
         top: None,

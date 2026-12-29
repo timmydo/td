@@ -24,14 +24,15 @@ impl Switcher {
     fn new(app: &App) -> Option<Self> {
         let budget = &app.window_budget;
         let url = app.current.visible_url();
-        let bytes = url.map_or(0, |url| address_bytes(url, None));
+        let url = match url {
+            Some(url) => Some(copy_url(budget, url)?),
+            None => None,
+        };
+        let bytes = url.as_ref().map_or(0, Url::retained_bytes);
         Some(Self {
             _charge: budget.charge(QUERY + bytes).ok()?,
             title: td_alloc::BudgetString::copy(budget, tab_label(app.tab_name())).ok()?,
-            url: match url {
-                Some(url) => Some(copy_url(budget, url)?),
-                None => None,
-            },
+            url,
             pending: false,
             library: None,
             query: EntryModel::new_in(QUERY, budget).ok()?,
@@ -43,6 +44,26 @@ impl Switcher {
         let n = count.max(1);
         self.selected = (self.selected + direction.rem_euclid(n as isize) as usize) % n;
     }
+}
+
+fn matches_url(url: &Url, needle: &str) -> bool {
+    let (origin, path) = (url.origin(), url.path_and_query());
+    if suggest::holds(origin, needle) || suggest::holds(path, needle) {
+        return true;
+    }
+    // Also match across the boundary without copying the whole address.
+    let bytes = needle.as_bytes();
+    (1..bytes.len()).take(origin.len()).any(|split| {
+        let (first, last) = bytes.split_at(split);
+        origin
+            .as_bytes()
+            .get(origin.len() - split..)
+            .is_some_and(|s| s.eq_ignore_ascii_case(first))
+            && path
+                .as_bytes()
+                .get(..last.len())
+                .is_some_and(|s| s.eq_ignore_ascii_case(last))
+    })
 }
 
 struct Choice<'a> {
@@ -302,14 +323,7 @@ impl App {
                 };
                 let matches = needle.is_empty()
                     || suggest::holds(label, needle)
-                    || url.is_some_and(|url| {
-                        let mut buf = [0; td_url::MAX_URL];
-                        td_alloc::format_into(
-                            &mut buf,
-                            format_args!("{}{}", url.origin(), url.path_and_query()),
-                        )
-                        .is_ok_and(|name| suggest::holds(name, needle))
-                    });
+                    || url.is_some_and(|url| matches_url(url, needle));
                 matches.then_some(Choice {
                     index,
                     label,

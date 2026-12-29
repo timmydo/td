@@ -5,6 +5,7 @@
 
 use td_alloc::{Budget, BudgetError, BudgetString, BudgetVec};
 
+use crate::address::MAX_URL;
 use crate::profile::{self, Forgetting, Profile};
 
 /// The most bytes of a folder's name kept; a longer one is cut at a
@@ -26,9 +27,6 @@ const MAX_DEPTH: usize = 16;
 /// The farthest a character reference's `;` is from its `&`, as in
 /// `&#1114111;`: no `;` is looked for past it.
 const MAX_REFERENCE: usize = 10;
-/// The longest value: a folder's length and name, a title's length and
-/// text, and a URL.
-const VALUE_MOST: usize = 1 + MAX_FOLDER + 2 + MAX_TITLE + td_url::MAX_URL;
 
 /// A bookmark as the table keeps it: its id is its key, eight bytes big
 /// endian, the order it was added in.
@@ -46,7 +44,7 @@ pub enum Refusal {
     Full,
     /// The profile, or memory, refused the write.
     Profile,
-    /// Not an `http` or `https` URL within td-url's bound.
+    /// Not an `http` or `https` URL within the browser's bound.
     Address,
 }
 
@@ -91,7 +89,7 @@ fn read_value(value: &[u8]) -> Option<(&str, &str, &str)> {
     let title_end = title_at.checked_add(usize::from(title_len))?;
     let title = core::str::from_utf8(value.get(title_at..title_end)?).ok()?;
     let url = core::str::from_utf8(value.get(title_end..)?).ok()?;
-    Some((folder, title, url))
+    (url.len() <= MAX_URL).then_some((folder, title, url))
 }
 
 /// The bookmark a row holds; none when td-web did not write it.
@@ -126,28 +124,28 @@ fn plain(text: &str) -> &str {
     }
 }
 
-/// `url` as a bookmark keeps it, written into `out`: an `http` or
+/// `url` as a bookmark keeps it: an `http` or
 /// `https` URL, read as td-url reads an address typed, kept as its
 /// origin, path and query without a fragment, as `Ctrl+D` keeps the page
-/// shown's, so one page is one string however it was written. None for
+/// shown's, so one page is one string however it was written. Refuse
 /// any other, or one holding a control character.
-fn normal<'o>(url: &str, out: &'o mut [u8; td_url::MAX_URL]) -> Option<&'o str> {
+fn normal(url: &str, budget: &Budget) -> Result<BudgetString, Refusal> {
     let url = url.trim_matches(|c: char| c.is_ascii_whitespace());
     let web = ["https://", "http://"].iter().any(|scheme| {
         url.get(..scheme.len())
             .is_some_and(|start| start.eq_ignore_ascii_case(scheme))
     });
     if !web || url.chars().any(control) {
-        return None;
+        return Err(Refusal::Address);
     }
-    let Ok(td_url::Reference::Fetch { url, .. }) = td_url::address(url) else {
-        return None;
+    let parsed = crate::address::address(budget, url).map_err(|why| match why {
+        td_url::AddressError::Storage => Refusal::Profile,
+        _ => Refusal::Address,
+    })?;
+    let td_url::Reference::Fetch { url, .. } = &*parsed else {
+        return Err(Refusal::Address);
     };
-    td_alloc::format_into(
-        out,
-        format_args!("{}{}", url.origin(), url.path_and_query()),
-    )
-    .ok()
+    crate::blocking::page_text(url, budget).map_err(|_| Refusal::Profile)
 }
 
 /// The folder a bookmark filed in `folder` is kept in: cut to its bound,
@@ -159,12 +157,7 @@ pub fn kept_folder(folder: &str) -> &str {
 /// A row's value for `folder`, `title` and `url`, written into `out`:
 /// the folder as `kept_folder` keeps it, the title cut to its bound with
 /// `ELLIPSIS`, and a title holding a control character kept empty.
-fn value<'o>(
-    folder: &str,
-    title: &str,
-    url: &str,
-    out: &'o mut [u8; VALUE_MOST],
-) -> Option<&'o [u8]> {
+fn value(folder: &str, title: &str, url: &str, out: &mut BudgetVec<u8>) -> Result<(), BudgetError> {
     let folder = kept_folder(folder);
     let title = plain(title);
     let (title, more) = if title.len() > MAX_TITLE {
@@ -175,21 +168,20 @@ fn value<'o>(
     } else {
         (title, "")
     };
-    let title_len = u16::try_from(title.len().checked_add(more.len())?).ok()?;
-    let mut at = 0usize;
+    let title_len = u16::try_from(title.len() + more.len()).map_err(|_| BudgetError::Overflow)?;
+    let folder_len = u8::try_from(folder.len()).map_err(|_| BudgetError::Overflow)?;
+    out.clear();
     for part in [
-        &[u8::try_from(folder.len()).ok()?][..],
+        &[folder_len][..],
         folder.as_bytes(),
         &title_len.to_be_bytes(),
         title.as_bytes(),
         more.as_bytes(),
         url.as_bytes(),
     ] {
-        let end = at.checked_add(part.len())?;
-        out.get_mut(at..end)?.copy_from_slice(part);
-        at = end;
+        out.try_extend_from_slice(part)?;
     }
-    out.get(..at)
+    Ok(())
 }
 
 /// A URL's hash, by which an adding finds the URLs it must compare.
@@ -258,10 +250,21 @@ fn url_at<'a>(kept: &[&'a str], values: &'a [u8], ends: &[usize], index: usize) 
 
 /// The id of the bookmark of `url`, if one keeps it.
 pub fn find(profile: &Profile, url: &str) -> Option<u64> {
+    matching(profile, |kept| kept == url)
+}
+
+/// A menu lookup must distinguish an absent bookmark from a failed copy.
+pub fn find_page(profile: &Profile, url: &td_url::Url) -> Option<u64> {
+    matching(profile, |kept| {
+        kept.strip_prefix(url.origin()) == Some(url.path_and_query())
+    })
+}
+
+fn matching(profile: &Profile, matches: impl Fn(&str) -> bool) -> Option<u64> {
     let (profile, table) = profile.of(&profile::BOOKMARKS);
     profile.scan(table, |rows| {
         rows.filter_map(|(key, value)| read(key, value))
-            .find(|bookmark| bookmark.url == url)
+            .find(|bookmark| matches(bookmark.url))
             .map(|bookmark| bookmark.id)
     })
 }
@@ -270,17 +273,17 @@ pub fn find(profile: &Profile, url: &str) -> Option<u64> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Added {
     pub added: usize,
-    /// Those passed over: a URL a bookmark keeps, or not one kept.
+    /// Those passed over: duplicates, invalid addresses or no room.
     pub passed: usize,
-    /// Whether the table's share ended the adding.
+    /// Whether any row was refused for the table's share.
     pub full: bool,
 }
 
 /// Adds, in one write, each bookmark `give` hands its argument as
 /// (folder, title, URL): one whose URL (`normal`) a bookmark keeps, or
 /// the adding took already, is passed over, as is one that is no `http`
-/// or `https` URL; the table's share ends the adding, nothing let go for
-/// it. Every bookmark is read, checked and made a row in `budget` first,
+/// or `https` URL. A row past the table's share leaves the remaining
+/// room for smaller rows. Each bookmark is made a row in `budget` first,
 /// in one snapshot of the profile; the profile's writer is taken only to
 /// put the rows, so fetches keeping cookies meanwhile wait on no parse.
 /// Only the window's thread writes the table, so that snapshot is the
@@ -327,16 +330,27 @@ pub fn add_all(
                 }
             }
         }
-        let mut buffer = [0u8; VALUE_MOST];
-        let mut address = [0u8; td_url::MAX_URL];
+        let mut buffer = BudgetVec::new(budget).map_err(memory)?;
         give(&mut |folder, title, url| {
-            if done.full || spent {
+            if spent {
                 return;
             }
-            let Some(url) = normal(url, &mut address) else {
+            if rows >= table.rows && done.full {
                 done.passed = done.passed.saturating_add(1);
                 return;
+            }
+            let address = match normal(url, budget) {
+                Ok(address) => address,
+                Err(Refusal::Address) => {
+                    done.passed = done.passed.saturating_add(1);
+                    return;
+                }
+                Err(_) => {
+                    spent = true;
+                    return;
+                }
             };
+            let url = address.as_str();
             let sought = hash(url);
             let at = place(&slots, sought, |index| {
                 url_at(&kept, &values, &ends, index) == Some(url)
@@ -346,13 +360,15 @@ pub fn add_all(
                 done.passed = done.passed.saturating_add(1);
                 return;
             };
-            let Some(row) = value(folder, title, url, &mut buffer) else {
-                done.passed = done.passed.saturating_add(1);
+            if value(folder, title, url, &mut buffer).is_err() {
+                spent = true;
                 return;
-            };
+            }
+            let row = buffer.as_slice();
             let cost = profile::entry_bytes(table, &next.to_be_bytes(), row);
             if rows >= table.rows || bytes.saturating_add(cost) > table.bytes {
                 done.full = true;
+                done.passed = done.passed.saturating_add(1);
                 return;
             }
             // Memory that runs out says nothing of the table.
@@ -394,9 +410,7 @@ pub fn add_all(
 
 /// Adds `url`, titled `title`, in no folder.
 pub fn add(profile: &Profile, budget: &Budget, title: &str, url: &str) -> Result<(), Refusal> {
-    if normal(url, &mut [0u8; td_url::MAX_URL]).is_none() {
-        return Err(Refusal::Address);
-    }
+    normal(url, budget)?;
     match add_all(profile, budget, |put| put("", title, url))? {
         Added { added: 1, .. } => Ok(()),
         Added { full: true, .. } => Err(Refusal::Full),
@@ -417,17 +431,18 @@ pub fn remove(profile: &Profile, id: u64) -> Forgetting {
 /// Puts bookmark `id` in `folder`, trimmed and cut to `MAX_FOLDER`; an
 /// empty one is none. Refused, `Full`, past the table's share of bytes,
 /// so no filing makes the profile one that does not open again.
-pub fn file(profile: &Profile, id: u64, folder: &str) -> Result<(), Refusal> {
+pub fn file(profile: &Profile, id: u64, folder: &str, budget: &Budget) -> Result<(), Refusal> {
     let key = id.to_be_bytes();
     let (profile, table) = profile.of(&profile::BOOKMARKS);
     let mut writing = profile.writing();
-    let mut buffer = [0u8; VALUE_MOST];
-    let row = writing
+    let mut buffer = BudgetVec::new(budget).map_err(|_| Refusal::Profile)?;
+    let bookmark = writing
         .get(table, &key)
         .and_then(|row| read(&key, row))
-        .and_then(|bookmark| value(folder.trim(), bookmark.title, bookmark.url, &mut buffer))
         .ok_or(Refusal::Profile)?;
-    writing.put(table, &key, row);
+    value(folder.trim(), bookmark.title, bookmark.url, &mut buffer)
+        .map_err(|_| Refusal::Profile)?;
+    writing.put(table, &key, &buffer);
     if writing.usage(table).1 > table.bytes {
         return Err(Refusal::Full);
     }
@@ -520,12 +535,16 @@ fn decoded(text: &str, out: &mut BudgetString) -> bool {
         if !fit(out, plain) {
             return false;
         }
+        // A second '&' starts a different reference. Do not scan it twice.
         let end = from
             .as_bytes()
             .iter()
             .take(MAX_REFERENCE.saturating_add(1))
+            .enumerate()
+            .skip(1)
             .inspect(|_| looked(1))
-            .position(|byte| *byte == b';');
+            .find(|(_, byte)| matches!(byte, b'&' | b';'))
+            .and_then(|(at, byte)| (*byte == b';').then_some(at));
         let decoded = match end.and_then(|end| from.get(1..end)) {
             Some("amp") => Some('&'),
             Some("lt") => Some('<'),
@@ -592,7 +611,7 @@ fn attribute<'t>(tag: &'t str, name: &str) -> Option<&'t str> {
 /// is in, `</DL>` ends a list. Folders within folders are named by their
 /// path, ` / ` between, cut to `MAX_FOLDER`. At most `MAX_IMPORT` bytes
 /// of it are read, and `MAX_DEPTH` lists deep; deeper ones are their
-/// outer list's. A bookmark whose URL, decoded, is past td-url's
+/// outer list's. A bookmark whose URL, decoded, is past the browser's
 /// `MAX_URL` is passed over, never cut: how many were.
 pub fn read_netscape(
     file: &str,
@@ -602,7 +621,7 @@ pub fn read_netscape(
     let mut path = td_alloc::BudgetString::with_capacity(budget, MAX_FOLDER)?;
     let mut name = td_alloc::BudgetString::with_capacity(budget, MAX_FOLDER * 4)?;
     let mut title = td_alloc::BudgetString::with_capacity(budget, MAX_TITLE * 4)?;
-    let mut url = td_alloc::BudgetString::with_capacity(budget, td_url::MAX_URL)?;
+    let mut url = td_alloc::BudgetString::with_capacity(budget, file.len().min(MAX_URL))?;
     // The path's length for each list open.
     let mut lists = [0usize; MAX_DEPTH];
     let mut depth = 0usize;
@@ -692,6 +711,109 @@ mod tests {
         all
     }
 
+    fn long_address(label: &str) -> String {
+        let prefix = format!("https://example.org/{label}?signed=&");
+        format!(
+            "{prefix}{}",
+            "x".repeat(crate::address::MAX_URL - prefix.len())
+        )
+    }
+
+    #[test]
+    fn long_bookmark_is_kept_whole_and_round_trips_through_export() {
+        let dir = TempDir::new("td-web-bookmarks").unwrap();
+        let profile = profile_in(&dir);
+        let budget = Budget::new(4 << 20).unwrap();
+        let url = long_address("exact");
+        let past = format!("{url}y");
+        let file = format!(
+            "<A HREF='{past}'>past</A><A HREF='{}'>exact</A>",
+            url.replace('&', "&amp;")
+        );
+        let mut long = 0;
+        let done = add_all(&profile, &budget, |put| {
+            long = read_netscape(&file, &budget, put).unwrap();
+        })
+        .unwrap();
+        assert_eq!((done.added, done.passed, long), (1, 0, 1));
+        assert_eq!(add(&profile, &budget, "past", &past), Err(Refusal::Address));
+        assert!(find(&profile, &past).is_none());
+        drop(profile);
+        let profile = profile_in(&dir);
+        assert!(find(&profile, &url).is_some());
+        let html = crate::pages::netscape(&profile, &budget).unwrap().unwrap();
+        let mut rows = 0;
+        assert_eq!(
+            read_netscape(html.as_str(), &budget, |_, title, kept| {
+                assert_eq!(title, "exact");
+                assert!(kept == url);
+                rows += 1;
+            })
+            .unwrap(),
+            0
+        );
+        assert_eq!(rows, 1);
+    }
+
+    #[test]
+    fn long_bookmark_out_of_room_does_not_block_a_shorter_row() {
+        let dir = TempDir::new("td-web-bookmarks").unwrap();
+        std::fs::create_dir_all(dir.path().join("td-web/bookmarks.tdkv")).unwrap();
+        let profile = profile_in(&dir);
+        let budget = Budget::new(4 << 20).unwrap();
+        let short = "https://short.example/";
+        let done = add_all(&profile, &budget, |put| {
+            for name in ["first", "second", "third", "omitted"] {
+                put("", name, &long_address(name));
+            }
+            put("", "short", short);
+        })
+        .unwrap();
+        assert_eq!((done.added, done.passed, done.full), (4, 1, true));
+        drop(profile);
+        let profile = profile_in(&dir);
+        assert!(find(&profile, &long_address("first")).is_some());
+        assert!(find(&profile, &long_address("omitted")).is_none());
+        assert!(find(&profile, short).is_some());
+    }
+
+    #[test]
+    fn a_full_import_skips_an_unaffordable_tail() {
+        let dir = TempDir::new("td-web-bookmarks").unwrap();
+        std::fs::create_dir_all(dir.path().join("td-web/bookmarks.tdkv")).unwrap();
+        let profile = profile_in(&dir);
+        let budget = Budget::new(256 << 10).unwrap();
+        let done = add_all(&profile, &budget, |put| {
+            for n in 0..=profile::BOOKMARKS.rows {
+                put("", "", &format!("https://example.org/{n}"));
+            }
+            let _rest = budget.charge(budget.limit() - budget.used()).unwrap();
+            put("", "", &long_address("no_room"));
+        })
+        .unwrap();
+        assert_eq!(
+            (done.added, done.passed, done.full),
+            (profile::BOOKMARKS.rows, 2, true)
+        );
+        assert!(find(&profile, "https://example.org/0").is_some());
+    }
+
+    #[test]
+    fn long_bookmark_normalization_refusal_does_not_commit_a_partial_batch() {
+        let dir = TempDir::new("td-web-bookmarks").unwrap();
+        std::fs::create_dir_all(dir.path().join("td-web/bookmarks.tdkv")).unwrap();
+        let profile = profile_in(&dir);
+        let budget = Budget::new(64 << 10).unwrap();
+        let used = budget.used();
+        let result = add_all(&profile, &budget, |put| {
+            put("", "short", "https://short.example/");
+            put("", "long", &long_address("no_room"));
+        });
+        assert_eq!(result, Err(Refusal::Profile));
+        assert_eq!(used, budget.used());
+        assert!(listed(&profile).is_empty());
+    }
+
     /// A bookmark is added once by its URL, filed, listed by folder,
     /// and removed out of the file.
     #[test]
@@ -707,7 +829,7 @@ mod tests {
             Err(Refusal::Address)
         );
         let a = find(&profile, "https://a.example/").unwrap();
-        file(&profile, a, "  Reading ").unwrap();
+        file(&profile, a, "  Reading ", &budget).unwrap();
         assert_eq!(folder_of(&profile, a, &budget).unwrap().as_str(), "Reading");
         assert_eq!(
             listed(&profile),
@@ -777,6 +899,10 @@ mod tests {
     /// bookmarks with their references decoded.
     #[test]
     fn a_netscape_file_is_read_with_its_folders() {
+        let budget = Budget::new(4096).unwrap();
+        let mut decoded_url = BudgetString::with_capacity(&budget, 64).unwrap();
+        assert!(decoded("&amp&amp;&#1114111;", &mut decoded_url));
+        assert_eq!(decoded_url.as_str(), "&amp&\u{10ffff}");
         let file = "<!DOCTYPE NETSCAPE-Bookmark-file-1>\n<TITLE>Bookmarks</TITLE>\n\
             <H1>Bookmarks</H1>\n<DL><p>\n\
             <DT><A HREF=\"https://top.example/?a=1&amp;b=2\" ADD_DATE=\"1\">Top &lt;1&gt;</A>\n\
@@ -957,7 +1083,7 @@ mod tests {
         let dir = TempDir::new("td-web-bookmarks").unwrap();
         let profile = profile_in(&dir);
         let budget = Budget::new(4 << 20).unwrap();
-        let long = format!("&amp;{}&amp;tail", "x".repeat(3000));
+        let long = format!("&amp;{}&amp;tail", "x".repeat(MAX_URL));
         let file = format!(
             "<DL><DT><A HREF=\"https://a.example/?q={long}\">A</A>\
              <DT><A HREF=\"https://b.example/\">{long}</A></DL>"
@@ -1049,7 +1175,7 @@ mod tests {
         }
         let first = find(&profile, urls.first().unwrap()).unwrap();
         let folder = "f".repeat(MAX_FOLDER);
-        assert_eq!(file(&profile, first, &folder), Err(Refusal::Full));
+        assert_eq!(file(&profile, first, &folder, &budget), Err(Refusal::Full));
         assert_eq!(folder_of(&profile, first, &budget).unwrap().as_str(), "");
         drop(profile);
         let file = dir.path().join("td-web/profile.tdkv");

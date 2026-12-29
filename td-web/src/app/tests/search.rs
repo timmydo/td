@@ -111,10 +111,11 @@ fn a_new_title_still_ranks_as_a_bookmark() {
     let profile = a.profile.as_ref().unwrap();
     let url = Url::parse("https://example.org/").unwrap();
     bookmarks::add(profile, &a.window_budget, "Old name", &url.text()).unwrap();
-    history::record(profile, &url, Some("New name"), 1);
+    history::record(profile, &a.window_budget, &url, Some("New name"), 1);
     for index in 2..9 {
         history::record(
             profile,
+            &a.window_budget,
             &Url::parse(&format!("https://example.org/{index}")).unwrap(),
             Some("New name"),
             index,

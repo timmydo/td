@@ -148,19 +148,39 @@ mod tests {
         let profile = profile::open_at(&file, &aside).unwrap().profile;
         let at = |text: &str| Url::parse(text).unwrap();
         let budget = Budget::new(1 << 20).unwrap();
-        history::record(&profile, &at("https://example.org/a"), Some("Alpha"), 10);
-        history::record(&profile, &at("https://example.org/b"), Some("Beta"), 30);
         history::record(
             &profile,
+            &budget,
+            &at("https://example.org/a"),
+            Some("Alpha"),
+            10,
+        );
+        history::record(
+            &profile,
+            &budget,
+            &at("https://example.org/b"),
+            Some("Beta"),
+            30,
+        );
+        history::record(
+            &profile,
+            &budget,
             &at("https://other.example/"),
             Some("EXAMPLE news"),
             20,
         );
-        history::record(&profile, &at("https://example.org/a"), Some("Alpha"), 5);
-        history::record(&profile, &at("https://unrelated.test/"), None, 40);
+        history::record(
+            &profile,
+            &budget,
+            &at("https://example.org/a"),
+            Some("Alpha"),
+            5,
+        );
+        history::record(&profile, &budget, &at("https://unrelated.test/"), None, 40);
         for stamp in 41..45 {
             history::record(
                 &profile,
+                &budget,
                 &at("https://other.example/"),
                 Some("EXAMPLE news"),
                 stamp,
@@ -184,6 +204,7 @@ mod tests {
         for page in 0..10 {
             history::record(
                 &profile,
+                &budget,
                 &at(&format!("https://many.test/{page}")),
                 None,
                 page,

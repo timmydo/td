@@ -136,10 +136,9 @@ pub fn history(profile: &Profile, budget: &Budget) -> Result<BudgetString, Budge
                 html.raw(if visits == 1 { " visit" } else { " visits" })?;
                 html.raw("</li>")
             });
-            if written.is_err() {
-                break;
+            if written.is_ok() {
+                shown = shown.saturating_add(1);
             }
-            shown = shown.saturating_add(1);
         }
         html.tail("</ol>");
         let left = rows.len().saturating_sub(shown).saturating_add(beyond);
@@ -210,12 +209,8 @@ pub fn bookmarks(profile: &Profile, budget: &Budget) -> Result<BudgetString, Bud
          exports one into Downloads.</p>",
     );
     let mut folder = Open::default();
-    let (mut shown, mut left, mut full) = (0usize, 0usize, false);
+    let (mut shown, mut left) = (0usize, 0usize);
     bookmarks::each_by_folder(profile, budget, |bookmark| {
-        if full {
-            left = left.saturating_add(1);
-            return;
-        }
         let new_folder = !folder.is(bookmark.folder);
         let written = html.entry(|html| {
             if new_folder {
@@ -248,7 +243,6 @@ pub fn bookmarks(profile: &Profile, budget: &Budget) -> Result<BudgetString, Bud
                 }
             }
             Err(Full) => {
-                full = true;
                 left = left.saturating_add(1);
             }
         }
@@ -346,13 +340,26 @@ mod tests {
         let at = |text: &str| Url::parse(text).unwrap();
         crate::history::record(
             &profile,
+            &budget,
             &at("https://example.org/a?x=1&y=\"2\""),
             Some("<A>"),
             10,
         );
-        crate::history::record(&profile, &at("https://example.org/b"), None, 30);
-        crate::history::record(&profile, &at("https://example.org/c"), Some("C & D"), 20);
-        crate::history::record(&profile, &at("https://example.org/c"), Some("C & D"), 20);
+        crate::history::record(&profile, &budget, &at("https://example.org/b"), None, 30);
+        crate::history::record(
+            &profile,
+            &budget,
+            &at("https://example.org/c"),
+            Some("C & D"),
+            20,
+        );
+        crate::history::record(
+            &profile,
+            &budget,
+            &at("https://example.org/c"),
+            Some("C & D"),
+            20,
+        );
         let page = history(&profile, &budget).unwrap();
         let page = page.as_str();
         let b = page
@@ -365,6 +372,30 @@ mod tests {
         assert!(page.ends_with("</ol>"));
     }
 
+    #[test]
+    fn profile_long_addresses_leave_room_for_smaller_history_links() {
+        let dir = TempDir::new("td-web-long-history-links").unwrap();
+        let profile = profile_in(&dir);
+        let mut write = profile.writing();
+        let mut value = [0; 12];
+        for (n, key) in [
+            "https://example.org/short".to_string(),
+            format!("https://example.org/first/{}", "&".repeat(61_000)),
+            format!("https://example.org/second/{}", "&".repeat(61_000)),
+        ]
+        .iter()
+        .enumerate()
+        {
+            value[7] = n as u8;
+            write.put(&crate::profile::HISTORY, key.as_bytes(), &value);
+        }
+        write.commit().unwrap();
+        let page = history(&profile, &Budget::new(4 << 20).unwrap()).unwrap();
+        assert!(page.contains("example.org/second/"));
+        assert!(page.contains("example.org/short"));
+        assert!(page.contains("1 more not shown"));
+    }
+
     /// Past the page's bound the oldest are counted, not listed, and the
     /// markup stays within it.
     #[test]
@@ -373,10 +404,11 @@ mod tests {
         let profile = profile_in(&dir);
         // Each escaped five times over, twice: as the link and its name.
         let ampersands = "&".repeat(1500);
+        let budget = Budget::new(4 << 20).unwrap();
         let mut kept = 0;
         for page in 0..300u64 {
             let at = Url::parse(&format!("https://example.org/{page}/{ampersands}")).unwrap();
-            crate::history::record(&profile, &at, None, page);
+            crate::history::record(&profile, &budget, &at, None, page);
         }
         profile.each(&profile::HISTORY, |_, _| kept += 1);
         let page = history(&profile, &Budget::new(4 << 20).unwrap()).unwrap();
@@ -390,6 +422,31 @@ mod tests {
         )));
         assert!(page.contains("example.org/299/"), "the latest listed");
         assert!(page.ends_with(" more not shown here: Ctrl+Alt+H finds them.</p>"));
+    }
+
+    #[test]
+    fn long_bookmark_left_out_of_the_page_leaves_room_for_shorter_links() {
+        let dir = TempDir::new("td-web-pages").unwrap();
+        let profile = profile_in(&dir);
+        let budget = Budget::new(8 << 20).unwrap();
+        let count = MAX_OWN_MARKUP / crate::address::MAX_URL;
+        bookmarks::add_all(&profile, &budget, |put| {
+            for n in 0..count {
+                let start = format!("https://example.org/{n}/");
+                let tail = "x".repeat(crate::address::MAX_URL - start.len());
+                put("", "Long", &format!("{start}{tail}"));
+            }
+            put("After", "Short", "https://short.example/");
+        })
+        .unwrap();
+        let page = bookmarks(&profile, &budget).unwrap();
+        let page = page.as_str();
+        assert!(page.len() <= MAX_OWN_MARKUP);
+        assert_eq!(page.matches("<li>").count(), count);
+        assert!(page.contains("1 more not shown"));
+        assert!(page.contains(
+            "<h2>After</h2><ul><li><a href=\"https://short.example/\">Short</a></li></ul>"
+        ));
     }
 
     /// The exported file reads back as the bookmarks it was written from,

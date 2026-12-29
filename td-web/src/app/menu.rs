@@ -95,8 +95,7 @@ fn row(
 
 impl App {
     fn bookmark_id(&self) -> Option<u64> {
-        let mut buf = [0; td_url::MAX_URL];
-        bookmarks::find(self.profile.as_ref().ok()?, self.page_address(&mut buf)?)
+        bookmarks::find_page(self.profile.as_ref().ok()?, self.current.visible_url()?)
     }
 
     pub(super) fn open_menu(&mut self) {

@@ -1571,7 +1571,7 @@ a suspended window cannot extend freshness. It never enters the profile.
 
 **History.** The profile's `history` table (`history.rs`) keeps each
 page visited: its URL (origin, path and query, no fragment, at most
-td-url's ordinary `MAX_URL`, 2,048 bytes) as the key, and its last visit in
+the browser's `MAX_URL`, 64 KiB) as the key, and its last visit in
 seconds since the epoch (eight bytes), how many visits (four) and its
 title, cut at a character within `MAX_TITLE` (256 bytes), as the value.
 The query is kept as it was sent: a search's terms, or a token a site
@@ -1580,19 +1580,23 @@ recorded when a page arrives, by any navigation, reload or history
 step, whose answer a site gave with a 2xx status: an error page of
 td-web's own, a failed fetch and a 4xx or 5xx answer are not recorded,
 nor is a page's source (§8, "Source") or an automatic refresh.
-An address past the profile limit is skipped whole, leaving other
-visits intact. A visit again counts one more and takes the latest title and time. The
+A visit again counts one more and takes the latest title and time. The
 window's thread makes the commit, its `fdatasync` included, as the page
 arrives: a few milliseconds on a local disk, once a page. The table
-holds at most 1,000 rows and 512 KiB (`profile::HISTORY`); past either,
-the least recently visited go first. `Ctrl+Shift+Backspace` forgets the
-whole history at once, td-kv's log rewritten so its URLs and titles
+holds at most 1,000 rows and 512 KiB (`profile::HISTORY`). At the row
+limit alone a new visit replaces the least recent one. To reclaim
+bytes, drop the least recently visited first. A new address over
+td-url's ordinary 2,048 bytes can reclaim bytes only from other
+addresses over that size. If that would not suffice, leave every
+prior row intact. When a long visit cannot be saved, the status row says
+so without showing the address, unless another message takes precedence.
+`Ctrl+Shift+Backspace` forgets the whole history at once, td-kv's log
+rewritten so its URLs and titles
 leave the file ("The profile", "At rest"), and the status row says how
 many pages went, that the profile refused, or that it forgot them but
 the disk refused the rewrite, which stays owed ("The profile",
-"Rewrites owed"). A refused write of a
-visit keeps nothing new and shows nothing. The back and forward steps
-of §8 are the window's, in memory, and are not this history.
+"Rewrites owed"). A refused write leaves the previous visits intact.
+The window keeps its back and forward steps (§8) separately in memory.
 
 **Session restoration.** The browser menu's Restore on launch opts
 in to saving ordinary HTTP and HTTPS addresses. Every five seconds
@@ -1600,15 +1604,21 @@ at a window poll and on a clean exit, compare the eligible tabs with
 the saved list. Commit a changed list in one transaction. If the
 process ends unexpectedly the next launch uses the last committed
 list, so edits since that checkpoint can be lost. The
-profile's `session` table holds at most 1,001 rows and 2 MiB, which is
-every tab at the longest address saved. Only the rows that changed are
-written. The
-`on` row with value `1` enables the feature. A tab's key holds its
+profile's `session` table holds at most 1,001 rows and 2 MiB, including
+the preference, keys and record framing. Only changed rows are written.
+The `on` row with value `1` enables the feature. A tab's key holds its
 position, in one byte and past 32 tabs in two, and flags for pin, active,
-cross-site and public-only
-requests. Its value
-holds the URL including query and fragment, up to 2048 bytes. Longer
-addresses, source views, internal pages, forms' POST answers, blank
+cross-site and public-only requests. Its value holds the URL including
+query and fragment, up to 64 KiB. Reserve room
+first for every address of at most 2,048 bytes, then for longer addresses
+in tab order. Skip any that do not fit, continue with later tabs and
+keep the original positions and flags of the saved tabs. Remove
+obsolete rows in the same transaction. The status row reports an
+incomplete checkpoint and the window retries on its next checkpoint.
+The plan and a single reusable buffer as large as the longest selected
+address use the window budget. If either allocation fails, leave the
+old snapshot intact.
+Source views, internal pages, forms' POST answers, blank
 tabs, closed tabs and back and forward steps are skipped. A reader
 view saves the original address. No page contents, form state or
 session storage are saved here.
@@ -1622,8 +1632,9 @@ failed GET keeps its initial request so an offline launch cannot
 discard a tab. A failed POST never supplies a restart address. A valid
 HTTP or HTTPS launch address gets its own tab after the saved ones, taking the last
 place if all 1,000 were saved. A skipped active page opens a blank tab. An
-older td-web, begun after a rollback, restores a list of at most 32 tabs;
-a longer one it says it cannot restore, and keeps.
+older td-web, begun after a rollback, may also have a lower limit on
+the length of each address or the number of tabs. It keeps a list
+it cannot restore.
 If the saved list cannot be read into the window budget, leave it
 untouched. Choosing Disable restore or forgetting history turns off
 restoration, clears these rows and requests a profile rewrite.
@@ -1674,14 +1685,16 @@ of the target's, and the person chose the address from it.
 
 - **History** (`Ctrl+H`, seam action `history`): the pages visited, the
   most recent first, each a link named by its title, else its URL, with
-  its visits; entries past the 1 MiB are counted, `N more not shown`,
-  the oldest left out. It says `Ctrl+Shift+Backspace` forgets them. In a
-  window with no profile the status row says `no history is kept`.
+  its visits. Count each entry that would exceed 1 MiB in
+  `N more not shown` and continue with later entries. It says
+  `Ctrl+Shift+Backspace` forgets them. In a window with no profile the
+  status row says `no history is kept`.
 - **Bookmarks** (`Ctrl+Shift+O`, seam action `bookmarks`): by folder,
   those in none first under `No folder`, then the folders by name, each
   a heading and its links in the order added, named by their titles,
-  else their URLs; entries past the 1 MiB are counted, not listed. It
-  names the keys that keep, file, import and export them.
+  else their URLs. As in History, count omitted entries and keep listing
+  smaller ones that fit within 1 MiB. It names the keys that keep, file,
+  import and export them.
 
 **Bookmarks.** The `bookmarks` table (`bookmarks.rs`), in a store of its
 own ("The profile", "Stores beside it"), keeps
@@ -1690,22 +1703,21 @@ past the greatest kept, so the order added; its value the folder's
 length (a byte) and name, at most `MAX_FOLDER` (64) bytes, cut at a
 character, the title's length (two bytes) and text, at most `MAX_TITLE`
 (256) bytes, a longer one cut at a character and ended with `…`, and
-the URL. A URL is kept as `Ctrl+D` keeps the page shown's: an `http` or
-`https` URL read as td-url reads an address typed (`td_url::address`),
-its origin, path and query without a fragment, within td-url's
-`MAX_URL`; so `HTTPS://Example.ORG/a#top` is kept as
-`https://example.org/a`, and one page is one string however it was
-written. A URL is kept once: adding one a bookmark keeps already, by
-that string exactly, passes it over. No bookmark holds a control
+the URL in the remainder of the value. Both `Ctrl+D` and import accept
+an `http` or `https` address within the browser's 64 KiB limit.
+Read it as the browser reads a typed address (`crate::address::address`)
+and keep its origin, path and query without a fragment. Thus
+`HTTPS://Example.ORG/a#top` becomes `https://example.org/a`. Skip an
+address already kept under that exact string. No bookmark holds a control
 character or one of Unicode's bidirectional formatting characters
 (U+061C, U+200E, U+200F, U+202A to U+202E, U+2066 to U+2069), which
 could disguise what it names on a page or the status row: a URL holding
 one is passed over, and a title or folder name holding one is not
 kept, the bookmark named by its URL, or in the folder around it. The
-table holds at most 20,000 rows and 8 MiB (`profile::OWN_BOOKMARKS`), and,
-unlike the other tables, lets nothing go to make room: an adding past
-either ends there, and a filing past the bytes is refused, so the
-profile always opens again; the status row says the bookmarks are full.
+table holds at most 20,000 rows and 8 MiB (`profile::OWN_BOOKMARKS`) and
+lets nothing go to make room. An addition or filing past either bound
+is refused. The status row says the bookmarks are full. An import
+continues with later rows that may still fit.
 Only the window's thread writes the table.
 
 - `Ctrl+D` keeps the page shown (its URL without its fragment, its
@@ -1715,7 +1727,9 @@ Only the window's thread writes the table.
   opens the folder row in the status row, its bookmark's folder
   selected, the page kept first if it was not: `Enter` files it in the
   folder typed, trimmed, none if empty, and `Escape` leaves it as it
-  was. `Ctrl+D` with the folder row open closes it.
+  was. `Ctrl+D` with the folder row open closes it. Find an existing
+  bookmark by its origin and path with query, so removing it or opening
+  its folder row requires no copy of its address.
 - `Ctrl+Shift+X` writes the bookmarks as a Netscape bookmarks file
   (`<!DOCTYPE NETSCAPE-Bookmark-file-1>`, UTF-8), those in no folder at
   the top and each folder an `<H3>` and its `<DL>`, text and attributes
@@ -1724,7 +1738,7 @@ Only the window's thread writes the table.
   `bookmarks.html`'s names; the file is made in the window's budget,
   as large as it needs and at most `MAX_EXPORT`, which the table's bound keeps it
   within. It is written, its `fsync` included, on the window's thread:
-  one file the person asked for, a few hundred bytes a bookmark, so the window waits on
+  one file the person asked for, so the window waits on
   the disk once, as a visit's commit does ("History"); a thread of its
   own would need a save's state of its own for no file larger.
 - `Ctrl+Shift+I` asks td-portal's file chooser for one bookmarks file,
@@ -1739,18 +1753,19 @@ Only the window's thread writes the table.
   references and numeric ones are decoded, in time linear in the file
   (a reference's `;` is looked for within 10 bytes of its `&`). A URL
   past `MAX_URL` once decoded is passed over, never cut; a title past
-  its bound is cut as above. Every bookmark is read, checked and made a
-  row in the window's budget, in one snapshot of the profile, before
+  its bound is cut as above. Once the row limit has caused a refusal,
+  count remaining entries as skipped without parsing their addresses.
+  Build the accepted rows in the window budget from one snapshot before
   td-kv's writer is taken, which is held only to put the rows: a fetch
   keeping cookies meanwhile waits on no reading. A URL kept already is
   found by its hash's place in a table of twice the rows in the window's
   budget, so a file of many duplicates costs no comparison with every
-  row. `td_url::address` makes std `String`s for each bookmark it
-  reads, outside td-alloc: a few of at most `MAX_URL` each at a time,
-  let go before the next. They are added in one write, those whose URL
-  is kept already or not one a bookmark keeps, or that are past
-  `MAX_URL`, passed over, and the status row says how many of each. A
-  file that is not UTF-8 is refused.
+  row. Address decoding, parsing, canonical text and the reusable row
+  buffer use the window budget. Allocation failure aborts the whole
+  import. Commit the accepted rows together. The status row counts
+  the bookmarks added and those passed over, including duplicates,
+  invalid addresses and rows beyond the remaining space. A file that
+  is not UTF-8 is refused.
 - A window with no profile keeps no bookmarks, and one started private
   says so (`a window started private keeps no bookmarks`); a window
   made private later keeps them, as the person asks.

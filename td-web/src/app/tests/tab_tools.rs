@@ -55,6 +55,23 @@ fn searching_finds_a_tab_by_title_and_url() {
 }
 
 #[test]
+fn profile_long_addresses_can_be_found_by_the_tail_or_across_the_authority() {
+    let url = format!("https://example.org/signed/{}?code=ABC", "x".repeat(6000));
+    let mut a = app(site().page(&url, "text/html", "<title>Long</title>"));
+    a.open(&url);
+    settle(&mut a);
+    key(&mut a, "C-t");
+    typed(&mut a, "example.org/b");
+    for query in ["code=abc", "ORG/SIGN"] {
+        key(&mut a, "C-2");
+        key(&mut a, "C-S-a");
+        a.input(Input::Paste(query), &mut Board::default());
+        key(&mut a, "Return");
+        assert_eq!(a.tabs.active(), 0, "{query}");
+    }
+}
+
+#[test]
 fn duplicate_keeps_the_fragment_and_starts_with_fresh_history() {
     let mut app = app(site());
     typed(&mut app, "example.org/");

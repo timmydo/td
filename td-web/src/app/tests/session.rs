@@ -77,6 +77,159 @@ fn a_long_address_leaves_short_tabs_and_visits_restorable() {
 }
 
 #[test]
+fn profile_long_addresses_survive_a_restart_without_wrapping_at_16_bits() {
+    let dir = td_fs::TempDir::new("td-web-profile-address").unwrap();
+    let prefix = "https://example.org/";
+    let long = format!(
+        "{prefix}{}",
+        "x".repeat(crate::address::MAX_URL - prefix.len())
+    );
+    let site = Arc::new(site().page(&long, "text/html", "<p>at limit</p>"));
+    {
+        let mut app = app_with_profile(site.clone(), &dir);
+        app.toggle_restore();
+        for at in ["https://example.org/a", &long, "https://example.org/b"] {
+            if app.current.doc.url.is_some() {
+                key(&mut app, "C-t");
+            }
+            app.open(at);
+            settle(&mut app);
+        }
+        app.save_tabs().unwrap();
+    }
+    let mut app = app_with_profile(site, &dir);
+    app.resume_tabs(false);
+    settle(&mut app);
+    assert_eq!(app.tabs.len(), 3);
+    let parked = app.tabs.get(1).flatten().unwrap();
+    assert!(parked.here.as_ref().unwrap().retained.charged());
+    assert_eq!(app.address.text(), "https://example.org/b");
+    key(&mut app, "C-2");
+    settle(&mut app);
+    assert_eq!(app.address.text().len(), crate::address::MAX_URL);
+    assert_eq!(app.address.text(), long);
+    assert!(history_rows(&app).iter().any(|row| row.starts_with(&long)));
+}
+
+#[test]
+fn profile_long_addresses_name_the_omission_without_naming_the_visit() {
+    let dir = td_fs::TempDir::new("td-web-profile-visit").unwrap();
+    let long = format!("https://example.org/private-token?{}", "x".repeat(60_000));
+    let table = Arc::new(site().page(&long, "text/html", "ok"));
+    let mut app = app_with_profile(table, &dir);
+    {
+        let profile = app.profile.as_ref().unwrap();
+        let mut write = profile.writing();
+        for n in 0..230 {
+            let prefix = format!("https://example.org/kept/{n}?");
+            let name = format!("{prefix}{}", "x".repeat(td_url::MAX_URL - prefix.len()));
+            write.put(&crate::profile::HISTORY, name.as_bytes(), &[0; 12]);
+        }
+        // Reclaiming this long row alone would still leave too little room.
+        let previous = format!("https://example.org/old?{}", "y".repeat(6000));
+        write.put(&crate::profile::HISTORY, previous.as_bytes(), &[0; 12]);
+        write.commit().unwrap();
+    }
+    let before = history_rows(&app);
+    app.open(&long);
+    settle(&mut app);
+    assert!(
+        app.status_text().contains("not saved in history"),
+        "{}",
+        app.status_text()
+    );
+    assert!(!app.status_text().contains("private-token"));
+    assert_eq!(history_rows(&app), before);
+}
+
+#[test]
+fn profile_long_addresses_omit_only_the_excess_tabs_and_say_so() {
+    let dir = td_fs::TempDir::new("td-web-profile-full").unwrap();
+    let mut app = app_with_profile(Arc::new(site()), &dir);
+    app.clock.fixed = Some(0);
+    app.toggle_restore();
+    typed(&mut app, "example.org/a");
+    for n in 0..32 {
+        let prefix = format!("https://example.org/{n}#");
+        let long = format!(
+            "{prefix}{}",
+            "x".repeat(crate::address::MAX_URL - prefix.len())
+        );
+        let (reference, _room) = crate::address::address(&app.window_budget, &long)
+            .unwrap()
+            .into_charged();
+        app.open_tab(reference, false, crate::app::Chooser::Person);
+    }
+    app.open_tab(
+        td_url::address("example.org/b").unwrap(),
+        false,
+        crate::app::Chooser::Person,
+    );
+    assert_eq!(app.tabs.len(), 34);
+    app.message = None;
+    app.checkpoint(50_000);
+    let kept = app
+        .profile
+        .as_ref()
+        .unwrap()
+        .scan(&crate::profile::SESSION, |rows| {
+            rows.filter(|(key, _)| *key != b"on")
+                .map(|(_, value)| value.len())
+                .collect::<Vec<_>>()
+        });
+    assert_eq!(kept.len(), 33);
+    assert_eq!(
+        kept.iter()
+            .filter(|&&size| size == crate::address::MAX_URL)
+            .count(),
+        31
+    );
+    assert!(
+        app.status_text().contains("not saved"),
+        "{}",
+        app.status_text()
+    );
+    let file = || std::fs::read(dir.path().join("td-web/profile.tdkv")).unwrap();
+    let before = file();
+    app.checkpoint(60_000);
+    assert_eq!(file(), before);
+    drop(app);
+    let mut app = app_with_profile(Arc::new(site()), &dir);
+    app.resume_tabs(false);
+    settle(&mut app);
+    assert_eq!(app.address.text(), "https://example.org/a");
+    let parked = app.tabs.get(1).flatten().unwrap();
+    assert!(parked.here.as_ref().unwrap().retained.charged());
+    key(&mut app, "C-S-Tab");
+    settle(&mut app);
+    assert_eq!(app.address.text(), "https://example.org/b");
+}
+
+#[test]
+fn profile_long_addresses_failed_checkpoint_keeps_the_old_snapshot() {
+    let dir = td_fs::TempDir::new("td-web-session-memory").unwrap();
+    let url = format!("https://example.org/{}", "a".repeat(6000));
+    let mut app = app_with_profile(Arc::new(site().page(&url, "text/html", "long")), &dir);
+    app.clock.fixed = Some(0);
+    app.toggle_restore();
+    typed(&mut app, "example.org/a");
+    app.save_tabs().unwrap();
+    app.open(&url);
+    settle(&mut app);
+    let file = || std::fs::read(dir.path().join("td-web/profile.tdkv")).unwrap();
+    let before = file();
+    with_window_admission(&mut app, 1, |a| a.checkpoint(50_000));
+    assert!(app.checkpoint_failed);
+    assert_eq!(file(), before);
+    app.checkpoint(60_000);
+    assert!(!app.checkpoint_failed);
+    drop(app);
+    let mut app = app_with_profile(Arc::new(site()), &dir);
+    app.resume_tabs(false);
+    assert!(app.loading.as_ref().is_some_and(|l| l.url.text() == url));
+}
+
+#[test]
 fn a_launch_address_gets_a_fresh_tab_without_fetching_the_saved_page() {
     let dir = td_fs::TempDir::new("td-web-resume-arg").unwrap();
     {

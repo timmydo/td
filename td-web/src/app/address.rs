@@ -37,6 +37,16 @@ impl Retained {
         Ok(Self(Some(room)))
     }
 
+    pub(super) fn from_held(
+        budget: &Budget,
+        url: crate::address::Held<Url>,
+        fragment: Option<&String>,
+    ) -> Result<(Url, Self), td_url::AddressError> {
+        fetch::check_address(&url, fragment.map(String::as_str))?;
+        let (url, room) = url.delivered(budget, fragment)?;
+        Ok((url, Self(room)))
+    }
+
     pub(super) fn charged(&self) -> bool {
         self.0.is_some()
     }

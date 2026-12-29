@@ -194,8 +194,8 @@ pub const ZOOM: Table = Table {
     bytes: 3 << 10,
 };
 
-/// Opt-in restart addresses, room for each tab's at its longest, and the
-/// preference itself.
+/// Opt-in restart addresses and the preference itself. Every tab can
+/// keep an ordinary address. Longer ones share the remaining space.
 pub const SESSION: Table = Table {
     name: "session",
     rows: crate::tabs::MAX_TABS + 1,
@@ -1118,6 +1118,17 @@ impl Writing<'_> {
     /// table is within its bounds: whether it is. Entries the write puts,
     /// new or again, the same bytes put again included, are not removed.
     pub fn fit<K: Ord>(&mut self, table: &Table, order: impl Fn(&[u8]) -> K) -> bool {
+        self.fit_where(table, |_| true, order)
+    }
+
+    /// Like `fit`, considering only entries with an eligible key. Abandon
+    /// the transaction if removing all eligible entries would not suffice.
+    pub fn fit_where<K: Ord>(
+        &mut self,
+        table: &Table,
+        eligible: impl Fn(&[u8]) -> bool,
+        order: impl Fn(&[u8]) -> K,
+    ) -> bool {
         loop {
             let (rows, bytes) = self.usage(table);
             if rows <= table.rows && bytes <= table.bytes {
@@ -1132,9 +1143,11 @@ impl Writing<'_> {
                 found
                     .iter()
                     .filter(|(key, value)| {
-                        self.txn
-                            .get(table.name, key)
-                            .is_some_and(|now| core::ptr::eq(now, *value))
+                        eligible(key)
+                            && self
+                                .txn
+                                .get(table.name, key)
+                                .is_some_and(|now| core::ptr::eq(now, *value))
                     })
                     .min_by_key(|(_, value)| order(value))
                     .map(|(key, _)| key)

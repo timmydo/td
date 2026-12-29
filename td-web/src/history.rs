@@ -1,7 +1,7 @@
 //! The history (DESIGN.md §6, "History"): each page visited, by its URL,
 //! with its title, its last visit and how many visits, kept in the
-//! profile's `history` table and bounded by its share, the least
-//! recently visited let go first. A private window keeps none.
+//! profile's `history` table. Long addresses reclaim bytes only from
+//! older long ones. A private window keeps none.
 
 use td_url::Url;
 
@@ -47,14 +47,16 @@ fn last_of(value: &[u8]) -> u64 {
 }
 
 /// Records a visit to `url`, titled `title`, at `now`: its visits one
-/// more, its last visit `now`. Not kept when the profile refuses it.
-pub fn record(profile: &Profile, url: &Url, title: Option<&str>, now: u64) {
-    let mut key = [0u8; td_url::MAX_URL];
-    let Ok(key) = td_alloc::format_into(
-        &mut key,
-        format_args!("{}{}", url.origin(), url.path_and_query()),
-    ) else {
-        return;
+/// more, its last visit `now`. Whether the whole record was kept.
+pub fn record(
+    profile: &Profile,
+    budget: &td_alloc::Budget,
+    url: &Url,
+    title: Option<&str>,
+    now: u64,
+) -> bool {
+    let Ok(key) = crate::blocking::page_text(url, budget) else {
+        return false;
     };
     let key = key.as_bytes();
     let title = cut(title.unwrap_or_default());
@@ -66,23 +68,33 @@ pub fn record(profile: &Profile, url: &Url, title: Option<&str>, now: u64) {
         .saturating_add(1);
     let mut value = [0u8; HEAD + MAX_TITLE];
     let Some(head) = value.get_mut(..HEAD) else {
-        return;
+        return false;
     };
     let (last, count) = head.split_at_mut(8);
     last.copy_from_slice(&now.to_be_bytes());
     count.copy_from_slice(&visits.to_be_bytes());
     let end = HEAD.saturating_add(title.len());
     let Some(text) = value.get_mut(HEAD..end) else {
-        return;
+        return false;
     };
     text.copy_from_slice(title.as_bytes());
     let Some(value) = value.get(..end) else {
-        return;
+        return false;
     };
-    writing.put(&profile::HISTORY, key, value);
-    if writing.fit(&profile::HISTORY, last_of) {
-        let _ = writing.commit();
-    }
+    let table = &profile::HISTORY;
+    writing.put(table, key, value);
+    let fits = if key.len() > td_url::MAX_URL {
+        let (rows, bytes) = writing.usage(table);
+        if bytes > table.bytes {
+            writing.fit_where(table, |old| old.len() > td_url::MAX_URL, last_of)
+        } else {
+            // A full row count alone may cost one visit of any size.
+            rows <= table.rows || (rows == table.rows + 1 && writing.fit(table, last_of))
+        }
+    } else {
+        writing.fit(table, last_of)
+    };
+    fits && writing.commit().is_ok()
 }
 
 /// Forgets the whole history, its log rewritten so its URLs and titles
@@ -142,6 +154,56 @@ mod tests {
         found
     }
 
+    #[test]
+    fn profile_long_addresses_rotate_when_the_row_count_is_full() {
+        let dir = TempDir::new("td-web-history-rows").unwrap();
+        let profile = profile_in(&dir);
+        let budget = td_alloc::Budget::new(1 << 20).unwrap();
+        let mut write = profile.writing();
+        for n in 0..profile::HISTORY.rows {
+            let page = format!("https://example.org/{n}");
+            let mut value = [0; HEAD];
+            value[..8].copy_from_slice(&((profile::HISTORY.rows - n) as u64).to_be_bytes());
+            write.put(&profile::HISTORY, page.as_bytes(), &value);
+        }
+        write.commit().unwrap();
+        let long = format!("https://example.org/{}", "x".repeat(6000));
+        let at = crate::address::parse(&budget, &long).unwrap();
+        assert!(record(&profile, &budget, &at, None, 2000));
+        let kept = all(&profile);
+        assert_eq!(kept.len(), profile::HISTORY.rows);
+        assert!(kept.iter().any(|(url, ..)| *url == long));
+        let oldest = format!("https://example.org/{}", profile::HISTORY.rows - 1);
+        assert!(kept.iter().all(|(url, ..)| *url != oldest));
+    }
+
+    #[test]
+    fn profile_long_addresses_rotate_only_long_visits_for_bytes() {
+        let dir = TempDir::new("td-web-history-bytes").unwrap();
+        let profile = profile_in(&dir);
+        let budget = td_alloc::Budget::new(1 << 20).unwrap();
+        let short = "https://example.org/start";
+        assert!(record(&profile, &budget, &url(short), None, 1));
+        for n in 0..8 {
+            let prefix = format!("https://example.org/{n}/");
+            let page = format!(
+                "{prefix}{}",
+                "x".repeat(crate::address::MAX_URL - prefix.len())
+            );
+            let at = crate::address::parse(&budget, &page).unwrap();
+            assert!(record(&profile, &budget, &at, None, 2 + n));
+        }
+        let history = all(&profile);
+        assert_eq!(history.len(), 8);
+        assert!(history.iter().any(|(key, ..)| key == short));
+        assert!(history
+            .iter()
+            .any(|(key, ..)| key.starts_with("https://example.org/7/")));
+        assert!(history
+            .iter()
+            .all(|(key, ..)| !key.starts_with("https://example.org/0/")));
+    }
+
     /// A visit is kept by its URL with its title and time, a second
     /// counted and its title and time the latest; the whole history is
     /// forgotten at once, and it outlives the run.
@@ -149,10 +211,18 @@ mod tests {
     fn visits_are_counted_kept_and_forgotten() {
         let dir = TempDir::new("td-web-history").unwrap();
         let profile = profile_in(&dir);
-        record(&profile, &url("https://example.org/a?q=1"), Some("A"), 10);
-        record(&profile, &url("https://example.org/b"), None, 20);
+        let budget = td_alloc::Budget::new(1 << 20).unwrap();
         record(
             &profile,
+            &budget,
+            &url("https://example.org/a?q=1"),
+            Some("A"),
+            10,
+        );
+        record(&profile, &budget, &url("https://example.org/b"), None, 20);
+        record(
+            &profile,
+            &budget,
             &url("https://example.org/a?q=1"),
             Some("A again"),
             30,
@@ -181,7 +251,14 @@ mod tests {
         let dir = TempDir::new("td-web-history").unwrap();
         let profile = profile_in(&dir);
         let title = format!("{}é", "t".repeat(MAX_TITLE - 1));
-        record(&profile, &url("https://example.org/"), Some(&title), 1);
+        let budget = td_alloc::Budget::new(1 << 20).unwrap();
+        record(
+            &profile,
+            &budget,
+            &url("https://example.org/"),
+            Some(&title),
+            1,
+        );
         let kept = all(&profile);
         assert_eq!(kept[0].1, "t".repeat(MAX_TITLE - 1));
     }
@@ -191,12 +268,19 @@ mod tests {
     fn the_least_recently_visited_go_first() {
         let dir = TempDir::new("td-web-history").unwrap();
         let profile = profile_in(&dir);
+        let budget = td_alloc::Budget::new(1 << 20).unwrap();
         for page in 0..profile::HISTORY.rows + 5 {
             let at = url(&format!("https://example.org/{page}"));
-            record(&profile, &at, None, 100 + page as u64);
+            record(&profile, &budget, &at, None, 100 + page as u64);
         }
         // The first page visited again is recent once more.
-        record(&profile, &url("https://example.org/0"), None, 10_000);
+        record(
+            &profile,
+            &budget,
+            &url("https://example.org/0"),
+            None,
+            10_000,
+        );
         let kept = all(&profile);
         assert_eq!(kept.len(), profile::HISTORY.rows);
         let has = |page: &str| kept.iter().any(|visit| visit.0.ends_with(page));

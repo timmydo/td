@@ -6975,7 +6975,17 @@ impl App {
         if self.private || doc.source || !(200..300).contains(&doc.status) {
             return;
         }
-        history::record(profile, url, doc.title.as_deref(), cookies::now());
+        if !history::record(
+            profile,
+            &self.window_budget,
+            url,
+            doc.title.as_deref(),
+            cookies::now(),
+        ) && url.origin().len() + url.path_and_query().len() > td_url::MAX_URL
+            && self.message.is_none()
+        {
+            self.message = Some(Cow::Borrowed("long address not saved in history"));
+        }
     }
 
     /// Suggests from the history what the address row holds (DESIGN.md
@@ -7108,14 +7118,12 @@ impl App {
         }
     }
 
-    /// The page shown's URL as a bookmark keeps it, into `out`.
-    fn page_address<'o>(&self, out: &'o mut [u8; td_url::MAX_URL]) -> Option<&'o str> {
-        let url = self.current.visible_url()?;
-        td_alloc::format_into(
-            out,
-            format_args!("{}{}", url.origin(), url.path_and_query()),
-        )
-        .ok()
+    fn add_page_bookmark(&self, profile: &Profile, url: &Url) -> Result<(), Cow<'static, str>> {
+        let address = crate::blocking::page_text(url, &self.window_budget)
+            .map_err(|_| Cow::Borrowed("no memory for the bookmark"))?;
+        let title = self.current.doc.title.as_deref().unwrap_or_default();
+        bookmarks::add(profile, &self.window_budget, title, address.as_str())
+            .map_err(|why| self.bookmark_refused(profile, "not bookmarked", why))
     }
 
     /// Why a bookmark is `not` made or filed, as the status row says it.
@@ -7158,13 +7166,11 @@ impl App {
         let Some(profile) = self.bookmark_profile() else {
             return;
         };
-        let mut address = [0u8; td_url::MAX_URL];
-        let Some(url) = self.page_address(&mut address) else {
+        let Some(url) = self.current.visible_url() else {
             self.message = Some(Cow::Borrowed("no page to keep"));
             return;
         };
-        let title = self.current.doc.title.as_deref().unwrap_or_default();
-        self.message = Some(match bookmarks::find(&profile, url) {
+        self.message = Some(match bookmarks::find_page(&profile, url) {
             Some(id) => Cow::Borrowed(match bookmarks::remove(&profile, id) {
                 Forgetting::Done => "the bookmark is let go",
                 Forgetting::Owed | Forgetting::Later => {
@@ -7173,9 +7179,9 @@ impl App {
                 }
                 Forgetting::Refused => "the bookmark could not be let go: the profile refused",
             }),
-            None => match bookmarks::add(&profile, &self.window_budget, title, url) {
+            None => match self.add_page_bookmark(&profile, url) {
                 Ok(()) => Cow::Borrowed("bookmarked; Ctrl+Shift+D files it in a folder"),
-                Err(why) => self.bookmark_refused(&profile, "not bookmarked", why),
+                Err(message) => message,
             },
         });
     }
@@ -7186,22 +7192,21 @@ impl App {
         let Some(profile) = self.bookmark_profile() else {
             return;
         };
-        let mut address = [0u8; td_url::MAX_URL];
-        let Some(url) = self.page_address(&mut address) else {
+        let Some(url) = self.current.visible_url() else {
             self.message = Some(Cow::Borrowed("no page to file"));
             return;
         };
-        let title = self.current.doc.title.as_deref().unwrap_or_default();
-        let id = match bookmarks::find(&profile, url) {
+        let id = match bookmarks::find_page(&profile, url) {
             Some(id) => Ok(id),
-            None => bookmarks::add(&profile, &self.window_budget, title, url)
-                .and_then(|()| bookmarks::find(&profile, url).ok_or(bookmarks::Refusal::Profile)),
+            None => self.add_page_bookmark(&profile, url).and_then(|()| {
+                bookmarks::find_page(&profile, url).ok_or_else(|| {
+                    self.bookmark_refused(&profile, "not bookmarked", bookmarks::Refusal::Profile)
+                })
+            }),
         };
         match id {
             Ok(id) => self.choose_folder(&profile, id),
-            Err(why) => {
-                self.message = Some(self.bookmark_refused(&profile, "not bookmarked", why));
-            }
+            Err(message) => self.message = Some(message),
         }
     }
 
@@ -7229,7 +7234,8 @@ impl App {
         let folder = self.folders.text();
         // As the row keeps it: a folder dropped is no folder named.
         let kept = bookmarks::kept_folder(folder.trim());
-        self.message = Some(match bookmarks::file(&profile, id, folder) {
+        let result = bookmarks::file(&profile, id, folder, &self.window_budget);
+        self.message = Some(match result {
             Ok(()) if kept.is_empty() => Cow::Borrowed("the bookmark is in no folder"),
             Ok(()) => status_message(
                 &self.window_budget,
@@ -8103,7 +8109,7 @@ impl App {
             return Ok(Cow::Borrowed("saving in Downloads"));
         }
         if self.checkpoint_failed && !self.private && self.suggestions.is_none() {
-            return Ok(Cow::Borrowed("could not update saved tabs, will retry"));
+            return Ok(Cow::Borrowed("some tabs were not saved, will retry"));
         }
         let doc = &self.current.doc;
         let mut out = String::new();
@@ -9424,8 +9430,8 @@ fn run_window(
     )
     .map_err(|why| why.to_string());
     app.finish_saving();
-    if ran.is_ok() && app.save_tabs().is_err() {
-        eprintln!("td-web could not save the open tabs");
+    if ran.is_ok() && !matches!(app.save_tabs(), Ok(true)) {
+        eprintln!("td-web could not save all open tabs");
     }
     ran
 }
@@ -9472,6 +9478,7 @@ mod tests {
     mod icons;
     mod imports;
     mod keys;
+    mod long_bookmarks;
     mod long_resources;
     mod modules;
     mod naming;
