@@ -1002,7 +1002,15 @@ fn one_request_asks_for_as_many_emails_as_two_methods_may() {
 fn a_message_of_very_many_short_lines_is_taken() {
     let site = Site::new();
     let mail = format!("{MESSAGE}{}", "\r\n".repeat(4_500_000));
-    deliver(site.service(), &["alice@example.test"], &mail);
+    // The machine may be busy with other tests, and this is not about time.
+    let most = Duration::from_secs(300);
+    let (began, to) = (Instant::now(), ["alice@example.test"]);
+    let reply = send(site.service(), &to, &mail, None, most.as_millis() as u64);
+    let took = began.elapsed();
+    assert!(
+        reply.starts_with("250 "),
+        "{reply} after {took:?} of {most:?}"
+    );
     assert_eq!(total(&site, ALICE), 1);
 }
 
