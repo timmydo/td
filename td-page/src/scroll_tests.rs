@@ -1,0 +1,426 @@
+//! Regression tests for scrolling inside a page.
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod cases {
+    use crate::page::{
+        tests::{laid, WANT},
+        Laid,
+    };
+    use crate::paint::{paint, Marks, Scratch};
+    use crate::pipeline::tests::measure;
+    use crate::view::{Pane, View};
+    use td_alloc::Budget;
+    use td_draw::{Primitive, Rect};
+
+    fn pane() -> Pane {
+        Pane {
+            rect: Rect {
+                x: 0,
+                y: 0,
+                width: 400,
+                height: 300,
+            },
+            inset: 0,
+            scale: 1,
+            zoom: Default::default(),
+            line: 20,
+        }
+    }
+
+    fn ink(page: &Laid) -> String {
+        let mut text = String::new();
+        let frame = View::default().frame(&pane());
+        let painted = paint(
+            page,
+            &mut measure(WANT),
+            &frame,
+            frame.pane,
+            &Marks::default(),
+            &mut Scratch::new_empty(),
+            &mut |d| {
+                if let Primitive::Glyph { scalar, x, y, .. } = d.primitive {
+                    if d.clip.contains(x + 3, y + 8) {
+                        text.push(scalar);
+                    }
+                }
+            },
+        );
+        assert!(!painted.cut);
+        text
+    }
+
+    fn view() -> View {
+        View {
+            controls: true,
+            ..View::default()
+        }
+    }
+
+    fn page(html: &str) -> Laid {
+        let memory = Budget::new(8 << 20).unwrap();
+        laid(html).with_box_scrolling(&memory, &[], None).unwrap()
+    }
+
+    fn move_box(page: &mut Laid, id: &str, x: f64, y: f64) {
+        let at = page.geometry_of(page.tree().target(id).unwrap()).unwrap();
+        assert!(page.scroll_box(at, x, y));
+    }
+
+    const LINKS: &str = "<body style=margin:0>\
+        <div id=port style='width:120px;height:30px;overflow:auto'>\
+        <div style='height:40px'><a href=/one>one</a></div>\
+        <div style='height:30px'><a href=/two>two</a></div></div>";
+
+    #[test]
+    fn dragging_past_a_clip_stays_near_its_visible_text() {
+        for overflow in ["hidden", "clip", "auto"] {
+            let page=page(&format!("<body style=margin:0><div style='height:60px'>heading</div>\
+                <div style='width:60px;height:22px;overflow:{overflow}'><div style='height:30px'>middle</div>unseen</div>\
+                <div style='height:120px'></div>footer"));
+            let memory = Budget::new(4 << 20).unwrap();
+            let middle = crate::search::find(&page, "middle", &memory).unwrap()[0].end;
+            for (x, y) in [(95, 68), (3, 83)] {
+                let (place, item) = view()
+                    .spot(&page, &mut measure(WANT), &pane(), x, y)
+                    .unwrap();
+                assert_eq!(place.node, middle.node, "{overflow} at {x},{y}");
+                assert!(item.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn the_rounded_top_row_of_a_thumb_also_masks_clicks() {
+        let page = page(&LINKS.replace("width:120px", "width:120px;position:relative;top:0.4px"));
+        let frame = view().frame(&pane());
+        let port = page
+            .geometry_of(page.tree().target("port").unwrap())
+            .unwrap();
+        assert!(page.thumbs(port, &frame)[1].unwrap().contains(119, 0));
+        assert!(page.thumb_at(&frame, 119, 0));
+    }
+
+    #[test]
+    fn clipped_content_yields_to_selection_below_the_port() {
+        let page = page(&format!(
+            "{}<div>shown</div>",
+            LINKS.replace("40px", "30px")
+        ));
+        let memory = Budget::new(4 << 20).unwrap();
+        let shown = crate::search::find(&page, "shown", &memory).unwrap()[0].start;
+        let hit = view()
+            .spot(&page, &mut measure(WANT), &pane(), 3, 38)
+            .unwrap();
+        assert_eq!(hit.0.node, shown.node);
+    }
+
+    #[test]
+    fn clipped_content_yields_to_an_inline_field_below_the_port() {
+        let page = page(&format!(
+            "{}<input id=field style='width:80px;height:20px'>",
+            LINKS.replace("40px", "30px")
+        ));
+        let hit = view().control_at(&page, &mut measure(WANT), &pane(), 5, 41);
+        assert_eq!(hit.map(|h| h.node), page.tree().target("field"));
+    }
+
+    #[test]
+    fn the_thumb_of_a_fixed_box_is_above_its_child_background() {
+        let page=page("<body style=margin:0><div style='position:fixed;top:0;left:0;width:22px;height:30px;overflow:auto'>\
+            <div style='background:red;height:80px'><a href=/one>one</a></div></div>");
+        let mut last_fill = None;
+        let frame = view().frame(&pane());
+        paint(
+            &page,
+            &mut measure(WANT),
+            &frame,
+            frame.pane,
+            &Marks::default(),
+            &mut Scratch::new_empty(),
+            &mut |d| {
+                if let Primitive::Fill { color, .. } = d.primitive {
+                    if d.clip.contains(19, 8) {
+                        last_fill = Some(color);
+                    }
+                }
+            },
+        );
+        assert_eq!(last_fill, Some(td_draw::palette::SELECTED));
+        assert_eq!(
+            view().link_at(&page, &mut measure(WANT), &pane(), 19, 8),
+            None
+        );
+    }
+
+    #[test]
+    fn horizontal_scrolling_reaches_text_behind_an_ellipsis() {
+        let mut page=page("<body style=margin:0><div id=port style='width:70px;height:30px;overflow:auto;white-space:nowrap;text-overflow:ellipsis'>abcdefghijklmnopqrstuvend</div>");
+        assert!(ink(&page).contains('…'));
+        move_box(&mut page, "port", 1000.0, 0.0);
+        let text = ink(&page);
+        assert!(text.ends_with("end") && !text.contains('…'), "{text}");
+    }
+
+    #[test]
+    fn a_long_scroller_paints_and_points_into_the_last_chunk() {
+        let html = format!(
+            "<body style=margin:0><div id=port style='width:100px;height:30px;overflow:auto'>\
+            {}<div style='height:30px'><a href=x>last</a></div></div>",
+            "<div style='height:30px'>first</div>".repeat(4096)
+        );
+        let mut page = page(&html);
+        move_box(&mut page, "port", 0.0, 4096.0 * 30.0);
+        assert_eq!(ink(&page), "last");
+        check_visits(&page);
+        assert_eq!(
+            view().link_at(&page, &mut measure(WANT), &pane(), 3, 8),
+            Some(0)
+        );
+    }
+
+    fn check_visits(page: &Laid) {
+        use crate::page::CHUNK;
+        for run in [page.layer_lines(0), page.layer_boxes(0)] {
+            let visits: usize = run
+                .meeting(0.0, 300.0)
+                .map(|(i, _)| run.entries(i).count())
+                .sum();
+            assert!(visits > 0 && visits <= 3 * CHUNK, "{visits}");
+        }
+    }
+
+    #[test]
+    fn a_paint_skips_distant_sibling_scrollers() {
+        let html = format!("<body style=margin:0>{}",
+            "<div style='width:80px;height:30px;overflow:auto'><div style='height:60px'>x</div></div>".repeat(2049));
+        let mut page = page(&html);
+        let mut ports = 0;
+        for i in 0..page.layout.boxes.len() {
+            if page.scroll_box(i as u32, 0.0, 30.0) {
+                ports += 1;
+            }
+        }
+        assert_eq!(ports, 2049);
+        assert_eq!(ink(&page), "");
+        check_visits(&page);
+    }
+
+    #[test]
+    fn many_nested_scroll_bars_do_not_make_the_whole_page_visible() {
+        let html = format!("<body style=margin:0><div id=outer style='width:120px;height:30px;overflow:auto'>{}</div>",
+            "<div style='width:80px;height:30px;overflow:auto'><div style='height:60px'>x</div></div>".repeat(1024));
+        let mut page = page(&html);
+        move_box(&mut page, "outer", 0.0, 15360.0);
+        assert_eq!(ink(&page), "x");
+        check_visits(&page);
+    }
+
+    #[test]
+    fn a_reused_node_slot_cannot_inherit_a_scroll_position() {
+        use crate::page::tests::laid_tree;
+        use crate::tree::Tree;
+        use td_html::document::{
+            mutable::{Fuel, MutableDocument},
+            parse_with_budget, Namespace,
+        };
+        use td_html::html5::ParseLimits;
+        let memory = Budget::new(128 << 20).unwrap();
+        let limits = ParseLimits::default();
+        let html = "<style>div{height:10px;overflow:auto}</style><body>old";
+        let doc = parse_with_budget(html, limits, &memory).unwrap();
+        let body = doc
+            .nodes()
+            .find(|(_, n)| n.element().is_some_and(|e| e.name == "body"))
+            .unwrap()
+            .0;
+        let old = doc.node(body).unwrap().first_child().unwrap();
+        let mut live = MutableDocument::new(doc, limits).unwrap();
+        let mut fuel = Fuel::new(1000000);
+        live.replace_children(body, None, &mut fuel).unwrap();
+        live.free(old).unwrap();
+        let new = live
+            .create_element("div", Namespace::Html, &mut fuel)
+            .unwrap();
+        live.append_child(body, new, &mut fuel).unwrap();
+        let text = live.create_text("label", &mut fuel).unwrap();
+        live.append_child(new, text, &mut fuel).unwrap();
+        assert_eq!(new.index(), old.index());
+        let tree = Tree::from_snapshot(live.snapshot(&memory).unwrap(), &memory).unwrap();
+        let base = laid_tree(
+            (memory, tree),
+            html.len(),
+            WANT,
+            &mut measure(WANT),
+            |_, _| None,
+            None,
+            None,
+        );
+        let budget = Budget::new(1 << 20).unwrap();
+        let saved = crate::page::BoxPosition {
+            node: old,
+            pseudo: None,
+            x: 0.0,
+            y: 10.0,
+        };
+        let mut view = base.with_box_scrolling(&budget, &[saved], None).unwrap();
+        assert!(view.box_positions(&budget).unwrap().is_empty());
+        assert!(view.scroll_box(view.geometry_of(new).unwrap(), 0.0, 10.0));
+    }
+
+    #[test]
+    fn moving_the_view_leaves_copy_and_the_shared_page_intact() {
+        let base = laid(LINKS);
+        let memory = Budget::new(4 << 20).unwrap();
+        let mut view = base.with_box_scrolling(&memory, &[], None).unwrap();
+        assert!(core::ptr::eq(&base.layout, &view.layout));
+        move_box(&mut view, "port", 0.0, 40.0);
+        assert_eq!(ink(&base), "onetwo");
+        let (start, end) = crate::text::page_bounds(&view);
+        let mut whole = String::new();
+        let _ = crate::text::copy(&view, start, end, &mut |s| {
+            whole.push_str(s);
+            core::ops::ControlFlow::Continue(())
+        });
+        assert!(whole.contains("one") && whole.contains("two"));
+    }
+
+    #[test]
+    fn restoring_a_position_uses_node_identity_and_clamps_after_relayout() {
+        let mut first = page(LINKS);
+        move_box(&mut first, "port", 0.0, 40.0);
+        let memory = Budget::new(8 << 20).unwrap();
+        let saved = first.box_positions(&memory).unwrap();
+        let mut after = laid(&LINKS.replace("40px", "32px"))
+            .with_box_scrolling(&memory, &saved, None)
+            .unwrap();
+        assert_eq!(after.box_positions(&memory).unwrap()[0].y, 32.0);
+        assert_eq!(ink(&after), "two");
+        let at = after
+            .geometry_of(after.tree().target("port").unwrap())
+            .unwrap();
+        assert!(!after.scroll_box(at, 0.0, 1.0));
+        assert!(after.scroll_box(at, 0.0, -100.0));
+        assert!(after.box_positions(&memory).unwrap().is_empty());
+        assert_eq!(ink(&after), "one");
+    }
+
+    #[test]
+    fn clipped_links_are_neither_painted_nor_clickable() {
+        let page = page(LINKS);
+        let mut m = measure(WANT);
+        assert_eq!(view().link_at(&page, &mut m, &pane(), 3, 48), None);
+        assert_eq!(view().link_at(&page, &mut m, &pane(), 3, 8), Some(0));
+        assert_eq!(ink(&page), "one");
+        let memory = Budget::new(4 << 20).unwrap();
+        assert_eq!(crate::search::find(&page, "two", &memory).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn moving_content_changes_the_painted_link_and_selected_place() {
+        let mut page = page(LINKS);
+        let mut m = measure(WANT);
+        move_box(&mut page, "port", 0.0, 80.0);
+        assert_eq!(ink(&page), "two");
+        assert_eq!(view().link_at(&page, &mut m, &pane(), 3, 8), Some(1));
+        let (where_, _) = view().spot(&page, &mut m, &pane(), 3, 8).unwrap();
+        let memory = Budget::new(4 << 20).unwrap();
+        assert_eq!(
+            where_.node,
+            crate::search::find(&page, "two", &memory).unwrap()[0]
+                .start
+                .node
+        );
+    }
+
+    #[test]
+    fn a_moved_field_hits_only_where_drawn() {
+        let mut page = page("<body style=margin:0><div id=port style='width:100px;height:30px;overflow:auto'>\
+            <div style='height:50px'></div><input id=field style='display:block;width:80px;height:20px;padding:0;border:0'></div>");
+        let mut m = measure(WANT);
+        assert!(view().control_at(&page, &mut m, &pane(), 5, 55).is_none());
+        move_box(&mut page, "port", 0.0, 40.0);
+        let point = view().control_at(&page, &mut m, &pane(), 5, 15).unwrap();
+        assert_eq!(point.node, page.tree().target("field").unwrap());
+        assert_eq!((point.x, point.y), (5.0, 5.0));
+        assert_eq!(page.control_box(point.node).unwrap().y, 10.0);
+    }
+
+    #[test]
+    fn nested_offsets_move_the_inner_clip_with_its_parent() {
+        let mut page = page("<body style=margin:0><div id=outer style='width:100px;height:30px;overflow:auto'>\
+            <div style='height:50px'></div><div id=inner style='width:80px;height:30px;overflow:auto'>\
+            <div style='width:150px;height:30px'><a style='display:block;margin-left:70px' href=/x>link</a></div></div></div>");
+        assert_eq!(ink(&page), "");
+        move_box(&mut page, "outer", 0.0, 50.0);
+        move_box(&mut page, "inner", 70.0, 0.0);
+        assert_eq!(ink(&page), "link");
+        assert_eq!(
+            view().link_at(&page, &mut measure(WANT), &pane(), 4, 8),
+            Some(0)
+        );
+    }
+    #[test]
+    fn the_thumb_moves_and_masks_the_link_it_covers() {
+        let mut page = page(&LINKS.replace("120px", "22px"));
+        let thumb = |page: &Laid| {
+            let mut thumb = None;
+            let frame = view().frame(&pane());
+            paint(
+                page,
+                &mut measure(WANT),
+                &frame,
+                frame.pane,
+                &Marks::default(),
+                &mut Scratch::new_empty(),
+                &mut |d| {
+                    if let Primitive::Fill { color, .. } = d.primitive {
+                        if color == td_draw::palette::SELECTED {
+                            thumb = Some(d.clip);
+                        }
+                    }
+                },
+            );
+            thumb.unwrap()
+        };
+        let top = thumb(&page);
+        assert_eq!(top.y, 0);
+        assert_eq!(
+            view().link_at(&page, &mut measure(WANT), &pane(), 19, 8),
+            None
+        );
+        move_box(&mut page, "port", 0.0, 1000.0);
+        let bottom = thumb(&page);
+        assert_eq!(bottom.y + i64::from(bottom.height), 30);
+        assert!(bottom.y > top.y);
+    }
+
+    #[test]
+    fn a_refusal_keeps_the_original_accessible() {
+        let page = laid(LINKS);
+        let tiny = Budget::new(Budget::metadata_bytes()).unwrap();
+        assert!(page.with_box_scrolling(&tiny, &[], None).is_err());
+        assert_eq!(tiny.used(), tiny.limit());
+        assert_eq!(ink(&page), "onetwo");
+        assert_eq!(
+            view().link_at(&page, &mut measure(WANT), &pane(), 3, 48),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn a_search_place_can_move_an_inner_box_without_laying_out_again() {
+        let mut page = page(LINKS);
+        let memory = Budget::new(4 << 20).unwrap();
+        let hit = crate::search::find(&page, "two", &memory).unwrap()[0];
+        let layout = &page.layout as *const _;
+        let mut m = measure(WANT);
+        page.reveal_in_boxes(&mut m, hit.start);
+        assert_eq!(layout, &page.layout as *const _);
+        assert_eq!(ink(&page), "two");
+        let border = page
+            .client_box(page.links()[1].0, (0.0, 0.0), || Ok::<_, ()>(()))
+            .unwrap()
+            .border;
+        assert!(border.y >= 0.0 && border.y + border.height <= 30.0);
+    }
+}

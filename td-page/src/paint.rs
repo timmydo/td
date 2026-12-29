@@ -1546,7 +1546,7 @@ fn ellipsis<'a>(
     {
         return None;
     }
-    let right = area.x + area.width;
+    let right = area.x + area.width + laid.horizontal_offset(at?);
     let mut edges = line
         .fragments
         .iter()
@@ -1561,7 +1561,7 @@ fn ellipsis<'a>(
         }
     }
     let marker = crate::page::px(measure.advance(style, '…'));
-    let x = area.x + area.width - marker;
+    let x = right - marker;
     let first = line.fragments.first()?;
     // Preserve the first whole source scalar, even if case expands it.
     if !p.work(first.range.len()) {
@@ -1775,9 +1775,10 @@ fn paint_text(
                 {
                     let at = (x.midpoint(end), line_top.midpoint(line_bottom));
                     if clip.contains(at.0, at.1) && p.damage.contains(at.0, at.1) {
+                        let (dx, dy) = laid.motion(laid.line_geometry(line));
                         reading.glyph(
                             laid,
-                            (e.x + e.width / 2., line.y + line.height / 2.),
+                            (e.x + e.width / 2. - dx, line.y + line.height / 2. - dy),
                             PageChar {
                                 at,
                                 scalar: shown(e.shown),
@@ -2594,7 +2595,9 @@ fn paint_control(
 /// checks window state and marks. Inspect the same ink spans as paint,
 /// with a smaller work bound since falling back only requests a frame.
 pub fn same_text_in_frame(old: &Laid, new: &Laid, frame: &Frame) -> bool {
-    if !core::ptr::eq(&old.layout, &new.layout)
+    if old.box_scrolling()
+        || new.box_scrolling()
+        || !core::ptr::eq(&old.layout, &new.layout)
         || core::ptr::eq(old.tree().document(), new.tree().document())
         || !new.can_refresh_text()
         || new.can_refresh_controls()
@@ -2792,8 +2795,16 @@ pub fn paint_described(
                 // A box's shadows reach past it at most as far as its
                 // chunk's.
                 let g = laid.geometry(at).filter(|_| !laid.faded(at));
+                let shifted = laid.moved_frame(laid.clip_parent(at), frame);
+                let dy = frame.y.saturating_sub(shifted.y) as f64 / scale;
+                let frame = &shifted;
                 let meets = g.is_some_and(|g| {
-                    span.reaches(g.border.y, g.border.y + g.border.height, top, bottom)
+                    span.reaches(
+                        g.border.y,
+                        g.border.y + g.border.height,
+                        top + dy,
+                        bottom + dy,
+                    )
                 });
                 if !p.pass(meets) {
                     break 'layers;
@@ -2822,14 +2833,17 @@ pub fn paint_described(
                 };
                 // A line's ink reaches past its box at most as far as its
                 // chunk's.
-                let meets = span.reaches(line.y, line.y + line.height, top, bottom);
+                let block = laid.line_geometry(line);
+                let shifted = laid.moved_frame(block, frame);
+                let dy = frame.y.saturating_sub(shifted.y) as f64 / scale;
+                let frame = &shifted;
+                let meets = span.reaches(line.y, line.y + line.height, top + dy, bottom + dy);
                 if !p.pass(meets) {
                     break 'layers;
                 }
                 if !meets {
                     continue;
                 }
-                let block = laid.line_geometry(line);
                 if block.is_some_and(|at| laid.faded(at)) {
                     continue;
                 }
@@ -2900,7 +2914,16 @@ pub fn paint_described(
                     continue;
                 };
                 let (box_top, box_bottom) = marker_box(marker);
-                let meets = span.reaches(box_top, box_bottom, top, bottom);
+                let item = laid.geometry_of(marker.item);
+                let owner = if marker.inside {
+                    item
+                } else {
+                    item.and_then(|at| laid.clip_parent(at))
+                };
+                let shifted = laid.moved_frame(owner, frame);
+                let dy = frame.y.saturating_sub(shifted.y) as f64 / scale;
+                let frame = &shifted;
+                let meets = span.reaches(box_top, box_bottom, top + dy, bottom + dy);
                 if !p.pass(meets) {
                     break 'layers;
                 }
@@ -2910,11 +2933,10 @@ pub fn paint_described(
                 let Some(style) = styled.style(marker.style) else {
                     continue;
                 };
-                let item = laid.geometry_of(marker.item);
                 if hidden(style) || item.is_some_and(|at| laid.faded(at)) {
                     continue;
                 }
-                let clip = item.map_or(Some(frame.pane), |at| frame.clip(laid.outer_clip(at)));
+                let clip = owner.map_or(Some(frame.pane), |at| frame.clip(laid.clip(at)));
                 let Some(clip) = clip else {
                     continue;
                 };
@@ -2942,8 +2964,20 @@ pub fn paint_described(
                 );
             }
         }
-        // What this layer drew lies under the next's fills.
+        // Overlay the thumbs on this layer's content.
         p.flush();
+        if let Some(thumbs) = laid.layer_thumbs(layer) {
+            for (chunk, _) in thumbs.meeting(top, bottom) {
+                for at in thumbs.entries(chunk).filter_map(|i| u32::try_from(i).ok()) {
+                    if !p.work(1) {
+                        break 'layers;
+                    }
+                    for thumb in laid.thumbs(at, frame).into_iter().flatten() {
+                        p.fill(thumb, SELECTED, frame.pane);
+                    }
+                }
+            }
+        }
     }
     let mut painted = p.finish();
     painted.description_cut = observing && reading.report.is_none();
@@ -3669,10 +3703,15 @@ mod tests {
         assert_eq!(natural, (1, 1));
         let inline = crate::inline::Inline::new(picture, natural, None);
         assert_eq!(inline.picture().bgra[3], 0);
-        let (out, rect) =
-            picture_draws_with("<img src=s.gif width=40 height=1>", inline, &term, |fit| {
+        let (out, rect) = picture_draws_with(
+            "<img src=s.gif width=40 height=1>",
+            inline,
+            &term,
+            |fit| {
                 assert!(fit.bgra.as_chunks::<4>().0.iter().all(|bgra| bgra[3] == 0));
-            });
+            },
+            |_| {},
+        );
         assert_eq!((rect.width, rect.height), (40, 1));
         assert!(!fills(&out).iter().any(|&(_, c)| c == BORDER));
     }
@@ -6026,6 +6065,33 @@ mod tests {
             .any(|&(clip, c)| c == 0xff0000 && clip.height > 200));
     }
 
+    #[test]
+    fn a_fitted_picture_moves_inside_its_clipped_link() {
+        let markup =
+            "<body style=margin:0><div id=port style='height:16px;width:100px;overflow:auto'>\
+            <div style='height:60px'></div><a href=x><img src=a width=20 height=20></a></div>";
+        let term = Budget::new(16 << 20).unwrap();
+        let (draws, image) = picture_draws_with(
+            markup,
+            square_picture(&term),
+            &term,
+            |_| {},
+            |page| {
+                let port = page
+                    .geometry_of(page.tree().target("port").unwrap())
+                    .unwrap();
+                assert!(page.scroll_box(port, 0.0, 60.0));
+            },
+        );
+        assert!(image.y < 16 && image.y >= 0);
+        let clip = draws
+            .iter()
+            .find(|d| matches!(d.primitive, Primitive::Image { .. }))
+            .unwrap()
+            .clip;
+        assert_eq!(clip.y + i64::from(clip.height), 16);
+    }
+
     /// A picture in a box with rounded corners is cut to them: what lies
     /// outside the box covers its corners, the pixels the curve crosses
     /// mixing the two, and its inside is left to the picture, block-level
@@ -6033,10 +6099,14 @@ mod tests {
     /// `markup`'s draws, its one `img` given a 20 px square opaque green
     /// picture, from the picture's draw on, and the picture's box.
     fn picture_draws(markup: &str) -> (Vec<Draw>, Rect) {
+        let term = Budget::new(16 << 20).unwrap();
+        picture_draws_with(markup, square_picture(&term), &term, |_| {}, |_| {})
+    }
+
+    fn square_picture(term: &Budget) -> crate::inline::Inline {
         use crate::inline::Inline;
         use crate::memory::Resident;
         use td_pixels::Fitted;
-        let term = Budget::new(16 << 20).unwrap();
         let bgra = [0u8, 255, 0, 255].repeat(400);
         let charge = term.charge(bgra.len()).unwrap();
         let capacity = bgra.capacity();
@@ -6046,8 +6116,7 @@ mod tests {
             bgra,
         };
         let picture = Resident::new(fitted, charge, capacity).unwrap();
-        let inline = Inline::new(picture, (20, 20), None);
-        picture_draws_with(markup, inline, &term, |_| {})
+        Inline::new(picture, (20, 20), None)
     }
 
     fn picture_draws_with(
@@ -6055,6 +6124,7 @@ mod tests {
         inline: crate::inline::Inline,
         term: &Budget,
         inspect: impl FnOnce(&td_pixels::Fitted),
+        move_page: impl FnOnce(&mut Laid),
     ) -> (Vec<Draw>, Rect) {
         use crate::inline::{Set, Shown};
         use crate::page::Want;
@@ -6077,10 +6147,16 @@ mod tests {
             ..again_of(&made, Rung::Own, None, false, want, &root)
         })
         .unwrap();
-        let laid = page.laid.as_ref().unwrap();
+        let mut laid = page
+            .laid
+            .as_ref()
+            .unwrap()
+            .with_box_scrolling(&root, &[], None)
+            .unwrap();
+        move_page(&mut laid);
         let mut out = Vec::new();
         paint(
-            laid,
+            &laid,
             &mut measure(want),
             &frame(),
             frame().pane,

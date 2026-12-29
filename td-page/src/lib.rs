@@ -20,6 +20,8 @@ pub mod memory;
 pub mod page;
 pub mod paint;
 pub mod pipeline;
+#[cfg(test)]
+mod scroll_tests;
 pub mod search;
 pub mod selection;
 pub mod sheets;

@@ -909,6 +909,7 @@ const UI_STORAGE_SOURCES: &[&str] = &[
     "td-picture/src/inline.rs",
     "td-page/src/memory.rs",
     "td-page/src/page.rs",
+    "td-page/src/page/scroll.rs",
     "td-page/src/paint.rs",
     "td-page/src/paint/gradient.rs",
     "td-page/src/paint/rounded.rs",

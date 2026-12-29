@@ -1774,6 +1774,8 @@ pub fn pinned(laid: &Laid, line: &Line) -> bool {
 
 /// The point on the page a line meets: a fixed box's line's unscrolled.
 pub fn line_point(laid: &Laid, line: &Line, (x, y): (f64, f64), scroll: (f64, f64)) -> (f64, f64) {
+    let (dx, dy) = laid.motion(laid.line_geometry(line));
+    let (x, y) = (x + dx, y + dy);
     if pinned(laid, line) {
         (x - scroll.0, y - scroll.1)
     } else {
@@ -1817,7 +1819,8 @@ fn line_near(
         depth
     };
     // A run may hold a fixed box's lines, met unscrolled: the nearer.
-    let near = |span: &Span| {
+    let near = |chunk, span: &Span| {
+        let span = laid.visible_line_span(chunk, *span);
         let from = |y: f64| {
             if y < span.top {
                 span.top - y
@@ -1836,14 +1839,28 @@ fn line_near(
                 continue;
             }
             let (x, y) = line_point(laid, line, (x, y), scroll);
-            let dy = if y < line.y {
-                line.y - y
-            } else if y >= line.y + line.height {
-                y - (line.y + line.height) + f64::MIN_POSITIVE
+            // Dragging can cross a clip edge. Compare distances to
+            // the visible part of each line even beyond that edge.
+            let clip = laid.line_clip(line);
+            let top = line.y.max(f64::from(clip.top));
+            let bottom = (line.y + line.height).min(f64::from(clip.bottom));
+            let (left, right) = horizontal(line);
+            let left = left.max(f64::from(clip.left));
+            let right = right.min(f64::from(clip.right));
+            if top >= bottom
+                || left > right
+                || left >= f64::from(clip.right)
+                || right <= f64::from(clip.left)
+            {
+                continue;
+            }
+            let dy = if y < top {
+                top - y
+            } else if y >= bottom {
+                y - bottom + f64::MIN_POSITIVE
             } else {
                 0.0
             };
-            let (left, right) = horizontal(line);
             let dx = if x < left {
                 left - x
             } else if x > right {
@@ -1866,13 +1883,13 @@ fn line_near(
     let (first, _) = spans
         .iter()
         .enumerate()
-        .map(|(chunk, span)| (chunk, near(span)))
+        .map(|(chunk, span)| (chunk, near(chunk, span)))
         .filter(|(_, d)| d.is_finite())
         .min_by(|a, b| a.1.total_cmp(&b.1))?;
     let mut best = None;
     scan(first, &mut best);
     for (chunk, span) in spans.iter().enumerate() {
-        if chunk != first && best.is_none_or(|(by, _, _)| near(span) <= by) {
+        if chunk != first && best.is_none_or(|(by, _, _)| near(chunk, span) <= by) {
             scan(chunk, &mut best);
         }
     }
@@ -1962,7 +1979,9 @@ pub fn place_at_scrolled(
     scroll: (f64, f64),
 ) -> Option<(Place, Option<Item>)> {
     let at = line_at_scrolled(laid, x, y, scroll)?;
-    place_on(laid, measure, x, y, scroll, at)
+    let (place, item) = place_on(laid, measure, x, y, scroll, at)?;
+    let visible = visible_at(laid, laid.lines().get(at)?, x, y, scroll);
+    Some((place, item.filter(|_| visible)))
 }
 
 /// Hit testing skips clipped lines before breaking ties. A drag still

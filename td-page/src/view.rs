@@ -3,7 +3,7 @@
 //! device pixels, the focused link, find's matches and the selection,
 //! and the top's place kept through a relayout.
 
-use crate::page::{meeting, Laid, CHUNK};
+use crate::page::{Laid, CHUNK};
 use crate::search::Hit;
 use crate::text::{self, Item, Piece, Place};
 use td_alloc::BudgetVec;
@@ -145,8 +145,9 @@ impl View {
         else {
             return;
         };
-        self.scroll_to(pane, line.y, line.height);
-        if let Some(x) = x {
+        let (dx, dy) = laid.motion(laid.line_geometry(line));
+        self.scroll_to(pane, line.y - dy, line.height);
+        if let Some(x) = x.map(|x| x - dx) {
             let s = pane.density();
             let x = math::round(x * s) as i64;
             let margin = pane.line;
@@ -212,11 +213,18 @@ impl View {
         let (top, bottom) = pane.visible_y(self.y);
         let count = laid.lines().len();
         let scrolls = self.fixed_scrolls;
-        meeting(laid.line_spans(), top, bottom)
+        laid.line_spans()
+            .iter()
+            .enumerate()
+            .filter_map(move |(i, &s)| laid.visible_line_span(i, s).meets(top, bottom).then_some(i))
             .flat_map(move |chunk| (chunk * CHUNK)..((chunk + 1) * CHUNK).min(count))
             .filter(move |&at| {
                 laid.lines().get(at).is_some_and(|l| {
-                    l.y < bottom && l.y + l.height > top && !stays(scrolls, laid, l)
+                    let y = laid.line_y(l);
+                    y < bottom && y + l.height > top && !stays(scrolls, laid, l) && {
+                        let clip = laid.line_clip(l);
+                        l.y < f64::from(clip.bottom) && l.y + l.height > f64::from(clip.top)
+                    }
                 })
             })
     }
@@ -233,15 +241,15 @@ impl View {
                     .is_some_and(|l| text::bounds(laid, l).is_some())
             })
             .min_by(|&a, &b| {
-                let ya = lines.get(a).map_or(0.0, |l| l.y);
-                let yb = lines.get(b).map_or(0.0, |l| l.y);
+                let ya = lines.get(a).map_or(0.0, |l| laid.line_y(l));
+                let yb = lines.get(b).map_or(0.0, |l| laid.line_y(l));
                 ya.total_cmp(&yb).then(a.cmp(&b))
             })?;
         let line = lines.get(at)?;
         let (place, _) = text::bounds(laid, line)?;
         Some(Anchor {
             place,
-            dy: top - line.y,
+            dy: top - laid.line_y(line),
         })
     }
 
@@ -249,7 +257,7 @@ impl View {
     pub fn restore(&mut self, laid: &Laid, pane: &Pane, anchor: Anchor) {
         let at = text::line_of(laid, anchor.place);
         if let Some(line) = laid.lines().get(at) {
-            self.y = math::round((line.y + anchor.dy) * pane.density()) as i64;
+            self.y = math::round((laid.line_y(line) + anchor.dy) * pane.density()) as i64;
         }
         self.clamp(laid, pane);
     }
@@ -261,9 +269,10 @@ impl View {
         let whole = self
             .lines_shown(laid, pane)
             .filter(|&at| {
-                laid.lines()
-                    .get(at)
-                    .is_some_and(|l| l.y >= top - 0.5 && l.y + l.height <= bottom + 0.5)
+                laid.lines().get(at).is_some_and(|l| {
+                    let y = laid.line_y(l);
+                    y >= top - 0.5 && y + l.height <= bottom + 0.5
+                })
             })
             .max();
         let shown = whole.map_or(0, |at| at + 1);
@@ -286,6 +295,9 @@ impl View {
         x: i64,
         y: i64,
     ) -> Option<(Place, Option<Item>)> {
+        if laid.thumb_at(&self.frame(pane), x, y) {
+            return None;
+        }
         let (x, y) = self.point(pane, x, y);
         text::place_at_scrolled(laid, measure, x, y, self.frame(pane).scroll())
     }
@@ -300,6 +312,9 @@ impl View {
         x: i64,
         y: i64,
     ) -> Option<NodeId> {
+        if laid.thumb_at(&self.frame(pane), x, y) {
+            return None;
+        }
         if !pane.rect.contains(x, y) {
             return None;
         }
@@ -326,6 +341,9 @@ impl View {
         x: i64,
         y: i64,
     ) -> Option<usize> {
+        if laid.thumb_at(&self.frame(pane), x, y) {
+            return None;
+        }
         let hit = self.pointed(laid, measure, pane, x, y);
         if let Some(action) = hit.as_ref().and_then(|hit| hit.action) {
             return self.index_of(laid, action);
@@ -466,6 +484,9 @@ impl View {
         x: i64,
         y: i64,
     ) -> Option<ControlPoint> {
+        if laid.thumb_at(&self.frame(pane), x, y) {
+            return None;
+        }
         if !self.controls || !pane.rect.contains(x, y) {
             return None;
         }
@@ -487,8 +508,7 @@ impl View {
                 y: gy - g.border.y,
             });
         }
-        let (_, item) = self.spot(laid, measure, pane, x, y)?;
-        let item = item?;
+        let item = text::item_at(laid, measure, px, py, scroll)?;
         let line = laid.lines().get(text::line_of(laid, item.start))?;
         let Piece::Replaced(i) = item.piece else {
             return None;

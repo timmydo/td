@@ -6070,8 +6070,9 @@ Every draw is clipped to the pane
 and the damage; a box whose `overflow` is `hidden` or `clip` clips its
 descendants to its padding box, but an absolutely positioned one, which
 its containing block's clip holds, and what lies in it (CSS 2.2
-§11.1.1; a fixed one none), and `auto` and `scroll` draw as
-`visible`: there is no scroll container inside a page. A paint visits
+§11.1.1; a fixed one none). The window draws `auto` and `scroll` as
+`visible` until it can route input to td-page's inner scroll bars
+(td-page/DESIGN.md, `Laid::with_box_scrolling`). A paint visits
 only the boxes, lines and markers meeting the damage, through an index
 by height made with each layout and charged with it: each run of 64
 entries keeps the span its ink covers, and of a run meeting the damage

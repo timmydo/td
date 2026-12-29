@@ -2,9 +2,12 @@
 //! threads", "Painting" and "Places"): td-layout's styled document over a
 //! tree, with td-web's per-box tables, and a layout with what td-web
 //! indexes over it. Each is immutable once made and shared between the
-//! window thread and the render thread; a layout is replaced whole.
+//! window thread and the render thread. A view can carry private
+//! positions for inner scroll bars over the shared layout.
 
+mod scroll;
 use core::sync::atomic::{AtomicBool, Ordering};
+pub use scroll::BoxPosition;
 use td_math::f64 as math;
 
 use crate::backdrop;
@@ -617,6 +620,11 @@ pub struct Laid {
     /// Its paint layers by stacking, on a page with a positioned or
     /// translucent box (`stack`).
     stacked: Option<BudgetShared<Stacked>>,
+    pictures: BudgetShared<Pictures>,
+    scroll: Option<scroll::Scrolls>,
+}
+
+struct Pictures {
     /// Each inline picture laid, fitted to its box, by node index.
     fits: BudgetVec<Fit>,
     /// The pictures whose copy was refused, for room or for `FIT_WORK`,
@@ -764,6 +772,7 @@ pub struct Run<'l> {
     pub order: Option<&'l [u32]>,
     pub spans: &'l [Span],
     pub range: core::ops::Range<usize>,
+    motion: Option<(&'l scroll::Scrolls, &'l [scroll::Band])>,
 }
 
 impl Run<'_> {
@@ -774,6 +783,9 @@ impl Run<'_> {
         let last = to.div_ceil(CHUNK);
         (first..last).filter_map(move |chunk| {
             let span = *self.spans.get(chunk)?;
+            let span = self
+                .motion
+                .map_or(span, |(s, bands)| s.span(bands, chunk, span));
             span.meets(top, bottom).then_some((chunk, span))
         })
     }
@@ -1532,10 +1544,16 @@ impl Laid {
                 .as_ref()
                 .map(BudgetShared::try_clone)
                 .transpose()?,
-            fits,
-            short: BudgetVec::new(page)?,
-            tiles: BudgetVec::new(page)?,
-            made: BudgetVec::new(page)?,
+            pictures: BudgetShared::new(
+                page,
+                Pictures {
+                    fits,
+                    short: BudgetVec::new(page)?,
+                    tiles: BudgetVec::new(page)?,
+                    made: BudgetVec::new(page)?,
+                },
+            )?,
+            scroll: None,
         })
     }
 
@@ -1699,7 +1717,7 @@ impl Laid {
         let canvas = backdrop::canvas_source(&layout, &styled);
         let (tiles, made) = match pictures {
             Some(pictures) => {
-                let reused = reuse.map_or(&[][..], |old| old.made.as_slice());
+                let reused = reuse.map_or(&[][..], |old| old.pictures.made.as_slice());
                 backdrop::lay(
                     &layout, &styled, pictures, canvas, reused, scale, &mut work, cancel, memory,
                 )?
@@ -1872,10 +1890,16 @@ impl Laid {
             geometry: BudgetShared::new(memory, geometry)?,
             nesting: None,
             stacked: None,
-            fits,
-            short,
-            tiles,
-            made,
+            pictures: BudgetShared::new(
+                memory,
+                Pictures {
+                    fits,
+                    short,
+                    tiles,
+                    made,
+                },
+            )?,
+            scroll: None,
         };
         if laid.styled.styled().has_nested_lines() {
             laid.nesting = Some(BudgetShared::new(
@@ -1916,15 +1940,16 @@ impl Laid {
     fn fit_of(&self, node: NodeId) -> Option<&Fit> {
         self.tree().document().node(node)?;
         let at = self
+            .pictures
             .fits
             .binary_search_by_key(&node.index(), |fit| fit.node)
             .ok()?;
-        self.fits.get(at)
+        self.pictures.fits.get(at)
     }
 
     /// How many pictures' copies were refused.
     pub fn short(&self) -> usize {
-        self.short.len()
+        self.pictures.short.len()
     }
 
     /// Whether `node`'s picture was settled but its copy refused: its
@@ -1936,10 +1961,11 @@ impl Laid {
     fn short_of(&self, node: NodeId) -> Option<&Short> {
         self.tree().document().node(node)?;
         let at = self
+            .pictures
             .short
             .binary_search_by_key(&node.index(), |&(node, ..)| node)
             .ok()?;
-        self.short.get(at)
+        self.pictures.short.get(at)
     }
 
     /// Repaint target in device pixels, also for a missing copy. A box
@@ -1968,23 +1994,28 @@ impl Laid {
 
     /// How many pictures it draws from copies of their own.
     pub fn copies(&self) -> usize {
-        self.fits
+        self.pictures
+            .fits
             .iter()
             .filter(|fit| matches!(fit.copy, Drawn::Copy(..)))
             .count()
     }
 
     pub(crate) fn object_size(&self, id: u64) -> Option<(f64, f64)> {
-        self.fits.get(usize::try_from(id).ok()?).map(|f| f.object)
+        self.pictures
+            .fits
+            .get(usize::try_from(id).ok()?)
+            .map(|f| f.object)
     }
     /// The id a paint names `node`'s picture by, if it was laid with one.
     pub fn fitted(&self, node: NodeId) -> Option<u64> {
         self.tree().document().node(node)?;
         let at = self
+            .pictures
             .fits
             .binary_search_by_key(&node.index(), |fit| fit.node)
             .ok()?;
-        let blank = matches!(self.fits.get(at)?.copy, Drawn::Blank(_));
+        let blank = matches!(self.pictures.fits.get(at)?.copy, Drawn::Blank(_));
         (!blank).then_some(at as u64)
     }
 
@@ -2009,7 +2040,7 @@ impl Laid {
         if let Some(tile) = at.and_then(|at| self.tile_by(at)) {
             return tile.drawn.opaque();
         }
-        let fit = at.and_then(|at| self.fits.get(at));
+        let fit = at.and_then(|at| self.pictures.fits.get(at));
         match fit.map(|fit| &fit.copy) {
             Some(Drawn::Scaled(inline, _)) => inline.opaque(),
             Some(Drawn::Copy(copy, _)) => copy.opaque(),
@@ -2021,7 +2052,8 @@ impl Laid {
     /// its box's size in device pixels. For tests and measurements;
     /// `fit_box` finds one.
     pub fn fits(&self) -> impl Iterator<Item = (usize, usize, usize)> + '_ {
-        self.fits
+        self.pictures
+            .fits
             .iter()
             .map(|fit| (fit.node, fit.width, fit.height))
     }
@@ -2035,7 +2067,7 @@ impl Laid {
     /// The copy fitted to its box for the picture of the node of index
     /// `node`, when it is drawn from one. For tests and measurements.
     pub fn fit_copy(&self, node: usize) -> Option<&BudgetShared<FitCopy>> {
-        match &self.fits.iter().find(|fit| fit.node == node)?.copy {
+        match &self.pictures.fits.iter().find(|fit| fit.node == node)?.copy {
             Drawn::Copy(copy, _) => Some(copy),
             Drawn::Scaled(..) | Drawn::Blank(_) => None,
         }
@@ -2045,7 +2077,7 @@ impl Laid {
     /// `node` is drawn at, when it is drawn with no copy. For tests and
     /// measurements.
     pub fn factor(&self, node: usize) -> Option<usize> {
-        match &self.fits.iter().find(|fit| fit.node == node)?.copy {
+        match &self.pictures.fits.iter().find(|fit| fit.node == node)?.copy {
             Drawn::Scaled(_, factor) => Some(*factor),
             Drawn::Copy(..) | Drawn::Blank(_) => None,
         }
@@ -2055,7 +2087,7 @@ impl Laid {
     /// size it is drawn at.
     pub fn fitted_by(&self, id: u64) -> Option<(&Fitted, usize)> {
         let at = usize::try_from(id).ok()?;
-        let Some(fit) = self.fits.get(at) else {
+        let Some(fit) = self.pictures.fits.get(at) else {
             return self.tile_by(at).map(|tile| tile.drawn.fitted());
         };
         match &fit.copy {
@@ -2068,21 +2100,23 @@ impl Laid {
     /// The background tile a paint names by an id past the inline
     /// pictures' (`tile_id`).
     fn tile_by(&self, id: usize) -> Option<&backdrop::Tile> {
-        self.tiles.get(id.checked_sub(self.fits.len())?)
+        self.pictures
+            .tiles
+            .get(id.checked_sub(self.pictures.fits.len())?)
     }
 
     /// The id a paint names background tile `at` by: after the inline
     /// pictures'.
     pub(crate) fn tile_id(&self, at: usize) -> u64 {
-        u64::try_from(self.fits.len().saturating_add(at)).unwrap_or(u64::MAX)
+        u64::try_from(self.pictures.fits.len().saturating_add(at)).unwrap_or(u64::MAX)
     }
 
     /// The background tiles laid for geometry `at`, by layer, with their
     /// indexes among all the tiles.
     pub(crate) fn tiles_of(&self, at: u32) -> (usize, &[backdrop::Tile]) {
-        let from = self.tiles.partition_point(|tile| tile.at < at);
-        let to = self.tiles.partition_point(|tile| tile.at <= at);
-        (from, self.tiles.get(from..to).unwrap_or(&[]))
+        let from = self.pictures.tiles.partition_point(|tile| tile.at < at);
+        let to = self.pictures.tiles.partition_point(|tile| tile.at <= at);
+        (from, self.pictures.tiles.get(from..to).unwrap_or(&[]))
     }
 
     /// Each background picture URL its boxes name, as their styles write
@@ -2142,13 +2176,13 @@ impl Laid {
     /// How many background tiles it lays.
     #[cfg(test)]
     pub(crate) fn tile_count(&self) -> usize {
-        self.tiles.len()
+        self.pictures.tiles.len()
     }
 
     /// How many copies its background tiles are drawn from.
     #[cfg(test)]
     pub(crate) fn tile_copies(&self) -> usize {
-        self.made.len()
+        self.pictures.made.len()
     }
 
     /// The page's own fonts it was measured with, which a paint draws
@@ -2251,6 +2285,7 @@ impl Laid {
         Run {
             order: Some(&self.painted),
             spans: &self.box_spans,
+            motion: self.scroll.as_ref().map(|m| (m, m.boxes.as_slice())),
             range,
         }
     }
@@ -2261,11 +2296,13 @@ impl Laid {
             Some(s) => Run {
                 order: Some(&s.lines),
                 spans: &s.line_spans,
+                motion: self.scroll.as_ref().map(|m| (m, m.layered.as_slice())),
                 range: start(&s.line_starts, layer)..start(&s.line_starts, layer + 1),
             },
             None => Run {
                 order: None,
                 spans: &self.line_spans,
+                motion: self.scroll.as_ref().map(|m| (m, m.lines.as_slice())),
                 range: 0..self.layout.lines.len(),
             },
         }
@@ -2277,11 +2314,13 @@ impl Laid {
             Some(s) => Run {
                 order: Some(&s.markers),
                 spans: &s.marker_spans,
+                motion: self.scroll.as_ref().map(|m| (m, m.markers.as_slice())),
                 range: start(&s.marker_starts, layer)..start(&s.marker_starts, layer + 1),
             },
             None => Run {
                 order: None,
                 spans: &self.marker_spans,
+                motion: self.scroll.as_ref().map(|m| (m, m.markers.as_slice())),
                 range: 0..self.layout.markers.len(),
             },
         }
@@ -2313,6 +2352,8 @@ impl Laid {
     /// A point on the page, `scroll` (CSS px) scrolled, where geometry
     /// `at` would meet it: a fixed box's unscrolled.
     pub fn point_for(&self, at: u32, (x, y): (f64, f64), scroll: (f64, f64)) -> (f64, f64) {
+        let pos = self.motion(self.clip_parent(at));
+        let (x, y) = (x + pos.0, y + pos.1);
         if self.pinned(at) {
             (x - scroll.0, y - scroll.1)
         } else {
@@ -2343,9 +2384,13 @@ impl Laid {
     /// included, as a box's is.
     fn chunk_meets(&self, chunk: usize, y: f64, scroll: (f64, f64)) -> bool {
         let holds = |span: &Span, y: f64| span.top <= y && y < span.bottom;
-        self.box_spans
-            .get(chunk)
-            .is_some_and(|span| holds(span, y) || (scroll.1 != 0.0 && holds(span, y - scroll.1)))
+        self.box_spans.get(chunk).is_some_and(|&raw| {
+            let span = self
+                .scroll
+                .as_ref()
+                .map_or(raw, |s| s.span(&s.boxes, chunk, raw));
+            holds(&span, y) || (scroll.1 != 0.0 && holds(&span, y - scroll.1))
+        })
     }
 
     /// The topmost pseudo-element box under a point in CSS px of the page
@@ -2569,6 +2614,9 @@ impl Laid {
 
     /// The clip a geometry's content is drawn in.
     pub fn clip(&self, at: u32) -> Clip {
+        if let Some(scroll) = &self.scroll {
+            return scroll.project(at).clip;
+        }
         self.clips.get(at as usize).copied().unwrap_or(Clip::NONE)
     }
 
@@ -2580,7 +2628,7 @@ impl Laid {
             .map_or(Clip::NONE, |parent| self.clip(parent))
     }
 
-    fn clip_parent(&self, at: u32) -> Option<u32> {
+    pub(crate) fn clip_parent(&self, at: u32) -> Option<u32> {
         let found = self.outer_clips.binary_search_by_key(&at, |&(g, _)| g);
         match found.ok().and_then(|i| self.outer_clips.get(i)) {
             Some(&(_, parent)) => (parent != NONE).then_some(parent),
@@ -2609,12 +2657,18 @@ impl Laid {
             let Some(g) = self.geometry(parent) else {
                 break;
             };
-            if self.styled.style(g.style).is_some_and(overflow_clips) {
+            if self.styled.style(g.style).is_some_and(overflow_clips)
+                || self
+                    .scroll
+                    .as_ref()
+                    .is_some_and(|s| s.own(parent).is_some())
+            {
+                let (dx, dy) = self.motion(self.clip_parent(parent));
                 let w = g.border_widths;
-                l = l.max(g.border.x + w.left);
-                t = t.max(g.border.y + w.top);
-                r = r.min(g.border.x + g.border.width - w.right);
-                b = b.min(g.border.y + g.border.height - w.bottom);
+                l = l.max(g.border.x + w.left - dx);
+                t = t.max(g.border.y + w.top - dy);
+                r = r.min(g.border.x + g.border.width - w.right - dx);
+                b = b.min(g.border.y + g.border.height - w.bottom - dy);
             }
             at = parent;
         }
@@ -2637,11 +2691,15 @@ impl Laid {
     /// The geometry a box laid: a pseudo-element's box's its own, never
     /// its element's, which a node's geometry is.
     pub fn box_geometry(&self, b: &BoxNode) -> Option<u32> {
-        let Some(pseudo) = b.pseudo else {
-            return self.geometry_of(b.node);
+        self.node_box(b.node, b.pseudo)
+    }
+
+    fn node_box(&self, node: NodeId, pseudo: Option<PseudoElement>) -> Option<u32> {
+        let Some(pseudo) = pseudo else {
+            return self.geometry_of(node);
         };
-        self.tree().document().node(b.node)?;
-        let key = pseudo_key(b.node, pseudo);
+        self.tree().document().node(node)?;
+        let key = pseudo_key(node, pseudo);
         // The first of the key's, should a pseudo-element lay two.
         let at = self
             .pseudo_geometry
@@ -2693,6 +2751,9 @@ impl Laid {
         if let Some(at) = self.geometry_of(node) {
             if let Some(g) = self.geometry(at) {
                 let mut border = g.border;
+                let (dx, dy) = self.motion(self.clip_parent(at));
+                border.x -= dx;
+                border.y -= dy;
                 if !self.pinned(at) {
                     border.x -= scroll.0;
                     border.y -= scroll.1;
@@ -2761,6 +2822,9 @@ impl Laid {
                 continue;
             }
             let mut rect = g.border;
+            let (dx, dy) = self.motion(self.clip_parent(at));
+            rect.x -= dx;
+            rect.y -= dy;
             if !self.pinned(at) {
                 rect.x -= scroll.0;
                 rect.y -= scroll.1;
@@ -2783,6 +2847,8 @@ impl Laid {
             } else {
                 scroll
             };
+            let inner = self.motion(at);
+            let (dx, dy) = (dx + inner.0, dy + inner.1);
             for text in line.fragments.iter() {
                 visit()?;
                 if inside(text.node) {
@@ -2837,8 +2903,14 @@ impl Laid {
     /// The border box of block-level control or `button` element `node`,
     /// in the layout's pixels.
     pub fn control_box(&self, node: NodeId) -> Option<Rect> {
-        let g = self.geometry(self.geometry_of(node)?)?;
-        boxed_control(self.tree(), g).then_some(g.border)
+        let at = self.geometry_of(node)?;
+        let g = self.geometry(at)?;
+        let (dx, dy) = self.motion(self.clip_parent(at));
+        boxed_control(self.tree(), g).then_some(Rect {
+            x: g.border.x - dx,
+            y: g.border.y - dy,
+            ..g.border
+        })
     }
 
     /// A control's style and its box's width and height, in CSS px, laid
@@ -2912,6 +2984,7 @@ impl Laid {
         self.layout
             .output_bytes
             .saturating_add(spans)
+            .saturating_add(self.scroll.as_ref().map_or(0, scroll::Scrolls::bytes))
             .saturating_add(
                 (self.painted.capacity() + self.parents.capacity() + self.node_geometry.capacity())
                     * 4
@@ -2923,10 +2996,10 @@ impl Laid {
                     + self.nesting.as_deref().map_or(0, |(outer, joins)| {
                         outer.capacity() * 4 + joins.capacity() * 8
                     })
-                    + self.fits.capacity() * core::mem::size_of::<Fit>()
-                    + self.short.capacity() * core::mem::size_of::<Short>()
-                    + self.tiles.capacity() * core::mem::size_of::<backdrop::Tile>()
-                    + self.made.capacity() * core::mem::size_of::<backdrop::Made>()
+                    + self.pictures.fits.capacity() * core::mem::size_of::<Fit>()
+                    + self.pictures.short.capacity() * core::mem::size_of::<Short>()
+                    + self.pictures.tiles.capacity() * core::mem::size_of::<backdrop::Tile>()
+                    + self.pictures.made.capacity() * core::mem::size_of::<backdrop::Made>()
                     + self.stacked.as_deref().map_or(0, Stacked::bytes),
             )
     }
@@ -2951,7 +3024,7 @@ pub(crate) mod tests {
     impl Laid {
         /// The bytes `bytes` counts for its refused pictures.
         pub(crate) fn short_bytes(&self) -> usize {
-            self.short.capacity() * core::mem::size_of::<Short>()
+            self.pictures.short.capacity() * core::mem::size_of::<Short>()
         }
     }
 

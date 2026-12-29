@@ -299,6 +299,35 @@ thread. An `inline::Witnessed` rides on a page, each decoded picture and
 each fitted copy, and tells a witness, when one is given, what dropped
 on the thread that dropped it; none is given in production.
 
+For a view with input for inner scroll bars, `Laid::with_box_scrolling`
+builds a private view over the immutable layout, sharing its fitted
+pictures. Its storage for td-layout's scroll ranges, clip chains and
+paint indexes comes from the caller's budget. On refusal the caller
+still has the original layout, with `auto` and `scroll` content in
+full. A print or reader view can use that layout too. Copying and
+searching either view walk the same complete text.
+
+`Laid::scroll_box` moves a range in CSS pixels, rounded to whole device
+pixels. The content moves within its padding edge. Its own background,
+border and overlay scroll bars move only with its ancestors. Descendants
+follow the same chain of clipping boxes for painting, pointing, text
+selection, client rectangles and form controls. The view excludes
+points on the drawn thumbs. A run of 64 entries follows their nearest
+shared scrolling ancestor. A child with a different offset contributes
+the bounds of its scroll port to the run. The individual entries of
+each run in sight use their own offsets and clips. Cache the combined
+offset and clip at each port. Moving it updates just that subtree,
+parent before child, so paint never walks ancestors to find a clip.
+Each overlay thumb is indexed in its box's inner layer and drawn
+after that layer's content.
+
+`box_positions` remembers moved boxes only. Supply it on a replacement
+layout of the same document. Restore by node with its generation and
+pseudo-element, clamping to the new range. For a search hit or other
+text place, call `reveal_in_boxes` before moving the view to the place.
+It adjusts the innermost box first. Neither operation runs scripts or
+requires another layout.
+
 A caller with a live scripting-enabled HTML document can give
 `Tree::from_snapshot` an immutable copy charged to the page's tree
 child. The user-agent sheet hides `noscript` on these copies, even
