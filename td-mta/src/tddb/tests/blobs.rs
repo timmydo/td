@@ -218,19 +218,22 @@ fn the_fullest_account_is_known_before_it_refuses_anything() {
         upload(site.service(), &site.password, &[part; 1000]).unwrap();
     }
     let mut owner = Owner::open(site.service().store, soon(), true).unwrap();
-    let mut percent = |body_bytes, blob_count| {
+    let mut percent = |body_bytes, blob_count, most| {
         let quotas = Quotas {
             body_bytes,
             blob_count,
             ..site.quotas
         };
-        let full = owner.fullest_of(quotas).unwrap().unwrap();
+        let full = owner.fullest_of(quotas, most).unwrap().unwrap();
         assert_eq!(full.account, ALICE);
         full.percent
     };
-    assert_eq!(percent(10_000, 100), 70);
-    assert_eq!(percent(100_000, 10), 70);
-    assert_eq!(percent(7001, 100), 99);
-    assert_eq!(percent(3500, 0), 700);
-    assert_eq!(percent(u64::MAX, u64::MAX), 0);
+    let all = u64::MAX;
+    assert_eq!(percent(10_000, 100, all), 70);
+    assert_eq!(percent(100_000, 10, all), 70);
+    assert_eq!(percent(7001, 100, all), 99);
+    assert_eq!(percent(3500, 0, all), 700);
+    assert_eq!(percent(all, all, all), 0);
+    // A store may hold less than an account.
+    assert_eq!(percent(100_000, 100, 10_000), 70);
 }

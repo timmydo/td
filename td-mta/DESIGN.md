@@ -1308,7 +1308,7 @@ Initial default ceilings (validated together at startup):
 | Resource | Default limit |
 | --- | --- |
 | Simultaneous inbound SMTP sessions | 32, at most 6 per SMTP peer key |
-| Accepted inbound mail per peer key | Bursts of 100 messages and 256 MiB, then 120 messages/hour and about 1 GiB/day |
+| Accepted inbound mail per peer key | Bursts of 1,000 messages and 2 GiB, then 1,200 messages/hour and about 10 GiB/day |
 | Active HTTPS connections | 32 serving ordinary requests, with a separate cap of 2 TLS handshakes |
 | Event-source connections | 32, in their own slots beside the ordinary connections; at most 31 of all 64 connections per IPv4 address or IPv6 /64 |
 | Concurrent smart-host deliveries | 1 |

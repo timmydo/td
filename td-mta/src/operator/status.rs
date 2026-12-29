@@ -177,7 +177,8 @@ impl Context<'_> {
         report.attend(queue.held > 0, "route-repair");
 
         // One that is full takes no mail.
-        if let Some(full) = owner.fullest(&selected, &self.machine)? {
+        let space = backup::space(self.options)?;
+        if let Some(full) = owner.fullest(&selected, &self.machine, space.most)? {
             let mut address = String::new();
             edits::addresses(&selected.text, |own, account| {
                 if address.is_empty() && account == full.account {
@@ -196,7 +197,6 @@ impl Context<'_> {
         let clock = clock.time.unwrap_or_else(network_time::machine);
         report.attend(network_time::ahead(now, clock), "store-clock-ahead");
 
-        let space = backup::space(self.options)?;
         report.field("store_bytes", format_args!("{}", space.used));
         report.field("store_most_bytes", format_args!("{}", space.most));
         report.field("disk_free_bytes", format_args!("{}", space.free));

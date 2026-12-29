@@ -312,8 +312,8 @@ Once present, preserve that exact timestamp in every subsequent submission
 update, including cancellation and failure-notice updates. Retain completed
 submission records and their blobs for at least 30 days after completion by
 default, whatever their recipients' outcomes; the relay then retires them,
-with their attempts. A submission counts against its account's 1,000
-submission slots and 256 MiB of distinct transmitted blobs until it is
+with their attempts. A submission counts against its account's 10,000
+submission slots and 4 GiB of distinct transmitted blobs until it is
 completed and no failure notice is owed for it; while it is only retained
 it counts for neither. The first exhausted limit blocks new submissions
 until one of them is completed. Retired delivery attempts of any

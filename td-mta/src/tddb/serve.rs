@@ -100,6 +100,34 @@ impl Said {
     }
 }
 
+/// What the certificate's service said last, and whether it still has to say
+/// how the certificate stands.
+pub(super) struct Telling {
+    pub(super) said: Option<Said>,
+    pub(super) silent: bool,
+}
+impl Telling {
+    pub(super) fn new() -> Self {
+        Self {
+            said: None,
+            silent: true,
+        }
+    }
+
+    pub(super) fn hear(&mut self, step: &Result<Step, acme::Error>) {
+        self.silent |= Said::over(self.said, step);
+    }
+
+    /// What of `new` is news. An `error` leaves open how the certificate
+    /// stands.
+    pub(super) fn news(&mut self, new: Option<Said>, error: bool) -> Option<Said> {
+        let news = new.filter(|new| self.said != Some(*new));
+        self.silent = error || self.silent && news.is_none();
+        self.said = new;
+        news
+    }
+}
+
 pub struct Process<'a> {
     pub store: Store<'a>,
     pub machine: &'a Machine,
@@ -462,15 +490,13 @@ impl Process<'_> {
             let note = |kind| {
                 let _ = work.note(boot, kind);
             };
-            let (mut said, mut silent) = (None, true);
+            let mut telling = Telling::new();
             while !self.stop.stop_requested() && !answering.stopped() {
                 if !network_time::usable(self.time) {
                     let clock = Said::Waiting(Unready::Clock);
-                    if said != Some(clock) {
+                    if let Some(clock) = telling.news(Some(clock), true) {
                         (self.say)(clock);
                     }
-                    said = Some(clock);
-                    silent = true;
                     self.stop.pause(WAIT);
                     continue;
                 }
@@ -485,20 +511,20 @@ impl Process<'_> {
                 if step.is_err() && !network_time::usable(self.time) {
                     continue;
                 }
-                let over = Said::over(said, &step);
-                silent |= over;
+                telling.hear(&step);
+                let error = step.is_err();
                 let (new, pause) = match step {
                     Ok(Step::Terms) => (Some(Said::Terms), WAIT),
                     // Whoever starts it learns how it is, whatever is due,
                     // and so does who heard that it could not go on.
-                    Ok(Step::Wait) if silent => {
+                    Ok(Step::Wait) if telling.silent => {
                         let stands = work.certified().ok().map(|certified| match certified {
                             true => Said::Certified,
                             false => Said::Waiting(Unready::Certificate),
                         });
                         (stands, WAIT)
                     }
-                    Ok(Step::Wait) => (said, WAIT),
+                    Ok(Step::Wait) => (telling.said, WAIT),
                     Ok(Step::Rest) => (Some(Said::Ready), WAIT),
                     Ok(Step::Progress) => (None, Duration::ZERO),
                     Ok(Step::Certified(expires_utc_ms)) => {
@@ -511,18 +537,15 @@ impl Process<'_> {
                     }
                     Err(error) => {
                         let new = Said::CertificateFailed(error);
-                        if said != Some(new) {
+                        if telling.said != Some(new) {
                             note(Event::CertificateRenewalFailed { error });
                         }
                         (Some(new), WAIT)
                     }
                 };
-                if let Some(new) = new.filter(|new| said != Some(*new)) {
+                if let Some(new) = telling.news(new, error) {
                     (self.say)(new);
-                    silent = false;
                 }
-                silent |= over;
-                said = new;
                 self.stop.pause(pause);
             }
             drop(end);

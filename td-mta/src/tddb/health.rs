@@ -60,12 +60,14 @@ impl Owner<'_> {
         })
     }
 
-    /// The account that is fullest under the configuration `selected`. None
-    /// if there is no account, or no configuration that can be read.
+    /// The account that is fullest under the configuration `selected`, in a
+    /// store that holds at `most` so many bytes. None if there is no account,
+    /// or no configuration that can be read.
     pub fn fullest(
         &mut self,
         selected: &Selected,
         machine: &Machine,
+        most: u64,
     ) -> Result<Option<Full>, Error> {
         let budget = self.store.budget;
         let whole = complete(budget, &selected.text).map_err(|_| Error::Capacity)?;
@@ -73,18 +75,19 @@ impl Owner<'_> {
             return Ok(None);
         };
         let quotas = Quotas::of(loaded.candidate().resources().admission());
-        self.fullest_of(quotas)
+        self.fullest_of(quotas, most)
     }
 
-    pub(super) fn fullest_of(&mut self, quotas: Quotas) -> Result<Option<Full>, Error> {
+    pub(super) fn fullest_of(&mut self, quotas: Quotas, most: u64) -> Result<Option<Full>, Error> {
         let known = self.accounts()?;
+        let most_bytes = quotas.body_bytes.min(most);
         self.read(|db| {
             let mut fullest = None;
             for account in known {
                 let args = [Arg::Value(Value::Bytes(account.as_bytes()))];
                 let used = singleton(db, "account_usage", &args, |row| {
                     Ok([
-                        (uint(row, 0)?, quotas.body_bytes),
+                        (uint(row, 0)?, most_bytes),
                         (uint(row, 1)?, quotas.blob_count),
                     ])
                 })?;

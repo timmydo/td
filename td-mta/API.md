@@ -1692,7 +1692,7 @@ bytes; unfolding/decoding visit six more and charge six output bytes.
 
 Long ASCII atoms cost about 5.06 records per source byte, including the
 two syntax passes and byte/scalar handoff, plus field/token overhead. A
-256 KiB atom uses roughly two thirds of the default four-million-record
+256 KiB atom uses roughly one third of the default four-million-record
 foreground allowance; a permitted 1 MiB header does not necessarily fit
 that allowance. Field admission never promises successful projection under
 a job's remaining work. The owner must account for all selected fields and

@@ -52,6 +52,36 @@ fn accepted_terms_are_no_longer_waited_for() {
 }
 
 #[test]
+fn how_the_certificate_stands_is_looked_up_once() {
+    use crate::{
+        acme::Error,
+        tddb::{certificate::Step, serve::Telling},
+    };
+    let certified = Some(Said::Certified);
+    let failed = Some(Said::CertificateFailed(Error::Protocol));
+    let mut telling = Telling::new();
+    for (step, new, said, looks) in [
+        (Ok(Step::Terms), Some(Said::Terms), true, false),
+        // The terms are accepted, and nothing is due.
+        (Ok(Step::Wait), certified, true, false),
+        (Ok(Step::Wait), certified, false, false),
+        // An error is told, and what holds after it too.
+        (Err(Error::Protocol), failed, true, true),
+        (Ok(Step::Wait), certified, true, false),
+        // A refusal stays what was said last.
+        (Ok(Step::Failed(Error::Protocol)), failed, true, false),
+        (Ok(Step::Progress), None, false, true),
+        // The store did not answer.
+        (Ok(Step::Wait), None, false, true),
+        (Ok(Step::Wait), certified, true, false),
+    ] {
+        telling.hear(&step);
+        let news = telling.news(new, step.is_err());
+        assert_eq!((news.is_some(), telling.silent), (said, looks), "{new:?}");
+    }
+}
+
+#[test]
 fn every_process_goes_on_with_a_store_that_was_restored() {
     let _alone = alone();
     let budget = budget();
