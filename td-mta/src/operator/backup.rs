@@ -226,13 +226,15 @@ impl Context<'_> {
     fn give_out(&self, out: &mut dyn Write) -> Result<(), Refusal> {
         let options = self.options;
         // Without the data disk the copy would go to the system's.
+        space(options)?;
+        // What a killed backup left may be what takes the room.
+        let stage = Stage::new(options)?;
         if !space(options)?.fits_backup() {
             return Err(full(
                 "the copy is first written to the data disk, which needs disk_free_bytes of \
                  store_bytes and 1 GiB more: status shows both",
             ));
         }
-        let stage = Stage::new(options)?;
         let copy = stage.file("backup");
         let mut take = database(options, "backup");
         take.arg("--run").arg(&options.run).arg("--out").arg(&copy);
@@ -288,6 +290,8 @@ impl Context<'_> {
         succeed(&mut restore, "restore")?;
         fs::remove_file(&copy)?;
 
+        // All of that took minutes. What follows writes the time.
+        self.clock()?;
         let server = Private::start(options, &store, stage.file("run"))?;
         let mut open = database(options, "barrier");
         succeed(open.arg("--run").arg(&server.run).arg("--clear"), "open")?;
@@ -305,6 +309,7 @@ impl Context<'_> {
         let place = options.place()?;
         place.lock()?;
         self.vacant()?;
+        self.clock()?;
         // No backup was ever made of what comes now.
         match fs::remove_file(mark(options)) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
@@ -341,10 +346,14 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use td_mta::tddb::MailSchema;
 
-    /// A store command that says how full the disk is, and makes copies.
+    /// A store command that says how full the disk is, and makes copies. A
+    /// copy takes all of the room.
     const DATABASE: &str = r#"#!/bin/sh
 case "$1" in
-stats) printf 'used_bytes 1000\nsize_max_bytes 2000\ndisk_free_bytes %s\n' FREE ;;
+stats)
+    free=FREE
+    if [ -e "${0%/*}/mail.stage/backup" ]; then free=0; fi
+    printf 'used_bytes 1000\nsize_max_bytes 2000\ndisk_free_bytes %s\n' "$free" ;;
 backup) printf whole > "$5" ;;
 esac
 "#;
@@ -368,6 +377,9 @@ esac
             database,
             ..Options::image()
         };
+        // A backup was killed before.
+        td_fs::private_dir(&file("mail.stage")).unwrap();
+        fs::write(file("mail.stage").join("backup"), "half").unwrap();
         let budget = td_alloc::Budget::new(super::super::BUDGET).unwrap();
         let schema = MailSchema::load(&budget).unwrap();
         let machine = super::super::machine(&options, &budget, false);

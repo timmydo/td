@@ -1141,16 +1141,31 @@ fn a_restore_leaves_a_server_alone_that_got_an_account_meanwhile() {
     let (_, logs) = place.operator("logs", b"");
     assert_eq!(logs.iter().filter(|byte| **byte == b'\n').count(), 1);
 
-    let mut restore = place.begin("restore");
-    let mut input = restore.stdin.take().unwrap();
-    let (first, second) = backup.split_at(backup.len() / 2);
-    input.write_all(first).unwrap();
-    place.done(&format!("account-create {}", PEOPLE[0]), b"");
-    input.write_all(second).unwrap();
-    drop(input);
-    let output = restore.wait_with_output().unwrap();
-    let line = String::from_utf8(output.stdout).unwrap();
-    assert!(line.contains("\"error\":\"in-use\""), "{line}");
+    let restore = |meanwhile: &dyn Fn(), error: &str| {
+        let mut restore = place.begin("restore");
+        let mut input = restore.stdin.take().unwrap();
+        let (first, second) = backup.split_at(backup.len() / 2);
+        input.write_all(first).unwrap();
+        // It has looked at the clock and at the accounts once it reads.
+        let stage = place.server.file("mail.stage").join("backup");
+        let until = Instant::now() + PATIENCE;
+        while !stage.exists() {
+            assert!(Instant::now() < until, "it does not begin");
+            thread::sleep(Duration::from_millis(10));
+        }
+        meanwhile();
+        input.write_all(second).unwrap();
+        drop(input);
+        let output = restore.wait_with_output().unwrap();
+        let line = String::from_utf8(output.stdout).unwrap();
+        assert!(line.contains(&format!("\"error\":\"{error}\"")), "{line}");
+    };
+    restore(&|| place.hear(3600), "clock");
+    place.hear(0);
+    let made = || {
+        place.done(&format!("account-create {}", PEOPLE[0]), b"");
+    };
+    restore(&made, "in-use");
     let known = place.done("account-list", b"");
     assert_eq!(known["accounts"].as_array().unwrap().len(), 1);
     // Whoever signs in has to write the name as it was made.

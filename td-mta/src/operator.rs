@@ -387,13 +387,20 @@ impl<'a> Context<'a> {
         Ok(Owner::open(self.store, Instant::now() + TIME, clock)?)
     }
 
-    /// The store for a command that changes it, which no restore replaces
-    /// while the lock is held. The clock may have become wrong since the
+    /// Look at the clock again, which may have become wrong since the
     /// command began.
-    fn changing(&self) -> Result<(File, Owner<'a>), Refusal> {
-        if !network_time::usable(&self.options.time) {
-            return Err(Refusal::clock());
+    fn clock(&self) -> Result<(), Refusal> {
+        if network_time::usable(&self.options.time) {
+            Ok(())
+        } else {
+            Err(Refusal::clock())
         }
+    }
+
+    /// The store for a command that changes it, which no restore replaces
+    /// while the lock is held.
+    fn changing(&self) -> Result<(File, Owner<'a>), Refusal> {
+        self.clock()?;
         let place = self.options.place()?;
         place.try_lock_shared().map_err(|_| {
             Refusal::new("store", "busy", "a restore is taking its place: try again")
