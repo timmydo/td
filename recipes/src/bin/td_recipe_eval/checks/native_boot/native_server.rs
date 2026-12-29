@@ -20,7 +20,7 @@ mod mail;
 pub(crate) use mail::{run as mail, STEM as MAIL};
 mod peer;
 pub(super) use peer::{child, keypair, output};
-use std::io::{self, Read};
+use std::io::{self, BufRead, BufReader, Read};
 use std::os::{
     fd::OwnedFd,
     unix::net::{UnixDatagram, UnixStream},
@@ -1296,10 +1296,11 @@ impl Machine<'_> {
                     serial
                         .set_read_timeout(None)
                         .map_err(|e| error(admission, "server console timeout", e))?;
+                    let restarts = peer.mail == Some(mail::Mail::Setup);
                     std::thread::scope(|scope| {
-                        let mut reader = &serial;
+                        let reader = &serial;
                         let drain = std::thread::Builder::new()
-                            .spawn_scoped(scope, move || io::copy(&mut reader, &mut io::sink()))
+                            .spawn_scoped(scope, move || shut_down(reader))
                             .map_err(|e| error(admission, "start server console drain", e))?;
                         let login = (|| {
                             if let Some(service) = service.as_mut() {
@@ -1314,7 +1315,7 @@ impl Machine<'_> {
                             )
                         })();
                         // It asked td-admin for a reboot, which ends this run.
-                        let cut = if login.is_ok() && peer.mail == Some(mail::Mail::Setup) {
+                        let cut = if login.is_ok() && restarts {
                             child.wait_reset(admission, Instant::now(), RESTART)
                         } else {
                             child.stop().map_err(|e| error(admission, "cut power", e))
@@ -1325,9 +1326,24 @@ impl Machine<'_> {
                             .map_err(|_| message(admission, "server console drain panicked"))?;
                         login?;
                         cut?;
-                        drained.map_err(|e| error(admission, "drain server console", e))?;
+                        let down =
+                            drained.map_err(|e| error(admission, "drain server console", e))?;
+                        // Said once every disk was let go of.
+                        if restarts && !down {
+                            return Err(message(admission, "the reboot was no orderly one"));
+                        }
                         Ok::<_, String>(())
                     })?;
+                    if let (
+                        true,
+                        Source::Linux {
+                            btrfs: Some(btrfs), ..
+                        },
+                        Some(data),
+                    ) = (restarts, self.source, self.data)
+                    {
+                        check_persistent_volume(btrfs, data)?;
+                    }
                 }
                 (End::Cut, None) => child.stop().map_err(|e| error(admission, "cut power", e))?,
                 (End::Reboot, _) => child.wait_reset(admission, start, timeout)?,
@@ -1341,6 +1357,18 @@ impl Machine<'_> {
         }
         Ok(key)
     }
+}
+
+/// Read a console to its end. Whether the server said there that it had let
+/// go of its disks before it went down.
+fn shut_down(console: impl Read) -> io::Result<bool> {
+    let mut console = BufReader::new(console);
+    let (mut line, mut down) = (Vec::new(), false);
+    while console.read_until(b'\n', &mut line)? > 0 {
+        down |= super::reports_marker(&String::from_utf8_lossy(&line), SYSTEM_SHUTDOWN_MARKER);
+        line.clear();
+    }
+    Ok(down)
 }
 
 /// Without the tables Linux ticks from the PIT and can stop
@@ -1729,6 +1757,29 @@ impl Records<'_> {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn a_shutdown_is_orderly_when_the_console_says_so() {
+        for (console, expected) in [
+            (
+                format!("bye\r\n{SYSTEM_SHUTDOWN_MARKER}\r\nreboot: now\r\n"),
+                true,
+            ),
+            (SYSTEM_SHUTDOWN_MARKER.into(), true),
+            (
+                "td-shutdown: umount /var failed\r\nreboot: now\r\n".into(),
+                false,
+            ),
+            (format!("not {SYSTEM_SHUTDOWN_MARKER}\r\n"), false),
+            (String::new(), false),
+        ] {
+            assert_eq!(
+                shut_down(console.as_bytes()).ok(),
+                Some(expected),
+                "{console}"
+            );
+        }
+    }
 
     #[test]
     fn a_direct_boot_has_acpi_once() {

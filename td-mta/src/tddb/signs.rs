@@ -10,7 +10,10 @@ use td_alloc::{push_in, string_in};
 use td_crypto::SystemEntropy;
 use td_db_client::wire::{Arg, CallIn};
 use td_db_types::Value;
-use td_mta_schema::{snapshot, write::Role};
+use td_mta_schema::{
+    snapshot,
+    write::{Failure as Refused, Role},
+};
 
 /// What a service last said of itself, and when by the store's clock.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -35,8 +38,13 @@ impl Store<'_> {
             Arg::Value(Value::Text(state)),
             Arg::Value(Value::Bool(started)),
         ];
-        db.publish(&[CallIn { statement, args }], until(end), |_, _| ())
-            .map_err(refusal)
+        match db.publish(&[CallIn { statement, args }], until(end), |_, _| ()) {
+            // A start is counted, so once is enough.
+            Err(Refused::Unknown { pending, .. }) => self
+                .settle(&pending, end, &mut entropy)
+                .map_err(|_| Error::Busy),
+            made => made.map_err(refusal),
+        }
     }
 }
 

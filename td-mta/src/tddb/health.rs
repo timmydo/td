@@ -20,6 +20,9 @@ pub struct Queue {
     pub held: usize,
 }
 
+/// How long an event is kept, as `log_sweep` has it.
+const LOGGED_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+
 /// One event of the application log.
 pub struct Logged {
     pub at: i64,
@@ -73,12 +76,18 @@ impl Owner<'_> {
         })
     }
 
-    /// The last `count` events of the application log, the newest first.
+    /// The last `count` events of the application log, the newest first, and
+    /// none that is too old, though it goes only with the next one written.
     pub fn logged(&mut self, count: usize) -> Result<Vec<Logged>, Error> {
+        let oldest = self.now()?.saturating_sub(LOGGED_MS);
+        self.logged_since(oldest, count)
+    }
+
+    pub(super) fn logged_since(&mut self, oldest: i64, count: usize) -> Result<Vec<Logged>, Error> {
         let budget = self.store.budget;
         self.read(|db| {
             let mut found: Vec<Logged> = Vec::new();
-            let mut before = u64::MAX;
+            let (mut before, mut old) = (u64::MAX, false);
             loop {
                 let args = [Arg::Value(Value::Uint(before))];
                 let extent = snapshot::page(db, "log_page", &args, |row| {
@@ -91,7 +100,8 @@ impl Owner<'_> {
                         return Err(snapshot::Error::Integrity);
                     };
                     before = uint(row, 0)?;
-                    if found.len() == count {
+                    old |= at < oldest;
+                    if old || found.len() == count {
                         return Ok(());
                     }
                     let one = Logged {
@@ -101,7 +111,7 @@ impl Owner<'_> {
                     };
                     push_in(budget, &mut found, one).map_err(capacity)
                 })?;
-                if found.len() == count || extent == Extent::Whole {
+                if old || found.len() == count || extent == Extent::Whole {
                     return Ok(found);
                 }
             }

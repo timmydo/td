@@ -250,6 +250,15 @@ fn a_certificate_is_asked_for_once_however_many_answers_are_lost() {
     last.last.store(2, Ordering::SeqCst);
     certify("mail.example.test", &last);
     assert_eq!(last.cuts.load(Ordering::SeqCst), 0);
+
+    // And a start that it counted is not told again.
+    let lost = Relay::new(&run, Role::Acme, Cut::After, 1);
+    let run = lost.run();
+    let end = Instant::now() + Duration::from_secs(5);
+    let signed = Store { run: &run, ..store }.sign(Role::Acme, "ready", true, end);
+    assert_eq!(signed, Ok(()));
+    assert_eq!(lost.cuts.load(Ordering::SeqCst), 0);
+    assert_eq!(owner.signs().unwrap()[0].starts, 1);
 }
 
 #[test]
@@ -317,6 +326,9 @@ fn a_certificate_is_asked_for_once_its_terms_are_accepted() {
     assert_eq!(told.len(), 1);
     assert_eq!(told[0].service, "acme");
     assert!(told[0].event.contains("\"error\":\"rate_limited\""));
+    let kept = |owner: &mut Owner<'_>, since| owner.logged_since(since, 10).unwrap().len();
+    assert_eq!(kept(&mut owner, told[0].at), 1);
+    assert_eq!(kept(&mut owner, told[0].at + 1), 0);
     let known = owner.certificate(&other).unwrap().unwrap();
     assert_eq!((known.generation, known.failures), (0, 1));
     assert!(known.next_ms > now + 3_500_000);

@@ -1903,7 +1903,8 @@ used, for which it waits up to ten minutes after a start without a network
 ([why](../td-mta/SERVER.md#what-the-server-is)). Its probe waits until the
 store answers with the packaged schema. The other five require the disk too
 and start after `mta-db`: if it has not answered in time they wait for it
-themselves, where a `requires=` would keep them off until the next boot.
+themselves. A `requires=` would keep them off for as long, and nobody would
+tell other mail servers meanwhile to come again later.
 Three of them exec a fixed root launcher that binds one port and gives the
 listener to a service account, as `review-https` does. Before `/var` is
 unmounted at shutdown, the script unmounts the store's disk. Boot health does

@@ -277,12 +277,13 @@ fn is_blank(entry: &Path, node: &Path, name: &str, data: Uuid) -> io::Result<boo
     let Some(disk) = probe::open(entry, node, name)? else {
         return Ok(false);
     };
-    Ok(is_empty(&disk, data)? && !entry.join("partition").exists())
+    is_empty(&disk, data, !entry.join("partition").try_exists()?)
 }
 
-/// Whether both ends are zero. A header that is damaged or cannot be read is
-/// an error, however small the disk, and so is a disk that has no size yet.
-fn is_empty(disk: &File, data: Uuid) -> io::Result<bool> {
+/// Whether it is a `whole` disk with zeros at both ends. A header that is
+/// damaged or cannot be read is an error, however small the disk, and so is a
+/// disk that has no size yet.
+fn is_empty(disk: &File, data: Uuid, whole: bool) -> io::Result<bool> {
     let found = probe::identify(disk)?;
     if matches!(found, Some((uuid, Kind::Btrfs, _)) if uuid == data) {
         return Err(io::Error::other(
@@ -293,7 +294,7 @@ fn is_empty(disk: &File, data: Uuid) -> io::Result<bool> {
     if size == 0 {
         return Err(io::Error::other("it has no size"));
     }
-    if found.is_some() || size < SMALLEST {
+    if found.is_some() || size < SMALLEST || !whole {
         return Ok(false);
     }
     let mut part = vec![0; 1 << 20];
@@ -592,7 +593,7 @@ mod tests {
         .unwrap();
         let blank = |_: &Path, _: &Path, name: &str, data| match name {
             "sdb" => Ok(true),
-            _ => is_empty(&File::open(&volume)?, data),
+            _ => is_empty(&File::open(&volume)?, data, true),
         };
         let reads = Reads {
             blank: &blank,
@@ -618,7 +619,7 @@ mod tests {
         };
         tried(machine.look(12, &reads), "mount");
         // One that is another's is a disk with something on it.
-        let other = is_empty(&File::open(&volume).unwrap(), Uuid([8; 16]));
+        let other = is_empty(&File::open(&volume).unwrap(), Uuid([8; 16]), true);
         assert!(!other.unwrap());
     }
 
@@ -658,7 +659,7 @@ mod tests {
         let dir = td_fs::TempDir::new("td-disks-blank").unwrap();
         let path = dir.path().join("disk");
         let disk = File::create_new(&path).unwrap();
-        let empty = || is_empty(&File::open(&path).unwrap(), UUID);
+        let empty = || is_empty(&File::open(&path).unwrap(), UUID, true);
         assert!(empty().is_err(), "no size");
         disk.set_len(SMALLEST - 1).unwrap();
         assert!(!empty().unwrap(), "too small");
@@ -670,6 +671,8 @@ mod tests {
             disk.write_all_at(&[0], at).unwrap();
         }
         assert!(empty().unwrap());
+        let part = is_empty(&File::open(&path).unwrap(), UUID, false);
+        assert!(!part.unwrap(), "a disk with partitions");
         // A header that is damaged is one that cannot be read.
         disk.write_all_at(b"_BHRfS_M", 65_600).unwrap();
         assert!(empty().is_err());
