@@ -24,6 +24,7 @@ use crate::catalog::{Activation, Begin, Cancel, Pending, Prepared, SourceError, 
 use crate::exec::{
     Builder, Call, Executor, Maintain, Upload, Work, BUILD_SLICE, MERGE_SLICE, VACUUM_SLICE,
 };
+use crate::file;
 use std::cell::RefCell;
 use std::sync::atomic::Ordering;
 use std::sync::{Mutex, MutexGuard};
@@ -453,6 +454,10 @@ impl<'a, 'c, 'd, 's> Writer<'a, 'c, 'd, 's> {
             None => None,
         };
         let begun = built.is_some();
+        if begun {
+            let left = self.hub.db.snapshot().and_then(|s| next.left(&s2, &s));
+            self.began(left.map_or(0, |l| l.rows));
+        }
         self.hub
             .engine
             .migration
@@ -482,6 +487,26 @@ impl<'a, 'c, 'd, 's> Writer<'a, 'c, 'd, 's> {
             self.hub.engine.migration.store(0, Ordering::Relaxed);
         }
         step
+    }
+
+    /// A migration began, or this server took it up, with `rows` rows to
+    /// read.
+    fn began(&self, rows: u64) {
+        let e = &self.hub.engine;
+        e.migration_rows.store(0, Ordering::Relaxed);
+        e.migration_rows_most.store(rows, Ordering::Relaxed);
+        e.migration_short.store(0, Ordering::Relaxed);
+        self.hub.moved();
+    }
+
+    /// The bytes ordinary writes can still take once the store has grown
+    /// as far as its maximum and its filesystem allow.
+    fn room(&self) -> Result<u64, Error> {
+        let s = self.hub.db.space()?;
+        let grow = self.engine.max_blocks().saturating_sub(s.size);
+        let disk = file::disk_free(self.hub.db.cache().storage().file());
+        let usable = s.usable().saturating_mul(BLOCK64);
+        Ok(usable.saturating_add(grow.saturating_mul(BLOCK64).min(disk)))
     }
 
     /// The writer's loop over one prepared migration, or none.
@@ -1062,6 +1087,35 @@ impl<'a, 'c, 'd, 's> Writer<'a, 'c, 'd, 's> {
                     refuse(g, "nothing to build: activate it");
                     return None;
                 }
+                // Refused here, or it would fill the store, and every
+                // write would wait until it is cancelled.
+                let left = self.hub.db.snapshot().and_then(|s| p.next.left(p.s2, &s));
+                let (left, room) = match (left, self.room()) {
+                    (Ok(left), Ok(room)) => (left, room),
+                    _ => {
+                        refuse(g, "the store's sizes do not read");
+                        return None;
+                    }
+                };
+                if left.bytes > room {
+                    self.hub
+                        .engine
+                        .migration_short
+                        .store(left.bytes - room, Ordering::Relaxed);
+                    let mut text = [0u8; 255];
+                    refuse(
+                        g,
+                        adm::message(
+                            &mut text,
+                            format_args!(
+                                "no room: its indexes may take {} bytes, and the store and its \
+                                 disk have {room}",
+                                left.bytes
+                            ),
+                        ),
+                    );
+                    return None;
+                }
                 let b = Begin {
                     next: p.next,
                     source: p.s2.source(),
@@ -1073,6 +1127,7 @@ impl<'a, 'c, 'd, 's> Writer<'a, 'c, 'd, 's> {
                         match builder(p.s2, p.p2, p.next, &self.hub.key, self.budget) {
                             Some(bd) => {
                                 p.builder = Some(bd);
+                                self.began(left.rows);
                                 self.hub.engine.migration.store(2, Ordering::Relaxed);
                                 ok(g, seq, version);
                             }
@@ -1126,6 +1181,7 @@ impl<'a, 'c, 'd, 's> Writer<'a, 'c, 'd, 's> {
                 match self.admin_txn(&a, op_id, &a.request()) {
                     Outcome::Committed(seq) => {
                         self.pending = None;
+                        self.hub.moved();
                         ok(g, seq, version);
                         self.hub
                             .log
@@ -1516,6 +1572,14 @@ impl<'a, 'c, 'd, 's> Writer<'a, 'c, 'd, 's> {
             let worked = matches!(w, Ok(Work::Merge(_) | Work::Build | Work::Program));
             if worked {
                 let ok = matches!(done, Outcome::Committed(_));
+                if ok {
+                    if matches!(w, Ok(Work::Build)) {
+                        h.engine
+                            .migration_rows
+                            .fetch_add(b.read(), Ordering::Relaxed);
+                    }
+                    h.moved();
+                }
                 let budget = Self::over(&done);
                 let stuck = match kind {
                     Some((slice, max)) => Self::pace(slice, ok, budget, max),

@@ -817,7 +817,9 @@ fn an_admin_migration_builds_while_clients_write_and_activates() {
         activate(&mut a, adm::ACTIVATE),
         Err("begin it first".into())
     );
+    let before = stat(&f, "migration_idle_ms");
     activate(&mut a, adm::BEGIN).unwrap();
+    assert_eq!(stat(&f, "migration_rows_most"), 300);
     // Wait for real progress before activation. Bound successful writes
     // so even a fast writer fits byv's limit alongside the 43 old hits.
     let (started, first) = std::sync::mpsc::channel();
@@ -860,6 +862,11 @@ fn an_admin_migration_builds_while_clients_write_and_activates() {
         std::thread::sleep(Duration::from_millis(5));
     };
     assert_eq!(adm::u64_at(&done, 8), Some(2));
+    // Every row there was, and some of those written since.
+    assert!(stat(&f, "migration_rows") >= 300);
+    assert!(stat(&f, "migration_rows_most") >= stat(&f, "migration_rows"));
+    // It idled for all the writes before it began.
+    assert!(before > 0);
     // A writer already refused by the new schema has dropped its receiver.
     let _ = activated.send(());
     let written = writer.join().unwrap();
@@ -900,6 +907,91 @@ fn an_admin_migration_builds_while_clients_write_and_activates() {
     let before = (1..=300).filter(|i| i % 7 == 3).count() as u64;
     assert_eq!(hits, before + written);
     drop((c, c2));
+    assert!(f.stop(child).success());
+}
+
+/// A migration whose index may not fit is refused before it begins, and
+/// the store takes writes as before; once the store may grow it begins.
+/// `migration_idle_ms` runs until then and starts again.
+#[test]
+fn a_migration_without_room_for_its_index_does_not_begin() {
+    let v1 = "store p version 1;\nrole app;\n\
+        table t { id u32, v text(1000), primary key (id), }\n\
+        command put(id u32, v text(1000)) for app \
+        { insert t (id, v) values ($id, $v); }\n";
+    let v2 = v1
+        .replace("version 1", "version 2")
+        .replace("primary key (id), }", "primary key (id), index by_v (v), }");
+    let small = config("max-size 0\n");
+    let f = Fixture::with_args(Some(v1), &small, &["--size", "16M"]);
+    let mut child = f.start();
+    let b = budget();
+    let s = Schema::parse(v1.as_bytes(), &b).unwrap();
+    let mut c = connect(&f, "app", &s, &b);
+    let epoch = c.hello(&digest(v1.as_bytes()), "c").unwrap().store_epoch;
+    let st = s.statement("put").unwrap();
+    let text = "x".repeat(1000);
+    let mut rows = 0;
+    let mut put = |c: &mut Client<'_, Sock>| {
+        let args: Vec<_> = (rows..rows + 16)
+            .map(|id| [Value::Uint(id), Value::Text(&text)].map(Arg::Value))
+            .collect();
+        let calls: Vec<_> = args
+            .iter()
+            .map(|args| CallIn {
+                statement: st,
+                args,
+            })
+            .collect();
+        rows += 16;
+        txn_run(c, epoch, 1, &calls)
+    };
+    let most = stat(&f, "usable_bytes");
+    while stat(&f, "usable_bytes") > most / 5 {
+        assert!(matches!(put(&mut c), Outcome::Committed { .. }));
+    }
+    let mut a = f.admin();
+    prepare(&mut a, v2.as_bytes(), 4096).unwrap();
+    let refused = activate(&mut a, adm::BEGIN).unwrap_err();
+    assert!(
+        refused.starts_with("no room: its indexes may take "),
+        "{refused}"
+    );
+    let left = stat(&f, "usable_bytes");
+    assert!(
+        refused.ends_with(&format!(" and the store and its disk have {left}")),
+        "{refused}"
+    );
+    assert_eq!(field(&stats(&f), "migration"), "prepared");
+    assert_eq!(stat(&f, "migration_rows_most"), 0);
+    let needs = refused.split_ascii_whitespace().nth(6).unwrap();
+    let needs: u64 = needs.parse().unwrap();
+    assert_eq!(stat(&f, "migration_short_bytes"), needs - left);
+    assert!(matches!(put(&mut c), Outcome::Committed { .. }));
+    let idle = stat(&f, "migration_idle_ms");
+    assert!(idle <= stat(&f, "uptime_ms"));
+    drop((c, a));
+    assert!(f.stop(child).success());
+
+    std::fs::write(&f.config, config("max-size 64M\n")).unwrap();
+    child = f.start();
+    let mut a = f.admin();
+    prepare(&mut a, v2.as_bytes(), 4096).unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(stat(&f, "migration_idle_ms") >= 50);
+    activate(&mut a, adm::BEGIN).unwrap();
+    assert_eq!(stat(&f, "migration_rows_most"), rows);
+    drop(a);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    // A server that takes it up never says that there is none.
+    child = f.start();
+    assert_ne!(field(&stats(&f), "migration"), "none");
+    let mut a = f.admin();
+    until("its builds", || activate(&mut a, adm::ACTIVATE).is_ok());
+    assert_eq!(stat(&f, "version"), 2);
+    assert!(stat(&f, "migration_rows") <= rows);
+    assert_eq!(stat(&f, "migration_short_bytes"), 0);
     assert!(f.stop(child).success());
 }
 

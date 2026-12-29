@@ -1026,6 +1026,10 @@ fn generation<'d>(
     hub.engine
         .memory
         .store(budget.used() as u64, Ordering::Relaxed);
+    if pending.is_some() {
+        // The writer resumes it, which takes a moment.
+        hub.engine.migration.store(2, Ordering::Relaxed);
+    }
     hub.begin_generation();
     let end = std::thread::scope(|sc| {
         let slots = slots.as_slice();

@@ -368,6 +368,15 @@ pub(crate) struct EngineObs {
     pub memory: AtomicU64,
     /// 0 none, 1 prepared, 2 begun, 3 ready to activate, 4 failed.
     pub migration: AtomicU8,
+    /// The rows the begun migration's build steps read since it began
+    /// or this server took it up, and those there were then to read.
+    pub migration_rows: AtomicU64,
+    pub migration_rows_most: AtomicU64,
+    /// The bytes the last begin refused for room lacked, 0 once one began.
+    pub migration_short: AtomicU64,
+    /// When a migration last began, committed a step or activated, on
+    /// the server's clock ([`Hub::ms`]).
+    pub migration_moved: AtomicU64,
     /// Refusals for space since start: clients' transactions answered
     /// `Aborted(Space)` and admin transactions refused "no space", by
     /// the writer; uploads answered `Aborted(Space)`, by their
@@ -557,6 +566,13 @@ impl Hub<'_> {
         u64::try_from(self.start.elapsed().as_millis())
             .unwrap_or(u64::MAX)
             .max(1)
+    }
+
+    /// A migration moved on.
+    pub(crate) fn moved(&self) {
+        self.engine
+            .migration_moved
+            .store(self.ms(), Ordering::Relaxed);
     }
 
     /// The store's monotonic clock, as the engine reads deadlines.

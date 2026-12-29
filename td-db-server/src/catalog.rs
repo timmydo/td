@@ -32,7 +32,7 @@ use td_db::key::KEY_MAX;
 use td_db::txn::{Program, Stop, Tx, Write};
 use td_db::types::{Type, Value};
 use td_db_client::schema::migrate::{self, Changes, Map, Refused, NEW};
-use td_db_client::schema::{ExprKind, IndexKind, Schema};
+use td_db_client::schema::{ExprKind, Index, IndexKind, Schema};
 use td_primitives::sha::{Digest, Sha256};
 
 /// The catalog format this server reads and writes; a store holding
@@ -1129,6 +1129,33 @@ impl Build {
     }
 }
 
+/// What a migration's passes have still to read, in rows, and the most
+/// bytes that the indexes they build may take.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Left {
+    pub rows: u64,
+    pub bytes: u64,
+}
+
+/// The most bytes that `index` may take over a table of `rows` rows and
+/// `bytes` bytes, its pages half full at worst. An entry holds some of
+/// its row's columns, at most the index's widest, and a cell's own
+/// bytes. Each byte of a text begins at most one trigram, which is a
+/// number of four bytes in its list.
+fn index_room(index: &Index, rows: u64, bytes: u64) -> u64 {
+    const CELL: u64 = 16;
+    let entries = match index.kind {
+        IndexKind::Trigram => bytes.saturating_mul(4),
+        _ => {
+            let widest = u64::from(index.key_max).saturating_add(index.value_max.into());
+            bytes
+                .min(rows.saturating_mul(widest))
+                .saturating_add(rows.saturating_mul(CELL))
+        }
+    };
+    entries.saturating_mul(2)
+}
+
 /// The SHA-256 of a schema's source.
 pub fn digest(source: &[u8]) -> [u8; 32] {
     Sha256::digest(source)
@@ -1535,6 +1562,41 @@ impl Prepared {
     /// [`Begin`] before it activates.
     pub fn build(&self) -> Option<&Build> {
         self.build.as_ref()
+    }
+
+    /// What its passes, over `s`, its schema, have still to read in
+    /// `snap`, and what they may write.
+    pub fn left<S: Storage, C: Clock>(
+        &self,
+        s: &Schema<'_>,
+        snap: &Snapshot<'_, S, C>,
+    ) -> Result<Left, Error> {
+        let mut left = Left::default();
+        let Some(b) = self.build() else {
+            return Ok(left);
+        };
+        for t in b.pass_tables() {
+            let (Some(&tree), Some(table)) = (
+                self.catalog.tables().get(t as usize),
+                s.tables().get(t as usize),
+            ) else {
+                continue;
+            };
+            let done = snap.get(CATALOG, &pass_key(tree), |v| v == [PASS_DONE])?;
+            let Some(info) = snap.tree_info(tree)?.filter(|_| done != Some(true)) else {
+                continue;
+            };
+            left.rows = left.rows.saturating_add(info.rows);
+            for i in table.indexes.ids() {
+                if let (Some(true), Some(ix)) =
+                    (b.index.get(i as usize), s.indexes().get(i as usize))
+                {
+                    let room = index_room(ix, info.rows, info.bytes);
+                    left.bytes = left.bytes.saturating_add(room);
+                }
+            }
+        }
+        Ok(left)
     }
 
     /// Its program's digest, which the ledger records: the one it runs,

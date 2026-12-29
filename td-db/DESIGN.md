@@ -3719,12 +3719,19 @@ first. `Activate`'s `op` is 1 to begin it, 0 to activate it (refused,
 naming why, until its builds and program are done), 2 to cancel it; each
 runs as the admin's transaction with the given operation id. A `Begin`
 that commits and whose builder cannot then be made is cancelled at once
-and answered so, rather than left pending with every write `Busy`.
+and answered so, rather than left pending with every write `Busy`. One
+whose new indexes may take more bytes than ordinary writes still have,
+with what the store may grow by and its filesystem has free, is refused
+before it writes anything, saying both numbers: begun, it could fill the
+store. An index is taken at its most (`Prepared::left`): what its rows'
+bytes, or its widest entries, come to and 16 bytes an entry, or four
+bytes for each byte of text under a trigram index, in pages half full.
 Cancel and the pending state are the store's record's, not this
-process's: a server that starts on a store with a migration pending
-resumes it (`Prepared::resume`), and if it cannot it logs why, `Stats`
-says `migration failed`, writes are `Busy`, and the admin's cancel ends
-it. A `Prepare` is refused whose schema, plans and catalog with its
+process's: a server that starts on a store with a migration pending says
+`migration begun` in `Stats` from the first and resumes it
+(`Prepared::resume`), and if it cannot it logs why, `Stats` says
+`migration failed`, writes are `Busy`, and the admin's cancel ends it. A
+`Prepare` is refused whose schema, plans and catalog with its
 source do not fit the 32 MiB a generation gives them, or whose executor
 does not fit its 8 MiB, both charged to the server's budget (section
 10). `Verify`, `Backup` and `Export` have the writer checkpoint and hold
@@ -4042,17 +4049,27 @@ bytes, reserved; per slot: role, state, snapshot age, current
 statement, work counters; and log, cache, checkpoint, scrub and clock
 state. As built it is `name value` text lines: the schema version,
 commit sequence, log use and capacity, clock gap, checkpoints, groups
-and maintenance steps run, the migration's state, snapshots held,
-cache frames and dirty ones, uptime, the holds in force, a revoked one
-not counted (`holds`, section 17) and the barrier, the space and
-growth lines below, each role's connections, and per occupied slot its role,
-requests and snapshot age; the per-tree and blob counts are `verify`'s
+and maintenance steps run, the migration's state and progress (below),
+snapshots held, cache frames and dirty ones, uptime, the holds in force,
+a revoked one not counted (`holds`, section 17) and the barrier, the
+space and growth lines below, each role's connections, and per occupied
+slot its role, requests and snapshot age; the per-tree and blob counts
+are `verify`'s
 report (section 17). With an archive, after the growth lines: its epoch
 directory (one word, as its `DIR` is, so one token on its line),
 `archive_start_lsn` (where its history starts), `archived_lsn`,
 `archive_behind_bytes` (the durable log end less the archived LSN),
 `archive_segments` written since start, and `archive_stalled` (its
 last step failed).
+
+A migration's progress is four lines after its state. `migration_rows`
+is the rows its build steps have read since it began or this server took
+it up, and `migration_rows_most` the rows there were then to read, or
+the first if that is more, as rows written meanwhile are read too.
+`migration_idle_ms` is the time since the server started or a migration
+last began, committed a step or activated: a build that moves keeps it
+low, however long it takes. `migration_short_bytes` is what the last
+`Begin` refused for room lacked, 0 once one began.
 
 The space lines are bytes, in this order:
 

@@ -1388,11 +1388,14 @@ fn stats(hub: &Hub<'_>, gen: &Gen<'_>, st: &mut St<'_>) -> Next {
         len: 0,
     };
     let r = Ordering::Relaxed;
+    let rows = e.migration_rows.load(r);
     let _ = write!(
         t,
         "version {}\ncommit_seq {}\nlog_used {}\nlog_capacity {}\n\
          clock_gap_ms {}\ncheckpoints {}\ngroups {}\nmaintenance {}\n\
-         migration {}\nsnapshots {}\ncache_frames {}\ncache_dirty {}\n\
+         migration {}\nmigration_rows {}\nmigration_rows_most {}\n\
+         migration_idle_ms {}\nmigration_short_bytes {}\n\
+         snapshots {}\ncache_frames {}\ncache_dirty {}\n\
          uptime_ms {}\nmemory_bytes {}\nholds {}\nbarrier {}\n",
         gen.version(),
         e.commit_seq.load(r),
@@ -1403,6 +1406,10 @@ fn stats(hub: &Hub<'_>, gen: &Gen<'_>, st: &mut St<'_>) -> Next {
         e.groups.load(r),
         e.maintenance.load(r),
         migration,
+        rows,
+        e.migration_rows_most.load(r).max(rows),
+        hub.ms().saturating_sub(e.migration_moved.load(r)),
+        e.migration_short.load(r),
         hub.db.snapshots(),
         cache.frames(),
         cache.dirty(),

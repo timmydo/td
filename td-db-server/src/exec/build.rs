@@ -105,6 +105,8 @@ pub struct Builder<'s> {
     /// The row a hooked write replaces.
     old: BudgetVec<u8>,
     violation: Option<Violation>,
+    /// The rows the last build step read.
+    read: u32,
     /// Whether the record says the migration failed, as this
     /// transaction read it.
     failed: Option<bool>,
@@ -216,6 +218,7 @@ impl<'s> Builder<'s> {
             parent,
             old: BudgetVec::filled(budget, ROW_MAX, 0).map_err(|_| ALLOC)?,
             violation: None,
+            read: 0,
             failed: None,
             defer: BudgetVec::filled(budget, DEFER_ROWS, (0, 0, 0)).map_err(|_| ALLOC)?,
             defer_n: 0,
@@ -278,6 +281,11 @@ impl<'s> Builder<'s> {
             b: RefCell::new(self),
             slice,
         }
+    }
+
+    /// The rows the last build step read, which count once it commits.
+    pub fn read(&self) -> u64 {
+        u64::from(self.read)
     }
 
     /// The program's next command, run as `caller`, once every pass is
@@ -491,13 +499,14 @@ impl Program for BuildStep<'_, '_> {
             visits: 0,
             hook: None,
         };
-        let _rows = exec
+        let rows = exec
             .build_step(&mut a, build, self.slice, room)
             .map_err(stop)?;
+        b.read = rows;
         #[cfg(test)]
         {
             let (visits, s) = b.exec.st.seen;
-            b.seen = (visits, s.tree_ops, s.log_bytes, _rows);
+            b.seen = (visits, s.tree_ops, s.log_bytes, rows);
         }
         Ok(())
     }
