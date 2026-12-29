@@ -197,7 +197,7 @@ fn utf16_quota_is_shared_per_origin() {
         const full='\udc00'.repeat(2621438);
         localStorage['😀']=full;
         try { sessionStorage.a=''; throw 1; }
-        catch(e) { if(e.name!=='QuotaExceededError') throw e; }
+        catch(e) { if(!(e instanceof DOMException)||e.name!=='QuotaExceededError'||e.code!==22)throw e; }
         try { localStorage['😀']=full+'x'; throw 2; }
         catch(e) { if(e.name!=='QuotaExceededError') throw e; }
         if (sessionStorage.length || localStorage['😀']!==full) throw 3;

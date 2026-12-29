@@ -6,12 +6,10 @@
     const keys=Object.keys, setProto=Object.setPrototypeOf, proto=Object.getPrototypeOf;
     const plain=Object.prototype, apply=Reflect.apply, text=String, big=BigInt;
     const Table=Map, get=Table.prototype.get, put=Table.prototype.set;
-    const stringify=JSON.stringify, parse=JSON.parse, Failure=Error;
+    const stringify=JSON.stringify, parse=JSON.parse, Failure=DOMException;
     function refuse(name="DataCloneError") {
         if(typeof name==="function")throw name();
-        const e=new Failure(name==="DataCloneError"?"Unsupported data":"Too much data");
-        define(e,"name",{__proto__:null,value:name,configurable:true});
-        throw e;
+        throw new Failure(name==="DataCloneError"?"Unsupported data":"Too much data",name);
     }
     function field(object,k,value) {
         define(object,k,{__proto__:null,value,enumerable:true,configurable:true,writable:true});

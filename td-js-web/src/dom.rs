@@ -91,6 +91,25 @@ pub(super) fn refusal(e: MutationError) -> Termination {
     }
 }
 
+// The isolated engine deliberately erases native error messages. Only
+// successful node edits can return a number, boolean or undefined, so
+// use a text result to carry a DOM exception name across that boundary.
+fn edit_reply(
+    result: Result<Reply<'static>, BindingError>,
+) -> Result<Reply<'static>, BindingError> {
+    match result {
+        Err(BindingError::Type(
+            name @ ("InvalidCharacterError"
+            | "NamespaceError"
+            | "NoModificationAllowedError"
+            | "NotFoundError"
+            | "HierarchyRequestError"
+            | "NotSupportedError"),
+        )) => Ok(Reply::Text(name)),
+        other => other,
+    }
+}
+
 fn edit(e: MutationError) -> BindingError {
     match e {
         MutationError::HierarchyRequest | MutationError::Depth => {
@@ -1116,7 +1135,7 @@ impl Host for Environment<'_> {
             return if read {
                 dom.html(self.host, call, id)
             } else {
-                dom.set_html(self.host, call, id)
+                edit_reply(dom.set_html(self.host, call, id))
             };
         }
         if is(b"recordCount") {

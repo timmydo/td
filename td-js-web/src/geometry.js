@@ -6,7 +6,7 @@
         read=WeakMap.prototype.get, write=WeakMap.prototype.set, Table=Map,
         put=Map.prototype.set, get=Map.prototype.get, remove=Map.prototype.delete,
         each=Map.prototype.forEach, clear=Map.prototype.clear, sort=Array.prototype.sort,
-        Bad=TypeError, Limit=RangeError, Invalid=SyntaxError, max=Math.max, min=Math.min,
+        Bad=TypeError, Limit=RangeError, Invalid=DOMException, max=Math.max, min=Math.min,
         finite=Number.isFinite, slice=String.prototype.slice, string=String,round=Math.round,
         states=new WeakMap(), active=new Table();
     let targets=0;
@@ -89,7 +89,7 @@
     }
     function margin(s,input){
         const text=input===undefined?"0px":string(input), sides=list();
-        if(text.length>256) throw new Invalid("Invalid root margin");
+        if(text.length>256) throw new Invalid("Invalid root margin","SyntaxError");
         let i=0;
         while(i<text.length){
             if(text[i]<=" "){i++;continue;}
@@ -103,16 +103,16 @@
                 i++;
             }
             const value=+apply(slice,text,[start,i]);
-            if(start===i || !finite(value)) throw new Invalid("Invalid root margin");
+            if(start===i || !finite(value)) throw new Invalid("Invalid root margin","SyntaxError");
             const percent=text[i]==="%";
             if(percent) i++;
             else if(text[i]==="p" && text[i+1]==="x") i+=2;
-            else throw new Invalid("Expected px or %");
+            else throw new Invalid("Expected px or %","SyntaxError");
             if((i<text.length && text[i]>" ") || sides.length===4)
-                throw new Invalid("Invalid root margin");
+                throw new Invalid("Invalid root margin","SyntaxError");
             sides[sides.length]={value,percent};
         }
-        if(!sides.length) throw new Invalid("Invalid root margin");
+        if(!sides.length) throw new Invalid("Invalid root margin","SyntaxError");
         if(sides.length===1) sides[1]=sides[0];
         if(sides.length===2) sides[2]=sides[0];
         if(sides.length===3) sides[3]=sides[1];

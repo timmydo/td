@@ -33,7 +33,9 @@ fn ranged_cursor_reads_its_own_writes_and_commits_together() {
                     if(req.source!==c)throw 3;
                     c.continue(4);
                     if(scan.readyState!=="pending")throw 4;
-                    try{c.continue();throw 5}catch(e){if(e.name!=="InvalidStateError")throw e}
+                    try{c.continue();throw 5}catch(e){
+                        if(!(e instanceof DOMException)||e.name!=="InvalidStateError"||e.code!==11)throw e;
+                    }
                 } else {c.delete();c.continue()}
             };
             t.oncomplete=()=>{

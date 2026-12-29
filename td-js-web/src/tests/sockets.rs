@@ -30,7 +30,7 @@ fn socket_grant_is_separate_and_never_uses_a_fetch_ticket() {
         r#"<p id=x></p><script>
         const n=document.getElementById("x");
         for (const url of ["ws://t.example/","wss://other.test/","/#","http://t.example/"])
-            try{new WebSocket(url);throw 1}catch(e){if(!(e instanceof SyntaxError))throw e}
+            try{new WebSocket(url);throw 1}catch(e){if(!(e instanceof DOMException&&e.name==="SyntaxError"))throw e}
         const socket=new WebSocket("chat");
         if(socket.url!=="wss://t.example/a/chat" || !(socket instanceof EventTarget) ||
             socket.readyState!==WebSocket.CONNECTING) throw 2;
@@ -201,7 +201,7 @@ fn oversized_socket_messages_close_one_channel_and_refuse_large_sends() {
         const n=document.getElementById("x"), a=new WebSocket("/a");
         a.onopen=()=>{
             try{a.send("é".repeat(524289));throw 1}catch(e){if(!(e instanceof RangeError))throw e}
-            try{a.close(3456,"é".repeat(62));throw 2}catch(e){if(!(e instanceof SyntaxError))throw e}
+            try{a.close(3456,"é".repeat(62));throw 2}catch(e){if(!(e instanceof DOMException&&e.name==="SyntaxError"))throw e}
             if(a.bufferedAmount!==0 || a.readyState!==1)throw 3;
             n.textContent+="o";
         };
@@ -227,12 +227,12 @@ fn socket_close_arguments_are_checked_even_after_retirement() {
         const a=new WebSocket(" WSS://t.example/chat "), b=new WebSocket("other");
         if(b.url!=="wss://t.example/dir/other")throw 1;
         for(const code of [-64536,66536,NaN,Infinity]){
-            try{a.close(code);throw 2}catch(e){if(!(e instanceof SyntaxError))throw e}
+            try{a.close(code);throw 2}catch(e){if(!(e instanceof DOMException&&e.name==="InvalidAccessError"))throw e}
         }
         a.close(undefined,"no status");
         function tooLong(){
             for(const text of ["a".repeat(124),"é".repeat(62)]){
-                try{a.close(1000,text);throw 3}catch(e){if(!(e instanceof SyntaxError))throw e}
+                try{a.close(1000,text);throw 3}catch(e){if(!(e instanceof DOMException&&e.name==="SyntaxError"))throw e}
             }
         }
         tooLong();

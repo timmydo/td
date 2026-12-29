@@ -229,11 +229,17 @@ fn invalid_live_json_rejects_only_its_consumer_and_aborting_releases_the_slow_br
         const x=document.querySelector("p"), controller=new AbortController();
         fetch("path",{signal:controller.signal}).then(async r=>{
             const other=r.clone(), slow=r.clone();
-            try{await r.json();}catch(e){x.textContent=e.name;}
+            try{await r.json();}catch(e){
+                if(!(e instanceof SyntaxError)||e instanceof DOMException)throw e;
+                x.textContent=e.name;
+            }
             const text=await other.text();
             x.textContent+=text;
             controller.abort();
-            try{await slow.text();}catch(e){x.textContent+=e.name;}
+            try{await slow.text();}catch(e){
+                if(!(e instanceof DOMException)||e.code!==DOMException.ABORT_ERR)throw e;
+                x.textContent+=e.name;
+            }
             if(!slow.bodyUsed)throw 1;
             x.textContent+="!";
         });
@@ -284,8 +290,11 @@ fn live_members_replace_and_insert_around_viable_siblings() {
         b.replaceWith(c);
         c.after({toString(){c.remove();return "absent"}});
         if(m.textContent!=="ACxByzend")throw 8;
-        for(const action of [()=>m.replaceChild(m,a),()=>m.replaceChild(c,b),()=>a.replaceWith(m)]){
-            try{action();throw 9}catch(e){if(!(e instanceof TypeError))throw e}
+        for(const action of [()=>m.replaceChild(m,a),()=>a.replaceWith(m)]){
+            try{action();throw 9}catch(e){if(!(e instanceof DOMException&&e.name==="HierarchyRequestError"))throw e}
+        }
+        try{m.replaceChild(c,b);throw 9}catch(e){
+            if(!(e instanceof DOMException&&e.name==="NotFoundError"))throw e;
         }
     "#,
     );

@@ -357,9 +357,12 @@ fn computed_styles_are_live_read_only_and_use_resolved_lengths() {
         x.style.color="blue";
         if(c.fontSize!=="20px" || c.getPropertyValue("COLOR")!=="rgb(0, 0, 255)") throw 4;
         for(const f of [()=>c.color="red",()=>c.setProperty("display","none"),
-             ()=>getComputedStyle(x,"::before"),()=>Reflect.set(x.style,"color","red",c),
+             ()=>Reflect.set(x.style,"color","red",c),
             ()=>CSSStyleDeclaration.prototype.setProperty.call(c,"color","red"),
-            ()=>c.removeProperty("color"),()=>c.cssText="",()=>Object.defineProperty(c,"width",{value:"1px"})]){
+            ()=>c.removeProperty("color"),()=>c.cssText=""]){
+            try{f();throw 5}catch(e){if(!(e instanceof DOMException && e.name==="NoModificationAllowedError"))throw e}
+        }
+        for(const f of [()=>getComputedStyle(x,"::before"),()=>Object.defineProperty(c,"width",{value:"1px"})]){
             try{f();throw 5}catch(e){if(!(e instanceof TypeError))throw e}
         }
         if(x.style.color!=="blue") throw 6;

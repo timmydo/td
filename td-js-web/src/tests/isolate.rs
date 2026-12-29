@@ -204,3 +204,24 @@ fn site_cannot_override_a_host_stop_or_sweep_during_setup() {
         assert_eq!(prepared.start(options(), &mut h).err(), Some(stop));
     }
 }
+
+#[test]
+fn dom_exception_names_survive_the_site_wire() {
+    const KEY: u64 = 0x444f4d;
+    let s = begin(
+        KEY,
+        r#"<p id=out></p><script>
+        const p=document.querySelector("p");
+        for(const [action,name] of [
+            [()=>p.removeChild(document.body),"NotFoundError"],
+            [()=>p.appendChild(p),"HierarchyRequestError"],
+            [()=>p.setAttribute("a b","x"),"InvalidCharacterError"],
+            [()=>document.documentElement.outerHTML="","NoModificationAllowedError"]
+        ]){
+            try{action();throw 1}catch(e){if(!(e instanceof DOMException)||e.name!==name)throw e}
+        }
+    </script>"#,
+    );
+    drop(s);
+    release(KEY);
+}

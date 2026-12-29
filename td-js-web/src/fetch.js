@@ -2,7 +2,7 @@
 ((native,blobs,events,installXHR,socket,installLive,serializeForm) => {
     "use strict";
     const create=Object.create, define=Object.defineProperty, apply=Reflect.apply, keys=Object.keys;
-    const Bad=TypeError, Failure=Error, make=Promise, parse=JSON.parse;
+    const Bad=TypeError, Failure=DOMException, make=Promise, parse=JSON.parse;
     const stringify=String, upper=String.prototype.toUpperCase;
     const get=WeakMap.prototype.get, set=WeakMap.prototype.set;
     const controllers=new WeakMap(), signals=new WeakMap(), replies=new WeakMap();
@@ -24,9 +24,7 @@
         return stringify(value);
     }
     function aborted() {
-        const e=new Failure("Request aborted");
-        define(e,"name",{__proto__:null,value:"AbortError",configurable:true});
-        return e;
+        return new Failure("Request aborted","AbortError");
     }
     class AbortSignal {
         constructor(){ throw new Bad("Illegal constructor"); }

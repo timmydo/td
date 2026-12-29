@@ -254,6 +254,7 @@ impl Page {
             host,
         };
         // Only the fixed setup programs receive the native binding.
+        install(&mut engine, &mut env, include_bytes!("exception.js"))?;
         if grants.storage {
             install(&mut engine, &mut env, include_bytes!("storage.js"))?;
         }

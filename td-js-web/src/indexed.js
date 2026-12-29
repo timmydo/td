@@ -9,7 +9,7 @@
     // Moves dense rows as one block, and calls nothing a page can replace.
     const move=Array.prototype.copyWithin;
     const slots=new WeakMap(), get=WeakMap.prototype.get, put=WeakMap.prototype.set;
-    const Failure=Error, Bad=TypeError;
+    const Failure=DOMException, Bad=TypeError;
     // A transaction reads and a commit writes a whole database, as JSON of
     // its names, keys and encoded values. Its text, the values within one
     // record and the requests waiting are bounded by the script memory.
@@ -17,9 +17,7 @@
     // A row takes more than a kilobyte of it however short.
     const maxRows=16384;
     function failure(name) {
-        const e=new Failure(name);
-        define(e,"name",{__proto__:null,value:name,configurable:true});
-        return e;
+        return new Failure(name,name);
     }
     // Refused for what one site may keep, which the window tells the person.
     function quota() {

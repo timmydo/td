@@ -2,7 +2,7 @@
 ((installBlobs,installGeometry,installForms) => (native, root, codec, installFetch, indexed, installSocket) => {
     "use strict";
     const window = globalThis, create = Object.create, stringify = String;
-    const apply = Reflect.apply, BadReceiver = TypeError, Invalid = SyntaxError;
+    const apply = Reflect.apply, BadReceiver = TypeError;
     const define = Object.defineProperty;
     const weakGet = WeakMap.prototype.get, weakSet = WeakMap.prototype.set;
     const slice = String.prototype.slice, states = new WeakMap();
@@ -353,7 +353,7 @@
         dispatchEvent(event) {return !dispatch(this??window,event,false);}
     }
 
-    const events=new WeakMap(), Failure=Error;
+    const events=new WeakMap(), Failure=DOMException;
     function eventState(event) {
         const s=apply(weakGet,events,[event]);
         if(!s) throw new BadReceiver("Expected an event");
@@ -434,14 +434,15 @@
     function tokens(list, op, args, force) {
         const id=state(list,TokenList).id, add=create(null), remove=create(null);
         let token;
+        for(let i=0;i<args.length;i++)args[i]=string(args[i]);
+        if(op==="replace"&&(!args[0]||!args[1]))throw new Failure("Empty class token","SyntaxError");
         for (let i=0; i<args.length; i++) {
-            token=string(args[i]);
+            token=args[i];
             if (op!=="contains") {
-                if (!token) throw new Invalid("Empty class token");
+                if (!token) throw new Failure("Empty class token","SyntaxError");
                 for (let j=0; j<token.length; j++)
-                    if (space(token[j])) throw new Invalid("Whitespace in class token");
+                    if (space(token[j])) throw new Failure("Whitespace in class token","InvalidCharacterError");
             }
-            args[i]=token;
             if (op==="remove") remove[token]=true;
         }
         const original=native("getAttribute",id,"class"), value=original ?? "";
@@ -523,10 +524,16 @@
             if(arguments.length<2) throw new BadReceiver("Expected two tokens");
             return tokens(this,"replace",[oldToken,newToken]);
         }
-        contains(token) {return tokens(this,"contains",[token]);}
+        contains(token) {
+            if(!arguments.length)throw new BadReceiver("Expected a token");
+            return tokens(this,"contains",[token]);
+        }
         add(...words) {tokens(this,"add",words);}
         remove(...words) {tokens(this,"remove",words);}
-        toggle(word,force) {return tokens(this,"toggle",[word],force);}
+        toggle(word,force) {
+            if(!arguments.length)throw new BadReceiver("Expected a token");
+            return tokens(this,"toggle",[word],force);
+        }
         get value() {return native("getAttribute",state(this,TokenList).id,"class") ?? "";}
         set value(v) {edit("setAttribute",state(this,TokenList).id,"class",string(v));}
         toString() {return this.value;}
@@ -558,7 +565,7 @@
     function select(op,id,args) {
         if(!args.length) throw new BadReceiver("Expected a selector");
         const result=native(op,id,string(args[0]));
-        if(result===undefined) throw new Invalid("Invalid selector");
+        if(result===undefined) throw new Failure("Invalid selector","SyntaxError");
         if(op==="matches") return result;
         if(op!=="all") return wrap(result);
         const list=create(NodeList.prototype), descriptor=create(null);
@@ -721,7 +728,7 @@
     }
     function connectedNode(id) {return treeRoot(id,true)===root;}
     function childId(node) {
-        if(apply(weakGet,shadowHosts,[node])) throw new BadReceiver("Cannot insert a shadow root");
+        if(apply(weakGet,shadowHosts,[node])) throw new Failure("Cannot insert a shadow root","HierarchyRequestError");
         return nodeId(node);
     }
     function detach(id) {
@@ -730,7 +737,8 @@
     }
     function copyNode(source,deep){
         const id=nodeId(source);
-        if(id===root||apply(weakGet,shadowHosts,[source]))throw new BadReceiver("NotSupportedError");
+        if(id===root||apply(weakGet,shadowHosts,[source]))
+            throw new Failure("Unsupported node copy","NotSupportedError");
         const copy=native("copyNode",id,deep?1:0), node=wrap(copy);
         if(defined)upgradeTree(copy);
         return node;
@@ -1053,7 +1061,7 @@
         function set(key,value) {
             value=string(value);
             const name=dataName(key);
-            if(name===null) throw new Invalid("Invalid dataset key");
+            if(name===null) throw new Failure("Invalid dataset key","SyntaxError");
             edit("setAttribute",id,name,value);
             return true;
         }
@@ -1278,8 +1286,13 @@
         repair(heap.length,{handler,args:[],id:0,level:0,repeat:false,
             due:native("timerNow"),order:++order,index:-1});
     }
+    function nodeResult(value) {
+        if(typeof value==="string")throw new Failure(value,value);
+        return value;
+    }
     function mutate(args) {
         const result=apply(native,undefined,args);
+        if(args[0]!=="style")nodeResult(result);
         if(args[0]==="removeAttribute" || (args[0]==="toggleAttribute"&&!result)){
             // A later write can reuse the same name before the next read.
             const owner=apply(get,wrappers,[args[1]]);
@@ -1302,7 +1315,7 @@
             });
             if(replace) native("firstChild",args[1],0);
             else if(!observable && (!defined || native("firstChild",args[1],1)===null))
-                return apply(native,undefined,args);
+                return mutate(args);
         }
         const start=native("recordCount");
         try {return mutate(args);}
@@ -1317,7 +1330,7 @@
     function styleRead(object) {return apply(weakGet,resolved,[object])?"computed":"style";}
     function mutableStyle(object,supplied=0,required=0) {
         const id=styleId(object,supplied,required);
-        if(apply(weakGet,resolved,[object])) throw new BadReceiver("Read-only style");
+        if(apply(weakGet,resolved,[object])) throw new Failure("Read-only style","NoModificationAllowedError");
         return id;
     }
     function styleId(object, supplied=0, required=0) {
@@ -1385,7 +1398,7 @@
                 if(styleIndex(k)>=0) return false;
                 const name=key(t,k);
                 if(name===null) return writeProp(t,k,v,r);
-                if(computed) throw new BadReceiver("Read-only style");
+                if(computed) throw new Failure("Read-only style","NoModificationAllowedError");
                 setStyle(mutableStyle(r),name,v);
                 return true;
             },
@@ -1429,7 +1442,7 @@
     function adjacentPosition(key) {
         const where=key.length<=11 ? apply(lower,key,[]) : "";
         if(where!=="beforebegin" && where!=="afterbegin" &&
-           where!=="beforeend" && where!=="afterend") throw new Invalid("Invalid position");
+           where!=="beforeend" && where!=="afterend") throw new Failure("Invalid position","SyntaxError");
         return where;
     }
     function adjacent(id,key,element,text) {
@@ -1449,10 +1462,11 @@
         attachShadow(options) {
             const id=receiver(this), mode=string(options?.mode);
             const name=native("localName",id);
+            if(mode!=="open"&&mode!=="closed")throw new BadReceiver("Invalid shadow root mode");
             if(mode!=="open" || native("namespaceURI",id)!==htmlURI ||
                (!hostTags[name] && !validName(name)) || apply(weakGet,shadowRoots,[this]))
-                throw new BadReceiver("Unsupported shadow root");
-            const shadow=wrap(native("newShadow",id));
+                throw new Failure("Unsupported shadow root","NotSupportedError");
+            const shadow=wrap(nodeResult(native("newShadow",id)));
             setPrototype(shadow,ShadowRoot.prototype);
             apply(weakSet,shadowHosts,[shadow,this]);
             apply(weakSet,shadowRoots,[this,shadow]);
@@ -1681,7 +1695,7 @@
         } catch(e) {
             native("error");
             if(fresh) {
-                const failed=wrap(native("element",root,def.name));
+                const failed=wrap(nodeResult(native("element",root,def.name)));
                 apply(weakSet,instances,[failed,create(null)]);
                 return failed;
             }
@@ -1931,7 +1945,7 @@
                 building.used=true;
                 return setPrototype(building.node,def.prototype);
             }
-            const node=wrap(native("element",root,def.name));
+            const node=wrap(nodeResult(native("element",root,def.name)));
             apply(weakSet,instances,[node,def]);
             return setPrototype(node,def.prototype);
         }
@@ -1943,12 +1957,13 @@
         constructor() {throw new BadReceiver("Illegal constructor");}
         define(name,ctor,options=undefined) {
             checkRegistry(this);
+            if(arguments.length<2)throw new BadReceiver("Expected a name and constructor");
             name=string(name);
-            if(!validName(name)) throw new Invalid("Invalid custom element name");
             if(typeof ctor!=="function" || (options!=null && options.extends!==undefined))
                 throw new BadReceiver("Expected an autonomous element constructor");
+            if(!validName(name)) throw new Failure("Invalid custom element name","SyntaxError");
             if(defining || apply(get,registry,[name]) || apply(get,byConstructor,[ctor]))
-                throw new BadReceiver("Duplicate or nested definition");
+                throw new Failure("Duplicate or nested definition","NotSupportedError");
             defining=true;
             let def;
             try {
@@ -1999,7 +2014,7 @@
             if(pending) return pending.promise;
             const next=create(null);
             next.promise=new ResultPromise((resolve,reject)=>{
-                if(!validName(name)) reject(new Invalid("Invalid custom element name"));
+                if(!validName(name)) reject(new Failure("Invalid custom element name","SyntaxError"));
                 else {
                     const def=apply(get,registry,[name]);
                     if(def) resolve(def.ctor);
@@ -2116,18 +2131,20 @@
             return id;
         }
         function size(w,h) {
+            if(!w||!h)throw new Failure("Empty image","IndexSizeError");
             if(w<=0 || h<=0 || w>4096 || h>4096 || w*h>2097152 || !finite(w*h))
                 throw new range("Invalid image size");
         }
         class ImageData {
             constructor(data,width,height=undefined) {
+                if(arguments.length<2)throw new BadReceiver("Expected image dimensions");
                 let bytes,w,h;
                 if(data!=null && typeof data==="object" && apply(tag,data,[])==="Uint8ClampedArray") {
                     w=width>>>0;
                     const n=native("blob","size",data);
                     h=height===undefined?n/(4*w):height>>>0;
                     size(w,h);
-                    if(h!==trunc(h) || n!==4*w*h) throw new range("Image length mismatch");
+                    if(h!==trunc(h) || n!==4*w*h) throw new Failure("Image length mismatch","IndexSizeError");
                     bytes=data;
                 } else {
                     w=data>>>0;h=width>>>0;
@@ -2226,7 +2243,7 @@
         }
         function ellipse(object,x,y,rx,ry,angle,start,end,reverse) {
             if(!finite(x)||!finite(y)||!finite(rx)||!finite(ry)||!finite(angle)||!finite(start)||!finite(end)) return;
-            if(rx<0 || ry<0) throw new range("Negative radius");
+            if(rx<0 || ry<0) throw new Failure("Negative radius","IndexSizeError");
             const s=context(object), path=s.path, p=s.paint;
             const dir=reverse?-1:1;
             let sweep=dir*(end-start);
@@ -2434,6 +2451,7 @@
             }
             createImageData(w,h){
                 context(this);
+                if(!arguments.length)throw new BadReceiver("Expected image or dimensions");
                 if(arguments.length===1) {
                     const a=image(w);
                     return new ImageData(a.w,a.h);
@@ -2442,6 +2460,7 @@
             }
             getImageData(x,y,w,h){
                 drawing(this);
+                if(arguments.length<4)throw new BadReceiver("Expected image rectangle");
                 x=x|0;y=y|0;w=w|0;h=h|0;
                 if(w<0){x+=w;w=-w;}
                 if(h<0){y+=h;h=-h;}
@@ -2470,7 +2489,7 @@
                 if(arguments.length!==3) throw new BadReceiver("Expected image and position");
                 const a=image(value);
                 x=x|0;y=y|0;
-                if(apply(count,a.bytes,[])!==4*a.w*a.h) throw new BadReceiver("Detached ImageData");
+                if(apply(count,a.bytes,[])!==4*a.w*a.h) throw new Failure("Detached ImageData","InvalidStateError");
                 call(context(this).id,"put",x,y,a.w,a.h,a.bytes);
             }
         }
@@ -2519,7 +2538,7 @@
         createElement(name) {
             const id=state(this,Document).id;
             if(!arguments.length) throw new BadReceiver("Expected an element name");
-            const node=wrap(native("element",id,string(name)));
+            const node=wrap(nodeResult(native("element",id,string(name))));
             const local=native("localName",nodeId(node));
             if(local==="script") {
                 hasScripts=true;
@@ -2531,9 +2550,8 @@
         createElementNS(namespace,name) {
             const id=state(this,Document).id;
             if(arguments.length<2) throw new BadReceiver("Expected namespace and name");
-            const uri=string(namespace),local=string(name);
-            if(uri!==svgURI) throw new BadReceiver("Unsupported namespace");
-            return wrap(native("svgElement",id,local));
+            const uri=namespace==null?"":string(namespace), qualified=string(name);
+            return wrap(nodeResult(native("svgElement",id,qualified,uri)));
         }
         createTextNode(data) {
             const id=state(this,Document).id;
@@ -2563,7 +2581,7 @@
             } else if(id===false) {
                 const svg=native("firstChild",root,1);
                 const first=native("firstChild",svg,0);
-                id=native("svgElement",root,"title");
+                id=native("svgElement",root,"title",svgURI);
                 edit("insert",svg,id,first===null?-1:first);
             }
             edit("setText",id,text);
@@ -2646,9 +2664,7 @@
             Uint16Array,Int32Array,Uint32Array,Float16Array,Float32Array,Float64Array,
             BigInt64Array,BigUint64Array};
         function refuse() {
-            const e=new Failure("Value cannot be cloned");
-            define(e,"name",{__proto__:null,value:"DataCloneError",configurable:true});
-            throw e;
+            throw new Failure("Value cannot be cloned","DataCloneError");
         }
         function clone(value,moves=undefined) {
             const seen=new Table(), stack=nullArray([],null);
@@ -2900,9 +2916,7 @@
             const saved=cloneData(args[0]);
             const next=url.length>2048?null:url===""?native("documentURL"):native("url","join",url,native("baseURI"));
             if(next===null || !native("history",push?"push":"replace",next)) {
-                const error=new Failure("Invalid history URL");
-                define(error,"name",{__proto__:null,value:"SecurityError",configurable:true});
-                throw error;
+                throw new Failure("Invalid history URL","SecurityError");
             }
             remember(push,saved);
         }
@@ -2956,9 +2970,7 @@
         if(t.kind===TokenList) throw new BadReceiver("Expected an event target");
         const e=eventState(event);
         if(e.path) {
-            const error=new Failure("Event already being dispatched");
-            define(error,"name",{__proto__:null,value:"InvalidStateError",configurable:true});
-            throw error;
+            throw new Failure("Event already being dispatched","InvalidStateError");
         }
         // Capture the path before any listener runs. Detached subtrees
         // and standalone targets never propagate to the window.
@@ -3057,9 +3069,7 @@
                 const address=native("url","join",specifier,native("baseURI"));
                 const id=address===null?null:native("worker","start",address);
                 if(id===null) {
-                    const e=new Failure("Worker not admitted");
-                    define(e,"name",{__proto__:null,value:"SecurityError",configurable:true});
-                    throw e;
+                    throw new Failure("Worker not admitted","SecurityError");
                 }
                 register(this,null,Worker);
                 apply(weakSet,ids,[this,id]);

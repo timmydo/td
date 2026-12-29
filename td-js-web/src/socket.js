@@ -3,7 +3,7 @@
 ((native,events,blobs,string,expose)=>{
     "use strict";
     const map=new WeakMap(), get=WeakMap.prototype.get, set=WeakMap.prototype.set;
-    const slots=Object.create(null), define=Object.defineProperty, apply=Reflect.apply;
+    const slots=Object.create(null), apply=Reflect.apply;
     const slice=String.prototype.slice, lower=String.prototype.toLowerCase;
     const index=String.prototype.indexOf, floor=Math.floor;
     function status(value) {
@@ -11,22 +11,20 @@
         const code=fraction>0.5 || (fraction===0.5 && lo%2!==0)?lo+1:lo;
         return code===1000 || (code>=3000 && code<=4999)?code:null;
     }
-    const Bad=TypeError, Invalid=SyntaxError, Full=RangeError, Failure=Error;
+    const Bad=TypeError, Full=RangeError, Failure=DOMException;
     function state(object) {
         const s=apply(get,map,[object]);
         if(!s) throw new Bad("Illegal invocation");
         return s;
     }
     function invalid() {
-        const e=new Failure("Connection not open");
-        define(e,"name",{__proto__:null,value:"InvalidStateError",configurable:true});
-        throw e;
+        throw new Failure("Connection not open","InvalidStateError");
     }
     class WebSocket {
         constructor(url,protocols=undefined) {
             if(!arguments.length || protocols!==undefined) throw new Bad("Expected socket URL only");
             let ref=string(url);
-            if(ref.length>2048) throw new Invalid("Invalid URL");
+            if(ref.length>2048) throw new Failure("Invalid URL","SyntaxError");
             let start=0,end=ref.length;
             while(start<end && ref[start]<=" ")start++;
             while(end>start && ref[end-1]<=" ")end--;
@@ -35,7 +33,7 @@
                 ref="https:"+apply(slice,ref,[4]);
             const address=ref.length>2048?null:native("url","join",ref,native("baseURI"));
             const id=address===null?null:native("socket",0,address);
-            if(id===null) throw new Invalid("Expected a secure same-origin URL");
+            if(id===null) throw new Failure("Expected a secure same-origin URL","SyntaxError");
             const endpoint="wss:"+apply(slice,address,[6]);
             const origin=apply(slice,endpoint,[0,apply(index,endpoint,["/",6])]);
             const s={__proto__:null,id,endpoint,origin,target:this,ready:0,type:"blob"};
@@ -71,8 +69,8 @@
         close(code=undefined,reason="") {
             const s=state(this);
             const n=code===undefined?0:status(code), text=string(reason);
-            if(n===null) throw new Invalid("Invalid code");
-            if(text.length>123 || !native("socket",5,text)) throw new Invalid("Invalid reason");
+            if(n===null) throw new Failure("Invalid code","InvalidAccessError");
+            if(text.length>123 || !native("socket",5,text)) throw new Failure("Invalid reason","SyntaxError");
             if(s.ready>=2) return;
             native("socket",2,s.id,n,n?text:"");
             s.ready=2;

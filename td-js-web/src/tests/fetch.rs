@@ -700,11 +700,20 @@ fn xhr_checks_modes_and_preserves_recycled_slots_on_reentrant_abort() {
         const n=document.getElementById("x"), x=new XMLHttpRequest();
         if(Object.getPrototypeOf(XMLHttpRequest)!==EventTarget ||
             Object.getPrototypeOf(AbortSignal)!==EventTarget) throw 1;
-        for(const args of [["GET","/",false],["GET","/",true,"u"],["patch","/"],
-                           ["TRACE","/"],["GET","/".repeat(2049)]]){
+        for(const args of [["GET","/",true,"u"],["patch","/"],["Ā","/"]]){
             try{x.open(...args);throw 2}catch(e){if(!(e instanceof TypeError))throw e}
         }
-        try{x.send();throw 3}catch(e){if(e.name!=="InvalidStateError")throw e}
+        function rejected(method,url,async,name){
+            try{x.open(method,url,async);throw 2}catch(e){
+                if(!(e instanceof DOMException)||e.name!==name)throw e;
+            }
+        }
+        for(const method of ["connECT","TRACE","track"])rejected(method,"/",true,"SecurityError");
+        for(const method of ["","bad name","\t","é"])rejected(method,"/",true,"SyntaxError");
+        new XMLHttpRequest().open("GET","/".repeat(2048));
+        rejected("GET","/".repeat(2049),true,"SyntaxError");
+        rejected("GET","/",false,"InvalidAccessError");
+        try{x.send();throw 3}catch(e){if(!(e instanceof DOMException)||e.name!=="InvalidStateError")throw e}
         x.open("GET","/first");
         x.onreadystatechange=()=>{
             if(x.readyState===2){

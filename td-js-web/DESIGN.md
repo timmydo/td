@@ -535,7 +535,7 @@ and polls for interruption during conversion.
 In page realms, `btoa` encodes code units up to 255 with standard
 padded base64. `atob` accepts the standard alphabet with optional
 padding, ASCII whitespace and discarded low bits. Invalid input
-throws an error named InvalidCharacterError. Both limit input to
+throws InvalidCharacterError. Both limit input to
 4,194,304 UTF-16 code units, charge conversion work and
 use the host's budgeted text scratch.
 
@@ -648,7 +648,7 @@ the next number. The initial module graph keeps its original URLs.
 data” and expose a separate copy as history.state. Omitted, null
 and empty URLs retain the current address. Other URLs resolve
 against baseURI and must serialize to the same origin. Violations
-throw an Error named SecurityError. Successful writes update
+throw SecurityError. Successful writes update
 Location and document.URL immediately without dispatching events.
 
 `back`, `forward`, nonzero `go` and setting location.hash enqueue
@@ -798,12 +798,16 @@ termination or session destruction. It returns a policy-filtered
 answer via `deliver_reply`. Tickets match by allocation
 identity. Aborted, stale, duplicate and foreign answers cannot settle
 a promise. A completion is its own sliced task and drains microtasks.
-Script abort rejects with the signal reason, host abort with an error
-named AbortError. The signal is an EventTarget. Script abort emits
+Script abort rejects with the signal reason, host abort with
+AbortError. The signal is an EventTarget. Script abort emits
 one synchronous abort event after cancelling all matching tickets.
 
 The same grant exposes asynchronous XMLHttpRequest. open admits
-the same methods, send queues a ticket and ignores GET/HEAD bodies.
+the same methods. Following [the XHR standard](https://xhr.spec.whatwg.org/#the-open()-method),
+it rejects malformed method tokens with SyntaxError and forbidden
+methods with SecurityError. Synchronous requests raise InvalidAccessError
+and URLs over 2048 code units raise SyntaxError. Other unsupported
+methods raise TypeError. send queues a ticket and ignores GET/HEAD bodies.
 Other methods take the same body types as Fetch. Queue and body
 refusals dispatch error on a later task. A new open cancels
 the previous ticket. Completion dispatches readystatechange for
@@ -910,7 +914,7 @@ buffers. At one-quarter occupancy after removal a table tries to
 shrink to its live size, keeping its current buffer if the budget
 cannot fit both during the move. The backend prepares a
 replacement before it changes the old value or quota. A refused
-write throws an error named QuotaExceededError. Host cancellation
+write throws QuotaExceededError. Host cancellation
 and script allocation failure still terminate execution.
 
 ## IndexedDB
@@ -1022,8 +1026,7 @@ including unreferenced ones. Transfers preserve observable ownership
 by copying within the ordinary allocation and execution limits.
 
 Functions, proxies, registered DOM nodes, other unsupported classes,
-invalid transfer entries and excess visits raise an Error named
-DataCloneError. There is no DOMException.
+invalid transfer entries and excess visits raise DataCloneError.
 An ordinary wrapper from another installer whose prototype
 was replaced with Object.prototype or null may copy as a record.
 Only enumerable fields copy, never its private state. Dropping
@@ -1114,6 +1117,22 @@ request once and never runs script. Oversize responses or refusals
 queue a generic error. Termination invalidates outstanding requests.
 
 ## The binding
+
+Pages and dedicated workers install [DOMException](https://webidl.spec.whatwg.org/#idl-DOMException)
+before author code. Its prototype inherits from Error.prototype.
+Each instance keeps name, message and legacy code in private state
+charged to that realm. Unmapped names have code zero. There is no
+special serialization of exception objects or stack capture.
+
+Platform failures with DOM names throw or reject with that realm's
+DOMException. This includes [invalid selectors and class tokens](https://dom.spec.whatwg.org/).
+Empty tokens raise SyntaxError and tokens containing ASCII whitespace
+raise InvalidCharacterError on a write. Native node edits and HTML
+writes return a fixed exception name in place of their usual non-text
+result. This survives site isolation without exposing host diagnostics
+or interpreting errors thrown by page code. Invalid receivers, argument
+types and unsupported policy inputs still raise TypeError. Ordinary
+JavaScript exceptions, including JSON parse errors, pass through.
 
 Only fixed setup programs, compiled before page code, receive the
 private host binding. Their closures retain the dispatcher,
@@ -1282,8 +1301,8 @@ A fresh identity gets its own attributes and children. It inherits
 no registered listeners, shadow tree, canvas pixels, files, private
 editor state or script start authority. The copy is detached and
 sends no mutation records. Defined custom elements upgrade before
-return as for detached parsed nodes. Documents and shadow roots
-are refused.
+return as for detached parsed nodes. Copies of documents and shadow
+roots raise NotSupportedError.
 
 Each element must pass the HTML fragment policy, including its
 restrictions on forms and addresses. New elements go through
@@ -1318,7 +1337,11 @@ metadata is weak. There is no separate unbounded reaction log.
 The SVG subset of createElementNS accepts the SVG namespace URI
 and unprefixed ASCII names beginning with a letter or underscore,
 then letters, digits, underscores, dots and hyphens. Names retain
-case. Parsed and constructed elements expose namespaceURI. SVGElement
+case. Before applying that subset, the binding checks
+[qualified names](https://dom.spec.whatwg.org/#validate-and-extract).
+Bad syntax raises InvalidCharacterError, an invalid namespace combination
+raises NamespaceError and valid unsupported names raise TypeError.
+Parsed and constructed elements expose namespaceURI. SVGElement
 and SVGSVGElement share the ordinary element bindings and report
 ownerSVGElement within consecutive SVG ancestors. The inline painter
 skips subtrees whose names would change when parsed as SVG in HTML. Geometry, transform,
@@ -1354,8 +1377,10 @@ in order (DOM §4.2.6). prepend reads the first child after this move.
 An empty temporary fragment is freed. If a later edit refuses, earlier
 moves can leave a fragment observable through parentNode. Each edit
 spends td-html fuel and queues its ordinary mutation records. Creating
-a detached node alone queues none. Rejected edits use built-in errors,
-including TypeError for hierarchy, reference and name errors.
+a detached node alone queues none. The binding reports
+HierarchyRequestError for invalid hierarchies and excessive depth,
+NotFoundError for a missing reference or child and InvalidCharacterError
+for an invalid element or attribute name.
 
 Document and elements have getElementsByTagName. Its HTMLCollection
 visits descendants in tree order, matching HTML names without ASCII
@@ -1475,7 +1500,7 @@ replacement needs a parent and otherwise does nothing. Adjacent
 insertion accepts beforebegin, afterbegin, beforeend and afterend.
 The two outside positions require a parent. A document cannot be
 the destination. An invalid position throws SyntaxError and an
-unsupported destination throws TypeError.
+unsupported destination throws NoModificationAllowedError.
 
 The binding inspects the detached result, including all template
 contents, before a single checked tree edit. It rejects the whole
@@ -1661,7 +1686,7 @@ At each host the event is retargeted, including for capture, and
 both host listener groups run at target phase. During dispatch,
 composedPath returns a fresh copy of the path. Afterwards it returns
 an empty list, currentTarget is null and eventPhase is NONE.
-Redispatch of an active event throws an error named InvalidStateError.
+Redispatch of an active event throws InvalidStateError.
 
 Each invocation snapshots its listeners and respects removals, once,
 passive and both propagation stops. Listener exceptions are counted.
@@ -2011,7 +2036,8 @@ can be read by exact name. The other property names fold ASCII case.
 See td-css/DESIGN.md §6 for serialization and omissions. A supplied
 width and height follow box-sizing. Used padding and margin are in
 CSS pixels. Priorities, shorthands and cssText return empty strings.
-Mutation attempts through setters and mutating methods throw TypeError.
+Mutation attempts through setters and mutating methods throw
+NoModificationAllowedError.
 
 ## Publication
 

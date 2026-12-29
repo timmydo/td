@@ -92,12 +92,15 @@ fn conversion_precedes_context_choice_and_invalid_positions_throw() {
         if(b.innerHTML!=="<i>y</i>"||p.innerHTML!=="x")throw 2;
         const root=document.body.parentNode;
         for(const call of [()=>p.insertAdjacentHTML('afterend',''),()=>root.outerHTML='',
-            ()=>root.insertAdjacentHTML('beforebegin',''),()=>a.insertAdjacentHTML('beforeend'),
+            ()=>root.insertAdjacentHTML('beforebegin','')]){
+            try{call();throw 3}catch(e){if(!(e instanceof DOMException&&e.name==="NoModificationAllowedError"))throw e}
+        }
+        for(const call of [()=>a.insertAdjacentHTML('beforeend'),
             ()=>a.innerHTML=Symbol(),()=>a.insertAdjacentHTML.call({},'beforeend','ok')]){
             try{call();throw 3}catch(e){if(!(e instanceof TypeError))throw e}
         }
         try{a.insertAdjacentHTML("before end",{toString(){log.push(3);return ""}});throw 4}
-        catch(e){if(!(e instanceof SyntaxError))throw e}
+        catch(e){if(!(e instanceof DOMException&&e.name==="SyntaxError"))throw e}
         if(log+""!=="1,2,3")throw 5;
         a.insertAdjacentHTML("afterbegin",null);
         if(a.innerHTML!=="null")throw 6;
@@ -119,7 +122,7 @@ fn replacements_under_html_and_fragment_parents() {
         root.insertAdjacentHTML("beforeend","<i>foo</i>");
         if(root.lastChild.outerHTML!=="<i>foo</i>")throw 2;
         const child=document.body.firstChild;
-        try{child.append("a",child);throw 3}catch(e){if(!(e instanceof TypeError))throw e}
+        try{child.append("a",child);throw 3}catch(e){if(!(e instanceof DOMException&&e.name==="HierarchyRequestError"))throw e}
         const f=child.parentNode;
         if(f.nodeType!==11)throw 4;
         child.outerHTML="<b>bar</b>";
@@ -280,11 +283,11 @@ fn fragment_limits_refuse_before_publication() {
         const m=document.getElementById('m');
         try{m.innerHTML='é'.repeat(65);throw 1}catch(e){if(!(e instanceof RangeError))throw e}
         for(const insert of [s=>m.innerHTML=s,s=>m.insertAdjacentHTML('beforeend',s)]) {
-            try{insert('<i>'.repeat(5));throw 2}catch(e){if(!(e instanceof TypeError))throw e}
+            try{insert('<i>'.repeat(5));throw 2}catch(e){if(!(e instanceof DOMException&&e.name==="HierarchyRequestError"))throw e}
         }
         if(m.innerHTML!=='x')throw 3;
         try{document.body.insertAdjacentHTML("beforebegin","<i>".repeat(10));throw 4}
-        catch(e){if(!(e instanceof TypeError))throw e}
+        catch(e){if(!(e instanceof DOMException&&e.name==="HierarchyRequestError"))throw e}
     "#,
     );
     assert_eq!(p.dom.tree.live_nodes(), count);

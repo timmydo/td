@@ -1621,6 +1621,11 @@ crates td-web already makes pages with. What it binds at the
 bindings stage, and what is breadth after it, "Stages" lists; this
 section is the model every binding follows.
 
+The binding installs DOMException in pages and dedicated workers
+(td-js-web/DESIGN.md, "The binding"). Both the in-process engine
+and the site process construct named DOM exceptions in the calling
+realm. The site's native error channel still drops diagnostic text.
+
 ### The mutable tree
 
 td-html's document becomes mutable for script (td-html/DESIGN.md,

@@ -2,17 +2,17 @@
 ((events,blobs,request,cancel,methodId,string,expose)=>{
     "use strict";
     const calls=new WeakMap(), get=WeakMap.prototype.get, set=WeakMap.prototype.set;
-    const apply=Reflect.apply, define=Object.defineProperty, parse=JSON.parse;
-    const Bad=TypeError, Failure=Error;
+    const apply=Reflect.apply, parse=JSON.parse;
+    const Bad=TypeError, Failure=DOMException;
+    const upper=String.prototype.toUpperCase, exec=RegExp.prototype.exec;
+    const nonToken=/[^!#$%&'*+.^_`|~0-9a-zA-Z-]/;
     function state(object) {
         const s=apply(get,calls,[object]);
         if(!s) throw new Bad("Illegal invocation");
         return s;
     }
     function invalid() {
-        const e=new Failure("Invalid request state");
-        define(e,"name",{__proto__:null,value:"InvalidStateError",configurable:true});
-        throw e;
+        throw new Failure("Invalid request state","InvalidStateError");
     }
     function init(object,ready,method,url,type) {
         const s={__proto__:null,object,ready,method,url,type,id:null,sent:false,
@@ -78,11 +78,18 @@
         }
         open(method,url,async=true,user=null,password=null) {
             state(this);
-            if(arguments.length<2 || !async || user!=null || password!=null)
-                throw new Bad("Expected asynchronous request");
-            const verb=string(method), ref=string(url);
+            if(arguments.length<2 || user!=null || password!=null)
+                throw new Bad("Expected method and URL");
+            const verb=string(method);
+            for(let i=0;i<verb.length;i++)if(verb[i]>"\xff")throw new Bad("Expected byte string");
+            const ref=string(url);
+            if(!verb || apply(exec,nonToken,[verb]))throw new Failure("Invalid method","SyntaxError");
+            const normalized=verb.length<=7?apply(upper,verb,[]):"";
+            if(normalized==="TRACE"||normalized==="TRACK"||normalized==="CONNECT")
+                throw new Failure("Forbidden method","SecurityError");
             methodId(verb);
-            if(ref.length>2048) throw new Bad("Invalid URL");
+            if(ref.length>2048)throw new Failure("URL length limit","SyntaxError");
+            if(!async)throw new Failure("Expected asynchronous request","InvalidAccessError");
             const old=state(this);
             stop(old);
             const s=init(this,1,verb,ref,old.type);

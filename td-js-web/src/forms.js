@@ -6,7 +6,7 @@
     const get=WeakMap.prototype.get,put=WeakMap.prototype.set,apply=Reflect.apply,
         create=Object.create,define=Object.defineProperty,describe=Object.getOwnPropertyDescriptor,
         setProto=Object.setPrototypeOf,string=String,lower=String.prototype.toLowerCase,
-        Bad=TypeError,Limit=RangeError,Invalid=Error,values=Array.prototype.values,
+        Bad=TypeError,Limit=RangeError,Failure=DOMException,values=Array.prototype.values,
         well=String.prototype.toWellFormed,execute=RegExp.prototype.exec,
         integer=/^[\t\n\r\f ]*([+-]?[0-9]+)/;
     const custom=new WeakMap(),validities=new WeakMap(),validityOwners=new WeakMap(),
@@ -70,9 +70,7 @@
         const target=receiver(button);
         if(!submit(target))throw new Bad("Expected a submit button");
         if(owner(target)!==id){
-            const e=new Invalid("Submitter does not belong to this form");
-            constant(e,"name","NotFoundError");
-            throw e;
+            throw new Failure("Submitter does not belong to this form","NotFoundError");
         }
         return target;
     }
@@ -251,12 +249,10 @@
     }
     // One prompt per browser click. The host independently binds the RP
     // to the fetched origin and decides whether to offer the request.
-    const Future=Promise, Failure=Error;
+    const Future=Promise;
     let prompt=null;
     function denied(){
-        const e=new Failure("Credential unavailable");
-        define(e,"name",{__proto__:null,value:"NotAllowedError"});
-        return e;
+        return new Failure("Credential unavailable","NotAllowedError");
     }
     function credential(createKey,options){
         return new Future((resolve,reject)=>{

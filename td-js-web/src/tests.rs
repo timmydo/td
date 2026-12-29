@@ -948,12 +948,12 @@ fn selector_conversion_failures_and_private_intrinsics() {
                 excluded.closest("body") || excluded.matches("*")) throw 6;
         }
         function fails(f,T) {
-            try {f()} catch(e){if(e instanceof T) return}
+            try {f()} catch(e){if(e instanceof T && (T!==DOMException||e.name==="SyntaxError"))return}
             throw 2;
         }
-        fails(()=>a.matches("a, #"),SyntaxError);
-        fails(()=>a.closest(":not("),SyntaxError);
-        fails(()=>main.querySelectorAll(""),SyntaxError);
+        fails(()=>a.matches("a, #"),DOMException);
+        fails(()=>a.closest(":not("),DOMException);
+        fails(()=>main.querySelectorAll(""),DOMException);
         fails(()=>document.querySelector(),TypeError);
         fails(()=>a.closest(Symbol()),TypeError);
         fails(()=>main.querySelector.call(document,"main"),TypeError);
@@ -1094,20 +1094,25 @@ fn malformed_edits_and_conversions() {
         &mut p,
         r#"
         const d=document, p=d.getElementById("parent"), b=p.firstChild, i=p.lastChild;
-        function reject(f) {try {f()} catch(e){if(e instanceof TypeError) return} throw 1}
-        reject(()=>d.createElement(""));
-        reject(()=>d.createElement("9tag"));
-        reject(()=>d.createElement("bad tag"));
-        reject(()=>d.createElement("a/b"));
+        function reject(f,name) {
+            try {f()} catch(e){
+                if(name ? e instanceof DOMException && e.name===name : e instanceof TypeError)return;
+            }
+            throw 1;
+        }
+        reject(()=>d.createElement(""),"InvalidCharacterError");
+        reject(()=>d.createElement("9tag"),"InvalidCharacterError");
+        reject(()=>d.createElement("bad tag"),"InvalidCharacterError");
+        reject(()=>d.createElement("a/b"),"InvalidCharacterError");
         reject(()=>d.createElement(Symbol()));
         reject(()=>d.createTextNode());
         reject(()=>d.createElement.call(p,"div"));
         reject(()=>p.insertBefore(b));
-        reject(()=>p.insertBefore(b,d.body));
-        reject(()=>d.body.removeChild(b));
-        reject(()=>b.appendChild(p));
-        reject(()=>b.appendChild(d));
-        reject(()=>b.firstChild.appendChild(i));
+        reject(()=>p.insertBefore(b,d.body),"NotFoundError");
+        reject(()=>d.body.removeChild(b),"NotFoundError");
+        reject(()=>b.appendChild(p),"HierarchyRequestError");
+        reject(()=>b.appendChild(d),"HierarchyRequestError");
+        reject(()=>b.firstChild.appendChild(i),"HierarchyRequestError");
         reject(()=>p.appendChild(Object.create(b)));
         reject(()=>p.appendChild(b.classList));
         reject(()=>p.appendChild.call(window,b));
@@ -1208,7 +1213,7 @@ fn failed_conversion_and_fragment_queries() {
         &mut p,
         r#"
         const d=document,a=d.querySelector("div"),b=d.querySelector("b");
-        function fails(f) {try{f()}catch(e){if(e instanceof TypeError)return}throw 1}
+        function fails(f) {try{f()}catch(e){if(e instanceof DOMException && e.name==="HierarchyRequestError")return}throw 1}
         fails(()=>d.replaceChildren("x","y"));
         fails(()=>a.replaceChildren("x",d));
     "#,
@@ -1261,9 +1266,9 @@ fn scripted_svg_preserves_namespace_case_and_wrapper_identity() {
     if(nested.ownerSVGElement!==null)throw 8;
     const field=document.createElementNS(ns,"input");
     if("value" in field)throw 6;
-    for(const name of ["","a:b","i j","<i>","1"]){
+    for(const name of ["","i j","<i>","1"]){
         let refused=false;
-        try{document.createElementNS(ns,name)}catch(e){refused=e instanceof TypeError}
+        try{document.createElementNS(ns,name)}catch(e){refused=e instanceof DOMException && e.name==="InvalidCharacterError"}
         if(!refused)throw 7;
     }
     "#,

@@ -434,3 +434,20 @@ fn worker_text_codecs_do_not_require_network_or_document_grants() {
     drain(&mut page);
     result(&mut page, "a😀");
 }
+
+#[test]
+fn dom_exception_in_worker_uses_its_own_intrinsic() {
+    let mut s = session(
+        r#"<p id=out>start</p><script>
+        const w=new Worker("work.js");
+        w.onmessage=e=>document.querySelector("p").textContent=e.data;
+    </script>"#,
+        r#"
+        const D=DOMException;
+        globalThis.DOMException=null;
+        try{postMessage(()=>{})}catch(e){if(e instanceof D&&e.code===25)postMessage(e.name)}
+    "#,
+    );
+    drain(&mut s);
+    result(&mut s, "DataCloneError");
+}

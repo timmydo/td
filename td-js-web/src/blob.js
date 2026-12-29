@@ -8,7 +8,7 @@
     const Buffer=ArrayBuffer, Bytes=Uint8Array, write=Bytes.prototype.set;
     const stringify=String, well=String.prototype.toWellFormed;
     const code=String.prototype.charCodeAt, lower=String.prototype.toLowerCase;
-    const Bad=TypeError, Failure=Error, Limit=RangeError, make=Promise, now=Date.now;
+    const Bad=TypeError, Failure=DOMException, Limit=RangeError, make=Promise, now=Date.now;
     const floor=Math.floor, round=Math.round, trunc=Math.trunc, min=Math.min, max=Math.max;
     const limit=native("blob","limit");
     function data(object,file=false) {
@@ -26,9 +26,7 @@
         if(!count) throw new Bad("Missing input");
         const result=native("blob",op,string(value));
         if(result!==null)return result;
-        const error=new Failure("Invalid binary string");
-        define(error,"name",{__proto__:null,value:"InvalidCharacterError",configurable:true});
-        throw error;
+        throw new Failure("Invalid binary string","InvalidCharacterError");
     }
     const binary={
         atob(data){return convert("atob",data,arguments.length);},
@@ -215,9 +213,7 @@
         const b=data(blob);
         if(label!==undefined) string(label);
         if(reader(object).ready===1) {
-            const e=new Failure("Read in progress");
-            define(e,"name",{__proto__:null,value:"InvalidStateError",configurable:true});
-            throw e;
+            throw new Failure("Read in progress","InvalidStateError");
         }
         const s=initReader(object,1,b.size);
         s.job=events.post(()=>{

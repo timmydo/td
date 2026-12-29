@@ -101,6 +101,40 @@ fn valid_name(name: &str) -> bool {
     }
 }
 
+// Validate the qualified name before applying the SVG subset (DOM §1.4).
+fn svg_name(name: &str, uri: StrView<'_>) -> Result<(), BindingError> {
+    let (prefix, local) = match name.split_once(':') {
+        Some((prefix, local)) => (Some(prefix), local),
+        None => (None, name),
+    };
+    if prefix.is_some_and(|p| {
+        p.is_empty()
+            || p.bytes()
+                .any(|c| matches!(c, 0 | b'\t' | b'\n' | b'\r' | 12 | b' ' | b'/' | b'>'))
+    }) || !valid_name(local)
+    {
+        return Err(BindingError::Type("InvalidCharacterError"));
+    }
+    let is = |s: &[u8]| uri.same(StrView::Latin1(s));
+    if (prefix.is_some() && is(b""))
+        || (prefix == Some("xml") && !is(b"http://www.w3.org/XML/1998/namespace"))
+        || ((name == "xmlns" || prefix == Some("xmlns")) != is(b"http://www.w3.org/2000/xmlns/"))
+    {
+        return Err(BindingError::Type("NamespaceError"));
+    }
+    let mut bytes = local.bytes();
+    if !is(b"http://www.w3.org/2000/svg")
+        || prefix.is_some()
+        || !bytes
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
+        || bytes.any(|c| !(c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-')))
+    {
+        return Err(BindingError::Type("Unsupported SVG name or namespace"));
+    }
+    Ok(())
+}
+
 // Names are folded only on HTML elements (DOM §4.9).
 fn valid_attribute(name: &str) -> bool {
     !name.is_empty()
@@ -316,7 +350,7 @@ impl Dom {
             let result = self.change(host, call, action, id, &mut fuel);
             call.charge((MAX_WORK - fuel.left()) as u32);
             self.trim();
-            return result;
+            return edit_reply(result);
         }
         let node = self
             .tree
@@ -466,7 +500,7 @@ impl Dom {
             CreateShadow => {
                 call.charge(self.shadows.len() as u32);
                 if self.shadows.iter().any(|&(host, _)| host == id) {
-                    return Err(BindingError::Type("Shadow root already attached"));
+                    return Err(BindingError::Type("NotSupportedError"));
                 }
                 if self.shadows.len() >= 64 {
                     self.collect_shadows = 64;
@@ -488,17 +522,8 @@ impl Dom {
             CreateSvg | CreateElement | CreateText | CreateComment => {
                 let fresh = if matches!(action, CreateSvg) {
                     let name = self.scratch.as_str();
-                    call.charge(name.len() as u32);
-                    let mut bytes = name.bytes();
-                    if !bytes
-                        .next()
-                        .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
-                        || bytes.any(|c| {
-                            !(c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-'))
-                        })
-                    {
-                        return Err(BindingError::Type("InvalidCharacterError"));
-                    }
+                    call.charge((name.len() as u32).saturating_mul(3));
+                    svg_name(name, call.text(3)?)?;
                     self.tree.create_element(name, Namespace::Svg, fuel)
                 } else if matches!(action, CreateElement) {
                     // Binding::text already charged decoding. Charge validation too.

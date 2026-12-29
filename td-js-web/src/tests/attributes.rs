@@ -95,7 +95,9 @@ fn live_attributes() {
         e.removeAttribute("class");e.removeAttribute("class");
         if(e.className!=="" || e.getAttributeNames()+""!=="id,data-here,data-a")throw 5;
         for (const args of [[],["bad name","value"],["a=b",1],["",1]]) {
-            try{e.setAttribute(...args);throw 6}catch(err){if(!(err instanceof TypeError))throw err}
+            try{e.setAttribute(...args);throw 6}catch(err){
+                if(!(args.length?err instanceof DOMException && err.name==="InvalidCharacterError":err instanceof TypeError))throw err;
+            }
         }
         if(document.getElementById("j").getAttribute("value")!=="ok")throw 10;
         const input=document.getElementById("i");
@@ -125,7 +127,7 @@ fn dataset_round_trip() {
         if("fooBar" in d || d.fooBar!==undefined)throw 4;
         delete d.Long;
         if(e.hasAttribute('data--long'))throw 5;
-        try {d['wrong-name']=1;throw 6}catch(e){if(!(e instanceof SyntaxError))throw e}
+        try {d['wrong-name']=1;throw 6}catch(e){if(!(e instanceof DOMException && e.name==="SyntaxError"))throw e}
         const sym=Symbol(); d[sym]=5;
         if(d[sym]!==5 || Reflect.preventExtensions(d) || Reflect.ownKeys(d).at(-1)!==sym)throw 7;
         d.toString=null;
@@ -195,9 +197,10 @@ fn attribute_limits_and_descriptors() {
         if(e.id!=='x'||d.key!==undefined||!e.toggleAttribute('title',true)||e.getAttribute('title')!=='ok')throw 3;
         for(const call of [()=>e.removeAttribute('href'),()=>e.toggleAttribute('href'),
             ()=>e.getAttribute(),()=>e.hasAttribute(),()=>e.removeAttribute(),()=>e.toggleAttribute(),
-            ()=>new DOMStringMap(),()=>d['a b']=1]){
+            ()=>new DOMStringMap()]){
           try{call();throw 4}catch(err){if(!(err instanceof TypeError))throw err}
         }
+        try{d['a b']=1;throw 4}catch(e){if(!(e instanceof DOMException && e.name==="InvalidCharacterError"))throw e}
         if(Reflect.defineProperty(d,'x',{get(){return 4}}) ||
            Reflect.defineProperty(d,'x',{value:1,configurable:false}))throw 5;
         if(Reflect.defineProperty(d,'x',{}) || !Reflect.defineProperty(d,'x',{writable:true})
@@ -280,7 +283,7 @@ fn rejected_adjacent_text_does_not_keep_unpublished_nodes() {
                 document.documentElement.insertAdjacentText(i%2 ? "afterend" : "beforebegin","bad");
                 throw 1;
             }
-            catch(e) {if(!(e instanceof TypeError)) throw e}
+            catch(e) {if(!(e instanceof DOMException && e.name==="HierarchyRequestError"))throw e}
         }
     "#,
     );
@@ -302,8 +305,8 @@ fn adjacent_insertions_keep_identity_and_use_literal_text() {
         x.insertAdjacentText('afterbegin','left');
         x.insertAdjacentText('beforeend','right');
         if(box.textContent!=='beforeleftxright<y>z')throw 3;
-        try{x.insertAdjacentElement('beforeend',box);throw 4}catch(e){if(!(e instanceof TypeError))throw e}
-        try{x.insertAdjacentText('bad','fail');throw 5}catch(e){if(!(e instanceof SyntaxError))throw e}
+        try{x.insertAdjacentElement('beforeend',box);throw 4}catch(e){if(!(e instanceof DOMException && e.name==="HierarchyRequestError"))throw e}
+        try{x.insertAdjacentText('bad','fail');throw 5}catch(e){if(!(e instanceof DOMException && e.name==="SyntaxError"))throw e}
         try{x.insertAdjacentElement('afterbegin',box.lastChild);throw 6}catch(e){if(!(e instanceof TypeError))throw e}
         if(x.insertAdjacentElement('beforebegin',y)!==y || x.previousSibling!==y)throw 7;
     "#,
@@ -635,6 +638,111 @@ fn anchor_links_refuse_one_byte_past_the_attribute_bound() {
         }
         a.href="continued";
         if(a.href!=="continued")throw 4;
+    "#,
+    );
+}
+
+#[test]
+fn dom_exception_constructor_codes_descriptors_and_receivers() {
+    let mut p = page("<div></div>", false);
+    run(
+        &mut p,
+        r#"
+        const D=DOMException,e=new D(),named=new D("wrong","SyntaxError");
+        if(!(e instanceof Error)||!(e instanceof D)||e.name!=="Error"||e.message!==""||e.code!==0)throw 1;
+        class Special extends D{}
+        const extra=new Special();
+        if(!Error.isError(e)||!Error.isError(extra)||!(extra instanceof Special)||extra.name!=="Error")throw 9;
+        if(named.name!=="SyntaxError"||named.code!==12||String(named)!=="SyntaxError: wrong"||
+            Object.prototype.toString.call(named)!=="[object DOMException]")throw 2;
+        if(D.SYNTAX_ERR!==12||named.DATA_CLONE_ERR!==25||D.INDEX_SIZE_ERR!==1||
+            new D("","DataCloneError").code!==25||new D("","toString").code!==0||
+            new D("","__proto__").code!==0||new D("","NotAllowedError").code!==0)throw 3;
+        const code=Object.getOwnPropertyDescriptor(D,"SYNTAX_ERR");
+        if(!code.enumerable||code.configurable||code.writable||Object.getPrototypeOf(D.prototype)!==Error.prototype)throw 4;
+        for(const k of ["name","message","code"]){
+            const d=Object.getOwnPropertyDescriptor(D.prototype,k);
+            if(!d.enumerable||!d.configurable||d.set||Object.hasOwn(named,k))throw 5;
+            try{d.get.call({});throw 6}catch(e){if(!(e instanceof TypeError))throw e}
+        }
+        for(const call of [()=>D(),()=>new D(Symbol()),()=>new D("",Symbol())]) {
+            try{call();throw 7}catch(e){if(!(e instanceof TypeError))throw e}
+        }
+        let trace="";
+        const converted=new D({toString(){trace+="m";return 1}},{toString(){trace+="n";return null}});
+        if(trace!=="mn"||converted.name!=="null"||converted.message!=="1")throw 8;
+    "#,
+    );
+}
+
+#[test]
+fn dom_exception_names_at_the_binding_boundary() {
+    let mut p = page("<main><i></i></main><b></b>", false);
+    run(
+        &mut p,
+        r#"
+        const D=DOMException,m=document.querySelector("main"),b=document.querySelector("b");
+        globalThis.DOMException=function(){throw 9};
+        function fails(f,name,code){
+            try{f();throw 1}catch(e){if(!(e instanceof D)||e.name!==name||e.code!==code)throw e}
+        }
+        fails(()=>m.appendChild(m),"HierarchyRequestError",3);
+        fails(()=>m.removeChild(b),"NotFoundError",8);
+        fails(()=>m.insertBefore(m.firstChild,b),"NotFoundError",8);
+        fails(()=>document.createElement("a b"),"InvalidCharacterError",5);
+        const svg="http://www.w3.org/2000/svg";
+        for(const [uri,qualified] of [[null,"x:q"],["","a:b"],[svg,"xml:a"],[svg,"xmlns"],
+            [svg,"xmlns:q"],["http://www.w3.org/2000/xmlns/","q"]])
+            fails(()=>document.createElementNS(uri,qualified),"NamespaceError",14);
+        for(const qualified of [":a","a:","bad name:x","xml: x","a:8"])
+            fails(()=>document.createElementNS(null,qualified),"InvalidCharacterError",5);
+        fails(()=>m.setAttribute("bad name","x"),"InvalidCharacterError",5);
+        fails(()=>m.toggleAttribute(""),"InvalidCharacterError",5);
+        fails(()=>document.documentElement.outerHTML="x","NoModificationAllowedError",7);
+        fails(()=>m.matches("["),"SyntaxError",12);
+        fails(()=>m.insertAdjacentText("none",""),"SyntaxError",12);
+        fails(()=>m.dataset["wrong-key"]="x","SyntaxError",12);
+        fails(()=>m.classList.replace("","x"),"SyntaxError",12);
+        fails(()=>m.classList.add("x y"),"InvalidCharacterError",5);
+        fails(()=>m.classList.replace(" ",""),"SyntaxError",12);
+        fails(()=>m.classList.toggle("\ta"),"InvalidCharacterError",5);
+        fails(()=>b.attachShadow({mode:"open"}),"NotSupportedError",9);
+        fails(()=>atob("?"),"InvalidCharacterError",5);
+        fails(()=>structuredClone(m),"DataCloneError",25);
+        for(const f of [()=>m.classList.toggle(),()=>m.classList.contains(),()=>customElements.define(),
+            ()=>customElements.define("invalid",null),()=>document.createElementNS(svg,"a:b"),()=>m.removeChild({}),()=>m.querySelector(),()=>m.setAttribute(),()=>m.setAttribute("href","x")]){
+            try{f();throw 2}catch(e){if(!(e instanceof TypeError)||e instanceof D)throw e}
+        }
+        const original=new TypeError("HierarchyRequestError");
+        try{m.classList.add({toString(){throw original}});throw 3}catch(e){if(e!==original)throw e}
+        m.setAttribute("title","next");
+        if(m.title!=="next")throw 4;
+    "#,
+    );
+}
+
+#[test]
+fn dom_exception_registry_and_event_failures_keep_their_names() {
+    let mut p = page("<form></form><button></button>", false);
+    run(
+        &mut p,
+        r#"
+        const D=DOMException,button=document.querySelector("button"),form=document.querySelector("form");
+        function fails(f,name){
+            try{f();throw 1}catch(e){if(!(e instanceof D)||e.name!==name)throw e}
+        }
+        class Box extends HTMLElement{}
+        fails(()=>customElements.define("invalid",Box),"SyntaxError");
+        customElements.define("x-box",Box);
+        fails(()=>customElements.define("x-box",Box),"NotSupportedError");
+        fails(()=>form.requestSubmit(button),"NotFoundError");
+        let caught=false;
+        button.addEventListener("x",e=>{
+            fails(()=>button.dispatchEvent(e),"InvalidStateError");
+            caught=true;
+        });
+        button.dispatchEvent(new Event("x"));
+        if(!caught)throw 2;
     "#,
     );
 }

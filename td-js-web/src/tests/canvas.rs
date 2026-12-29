@@ -87,7 +87,11 @@ fn canvas_is_opt_in_and_resizing_resets_the_same_context() {
         if(q.fillStyle!=="#008000")throw 6;
         q.fillRect(3,3,-2,-2);
         if(q.getImageData(1,1,1,1).data[1]!==128)throw 7;
-        for(const f of [()=>q.getImageData(0,0,0,1),()=>q.getImageData(0,0,4096,4096),
+        try{q.getImageData(0,0,0,1);throw 8}catch(e){if(!(e instanceof DOMException&&e.name==="IndexSizeError"))throw e}
+        for(const f of [()=>new ImageData(1),()=>q.createImageData(),()=>q.getImageData(0,0,1)]){
+            try{f();throw 9}catch(e){if(!(e instanceof TypeError))throw e}
+        }
+        for(const f of [()=>q.getImageData(0,0,4096,4096),
             ()=>q.putImageData({},0,0),()=>q.fillRect.call({},0,0,1,1)]){
             try{f();throw 8}catch(e){if(!(e instanceof TypeError || e instanceof RangeError))throw e}
         }
@@ -120,7 +124,7 @@ fn canvas_clips_edges_and_validates_pixel_buffers() {
         const src=new Uint8ClampedArray([10,20,30,40]);
         const data=new ImageData(src,1);
         src.buffer.transfer();
-        try{p.putImageData(data,44,46);throw 5}catch(e){if(!(e instanceof TypeError))throw e}
+        try{p.putImageData(data,44,46);throw 5}catch(e){if(!(e instanceof DOMException&&e.name==="InvalidStateError"))throw e}
         for(let i=0;i<64;i++)p.save();
         try{p.save();throw 6}catch(e){if(!(e instanceof RangeError))throw e}
         c.width=4097;
@@ -256,7 +260,8 @@ fn canvas_circular_and_bezier_segments_are_bounded() {
         if(rgba(16,17)!=="0,0,0,255" || rgba(16,26)!=="0,0,0,255" ||
            rgba(16,30)!=="0,0,0,0")throw 2;
         p.beginPath();p.moveTo(NaN,4);p.lineTo(25,20);
-        for(const fn of [()=>p.arc(1,1,-1,0,1),()=>p.fill("bad"),()=>p.lineTo(1),
+        try{p.arc(1,1,-1,0,1);throw 3}catch(e){if(!(e instanceof DOMException&&e.name==="IndexSizeError"))throw e}
+        for(const fn of [()=>p.fill("bad"),()=>p.lineTo(1),
                 ()=>{for(let i=0;i<6000;i++)p.lineTo(i,8)}]) {
             try{fn();throw 3}catch(e){if(!(e instanceof TypeError || e instanceof RangeError))throw e}
         }

@@ -5,7 +5,7 @@
     const apply=Reflect.apply, read=Reflect.get, write=Reflect.set, has=Reflect.has;
     const ownKeys=Reflect.ownKeys, descriptor=Reflect.getOwnPropertyDescriptor;
     const define=Reflect.defineProperty, drop=Reflect.deleteProperty;
-    const setProto=Object.setPrototypeOf, stringify=String, Bad=TypeError, Failure=Error;
+    const setProto=Object.setPrototypeOf, stringify=String, Bad=TypeError, Failure=DOMException;
 
     function area(object, count, required) {
         const id=apply(weakGet,areas,[object]);
@@ -19,9 +19,7 @@
     }
     function store(id,key,value) {
         if (!native("storage",id,"set",key,string(value))) {
-            const e=new Failure("Storage quota exceeded");
-            define(e,"name",{__proto__:null,value:"QuotaExceededError",configurable:true});
-            throw e;
+            throw new Failure("Storage quota exceeded","QuotaExceededError");
         }
     }
     class Storage {

@@ -103,7 +103,11 @@ fn copied_nodes_reject_shadow_roots_forms_and_fetches_without_publishing() {
         r#"
         for(const n of [document,root,m,m.querySelector("form"),m.querySelector("template")]){
             for(const copy of [()=>n.cloneNode(true),()=>document.importNode(n,true)]){
-                try{copy();throw 1}catch(e){if(!(e instanceof Error))throw e}
+                try{copy();throw 1}catch(e){
+                    if(n===document||n===root){
+                        if(!(e instanceof DOMException)||e.name!=="NotSupportedError"||e.code!==9)throw e;
+                    } else if(!(e instanceof TypeError))throw e;
+                }
             }
         }
         if(root.textContent!=="private")throw 2;

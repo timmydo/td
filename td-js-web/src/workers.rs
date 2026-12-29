@@ -423,6 +423,12 @@ impl Slot {
                 bootstrap(
                     &mut engine,
                     &mut env,
+                    include_bytes!("exception.js"),
+                    Argument::Number(0.0),
+                )?;
+                bootstrap(
+                    &mut engine,
+                    &mut env,
                     include_bytes!("text.js"),
                     Argument::Number(0.0),
                 )?;
