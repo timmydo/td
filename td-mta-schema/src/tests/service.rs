@@ -93,6 +93,7 @@ query d7_barrier() for owner {
 ";
 
 const ACME: &str = "acme";
+const UPKEEP: &str = "upkeep";
 
 fn source() -> String {
     format!("{}{SEED}{SEED2}{SEED7}", crate::SCHEMA)
@@ -1809,7 +1810,7 @@ fn an_expired_ring_reads_in_one_page() {
 #[test]
 fn maintenance_entry_raises_the_barrier() {
     with_world(32, |m, _db, e, _| {
-        for role in ["frontend", "receive", "relay", "acme", "owner"] {
+        for role in ["frontend", "receive", "relay", "acme", UPKEEP, "owner"] {
             assert_eq!(
                 m.query(e, role, "runtime_admission", &[]),
                 [vec![id(EPOCH), V::B(false)]],
@@ -2123,7 +2124,7 @@ fn a_service_says_what_it_does() {
             let args = vec![s(state), A::V(V::B(started))];
             ok(m.txn(e, role, &[("service_seen", args)]))
         };
-        for role in [FRONTEND, "receive", RELAY, ACME, OWNER] {
+        for role in [FRONTEND, "receive", RELAY, ACME, UPKEEP] {
             say(m, e, role, "starting", true);
         }
         set_clock(m, clock, NOW + 60_000);

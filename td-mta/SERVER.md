@@ -273,7 +273,7 @@ shell, except that `td-mta` has the operator commands as its shell.
 | `mta-receive` | `td-mta-in` | `receive` | SMTP on TCP 25 |
 | `mta-web` | `td-mta-web` | `frontend` | JMAP over HTTPS on TCP 443 |
 | `mta-relay` | `td-mta-out` | `relay` | the queue, to every smart host, and its retention |
-| `mta-upkeep` | `td-mta` | `owner` | search index, length of the change history |
+| `mta-upkeep` | `td-mta-upkeep` | `upkeep` | search index, length of the change history |
 
 Each of the last five runs `td-mta serve` with `acme`, `receive`, `web`,
 `relay` or `upkeep`. It prints one JSON line when it is ready, or when it
@@ -285,6 +285,14 @@ and requires the disk of the store. The last five start after `mta-db`, and
 wait for it themselves if it answers late. There is one relay for all
 accounts. td-svc has no timers, so `mta-upkeep` is one process that schedules
 its own bounded work.
+
+`mta-upkeep` reads every message to index it, and strangers write those. So its
+role can read messages, which of them the index lacks and the numbers of each
+account's changes, and can write the index, the length of the change history
+and its own sign of life. It reads no password, key, configuration, queue or
+log, and changes no message: whoever took it over could read mail, make
+searches find the wrong messages, and make mail programs read their lists
+afresh.
 
 The three listening units start as root in a fixed launcher that binds its
 one port and passes the listener to the service account through

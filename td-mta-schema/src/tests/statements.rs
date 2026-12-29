@@ -2729,7 +2729,7 @@ fn a_cut_mailbox_page_resumes_by_token() {
 
 const STATEMENTS: &[(&str, &str)] = &[
     ("account_state", "frontend receive relay owner"),
-    ("selection_state", "frontend receive relay owner"),
+    ("selection_state", "frontend receive relay upkeep owner"),
     ("device_credential", "frontend owner"),
     ("mailbox_list", "frontend owner"),
     ("mailbox_count_list", "frontend owner"),
@@ -2785,9 +2785,9 @@ const STATEMENTS: &[(&str, &str)] = &[
     ("mailbox_destroy_state", "frontend owner"),
     ("mailbox_destroy", "frontend owner"),
     ("change_page", "frontend owner"),
-    ("history_excess", "owner"),
-    ("history_cut", "owner"),
-    ("store_epoch", "frontend receive relay acme owner"),
+    ("history_excess", "upkeep owner"),
+    ("history_cut", "upkeep owner"),
+    ("store_epoch", "frontend receive relay acme upkeep owner"),
     ("store_install", "owner"),
     ("account_create", "owner"),
     ("account_folder", "owner"),
@@ -2877,9 +2877,12 @@ const STATEMENTS: &[(&str, &str)] = &[
     ("log_page", "owner"),
     ("log_sweep", "frontend receive relay acme owner"),
     ("log_record", "frontend receive relay acme owner"),
-    ("service_seen", "frontend receive relay acme owner"),
+    ("service_seen", "frontend receive relay acme upkeep"),
     ("services", "owner"),
-    ("runtime_admission", "frontend receive relay acme owner"),
+    (
+        "runtime_admission",
+        "frontend receive relay acme upkeep owner",
+    ),
     ("maintenance_enter", "owner"),
     ("receive_notice", "receive owner"),
     ("recovery_accounts", "owner"),
@@ -2887,8 +2890,8 @@ const STATEMENTS: &[(&str, &str)] = &[
     ("recovery_quarantine", "owner"),
     ("recovery_account", "owner"),
     ("recovery_release", "owner"),
-    ("search_prepare_blobs", "owner"),
-    ("search_put", "owner"),
+    ("search_prepare_blobs", "upkeep owner"),
+    ("search_put", "upkeep owner"),
 ];
 
 /// The commands that change the store without naming its epoch, by the
@@ -2947,12 +2950,59 @@ fn a_write_from_what_was_read_names_the_store() {
     assert!(missing.is_empty(), "{missing:?}");
 }
 
+/// The upkeep reads mail from strangers. Whoever takes it over reads that mail
+/// and can spoil the search and the change history, but reaches no password,
+/// key, configuration or queue, and changes no message.
+#[test]
+fn upkeep_reads_mail_and_changes_none() {
+    let held = STATEMENTS.iter();
+    let held = held.filter(|(_, roles)| roles.split(' ').any(|role| role == "upkeep"));
+    let (mut reads, mut writes) = (BTreeSet::new(), BTreeSet::new());
+    for (name, _) in held {
+        let mut starts = ["query", "command"].iter();
+        let text = starts.find_map(|kind| {
+            let (_, text) = crate::SCHEMA.split_once(&format!("\n{kind} {name}("))?;
+            text.split_once("\n}").map(|(text, _)| text)
+        });
+        let text = text.unwrap().replace("delete from ", "delete ");
+        let words: Vec<_> = text.split_whitespace().collect();
+        for pair in words.windows(2) {
+            match pair {
+                ["insert" | "delete", table] => writes.insert(table.to_string()),
+                ["update", table] if *table != "set" => writes.insert(table.to_string()),
+                ["from" | "join" | "one" | "none", table] => reads.insert(table.to_string()),
+                _ => true,
+            };
+        }
+        if words.contains(&"accounts") && words.contains(&"update") {
+            let set = "update accounts set floor = $floor where";
+            assert!(words.join(" ").contains(set), "{name}");
+        }
+    }
+    let seen = [
+        "accounts",
+        "blob_search",
+        "blobs",
+        "changes",
+        "config_selection",
+        "emails",
+        "runtime_barrier",
+        "store_identity",
+    ];
+    assert!(reads.iter().eq(&seen), "{reads:?}");
+    let changed = ["accounts", "blob_search", "changes", "services"];
+    assert!(writes.iter().eq(&changed), "{writes:?}");
+}
+
 #[test]
 fn the_statements_and_their_roles_are_pinned() {
     let b = budget();
     let sch = schema(crate::SCHEMA);
     let roles: Vec<&str> = sch.roles().iter().map(|r| sch.text(*r)).collect();
-    assert_eq!(roles, ["frontend", "receive", "relay", "acme", "owner",]);
+    assert_eq!(
+        roles,
+        ["frontend", "receive", "relay", "acme", "upkeep", "owner"]
+    );
     let got: Vec<(String, String)> = sch
         .statements()
         .iter()

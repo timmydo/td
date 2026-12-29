@@ -164,16 +164,22 @@ fn begun<'a>(
     Ok((service, loaded))
 }
 
-/// Serve the selected configuration without a secret or a certificate.
+/// Serve under the selected configuration without reading it.
 pub(super) fn selected<'a>(
     store: Store<'a>,
     role: Role,
-    machine: &Machine,
     until: Instant,
 ) -> Result<Service<'a>, Unready> {
     let mut entropy = SystemEntropy::try_new().map_err(Error::from)?;
     let mut db = store.connect(role, until, &mut entropy)?;
-    begun(store, &mut db, machine).map(|(service, _)| service)
+    let epoch = epoch(&mut db)?.ok_or(Unready::Setup)?;
+    let selection = at_epoch(&mut db, epoch, selection)?.ok_or(Unready::Setup)?;
+    Ok(Service {
+        store,
+        epoch,
+        selection,
+        quotas: Quotas::default(),
+    })
 }
 
 /// What a service makes of a configuration, with the secrets that `secret`

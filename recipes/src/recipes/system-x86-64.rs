@@ -977,7 +977,13 @@ const MAIL: SystemDef = SystemDef {
             gecos: "Mail Store",
             home: "/home/td-mta",
             shell: "/bin/td-mta",
-            groups: &["td-mta-in", "td-mta-out", "td-mta-web", "td-mta-acme"],
+            groups: &[
+                "td-mta-in",
+                "td-mta-out",
+                "td-mta-web",
+                "td-mta-acme",
+                "td-mta-upkeep",
+            ],
             ..ADMIN_ACCOUNT
         },
         User {
@@ -1010,6 +1016,14 @@ const MAIL: SystemDef = SystemDef {
             gid: 974,
             gecos: "Mail Certificates",
             home: "/home/td-mta-acme",
+            ..ADMIN_BUILD_ACCOUNT
+        },
+        User {
+            name: "td-mta-upkeep",
+            uid: 975,
+            gid: 975,
+            gecos: "Mail Search",
+            home: "/home/td-mta-upkeep",
             ..ADMIN_BUILD_ACCOUNT
         },
     ],
@@ -2317,7 +2331,7 @@ log=/var/log/svc/mta-relay.log
 
 [mta-upkeep]
 type=daemon
-exec=/bin/td-login exec-as td-mta -- /bin/td-mta serve upkeep
+exec=/bin/td-login exec-service-as td-mta-upkeep -- /bin/td-mta serve upkeep
 after=mta-db
 requires=mta-disk
 restart=always
@@ -2327,17 +2341,19 @@ log=/var/log/svc/mta-upkeep.log
 
 /// The store server's settings: each role's socket admits its account. When
 /// the clock jumps ahead the server ends, and `td-mta appliance database`
-/// waits until it can be used before it serves again.
+/// waits until it can be used before it serves again. The uploads sum to 16,
+/// all that the store has, so no role can take another's.
 const MAIL_DATABASE: &str = "\
 connections 64
 cache-frames 8192
 max-size 256G
 clock-jump-ms 300000
-role owner group 970 reserve 6 uploads 4
+role owner group 970 reserve 4 uploads 2
 role receive group 971 reserve 8 uploads 4
-role relay group 972 reserve 4 uploads 4
+role relay group 972 reserve 4 uploads 3
 role frontend group 973 reserve 16 uploads 4
-role acme group 974 reserve 2
+role acme group 974 reserve 2 uploads 1
+role upkeep group 975 reserve 2 uploads 2
 ";
 
 /// `/etc/td-svc.conf` — the boot's ordering contract, as a graph rather than as line
@@ -21532,7 +21548,7 @@ mod server_tests {
             ),
             (
                 "mta-upkeep",
-                "/bin/td-login exec-as td-mta -- /bin/td-mta serve upkeep",
+                "/bin/td-login exec-service-as td-mta-upkeep -- /bin/td-mta serve upkeep",
             ),
         ] {
             assert_eq!(value(unit(name), "exec"), Some(exec));
@@ -21564,6 +21580,7 @@ mod server_tests {
             ("relay", "td-mta-out"),
             ("frontend", "td-mta-web"),
             ("acme", "td-mta-acme"),
+            ("upkeep", "td-mta-upkeep"),
         ] {
             let user = MAIL.users.iter().find(|user| user.name == account).unwrap();
             assert!(
@@ -21576,7 +21593,12 @@ mod server_tests {
                 assert!(supplementary_gids(&MAIL, "td-mta").contains(&user.gid));
             }
         }
-        assert_eq!(MAIL_DATABASE.matches("role ").count(), 5);
+        assert_eq!(MAIL_DATABASE.matches("role ").count(), 6);
+        let uploads = MAIL_DATABASE.lines().filter_map(|line| {
+            let (_, uploads) = line.split_once(" uploads ")?;
+            uploads.parse::<u32>().ok()
+        });
+        assert_eq!(uploads.collect::<Vec<_>>(), [2, 4, 3, 4, 1, 2]);
         assert!(MAIL_DATABASE.contains("\nclock-jump-ms 300000\n"));
         // The image check looks into no other directory under /etc.
         let steps = real_root_steps(&TEST_ALLOC, &MAIL).unwrap();

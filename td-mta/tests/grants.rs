@@ -45,6 +45,7 @@ const SERVICES: &[(&str, &[&str])] = &[
             "view/submissions",
         ],
     ),
+    ("upkeep", &["forget", "index", "upkeep"]),
 ];
 /// The files that several roles run, and which of them run each statement
 /// that a file names. What only the owner runs has no other role.
@@ -69,8 +70,8 @@ const SHARED: Shared = &[
             ("account_state", "frontend receive relay"),
             // Delivery and the relay's reports.
             ("role_mailboxes", "receive relay"),
-            ("selection_state", "frontend receive relay"),
-            ("store_epoch", "frontend receive relay acme"),
+            ("selection_state", "frontend receive relay upkeep"),
+            ("store_epoch", "frontend receive relay acme upkeep"),
             // Delivery and what a client sends.
             ("thread_anchor", "frontend receive"),
         ],
@@ -97,7 +98,7 @@ const SHARED: Shared = &[
     (
         "signs",
         &[
-            ("service_seen", "frontend receive relay acme"),
+            ("service_seen", "frontend receive relay acme upkeep"),
             // The `status` command.
             ("services", ""),
         ],
@@ -150,7 +151,7 @@ fn a_service_may_run_only_what_its_code_names() {
             runs.entry(name).or_default().insert((*role).to_owned());
             count += 1;
         }
-        assert!(count > 5, "{role}");
+        assert!(count > 3, "{role}");
     }
     for (file, statements) in SHARED {
         let listed: BTreeSet<String> = statements.iter().map(|(name, _)| (*name).into()).collect();

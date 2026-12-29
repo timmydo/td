@@ -105,6 +105,8 @@ case "$mail_action" in
         until_true logged receive waiting-for-setup
         until_true logged web waiting-for-setup
         until_true logged relay waiting-for-setup
+        # The search index needs none.
+        until_true logged upkeep ready
         # Nor does the authority answer.
         until_true logged acme certificate-failed
         /bin/td-netd reach 192.0.2.2 25

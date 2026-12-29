@@ -111,7 +111,7 @@ fn with_install(
 }
 
 const EPOCH: u8 = 0xE0;
-const ROLES: &[&str] = &["frontend", "receive", "relay", "acme", "owner"];
+const ROLES: &[&str] = &["frontend", "receive", "relay", "acme", "upkeep", "owner"];
 
 /// The roles that hold `statement`, which the server's grant check
 /// admits.

@@ -21,6 +21,7 @@ pub enum Role {
     Receive,
     Relay,
     Acme,
+    Upkeep,
     Owner,
 }
 
@@ -31,6 +32,7 @@ impl Role {
             Self::Receive => "receive",
             Self::Relay => "relay",
             Self::Acme => "acme",
+            Self::Upkeep => "upkeep",
             Self::Owner => "owner",
         }
     }

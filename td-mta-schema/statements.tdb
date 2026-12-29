@@ -26,14 +26,15 @@
 -- change of an account's mail writes a receipt of its own, and a batch
 -- that changes nothing sends no Txn.
 --
--- Each td-mta service connects under its own role; owner runs
--- maintenance and the operator's commands and may run nearly every
--- statement.
+-- Each td-mta service connects under its own role; owner runs the
+-- operator's commands and may run nearly every statement. upkeep reads
+-- mail from strangers to index it, so it may run only what that takes.
 
 role frontend;
 role receive;
 role relay;
 role acme;
+role upkeep;
 role owner;
 
 -- A commit that leaves the relay something to send notifies it; the
@@ -67,7 +68,7 @@ query account_state(account bytes(16))
 -- The selected configuration, which each publication's `policy` guard
 -- holds at commit.
 query selection_state()
-        for frontend, receive, relay, owner {
+        for frontend, receive, relay, upkeep, owner {
     select generation, version_id from config_selection where singleton = true
 }
 
@@ -1539,7 +1540,7 @@ query change_page(account bytes(16), kind u8, sequence u64, operation u32)
 -- floor is more than `most` changes behind, or whose log still holds
 -- rows up to its floor, which a cut leaves behind when they are too many
 -- for one Txn.
-query history_excess(most u64) for owner {
+query history_excess(most u64) for upkeep, owner {
     select a.id, a.sequence, a.floor from accounts as a
     where a.sequence - a.floor > $most
         or exists(select sequence from changes as c
@@ -1550,7 +1551,7 @@ query history_excess(most u64) for owner {
 -- Raise the floor to `floor`, never past the account's last change, and
 -- delete rows up to it, 1,024 at most.
 command history_cut(account bytes(16), floor u64, epoch bytes(16))
-        for owner {
+        for upkeep, owner {
     require one store_identity where singleton = true and epoch = $epoch
         else epoch;
     require one accounts where id = $account and sequence >= $floor
@@ -1574,7 +1575,7 @@ command history_cut(account bytes(16), floor u64, epoch bytes(16))
 -- The store's epoch, which td-mta compares with the one it knows in
 -- every snapshot. No row until store_install.
 query store_epoch()
-        for frontend, receive, relay, acme, owner {
+        for frontend, receive, relay, acme, upkeep, owner {
     select epoch from store_identity where singleton = true
 }
 
@@ -3776,7 +3777,7 @@ command log_record(id u64, slot u16, event text(1024), epoch bytes(16))
 -- ten minutes of the one before is counted with it, up to five: the pauses
 -- between the starts of a service that fails grow to five minutes.
 command service_seen(state text(32), started bool)
-        for frontend, receive, relay, acme, owner {
+        for frontend, receive, relay, acme, upkeep {
     insert services (name, state, seen_at, started_at, starts)
         values (case when caller() = 'frontend' then 'web'
                 when caller() = 'receive' then 'receive'
@@ -3801,7 +3802,7 @@ query services() for owner {
 -- What every snapshot checks first (src/snapshot.rs): the store's epoch
 -- and whether it is closed.
 query runtime_admission()
-        for frontend, receive, relay, acme, owner {
+        for frontend, receive, relay, acme, upkeep, owner {
     select i.epoch, b.blocked
     from store_identity as i
         join runtime_barrier as b on b.singleton = true
@@ -4060,7 +4061,7 @@ command recovery_release(epoch bytes(16), new_epoch bytes(16)) for owner {
 
 -- ---- search preparation -------------------------------------------------
 --
--- The owner reads a body in a snapshot, verifies it by its digest,
+-- upkeep reads a body in a snapshot, verifies it by its digest,
 -- derives its search texts and stores them with search_put, which guards
 -- itself: the store epoch, and the blob the snapshot read, present
 -- (stale: retired since) with its digest and length (integrity). A
@@ -4079,7 +4080,7 @@ command recovery_release(epoch bytes(16), new_epoch bytes(16)) for owner {
 -- by its scan, past prepared or unnamed bodies, continues by token.
 query search_prepare_blobs(after_account bytes(16), after_blob bytes(16),
                            through_account bytes(16), through_blob bytes(16),
-                           version u32) for owner {
+                           version u32) for upkeep, owner {
     select b.account, b.id, a.sequence, a.floor, b.length, b.digest,
         b.created_at, b.changed, b.body
     from blobs as b join accounts as a on a.id = b.account
@@ -4099,7 +4100,7 @@ query search_prepare_blobs(after_account bytes(16), after_blob bytes(16),
 command search_put(epoch bytes(16), account bytes(16), blob bytes(16),
                    version u32, length u64, digest bytes(32), fields blob,
                    fields_digest bytes(32), text blob, incomplete bool)
-        for owner {
+        for upkeep, owner {
     require one store_identity where singleton = true and epoch = $epoch
         else epoch;
     require one blobs where account = $account and id = $blob else stale;

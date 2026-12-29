@@ -49,7 +49,7 @@ impl Service<'_> {
         job: Instant,
         entropy: &mut SystemEntropy,
     ) -> Result<bool, Error> {
-        let mut db = self.connect(Role::Owner, job, entropy)?;
+        let mut db = self.connect(Role::Upkeep, job, entropy)?;
         let read = self.read(&mut db, |db| {
             let Some(next) = lacking(db, pass.after)? else {
                 return Ok(None);
@@ -78,7 +78,7 @@ impl Service<'_> {
             search_index::prepare(&mut pin, self.schema.reading, job)?
         };
         drop(bytes);
-        let mut db = self.connect(Role::Owner, job, entropy)?;
+        let mut db = self.connect(Role::Upkeep, job, entropy)?;
         if self.index(&mut db, &next, &text, job)? {
             pass.added += 1;
         } else {

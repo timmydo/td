@@ -42,6 +42,45 @@ fn index_all(site: &Site) {
     }
 }
 
+/// It reads the mail of strangers, so whoever takes it over with a message
+/// must find nothing else in the store and change none of it.
+#[test]
+fn the_index_is_refused_what_it_does_not_need() {
+    let site = Site::new();
+    deliver(site.service(), &["alice@example.test"], MESSAGE);
+    let run = site.store.run();
+    let connect = || connect(&site.mail, &run, Role::Upkeep, &site.budget);
+    let denied = client::Error::Refused(client::Refusal::Denied);
+    let (id, text) = (Value::Bytes(&[7; 16]), Value::Text("mail"));
+    for (query, args) in [
+        ("device_credential", [id, id].as_slice()),
+        ("device_list", &[id, id]),
+        ("config_version", &[id]),
+        ("material", &[id]),
+        ("service_material", &[id]),
+        ("service_certificate", &[text]),
+        ("blob_read", &[id, id]),
+        ("queue_oldest", &[id]),
+        ("services", &[]),
+    ] {
+        let args: Vec<_> = args.iter().copied().map(Arg::Value).collect();
+        let read = snapshot::service(&mut connect(), 5000, &EPOCH, |db| {
+            snapshot::rows(db, query, &args, |_| Ok(()))
+        });
+        assert_eq!(read, Err(snapshot::Error::Client(denied)), "{query}");
+    }
+    for (command, args) in [
+        ("maintenance_enter", [Value::Bytes(&EPOCH)].as_slice()),
+        ("acme_forget", &[text, Value::Bytes(&EPOCH)]),
+        ("materials_prune", &[]),
+        ("log_sweep", &[]),
+    ] {
+        let refused = call(&mut connect(), command, args);
+        assert_eq!(refused, Err(Failure::Client(denied)), "{command}");
+    }
+    assert_eq!(index(&site), (1, 0));
+}
+
 #[test]
 fn the_index_keeps_no_upload_while_it_waits_long_for_another() {
     let site = Site::new();
@@ -49,7 +88,7 @@ fn the_index_keeps_no_upload_while_it_waits_long_for_another() {
     let run = site.store.run();
     let others: Vec<_> = (0..3u8)
         .map(|n| {
-            let mut db = connect(&site.mail, &run, Role::Owner, &site.budget);
+            let mut db = connect(&site.mail, &run, Role::Upkeep, &site.budget);
             db.blob_begin(1, &[n; 32], 300_000).unwrap();
             db
         })
@@ -106,7 +145,7 @@ fn the_index_does_not_read_on_behind_the_next_text() {
         "limit 17 scan 4",
     );
     let mut site = Site::with(limited(&[few]));
-    let relay = Relay::with(&site.run, Role::Owner, |_| None);
+    let relay = Relay::with(&site.run, Role::Upkeep, |_| None);
     let asked = |site: &Site| {
         let mut entropy = SystemEntropy::try_new().unwrap();
         let job = Instant::now() + Duration::from_secs(300);
@@ -117,7 +156,7 @@ fn the_index_does_not_read_on_behind_the_next_text() {
         relay.pages.load(Ordering::SeqCst) - before
     };
     let pages = [4, 36].map(|mail| {
-        // The relay leads to the owner's socket only.
+        // The relay leads to one role's socket only.
         site.run = site.store.run();
         for _ in 0..mail {
             deliver(site.service(), TO, MESSAGE);

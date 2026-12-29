@@ -51,7 +51,7 @@ impl Role {
             Self::Receive => store::Role::Receive,
             Self::Web => store::Role::Frontend,
             Self::Relay => store::Role::Relay,
-            Self::Upkeep => store::Role::Owner,
+            Self::Upkeep => store::Role::Upkeep,
             Self::Acme => store::Role::Acme,
         }
     }

@@ -35,8 +35,8 @@ pub struct Selection {
     pub version: [u8; 16],
 }
 
-/// What each account may hold.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// What each account may hold: nothing by default.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Quotas {
     pub body_bytes: u64,
     pub blob_count: u64,

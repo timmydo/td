@@ -29,7 +29,7 @@ impl Service<'_> {
         job: Instant,
         entropy: &mut SystemEntropy,
     ) -> Result<bool, Error> {
-        let mut db = self.connect(Role::Owner, job, entropy)?;
+        let mut db = self.connect(Role::Upkeep, job, entropy)?;
         let most = kept.saturating_add(together);
         let found = self.read(&mut db, |db| {
             let args = [Arg::Value(Value::Uint(most))];

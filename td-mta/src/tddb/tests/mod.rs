@@ -633,7 +633,14 @@ fn the_schema_and_its_digest_cover_the_same_bytes() {
     let budget = budget();
     let mail = MailSchema::load(&budget).unwrap();
     assert_eq!(mail.schema().store(), "mail");
-    for role in [Role::Frontend, Role::Receive, Role::Relay, Role::Owner] {
+    for role in [
+        Role::Frontend,
+        Role::Receive,
+        Role::Relay,
+        Role::Acme,
+        Role::Upkeep,
+        Role::Owner,
+    ] {
         assert!(mail.schema().role(role.name()).is_some());
     }
     let mut hash = Provider.sha256().unwrap();
@@ -658,7 +665,7 @@ fn only_the_owner_installs_the_store_and_a_restart_keeps_it() {
         let mut db = connect(&mail, &store.run(), role, &budget);
         call(&mut db, "store_install", &[Value::Bytes(&EPOCH)])
     };
-    for role in [Role::Frontend, Role::Receive, Role::Relay] {
+    for role in [Role::Frontend, Role::Receive, Role::Relay, Role::Upkeep] {
         let denied = client::Error::Refused(client::Refusal::Denied);
         assert_eq!(install(role), Err(Failure::Client(denied)), "{role:?}");
     }

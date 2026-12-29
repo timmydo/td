@@ -402,9 +402,9 @@ impl Process<'_> {
         })
     }
 
-    /// Fill the search index.
+    /// Fill the search index, and forget the oldest changes.
     pub fn upkeep(&self) -> Result<(), Error> {
-        let prepare = |until| selected(self.store, Role::Owner, self.machine, until);
+        let prepare = |until| selected(self.store, Role::Upkeep, until);
         self.waiting(prepare, None, |service| {
             (self.say)(Said::Ready);
             let usable = || network_time::usable(self.time);

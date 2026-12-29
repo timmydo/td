@@ -56,6 +56,7 @@ impl Store {
             Role::Receive,
             Role::Relay,
             Role::Acme,
+            Role::Upkeep,
             Role::Owner,
         ];
         let roles: String = roles

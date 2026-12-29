@@ -1611,10 +1611,10 @@ Every 30 seconds the receiver, the web service and the relay look for a newer
 configuration, and the first two for a newer certificate. If there is one, they
 finish what they are doing and start again with it (ACME.md). A failed look
 retains the current ones. Their log records carry the effective configuration
-generation. The service `upkeep` looks at the configuration with each pass over
-the texts to index, and starts again with a newer one too; it logs nothing in
-the store. The certificate's service needs no configuration, and its records
-carry generation zero.
+generation. The service `upkeep` looks with each pass over the texts to index
+which configuration is selected, and starts again with a newer one too. It
+cannot read it, and logs nothing in the store. The certificate's service needs
+no configuration, and its records carry generation zero.
 
 Device revocations are observed in the store. Revocation
 is rechecked before a mutation commits; a connection is not permanent authority.
@@ -2923,9 +2923,10 @@ socket of its own role ([SERVER.md](SERVER.md), "Accounts and units"). The
 schema grants each role only the statements that its service runs. The
 receiver can store mail and use its listener's key, and cannot read the smart
 host's password, the ACME account or a stored message. The relay can read
-every stored message, because it sends them. The frontend has the mail and
-device authority that JMAP needs. The store, the owner role and the backups
-are trusted.
+every stored message, because it sends them. The upkeep can too, because it
+indexes them; it writes only the search index and the length of the change
+history. The frontend has the mail and device authority that JMAP needs. The
+store, the owner role and the backups are trusted.
 
 [SERVER.md](SERVER.md) says how a td image carries the service. A host musl
 build is useful for other distros but is not a td target-graph artifact.

@@ -54,7 +54,7 @@ impl Service<'_> {
     /// Whether `error` came because this is over.
     fn ends(&self, error: Error, entropy: &mut SystemEntropy) -> bool {
         let mut superseded = || {
-            let mut db = self.connect(Role::Owner, Instant::now() + LOOK, entropy)?;
+            let mut db = self.connect(Role::Upkeep, Instant::now() + LOOK, entropy)?;
             self.superseded(&mut db)
         };
         error == Error::Forbidden || superseded() == Ok(true)
