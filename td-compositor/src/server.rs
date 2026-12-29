@@ -943,25 +943,32 @@ impl Outbound {
     /// No client or worker is registered yet. Skip the allocating event
     /// builder and any allocation to diagnose a failed write.
     fn refuse_input(stream: UnixStream, deadline: WriteDeadline) {
-        let Ok(outbound) = Self::new(stream, deadline) else {
+        let Ok(mut outbound) = Self::new(stream, deadline) else {
             return;
         };
-        // wl_display.error on object 1, including the string's trailing NUL.
-        const TEXT: &[u8; 20] = b"Out of input memory\0";
-        let mut event = [0u8; 20 + TEXT.len()];
+        outbound.no_memory(b"Out of input memory\0");
+    }
+
+    fn no_memory(&mut self, reason: &[u8; 20]) {
+        if self.disconnected {
+            return;
+        }
+        // The error code belongs to wl_display, even for another object's request.
+        let mut event = [0u8; 40];
         let fields = [
             1,
             (event.len() as u32) << 16,
             1,
             WL_DISPLAY_ERROR_NO_MEMORY,
-            TEXT.len() as u32,
+            reason.len() as u32,
         ];
         let Some((header, text)) = event.split_at_mut_checked(20) else {
             return;
         };
         header.copy_from_slice(fields.map(u32::to_ne_bytes).as_flattened());
-        text.copy_from_slice(TEXT);
-        let _ = outbound.write_from(&event, 0, &mut None);
+        text.copy_from_slice(reason);
+        let _ = self.write_from(&event, 0, &mut None);
+        self.disconnect();
     }
 
     fn new(stream: UnixStream, deadline: WriteDeadline) -> std::io::Result<Outbound> {
@@ -1085,6 +1092,7 @@ impl Outbound {
 }
 
 struct Client {
+    mime_storage: allocation::Alloc,
     descriptions: bool,
     description: Option<(u32, String)>,
     id: u64,
@@ -2727,6 +2735,7 @@ impl Client {
             )
         };
         Ok(Client {
+            mime_storage: allocation::Alloc::UNLIMITED,
             descriptions,
             description: None,
             id,
@@ -3353,23 +3362,48 @@ impl Client {
             .fold(0usize, usize::saturating_add)
     }
 
-    fn offer_data_source(&mut self, id: u32, mime_type: String) -> Result<(), String> {
+    fn refuse_offer(&self, id: u32) {
+        let _ = writeln!(
+            std::io::stderr(),
+            "td-compositor: client {}: no memory for MIME offer on {id}",
+            self.id
+        );
+        if let Ok(mut outbound) = self.outbound.lock() {
+            outbound.no_memory(b"Out of offer memory\0");
+        }
+    }
+
+    fn invalid_offer(&self, id: u32, args: std::fmt::Arguments<'_>) -> Result<(), String> {
+        match allocation::format_in(&self.mime_storage, args) {
+            Ok(reason) => Err(reason),
+            Err(_) => {
+                self.refuse_offer(id);
+                Ok(())
+            }
+        }
+    }
+
+    fn offer_data_source(&mut self, id: u32, mime_type: &str) -> Result<(), String> {
         if mime_type.is_empty() || mime_type.contains('\0') {
-            return Err(format!(
-                "wl_data_source {id} offered an invalid empty MIME type"
-            ));
+            return self.invalid_offer(
+                id,
+                format_args!("wl_data_source {id} offered an invalid empty MIME type"),
+            );
         }
         if mime_type.len() > MAX_MIME_TYPE_BYTES {
-            return Err(format!(
-                "wl_data_source {id} MIME type needs {} bytes, exceeding {MAX_MIME_TYPE_BYTES}",
-                mime_type.len()
-            ));
+            return self.invalid_offer(
+                id,
+                format_args!(
+                    "wl_data_source {id} MIME type needs {} bytes, exceeding {MAX_MIME_TYPE_BYTES}",
+                    mime_type.len()
+                ),
+            );
         }
         let Some(Object::DataSource {
             mime_types, used, ..
         }) = self.objects.get(&id)
         else {
-            return Err(format!("request for non-data-source object {id}"));
+            return self.invalid_offer(id, format_args!("request for non-data-source object {id}"));
         };
         if *used != DataSourceUse::Fresh {
             // Core permits offer more than once and assigns no used-source
@@ -3377,27 +3411,46 @@ impl Client {
             // types at set_selection, so a legal late offer is ignored.
             return Ok(());
         }
-        if mime_types.iter().any(|offered| offered == &mime_type) {
+        if mime_types.iter().any(|offered| offered == mime_type) {
             return Ok(());
         }
         if mime_types.len() >= MAX_DATA_SOURCE_MIME_TYPES {
-            return Err(format!(
-                "wl_data_source {id} exceeded {MAX_DATA_SOURCE_MIME_TYPES} MIME types"
-            ));
+            return self.invalid_offer(
+                id,
+                format_args!(
+                    "wl_data_source {id} exceeded {MAX_DATA_SOURCE_MIME_TYPES} MIME types"
+                ),
+            );
         }
         if self
             .retained_data_mime_bytes()
             .saturating_add(mime_type.len())
             > MAX_DATA_SOURCE_MIME_BYTES
         {
-            return Err(format!(
-                "client data-source MIME types exceed {MAX_DATA_SOURCE_MIME_BYTES} bytes"
-            ));
+            return self.invalid_offer(
+                id,
+                format_args!(
+                    "client data-source MIME types exceed {MAX_DATA_SOURCE_MIME_BYTES} bytes"
+                ),
+            );
         }
-        let Some(Object::DataSource { mime_types, .. }) = self.objects.get_mut(&id) else {
-            return Err(format!("data source object {id} disappeared"));
+        // Only set_selection shares this list, never a fresh source.
+        let unique = match self.objects.get_mut(&id) {
+            Some(Object::DataSource { mime_types, .. }) => Arc::get_mut(mime_types),
+            _ => None,
         };
-        Arc::make_mut(mime_types).push(mime_type);
+        let Some(mime_types) = unique else {
+            return self.invalid_offer(
+                id,
+                format_args!("data source {id} has no private MIME list"),
+            );
+        };
+        if allocation::string_in(&self.mime_storage, mime_type)
+            .and_then(|text| allocation::push_in(&self.mime_storage, mime_types, text))
+            .is_err()
+        {
+            self.refuse_offer(id);
+        }
         Ok(())
     }
 
@@ -6550,14 +6603,17 @@ impl Client {
         self.protocol_error_code = WL_DISPLAY_ERROR_IMPLEMENTATION;
         self.protocol_error_object = None;
         self.take_runtime_mail()?;
-        if matches!(self.objects.get(&message.object), Some(Object::Region(_))) {
-            return self.dispatch_region(&message);
-        }
-        if matches!(
-            self.objects.get(&message.object),
-            Some(Object::DmabufParams(_))
-        ) {
-            return self.dispatch_dmabuf_params(&message, fds);
+        match self.objects.get(&message.object) {
+            Some(Object::Region(_)) => return self.dispatch_region(&message),
+            Some(Object::DmabufParams(_)) => return self.dispatch_dmabuf_params(&message, fds),
+            // Keep a fresh source's MIME list private while appending.
+            Some(Object::DataSource { .. }) if message.opcode == 0 => {
+                let mut args = wire::Cursor::new(message.payload);
+                let mime_type = args.string_ref()?;
+                args.finish()?;
+                return self.offer_data_source(message.object, mime_type);
+            }
+            _ => {}
         }
         let data_offer = if message.object >= WL_SERVER_ID_START {
             self.data_objects
@@ -7186,11 +7242,6 @@ impl Client {
             Object::DataSource {
                 version, identity, ..
             } => match message.opcode {
-                0 => {
-                    let mime_type = args.string()?;
-                    args.finish()?;
-                    self.offer_data_source(message.object, mime_type)
-                }
                 1 => {
                     args.finish()?;
                     self.destroy_data_source(message.object, identity)
@@ -14969,14 +15020,10 @@ mod tests {
         assert_eq!(client.protocol_error_object, None);
 
         client.create_data_source(9, 3).unwrap();
-        client
-            .offer_data_source(9, "text/plain".to_string())
-            .unwrap();
+        client.offer_data_source(9, "text/plain").unwrap();
         client.set_data_device_selection(9).unwrap();
         advertised_selection(&receive_messages(&mut peer, 3), 7, "text/plain");
-        client
-            .offer_data_source(9, "application/x-late".to_string())
-            .unwrap();
+        client.offer_data_source(9, "application/x-late").unwrap();
         let Some(Object::DataSource { mime_types, .. }) = client.objects.get(&9) else {
             panic!("data source disappeared")
         };
@@ -15045,15 +15092,11 @@ mod tests {
         // neither reinstates it nor sends anything, so the next message read
         // below is the device's release.
         client.create_data_source(14, 3).unwrap();
-        client
-            .offer_data_source(14, "text/plain".to_string())
-            .unwrap();
+        client.offer_data_source(14, "text/plain").unwrap();
         client.set_data_device_selection(14).unwrap();
         advertised_selection(&receive_messages(&mut peer, 3), 7, "text/plain");
         client.create_data_source(15, 3).unwrap();
-        client
-            .offer_data_source(15, "text/plain".to_string())
-            .unwrap();
+        client.offer_data_source(15, "text/plain").unwrap();
         client.set_data_device_selection(15).unwrap();
         let replaced = receive_messages(&mut peer, 4);
         assert_eq!(
@@ -15294,6 +15337,64 @@ mod tests {
     }
 
     #[test]
+    fn mime_storage_refusal_preserves_offers_and_allows_the_next_client() {
+        let dir = crate::temp_dir::TempDir::new("td-mime-offer").unwrap();
+        let framebuffer = Framebuffer::test_file(&dir.path().join("fb"), 8, 8, 32).unwrap();
+        let runtime = Arc::new(Mutex::new(Runtime::new(framebuffer)));
+        let keymap = keymap_file(dir.path()).unwrap();
+        for (id, attempts, mime) in [
+            (1, 1, "image/png"),
+            (2, 0, "image/png"),
+            (3, 0, ""),
+            (4, 2, "image/png"),
+        ] {
+            let mut offer = wire::Builder::new();
+            offer.string(mime).unwrap();
+            let bytes = offer.message(8, 0).unwrap();
+            let (server, mut peer) = UnixStream::pair().unwrap();
+            let mut client =
+                Client::new(id, server, Arc::clone(&runtime), keymap.shared()).unwrap();
+            client.create_data_source(8, 3).unwrap();
+            let Some(Object::DataSource { mime_types, .. }) = client.objects.get_mut(&8) else {
+                panic!("source missing");
+            };
+            // The second type must grow a nonempty list.
+            *Arc::get_mut(mime_types).unwrap() = Vec::from(["text/plain".to_string()]);
+            let original = mime_types[0].as_ptr();
+            client.mime_storage = allocation::Alloc::new(attempts);
+            let deliver = |client: &mut Client| {
+                dispatch_buffered(client, &mut bytes.as_slice(), &mut VecDeque::new()).unwrap()
+            };
+            let outcome = deliver(&mut client);
+            if attempts < 2 {
+                assert_eq!(outcome, DispatchOutcome::Disconnected);
+                let messages = receive_messages(&mut peer, 1);
+                let error = &messages[0];
+                assert_eq!((error.object, error.opcode), (1, 0));
+                let mut args = wire::Cursor::new(&error.payload);
+                assert_eq!(args.u32().unwrap(), 1, "no_memory belongs to wl_display");
+                assert_eq!(args.u32().unwrap(), WL_DISPLAY_ERROR_NO_MEMORY);
+                assert!(args.string_ref().unwrap().contains("memory"));
+                args.finish().unwrap();
+                assert_eq!(client.retained_data_mime_bytes(), "text/plain".len());
+            } else {
+                assert_eq!(outcome, DispatchOutcome::NeedInput);
+                // Duplicate offers use neither another string nor another slot.
+                assert_eq!(deliver(&mut client), DispatchOutcome::NeedInput);
+                assert_eq!(
+                    client.retained_data_mime_bytes(),
+                    "text/plain".len() + "image/png".len()
+                );
+            }
+            let Some(Object::DataSource { mime_types, .. }) = client.objects.get(&8) else {
+                panic!("source missing");
+            };
+            assert_eq!(mime_types[0], "text/plain");
+            assert_eq!(mime_types[0].as_ptr(), original, "copied the first offer");
+        }
+    }
+
+    #[test]
     fn data_source_mime_limits_are_aggregate_and_exact() {
         let stem = format!(
             "td-data-mime-limits-{}-{}",
@@ -15309,29 +15410,29 @@ mod tests {
         client.create_data_source(8, 3).unwrap();
 
         assert!(client
-            .offer_data_source(8, "x".repeat(MAX_MIME_TYPE_BYTES + 1))
+            .offer_data_source(8, &"x".repeat(MAX_MIME_TYPE_BYTES + 1))
             .is_err());
         let mut first = None;
         for index in 0..MAX_DATA_SOURCE_MIME_TYPES {
             let prefix = format!("application/x-td-{index:02};");
             let mime_type = format!("{prefix}{}", "x".repeat(MAX_MIME_TYPE_BYTES - prefix.len()));
             assert_eq!(mime_type.len(), MAX_MIME_TYPE_BYTES);
-            client.offer_data_source(8, mime_type.clone()).unwrap();
+            client.offer_data_source(8, &mime_type).unwrap();
             if first.is_none() {
                 first = Some(mime_type);
             }
         }
-        client.offer_data_source(8, first.unwrap()).unwrap();
+        client.offer_data_source(8, &first.unwrap()).unwrap();
         assert_eq!(
             client.retained_data_mime_bytes(),
             MAX_DATA_SOURCE_MIME_BYTES
         );
         assert!(client
-            .offer_data_source(8, "application/x-one-too-many".to_string())
+            .offer_data_source(8, "application/x-one-too-many")
             .is_err());
 
         client.create_data_source(9, 3).unwrap();
-        assert!(client.offer_data_source(9, "x".to_string()).is_err());
+        assert!(client.offer_data_source(9, "x").is_err());
         assert_eq!(
             client.retained_data_mime_bytes(),
             MAX_DATA_SOURCE_MIME_BYTES

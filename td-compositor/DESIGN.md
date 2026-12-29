@@ -2493,7 +2493,14 @@ regions.
 bind it. Each manager creates version-matched sources and devices for
 `td-seat0`. A source advertises at most 64 distinct MIME strings, no one string
 is longer than 256 bytes, and all live source strings of one client retain at
-most 16 KiB. A source becomes used when passed to `set_selection` or
+most 16 KiB. The compositor checks offers against those limits using
+borrowed text. A fresh source owns its list exclusively. Only a new type
+needs a string and possibly more list space. If either reservation fails,
+the list stays intact and the compositor sends a stack-built
+`wl_display.error` with `no_memory` under the write deadline, then closes
+that client.
+
+A source becomes used when passed to `set_selection` or
 `start_drag`, and cannot then serve the other request; setting drag actions
 twice, using unknown action bits, turning a drag-marked source into a
 selection, passing a used source to `start_drag`, and passing a drag-used
