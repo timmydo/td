@@ -1262,10 +1262,10 @@ fn log_rows(logs: &Logs) -> Vec<Vec<V>> {
 
 /// The service whose role this is.
 fn service(role: &str) -> &str {
-    match role {
-        FRONTEND => "web",
-        OWNER => "upkeep",
-        role => role,
+    if role == FRONTEND {
+        "web"
+    } else {
+        role
     }
 }
 
@@ -1570,7 +1570,7 @@ fn log_appends_write_their_rows() {
             &mut st,
             &mut logs,
             LATER,
-            "owner",
+            "acme",
             events(3, "e"),
             "evicted",
         );

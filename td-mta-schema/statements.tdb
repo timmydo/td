@@ -82,11 +82,11 @@ query device_credential(account bytes(16), device bytes(16))
 
 -- ---- mailbox counts -----------------------------------------------------
 
--- An account's folders after one, by id. td-mta reads on from the last
--- of a full page, so it lists as many as there are.
-query mailbox_list(account bytes(16), after bytes(16)) for frontend, owner {
+-- An account's folders from `first`, by id. td-mta reads on behind the
+-- last of a full page, so it lists as many as there are.
+query mailbox_list(account bytes(16), first bytes(16)) for frontend, owner {
     select id, name, parent_id, role, sort_order, subscribed, changed
-    from mailboxes where account = $account and id > $after
+    from mailboxes where account = $account and id >= $first
     order by key limit 1024
 }
 
@@ -107,10 +107,10 @@ query mailbox_list(account bytes(16), after bytes(16)) for frontend, owner {
 -- deletes only empty threads. Every decrement requires its
 -- mailbox_counts row (else integrity) and finds its mailbox_threads row
 -- (else it aborts), so lost counter rows stop the Txn rather than drift.
-query mailbox_count_list(account bytes(16), after bytes(16))
+query mailbox_count_list(account bytes(16), first bytes(16))
         for frontend, owner {
     select mailbox_id, total, unread, threads, unread_threads
-    from mailbox_counts where account = $account and mailbox_id > $after
+    from mailbox_counts where account = $account and mailbox_id >= $first
     order by key limit 1024
 }
 
@@ -861,14 +861,14 @@ query role_mailboxes(account bytes(16), role text(64))
     order by key limit 2
 }
 
--- The account's folders after one, as mailbox_list pages them, from which
+-- The account's folders, as mailbox_list pages them, from which
 -- td-mta counts them (at its limit the Inbox takes the message) and takes
 -- the first of `Junk`, `Junk (2)` .. `Junk (256)` no top-level folder
 -- names.
-query receive_mailbox_names(account bytes(16), after bytes(16))
+query receive_mailbox_names(account bytes(16), first bytes(16))
         for receive, owner {
     select id, name, parent_id, changed from mailboxes
-    where account = $account and id > $after
+    where account = $account and id >= $first
     order by key limit 1024
 }
 
@@ -3658,14 +3658,15 @@ command materials_prune() for owner {
 
 -- ---- the application log ------------------------------------------------
 --
--- Every service may write the log, and the owner reads it. An append is
--- one Txn: log_sweep, then log_record for each event in order.
+-- The services that work for strangers write the log, and the owner
+-- reads it. An append is one Txn: log_sweep, then log_record for each
+-- event in order.
 -- The log is a ring of 65,536 slots, of at most a 1,024-byte event and a
 -- 64-byte profile each, so under 72 MiB of rows.
 
 -- The log's state, read in the snapshot that decides each record's id
 -- and slot.
-query log_state() for frontend, receive, relay, acme, owner {
+query log_state() for frontend, receive, relay, acme {
     select next_id, window_ms, used, suppressed, evicted
     from application_log_state where singleton = true
 }
@@ -3681,12 +3682,11 @@ query log_page(before u64) for owner {
     order by key desc limit 100
 }
 
--- An append's first call, or alone to sweep: deletes 1,024 of the events
--- older than 30 days, oldest first, and restarts the minute's window at
--- the clock 60 s or more after it began, its count then 0. The clock
--- here is never before the window's start.
-command log_sweep()
-        for frontend, receive, relay, acme, owner {
+-- An append's first call: deletes 1,024 of the events older than 30
+-- days, oldest first, and restarts the minute's window at the clock 60 s
+-- or more after it began, its count then 0. The clock here is never
+-- before the window's start.
+command log_sweep() for frontend, receive, relay, acme {
     let st = select case when now() > window_ms then now() else window_ms end
             as at,
             case when now() >= window_ms + 60000 then now()
@@ -3716,7 +3716,7 @@ command log_sweep()
 -- the slots: one that adds more than the others drives out their oldest
 -- events.
 command log_record(id u64, slot u16, event text(1024), epoch bytes(16))
-        for frontend, receive, relay, acme, owner {
+        for frontend, receive, relay, acme {
     require one store_identity where singleton = true and epoch = $epoch
         else epoch;
     let st = select case when now() > window_ms then now() else window_ms end
@@ -3743,14 +3743,12 @@ command log_record(id u64, slot u16, event text(1024), epoch bytes(16))
                 case when caller() = 'frontend' then 'web'
                     when caller() = 'receive' then 'receive'
                     when caller() = 'relay' then 'relay'
-                    when caller() = 'acme' then 'acme'
-                    else 'upkeep' end, $event)
+                    else 'acme' end, $event)
             on conflict update set id = $id, recorded_ms = st.at,
                 profile = case when caller() = 'frontend' then 'web'
                     when caller() = 'receive' then 'receive'
                     when caller() = 'relay' then 'relay'
-                    when caller() = 'acme' then 'acme'
-                    else 'upkeep' end, event = $event;
+                    else 'acme' end, event = $event;
         update application_log_state
             set next_id = next_id + 1, window_ms = st.window,
                 used = st.used + 1

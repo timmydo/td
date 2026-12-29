@@ -1,6 +1,6 @@
 //! What a service process works under: its store, and what the selected
 //! configuration says to every service.
-use super::{ConnectError, MailSchema, RoleSocket};
+use super::{view::successor, ConnectError, MailSchema, RoleSocket};
 use crate::{
     ids::{AccountId, MailboxId, StoreEpoch, ThreadId},
     ports::Error,
@@ -289,18 +289,18 @@ pub(super) fn folders<T: Transport>(
     account: AccountId,
     mut take: impl FnMut(Row<'_>) -> Result<(), snapshot::Error>,
 ) -> Result<(), snapshot::Error> {
-    let mut after = [0; 16];
+    let mut first = [0; 16];
     loop {
-        let mut last = after;
-        let args = [Value::Bytes(account.as_bytes()), Value::Bytes(&after)].map(Arg::Value);
+        let mut last = first;
+        let args = [Value::Bytes(account.as_bytes()), Value::Bytes(&first)].map(Arg::Value);
         let extent = snapshot::page(db, name, &args, |row| {
             last = id(row, 0)?;
             take(row)
         })?;
-        if extent == Extent::Whole {
-            return Ok(());
+        match successor(last) {
+            Some(next) if extent != Extent::Whole => first = next,
+            _ => return Ok(()),
         }
-        after = last;
     }
 }
 

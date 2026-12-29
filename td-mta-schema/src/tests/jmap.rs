@@ -2040,10 +2040,20 @@ fn a_folder_creation_s_guards_refuse_and_apply_nothing() {
         }
         let page = listed(m, e, 3);
         assert_eq!(page.len(), 1_024);
-        let rest = [a(id(3)), a(page[1_023].0.clone())];
-        let rest = m.query(e, FRONTEND, "mailbox_list", &rest);
+        let next = V::By(successor(page[1_023].0.by()).unwrap());
+        let rest = m.query(e, FRONTEND, "mailbox_list", &[a(id(3)), a(next)]);
         assert_eq!(rest.len(), 256);
         assert!(rest.iter().all(|row| row[0].by() > page[1_023].0.by()));
+
+        // The least id is listed like any other.
+        folder_account(m, e, 4, 0);
+        let least = || V::By(vec![0; 16]);
+        let old = m.query(e, FRONTEND, "account_state", &[a(id(4))])[0][0].u();
+        let args = vec![a(id(4)), u(old + 1), u(0), a(least()), s("Least")];
+        ok(m.txn(e, FRONTEND, &[begin(4, old), ("mailbox_create", args)]));
+        assert_eq!(listed(m, e, 4), [(least(), "Least".into(), None)]);
+        let rows = m.query(e, OWNER, "receive_mailbox_names", &[a(id(4)), a(id(0))]);
+        assert_eq!(rows[0][0], least());
     });
 }
 
