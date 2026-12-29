@@ -1069,7 +1069,7 @@ pub(crate) fn worker(
             Runner::Program(_) => 0,
         };
         let room = match &runner {
-            Runner::Ready(config) if daemon => config.short(),
+            Runner::Ready(config) if daemon => config.short(|| !control.enabled().unwrap_or(false)),
             _ => Ok(None),
         };
         if !matches!(room, Ok(None)) {

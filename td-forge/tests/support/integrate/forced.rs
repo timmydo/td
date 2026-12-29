@@ -65,6 +65,7 @@ impl Machine {
             &format!(
                 "IFS= read -r ask\ncase $ask in\n\
                  'td-forge check 9') echo work >> {0} ;;\n\
+                 'td-forge check 6') echo full >> {0}; cat > /dev/null ;;\n\
                  'td-forge check 7') head -c 34 > /dev/null; IFS= read -r found\n\
                  echo \"$found\" >> {0}; cat > /dev/null ;;\nesac",
                 text("asked")
@@ -242,4 +243,50 @@ fn a_worker_disabled_while_it_runs_takes_no_job_and_forgets_it() {
     // The page is told again what it knew before.
     assert_eq!(m.asked(&format!("{old} fail 1")), 1);
     assert_eq!(m.note().unwrap(), before);
+}
+
+/// The disk is too full by the folder of a landed branch. That goes, before
+/// anything a check could use, and the worker asks for work. Where it is not
+/// enough, the forge hears of it after the cleanup.
+#[test]
+#[ignore = "requires host Git and a private KVM test root"]
+fn a_full_machine_clears_landed_branches_and_then_asks_for_work() {
+    let m = Machine::new();
+    let clone = ready::clone_with_landed_work(&m.f);
+    let (landed, open) = (clone.join("landed/target"), clone.join("open/target"));
+    let id = "a".repeat(40);
+    fs::write(m.f.scratch.join("checker/latest"), &id).unwrap();
+    m.script(&format!("checker/tools/{id}"), ready::CLEARS);
+    let images = m.scratch.join("guest-image");
+    td_fs::private_dir(&images).unwrap();
+    fs::create_dir(images.join("old")).unwrap();
+    let start = |stat: &str| {
+        let _ = fs::remove_dir_all(m.f.scratch.join("worker-bin"));
+        let said = File::create(m.f.scratch.join("said")).unwrap();
+        let mut cmd = ready::simulated_worker(&m.f);
+        m.script("worker-bin/stat", stat);
+        schedule::Service(cmd.stderr(said).spawn().unwrap())
+    };
+    let passes = || fs::metadata(clone.join("ran")).map_or(0, |ran| ran.len());
+
+    let folder = landed.display();
+    let gib = 1u64 << 30;
+    let worker = start(&format!(
+        "if [ -e {folder} ]; then echo 31 {gib}; else echo 32 {gib}; fi"
+    ));
+    wait_for(|| m.asked("work") > 0);
+    assert!(!landed.exists() && open.exists() && images.join("old").exists());
+    assert_eq!((passes(), m.asked("full")), (1, 0));
+    let said = fs::read_to_string(m.f.scratch.join("said")).unwrap();
+    assert!(!said.contains("no room"), "{said}");
+    m.disable(worker);
+
+    fs::write(m.f.scratch.join("asked"), "").unwrap();
+    fs::create_dir(&landed).unwrap();
+    assert!(managed(&m.f, "enable").status().unwrap().success());
+    let worker = start(&format!("echo 9 {gib}"));
+    wait_for(|| m.asked("full") > 0);
+    assert!(!landed.exists() && open.exists() && !images.join("old").exists());
+    assert_eq!((passes(), m.asked("work")), (2, 0));
+    m.disable(worker);
 }

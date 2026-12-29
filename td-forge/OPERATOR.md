@@ -1304,11 +1304,28 @@ remove `SCRATCH/landed` while the worker is disabled. It does so by itself
 once a week.
 
 The worker takes no check with less than 32 GiB free on the scratch's file
-system. It removes unused system images first, then kept disks. If the
+system. It clears the build folders of landed branches first, if you name
+your clones as below, then unused system images, then kept disks. If the
 queue page then says that the machine takes no checks, free space on it;
 the worker goes on by itself within half a minute. Give the scratch 60 GB:
 with less than 32 GiB beside the kept disk, each check removes it first
 and builds everything anew.
+
+If agents work in clones on the same disk, let the worker clear what their
+landed branches leave there. Name each clone, by the absolute path of its
+primary checkout, on a line of its own:
+
+```sh
+echo "$HOME/src/td" >> ~/.td-forge-worker/worktrees
+```
+
+When it starts, once an hour and whenever a check lacks room, the worker
+runs `td-builder worktree-gc --landed-caches` there. That removes the Cargo
+`target` folders of landed, clean worktrees that were idle for an hour, never
+code or a branch ([BUILD-CACHE.md](../BUILD-CACHE.md#build-folders-of-landed-worktrees)).
+A landing counts once the clone has fetched it. The worker must run as the
+account that owns the clones. Its log says what was freed. Remove the file to
+stop this.
 
 On a clean td system with only public runtime inputs in `/td/store`,
 prepare a private directory outside the checkout and worker inputs.

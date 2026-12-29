@@ -223,10 +223,12 @@ blocks.
 A check starts only with 32 GiB free. For that the worker removes, in
 this order and only as far as needed:
 
-1. system images and guests that neither the enrollment nor main uses;
-2. downloaded files unused for 30 days;
-3. waiting disks, the oldest first;
-4. the landed disk.
+1. build folders of landed branches, in the clones that the worker is given
+   (`DESIGN.md`, "Room on the disk");
+2. system images and guests that neither the enrollment nor main uses;
+3. downloaded files unused for 30 days;
+4. waiting disks, the oldest first;
+5. the landed disk.
 
 The kept disks and the guest's image lie beside those 32 GiB. With 130 GB
 free a machine keeps all of it, with 60 GB the landed

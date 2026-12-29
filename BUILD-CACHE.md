@@ -405,6 +405,10 @@ stopped at, so each has its turn. It prints one line if it freed anything.
 It does not fetch: a landing counts once this clone has it. A busy
 repository GC lock leaves the pass to the next push.
 
+A check worker of the forge runs the command over all worktrees once an
+hour, and when its disk lacks room for a check, in the clones it is given
+(`td-forge/DESIGN.md`, "Room on the disk").
+
 Two rules are laxer than for removing a worktree, as nothing is lost. A
 process that the kernel hides from its own user, such as ssh-agent, does
 not keep the folders. And a removal that is interrupted leaves a folder

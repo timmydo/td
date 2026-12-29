@@ -55,6 +55,17 @@ pub(super) fn read_id(path: &Path, format: td_git::Format) -> io::Result<Option<
     Ok(Some(id.ok_or_else(invalid)?))
 }
 
+/// The last tool that was built below `root`, if any was. It never expires.
+pub(super) fn latest<'a>(root: &Path, buf: &'a mut [u8; 4096]) -> io::Result<Option<&'a Path>> {
+    let mut leaf = [0; 4096];
+    let leaf = child_path(root, LATEST, &mut leaf)?;
+    let id = match read_id(leaf, td_git::Format::Sha1) {
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => read_id(leaf, td_git::Format::Sha256)?,
+        id => id?,
+    };
+    id.map(|id| name(root, &id, buf)).transpose()
+}
+
 fn name<'a>(root: &Path, id: &Id, buf: &'a mut [u8; 4096]) -> io::Result<&'a Path> {
     let mut leaf = [0; 80];
     let leaf = format_into(&mut leaf, format_args!("{TOOLS}/{id}")).map_err(|_| invalid())?;

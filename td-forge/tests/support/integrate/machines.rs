@@ -483,7 +483,7 @@ fn a_worker_reports_and_works_on_where_it_cannot() {
     }
 }
 
-fn executable(path: &Path, text: &str) {
+pub(super) fn executable(path: &Path, text: &str) {
     let written = Command::new("/bin/sh")
         .args(["-c", "printf %s \"$2\" > \"$1\" && chmod 700 \"$1\"", "sh"])
         .arg(path)

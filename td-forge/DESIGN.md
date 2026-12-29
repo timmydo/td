@@ -2342,6 +2342,28 @@ Something that cannot be removed is logged and the next kind is tried. A
 machine that cannot tell its free space takes no job either; only its log
 says so.
 
+A worker can also clear the build folders that landed branches leave on its
+machine. The file `worktrees` in its private directory names the clones, one
+absolute path on each line. In each the worker runs `td-builder worktree-gc
+--landed-caches`, whose rules alone say what goes (`../BUILD-CACHE.md`, "Build
+folders of landed worktrees"): `target` folders of landed, clean worktrees
+that were idle for an hour, never code or a branch. The td-builder is the one
+of the profile, or the last that the worker built from main
+([the check tool](#the-check-tool)); until it has built one, only its log says
+that nothing was cleared. Without the file nothing runs. It is no part of the
+profile, so a worker from before it goes on unchanged, and it is read at each
+pass, so a change needs no restart.
+
+A pass runs when the worker starts and once an hour, beside the slots: no
+check waits for it. A slot without room runs one before it removes the above, as
+none of what goes helps a later check, and then looks again; while it stays
+short it does so every five minutes. Passes of one worker never overlap: a
+slot that finds one running waits for that, and td-builder refuses to run
+beside another cleanup of the same clone. A pass that has not ended in a clone
+after 30 minutes is stopped, so that Git or a disk that hangs cannot hold a
+slot for good. Disabling the worker stops it too. What was half removed goes
+in a later one.
+
 If that is not enough, the slot sends the forge `td-forge check 6` and LF
 over its transport, the 32 suite bytes, and the free and needed GiB as two
 big-endian 16-bit numbers, then closes and looks again after 30 seconds.

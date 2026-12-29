@@ -1,12 +1,14 @@
 //! Optional td policy adapter. Git, build tools and caches stay on the worker.
 use super::*;
 mod clean;
+mod clones;
 mod failures;
 mod kvm;
 mod landed;
 mod log;
 mod manifest;
 pub(in crate::repository::integrate) use clean::{Finding, Verdict, LIMIT as FINDING_LIMIT};
+pub(super) use clones::keep_clear;
 #[cfg(test)]
 pub(in crate::repository::integrate) use manifest::counted;
 pub(in crate::repository::integrate) use manifest::{

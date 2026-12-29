@@ -444,6 +444,15 @@ fn supervise(name: Option<&str>) -> Result<(), Failure> {
         let _ = thread::Builder::new()
             .name("machine".into())
             .spawn_scoped(scope, move || describe(name, profile));
+        // Without it a slot that is short of room still asks for a pass.
+        let _ = thread::Builder::new()
+            .name("clones".into())
+            .spawn_scoped(scope, move || {
+                // The td-builder follows the suite, as in `describe`.
+                let builder = parse(profile).ok()?.1.lines().nth(1)?;
+                ready::keep_clear(Path::new(builder), || !enabled().unwrap_or(false));
+                Some(())
+            });
         Ok(())
     })?;
     // A failed slot never re-enters the pool on the same enrollment,

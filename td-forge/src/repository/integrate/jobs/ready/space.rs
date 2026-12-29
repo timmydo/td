@@ -136,9 +136,12 @@ impl Config {
     }
 
     /// The bytes free if they are too few for a check, after removing what
-    /// this machine can make again, which the small slot leaves to the
-    /// others. A host sandbox has no such bound.
-    pub(in crate::repository::integrate::jobs) fn short(&self) -> io::Result<Option<u64>> {
+    /// this machine can make again, until `over`. The small slot leaves that
+    /// to the others. A host sandbox has no such bound.
+    pub(in crate::repository::integrate::jobs) fn short(
+        &self,
+        over: impl Fn() -> bool,
+    ) -> io::Result<Option<u64>> {
         let Some((kit, _)) = &self.kvm else {
             return Ok(None);
         };
@@ -147,9 +150,17 @@ impl Config {
             let left = free(scratch)?;
             return Ok((left < LIGHT).then_some(left));
         }
+        let mut clones = self.guest_slot.is_some();
         let left = make(
             || free(scratch),
             || {
+                if std::mem::take(&mut clones) {
+                    // First, as none of it helps a check to come.
+                    if clones::make_room(Path::new(&self.builder), &over) {
+                        commit(scratch)?;
+                    }
+                    return Ok(!over());
+                }
                 let removed = gone_or_noted(kvm::remove_unused_image(self, Path::new(kit)))
                     || gone_or_noted(pins::expire(scratch))
                     || gone_or_noted(landed::remove_one(scratch, self.mirror().ok()));

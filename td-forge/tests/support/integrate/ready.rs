@@ -2002,6 +2002,44 @@ pub(super) fn simulated_worker(f: &Fixture) -> Command {
     cmd
 }
 
+/// A td-builder that knows the landed branch of `clone_with_landed_work`.
+pub(super) const CLEARS: &str =
+    "[ \"$*\" = 'worktree-gc --landed-caches' ] || exit 1\necho >> ran\nrm -rf landed/target";
+
+/// A clone in the worker's settings, with the build folders of a landed and
+/// of an open branch.
+pub(super) fn clone_with_landed_work(f: &Fixture) -> std::path::PathBuf {
+    let clone = f.scratch.join("clone");
+    for branch in ["landed", "open"] {
+        fs::create_dir_all(clone.join(branch).join("target")).unwrap();
+    }
+    let list = f.scratch.join(".td-forge-worker/worktrees");
+    fs::write(list, format!("{}\n", clone.display())).unwrap();
+    clone
+}
+
+/// Also one without guests, which asks for no room.
+#[test]
+#[ignore = "requires host Git"]
+fn an_idle_worker_clears_the_landed_branches_of_the_clones_it_is_given() {
+    let (f, _guard) = enrolled();
+    let clone = clone_with_landed_work(&f);
+    let builder = f.scratch.join("clears");
+    machines::executable(&builder, &format!("#!/bin/sh\n{CLEARS}\n"));
+    let profile = f.scratch.join(".td-forge-worker/enabled");
+    let text = fs::read_to_string(&profile).unwrap();
+    // SLOTS SUITE BUILDER, as `worker enable` stores them.
+    let own = text.lines().nth(2).unwrap();
+    let text = text.replacen(own, builder.to_str().unwrap(), 1);
+    fs::write(&profile, text).unwrap();
+    let worker = schedule::Service(managed(&f, "serve").spawn().unwrap());
+    wait_for(|| !clone.join("landed/target").exists());
+    assert!(clone.join("open/target").exists());
+    wait_for(|| health(&f).starts_with("idle "));
+    assert!(managed(&f, "disable").status().unwrap().success());
+    expect_off(worker);
+}
+
 /// The guests never start here, so a stand-in for the kit does.
 #[test]
 #[ignore = "requires host Git, a private KVM test root and memory for two guests"]
