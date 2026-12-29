@@ -94,6 +94,9 @@ impl App {
             self.request_focus(request);
         }
         let after_focus = (self.current.view.x, self.current.view.y);
+        if old != after_focus || requests.scroll.is_some() {
+            self.current.inner.wheel = Default::default();
+        }
         if let Some(request) = requests.scroll {
             if old != after_focus {
                 self.position_sticky_boxes();

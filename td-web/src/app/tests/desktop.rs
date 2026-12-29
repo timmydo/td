@@ -225,6 +225,7 @@ fn moving_an_inner_box_restarts_the_visible_excerpt() {
         },
         &mut Board::default(),
     );
+    finish_wheel(&mut a);
     let frame = describe(&mut a);
     assert!(!frame.contains("Continuing after"));
     assert!(frame.contains("second"));

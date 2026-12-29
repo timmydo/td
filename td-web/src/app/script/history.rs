@@ -144,6 +144,9 @@ impl App {
         }
         self.current.fragment = position.fragment.take();
         let saved = history.advance(position, top);
+        if saved.is_some() || moved && !pushed {
+            self.current.inner.wheel = Default::default();
+        }
         if let Some(spot) = saved {
             let pane = self.pane();
             if let Some((laid, view)) = self.current.shown_view() {

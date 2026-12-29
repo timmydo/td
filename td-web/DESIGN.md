@@ -3604,8 +3604,9 @@ Only the click path can offer activation. Middle and context actions
 stay in the window. No pointer capture, touch or pen input is supplied.
 
 Wheel movement at a page point reports travel in lines. The wheel
-event cannot cancel scrolling. The window scrolls immediately and
-notifies the document of a change in its scroll position. Focus, blur,
+event cannot cancel scrolling. Scrolling starts immediately. The
+document gets one wheel event per input and scroll notifications as
+the visible page offset changes, including during the glide. Focus, blur,
 focusin and focusout follow public controls and focused links, with no
 private target or related target. The window holds at most 64 waiting
 pointer, wheel, focus and scroll events per document. Consecutive moves
@@ -5817,7 +5818,16 @@ the scale, 22 pixels at scale one), `PageUp`, `PageDown` and `Space`
 the pane less a line, `Home` and `End`, the wheel a line for each row
 it turns; and, when the page is wider than the pane, `Left` and `Right`
 four cells across it, as the wheel does for each column td-ui reports
-it turning. Unwrapped lines are laid whole, within td-layout's
+it turning. The compositor also reports two-finger strokes as wheel
+turns. Each axis moves immediately and eases the remaining device
+pixels to a stop over 112 ms. The window asks for a frame every 16 ms
+while moving and catches up by elapsed time after a late frame. Another
+turn in the same direction adds to the remaining distance. Reversing
+direction starts from the visible position. A press, key, resize or
+loss of focus stops the glide. During selection drags the wheel moves
+the full distance immediately to keep the selection under the pointer.
+
+Unwrapped lines are laid whole, within td-layout's
 bounds, and scrolled to. A
 line that does not wrap (`pre`, `nowrap`) past td-layout's
 `MAX_LINE_SCALARS` is cut there, the rest of it to its end not laid,
@@ -5831,6 +5841,10 @@ The wheel starts at the pointer. Scrolling keys start at the focused
 control or link, otherwise at the pointer. A control's own key actions
 still come first. A movement the box cannot take passes to its nearest
 outer scroll box, then the page. Wheel rows and columns pass separately.
+The first step of each turn chooses its box. The remaining steps stay
+there even if the pointer moves and stop at its edge. A new layout of
+the same document continues the glide on the same node generation
+and pseudo-element if it still has a scroll box.
 Ctrl+Home and Ctrl+End go straight to the page. Moving an offset uses
 the displayed layout and requires no script task. A scroll box's
 clipped content adds no extra travel to the page.

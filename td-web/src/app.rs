@@ -2040,6 +2040,7 @@ impl App {
     /// navigation out, a relayout of it cancelled; its history and the
     /// entry of the page it shows or was going to given back.
     fn leave_tab(&mut self, keep: bool, leaving: Option<Entry>) -> Left {
+        self.current.inner.wheel = scroll::Wheel::default();
         self.revoke_window_requests();
         self.leave_reader();
         self.current.ui = script::Ui::default();
@@ -2808,6 +2809,7 @@ impl App {
 
     /// Scrolls to the element the fragment names, else the top.
     fn show_fragment(&mut self) -> bool {
+        self.current.inner.wheel = scroll::Wheel::default();
         self.apply_fragment(true)
     }
 
@@ -3533,7 +3535,9 @@ impl App {
             if let Some((page, _)) = self.reading.take() {
                 self.let_go_current(page);
             }
-            self.reading = Some((old, std::mem::take(&mut self.title)));
+            let mut page = old;
+            page.inner.wheel = scroll::Wheel::default();
+            self.reading = Some((page, std::mem::take(&mut self.title)));
         } else {
             // The page let go is dropped on the render thread.
             self.let_go_current(old);
@@ -6688,7 +6692,7 @@ impl App {
             "End" => (0, i64::MAX),
             _ => (0, 0),
         };
-        if self.scroll_inside(delta.0, delta.1, true) {
+        if self.scroll_inside(delta.0, delta.1, true).is_some() {
             return;
         }
         match chord {
@@ -8528,6 +8532,12 @@ impl Handler for App {
     }
 
     fn input(&mut self, input: Input<'_>, clipboard: &mut dyn Clipboard) -> Flow {
+        if !matches!(
+            input,
+            Input::Wheel { .. } | Input::Hover(_) | Input::Focus(true)
+        ) {
+            self.current.inner.wheel = scroll::Wheel::default();
+        }
         self.revoke_window_requests();
         match input {
             // The key that asked is still down: no answer.
@@ -8699,18 +8709,7 @@ impl Handler for App {
             Input::Wheel { rows, columns } => {
                 self.message = None;
                 self.page_wheel(rows, columns);
-                let pane = self.pane();
-                if rows != 0
-                    && !self.scroll_inside(0, (rows as i64).saturating_mul(pane.line), false)
-                {
-                    self.scroll(rows);
-                }
-                let cells = (columns as i64).saturating_mul(ACROSS);
-                if cells != 0 && !self.scroll_inside(cells.saturating_mul(pane.inset), 0, false) {
-                    self.scroll_across(cells);
-                }
-                self.refresh_hover();
-                self.reselect();
+                self.wheel_scroll(rows, columns);
             }
             Input::Resize(surface) => {
                 self.surface = surface;
@@ -8822,6 +8821,7 @@ impl Handler for App {
         if self.current.relayout.is_some() || self.current.again {
             self.settle_relayout();
         }
+        self.advance_wheel(now);
         self.drag_scroll(now);
         self.serve_control();
         self.take_links();
@@ -8896,6 +8896,11 @@ impl Handler for App {
         self.timer_wait()
             .into_iter()
             .chain(self.refresh_wait())
+            .chain(
+                self.current
+                    .laid()
+                    .and_then(|_| self.current.inner.wheel.wait(now)),
+            )
             .min()
             .map_or(wait, |timer| wait.min(timer.max(1)))
     }
@@ -8943,6 +8948,7 @@ impl Handler for App {
     /// closes that tab; elsewhere it does nothing, pasting no primary
     /// selection (DESIGN.md, "Tabs").
     fn middle(&mut self, x: i64, y: i64) -> Flow {
+        self.current.inner.wheel = scroll::Wheel::default();
         self.revoke_window_requests();
         self.quit_asked = 0;
         if self.passkey.is_some() {
@@ -9713,6 +9719,11 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
         panic!("a worker did not end");
+    }
+
+    fn finish_wheel(app: &mut App) {
+        app.advance_wheel(0);
+        app.advance_wheel(200);
     }
 
     fn key(app: &mut App, chord: &str) {
@@ -13822,6 +13833,7 @@ mod tests {
             },
             &mut board,
         );
+        finish_wheel(&mut app);
         assert_eq!(app.hover, None);
     }
 
@@ -13848,6 +13860,7 @@ mod tests {
                 },
                 &mut board,
             );
+            finish_wheel(&mut app);
             assert_eq!(app.current.view.x, 0);
             let end = painted(&mut app);
             assert!(end.iter().any(|g| g.1 == 'd'));
@@ -13859,6 +13872,7 @@ mod tests {
                 },
                 &mut board,
             );
+            finish_wheel(&mut app);
             assert_eq!(app.current.view.x, 0);
             assert!(painted(&mut app).iter().any(|g| g.1 == 'a'));
         }
@@ -13879,6 +13893,7 @@ mod tests {
             },
             &mut board,
         );
+        finish_wheel(&mut app);
         let across = app.current.view.x;
         assert!(across > 0);
         key(&mut app, "Left");
@@ -13892,6 +13907,7 @@ mod tests {
             },
             &mut board,
         );
+        finish_wheel(&mut app);
         assert_eq!(app.current.view.x, across);
         app.input(
             Input::Wheel {
@@ -13900,6 +13916,7 @@ mod tests {
             },
             &mut board,
         );
+        finish_wheel(&mut app);
         assert_eq!(app.current.view.x, 0);
     }
 

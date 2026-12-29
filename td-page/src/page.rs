@@ -8,7 +8,7 @@
 mod scroll;
 mod scroll_target;
 use core::sync::atomic::{AtomicBool, Ordering};
-pub use scroll::BoxPosition;
+pub use scroll::{BoxPosition, ScrollPort};
 use td_math::f64 as math;
 
 use crate::backdrop;

@@ -410,6 +410,7 @@ impl App {
                 let end = view.y;
                 let scroll = (view.x, end);
                 let boxes = laid.scroll_revision();
+                self.current.inner.wheel = Default::default();
                 if value != "down" || end != start {
                     self.current.excerpt = None;
                 }
@@ -460,6 +461,7 @@ impl App {
             }
             "find" if !value.trim().is_empty() && self.current.laid().is_some() => {
                 self.query.set_text(value).ok()?;
+                self.current.inner.wheel = Default::default();
                 self.focus_find();
                 self.query_changed();
                 let (count, limit) = self.find_total()?;

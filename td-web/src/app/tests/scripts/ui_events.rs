@@ -56,6 +56,15 @@ fn wheel_does_not_wait_and_scroll_requires_a_change() {
     drain(&mut app);
     let text = page_text(&app);
     assert_eq!(text.trim(), ".w-3w3s");
+    let first = app.current.view.y;
+    app.poll(32);
+    drain(&mut app);
+    assert!(app.current.view.y > first && app.current.view.y < 3 * app.pane().line);
+    assert_eq!(page_text(&app).trim(), ".w-3w3ss");
+    app.poll(200);
+    drain(&mut app);
+    assert_eq!(app.current.view.y, 3 * app.pane().line);
+    assert_eq!(page_text(&app).trim(), ".w-3w3sss");
 }
 
 #[test]

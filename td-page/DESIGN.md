@@ -346,8 +346,12 @@ for Find or saving a place. A displaced footer cannot count towards
 reading progress. No sticky displacement is stored in history.
 
 `scroll_from` starts with the focused node or the box under a point,
-then tries each enclosing port until one moves. The caller scrolls the
-page if none moves. Supply CSS pixels. Page travel excludes descendants
+then tries each enclosing port until one moves. It returns that port's
+node and pseudo-element as a `ScrollPort`. Further steps in the same
+document use `scroll_port`, which resolves that identity on the current
+layout and stops if the port is gone or cannot move.
+The caller scrolls the page if none moves. Supply CSS pixels.
+Page travel excludes descendants
 of scrolling boxes. `reveal_element` brings a block's border into view.
 
 On scripted layouts, `Laid::scroll_target` locates a block directly.

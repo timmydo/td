@@ -16,8 +16,13 @@ fn hover(app: &mut App) {
     app.motion(Some((pane.rect.x + pane.inset + 4, pane.rect.y + 8)));
 }
 
-fn wheel(app: &mut App, rows: isize, columns: isize) {
+fn turn(app: &mut App, rows: isize, columns: isize) {
     app.input(Input::Wheel { rows, columns }, &mut Board::default());
+}
+
+fn wheel(app: &mut App, rows: isize, columns: isize) {
+    turn(app, rows, columns);
+    finish_wheel(app);
 }
 
 #[test]
@@ -28,8 +33,13 @@ fn a_sticky_flex_item_stays_painted_and_clickable_until_its_row_ends() {
     hover(&mut app);
     assert_eq!(app.hover, Some(0));
     let layout = &laid(&app).layout as *const _;
-    wheel(&mut app, 5, 0);
-    assert!(app.current.view.y > 30);
+    turn(&mut app, 5, 0);
+    app.poll(0);
+    app.poll(48);
+    assert!(app.current.view.y > 30 && app.current.view.y < 5 * app.pane().line);
+    assert_eq!(app.hover, Some(0));
+    assert!(framed_text(&mut app).contains("heading"));
+    app.poll(200);
     assert_eq!(app.hover, Some(0));
     assert!(framed_text(&mut app).contains("heading"));
     assert!(app.current.relayout.is_none());
@@ -381,4 +391,140 @@ fn horizontal_wheel_moves_a_box_without_moving_the_page() {
     wheel(&mut app, 0, 100);
     assert_eq!(app.current.view.x, 0);
     assert_eq!(app.hover, Some(0));
+}
+
+#[test]
+fn a_touchpad_notch_moves_text_in_steps_and_stops_polling() {
+    let mut app = example("<body style='margin:0;height:3000px'>read this");
+    let line = app.pane().line;
+    let idle = app.wait_ms(0);
+    turn(&mut app, 3, 0);
+    app.poll(0);
+    let first = app.current.view.y;
+    assert!(first > 0 && first < line, "first frame moved {first}px");
+    assert!(app.wait_ms(0) <= 16);
+    app.redraw = false;
+    app.poll(1);
+    assert!(!app.redraw);
+    app.poll(16);
+    assert!(app.redraw);
+    let second = app.current.view.y;
+    assert!(first < second && second < 3 * line);
+    app.poll(48);
+    assert!(second < app.current.view.y && app.current.view.y < 3 * line);
+    app.poll(160);
+    assert_eq!(app.current.view.y, 3 * line);
+    assert_eq!(app.wait_ms(160), idle);
+    app.redraw = false;
+    app.poll(500);
+    assert!(!app.redraw);
+}
+
+#[test]
+fn repeated_input_adds_distance_and_a_reversal_responds_at_once() {
+    let mut app = example("<body style='height:5000px;width:2500px'>read this");
+    let pane = app.pane();
+    turn(&mut app, 3, 1);
+    app.poll(0);
+    turn(&mut app, 3, 0);
+    app.poll(8);
+    turn(&mut app, 2, 0);
+    app.poll(16);
+    assert!(app.current.view.y > pane.line && app.current.view.y < 8 * pane.line);
+    assert!(app.current.view.x > 0 && app.current.view.x < ACROSS * pane.inset);
+    app.poll(500);
+    assert_eq!(app.current.view.y, 8 * pane.line);
+    assert_eq!(app.current.view.x, ACROSS * pane.inset);
+
+    turn(&mut app, 6, 0);
+    app.poll(550);
+    let y = app.current.view.y;
+    turn(&mut app, -2, 0);
+    assert!(app.current.view.y < y);
+    app.poll(560);
+    app.poll(800);
+    assert_eq!(app.current.view.y, y - 2 * pane.line);
+}
+
+#[test]
+fn a_key_or_a_fragment_jump_stops_the_glide() {
+    let mut app = example("<body style='height:3000px'>read this");
+    turn(&mut app, 3, 0);
+    app.poll(0);
+    key(&mut app, "Home");
+    app.poll(80);
+    assert_eq!(app.current.view.y, 0);
+    turn(&mut app, 3, 0);
+    app.poll(100);
+    app.go("https://example.org/inner#missing");
+    app.poll(300);
+    assert_eq!(app.current.view.y, 0);
+}
+
+#[test]
+fn a_glide_stays_in_its_box_even_when_the_pointer_leaves() {
+    let mut app = example(BOX);
+    hover(&mut app);
+    turn(&mut app, 5, 0);
+    app.poll(0);
+    let y = app.entry().unwrap().boxes.unwrap()[0].y;
+    assert!(y > 0.0 && y < 60.0);
+    app.motion(None);
+    app.poll(32);
+    assert!(app.entry().unwrap().boxes.unwrap()[0].y > y);
+    app.poll(200);
+    assert_eq!(app.entry().unwrap().boxes.unwrap()[0].y, 60.0);
+    assert_eq!(app.current.view.y, 0);
+    hover(&mut app);
+    turn(&mut app, 1, 0);
+    app.poll(210);
+    app.poll(400);
+    assert_eq!(app.current.view.y, app.pane().line);
+}
+
+#[test]
+fn a_box_glide_survives_hover_relayout() {
+    let mut app = example(&format!("<style>a:hover{{color:red}}</style>{BOX}"));
+    hover(&mut app);
+    relaid(&mut app);
+    assert_eq!(app.hover, Some(0));
+    turn(&mut app, 3, 0);
+    app.poll(0);
+    app.motion(None);
+    assert!(app.current.relayout.is_some());
+    relaid(&mut app);
+    app.poll(200);
+    let y = app.entry().unwrap().boxes.unwrap()[0].y;
+    assert_eq!(y, (3 * app.pane().line).min(60) as f64);
+    assert_eq!(app.current.view.y, 0);
+}
+
+#[test]
+fn a_late_poll_only_catches_up_the_earlier_turn() {
+    let mut app = example("<body style='height:3000px'>read this");
+    let notch = 3 * app.pane().line;
+    turn(&mut app, 3, 0);
+    app.poll(0);
+    turn(&mut app, 3, 0);
+    app.poll(500);
+    assert!(app.current.view.y > notch && app.current.view.y < 2 * notch);
+    app.poll(700);
+    assert_eq!(app.current.view.y, 2 * notch);
+}
+
+#[test]
+fn returning_from_reader_view_does_not_resume_an_old_glide() {
+    let mut app = app(story());
+    typed(&mut app, "example.org/story");
+    key(&mut app, "C-M-r");
+    assert!(app.loading.is_some());
+    turn(&mut app, 3, 0);
+    let y = app.current.view.y;
+    assert!(y > 0);
+    settle(&mut app);
+    assert!(app.reading.is_some());
+    key(&mut app, "C-M-r");
+    app.poll(0);
+    app.poll(200);
+    assert_eq!(app.current.view.y, y);
 }

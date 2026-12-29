@@ -3,6 +3,13 @@ use super::*;
 use td_layout::block::{ScrollRange, Sticky};
 use td_layout::viewport::Frame;
 
+/// A box in one document, independent of the layout that received input.
+#[derive(Clone, Copy, PartialEq)]
+pub struct ScrollPort {
+    node: NodeId,
+    pseudo: Option<PseudoElement>,
+}
+
 /// A saved offset for an element in this document. A NodeId includes
 /// its generation, so a reused slot does not inherit the old position.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -580,6 +587,7 @@ impl Laid {
 
     /// Offer a movement in CSS pixels to the nearest port under a
     /// focused node or pointer. At an edge, try each outer port.
+    /// Return the port that moved for further steps in this document.
     pub fn scroll_from(
         &mut self,
         focus: Option<NodeId>,
@@ -587,7 +595,7 @@ impl Laid {
         scroll: (f64, f64),
         dx: f64,
         dy: f64,
-    ) -> bool {
+    ) -> Option<ScrollPort> {
         let at = if let Some(node) = focus {
             core::iter::successors(Some(node), |&n| self.tree().document().node(n)?.parent())
                 .find_map(|n| self.geometry_of(n))
@@ -595,21 +603,27 @@ impl Laid {
             pointer.and_then(|(x, y)| self.pointed_box(x, y, scroll, false))
         };
         let density = self.want.density();
-        let (Some(s), Some(at)) = (self.scroll.as_mut(), at) else {
-            return false;
-        };
-        let mut slot = s.scroller(s.space(at));
+        let s = self.scroll.as_mut()?;
+        let mut slot = s.scroller(s.space(at?));
         while let Some(p) = s.ports.get(slot as usize) {
             let parent = s.scroller(p.outer);
-            let Some(port) = p.range().map(|r| r.geometry) else {
-                return false;
-            };
+            let port = p.range()?.geometry;
             if s.adjust(port, dx, dy, density) {
-                return true;
+                let g = self.geometry(port)?;
+                return Some(ScrollPort {
+                    node: g.node,
+                    pseudo: g.pseudo,
+                });
             }
             slot = parent;
         }
-        false
+        None
+    }
+
+    /// Continue on the same box after a relayout, without chaining at an edge.
+    pub fn scroll_port(&mut self, port: ScrollPort, dx: f64, dy: f64) -> bool {
+        self.node_box(port.node, port.pseudo)
+            .is_some_and(|at| self.scroll_box(at, dx, dy))
     }
 
     /// Bring a block's border into its parents' ports.
