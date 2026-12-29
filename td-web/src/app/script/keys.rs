@@ -6,6 +6,8 @@ use crate::document::script::{Key, KeyName};
 use td_alloc::{Budget, BudgetVec};
 use td_page::controls::Public;
 
+mod physical;
+pub(super) use physical::Down;
 const MAX_WAITING: usize = 32;
 
 #[derive(Clone, Copy)]
@@ -35,22 +37,14 @@ fn page_press(chord: &str, repeat: bool, target: NodeId) -> Option<Press> {
             };
             return Some(Press {
                 target,
-                key: Key {
-                    name: KeyName::Character(c),
-                    shift: false,
-                    repeat,
-                },
+                key: Key::press(KeyName::Character(c), false, repeat),
                 scroll: None,
             });
         }
     };
     Some(Press {
         target,
-        key: Key {
-            name: KeyName::Named(name),
-            shift: chord == "S-space",
-            repeat,
-        },
+        key: Key::press(KeyName::Named(name), chord == "S-space", repeat),
         scroll: Some(scroll),
     })
 }
@@ -99,17 +93,16 @@ impl App {
         };
         Some(Press {
             target,
-            key: Key {
-                name,
-                repeat,
-                shift: false,
-            },
+            key: Key::press(name, false, repeat),
             scroll: None,
         })
     }
 
     fn key_target(&self) -> Option<NodeId> {
         if self.focus != Focus::Page
+            || self.window_blurred
+            || self.menu.is_some()
+            || self.switcher.is_some()
             || self.blocked_by_prompt()
             || self.loading.is_some()
             || self.gesture.held()
@@ -219,22 +212,34 @@ impl App {
             }));
             return true;
         }
-        let Some(key) = self.key_press(chord, repeat) else {
+        let Some(mut key) = self.key_press(chord, repeat) else {
             return false;
         };
+        if let Some((evdev, held)) = self.physical {
+            if repeat && !self.current.ui.down.repeating(evdev, key.target) {
+                return true;
+            }
+            key.key.code = physical::code(evdev);
+            key.key.shift = held.shift;
+            key.key.ctrl = held.control;
+            key.key.alt = held.alt;
+        }
         if let Some(task) = self.current.task.as_mut() {
             let Some(next) = task.background() else {
                 return false;
             };
             next.click = None;
-            self.message = next
-                .keys
-                .enqueue(key, &self.window_budget)
-                .is_none()
-                .then_some(Cow::Borrowed("Page key queue full"));
+            if next.keys.enqueue(key, &self.window_budget).is_none() {
+                self.message = Some(Cow::Borrowed("Page key queue full"));
+                return true;
+            }
+            self.message = None;
         } else {
             self.message = None;
             self.post_key(key, None);
+        }
+        if let Some((evdev, _)) = self.physical.filter(|_| !repeat) {
+            self.remember_press(evdev, key);
         }
         true
     }
@@ -244,6 +249,14 @@ impl App {
             current: Some(key),
             waiting,
         };
+        let kind = if key.key.up {
+            td_js_web::UiKind::KeyUp
+        } else {
+            td_js_web::UiKind::KeyDown
+        };
+        if !self.listens(kind) {
+            return self.finish_key(keys, false);
+        }
         self.post_background(
             Event::Key(key.target, key.key),
             Follow {
@@ -258,7 +271,7 @@ impl App {
             if Some(key.target) != self.key_target() {
                 return;
             }
-            if !prevented {
+            if !prevented && !key.key.up {
                 if let Some(chord) = key.scroll {
                     self.page_key(chord);
                     self.redraw = true;

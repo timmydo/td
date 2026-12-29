@@ -54,6 +54,7 @@ pub(super) struct Dom {
     timer_origin: Option<u64>,
     pub next_timer: Option<u64>,
     pub observations: Option<bool>,
+    pub ui: crate::UiInterest,
     pub activating: bool,
     pub completing: bool,
     pub direct: Option<NodeId>,
@@ -250,6 +251,7 @@ impl Dom {
             timer_origin: None,
             next_timer: None,
             observations: None,
+            ui: crate::UiInterest::default(),
             activating: false,
             completing: false,
             direct: None,
@@ -1231,6 +1233,10 @@ impl Host for Environment<'_> {
             let due = call.number(1)?;
             let origin = dom.timer_origin.ok_or(Termination::Fault(Fault::Corrupt))?;
             dom.next_timer = (due >= 0.0).then(|| origin.saturating_add(due as u64));
+            return Ok(Reply::Undefined);
+        }
+        if is(b"uiInterest") {
+            dom.ui = crate::UiInterest::from_mask(call.number(1)?)?;
             return Ok(Reply::Undefined);
         }
         if is(b"error") {

@@ -813,7 +813,8 @@ to `PathBuf`, handles file I/O and owns the display connection.
   handler reaches with each input, `WindowClipboard<'w>`, the window's,
   and `NoClipboard`, which refuses everything, for a test or a headless
   run; the `Handler` trait (`app_id`, `title`, `input` with a clipboard,
-  `poll`, `wait_ms`, `needs_redraw`, `paint`, `notice`, `motion`,
+  `physical_key`, `key_released`, `cancel_keys`, `poll`, `wait_ms`,
+  `needs_redraw`, `paint`, `notice`, `motion`,
   `middle`, a middle-button press, doing nothing by default,
   `take_withdrawal`, `take_scrub`, `keys`, `take_show_keys`, `retry_live_pool_writes`,
   `frame_submitted`); `Object`,
@@ -1937,7 +1938,11 @@ and the packed RGB body from the original XRGB storage.
   storage. The focus snapshot is capped at 768 entries before deduplication.
   The no_std `td-widgets::client` decoder borrows native-endian words
   from a complete keyboard event. Its `KeyboardState` owns focus, repeat
-  and modifier transitions. A complete keymap event consumes one right
+  and modifier transitions. A release from the live, focused and
+  synchronized keyboard also leaves its key number for the widget
+  window. `take_release` consumes it once. The next event discards
+  it even when the window did not ask. No serial accompanies it.
+  A complete keymap event consumes one right
   even on a retired keyboard. Only the live keyboard calls the host
   reader. On focus loss the router calls `Selections::clear_in` to
   clear the clipboard then the primary selection. Device release in
@@ -2662,6 +2667,9 @@ the frame when one follows and alone when none can; presses arriving as
 the keymap's chords, plain and with modifiers, marked when the repeat
 clock made them and not after the window closed, a bare modifier
 nothing, focus following the keyboard and a handler quitting on a chord;
+paired physical presses and releases across repeats and modifier
+changes, and cancellation on a map, focus or keyboard change or on
+opening the key list;
 the left button's press at the pointer in surface pixels rounded down,
 motion while held a drag signed past the edge, a second press while held
 nothing, the release where the pointer is, motion without the button no
@@ -2893,7 +2901,28 @@ presses and repeats independently. A press can change theme or open the
 key list. While the list is open, only movement through it arms repeat,
 and reaching its limit ends repeat. Paused input cancels a due repeat.
 The client drives the repeat clock. Only the physical press callback
-receives the serial. The no_std `Turn::finish` checks for closure
+receives the serial.
+
+The widget window delivers each translated press and repeat through
+`Handler::physical_key` with its Wayland key number (evdev), chord,
+repeat flag, current synchronized modifier roles and clipboard.
+The default calls `input` with the usual `Key`. Only a delivered press
+can give rise to a `key_released` callback. It carries the key number
+and current modifier roles once, without clipboard access. A release
+from an enter snapshot, bare modifier or key the window kept cannot
+reach the handler. The semantic control and replay paths supply no
+physical identity or release.
+
+The session reserves space for the keyboard's 768 simultaneously
+held key numbers at construction. Repeats use the original number
+and keep a single release pending. On focus or keymap replacement,
+keyboard or seat loss, a deferred frame or opening the key list,
+the window forgets all pending releases and calls `cancel_keys` once
+if any were pending. Both release and cancellation default to doing
+nothing. A handler forwarding input checks its own focus and target
+at both edges, even when the window retained keyboard focus.
+
+The no_std `Turn::finish` checks for closure
 before each step. It first polls the handler at the loop's clock, milliseconds since the loop
 began, and asks for a withdrawal; then it steps the clipboard transfers,
 which may deliver a paste, and delivers a due repeat. A paste or repeat

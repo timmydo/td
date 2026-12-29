@@ -224,6 +224,7 @@ fn project<'a>(
 
 #[derive(Clone, Copy, Default)]
 pub struct Watch {
+    pub ui: td_js_web::UiInterest,
     pub active: bool,
     pub last: bool,
     sampled: Option<(Want, (f64, f64))>,
@@ -400,6 +401,7 @@ pub(super) fn start(
     let next = next_task(&session);
     let watch = Watch {
         active: session.observations().is_some(),
+        ui: session.ui_interest(),
         ..Watch::default()
     };
     let live = BudgetShared::new(
@@ -450,25 +452,43 @@ pub enum KeyName {
 #[derive(Clone, Copy)]
 pub struct Key {
     pub name: KeyName,
+    pub code: &'static str,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub up: bool,
     pub shift: bool,
     pub repeat: bool,
 }
 
 impl Key {
-    fn down(self, text: &mut [u8; 4]) -> td_js_web::KeyEvent<'_> {
+    pub fn press(name: KeyName, shift: bool, repeat: bool) -> Self {
+        Self {
+            name,
+            shift,
+            repeat,
+            code: "",
+            up: false,
+            ctrl: false,
+            alt: false,
+        }
+    }
+    fn event(self, text: &mut [u8; 4]) -> td_js_web::KeyEvent<'_> {
         let key = match self.name {
             KeyName::Named(s) => s,
             KeyName::Character(c) => c.encode_utf8(text),
         };
         td_js_web::KeyEvent {
-            kind: td_js_web::KeyKind::Down,
+            kind: if self.up {
+                td_js_web::KeyKind::Up
+            } else {
+                td_js_web::KeyKind::Down
+            },
             key,
-            // The semantic key stream has no physical scan code.
-            code: "",
+            code: self.code,
             shift: self.shift,
             repeat: self.repeat,
-            ctrl: false,
-            alt: false,
+            ctrl: self.ctrl,
+            alt: self.alt,
             meta: false,
         }
     }
@@ -476,7 +496,8 @@ impl Key {
 
 pub enum Event {
     Passkey(Option<BudgetShared<crate::app::passkey::Answer>>),
-    Click(NodeId, Option<NodeId>),
+    Click(NodeId, Option<NodeId>, td_js_web::UiEvent),
+    Ui(NodeId, td_js_web::UiKind, td_js_web::UiEvent),
     Disclose(NodeId),
     Key(NodeId, Key),
     Text(NodeId, BudgetString, Option<char>),
@@ -772,15 +793,18 @@ impl Task {
                 }
                 Some(false)
             }
-            Event::Click(target, activation) => session
-                .click_with_activation(storage, &mut host, *target, *activation)
+            Event::Ui(target, kind, data) => session
+                .ui_event(storage, &mut host, *target, *kind, *data)
+                .ok(),
+            Event::Click(target, activation, data) => session
+                .click_at(storage, &mut host, *target, *activation, *data)
                 .ok(),
             Event::Disclose(owner) => {
                 session.disclose(storage, &mut host, *owner).ok()?;
                 Some(false)
             }
             Event::Key(target, key) => session
-                .keyboard(storage, &mut host, *target, key.down(&mut [0; 4]))
+                .keyboard(storage, &mut host, *target, key.event(&mut [0; 4]))
                 .ok(),
             Event::Text(target, value, inserted) => {
                 let mut buf = [0; 4];
@@ -899,6 +923,7 @@ impl Task {
             let pending = session.observations();
             let mut watch = self.watch;
             watch.active = pending.is_some();
+            watch.ui = session.ui_interest();
             watch.last = matches!(self.event, Event::Observe);
             if watch.last {
                 watch.sampled = Some((self.want, self.scroll));

@@ -155,7 +155,8 @@ fn losing_window_focus_discards_waiting_keys_and_scroll() {
 
 #[test]
 fn a_late_default_scroll_requests_a_fresh_paint() {
-    let mut app = page(r#"<body style="height:5000px"><p>.</p><script>0</script>"#);
+    let mut app =
+        page(r#"<body style="height:5000px"><p>.</p><script>document.onkeydown=()=>{}</script>"#);
     for chord in ["Down", "space", "S-space", " "] {
         let before = app.current.view.y;
         key(&mut app, chord);

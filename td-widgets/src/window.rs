@@ -388,6 +388,25 @@ pub trait Handler {
     /// is handled.
     fn input(&mut self, input: Input<'_>, clipboard: &mut dyn Clipboard) -> Flow;
 
+    /// A translated keyboard press or its repeat, with the original
+    /// Wayland key number. Only the press has a clipboard serial.
+    fn physical_key(
+        &mut self,
+        _evdev: u32,
+        chord: &str,
+        repeat: bool,
+        _held: td_keyboard::keyboard::Held,
+        board: &mut dyn Clipboard,
+    ) -> Flow {
+        self.input(Input::Key { chord, repeat }, board)
+    }
+
+    /// One matching release for a delivered press. No activation serial.
+    fn key_released(&mut self, _evdev: u32, _held: td_keyboard::keyboard::Held) {}
+
+    /// Forget outstanding physical presses without synthesizing releases.
+    fn cancel_keys(&mut self) {}
+
     /// A wheel frame delivered while Control is held. Scroll as usual
     /// unless the handler has a separate gesture for it.
     fn control_wheel(

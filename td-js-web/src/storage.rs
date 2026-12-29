@@ -442,16 +442,32 @@ impl StoredSession {
         self.inner.click(&mut access, target)
     }
 
-    pub fn click_with_activation(
+    pub fn click_at(
         &mut self,
         storage: &mut Storage,
         host: &mut dyn PageHost,
         target: NodeId,
         activation: Option<NodeId>,
+        data: super::UiEvent,
     ) -> Result<bool, Termination> {
         let mut access = self.access(storage, host)?;
-        self.inner
-            .click_with_activation(&mut access, target, activation)
+        self.inner.click_at(&mut access, target, activation, data)
+    }
+
+    pub fn ui_interest(&self) -> super::UiInterest {
+        self.inner.ui_interest()
+    }
+
+    pub fn ui_event(
+        &mut self,
+        storage: &mut Storage,
+        host: &mut dyn PageHost,
+        target: NodeId,
+        kind: super::UiKind,
+        data: super::UiEvent,
+    ) -> Result<bool, Termination> {
+        let mut access = self.access(storage, host)?;
+        self.inner.ui_event(&mut access, target, kind, data)
     }
 
     /// Toggle the attached details element chosen by the browser.

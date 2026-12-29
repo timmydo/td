@@ -131,6 +131,7 @@ fn a_pending_hover_survives_a_timer_publishing_before_a_queued_click() {
         <article>Rate <span class=tip>preview</span></article>
         <p id=score>one</p>
         <script>
+        document.onclick=()=>{};
         document.addEventListener('click',()=>{
             setTimeout(()=>document.getElementById('score').textContent='two',0);
         },{once:true});
@@ -235,6 +236,7 @@ fn a_superseded_label_click_keeps_early_input_private() {
         <script>
         const m=document.getElementById('m');
         setTimeout(()=>m.textContent='changed',0);
+        document.onclick=()=>{};
         document.addEventListener('keydown',()=>m.textContent='leaked');
         </script>"#,
     );
@@ -310,6 +312,7 @@ fn a_scripted_label_protects_private_input_during_both_clicks() {
         r#"<label>Password <input id=p type=password></label>
         <input id=old><p id=m>waiting</p>
         <script>
+        document.onclick=()=>{};
         document.addEventListener("keydown",()=>document.getElementById('m').textContent='leaked')
         </script>"#,
     );

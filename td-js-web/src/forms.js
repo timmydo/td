@@ -1,6 +1,6 @@
 // Public controls only. No chooser handles, browser editors or paths
 // enter this closure. The window separately admits a pending request.
-((native,root,wrap,receiver,inputId,contains,constant,Event,dispatch,
+((native,root,wrap,receiver,inputId,contains,constant,Event,initEvent,dispatch,
     Element,Input,lookup,edit,activationParent)=>{
     "use strict";
     const get=WeakMap.prototype.get,put=WeakMap.prototype.set,apply=Reflect.apply,
@@ -212,14 +212,18 @@
         }
         return result;
     }
-    class SubmitEvent extends Event {
+    // A changed constructor prototype must not choose the receiver
+    // of a trusted submit event during activation.
+    class SubmitEvent {
         constructor(type,init=undefined){
-            super(type,init);
+            initEvent(this,arguments,false);
             const button=init?.submitter??null;
             if(button!==null)receiver(button);
             constant(this,"submitter",button);
         }
     }
+    setProto(SubmitEvent.prototype,Event.prototype);
+    setProto(SubmitEvent,Event);
     let clicking=false,requested=false;
     function request(self,id,button,target,explicit){
         if(apply(get,submitting,[self]))return true;
@@ -250,7 +254,7 @@
         }
         clicking=true;requested=false;
         try{
-            if(dispatch(wrap(id),event,true) || requested)return true;
+            if(event && (dispatch(wrap(id),event,true) || requested))return true;
             // Match a submit button on the uncancelled click path.
             for(let p=id;p!==null;p=activationParent(p)){
                 if(native("kind",p)!==1)continue;

@@ -62,7 +62,8 @@ impl Edits {
         if queue.len() >= MAX_WAITING {
             match edit {
                 Edit::Change(_) if queue.len() == MAX_WAITING => {}
-                Edit::Text(id, value, _) if queue.last()?.writes(id) => {
+                Edit::Text(id, value, _) if matches!(queue.last(), Some(Edit::Text(last, ..)) if *last == id) =>
+                {
                     *queue.last_mut()? = Edit::Text(id, value, None);
                     return Some(true);
                 }

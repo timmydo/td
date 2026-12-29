@@ -455,6 +455,10 @@ impl<T: Tag> Client<T> {
         self.protocol.seat.keys.input.cancel_repeat();
     }
 
+    pub(crate) fn take_release(&mut self) -> Option<u32> {
+        self.protocol.seat.keys.take_release()
+    }
+
     /// Arms repeat at `now` for `key`, whose stroke the consumer accepted.
     pub fn arm(&mut self, key: u32, now: u64) {
         self.protocol.seat.keys.input.arm(key, now);
@@ -1072,6 +1076,8 @@ impl<T: Tag> Client<T> {
     /// the consumer's clock, the millisecond its `tick` last saw, which
     /// retimes an armed repeat when the keyboard's timing changes.
     pub fn handle(&mut self, message: &Message, now: u64) -> Result<Handled> {
+        // An unconsumed release can only belong to the previous event.
+        let _ = self.take_release();
         if let Some(binding) = self
             .dmabuf
             .as_mut()

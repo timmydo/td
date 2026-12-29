@@ -170,7 +170,7 @@ fn passkey_intents_bind_the_host_and_submit_only_at_success() {
         let tree = session.snapshot(&budget).unwrap();
         let b = by_id(&tree, "b");
         session
-            .click_with_activation(&mut clock, b, Some(b))
+            .click_at(&mut clock, b, Some(b), UiEvent::default())
             .unwrap();
         assert_eq!(
             session.take_passkey(),
@@ -184,7 +184,7 @@ fn passkey_intents_bind_the_host_and_submit_only_at_success() {
             assert_eq!(session.finish_passkey(&mut clock, None).unwrap(), None);
             assert_timer_text(&mut session, "rejected");
             session
-                .click_with_activation(&mut clock, b, Some(b))
+                .click_at(&mut clock, b, Some(b), UiEvent::default())
                 .unwrap();
             assert!(session.take_passkey().is_some());
             let reply = PasskeyResponse {
@@ -295,17 +295,95 @@ fn composed_click_finds_the_light_submit_button() {
     assert!(!page.click(&mut clock, by_id(&tree, "check")).unwrap());
     let link = by_id(&tree, "link");
     assert!(!page
-        .click_with_activation(&mut clock, link, Some(link))
+        .click_at(&mut clock, link, Some(link), UiEvent::default())
         .unwrap());
-    assert!(!page.click_with_activation(&mut clock, link, None).unwrap());
+    assert!(!page
+        .click_at(&mut clock, link, None, UiEvent::default())
+        .unwrap());
     assert_timer_text(&mut page, ".");
     assert!(page
-        .click_with_activation(&mut clock, link, Some(by_id(&tree, "b")))
+        .click_at(
+            &mut clock,
+            link,
+            Some(by_id(&tree, "b")),
+            UiEvent::default()
+        )
         .unwrap());
     assert_timer_text(&mut page, "canceled");
     assert!(page.click(&mut clock, by_id(&tree, "target")).unwrap());
     assert_timer_text(&mut page, "canceled");
     assert_eq!(page.errors(), 0);
+}
+
+#[test]
+fn unobserved_click_submission_uses_a_fresh_receiver() {
+    let mut host = Clock::default();
+    let mut s = load(
+        r#"<form id=f><button id=b>wait</button></form><script>
+        const b=document.getElementById('b');
+        const fake=new PointerEvent('pointerdown');
+        Object.setPrototypeOf(SubmitEvent,function(){return fake});
+        document.getElementById('f').onsubmit=e=>{
+            if(!e.isTrusted || !(e instanceof SubmitEvent) || !(e instanceof Event) ||
+               e.submitter!==b || fake.isTrusted)throw 1;
+            b.textContent="submit";
+            return false;
+        };
+    </script>"#,
+        &mut host,
+    )
+    .unwrap()
+    .unwrap();
+    let memory = Budget::new(4 << 20).unwrap();
+    let b = by_id(&s.snapshot(&memory).unwrap(), "b");
+    assert!(!s.ui_interest().has(UiKind::Click));
+    assert!(s
+        .click_at(&mut host, b, Some(b), UiEvent::default())
+        .unwrap());
+    assert_eq!(first(&s.snapshot(&memory).unwrap(), b), "submit");
+    assert_eq!(s.errors(), 0);
+}
+
+#[test]
+fn unobserved_submit_skips_click_path_dispatch() {
+    // A listener-free activation should skip capture and bubble through
+    // the deep button content, while still dispatching submit at the form.
+    let [unobserved, observed] = [false, true].map(|listen| {
+        let markup = format!(
+            "<form id=f><button id=go>{}<i id=hit>send</i></button></form>",
+            "<span>".repeat(128)
+        );
+        let mut p = page(&markup, false);
+        run(
+            &mut p,
+            r#"
+            document.getElementById("f").onsubmit=e=>{
+                if(e.submitter.id!=="go")throw 1;
+                e.preventDefault();
+            };
+        "#,
+        );
+        if listen {
+            run(&mut p, "document.onclick=()=>{}");
+        }
+        let mut host = Clock::default();
+        let mut slices = 1;
+        let mut out = p
+            .click(&mut host, by_id(p.document(), "hit"), 1_000)
+            .unwrap();
+        while out == Outcome::Suspended {
+            out = p.resume(&mut host, 1_000).unwrap();
+            slices += 1;
+        }
+        assert_eq!(out, Outcome::Normal);
+        assert!(p.default_prevented());
+        assert_eq!(p.listener_errors(), 0);
+        slices
+    });
+    assert!(
+        observed > unobserved + 5,
+        "unobserved {unobserved}, observed {observed}"
+    );
 }
 
 #[test]

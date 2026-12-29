@@ -52,9 +52,11 @@ mod edits;
 mod forms;
 mod history;
 mod keys;
+mod ui;
 pub(super) use edits::edit_queue_full;
 use edits::{Edit, Edits};
 use keys::Keys;
+pub(super) use ui::Ui;
 
 pub(super) fn admit(reply: &Reply, budget: &td_alloc::Budget, mut grant: Grant) -> Option<Grant> {
     if reply.status != 200 {
@@ -123,6 +125,8 @@ struct Follow {
 }
 
 struct Hit {
+    data: td_js_web::UiEvent,
+    before: usize,
     driven: bool,
     // Keep this even if a timer cancels the control's default action.
     hold_input: bool,
@@ -201,11 +205,20 @@ impl App {
     }
 
     pub(super) fn script_click(&mut self, click: Click<Target>, x: i64, y: i64) {
+        let (data, suppress_default) = self.take_click((x, y));
+        if self.window_blurred || self.menu.is_some() || self.switcher.is_some() {
+            return;
+        }
         let Some(hit) = self.script_hit(x, y) else {
             return;
         };
         let Some(laid) = self.current.laid() else {
             return;
+        };
+        let click = if suppress_default {
+            Click::Plain
+        } else {
+            click
         };
         let action = match click {
             Click::Plain => Action::Plain,
@@ -226,6 +239,8 @@ impl App {
             Action::Plain => hit,
         };
         let click = Hit {
+            data,
+            before: self.current.ui.waiting(),
             driven: self.driven,
             hold_input: td_page::controls::ringed(laid.tree().document(), intended),
             target: hit,
@@ -283,6 +298,16 @@ impl App {
         let Some(page) = self.current.doc.page() else {
             return;
         };
+        // Form activation also validates and dispatches submit.
+        let form = match click.action {
+            Action::Link(id, _) | Action::Forwarded(id) => {
+                td_page::controls::ringed(page.tree.document(), id)
+            }
+            _ => false,
+        };
+        if !form && !self.listens(td_js_web::UiKind::Click) {
+            return self.script_default(click);
+        }
         let Some(task) = script.dispatch(
             &self.renderer,
             page,
@@ -298,6 +323,7 @@ impl App {
                     Action::Link(id, _) | Action::Forwarded(id) => Some(id),
                     Action::Label(_) | Action::Plain => None,
                 },
+                click.data,
             ),
         ) else {
             self.redraw = true;
@@ -358,6 +384,7 @@ impl App {
     // Ordinary input overtakes an old click. Finish background tasks
     // without replaying obsolete input or default actions.
     pub(super) fn discard_page_keys(&mut self) {
+        self.current.ui.down = keys::Down::default();
         if let Some(PageTask {
             origin: Origin::Background(follow),
             ..
@@ -368,6 +395,7 @@ impl App {
     }
 
     pub(super) fn supersede_click(&mut self) {
+        self.current.ui.down = keys::Down::default();
         if let Some(queued) = self.current.task.as_mut().and_then(PageTask::background) {
             queued.click = None;
             queued.keys = Keys::default();
@@ -384,6 +412,7 @@ impl App {
     }
 
     pub(super) fn stop_script(&mut self) {
+        self.current.ui = Ui::default();
         if let Some(script) = self.current.doc.script.as_mut() {
             script.stop(&self.renderer)
         }
@@ -754,12 +783,14 @@ impl App {
         });
         if let Some((position, top)) = move_to {
             // A changed fallback base cannot redirect a pending link.
-            if click
-                .as_ref()
-                .is_some_and(|c| !matches!(c.action, Action::Plain))
-                && self.current.visible_url() != Some(&position.current.url)
-            {
-                safe = false;
+            if self.current.visible_url() != Some(&position.current.url) {
+                self.current.ui.changed_address();
+                if click
+                    .as_ref()
+                    .is_some_and(|c| !matches!(c.action, Action::Plain))
+                {
+                    safe = false;
+                }
             }
             self.publish_history(position, top);
         }
@@ -771,6 +802,7 @@ impl App {
             .and_then(|s| s.history.as_ref())
             .is_some_and(|h| h.queued.is_some());
         if traversing {
+            self.current.ui.changed_address();
             click = None;
             follow.keys = Keys::default();
         }
@@ -814,8 +846,15 @@ impl App {
         if traversing {
             return;
         }
-        if let Some(click) = click {
+        if let Some(mut click) = click {
             if background {
+                if !self.accepts_ui() {
+                    return;
+                }
+                if let Some(event) = self.next_notice(&mut click.before) {
+                    follow.click = Some(click);
+                    return self.post_background(event, follow);
+                }
                 if self.script_hit(click.x, click.y) == Some(click.target) {
                     self.post_click(click);
                 }
@@ -845,6 +884,13 @@ impl App {
             self.renderer.let_go(Dropped::Page(page));
             return false;
         };
+        if !self
+            .current
+            .ui
+            .publish_press(old, &page, &self.current.view)
+        {
+            self.gesture.cancel();
+        }
         self.redraw |= self.desktop.links_changed(&old.tree, &page.tree);
         self.redraw |= self.current.excerpt.take().is_some();
         // A changed form or base URL must not redirect a person's action.
@@ -914,7 +960,6 @@ impl App {
             self.current.picking = None;
         }
         self.current.find_refused = false;
-        self.gesture.cancel();
         let pane = self.pane();
         let view = &mut self.current.view;
         let old_scroll = (view.x, view.y);

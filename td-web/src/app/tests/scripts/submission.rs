@@ -490,6 +490,7 @@ fn request_submit_is_not_a_private_or_background_navigation() {
         <script>
         const f=document.getElementById('f');
         f.requestSubmit();
+        document.onclick=()=>{};
         setTimeout(()=>{f.requestSubmit();document.getElementById('t').textContent='timer'},0)
         </script>"#,
     );

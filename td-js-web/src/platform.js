@@ -83,23 +83,25 @@
             }
             group[group.length]=node;
             apply(weakSet,weak,[node,group]);
+            if(uiMask)countWrapper(node,-1);
             apply(erase,wrappers,[id]);
             used=true;
         }
         return used ? weak : null;
     }
     function collect() {
-        const weak=weaken(native("sweep",0));
+        const tracked=uiMask, weak=weaken(native("sweep",0));
         if(weak) {
             const live=new KeySet();
             native("sweep",1,weak,live);
             apply(forKeys,live,[node=>{
                 const id=nodeId(node);
                 apply(put,wrappers,[id,node]);
+                if(tracked)countWrapper(node,1);
                 native("sweep",2,id);
             }]);
         }
-        native("sweep",3);
+        native("sweep",3,uiMask);
     }
 
     // A private, already fulfilled promise puts callbacks on the same FIFO
@@ -310,6 +312,36 @@
         }
     }.cancelAnimationFrame;
 
+    // Bit order is UiKind's. A private count for each kind lets duplicate,
+    // capture and once listeners share the same scheduling hint.
+    const uiTypes=["keydown","keyup","click","mousedown","mouseup","mouseover","mouseout",
+        "mouseenter","mouseleave","mousemove","pointerdown","pointerup","pointermove",
+        "pointerover","pointerout","pointerenter","pointerleave","pointercancel",
+        "wheel","scroll","focus","blur","focusin","focusout"];
+    const uiBits=create(null), uiCounts=create(null);
+    let uiMask=0;
+    for(let i=0;i<uiTypes.length;i++) {
+        uiBits[uiTypes[i]]=1<<i;
+        uiCounts[uiTypes[i]]=0;
+    }
+    function countUI(s,p,delta,notify) {
+        const bit=uiBits[p.type];
+        if(!bit || (s.id===null && s!==state(window)) ||
+           (p.handler && typeof p.callback!=="function"))return;
+        const before=uiMask;
+        uiCounts[p.type]+=delta;
+        if(uiCounts[p.type])uiMask|=bit;
+        else uiMask&=~bit;
+        if(notify && before!==uiMask)native("uiInterest",uiMask);
+    }
+    // Detached wrappers can disappear without removeEventListener. Take
+    // them out before tracing and restore only the survivors, then report
+    // once through the sweep protocol.
+    function countWrapper(node,delta) {
+        const s=state(node);
+        for(let p=s.head;p;p=p.next)countUI(s,p,delta,false);
+    }
+
     let interest;
     function remove(s, entry) {
         if (entry.previous) entry.previous.next = entry.next;
@@ -317,6 +349,7 @@
         if (entry.next) entry.next.previous = entry.previous;
         else s.tail = entry.previous;
         entry.removed = true;
+        countUI(s,entry,-1,true);
         if(interest) interest(s,entry.type,false);
     }
     function listen(object, type, callback, options, add) {
@@ -344,6 +377,7 @@
         if (s.tail) s.tail.next=entry;
         else s.head=entry;
         s.tail=entry;
+        countUI(s,entry,1,true);
         return entry;
     }
     class EventTarget {
@@ -374,12 +408,13 @@
             throw new BadReceiver("Expected event options");
         const s={
             type,bubbles:!!options.bubbles,cancelable:!!options.cancelable,composed:!!options.composed,
-            custom,detail:custom ? options.detail ?? null : null,
+            ui:null,custom,detail:custom ? options.detail ?? null : null,
             target:null,current:null,phase:0,path:null,trusted:false,
             cancelled:false,passive:false,stop:false,immediate:false
         };
         apply(weakSet,events,[event,s]);
         define(event,"isTrusted",{__proto__:null,enumerable:true,get:trust});
+        return options;
     }
     class Event {
         constructor(type) {initEvent(this,arguments,false);}
@@ -426,6 +461,138 @@
 
     Object.setPrototypeOf(CustomEvent.prototype,Event.prototype);
     Object.setPrototypeOf(CustomEvent,Event);
+
+    // Like CustomEvent these are base constructors, even when the public
+    // prototype chain is changed. Only the browser calls dispatch with trust.
+    class UIEvent {constructor(type){initUI(this,arguments,UIEvent);}}
+    class KeyboardEvent {constructor(type){initUI(this,arguments,KeyboardEvent);}}
+    class MouseEvent {constructor(type){initUI(this,arguments,MouseEvent);}}
+    class PointerEvent {constructor(type){initUI(this,arguments,PointerEvent);}}
+    class WheelEvent {constructor(type){initUI(this,arguments,WheelEvent);}}
+    class FocusEvent {constructor(type){initUI(this,arguments,FocusEvent);}}
+
+    function initUI(event,args,kind) {
+        const o=initEvent(event,args,false);
+        const d={__proto__:null,kind,view:o.view??null,detail:o.detail|0};
+        eventState(event).ui=d;
+        if(kind===UIEvent)return;
+        if(kind!==KeyboardEvent)d.relatedTarget=o.relatedTarget??null;
+        if(kind===FocusEvent)return;
+        d.shiftKey=!!o.shiftKey;
+        d.ctrlKey=!!o.ctrlKey;
+        d.altKey=!!o.altKey;
+        d.metaKey=!!o.metaKey;
+        if(kind===KeyboardEvent) {
+            const key=o.key, code=o.code;
+            d.key=key===undefined?"":string(key);
+            d.code=code===undefined?"":string(code);
+            d.location=o.location>>>0;
+            d.repeat=!!o.repeat;
+            d.isComposing=!!o.isComposing;
+            return;
+        }
+        d.x=d.clientX=+(o.clientX??0);
+        d.y=d.clientY=+(o.clientY??0);
+        d.pageX=d.x;
+        d.pageY=d.y;
+        d.screenX=+(o.screenX??0);
+        d.screenY=+(o.screenY??0);
+        d.button=o.button<<16>>16;
+        d.buttons=o.buttons&65535;
+        if(kind===PointerEvent) {
+            d.pointerId=o.pointerId|0;
+            const pointerType=o.pointerType;
+            d.pointerType=pointerType===undefined?"":string(pointerType);
+            d.isPrimary=!!o.isPrimary;
+            d.pressure=+(o.pressure??0);
+            d.width=+(o.width??1);
+            d.height=+(o.height??1);
+        } else if(kind===WheelEvent) {
+            d.deltaX=+(o.deltaX??0);
+            d.deltaY=+(o.deltaY??0);
+            d.deltaZ=+(o.deltaZ??0);
+            d.deltaMode=o.deltaMode>>>0;
+        }
+    }
+    function uiData(event,kind) {
+        const d=eventState(event).ui;
+        if(d && (d.kind===kind || kind===UIEvent ||
+            kind===MouseEvent && (d.kind===WheelEvent || d.kind===PointerEvent)))return d;
+        throw new BadReceiver("Wrong UI event");
+    }
+    function exposeUI(name,kind,parent,properties) {
+        setPrototype(kind.prototype,parent.prototype);
+        setPrototype(kind,parent);
+        define(window,name,{value:kind,writable:true,configurable:true});
+        for(const prop of properties) {
+            define(kind.prototype,prop,{enumerable:true,configurable:true,
+                get(){return uiData(this,kind)[prop];}
+            });
+        }
+    }
+    const modifiers=["shiftKey","ctrlKey","altKey","metaKey"];
+    exposeUI("UIEvent",UIEvent,Event,["view","detail"]);
+    exposeUI("FocusEvent",FocusEvent,UIEvent,["relatedTarget"]);
+    exposeUI("KeyboardEvent",KeyboardEvent,UIEvent,["key","code","location","repeat","isComposing",...modifiers]);
+    exposeUI("MouseEvent",MouseEvent,UIEvent,["x","y","clientX","clientY","pageX","pageY",
+        "screenX","screenY","button","buttons","relatedTarget",...modifiers]);
+    exposeUI("PointerEvent",PointerEvent,MouseEvent,["pointerId","pointerType","isPrimary","pressure","width","height"]);
+    exposeUI("WheelEvent",WheelEvent,MouseEvent,["deltaX","deltaY","deltaZ","deltaMode"]);
+    for(const obj of [WheelEvent,WheelEvent.prototype]) {
+        constant(obj,"DOM_DELTA_PIXEL",0);
+        constant(obj,"DOM_DELTA_LINE",1);
+        constant(obj,"DOM_DELTA_PAGE",2);
+    }
+    for(const obj of [KeyboardEvent,KeyboardEvent.prototype]) {
+        constant(obj,"DOM_KEY_LOCATION_STANDARD",0);
+        constant(obj,"DOM_KEY_LOCATION_LEFT",1);
+        constant(obj,"DOM_KEY_LOCATION_RIGHT",2);
+        constant(obj,"DOM_KEY_LOCATION_NUMPAD",3);
+    }
+
+    function hostUI(type,key,code,flags,clientY,pageX,pageY,button,buttons,deltaX,deltaY) {
+        if(type==="scroll")return new Event(type,{__proto__:null,bubbles:true});
+        const options={__proto__:null,bubbles:true,cancelable:true,composed:true,view:window,
+            shiftKey:!!(flags&1),ctrlKey:!!(flags&2),altKey:!!(flags&4),metaKey:!!(flags&8)};
+        if(type==="keydown" || type==="keyup") {
+            options.key=key;
+            options.code=code;
+            options.repeat=!!(flags&16);
+            return new KeyboardEvent(type,options);
+        }
+        if(type==="focus" || type==="blur" || type==="focusin" || type==="focusout") {
+            options.bubbles=type==="focusin" || type==="focusout";
+            options.cancelable=false;
+            return new FocusEvent(type,options);
+        }
+        options.clientX=code;
+        options.clientY=clientY;
+        options.button=button;
+        options.buttons=buttons;
+        if(type==="mouseenter" || type==="mouseleave" || type==="pointerenter" || type==="pointerleave")
+            options.bubbles=options.cancelable=options.composed=false;
+        if(type==="pointercancel")options.cancelable=false;
+        if(type==="click" || type==="mousedown" || type==="mouseup")options.detail=1;
+        let event;
+        if(type==="wheel") {
+            options.cancelable=false;
+            options.deltaX=deltaX;
+            options.deltaY=deltaY;
+            options.deltaMode=1;
+            event=new WheelEvent(type,options);
+        } else if(type==="click" || type[0]==="p") {
+            options.pointerId=1;
+            options.pointerType="mouse";
+            options.isPrimary=true;
+            options.pressure=buttons ? .5 : 0;
+            event=new PointerEvent(type,options);
+        } else event=new MouseEvent(type,options);
+        const d=eventState(event).ui;
+        d.pageX=pageX??d.clientX;
+        d.pageY=pageY??d.clientY;
+        return event;
+    }
+
 
     // Preserve insertion order, including for tokens that look like indices.
     function space(c) {
@@ -2761,37 +2928,41 @@
         return clone;
     })();
 
+    // Share this check instead of allocating another function per handler.
+    function handlerTarget(receiver,object,kind,type,subclass) {
+        if(object===window) {
+            receiver=receiver??window;
+            if(receiver!==window) throw new BadReceiver("Illegal invocation");
+        }
+        const s=state(receiver);
+        if(s.kind!==kind && s.kind!==subclass) throw new BadReceiver("Illegal invocation");
+        if(kind===Element && (type==="load" || type==="error")) {
+            const tag=native("name",s.id);
+            if(tag==="BODY" || tag==="FRAMESET") return state(window);
+        }
+        return s;
+    }
     // Keep an IDL handler in its original slot until deactivation.
     // Its listener is distinct from one added with the same callback.
     function handlerProperty(object,kind,type,subclass=undefined) {
-        function target(receiver) {
-            if(object===window) {
-                receiver=receiver??window;
-                if(receiver!==window) throw new BadReceiver("Illegal invocation");
-            }
-            const s=state(receiver);
-            if(s.kind!==kind && s.kind!==subclass) throw new BadReceiver("Illegal invocation");
-            if(kind===Element && (type==="load" || type==="error")) {
-                const tag=native("name",s.id);
-                if(tag==="BODY" || tag==="FRAMESET") return state(window);
-            }
-            return s;
-        }
         define(object,"on"+type,{
             __proto__:null,enumerable:true,configurable:true,
             get() {
-                const map=target(this).handlers;
+                const map=handlerTarget(this,object,kind,type,subclass).handlers;
                 return map && map[type] ? map[type].callback : null;
             },
             set(value) {
-                const s=target(this), entry=s.handlers && s.handlers[type];
+                const s=handlerTarget(this,object,kind,type,subclass), entry=s.handlers && s.handlers[type];
                 if(value===null || (typeof value!=="function" && typeof value!=="object")) {
                     if(entry) {
                         remove(s,entry);
                         s.handlers[type]=null;
                     }
                 } else if(entry) {
+                    const changed=(typeof entry.callback==="function")!==(typeof value==="function");
+                    if(changed)countUI(s,entry,-1,true);
                     entry.callback=value;
+                    if(changed)countUI(s,entry,1,true);
                 } else {
                     if(!s.handlers) s.handlers=create(null);
                     s.handlers[type]=appendListener(s,type,value,false,false,false,true);
@@ -2891,7 +3062,7 @@
             sampleGeometry();
         };
     }
-    for(const kind of ["click","keydown","keyup","input","change","load","error","submit","invalid","toggle"]) {
+    for(const kind of [...uiTypes,"input","change","load","error","submit","invalid","toggle"]) {
         handlerProperty(window,EventTarget,kind);
         handlerProperty(Document.prototype,Document,kind);
         handlerProperty(Element.prototype,Element,kind);
@@ -3116,14 +3287,14 @@
     };
     const blobs=installBlobs(native,eventAPI);
     forms=installForms(native,root,wrap,receiver,inputId,contains,constant,
-        Event,dispatch,HTMLElement,HTMLInputElement,blobs.lookup,edit,id=>{
+        Event,initEvent,dispatch,HTMLElement,HTMLInputElement,blobs.lookup,edit,id=>{
             const parent=native("parent",id);
             if(parent!==null)return parent;
             const host=shadowHost(id);
             return host?receiver(host):null;
         });
     const reply=installFetch && installFetch(eventAPI,installSocket,blobs,forms.collect);
-    return (type,id,payload,code,flags,signature)=>{
+    return (type,id,payload,code,flags,signature,pageX,pageY,button,buttons,deltaX,deltaY)=>{
         if(type==="passkey")return forms.finish(id,payload,code,flags,signature);
         if(typeof type==="number") return reply.fetch(type,id,payload,code,flags,signature);
         if(type==="socket") return reply.socket(id,payload,code,flags);
@@ -3141,18 +3312,11 @@
             return dispatch(document,new Event(type),true);
         }
         if(type==="windowLoad") return dispatch(window,new Event("load"),true,document);
-        const keyboard=type==="keydown" || type==="keyup";
-        const cancelable=keyboard || type==="click";
-        const event=new Event(type,{bubbles:type!=="error" && type!=="load",cancelable,composed:cancelable || type==="input"});
-        if(keyboard) {
-            constant(event,"key",payload);
-            constant(event,"code",code);
-            constant(event,"shiftKey",!!(flags&1));
-            constant(event,"ctrlKey",!!(flags&2));
-            constant(event,"altKey",!!(flags&4));
-            constant(event,"metaKey",!!(flags&8));
-            constant(event,"repeat",!!(flags&16));
-        }
+        // Form activation still runs without a listener for the click.
+        if(type==="click" && !uiCounts.click)return forms.click(id,null,payload);
+        const event=uiBits[type]
+            ?hostUI(type,payload,code,flags,signature,pageX,pageY,button,buttons,deltaX,deltaY)
+            :new Event(type,{__proto__:null,bubbles:type!=="error" && type!=="load",composed:type==="input"});
         if(type==="input") constant(event,"data",typeof payload==="string"?payload:null);
         if(type==="click")return forms.click(id,event,payload);
         return dispatch(wrap(id),event,true);

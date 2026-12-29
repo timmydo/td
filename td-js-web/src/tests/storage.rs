@@ -434,6 +434,41 @@ fn combined_grant_is_checked_again_on_fetch_delivery() {
 }
 
 #[test]
+fn ui_dispatch_rechecks_the_tab_grant() {
+    let mut store = storage();
+    let mut host = Clock::default();
+    let markup = r#"<i id=q></i><script>
+        document.onmousedown=()=>{sessionStorage.down="yes";return false};
+        document.onclick=()=>{throw 1};
+    </script>"#;
+    let mut page = open(&mut store, A, 1, markup);
+    let mut other = open(&mut store, A, 1, markup);
+    let memory = Budget::new(4 << 20).unwrap();
+    let q = by_id(&page.snapshot(&memory).unwrap(), "q");
+    let r = by_id(&other.snapshot(&memory).unwrap(), "q");
+    let data = UiEvent::default();
+    assert!(page.ui_interest().has(UiKind::MouseDown));
+    assert!(page
+        .ui_event(&mut store, &mut host, q, UiKind::MouseDown, data)
+        .unwrap());
+    check_page(
+        &mut store,
+        A,
+        1,
+        "<script>if(sessionStorage.down!=='yes')throw 1</script>",
+    );
+    store.close_tab(1);
+    assert_eq!(
+        page.ui_event(&mut store, &mut host, q, UiKind::MouseDown, data),
+        Err(Termination::Cancelled)
+    );
+    assert_eq!(
+        other.click_at(&mut store, &mut host, r, None, data),
+        Err(Termination::Cancelled)
+    );
+}
+
+#[test]
 fn public_edits_follow_the_session_grant() {
     let mut store = storage();
     let mut host = Clock::default();

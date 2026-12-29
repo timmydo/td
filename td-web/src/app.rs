@@ -842,6 +842,7 @@ fn refill(entry: &mut EntryModel, value: &str, area: bool) {
 }
 
 struct Current {
+    ui: script::Ui,
     inner: scroll::Inner,
     refresh: Option<u64>,
     doc: Document,
@@ -929,6 +930,7 @@ impl Current {
         };
         Self {
             inner: scroll::Inner::default(),
+            ui: script::Ui::default(),
             refresh: None,
             doc,
             task: None,
@@ -1160,6 +1162,7 @@ pub struct App {
     suggested: Option<usize>,
     suggestion_hint: Option<Cow<'static, str>>,
     window_blurred: bool,
+    physical: Option<(u32, td_ui::keyboard::Held)>,
     /// The address row has had the focus since it last named the page.
     address_held: bool,
     passkey: Option<passkey::Prompt>,
@@ -1665,6 +1668,7 @@ impl App {
             suggested: None,
             suggestion_hint: None,
             window_blurred: false,
+            physical: None,
             address_held: false,
             passkey: None,
             pressed: None,
@@ -1984,6 +1988,7 @@ impl App {
     /// entry of the page it shows or was going to given back.
     fn leave_tab(&mut self, keep: bool) -> Left {
         self.leave_reader();
+        self.current.ui = script::Ui::default();
         // A page whose relayout let its layout go is paper until that
         // comes: its entry keeps the relayout's top.
         let shown = match &self.current.doc.body {
@@ -5476,6 +5481,7 @@ impl App {
                 ControlAct::Toggle | ControlAct::Click,
             ) => {
                 if script::edit_queue_full(current.task.as_ref(), Some(page), node) {
+                    self.redraw = true;
                     self.message = Some(Cow::Borrowed("page edit queue full: try again"));
                     return true;
                 }
@@ -7489,7 +7495,10 @@ impl App {
         }
         match phase {
             PointerPhase::Press => self.press(x, y, extend, behind),
-            PointerPhase::Move => self.drag(x, y),
+            PointerPhase::Move => {
+                self.mouse_moved(Some((x, y)), true);
+                self.drag(x, y);
+            }
             PointerPhase::Release => self.release(x, y),
         }
     }
@@ -7577,6 +7586,7 @@ impl App {
             },
         );
         self.gesture = gesture;
+        self.mouse_pressed((x, y), extend, behind, link);
     }
 
     fn drag(&mut self, x: i64, y: i64) {
@@ -7590,6 +7600,7 @@ impl App {
             return;
         }
         self.drag(x, y);
+        self.mouse_released(Some((x, y)));
         let Some(click) = self.gesture.release((x, y), self.clock.now()) else {
             return;
         };
@@ -7675,7 +7686,7 @@ impl App {
     }
 
     fn reselect(&mut self) {
-        if !self.gesture.held() {
+        if !self.gesture.held() || self.current.ui.old_anchor() {
             return;
         }
         let pane = self.pane();
@@ -8167,6 +8178,23 @@ impl Handler for App {
         flow
     }
 
+    fn physical_key(
+        &mut self,
+        evdev: u32,
+        chord: &str,
+        repeat: bool,
+        held: td_ui::keyboard::Held,
+        board: &mut dyn Clipboard,
+    ) -> Flow {
+        self.key_from_seat(evdev, chord, repeat, held, board)
+    }
+    fn key_released(&mut self, evdev: u32, held: td_ui::keyboard::Held) {
+        self.release_page_key(evdev, held);
+    }
+    fn cancel_keys(&mut self) {
+        self.discard_page_keys();
+    }
+
     fn input(&mut self, input: Input<'_>, clipboard: &mut dyn Clipboard) -> Flow {
         match input {
             // The key that asked is still down: no answer.
@@ -8315,10 +8343,12 @@ impl Handler for App {
                 self.pointer(phase, x, y, extend, follow);
             }
             Input::CancelPointer => {
+                self.mouse_released(None);
                 self.gesture.cancel();
             }
             Input::Wheel { rows, columns } => {
                 self.message = None;
+                self.page_wheel(rows, columns);
                 let pane = self.pane();
                 if rows != 0
                     && !self.scroll_inside(0, (rows as i64).saturating_mul(pane.line), false)
@@ -8360,6 +8390,7 @@ impl Handler for App {
         // The one place an input may have moved the focus onto a text
         // field or off it: its editor follows.
         self.track_field();
+        self.observe_input();
         // Suggestions are the address row's: they go when it loses the
         // focus, however it lost it.
         if self.focus != Focus::Address {
@@ -8456,6 +8487,7 @@ impl Handler for App {
             let hit_test = std::mem::take(&mut self.current.pending_hit_test);
             self.update_interaction(hit_test);
         }
+        self.observe_input();
         self.schedule_timer();
         self.refresh_due();
         let slow = self.warn_script();
@@ -8617,6 +8649,7 @@ impl Handler for App {
             }
             return;
         }
+        self.mouse_moved(at, false);
         let hover = (self.hover, self.hover_image);
         self.refresh_hover();
         self.interaction_changed();

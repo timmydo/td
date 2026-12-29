@@ -229,6 +229,7 @@ fn a_url_change_without_a_layout_cannot_retarget_a_link() {
 fn toolbar_back_preserves_pending_history() {
     let (mut app, table) = visit(
         r#"<a href="/next">click</a><script>
+        document.onclick=()=>{};
         history.pushState(null,'','?two');
         </script>"#,
     );
@@ -247,6 +248,7 @@ fn toolbar_back_preserves_pending_history() {
 fn back_while_a_click_is_out_takes_precedence_over_the_default_action() {
     let (mut app, table) = visit(
         r#"<a href="/next">click</a><script>
+        document.onclick=()=>{};
         history.pushState(null,'','?two');
         </script>"#,
     );
@@ -318,6 +320,7 @@ fn a_cross_origin_hop_discards_even_an_intermediate_fragment() {
 fn fragments_wait_for_clicks_and_repeated_names_scroll_without_a_second_push() {
     let (mut app, table) = visit(
         r#"<p id=x>click</p><div style="height:2000px"></div><p id="100% done">here</p><script>
+        document.onclick=()=>{};
         onhashchange = () => document.getElementById('x').textContent=String(history.length);
         </script>"#,
     );

@@ -53,6 +53,8 @@ pub trait Host:
     ) -> Result<Option<&'a str>>;
     fn arm(&mut self, key: u32, now: u64);
     fn cancel_repeat(&mut self);
+    /// Take the current event's decoded key release, if any.
+    fn take_release(&mut self) -> Option<u32>;
     fn pointer_state(&self) -> (bool, Held);
 }
 
@@ -63,6 +65,10 @@ pub struct Session<'a, H, C: Host, T: Themes> {
     pub view: View,
     pub theme: T,
     clock: u64,
+    // Only translated presses delivered to the handler can pair with
+    // releases. The keyboard's held set also includes enter snapshots.
+    delivered: Vec<u32>,
+    latest: Option<u32>,
     board: Transfers<C::Incoming, C::Outgoing>,
     storage: &'a (dyn td_alloc::Reservations + Sync),
 }
@@ -83,6 +89,9 @@ impl<'a, H: Handler, C: Host, T: Themes> Session<'a, H, C, T> {
             view: View::new_in(storage)?,
             theme,
             clock: 0,
+            delivered: td_alloc::with_capacity_in(storage, td_keyboard::repeat::MAX_DOWN)
+                .map_err(|_| String::new())?,
+            latest: None,
             board: Transfers::default(),
             storage,
         })
@@ -116,6 +125,14 @@ impl<'a, H: Handler, C: Host, T: Themes> Session<'a, H, C, T> {
         event: Handled<<C::Outgoing as Destination>::Right>,
         message: &Message,
     ) -> Result<()> {
+        let released = self.client.take_release();
+        match &event {
+            Handled::Keyboard(KeyboardEvent::Key { key, .. }) => self.latest = Some(*key),
+            Handled::Keyboard(KeyboardEvent::Keymap(_) | KeyboardEvent::Focus(_)) => {
+                self.cancel_keys()
+            }
+            _ => {}
+        }
         match event {
             Handled::Bound => self.bind()?,
             Handled::Configure { size, serial } => self.configure(size, serial)?,
@@ -140,11 +157,45 @@ impl<'a, H: Handler, C: Host, T: Themes> Session<'a, H, C, T> {
             // Input already in the socket can precede the recovered frame.
             // The compositor orders its callback among those input events.
             Handled::FrameDone => self.view.frame.frame_done(),
-            Handled::Done | Handled::GlobalRemoved { .. } => {}
+            Handled::Done => {
+                if let Some(key) = released {
+                    self.key_released(key)?;
+                }
+            }
+            Handled::GlobalRemoved { .. } => {}
         }
         // Whatever moved the pointer, Control, focus or the devices: the
         // motion first, then the hover.
         self.update_pointer()
+    }
+
+    fn cancel_keys(&mut self) {
+        self.latest = None;
+        if !self.delivered.is_empty() {
+            self.delivered.clear();
+            if !self.client.closed() {
+                self.handler.cancel_keys();
+            }
+        }
+    }
+
+    fn key_released(&mut self, key: u32) -> Result<()> {
+        if self.latest == Some(key) {
+            self.latest = None;
+        }
+        let before = self.delivered.len();
+        self.delivered.retain(|&id| id != key);
+        if self.delivered.len() != before
+            && !self.client.closed()
+            && self.view.focused()
+            && !self.view.frame.paused()
+            && !self.view.help().is_open()
+        {
+            let held = self.client.pointer_state().1;
+            self.handler.key_released(key, held);
+            self.after_handler(Flow::Continue, Ok(()))?;
+        }
+        Ok(())
     }
 
     fn keyboard(&mut self, event: KeyboardEvent) -> Result<()> {
@@ -183,6 +234,7 @@ impl<'a, H: Handler, C: Host, T: Themes> Session<'a, H, C, T> {
             // A paint can advance a handler's hit targets before the file
             // write fails. Discard gestures aimed at the old frame.
             self.client.cancel_repeat();
+            self.cancel_keys();
             self.reset_pointer()?;
             self.cancel_paste(Cancel::Deferred);
             self.update_pointer()?;
@@ -287,6 +339,7 @@ impl<'a, H: Handler, C: Host, T: Themes> Session<'a, H, C, T> {
     }
 
     fn lose_focus(&mut self) -> Result<()> {
+        self.cancel_keys();
         let action = self.view.focus(false);
         self.act(action)
     }
@@ -354,6 +407,8 @@ impl<'a, H: Handler, C: Host, T: Themes> Session<'a, H, C, T> {
             .is_err()
         {
             self.handler.notice("key list storage refused");
+        } else {
+            self.cancel_keys();
         }
         self.moved();
         Ok(())
@@ -378,7 +433,27 @@ impl<'a, H: Handler, C: Host, T: Themes> Session<'a, H, C, T> {
                 if matches!(input, Input::Focus(false)) {
                     self.cancel_paste(Cancel::Focus);
                 }
-                self.deliver_with(serial, |handler, clipboard| handler.input(input, clipboard))?;
+                if let (Input::Key { chord, repeat }, Some(key)) = (input, self.latest) {
+                    if !repeat {
+                        if self.delivered.len() >= td_keyboard::repeat::MAX_DOWN {
+                            return Err(td_alloc::string_in(
+                                self.storage,
+                                "keyboard: held-key budget",
+                            )
+                            .unwrap_or_default());
+                        }
+                        td_alloc::push_in(self.storage, &mut self.delivered, key)
+                            .map_err(|_| String::new())?;
+                    }
+                    let held = self.client.pointer_state().1;
+                    self.deliver_with(serial, |handler, board| {
+                        handler.physical_key(key, chord, repeat, held, board)
+                    })?;
+                } else {
+                    self.deliver_with(serial, |handler, clipboard| {
+                        handler.input(input, clipboard)
+                    })?;
+                }
                 if let Some(key) = self.view.arm_after_input(self.client.closed(), arm) {
                     self.client.arm(key, self.clock);
                 }
@@ -481,6 +556,7 @@ mod tests {
         repeats: usize,
         held: Held,
         cancellations: usize,
+        release: Option<u32>,
         submission: Option<crate::window::Submission>,
         requests: Vec<&'static str>,
         acknowledged: Vec<u32>,
@@ -635,6 +711,9 @@ mod tests {
             self.cancellations += 1;
             self.armed = None;
         }
+        fn take_release(&mut self) -> Option<u32> {
+            self.release.take()
+        }
         fn pointer_state(&self) -> (bool, Held) {
             (true, self.held)
         }
@@ -696,6 +775,12 @@ mod tests {
         }
         fn take_show_keys(&mut self) -> bool {
             core::mem::take(&mut self.help)
+        }
+        fn cancel_keys(&mut self) {
+            self.calls.push("cancel keys");
+        }
+        fn key_released(&mut self, _: u32, _: Held) {
+            self.calls.push("release");
         }
         fn control_wheel(&mut self, rows: isize, columns: isize, _: &mut dyn Clipboard) -> Flow {
             assert_eq!((rows, columns), (-3, 0));
@@ -1034,6 +1119,64 @@ mod tests {
             })?;
         }
         Ok(())
+    }
+
+    #[test]
+    fn physical_press_storage_stays_bounded_and_a_deferred_frame_clears_it() -> Result<()> {
+        run(|window| {
+            let msg = Message {
+                object: 1,
+                opcode: 0,
+                payload: Vec::new(),
+            };
+            window.event(Handled::Keyboard(KeyboardEvent::Focus(true)), &msg)?;
+            let press = |key| {
+                Handled::Keyboard(KeyboardEvent::Key {
+                    key,
+                    serial: 7,
+                    stroke: td_keyboard::keyboard::Stroke {
+                        chord: "a".into(),
+                        repeat: false,
+                        text: Some('a'),
+                    },
+                })
+            };
+            let max = td_keyboard::repeat::MAX_DOWN as u32;
+            for key in 0..max {
+                window.event(press(key), &msg)?;
+            }
+            // Even an inconsistent host cannot grow the keyboard's bound.
+            assert!(window.event(press(max), &msg).is_err());
+            window.client.release = Some(1);
+            window.event(Handled::Done, &msg)?;
+            window.event(press(max), &msg)?;
+            window.client.submission = Some(crate::window::Submission::Deferred);
+            window.draw()?;
+            window.draw()?;
+            window.event(Handled::FrameDone, &msg)?;
+            window.client.release = Some(max);
+            window.event(Handled::Done, &msg)?;
+            assert_eq!(
+                window
+                    .handler
+                    .calls
+                    .iter()
+                    .filter(|&&c| c == "release")
+                    .count(),
+                1
+            );
+            assert_eq!(
+                window
+                    .handler
+                    .calls
+                    .iter()
+                    .filter(|&&c| c == "cancel keys")
+                    .count(),
+                1
+            );
+            assert_eq!(window.client.serials.len(), max as usize + 1);
+            Ok(())
+        })
     }
 
     #[test]

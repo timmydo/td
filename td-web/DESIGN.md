@@ -3408,18 +3408,51 @@ Task cancellation, termination or refusal to publish leaves the last
 layout in place and stops that session. The person can stop the
 load, click, keydown, timers, Fetch or import with Escape.
 
-On a scripted page, the document or a focused link can receive
-`keydown` for printable characters, arrows, PageUp, PageDown, Home,
-End, Space and Shift+Space. Browser commands (including find and help),
-selection, private editor keys, clipboard commands and prompt answers stay with
-the window. The semantic key stream supplies a press and its repeat
-flag. It has no physical key code or release, so `code` is empty and
-there is no `keyup`. Only an explicit Shift chord sets `shiftKey`.
-The keyboard can send either Space chord as a literal space, which
-has the ordinary Space default.
+Each task reports the kinds of UI events the page listens for.
+The window checks this interest before delivery. Form activation,
+control state and validation still need the renderer even without
+a click listener. An ordinary click or page key without a listener
+can take its default immediately.
 
-Up to 32 presses can wait on a running key, timer, Fetch or import reply,
-charged to the window. Overflow drops the newest key with a notice.
+The primary pointer reports entry, exit, movement, press and release
+as pointer and mouse events. Coordinates are CSS pixels relative to
+the viewport and page. The page gets no window position, seat codes
+or compositor serial. A cancelled press can send pointercancel.
+Press and release handlers can repaint before a click. The original
+target must still match and a changed destination loses its default,
+including a changed fallback address during a press. A layout change
+discards the drag's old text anchor. UI notifications wait while a
+menu, switcher, prompt or navigation takes the window.
+Only the click path can offer activation. Middle and context actions
+stay in the window. No pointer capture, touch or pen input is supplied.
+
+Wheel movement at a page point reports travel in lines. The wheel
+event cannot cancel scrolling. The window scrolls immediately and
+notifies the document of a change in its scroll position. Focus, blur,
+focusin and focusout follow public controls and focused links, with no
+private target or related target. The window holds at most 64 waiting
+pointer, wheel, focus and scroll events per document. Consecutive moves
+on one target combine, as do pending scroll notifications. A full
+queue omits further notifications with a notice. The renderer checks
+attachment and interest again on delivery.
+
+On a scripted page, the document or a focused link can receive
+`keydown` and `keyup` for printable characters, arrows, PageUp, PageDown,
+Home, End, Space and Shift+Space. Browser commands (including find and
+help), selection, private editor keys, clipboard commands and prompt
+answers stay with the window. The native window sends the physical
+position as a standard keyboard code when known, synchronized Shift,
+Control and Alt, and repeat. The semantic control seam supplies a
+press and repeat alone, with empty code and no release. Either Space
+chord can arrive as a literal space with the ordinary Space default.
+
+The window pairs up to 32 held public presses with their native
+releases, omitting further releases with a notice. A release requires
+the original target and focus in the same document. Focus loss,
+keyboard replacement and browser actions can cancel the pairing.
+Up to 32 key events can wait on a running click, edit, key, timer,
+Fetch or import reply, charged to the window. Overflow drops the
+newest key with a notice.
 The window checks the original target and focus before dispatching
 each waiting press or doing the default scroll. A cancelled key
 does not scroll. A new browser action discards queued keys and any
@@ -3431,7 +3464,7 @@ input to the previous focus. This includes printable browser commands,
 the password reveal chord and selection and movement within a field.
 
 The focused public controls admitted by td-js-web also receive
-keydown. For text and search fields these are printable characters,
+keydown and keyup. For text and search fields these are printable characters,
 Space, Left, Right, Home, End, Backspace and Delete. A checkbox takes
 Space. Cancellation suppresses the edit. The window applies a default
 only while the target remains focused, in the ring and public.

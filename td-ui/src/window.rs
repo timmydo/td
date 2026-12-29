@@ -177,6 +177,9 @@ impl Host for Client<Object> {
     fn cancel_repeat(&mut self) {
         Client::cancel_repeat(self);
     }
+    fn take_release(&mut self) -> Option<u32> {
+        Client::take_release(self)
+    }
     fn pointer_state(&self) -> (bool, crate::keyboard::Held) {
         (self.entered().is_some(), self.input().held())
     }

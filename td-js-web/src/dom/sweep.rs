@@ -235,6 +235,7 @@ impl Dom {
             let id = self.resolve(call.number(2)?)?;
             self.sweep.as_mut().ok_or(bad)?.keep(id)?;
         } else if op == 3.0 {
+            self.ui = crate::UiInterest::from_mask(call.number(2)?)?;
             self.sweep.take().ok_or(bad)?.finish(self, host, call)?;
             self.swept = true;
         } else {

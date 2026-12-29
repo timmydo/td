@@ -103,6 +103,62 @@ fn options() -> EngineOptions {
 }
 
 #[test]
+fn ui_data_and_interest_cross_the_isolated_callback() {
+    let mut s = begin(
+        777,
+        r#"<span id=b>wait</span><script>
+        const b=document.getElementById("b");
+        function check(e) {
+            if(!(e instanceof MouseEvent)||!e.isTrusted||e.view!==window||e.clientX!==4.25||e.clientY!==7||
+               e.pageX!==11.5||e.pageY!==38||!e.shiftKey||e.ctrlKey||!e.altKey||!e.metaKey||
+               e.buttons!==2||e.button!==2||e.screenX!==0||e.screenY!==0)throw 1;
+        }
+        window.addEventListener("pointerdown",e=>{
+            check(e);
+            if(!(e instanceof PointerEvent)||e.pointerId!==1||!e.isPrimary||e.pointerType!=="mouse"||e.pressure!==0.5)throw 2;
+            e.preventDefault();b.textContent="pointer";
+        },{once:true});
+        document.onwheel=e=>{
+            check(e);
+            if(!(e instanceof WheelEvent)||e.deltaX!==-3||e.deltaY!==2.5||e.deltaMode!==1||e.cancelable)throw 3;
+            b.textContent+=" wheel";
+            return false;
+        };
+        b.onclick=e=>{check(e);b.textContent+=" click";return false};
+    </script>"#,
+    );
+    let mut host = Clock::default();
+    let memory = Budget::new(4 << 20).unwrap();
+    let b = by_id(&s.snapshot(&memory).unwrap(), "b");
+    let data = UiEvent {
+        client_x: 4.25,
+        client_y: 7.,
+        page_x: 11.5,
+        page_y: 38.,
+        button: 2,
+        buttons: 2,
+        shift: true,
+        alt: true,
+        meta: true,
+        ctrl: false,
+        delta_x: -3.,
+        delta_y: 2.5,
+    };
+    assert!(s.ui_interest().has(UiKind::PointerDown));
+    assert!(s.ui_event(&mut host, b, UiKind::PointerDown, data).unwrap());
+    assert!(!s.ui_interest().has(UiKind::PointerDown));
+    assert!(!s.ui_event(&mut host, b, UiKind::Wheel, data).unwrap());
+    assert!(s.click_at(&mut host, b, None, data).unwrap());
+    assert_eq!(s.errors(), 0);
+    assert_eq!(
+        first(&s.snapshot(&memory).unwrap(), b),
+        "pointer wheel click"
+    );
+    drop(s);
+    release(777);
+}
+
+#[test]
 fn site_slots_cover_workers_callbacks_and_collection() {
     let mut s = begin(
         1,

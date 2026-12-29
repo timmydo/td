@@ -1297,6 +1297,7 @@ impl<T: Tag, B: crate::frames::FrameBuffer> Protocol<T, B> {
         zero: impl FnOnce(&B::File, usize) -> Result<(), String>,
     ) -> Result<Delivery<S::Right>, String> {
         use crate::frames::ReleaseError;
+        let _ = self.seat.keys.take_release();
         if self.imports.handle_in(
             admission,
             &mut self.objects,
@@ -1733,9 +1734,16 @@ pub struct KeyboardState {
     pub input: Input,
     held: Held,
     focus_serial: Option<u32>,
+    released: Option<u32>,
 }
 
 impl KeyboardState {
+    /// A live release carries no serial and need not match a press
+    /// delivered to the current handler (e.g. a focus snapshot).
+    pub fn take_release(&mut self) -> Option<u32> {
+        self.released.take()
+    }
+
     pub fn focus_serial(&self) -> Option<u32> {
         self.focus_serial
     }
@@ -1752,6 +1760,7 @@ impl KeyboardState {
         read: impl FnOnce(R, u32, u32) -> Result<Keymap, String>,
     ) -> Result<Option<KeyboardEvent>, String> {
         let error = |reason| td_alloc::string_in(admission, reason).unwrap_or_default();
+        self.released = None;
         let active = live == Some(message.object);
         Ok(match keyboard_message(admission, message)? {
             KeyboardMessage::Map(format, size) => {
@@ -1811,7 +1820,16 @@ impl KeyboardState {
                         key,
                         stroke,
                     }),
-                    Ok(None) => None,
+                    Ok(None) => {
+                        if !pressed
+                            && self.input.focused
+                            && self.input.synchronized
+                            && self.input.map.is_some()
+                        {
+                            self.released = Some(key);
+                        }
+                        None
+                    }
                     Err(detail) => Some(KeyboardEvent::Refused(detail)),
                 }
             }
@@ -3413,6 +3431,20 @@ mod tests {
         assert_eq!(objects.get(12), Some(Kind::RetiredKeyboard));
         assert_eq!(objects.get(11), Some(Kind::RetiredPointer));
         assert_eq!(objects.get(10), Some(Kind::RetiredSeat));
+    }
+
+    #[test]
+    fn protocol_discards_an_unconsumed_key_release_on_an_app_event() {
+        let storage = Alloc::UNLIMITED;
+        let mut protocol = Protocol::<bool, crate::frames::Frame>::new_in(&storage).unwrap();
+        protocol.seat.keys.released = Some(30);
+        let mut message = event(0, &[]);
+        message.object = protocol.objects.allocate(Kind::App(false)).unwrap();
+        let reply = protocol
+            .handle_in(&storage, &message, 1, &mut Stream::default(), |_, _| Ok(()))
+            .unwrap();
+        assert!(matches!(reply.event, Handled::Unhandled));
+        assert_eq!(protocol.seat.keys.take_release(), None);
     }
 
     #[test]

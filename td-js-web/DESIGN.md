@@ -1787,14 +1787,26 @@ Each invocation snapshots its listeners and respects removals, once,
 passive and both propagation stops. Listener exceptions are counted.
 Cancellation survives redispatch. The setup program keeps dispatch
 state, listener lists and event brands private to the realm. DOM
-exceptions use built-in errors. Dedicated UI event classes and
-legacy event initialization remain to come.
+exceptions use built-in errors. Legacy event initialization remains
+to come.
 
-Script can assign onclick, oninput, onchange, onkeydown, onkeyup, ontoggle,
-onload and onerror on window, document and elements. Document also
-exposes onreadystatechange. Body and frameset onload and onerror
-reflect the window handlers. Unbound window accessors default to the
-window. These
+UIEvent inherits from Event. KeyboardEvent, FocusEvent and MouseEvent
+inherit from UIEvent, and PointerEvent and WheelEvent from MouseEvent.
+All six support construction with an options dictionary. Read-only
+accessors check the private event brand. Host dispatch uses the
+original constructors with fresh receivers and dictionaries without
+prototypes, independent of the globals and any changes to the public
+constructor chain. Host events use the current window as view and
+null for relatedTarget. The binding exposes no physical screen
+coordinates or pointing device identity.
+
+Window, document and elements have handler properties for click,
+keydown, keyup, mouse and pointer down, up, over, out, enter, leave
+and move, pointercancel, wheel, scroll, focus, blur, focusin and
+focusout. They also accept oninput, onchange, ontoggle, onsubmit,
+oninvalid, onload and onerror. Document also exposes
+onreadystatechange. Body and frameset onload and onerror reflect the
+window handlers. Unbound window accessors default to the window. These
 [handler properties](https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-idl-attributes)
 use a separate listener at the point of first assignment. Replacement
 keeps that position. Primitives, including strings, deactivate the
@@ -1808,12 +1820,32 @@ for resource errors.
 
 Session and StoredSession expose an opt-in event API for the
 embedding host. StoredSession rechecks its grant on every dispatch.
-td-web delivers a subset of keydown events to a scripted document,
-focused link or public control, and input and change to public
-controls (td-web/DESIGN.md, "Page scripts"). The host
+td-web delivers a subset of keydown and keyup events to a scripted
+document, focused link or public control, and input and change to
+public controls (td-web/DESIGN.md, "Page scripts"). The host
 admits only page keys, excluding its own shortcuts, prompts, private
 editor input and any credential or file data, regardless of transport.
 It owns focus, enabled state and default actions.
+
+`ui_interest` reports a per-realm bit for each UI event kind with
+listeners on the window or DOM nodes. Counts follow listener addition,
+removal, once and callable handler assignments. Standalone targets
+do not count. Detached nodes can retain interest until collection,
+which removes the counts for discarded wrappers. The host checks
+the mask from an isolated realm for valid bits and treats it only as
+a scheduling hint. It grants no input or activation authority.
+
+`ui_event` checks interest and a connected target at dispatch.
+It accepts no key or click events. Mouse and primary mouse pointer
+events carry client and page positions in CSS pixels, button, held
+buttons and modifiers. Enter and leave neither bubble nor cross
+shadow roots. Wheel deltas are in lines. Wheel and document scroll
+bubble and cannot cancel scrolling. Focus and blur target public
+elements and do not bubble. Focusin and focusout bubble.
+`click_at` dispatches a PointerEvent with the hit coordinates if
+there is click interest. Without it only activation runs, including
+the disabled control, validation and submit checks for the separate
+default action target. SubmitEvent also uses a fresh receiver.
 
 `keyboard` accepts a target and a KeyEvent with key, code, modifiers,
 repeat and a down or up kind. It dispatches keydown or keyup through

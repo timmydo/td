@@ -63,10 +63,12 @@ mod session;
 mod socket;
 pub use socket::{SocketEvent, SocketRequest, SocketTicket, SocketWrite, MAX_SOCKETS};
 mod storage;
+mod ui;
 mod url;
 mod workers;
 pub use session::{ImportRequest, Prepared, Session};
 pub use storage::{Databases, Storage, StoredSession, DATABASE_BYTES};
+pub use ui::{UiEvent, UiInterest, UiKind};
 pub use url::escaped_fragment;
 pub use workers::{WorkerRequest, WorkerScript, MAX_WORKER_SOURCE};
 #[cfg(test)]

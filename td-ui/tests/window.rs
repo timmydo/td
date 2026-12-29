@@ -26,6 +26,7 @@ use std::time::Duration;
 use td_ui::client::{App, DISPLAY, REGISTRY, SHM, SURFACE, SYNC, TOPLEVEL, XDG_SURFACE};
 use td_ui::clipboard::{MAX_BYTES, MAX_IMAGE_BYTES};
 use td_ui::data::{PLAIN, PNG, UTF8};
+use td_ui::keyboard::Held;
 use td_ui::keys::{self, Section};
 use td_ui::prose::Faces;
 use td_ui::raster::{
@@ -85,9 +86,16 @@ impl Record {
     }
 }
 
-/// A handler that records what the window hands it and answers as told;
-/// hovers apart from the other inputs.
+#[derive(Debug, PartialEq, Eq)]
+enum NativeKey {
+    Press(u32, String, bool, Held),
+    Release(u32, Held),
+    Cancel,
+}
+
+/// A handler that records what the window hands it and answers as told.
 struct Recorder {
+    physical: Vec<NativeKey>,
     inputs: Vec<Record>,
     hovers: Vec<Option<(i64, i64)>>,
     motions: Vec<Option<(i64, i64)>>,
@@ -132,6 +140,7 @@ struct Recorder {
 impl Recorder {
     fn new() -> Self {
         Self {
+            physical: Vec::new(),
             inputs: Vec::new(),
             hovers: Vec::new(),
             motions: Vec::new(),
@@ -219,6 +228,25 @@ fn prose_glyph(surface: Surface) -> td_ui::raster::Draw {
 }
 
 impl Handler for Recorder {
+    fn physical_key(
+        &mut self,
+        evdev: u32,
+        chord: &str,
+        repeat: bool,
+        held: Held,
+        board: &mut dyn Clipboard,
+    ) -> Flow {
+        self.physical
+            .push(NativeKey::Press(evdev, chord.into(), repeat, held));
+        self.input(Input::Key { chord, repeat }, board)
+    }
+    fn key_released(&mut self, evdev: u32, held: Held) {
+        self.physical.push(NativeKey::Release(evdev, held));
+    }
+    fn cancel_keys(&mut self) {
+        self.physical.push(NativeKey::Cancel);
+    }
+
     fn title(&self) -> &str {
         &self.title
     }
@@ -511,6 +539,13 @@ fn map_file() -> File {
 /// Sends the US keymap through the socket, focuses the surface and
 /// completes the modifier snapshot so presses translate.
 fn focus_with_map(w: &mut Window<'_, Recorder>, peer: &UnixStream, keyboard: u32) {
+    send_map(w, peer, keyboard);
+    w.event(message(keyboard, 1, &[3, SURFACE, 0])).unwrap();
+    w.event(message(keyboard, 4, &[4, 0, 0, 0, 0])).unwrap();
+    w.event(message(keyboard, 5, &[25, 600])).unwrap();
+}
+
+fn send_map(w: &mut Window<'_, Recorder>, peer: &UnixStream, keyboard: u32) {
     let file = map_file();
     let mut sender = Connection::new(peer.try_clone().unwrap()).unwrap();
     let mut body = Builder::new();
@@ -521,9 +556,6 @@ fn focus_with_map(w: &mut Window<'_, Recorder>, peer: &UnixStream, keyboard: u32
     while let Some(event) = w.client().connection().take().unwrap() {
         w.event(event).unwrap();
     }
-    w.event(message(keyboard, 1, &[3, SURFACE, 0])).unwrap();
-    w.event(message(keyboard, 4, &[4, 0, 0, 0, 0])).unwrap();
-    w.event(message(keyboard, 5, &[25, 600])).unwrap();
 }
 
 fn press(w: &mut Window<'_, Recorder>, keyboard: u32, serial: u32, key: u32) {
@@ -862,6 +894,98 @@ fn the_window_presents_the_handlers_paint_when_it_is_dirty() {
     assert!(requests
         .iter()
         .any(|m| m.object == SURFACE && m.opcode == 6));
+}
+
+#[test]
+fn physical_keys_pair_only_delivered_presses_even_when_repeating() {
+    use NativeKey::*;
+    let mut handler = Recorder::new();
+    let (mut w, peer, k, _) = fixture(&mut handler);
+    focus_with_map(&mut w, &peer, k);
+    w.handler_mut().physical.clear();
+    w.tick(100).unwrap();
+    let shift = Held {
+        shift: true,
+        ..Held::default()
+    };
+    let plain = Held::default();
+    press(&mut w, k, 8, 42); // Shift alone translates to no chord.
+    w.event(message(k, 4, &[9, 1, 0, 0, 0])).unwrap();
+    press(&mut w, k, 10, 30);
+    press(&mut w, k, 11, 30);
+    w.end_turn(700, true).unwrap();
+    release(&mut w, k, 12, 42);
+    w.event(message(k, 4, &[13, 0, 0, 0, 0])).unwrap();
+    press(&mut w, k, 14, 48);
+    release(&mut w, k, 15, 30);
+    release(&mut w, k, 16, 30);
+    release(&mut w, k, 17, 48);
+    w.end_turn(1600, true).unwrap();
+    assert_eq!(
+        w.handler().physical,
+        [
+            Press(30, "A".into(), false, shift),
+            Press(30, "A".into(), true, shift),
+            Press(48, "b".into(), false, plain),
+            Release(30, plain),
+            Release(48, plain),
+        ]
+    );
+}
+
+#[test]
+fn physical_keys_end_on_map_focus_and_keyboard_loss() {
+    use NativeKey::*;
+    let mut handler = Recorder::new();
+    let (mut w, peer, k, _) = fixture(&mut handler);
+    focus_with_map(&mut w, &peer, k);
+    w.handler_mut().physical.clear();
+    press(&mut w, k, 6, 30);
+    send_map(&mut w, &peer, k);
+    w.event(message(k, 4, &[7, 0, 0, 0, 0])).unwrap();
+    release(&mut w, k, 8, 30);
+    press(&mut w, k, 9, 30);
+    w.event(message(k, 2, &[10, SURFACE])).unwrap();
+    // An inherited held key is never a press to this focus.
+    w.event(message(k, 1, &[11, SURFACE, 4, 30])).unwrap();
+    w.event(message(k, 4, &[12, 0, 0, 0, 0])).unwrap();
+    release(&mut w, k, 13, 30);
+    press(&mut w, k, 14, 30);
+    let seat = w.client().seat().unwrap();
+    w.event(message(seat, 0, &[1])).unwrap();
+    release(&mut w, k, 15, 30);
+    assert_eq!(
+        w.handler().physical,
+        [
+            Press(30, "a".into(), false, Held::default()),
+            Cancel,
+            Press(30, "a".into(), false, Held::default()),
+            Cancel,
+            Press(30, "a".into(), false, Held::default()),
+            Cancel,
+        ]
+    );
+}
+
+#[test]
+fn physical_keys_do_not_escape_the_key_list() {
+    use NativeKey::*;
+    let mut handler = Recorder::new();
+    let (mut w, peer, k, _) = fixture(&mut handler);
+    focus_with_map(&mut w, &peer, k);
+    w.handler_mut().physical.clear();
+    press(&mut w, k, 6, 30);
+    press(&mut w, k, 7, 59); // F1
+    release(&mut w, k, 8, 59);
+    press(&mut w, k, 9, 48);
+    press(&mut w, k, 10, 1); // Escape
+    release(&mut w, k, 11, 1);
+    release(&mut w, k, 12, 48);
+    release(&mut w, k, 13, 30);
+    assert_eq!(
+        w.handler().physical,
+        [Press(30, "a".into(), false, Held::default()), Cancel]
+    );
 }
 
 #[test]

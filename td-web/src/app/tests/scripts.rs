@@ -1,5 +1,6 @@
 use super::*;
 mod canvas;
+mod ui_events;
 
 #[test]
 fn script_builds_an_inline_svg_without_fetching_foreign_content() {
@@ -453,7 +454,7 @@ fn a_middle_press_or_fragment_navigation_supersedes_a_click() {
             true,
             200,
             HTML,
-            "<a href=/a id=t>link</a><script>1</script>",
+            "<a href=/a id=t>link</a><script>document.onclick=()=>{}</script>",
         );
         app.click_at(point(&app, 0, 1), 5000);
         assert!(app.current.task.is_some());
@@ -512,7 +513,7 @@ fn a_ready_timer_reaches_the_window() {
 #[test]
 fn an_occluded_link_neither_previews_nor_keeps_password_focus() {
     use td_page::controls::State;
-    let (mut app, _) = visit(true,200,HTML,"<div style='position:relative;height:60px'><a href=/a>link</a><div id=top style='position:absolute;inset:0;z-index:1'></div></div><input id=p type=password value=pw><script>1</script>");
+    let (mut app, _) = visit(true,200,HTML,"<div style='position:relative;height:60px'><a href=/a>link</a><div id=top style='position:absolute;inset:0;z-index:1'></div></div><input id=p type=password value=pw><script>document.onclick=()=>{}</script>");
     let at = point(&app, 0, 1);
     let field = by_id(&app, "p");
     key(&mut app, "Tab");

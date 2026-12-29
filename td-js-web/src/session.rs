@@ -1200,19 +1200,15 @@ impl Session {
 
     /// Dispatch to the hit element with the window's separate default
     /// action target. Nested controls may have overlapping boxes.
-    pub fn click_with_activation(
+    pub fn click_at(
         &mut self,
         host: &mut dyn PageHost,
         target: NodeId,
         activation: Option<NodeId>,
+        data: crate::UiEvent,
     ) -> Result<bool, Termination> {
-        use td_js::Argument;
         let hit = self.page.dom.event_target(target);
-        let args = [
-            Argument::Text("click"),
-            Argument::Number(hit.index() as f64),
-            Argument::Number(activation.map_or(-1.0, |id| id.index() as f64)),
-        ];
+        let args = data.args(crate::UiKind::Click, hit, activation);
         self.page.dom.activating = true;
         let result = self
             .page
@@ -1220,6 +1216,45 @@ impl Session {
             .and_then(|out| self.dispatched(host, out));
         self.page.dom.activating = false;
         result
+    }
+
+    pub fn ui_interest(&self) -> crate::UiInterest {
+        if self.page.stopped.is_some() || self.page.engine.suspended() {
+            crate::UiInterest::default()
+        } else {
+            self.page.dom.ui
+        }
+    }
+
+    /// Dispatch an admitted non-activation event to a connected target.
+    pub fn ui_event(
+        &mut self,
+        host: &mut dyn PageHost,
+        target: NodeId,
+        kind: crate::UiKind,
+        data: crate::UiEvent,
+    ) -> Result<bool, Termination> {
+        use crate::UiKind::*;
+        if !self.attached(host, target)? || !self.ui_interest().has(kind) {
+            return Ok(false);
+        }
+        let dom = &self.page.dom;
+        let document = target == dom.tree.root();
+        let admitted = match kind {
+            Click | KeyDown | KeyUp => false,
+            Scroll => document,
+            // A queued focus change can outlive a public input type.
+            Focus | Blur | FocusIn | FocusOut => {
+                !document && dom.controls.accepts_key(self.page.document(), target)
+            }
+            _ => true,
+        };
+        if !admitted {
+            return Ok(false);
+        }
+        let args = data.args(kind, target, None);
+        let out = self.page.step(host, Task::Reply(&args), SLICE)?;
+        self.dispatched(host, out)
     }
 
     /// Apply the host's uncanceled default action to an attached disclosure.
