@@ -193,7 +193,7 @@ fn newest(db: &mut Db<'_>, format: Format, topic: &str) -> Result<(u64, Id), Fai
 }
 
 impl Gate {
-    fn read(r: &Row<'_>) -> Result<Self, Failure> {
+    pub(super) fn read(r: &Row<'_>) -> Result<Self, Failure> {
         Ok(Self {
             wait: flag(r, 2)?,
             allowed: flag(r, 3)?,

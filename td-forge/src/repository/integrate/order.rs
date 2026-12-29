@@ -697,9 +697,7 @@ pub(super) fn make_way(admission: &impl Reservations, path: &Path) -> Result<(),
         db.snapshot(|db| {
             let mut any = false;
             db.query("review_gates", &[], |r| {
-                any |= [2, 4]
-                    .iter()
-                    .any(|at| matches!(r.get(*at), Some(Value::Bool(true))));
+                any |= opinion::Gate::read(&r)?.asks_fix();
                 Ok::<_, Failure>(())
             })?;
             Ok(any)

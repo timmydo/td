@@ -241,6 +241,24 @@ fn a_push_that_a_review_sends_back_gets_no_full_check() {
 #[test]
 #[ignore = "requires host Git"]
 fn a_review_that_sends_a_push_back_ends_its_check_for_another() {
+    ends_its_check(|f, sent| {
+        opinion::review_on(f, sent, "wait", "Fix it.");
+    });
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn a_hold_ends_a_push_s_check_for_another() {
+    ends_its_check(|f, sent| {
+        opinion::remarks::stop(f, "beta", sent, "It breaks the build.");
+    });
+    ends_its_check(|f, sent| {
+        assert!(opinion::remarks::tell(f, &[sent, "hold"], "Rename it."));
+    });
+}
+
+/// A push that `send_back` stops loses its running check once another waits.
+fn ends_its_check(send_back: impl Fn(&Fixture, &str)) {
     let (f, base) = pushed_all("branch", &[A]);
     let (sent, other) = (A, B);
     let bin = schedule::bridge(f.scratch.path());
@@ -252,7 +270,7 @@ fn a_review_that_sends_a_push_back_ends_its_check_for_another() {
     };
     given(sent);
     let p = plan(&f, sent);
-    opinion::review_on(&f, sent, "wait", "Fix it.");
+    send_back(&f, sent);
     // Nobody else needs the builder.
     f.run(LAND);
     assert!(p.status(&f).starts_with("running "));
