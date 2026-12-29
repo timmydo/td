@@ -815,7 +815,7 @@ Network replies have an empty status text. A received Content-Type
 supplies the media type for blob().
 
 An upload can be a UTF-8 string, a fixed buffer source, a Blob,
-a File or URLSearchParams. The queue copies the bytes before
+a File, URLSearchParams or FormData. The queue copies the bytes before
 returning to page code. Fetch, XMLHttpRequest and the two author
 constructors serialize URLSearchParams from its private pair list
 in order, preserving duplicates, with the media label
@@ -829,6 +829,29 @@ up to 2048 bytes. A longer label rejects. File names and times stay
 private. The host treats this label as untrusted input and must
 apply its request policy before using it. The browser requires a preflight grant for a
 cross-origin upload with a type outside its simple request subset.
+
+The Fetch grant exposes FormData and FormDataEvent. Keep an ordered
+list with duplicates. A form snapshot uses the HTML control owner and
+disabled rules. Include named public text, search and checked checkbox
+inputs and the requested submitter. Submit buttons use their value.
+A submit input's value attribute is private so its entry is empty.
+Fire formdata once with a freshly constructed event, then copy the
+result. Reject recursive construction on that form. Leave out private
+fields, including passwords, and controls without a public value
+binding. File controls contribute the same empty file whether or
+not a file was picked or a script assigned a synthetic list. Neither
+private bytes nor names enter script. Manual append and set can use
+script-created Blob and File data.
+
+Fetch, Request, Response and XHR serialize FormData on entry as
+[multipart form data](https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#multipart-form-data).
+Use UTF-8, CR LF for text and control name line breaks, and percent
+escapes for CR, LF and quotes in part names and filenames. Take file
+bytes, names and types only from private Blob state. Bound the entire
+encoded snapshot including framing by the receiving API's body limit.
+Count all occurrences of the boundary in the encoded bytes before
+accepting a body. Try at most eight tokens, then reject. Refuse an
+oversized or ambiguous form before handing its bytes to the host.
 
 The host checks `ticket.cancelled()` to stop work on abort, page
 termination or session destruction. It returns a policy-filtered

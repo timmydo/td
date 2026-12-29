@@ -141,7 +141,7 @@ const SETUP: &[u8] = concat!(
 .as_bytes();
 const CODEC: &[u8] = concat!("(", include_str!("codec.js"), ")(native)").as_bytes();
 const FETCH: &[u8] = concat!(
-    "(events,socket,blobs)=>(",
+    "(events,socket,blobs,collect)=>(",
     include_str!("fetch.js"),
     ")(native,blobs,events,(",
     include_str!("xhr.js"),
@@ -149,6 +149,8 @@ const FETCH: &[u8] = concat!(
     include_str!("live.js"),
     "),serializeForm,(",
     include_str!("headers.js"),
+    "),collect,(",
+    include_str!("form_data.js"),
     "))"
 )
 .as_bytes();

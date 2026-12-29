@@ -202,14 +202,21 @@ fn simple(key: &str, value: &str) -> bool {
         "accept-language" | "content-language" => value
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b" *,-.;=".contains(&b)),
-        "content-type" => [
-            "text/plain",
-            "text/plain;charset=UTF-8",
-            "application/x-www-form-urlencoded",
-            "application/x-www-form-urlencoded;charset=UTF-8",
-        ]
-        .iter()
-        .any(|s| value.eq_ignore_ascii_case(s)),
+        "content-type" => {
+            [
+                "text/plain",
+                "text/plain;charset=UTF-8",
+                "application/x-www-form-urlencoded",
+                "application/x-www-form-urlencoded;charset=UTF-8",
+            ]
+            .iter()
+            .any(|s| value.eq_ignore_ascii_case(s))
+                || value
+                    .strip_prefix("multipart/form-data; boundary=td-form-data-")
+                    .is_some_and(|token| {
+                        token.len() == 32 && token.bytes().all(|b| b.is_ascii_hexdigit())
+                    })
+        }
         "range" => value
             .strip_prefix("bytes=")
             .and_then(|v| v.split_once('-'))
@@ -327,6 +334,17 @@ mod tests {
         assert!(!simple("content-language", "fr/ca"));
         assert!(simple("content-type", "Text/Plain"));
         assert!(!simple("content-type", "application/json"));
+        let label = "multipart/form-data; boundary=td-form-data-0123456789abcdef0123456789abcdef";
+        assert!(simple("content-type", label));
+        for bad in [
+            format!("{label}1"),
+            label.trim_end_matches('f').to_string(),
+            label.replace("td-form", "td-file"),
+            label.replace("9a", "9z"),
+            format!("{label}; charset=UTF-8"),
+        ] {
+            assert!(!simple("content-type", &bad), "{bad}");
+        }
         assert!(simple("range", "bytes=24-"));
         assert!(!simple("range", "bytes=1-0"));
         assert!(!simple("range", "bytes=-4"));

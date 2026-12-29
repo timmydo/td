@@ -16,6 +16,208 @@ fn load(markup: &str, h: &mut Clock) -> Result<Option<Session>, Termination> {
 }
 
 #[test]
+fn form_data_dispatch_creates_a_fresh_event_despite_constructor_changes() {
+    let mut s = session(
+        r#"<p id=x>pending</p><form></form><script>
+        const x=document.querySelector('p'), form=document.querySelector('form');
+        const unrelated=new Event('test');
+        let substituted=false, received=0;
+        form.addEventListener('test',()=>{substituted=true});
+        form.addEventListener('formdata',e=>{
+            if(e instanceof FormDataEvent && e instanceof Event && e.isTrusted && e.formData instanceof FormData)received++;
+        });
+        Object.setPrototypeOf(FormDataEvent,function(){return unrelated;});
+        try{
+            const data=new FormData(form);
+            if(substituted || unrelated.isTrusted)throw "unrelated";
+            const own=new FormDataEvent('formdata',{formData:data});
+            if(own===unrelated || own.isTrusted || own.formData!==data)throw 'constructor';
+            form.dispatchEvent(own);
+            x.textContent=received+'/'+substituted+'/'+unrelated.isTrusted;
+        }catch(e){x.textContent=String(e);}
+    </script>"#,
+    );
+    assert_timer_text(&mut s, "1/false/false");
+}
+
+#[test]
+fn form_data_image_coordinates_are_only_for_image_inputs() {
+    let mut s = session(
+        r#"<p id=x>pending</p>
+       <form><button type=image name=act value=go>Act</button><input type=submit name=action value=save></form>
+       <script>
+          const f=document.querySelector('form');
+          const b=new FormData(f,f.querySelector('button'));
+          const i=new FormData(f,f.querySelector('input'));
+          document.querySelector('p').textContent=b.get('act')+'/'+b.has('act.x')+'/'+i.get('action');
+       </script>"#,
+    );
+    assert_timer_text(&mut s, "go/false/");
+}
+
+#[test]
+fn form_data_event_reentry_and_escaped_entries_never_mutate_the_snapshot() {
+    let mut s = session(
+        r#"<p id=x>pending</p><form><input name=a value=1></form><script>
+        const x=document.querySelector("p"),form=document.querySelector("form");
+        try{
+            let error, seen;
+            form.addEventListener("formdata",e=>{
+                if(!(e instanceof FormDataEvent))return;
+                seen=e.formData;seen.append("event","ok");
+                try{new FormData(form)}catch(e){error=e.name;}
+            });
+            const f=new FormData(form);
+            seen.delete('event');
+            const pair=[...f][0];pair[1]="bad";
+            x.textContent=error+'/'+f.get('a')+'/'+f.get('event');
+        }catch(e){x.textContent=String(e)}
+    </script>"#,
+    );
+    assert_timer_text(&mut s, "InvalidStateError/1/ok");
+}
+
+#[test]
+fn form_data_never_confuses_a_payload_with_a_delimiter() {
+    // The fixture host supplies the same random value on every draw.
+    let mut s = session(
+        r#"<p id=x>pending</p><script>
+        const x=document.querySelector("p");
+        try {
+            const d=new FormData(), kind=new Response(d).headers.get('content-type');
+            d.append('part','\r\n--'+kind.split('boundary=')[1]+'\r\n');
+            fetch('/path',{method:"POST",body:d}).catch(e=>x.textContent=e.name);
+        } catch(e){x.textContent=String(e)}
+    </script>"#,
+    );
+    assert_timer_text(&mut s, "TypeError");
+    assert!(s.take_fetch().is_none());
+}
+
+#[test]
+fn form_data_orders_edits_and_serializes_the_snapshot() {
+    let mut s = session(
+        r#"<p id=x>pending</p><script>
+        const x=document.querySelector("p");
+        try{
+            const f=new FormData();
+            f.append("key","old");f.append("keep","k");f.append("key","2");
+            if(f.get("key")!=="old" || f.getAll("key").join("/")!=="old/2")throw 1;
+            f.set("key","a\nb\rc\r\nd");f.delete("keep");f.append('a"\n',"b");
+            if(f.get("no")!==null || f.has("keep") || [...f.keys()].join()!=='key,a"\n')throw 2;
+            const seen=[]; f.forEach((v,k,obj)=>{if(f!==obj)throw 3;seen.push(k+v);});
+            if(seen.length!==2||[...f][0][1]!==f.get("key")||[...f.values()][1]!=="b")throw 4;
+            fetch("/api",{method:"POST",body:f});
+            f.set("key","late");
+            x.textContent="ok";
+        }catch(e){x.textContent=String(e)}
+    </script>"#,
+    );
+    assert_timer_text(&mut s, "ok");
+    let req = s.take_fetch().unwrap();
+    let body = req.body.unwrap();
+    let boundary = body
+        .content_type()
+        .unwrap()
+        .strip_prefix("multipart/form-data; boundary=")
+        .unwrap();
+    assert!((27..=70).contains(&boundary.len()));
+    let want=format!("--{boundary}\r\nContent-Disposition: form-data; name=\"key\"\r\n\r\na\r\nb\r\nc\r\nd\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"a%22%0D%0A\"\r\n\r\nb\r\n--{boundary}--\r\n");
+    assert_eq!(body.as_bytes(), want.as_bytes());
+}
+
+#[test]
+fn form_data_uses_only_owned_public_controls_and_an_explicit_submitter() {
+    let mut s = session(
+        r#"<p id=x>pending</p>
+        <input form=f name=early value="a"><form id=f>
+        <input name=t value=first><input name=p type=password value=secret>
+        <input type=text autocomplete=cc-number name=card value=private>
+        <input type=checkbox checked name=yes><input type=checkbox name=no>
+        <input disabled name=bad value=no><input name=other form=g>
+        <fieldset disabled><legend><input name=legend value=ok></legend><input name=skip></fieldset>
+        <input type=file name=pick><button name=submit value=go>Go</button></form>
+        <form id=g><button>Other</button></form><input form=f name=t value=second>
+        <script>
+        const x=document.querySelector('p');
+        try{
+            const f=document.querySelector('#f'), b=f.querySelector('button');
+            f.querySelector('input').value='edited';
+            const d=new FormData(f,b);
+            f.querySelector('input').value='later';
+            if(d.getAll('t').join()!=='edited,second'||d.get('early')!=='a'||d.get('yes')!=='on'||d.get('legend')!=='ok')throw 1;
+            const file=d.get("pick");
+            if(!(file instanceof File)||file.name!==""||file.size!==0||file.type!=="application/octet-stream")throw 6;
+            if(d.get('submit')!=='go'||new FormData(f).has('submit'))throw 2;
+            for(const k of ['p','card','bad','no','other','skip'])if(d.has(k))throw 3;
+            let denied=0;
+            try{new FormData(f,f.querySelector('input'))}catch(e){if(e.name==='TypeError')denied++;}
+            try{new FormData(f,document.querySelector('#g button'))}catch(e){if(e.name==='NotFoundError')denied++;}
+            if(denied!==2)throw 4;
+            const r=new Request('https://example.org/',{method:'POST',body:d});
+            if(!r.headers.get('Content-Type').startsWith('multipart/form-data; boundary='))throw 5;
+            fetch(r);
+            x.textContent="public";
+        }catch(e){x.textContent=String(e)}
+    </script>"#,
+    );
+    assert_timer_text(&mut s, "public");
+    let req = s.take_fetch().unwrap();
+    let body = req.body.unwrap();
+    let raw = core::str::from_utf8(body.as_bytes()).unwrap();
+    assert!(raw.contains("name=\"t\"\r\n\r\nedited"));
+    assert!(raw.contains(
+        "name=\"pick\"; filename=\"\"\r\nContent-Type: application/octet-stream\r\n\r\n\r\n--"
+    ));
+    assert!(!raw.contains("secret") && !raw.contains("private") && !raw.contains("later"));
+}
+
+#[test]
+fn form_data_xhr_keeps_script_file_bytes_and_escapes_its_name() {
+    let mut s = session(
+        r#"<p id=x>pending</p><script>
+       const n=document.querySelector('p');
+       try {
+           const x=new XMLHttpRequest(),d=new FormData();
+           const file=new File([new Uint8Array([0,255,10,13])],"f",{type:"image/png"});
+           d.append("save",file);if(d.get("save")!==file)throw 1;
+           d.set("save",file,'x"\nfile');if(d.get("save").name!=='x"\nfile')throw 2;
+           d.append("blob",new Blob(["v"]));if(d.get("blob").name!=="blob")throw 3;
+           Object.defineProperty(d.get("save"),"name",{get(){throw 4}});
+           Object.defineProperty(file,"type",{get(){throw 5}});
+           d.entries=()=>{throw 6};
+           x.open("POST","/save");x.send(d);d.delete("save");
+           n.textContent="sent";
+       }catch(e){n.textContent=String(e)}
+    </script>"#,
+    );
+    assert_timer_text(&mut s, "sent");
+    let body = s.take_fetch().unwrap().body.unwrap();
+    let raw = body.as_bytes();
+    let part =
+        b"name=\"save\"; filename=\"x%22%0Afile\"\r\nContent-Type: image/png\r\n\r\n\0\xff\n\r\r\n";
+    assert!(raw.windows(part.len()).any(|p| p == part));
+    let second = b"filename=\"blob\"\r\nContent-Type: application/octet-stream\r\n\r\nv";
+    assert!(raw.windows(second.len()).any(|p| p == second));
+}
+
+#[test]
+fn form_data_checks_the_encoded_upload_including_framing() {
+    let mut s = session(
+        r#"<p id=x>pending</p><script>
+        const n=document.querySelector("p");
+        try {
+            const d=new FormData(),a=new Uint8Array(1048576);
+            d.append("x",new Blob([a]));
+            fetch("large",{method:"POST",body:d}).catch(e=>n.textContent=e.name);
+        }catch(e){n.textContent=String(e)}
+    </script>"#,
+    );
+    assert_timer_text(&mut s, "TypeError");
+    assert!(s.take_fetch().is_none());
+}
+
+#[test]
 fn headers_blob_uses_the_current_type_without_reviving_a_deleted_label() {
     let mut s = session(
         r#"<p id=x>.</p><script>

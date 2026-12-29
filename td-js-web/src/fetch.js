@@ -1,5 +1,5 @@
 // Only an explicitly granted session installs this closure.
-((native,blobs,events,installXHR,socket,installLive,serializeForm,installHeaders) => {
+((native,blobs,events,installXHR,socket,installLive,serializeForm,installHeaders,collect,installFormData) => {
     "use strict";
     const create=Object.create, define=Object.defineProperty, apply=Reflect.apply, keys=Object.keys;
     const Bad=TypeError, Failure=DOMException, make=Promise, parse=JSON.parse;
@@ -27,6 +27,7 @@
         return new Failure("Request aborted","AbortError");
     }
     const headers=installHeaders(string,expose);
+    const serializeMultipart=installFormData(native,blobs,collect,expose,events);
     const truncate=Math.trunc;
     class AbortSignal {
         static timeout(milliseconds) {
@@ -257,6 +258,8 @@
         return other;
     }
     function form(body,limit) {
+        const parts=serializeMultipart(body,limit);
+        if(parts)return parts;
         const text=serializeForm(body,limit);
         const bytes=native("blob","encode",text,0,limit);
         return {bytes,size:apply(length,bytes,[]),type:"application/x-www-form-urlencoded;charset=UTF-8"};

@@ -74,6 +74,29 @@
         }
         return target;
     }
+    function collect(object,button,add){
+        const id=form(object), target=submitter(id,button);
+        for(let i=0,n=native("formControls",id);i<n;i++){
+            const field=native("formControl",id,i);
+            if(barred(field))continue;
+            const name=attr(field,"name"),type=kind(field);
+            if(field===target && tag(field)==="input" && type==="image"){
+                const prefix=name?name+".":"";
+                add(prefix+"x","0");add(prefix+"y","0");
+            }else if(name){
+                if(field===target)add(name,attr(field,"value")??"");
+                else if(tag(field)==="input"){
+                    // Even the presence of a file chosen in the window
+                    // stays private. Never consult a synthetic FileList.
+                    if(type==="file")add(name,undefined);
+                    else if(native("publicField",field) &&
+                        (type!=="checkbox" || native("checked",field))){
+                        add(name,native("value",field));
+                    }
+                }
+            }
+        }
+    }
     // The tree lists the controls owner() gives a form.
     function controlAt(id,i){return wrap(native("formControl",id,i));}
     function controls(id){
@@ -442,5 +465,5 @@
         define(type.prototype,Symbol.toStringTag,{value:type.name,configurable:true});
         define(globalThis,type.name,{value:type,writable:true,configurable:true});
     }
-    return {form:HTMLFormElement.prototype,button:HTMLButtonElement.prototype,click,finish};
+    return {__proto__:null,form:HTMLFormElement.prototype,button:HTMLButtonElement.prototype,click,finish,collect};
 })

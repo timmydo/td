@@ -3122,7 +3122,7 @@
             const host=shadowHost(id);
             return host?receiver(host):null;
         });
-    const reply=installFetch && installFetch(eventAPI,installSocket,blobs);
+    const reply=installFetch && installFetch(eventAPI,installSocket,blobs,forms.collect);
     return (type,id,payload,code,flags,signature)=>{
         if(type==="passkey")return forms.finish(id,payload,code,flags,signature);
         if(typeof type==="number") return reply.fetch(type,id,payload,code,flags,signature);

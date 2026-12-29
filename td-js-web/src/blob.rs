@@ -28,11 +28,40 @@ pub(super) fn call<'a>(
         call.charge(read);
         return Ok(Reply::Number(f64::from(read)));
     }
+    if is(b"boundary") {
+        let mut scratch = [0; BOUNDARY];
+        let token = td_alloc::format_into(
+            &mut scratch,
+            format_args!(
+                "td-form-data-{:016x}{:016x}",
+                host.random_u64(),
+                host.random_u64()
+            ),
+        )
+        .map_err(|_| LIMIT)?;
+        prepare(call, out, token.len())?;
+        out.push_str_within_capacity(token)
+            .map_err(Termination::from)?;
+        return Ok(Reply::Text(out));
+    }
+    if is(b"separated") {
+        let expected = call.number(3)? as usize;
+        let bytes = call
+            .buffer_source(2)?
+            .ok_or(BindingError::Type("Expected bytes"))?;
+        if bytes.len() > MAX_BLOB {
+            return Err(LIMIT);
+        }
+        let len = bytes.len();
+        let count = boundaries(host, bytes)?;
+        call.charge(len as u32);
+        return Ok(Reply::Bool(count == expected));
+    }
     if is(b"encode") {
-        let native = call.number(3)? == 1.0;
+        let mode = call.number(3)? as u8;
         let bound = (call.number(4)? as usize).min(MAX_BLOB);
         let mut size = 0usize;
-        encode(host, call.text(2)?, native, |s| {
+        part(host, call.text(2)?, mode, |s| {
             size += s.len();
             if size > bound {
                 return Err(LIMIT);
@@ -40,7 +69,7 @@ pub(super) fn call<'a>(
             Ok(())
         })?;
         let mut bytes = call.byte_storage(size)?;
-        encode(host, call.text(2)?, native, |s| {
+        part(host, call.text(2)?, mode, |s| {
             bytes
                 .try_extend_from_slice(s.as_bytes())
                 .map_err(Termination::from)?;
@@ -302,6 +331,44 @@ fn copy(
         out.try_extend_from_slice(piece)?;
     }
     Ok(())
+}
+
+// The first delimiter supplies the token. Count every occurrence, even
+// one in file bytes. The caller retries with a fresh token on collision.
+const BOUNDARY: usize = "td-form-data-".len() + 32;
+
+fn boundaries(host: &mut dyn Host, bytes: &[u8]) -> Result<usize, BindingError> {
+    let token = bytes.get(2..2 + BOUNDARY).ok_or(LIMIT)?;
+    let mut count = 0;
+    for (i, part) in bytes.windows(BOUNDARY).enumerate() {
+        if i % 4096 == 0 {
+            check(host)?;
+        }
+        if part == token {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+// Modes 2 to 4 encode a form value, control name and filename. Only
+// filenames retain the difference between CR, LF and CR LF.
+fn part(
+    host: &mut dyn Host,
+    input: StrView<'_>,
+    mode: u8,
+    mut append: impl FnMut(&str) -> Result<(), BindingError>,
+) -> Result<(), BindingError> {
+    encode(host, input, matches!(mode, 1..=3), |s| {
+        append(match (mode, s) {
+            (2, "\n") => "\r\n",
+            (3, "\n") => "%0D%0A",
+            (4, "\n") => "%0A",
+            (4, "\r") => "%0D",
+            (3 | 4, "\"") => "%22",
+            _ => s,
+        })
+    })
 }
 
 fn encode(

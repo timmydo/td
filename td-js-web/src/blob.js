@@ -144,6 +144,19 @@
     }
     setProto(File,Blob);
     setProto(File.prototype,Blob.prototype);
+    function file(bytes,size,type,name,time){
+        const result=create(File.prototype);
+        apply(put,state,[result,{__proto__:null,bytes,size,type,name,time}]);
+        return result;
+    }
+    function asFile(object,name){
+        const b=data(object);
+        if(name===undefined && b.name!==undefined)return object;
+        return file(b.bytes,b.size,b.type,name??"blob",b.time??now());
+    }
+    function emptyFile(){
+        return file(new Buffer(0),0,"application/octet-stream","",0);
+    }
     const readers=new WeakMap();
     function reader(object) {
         const s=apply(get,readers,[object]);
@@ -261,5 +274,5 @@
         define(globalThis,type.name,{value:type,writable:true,configurable:true});
     }
     // Only the trusted Fetch installer receives the private operations.
-    return {readBytes,lookup(value){return apply(get,state,[value]);}};
+    return {__proto__:null,readBytes,asFile,emptyFile,lookup(value){return apply(get,state,[value]);}};
 })

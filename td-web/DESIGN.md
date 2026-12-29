@@ -3220,8 +3220,12 @@ Fetch and asynchronous XMLHttpRequest admit GET, HEAD, POST, PUT,
 PATCH, DELETE and OPTIONS. Every hop
 requires public HTTPS reach and passes the blocking check (§4).
 Userinfo and unsupported schemes fail. The host supplies Origin on
-all but same-origin GET. A UTF-8 text, byte, Blob or URLSearchParams
-upload of up to 1 MiB reduces the 4 MiB reply limit by its length.
+all but same-origin GET. A UTF-8 text, byte, Blob, URLSearchParams or
+FormData upload of up to 1 MiB reduces the 4 MiB reply limit by its
+length. FormData sends a multipart snapshot of script-owned data
+and public controls only. The browser never hands a chosen file to
+a script or adds it to the script's upload (td-js-web/DESIGN.md,
+"Asynchronous Fetch"). Native form submissions keep their own files.
 The browser checks media labels for printable ASCII and refuses
 leading or trailing spaces. A 301, 302 or 303 converts POST to GET
 without a body or media type. A 303 also converts PUT, PATCH, DELETE
@@ -3240,7 +3244,9 @@ Use the [Fetch safelist](https://fetch.spec.whatwg.org/#cors-safelisted-request-
 for Accept, Accept-Language and Content-Language, a single bytes
 range with a start and Content-Type of text/plain or
 application/x-www-form-urlencoded, optionally with `;charset=UTF-8`
-(ASCII case insensitive). Keep the 128-byte value limit.
+(ASCII case insensitive). Also accept multipart/form-data in the
+binding's form with a boundary of td-form-data- followed by 32 hex
+digits. Keep the 128-byte value limit.
 For each other cross-origin hop, first send an OPTIONS preflight
 without cookies or upload. Keep the same slot and deadline and cap
 its body at 64 KiB. Refuse redirects and non-2xx statuses. Require

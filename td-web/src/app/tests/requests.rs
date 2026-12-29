@@ -28,6 +28,47 @@ fn wait(app: &mut App, want: &str) {
 }
 
 #[test]
+fn form_data_cross_origin_snapshot_has_only_public_form_data() {
+    let (mut app, table) = start(
+        site()
+            .page(
+                DOC,
+                "text/html",
+                r#"<p>pending</p><form>
+          <input name=word value=hello><input type=password name=pass value=secret>
+          <input type=file name=pick>
+         </form>
+         <script>
+            const show=v=>document.querySelector('p').textContent=v;
+            try {
+                const t=new DataTransfer();
+                t.items.add(new File(['not chosen'],'faked.txt'));
+                document.querySelector('input[type=file]').files=t.files;
+                const data=new FormData(document.querySelector('form'));
+                fetch("https://example.org:444/api",{method:"POST",body:data})
+                    .then(r=>r.text()).then(show,()=>show("denied"));
+            } catch(e){show(e.name);}
+        </script>"#,
+            )
+            .reply(OTHER, 200, &[("access-control-allow-origin", "*")], b"ok"),
+    );
+    wait(&mut app, "ok");
+    assert!(table.preflights.lock().unwrap().is_empty());
+    let types = table.posted_types.lock().unwrap();
+    let boundary = types[0]
+        .strip_prefix("multipart/form-data; boundary=")
+        .unwrap();
+    let sent = table.posts.lock().unwrap();
+    let data = core::str::from_utf8(&sent[0].1).unwrap();
+    assert!(data.starts_with(&format!("--{boundary}\r\n")));
+    assert!(data.ends_with(&format!("--{boundary}--\r\n")));
+    assert!(data.contains("name=\"word\"\r\n\r\nhello\r\n"));
+    for hidden in ["name=\"pass\"", "secret", "not chosen", "faked.txt"] {
+        assert!(!data.contains(hidden));
+    }
+}
+
+#[test]
 fn header_live_get_overrides_accept_and_exposes_no_cookies() {
     let (mut app,table)=start(site()
         .page(DOC,"text/html",r#"<p>pending</p><script>
