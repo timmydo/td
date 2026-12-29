@@ -809,7 +809,10 @@ impl client::Handler for Deliver<'_> {
         // The decoder also bounds the whole list and the first
         // Location value by this connection's block and scratch.
         let location = name == "location" && !exchange.fields.iter().any(|(n, _)| n == name);
-        if !location && name.len().saturating_add(value.len()) > client::MAX_FIELD {
+        // Enforcing policies can fill the ordinary head. Unlike the
+        // first Location, their values count in full below.
+        let policy = self.1 && name == "content-security-policy";
+        if !location && !policy && name.len().saturating_add(value.len()) > client::MAX_FIELD {
             if name == "location" {
                 self.oversized_location(stream, value.len());
             }

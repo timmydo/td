@@ -156,11 +156,15 @@ block and field scratch from a byte budget per connection. Browser
 connections allow 128 KiB for the encoded block and decoded header
 list, with 64 KiB plus the name for Location scratch, about 205 KiB
 of protocol state altogether. Only the first Location value can use
-the extra room in a delivered response head. Each subsequent Location
-counts toward the ordinary 16 KiB per field and 64 KiB aggregate
-bounds, as do other fields. The fetch service also checks its own
-line limits before relaying these fields. Field counts, dynamic tables,
-frame limits and the server's own request limits are unchanged.
+the extra room in a delivered response head. An enforcing
+Content-Security-Policy field can fill the ordinary 64 KiB head.
+Its name, value and 32 bytes of overhead all count, including for
+each repeated policy. This uses the same field scratch. Every other
+field, including further Locations and report-only policies, keeps
+the 16 KiB field and 64 KiB aggregate bounds. The fetch service also
+checks its own line limits before relaying these fields. Field counts,
+dynamic tables, frame limits and the server's own request limits are
+unchanged.
 Interim heads and trailers use the same bounded connection scratch
 and are discarded without copying fields into a delivered head.
 

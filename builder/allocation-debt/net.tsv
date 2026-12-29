@@ -32,11 +32,11 @@ net/src/feed/vendor/metadata.rs	allocation-macro	10
 net/src/fetch.rs	allocating-conversion	9
 net/src/fetch.rs	allocation-macro	16
 net/src/fetch.rs	unchecked-growth-or-clone	2
-net/src/fetchd.rs	allocating-constructor	3
+net/src/fetchd.rs	allocating-constructor	2
 net/src/fetchd.rs	allocating-conversion	24
-net/src/fetchd.rs	allocation-macro	87
+net/src/fetchd.rs	allocation-macro	86
 net/src/fetchd.rs	heap-owner	4
-net/src/fetchd.rs	unchecked-growth-or-clone	29
+net/src/fetchd.rs	unchecked-growth-or-clone	26
 net/src/fetchd/fetch_pool.rs	unchecked-growth-or-clone	2
 net/src/flathub.rs	allocating-conversion	3
 net/src/flathub.rs	allocation-macro	5

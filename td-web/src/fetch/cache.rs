@@ -60,7 +60,7 @@ fn seconds(text: &str) -> Option<u64> {
 
 fn freshness(reply: &Reply, now: u64) -> Option<Duration> {
     // A cached hit would need its own long header allowance.
-    if reply.status != 200 || reply.location_room.is_some() {
+    if reply.status != 200 || reply.location_room.is_some() || reply.policy_room.is_some() {
         return None;
     }
     let mut lifetime = None;
@@ -127,6 +127,7 @@ fn copy(budget: &Budget, source: &Reply) -> Option<Reply> {
         headers,
         body: td_alloc::copy_vec(budget, &source.body).ok()?,
         location_room: None,
+        policy_room: None,
     })
 }
 

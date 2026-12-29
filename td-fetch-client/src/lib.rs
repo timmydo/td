@@ -35,6 +35,8 @@ pub use protocol::{
 };
 use protocol::{script_https, MAX_RESPONSE_BODY as DEFAULT_LIMIT, PROTOCOL};
 use reply::MAX_CHUNK;
+/// Value bytes in an enforcing policy line that needs no extra scratch.
+pub const MAX_INLINE_CSP: usize = MAX_LINE - protocol::BROWSER_CSP_PREFIX.len() - 1;
 const SOCKET_DIRECTORY: &str = "td-fetch";
 const SOCKET_FILE: &str = "socket";
 /// The service answers a counted request within its budgets (a minute for
@@ -336,9 +338,13 @@ pub trait ReplySink {
     fn address_limit(&self) -> usize {
         0
     }
-    /// Scratch for the first Location line if it exceeds the ordinary bound.
-    fn address_buffer(&mut self, _bytes: usize) -> Option<Vec<u8>> {
-        None
+    /// Scratch for the first Location or an enforcing Content-Security-Policy
+    /// line in a browser reply if it exceeds the ordinary bound.
+    fn header_buffer(
+        &mut self,
+        _bytes: usize,
+    ) -> Option<impl std::ops::DerefMut<Target = [u8]> + 'static> {
+        None::<Vec<u8>>
     }
 
     fn header(&mut self, name: &str, value: &str) -> Option<()>;
@@ -1359,22 +1365,30 @@ fn parse_head(
     let mut reply = reply::Reply::begin(first).map_err(reply_error)?;
     let mut headers = 0;
     let mut location = false;
+    let browser = storage.address_limit() != 0;
+    let mut policy_left = protocol::MAX_BROWSER_CSP;
     loop {
         let mut long;
         let line = if let Some(n) = read_part(reader, &mut scratch, 0)? {
             line_text(&scratch, n)?
         } else {
-            const PREFIX: &[u8] = b"header location: ";
-            if location || headers >= MAX_HEADERS || !scratch.starts_with(PREFIX) {
+            const LOCATION: &[u8] = b"header location: ";
+            if !browser || headers >= MAX_HEADERS {
                 return Err(over_line());
             }
-            let bytes = storage
-                .address_limit()
-                .checked_add(PREFIX.len() + 1)
+            let (limit, prefix) = if !location && scratch.starts_with(LOCATION) {
+                (storage.address_limit(), LOCATION)
+            } else if scratch.starts_with(protocol::BROWSER_CSP_PREFIX) {
+                (policy_left, protocol::BROWSER_CSP_PREFIX)
+            } else {
+                return Err(over_line());
+            };
+            let bytes = limit
+                .checked_add(prefix.len() + 1)
                 .filter(|n| *n > MAX_LINE)
                 .ok_or_else(over_line)?;
             long = storage
-                .address_buffer(bytes)
+                .header_buffer(bytes)
                 .filter(|buf| buf.len() == bytes)
                 .ok_or_else(|| Error::Io(String::new()))?;
             long.get_mut(..MAX_LINE)
@@ -1391,6 +1405,9 @@ fn parse_head(
                 }
                 headers += 1;
                 location |= name.eq_ignore_ascii_case("location");
+                if browser && name.eq_ignore_ascii_case("content-security-policy") {
+                    policy_left = policy_left.checked_sub(value.len()).ok_or_else(over_line)?;
+                }
                 storage
                     .header(name, value)
                     .ok_or_else(|| Error::Io(String::new()))?;
@@ -1728,7 +1745,10 @@ mod tests {
             fn address_limit(&self) -> usize {
                 64 << 10
             }
-            fn address_buffer(&mut self, bytes: usize) -> Option<Vec<u8>> {
+            fn header_buffer(
+                &mut self,
+                bytes: usize,
+            ) -> Option<impl std::ops::DerefMut<Target = [u8]> + 'static> {
                 self.buffers += 1;
                 Some(vec![0; bytes])
             }
@@ -1768,7 +1788,7 @@ mod tests {
     }
 
     #[test]
-    fn browser_address_scratch_is_only_for_long_locations() {
+    fn browser_scratch_is_only_for_long_locations_and_enforcing_policies() {
         struct Sink {
             room: bool,
             used: bool,
@@ -1778,7 +1798,10 @@ mod tests {
             fn address_limit(&self) -> usize {
                 65536
             }
-            fn address_buffer(&mut self, bytes: usize) -> Option<Vec<u8>> {
+            fn header_buffer(
+                &mut self,
+                bytes: usize,
+            ) -> Option<impl std::ops::DerefMut<Target = [u8]> + 'static> {
                 self.used = true;
                 self.room.then(|| vec![0; bytes])
             }
@@ -1795,6 +1818,17 @@ mod tests {
             ("location", 65536, true, true, true),
             ("location", 65537, true, false, true),
             ("location", 65536, false, false, true),
+            ("content-security-policy", 20124, true, true, true),
+            ("content-security-policy", 65536, true, true, true),
+            ("content-security-policy", 65537, true, false, true),
+            ("content-security-policy", 20124, false, false, true),
+            (
+                "content-security-policy-report-only",
+                20124,
+                true,
+                false,
+                false,
+            ),
             ("x", 8192, true, false, false),
         ] {
             let text = format!(
@@ -1817,6 +1851,35 @@ mod tests {
                 assert!(read_head(&mut text.as_bytes()).is_err());
             }
         }
+        for framing in ["body 0", "stream"] {
+            for extra in [0, 1] {
+                let first = "default-src 'self'";
+                let last = "a".repeat(protocol::MAX_BROWSER_CSP - first.len() + extra);
+                let location = "b".repeat(MAX_LINE);
+                let text = format!(
+                    "{PROTOCOL}\nstatus 302\nheader Content-Security-Policy: {first}\n\
+                     header location: {location}\nheader content-security-policy: {last}\n{framing}\n\n"
+                );
+                let mut sink = Sink {
+                    room: true,
+                    used: false,
+                    len: 0,
+                };
+                assert_eq!(
+                    parse_head(&mut text.as_bytes(), &mut sink).is_ok(),
+                    extra == 0,
+                    "{framing}, {extra} extra"
+                );
+                assert_eq!(
+                    sink.len,
+                    if extra == 0 {
+                        last.len()
+                    } else {
+                        location.len()
+                    }
+                );
+            }
+        }
     }
 
     #[test]
@@ -1826,7 +1889,10 @@ mod tests {
             fn address_limit(&self) -> usize {
                 65536
             }
-            fn address_buffer(&mut self, bytes: usize) -> Option<Vec<u8>> {
+            fn header_buffer(
+                &mut self,
+                bytes: usize,
+            ) -> Option<impl std::ops::DerefMut<Target = [u8]> + 'static> {
                 Some(vec![0; bytes])
             }
             fn header(&mut self, name: &str, value: &str) -> Option<()> {

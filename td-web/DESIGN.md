@@ -472,10 +472,18 @@ Host names and the desktop portal retain their own smaller bounds.
 The browser opts in through its reply sink. A long `Location` uses
 charged scratch for the wire line. The reply keeps the copied field
 charged until released, even on a successful response. Such responses
-bypass the page cache. A second long field is refused.
-The ordinary response line and body limits do not grow. Apply the
-address limit again after a policy upgrade or fragment inheritance,
-including a background navigation before the tab is selected.
+bypass the page cache. Only the first Location can exceed the ordinary
+line bound. Apply the address limit again after a policy upgrade or
+fragment inheritance, including a background navigation before the
+tab is selected.
+
+**Long script policies.** Enforcing `Content-Security-Policy` fields
+share the script parser's 64 KiB value budget. They still count in
+full toward the origin's response head limit. A line over 8 KiB uses
+charged scratch and the reply keeps a charge for each such value.
+These replies also bypass the page cache. Refuse a policy that cannot
+be relayed in full. Report-only policies, other response fields and
+bodies keep their ordinary bounds.
 
 **Redirects are td-web's.** Every request asks the service to follow
 none (`redirects 0`), and td-web follows a `3xx` with a `location`

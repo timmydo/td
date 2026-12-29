@@ -32,6 +32,20 @@ fn visit(site: Table) -> (App, Arc<Table>) {
 }
 
 #[test]
+fn the_last_directive_in_a_long_policy_controls_inline_scripts() {
+    for (source, expected) in [("'none'", "."), ("'unsafe-inline'", "ran")] {
+        let policy = format!(
+            "default-src 'self';{}script-src {source}",
+            " ".repeat(20_124)
+        );
+        let headers = [MIME, (CSP, policy.as_str())];
+        let (app, table) = visit(Table::default().reply(DOC, 200, &headers, INLINE.as_bytes()));
+        assert_eq!(page_text(&app).trim(), expected);
+        assert_eq!(table.urls(), [DOC]);
+    }
+}
+
+#[test]
 fn sha256_authorizes_only_the_exact_utf8_script_text() {
     let headers = [
         MIME,

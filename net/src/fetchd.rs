@@ -93,8 +93,8 @@ use td_alloc::{Budget, BudgetShared};
 
 pub(crate) use td_fetch_protocol::protocol::PROTOCOL;
 use td_fetch_protocol::protocol::{
-    bulk_scope, Method, MAX_DEADLINE, MAX_HEADERS, MAX_LINE, MAX_REDIRECTS, MAX_REQUEST_BODY,
-    MAX_RESPONSE_BODY, MAX_TLS_CA, MIN_DEADLINE, OVER_LIMIT,
+    bulk_scope, Method, BROWSER_CSP_PREFIX, MAX_BROWSER_CSP, MAX_DEADLINE, MAX_HEADERS, MAX_LINE,
+    MAX_REDIRECTS, MAX_REQUEST_BODY, MAX_RESPONSE_BODY, MAX_TLS_CA, MIN_DEADLINE, OVER_LIMIT,
 };
 use td_fetch_protocol::reply::MAX_CHUNK;
 
@@ -787,12 +787,20 @@ fn handle(
 }
 
 fn read_line(reader: &mut impl BufRead) -> Result<Option<String>, Fault> {
-    address_line(reader, None)
+    let admission = td_alloc::Alloc::UNLIMITED;
+    head_line(reader, &admission, None, 0)
 }
 
 /// Only extend a line after its exact framing prefix has arrived.
-fn address_line(reader: &mut impl BufRead, prefix: Option<&[u8]>) -> Result<Option<String>, Fault> {
-    let mut raw = Vec::with_capacity(128);
+fn head_line(
+    reader: &mut impl BufRead,
+    admission: &dyn td_alloc::Reservations,
+    address: Option<&[u8]>,
+    policy_left: usize,
+) -> Result<Option<String>, Fault> {
+    // Both read_until calls have their entire allowance reserved.
+    let no_room = |_| Fault::Refused(String::new());
+    let mut raw = td_alloc::with_capacity_in(admission, MAX_LINE).map_err(no_room)?;
     let read = reader
         .by_ref()
         .take(MAX_LINE as u64)
@@ -803,16 +811,19 @@ fn address_line(reader: &mut impl BufRead, prefix: Option<&[u8]>) -> Result<Opti
     }
     let mut bound = MAX_LINE;
     if read == MAX_LINE && raw.last() != Some(&b'\n') {
-        if let Some(prefix) = prefix.filter(|p| raw.starts_with(p)) {
+        if let Some(prefix) = address.filter(|p| raw.starts_with(p)) {
             bound = td_url::BROWSER.max_bytes().saturating_add(prefix.len() + 1);
+        } else if policy_left > 0 && raw.starts_with(BROWSER_CSP_PREFIX) {
+            bound = policy_left.saturating_add(BROWSER_CSP_PREFIX.len() + 1);
+        }
+        if bound > read {
             let remaining = bound.saturating_sub(read);
-            td_alloc::reserve_vec_exact(&td_alloc::Alloc::UNLIMITED, &mut raw, remaining)
-                .map_err(|_| Fault::Refused("no room for address".into()))?;
+            td_alloc::reserve_vec_exact(admission, &mut raw, remaining).map_err(no_room)?;
             reader
                 .by_ref()
                 .take(remaining as u64)
                 .read_until(b'\n', &mut raw)
-                .map_err(|_| Fault::Malformed("cannot read address".into()))?;
+                .map_err(|_| Fault::Malformed("cannot read head line".into()))?;
         }
     }
     if raw.last() != Some(&b'\n') {
@@ -857,9 +868,15 @@ fn http_request(
     let mut unix_socket = None;
     let mut body_len = 0u64;
     let mut seen = std::collections::BTreeSet::new();
+    let admission = td_alloc::Alloc::UNLIMITED;
     loop {
-        let mut line = address_line(reader, (browser && url.is_none()).then_some(b"url "))?
-            .ok_or_else(|| Fault::Malformed("head ended without a blank line".into()))?;
+        let mut line = head_line(
+            reader,
+            &admission,
+            (browser && url.is_none()).then_some(b"url "),
+            0,
+        )?
+        .ok_or_else(|| Fault::Malformed("head ended without a blank line".into()))?;
         if line.is_empty() {
             break;
         }
@@ -1548,19 +1565,25 @@ fn send_origin(
             continue;
         }
         named.push(name);
-        if matches!(
-            name,
-            "content-encoding"
-                | "location"
-                | "access-control-allow-origin"
-                | "access-control-allow-methods"
-                | "access-control-allow-headers"
-                | "access-control-expose-headers"
-        ) && response
-            .header_values(name)
-            .any(|value| std::str::from_utf8(value).is_err())
+        // Dropping one policy can allow script the origin forbade.
+        let policy = browser && name == "content-security-policy";
+        if (policy
+            || matches!(
+                name,
+                "content-encoding"
+                    | "location"
+                    | "access-control-allow-origin"
+                    | "access-control-allow-methods"
+                    | "access-control-allow-headers"
+                    | "access-control-expose-headers"
+            ))
+            && response
+                .header_values(name)
+                .any(|value| std::str::from_utf8(value).is_err())
         {
-            let reason = if name == "content-encoding" {
+            let reason = if policy {
+                "invalid content security policy encoding"
+            } else if name == "content-encoding" {
                 "invalid content encoding"
             } else {
                 "invalid redirect or access-control header"
@@ -1590,7 +1613,9 @@ fn send_origin(
                         false,
                     )));
                 }
-            } else if "header ".len() + name.len() + ": ".len() + value.len() + 1 > MAX_LINE {
+            } else if !policy
+                && "header ".len() + name.len() + ": ".len() + value.len() + 1 > MAX_LINE
+            {
                 return Err(Fault::Refused(format!(
                     "response header over {MAX_LINE} bytes"
                 )));
@@ -1995,7 +2020,7 @@ fn hear_origin(
 fn origin_line(output: &mut impl BufRead) -> Result<String, Unheard> {
     match read_line(output) {
         Ok(Some(line)) => Ok(line),
-        Ok(None) => Err(None),
+        Ok(None) | Err(Fault::Refused(_)) => Err(None),
         Err(_) => Err(broken()),
     }
 }
@@ -2022,26 +2047,41 @@ fn read_origin_head(output: &mut impl BufRead, browser: bool) -> Result<String, 
     if !status.starts_with("status ") {
         return Err(broken());
     }
-    let mut text = format!("{PROTOCOL}\n{status}\n");
+    let admission = td_alloc::Alloc::UNLIMITED;
+    let mut text = td_alloc::format_in(&admission, format_args!("{PROTOCOL}\n{status}\n"))
+        .map_err(|_| None)?;
     let mut location = false;
+    let mut policy_left = MAX_BROWSER_CSP;
     for count in 0..=MAX_HEADERS {
-        let extend = browser && !location && count < MAX_HEADERS;
-        let line = address_line(output, extend.then_some(b"header location: "))
-            .map_err(|_| broken())?
-            .ok_or(None)?;
+        let extend = browser && count < MAX_HEADERS;
+        let line = head_line(
+            output,
+            &admission,
+            (extend && !location).then_some(b"header location: "),
+            if extend { policy_left } else { 0 },
+        )
+        .map_err(|fault| match fault {
+            Fault::Refused(_) => None,
+            _ => broken(),
+        })?
+        .ok_or(None)?;
         if line == "stream" {
             blank(output)?;
-            text.push_str("stream\n\n");
+            td_alloc::push_str_in(&admission, &mut text, "stream\n\n").map_err(|_| None)?;
             return Ok(text);
         }
         let Some(field) = line.strip_prefix("header ") else {
             return Err(broken());
         };
-        location |= field
-            .split_once(':')
-            .is_some_and(|(name, _)| name.eq_ignore_ascii_case("location"));
-        text.push_str(&line);
-        text.push('\n');
+        if let Some((name, value)) = field.split_once(':') {
+            location |= name.eq_ignore_ascii_case("location");
+            if browser && name.eq_ignore_ascii_case("content-security-policy") {
+                let value = value.strip_prefix(' ').unwrap_or(value);
+                policy_left = policy_left.checked_sub(value.len()).ok_or_else(broken)?;
+            }
+        }
+        td_alloc::write_fmt_in(&admission, &mut text, format_args!("{line}\n"))
+            .map_err(|_| None)?;
     }
     Err(broken())
 }
@@ -5161,6 +5201,146 @@ mod tests {
             b"",
         )
         .unwrap()
+    }
+
+    const POLICY: &str = "content-security-policy";
+
+    fn h2_policy(browser: bool, name: &'static str, values: Vec<Vec<u8>>) -> Result<Reply, Fault> {
+        use crate::transport::h2::tests::{Server, Spoken, ONLY_H2};
+        let server = Server::start(ONLY_H2, 1, move |_, spoken| {
+            let Spoken::H2(mut peer) = spoken else {
+                panic!("expected h2");
+            };
+            let request = peer.request().unwrap();
+            let fields: Vec<_> = values
+                .iter()
+                .map(|value| (name, value.as_slice()))
+                .collect();
+            peer.respond(request.stream, 200, &fields, b"ok");
+            peer.echo();
+        });
+        TEST_ROOTS.with(|roots| *roots.borrow_mut() = Some(transport::h2::tests::roots()));
+        let wire = request_bytes(
+            &format!(
+                "method GET\nurl https://localhost:{}/\nredirects 0\n",
+                server.port
+            ),
+            b"",
+        );
+        let request = if browser {
+            browser_request(&wire).unwrap()
+        } else {
+            parse(&wire).unwrap()
+        };
+        let reply = perform(request, LENIENT, Duration::from_secs(5));
+        server.join();
+        reply
+    }
+
+    #[test]
+    fn browser_policy_crosses_h2_continuations_and_keeps_every_field() {
+        let policy = format!("{}; script-src 'none'", "X".repeat(20_124));
+        let other = "default-src 'self'";
+        let reply = h2_policy(
+            true,
+            POLICY,
+            vec![policy.as_bytes().to_vec(), other.as_bytes().to_vec()],
+        )
+        .unwrap();
+        assert_eq!(reply.body, b"ok");
+        assert_eq!(
+            reply.headers,
+            [(POLICY.into(), policy), (POLICY.into(), other.into())]
+        );
+    }
+
+    #[test]
+    fn browser_policy_passes_http1_and_only_for_browser_responses() {
+        let policy = "x".repeat(MAX_LINE);
+        for (browser, name, allowed) in [
+            (true, "Content-Security-Policy", true),
+            (false, POLICY, false),
+            (true, "content-security-policy-report-only", false),
+        ] {
+            let response =
+                format!("HTTP/1.1 200 OK\r\n{name}: {policy}\r\nContent-Length: 0\r\n\r\n");
+            let (port, server) = origin(1, vec![("/", response)]).unwrap();
+            let wire = request_bytes(
+                &format!("method GET\nurl http://127.0.0.1:{port}/\nredirects 0\n"),
+                b"",
+            );
+            let request = if browser {
+                browser_request(&wire).unwrap()
+            } else {
+                parse(&wire).unwrap()
+            };
+            let reply = perform(request, LENIENT, Duration::from_secs(5));
+            assert_eq!(server.join().unwrap().len(), 1);
+            assert_eq!(reply.is_ok(), allowed);
+            if let Ok(reply) = reply {
+                assert!(reply.headers.contains(&(POLICY.into(), policy.clone())));
+            }
+        }
+    }
+
+    #[test]
+    fn browser_policy_keeps_other_field_and_head_limits() {
+        let policy = vec![b'X'; 20_124];
+        assert!(h2_policy(false, POLICY, vec![policy.clone()]).is_err());
+        for name in ["content-security-policy-report-only", "x-ordinary"] {
+            assert!(h2_policy(true, name, vec![policy.clone()]).is_err());
+        }
+        // The ordinary list counts :status and 32 bytes per field.
+        let room = MAX_BROWSER_CSP - (32 + ":status".len() + 3) - (32 + POLICY.len());
+        assert!(h2_policy(true, POLICY, vec![vec![b'X'; room]]).is_ok());
+        assert!(h2_policy(true, POLICY, vec![vec![b'X'; room + 1]]).is_err());
+        assert!(h2_policy(true, POLICY, vec![policy; 4]).is_err());
+    }
+
+    #[test]
+    fn browser_policy_invalid_utf8_refuses_instead_of_losing_a_restriction() {
+        let mut invalid = vec![b'X'; 20_124];
+        invalid.push(0xff);
+        assert!(h2_policy(true, POLICY, vec![b"default-src 'self'".to_vec(), invalid]).is_err());
+        assert!(h2_policy(true, POLICY, vec![vec![0xff]]).is_err());
+    }
+
+    #[test]
+    fn browser_policy_line_refuses_without_publishing_a_prefix() {
+        let line = format!("header {POLICY}: {}", "x".repeat(20_124));
+        let wire = format!("{line}\n");
+        for attempts in [0, 1] {
+            let admission = td_alloc::Alloc::new(attempts);
+            let mut input = wire.as_bytes();
+            let result = head_line(&mut input, &admission, None, MAX_BROWSER_CSP);
+            assert!(matches!(result, Err(Fault::Refused(reason)) if reason.is_empty()));
+            assert_eq!(input.len(), wire.len() - attempts * MAX_LINE);
+        }
+        let admission = td_alloc::Alloc::new(2);
+        assert_eq!(
+            head_line(&mut wire.as_bytes(), &admission, None, MAX_BROWSER_CSP).unwrap(),
+            Some(line)
+        );
+    }
+
+    #[test]
+    fn browser_policy_worker_checks_the_shared_policy_allowance_beside_location() {
+        let size = MAX_BROWSER_CSP;
+        let policy = "x".repeat(size / 2);
+        let location = "a".repeat(td_url::BROWSER.max_bytes());
+        let head = format!("{PROTOCOL}\nstatus 200\nheader {POLICY}: {policy}\nheader location: {location}\nheader {POLICY}: {policy}\nstream\n\n");
+        assert_eq!(read_origin_head(&mut head.as_bytes(), true).unwrap(), head);
+        assert!(read_origin_head(&mut head.as_bytes(), false).is_err());
+        for bad in [
+            head.replace("stream\n", &format!("header {POLICY}: x\nstream\n")),
+            head.replace(POLICY, "content-security-policy-report-only"),
+            head.replace(
+                "stream\n",
+                &format!("header location: {location}\nstream\n"),
+            ),
+        ] {
+            assert!(read_origin_head(&mut bad.as_bytes(), true).is_err());
+        }
     }
 
     #[test]

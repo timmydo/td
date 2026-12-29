@@ -584,11 +584,16 @@ td-inflate for content decoding. So:
    the final response head can each hold 64 KiB before line framing.
    Any further Location must fit the ordinary limits and stays visible
    for redirect checks. The origin worker gets the same allowance for
-   a stream with those same restrictions. The browser supplies scratch from its
-   budget when a Location line outgrows 8 KiB and judges each hop.
-   Other fields, WebSocket requests and all other services keep the
-   ordinary bounds. The browser allowance is part of both connection
-   pool keys.
+   a stream with those same restrictions. The browser judges each hop.
+
+   In these replies, enforcing `Content-Security-Policy` lines may
+   also exceed 8 KiB. Their values together fit 64 KiB and each field
+   still counts in full toward the origin's ordinary head limit.
+   Refuse the reply if a policy cannot be relayed intact as UTF-8.
+   The browser supplies scratch from its budget for each long line.
+   Report-only policies, other fields, WebSocket requests and all
+   other services keep the ordinary bounds. The browser allowance is
+   part of both connection pool keys.
 
    The service refuses any scheme but
    `http` and `https`; a host that names, or resolves to, a loopback,

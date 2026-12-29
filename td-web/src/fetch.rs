@@ -59,6 +59,7 @@ pub struct Reply {
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
     pub(crate) location_room: Option<td_alloc::Charge>,
+    pub(crate) policy_room: Option<td_alloc::BudgetVec<td_alloc::Charge>>,
 }
 
 impl std::fmt::Debug for Reply {
@@ -548,21 +549,16 @@ pub type Shared = Arc<dyn Fetcher>;
 /// The fetch service at `$XDG_RUNTIME_DIR/td-fetch/socket`.
 pub struct Service(pub Budget);
 
-/// The ordinary reply line stays on the client's stack. Only a long
-/// Location uses this additional buffer, beside the retained header.
+/// Only long Location and enforcing policy lines need scratch beyond
+/// the client's ordinary stack buffer, beside the retained header.
 struct BrowserSink<'a, S> {
     inner: &'a mut S,
     budget: &'a Budget,
-    scratch: Option<td_alloc::Charge>,
 }
 
 impl<'a, S> BrowserSink<'a, S> {
     fn new(inner: &'a mut S, budget: &'a Budget) -> Self {
-        Self {
-            inner,
-            budget,
-            scratch: None,
-        }
+        Self { inner, budget }
     }
 }
 
@@ -585,9 +581,11 @@ impl<S: td_fetch_client::ReplySink + AsMut<Reply>> td_fetch_client::ReplySink
         crate::address::MAX_URL
     }
 
-    fn address_buffer(&mut self, bytes: usize) -> Option<Vec<u8>> {
-        self.scratch = Some(self.budget.charge(bytes).ok()?);
-        td_alloc::filled_vec(self.budget, bytes, 0).ok()
+    fn header_buffer(
+        &mut self,
+        bytes: usize,
+    ) -> Option<impl std::ops::DerefMut<Target = [u8]> + 'static> {
+        td_alloc::BudgetVec::filled(self.budget, bytes, 0).ok()
     }
 
     fn header(&mut self, name: &str, value: &str) -> Option<()> {
@@ -598,10 +596,19 @@ impl<S: td_fetch_client::ReplySink + AsMut<Reply>> td_fetch_client::ReplySink
             let room = self.budget.charge(value.len()).ok()?;
             self.inner.header(name, value)?;
             self.inner.as_mut().location_room = Some(room);
+        } else if name.eq_ignore_ascii_case("content-security-policy")
+            && value.len() > td_fetch_client::MAX_INLINE_CSP
+        {
+            let rooms = &mut self.inner.as_mut().policy_room;
+            if rooms.is_none() {
+                *rooms = Some(td_alloc::BudgetVec::new(self.budget).ok()?);
+            }
+            let room = self.budget.charge(value.len()).ok()?;
+            rooms.as_mut()?.try_push(room).ok()?;
+            self.inner.header(name, value)?;
         } else {
             self.inner.header(name, value)?;
         }
-        self.scratch = None;
         Some(())
     }
 
@@ -1719,6 +1726,7 @@ impl<'a> RequestPolicy<'a> {
         }
         reply.headers.clear();
         reply.location_room = None;
+        reply.policy_room = None;
         reply.body.clear();
         reply.status = 0;
         Ok(())
@@ -2011,11 +2019,13 @@ pub mod tests {
     impl Clone for Reply {
         fn clone(&self) -> Self {
             assert!(self.location_room.is_none());
+            assert!(self.policy_room.is_none());
             Self {
                 status: self.status,
                 headers: self.headers.clone(),
                 body: self.body.clone(),
                 location_room: None,
+                policy_room: None,
             }
         }
     }
@@ -2934,6 +2944,35 @@ pub mod tests {
             posts + 1,
             "only the first"
         );
+    }
+
+    #[test]
+    fn long_policies_keep_their_charges_beside_a_location() {
+        use td_fetch_client::ReplySink;
+        let budget = Budget::new(256 << 10).unwrap();
+        let before = budget.used();
+        let mut reply = Reply::default();
+        let field = "x".repeat(20_124);
+        let mut sink = BrowserSink::new(&mut reply, &budget);
+        for name in [
+            "content-security-policy",
+            "location",
+            "content-security-policy",
+        ] {
+            let _line = sink.header_buffer(64 << 10).unwrap();
+            sink.header(name, &field).unwrap();
+        }
+        assert_eq!(reply.headers.len(), 3);
+        assert!(budget.used() >= before + 3 * field.len());
+        drop(reply);
+        assert_eq!(budget.used(), before);
+
+        let tight = Budget::new(72 << 10).unwrap();
+        let mut reply = Reply::default();
+        let mut sink = BrowserSink::new(&mut reply, &tight);
+        let _line = sink.header_buffer(64 << 10).unwrap();
+        assert!(sink.header("content-security-policy", &field).is_none());
+        assert!(reply.headers.is_empty());
     }
 
     #[test]

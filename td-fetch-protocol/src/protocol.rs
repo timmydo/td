@@ -4,9 +4,14 @@ use core::{fmt, time::Duration};
 /// The first line of every head, both ways. A client speaking anything else
 /// gets `error malformed` and nothing more.
 pub const PROTOCOL: &str = "td-fetch 1";
-/// An ordinary head line including its newline. Only browser URLs and
-/// Location values can use the browser's separate address allowance.
+/// An ordinary head line including its newline. Browser URLs, Location
+/// and enforcing Content-Security-Policy have separate bounds.
 pub const MAX_LINE: usize = 8 * 1024;
+/// Total value bytes of enforcing Content-Security-Policy fields in
+/// a browser reply, matching the script policy parser's input budget.
+pub const MAX_BROWSER_CSP: usize = 64 * 1024;
+/// The only policy line allowed to exceed MAX_LINE in browser replies.
+pub const BROWSER_CSP_PREFIX: &[u8] = b"header content-security-policy: ";
 /// Bytes of PEM roots carried by one counted request.
 pub const MAX_TLS_CA: usize = 64 * 1024;
 /// Header lines a request may carry, and a reply.
