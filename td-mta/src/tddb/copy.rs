@@ -148,8 +148,11 @@ struct Run<'a> {
     /// The size of the messages counted.
     bytes: Cell<u64>,
     told: Cell<Option<Instant>>,
-    /// The folders there, by their ids, as they were listed last.
+    /// The names here of the folders there, by their ids there, as they were
+    /// listed last.
     names: RefCell<BudgetMap<BudgetString, BudgetString>>,
+    /// The ids for which the folders were listed again, and are none.
+    unknown: RefCell<BudgetMap<BudgetString, ()>>,
     /// How many of them are not the same here.
     odd: Cell<u64>,
     /// The state while the run goes on, and what the pass before counted,
@@ -197,6 +200,7 @@ impl Copy<'_> {
             bytes: Cell::default(),
             told: Cell::default(),
             names: RefCell::new(BudgetMap::new(budget).map_err(|_| Error::Capacity)?),
+            unknown: RefCell::new(BudgetMap::new(budget).map_err(|_| Error::Capacity)?),
             odd: Cell::default(),
             moves: Cell::new((COPYING, Count::default(), 0)),
             folders: RefCell::new(Report::new(budget).map_err(|_| Error::Capacity)?),
@@ -210,14 +214,12 @@ impl Copy<'_> {
             Ok(_) => Some(PART),
             Err(halt) => Halt::state(halt),
         };
-        let done = run.passes(remote, session);
-        let Some(ended) = state(done) else {
-            return done;
-        };
-        let done = match run.patiently(|| run.keep(ended)) {
-            Ok(()) | Err(Halt::Closed) => done,
-            Err(halt) => done.and(Err(halt)),
-        };
+        let mut done = run.passes(remote, session);
+        // One that did not come to its end leaves the report of the last that
+        // did. Its state says why.
+        if let (Ok(_), Some(ended)) = (done, state(done)) {
+            done = run.patiently(|| run.keep(ended)).and(done);
+        }
         let Some(ended) = state(done) else {
             return done;
         };
@@ -389,8 +391,9 @@ impl Run<'_> {
         Ok(())
     }
 
-    /// Count a message that is here, and say what it is here without.
-    fn copied(&self, message: &Message<'_>) -> Result<(), Error> {
+    /// Count a message that is here, and say what it is here without, or if
+    /// it is not as `noted`.
+    fn copied(&self, message: &Message<'_>, noted: Option<&Noted>) -> Result<(), Error> {
         let names = self.names.try_borrow().map_err(|_| Error::Busy)?;
         let mut report = self.messages.try_borrow_mut().map_err(|_| Error::Busy)?;
         let place = message.folders().find_map(|id| names.get(id));
@@ -400,6 +403,15 @@ impl Run<'_> {
             some = true;
             let id = message.id;
             report.line(format_args!("message {id:?}{place} is here without {less}"));
+        }
+        let state = message.state().map_err(|_| Error::Capacity)?;
+        if !some && noted.is_some_and(|noted| noted.state != state) {
+            some = true;
+            let id = message.id;
+            report.line(format_args!(
+                "message {id:?}{place} is not in the folders here, or has not the flags, \
+                 that it has there now"
+            ));
         }
         let count = self.count.get();
         self.count.set(Count {
@@ -430,6 +442,8 @@ impl Run<'_> {
     /// One pass over the folders and messages there.
     fn pass(&self, source: &mut Source<impl Remote>, room: &mut Room<'_>) -> Result<(), Halt> {
         use copying::Error as There;
+        let none = BudgetMap::new(self.copy.store.budget).map_err(|_| Error::Capacity)?;
+        *self.unknown.try_borrow_mut().map_err(|_| Error::Busy)? = none;
         self.folders(source)?;
         let (mut mark, mut limit, mut fails) = (Mark::default(), PAGE, 0);
         loop {
@@ -486,7 +500,7 @@ impl Run<'_> {
                     None => self.message(source, message)?,
                 };
                 match missing {
-                    None => self.copied(message)?,
+                    None => self.copied(message, noted.as_ref())?,
                     Some(why) => self.failed(message.id, Some(message), why)?,
                 }
                 self.moving()?;
@@ -511,11 +525,14 @@ impl Run<'_> {
         };
         let own = copying::message_id(&bytes, self.job());
         let content = Content::of(&bytes)?;
+        // One of its folders may be new there.
+        if self.is_new(message)? {
+            self.folders(source)?;
+        }
         let put = |all| self.patiently(|| self.put(message, content, own.as_deref(), all));
-        let some = message.folders().next().is_some();
-        let done = match put(some) {
-            // One of its folders is new there, or was deleted here.
-            Ok(false) if some => self.folders(source).and_then(|()| put(false)),
+        let done = match put(true) {
+            // One of its folders was deleted here.
+            Ok(false) => self.folders(source).and_then(|()| put(false)),
             done => done,
         };
         match done {
@@ -526,9 +543,26 @@ impl Run<'_> {
         }
     }
 
+    /// Whether a message is in a folder that was not in the list and that
+    /// nobody has looked for since.
+    fn is_new(&self, message: &Message<'_>) -> Result<bool, Error> {
+        let names = self.names.try_borrow().map_err(|_| Error::Busy)?;
+        let mut unknown = self.unknown.try_borrow_mut().map_err(|_| Error::Busy)?;
+        let mut new = false;
+        for id in message.folders().filter(|id| !names.contains_key(*id)) {
+            if !unknown.contains_key(id) {
+                let id = BudgetString::copy(self.copy.store.budget, id);
+                let id = id.map_err(|_| Error::Capacity)?;
+                unknown.try_insert(id, ()).map_err(|_| Error::Capacity)?;
+                new = true;
+            }
+        }
+        Ok(new)
+    }
+
     /// Store a message, unless it is here by now. False says that it has no
-    /// folder here, or if `all`, that one of its folders is not here. Else it
-    /// goes to those that are, or to the inbox.
+    /// folder here, or if `all`, that one of those that were found here is
+    /// not here any more. Else it goes to those that are, or to the inbox.
     fn put(
         &self,
         message: &Message<'_>,
@@ -545,10 +579,14 @@ impl Run<'_> {
         }
         let [email, blob, new] = ids;
         let mut places = BudgetVec::new(store.budget).map_err(|_| Error::Capacity)?;
-        for folder in message.folders().take(TOGETHER) {
-            places.try_push(folder).map_err(|_| Error::Capacity)?;
+        {
+            let names = self.names.try_borrow().map_err(|_| Error::Busy)?;
+            let known = message.folders().filter(|id| names.contains_key(*id));
+            for folder in known.take(TOGETHER) {
+                places.try_push(folder).map_err(|_| Error::Capacity)?;
+            }
         }
-        let whole = message.folders().count().max(message.keywords().count()) <= TOGETHER;
+        let is_whole = message.keywords().count() <= TOGETHER;
         let mut db = store.connect(Role::Copy, job, &mut entropy)?;
         let mut sent = None;
         loop {
@@ -577,9 +615,12 @@ impl Run<'_> {
                     }
                     Ok(())
                 })?;
-                let whole = whole && !places.is_empty() && objects.len() == places.len();
+                let whole = is_whole
+                    && !places.is_empty()
+                    && objects.len() == places.len()
+                    && message.is_only_in(places.len());
                 if objects.is_empty() || (all && objects.len() != places.len()) {
-                    match inbox.filter(|_| !all) {
+                    match inbox.filter(|_| !all || places.is_empty()) {
                         Some(inbox) => objects.try_push(inbox).map_err(|_| CAPACITY)?,
                         None => return Ok(Found::NoFolder),
                     }

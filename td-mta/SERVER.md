@@ -662,7 +662,15 @@ what is missing.
 | A folder name that is not allowed, or that two folders in one place have | another name: without what is not allowed, or with a number |
 | A role or a place in the order that no folder may have, or a role that two folders have | the folder without the role, or behind the others |
 | A folder in one that is not there, or in itself | at the top |
-| A new name that a folder made here has | the old name, until the new one is free |
+| A name that a folder made here has | the name it has here already, or one with a number, until its own is free |
+| A folder in one that lies in it here, as it was moved here | at the top, until that is no longer so |
+| Another role for the folder that is the inbox here | still the inbox, unless another folder there is it |
+
+Every folder there has one of its own here: the one with its role, else a new
+one. A folder that was made here is never taken for one of there because of
+its name. A message that changed there after it was copied is named too.
+A run that does not come to its end leaves the report of the last one that
+did.
 
 A message is not copied if it is longer than 64 MiB, has no bytes, or if the
 old server does not give its id or its bytes. The others go on, the report

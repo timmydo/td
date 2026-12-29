@@ -347,8 +347,68 @@ fn a_message_without_a_time_has_that_of_the_one_listed_before_it() {
     }
 }
 
+/// What is skipped is in no second that anybody knows, so the place in the
+/// list has to be right whatever it was.
+#[test]
+fn the_place_in_the_list_is_right_behind_what_was_skipped() {
+    // Four messages in each second, but for a second that has one.
+    let seconds = [0, 0, 0, 0, 1, 1, 1, 1, 2, 3, 3, 3, 3, 5, 5];
+    for skipped in 0..1_usize << seconds.len() {
+        let mut mark = Mark::default();
+        for (at, second) in seconds.into_iter().enumerate() {
+            let is_skipped = skipped & (1 << at) != 0;
+            mark = if is_skipped {
+                mark.skip()
+            } else {
+                mark.behind(second)
+            };
+            // The list is asked for from this second on, without these.
+            let from = mark.second.unwrap_or(i64::MIN);
+            let before = seconds.iter().filter(|second| **second < from).count();
+            assert_eq!(before as u64 + mark.seen, at as u64 + 1, "{skipped:b} {at}");
+        }
+    }
+}
+
+/// A server that was away and answers again is waited for as little as at
+/// first, whatever it answers.
+#[test]
+fn every_answer_ends_a_pause() {
+    struct Told<'a>(&'a RefCell<Fake>, &'a RefCell<usize>);
+    impl Remote for Told<'_> {
+        fn ask(
+            &mut self,
+            ask: Ask<'_>,
+            take: &mut dyn FnMut(&[u8]) -> Result<(), outbound_http::Error>,
+        ) -> Result<(), Error> {
+            (&mut self.0).ask(ask, take)
+        }
+        fn answered(&mut self) {
+            *self.1.borrow_mut() += 1;
+        }
+    }
+    let fake = RefCell::new(Fake {
+        mail: vec![mail("a", 0)],
+        ..Fake::default()
+    });
+    let told = RefCell::new(0);
+    let budget = budget();
+    let mut room = Room::new(&budget).unwrap();
+    let mut source = Source::open(Told(&fake, &told), SESSION, &mut room).unwrap();
+    let mut before = *told.borrow();
+    let (_, next) = source.page(Mark::default(), PAGE, &mut room).unwrap();
+    assert!(*told.borrow() > before);
+    before = *told.borrow();
+    // Nothing is listed any more.
+    assert_eq!(source.page(next.unwrap(), PAGE, &mut room).unwrap().1, None);
+    assert!(*told.borrow() > before);
+    before = *told.borrow();
+    assert!(source.is_well());
+    assert!(*told.borrow() > before);
+}
+
 /// The length in the list is only a hint, but bytes that differ from it are
-/// asked for twice.
+/// asked for twice. Without one, once is enough.
 #[test]
 fn a_message_has_the_bytes_that_come_whatever_the_list_says() {
     let fake = RefCell::new(Fake {
@@ -366,7 +426,7 @@ fn a_message_has_the_bytes_that_come_whatever_the_list_says() {
         (Some(real.len() + 1), 2),
         (Some(0), 2),
         (Some(MESSAGE + 1), 2),
-        (None, 2),
+        (None, 1),
     ] {
         let message = Message { size, ..page[0] };
         let asked = fake.borrow().asked;
@@ -409,6 +469,7 @@ fn a_message_is_taken_without_what_is_wrong_with_it() {
         let mark = Mark {
             second: Some(7),
             seen: 1,
+            skipped: Skipped::None,
         };
         let (page, next) = source.page(mark, PAGE, &mut room).unwrap();
         let [message] = &page[..] else {
@@ -708,6 +769,7 @@ fn a_list_that_goes_back_in_time_is_refused() {
     let mark = Mark {
         second: Some(7),
         seen: 0,
+        skipped: Skipped::None,
     };
     fake.borrow_mut().says = Some(
         "{\"methodResponses\":[[\"Email/query\",{\"accountId\":\"one\",\"ids\":[\"m\"]},\"q\"],\

@@ -130,17 +130,51 @@ fn refused(error: outbound_http::Error) -> Error {
 /// pass may show a message twice.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Mark {
-    /// The second of the last one, if there was any.
+    /// The second from which it is counted, if there was a message.
     second: Option<i64>,
-    /// How many of that second there were.
+    /// How many there were from then on: more than those of that second only
+    /// while one is among them whose time nobody knows.
     seen: u64,
+    skipped: Skipped,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum Skipped {
+    #[default]
+    None,
+    /// One, and none came behind it yet.
+    Last,
+    /// One is before a message of this second, so it is none of a later one.
+    Until(i64),
 }
 
 impl Mark {
-    /// Behind one more message of this second, whatever it is.
+    /// Behind one more message, of which nothing is known.
     pub fn skip(self) -> Self {
         Self {
             seen: self.seen + 1,
+            skipped: Skipped::Last,
+            ..self
+        }
+    }
+
+    /// Behind one more message, which came in this `second`.
+    fn behind(self, second: i64) -> Self {
+        let skipped = match self.skipped {
+            _ if self.second == Some(second) => Skipped::None,
+            Skipped::Last => Skipped::Until(second),
+            Skipped::Until(last) if second <= last => self.skipped,
+            _ => {
+                return Self {
+                    second: Some(second),
+                    seen: 1,
+                    skipped: Skipped::None,
+                }
+            }
+        };
+        Self {
+            seen: self.seen + 1,
+            skipped,
             ..self
         }
     }
@@ -224,7 +258,11 @@ fn names<'a>(set: Option<Object<'a>>) -> impl Iterator<Item = &'a str> {
 impl<'a> Message<'a> {
     /// The folders it is in, in the order of their ids.
     pub fn folders(&self) -> impl Iterator<Item = &'a str> {
-        names(self.folders)
+        names(self.folders).filter(|id| is_id(id))
+    }
+    /// Whether it is in so many folders, those included that have no id.
+    pub fn is_only_in(&self, folders: usize) -> bool {
+        names(self.folders).count() == folders
     }
     /// Its flags that can be stored, in order.
     pub fn keywords(&self) -> impl Iterator<Item = &'a str> {
@@ -234,7 +272,7 @@ impl<'a> Message<'a> {
     pub fn less(&self, has: impl Fn(&str) -> bool) -> impl Iterator<Item = Less<'a>> {
         let flags = names(self.keywords).filter(|word| !is_keyword(word));
         let some = self.folders().any(&has);
-        let folders = self.folders().filter(move |id| !has(id));
+        let folders = names(self.folders).filter(move |id| !is_id(id) || !has(id));
         let whole = [
             (self.keywords.is_none(), Less::Flags),
             (!some, Less::Folders),
@@ -307,12 +345,7 @@ impl<'b> Room<'b> {
                 bytes.clear();
                 return Ok(());
             };
-            if part.len() > most.saturating_sub(bytes.len()) {
-                return Err(outbound_http::Error::Sink);
-            }
-            bytes
-                .try_extend_from_slice(part)
-                .map_err(|_| outbound_http::Error::Crypto)
+            take(bytes, part, most)
         })
     }
 
@@ -330,6 +363,16 @@ impl<'b> Room<'b> {
         };
         parse(&mut self.bytes, tokens, limits).map_err(|_| Error::Answer("json"))
     }
+}
+
+/// Put `part` behind `bytes`, of which there may be at `most` so many.
+fn take(bytes: &mut BudgetVec<u8>, part: &[u8], most: usize) -> Result<(), outbound_http::Error> {
+    if part.len() > most.saturating_sub(bytes.len()) {
+        return Err(outbound_http::Error::Sink);
+    }
+    bytes
+        .try_extend_from_slice(part)
+        .map_err(|_| outbound_http::Error::Crypto)
 }
 
 /// An account of another server.
@@ -464,13 +507,13 @@ impl<R: Remote> Source<R> {
         let mut messages = BudgetVec::new(budget).map_err(|_| Error::Capacity)?;
         let mut next = mark;
         let list = self.list(root, "Email/get", 1)?;
-        if listed == 0 {
-            return Ok((messages, None));
-        }
         if list.len() > listed {
             return Err(Error::Answer("list"));
         }
         self.remote.answered();
+        if listed == 0 {
+            return Ok((messages, None));
+        }
         for one in list {
             let message = message(one)?;
             messages.try_push(message).map_err(|_| Error::Capacity)?;
@@ -495,14 +538,11 @@ impl<R: Remote> Source<R> {
         // The answer may have another order, and lacks what went meanwhile.
         messages.sort_unstable_by_key(|one| (one.received, one.id));
         for message in &messages {
-            let second = Some(message.received.div_euclid(1000));
-            if second < mark.second {
+            let second = message.received.div_euclid(1000);
+            if Some(second) < mark.second {
                 return Err(Error::Answer("order"));
             }
-            next = Mark {
-                seen: if second == next.second { next.seen } else { 0 } + 1,
-                second,
-            };
+            next = next.behind(second);
         }
         // It must not show the same again if all of these went meanwhile.
         if messages.is_empty() {
@@ -536,50 +576,34 @@ impl<R: Remote> Source<R> {
     /// The bytes of `message`. More than [`MESSAGE`] are [`Error::Answer`]
     /// about its `"length"`, and none about `"nothing"`.
     pub fn body(&mut self, message: &Message<'_>, budget: &Budget) -> Result<BudgetVec<u8>, Error> {
-        let listed = message.size.filter(|size| (1..=MESSAGE).contains(size));
-        let size = listed.unwrap_or(MESSAGE);
-        let first = self.bytes(message, size, budget);
-        let bytes = match (first, listed) {
-            (Ok(bytes), Some(size)) if bytes.len() == size => bytes,
-            (Err(error), _) if error != Error::Answer("length") => return Err(error),
-            // Either the list is wrong, or this was not all of it. What comes
-            // a second time counts.
-            (first, _) => {
-                drop(first);
-                self.bytes(message, MESSAGE, budget)?
-            }
-        };
+        let mut bytes = self.bytes(message, budget)?;
+        // Either the list is wrong, or this was not all of it. What comes a
+        // second time counts.
+        if message.size.is_some_and(|size| size != bytes.len()) {
+            drop(bytes);
+            bytes = self.bytes(message, budget)?;
+        }
         if bytes.is_empty() {
             return Err(Error::Answer("nothing"));
         }
         Ok(bytes)
     }
 
-    fn bytes(
-        &mut self,
-        message: &Message<'_>,
-        size: usize,
-        budget: &Budget,
-    ) -> Result<BudgetVec<u8>, Error> {
+    fn bytes(&mut self, message: &Message<'_>, budget: &Budget) -> Result<BudgetVec<u8>, Error> {
         let mut room = [0; ADDRESS];
         let url = self.address(message.blob, &mut room)?;
-        let mut bytes = BudgetVec::filled(budget, size, 0u8).map_err(|_| Error::Capacity)?;
-        let mut done;
+        let mut bytes = BudgetVec::new(budget).map_err(|_| Error::Capacity)?;
         let mut fails = 0;
         let request = Ask {
             url,
             body: None,
-            most: size,
+            most: MESSAGE,
         };
         loop {
-            done = 0;
-            let asked = self.remote.ask(request, &mut |part| {
-                let end = done + part.len();
-                let room = bytes.get_mut(done..end).ok_or(outbound_http::Error::Sink)?;
-                room.copy_from_slice(part);
-                done = end;
-                Ok(())
-            });
+            bytes.clear();
+            let asked = self
+                .remote
+                .ask(request, &mut |part| take(&mut bytes, part, MESSAGE));
             match asked {
                 Err(Error::Away) => self.remote.wait()?,
                 Err(Error::SignIn) if self.is_well() => return Err(Error::Answer("refused")),
@@ -595,7 +619,6 @@ impl<R: Remote> Source<R> {
             }
         }
         self.remote.answered();
-        bytes.truncate(done);
         Ok(bytes)
     }
 
@@ -606,7 +629,11 @@ impl<R: Remote> Source<R> {
             body: None,
             most: ANSWER,
         };
-        self.remote.ask(ask, &mut |_| Ok(())).is_ok()
+        let well = self.remote.ask(ask, &mut |_| Ok(())).is_ok();
+        if well {
+            self.remote.answered();
+        }
+        well
     }
 
     /// The objects that the `index`th answer lists.
@@ -743,11 +770,15 @@ fn text(value: Option<Value<'_>>) -> Option<&str> {
     value?.as_str()
 }
 
-/// An id of at most 255 bytes, which no text in the store may have a NUL in.
+/// Whether the store can hold this id: of at most 255 bytes, and without a
+/// NUL. Everything that comes from there as an id goes through here.
+fn is_id(id: &str) -> bool {
+    (1..=255).contains(&id.len()) && !id.contains('\0')
+}
+
 fn name<'a>(value: Option<Value<'a>>, about: &'static str) -> Result<&'a str, Error> {
-    text(value)
-        .filter(|name| (1..=255).contains(&name.len()) && !name.contains('\0'))
-        .ok_or(Error::Answer(about))
+    let id = text(value).filter(|id| is_id(id));
+    id.ok_or(Error::Answer(about))
 }
 
 fn number(value: Value<'_>) -> Option<u64> {

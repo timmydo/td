@@ -1,9 +1,15 @@
-//! The folders of an account that is copied: which one here is which one
-//! there, and what of them is to change.
+//! The folders of an account that is copied. Each folder there has one here,
+//! which is the same but for what no folder here may have or what another one
+//! here has already. What is not the same is said in the report.
+//!
+//! [`Tree`] is what there is and what is wished, and says the next change
+//! that brings the one closer to the other. Each is one Txn, behind which
+//! every folder is still in order: none lies in itself, no two in one place
+//! have one name, and no two have one role.
 use super::{
     note,
     report::{write, Report},
-    Copy, Halt, Noted, Run, CAPACITY, FOLDER, PAUSE,
+    Copy, Halt, Run, CAPACITY, FOLDER, PAUSE,
 };
 use crate::{
     admission::work::Meter,
@@ -18,7 +24,7 @@ use crate::{
         RoleSocket,
     },
 };
-use std::{fmt::Arguments, time::Instant};
+use std::time::Instant;
 use td_alloc::{Budget, BudgetMap, BudgetString, BudgetVec};
 use td_crypto::{Entropy, SystemEntropy};
 use td_db_client::wire::Arg;
@@ -29,6 +35,20 @@ use td_mta_schema::{
     write::{Role, Writer},
 };
 
+fn full(_: td_alloc::BudgetError) -> Error {
+    Error::Capacity
+}
+
+/// Which folder there a folder here is.
+enum Of {
+    /// None: it was made here.
+    Own,
+    /// The one at this place in the list, with what was noted of it.
+    There(usize, [u8; 32]),
+    /// One that was deleted there, and had this id.
+    Gone(BudgetString),
+}
+
 /// A folder here.
 struct Here {
     id: Id,
@@ -37,139 +57,351 @@ struct Here {
     role: Option<BudgetString>,
     order: u64,
     subscribed: bool,
-    /// Whether it is one that is there.
-    copied: bool,
-    /// The id that it had there until it was deleted there.
-    gone: Option<BudgetString>,
+    of: Of,
+}
+
+impl Here {
+    fn is_there(&self) -> bool {
+        matches!(self.of, Of::There(..))
+    }
+    fn has_role(&self, role: Option<&str>) -> bool {
+        role.is_some() && self.role.as_deref() == role
+    }
+    /// Whether `other` says the same of it.
+    fn same(&self, other: &Self) -> bool {
+        let of = |one: &Self| match &one.of {
+            Of::There(at, state) => Some((*at, *state)),
+            _ => None,
+        };
+        self.id == other.id
+            && self.name == other.name
+            && self.parent == other.parent
+            && self.role == other.role
+            && self.order == other.order
+            && self.subscribed == other.subscribed
+            && of(self) == of(other)
+    }
+}
+
+/// The next change to one folder.
+struct Change {
+    /// Which one it is, or none if it is made.
+    at: Option<usize>,
+    /// How it is afterwards. One that is made has no id before that.
+    is: Here,
+    /// Whether it is noted with it which folder there it is.
+    notes: bool,
 }
 
 /// Where each folder there is in the list, by its id.
 type There<'a> = BudgetMap<&'a str, usize>;
 
-impl Here {
-    fn has_role(&self, role: Option<&str>) -> bool {
-        role.is_some() && self.role.as_deref() == role
-    }
-}
-
-/// How a folder is to be here.
-#[derive(Debug, Eq, PartialEq)]
-struct Place<'a> {
-    /// None if it is to be made.
-    id: Option<Id>,
-    role: Option<&'a str>,
-    /// The folder that has this role until then.
-    bared: Option<Id>,
-}
-
-/// Where a folder of this `name` and `role` in `parent` goes. `noted` is what
-/// it was here, and `there` says which roles folders there have. It may stay
-/// as it is ([`Step::Kept`]), or not come ([`Step::Full`]).
-fn place<'a>(
-    here: &'a [Here],
-    noted: Option<Id>,
-    (name, parent, role): (&str, Option<Id>, Option<&'a str>),
-    there: impl Fn(&str) -> bool,
+/// The folders here, and those that are wished.
+struct Tree<'a> {
+    budget: &'a Budget,
+    list: &'a [Folder<'a>],
+    ids: &'a There<'a>,
+    here: BudgetVec<Here>,
+    /// Where each is in `here`, by its id.
+    by: BudgetMap<Id, usize>,
+    /// Which one in `here` each in the list is.
+    homes: BudgetVec<Option<usize>>,
+    /// The most folders an account may have.
     most: usize,
-) -> Result<Place<'a>, Step> {
-    let own = |one: &&Here| !one.copied;
-    // One with the role of another folder there is that folder's.
-    let free = |one: &Here| !one.copied && !one.role.as_deref().is_some_and(&there);
-    let named = |one: &&Here| one.parent == parent && &*one.name == name && free(one);
-    let found = here.iter().find(|one| Some(one.id) == noted);
-    let found = found.or_else(|| here.iter().filter(own).find(|one| one.has_role(role)));
-    let found = found.or_else(|| here.iter().find(named));
-    let id = found.map(|one| one.id);
-    if here.iter().any(|one| Some(one.id) != id && named(&one)) {
-        return Err(Step::Kept);
-    }
-    if id.is_none() && here.len() >= most {
-        return Err(Step::Full);
-    }
-    // It keeps one that it has here and that no folder there has.
-    let kept = found.and_then(|one| one.role.as_deref());
-    let role = role.or(kept.filter(|role| !there(role)));
-    let bared = here
-        .iter()
-        .find(|one| Some(one.id) != id && one.has_role(role));
-    Ok(Place {
-        id,
-        role,
-        bared: bared.map(|one| one.id),
-    })
 }
 
-/// What of the folders there is not the same here.
-struct Odd {
-    report: Report,
-    /// Which of them it is about.
-    which: BudgetVec<bool>,
-}
+impl<'a> Tree<'a> {
+    fn new(
+        budget: &'a Budget,
+        (list, ids): (&'a [Folder<'a>], &'a There<'a>),
+        most: usize,
+    ) -> Result<Self, Error> {
+        Ok(Self {
+            budget,
+            list,
+            ids,
+            here: BudgetVec::new(budget).map_err(full)?,
+            by: BudgetMap::new(budget).map_err(full)?,
+            homes: BudgetVec::filled(budget, list.len(), None).map_err(full)?,
+            most,
+        })
+    }
 
-impl Odd {
-    fn say(&mut self, at: usize, line: Arguments<'_>) {
-        if let Some(odd) = self.which.get_mut(at) {
-            *odd = true;
+    /// Put in a folder that is here, at its place or behind the others.
+    fn put(&mut self, at: Option<usize>, one: Here) -> Result<(), Error> {
+        let place = at.unwrap_or(self.here.len());
+        if let Of::There(folder, _) = one.of {
+            let home = self.homes.get_mut(folder);
+            *home.ok_or(Error::Corrupt)? = Some(place);
         }
-        self.report.line(line);
+        match self.here.get_mut(place) {
+            Some(old) => *old = one,
+            None => {
+                self.by.try_insert(one.id, place).map_err(full)?;
+                self.here.try_push(one).map_err(full)?;
+            }
+        }
+        Ok(())
     }
-    fn count(&self) -> u64 {
-        self.which.iter().filter(|odd| **odd).count() as u64
+
+    /// The folder here that the one at this place in the list is.
+    fn home(&self, at: usize) -> Option<&Here> {
+        self.homes
+            .get(at)
+            .copied()
+            .flatten()
+            .and_then(|at| self.here.get(at))
+    }
+
+    /// The folder here that the one at this place in the list belongs in.
+    fn above(&self, at: usize) -> Option<Id> {
+        let parent = self.list.get(at)?.parent?;
+        self.home(*self.ids.get(parent)?).map(|one| one.id)
+    }
+
+    /// Whether `one` is `other` or lies in it.
+    fn is_in(&self, one: Id, other: Id) -> bool {
+        let mut next = Some(one);
+        for _ in 0..=self.here.len() {
+            match next {
+                None => return false,
+                Some(id) if id == other => return true,
+                Some(id) => {
+                    let place = self.by.get(&id).and_then(|at| self.here.get(*at));
+                    next = place.and_then(|one| one.parent);
+                }
+            }
+        }
+        true
+    }
+
+    /// Whether a folder there gets this role here. The inbox does not, unless
+    /// another one there is it.
+    fn is_wanted(&self, role: &str) -> bool {
+        let wish = |role| self.list.iter().any(|one| one.role == Some(role));
+        let no_inbox = !wish("inbox");
+        self.list.iter().enumerate().any(|(at, one)| {
+            let stays = || no_inbox && self.home(at).is_some_and(|one| one.has_role(Some("inbox")));
+            one.role == Some(role) && !stays()
+        })
+    }
+
+    fn text(&self, text: &str) -> Result<BudgetString, Error> {
+        BudgetString::copy(self.budget, text).map_err(full)
+    }
+
+    /// What is to change next for the folder at this place in the list. None
+    /// if it is as it can be now, or if there is no room for another one.
+    fn change(&self, at: usize) -> Result<Option<Change>, Error> {
+        let folder = self.list.get(at).ok_or(Error::Corrupt)?;
+        let state = folder.state().map_err(|_| Error::Capacity)?;
+        let home = self.home(at);
+        // What was done to it here since stays, until it changes there.
+        if home.is_some_and(|one| matches!(one.of, Of::There(_, noted) if noted == state)) {
+            return Ok(None);
+        }
+        let above = self.above(at);
+        let wanted = |role: &str| self.is_wanted(role);
+        // One with the role of another folder there is that folder's.
+        let spare = |one: &Here| !one.role.as_deref().is_some_and(wanted);
+        let find = |is: &dyn Fn(&Here) -> bool| self.here.iter().find(|one| is(one));
+        let own = home
+            .or_else(|| find(&|one| !one.is_there() && one.has_role(folder.role)))
+            // It was deleted there and made anew.
+            .or_else(|| {
+                find(&|one| {
+                    let gone = matches!(one.of, Of::Gone(_));
+                    gone && one.parent == above && &*one.name == folder.name && spare(one)
+                })
+            });
+        if own.is_none() && self.here.len() >= self.most {
+            return Ok(None);
+        }
+        // It keeps a role that no folder there has, and that of the inbox
+        // whatever it is there: new mail needs one.
+        let kept = own.and_then(|one| one.role.as_deref());
+        let kept = kept.filter(|role| !wanted(role));
+        let inbox = kept.filter(|role| *role == "inbox");
+        let role = inbox.or(folder.role).or(kept);
+        let is_own = |one: &Here| own.is_some_and(|own| own.id == one.id);
+        let other = |one: &&Here| !is_own(one) && one.has_role(role);
+        if let Some(other) = self.here.iter().find(other) {
+            let bare = Here {
+                id: other.id,
+                name: self.text(&other.name)?,
+                parent: other.parent,
+                role: None,
+                order: other.order,
+                subscribed: other.subscribed,
+                of: match &other.of {
+                    Of::Own => Of::Own,
+                    Of::There(at, state) => Of::There(*at, *state),
+                    Of::Gone(id) => Of::Gone(self.text(id)?),
+                },
+            };
+            return Ok(Some(Change {
+                at: self.by.get(&other.id).copied(),
+                is: bare,
+                notes: false,
+            }));
+        }
+        // Until that is another one, it would lie in itself.
+        let above = above.filter(|above| !own.is_some_and(|own| self.is_in(*above, own.id)));
+        let name = self.name(at, own, above)?;
+        let placed = Folder {
+            name: &name,
+            parent: folder.parent.filter(|_| above.is_some()),
+            role,
+            ..*folder
+        };
+        let placed = placed.state().map_err(|_| Error::Capacity)?;
+        let role = role.map(|role| self.text(role)).transpose()?;
+        let is = Here {
+            id: own.map_or([0; 16], |own| own.id),
+            name,
+            parent: above,
+            role,
+            order: folder.order.into(),
+            subscribed: folder.subscribed,
+            of: Of::There(at, placed),
+        };
+        if own.is_some_and(|own| own.same(&is)) {
+            return Ok(None);
+        }
+        Ok(Some(Change {
+            at: own.and_then(|own| self.by.get(&own.id)).copied(),
+            is,
+            notes: true,
+        }))
+    }
+
+    /// The name that the folder at this place in the list gets in `above`:
+    /// its own, or if that is taken the one that it has here, or its own with
+    /// a number.
+    fn name(
+        &self,
+        at: usize,
+        own: Option<&Here>,
+        above: Option<Id>,
+    ) -> Result<BudgetString, Error> {
+        let wished = self.list.get(at).ok_or(Error::Corrupt)?.name;
+        // The names that others have here, and those that others will get.
+        let others = || {
+            let is_other =
+                |one: &&Here| one.parent == above && !own.is_some_and(|own| own.id == one.id);
+            self.here.iter().filter(is_other).map(|one| &*one.name)
+        };
+        let wishes = || {
+            let all = self.list.iter().enumerate();
+            all.filter(|(other, _)| *other != at && self.above(*other) == above)
+                .map(|(_, one)| one.name)
+        };
+        if others().all(|name| name != wished) {
+            return self.text(wished);
+        }
+        if let Some(own) = own {
+            if others().chain(wishes()).all(|name| name != &*own.name) {
+                return self.text(&own.name);
+            }
+        }
+        let mut new = self.text(wished)?;
+        new.truncate(MAX_MAILBOX_NAME - 24);
+        let number = |name: &str| {
+            let number = name.strip_prefix(&*new)?.strip_prefix(" (")?;
+            number.strip_suffix(')')?.parse::<u64>().ok()
+        };
+        let mut taken = BudgetMap::new(self.budget).map_err(full)?;
+        for number in others().chain(wishes()).filter_map(number) {
+            taken.try_insert(number, ()).map_err(full)?;
+        }
+        let mut number = 2u64;
+        while taken.contains_key(&number) {
+            number += 1;
+        }
+        write(&mut new, format_args!(" ({number})"))?;
+        Ok(new)
+    }
+
+    /// Say what of the folder at this place in the list is not here as it is
+    /// `there`, and whether anything was.
+    fn compare(&self, at: usize, there: &Folder<'_>, report: &mut Report) -> bool {
+        let name = there.name;
+        let Some(here) = self.home(at) else {
+            report.line(format_args!(
+                "the folder {name:?} is not here: \
+                 the account has as many folders as it may have"
+            ));
+            return true;
+        };
+        let mut same = true;
+        let mut say = |line: std::fmt::Arguments<'_>| {
+            same = false;
+            report.line(format_args!("the folder {name:?} {line}"));
+        };
+        if &*here.name != name {
+            let new = &*here.name;
+            say(format_args!(
+                "is called {new:?} here: its own name is not allowed, \
+                 another folder in the same place has it, or it was renamed here"
+            ));
+        }
+        match (there.role.or(there.less.role), here.role.as_deref()) {
+            (there, here) if there == here => {}
+            (Some(role), None) => say(format_args!(
+                "is here without its role {role:?}: no folder here may have it, \
+                 or another folder has it"
+            )),
+            (_, Some(role)) => say(format_args!(
+                "has the role {role:?} here, which no folder there has"
+            )),
+            (None, None) => {}
+        }
+        let outer = there.parent.map(|parent| {
+            let at = self.ids.get(parent);
+            at.and_then(|at| self.home(*at)).map(|one| one.id)
+        });
+        let is_in_place = match outer {
+            None => here.parent.is_none() && !there.less.parent,
+            Some(outer) => here.parent.is_some() && outer == here.parent,
+        };
+        if !is_in_place {
+            if here.parent.is_none() {
+                say(format_args!(
+                    "is in no other folder here: the one that it is in there \
+                     is not here, or lies in itself"
+                ));
+            } else {
+                say(format_args!("is in another folder here than there"));
+            }
+        }
+        if there.less.order || here.order != u64::from(there.order) {
+            say(format_args!(
+                "has another place in the order here: \
+                 its own was not understood, or it was moved here"
+            ));
+        }
+        if here.subscribed != there.subscribed {
+            say(format_args!("is not subscribed to here as it is there"));
+        }
+        !same
     }
 }
 
 /// Make of `list` folders that can be here, and say in which order each comes
-/// behind the one it lies in. The names are still to be [`named`].
+/// behind the one it lies in.
 fn order(
     budget: &Budget,
     list: &mut [Folder<'_>],
     ids: &There<'_>,
-    odd: &mut Odd,
 ) -> Result<BudgetVec<usize>, Error> {
-    let full = |_| Error::Capacity;
     let mut roles = BudgetMap::new(budget).map_err(full)?;
-    for (at, one) in list.iter_mut().enumerate() {
-        let name = one.name;
-        if let Some(role) = one.less.role {
-            odd.say(
-                at,
-                format_args!(
-                    "the folder {name:?} is here without its role {role:?}, \
-                     which no folder here may have"
-                ),
-            );
-        }
+    for one in list.iter_mut() {
         if let Some(role) = one.role {
             if roles.try_insert(role, ()).map_err(full)?.is_some() {
                 one.role = None;
-                odd.say(
-                    at,
-                    format_args!(
-                        "the folder {name:?} is here without its role {role:?}, \
-                         which another folder there has too"
-                    ),
-                );
             }
         }
-        if one.less.order {
-            odd.say(
-                at,
-                format_args!(
-                    "the folder {name:?} is sorted behind the others here: \
-                     its own place was not understood"
-                ),
-            );
-        }
-        if one.less.parent || one.parent.is_some_and(|parent| !ids.contains_key(parent)) {
-            one.parent = None;
-            odd.say(
-                at,
-                format_args!(
-                    "the folder {name:?} is in no other folder here: \
-                     the one that it is in was not found there"
-                ),
-            );
-        }
+        one.parent = one.parent.filter(|parent| ids.contains_key(parent));
     }
     #[derive(Clone, Copy, Eq, PartialEq)]
     enum Mark {
@@ -197,16 +429,7 @@ fn order(
                 Mark::Around => {
                     // It is in itself, so the last one is taken out of it.
                     let last = chain.last().copied().ok_or(Error::Corrupt)?;
-                    let last_one = list.get_mut(last).ok_or(Error::Corrupt)?;
-                    last_one.parent = None;
-                    let name = last_one.name;
-                    odd.say(
-                        last,
-                        format_args!(
-                            "the folder {name:?} is in no other folder here: \
-                             there it is in one that is in itself"
-                        ),
-                    );
+                    list.get_mut(last).ok_or(Error::Corrupt)?.parent = None;
                     break;
                 }
             }
@@ -217,63 +440,6 @@ fn order(
         }
     }
     Ok(order)
-}
-
-/// The names that the folders in `list` have here, where they are others
-/// than there: one that no folder may have, or that two of them have in one
-/// place. They are the same each time as long as the list is.
-fn named(
-    budget: &Budget,
-    list: &[Folder<'_>],
-    odd: &mut Odd,
-    end: Instant,
-) -> Result<BudgetVec<Option<BudgetString>>, Error> {
-    let full = |_| Error::Capacity;
-    // How many of a name there were.
-    let mut taken: BudgetMap<(Option<&str>, BudgetString), u64> =
-        BudgetMap::new(budget).map_err(full)?;
-    let mut names = BudgetVec::new(budget).map_err(full)?;
-    for (at, one) in list.iter().enumerate() {
-        let name = if allowed(one.name, end)? {
-            BudgetString::copy(budget, one.name).map_err(full)?
-        } else {
-            repaired(budget, one.name, end)?
-        };
-        let mut key = (one.parent, name);
-        if let Some(count) = taken.get(&key).copied() {
-            let (_, name) = &key;
-            let mut count = count;
-            let next = loop {
-                count += 1;
-                let mut next = name.try_clone().map_err(full)?;
-                next.truncate(MAX_MAILBOX_NAME - 24);
-                write(&mut next, format_args!(" ({count})"))?;
-                let next = (one.parent, next);
-                if !taken.contains_key(&next) {
-                    break next;
-                }
-            };
-            taken.try_insert(key, count).map_err(full)?;
-            key = next;
-        }
-        let new = &*key.1;
-        let other = if new == one.name {
-            None
-        } else {
-            let name = one.name;
-            odd.say(
-                at,
-                format_args!(
-                    "the folder {name:?} is called {new:?} here: its own name \
-                     is not allowed, or another folder in the same place has it"
-                ),
-            );
-            Some(key.1.try_clone().map_err(full)?)
-        };
-        names.try_push(other).map_err(full)?;
-        taken.try_insert(key, 1).map_err(full)?;
-    }
-    Ok(names)
 }
 
 /// Whether a folder here may have this name.
@@ -288,7 +454,6 @@ fn allowed(name: &str, end: Instant) -> Result<bool, Error> {
 
 /// What is left of a name that no folder here may have.
 fn repaired(budget: &Budget, name: &str, end: Instant) -> Result<BudgetString, Error> {
-    let full = |_| Error::Capacity;
     let mut plain = BudgetString::new(budget).map_err(full)?;
     for value in name.chars().filter(|value| mailbox_name::plain(*value)) {
         plain.try_push(value).map_err(full)?;
@@ -332,19 +497,47 @@ fn names<V>(
     )
 }
 
-/// What became of a folder.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Step {
+/// How often all folders are gone through until nothing changes any more.
+/// Names that move in a ring take three times. What is left after that, as
+/// somebody else changes folders too, is said, and is for the next run.
+const ROUNDS: usize = 8;
+
+/// The most changes to one folder at a time: another one loses its role, and
+/// it gets that.
+const TURNS: usize = 2;
+
+/// What became of a change.
+enum Made<'t> {
     Done,
-    /// Something else changed first, so look again.
-    Again,
-    /// It stays as it was here, as another folder here has its new name or
-    /// the one that it lies in now is not here.
-    Kept,
-    /// It is not here, as the account may not have more.
-    Full,
-    /// The folder it lies in is not here.
-    Lost,
+    /// It was not made, or nobody knows, and this is what there is now.
+    Not(Tree<'t>),
+}
+
+/// Let `make` change the folders in `tree` until nothing is left to change.
+fn settle<'t>(
+    mut tree: Tree<'t>,
+    order: &[usize],
+    mut make: impl FnMut(&Tree<'t>, &mut Change) -> Result<Made<'t>, Halt>,
+) -> Result<Tree<'t>, Halt> {
+    for _ in 0..ROUNDS {
+        let mut calm = true;
+        for at in order {
+            for _ in 0..TURNS {
+                let Some(mut change) = tree.change(*at)? else {
+                    break;
+                };
+                calm = false;
+                match make(&tree, &mut change)? {
+                    Made::Done => tree.put(change.at, change.is)?,
+                    Made::Not(new) => tree = new,
+                }
+            }
+        }
+        if calm {
+            break;
+        }
+    }
+    Ok(tree)
 }
 
 impl Run<'_> {
@@ -352,7 +545,6 @@ impl Run<'_> {
     /// there since it was copied is left as it is. What of one cannot be here
     /// is left out or changed, and said.
     pub(super) fn folders(&self, source: &mut Source<impl Remote>) -> Result<(), Halt> {
-        let full = |_| Error::Capacity;
         let budget = self.copy.store.budget;
         let mut room = Room::new(budget)?;
         let folders = loop {
@@ -368,208 +560,124 @@ impl Run<'_> {
         }
         // So that two runs do the same whatever order it says them in.
         all.sort_unstable_by_key(|one: &Folder<'_>| (one.id, one.name));
-        let names;
-        let mut list: BudgetVec<Folder<'_>> = BudgetVec::new(budget).map_err(full)?;
-        let mut missing = 0;
+        let mut said: BudgetVec<Folder<'_>> = BudgetVec::new(budget).map_err(full)?;
+        let mut odd = 0;
         for one in &all {
             let (id, name) = (one.id, one.name);
-            if !id.is_empty() && list.last().is_none_or(|last| last.id != id) {
-                list.try_push(*one).map_err(full)?;
+            if !id.is_empty() && said.last().is_none_or(|last| last.id != id) {
+                said.try_push(*one).map_err(full)?;
                 continue;
             }
-            missing += 1;
+            odd += 1;
             report.line(format_args!(
                 "the folder {name:?} is not here: its id {id:?} there is not one of its own"
             ));
         }
-        let mut ids = BudgetVec::new(budget).map_err(full)?;
-        let mut there = There::new(budget).map_err(full)?;
-        for (at, one) in list.iter().enumerate() {
-            ids.try_push(one.id).map_err(full)?;
-            there.try_insert(one.id, at).map_err(full)?;
+        let mut ids = There::new(budget).map_err(full)?;
+        let mut names = BudgetVec::new(budget).map_err(full)?;
+        let end = self.job();
+        for (at, one) in said.iter().enumerate() {
+            ids.try_insert(one.id, at).map_err(full)?;
+            let other = !allowed(one.name, end)?;
+            let name = other.then(|| repaired(budget, one.name, end));
+            names.try_push(name.transpose()?).map_err(full)?;
         }
-        let which = BudgetVec::filled(budget, list.len(), false).map_err(full)?;
-        let mut odd = Odd { report, which };
-        let order = order(budget, &mut list, &there, &mut odd)?;
-        names = named(budget, &list, &mut odd, self.job())?;
-        for (one, name) in list.iter_mut().zip(&names) {
-            one.name = name.as_deref().unwrap_or(one.name);
+        let mut list = BudgetVec::new(budget).map_err(full)?;
+        for (one, name) in said.iter().zip(&names) {
+            let name = name.as_deref().unwrap_or(one.name);
+            list.try_push(Folder { name, ..*one }).map_err(full)?;
         }
-        let mut pause = PAUSE;
-        let steps = loop {
-            if let Some(steps) = self.arrange(&list, &ids, &there, &order)? {
-                break steps;
-            }
-            self.rest(&mut pause)?;
-        };
+        let order = order(budget, &mut list, &ids)?;
+        let tree = self.arrange((&list, &ids), &order)?;
         let mut here = BudgetMap::new(budget).map_err(full)?;
-        let own = |text| BudgetString::copy(budget, text).map_err(full);
-        for (at, (one, step)) in list.iter().zip(&steps).enumerate() {
-            let name = one.name;
-            match step {
-                Step::Kept => odd.say(
-                    at,
-                    format_args!(
-                        "the folder {name:?} is here as it was before: another folder here \
-                         has this name, or the one that it is in there is not here"
-                    ),
-                ),
-                Step::Full => {
-                    odd.say(
-                        at,
-                        format_args!(
-                            "the folder {name:?} is not here: \
-                             the account has as many folders as it may have"
-                        ),
-                    );
-                    continue;
-                }
-                _ => {}
+        for (at, one) in said.iter().enumerate() {
+            odd += u64::from(tree.compare(at, one, &mut report));
+            if let Some(home) = tree.home(at) {
+                here.try_insert(tree.text(one.id)?, tree.text(&home.name)?)
+                    .map_err(full)?;
             }
-            here.try_insert(own(one.id)?, own(name)?).map_err(full)?;
         }
-        self.odd.set(odd.count() + missing);
+        self.odd.set(odd);
         *self.names.try_borrow_mut().map_err(|_| Error::Busy)? = here;
-        *self.folders.try_borrow_mut().map_err(|_| Error::Busy)? = odd.report;
+        *self.folders.try_borrow_mut().map_err(|_| Error::Busy)? = report;
         Ok(())
     }
 
-    /// What became of each folder. None says that one here went away
-    /// meanwhile.
-    fn arrange(
+    /// Change the folders here until nothing is left to change.
+    fn arrange<'t>(
         &self,
-        list: &[Folder<'_>],
-        ids: &[&str],
-        there: &There<'_>,
+        there: (&'t [Folder<'t>], &'t There<'t>),
         order: &[usize],
-    ) -> Result<Option<BudgetVec<Step>>, Halt> {
-        let noted = self.patiently(|| {
-            self.read(|db, _| {
-                let mut noted = self.noted(db, FOLDER, ids)?;
-                let here = self.here(db, there)?;
-                for one in noted.iter_mut() {
-                    // One that was deleted here is made again.
-                    *one = one.filter(|noted| here.iter().any(|one| one.id == noted.object));
-                }
-                Ok(noted)
-            })
-        })?;
-        let budget = self.copy.store.budget;
-        let steps = BudgetVec::filled(budget, list.len(), Step::Done);
-        let mut steps = steps.map_err(|_| Error::Capacity)?;
-        for at in order {
-            let (Some(folder), Some(noted)) = (list.get(*at), noted.get(*at)) else {
-                return Err(Error::Corrupt.into());
-            };
-            let around = folder.parent.and_then(|parent| there.get(parent));
-            let around = around.and_then(|at| steps.get(*at));
-            let state = folder.state()?;
-            if noted.is_some_and(|noted| noted.state == state) {
-                continue;
-            }
-            let step = if around == Some(&Step::Full) {
-                match noted {
-                    Some(_) => Step::Kept,
-                    None => Step::Full,
-                }
-            } else {
-                loop {
-                    match self.patiently(|| self.folder(list, there, folder, &state))? {
-                        Step::Again => {}
-                        Step::Lost => return Ok(None),
-                        step => break step,
-                    }
-                }
-            };
-            if let Some(at) = steps.get_mut(*at) {
-                *at = step;
-            }
+    ) -> Result<Tree<'t>, Halt>
+    where
+        Self: 't,
+    {
+        let read = || self.patiently(|| self.read(|db, last| Ok((self.tree(db, there)?, last))));
+        let (tree, mut last) = read()?;
+        let mut pause = PAUSE;
+        settle(tree, order, |tree, change| {
             self.moving()?;
-        }
-        Ok(Some(steps))
+            match self.make(tree, change, last) {
+                Ok(true) => {
+                    last += 1;
+                    return Ok(Made::Done);
+                }
+                // Something else changed first.
+                Ok(false) => {}
+                // It may have been made.
+                Err(Error::Busy | Error::Deadline) => self.rest(&mut pause)?,
+                Err(error) => return Err(error.into()),
+            }
+            let tree;
+            (tree, last) = read()?;
+            Ok(Made::Not(tree))
+        })
     }
 
-    /// Make or change one folder, behind the one it lies in.
-    fn folder(
-        &self,
-        list: &[Folder<'_>],
-        ids: &There<'_>,
-        folder: &Folder<'_>,
-        state: &[u8; 32],
-    ) -> Result<Step, Error> {
-        let Copy { store, .. } = self.copy;
+    /// Make one change, unless there was another one behind `last`.
+    fn make(&self, tree: &Tree<'_>, change: &mut Change, last: u64) -> Result<bool, Error> {
+        let store = self.copy.store;
         let job = self.job();
         let mut entropy = SystemEntropy::try_new()?;
-        let mut new = [0; 16];
-        entropy.fill(&mut new)?;
-        let mut db = store.connect(Role::Copy, job, &mut entropy)?;
-        let (last, own, parent, here) = self.read_with(&mut db, |db, last| {
-            let own = self.one(db, FOLDER, folder.id)?;
-            let parent = match folder.parent {
-                Some(parent) => self.one(db, FOLDER, parent)?,
-                None => None,
-            };
-            Ok((last, own, parent, self.here(db, ids)?))
-        })?;
-        let object = |noted: Option<Noted>| noted.map(|noted| noted.object);
-        let parent = object(parent);
-        let is = |id: Id| here.iter().any(|one| one.id == id);
-        if folder.parent.is_some() && !parent.is_some_and(is) {
-            return Ok(Step::Lost);
+        let old = change.at.and_then(|at| tree.here.get(at));
+        if old.is_none() {
+            entropy.fill(&mut change.is.id)?;
         }
-        let there = |role: &str| list.iter().any(|one| one.role == Some(role));
-        let what = (folder.name, parent, folder.role);
-        let place = match place(&here, object(own), what, there, store.schema.folders) {
-            Ok(place) => place,
-            Err(step) => return Ok(step),
-        };
+        let new = &change.is;
+        let mut db = store.connect(Role::Copy, job, &mut entropy)?;
         let mut calls = Calls::new(store.budget, None)?;
-        // The two are never one folder's at once, and a Txn takes one folder.
-        let bared = here.iter().find(|one| Some(one.id) == place.bared);
-        let id = place.id.as_ref().unwrap_or(&new);
-        if let Some(bared) = bared {
-            let values = [
-                Value::Bytes(&bared.id),
-                Value::Bool(false),
-                Value::Text(&bared.name),
-                bared
-                    .parent
-                    .as_ref()
-                    .map_or(Value::Null, |id| Value::Bytes(id)),
-                Value::Null,
-                Value::Uint(bared.order),
-                Value::Bool(bared.subscribed),
-            ];
-            calls.add("copy_mailbox", &values)?;
-        } else {
-            let values = [
-                Value::Bytes(id),
-                Value::Bool(place.id.is_none()),
-                Value::Text(folder.name),
-                parent.as_ref().map_or(Value::Null, |id| Value::Bytes(id)),
-                place.role.map_or(Value::Null, Value::Text),
-                Value::Uint(folder.order.into()),
-                Value::Bool(folder.subscribed),
-            ];
-            calls.add("copy_mailbox", &values)?;
+        let parent = new.parent.as_ref();
+        let values = [
+            Value::Bytes(&new.id),
+            Value::Bool(old.is_none()),
+            Value::Text(&new.name),
+            parent.map_or(Value::Null, |id| Value::Bytes(id)),
+            new.role.as_deref().map_or(Value::Null, Value::Text),
+            Value::Uint(new.order),
+            Value::Bool(new.subscribed),
+        ];
+        calls.add("copy_mailbox", &values)?;
+        if let (true, Of::There(at, state)) = (change.notes, &new.of) {
             // It was another one there, whose place this one takes.
-            let gone = here.iter().find(|one| one.id == *id);
-            if let Some(gone) = gone.and_then(|one| one.gone.as_deref()) {
+            if let Some(Of::Gone(gone)) = old.map(|old| &old.of) {
                 calls.item(Value::Text(gone))?;
                 calls.add("copied_drop", &[Value::Uint(FOLDER)])?;
             }
-            note(&mut calls, FOLDER, folder.id, id, state, None)?;
+            let folder = tree.list.get(*at).ok_or(Error::Corrupt)?;
+            note(&mut calls, FOLDER, folder.id, &new.id, state, None)?;
         }
-        let done = self.publish(&mut db, last, &calls, job)? && bared.is_none();
-        Ok(if done { Step::Done } else { Step::Again })
+        self.publish(&mut db, last, &calls, job)
     }
 
     /// The account's folders.
-    fn here(
+    fn tree<'t>(
         &self,
         db: &mut Writer<'_, RoleSocket>,
-        there: &There<'_>,
-    ) -> Result<BudgetVec<Here>, snapshot::Error> {
+        (list, ids): (&'t [Folder<'t>], &'t There<'t>),
+    ) -> Result<Tree<'t>, snapshot::Error>
+    where
+        Self: 't,
+    {
         use snapshot::Error::Integrity;
         let Copy { store, account, .. } = self.copy;
         let budget = store.budget;
@@ -594,11 +702,15 @@ impl Run<'_> {
                 },
                 order: uint(row, 4)?,
                 subscribed,
-                copied: false,
-                gone: None,
+                of: Of::Own,
             };
             all.try_push(one).map_err(|_| CAPACITY)
         })?;
+        let mut sources = BudgetVec::new(budget).map_err(|_| CAPACITY)?;
+        for one in list {
+            sources.try_push(one.id).map_err(|_| CAPACITY)?;
+        }
+        let noted = self.noted(db, FOLDER, &sources)?;
         for some in all.chunks_mut(256) {
             let mut objects = BudgetVec::new(budget).map_err(|_| CAPACITY)?;
             for one in some.iter() {
@@ -622,16 +734,26 @@ impl Run<'_> {
                     return Err(Integrity);
                 };
                 for one in some.iter_mut().filter(|one| one.id == object) {
-                    if there.contains_key(source) {
-                        one.copied = true;
-                    } else {
-                        one.gone = Some(text(source)?);
-                    }
+                    one.of = match ids.get(source) {
+                        Some(at) => {
+                            let noted = noted.get(*at).copied().flatten();
+                            Of::There(*at, noted.ok_or(Integrity)?.state)
+                        }
+                        None => Of::Gone(text(source)?),
+                    };
                 }
                 Ok(())
             })?;
         }
-        Ok(all)
+        let corrupt = |error| match error {
+            Error::Capacity => CAPACITY,
+            _ => Integrity,
+        };
+        let mut tree = Tree::new(budget, (list, ids), store.schema.folders).map_err(corrupt)?;
+        for one in all {
+            tree.put(None, one).map_err(corrupt)?;
+        }
+        Ok(tree)
     }
 }
 

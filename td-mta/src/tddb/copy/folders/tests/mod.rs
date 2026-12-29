@@ -1,177 +1,336 @@
-#![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+#![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 use super::*;
 
-fn budget() -> Budget {
-    Budget::new(1 << 20).unwrap()
+/// A folder there: its id, name, the one it lies in, and its role.
+type There<'a> = (&'a str, &'a str, Option<&'a str>, Option<&'a str>);
+
+/// A folder here between two runs.
+#[derive(Clone, Debug, PartialEq)]
+struct Kept {
+    id: Id,
+    name: String,
+    parent: Option<Id>,
+    role: Option<String>,
+    /// The id there that it is noted with, and the state.
+    of: Option<(String, [u8; 32])>,
 }
 
-fn there<'a>(id: &'a str, parent: Option<&'a str>, role: Option<&'a str>) -> Folder<'a> {
-    Folder {
+fn kept(id: u8, name: &str, role: Option<&str>) -> Kept {
+    Kept {
+        id: [id; 16],
+        name: name.into(),
+        parent: None,
+        role: role.map(str::to_owned),
+        of: None,
+    }
+}
+
+/// What a run did.
+struct Ran {
+    here: Vec<Kept>,
+    /// The folder here that each folder there is, if it is one.
+    homes: Vec<Option<Id>>,
+    /// Which of them are said not to be the same.
+    odd: Vec<bool>,
+    report: String,
+    changes: usize,
+}
+
+/// No two folders may have one role, or one name in one place, and none may
+/// lie in itself.
+fn is_in_order(tree: &Tree<'_>) -> Result<(), String> {
+    for (at, one) in tree.here.iter().enumerate() {
+        for other in tree.here.iter().skip(at + 1) {
+            if one.has_role(other.role.as_deref()) {
+                return Err(format!("two folders are {:?}", other.role));
+            }
+            if (one.parent, &*one.name) == (other.parent, &*other.name) {
+                return Err(format!("two folders are called {:?}", &*one.name));
+            }
+        }
+        if one.parent.is_some_and(|parent| tree.is_in(parent, one.id)) {
+            return Err(format!("{:?} lies in itself", &*one.name));
+        }
+    }
+    Ok(())
+}
+
+/// Do in memory what a run does in the store.
+fn run(there: &[There<'_>], here: &[Kept], most: usize) -> Result<Ran, String> {
+    let budget = Budget::new(16 << 20).unwrap();
+    let end = Instant::now() + std::time::Duration::from_secs(60);
+    let said = there.iter().map(|&(id, name, parent, role)| Folder {
         id,
-        name: id,
+        name,
         parent,
         role,
         order: 0,
         subscribed: true,
         less: Default::default(),
-    }
-}
-
-/// The folders in their order, as they are to be here, and what is said.
-fn arranged(mut list: Vec<Folder<'_>>) -> (Vec<String>, u64, String) {
-    let budget = budget();
-    let end = Instant::now() + std::time::Duration::from_secs(60);
-    let mut ids = There::new(&budget).unwrap();
+    });
+    let said: Vec<_> = said.collect();
+    let names: Vec<_> = said
+        .iter()
+        .map(|one| match allowed(one.name, end).unwrap() {
+            true => one.name.to_owned(),
+            false => repaired(&budget, one.name, end).unwrap().to_string(),
+        })
+        .collect();
+    let mut list: Vec<_> = said
+        .iter()
+        .zip(&names)
+        .map(|(one, name)| Folder { name, ..*one })
+        .collect();
+    let mut ids = super::There::new(&budget).unwrap();
     for (at, one) in list.iter().enumerate() {
         ids.try_insert(one.id, at).unwrap();
     }
-    let mut odd = Odd {
-        report: Report::new(&budget).unwrap(),
-        which: BudgetVec::filled(&budget, list.len(), false).unwrap(),
-    };
-    let order = order(&budget, &mut list, &ids, &mut odd).unwrap();
-    let names = named(&budget, &list, &mut odd, end).unwrap();
-    let all = order.iter().map(|at| {
-        let one = &list[*at];
-        let name = names[*at].as_deref().unwrap_or(one.name);
-        assert!(allowed(name, end).unwrap(), "{name:?}");
-        let role = one.role.unwrap_or("-");
-        format!("{}/{name} {role}", one.parent.unwrap_or(""))
-    });
-    (all.collect(), odd.count(), odd.report.to_string())
-}
-
-fn here(id: u8, name: &str, role: Option<&str>, copied: bool) -> Here {
-    let budget = budget();
-    let text = |text| BudgetString::copy(&budget, text).unwrap();
-    Here {
-        id: [id; 16],
-        name: text(name),
-        parent: None,
-        role: role.map(text),
-        order: 0,
-        subscribed: true,
-        copied,
-        gone: None,
+    let order = order(&budget, &mut list, &ids).unwrap();
+    let mut tree = Tree::new(&budget, (&list, &ids), most).unwrap();
+    let text = |text: &str| BudgetString::copy(&budget, text).unwrap();
+    for one in here {
+        let of = match &one.of {
+            None => Of::Own,
+            Some((id, state)) => match ids.get(&**id) {
+                Some(at) => Of::There(*at, *state),
+                None => Of::Gone(text(id)),
+            },
+        };
+        let one = Here {
+            id: one.id,
+            name: text(&one.name),
+            parent: one.parent,
+            role: one.role.as_deref().map(text),
+            order: 0,
+            subscribed: true,
+            of,
+        };
+        tree.put(None, one).unwrap();
     }
+    let mut changes = 0;
+    let mut wrong = None;
+    let mut next = here.iter().map(|one| one.id[0]).max().unwrap_or(0);
+    let tree = settle(tree, &order, |tree, change| {
+        // The one before this was made by now.
+        wrong = wrong.take().or(is_in_order(tree).err());
+        changes += 1;
+        if change.at.is_none() {
+            next += 1;
+            change.is.id = [next; 16];
+        }
+        Ok(Made::Done)
+    });
+    let tree = tree.map_err(|halt| format!("{halt:?}"))?;
+    if let Some(wrong) = wrong.or(is_in_order(&tree).err()) {
+        return Err(wrong);
+    }
+    for (at, one) in said.iter().enumerate() {
+        if tree.change(at).unwrap().is_some() {
+            return Err(format!("{:?} is still to be changed", one.id));
+        }
+    }
+    let mut report = Report::new(&budget).unwrap();
+    let odd = said.iter().enumerate();
+    let odd = odd.map(|(at, one)| tree.compare(at, one, &mut report));
+    let odd = odd.collect();
+    let here = tree.here.iter().map(|one| Kept {
+        id: one.id,
+        name: one.name.to_string(),
+        parent: one.parent,
+        role: one.role.as_deref().map(str::to_owned),
+        of: match &one.of {
+            Of::Own => None,
+            Of::There(at, state) => Some((said[*at].id.to_owned(), *state)),
+            Of::Gone(id) => Some((id.to_string(), [0; 32])),
+        },
+    });
+    Ok(Ran {
+        here: here.collect(),
+        homes: (0..said.len())
+            .map(|at| tree.home(at).map(|one| one.id))
+            .collect(),
+        odd,
+        report: report.to_string(),
+        changes,
+    })
 }
 
-#[test]
-fn a_folder_comes_behind_the_one_it_lies_in() {
-    let list = vec![
-        there("c", Some("b"), None),
-        there("d", None, None),
-        there("b", Some("a"), None),
-        there("a", None, None),
-    ];
-    let (all, odd, said) = arranged(list);
-    assert_eq!(all, ["/a -", "a/b -", "b/c -", "/d -"]);
-    assert_eq!((odd, &*said), (0, ""));
+/// The folders here as `outer/name role`, in the order of those there.
+fn shown(ran: &Ran) -> Vec<String> {
+    let find = |id: Id| ran.here.iter().find(|one| one.id == id).unwrap();
+    let show = |home: &Option<Id>| {
+        let Some(id) = home else {
+            return "none".into();
+        };
+        let one = find(*id);
+        let outer = one.parent.map_or("", |id| &find(id).name);
+        format!(
+            "{outer}/{} {}",
+            one.name,
+            one.role.as_deref().unwrap_or("-")
+        )
+    };
+    ran.homes.iter().map(show).collect()
 }
 
 #[test]
 fn folders_that_cannot_be_are_changed_until_they_can() {
-    let named = |id, name| Folder {
-        name,
-        ..there(id, None, None)
-    };
     let long = "x".repeat(1025);
     let cut = format!("/{} -", "x".repeat(1024));
     let end = format!("/{} (2) -", "x".repeat(1000));
-    for (list, expected) in [
-        (vec![there("a", Some("a"), None)], vec!["/a -"]),
+    let cases: Vec<(Vec<There<'_>>, Vec<&str>, usize)> = vec![
+        (vec![("a", "A", Some("a"), None)], vec!["/A -"], 1),
         (
-            vec![there("a", Some("b"), None), there("b", Some("a"), None)],
-            vec!["/b -", "b/a -"],
+            vec![("a", "A", Some("b"), None), ("b", "B", Some("a"), None)],
+            vec!["B/A -", "/B -"],
+            1,
         ),
         (
             vec![
-                there("a", Some("b"), None),
-                there("b", Some("c"), None),
-                there("c", Some("b"), None),
+                ("a", "A", Some("b"), None),
+                ("b", "B", Some("c"), None),
+                ("c", "C", Some("b"), None),
             ],
-            vec!["/c -", "c/b -", "b/a -"],
+            vec!["B/A -", "C/B -", "/C -"],
+            1,
         ),
-        (vec![there("a", Some("gone"), None)], vec!["/a -"]),
+        (vec![("a", "A", Some("gone"), None)], vec!["/A -"], 1),
         (
             vec![
-                there("a", None, Some("sent")),
-                there("b", None, Some("sent")),
+                ("a", "A", None, Some("sent")),
+                ("b", "B", None, Some("sent")),
             ],
-            vec!["/a sent", "/b -"],
+            vec!["/A sent", "/B -"],
+            1,
         ),
         (
-            vec![named("a", "X"), named("b", "X"), named("c", "X (2)")],
-            vec!["/X -", "/X (2) -", "/X (2) (2) -"],
+            vec![
+                ("a", "X", None, None),
+                ("b", "X", None, None),
+                ("c", "X (2)", None, None),
+            ],
+            vec!["/X -", "/X (3) -", "/X (2) -"],
+            1,
         ),
         (
-            vec![named("a", "X (2)"), named("b", "X"), named("c", "X")],
-            vec!["/X (2) -", "/X -", "/X (3) -"],
-        ),
-        (
-            vec![named("a", ""), named("b", "\n"), named("c", "a\0b")],
+            vec![
+                ("a", "", None, None),
+                ("b", "\n", None, None),
+                ("c", "a\0b", None, None),
+            ],
             vec!["/Folder -", "/Folder (2) -", "/ab -"],
+            3,
         ),
-        (vec![named("a", "Cafe\u{301}")], vec!["/Caf\u{e9} -"]),
-        (vec![named("a", "\u{ffff}\u{301}")], vec!["/\u{301} -"]),
-        (vec![named("a", "a/b")], vec!["/a/b -"]),
         (
-            vec![named("a", &long), named("b", &long)],
-            vec![&*cut, &*end],
+            vec![("a", "Cafe\u{301}", None, None)],
+            vec!["/Caf\u{e9} -"],
+            1,
         ),
-    ] {
-        let ids: Vec<_> = list.iter().map(|one| one.id).collect();
-        let what = format!("{ids:?} {expected:?}");
-        let (all, odd, said) = arranged(list);
-        assert_eq!(all, expected);
-        assert_eq!(said.lines().count() as u64, odd, "{what}: {said}");
-        assert_eq!(odd == 0, all == ["/a/b -"], "{what}");
+        (
+            vec![("a", "\u{ffff}\u{301}", None, None)],
+            vec!["/\u{301} -"],
+            1,
+        ),
+        (vec![("a", "a/b", None, None)], vec!["/a/b -"], 0),
+        (
+            vec![("a", &long, None, None), ("b", &long, None, None)],
+            vec![&*cut, &*end],
+            2,
+        ),
+    ];
+    for (there, expected, odd) in cases {
+        let ran = run(&there, &[], 9).unwrap();
+        assert_eq!(shown(&ran), expected);
+        assert_eq!(
+            ran.odd.iter().filter(|odd| **odd).count(),
+            odd,
+            "{expected:?}"
+        );
+        assert_eq!(ran.report.lines().count(), odd, "{}", ran.report);
+        // Another run finds nothing to do.
+        assert_eq!(
+            run(&there, &ran.here, 9).unwrap().changes,
+            0,
+            "{expected:?}"
+        );
     }
 }
 
 #[test]
-fn a_folder_goes_where_it_was_then_by_role_then_by_name() {
-    let all = [
-        here(1, "Inbox", Some("inbox"), false),
-        here(2, "Junk", Some("junk"), false),
-        here(3, "Work", None, false),
-        here(4, "Old", Some("archive"), true),
+fn a_folder_goes_to_that_with_its_role_and_else_gets_a_name_of_its_own() {
+    let here = [
+        kept(1, "Inbox", Some("inbox")),
+        kept(2, "Sent", Some("sent")),
+        kept(3, "Work", None),
     ];
-    let junk = |role: &str| role == "junk" || role == "inbox";
-    let put = |noted: Option<u8>, name, role| {
-        place(&all, noted.map(|id| [id; 16]), (name, None, role), junk, 5)
-    };
-    let at = |id: Option<u8>, role, bared: Option<u8>| {
-        Ok(Place {
-            id: id.map(|id| [id; 16]),
-            role,
-            bared: bared.map(|id| [id; 16]),
-        })
-    };
+    let there = [
+        ("a", "Eingang", None, Some("inbox")),
+        // Its name is taken, and another folder lies in it.
+        ("b", "Work", None, Some("sent")),
+        ("c", "In it", Some("b"), None),
+        ("d", "New", None, None),
+        ("e", "Work", None, None),
+    ];
+    let ran = run(&there, &here, 9).unwrap();
+    let expected = [
+        "/Eingang inbox",
+        "/Sent sent",
+        "Sent/In it -",
+        "/New -",
+        "/Work (2) -",
+    ];
+    assert_eq!(shown(&ran), expected);
+    assert_eq!(ran.odd, [false, true, false, false, true]);
     assert_eq!(
-        put(None, "Eingang", Some("inbox")),
-        at(Some(1), Some("inbox"), None)
-    );
-    assert_eq!(put(None, "Work", None), at(Some(3), None, None));
-    assert_eq!(put(None, "New", None), at(None, None, None));
-    // It takes the role from the folder that has it, and keeps its own only
-    // if no folder there has it.
-    assert_eq!(
-        put(Some(4), "Old", Some("junk")),
-        at(Some(4), Some("junk"), Some(2))
+        ran.here[..3]
+            .iter()
+            .map(|one| one.id[0])
+            .collect::<Vec<_>>(),
+        [1, 2, 3]
     );
     assert_eq!(
-        put(Some(4), "Old", None),
-        at(Some(4), Some("archive"), None)
+        (&ran.here[2].name, &ran.here[2].of),
+        (&"Work".to_owned(), &None)
     );
-    assert_eq!(put(Some(2), "Junk", None), at(Some(2), None, None));
-    // The folder of the role is not that of the name, which waits for it.
-    assert_eq!(put(None, "Junk", None), at(None, None, None));
-    // A name that is taken is not given twice, and there is an end.
-    assert_eq!(put(Some(4), "Work", None), Err(Step::Kept));
-    assert_eq!(put(None, "Old", None), at(None, None, None));
-    let full = place(&all, None, ("New", None, None), junk, 4);
-    assert_eq!(full, Err(Step::Full));
+    // It gets the name as soon as that is free.
+    let mut here = ran.here;
+    here.remove(2);
+    let ran = run(&there[..4], &here, 9).unwrap();
+    assert_eq!(shown(&ran)[1..3], ["/Work sent", "Work/In it -"]);
+    assert_eq!(ran.odd, [false; 4]);
+    // No more than an account may have, and what lies in one that is not
+    // here goes to the top.
+    let there = [("a", "A", None, None), ("b", "B", Some("a"), None)];
+    let ran = run(&there, &[kept(1, "Inbox", Some("inbox"))], 1).unwrap();
+    assert_eq!(shown(&ran), ["none", "none"]);
+    assert_eq!(ran.odd, [true, true]);
+}
+
+/// Two folders change places there, while a folder made here has the name
+/// that one of them gets.
+#[test]
+fn folders_that_change_places_never_lie_in_themselves() {
+    let before = [("a", "A", None, None), ("b", "B2", Some("a"), None)];
+    let mut here = run(&before, &[], 9).unwrap().here;
+    here.push(kept(9, "B", None));
+    let after = [("a", "A", Some("b"), None), ("b", "B", None, None)];
+    let ran = run(&after, &here, 9).unwrap();
+    assert_eq!(shown(&ran), ["B2/A -", "/B2 -"]);
+    // Names in a ring.
+    let before = [
+        ("a", "A", None, None),
+        ("b", "B", None, None),
+        ("c", "C", None, None),
+    ];
+    let here = run(&before, &[], 9).unwrap().here;
+    let after = [
+        ("a", "B", None, None),
+        ("b", "C", None, None),
+        ("c", "A", None, None),
+    ];
+    let ran = run(&after, &here, 9).unwrap();
+    assert_eq!(shown(&ran), ["/B -", "/C -", "/A -"]);
+    assert_eq!(ran.odd, [false; 3]);
 }
 
 #[test]
@@ -190,3 +349,287 @@ fn a_name_is_one_that_a_folder_here_may_have() {
         assert_eq!(allowed(name, end), Ok(good), "{name:?}");
     }
 }
+
+/// What happens to the folders of one account, there and here. Each number
+/// is taken as far as there is something for it, so that a case without some
+/// of its steps is a case too.
+#[derive(Clone, Copy, Debug)]
+enum Do {
+    Make(usize, usize, usize),
+    Rename(usize, usize),
+    Move(usize, usize),
+    Role(usize, usize),
+    Delete(usize),
+    /// Under another id, and what lies in it with it.
+    MakeAnew(usize),
+    MakeHere(usize, usize),
+    RenameHere(usize, usize),
+    MoveHere(usize, usize),
+    DeleteHere(usize),
+    Run,
+}
+
+const NAMES: [&str; 5] = ["A", "B", "Sent", "A (2)", "a\n"];
+const ROLES: [Option<&str>; 5] = [None, None, Some("inbox"), Some("sent"), Some("junk")];
+/// The most folders on each side that a case makes.
+const FEW: usize = 5;
+
+#[derive(Clone)]
+struct ThereOwn {
+    id: String,
+    name: &'static str,
+    parent: Option<String>,
+    role: Option<&'static str>,
+}
+
+struct Account {
+    there: Vec<ThereOwn>,
+    here: Vec<Kept>,
+    next: u32,
+    /// Those that somebody changed here after they were copied.
+    edited: Vec<Id>,
+}
+
+impl Account {
+    fn is_free(&self, id: Option<Id>, name: &str, parent: Option<Id>) -> bool {
+        let is = |one: &Kept| Some(one.id) != id && one.name == name && one.parent == parent;
+        !self.here.iter().any(is)
+    }
+
+    fn step(&mut self, step: Do) -> Result<(), String> {
+        let (ours, theirs) = (self.here.len(), self.there.len());
+        let there = |at: usize| (theirs > 0).then(|| at % theirs);
+        // One more than there are is none.
+        let outer = |at: usize| self.there.get(at % (theirs + 1)).map(|one| one.id.clone());
+        let outer_here = |at: usize| self.here.get(at % (ours + 1)).map(|one| one.id);
+        match step {
+            Do::Make(at, name, role) if theirs < FEW => {
+                self.next += 1;
+                let new = ThereOwn {
+                    id: format!("f{}", self.next),
+                    name: NAMES[name % NAMES.len()],
+                    parent: outer(at),
+                    role: ROLES[role % ROLES.len()],
+                };
+                self.there.push(new);
+            }
+            Do::Rename(at, name) => {
+                if let Some(at) = there(at) {
+                    self.there[at].name = NAMES[name % NAMES.len()];
+                }
+            }
+            Do::Move(at, to) => {
+                if let Some(at) = there(at) {
+                    let to = outer(to);
+                    self.there[at].parent = to;
+                }
+            }
+            Do::Role(at, role) => {
+                if let Some(at) = there(at) {
+                    self.there[at].role = ROLES[role % ROLES.len()];
+                }
+            }
+            Do::Delete(at) => {
+                if let Some(at) = there(at) {
+                    self.there.remove(at);
+                }
+            }
+            Do::MakeAnew(at) => {
+                if let Some(at) = there(at) {
+                    self.next += 1;
+                    let new = format!("f{}", self.next);
+                    let old = std::mem::replace(&mut self.there[at].id, new.clone());
+                    for one in &mut self.there {
+                        if one.parent.as_ref() == Some(&old) {
+                            one.parent = Some(new.clone());
+                        }
+                    }
+                }
+            }
+            Do::MakeHere(at, name) if ours < FEW => {
+                let (parent, name) = (outer_here(at), NAMES[name % 4]);
+                if self.is_free(None, name, parent) {
+                    let id = self.here.iter().map(|one| one.id[0]).max().unwrap_or(0) + 1;
+                    let mut new = kept(id, name, None);
+                    new.parent = parent;
+                    self.here.push(new);
+                }
+            }
+            Do::RenameHere(at, name) => {
+                let (id, parent) = (self.here[at % ours].id, self.here[at % ours].parent);
+                let name = NAMES[name % 4];
+                if self.is_free(Some(id), name, parent) {
+                    self.here[at % ours].name = name.into();
+                    self.edited.push(id);
+                }
+            }
+            Do::MoveHere(at, to) => {
+                let (id, to) = (self.here[at % ours].id, outer_here(to));
+                let mut next = to;
+                while let Some(one) = next.filter(|one| *one != id) {
+                    let one = self.here.iter().find(|here| here.id == one).unwrap();
+                    next = one.parent;
+                }
+                let name = self.here[at % ours].name.clone();
+                if next.is_none() && self.is_free(Some(id), &name, to) {
+                    self.here[at % ours].parent = to;
+                    self.edited.push(id);
+                }
+            }
+            Do::DeleteHere(at) => {
+                let one = &self.here[at % ours];
+                let is_empty = self.here.iter().all(|other| other.parent != Some(one.id));
+                if is_empty && one.role.is_none() {
+                    self.here.remove(at % ours);
+                }
+            }
+            Do::Run => return self.run(),
+            Do::Make(..) | Do::MakeHere(..) => {}
+        }
+        Ok(())
+    }
+
+    fn run(&mut self) -> Result<(), String> {
+        self.there.sort_by(|a, b| a.id.cmp(&b.id));
+        let there: Vec<There<'_>> = self
+            .there
+            .iter()
+            .map(|one| (&*one.id, one.name, one.parent.as_deref(), one.role))
+            .collect();
+        let ran = run(&there, &self.here, 99)?;
+        let find = |id: Id| ran.here.iter().find(|one| one.id == id);
+        let mut homes = ran.homes.clone();
+        homes.sort();
+        homes.dedup();
+        if homes.len() != there.len() || homes.contains(&None) {
+            return Err(format!("not one folder each: {:?}", ran.homes));
+        }
+        for old in &self.here {
+            let new = find(old.id).ok_or(format!("{old:?} is gone"))?;
+            let stays = (&new.name, new.parent) == (&old.name, old.parent);
+            if old.of.is_none() && new.of.is_none() && !stays {
+                return Err(format!("{old:?} became {new:?}"));
+            }
+            // Only a role makes a folder of this side one of the other.
+            if old.of.is_none() && new.of.is_some() && old.role.is_none() {
+                return Err(format!("{old:?} was taken for {new:?}"));
+            }
+        }
+        let inbox = |one: &&Kept| one.role.as_deref() == Some("inbox");
+        if ran.here.iter().filter(inbox).count() != 1 {
+            return Err("there is no inbox".into());
+        }
+        for (at, one) in there.iter().enumerate() {
+            let (id, name, parent, role) = *one;
+            let home = find(ran.homes[at].unwrap()).unwrap();
+            let outer = parent.map(|id| there.iter().position(|one| one.0 == id));
+            let outer = outer.map(|at| at.and_then(|at| ran.homes[at]));
+            let placed = match outer {
+                None => home.parent.is_none(),
+                Some(outer) => outer.is_some() && home.parent == outer,
+            };
+            let same = placed && home.name == name && home.role.as_deref() == role;
+            if ran.odd[at] == same {
+                return Err(format!("{id} is {home:?}, and said is {:?}", ran.report));
+            }
+            if self.edited.contains(&home.id) {
+                continue;
+            }
+            // What is another way here has a reason.
+            let other = |is: &dyn Fn(&Kept) -> bool| {
+                ran.here.iter().any(|one| one.id != home.id && is(one))
+            };
+            let wished = if name == "a\n" { "a" } else { name };
+            if home.name != wished && !other(&|o| o.parent == home.parent && o.name == wished) {
+                return Err(format!("{id} is called {:?} for nothing", home.name));
+            }
+            let is_inbox = home.role.as_deref() == Some("inbox");
+            let has_role = role.is_none() || is_inbox || home.role.as_deref() == role;
+            // Of two with one role there, the first one has it.
+            let is_first = there[..at].iter().all(|one| one.3 != role);
+            if !has_role && is_first && !other(&|one| one.role.as_deref() == role) {
+                return Err(format!("{id} has no role for nothing"));
+            }
+            let mut around = parent;
+            for _ in 0..there.len() {
+                let next = there.iter().find(|one| Some(one.0) == around);
+                around = next.and_then(|one| one.2);
+            }
+            // Somebody may have put the other into this one here.
+            if !placed && around.is_none() && outer != Some(None) && self.edited.is_empty() {
+                return Err(format!("{id} is at the top for nothing"));
+            }
+        }
+        // Nothing changed since, so nothing is to be done.
+        let again = run(&there, &ran.here, 99)?;
+        if (again.changes, &again.report) != (0, &ran.report) {
+            return Err(format!("another run changed something: {:?}", again.report));
+        }
+        self.here = ran.here;
+        Ok(())
+    }
+}
+
+fn play(steps: &[Do]) -> Result<(), String> {
+    let mut account = Account {
+        there: Vec::new(),
+        here: vec![
+            kept(1, "Inbox", Some("inbox")),
+            kept(2, "Sent", Some("sent")),
+        ],
+        next: 0,
+        edited: Vec::new(),
+    };
+    for step in steps.iter().copied().chain([Do::Run]) {
+        account.step(step)?;
+    }
+    Ok(())
+}
+
+/// Every way in which folders are made, renamed, moved and deleted on both
+/// sides between one to three runs, a few steps at a time.
+#[test]
+fn whatever_happens_to_folders_each_there_is_one_here() {
+    let mut seed = 0x7464_6d61_696c_u64;
+    let mut draw = |most: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        usize::try_from(seed % most as u64).unwrap()
+    };
+    for case in 0..CASES {
+        let steps: Vec<_> = (0..2 + case * 18 / CASES)
+            .map(|_| {
+                let (a, b, c) = (draw(60), draw(60), draw(60));
+                match draw(16) {
+                    0..4 => Do::Make(a, b, c),
+                    4 => Do::Rename(a, b),
+                    5 | 6 => Do::Move(a, b),
+                    7 => Do::Role(a, b),
+                    8 => Do::Delete(a),
+                    9 => Do::MakeAnew(a),
+                    10 => Do::MakeHere(a, b),
+                    11 => Do::RenameHere(a, b),
+                    12 => Do::MoveHere(a, b),
+                    13 => Do::DeleteHere(a),
+                    _ => Do::Run,
+                }
+            })
+            .collect();
+        if let Err(first) = play(&steps) {
+            // Leave out every step without which it still goes wrong.
+            let (mut steps, mut why, mut at) = (steps, first, 0);
+            while at < steps.len() {
+                let mut less = steps.clone();
+                less.remove(at);
+                match play(&less) {
+                    Err(still) => (steps, why, at) = (less, still, 0),
+                    Ok(()) => at += 1,
+                }
+            }
+            panic!("case {case}: {why}\n{steps:?}");
+        }
+    }
+}
+
+const CASES: usize = 2000;
