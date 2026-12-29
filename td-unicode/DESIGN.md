@@ -15,6 +15,11 @@ Simple lowercase maps one scalar to one scalar. A compiled mapping
 outside the generated bounds returns `InvalidTable`. Noncharacter
 classification uses the scalar value directly.
 
+For line layout, `line_break` returns the Unicode 17 Line_Break
+property before any resolution by Unicode Standard Annex #14.
+The table keeps one entry per change of value in scalar order,
+with XX in gaps. The caller applies the rules and CSS tailoring.
+
 For assigned scalars `bidi_class` returns UnicodeData's Bidi_Class.
 Other scalars default to L. The table omits L and merges contiguous
 ranges of the same class. `arabic_forms` inverts the single-scalar

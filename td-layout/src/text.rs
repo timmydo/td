@@ -18,11 +18,8 @@ const CHUNK: usize = 16 * 1024;
 pub struct Fit {
     /// Lines `block::layout` lays the kept text in at this width.
     pub laid: usize,
-    /// `laid` and each indent dropped before a word that moved: no wider
-    /// viewport lays the kept text in more (DESIGN.md §6). A cut within
-    /// a line where a word split after its dropped indent counts that
-    /// indent though the kept text keeps it: one more than the kept
-    /// text's own count, never fewer.
+    /// An upper bound on the lines the kept text lays at this width or
+    /// any wider one (DESIGN.md §6).
     pub lines: usize,
     /// Where the text is cut, a byte offset in its text node, or None
     /// when it fits whole. Within the source line that passes the cap,
@@ -202,17 +199,15 @@ fn count<M: FontMetrics>(
     let mut before = 0;
     let mut at = 0;
     while at < text.len() {
-        let rest = bytes.get(at..).ok_or(Error::Invalid)?;
-        let (content, terminated) = match rest.iter().position(|b| matches!(b, b'\n' | b'\r')) {
-            Some(n) => (at + n, true),
-            None => (text.len(), false),
-        };
-        let mut next = content;
-        if terminated {
+        let rest = text.get(at..).ok_or(Error::Invalid)?;
+        let (content, separator) = rest
+            .char_indices()
+            .find(|(_, c)| matches!(c, '\n' | '\r') || crate::breaks::mandatory(*c))
+            .map_or((text.len(), 0), |(n, c)| (at + n, c.len_utf8()));
+        let terminated = separator != 0;
+        let mut next = content + separator;
+        if bytes.get(content) == Some(&b'\r') && bytes.get(next) == Some(&b'\n') {
             next += 1;
-            if bytes.get(content) == Some(&b'\r') && bytes.get(next) == Some(&b'\n') {
-                next += 1;
-            }
         }
         let mut from = at;
         while from < next && sink.passed.is_none() {
@@ -220,12 +215,14 @@ fn count<M: FontMetrics>(
             while !text.is_char_boundary(to) {
                 to += 1;
             }
-            flow.text(
+            flow.scalars(
+                text.get(from..).ok_or(Error::Invalid)?,
                 &TextRun {
                     node: run.node,
                     range: from..to,
                     style: run.style,
                 },
+                false,
                 counters,
                 &mut sink,
             )?;
@@ -259,12 +256,9 @@ fn count<M: FontMetrics>(
         ),
     })
 }
-/// Within the passing source line, `before` lines laid ahead of it, when
-/// that keeps one of its lines: text cut where a soft break starts a
-/// line lays at most the lines before it, its indent dropped as it was,
-/// and one fewer with that indent counted where the break split a word
-/// that moved past it, which then keeps it. Else at the last line kept
-/// whole.
+/// Cut within the source line if at least one of its laid lines
+/// fits after the `before` earlier lines. Otherwise keep only whole
+/// source lines.
 fn cut(
     passed: Passed,
     before: usize,

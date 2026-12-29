@@ -1,7 +1,7 @@
 //! Normal-flow geometry and windowed line retention.
 use crate::inline::{
-    coordinate, white_space, Counters, Cuts, Flow, FontMetrics, ImageRun, Line, LineBounds,
-    LineEnd, LineSink, Marker, Pending, TextRun,
+    coordinate, Counters, Cuts, Flow, FontMetrics, ImageRun, Line, LineBounds, LineEnd, LineSink,
+    Marker, Pending, TextRun,
 };
 use crate::list::{MarkerFragment, MarkerKind};
 use crate::{
@@ -907,7 +907,7 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
                     flow.inline_block(
                         next_item,
                         (b.node, b.style),
-                        white_space(style).2,
+                        style,
                         &mut self.counters,
                         &mut sink,
                     )?;
@@ -947,6 +947,7 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
                         &mut sink,
                     )?;
                 }
+                BoxKind::Opportunity => flow.wbr(b.style, &mut self.counters)?,
                 BoxKind::Break => {
                     flow.hard_break(b.style, LineEnd::Break, &mut self.counters, &mut sink)?
                 }
@@ -2604,7 +2605,7 @@ mod tests {
         for (html, css, xs) in [
             (
                 "<p>abcde<br>f",
-                "p{width:40px;text-indent:20%}",
+                "p{width:40px;text-indent:20%;overflow-wrap:break-word}",
                 vec![8., 0., 0.],
             ),
             (

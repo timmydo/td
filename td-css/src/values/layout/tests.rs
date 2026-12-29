@@ -339,10 +339,12 @@ fn each_added_longhand_has_a_typed_value() {
         ),
         (AspectRatio, "auto", ComputedValue::Keyword("auto")),
         (ObjectFit, "contain", ComputedValue::Keyword("contain")),
+        (OverflowWrap, "anywhere", ComputedValue::Keyword("anywhere")),
+        (WordBreak, "keep-all", ComputedValue::Keyword("keep-all")),
         (TextOverflow, "ellipsis", ComputedValue::Keyword("ellipsis")),
     ];
     assert_eq!(cases.len() + 25, Property::ALL.len());
-    assert_eq!(Property::ALL.len(), 105);
+    assert_eq!(Property::ALL.len(), 107);
     assert_eq!(
         child("color-scheme:only light;color-scheme:only normal").get(ColorScheme),
         Some(&ComputedValue::Keyword("light"))

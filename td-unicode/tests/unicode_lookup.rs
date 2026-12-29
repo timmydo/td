@@ -6,6 +6,39 @@ mod inputs;
 use td_unicode as unicode;
 
 #[test]
+fn line_breaks_match_the_approved_17_corpus() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("unicode/17.0.0");
+    let data = inputs::load(&root).unwrap();
+    let text = &data
+        .iter()
+        .find(|x| x.pin.name == "LineBreak.txt")
+        .unwrap()
+        .text;
+    let mut next = 0;
+    for raw in text.lines() {
+        let Some((range, value)) = raw.split('#').next().unwrap().split_once(';') else {
+            continue;
+        };
+        let mut ends = range.trim().split("..");
+        let start = u32::from_str_radix(ends.next().unwrap(), 16).unwrap();
+        let end = ends
+            .next()
+            .map_or(start, |s| u32::from_str_radix(s, 16).unwrap());
+        for c in (next..start).filter_map(char::from_u32) {
+            assert_eq!(unicode::line_break(c), unicode::LineBreak::Xx);
+        }
+        for c in (start..=end).filter_map(char::from_u32) {
+            assert!(
+                format!("{:?}", unicode::line_break(c)).eq_ignore_ascii_case(value.trim()),
+                "{c:?}"
+            );
+        }
+        next = end + 1;
+    }
+    assert_eq!(unicode::line_break(char::MAX), unicode::LineBreak::Xx);
+}
+
+#[test]
 fn assigned_bidi_classes_and_single_letter_forms_match_the_corpus() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("unicode/17.0.0");
     let corpus = inputs::load(&root).unwrap();

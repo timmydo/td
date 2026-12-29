@@ -485,6 +485,26 @@ fn root_rem_uses_initial_size_only_for_its_font_size() {
 }
 
 #[test]
+fn line_breaks_compute_and_inherit_wrap_keywords() {
+    for (p, css, keyword) in [
+        (Property::WordBreak, "word-break:break-all", "break-all"),
+        (Property::WordBreak, "word-break:keep-all", "keep-all"),
+        (Property::WordBreak, "word-break:break-word", "break-word"),
+        (Property::WordBreak, "word-break:bad", "normal"),
+        (Property::OverflowWrap, "overflow-wrap:anywhere", "anywhere"),
+        (
+            Property::OverflowWrap,
+            "overflow-wrap:break-word",
+            "break-word",
+        ),
+        (Property::OverflowWrap, "overflow-wrap:bad", "normal"),
+        (Property::OverflowWrap, "word-wrap:break-word", "break-word"),
+    ] {
+        assert!(p.inherited());
+        assert_eq!(compute("", css).get(p), Some(&V::Keyword(keyword)));
+    }
+}
+#[test]
 fn every_property_has_initial_inherit_and_unset() {
     let nodes = tree();
     let set = StyleSet::new(&[]).unwrap();

@@ -3508,6 +3508,14 @@ mod tests {
         assert_eq!(line_of(&laid, place), 0);
     }
 
+    #[test]
+    fn line_breaks_preserve_source_without_adding_spaces() {
+        let page =
+            laid("<body style='width:32px;margin:0'>ab<wbr>cde<br>ab\u{ad}cde<br>ab\u{200b}cde");
+        assert_eq!(all(&page), "abcde\nab\u{ad}cde\nab\u{200b}cde");
+        assert_eq!(page.lines()[0].width, 16.);
+    }
+
     /// A selection ending at the start of a paragraph's last line, wrapped
     /// or split, copies no newline after it.
     #[test]

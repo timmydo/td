@@ -1765,7 +1765,7 @@ fn paint_text(
                 run = Some((x, end, mark));
             }
         }
-        if !invisible(e.shown) && stack.admits(x) {
+        if !td_layout::inline::format_control(e.shown) && !invisible(e.shown) && stack.admits(x) {
             if let Some(slot) = glyphs.get_mut(pending) {
                 if reading.report.is_some()
                     && !f.generated
@@ -3084,6 +3084,25 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn line_breaks_paint_only_a_used_soft_hyphen() {
+        let text = |width| {
+            glyphs(
+                &draws(
+                    &format!("<div style='width:{width}px'>ab\u{ad}cde</div>"),
+                    Marks::default(),
+                )
+                .0,
+            )
+        };
+        assert_eq!(text(32), "ab-cde");
+        assert_eq!(text(100), "abcde");
+        assert_eq!(
+            glyphs(&draws("ab\u{200b}c\u{2060}d", Marks::default()).0),
+            "abcd"
+        );
     }
 
     #[test]

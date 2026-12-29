@@ -427,7 +427,10 @@ in ordinary text boxes with `text-transform: none` can also keep the
 geometry, stacking and line indexes. At most 4096 differing bytes are
 measured across those nodes.
 Each differing byte must replace one ASCII letter or digit
-with another of equal scalar advance in that style. Thus byte offsets,
+with another of the same class (letter for letter, digit for digit)
+and equal scalar advance in that style. A digit and a letter can have
+different Unicode line break rules around punctuation, even at the
+same width. Thus byte offsets,
 line breaking, space folding and measurement are unchanged. Vertical
 ink bounds are per style. The document charge must match, to keep
 the layout's page charge accurate. Other text changes rebuild layout

@@ -35,8 +35,13 @@ mod tests {
             html.push_str(&"x".repeat(MAX_PAGE_INPUT - html.len()));
             assert_eq!(html.len(), MAX_PAGE_INPUT);
             let doc = td_html::document::parse(&html).unwrap();
-            let styled =
-                StyledDocument::new(&doc, &sheets(""), html.len(), Limits::default()).unwrap();
+            let styled = StyledDocument::new(
+                &doc,
+                &sheets("p{overflow-wrap:break-word}"),
+                html.len(),
+                Limits::default(),
+            )
+            .unwrap();
             assert!(styled.style_count() <= 4);
             for width in [1280.0, 832.0] {
                 let mut request = Request::new(width, 720.0);
@@ -121,7 +126,7 @@ mod tests {
         html.push_str(&"x".repeat(MAX_INPUT - html.len()));
         assert_eq!(html.len(), MAX_INPUT);
         let doc = td_html::document::parse(&html).unwrap();
-        let css = sheets("plaintext{display:block;white-space:pre-wrap;font-family:monospace}");
+        let css = sheets("plaintext{display:block;white-space:pre-wrap;overflow-wrap:break-word;font-family:monospace}");
         assert!(matches!(
             StyledDocument::new(&doc, &css, html.len(), Limits::default()),
             Err(Error::Limit("MAX_PAGE_INPUT"))
@@ -159,7 +164,7 @@ mod tests {
         }
         html
     }
-    const TEXT_CSS: &str = "plaintext{display:block;white-space:pre-wrap;font-family:monospace}";
+    const TEXT_CSS: &str = "plaintext{display:block;white-space:pre-wrap;overflow-wrap:break-word;font-family:monospace}";
 
     #[test]
     fn four_mib_of_tab_separated_lines_lays_out_a_fragment_a_line() {

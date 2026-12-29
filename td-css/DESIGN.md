@@ -604,6 +604,8 @@ property range.
 | font-weight | normal, bold, bolder, lighter, numbers 1 through 1000 rounded to the nearest integer as for font faces | 400; yes |
 | font-style | normal, italic, oblique | normal; yes |
 | text-decoration | none or a nonrepeating combination of underline, overline, line-through | none; no |
+| overflow-wrap (word-wrap alias) | normal, anywhere, break-word | normal; yes |
+| word-break | normal, break-all, keep-all, break-word | normal; yes |
 | white-space | normal, pre, nowrap, pre-wrap, pre-line, break-spaces | normal; yes |
 | margin-{top,right,bottom,left} | lengths, percentages, auto | 0; no |
 | padding-{top,right,bottom,left} | lengths, percentages | 0; no |
@@ -1529,7 +1531,7 @@ its sources against.
 `ComputeStats` and `HTML_UA_CSS`; these and
 `values::{ComputedStyle, ComputedValue, Property}` are re-exported at the
 crate root. `Property::ALL`, `name`, `inherited` and `initial` describe
-the fixed 105-longhand roster, in declaration order: the 56 a style holds
+the fixed 107-longhand roster, in declaration order: the 58 a style holds
 itself, then the 49 of its shared rare group ("Computed-style
 sharing"), which no caller sees but in that order. `initial` supplies context-free seeds; border
 colors, border widths, overflow and display also undergo the contextual
@@ -1827,7 +1829,7 @@ learns an address can collide styles. The defence either way is that a
 collided bucket is bounded by MAX_STYLE_COMPARISONS and MAX_POOL_WORK,
 and equality, not the key, decides sharing.
 
-A style holds its 56 common longhands itself and shares a group of
+A style holds its 58 common longhands itself and shares a group of
 the 49 rarely set ones, the roster's last (`Property::FIRST_RARE` on):
 `clear`, `opacity`, `top`, `right`, `bottom`, `left`, `z-index`,
 `table-layout`, the twelve flex and alignment longhands, the twelve
@@ -2005,10 +2007,10 @@ every process and with fixed keys):
 | 5,000 elements reading a 60-deep `var()` chain | 72 to 74 | 6,650,828 |
 | an 8,000-property map and 2,000 children adding one each | `MAX_POOL_BYTES` at 100 | |
 
-A style is charged 10,432 bytes with its 56 common longhands and its
+A style is charged 10,784 bytes with its 58 common longhands and its
 group's handle, and each distinct rare group 2,496 bytes once and its
 grid, `content`, shadow, image and layer list values' storage, so MAX_POOL_BYTES
-admits at most 6,432 distinct styles, or 5,190 with a distinct group
+admits at most 6,223 distinct styles, or 5,053 with a distinct group
 each, before other charges. An individual custom map also counts
 against the pool.
 Real pages hold a few hundred (*Germany* 466, The Guardian

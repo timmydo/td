@@ -53,12 +53,17 @@ pub struct TextFragment {
     pub display: DisplayText,
     /// Whether this fragment starts within a word, for capitalization.
     pub in_word: bool,
+    // Keep the 48-byte fragment even with hanging spaces at both ends.
+    edges: u8,
     pub x: f64,
     pub width: f64,
     /// A `::before` or `::after`'s text, no DOM text's (DESIGN.md,
     /// "Generated content").
     pub generated: bool,
 }
+const HYPHEN: u8 = 1;
+const HANG_START: u8 = 2;
+const HANG_END: u8 = 4;
 /// A replaced element's box in its line, or, `atomic`, an inline-block's
 /// border box: a placeholder holding its place, which draws nothing, its
 /// box and lines laid apart (DESIGN.md §5, "Inline-blocks").
@@ -294,6 +299,11 @@ pub(crate) struct Pending {
     /// DOM text, or generated text with `range` in the generated text.
     source: Source,
 }
+impl Pending {
+    fn solid(&self) -> bool {
+        !self.space && !matches!(self.content, Content::Text { control: true, .. })
+    }
+}
 /// Where a pending item's bytes are.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Source {
@@ -308,6 +318,54 @@ impl Source {
         self != Self::Dom
     }
 }
+#[derive(Clone, Copy)]
+struct Dash {
+    width: i64,
+    optional: bool,
+}
+
+#[derive(Default)]
+struct Choices {
+    wrap_at: Option<usize>,
+    can_split: bool,
+    // A later nowrap run or cluster can rule out splitting at overflow.
+    emergency_at: Option<usize>,
+    // Width required for any deferred dash beside a float.
+    deferred: Option<i64>,
+}
+impl Choices {
+    fn remember(&mut self, at: usize, content: Content) {
+        if self.can_split
+            && matches!(
+                content,
+                Content::Text {
+                    emergency: true,
+                    ..
+                }
+            )
+        {
+            self.emergency_at = Some(at);
+        }
+        self.can_split |= !matches!(content, Content::Text { control: true, .. });
+    }
+    fn choose(&mut self, at: usize) {
+        self.wrap_at = Some(at);
+        self.deferred = None;
+    }
+    fn dash(&mut self, at: usize, pen: i64, dash: Dash, room: u32, beside: bool) {
+        // Moving a tail can leave its first hyphen without a prefix.
+        if !self.can_split {
+            return;
+        }
+        let end = pen + dash.width;
+        if (end + 32).div_euclid(64) <= i64::from(room) || (self.wrap_at.is_none() && !beside) {
+            self.choose(at);
+        } else if self.wrap_at.is_none() && beside {
+            self.deferred = Some(self.deferred.map_or(end, |n| n.min(end)));
+        }
+    }
+}
+
 /// A source scalar or an atomic item. Keep case metadata in the space
 /// occupied by an inline-block's geometry when laying one of those.
 #[derive(Clone, Copy)]
@@ -315,6 +373,9 @@ enum Content {
     Text {
         in_word: bool,
         glyphs: u8,
+        control: bool,
+        emergency: bool,
+        hyphen: Option<Dash>,
     },
     /// Its width, height and left margin, and how far its border box
     /// rises above the baseline.
@@ -577,7 +638,8 @@ pub(crate) struct Flow<'s, 'd, 'm, M> {
     pen: i64,
     indent: i64,
     in_word: bool,
-    after_space: Option<usize>,
+    choices: Choices,
+    breaks: crate::breaks::Wrapping,
     last_space: bool,
     after_newline: bool,
     previous_cr: bool,
@@ -653,7 +715,8 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
             pen: 0,
             indent: 0,
             in_word: false,
-            after_space: None,
+            choices: Choices::default(),
+            breaks: Default::default(),
             last_space: true,
             after_newline: false,
             previous_cr: false,
@@ -892,13 +955,33 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
     #[cold]
     #[inline(never)]
     fn descend(&mut self, advance: i64, counters: &mut Counters) -> Result<(), Error> {
+        if self.choices.wrap_at.is_some() || !self.over(self.pen, advance) {
+            return Ok(());
+        }
+        let target = self
+            .choices
+            .deferred
+            .map_or(self.pen + advance, |n| n.min(self.pen + advance));
         while let Some(below) = self.beside {
-            if !self.over(self.pen, advance) {
+            if !self.over(target, 0) {
                 break;
             }
             counters.step(1)?;
             self.y = below;
             self.reband(counters)?;
+        }
+        // One charged pass after descending, not one per float.
+        if self.choices.deferred.take().is_some() {
+            counters.step(self.pending.len())?;
+            for (at, p) in self.pending.iter().enumerate() {
+                if let Content::Text {
+                    hyphen: Some(dash), ..
+                } = p.content
+                {
+                    self.choices
+                        .dash(at + 1, p.pen, dash, self.width, self.beside.is_some());
+                }
+            }
         }
         Ok(())
     }
@@ -937,7 +1020,9 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
         self.scalars(text, run, true, counters, sink)
     }
     /// `text`, the bytes of `run`, scalar by scalar.
-    fn scalars(
+    /// The count can include following text for LB15/LB25/LB28a
+    /// lookahead across chunks. Consume only run.range.len() bytes.
+    pub(super) fn scalars(
         &mut self,
         text: &str,
         run: &TextRun,
@@ -952,14 +1037,19 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
         let (above, below) = vertical(self.metrics, style)?;
         let spacing = letter_spacing(style);
         let mode = keyword(style, Property::TextTransform);
-        for (at, scalar) in text.char_indices() {
+        let policy = crate::breaks::Policy::new(style);
+        let mut source = text.char_indices();
+        while let Some((at, scalar)) = source.next() {
+            if at >= run.range.len() {
+                break;
+            }
             counters.step(1)?;
             if self.previous_cr && scalar == '\n' && newline {
                 self.previous_cr = false;
                 continue;
             }
             self.previous_cr = scalar == '\r' && newline;
-            if newline && matches!(scalar, '\n' | '\r') {
+            if crate::breaks::mandatory(scalar) || newline && matches!(scalar, '\n' | '\r') {
                 self.hard_break(run.style, LineEnd::Newline, counters, sink)?;
                 self.previous_cr = scalar == '\r';
                 continue;
@@ -980,6 +1070,10 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
                 self.drop_item(run.node, place, space, soft, counters)?;
                 continue;
             }
+            let boundary = self.breaks.text(shown, source.as_str(), policy, soft, || {
+                advance(self.metrics, style, '-', spacing)
+            });
+            self.note(&boundary);
             let mut count = 1u8;
             let (advance, tab) = if shown == '\t' {
                 // The interval: queue lays it from the pen it then has.
@@ -1004,11 +1098,14 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
                 advance,
                 above,
                 below,
-                space,
+                space: boundary.space,
                 tab,
                 content: Content::Text {
                     in_word,
                     glyphs: count,
+                    control: boundary.control,
+                    emergency: boundary.emergency,
+                    hyphen: None,
                 },
                 source: match (generated, first) {
                     (false, _) => Source::Dom,
@@ -1038,19 +1135,10 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
         counters.step(1)?;
         let [top, right, bottom, left] = margin;
         let advance = round((width + left + right) * 64.0) as i64;
-        let soft = !matches!(
-            keyword(
-                self.styled.style(style).ok_or(Error::Invalid)?,
-                Property::WhiteSpace
-            ),
-            "pre" | "nowrap"
-        );
-        if soft && self.over(self.pen, advance) && !self.pending.is_empty() {
-            if self.pending.iter().any(|p| !p.space) {
-                self.emit(counters, sink, None, LineEnd::Wrap)?;
-            }
-            self.restart();
-        }
+        let computed = self.styled.style(style).ok_or(Error::Invalid)?;
+        let soft = white_space(computed).2;
+        let edge = self.breaks.atomic(soft, computed);
+        self.note(&edge);
         // How far its border box's top rises above the line's baseline:
         // to its own baseline when it has one, else its whole height and
         // bottom margin, its bottom margin edge on the baseline.
@@ -1074,15 +1162,10 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
                 content: Content::Image(width, height, left, rise),
                 source: Source::Dom,
             },
-            // Its soft break was taken above; with the pending line
-            // emptied or within the width, queue breaks no further.
             soft,
             counters,
             sink,
         )?;
-        if soft {
-            self.after_space = Some(self.pending.len());
-        }
         self.last_space = false;
         self.in_word = false;
         self.previous_cr = false;
@@ -1091,7 +1174,7 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
     /// An inline-block (`node`, `style`), laid apart as `items[index]`: an
     /// item its margin box wide that nothing breaks, its baseline on the
     /// line's, with a wrap opportunity each side where its parent wraps,
-    /// `soft`, as an image has. A line cut, or holding `line_scalars`
+    /// as an image has. A line cut, or holding `line_scalars`
     /// items, ends before it, since its box and lines were laid and must
     /// be placed (DESIGN.md §5, "Inline-blocks").
     #[cold]
@@ -1100,7 +1183,7 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
         &mut self,
         index: usize,
         (node, style): (NodeId, StyleId),
-        soft: bool,
+        parent: &ComputedStyle,
         counters: &mut Counters,
         sink: &mut impl LineSink,
     ) -> Result<(), Error> {
@@ -1131,7 +1214,10 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
         let advance = round(item.width * 64.0) as i64;
         // Neither cut nor full once restarted, `queue` lays it.
         let full = self.cut.is_some() || self.pending.len() >= counters.limits.line_scalars;
-        if full || (soft && !self.pending.is_empty() && self.over(self.pen, advance)) {
+        let soft = white_space(parent).2;
+        let edge = self.breaks.atomic(soft, parent);
+        self.note(&edge);
+        if full {
             if self.pending.iter().any(|p| !p.space) {
                 self.emit(counters, sink, None, LineEnd::Wrap)?;
             }
@@ -1154,14 +1240,10 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
                 content: Content::Apart(slot, border),
                 source: Source::Dom,
             },
-            // As an image's: its soft break was taken above.
             soft,
             counters,
             sink,
         )?;
-        if soft {
-            self.after_space = Some(self.pending.len());
-        }
         self.last_space = false;
         self.in_word = false;
         self.previous_cr = false;
@@ -1199,11 +1281,22 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
             counters,
             sink,
         )?;
-        if soft {
-            self.after_space = Some(self.pending.len());
-        }
+        self.breaks.atomic(soft, style);
         self.last_space = true;
         self.previous_cr = false;
+        Ok(())
+    }
+    pub(crate) fn wbr(&mut self, style: StyleId, counters: &mut Counters) -> Result<(), Error> {
+        counters.step(1)?;
+        let soft = white_space(self.styled.style(style).ok_or(Error::Invalid)?).2;
+        if soft {
+            if self.cut.is_some() {
+                self.cut_opportunity = true;
+            } else {
+                self.breaks.hint(soft);
+            }
+            self.previous_cr = false;
+        }
         Ok(())
     }
     pub fn hard_break(
@@ -1219,11 +1312,39 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
         )?;
         self.emit(counters, sink, Some(metrics), end)?;
         self.restart();
+        self.breaks = Default::default();
         self.last_space = true;
         self.after_newline = true;
         self.in_word = false;
         self.previous_cr = false;
         Ok(())
+    }
+    fn note(&mut self, decision: &crate::breaks::Decision) {
+        if !decision.ordinary || !self.choices.can_split {
+            return;
+        }
+        if let Some(width) = decision.hyphen {
+            // Keep the opportunity on its item even when it does not
+            // fit here. A break before the word can move it.
+            let dash = Dash {
+                width,
+                optional: decision.optional_dash || decision.emergency,
+            };
+            if let Some(Content::Text { hyphen, .. }) =
+                self.pending.last_mut().map(|p| &mut p.content)
+            {
+                *hyphen = Some(dash);
+            }
+            self.choices.dash(
+                self.pending.len(),
+                self.pen,
+                dash,
+                self.width,
+                self.beside.is_some(),
+            );
+        } else {
+            self.choices.choose(self.pending.len());
+        }
     }
     fn queue(
         &mut self,
@@ -1232,27 +1353,29 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
         counters: &mut Counters,
         sink: &mut impl LineSink,
     ) -> Result<(), Error> {
-        if !item.space && self.after_space.is_none() && self.beside.is_some() {
+        let split = matches!(
+            item.content,
+            Content::Text {
+                emergency: true,
+                ..
+            }
+        );
+        if item.solid() && self.choices.wrap_at.is_none() && self.beside.is_some() {
             self.descend(item.advance, counters)?;
         }
-        if !item.space
-            && self.over(self.pen, item.advance)
-            && !self.pending.is_empty()
-            && (soft || self.after_space.is_some())
-        {
-            // At a space, or, wrapping anywhere, before the item.
-            let (keep, end) = match self.after_space {
+        while item.solid() && self.over(self.pen, item.advance) && self.choices.can_split {
+            // Each pass emits or drops a nonempty prefix.
+            let (keep, end) = match self.choices.wrap_at {
                 Some(keep) => (keep, LineEnd::Wrap),
-                None => (self.pending.len(), self.soft_end(&item)),
+                None if split => (self.pending.len(), self.soft_end(&item)),
+                None => match self.choices.emergency_at {
+                    Some(at) => (at, LineEnd::Split),
+                    None => break,
+                },
             };
             self.break_at(keep, end, counters, sink)?;
             if self.beside.is_some() {
                 self.descend(item.advance, counters)?;
-            }
-            if soft && self.over(self.pen, item.advance) && !self.pending.is_empty() {
-                let end = self.soft_end(&item);
-                self.emit(counters, sink, None, end)?;
-                self.restart();
             }
         }
         if (self.cut.is_some() || self.pending.len() >= counters.limits.line_scalars)
@@ -1263,16 +1386,13 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
         if item.tab {
             item.advance = tab_advance(self.pen, item.advance);
         }
+        self.choices.remember(self.pending.len(), item.content);
         item.pen = self.pen;
         self.pen = self.pen.checked_add(item.advance).ok_or(Error::Invalid)?;
         if !coordinate(self.pen as f64 / 64.0) {
             return Err(Error::Limit("MAX_COORDINATE"));
         }
-        let space = item.space;
         self.pending.try_push(item)?;
-        if space && soft {
-            self.after_space = Some(self.pending.len());
-        }
         self.after_newline = false;
         Ok(())
     }
@@ -1306,10 +1426,13 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
         if self.cut.is_none() {
             // A full line breaks at its last wrap opportunity, losing
             // nothing: before a non-space, or before a space past it.
-            if let Some(keep) = self.after_space.filter(|k| (1..=len).contains(k)) {
+            if let Some(keep) = self.choices.wrap_at.filter(|k| (1..=len).contains(k)) {
                 if keep < len || !item.space {
                     self.break_at(keep, LineEnd::Wrap, counters, sink)?;
-                    return Ok(true);
+                    // Retaining controls in an indent may free no slot.
+                    if self.pending.len() < len {
+                        return Ok(true);
+                    }
                 }
             }
         }
@@ -1317,10 +1440,16 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
             // A wrap opportunity ends a cut line, or breaks a full one as a
             // word wider than the line is split.
             let end = self.soft_end(item);
+            // A forced break must keep source controls even on a line
+            // of their own. A text cut here keeps them too.
             if self.pending.iter().any(|p| !p.space) {
                 self.emit(counters, sink, None, end)?;
             }
             self.restart();
+            // A leading control has no solid item on this new line.
+            if !item.solid() {
+                self.breaks = Default::default();
+            }
             return Ok(true);
         }
         let place = if item.source.generated() {
@@ -1353,7 +1482,7 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
         soft || if self.cut.is_some() {
             self.cut_opportunity
         } else {
-            self.after_space == Some(self.pending.len())
+            self.choices.wrap_at == Some(self.pending.len())
         }
     }
     /// Cut: drop to the line's end. Spaces alone would hang, so only a
@@ -1366,7 +1495,11 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
         soft: bool,
         counters: &mut Counters,
     ) -> Result<(), Error> {
-        self.cut_opportunity = space && self.opportunity(soft);
+        self.cut_opportunity = space && (self.breaks.pending() || self.opportunity(soft));
+        // A cut ends at its next opportunity. Moving part of its
+        // retained prefix would strand the dropped tail on another line.
+        self.choices.emergency_at = None;
+        self.breaks = Default::default();
         self.cut_space = space;
         let place = self.cut.unwrap_or(Cut { node, offset });
         self.cut = Some(place);
@@ -1387,18 +1520,23 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
         counters: &mut Counters,
         sink: &mut impl LineSink,
     ) -> Result<(), Error> {
-        self.after_space = None;
-        let keep = keep.min(self.pending.len());
-        if self
-            .pending
-            .get(..keep)
-            .ok_or(Error::Invalid)?
-            .iter()
-            .any(|p| !p.space)
-        {
+        self.choices = Choices::default();
+        let mut keep = keep.min(self.pending.len());
+        let prefix = self.pending.get(..keep).ok_or(Error::Invalid)?;
+        if prefix.iter().any(Pending::solid) {
             self.emit_prefix(counters, sink, None, keep, end)?;
-        } else if keep > 0 {
+        } else {
+            // Drop the indent without losing any source controls in it.
             counters.indents = counters.indents.saturating_add(1);
+            let from = prefix.iter().take_while(|p| p.space).count();
+            for p in self.pending.get_mut(from..keep).ok_or(Error::Invalid)? {
+                if let Content::Text { control, .. } = &mut p.content {
+                    *control = true;
+                    p.tab = false;
+                    p.advance = 0;
+                }
+            }
+            keep = from;
         }
         let remaining = self.pending.len() - keep;
         // Both positions are below the original length: keep <= len,
@@ -1414,12 +1552,20 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
         // From the new line's start: a tab the tail holds (one laid where
         // its run does not wrap) meets its stop again.
         let mut pen = self.start_pen();
-        for p in self.pending.iter_mut() {
+        for (at, p) in self.pending.iter_mut().enumerate() {
+            self.choices.remember(at, p.content);
             p.pen = pen;
             if p.tab {
                 p.advance = tab_advance(pen, self.stops.ok_or(Error::Invalid)?);
             }
             pen = pen.checked_add(p.advance).ok_or(Error::Invalid)?;
+            if let Content::Text {
+                hyphen: Some(dash), ..
+            } = p.content
+            {
+                self.choices
+                    .dash(at + 1, pen, dash, self.width, self.beside.is_some());
+            }
         }
         self.pen = pen;
         Ok(())
@@ -1466,7 +1612,7 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
         }
         self.pending.clear();
         self.pen = self.start_pen();
-        self.after_space = None;
+        self.choices = Choices::default();
         self.cut = None;
         self.cut_counted = false;
         self.cut_opportunity = false;
@@ -1489,13 +1635,49 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
         count: usize,
         line_end: LineEnd,
     ) -> Result<(), Error> {
-        let prefix = self.pending.get(..count).ok_or(Error::Invalid)?;
+        let prefix = self.pending.get_mut(..count).ok_or(Error::Invalid)?;
+        let mut hyphen = false;
+        if line_end == LineEnd::Wrap {
+            if let Some(last) = prefix.last_mut() {
+                if let Content::Text {
+                    hyphen: Some(dash), ..
+                } = last.content
+                {
+                    if !dash.optional
+                        || (last.pen + dash.width + 32).div_euclid(64) <= i64::from(self.width)
+                    {
+                        last.advance = dash.width;
+                        hyphen = true;
+                    }
+                }
+            }
+        }
         counters.step(prefix.len())?;
         if counters.lines >= counters.limits.lines {
             return Err(Error::Limit("MAX_LINES"));
         }
         counters.lines += 1;
+        // Hang whitespace through invisible controls but keep the
+        // controls in their original source range for copy and find.
         let end = prefix.iter().rposition(|p| !p.space).map_or(0, |i| i + 1);
+        let mut hang = end;
+        if !hyphen {
+            for (i, p) in prefix.iter().take(end).enumerate().rev() {
+                if p.solid() {
+                    break;
+                }
+                if p.space {
+                    hang = i;
+                }
+            }
+            if let Some(pen) = prefix.get(hang).map(|p| p.pen) {
+                for p in prefix.iter_mut().take(end).skip(hang) {
+                    p.pen = pen;
+                    p.advance = 0;
+                }
+            }
+        }
+        let prefix = self.pending.get(..count).ok_or(Error::Invalid)?;
         self.emitted += 1;
         let pending = self.pending.get(..end).ok_or(Error::Invalid)?;
         // A space trimmed, or an atomic's edge, is no split word.
@@ -1579,7 +1761,8 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
             let mut marker = None;
             // Scalars in the last text fragment.
             let mut run = 0usize;
-            for p in pending {
+            for (at, p) in pending.iter().enumerate() {
+                let used_hyphen = hyphen && at + 1 == count;
                 if let Content::Marker(kind, ordinal) = p.content {
                     if counters.fragments >= counters.limits.fragments {
                         return Err(Error::Limit("MAX_FRAGMENTS"));
@@ -1639,9 +1822,26 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
                     )?;
                     continue;
                 }
-                let Content::Text { in_word, glyphs } = p.content else {
+                let Content::Text {
+                    in_word,
+                    glyphs,
+                    control,
+                    ..
+                } = p.content
+                else {
                     return Err(Error::Invalid);
                 };
+                // A collapsed newline is a separate space fragment.
+                if p.display == DisplayText::Space && (control || at >= hang) {
+                    continue;
+                }
+                let mut edges = if used_hyphen { HYPHEN } else { 0 };
+                if control && p.space {
+                    edges |= HANG_START;
+                }
+                if at >= hang && p.space {
+                    edges |= HANG_END;
+                }
                 if let Some(last) = fragments.last_mut().filter(|f| {
                     f.node == p.node
                         && f.style == p.style
@@ -1653,6 +1853,7 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
                         && run + usize::from(glyphs) <= crate::MAX_FRAGMENT_SCALARS
                 }) {
                     last.range.end = p.range.end;
+                    last.edges |= edges;
                     last.width = (p.pen + p.advance) as f64 / 64.0 - last.x;
                     run += usize::from(glyphs);
                 } else {
@@ -1666,6 +1867,7 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
                             range: p.range.start..p.range.end,
                             style: p.style,
                             display: p.display,
+                            edges,
                             in_word,
                             x: p.pen as f64 / 64.0,
                             width: p.advance as f64 / 64.0,
@@ -1769,24 +1971,46 @@ pub fn replay_until(
     if !coordinate(fragment.width) || width as f64 != units {
         return Err(Error::Invalid);
     }
-    let shown = |scalar: char| match fragment.display {
+    let shown = |scalar: char, end| match fragment.display {
+        DisplayText::Source
+            if scalar == '\u{ad}' && fragment.edges & HYPHEN != 0 && end == fragment.range.end =>
+        {
+            '-'
+        }
         DisplayText::Source => scalar,
         DisplayText::Space => ' ',
         DisplayText::Replacement => '\u{fffd}',
     };
+    let margin = |c| matches!(c, ' ' | '\t') || format_control(c);
+    let first = if fragment.edges & HANG_START != 0 {
+        text.len() - text.trim_start_matches(margin).len()
+    } else {
+        0
+    };
+    let last = if fragment.edges & HANG_END != 0 {
+        text.trim_end_matches(margin).len()
+    } else {
+        text.len()
+    };
+    let ink = first..last;
     let mode = keyword(style, Property::TextTransform);
     let mapped = || {
         let mut in_word = fragment.in_word;
-        text.char_indices().flat_map(move |(at, scalar)| {
-            let start = fragment.range.start + at;
-            let end = start + scalar.len_utf8();
-            transformed(mode, shown(scalar), &mut in_word).map(move |glyph| (start..end, glyph))
-        })
+        text.char_indices()
+            .filter(|(at, c)| ink.contains(at) || !matches!(c, ' ' | '\t'))
+            .flat_map(move |(at, scalar)| {
+                let start = fragment.range.start + at;
+                let end = start + scalar.len_utf8();
+                transformed(mode, shown(scalar, end), &mut in_word)
+                    .map(move |glyph| (start..end, glyph))
+            })
     };
     let add = |a: i64, b: i64| a.checked_add(b).ok_or(Error::Invalid);
     let mut interval = 0;
     let mut first_tab = None;
-    if fragment.display == DisplayText::Source && text.contains('\t') {
+    if fragment.display == DisplayText::Source
+        && text.get(first..last).is_some_and(|s| s.contains('\t'))
+    {
         let block = styled.style(block).ok_or(Error::Invalid)?;
         interval = tab_interval(metrics, block, letter_spacing(block))?;
         let mut before: i64 = 0;
@@ -1893,12 +2117,22 @@ pub(crate) fn letter_spacing(style: &ComputedStyle) -> f64 {
         _ => 0.0,
     }
 }
+/// Invisible discretionary separators and joiners do not take a glyph.
+pub fn format_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{ad}' | '\u{200b}' | '\u{200d}' | '\u{2060}' | '\u{feff}'
+    )
+}
 pub(crate) fn advance(
     metrics: &mut (impl FontMetrics + ?Sized),
     style: &ComputedStyle,
     shown: char,
     spacing: f64,
 ) -> i64 {
+    if format_control(shown) {
+        return 0;
+    }
     (f64::from(metrics.advance(style, shown)) + spacing).max(0.0) as i64
 }
 /// A length or a multiple of this block’s space including letter spacing.
@@ -2000,11 +2234,15 @@ mod tests {
         out
     }
     #[test]
+    fn line_breaks_direct_wrapping_respects_normal() {
+        assert_eq!(lines_of("<p>abcde", "", &mut Metrics(64), 2), ["abcde"]);
+    }
+    #[test]
     fn prose_break_cases_and_node_boundaries() {
         for (text, width, want) in [
             ("hello world", 7, vec!["hello", "world"]),
             ("abcdefgh", 3, vec!["abc", "def", "gh"]),
-            ("  abc", 3, vec!["abc"]),
+            ("  abc", 3, vec!["  a", "bc"]),
             ("  abc", 6, vec!["  abc"]),
             ("a   b", 3, vec!["a", "b"]),
             ("a\n", 3, vec!["a", ""]),
@@ -2018,7 +2256,7 @@ mod tests {
             let dom = td_html::document::parse(&html).unwrap();
             let styled = StyledDocument::new(
                 &dom,
-                &sheets("div{white-space:pre-wrap}"),
+                &sheets("div{white-space:pre-wrap;overflow-wrap:break-word}"),
                 html.len(),
                 Limits::default(),
             )
@@ -2068,7 +2306,13 @@ mod tests {
     #[test]
     fn fractional_advance_rounds_only_accumulated_width() {
         let dom = td_html::document::parse("<p>abcd").unwrap();
-        let styled = StyledDocument::new(&dom, &sheets(""), 7, Limits::default()).unwrap();
+        let styled = StyledDocument::new(
+            &dom,
+            &sheets("p{overflow-wrap:break-word}"),
+            7,
+            Limits::default(),
+        )
+        .unwrap();
         let runs = runs(&styled);
         let result = wrap_text(&styled, &mut Metrics(33), &runs, 1, runs[0].style).unwrap();
         assert_eq!(
@@ -2285,18 +2529,16 @@ mod tests {
                 }
                 let word = &chars[begin..at];
                 let start = if gap.is_empty() { column } else { gap_end };
-                if start + word.len() > width {
-                    if !line.is_empty() {
-                        output.push(std::mem::take(&mut line));
-                    }
+                if !line.is_empty() && start + word.len() > width {
+                    output.push(std::mem::take(&mut line));
                     column = 0;
                 } else {
                     line.push_str(&gap);
                     column = start;
                 }
                 gap.clear();
-                for scalar in word {
-                    if column == capacity {
+                for (i, scalar) in word.iter().enumerate() {
+                    if i > 0 && column >= capacity {
                         output.push(std::mem::take(&mut line));
                         column = 0;
                     }
@@ -2310,7 +2552,8 @@ mod tests {
     }
     #[test]
     fn generated_pre_wrap_matches_whole_word_oracle() {
-        let sheet = sheets("pre{white-space:pre-wrap}");
+        let sheet =
+            sheets("pre{white-space:pre-wrap;word-break:keep-all;overflow-wrap:break-word}");
         let alphabet = ['a', 'b', ' ', ' ', '\t', '\n', 'é', '界', '\u{a0}'];
         let mut seed = 7u64;
         for _ in 0..160 {
@@ -2479,7 +2722,9 @@ mod tests {
             let doc = td_html::document::parse(html).unwrap();
             let styled = StyledDocument::new(
                 &doc,
-                &sheets(&format!("body{{text-transform:{css}}}")),
+                &sheets(&format!(
+                    "body{{overflow-wrap:break-word;text-transform:{css}}}"
+                )),
                 html.len(),
                 Limits::default(),
             )
@@ -2601,7 +2846,7 @@ mod tests {
             ("pre-wrap", "ab\tcd\tef", 10, vec!["ab\tcd", "ef"]),
             ("break-spaces", "ab\tcd\tef", 10, vec!["ab\tcd", "ef"]),
             ("pre", "ab\tcd\tef", 10, vec!["ab\tcd\tef"]),
-            ("pre-wrap", "\t\t\tab", 10, vec!["ab"]),
+            ("pre-wrap", "\t\t\tab", 10, vec!["\t\t\ta", "b"]),
             (
                 "pre-wrap",
                 "aaaaaaaaaaaa bb\tc",
@@ -2615,7 +2860,7 @@ mod tests {
             ("nowrap", "a\tb", 1, vec!["a b"]),
         ] {
             let html = format!("<pre>{text}</pre>");
-            let css = format!("pre{{white-space:{css}}}");
+            let css = format!("pre{{overflow-wrap:break-word;white-space:{css}}}");
             assert_eq!(
                 lines_of(&html, &css, &mut Metrics(64), width),
                 want,
@@ -2625,7 +2870,7 @@ mod tests {
         // After a wrap the stops are measured from the new line's start.
         let html = "<pre>aaaaaaaaaaaa bb\tc</pre>";
         let dom = td_html::document::parse(html).unwrap();
-        let css = sheets("pre{white-space:pre-wrap}");
+        let css = sheets("pre{white-space:pre-wrap;overflow-wrap:break-word}");
         let styled = StyledDocument::new(&dom, &css, html.len(), Limits::default()).unwrap();
         let runs = runs(&styled);
         let result = wrap_text(&styled, &mut Metrics(64), &runs, 10, runs[0].style).unwrap();
@@ -2651,14 +2896,14 @@ mod tests {
         // new line it is laid from 1 to 8, so the line is 9 wide.
         let lines = lines_of(
             "<p>a <span>b\tc</span>d",
-            "span{white-space:pre}",
+            "p{overflow-wrap:break-word}span{white-space:pre}",
             &mut Metrics(64),
             9,
         );
         assert_eq!(lines, ["a", "b\tc", "d"]);
         let (_, result) = wrapped(
             "<p>a <span>b\tc</span>d",
-            "span{white-space:pre}",
+            "p{overflow-wrap:break-word}span{white-space:pre}",
             Limits::default(),
             &mut Metrics(64),
             9,
@@ -2983,7 +3228,7 @@ mod tests {
         let (_, result) = wrapped("<pre>a\tb", css, Limits::default(), &mut Metrics(64), 100);
         assert_eq!(result.lines[0].width, 18.0);
         // The tab a moved tail holds meets the same stops again.
-        let css = "p{letter-spacing:1px}span{white-space:pre}";
+        let css = "p{overflow-wrap:break-word;letter-spacing:1px}span{white-space:pre}";
         let html = "<p>a <span>b\tc</span>d";
         let (_, result) = wrapped(html, css, Limits::default(), &mut Metrics(64), 18);
         assert_eq!(result.lines.len(), 3);
@@ -3046,13 +3291,13 @@ mod tests {
         for (html, css, width, want) in [
             (
                 "<p><span>a b</span>c",
-                "span{white-space:nowrap}",
+                "p{overflow-wrap:break-word}span{white-space:nowrap}",
                 2,
                 vec!["a b", "c"],
             ),
             (
                 "<p>a <span>b c</span>d",
-                "span{white-space:nowrap}",
+                "p{overflow-wrap:break-word}span{white-space:nowrap}",
                 3,
                 vec!["a", "b c", "d"],
             ),
@@ -3064,7 +3309,7 @@ mod tests {
             ),
             (
                 "<p><span>a b</span>c",
-                "span{white-space:pre}",
+                "p{overflow-wrap:break-word}span{white-space:pre}",
                 2,
                 vec!["a b", "c"],
             ),

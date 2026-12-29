@@ -6,8 +6,9 @@ td-layout lays out td-html's immutable document with td-css computed values:
 a parse's or an immutable snapshot of the mutable document at a
 rendering update or a forced layout (td-js/DESIGN.md, "Rendering updates").
 It is a `no_std` library (`td-std/DESIGN.md`) with path dependencies on
-td-alloc, td-html, td-css, td-dom, td-font, td-math, td-pixels and td-svg (for an inline
-drawing's size attributes, §5), with no external dependencies.
+td-alloc, td-html, td-css, td-dom, td-font, td-math, td-pixels,
+td-unicode and td-svg (for an inline drawing's size attributes, §5),
+with no external dependencies.
 Whole-pixel and 1/64-pixel geometry uses td-math for rounding.
 Rounding to nearest takes ties away from zero. `viewport::Pane` projects a
 scrolled CSS page into a device-pixel `Frame`, which keeps the origin
@@ -345,15 +346,60 @@ measure throughout: it is the `FontMetrics` td-layout lays, replays
 and hit-tests with, and it calls `glyph_ink` over the measure it
 wraps.
 
-After whitespace processing, breaking follows prose::wrap: a space is a
-break opportunity after that space; a word moves intact when it fits alone;
-only a word wider than the line is split internally. A single oversized
-scalar still makes progress. Trailing spaces are dropped, including an
-all-space prefix before a word that moves. Advances accumulate in 1/64 px
-and round half up once when testing the whole-pixel line width, as prose
-does. Runs and text nodes do not introduce break opportunities. No kerning,
-ligatures, bidi, hyphenation, grapheme shaping or Unicode line-break table
-is claimed. NBSP is not an ordinary breakable space.
+After CSS whitespace processing, intrinsic measurement and flow use
+the same Unicode 17 line break decisions (UAX #14 rev. 55,
+`td-unicode::line_break`). `Wrapping` reads text, break hints and
+atomic items in order. Both consumers use its decisions on hanging
+spaces, breaks and added hyphen width. A space waits for the next
+item to settle punctuation rules. A moved word keeps discretionary
+breaks that did not fit on its previous line.
+Two preceding effective classes and a few
+flags keep context across inline nodes, including numeric runs, a
+series of spaces after punctuation and regional indicator parity.
+Rules for decimal marks, quotation marks and syllables inspect up to
+two following scalars within this text run, skipping attached marks
+within those two. A node boundary or a longer combining run can thus
+change these decisions. East Asian punctuation handling uses ranges
+for the common East Asian blocks, without a full East_Asian_Width
+table. Complex scripts use LB1's fallback. There is no dictionary
+segmentation, automatic hyphenation, kerning, ligature or bidi layout.
+
+A `wbr` contributes an opportunity without an item. Zero-width spaces,
+joiners and soft hyphens have zero advance and stay in the source.
+A break at U+00AD uses the advance of a hyphen in that style.
+A dash wider than the available room yields to an earlier break,
+a wider band below floats or an emergency split at the same point.
+Keep the last option even if the next glyph fits. After moving down,
+one charged pass over the pending items rechecks deferred dashes.
+A disabled `wbr` leaves the surrounding Unicode context intact.
+An enabled hint waits until the next solid item, so a trailing hint
+adds no dash. At a hint or atomic edge, emergency wrapping on either
+side permits omitting the dash for fit and min-content. A painted
+dash makes preceding spaces interior. A cut remembers pending hints
+and wrapping spaces before clearing the Unicode context. The
+fragment carries a flag to replay its last scalar as a hyphen, so
+tabs and text still coalesce. U+0085, U+000B, U+2028 and U+2029 end a
+line. ASCII white space follows the modes below.
+
+A word moves intact where possible. With normal wrapping it may
+overflow. `word-break: break-all` adds opportunities within letter
+and digit runs and `keep-all` joins ideographic runs with adjacent
+letters and digits. `overflow-wrap: anywhere` and `break-word` allow
+emergency breaks, the former also in min-content. `word-break:
+break-word` implies `anywhere`. These breaks respect combining runs,
+ZWJ sequences, flag pairs, emoji modifiers and Hangul syllables,
+without attempting full grapheme shaping. Keep the latest emergency
+break in case a cluster or a nowrap run overflows later. Trailing
+spaces are dropped. Invisible controls alone neither end the trailing
+spaces nor make a line of their own at a soft break. Advances
+accumulate in 1/64 px and round half up once when testing the whole
+pixel line width.
+
+td requires a solid item before any ordinary, emergency or intrinsic
+break. Spaces, tabs, format controls and `wbr` cannot supply it.
+Some browsers break after preserved leading spaces. td keeps that
+indent with the first word, image or inline box even if it overflows.
+The word itself may still split where its wrapping policy permits.
 
 The intentional preprocessing differences are CSS white-space: normal and
 nowrap collapse HTML ASCII whitespace across inline nodes and drop an
@@ -365,7 +411,8 @@ nowrap and pre suppress soft wrapping. Where white space collapses, a tab
 is a collapsed space, as prose lays it; where it is preserved, a tab
 advances to the next stop (below). In preserving modes, CR and CRLF in
 DOM text become one newline; prose instead displays a literal CR as
-U+FFFD. Other control scalars display U+FFFD.
+U+FFFD. Apart from the mandatory breaks listed above, remaining
+control scalars display U+FFFD.
 Preformatted trailing spaces and tabs are still dropped to preserve the
 prose contract: this differs from CSS pre/pre-wrap. A bare empty inline
 sequence does not generate a line; an explicit newline does, and
@@ -411,10 +458,9 @@ tab on a stop advances a whole interval, and a tab always advances
 unless the interval is zero (a space of no advance), when tabs have
 none. CSS's rule that a tab nearer its stop than 0.5ch takes the next
 is not applied: in a proportional face a tab can advance a sliver. A
-tab is a preserved space:
-pre-wrap and break-spaces may break after it, it hangs at a line's end
-and is dropped there with trailing spaces, and an all-space prefix
-before a word that moves includes it; pre and nowrap never break at it.
+tab is a preserved space. After a solid item, pre-wrap and break-spaces
+may break after a tab. It hangs at a line's end and is dropped there
+with trailing spaces. Pre and nowrap never break at it.
 Its advance follows its pen, so it is set when the tab is queued, and
 again from the new line's start for a tab in a word tail a break moves
 (only a run that does not wrap holds a tab there).
@@ -453,15 +499,14 @@ moves, losing nothing, unless the item that would pass the bound is a
 space just after that opportunity, which hangs. Else, where that item
 can wrap itself (a non-space in pre-wrap, break-spaces, normal or
 pre-line, or an image there), the line breaks before it, as a word
-wider than the line is split, and nothing is lost. Otherwise (pre,
-nowrap, or a preserved space) the line is **cut**: that item and every
-one after it on the line are visited and charged work but not laid,
-and have no fragment; only that first item is measured, and an
-image's size is always found. Only a space is an opportunity within a
-line, so a soft letter before a run that does not wrap (a
-65,536-scalar word of it) is no break point for that run, which is
-cut, as CSS too gives no opportunity there. A cut line ends at its next
-preserved newline or `<br>`, at the end of its inline sequence, or
+wider than the line is split, and nothing is lost. This forced
+break can leave a line of controls alone at the storage bound.
+Otherwise (pre, nowrap, or a preserved space) the line is **cut**.
+That item and every one after it on the line are visited and charged
+work but have no fragment. Only that first item is measured, and an
+image's size is always found. A soft letter alone before a run that
+does not wrap gives no break point for that run. A cut line ends at
+its next preserved newline or `<br>`, at the end of its sequence, or
 before the next non-space that could start a line there: one that
 wraps itself, or one that a space dropped where the line could wrap
 precedes, with no non-space dropped between. That non-space starts a
@@ -489,11 +534,13 @@ or advances near zero.
 
 **Line ends.** `Line::end` says how a line ended: `Wrap` where a
 break may fall, at a space (laid, trimmed from the line's end, or
-dropped past a cut) or at an image's or inside marker's edge; `Split`
+dropped past a cut), a Unicode or `wbr` opportunity or an image's or
+inside marker's edge. `Split` falls
 between two scalars of a word with nothing between them, where its
 content wraps anywhere (or reaches `line_scalars`), the next line
-continuing the word; `Newline` at a preserved newline, CR LF or CR as
-one; `Break` at a `br`; `End` where its inline sequence ends, at its
+continuing the word. `Newline` marks a preserved newline (CR LF as one)
+or a mandatory Unicode separator. `Break` marks a `br` and `End` the
+end of its inline sequence, at its
 block's end or a block box inside it. A `Wrap` does not promise a
 space: the white space laid between its line and the next may be none
 (an edge), one, or several (pre-wrap), and a consumer copies it as
@@ -1157,8 +1204,8 @@ are measured from that start, not from the block's edge, where a left
 float shortens the line. A line whose first unbreakable piece (a word,
 an image, or a run that does not wrap) does not fit moves down to the
 nearest bottom of the floats beside it, until it fits or none shortens
-it (§9.5), rather than splitting there; a word wider than the whole
-line is then split as before.
+it (§9.5). A word wider than the whole line then overflows or splits
+according to its wrapping policy.
 
 **Clear.** A block's `clear` puts its border box's top no higher than
 the bottom margin edge of each earlier float on those sides in its
@@ -3033,7 +3080,8 @@ letters fit, 29 to 40 are refused, 41 and 42 fit under the line array's
 
 **Text pages.** A text page is `<!doctype html><plaintext>` and its
 text, styled `plaintext{display:block;white-space:pre-wrap;
-font-family:monospace}` as td-web's sheet styles it, its text within
+overflow-wrap:break-word;font-family:monospace}` as td-web's sheet
+styles it, its text within
 td-web's `MAX_TEXT` (4 MiB) and cut where it would lay past
 `MAX_TEXT_LINES` (262,144) lines at td-web's least width (below). A
 layout's line array dominates its output, and is charged in capacity
@@ -3084,11 +3132,12 @@ layout fits beside it (`retained_output_bytes`), else one, or refused
 | `a\tb\t…\tj`, 199,999 | 87.1, two | refused | refused | refused |
 | 199,999 lines of 12 and one to 4 MiB | 88.0 (212,170), two | 88.0 (251,428), two | refused | refused |
 
-0.6 em is td-ui's monospace face (9.6 px; 9.59375 in 1/64 px). The
-leading-tab rows fit at narrow widths because the all-space prefix
-before a word that moves is dropped (§4). Each layout took 90 to 190
-ms (medians of three), a tabbed page about as long as an untabbed one
-(the TSV page at 1280 px 125 ms). Refused, at td-web's narrowest pane
+0.6 em is td-ui's monospace face (9.59375 px at 1/64 px precision).
+The leading-tab measurements assumed a dropped indent. Under §4
+the indent stays with the first word and can take more lines.
+Each measured layout took 90 to 190 ms (medians of three), a tabbed
+page about as long as an untabbed one (the TSV page at 1280 px 125 ms).
+Refused, at td-web's narrowest pane
 (128 px, 14 columns at 0.5 em and 11 at 0.6 em), and at 320 px with
 0.6 em (31 columns), are only pages whose source lines each lay as
 several lines: no layout holds more than 524,288 laid lines, and the
@@ -3132,42 +3181,34 @@ kept text, and where the text is cut, a byte offset in its text node:
 within the source line that passes the cap, where its first laid line
 past the cap would start, when that keeps at least one of its laid
 lines; else at the end of the last source line kept, before its
-newline. Text cut where a soft break starts a line lays the lines
-before it, the line before keeping its hanging spaces, and drops its
-source line's indent as it did, but at a word split after that dropped
-indent: the kept part of the word then fits beside the indent, which
-stays (` abcdefghijklm界` in 14 columns splits before `界`, but
-` abcdefghijklm` is one line with its indent). The counts returned
-are those the flow had when the cap was passed, with no second pass,
-so at such a split `Fit::lines` counts the indent the kept text keeps
-and the cut is conservative by that one line; it never counts fewer
-than the kept text lays. A line whose
-first laid line passes is left out whole, since text cut at its start
-would lay one more line, empty or of its indent alone. A page whose
-first laid line passes keeps nothing. td-html makes a text page's CR
-and CRLF one LF and its NUL U+FFFD; td-web's text, its newlines LF
+newline. A soft break keeps the source line's indent on its first
+line. With a double-width é in 14 columns, ` abcdefghijklmé` splits
+before `é` and the kept prefix ` abcdefghijklm` lays in one line
+with its indent. The count comes from the flow at the cut, without
+a second pass. A line whose first laid line passes is left out whole,
+since text cut at its start would lay one more line, empty or of its
+indent alone. A page whose first laid line passes keeps nothing.
+td-html makes a text page's CR and CRLF one LF and its NUL U+FFFD.
+td-web's text, its newlines LF
 and its controls dropped, is then its node's, byte for byte, so the
 offset is one in td-web's text.
 
 The count td-web needs is one that no wider width exceeds, so a page
-cut at its least width fits at every width. Laid lines alone are not
-that. In `pre-wrap` a line from a given start ends at its last break
-opportunity before the first non-space that does not fit, or before
-that non-space when it has none, and a space always fits, hanging
-(§4). Every advance but a tab's is fixed and a tab's runs to the next
+cut at its least width fits at every width. In `pre-wrap` a line
+from a given start keeps its first solid item. It ends at its last
+opportunity before the next solid item that does not fit, or at an
+emergency split when needed. Spaces at a line's end hang (§4).
+Every advance but a tab's is fixed and a tab's runs to the next
 stop after its pen, so an item's end is non-decreasing in its pen:
 starting a line later never moves an item's end right, and a wider
 line never fits less. A line's end is therefore non-decreasing in its
 start and in the width, and by induction a wider width's k-th line
 ends no earlier than a narrower one's, so within a source line it lays
-no more lines; `MAX_LINE_SCALARS`'s breaks, which count items, not
-widths, keep that (tested, below). The exception is a source line's
-all-space start dropped before a word that moves (§4): `   ab c` at
-4 columns drops its indent, `ab` moves, and `ab c` is one line; at 5,
-`   ab` fits and `c` takes a second. A width drops a line's indent only
-if every narrower one does, and keeping it costs at most that one line,
-so `Fit::lines` counts the lines laid and each indent dropped, and it
-is non-increasing in width and no less than what any wider width lays.
+no more lines. The breaks at `MAX_LINE_SCALARS` count items and
+keep that property (tested below). For example, `   ab c` at four
+columns keeps `   a` on the first line and `b c` on the second.
+At five columns it keeps `   ab` together and `c` takes the second.
+`Fit::lines` bounds the number of lines any wider width lays.
 td-web cuts by it. Tests check, over random text pages of words,
 runs of spaces and tabs, indents, newlines of every kind (a carriage
 return kept in an escaped `pre-wrap` block, which td-html does not
@@ -3176,10 +3217,8 @@ past small scalar bounds, under sheets that size the block through
 margins, padding, a border and a percentage width, at 19 viewports
 from 16 to 1,280 px, that `Fit::laid` equals block layout's line count,
 that `Fit::lines` never rises with width and bounds every wider
-width's lines, and that a cut text laid again lays what was counted,
-or a line fewer within a line, within the cap at its width and every
-wider one, while the next source line, or the passing line's next laid
-line, would have passed it but for that line.
+width's lines, and that a cut text laid again lays what was counted
+and stays within the cap at its width and every wider one.
 
 262,144 is the line array's 68 MiB step. A text page within it lays
 at most 262,144 lines at every width, a fragment each at most, so two

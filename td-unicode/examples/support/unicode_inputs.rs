@@ -17,6 +17,11 @@ pub struct Pin {
 }
 pub const PINS: &[Pin] = &[
     Pin {
+        name: "LineBreak.txt",
+        bytes: 263180,
+        sha256: "e6a18fa91f8f6a6f8e534b1d3f128c21ada45bfe152eb6b1bcc5e15fd8ac92e6",
+    },
+    Pin {
         name: "UnicodeData.txt",
         bytes: 2198209,
         sha256: "2e1efc1dcb59c575eedf5ccae60f95229f706ee6d031835247d843c11d96470c",

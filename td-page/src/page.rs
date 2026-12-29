@@ -1651,8 +1651,9 @@ impl Laid {
                 return false;
             };
             *changes = next;
-            a.is_ascii_alphanumeric()
-                && b.is_ascii_alphanumeric()
+            // UAX #14 distinguishes numeric runs (e.g. 1/2) from words.
+            ((a.is_ascii_alphabetic() && b.is_ascii_alphabetic())
+                || (a.is_ascii_digit() && b.is_ascii_digit()))
                 && measure.advance(style, char::from(a)) == measure.advance(style, char::from(b))
         })
     }
@@ -3188,6 +3189,15 @@ pub(crate) mod tests {
             reuse,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn line_breaks_live_text_keeps_its_numeric_class() {
+        let page = laid("<body style='margin:0'>1/2");
+        let id = page.lines()[0].fragments[0].node;
+        let mut m = crate::pipeline::tests::measure(WANT);
+        assert!(page.same_metrics(&mut m, id, "1/2", "3/2", &mut 3));
+        assert!(!page.same_metrics(&mut m, id, "1/2", "a/2", &mut 3));
     }
 
     pub(crate) fn laid(markup: &str) -> Laid {

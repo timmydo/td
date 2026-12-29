@@ -4228,7 +4228,8 @@ A page's sheets, in cascade order:
    px, td-ui's `SIZE`. Hide `[hidden]` and closed dialogs. Open dialogs
    are blocks in flow and `mark` uses black on yellow. `hr` is a block
    with a rule; a `plaintext` element (a text page's, below, "Cuts") is
-   a block in monospace, `white-space: pre-wrap`. `PAPER` is the
+   a block in monospace with `white-space: pre-wrap` and
+   `overflow-wrap: break-word`. `PAPER` is the
    canvas's default, not the root's background, so a body's background
    reaches the canvas as CSS 2.2 §14.2 has it (below, "Painting").
 3. The page's own, in tree order: each `<style>` element whose `type`
@@ -5652,7 +5653,9 @@ where a float's lines lie ahead of that piece, before or after them as
 its places lie, none where they lie among them. A line of spaces
 alone has no fragment and no
 place, so that gap is copied once, however many `Wrap` ends lie in
-it. After a `Split` nothing is copied; after each paragraph one
+it. A `wbr` contributes no text. A discretionary hyphen copies as
+its source U+00AD whether it was painted or hidden.
+After a `Split` nothing is copied. After each paragraph one
 newline, whether a newline, a `<br>` or its block ended it; a copy
 ending where a line starts with text or a picture ends in that newline
 exactly when the next scalar would be copied after one, so not

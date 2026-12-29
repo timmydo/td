@@ -16,6 +16,12 @@ fn exact_offline_regeneration_and_compiled_table_bounds() {
         generator::generate(&root.join("unicode/17.0.0")).unwrap(),
         generated
     );
+    assert_eq!(tables::LINE_BREAK.len(), 3616);
+    assert_eq!(size_of_val(tables::LINE_BREAK), 28928);
+    assert!(tables::LINE_BREAK.windows(2).all(|w| {
+        let (a, b) = (w.first().unwrap(), w.get(1).unwrap());
+        a.0 < b.0 && a.1 != b.1
+    }));
     assert_eq!(tables::BIDI.len(), 810);
     assert_eq!(tables::ARABIC_FORMS.len(), 76);
     assert_eq!(

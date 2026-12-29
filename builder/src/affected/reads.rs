@@ -1126,6 +1126,11 @@ impl Reads {
         match class(roster, path) {
             Class::Crate(at) => {
                 set(legs(at));
+                if let Some(reader) = generated_table_reader(path)
+                    .and_then(|name| roster.iter().position(|krate| krate.name == name))
+                {
+                    set(legs(reader));
+                }
                 if self.of_product(roster, at, path) {
                     set(product(at));
                     for (_, reader) in self.alone.iter().filter(|(from, _)| *from == product(at)) {

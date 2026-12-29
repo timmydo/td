@@ -2,6 +2,7 @@
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 pub mod block;
+mod breaks;
 pub mod fonts;
 mod generated;
 pub mod inline;
@@ -273,6 +274,7 @@ pub enum BoxKind {
     Text,
     Image,
     Break,
+    Opportunity,
     /// A `::before` or `::after` box's text, laid as text is: its node is
     /// the originating element and its text the styled document's own,
     /// never the DOM's (DESIGN.md, "Generated content").
@@ -715,6 +717,7 @@ impl<'d> StyledDocument<'d> {
                 {
                     match node.element().map(|e| e.name.as_str()) {
                         Some("br") => BoxKind::Break,
+                        Some("wbr") => BoxKind::Opportunity,
                         _ => BoxKind::Image,
                     }
                 } else if display == "inline" {
@@ -750,7 +753,8 @@ impl<'d> StyledDocument<'d> {
                 }
                 *parents.get_mut(node_id.index()).ok_or(Error::Invalid)? = Some(id);
                 *depths.get_mut(node_id.index()).ok_or(Error::Invalid)? = depth;
-                descend = !matches!(kind, BoxKind::Image | BoxKind::Break) && !opaque(node);
+                descend = !matches!(kind, BoxKind::Image | BoxKind::Break | BoxKind::Opportunity)
+                    && !opaque(node);
                 // Its `::before` box, its first child.
                 if extra > 0 && matches!(kind, BoxKind::Block | BoxKind::Inline) {
                     if let Some(style) = generation.style_of(node_id.index(), PseudoElement::Before)
@@ -1260,7 +1264,7 @@ fn replaced(node: &Node) -> bool {
     matches!(
         node.element().map(|e| (e.name.as_str(), e.namespace)),
         Some(
-            ("img" | "br", _)
+            ("img" | "br" | "wbr", _)
                 | ("svg", Namespace::Svg)
                 | ("input" | "select" | "textarea", Namespace::Html)
         )
@@ -1391,7 +1395,7 @@ fn default_budget(limits: Limits<'_>) -> Result<Budget, Error> {
         usize::MAX,
     )?)
 }
-fn keyword(style: &ComputedStyle, property: Property) -> &str {
+fn keyword(style: &ComputedStyle, property: Property) -> &'static str {
     match style.get(property) {
         Some(ComputedValue::Keyword(s)) => s,
         _ => "",

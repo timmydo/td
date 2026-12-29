@@ -552,6 +552,77 @@ fn expand_to(raw: &BTreeMap<u32, Vec<u32>>, limit: usize) -> io::Result<BTreeMap
     Ok(done)
 }
 
+fn line_classes(out: &mut String, data: &str) -> io::Result<()> {
+    let mut transitions = Vec::<(u32, &str)>::new();
+    let mut at = 0;
+    let mut emit = |start, kind| {
+        if transitions
+            .last()
+            .is_none_or(|&(_, previous)| previous != kind)
+        {
+            transitions.push((start, kind));
+        }
+    };
+    for row in data.lines() {
+        let fields = row.split('#').next().unwrap_or_default().trim();
+        if fields.is_empty() {
+            continue;
+        }
+        let (range, kind) = fields
+            .split_once(';')
+            .ok_or_else(|| invalid("missing Line_Break"))?;
+        let kind = kind.trim();
+        if !(2..=3).contains(&kind.len())
+            || !kind
+                .bytes()
+                .all(|v| v.is_ascii_uppercase() || v.is_ascii_digit())
+        {
+            return Err(invalid("bad Line_Break alias"));
+        }
+        let range = range.trim();
+        let (low, high) = range.split_once("..").unwrap_or((range, range));
+        let (low, high) = (codepoint(low)?, codepoint(high)?);
+        if low < at || high < low {
+            return Err(invalid("out of order Line_Break"));
+        }
+        if low > at {
+            emit(at, "XX");
+        }
+        emit(low, kind);
+        at = high + 1;
+    }
+    if at <= 0x10ffff {
+        emit(at, "XX");
+    }
+    let classes = transitions
+        .iter()
+        .map(|&(_, kind)| kind)
+        .collect::<BTreeSet<_>>();
+    let name = |kind: &str| {
+        let mut alias = kind.to_owned();
+        if let Some(tail) = alias.get_mut(1..) {
+            tail.make_ascii_lowercase();
+        }
+        alias
+    };
+    writeln!(
+        out,
+        "#[derive(Clone, Copy, Debug, Eq, PartialEq)]\npub enum LineBreak {{"
+    )
+    .map_err(io::Error::other)?;
+    for kind in classes {
+        writeln!(out, "    {},", name(kind)).map_err(io::Error::other)?;
+    }
+    writeln!(out, "}}\npub static LINE_BREAK: &[(u32, LineBreak)] = &[")
+        .map_err(io::Error::other)?;
+    for (start, kind) in transitions {
+        writeln!(out, "    (0x{start:04X}, LineBreak::{}),", name(kind))
+            .map_err(io::Error::other)?;
+    }
+    writeln!(out, "];").map_err(io::Error::other)?;
+    Ok(())
+}
+
 pub fn generate(directory: &Path) -> io::Result<String> {
     let inputs = inputs::load(directory)?;
     let source = |name| {
@@ -584,6 +655,7 @@ pub fn generate(directory: &Path) -> io::Result<String> {
         source("PropList.txt")?,
     )?;
     regexp::generate(&mut out, source)?;
+    line_classes(&mut out, source("LineBreak.txt")?)?;
     Ok(out)
 }
 

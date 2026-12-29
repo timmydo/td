@@ -17,7 +17,7 @@ mod cases {
         fn advance(&mut self, _: &ComputedStyle, c: char) -> u32 {
             match c {
                 '\u{200b}' | '\u{301}' => 0,
-                '界' => 16 * 64,
+                '界' | 'é' => 16 * 64,
                 _ => 8 * 64,
             }
         }
@@ -28,7 +28,7 @@ mod cases {
             }
         }
     }
-    const TEXT_CSS: &str = "plaintext{display:block;white-space:pre-wrap;font-family:monospace}";
+    const TEXT_CSS: &str = "plaintext{display:block;white-space:pre-wrap;overflow-wrap:break-word;font-family:monospace}";
     /// Margins, padding, borders and a percentage width the text's block
     /// is sized through.
     const BOXED_CSS: &str = "body{margin:3px 7%}div,plaintext{padding:0 5px;\
@@ -99,6 +99,39 @@ mod cases {
         layout(styled, &mut Metrics, &Request::new(viewport, 600.0))
             .unwrap()
             .line_count
+    }
+    #[test]
+    fn line_breaks_count_and_keep_one_fragment_with_tab_and_hyphens() {
+        let doc = parse("a\tb\u{ad}c\u{ad}def", Form::Plain);
+        let styled = styled(&doc, false, 64);
+        let count = counted(&styled, 104., 10);
+        let out = layout(&styled, &mut Metrics, &Request::new(104., 600.)).unwrap();
+        assert_eq!(count.laid, out.line_count);
+        assert_eq!(count.laid, 2);
+        assert_eq!(out.lines[0].width, 88.);
+        assert!(out.lines.iter().all(|line| line.fragments.len() == 1));
+        let mut shown = String::new();
+        let f = &out.lines[0].fragments[0];
+        crate::inline::replay(&styled, &mut Metrics, f, f.style, |e| shown.push(e.shown)).unwrap();
+        assert_eq!(shown, "a\tb\u{ad}c-");
+    }
+    #[test]
+    fn line_breaks_cut_before_a_mandatory_separator() {
+        for separator in ['\u{2028}', '\u{2029}'] {
+            let doc = parse(&format!("aa{separator}bb"), Form::Plain);
+            let styled = styled(&doc, false, 64);
+            let cut = counted(&styled, 104., 1);
+            assert_eq!((cut.end, cut.laid), (Some(2), 1));
+        }
+    }
+
+    #[test]
+    fn line_breaks_lookahead_survives_a_counting_chunk() {
+        let text = format!("{}aa .1", "a ".repeat(8190));
+        let doc = parse(&text, Form::Plain);
+        let styled = styled(&doc, false, 64);
+        let cut = counted(&styled, 48., 4096);
+        assert_eq!((cut.end, cut.laid), (Some(16383), 4096));
     }
     fn counted(styled: &StyledDocument<'_>, viewport: f64, cap: usize) -> Fit {
         fit(styled, &mut Metrics, viewport, cap, None).unwrap()
@@ -176,6 +209,30 @@ mod cases {
     }
 
     #[test]
+    fn line_breaks_keep_a_control_at_the_scalar_limit_when_cutting() {
+        let doc = parse("abcde\u{200b}     a", Form::Plain);
+        let styled = styled(&doc, false, 5);
+        let cut = counted(&styled, 56., 1);
+        assert_eq!((cut.end, cut.laid, cut.lines), (Some(5), 1, 1));
+    }
+
+    #[test]
+    fn line_breaks_a_discarded_control_alone_is_no_indent() {
+        let doc = parse("\u{200b}é    ", Form::Plain);
+        let styled = styled(&doc, true, 5);
+        let whole = counted(&styled, 64., 10);
+        assert_eq!((whole.laid, whole.lines), (1, 1));
+    }
+
+    #[test]
+    fn line_breaks_dropped_spaces_at_the_scalar_limit_end_the_line() {
+        let doc = parse("e\u{301}def    awwww", Form::Plain);
+        let styled = styled(&doc, true, 5);
+        let cut = counted(&styled, 47.5, 1);
+        assert_eq!((cut.end, cut.laid), (Some(10), 1));
+    }
+
+    #[test]
     fn a_cut_fits_its_cap_at_its_width_and_every_wider_one_and_keeps_all_it_can() {
         let mut random = Random(77);
         let mut within = 0;
@@ -191,7 +248,10 @@ mod cases {
             let whole = counted(&styled, viewport, usize::MAX);
             let cap = random.below(whole.lines.max(1) + 2) + 1;
             let cut = counted(&styled, viewport, cap);
-            assert!(cut.lines <= cap);
+            assert!(
+                cut.lines <= cap,
+                "case {case}, {viewport}, cap {cap}, {bound}, {cut:?} {all:?}"
+            );
             let Some(end) = cut.end else {
                 assert_eq!(
                     cut,
@@ -213,19 +273,13 @@ mod cases {
             let prefix = self::styled(&doc, boxed, bound);
             assert_eq!(node_text(&prefix), kept);
             let again = counted(&prefix, viewport, usize::MAX);
-            if at_newline || end == 0 {
-                assert_eq!((again.laid, again.lines), (cut.laid, cut.lines), "{all:?}");
-            } else {
-                // Within a line the count is the kept text's, or one more
-                // where a word split after a dropped indent, which the
-                // kept text keeps.
-                assert_eq!(again.laid, cut.laid, "{all:?} {end}");
-                assert!(
-                    (cut.lines - 1..=cut.lines).contains(&again.lines),
-                    "{all:?} {end}"
-                );
-                // The next laid line of the passing source line, or the
-                // rest of it, would have passed the cap but for that one.
+            assert_eq!(
+                (again.laid, again.lines),
+                (cut.laid, cut.lines),
+                "{all:?} {end}"
+            );
+            if !at_newline && end > 0 {
+                // Adding the next laid line would pass the cap.
                 let out = layout(&styled, &mut Metrics, &Request::new(viewport, 600.0)).unwrap();
                 let next = out
                     .lines
@@ -262,20 +316,17 @@ mod cases {
     }
 
     #[test]
-    fn a_wider_line_can_lay_more_where_an_indent_no_longer_drops() {
-        // At 4 columns the indent is dropped before "ab", which moves, and
-        // "ab c" fits; at 5 "   ab" fits, so "c" takes a line of its own.
-        // The body's margins take 16 px.
+    fn a_leading_indent_stays_on_the_first_line_at_both_widths() {
+        // Four columns fit "   a", five fit "   ab".
         let doc = parse("   ab c", Form::Plain);
         let styled = styled(&doc, false, 64);
         let narrow = counted(&styled, 48.0, usize::MAX);
         let wide = counted(&styled, 56.0, usize::MAX);
-        assert_eq!((narrow.laid, narrow.lines), (1, 2));
+        assert_eq!((narrow.laid, narrow.lines), (2, 2));
         assert_eq!((wide.laid, wide.lines), (2, 2));
-        // A cap of one keeps nothing: the source line's first laid line
-        // passes it with the indent counted.
+        // A cap of one keeps the indent and the first letter.
         let cut = counted(&styled, 48.0, 1);
-        assert_eq!((cut.end, cut.laid, cut.lines), (Some(0), 0, 0));
+        assert_eq!((cut.end, cut.laid, cut.lines), (Some(4), 1, 1));
     }
 
     #[test]
@@ -305,11 +356,10 @@ mod cases {
             let end = head.len() + 33 * 15;
             assert_eq!((cut.end, cut.laid), (Some(end), 33 + lines));
         }
-        // A word split after a dropped indent: the count keeps the
-        // indent's line, the kept text the indent, laid on the line.
-        let doc = parse(" abcdefghijklm界", Form::Plain);
-        let cut = counted(&self::styled(&doc, false, 64), 128.0, 2);
-        assert_eq!((cut.end, cut.laid, cut.lines), (Some(14), 1, 2));
+        // A split word keeps its indent in the counted and laid prefix.
+        let doc = parse(" abcdefghijklmé", Form::Plain);
+        let cut = counted(&self::styled(&doc, false, 64), 128.0, 1);
+        assert_eq!((cut.end, cut.laid, cut.lines), (Some(14), 1, 1));
         let doc = parse(" abcdefghijklm", Form::Plain);
         let kept = counted(&self::styled(&doc, false, 64), 128.0, usize::MAX);
         assert_eq!((kept.laid, kept.lines), (1, 1));

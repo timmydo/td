@@ -20,6 +20,7 @@ notice.
 
 | File | Bytes | SHA-256 |
 | --- | ---: | --- |
+| LineBreak.txt | 263180 | `e6a18fa91f8f6a6f8e534b1d3f128c21ada45bfe152eb6b1bcc5e15fd8ac92e6` |
 | UnicodeData.txt | 2198209 | `2e1efc1dcb59c575eedf5ccae60f95229f706ee6d031835247d843c11d96470c` |
 | DerivedNormalizationProps.txt | 1377582 | `71fd6a206a2c0cdd41feb6b7f656aa31091db45e9cedc926985d718397f9e488` |
 | NormalizationTest.txt | 2827429 | `5019ffd530751a741900c849c0e010332f142a3612234639bd200b82138a87db` |
@@ -146,6 +147,10 @@ generator, generated tables and checked runtime lookups. td-mime
 re-exports these lookups under its unicode module and uses them with
 td-nfc. Its mail-specific cursor and admission policy stay in td-mime.
 The 58,720-byte payload above covers the mail tables alone.
+
+For td-layout the generator reads LineBreak.txt and emits 3,616
+transitions in the Line_Break property. Their array payload is
+28,928 bytes. They use the existing Unicode License V3 notice.
 
 For td-page the generator adds 10,632 bytes of array payload from
 UnicodeData. It stores 810 contiguous ranges with a Bidi_Class

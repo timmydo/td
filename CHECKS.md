@@ -1063,6 +1063,9 @@ names. Its legs are the product and its tests, and what either reads.
   are the product's, since Cargo refuses the manifest without them.
 - A crate that may read or run something of another at run time, and
   cannot be shown to read one file, reads the whole of its legs.
+- Changes under `td-unicode/unicode/` also select td-layout's legs.
+  The Unicode line break table it uses is generated offline, so its
+  path dependency alone only sees a change to the generated source.
 - A native compositor test runs td-compositor's product.
 - td-mta's tests run programs that td-builder builds for them: td-crypto's
   test program, and the products of td-db-server and td-mail. A change to

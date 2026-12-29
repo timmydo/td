@@ -34,6 +34,7 @@ struct Measure {
     /// A collapsible space was the last scalar, or the line just started.
     last_space: bool,
     previous_cr: bool,
+    breaks: crate::breaks::Wrapping,
 }
 impl Measure {
     fn new() -> Self {
@@ -60,25 +61,30 @@ impl Measure {
             .saturating_add(advance);
         self.word_pending = 0;
     }
-    fn atomic(&mut self, least: i64, most: i64, soft: bool) {
-        if soft {
+    fn note(&mut self, decision: &crate::breaks::Decision) {
+        if decision.intrinsic {
+            if let Some(dash) = decision.hyphen.filter(|_| !decision.optional_dash) {
+                // A visible dash makes any held spaces interior.
+                self.word = self
+                    .word
+                    .saturating_add(self.word_pending)
+                    .saturating_add(dash);
+            }
             self.opportunity();
         }
+    }
+    fn atomic(&mut self, least: i64, most: i64, soft: bool, style: &ComputedStyle) {
+        let edge = self.breaks.atomic(soft, style);
+        self.note(&edge);
         self.solid(least);
         self.line = self.line.saturating_add(most.saturating_sub(least));
-        if soft {
-            self.opportunity();
-        }
     }
-    fn space(&mut self, advance: i64, soft: bool) {
+    fn space(&mut self, advance: i64) {
         self.pending = self.pending.saturating_add(advance);
-        if soft {
-            self.opportunity();
-        } else {
-            self.word_pending = self.word_pending.saturating_add(advance);
-        }
+        self.word_pending = self.word_pending.saturating_add(advance);
     }
     fn hard_break(&mut self) {
+        self.breaks = Default::default();
         self.indent = 0;
         self.opportunity();
         self.max = self.max.max(whole(self.line));
@@ -386,10 +392,12 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
         // item wraps, and spaces after it dropped as at a line's start.
         if let Some((advance, soft)) = lead {
             self.counters.step(1)?;
-            m.solid(advance);
-            if soft {
-                m.opportunity();
-            }
+            m.atomic(
+                advance,
+                advance,
+                soft,
+                self.styled.style(strut).ok_or(Error::Invalid)?,
+            );
         }
         for index in range {
             let id = match events.get(index).copied() {
@@ -416,13 +424,12 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
                 Some(Event::Atomic(id)) => {
                     let b = *self.styled.box_node(id).ok_or(Error::Invalid)?;
                     let parent = b.parent.and_then(|p| self.styled.box_node(p));
-                    let soft = parent
+                    let style = parent
                         .and_then(|p| self.styled.style(p.style))
-                        .map(|style| white_space(style).2)
                         .ok_or(Error::Invalid)?;
                     let role = self.role(&b)?;
                     let (least, most) = self.block_intrinsic(id, b, role, depth + 1)?;
-                    m.atomic(least, most, soft);
+                    m.atomic(least, most, white_space(style).2, style);
                     m.last_space = false;
                     in_word = false;
                     m.previous_cr = false;
@@ -443,14 +450,18 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
                     let (preserve, newline, soft) = white_space(style);
                     let spacing = letter_spacing(style);
                     let mode = keyword(style, Property::TextTransform);
-                    for scalar in text.chars() {
+                    let policy = crate::breaks::Policy::new(style);
+                    let mut source = text.chars();
+                    while let Some(scalar) = source.next() {
                         self.counters.step(1)?;
                         if m.previous_cr && scalar == '\n' && newline {
                             m.previous_cr = false;
                             continue;
                         }
                         m.previous_cr = scalar == '\r' && newline;
-                        if newline && matches!(scalar, '\n' | '\r') {
+                        if crate::breaks::mandatory(scalar)
+                            || newline && matches!(scalar, '\n' | '\r')
+                        {
                             m.hard_break();
                             in_word = false;
                             m.previous_cr = scalar == '\r';
@@ -462,6 +473,10 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
                         }
                         m.last_space = !preserve && ascii_space;
                         let (shown, _) = shown(scalar, preserve);
+                        let boundary = m.breaks.text(shown, source.as_str(), policy, soft, || {
+                            advance(self.metrics, style, '-', spacing)
+                        });
+                        m.note(&boundary);
                         let glyphs = transformed(mode, shown, &mut in_word);
                         if shown == '\t' {
                             let interval = match stops {
@@ -475,10 +490,10 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
                                 }
                             };
                             let pen = m.line.saturating_add(m.pending).saturating_add(m.indent);
-                            m.space(tab_advance(pen, interval), soft);
-                        } else if shown == ' ' {
-                            m.space(advance(self.metrics, style, ' ', spacing), soft);
-                        } else {
+                            m.space(tab_advance(pen, interval));
+                        } else if boundary.space {
+                            m.space(advance(self.metrics, style, ' ', spacing));
+                        } else if !boundary.control {
                             for (i, glyph) in glyphs.enumerate() {
                                 if i != 0 {
                                     self.counters.step(1)?;
@@ -486,6 +501,14 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
                                 m.solid(advance(self.metrics, style, glyph, spacing));
                             }
                         }
+                    }
+                }
+                BoxKind::Opportunity => {
+                    self.counters.step(1)?;
+                    let soft = white_space(style).2;
+                    m.breaks.hint(soft);
+                    if soft {
+                        m.previous_cr = false;
                     }
                 }
                 BoxKind::Break => {
@@ -513,6 +536,7 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
                         if soft { least } else { most } + around,
                         most + around,
                         soft,
+                        style,
                     );
                     m.last_space = false;
                     in_word = false;

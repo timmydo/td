@@ -186,6 +186,7 @@ dependencies = [
  "td-math",
  "td-pixels",
  "td-svg",
+ "td-unicode",
 ]
 
 [[package]]

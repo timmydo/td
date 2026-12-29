@@ -35,6 +35,8 @@ pub enum Property {
     FontStyle,
     TextDecoration,
     WhiteSpace,
+    OverflowWrap,
+    WordBreak,
     MarginTop,
     MarginRight,
     MarginBottom,
@@ -145,6 +147,8 @@ impl Property {
         Self::FontStyle,
         Self::TextDecoration,
         Self::WhiteSpace,
+        Self::OverflowWrap,
+        Self::WordBreak,
         Self::MarginTop,
         Self::MarginRight,
         Self::MarginBottom,
@@ -254,6 +258,8 @@ impl Property {
             Self::FontStyle => "font-style",
             Self::TextDecoration => "text-decoration",
             Self::WhiteSpace => "white-space",
+            Self::OverflowWrap => "overflow-wrap",
+            Self::WordBreak => "word-break",
             Self::MarginTop => "margin-top",
             Self::MarginRight => "margin-right",
             Self::MarginBottom => "margin-bottom",
@@ -371,6 +377,8 @@ impl Property {
                 | Self::FontWeight
                 | Self::FontStyle
                 | Self::WhiteSpace
+                | Self::WordBreak
+                | Self::OverflowWrap
                 | Self::ListStyleType
                 | Self::ListStylePosition
                 | Self::TextAlign
@@ -496,7 +504,9 @@ impl Property {
             Self::FontFamily => return None,
             Self::FontSize => ComputedValue::Length(Length::Px(16.0)),
             Self::FontWeight => ComputedValue::Weight(400),
-            Self::FontStyle | Self::WhiteSpace => ComputedValue::Keyword("normal"),
+            Self::FontStyle | Self::WhiteSpace | Self::WordBreak | Self::OverflowWrap => {
+                ComputedValue::Keyword("normal")
+            }
             Self::TextDecoration => ComputedValue::Decoration(Decoration::default()),
             Self::Width | Self::Height | Self::MinWidth | Self::MinHeight | Self::FlexBasis => {
                 ComputedValue::Length(Length::Auto)
@@ -1345,6 +1355,7 @@ pub(crate) fn parse_declaration(
 pub(crate) fn canonical(name: &str) -> &str {
     // Grid 1's gap names, aliases (Box Alignment 3 §8.4).
     match name {
+        name if name.eq_ignore_ascii_case("word-wrap") => "overflow-wrap",
         name if name.eq_ignore_ascii_case("grid-gap") => "gap",
         name if name.eq_ignore_ascii_case("grid-row-gap") => "row-gap",
         name if name.eq_ignore_ascii_case("grid-column-gap") => "column-gap",
@@ -1669,6 +1680,8 @@ fn parse_value(
             parse_families(values, memory)?.map(|v| Specified::Ready(ComputedValue::FontFamily(v)))
         }
         FontStyle => keyword(values, &["normal", "italic", "oblique"]),
+        OverflowWrap => keyword(values, &["normal", "anywhere", "break-word"]),
+        WordBreak => keyword(values, &["normal", "break-all", "keep-all", "break-word"]),
         WhiteSpace => keyword(
             values,
             &[

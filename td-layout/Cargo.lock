@@ -54,6 +54,7 @@ dependencies = [
  "td-math",
  "td-pixels",
  "td-svg",
+ "td-unicode",
 ]
 
 [[package]]
@@ -81,3 +82,7 @@ dependencies = [
  "td-html",
  "td-math",
 ]
+
+[[package]]
+name = "td-unicode"
+version = "0.1.0"

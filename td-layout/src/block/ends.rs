@@ -101,7 +101,11 @@ mod cases {
     #[test]
     fn paragraphs_wrap_split_and_end() {
         assert_eq!(
-            ends("<p id=a>one two three<p id=b>abcdefghij", "", 40.0),
+            ends(
+                "<p id=a>one two three<p id=b>abcdefghij",
+                "#b{overflow-wrap:break-word}",
+                40.0
+            ),
             expect(&[
                 ("a", "one", Wrap),
                 ("a", "two", Wrap),
@@ -110,6 +114,32 @@ mod cases {
                 ("b", "fghij", End),
             ])
         );
+    }
+    #[test]
+    fn line_breaks_a_pending_space_or_hint_recovers_from_a_cut() {
+        for (head, tail) in [
+            (
+                "<span style=white-space:pre-wrap>ab </span>",
+                "<span style=white-space:pre> ccc</span>",
+            ),
+            (
+                "<span style=white-space:nowrap>abdx</span>",
+                "<wbr><span style=white-space:nowrap>ccc</span>",
+            ),
+        ] {
+            let lines = ends_at(&format!("<p id=a>{head}{tail}"), "", 400., 3);
+            assert_eq!(lines.last().unwrap().1, "ccc", "{head}{tail}");
+        }
+    }
+    #[test]
+    fn line_breaks_start_fresh_after_dropped_text() {
+        let lines = ends_at(
+            "<p id=a><span style=white-space:nowrap>aax🇯</span>🇦🇧🇨",
+            "",
+            16.,
+            3,
+        );
+        assert_eq!(lines[1..], expect(&[("a", "🇦🇧", Wrap), ("a", "🇨", End)]));
     }
     #[test]
     fn breaks_and_preserved_newlines() {
@@ -284,7 +314,7 @@ mod cases {
         assert_eq!(
             ends(
                 "<p id=a>a bbbb<span style=\"letter-spacing:20px\">c</span></p>",
-                "",
+                "p{overflow-wrap:break-word}",
                 50.0
             ),
             expect(&[("a", "a", Wrap), ("a", "bbbb", Split), ("a", "c", End)])
@@ -294,19 +324,23 @@ mod cases {
         assert_eq!(
             ends(
                 "<p id=a>a <span style=white-space:nowrap>bcdefgh</span>i",
-                "",
+                "p{overflow-wrap:break-word}",
                 40.0
             ),
             expect(&[("a", "a", Wrap), ("a", "bcdefgh", Split), ("a", "i", End)])
         );
-        // A word wider than the line splits after leading spaces it drops.
+        // The indent stays with the first part of the split word.
         assert_eq!(
             ends(
                 "<div id=a>   abcdefgh</div>",
-                "div{white-space:pre-wrap}",
+                "div{white-space:pre-wrap;overflow-wrap:break-word}",
                 40.0
             ),
-            expect(&[("a", "abcde", Split), ("a", "fgh", End)])
+            expect(&[
+                ("a", "   ab", Split),
+                ("a", "cdefg", Split),
+                ("a", "h", End)
+            ])
         );
     }
     #[test]
@@ -343,7 +377,7 @@ mod cases {
         assert_eq!(
             ends(
                 "<ul><li id=a><span style=white-space:normal>abcde</span></ul>",
-                "li{list-style-position:inside;white-space:nowrap}",
+                "li{list-style-position:inside;white-space:nowrap;overflow-wrap:break-word}",
                 16.0
             ),
             expect(&[

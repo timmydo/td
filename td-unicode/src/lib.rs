@@ -5,7 +5,15 @@ mod unicode_tables;
 use core::cmp::Ordering;
 use unicode_tables as tables;
 
-pub use tables::Bidi;
+pub use tables::{Bidi, LineBreak};
+
+/// The Unicode Line_Break property, before tailoring (UAX #14, LB1).
+pub fn line_break(value: char) -> LineBreak {
+    let end = tables::LINE_BREAK.partition_point(|&(start, _)| start <= u32::from(value));
+    end.checked_sub(1)
+        .and_then(|i| tables::LINE_BREAK.get(i))
+        .map_or(LineBreak::Xx, |row| row.1)
+}
 
 /// The assigned scalar's Bidi_Class. Unassigned values default to L.
 pub fn bidi_class(value: char) -> Bidi {

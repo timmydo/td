@@ -97,6 +97,7 @@ dependencies = [
  "td-math",
  "td-pixels",
  "td-svg",
+ "td-unicode",
 ]
 
 [[package]]
@@ -162,6 +163,10 @@ dependencies = [
  "td-pixels",
  "td-svg",
 ]
+
+[[package]]
+name = "td-unicode"
+version = "0.1.0"
 
 [[package]]
 name = "td-webp"

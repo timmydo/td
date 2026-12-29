@@ -27,6 +27,7 @@ td-dom = { path = "../td-dom" }
 td-math = { path = "../td-math" }
 td-pixels = { path = "../td-pixels" }
 td-svg = { path = "../td-svg" }
+td-unicode = { path = "../td-unicode" }
 [package.metadata.td-gate]
 clippy-all-targets = true
 [lints.clippy]

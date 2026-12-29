@@ -6021,7 +6021,7 @@ impl Vouchers {
 /// engine-keyed digest takes it, so a change to that code re-keys every
 /// engine-keyed pass as an engine change does.
 pub(crate) const PREFLIGHT_RECORDER_DIGEST: &str =
-    "7c19d3c3dedaf7c2a5cbf72806df9e007b8079ce8722cfff1e592c0f20cbde47";
+    "eb8bf516844e8d5303a5b11fd983d7b8f8576e05aca428b99d5edbb0bad58d64";
 
 /// The host digests a preflight verdict is held under: `full`
 /// binds both builders' loaded bytes, `engine` only their engine
@@ -6832,6 +6832,13 @@ fn joined_quoted(text: &str) -> String {
         .enumerate()
         .filter_map(|(i, part)| (i % 2 == 1).then_some(part))
         .collect()
+}
+
+// The Unicode tables are generated offline. Exercise the layout
+// consumer when the inputs change, even before regeneration.
+fn generated_table_reader(path: &str) -> Option<&'static str> {
+    path.starts_with("td-unicode/unicode/")
+        .then_some("td-layout")
 }
 
 // td-mta's tests run the td-db-server that its test wrapper builds, which
@@ -14204,6 +14211,7 @@ mod tests {
                     "td-js",
                     "td-js-web",
                     "td-web",
+                    "td-layout",
                     "td-mime",
                     "td-page",
                     "td-mail",
@@ -14251,6 +14259,24 @@ mod tests {
             ] {
                 assert!(path_output(&root, &path).contains("td-builder check"));
             }
+        }
+    }
+
+    #[test]
+    fn unicode_data_selects_layout_checks() {
+        let root = repo_root();
+        if !root.join("td-layout/Cargo.toml").is_file() {
+            eprintln!("SKIP: builder-only sandbox has no layout sources");
+            return;
+        }
+        let commands =
+            cargo_test_cmds(&root, &["td-unicode/unicode/17.0.0/LineBreak.txt".into()]).unwrap();
+        for action in ["test", "clippy"] {
+            let layout = format!("cargo {action} --frozen --manifest-path td-layout/Cargo.toml");
+            assert!(
+                commands.iter().any(|cmd| cmd.contains(&layout)),
+                "{commands:?}"
+            );
         }
     }
 
@@ -14674,6 +14700,7 @@ mod tests {
                 [
                     "td-ecma-regex",
                     "td-js",
+                    "td-layout",
                     "td-mime",
                     "td-page",
                     "td-sh-syntax"
@@ -15004,6 +15031,7 @@ mod tests {
         "fn record_cargo",
         "fn fixture_units",
         "fn native_compositor",
+        "fn generated_table_reader",
     ];
 
     /// An engine-keyed pass is shared by every builder with the same

@@ -583,7 +583,7 @@ mod cases {
         let html = "<table id=t><colgroup><col id=k style=width:50px><col></colgroup>\
             <tr><td id=a>aaaaaaaaaaaaaaaa<td id=b style=width:30px>b<td id=c>c\
             <tr><td>x<td>y<td id=z>zzzzzzzzzzzzzzzzzzzzzzzzzzzz</table>";
-        let css = "table{table-layout:fixed;width:200px;border-spacing:0}td{padding:0}";
+        let css = "table{table-layout:fixed;width:200px;border-spacing:0}td{padding:0;overflow-wrap:break-word}";
         let (doc, out) = lay(html, css, 400.0);
         assert_eq!(border(&doc, &out, "t").2, 200.0);
         assert_eq!(border(&doc, &out, "a").2, 50.0);
