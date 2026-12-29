@@ -16,6 +16,7 @@ use td_mta::{
     ids::{AccountId, DeviceId, IdentityId},
     machine::{Listening, Machine},
     network_time, ports,
+    schema_step::{self, Database, Place, State},
     tddb::{self, MailSchema, Owner, Store},
 };
 
@@ -45,6 +46,7 @@ pub(super) struct Options {
     mail: PathBuf,
     resolvers: PathBuf,
     time: PathBuf,
+    health: PathBuf,
     store: PathBuf,
     database: PathBuf,
     database_config: PathBuf,
@@ -61,6 +63,7 @@ impl Options {
             mail: "/var/lib/td/mail".into(),
             resolvers: "/etc/resolv.conf".into(),
             time: network_time::STATUS.into(),
+            health: schema_step::HEALTH.into(),
             store: "/var/home/td-mta/mail.store".into(),
             database: "/bin/td-db-server".into(),
             database_config: "/etc/td-mta/database".into(),
@@ -120,6 +123,7 @@ pub(super) fn arguments(args: impl Iterator<Item = OsString>) -> Option<Options>
             "--mail" => &mut options.mail,
             "--resolvers" => &mut options.resolvers,
             "--time" => &mut options.time,
+            "--health" => &mut options.health,
             "--store" => &mut options.store,
             "--database" => &mut options.database,
             "--database-config" => &mut options.database_config,
@@ -226,7 +230,64 @@ impl From<Failure> for Refusal {
 }
 impl From<ports::Error> for Refusal {
     fn from(error: ports::Error) -> Self {
-        adapter("store", error).into()
+        let mut why = Self::from(adapter("store", error));
+        if error == ports::Error::Schema {
+            why.help = "the store has another version than this system: status says more".into();
+        }
+        why
+    }
+}
+/// Why the store does not come to this system's version by itself.
+impl From<Place> for Refusal {
+    fn from(place: Place) -> Self {
+        let Place { store, program, .. } = place;
+        let short = match place.state {
+            State::Refused => place.short,
+            _ => 0,
+        };
+        let (code, help) = match place.state {
+            State::Refused if short > 0 => (
+                "no-room",
+                "its new indexes may need more than the store and its disk have. Give the data \
+                 disk more, after which it goes on by itself, or go back with rollback, which \
+                 loses nothing. Bytes that are lacking",
+            ),
+            State::Unknown if store > program => (
+                "newer",
+                "a newer system changed it, and this one cannot use it any more: install the \
+                 newer one again with update-from-source. Mail is as it was. To stay with this \
+                 system, restore a backup from before that update on a new server",
+            ),
+            State::Unknown => (
+                "older",
+                "this one can only change a store of the version before: install a system from \
+                 in between first",
+            ),
+            State::Refused => (
+                "refused",
+                "the store's server does not begin the change. Go back with rollback, which \
+                 loses nothing",
+            ),
+            State::Failed => (
+                "failed",
+                "what is stored does not fit the new version, and the store takes no change \
+                 now: go back with rollback, which loses nothing",
+            ),
+            _ => (
+                "stuck",
+                "the change to the new version has not moved for half an hour: \
+                 /var/log/svc/mta-db.log may say why. Go back with rollback, which loses \
+                 nothing",
+            ),
+        };
+        let versions = format_args!("the store has version {store}, this system needs {program}");
+        let storage = td_alloc::Alloc::UNLIMITED;
+        let text = if short > 0 {
+            td_alloc::format_in(&storage, format_args!("{versions}: {help}: {short}"))
+        } else {
+            td_alloc::format_in(&storage, format_args!("{versions}: {help}"))
+        };
+        Self::new("store", code, text.unwrap_or_else(|_| help.into()))
     }
 }
 impl From<tddb::Failure> for Refusal {
@@ -395,6 +456,15 @@ impl<'a> Context<'a> {
         } else {
             Err(Refusal::clock())
         }
+    }
+
+    /// The store's server at `run`, and the version that this program needs.
+    fn database<'b>(&'b self, run: &'b Path) -> (Database<'b>, u64) {
+        let program = &self.options.database;
+        (
+            Database { program, run },
+            self.store.schema.schema().version(),
+        )
     }
 
     /// The store for a command that changes it, which no restore replaces
@@ -652,8 +722,41 @@ fn date(ms: i64) -> String {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn a_store_that_needs_a_person_names_the_way_out() {
+        let dir = td_fs::TempDir::new("mail-change").unwrap();
+        let program = dir.path().join("database");
+        for (version, migration, short, code, help) in [
+            (6, "prepared", 5000, "no-room", "lacking: 5000"),
+            (6, "prepared", 0, "refused", "rollback"),
+            (6, "failed", 0, "failed", "rollback"),
+            (6, "begun", 0, "stuck", "rollback"),
+            (5, "none", 0, "older", "in between"),
+            (8, "none", 0, "newer", "update-from-source"),
+        ] {
+            let script = format!(
+                "#!/bin/sh\nprintf 'version {version}\\nmigration {migration}\\n\
+                 migration_rows 1\\nmigration_rows_most 2\\nmigration_idle_ms 0\\n\
+                 migration_short_bytes {short}\\n'\n"
+            );
+            std::fs::write(&program, script).unwrap();
+            let mode = std::fs::Permissions::from_mode(0o700);
+            std::fs::set_permissions(&program, mode).unwrap();
+            let database = Database {
+                program: &program,
+                run: dir.path(),
+            };
+            let why = Refusal::from(schema_step::look(database, 7).unwrap());
+            assert_eq!((why.stage, why.code), ("store", code));
+            assert!(why.help.contains(help), "{}", why.help);
+            assert!(why.help.contains(&format!("version {version}")));
+        }
+    }
 
     #[test]
     fn a_key_runs_the_commands_of_its_role_and_never_gives_options() {

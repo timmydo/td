@@ -1,5 +1,5 @@
 //! Giving out a backup of the store, and taking one back in.
-use super::{Answer, Context, Options, Refusal};
+use super::{schema_step, Answer, Context, Options, Refusal, State};
 use std::{
     fs::{self, File},
     io::{self, Read, Write},
@@ -279,6 +279,22 @@ impl Context<'_> {
         Ok(())
     }
 
+    /// Take a store of the version before to this system's, however long
+    /// that takes while it moves.
+    fn renew(&self, server: &Private) -> Result<(), Refusal> {
+        let (database, version) = self.database(&server.run);
+        loop {
+            let place = schema_step::advance(database, version, true)?;
+            if place.state == State::Same {
+                return Ok(());
+            }
+            if place.stuck() {
+                return Err(place.into());
+            }
+            thread::sleep(Duration::from_millis(200));
+        }
+    }
+
     /// Take the store from a backup on standard input, if this server has
     /// no account yet.
     pub(super) fn restore(&self) -> Result<Answer, Refusal> {
@@ -297,6 +313,7 @@ impl Context<'_> {
         // All of that took minutes. What follows writes the time.
         self.clock()?;
         let server = Private::start(options, &store, stage.file("run"))?;
+        self.renew(&server)?;
         let mut open = database(options, "barrier");
         succeed(open.arg("--run").arg(&server.run).arg("--clear"), "open")?;
         let restored = Store {

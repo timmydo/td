@@ -39,7 +39,7 @@ fn schema_parses_and_plans() {
         panic!("mail.tdb does not plan: {e}");
     }
     assert_eq!(s.store(), "mail");
-    assert_eq!(s.version(), 1);
+    assert_eq!(s.version(), 2);
     assert!(s.table("route_owner_receipts").is_none());
     assert_eq!(s.tables().len(), 38);
 }
@@ -52,7 +52,7 @@ fn the_schema_is_the_one_of_the_stores_that_exist() {
     let digest: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
     assert_eq!(
         digest,
-        "f6e47e9ee637e8ceba44937635e96e955d834b180695d06a1353a242e6dca255"
+        "8e638a838b9b1123ad31f8917a80f450c544e5fd49b4385d667be24673441e3e"
     );
 }
 

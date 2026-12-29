@@ -1,6 +1,7 @@
 //! Whether the mail server is well, and what its domains need in DNS.
 use super::{
-    backup, date, edits, json_text, network_time, ports, Answer, Context, Options, Refusal,
+    backup, date, edits, json_text, network_time, ports, schema_step, Answer, Context, Options,
+    Refusal, State,
 };
 use std::{
     fmt::Write as _,
@@ -143,6 +144,11 @@ impl Context<'_> {
                 report.clock(&clock, self.options);
                 return Ok(report.answer());
             }
+            Err(why) if why.code == "schema-changed" => {
+                self.change(&mut report, why)?;
+                report.clock(&clock, self.options);
+                return Ok(report.answer());
+            }
             owner => owner?,
         };
         let selected = owner.selected()?;
@@ -214,6 +220,31 @@ impl Context<'_> {
         report.attend(late, "backup");
 
         Ok(report.answer())
+    }
+
+    /// How far the store is on its way to the version of this system, whose
+    /// services wait for it.
+    fn change(&self, report: &mut Report, why: Refusal) -> Result<(), Refusal> {
+        let (database, version) = self.database(&self.options.run);
+        let place = schema_step::look(database, version)?;
+        if place.state == State::Same {
+            return Err(why);
+        }
+        if place.stuck() {
+            return Err(place.into());
+        }
+        let state = match place.state {
+            State::Before if !schema_step::system_is_well(&self.options.health) => {
+                "waiting-for-system"
+            }
+            state => state.name(),
+        };
+        report.field("store_version", format_args!("{}", place.store));
+        report.field("system_version", format_args!("{}", place.program));
+        report.field("store_change", format_args!("\"{state}\""));
+        report.field("store_change_rows", format_args!("{}", place.rows));
+        report.field("store_change_rows_most", format_args!("{}", place.most));
+        Ok(())
     }
 
     /// What the services said last, and whether the two that answer the

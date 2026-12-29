@@ -135,6 +135,7 @@ pub mod root_headers;
 pub mod route;
 mod route_health;
 mod route_lease;
+pub mod schema_step;
 mod search_index;
 pub mod sender_authentication;
 mod smtp_admission;

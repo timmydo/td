@@ -17,7 +17,7 @@
 -- to 65,536 bytes; search fields and candidate text stay within their
 -- maxima.
 
-store mail version 1;
+store mail version 2;
 
 -- td-mta's store epoch: a restored store gets a new one, which no
 -- request prepared for the old one passes.

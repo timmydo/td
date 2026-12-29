@@ -6219,7 +6219,8 @@ const HEALTHWATCH_ETC_NAME: &str = "healthwatch";
 /// The health transaction's record: bootsuccess writes one of the two values
 /// on its way out, and the desktop session and the server's healthwatch read
 /// it, so all three name it here. td-secret's login VM fixture
-/// (`login_system_vm.rs`) reads it too, with its own literals.
+/// (`login_system_vm.rs`) and td-mta (`schema_step.rs`), which changes a mail
+/// store only after a success, read it too, with their own literals.
 const HEALTH_RECORD: &str = "/run/td-boot-success-ok";
 const HEALTH_RECORD_SUCCESS: &str = "td-boot-success-v1";
 const HEALTH_RECORD_FAILURE: &str = "td-boot-failure-v1";
@@ -21538,6 +21539,10 @@ mod server_tests {
         };
         assert_eq!(value(unit("mta-db"), "requires"), Some("mta-disk"));
         assert_eq!(value(unit("mta-db"), "after"), Some("mta-disk"));
+        // Its probe changes an old store once the system is well.
+        let step = include_str!("../../../td-mta/src/schema_step.rs");
+        assert!(step.contains(&format!("HEALTH: &str = \"{HEALTH_RECORD}\"")));
+        assert!(step.contains(&format!("WELL: &str = \"{HEALTH_RECORD_SUCCESS}\"")));
         for (name, exec) in [
             ("mta-acme", "/bin/td-mta appliance acme"),
             ("mta-receive", "/bin/td-mta appliance receive"),

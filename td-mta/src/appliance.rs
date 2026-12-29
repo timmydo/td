@@ -14,6 +14,7 @@ use std::{
 };
 use td_mta::{
     network_time, ports,
+    schema_step::{self, Database, State},
     tddb::{MailSchema, Store},
 };
 
@@ -105,12 +106,26 @@ fn database(store: &Path) -> io::Result<ExitCode> {
 }
 
 /// Whether the store takes a connection from this program, which it does
-/// only under the schema that the program knows.
+/// only under the schema that the program knows. Each probe takes a store of
+/// the version before along on its way there. That begins only once the
+/// system will not go back by itself to the one before, which cannot use the
+/// store afterwards.
 fn ready() -> Result<(), ports::Error> {
     let budget = td_alloc::Budget::new(READY).map_err(|_| ports::Error::Capacity)?;
+    let schema = MailSchema::load(&budget)?;
+    let run = Path::new(RUN);
+    let database = Database {
+        program: Path::new(DATABASE),
+        run,
+    };
+    let may = schema_step::system_is_well(Path::new(schema_step::HEALTH));
+    let place = schema_step::advance(database, schema.schema().version(), may);
+    if place.map_err(|_| ports::Error::Busy)?.state != State::Same {
+        return Err(ports::Error::Schema);
+    }
     let store = Store {
-        schema: &MailSchema::load(&budget)?,
-        run: Path::new(RUN),
+        schema: &schema,
+        run,
         budget: &budget,
     };
     store.answers(Instant::now() + Duration::from_secs(10))

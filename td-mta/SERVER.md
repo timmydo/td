@@ -241,9 +241,41 @@ PROFILE is a directory of public inputs, never secrets:
 | `mail` | one line: host name, ACME contact address, ACME directory URL |
 
 Updates are the server's ordinary ones, `td-admin update-from-source` and a
-reboot. The services start only on a store with the schema they were built
-for. There is one version of it so far. A test holds its text to that of the
-stores that exist, since nothing changes a store yet.
+reboot. The services start only on a store with the version of the schema that
+they were built for. The next section says how a store gets there. A test holds
+the schema's text, so that nobody changes it without a new version once a store
+with mail has it.
+
+### A new version of the store
+
+A system whose schema is one version newer changes the store by itself after
+the restart:
+
+1. It waits until it has found itself well, which takes minutes, and 27 at
+   most. One that does not come up goes back to the system before by itself
+   until then, and that one finds the store as it was.
+2. The store's server compares what the new indexes may take with what the
+   store and its disk have left. If that is too little it does not begin, and
+   the store stays as it was.
+3. It builds the indexes. That takes the longer the more mail there is.
+4. It changes over to the new version in one step.
+
+No service works from the restart to the end. Other servers keep their mail and
+try again, and td-mail shows what it has. `status` says how far the store is. A
+restart or a power cut loses nothing: the change goes on from where it was.
+
+**After the last step the system before refuses the store.** `rollback` then
+gives a server that takes no mail, and its `status` says `newer`. The way out
+is to update again: the store is whole, and serves as soon as the newer system
+runs. Whoever has to stay with the system before restores a backup from before
+the update on a new server, and loses what came since. So a backup is pulled
+before each update. Until the last step `rollback` does what it always does:
+the system before drops what was begun and works on.
+
+`restore` takes a backup of the version before too, and changes the store
+before it puts it in its place. A backup from a newer system needs that system.
+A system knows only the way from the version before. A store that is further
+behind needs a system from in between first.
 
 ### The machine
 
@@ -547,6 +579,23 @@ which updates, reboots and changed settings do not explain.
 | `configuration-refused` | a service cannot use the configuration: its file in `/var/log/svc` says why, and the operator command that set it can set it again |
 | `store-nearly-full` | four fifths of the store are used, or the disk has less room than a backup needs |
 | `backup` | the last backup is older than a day and a half, or there is none |
+
+After an update that brings [a new version of the store](#a-new-version-of-the-store)
+`status` says only `store_version`, `system_version` and in `store_change` what
+the store does: `waiting-for-system` until the system has found itself well,
+then `waiting`, `building` and `built`. While it builds, `store_change_rows`
+counts the rows read of `store_change_rows_most`. No time is set for that, and
+`attention` stays empty as long as something moves. The command fails, and its
+`help` names the way out, if a person has to do something:
+
+| `error` | What it means |
+| --- | --- |
+| `newer` | the system went back, and the store has the newer one's version: update again |
+| `older` | a system from in between has to come first |
+| `no-room` | the store and its disk may not have the room for the new indexes, and `help` says how much is missing. With more on the data disk it goes on by itself |
+| `refused` | the store's server does not begin for another reason: go back with `rollback` |
+| `failed` | what is stored does not fit the new version: go back with `rollback` |
+| `stuck` | nothing has moved for half an hour |
 
 ## Moving an account in
 

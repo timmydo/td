@@ -181,9 +181,15 @@ stays as it is, since the store is on its own disk:
 ssh td-admin@mail.example.com rollback
 ```
 
-If `status` fails with `schema-changed`, the installed version was made for
-another store: go back. A server that cannot update itself gets a new
-image instead ([td-infra](../td-infra/MAIL.md#flows), "Replace").
+An update may bring a new version of the store. The new system then changes the
+store after the restart, and takes no mail until that is done. `status` says in
+`store_change` how far it is. Once it is done the version before cannot use the
+store any more: after a `rollback`, `status` says `newer`, and the server works
+again when you update again. [SERVER.md](SERVER.md#a-new-version-of-the-store)
+says more. If `status` fails, its `help` says what to do.
+
+A server that cannot update itself gets a new image instead
+([td-infra](../td-infra/MAIL.md#flows), "Replace").
 
 ## A lost device
 

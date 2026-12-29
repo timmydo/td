@@ -354,17 +354,21 @@ pub(super) fn hear(status: &Path, ahead: i64) {
 }
 
 /// The machine the server runs on: its store, its files and its listeners.
-struct Place {
+pub(super) struct Place {
     program: PathBuf,
     dir: TempDir,
     /// Where the operator's commands find the store.
     run: PathBuf,
-    server: Server,
+    pub server: Server,
     listeners: [(&'static str, TcpListener); 3],
 }
 
 impl Place {
     fn new(names: SocketAddr) -> Self {
+        Self::with(td_mta_schema::SCHEMA, names)
+    }
+
+    pub fn with(schema: &str, names: SocketAddr) -> Self {
         let dir = TempDir::new("mail-machine").unwrap();
         for name in ["scratch", "home"] {
             let mut private = std::fs::DirBuilder::new();
@@ -379,7 +383,7 @@ impl Place {
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
             (role, listener)
         };
-        let mut server = Server::on_disk(td_mta_schema::SCHEMA);
+        let mut server = Server::on_disk(schema);
         server.start();
         Self {
             program: program(),
@@ -392,7 +396,7 @@ impl Place {
 
     /// Let the time service hear that it is `ahead` seconds before the
     /// machine's own time.
-    fn hear(&self, ahead: i64) {
+    pub fn hear(&self, ahead: i64) {
         hear(&self.file("time"), ahead);
     }
 
@@ -403,6 +407,7 @@ impl Place {
         operator.arg("--mail").arg(self.file("mail"));
         operator.arg("--resolvers").arg(self.file("resolv.conf"));
         operator.arg("--time").arg(self.file("time"));
+        operator.arg("--health").arg(self.file("health"));
         for (flag, role) in [("--smtp", "receive"), ("--https", "web")] {
             operator.arg(flag).arg(self.address(role).to_string());
         }
@@ -440,13 +445,13 @@ impl Place {
     }
 
     /// The line of a command, and whether all was well.
-    fn told(&self, command: &str, input: &[u8]) -> (bool, Json) {
+    pub fn told(&self, command: &str, input: &[u8]) -> (bool, Json) {
         let (well, line) = self.operator(command, input);
         let line = std::str::from_utf8(&line).unwrap();
         (well, td_json::parse(line.trim()).expect(line))
     }
 
-    fn done(&self, command: &str, input: &[u8]) -> Json {
+    pub fn done(&self, command: &str, input: &[u8]) -> Json {
         let (well, line) = self.told(command, input);
         assert!(well, "{command}: {line}");
         line
@@ -465,7 +470,7 @@ impl Place {
         (socket, fetch)
     }
 
-    fn file(&self, name: &str) -> PathBuf {
+    pub fn file(&self, name: &str) -> PathBuf {
         self.dir.path().join(name)
     }
 
