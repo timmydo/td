@@ -5149,6 +5149,31 @@ mod tests {
         assert!(refused.unwrap_err().to_string().contains("read-only"));
     }
 
+    /// A draft that the server finds gone when it is to delete it, state or
+    /// not, may have been sent: this did not delete it.
+    #[test]
+    fn a_draft_gone_at_its_deletion_is_not_one_this_deleted() {
+        let _env = crate::testing::env_lock();
+        let dir = td_fs::TempDir::new("mail-destroy-gone").unwrap();
+        std::env::set_var("XDG_RUNTIME_DIR", dir.path());
+        std::fs::create_dir(dir.join("td-fetch")).unwrap();
+        let draft = td_json::json!({
+            "id": "m", "keywords": {"$draft": true}, "mailboxIds": {"drafts": true}
+        });
+        let gone = (
+            "Email/set",
+            td_json::json!({"accountId": "account", "notDestroyed": {"m": {"type": "notFound"}}}),
+        );
+        for (answer, done) in [(gone, false), (destroyed("m"), true)] {
+            let replies = vec![found("s1", std::slice::from_ref(&draft)), answer];
+            answered(dir.path(), replies, |client| {
+                let filed = client.destroy_draft_in("drafts", "m").unwrap();
+                assert_eq!(matches!(filed, Deletion::Done), done);
+                assert_eq!(matches!(filed, Deletion::Gone), !done);
+            });
+        }
+    }
+
     /// A deletion an earlier td-mail queued names no folder.
     #[test]
     fn a_queued_deletion_keeps_its_folder() {

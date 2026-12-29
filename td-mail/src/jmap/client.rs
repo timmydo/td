@@ -1686,8 +1686,13 @@ impl JmapClient {
                     && reply.1.get("type").and_then(Json::as_str) == Some("stateMismatch")
             });
             if !mismatch {
-                self.confirm_destructions(&response, &ids)?;
-                return Ok(Deletion::Done);
+                // A server that does not hold the state may say here that
+                // another request took the message meanwhile.
+                return Ok(if self.confirm_destructions(&response, &ids)? {
+                    Deletion::Done
+                } else {
+                    Deletion::Gone
+                });
             }
         }
         Err(JmapError::Api(
@@ -1738,11 +1743,12 @@ impl JmapClient {
         Err(invalid())
     }
 
+    /// Whether this request deleted them all: one may have been gone.
     fn confirm_destructions(
         &self,
         response: &JmapResponse,
         ids: &[String],
-    ) -> Result<(), JmapError> {
+    ) -> Result<bool, JmapError> {
         let reply = response
             .method_responses
             .first()
@@ -1771,6 +1777,7 @@ impl JmapClient {
         if refused.is_some_and(|value| !value.is_null() && value.as_object().is_none()) {
             return Err(JmapError::Api("Invalid Email/set notDestroyed".into()));
         }
+        let mut all = true;
         for id in ids {
             let confirmed = destroyed
                 .iter()
@@ -1779,7 +1786,10 @@ impl JmapClient {
             match (confirmed, error) {
                 (true, None) => (),
                 (false, Some(error))
-                    if error.get("type").and_then(Json::as_str) == Some("notFound") => {}
+                    if error.get("type").and_then(Json::as_str) == Some("notFound") =>
+                {
+                    all = false
+                }
                 (_, Some(error)) => {
                     return Err(JmapError::Api(format!(
                         "Email/set destroy refused {id}: {error}"
@@ -1792,7 +1802,7 @@ impl JmapClient {
                 }
             }
         }
-        Ok(())
+        Ok(all)
     }
 
     // ---- submission ------------------------------------------------------
@@ -2740,9 +2750,11 @@ mod tests {
         };
         let ids = ["a".to_string(), "b".to_string()];
         let good = json!({"accountId":"account","destroyed":["a"],"notDestroyed":{"b":{"type":"notFound"}}});
-        assert!(client
-            .confirm_destructions(&response("Email/set", "0", good.clone()), &ids)
-            .is_ok());
+        let both = json!({"accountId":"account","destroyed":["a","b"]});
+        for (body, all) in [(good.clone(), false), (both, true)] {
+            let found = client.confirm_destructions(&response("Email/set", "0", body), &ids);
+            assert_eq!(found.unwrap(), all);
+        }
         assert!(client
             .confirm_destructions(
                 &response("error", "0", json!({"type":"accountNotFound"})),

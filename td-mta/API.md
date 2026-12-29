@@ -6775,8 +6775,8 @@ opts into Mail. CONFORMANCE.md lists the flows td-mail needs of a service.
 Arguments are accountId, ids and properties. The account must be the sole
 configured personal account. Unknown arguments, invalid shapes and unknown
 properties return invalidArguments; a well-formed unavailable account returns
-accountNotFound. Omitted/null ids enumerate all Mailboxes only if the complete
-set fits the configured object limit. Explicit arrays count every input ID
+accountNotFound. Omitted/null ids enumerate all Mailboxes, also more than the
+configured object limit. Explicit arrays count every input ID
 against that limit and emit each distinct ID once. Missing and other-type IDs
 appear in notFound. Omitted/null properties select all, and an empty selection
 still emits id. Result references use the common retained argument resolver.
