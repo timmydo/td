@@ -237,6 +237,41 @@ impl From<ports::Error> for Refusal {
         why
     }
 }
+impl Refusal {
+    /// Why a backup, whose store is at `place`, does not come to this
+    /// system's version. The server and its own store are as they were.
+    fn unfit(place: Place) -> Self {
+        let Place { store, program, .. } = place;
+        let short = match place.state {
+            State::Refused => place.short,
+            _ => 0,
+        };
+        let code = Self::from(place).code;
+        let help = match code {
+            "no-room" => {
+                "its new indexes may need more than the data disk has left. Give the disk more \
+                 and restore again. Bytes that are lacking"
+            }
+            "newer" => "restore it on a system as new as the one it comes from",
+            _ => {
+                "restore it on a system of its own version, and update that one from version to \
+                 version"
+            }
+        };
+        let what = format_args!(
+            "the backup has version {store}, this system needs {program}, and nothing was \
+             restored"
+        );
+        let storage = td_alloc::Alloc::UNLIMITED;
+        let text = if short > 0 {
+            td_alloc::format_in(&storage, format_args!("{what}: {help}: {short}"))
+        } else {
+            td_alloc::format_in(&storage, format_args!("{what}: {help}"))
+        };
+        Self::new("store", code, text.unwrap_or_else(|_| help.into()))
+    }
+}
+
 /// Why the store does not come to this system's version by itself.
 impl From<Place> for Refusal {
     fn from(place: Place) -> Self {
@@ -751,10 +786,19 @@ mod tests {
                 program: &program,
                 run: dir.path(),
             };
-            let why = Refusal::from(schema_step::look(database, 7).unwrap());
+            let place = schema_step::look(database, 7).unwrap();
+            let why = Refusal::from(place);
             assert_eq!((why.stage, why.code), ("store", code));
             assert!(why.help.contains(help), "{}", why.help);
             assert!(why.help.contains(&format!("version {version}")));
+            // Neither goes on by itself nor back with the system.
+            let why = Refusal::unfit(place);
+            assert_eq!((why.stage, why.code), ("store", code));
+            assert!(why.help.contains(&format!("version {version}")));
+            assert_eq!(why.help.contains("lacking: 5000"), short > 0);
+            for not in ["rollback", "by itself", "update-from-source"] {
+                assert!(!why.help.contains(not), "{}", why.help);
+            }
         }
     }
 

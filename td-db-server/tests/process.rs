@@ -970,6 +970,24 @@ fn a_migration_without_room_for_its_index_does_not_begin() {
     assert!(matches!(put(&mut c), Outcome::Committed { .. }));
     let idle = stat(&f, "migration_idle_ms");
     assert!(idle <= stat(&f, "uptime_ms"));
+    // Whoever asks again prepares again, and nobody reads meanwhile that
+    // nothing is or was refused.
+    std::thread::scope(|scope| {
+        let asks = scope.spawn(|| {
+            for _ in 0..200 {
+                prepare(&mut a, v2.as_bytes(), 4096).unwrap();
+            }
+        });
+        while !asks.is_finished() {
+            let now = stats(&f);
+            assert_eq!(field(&now, "migration"), "prepared");
+            assert_ne!(field(&now, "migration_short_bytes"), "0");
+        }
+    });
+    // What it lacked goes with what was prepared.
+    prepare(&mut a, b"store q", 4096).unwrap_err();
+    assert_eq!(field(&stats(&f), "migration"), "none");
+    assert_eq!(stat(&f, "migration_short_bytes"), 0);
     drop((c, a));
     assert!(f.stop(child).success());
 

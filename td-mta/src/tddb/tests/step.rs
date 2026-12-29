@@ -261,3 +261,29 @@ fn a_backup_of_the_version_before_is_restored() {
     drop(owner);
     assert_eq!(read(&site, made.password(), &ids), mail);
 }
+
+/// Neither `rollback` nor an update changes anything about the server that a
+/// backup was to go to.
+#[test]
+fn a_backup_that_is_not_restored_says_what_to_do_with_it() {
+    let current = "\nstore mail version 2;\n";
+    let next = td_mta_schema::SCHEMA.replace(current, "\nstore mail version 3;\n");
+    let mut newer = Server::create(&next);
+    newer.start();
+    let copy = newer.file("copy");
+    let command = ["backup", "--run"].map(AsRef::as_ref);
+    let (run, out) = (newer.run(), "--out".as_ref());
+    let command = [&command[..], &[run.as_os_str(), out, copy.as_os_str()]];
+    newer.command(&command.concat());
+    let backup = std::fs::read(&copy).unwrap();
+
+    let nowhere = (std::net::Ipv4Addr::LOCALHOST, 53).into();
+    let place = Place::with(td_mta_schema::SCHEMA, nowhere);
+    place.hear(0);
+    let (well, line) = place.told("restore", &backup);
+    assert_eq!((well, &line["error"]), (false, &json!("newer")), "{line}");
+    let help = line["help"].as_str().unwrap();
+    assert!(help.contains("nothing was restored"), "{help}");
+    assert!(!help.contains("update-from-source"), "{help}");
+    assert_eq!(place.told("status", b"").1["status"], json!("ok"));
+}

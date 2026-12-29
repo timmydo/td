@@ -6592,7 +6592,7 @@ invalidArguments. For /changes the corresponding unrecognized/out-of-range
 token gives cannotCalculateChanges. Valid history range is floor <= sequence
 <= current sequence with the same account/epoch/type. Codec range checking
 does not acquire a view or prove retained history; the adapter must pin it.
-The floor rises: the owner's upkeep forgets all but an account's last 50,000
+The floor rises: the upkeep service forgets all but an account's last 50,000
 changes, 5,000 or more at a time (`tddb/forget.rs`). One transaction raises the
 floor and deletes the first of their rows, so no reader finds a gap.
 

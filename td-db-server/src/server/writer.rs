@@ -305,6 +305,7 @@ impl<'a, 'c, 'd, 's> Writer<'a, 'c, 'd, 's> {
             let step = if have {
                 self.with_source(src.as_slice(), resumed.take(), answer_to.take())
             } else {
+                self.unprepared();
                 self.serve(None)
             };
             match step {
@@ -386,6 +387,7 @@ impl<'a, 'c, 'd, 's> Writer<'a, 'c, 'd, 's> {
     ) -> Step {
         let fail = |w: &mut Self, m: &str| -> Step {
             if let Some(i) = answer_to {
+                w.unprepared();
                 if let Some(mut g) = w.slot(i) {
                     refuse(&mut g, m);
                 }
@@ -483,10 +485,20 @@ impl<'a, 'c, 'd, 's> Writer<'a, 'c, 'd, 's> {
             builder: built,
         };
         let step = self.serve(Some(&mut pend));
-        if self.pending.is_none() {
-            self.hub.engine.migration.store(0, Ordering::Relaxed);
+        // One prepared anew takes the place of this one: until it has, or
+        // is refused, what is said of this one holds.
+        if !matches!(step, Step::Prepare(_)) {
+            self.unprepared();
         }
         step
+    }
+
+    /// Nothing is prepared any more, unless the store has one pending.
+    fn unprepared(&self) {
+        if self.pending.is_none() {
+            self.hub.engine.migration.store(0, Ordering::Relaxed);
+            self.hub.engine.migration_short.store(0, Ordering::Relaxed);
+        }
     }
 
     /// A migration began, or this server took it up, with `rows` rows to
@@ -495,7 +507,6 @@ impl<'a, 'c, 'd, 's> Writer<'a, 'c, 'd, 's> {
         let e = &self.hub.engine;
         e.migration_rows.store(0, Ordering::Relaxed);
         e.migration_rows_most.store(rows, Ordering::Relaxed);
-        e.migration_short.store(0, Ordering::Relaxed);
         self.hub.moved();
     }
 
@@ -1097,11 +1108,12 @@ impl<'a, 'c, 'd, 's> Writer<'a, 'c, 'd, 's> {
                         return None;
                     }
                 };
-                if left.bytes > room {
-                    self.hub
-                        .engine
-                        .migration_short
-                        .store(left.bytes - room, Ordering::Relaxed);
+                let short = left.bytes.saturating_sub(room);
+                self.hub
+                    .engine
+                    .migration_short
+                    .store(short, Ordering::Relaxed);
+                if short > 0 {
                     let mut text = [0u8; 255];
                     refuse(
                         g,

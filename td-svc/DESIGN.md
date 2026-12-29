@@ -1900,8 +1900,10 @@ The optional `mail-server-x86-64` variant adds the desktop's `time` daemon,
 the oneshot `mta-disk`, which mounts the store's disk, and six daemons.
 `mta-db` requires the disk, and opens the store only under a clock that can be
 used, for which it waits up to ten minutes after a start without a network
-([why](../td-mta/SERVER.md#what-the-server-is)). Its probe waits until the
-store answers with the packaged schema. The other five require the disk too
+([why](../td-mta/SERVER.md#what-the-server-is)). Its probe takes a store of the
+version before to the packaged schema
+([how](../td-mta/SERVER.md#a-new-version-of-the-store)) and waits until the
+store answers with that. The other five require the disk too
 and start after `mta-db`: if it has not answered in time they wait for it
 themselves. A `requires=` would keep them off for as long, and nobody would
 tell other mail servers meanwhile to come again later.

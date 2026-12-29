@@ -273,7 +273,8 @@ before each update. Until the last step `rollback` does what it always does:
 the system before drops what was begun and works on.
 
 `restore` takes a backup of the version before too, and changes the store
-before it puts it in its place. A backup from a newer system needs that system.
+before it puts it in its place. If it cannot, it says why and restores
+nothing. A backup from a newer system needs that system.
 A system knows only the way from the version before. A store that is further
 behind needs a system from in between first.
 
@@ -581,12 +582,14 @@ which updates, reboots and changed settings do not explain.
 | `backup` | the last backup is older than a day and a half, or there is none |
 
 After an update that brings [a new version of the store](#a-new-version-of-the-store)
-`status` says only `store_version`, `system_version` and in `store_change` what
-the store does: `waiting-for-system` until the system has found itself well,
-then `waiting`, `building` and `built`. While it builds, `store_change_rows`
-counts the rows read of `store_change_rows_most`. No time is set for that, and
-`attention` stays empty as long as something moves. The command fails, and its
-`help` names the way out, if a person has to do something:
+`status` leaves out what only an open store knows. It says `store_version`,
+`system_version` and in `store_change` what the store does:
+`waiting-for-system` until the system has found itself well, then `waiting`,
+`building` and `built`. `store_change_rows` counts the rows read for the new
+indexes, of `store_change_rows_most`; both are 0 before it builds. No time is
+set for that. `network_time` is there as always, and `attention` names only
+`no-network-time`. The command fails, and its `help` names the way out, if a
+person has to do something:
 
 | `error` | What it means |
 | --- | --- |

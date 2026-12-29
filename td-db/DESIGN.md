@@ -4069,7 +4069,9 @@ the first if that is more, as rows written meanwhile are read too.
 `migration_idle_ms` is the time since the server started or a migration
 last began, committed a step or activated: a build that moves keeps it
 low, however long it takes. `migration_short_bytes` is what the last
-`Begin` refused for room lacked, 0 once one began.
+`Begin` lacked for room, 0 once one had it or nothing is prepared.
+Preparing again in place of what is prepared does not pass through the
+state `none`, which would say that nothing was refused.
 
 The space lines are bytes, in this order:
 

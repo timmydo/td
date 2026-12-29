@@ -289,7 +289,7 @@ impl Context<'_> {
                 return Ok(());
             }
             if place.stuck() {
-                return Err(place.into());
+                return Err(Refusal::unfit(place));
             }
             thread::sleep(Duration::from_millis(200));
         }
