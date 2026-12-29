@@ -3040,8 +3040,9 @@
         return e.cancelled;
     }
 
-    const post=handler=>{
-        const job={handler,args:[],id:0,level:0,repeat:false,due:native("timerNow"),order:++order,index:-1};
+    const post=(handler,delay=0)=>{
+        const job={handler,args:[],id:0,level:0,repeat:false,
+                   due:native("timerNow")+delay,order:++order,index:-1};
         repair(heap.length,job);
         return job;
     };

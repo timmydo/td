@@ -26,7 +26,17 @@
     function aborted() {
         return new Failure("Request aborted","AbortError");
     }
+    const truncate=Math.trunc;
     class AbortSignal {
+        static timeout(milliseconds) {
+            const delay=truncate(+milliseconds);
+            if(!(delay>=0 && delay<=9007199254740991)) throw new Bad("Invalid timeout");
+            const controller=new AbortController();
+            events.post(()=>apply(abort,controller,[
+                new Failure("The operation timed out","TimeoutError")
+            ]),delay);
+            return state(controllers,controller);
+        }
         constructor(){ throw new Bad("Illegal constructor"); }
         get aborted(){ return state(signals,this).aborted; }
         get reason(){ return state(signals,this).reason; }
@@ -68,6 +78,7 @@
             events.emit(signal,"abort");
         }
     }
+    const abort=AbortController.prototype.abort;
     // A stream cursor is private to a response. Only fresh copies
     // of chunks cross into page code, including after clone().
     function response(data,bytes,r=create(Response.prototype),table=replies) {

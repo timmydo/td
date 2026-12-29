@@ -802,6 +802,14 @@ Script abort rejects with the signal reason, host abort with
 AbortError. The signal is an EventTarget. Script abort emits
 one synchronous abort event after cancelling all matching tickets.
 
+[AbortSignal.timeout](https://dom.spec.whatwg.org/#dom-abortsignal-timeout)
+converts milliseconds as a [range-checked unsigned long long](https://webidl.spec.whatwg.org/#abstract-opdef-converttoint).
+A private task on the session timer heap expires the signal even for
+a zero delay. It has no public timer handle or signed 32-bit delay
+conversion. Expiry follows the controller cancellation path with one
+TimeoutError DOMException shared by the signal and rejected requests.
+Host deadlines and the request limit still apply.
+
 The same grant exposes asynchronous XMLHttpRequest. open admits
 the same methods. Following [the XHR standard](https://xhr.spec.whatwg.org/#the-open()-method),
 it rejects malformed method tokens with SyntaxError and forbidden

@@ -161,6 +161,88 @@ fn out_of_order_foreign_and_duplicate_replies() {
 }
 
 #[test]
+fn timeout_signal_is_a_later_private_task_with_one_named_reason() {
+    let mut h = Clock::default();
+    let mut s = session(
+        r#"<p id=x>.</p><script>
+        const n=document.getElementById("x");
+        const a=AbortSignal.timeout(0);
+        if (!(a instanceof AbortSignal) || a.reason!==undefined) throw 1;
+        a.throwIfAborted();
+        n.textContent+=a.aborted;
+        a.onabort=e=>{
+            if (!e.isTrusted || e.target!==a || !a.aborted ||
+                !(a.reason instanceof DOMException) || a.reason.name!=="TimeoutError") throw 2;
+            try {a.throwIfAborted();throw 3} catch(err) {if(err!==a.reason) throw err}
+            n.textContent+="!";
+            fetch("never",{signal:a}).catch(err=>n.textContent+=err===a.reason);
+        };
+        clearTimeout(1);
+        AbortController.prototype.abort=()=>{throw 4};
+        </script>"#,
+    );
+    assert_timer_text(&mut s, ".false");
+    assert!(s.run_due_timer(&mut h).unwrap());
+    assert_timer_text(&mut s, ".false!true");
+    assert!(s.take_fetch().is_none());
+    assert!(!s.run_due_timer(&mut h).unwrap());
+    assert_eq!(s.errors(), 0);
+}
+
+#[test]
+fn timeout_signal_cancels_pending_fetch_once() {
+    let mut h = Clock::default();
+    let mut s = session(
+        r#"<p id=x>.</p><script>
+        const n=document.getElementById("x"), signal=AbortSignal.timeout("25.8");
+        signal.onabort=()=>n.textContent+="A";
+        fetch("pending",{signal}).then(()=>n.textContent+="late",
+            e=>n.textContent+=e===signal.reason && e.name==="TimeoutError");
+        </script>"#,
+    );
+    assert_eq!(s.next_timer_ms(), Some(25));
+    let req = s.take_fetch().unwrap();
+    h.ms = 24;
+    assert!(!s.run_due_timer(&mut h).unwrap());
+    assert!(!req.ticket.cancelled());
+    h.ms = 25;
+    assert!(s.run_due_timer(&mut h).unwrap());
+    assert!(req.ticket.cancelled());
+    assert!(!s
+        .deliver_reply(&mut h, &req.ticket, response(200, "late"))
+        .unwrap());
+    assert!(!s.run_due_timer(&mut h).unwrap());
+    assert_timer_text(&mut s, ".Atrue");
+    assert_eq!(s.errors(), 0);
+}
+
+#[test]
+fn timeout_signal_enforces_range_without_timer_wraparound() {
+    let mut h = Clock::default();
+    let mut s = session(
+        r#"<p id=x>.</p><script>
+        const n=document.getElementById("x");
+        for(const v of [undefined, -1, NaN, Infinity, -Infinity, 9007199254740992, Symbol()]) {
+            try {AbortSignal.timeout(v);throw 1}
+            catch(e) {if(!(e instanceof TypeError)) throw e}
+        }
+        const a=AbortSignal.timeout(4294967301);
+        a.onabort=()=>n.textContent+="A";
+        AbortSignal.timeout(9007199254740991);
+        n.textContent+="ok";
+        </script>"#,
+    );
+    assert_timer_text(&mut s, ".ok");
+    assert_eq!(s.next_timer_ms(), Some(4_294_967_301));
+    h.ms = 4_294_967_300;
+    assert!(!s.run_due_timer(&mut h).unwrap());
+    h.ms += 1;
+    assert!(s.run_due_timer(&mut h).unwrap());
+    assert_timer_text(&mut s, ".okA");
+    assert_eq!(s.next_timer_ms(), Some(9_007_199_254_740_991));
+}
+
+#[test]
 fn abort_before_and_after_handoff() {
     let mut h = Clock::default();
     let mut s = session(
