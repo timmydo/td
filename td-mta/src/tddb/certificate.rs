@@ -2,7 +2,7 @@
 //! and getting and renewing it.
 use super::{
     owner::{Failure, Owner},
-    publish::{refusal, until, upload, Content, Stop},
+    publish::{refusal, until, upload, Content, Stop, SETTLE},
     service::{at_epoch, epoch, uint, Store},
     RoleSocket,
 };
@@ -20,6 +20,7 @@ use crate::{
     ports::Error,
 };
 use std::{
+    path::Path,
     sync::{PoisonError, RwLock},
     time::{Duration, Instant},
 };
@@ -144,6 +145,9 @@ impl Owner<'_> {
 pub struct Issuance<'a> {
     pub store: Store<'a>,
     pub machine: &'a Machine,
+    /// Where the time service says what it heard. The authority may answer
+    /// slowly, so each write looks at it.
+    pub time: &'a Path,
     /// What the authority finds on port 80 when it asks.
     pub challenge: &'a RwLock<Current>,
 }
@@ -197,6 +201,9 @@ impl<'a> Issuance<'a> {
 
     /// Say in the log what became of an attempt. Nothing depends on it.
     pub(super) fn note(&self, boot: BootId, kind: Kind) -> Result<(), Error> {
+        if !network_time::usable(self.time) {
+            return Err(Error::Busy);
+        }
         let end = Instant::now() + VISIT;
         let mut entropy = SystemEntropy::try_new()?;
         let mut db = self.store.connect(Role::Acme, end, &mut entropy)?;
@@ -307,13 +314,16 @@ struct Held<'w, 'a> {
 
 impl Held<'_, '_> {
     /// Make one transaction of one call, whose last value may be a chain
-    /// of certificates.
+    /// of certificates. Under a clock that is wrong nothing is written.
     fn write(
         &mut self,
         name: &str,
         args: &[Value<'_>],
         pair: Option<(&[u8], &[u8])>,
     ) -> Result<(), acme::Error> {
+        if !network_time::usable(self.work.time) {
+            return Err(acme::Error::Database);
+        }
         let end = Instant::now() + VISIT;
         let mut entropy = SystemEntropy::try_new()?;
         let mut db = self
@@ -346,7 +356,7 @@ impl Held<'_, '_> {
             Ok(()) => {}
             Err(Refused::Unknown { pending, .. }) => {
                 let store = &self.work.store;
-                match store.settle(&pending, end, &mut entropy) {
+                match store.settle(&pending, Instant::now() + SETTLE, &mut entropy) {
                     Ok(()) => {}
                     Err(Stop::Refused(error)) => return Err(failure(error)),
                     Err(Stop::Again | Stop::Unknown) => return Err(acme::Error::Database),

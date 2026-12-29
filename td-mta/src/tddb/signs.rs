@@ -1,7 +1,7 @@
 //! The signs of life that the services give in the store.
 use super::{
     owner::Owner,
-    publish::{refusal, until},
+    publish::{refusal, until, SETTLE},
     service::{capacity, Store},
 };
 use crate::ports::Error;
@@ -39,9 +39,10 @@ impl Store<'_> {
             Arg::Value(Value::Bool(started)),
         ];
         match db.publish(&[CallIn { statement, args }], until(end), |_, _| ()) {
-            // A start is counted, so once is enough.
+            // A start is counted, so once is enough. Waiting for the answer
+            // may have taken all of the time until `end`.
             Err(Refused::Unknown { pending, .. }) => self
-                .settle(&pending, end, &mut entropy)
+                .settle(&pending, Instant::now() + SETTLE, &mut entropy)
                 .map_err(|_| Error::Busy),
             made => made.map_err(refusal),
         }

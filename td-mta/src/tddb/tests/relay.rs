@@ -13,6 +13,7 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex,
     },
+    time::Duration,
 };
 use td_db_client::wire::{Head, Kind, HEAD};
 use td_fs::TempDir;
@@ -24,6 +25,8 @@ pub enum Cut {
     Before,
     /// The store commits it, and its answer is lost.
     After,
+    /// The same, but the connection stays for so long.
+    Late(Duration),
 }
 
 /// What to do with a transaction, given how many there were before it.
@@ -148,13 +151,18 @@ fn serve(
     [pages, uploads, snapshots, broken, last, left]: &[Arc<AtomicUsize>; 6],
 ) {
     let lost = Arc::new(AtomicBool::new(false));
+    let late = Arc::new(Mutex::new(Duration::ZERO));
     let (from, to) = (store.try_clone().unwrap(), client.try_clone().unwrap());
     let answers = {
-        let lost = lost.clone();
+        let (lost, late) = (lost.clone(), late.clone());
         std::thread::spawn(move || {
             let (mut from, mut to) = (from, to);
             while let Ok((_, frame)) = frame(&mut from) {
-                if lost.load(Ordering::SeqCst) || to.write_all(&frame).is_err() {
+                if lost.load(Ordering::SeqCst) {
+                    std::thread::sleep(*late.lock().unwrap());
+                    break;
+                }
+                if to.write_all(&frame).is_err() {
                     break;
                 }
             }
@@ -208,6 +216,9 @@ fn serve(
         }
         let now = cut.is_some();
         if now {
+            if let Some(Cut::Late(time)) = cut {
+                *late.lock().unwrap() = time;
+            }
             lost.store(true, Ordering::SeqCst);
             left.store(last.load(Ordering::SeqCst), Ordering::SeqCst);
         }

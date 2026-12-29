@@ -39,6 +39,29 @@ pub(super) struct Authority<'a> {
     busy: Option<u16>,
     /// When the next exchange was given up, if it is to be.
     given_up: Option<i64>,
+    /// How far ahead a clock is once the next exchange is over.
+    meanwhile: Option<(&'a TimeService, i64)>,
+}
+
+/// What a machine's time service says.
+pub(super) struct TimeService {
+    pub status: PathBuf,
+    _dir: td_fs::TempDir,
+}
+impl TimeService {
+    /// The machine's clock is right.
+    pub fn new() -> Self {
+        let dir = td_fs::TempDir::new("mail-clock").unwrap();
+        let clock = Self {
+            status: dir.path().join("time"),
+            _dir: dir,
+        };
+        clock.hear(0);
+        clock
+    }
+    fn hear(&self, ahead: i64) {
+        super::whole::hear(&self.status, ahead);
+    }
 }
 
 impl<'a> Authority<'a> {
@@ -52,6 +75,7 @@ impl<'a> Authority<'a> {
             root: Vec::new(),
             busy: None,
             given_up: None,
+            meanwhile: None,
         }
     }
 
@@ -133,6 +157,9 @@ impl Exchange for Authority<'_> {
             content_type: None,
             body: Vec::new(),
         };
+        if let Some((clock, ahead)) = self.meanwhile.take() {
+            clock.hear(ahead);
+        }
         if let Some(at) = &mut self.given_up {
             std::thread::sleep(Duration::from_millis(200));
             *at = RuntimeClock::new().sample().unwrap().utc_ms;
@@ -224,6 +251,7 @@ fn a_certificate_is_asked_for_once_however_many_answers_are_lost() {
         budget: &budget,
     };
     let mut owner = Owner::open(store, soon(), true).unwrap();
+    let clock = TimeService::new();
     let mut certify = |name: &str, relay: &Relay| {
         let machine = machine(&budget, name);
         owner.accept_terms(&machine).unwrap();
@@ -232,6 +260,7 @@ fn a_certificate_is_asked_for_once_however_many_answers_are_lost() {
         let work = Issuance {
             store: Store { run: &run, ..store },
             machine: &machine,
+            time: &clock.status,
             challenge: &challenge,
         };
         let mut authority = Authority::new(&work);
@@ -251,14 +280,63 @@ fn a_certificate_is_asked_for_once_however_many_answers_are_lost() {
     certify("mail.example.test", &last);
     assert_eq!(last.cuts.load(Ordering::SeqCst), 0);
 
-    // And a start that it counted is not told again.
-    let lost = Relay::new(&run, Role::Acme, Cut::After, 1);
-    let run = lost.run();
-    let end = Instant::now() + Duration::from_secs(5);
-    let signed = Store { run: &run, ..store }.sign(Role::Acme, "ready", true, end);
-    assert_eq!(signed, Ok(()));
-    assert_eq!(lost.cuts.load(Ordering::SeqCst), 0);
-    assert_eq!(owner.signs().unwrap()[0].starts, 1);
+    // And a start that it counted is not told again, even if waiting for the
+    // answer took all of the time.
+    let time = Duration::from_secs(5);
+    for (cut, role) in [
+        (Cut::After, Role::Acme),
+        (Cut::Late(2 * time), Role::Receive),
+    ] {
+        let lost = Relay::new(&run, role, cut, 1);
+        let run = lost.run();
+        let signed = Store { run: &run, ..store }.sign(role, "ready", true, Instant::now() + time);
+        assert_eq!(signed, Ok(()), "{cut:?}");
+        assert_eq!(lost.cuts.load(Ordering::SeqCst), 0);
+    }
+    let signs = owner.signs().unwrap();
+    assert!(signs.iter().map(|sign| sign.starts).eq([1, 1]), "{signs:?}");
+}
+
+#[test]
+fn a_clock_that_goes_wrong_during_a_step_writes_nothing() {
+    let _configuration = crate::config::preimage::tests::lock();
+    let budget = budget();
+    let mail = MailSchema::load(&budget).unwrap();
+    let mut server = Server::create(td_mta_schema::SCHEMA);
+    server.start();
+    let run = server.run();
+    let store = Store {
+        schema: &mail,
+        run: &run,
+        budget: &budget,
+    };
+    let machine = machine(&budget, "mx.example.test");
+    let mut owner = Owner::open(store, soon(), true).unwrap();
+    owner.accept_terms(&machine).unwrap();
+    let challenge = RwLock::new(nothing(&machine));
+    let clock = TimeService::new();
+    let work = Issuance {
+        store,
+        machine: &machine,
+        time: &clock.status,
+        challenge: &challenge,
+    };
+    let mut authority = Authority::new(&work);
+    // It answers, and neither that nor that it failed is written.
+    authority.meanwhile = Some((&clock, 3600));
+    let before = authority.state().encode().to_vec();
+    assert!(work.step(&mut authority).is_err());
+    assert!(authority.meanwhile.is_none());
+    assert_eq!(authority.state().encode().to_vec(), before);
+    let kind = Kind::CertificateRenewed { expires_utc_ms: 1 };
+    let boot = BootId::from_bytes([7; 16]);
+    assert_eq!(work.note(boot, kind), Err(Error::Busy));
+    assert_eq!(owner.logged(10).unwrap().len(), 0);
+
+    clock.hear(0);
+    authority.certify(&work);
+    let known = owner.certificate(&machine).unwrap().unwrap();
+    assert_eq!((known.generation, known.failures), (1, 0));
 }
 
 #[test]
@@ -276,9 +354,11 @@ fn a_certificate_is_asked_for_once_its_terms_are_accepted() {
     };
     let machine = machine(&budget, "mx.example.test");
     let challenge = RwLock::new(nothing(&machine));
+    let clock = TimeService::new();
     let work = Issuance {
         store,
         machine: &machine,
+        time: &clock.status,
         challenge: &challenge,
     };
     let mut authority = Authority::new(&work);

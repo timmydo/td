@@ -453,6 +453,7 @@ impl Process<'_> {
             let work = Issuance {
                 store: self.store,
                 machine: self.machine,
+                time: self.time,
                 challenge: &current,
             };
             // The log is lost with the store, which the next step waits for.
@@ -478,6 +479,10 @@ impl Process<'_> {
                     deadline: Instant::now() + ATTEMPT_DURATION,
                 };
                 let step = work.step(&mut authority);
+                // It could write nothing, and the next turn says why.
+                if step.is_err() && !network_time::usable(self.time) {
+                    continue;
+                }
                 let over = Said::over(said, &step);
                 let (new, pause) = match step {
                     Ok(Step::Terms) => (Some(Said::Terms), WAIT),

@@ -859,9 +859,11 @@ fn a_message_comes_in_and_its_answer_goes_out() {
             authorization: String::new(),
             expires: Instant::now(),
         });
+        let time = place.file("time");
         let issuance = Issuance {
             store,
             machine: &machine,
+            time: &time,
             challenge: &challenge,
         };
         let mut authority = Authority::new(&issuance);

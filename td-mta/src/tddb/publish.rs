@@ -133,6 +133,10 @@ fn passes(error: client::Error) -> bool {
 const WORK_MS: u32 = 9_000;
 const _: () = assert!((WORK_MS as u128) < STEP.as_millis());
 
+/// How long to ask what became of a transaction, where the wait for its
+/// answer may have been the whole job.
+pub(super) const SETTLE: Duration = Duration::from_secs(10);
+
 /// Let a transaction be tried until `job`.
 pub(super) fn until(job: Instant) -> impl FnMut(Attempt) -> u32 {
     move |attempt| {
