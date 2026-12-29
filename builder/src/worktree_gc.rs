@@ -1034,6 +1034,28 @@ mod cargo_cache {
         now.duration_since(at).unwrap_or_default()
     }
 
+    /// When a file of the private Git metadata at `path` last changed. The
+    /// time of a directory does not count: a mere `git status` changes it by
+    /// making `index.lock` and removing it again.
+    fn git_change(path: &Path) -> io::Result<SystemTime> {
+        let mut newest = SystemTime::UNIX_EPOCH;
+        for entry in fs::read_dir(path)? {
+            let entry = entry?;
+            let change = match entry.file_type() {
+                Ok(kind) if kind.is_dir() => git_change(&entry.path()),
+                Ok(_) => last_change(&entry.path()),
+                Err(e) => Err(e),
+            };
+            newest = match change {
+                Ok(at) => newest.max(at),
+                // Such a lock, gone meanwhile.
+                Err(e) if e.kind() == io::ErrorKind::NotFound => newest,
+                Err(e) => return Err(e),
+            };
+        }
+        Ok(newest)
+    }
+
     /// When a program below `path` was last read, as by running it. Cleanups
     /// read no programs. A disk may note only one read a day.
     fn last_run(path: &Path) -> io::Result<SystemTime> {
@@ -1971,7 +1993,7 @@ mod cargo_cache {
             if crate::run_record::any_live(root)? {
                 return Ok(Found::Stays("a recorded run"));
             }
-            let mut used = last_change(&admin)?;
+            let mut used = git_change(&admin)?;
             if since(self.now, used) < self.landed {
                 return Ok(Found::Stays("recent activity"));
             }
@@ -3028,6 +3050,39 @@ mod cargo_cache {
             assert_eq!(fs::read(tree.join("file")).unwrap(), b"changed");
             assert!(tree.join("td-example/new").exists());
             assert!(tree.join(".td-build-cache/agent-scratch/note").exists());
+        }
+
+        #[test]
+        fn a_look_at_the_state_of_a_checkout_is_no_use_of_it() {
+            let (_root, repo, proc) = clone();
+            let tree = open_checkout(&repo, "open");
+            let admin = PathBuf::from(text(&tree, &["rev-parse", "--absolute-git-dir"]).unwrap());
+            let status = || {
+                // Git compares whole seconds, and writes the index of a checkout
+                // whose files are not older than it.
+                std::thread::sleep(Duration::from_millis(1100));
+                let mut git = base(&tree);
+                let git = git.env("GIT_OPTIONAL_LOCKS", "1").arg("status");
+                assert!(git.output().unwrap().status.success());
+            };
+            // The first writes it, as the files were just made.
+            status();
+            let (used, folder) = (git_change(&admin).unwrap(), last_change(&admin).unwrap());
+            status();
+            assert_eq!(git_change(&admin).unwrap(), used);
+            assert!(last_change(&admin).unwrap() > folder, "a lock was there");
+
+            // The same, long after the last use.
+            let changed = |path: &Path, hours: u64| {
+                let times = fs::FileTimes::new().set_modified(after(hours).now);
+                fs::File::open(path).unwrap().set_times(times).unwrap();
+            };
+            changed(&admin.join("logs/HEAD"), 24);
+            changed(&admin, 60);
+            pass_after(&repo, &proc, 90);
+            assert!(has_output(&tree), "under three days");
+            pass_after(&repo, &proc, 97);
+            assert!(!has_output(&tree));
         }
 
         #[test]

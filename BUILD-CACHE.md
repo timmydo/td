@@ -374,8 +374,9 @@ the rule below, and the worktree is clean, with no Git operation in
 progress. Any other loses it three days after the last use, changed files
 or not, since only build output goes. In both cases
 
-- nothing in it or in its private Git metadata changed for that long, and
-  in the second no program in its build output ran, as the disk noted;
+- nothing in it and no file of its private Git metadata changed for that long,
+  and in the second no program in its build output ran, as the disk noted (a
+  mere `git status` is no use);
 - it has no Git lock and no recorded run that still goes on;
 - no process of its owner uses it, looked for as above: a shell or an
   agent that is open there keeps it.
