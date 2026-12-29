@@ -952,9 +952,9 @@ search evidence, and the message's original body remains available.
 
 An opted-in Email/query response includes unsigned `searchSkipped`: the
 number of unsearchable candidate messages encountered while computing
-that page, including the matched prefix preceding its requested position.
-Counts on later pages overlap and must not be added together, except those of
-one search in steps. A positive
+that page, including the matched prefix preceding its requested position
+and nothing behind a full page. Counts on later pages overlap and must not be
+added together, except those of one search in steps. A positive
 count makes the returned IDs explicitly incomplete; omit `total` even
 when calculateTotal was requested. Position and ordering apply to known
 matches. A page that ends before examining the remaining candidates
@@ -999,7 +999,8 @@ five seconds is what a person may wait for their next wish; it is a twelfth
 of what a request may take.
 
 `total` of a text search is left out where the page is full and the count is
-not finished within that, or meets a message that it cannot search. RFC 8620
+not finished within that, or a message cannot be searched; the count then ends
+there. RFC 8620
 returns a total only if asked for, and knows no answer for one that is too
 slow; the page without it is the truth, and an error would hide the page.
 A total that is given is exact. Queries without a text always give it.
@@ -1012,11 +1013,12 @@ it ended; so has one whose page is full. Without `searchNext` there is
 nothing behind the page, unless its limit was zero. The client asks for what
 follows with the same filter and sort, that string as `searchFrom`, and as
 `position` the number of results before it, which the server does not count
-again but answers with. Such an answer has no total, and its `searchSkipped`
-counts only what its own step skipped, so those of the steps add up. A
+again but answers with. Such an answer has no total. A step's `searchSkipped`
+covers exactly the messages between the place it began at, or the beginning,
+and the place it gives, or the end, so those of the steps add up. A
 `position` without `searchFrom` is looked for as long as the request may take.
 
-`searchNext` holds the time and id of the last message looked at. It stays
+`searchNext` holds the time and id of the last message the answer covers. It stays
 good when that message is removed, and mail that comes later does not shift
 it. `searchFrom` is an invalid argument without a text, without the
 capability, or with a time the filter excludes. Each step answers with the

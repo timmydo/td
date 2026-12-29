@@ -280,17 +280,33 @@ impl Worker<'_, '_, '_, '_, '_> {
         use crate::storage::EmailPage;
         let mut timer = crate::performance::Timer::start(crate::performance::Phase::JmapSearch);
         if search.matched() {
-            if behind.is_some() {
-                return Err(Error::InvalidArguments);
+            let page = match behind {
+                Some(_) => EmailPage {
+                    position: query.position,
+                    ..view.search_candidates(
+                        crate::storage::EmailQuery {
+                            position: 0,
+                            calculate_total: false,
+                            ..query
+                        },
+                        None,
+                        behind,
+                    )?
+                },
+                None => view.query(query)?,
+            };
+            let mut next = None;
+            if let (true, true, Some(&id)) = (self.search_steps, page.has_more, page.ids.last()) {
+                let stored = crate::email_response::Stored::id_only();
+                view.prefetch_metadata(self.budget, &[id], stored)?;
+                // Without it the client would take this page for the last.
+                next = Some(view.place(id).ok_or(Error::State)?);
             }
-            let result = view.query(query);
-            if result.is_ok() {
-                timer.succeeded();
-            }
-            return result.map(|page| Searched {
+            timer.succeeded();
+            return Ok(Searched {
                 page,
                 skipped: 0,
-                next: None,
+                next,
             });
         }
         let (clock, mut work) = self
@@ -360,16 +376,19 @@ impl Worker<'_, '_, '_, '_, '_> {
                     let found = view.search_email(id, limits, search, clock.as_ref(), &mut work);
                     let matched = match found {
                         Ok(matched) => matched,
+                        // The page is there, and only the total is not to be had.
+                        // What is behind the page is for the next to skip.
+                        Err(Error::MessageInterpretation | Error::MessageCost)
+                            if full && (query.limit > 0 || !self.partial_search) =>
+                        {
+                            counted = false;
+                            break 'pages;
+                        }
                         Err(Error::MessageInterpretation | Error::MessageCost)
                             if self.partial_search =>
                         {
                             skipped = skipped.checked_add(1).ok_or(Error::StorageCapacity)?;
                             false
-                        }
-                        // The page is there, and only the total is not to be had.
-                        Err(Error::MessageInterpretation | Error::MessageCost) if full => {
-                            counted = false;
-                            break 'pages;
                         }
                         Err(error) => return Err(error),
                     };
@@ -381,7 +400,10 @@ impl Worker<'_, '_, '_, '_, '_> {
                             }
                         }
                         matches = matches.checked_add(1).ok_or(Error::StorageCapacity)?;
-                        if !query.calculate_total && result.ids.len() == query.limit {
+                        // Where one was skipped there is no total to look on for.
+                        let total = query.calculate_total && skipped == 0;
+                        if !total && result.ids.len() == query.limit && query.limit > 0 {
+                            counted = false;
                             break 'pages;
                         }
                     }

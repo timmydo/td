@@ -1153,7 +1153,7 @@ fn a_search_goes_on_only_from_a_place_of_its_own() {
     }
     // Without a text there is no search to go on with.
     assert_eq!(
-        step(&site, "", &json!({"searchFrom": next.clone()})),
+        step_of(&site, &json!({}), &json!({"searchFrom": next.clone()})),
         refused
     );
     // Nor for a client that did not say that it takes steps.
@@ -1205,5 +1205,86 @@ fn what_is_behind_a_place_is_the_rest_of_the_list() {
                 }
             });
         }
+    }
+}
+
+#[test]
+fn a_blank_search_says_where_its_next_page_begins() {
+    let site = Site::new();
+    for _ in 0..5 {
+        deliver(site.service(), TO, MESSAGE);
+    }
+    let mut mail = emails(&site);
+    mail.reverse();
+    for text in ["", " "] {
+        let (mut ids, mut from) = (Vec::new(), json!(null));
+        for places in [0..2, 2..4, 4..5] {
+            let args = json!({"limit": 2, "position": ids.len(), "searchFrom": from});
+            let answer = step(&site, text, &args);
+            assert_eq!(answer["position"], json!(places.start));
+            assert_eq!(found(&answer), mail[places]);
+            ids.extend(found(&answer));
+            from = answer["searchNext"].clone();
+            assert_eq!(from == json!(null), ids.len() == 5);
+        }
+        assert_eq!((ids, from), (mail.clone(), json!(null)));
+        // The last page can be full.
+        assert_eq!(
+            step(&site, text, &json!({"limit": 5}))["searchNext"],
+            json!(null)
+        );
+    }
+}
+
+#[test]
+fn the_messages_that_steps_skip_add_up_to_those_of_one_search() {
+    let mut site = Site::new();
+    let unread = "From: carol@sender.test\r\nContent-Type: message/partial\r\n\r\nNote\r\n";
+    let other = "From: carol@sender.test\r\n\r\nAt the harbour.\r\n";
+    // The newest is first in a list: two there cannot be read, and four are
+    // behind the two that fill a page.
+    let mail = [
+        unread, MESSAGE, unread, other, MESSAGE, unread, unread, MESSAGE, unread, MESSAGE, unread,
+    ];
+    for mail in mail {
+        deliver(site.service(), TO, mail);
+    }
+    index(&site);
+    let long = site.mail.searching;
+    for text in ["noon", "no"] {
+        let whole = search_some(&site, text);
+        assert_eq!(whole["searchSkipped"], json!(6), "{whole}");
+        for (time, limit) in [
+            (long, 1),
+            (long, 2),
+            (long, 3),
+            (long, 9),
+            (Duration::ZERO, 2),
+        ] {
+            site.mail.searching = time;
+            let (mut ids, mut skipped, mut from) = (Vec::new(), Vec::new(), json!(null));
+            loop {
+                let args = json!({"limit": limit, "position": ids.len(), "searchFrom": from,
+                    "calculateTotal": true});
+                let answer = step(&site, text, &args);
+                assert_eq!(answer["total"], json!(null), "{answer}");
+                ids.extend(found(&answer));
+                skipped.push(answer["searchSkipped"].as_u64().unwrap());
+                assert!(skipped.len() <= 12, "{answer}");
+                from = answer["searchNext"].clone();
+                if from == json!(null) {
+                    break;
+                }
+            }
+            assert_eq!(ids, found(&whole), "{text} {limit}");
+            assert_eq!(skipped.iter().sum::<u64>(), 6, "{text} {limit} {skipped:?}");
+            if (time, limit) == (long, 2) {
+                assert_eq!(skipped, [2, 3, 1], "{text}");
+            }
+        }
+        site.mail.searching = long;
+        // Without a page there is no place, and all are counted.
+        let args = json!({"limit": 0, "calculateTotal": true});
+        assert_eq!(step(&site, text, &args)["searchSkipped"], json!(6));
     }
 }
