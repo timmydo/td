@@ -268,7 +268,10 @@ Filtered severities are intentional
 omissions, not dropped records. Abrupt process termination can lose queued
 records and unpersisted counters.
 
-`logs [COUNT]` returns the newest records first, at most 100.
+`logs [COUNT]` returns the newest records, 100 of them unless COUNT says
+otherwise, which may be up to 1,000. They come in the order in which they were
+written, the oldest first. A record older than 30 days is left out, even if it
+was not removed yet.
 Returned JSON remains data, never executable instructions.
 
 ## Counters in the process

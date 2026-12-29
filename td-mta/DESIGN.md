@@ -1582,8 +1582,9 @@ make each change to it, check the whole result as the services will read it
 and select it in one transaction ([SERVER.md](SERVER.md), "Configuration").
 
 The store holds configuration, mail, credentials, certificates and logs.
-The local filesystem holds only the frontend's private scratch directory and
-the image's settings.
+Beside it the local filesystem holds only the frontend's private scratch
+directory, the image's settings, and what the commands for backups keep: the
+key that may pull them, the time of the last one, and the copy they work on.
 Secret values come from standard input, not command-line arguments or logs.
 Check file type, ownership, permissions, and trusted ancestors before use;
 the service does not support a data root with an untrusted concurrent writer.
@@ -1599,15 +1600,18 @@ measure or promise physical free space before admission.
 [SERVER.md](SERVER.md) lists the operator commands, which are the only
 administration there is: no public HTTP API for it exists, and a service has
 no control socket, since it takes changes from the store. A command prints
-one JSON line, `backup` on standard error, and exits with 0 only if it did
-what it was asked. Readiness
+one JSON line, `backup` on standard error only if it fails, and exits with 0
+only if it did what it was asked. `status` and `dns` exit with 0 only if
+nothing is missing either. Readiness
 does not contact the smart host or a CA. Configuration errors do not echo
 supplied secrets.
 
-Every 30 seconds each service looks for a newer configuration or managed
-certificate, finishes what it is doing if there is one, and starts again with
-it (ACME.md). A failed look retains the current ones. Log records carry the
-effective configuration generation.
+Every 30 seconds the receiver, the web service and the relay look for a newer
+configuration, and the first two for a newer certificate. If there is one, they
+finish what they are doing and start again with it (ACME.md). A failed look
+retains the current ones. Their log records carry the effective configuration
+generation. The certificate's service needs no configuration, and its records
+carry generation zero.
 
 Device revocations are observed in the store. Revocation
 is rechecked before a mutation commits; a connection is not permanent authority.
@@ -1954,7 +1958,9 @@ deliberate departure from RFC 5321's report-to-the-reverse-path duty for
 an accepted recipient: the owner, not an unverified sender, learns of
 mail their full account missed. When no account can take it, DATA gets
 452 4.2.2. A confirmed
-commit returns 250. A lost commit acknowledgment returns 451 and releases the worker for the next message.
+commit returns 250. When its answer is lost, the store is asked for the outcome,
+and only one that stays unknown returns 451. The worker is then free for the
+next message.
 Each account stores only its own accepted envelope recipients,
 preserving recipient privacy across accounts.
 
@@ -2353,8 +2359,8 @@ later methods fail. Thread assignment is deterministic and persisted using
 Message-ID, References and In-Reply-To; duplicate or cyclic headers cannot
 merge accounts or cause unbounded work. An existing Email's threadId is
 immutable. New arrivals may join one existing thread, but never merge or
-renumber existing Email threadIds. The store looks anchors up in one snapshot,
-newest message first.
+renumber existing Email threadIds. The referenced Message-IDs are looked up in
+one snapshot, the nearest reference first, and the first one found decides.
 
 ### 10.3 Search
 
@@ -2839,8 +2845,9 @@ counted as lost. Logs are diagnostic
 evidence, not metadata authority or an acceptance condition. See
 OBSERVABILITY.md for exact bounds and implemented event coverage.
 
-A relay with nothing to do looks for due work every few seconds. Every turn
-rechecks the store's current authority, and lease renewal is independent of it.
+A relay with nothing to do looks for due work every second, and five seconds
+after a failure. Every turn rechecks the store's current authority. The relay
+renews its lease itself while it works on a message.
 
 SMTP receiving emits bounded refusal observations through the existing
 nonblocking application-log producer. OBSERVABILITY.md owns their numeric

@@ -4177,10 +4177,12 @@ decide the next MAIL; charging an acceptance scans it up to three more times
 
 ## Relay state
 
-The relay is one foreground worker and one thread that renews its leases.
-It keeps bounded scheduling state for each of at most sixteen accounts, one
-message of at most the message ceiling, and its fixed TLS, command, reply and
-DNS buffers. A report to a sender is built one at a time, from the replies of
-at most 100 recipients. Memory of the whole server under several large
+One thread hands out the messages of all accounts. It renews the lease that it
+works under itself, between the steps of an attempt and while it waits for the
+smart host; no other thread does. It keeps bounded scheduling state for each of
+at most sixteen accounts, one message of at most the message ceiling, and its
+fixed TLS, command, reply and DNS buffers. A report to a sender is built one at
+a time, from the replies of at most 1,000 recipients, and has at most 16 MiB.
+Memory of the whole server under several large
 messages at once has not been measured on td-db; SERVER.md, "Storage and
 memory", says when it has to be.

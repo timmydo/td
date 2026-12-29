@@ -12,12 +12,17 @@ on port 80 from its launcher and answers only HTTP-01 challenges on it. DNS-01,
 wildcard identifiers, external account binding, private CA directories and
 distributed HTTP-01 routing are not supported.
 
-The worker begins once the operator has accepted the authority's terms. It
-establishes its own account and certificate key in the store before
-requesting issuance, and needs no mail configuration for it. There is no
-self-signed fallback: the other services wait until there is a certificate.
+The worker begins once the operator has accepted the authority's terms with
+`accept-terms`. That command, in the role of the owner, makes the certificate's
+state in the store, with a key for the account at the authority and one for the
+certificate. The schema lets nobody else make one. It also selects the current
+configuration again, so that the services may read the certificate. The worker
+goes on from that state. What to ask for, and whom, it takes from the machine's
+settings, not from the configuration in the store. There is no self-signed
+fallback: the receiver and the web service wait until there is a certificate.
 
-`status` reports the certificate's remaining days and names a failed renewal.
+`status` reports the certificate's remaining days and how many attempts failed
+since the last that succeeded.
 No private key, order URL or challenge token is printed or logged, nor any
 text of the authority. The
 worker ends in order on SIGTERM after its bounded active
@@ -25,7 +30,8 @@ step and closes the challenge listener.
 
 ## Bounds and recovery
 
-The store keeps one certificate state: at most 32 KiB of
+The store keeps one state for each certificate that the machine's settings ever
+asked for, at most sixteen: at most 32 KiB of
 private pending state, 64 KiB of active chain and 1 KiB of active key. The
 pending state
 includes account and certificate keys, account/order URLs, one current challenge,

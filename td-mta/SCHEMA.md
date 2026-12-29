@@ -724,7 +724,7 @@ mutation of a sealed active snapshot. M04b2c3b1 tests unresolved signature
 references/defaults; M04b3 uses bounded injected protected-input fixtures to
 test materialization and encoding.
 
-Certificate issuance runs in the separate `td-mta acme` worker (ACME.md).
+Certificate issuance runs in the service `td-mta serve acme` (ACME.md).
 Device revocation proceeds through current store state/epoch checks and never
 waits for a configuration or certificate slot.
 
