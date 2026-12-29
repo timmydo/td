@@ -16,6 +16,10 @@
 -- such Txn with publish_begin and pass its `old` plus one, never a read
 -- sequence, as `next`.
 --
+-- A write that rests on something read before, and that no such guard
+-- holds, names the epoch of the store it was read from: a restored store
+-- has another one and refuses it.
+--
 -- The operation of a change is known only to the request that makes it,
 -- which settles a lost answer by the engine's receipt (Resolve). So no
 -- change of an account's mail writes a receipt of its own, and a batch
@@ -1526,7 +1530,10 @@ query history_excess(most u64) for owner {
 
 -- Raise the floor to `floor`, never past the account's last change, and
 -- delete rows up to it, 1,024 at most.
-command history_cut(account bytes(16), floor u64) for owner {
+command history_cut(account bytes(16), floor u64, epoch bytes(16))
+        for owner {
+    require one store_identity where singleton = true and epoch = $epoch
+        else epoch;
     require one accounts where id = $account and sequence >= $floor
         else integrity;
     update accounts set floor = $floor where id = $account and floor < $floor;
@@ -3380,8 +3387,8 @@ command notice_publish(account bytes(16), next u64, submission bytes(16),
 
 -- ---- ACME, service materials, the log and maintenance -------------------
 --
--- ACME's writes guard on the row's revision, the log's on its next_id,
--- the owner's on the selection.
+-- ACME's writes guard on the store's epoch and the row's revision, the
+-- log's on its next_id, the owner's on the epoch and the selection.
 
 -- ---- ACME: the acme role's, and the owner's -----------------------------
 
@@ -3411,8 +3418,11 @@ query acme_profile(profile text(64)) for acme, owner {
 -- login, since only the owner makes a profile. Returns the new revision
 -- only: a 32,768-byte state would pass a command's 16 KiB result.
 command acme_claim(profile text(64), settings bytes(32), owner bytes(16),
-                   initial bytes(..32768), slot u8?, revision u64?)
+                   initial bytes(..32768), slot u8?, revision u64?,
+                   epoch bytes(16))
         for acme, owner {
+    require one store_identity where singleton = true and epoch = $epoch
+        else epoch;
     require one store_identity
         where singleton = true and ($slot is null or $revision is null)
             and ($slot is null or caller() = 'owner')
@@ -3444,8 +3454,10 @@ command acme_claim(profile text(64), settings bytes(32), owner bytes(16),
 -- Saves the state under a claim still held, at the revision it last
 -- wrote (else conflict); the certificate stays.
 command acme_save(profile text(64), owner bytes(16), revision u64,
-                  state bytes(..32768))
+                  state bytes(..32768), epoch bytes(16))
         for acme, owner {
+    require one store_identity where singleton = true and epoch = $epoch
+        else epoch;
     require one acme_profiles using acme_profiles_profile_key
         where profile = $profile and owner = $owner and revision = $revision
             and lease_until > now()
@@ -3459,8 +3471,11 @@ command acme_save(profile text(64), owner bytes(16), revision u64,
 -- the chain and key first; the table's check refuses an empty key, but
 -- no statement can check a blob's length.
 command acme_publish(profile text(64), owner bytes(16), revision u64,
-                     state bytes(..32768), chain blob, key bytes(..1024))
+                     state bytes(..32768), chain blob, key bytes(..1024),
+                     epoch bytes(16))
         for acme, owner {
+    require one store_identity where singleton = true and epoch = $epoch
+        else epoch;
     require one acme_profiles using acme_profiles_profile_key
         where profile = $profile and owner = $owner and revision = $revision
             and lease_until > now()
@@ -3475,7 +3490,9 @@ command acme_publish(profile text(64), owner bytes(16), revision u64,
 -- Forgets the certificates that no service shows, but for `profile`,
 -- which is about to be claimed: the table has room for 16. The bindings
 -- of three logins are 48 at most, so each scan is whole.
-command acme_forget(profile text(64)) for owner {
+command acme_forget(profile text(64), epoch bytes(16)) for owner {
+    require one store_identity where singleton = true and epoch = $epoch
+        else epoch;
     delete from acme_profiles
         where profile != $profile
             and not exists(select login from certificate_bindings as b

@@ -216,6 +216,9 @@ command s2_change_run(account bytes(16), sequence u64, kind u8, first u32,
             values ($account, $sequence, $first + n, $kind, 2, x);
     }
 }
+command s2_install(epoch bytes(16)) for owner {
+    insert store_identity (singleton, epoch) values (true, $epoch);
+}
 command s2_sequence(account bytes(16), sequence u64) for owner {
     update accounts set sequence = $sequence where id = $account;
 }
@@ -3683,6 +3686,7 @@ fn a_cut_history_keeps_what_lies_past_its_floor() {
         // 569 rows of changes 11 to 15, then more than one cut deletes.
         change_world(m, e);
         ok(m.txn(e, OWNER, &[("s2_sequence", vec![a(id(ACCOUNT)), u(21)])]));
+        ok(m.txn(e, OWNER, &[("s2_install", vec![a(id(1))])]));
         for (round, seq) in (16..22u64).enumerate() {
             let objects: Vec<V> = (0..150).map(|n| nid(n, 0xF0 + round as u8)).collect();
             ok(m.txn(
@@ -3706,7 +3710,8 @@ fn a_cut_history_keeps_what_lies_past_its_floor() {
         let excess = |m: &mut Mta<'_>, e: &Eng<'_>, most: u64| {
             m.query(e, OWNER, "history_excess", &[u(most)])
         };
-        let cut = |floor: u64| ("history_cut", vec![a(id(ACCOUNT)), u(floor)]);
+        let cut_in = |epoch, floor| ("history_cut", vec![a(id(ACCOUNT)), u(floor), a(id(epoch))]);
+        let cut = |floor: u64| cut_in(1, floor);
         assert!(excess(m, e, last).is_empty());
         assert_eq!(
             excess(m, e, last - 1),
@@ -3719,6 +3724,11 @@ fn a_cut_history_keeps_what_lies_past_its_floor() {
         );
         let before = rows(m, e);
         let to = last - 1;
+        assert_eq!(
+            m.txn(e, OWNER, &[cut_in(2, to)]),
+            End::Refused(0, m.code("epoch"))
+        );
+        assert_eq!(rows(m, e), before);
         let old = before.iter().filter(|seq| **seq <= to).count();
         assert!(old > 1024 && old < 2048, "{old}");
         ok(m.txn(e, OWNER, &[cut(to)]));

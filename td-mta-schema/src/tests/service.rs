@@ -276,6 +276,7 @@ fn claim_call(
             a(V::By(initial.to_vec())),
             slot.map_or(null(), u),
             revision.map_or(null(), u),
+            a(id(EPOCH)),
         ],
     )
 }
@@ -519,9 +520,36 @@ fn a_certificate_no_service_shows_is_forgotten() {
             let bind = vec![s(login), a(id(VERSION)), A::Arr(names)];
             ok(m.txn(e, OWNER, &[("s7_certificate_bindings", bind)]));
         }
-        ok(m.txn(e, OWNER, &[("acme_forget", vec![s("p3")])]));
+        ok(m.txn(e, OWNER, &[("acme_forget", vec![s("p3"), a(id(EPOCH))])]));
         let kept = m.query(e, OWNER, "acme_slots", &[]);
         assert_eq!(kept, [[V::U(3), txt("p3")], [V::U(15), txt("p15")]]);
+    });
+}
+
+/// Each of these fits the store but for the epoch.
+#[test]
+fn a_certificate_is_not_written_into_another_store() {
+    with_world(32, |m, db, e, _| {
+        let mut rows = vec![];
+        seed_acme(m, e, &mut rows, 0, "public", A_OWNER, NOW + 1000);
+        let forget = ("acme_forget", vec![s("mail"), a(id(EPOCH))]);
+        let calls = [
+            claim_call("public", SETTINGS, A_OWNER, b"s", None, Some(5)),
+            save_call("public", A_OWNER, 5, b"s"),
+            publish_call("public", A_OWNER, 5, b"s", b"chain", b"key"),
+            forget,
+        ];
+        for mut call in calls {
+            *call.1.last_mut().unwrap() = a(id(EPOCH + 1));
+            let name = call.0;
+            let refused = End::Refused(0, m.code("epoch"));
+            assert_eq!(
+                txn_with(m, e, db, OWNER, &[b"chain"], &[call]),
+                refused,
+                "{name}"
+            );
+        }
+        assert_eq!(m.query(e, OWNER, "d7_acme", &[]), acme_rows(&rows));
     });
 }
 
@@ -533,6 +561,7 @@ fn save_call(profile: &str, owner: u8, revision: u64, state: &[u8]) -> Call {
             a(id(owner)),
             u(revision),
             a(V::By(state.to_vec())),
+            a(id(EPOCH)),
         ],
     )
 }
@@ -554,6 +583,7 @@ fn publish_call(
             a(V::By(state.to_vec())),
             a(blob_of(chain)),
             a(V::By(key.to_vec())),
+            a(id(EPOCH)),
         ],
     )
 }

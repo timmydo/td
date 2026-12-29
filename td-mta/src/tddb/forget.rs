@@ -45,7 +45,8 @@ impl Service<'_> {
         let Some((account, floor)) = found else {
             return Ok(false);
         };
-        let args = [Value::Bytes(&account), Value::Uint(floor)].map(Arg::Value);
+        let epoch = Value::Bytes(self.epoch.as_bytes());
+        let args = [Value::Bytes(&account), Value::Uint(floor), epoch].map(Arg::Value);
         let statement = db.statement("history_cut").ok_or(Error::Corrupt)?;
         let call = CallIn {
             statement,

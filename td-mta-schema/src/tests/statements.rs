@@ -2860,6 +2860,82 @@ const STATEMENTS: &[(&str, &str)] = &[
     ("search_put", "owner"),
 ];
 
+/// The commands that change the store without naming its epoch, by the
+/// reason. Those with a `next` need no place here: they follow one that made
+/// it in the same transaction.
+const WITHOUT_EPOCH: &[(&str, &[&str])] = &[
+    (
+        // Only a store without an account is replaced by a restored one, so
+        // nothing read of an account before is about one there.
+        "hold the account's sequence or its route's lease as they were read",
+        &[
+            "publish_begin",
+            "receive_deliver",
+            "receive_notice",
+            "route_claim",
+            "route_renew",
+            "route_release",
+            "attempt_claim",
+            "relay_hold",
+            "relay_begin",
+        ],
+    ),
+    (
+        "follow one of those, or one that names the epoch, in one transaction",
+        &[
+            "receive_authentication",
+            "receive_signature",
+            "attempts_reclaim",
+            "release_canceled",
+            "route_health_hold",
+            "route_health_fail",
+            "route_health_reset",
+            "route_health_repair",
+            "lease_reclaim",
+            "expiry_batch_publish",
+            "account_folder",
+            "material_bindings_add",
+            "certificate_bindings_add",
+        ],
+    ),
+    (
+        "rest on nothing that was read",
+        &[
+            "store_install",
+            "materials_prune",
+            "log_sweep",
+            "service_seen",
+        ],
+    ),
+    (
+        // The number is held, and the event is true in any store.
+        "say what happened to a service",
+        &["log_record"],
+    ),
+];
+
+#[test]
+fn a_write_from_what_was_read_names_the_store() {
+    let mut without = BTreeSet::new();
+    for text in crate::SCHEMA.split("\ncommand ").skip(1) {
+        let (text, _) = text.split_once("\n}").unwrap();
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let (name, rest) = text.split_once('(').unwrap();
+        let (head, body) = rest.split_once(" {").unwrap();
+        let guard =
+            "require one store_identity where singleton = true and epoch = $epoch else epoch;";
+        if body.contains(guard) {
+            assert!(head.contains("epoch bytes(16)"), "{name}");
+        } else if !head.contains("next u64") {
+            without.insert(name.to_string());
+        }
+    }
+    let listed = WITHOUT_EPOCH.iter().flat_map(|(_, names)| names.iter());
+    let listed: BTreeSet<_> = listed.map(|name| name.to_string()).collect();
+    let missing: Vec<_> = without.symmetric_difference(&listed).collect();
+    assert!(missing.is_empty(), "{missing:?}");
+}
+
 #[test]
 fn the_statements_and_their_roles_are_pinned() {
     let b = budget();

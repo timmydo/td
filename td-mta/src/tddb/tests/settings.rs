@@ -46,6 +46,8 @@ fn certify(store: Store<'_>, machine: &Machine, slot: Option<u64>, revision: Opt
     let mut db = connect(store.schema, store.run, Role::Owner, store.budget);
     let (name, own) = (Text(&machine.certificate), Bytes(&[8; 16]));
     let settings = machine.acme.identity().unwrap();
+    let epoch = crate::tddb::service::epoch(&mut db).unwrap().unwrap();
+    let epoch = Bytes(epoch.as_bytes());
     let optional = |value: Option<u64>| value.map_or(Null, Uint);
     let claim = [
         name,
@@ -54,6 +56,7 @@ fn certify(store: Store<'_>, machine: &Machine, slot: Option<u64>, revision: Opt
         Bytes(b"state"),
         optional(slot),
         optional(revision),
+        epoch,
     ];
     call(&mut db, "acme_claim", &claim).unwrap();
     let mut hash = Provider.sha256().unwrap();
@@ -70,6 +73,7 @@ fn certify(store: Store<'_>, machine: &Machine, slot: Option<u64>, revision: Opt
         Bytes(b"state"),
         Blob(&chain),
         Bytes(&key),
+        epoch,
     ];
     call(&mut db, "acme_publish", &publish).unwrap();
 }

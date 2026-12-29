@@ -97,7 +97,9 @@ impl Owner<'_> {
     /// the services may read the certificate. Of those before it only the one
     /// they show now stays.
     pub fn accept_terms(&mut self, machine: &Machine) -> Result<(), Failure> {
-        let own = [Arg::Value(Value::Text(&machine.certificate))];
+        let epoch = self.epoch;
+        let epoch = Value::Bytes(epoch.as_bytes());
+        let own = [Value::Text(&machine.certificate), epoch].map(Arg::Value);
         self.change(&[("acme_forget", &own)])?;
         let (known, used) = self.read(|db| {
             let mut used = 0u16;
@@ -124,6 +126,7 @@ impl Owner<'_> {
                     Value::Bytes(&initial),
                     Value::Uint(u64::from(used.trailing_ones())),
                     Value::Null,
+                    epoch,
                 ]
                 .map(Arg::Value),
             )])?;
@@ -316,8 +319,9 @@ struct Held<'w, 'a> {
 }
 
 impl Held<'_, '_> {
-    /// Make one transaction of one call, whose last value may be a chain
-    /// of certificates. Under a clock that is wrong nothing is written.
+    /// Make one transaction of one call with `args`, a chain of certificates
+    /// and its key if there is a `pair`, and the epoch of the store they are
+    /// for. Under a clock that is wrong nothing is written.
     fn write(
         &mut self,
         name: &str,
@@ -334,10 +338,7 @@ impl Held<'_, '_> {
             .store
             .connect(Role::Acme, end, &mut entropy)
             .map_err(failure)?;
-        if epoch(&mut db).map_err(failure)? != Some(self.epoch) {
-            return Err(acme::Error::Conflict);
-        }
-        let mut all = [Arg::Value(Value::Null); 6];
+        let mut all = [Arg::Value(Value::Null); 7];
         let mut slots = all.iter_mut();
         // The arguments first: zip takes from its left side before it stops.
         for (arg, slot) in args.iter().zip(slots.by_ref()) {
@@ -353,6 +354,9 @@ impl Held<'_, '_> {
             }
             count += 2;
         }
+        let epoch = all.get_mut(count).ok_or(acme::Error::Capacity)?;
+        *epoch = Arg::Value(Value::Bytes(self.epoch.as_bytes()));
+        count += 1;
         let statement = db.statement(name).ok_or(acme::Error::Database)?;
         let args = all.get(..count).ok_or(acme::Error::Capacity)?;
         match db.publish(&[CallIn { statement, args }], until(end), |_, _| ()) {
