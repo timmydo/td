@@ -677,9 +677,10 @@ here is never taken for one of there because of its name.
 A run that does not come to its end leaves the report of the last one that
 did.
 
-A message is not copied if it is longer than 64 MiB, has no bytes, or if the
-old server does not give its id or its bytes. The others go on, the report
-says why, and every run tries it again.
+A message is not copied if it is longer than 64 MiB, has no bytes, if the
+old server does not give its id or its bytes, or if this server has no memory
+at that moment for it or for one of its folders. The others go on, the
+report says why, and every run tries it again.
 
 ### What a copy leaves out
 

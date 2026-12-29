@@ -7,7 +7,7 @@ use super::{
 };
 use crate::copying::{
     tests::{folder as there, mail, Fake, Mail, SESSION},
-    Error as There,
+    Ask, Error as There, Remote,
 };
 use std::cell::{Cell, RefCell};
 
@@ -86,10 +86,15 @@ fn report(site: &Site) -> String {
             }
             Ok(())
         })?;
-        let mut bytes = vec![0; 64 << 10];
-        let read = db.blob_read(&handle.unwrap(), 0, &mut bytes).unwrap();
-        bytes.truncate(read);
-        Ok(bytes)
+        let (mut all, mut bytes) = (Vec::new(), vec![0; 64 << 10]);
+        loop {
+            let from = all.len() as u64;
+            let read = db.blob_read(&handle.unwrap(), from, &mut bytes).unwrap();
+            all.extend_from_slice(&bytes[..read]);
+            if read == 0 {
+                return Ok(all);
+            }
+        }
     };
     let bytes = td_mta_schema::snapshot::service(&mut db, 5000, &site.epoch, read).unwrap();
     String::from_utf8(bytes).unwrap()
@@ -465,7 +470,7 @@ fn a_message_that_cannot_be_copied_does_not_stop_the_others() {
              the other server fails at it each time",
             "message \"gone\" in \"Eingang\" is not copied: its bytes are not there",
             "message \"refused\" in \"Eingang\" is not copied: \
-             the answer of the other server was not understood",
+             the other server refuses to give its bytes, though the sign-in is good",
             "message \"say \\\"\\u{202e}\\n\" is not copied: \
              the other server does not say where its bytes are",
         ]
@@ -667,15 +672,341 @@ fn what_the_store_says_of_a_copy_does_not_fall_back() {
         assert_eq!(state(&site), (waiting, 4, 4, true));
         true
     };
-    let copy = Copy {
+    let run = Copy {
         store: site.service().store,
         epoch: StoreEpoch::from_bytes(site.epoch),
         account: ALICE,
         run: store_run(&site),
         wait: &wait,
     };
-    assert_eq!(copy.run(&fake, SESSION).unwrap().here, 4);
+
+    assert_eq!(run.run(&fake, SESSION).unwrap().here, 4);
     assert_eq!(seen.get(), 1);
+    // Also when the second pass ends early.
+    open(&site);
+    let next = fake.borrow().asked + 1 + 3 + 1;
+    fake.borrow_mut().fails = Some((next, There::SignIn));
+    assert_eq!(copy(&site, &fake), Err(Halt::There(There::SignIn)));
+    assert_eq!(state(&site), ("sign-in refused".into(), 4, 4, false));
+    // Numbers that are lower in the end are.
+    open(&site);
+    fake.borrow_mut().mail.truncate(3);
+    assert_eq!(copy(&site, &fake).unwrap().here, 3);
+    assert_eq!(state(&site), ("complete".into(), 3, 3, false));
+}
+
+/// The other server, while something else needs memory: from a request that
+/// `when` names until the next one, only `left` bytes of it are free.
+struct Tight<'t> {
+    fake: &'t RefCell<Fake>,
+    budget: &'t Budget,
+    held: Option<td_alloc::Charge>,
+    when: When<'t>,
+    left: usize,
+    /// Whether that is so for the answer already.
+    before: bool,
+}
+
+impl Remote for Tight<'_> {
+    fn ask(
+        &mut self,
+        ask: Ask<'_>,
+        take: &mut dyn FnMut(&[u8]) -> Result<(), crate::outbound_http::Error>,
+    ) -> Result<(), There> {
+        self.held = None;
+        let is_tight = (self.when)(&ask);
+        if is_tight && self.before {
+            self.hold();
+        }
+        let done = self.fake.ask(ask, take);
+        if is_tight && !self.before {
+            self.hold();
+        }
+        done
+    }
+    fn wait(&mut self) -> Result<(), There> {
+        Err(There::Ending)
+    }
+}
+
+impl Tight<'_> {
+    fn hold(&mut self) {
+        let free = self.budget.limit() - self.budget.used();
+        self.held = Some(self.budget.charge(free.saturating_sub(self.left)).unwrap());
+    }
+}
+
+type When<'t> = &'t dyn Fn(&Ask<'_>) -> bool;
+
+/// Copy with `budget`, while the memory is short as [`Tight`] says.
+fn copy_tightly<'t>(
+    site: &Site,
+    budget: &'t Budget,
+    fake: &'t RefCell<Fake>,
+    (when, left, before): (When<'t>, usize, bool),
+) -> Result<Count, Halt> {
+    open(site);
+    let copy = Copy {
+        store: Store {
+            budget,
+            ..site.service().store
+        },
+        epoch: StoreEpoch::from_bytes(site.epoch),
+        account: ALICE,
+        run: store_run(site),
+        wait: &|_| false,
+    };
+    let remote = Tight {
+        fake,
+        budget,
+        held: None,
+        when,
+        left,
+        before,
+    };
+    copy.run(remote, SESSION)
+}
+
+fn is_for_folders(ask: &Ask<'_>) -> bool {
+    let body = ask.body.unwrap_or_default();
+    std::str::from_utf8(body).unwrap().contains("Mailbox/get")
+}
+
+/// A shortage of memory while one message is copied is told of that message
+/// alone, and the next run copies it.
+#[test]
+fn a_message_without_memory_for_it_does_not_stop_the_others() {
+    let budget = Budget::new(16 << 20).unwrap();
+    let mut short = 0;
+    for left in (8..22).flat_map(|bits| [1 << bits, 3 << (bits - 1)]) {
+        let site = Site::new();
+        let fake = RefCell::new(account());
+        let when = |ask: &Ask<'_>| ask.url.contains("/b-m2/") || ask.url.contains("/b-m4/");
+        let count = copy_tightly(&site, &budget, &fake, (&when, left, false));
+        let count = count.unwrap_or_else(|halt| panic!("{left}: {halt:?}"));
+        assert_eq!((count.there, count.here + count.failed), (4, 4), "{left}");
+        assert!(count.here >= 2, "{left}");
+        let text = report(&site);
+        let lines = text.lines().filter(|line| line.contains("not copied"));
+        let lines: Vec<_> = lines.collect();
+        assert_eq!(lines.len() as u64, count.failed, "{text}");
+        for line in lines {
+            assert!(line.ends_with("there was no memory for it"), "{line}");
+            short += 1;
+        }
+        open(&site);
+        assert_eq!(copy(&site, &fake).unwrap().here, 4, "{left}");
+        assert_eq!(state(&site).0, "complete", "{left}");
+    }
+    assert!(short > 0);
+}
+
+/// A folder that is not here for want of memory keeps its messages waiting:
+/// they do not go to the inbox, where nobody would look for them.
+#[test]
+fn a_message_waits_for_a_folder_that_had_no_memory() {
+    type Held = Cell<Option<td_alloc::Charge>>;
+    struct Until<'a>(&'a RefCell<Fake>, &'a Held, &'a Cell<usize>);
+    impl Remote for Until<'_> {
+        fn ask(
+            &mut self,
+            ask: Ask<'_>,
+            take: &mut dyn FnMut(&[u8]) -> Result<(), crate::outbound_http::Error>,
+        ) -> Result<(), There> {
+            self.1.set(None);
+            let is_early = ask.url.contains("/b-") && self.0.borrow().lists == 1;
+            self.2.set(self.2.get() + usize::from(is_early));
+            self.0.ask(ask, take)
+        }
+    }
+    // The first change to the folders is cut off, and only `left` bytes are
+    // free from then until the next request.
+    let run = |left: usize| {
+        let site = Site::new();
+        open(&site);
+        let relay = Relay::later(&site.run, Role::Copy, Cut::Before, 1, 1);
+        let budget = Budget::new(16 << 20).unwrap();
+        let fake = RefCell::new(account());
+        let (held, early) = (Held::default(), Cell::new(0));
+        let copy = Copy {
+            store: Store {
+                run: &relay.run(),
+                budget: &budget,
+                ..site.service().store
+            },
+            epoch: StoreEpoch::from_bytes(site.epoch),
+            account: ALICE,
+            run: store_run(&site),
+            wait: &|_| {
+                assert_eq!(fake.borrow().lists, 1);
+                let free = budget.limit() - budget.used();
+                held.set(Some(budget.charge(free - left).unwrap()));
+                true
+            },
+        };
+        let done = copy.run(Until(&fake, &held, &early), SESSION);
+        (site, done, early.get())
+    };
+    // The least with which the folders here can be read, but not changed.
+    let (mut less, mut most) = (0, 1 << 20);
+    while most - less > 64 {
+        let middle = (less + most) / 2;
+        match run(middle).1 {
+            Ok(_) => most = middle,
+            Err(halt) => {
+                assert_eq!(halt, Halt::Store(Error::Capacity), "{middle}");
+                less = middle;
+            }
+        }
+    }
+    let (site, done, early) = run(most);
+    // Not all were fetched then, and the second pass has the memory again.
+    assert!(early < 4, "{early}");
+    assert_eq!(done.map(|count| (count.here, count.less)), Ok((4, 0)));
+    for (bytes, places, ..) in seen(&site) {
+        let own: &[&str] = match &bytes {
+            bytes if bytes.contains(": m2\r\n") => &["Deep", "Work"],
+            bytes if bytes.contains(": m4\r\n") => &["Spam"],
+            _ => &["Eingang"],
+        };
+        assert_eq!(places, own, "{bytes}");
+    }
+}
+
+/// Without memory to look at the folders again, those that are known do. A
+/// message goes to the inbox only if its folder is none there, and never for
+/// want of memory.
+#[test]
+fn folders_without_memory_for_them_do_not_stop_a_copy() {
+    let budget = Budget::new(16 << 20).unwrap();
+    let mut ended = 0;
+    for before in [true, false] {
+        for left in (8..22).flat_map(|bits| [1 << bits, 3 << (bits - 1)]) {
+            for (first, last) in [(1, 1), (2, 9)] {
+                let site = Site::new();
+                let mut account = account();
+                account.mail.push(Mail {
+                    folders: vec!["nowhere".into()],
+                    ..mail("m5", 1_600)
+                });
+                account.mail.push(Mail {
+                    folders: vec!["late".into()],
+                    ..mail("m6", 1_700)
+                });
+                let fake = RefCell::new(account);
+                let when = |ask: &Ask<'_>| {
+                    // The answer is counted when it is given.
+                    let next = fake.borrow().lists + 1;
+                    let is_list = is_for_folders(ask);
+                    // It was made after the first list.
+                    if is_list && next == 2 {
+                        let late = there("late", "Late", None, None);
+                        fake.borrow_mut().folders.push(late);
+                    }
+                    is_list && (first..=last).contains(&next)
+                };
+                let done = copy_tightly(&site, &budget, &fake, (&when, left, before));
+                let case = format!("{before} {left} {first}: {done:?}");
+                match done {
+                    // Nothing is known of the folders yet.
+                    Err(Halt::Store(Error::Capacity)) if first == 1 => ended += 1,
+                    done => {
+                        let count = done.expect(&case);
+                        assert_eq!(count.here + count.failed, 6, "{case}");
+                    }
+                }
+                for (bytes, places, ..) in seen(&site) {
+                    let own: &[&str] = match &bytes {
+                        bytes if bytes.contains(": m2\r\n") => &["Deep", "Work"],
+                        bytes if bytes.contains(": m4\r\n") => &["Spam"],
+                        bytes if bytes.contains(": m6\r\n") => &["Late"],
+                        _ => &["Eingang"],
+                    };
+                    assert_eq!(places, own, "{case} {bytes}");
+                }
+                open(&site);
+                assert_eq!(copy(&site, &fake).unwrap().here, 6, "{case}");
+            }
+        }
+    }
+    assert!(ended > 0);
+}
+
+/// Its folder is deleted here before it is stored, and there is no memory to
+/// make that again at once.
+#[test]
+fn a_message_waits_for_a_folder_that_was_deleted_here() {
+    let site = Site::new();
+    let mut account = account();
+    account.folders.push(there("late", "Late", None, None));
+    account.mail.push(Mail {
+        folders: vec!["late".into()],
+        ..mail("m6", 1_700)
+    });
+    let fake = RefCell::new(account);
+    let asked = Cell::new(0);
+    let when = |request: &Ask<'_>| {
+        if request.url.contains("/b-m6/") && asked.replace(asked.get() + 1) == 0 {
+            let all = json!({"ids": null});
+            let all = ask(site.service(), &site.password, "Mailbox/get", all);
+            let mut all = all["list"].as_array().unwrap().iter();
+            let late = all.find(|one| one["name"] == json!("Late")).unwrap();
+            let gone = json!({"destroy": [late["id"].clone()]});
+            let gone = ask(site.service(), &site.password, "Mailbox/set", gone);
+            assert!(gone["notDestroyed"].is_null(), "{gone:?}");
+        }
+        is_for_folders(request) && fake.borrow().lists == 1
+    };
+    let budget = Budget::new(16 << 20).unwrap();
+    let count = copy_tightly(&site, &budget, &fake, (&when, 1 << 10, true));
+    assert_eq!(count.unwrap().here, 5);
+    // In the first pass, and once more in the second.
+    assert_eq!((asked.get(), fake.borrow().lists), (2, 3));
+    let held = seen(&site);
+    let late = held.iter().find(|one| one.0.contains(": m6\r\n")).unwrap();
+    assert_eq!(late.1, ["Late"]);
+}
+
+/// What a server names that is nowhere in its list costs one look for each
+/// page, and no memory.
+#[test]
+fn folders_that_are_nowhere_are_looked_for_once_a_page() {
+    const PAGES: usize = 5;
+    const EACH: usize = 20;
+    let run = |own: bool, most: usize| {
+        let site = Site::new();
+        let mails = (0..PAGES * EACH).map(|at| {
+            let folder = if own { at } else { 0 };
+            Mail {
+                folders: vec![format!("{folder:0>255}")],
+                ..mail(&format!("m{at:03}"), at as i64)
+            }
+        });
+        let fake = RefCell::new(Fake {
+            mail: mails.collect(),
+            most: EACH,
+            ..Fake::default()
+        });
+        let budget = Budget::new(most).unwrap();
+        let done = copy_tightly(&site, &budget, &fake, (&|_| false, 0, false));
+        let lists = fake.borrow().lists;
+        let is_whole = done.is_ok_and(|count| count.here == (PAGES * EACH) as u64)
+            && !report(&site).contains("no room here");
+        (is_whole, lists)
+    };
+    // Each pass looks once, and the first one again for each page.
+    assert_eq!(run(true, 16 << 20), (true, 2 + PAGES));
+    // The least that is enough if all are in the same.
+    let (mut less, mut most) = (0, 16 << 20);
+    while most - less > 1 << 10 {
+        let middle = (less + most) / 2;
+        if run(false, middle).0 {
+            most = middle;
+        } else {
+            less = middle;
+        }
+    }
+    assert!(run(true, most + (2 << 10)).0, "{most}");
 }
 
 #[test]
@@ -1012,9 +1343,11 @@ fn a_message_whose_folder_has_no_room_goes_to_the_inbox() {
         ..mail("m5", 2_000)
     });
     let fake = RefCell::new(account);
-    for _ in 0..2 {
+    for runs in 1..=2 {
         let count = copy(&site, &fake).unwrap();
         assert_eq!((count.here, count.failed), (5, 0));
+        // It is in the list, so nobody looks for it again.
+        assert_eq!(fake.borrow().lists, 2 * runs);
         let text = report(&site);
         for line in [
             "the folder \"Late\" is not here: the account has as many folders",

@@ -21,6 +21,8 @@ pub(super) enum Why {
     NoFolder,
     /// There is no memory for it.
     Room,
+    /// There was none for one of its folders, so its place is not here yet.
+    Folder,
 }
 
 impl fmt::Display for Why {
@@ -40,9 +42,13 @@ impl fmt::Display for Why {
                 "the other server does not say where its bytes are"
             }
             Self::There(There::Answer("address")) => "the address of its bytes is wrong",
+            Self::There(There::Answer("refused")) => {
+                "the other server refuses to give its bytes, though the sign-in is good"
+            }
             Self::There(_) => "the answer of the other server was not understood",
             Self::NoFolder => "there is no folder here for it",
             Self::Room => "there was no memory for it",
+            Self::Folder => "there was no memory for one of its folders",
         };
         out.write_str(text)
     }

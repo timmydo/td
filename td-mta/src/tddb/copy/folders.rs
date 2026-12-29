@@ -10,7 +10,7 @@
 use super::{
     note,
     report::{write, Report},
-    Copy, Halt, Run, CAPACITY, FOLDER, PAUSE,
+    Copy, Halt, Home, Run, CAPACITY, FOLDER, PAUSE,
 };
 use crate::{
     admission::work::Meter,
@@ -175,6 +175,11 @@ impl<'a> Tree<'a> {
         true
     }
 
+    /// Whether the account can have no other folder.
+    fn is_full(&self) -> bool {
+        self.here.len() >= self.most
+    }
+
     fn text(&self, text: &str) -> Result<BudgetString, Error> {
         BudgetString::copy(self.budget, text).map_err(full)
     }
@@ -186,7 +191,7 @@ impl<'a> Tree<'a> {
         let above = self.above(at);
         let own = self.home(at).or_else(|| self.vacant(folder, above));
         match own {
-            None if self.here.len() >= self.most => return Ok(None),
+            None if self.is_full() => return Ok(None),
             Some(own) if own.edited => {
                 let Of::Gone(_, noted) = own.of else {
                     return Ok(None);
@@ -346,10 +351,12 @@ impl<'a> Tree<'a> {
     fn compare(&self, at: usize, there: &Folder<'_>, report: &mut Report) -> bool {
         let name = there.name;
         let Some(here) = self.home(at) else {
-            report.line(format_args!(
-                "the folder {name:?} is not here: \
-                 the account has as many folders as it may have"
-            ));
+            let why = if self.is_full() {
+                "the account has as many folders as it may have"
+            } else {
+                "there was no memory for it"
+            };
+            report.line(format_args!("the folder {name:?} is not here: {why}"));
             return true;
         };
         let mut same = true;
@@ -535,6 +542,8 @@ const ROUNDS: usize = 8;
 /// What became of a change.
 enum Made<'t> {
     Done,
+    /// There is no memory for it, and the others go on without it.
+    Left,
     /// It was not made, or nobody knows, and this is what there is now.
     Not(Tree<'t>),
 }
@@ -549,7 +558,12 @@ fn settle<'t>(
         let mut calm = true;
         for at in order {
             // Until the store has said yes, this one is not done.
-            while let Some(mut change) = tree.change(*at)? {
+            loop {
+                let mut change = match tree.change(*at) {
+                    Ok(Some(change)) => change,
+                    Ok(None) | Err(Error::Capacity) => break,
+                    Err(error) => return Err(error.into()),
+                };
                 match make(&tree, &mut change)? {
                     Made::Done => {
                         if let Some((at, bare)) = change.bare {
@@ -559,7 +573,9 @@ fn settle<'t>(
                         calm = false;
                         break;
                     }
-                    Made::Not(new) => tree = new,
+                    Made::Left => break,
+                    // Those before this one may be other than they were.
+                    Made::Not(new) => (tree, calm) = (new, false),
                 }
             }
         }
@@ -622,15 +638,17 @@ impl Run<'_> {
         let mut here = BudgetMap::new(budget).map_err(full)?;
         for (at, one) in said.iter().enumerate() {
             odd += u64::from(tree.compare(at, one, &mut report));
-            if let Some(home) = tree.home(at) {
-                let home = (home.id, tree.text(&home.name)?);
-                here.try_insert(tree.text(one.id)?, home).map_err(full)?;
-            }
+            let home = match tree.home(at) {
+                Some(home) => Home::Here(home.id, tree.text(&home.name)?),
+                None if tree.is_full() => Home::None,
+                None => Home::Later,
+            };
+            here.try_insert(tree.text(one.id)?, home).map_err(full)?;
         }
         self.odd.set(odd);
         let mut inbox = tree.here.iter().filter(|one| one.has_role(Some("inbox")));
         self.inbox.set(inbox.next().map(|one| one.id));
-        *self.names.try_borrow_mut().map_err(|_| Error::Busy)? = here;
+        *self.homes.try_borrow_mut().map_err(|_| Error::Busy)? = here;
         *self.folders.try_borrow_mut().map_err(|_| Error::Busy)? = report;
         Ok(())
     }
@@ -659,6 +677,7 @@ impl Run<'_> {
                 Ok(false) => {}
                 // It may have been made.
                 Err(Error::Busy | Error::Deadline) => self.rest(&mut pause)?,
+                Err(Error::Capacity) => return Ok(Made::Left),
                 Err(error) => return Err(error.into()),
             }
             let tree;

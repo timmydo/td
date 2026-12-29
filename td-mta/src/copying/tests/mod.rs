@@ -28,6 +28,8 @@ pub(crate) struct Fake {
     pub mail: Vec<Mail>,
     /// How many requests came, and what the one of this number gets.
     pub asked: usize,
+    /// How many of them were for the folders.
+    pub lists: usize,
     pub fails: Option<(usize, Error)>,
     /// The most messages it lists at once.
     pub most: usize,
@@ -48,6 +50,7 @@ impl Default for Fake {
             folders: vec![folder("in", "Inbox", None, Some("inbox"))],
             mail: Vec::new(),
             asked: 0,
+            lists: 0,
             fails: None,
             most: usize::MAX,
             moves: None,
@@ -139,6 +142,7 @@ impl Fake {
             return Ok(answer.to_string().into_bytes());
         }
         if first[0] == json!("Mailbox/get") {
+            self.lists += 1;
             assert_eq!(first[1]["ids"], Json::Null);
             return Ok(json!({"methodResponses": [["Mailbox/get", {
                 "accountId": self.account.as_str(), "state": "s",

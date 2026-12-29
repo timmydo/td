@@ -57,6 +57,17 @@ fn is_in_order(tree: &Tree<'_>) -> Result<(), String> {
 
 /// Do in memory what a run does in the store.
 fn run(there: &[There<'_>], here: &[Kept], most: usize) -> Result<Ran, String> {
+    run_with(there, here, most, (0, ""))
+}
+
+/// The same, but the answer to every `lost`th change is lost, and for a new
+/// folder that is called `left` there is no memory.
+fn run_with(
+    there: &[There<'_>],
+    here: &[Kept],
+    most: usize,
+    (lost, left): (usize, &str),
+) -> Result<Ran, String> {
     let budget = Budget::new(16 << 20).unwrap();
     let end = Instant::now() + std::time::Duration::from_secs(60);
     let said = there.iter().map(|&(id, name, parent, role)| Folder {
@@ -119,19 +130,35 @@ fn run(there: &[There<'_>], here: &[Kept], most: usize) -> Result<Ran, String> {
         if had_inbox && !inbox(tree) {
             wrong = Some("there was no inbox for a while".into());
         }
+        if change.at.is_none() && &*change.is.name == left {
+            return Ok(Made::Left);
+        }
         changes += 1;
         if change.at.is_none() {
             next += 1;
             change.is.id = [next; 16];
         }
-        Ok(Made::Done)
+        if lost == 0 || changes % lost != 0 {
+            return Ok(Made::Done);
+        }
+        let mut new = Tree::new(tree.budget, (tree.list, tree.ids), tree.most)?;
+        let bare = change.bare.as_ref();
+        for (at, one) in tree.here.iter().enumerate() {
+            let bare = bare.filter(|(bare, _)| *bare == at).map(|(_, bare)| bare);
+            let is = (change.at == Some(at)).then_some(&change.is);
+            new.put(None, tree.copy(is.or(bare).unwrap_or(one))?)?;
+        }
+        if change.at.is_none() {
+            new.put(None, tree.copy(&change.is)?)?;
+        }
+        Ok(Made::Not(new))
     });
     let tree = tree.map_err(|halt| format!("{halt:?}"))?;
     if let Some(wrong) = wrong.or(is_in_order(&tree).err()) {
         return Err(wrong);
     }
     for (at, one) in said.iter().enumerate() {
-        if tree.change(at).unwrap().is_some() {
+        if left.is_empty() && tree.change(at).unwrap().is_some() {
             return Err(format!("{:?} is still to be changed", one.id));
         }
     }
@@ -398,6 +425,8 @@ struct Account {
     edited: Vec<Id>,
     /// How those are that were copied, as the copy left them.
     copied: Vec<Kept>,
+    /// Every how many changes an answer is lost, or never.
+    lost: usize,
 }
 
 impl Account {
@@ -518,7 +547,7 @@ impl Account {
             .iter()
             .map(|one| (&*one.id, one.name, one.parent.as_deref(), one.role))
             .collect();
-        let ran = run(&there, &self.here, 99)?;
+        let ran = run_with(&there, &self.here, 99, (self.lost, ""))?;
         let find = |id: Id| ran.here.iter().find(|one| one.id == id);
         let mut homes = ran.homes.clone();
         homes.sort();
@@ -608,6 +637,74 @@ impl Account {
     }
 }
 
+#[test]
+fn a_folder_without_memory_for_it_does_not_stop_the_others() {
+    let there = [
+        ("a", "A", None, None),
+        ("b", "B", None, None),
+        ("c", "C", Some("b"), None),
+        ("d", "D", Some("a"), None),
+    ];
+    let ran = run_with(&there, &[], 9, (0, "B")).unwrap();
+    assert_eq!(shown(&ran), ["/A -", "none", "/C -", "A/D -"]);
+    assert_eq!(ran.odd, [false, true, true, false]);
+    let line = "the folder \"B\" is not here: there was no memory for it\n";
+    assert!(ran.report.contains(line), "{}", ran.report);
+    // The next run finds all of it.
+    let ran = run(&there, &ran.here, 9).unwrap();
+    assert_eq!(shown(&ran), ["/A -", "/B -", "B/C -", "A/D -"]);
+}
+
+/// Without memory to find what is to be done, nothing is, and that is no
+/// fault of the run.
+#[test]
+fn folders_are_left_when_there_is_no_memory_at_all() {
+    let budget = Budget::new(16 << 20).unwrap();
+    let mut ids = super::There::new(&budget).unwrap();
+    let long = "B".repeat(1000);
+    let list = ["A", &long].map(|name| Folder {
+        id: name.get(..1).unwrap(),
+        name,
+        parent: None,
+        role: None,
+        order: 0,
+        subscribed: true,
+        less: Default::default(),
+    });
+    for (at, one) in list.iter().enumerate() {
+        ids.try_insert(one.id, at).unwrap();
+    }
+    let tree = Tree::new(&budget, (&list, &ids), 9).unwrap();
+    let mut held = Vec::new();
+    let tree = settle(tree, &[0, 1], |_, _| {
+        let free = budget.limit() - budget.used();
+        held.push(budget.charge(free).unwrap());
+        Ok(Made::Left)
+    });
+    assert!(tree.is_ok_and(|tree| tree.here.is_empty()));
+    assert_eq!(held.len(), 1);
+}
+
+/// An answer that is lost says nothing of the folders: the next look does.
+#[test]
+fn folders_get_their_names_whichever_answers_are_lost() {
+    let before = [
+        ("a", "A", None, None),
+        ("b", "B", None, None),
+        ("c", "C", None, None),
+    ];
+    let after = [
+        ("a", "B", None, None),
+        ("b", "C", None, None),
+        ("c", "A", None, None),
+    ];
+    let here = run(&before, &[], 9).unwrap().here;
+    for lost in 0..6 {
+        let ran = run_with(&after, &here, 9, (lost, "")).unwrap();
+        assert_eq!(shown(&ran), ["/B -", "/C -", "/A -"], "{lost}");
+    }
+}
+
 fn play(steps: &[Do]) -> Result<(), String> {
     let mut account = Account {
         there: Vec::new(),
@@ -618,6 +715,7 @@ fn play(steps: &[Do]) -> Result<(), String> {
         next: 0,
         edited: Vec::new(),
         copied: Vec::new(),
+        lost: steps.len() % 4,
     };
     for step in steps.iter().copied().chain([Do::Run]) {
         account.step(step)?;
