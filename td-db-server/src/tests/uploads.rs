@@ -706,3 +706,50 @@ fn uploaded_rows_merge_update_and_delete() {
     assert!(docs.len() < 335 && !docs.is_empty(), "{}", docs.len());
     no_overflow(&store);
 }
+
+/// One connection may hold every upload the store has. A commit gives back
+/// those that it links, wherever they are among these, and no other.
+#[test]
+fn a_commit_gives_back_the_uploads_it_links() {
+    use td_db::blob::MAX_UPLOADS;
+    const HALF: usize = MAX_UPLOADS / 2;
+    let _serial = super::hooks();
+    let dir = temp("tdall");
+    let (store, run) = store(dir.path(), 64 << 20);
+    let role = format!("uploads {MAX_UPLOADS}\nuploads-per-connection {MAX_UPLOADS}");
+    served(&store, &run, &role, |app| {
+        let upload = |app: &mut App<'_>, from: usize, to: usize| -> Vec<[u8; 32]> {
+            let bodies = (from..to).map(|n| format!("body {n}"));
+            bodies.map(|body| app.upload(body.as_bytes())).collect()
+        };
+        let is_full = |app: &mut App<'_>| {
+            let more = app.upload_cut(b"one more", &[]);
+            matches!(more, Err(Error::Refused(Refusal::Busy)))
+        };
+        let mut next = 0;
+        let mut link = |app: &mut App<'_>, tickets: &[[u8; 32]]| {
+            let args: Vec<_> = tickets
+                .iter()
+                .map(|ticket| {
+                    next += 1;
+                    [
+                        Arg::Value(Value::Uint(1)),
+                        Arg::Value(Value::Uint(next)),
+                        Arg::Value(Value::Blob(ticket)),
+                    ]
+                })
+                .collect();
+            let calls: Vec<(&str, &[Arg<'_>])> = args.iter().map(|a| ("putm", &a[..])).collect();
+            assert!(app.txn(&calls));
+        };
+        let first = upload(app, 0, MAX_UPLOADS);
+        assert!(is_full(app));
+        link(app, &first[HALF..]);
+        // Their places are free, and only theirs.
+        let second = upload(app, MAX_UPLOADS, MAX_UPLOADS + HALF);
+        assert!(is_full(app));
+        link(app, &first[..HALF]);
+        link(app, &second);
+        upload(app, 2 * MAX_UPLOADS, 3 * MAX_UPLOADS);
+    });
+}

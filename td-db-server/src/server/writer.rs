@@ -1243,7 +1243,7 @@ impl<'a, 'c, 'd, 's> Writer<'a, 'c, 'd, 's> {
             *g = self.slot(i);
         }
         let mut masks = [0u64; GROUP];
-        let mut spent = [0u16; GROUP];
+        let mut spent: [TicketBits; GROUP] = [0; GROUP];
         let mut is_txn = [false; GROUP];
         let mut run = [false; GROUP];
         let result = {
@@ -1313,7 +1313,7 @@ impl<'a, 'c, 'd, 's> Writer<'a, 'c, 'd, 's> {
                 let Some(p) = p else { continue };
                 match request(gen, p.inbuf) {
                     Some(WRequest::Txn { head, calls: cs }) => {
-                        let mut used = 0u16;
+                        let mut used = 0;
                         for c in cs.iter() {
                             used |= ticket_bits(c.args, p.tickets);
                         }
@@ -1768,12 +1768,16 @@ struct Part<'x, 'd> {
     tickets: &'x [Option<super::Held<'d>>; MAX_UPLOADS],
 }
 
+/// One bit for each ticket that a connection may hold.
+type TicketBits = u32;
+const _: () = assert!(MAX_UPLOADS <= TicketBits::BITS as usize);
+
 /// The connection's tickets a call's `blob` arguments name, as bits.
-fn ticket_bits(args: Args<'_>, tickets: &[Option<super::Held<'_>>]) -> u16 {
-    let mut bits = 0u16;
+fn ticket_bits(args: Args<'_>, tickets: &[Option<super::Held<'_>>; MAX_UPLOADS]) -> TicketBits {
+    let mut bits = 0;
     let mut mark = |id: &[u8; 32]| {
         for (b, t) in tickets.iter().enumerate() {
-            if t.as_ref().is_some_and(|t| t.ticket.id() == id) && b < 16 {
+            if t.as_ref().is_some_and(|t| t.ticket.id() == id) {
                 bits |= 1 << b;
             }
         }
