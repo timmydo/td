@@ -432,6 +432,13 @@ impl Slot {
                     include_bytes!("text.js"),
                     Argument::Number(0.0),
                 )?;
+                // Both worker grants require an HTTPS document and script.
+                bootstrap(
+                    &mut engine,
+                    &mut env,
+                    include_bytes!("navigator.js"),
+                    Argument::Text("worker"),
+                )?;
                 bootstrap(&mut engine, &mut env, SETUP, Argument::Number(0.0))?;
                 let receive = engine.retain_callback()?.ok_or(Fault::Corrupt)?;
                 let source = scripts.get(index).ok_or(Fault::Corrupt)?;
@@ -516,6 +523,12 @@ impl Host for Environment<'_> {
                 return Err(BindingError::Type("Invalid text operation"));
             }
             return super::blob::call(self.host, call, &mut self.scratch);
+        }
+        if op.same(StrView::Latin1(b"userAgent")) {
+            return Ok(Reply::Text(self.host.user_agent()));
+        }
+        if op.same(StrView::Latin1(b"randomBytes")) {
+            return super::random_bytes(self.host, call);
         }
         if op.same(StrView::Latin1(b"dataKind")) {
             return Ok(call.data_kind(1)?.map_or(Reply::Null, Reply::Text));

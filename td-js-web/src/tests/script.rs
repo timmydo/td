@@ -842,11 +842,14 @@ fn check_dynamic_namespace(isolate: bool) {
 
 #[test]
 fn isolated_oversized_import_rejects_without_a_fetch() {
-    let mut queue = module_queue(
+    // The slash puts the name one unit over the isolated PENDING
+    // limit. A longer name can exhaust the child before that check.
+    let mut queue = module_queue(&format!(
         r#"<p id=x></p><script>
-      import('/'+'a'.repeat(9000000)).catch(e=>document.getElementById('x').textContent=e.name)
+      import('/'+'a'.repeat({})).catch(e=>document.getElementById('x').textContent=e.name)
     </script>"#,
-    );
+        crate::session::modules::MAX_URL,
+    ));
     queue.enable_dynamic_import(2);
     queue.isolate(crate::isolate::Link {
         key: 4,

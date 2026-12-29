@@ -2894,11 +2894,22 @@ that document on the same budget, without retaining the previous
 snapshot. A changed document gets new tree tables and projected
 controls. Paint-only refreshes can share the immutable tables.
 The host uses UTC, millisecond clocks and separate keyed
-hashes for engine keys and random words. It disables compilation of
-strings and printing. The window grants storage and cookies (§6)
-alongside DOM and events. There is no direct script access to
-private form edits, the profile,
-files, navigation, windows or clipboard.
+hashes for engine keys and Math.random. Pages and dedicated workers
+get random bytes for crypto.getRandomValues and randomUUID separately
+from the system via td-primitives. The host accepts a byte count up to
+65,536 per request. Failure gives no bytes and has no fallback. Only
+HTTPS documents and their workers have randomUUID.
+
+The navigator object gives the same td-web user agent as the HTTP
+request. Its language is en-US, as in the engine. The browser has
+no explicit offline mode. onLine reports possible connectivity
+without probing the network or reading any site state. Only a page
+has navigator.credentials.
+
+The host disables compilation of strings and printing. The window
+grants storage and cookies (§6) alongside DOM and events. There is
+no direct script access to private form edits, the profile, files,
+navigation, windows or clipboard.
 
 Script pages expose the bounded Canvas 2D subset in td-js-web.
 Each snapshot projects HTML canvas sizes and bitmaps to td-page

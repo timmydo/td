@@ -1469,8 +1469,9 @@ td-js asks nothing of the system; its host trait supplies:
 
 - the monotonic clock and the wall clock (coarsened by the host,
   "Timing");
-- random bits, for `Math.random`'s generator, the property-hash keys
-  and `crypto.getRandomValues`;
+- random bits for `Math.random`'s generator and the property-hash keys
+  (td-js-web takes secure bytes for the Web Crypto methods separately
+  from its page host, including in isolated realms)
 - the host's tasks and timers, whose order is the host's;
 - module loading: the source of a module specifier resolved against its
   referrer, or a refusal, asynchronously;

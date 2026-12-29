@@ -159,6 +159,36 @@ const FETCH: &[u8] = concat!(
 )
 .as_bytes();
 
+/// Only a length crosses to the host. Discard the entire result on refusal.
+fn random_bytes(
+    host: &mut dyn PageHost,
+    call: &mut td_js::Binding<'_>,
+) -> Result<td_js::Reply<'static>, td_js::BindingError> {
+    let requested = call.number(1)?;
+    let len = requested as usize;
+    if len > 65536 || len as f64 != requested {
+        return Err(td_js::BindingError::Range("Invalid random byte count"));
+    }
+    call.charge(64 + len as u32);
+    dom::check(host)?;
+    let mut bytes = call.byte_storage(len)?;
+    let zeroes = [0u8; 1024];
+    while bytes.len() < len {
+        dom::check(host)?;
+        let part = zeroes.get(..len - bytes.len()).unwrap_or(&zeroes);
+        bytes
+            .try_extend_from_slice(part)
+            .map_err(Termination::from)?;
+    }
+    let filled = len == 0 || host.fill_random(&mut bytes);
+    dom::check(host)?;
+    Ok(if filled {
+        td_js::Reply::ArrayBuffer(bytes)
+    } else {
+        td_js::Reply::Null
+    })
+}
+
 fn platform(
     engine: &mut Engine,
     env: &mut Environment<'_>,
@@ -271,6 +301,22 @@ impl Page {
             env.dom.fetch = Some(fetch::Queue::new(budget)?);
         }
         install(&mut engine, &mut env, include_bytes!("text.js"))?;
+        let realm = if env
+            .dom
+            .address
+            .as_deref()
+            .is_some_and(|s| s.starts_with("https://"))
+        {
+            "https"
+        } else {
+            "page"
+        };
+        bootstrap(
+            &mut engine,
+            &mut env,
+            include_bytes!("navigator.js"),
+            Argument::Text(realm),
+        )?;
         platform(&mut engine, &mut env, grants.storage)?;
         let dispatch = engine.retain_callback()?.ok_or(Fault::Corrupt)?;
         Ok(Self {

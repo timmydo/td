@@ -328,7 +328,7 @@
         create(options){return credential(true,options);},
         get(options){return credential(false,options);}
     };
-    define(globalThis,"navigator",{__proto__:null,value:{credentials},configurable:true});
+    define(globalThis.navigator,"credentials",{__proto__:null,value:credentials,enumerable:true,configurable:true});
     function finish(clientDataJSON,authenticatorData,rawId,userHandle,signature){
         const p=prompt;
         if(!p)return false;

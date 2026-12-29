@@ -732,6 +732,14 @@ impl crate::PageHost for Access<'_> {
         self.host.left_out(why, source);
     }
 
+    fn user_agent(&self) -> &'static str {
+        self.host.user_agent()
+    }
+
+    fn fill_random(&mut self, bytes: &mut [u8]) -> bool {
+        self.host.fill_random(bytes)
+    }
+
     fn task_phase(&mut self, phase: crate::TaskPhase) {
         self.host.task_phase(phase);
     }

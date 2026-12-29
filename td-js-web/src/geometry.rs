@@ -218,6 +218,16 @@ pub trait PageHost: Host {
         None
     }
 
+    /// User agent sent in HTTP requests.
+    fn user_agent(&self) -> &'static str {
+        ""
+    }
+
+    /// Fill the entire slice with secure system randomness or refuse.
+    fn fill_random(&mut self, _bytes: &mut [u8]) -> bool {
+        false
+    }
+
     /// Publish a start before page code runs. Suspension leaves the
     /// same task active. Finish includes exceptions and termination.
     fn task_phase(&mut self, _phase: crate::TaskPhase) {}

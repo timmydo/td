@@ -29,7 +29,8 @@ One site child holds at most 160 realms with an aggregate caller budget.
 A document has one 32 MiB page realm and up to four 8 MiB worker
 realms numbered in creation order. The child discards its realms
 together on document release. Workers cannot inherit the page binding.
-The caller supplies independent randomness and clocks inside the child.
+The caller supplies clocks and engine random words inside the child.
+Web Crypto draws use a separate host binding (Navigator and randomness).
 String compilation stays off. The normal VM slice and job rules apply.
 
 Each command has one realm index, operation, dynamic-import permission
@@ -541,6 +542,34 @@ keeps its marks in start time order, stable on ties. getEntries,
 getEntriesByType and getEntriesByName return fresh arrays of those
 entries. clearMarks drops all marks or those with the given name.
 There are no measures or resource timing entries.
+
+## Navigator and randomness
+
+Pages and dedicated workers read the user agent the host supplies for
+requests through `PageHost::user_agent` (empty by default). The language
+is the engine's fixed `en-US`. The frozen `languages` list has just that
+one entry. `onLine` stays true because the browser has no offline mode.
+It makes no connection test and reveals no network state. Only a page
+receives the credentials binding.
+
+Both expose the random methods of [Web Crypto](https://www.w3.org/TR/webcrypto-2/).
+`crypto.getRandomValues` returns the same integer typed array, including
+clamped and BigInt arrays. The binding checks the actual view and its
+writable fixed buffer with the realm's captured intrinsics. A non-view
+or a detached, immutable or resizable target raises TypeError. Floating
+point arrays and DataView raise TypeMismatchError. A request over 65,536
+bytes raises QuotaExceededError. An empty view needs no draw.
+`crypto.randomUUID` draws 16 bytes for a version 4 UUID only on a
+document with a final HTTPS address and in its HTTPS workers. A changed
+base cannot grant it. There is no SubtleCrypto.
+
+Only the requested count leaves the heap for a draw. The host checks
+the count again, charges work and reserves a fresh reply buffer on the
+binding budget. `PageHost::fill_random` must fill the whole slice with
+system randomness or refuse. Its default refuses. On refusal the binding
+discards the buffer and raises OperationError. It never falls back to
+the engine's random words. Only after success does the realm copy the
+bytes into the destination view's exact range.
 
 ## UTF-8 text
 
@@ -1155,8 +1184,9 @@ Only the classic type is accepted. The page may start four workers
 over its lifetime. Each runs in a fresh td-js engine with an 8 MiB
 child budget of the script budget, and its own hash key, globals,
 heap, GC, jobs and fuel. Catalog and queues share the page budget.
-The worker receives self, onmessage, postMessage, close, TextEncoder and
-TextDecoder on top of ECMAScript with string compilation disabled.
+The worker receives self, onmessage, postMessage, close, navigator,
+crypto, TextEncoder and TextDecoder on top of ECMAScript with string
+compilation disabled.
 It has no DOM, fetch,
 storage, imports, timer or nested worker bindings. It sees the host
 clocks and random bits with the usual clock resolution and UTC dates.

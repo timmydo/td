@@ -907,6 +907,12 @@ impl Host for Environment<'_> {
                 .ok_or(Termination::Fault(Fault::Corrupt))?
                 .binding(self.host, call);
         }
+        if is(b"userAgent") {
+            return Ok(Reply::Text(self.host.user_agent()));
+        }
+        if is(b"randomBytes") {
+            return super::random_bytes(self.host, call);
+        }
         if is(b"dataKind") {
             return Ok(call.data_kind(1)?.map_or(Reply::Null, Reply::Text));
         }

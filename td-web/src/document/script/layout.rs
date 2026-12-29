@@ -291,6 +291,14 @@ impl PageHost for Clock<'_> {
         }
     }
 
+    fn user_agent(&self) -> &'static str {
+        crate::fetch::USER_AGENT
+    }
+
+    fn fill_random(&mut self, bytes: &mut [u8]) -> bool {
+        !self.cancelled() && td_primitives::random::fill(bytes).is_ok()
+    }
+
     fn databases(&self) -> Option<&dyn td_js_web::Databases> {
         self.disk.as_ref().map(|d| d as &dyn td_js_web::Databases)
     }

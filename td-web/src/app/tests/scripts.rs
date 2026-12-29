@@ -60,6 +60,7 @@ mod destinations;
 mod foreign;
 mod geometry;
 mod left_out;
+mod navigator;
 mod policy;
 mod resources;
 mod sheets;

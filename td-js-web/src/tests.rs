@@ -1335,6 +1335,7 @@ mod blob;
 mod events;
 mod forms;
 mod markup;
+mod navigator;
 mod observers;
 mod pictures;
 mod spa;
