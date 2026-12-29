@@ -4027,6 +4027,9 @@ cannot read it; it is the client's base for a `Txn`'s `expires_ms`.
 A wall clock that jumps ahead would stay in the store for good. With
 `clock-jump-ms` the server compares it with the time that has passed on
 the monotonic clock since it last read it, from before the store opens.
+The monotonic clock is read before and after the wall clock, so a thread
+that waited between the two is not taken for a jump, and one thread reads
+them at a time.
 Once it is ahead by more, the server reads it as going on from before
 the jump and stops in order, with exit status 0, within a tick; its last
 groups and checkpoint have the time from before the jump. A smaller
