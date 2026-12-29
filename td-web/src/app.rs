@@ -4000,6 +4000,11 @@ impl App {
         let Some(loading) = self.loading.take() else {
             return false;
         };
+        if self.current.relay_after {
+            // Retry a cancelled relayout even if its answer is still out.
+            self.current.again |= self.current.relayout.is_some();
+            self.current.relay_after = false;
+        }
         if loading
             .previewed
             .is_some_and(|motion| motion != Motion::Refresh)
@@ -24457,6 +24462,67 @@ mod tests {
         type_address(&mut app, "example.org/next");
         // The stopped fetch, then this one.
         release.send(()).unwrap();
+        release.send(()).unwrap();
+        settle(&mut app);
+        assert_eq!(page_text(&app), "next");
+    }
+
+    #[test]
+    fn stopping_a_navigation_keeps_the_resize_still_with_the_renderer() {
+        let next = "https://example.org/next";
+        let table = Table::default()
+            .page("https://example.org/p", "text/html", "<p>shown")
+            .page(next, "text/html", "<p>next");
+        let (gate, release) = gate(table, &[next]);
+        let mut app = app_over(gate.clone());
+        typed(&mut app, "example.org/p");
+        relaid(&mut app);
+        let held = hold_render(&app);
+        app.input(Input::Resize(surface(700)), &mut Board::default());
+        type_address(&mut app, "example.org/next");
+        asked(&mut app, &gate, next);
+        key(&mut app, "Escape");
+        assert!(app.loading.is_none());
+        assert!(app.current.relayout.is_some());
+        assert!(!app.current.relay_after);
+        drop(held);
+        release.send(()).unwrap();
+        relaid(&mut app);
+        assert_eq!(laid(&app).want.width, app.want().width);
+        assert_eq!(page_text(&app), "shown");
+    }
+
+    #[test]
+    fn stopping_a_navigation_does_not_delay_the_next_resize() {
+        let first = "https://example.org/first";
+        let next = "https://example.org/next";
+        let table = Table::default()
+            .page("https://example.org/p", "text/html", "<p>shown")
+            .page(first, "text/html", "<p>first")
+            .page(next, "text/html", "<p>next");
+        let (gate, release) = gate(table, &[first, next]);
+        let mut app = app_over(gate.clone());
+        typed(&mut app, "example.org/p");
+        relaid(&mut app);
+        app.input(Input::Resize(surface(700)), &mut Board::default());
+        app.renderer.idle();
+        let running = app.current.relayout.as_ref().unwrap();
+        assert!(matches!(*running.answer.lock().unwrap(), Some(Ok(_))));
+        type_address(&mut app, "example.org/first");
+        asked(&mut app, &gate, first);
+        relaid(&mut app);
+        assert!(app.loading.is_some());
+        key(&mut app, "Escape");
+        assert!(app.loading.is_none());
+        release.send(()).unwrap();
+
+        type_address(&mut app, "example.org/next");
+        asked(&mut app, &gate, next);
+        app.input(Input::Resize(surface(760)), &mut Board::default());
+        assert!(app.current.relayout.is_some());
+        relaid(&mut app);
+        assert!(app.loading.is_some());
+        assert_eq!(laid(&app).want.width, app.want().width);
         release.send(()).unwrap();
         settle(&mut app);
         assert_eq!(page_text(&app), "next");
