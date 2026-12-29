@@ -2325,11 +2325,14 @@ stop=leaf
 log=/var/log/svc/mta-upkeep.log
 ";
 
-/// The store server's settings: each role's socket admits its account.
+/// The store server's settings: each role's socket admits its account. When
+/// the clock jumps ahead the server ends, and `td-mta appliance database`
+/// waits until it can be used before it serves again.
 const MAIL_DATABASE: &str = "\
 connections 64
 cache-frames 8192
 max-size 32G
+clock-jump-ms 300000
 role owner group 970 reserve 6 uploads 4
 role receive group 971 reserve 8 uploads 4
 role relay group 972 reserve 4 uploads 4
@@ -21574,6 +21577,7 @@ mod server_tests {
             }
         }
         assert_eq!(MAIL_DATABASE.matches("role ").count(), 5);
+        assert!(MAIL_DATABASE.contains("\nclock-jump-ms 300000\n"));
         // The image check looks into no other directory under /etc.
         let steps = real_root_steps(&TEST_ALLOC, &MAIL).unwrap();
         let etc = "{root}/real-root/etc/";

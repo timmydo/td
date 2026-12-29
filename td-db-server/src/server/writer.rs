@@ -496,6 +496,12 @@ impl<'a, 'c, 'd, 's> Writer<'a, 'c, 'd, 's> {
             if self.hub.watched() && FAIL_GENERATION.load(Ordering::SeqCst) {
                 return Step::End(End::Failed);
             }
+            if self.hub.running() && !self.hub.db.clock().in_step() {
+                self.hub
+                    .log
+                    .line(format_args!("the wall clock jumped ahead: stopping"));
+                self.hub.request_stop();
+            }
             if self.hub.stopping() {
                 return Step::End(self.stop());
             }

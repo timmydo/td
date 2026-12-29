@@ -15,6 +15,7 @@
 pub mod admin;
 pub mod answer;
 mod archiver;
+mod clock;
 mod conn;
 mod growlog;
 mod hold;
@@ -28,6 +29,8 @@ mod writer;
 pub(crate) use archiver::FAIL_SEGMENT_SYNC;
 #[cfg(test)]
 pub(crate) use archiver::{ARCHIVER_BYTES, PAUSE};
+#[cfg(test)]
+pub(crate) use clock::AHEAD_MS;
 #[cfg(test)]
 pub(crate) use conn::{EXPIRE_READ, PAUSED_FLAGS, PAUSE_FLAGS};
 #[cfg(test)]
@@ -46,6 +49,7 @@ pub(crate) use writer::{FAIL_BUILDER, FAIL_GENERATION};
 use crate::catalog::Catalog;
 use crate::config::{Config, Role, ADMIN_SLOTS, ROLES_MAX};
 use crate::exec::Executor;
+use clock::ServerClock;
 pub(crate) use growlog::{GrowLog, GROW_AT_MAX, GROW_FILLING, GROW_IDLE, GROW_OFF, GROW_WAITING};
 use log::Log;
 use std::io;
@@ -58,16 +62,16 @@ use td_alloc::{Budget, BudgetVec};
 use td_db::blob::{Ticket, Upload, MAX_UPLOADS};
 use td_db::db::{Db, Snapshot};
 use td_db::engine::Engine;
-use td_db::io::{FileStorage, SystemClock};
+use td_db::io::FileStorage;
 use td_db_client::schema::{Schema, SOURCE_MAX};
 use td_db_client::wire::{Answer, BODY_MAX, BUF, CALLS_MAX, CONTINUATION_MAX, HEAD};
 use wake::Wake;
 
-pub(crate) type SDb<'d> = Db<&'d FileStorage, SystemClock>;
-pub(crate) type SEngine<'d> = Engine<'d, &'d FileStorage, SystemClock>;
-pub(crate) type SSnap<'d> = Snapshot<'d, &'d FileStorage, SystemClock>;
-pub(crate) type SUpload<'d> = Upload<'d, &'d FileStorage, SystemClock>;
-pub(crate) type STicket<'d> = Ticket<'d, &'d FileStorage, SystemClock>;
+pub(crate) type SDb<'d> = Db<&'d FileStorage, &'d ServerClock>;
+pub(crate) type SEngine<'d> = Engine<'d, &'d FileStorage, &'d ServerClock>;
+pub(crate) type SSnap<'d> = Snapshot<'d, &'d FileStorage, &'d ServerClock>;
+pub(crate) type SUpload<'d> = Upload<'d, &'d FileStorage, &'d ServerClock>;
+pub(crate) type STicket<'d> = Ticket<'d, &'d FileStorage, &'d ServerClock>;
 
 /// How often a blocked thread looks at the server's state.
 pub(crate) const TICK: Duration = Duration::from_millis(100);

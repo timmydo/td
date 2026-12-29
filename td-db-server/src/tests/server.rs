@@ -13,10 +13,11 @@ use std::io::{Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use td_alloc::Budget;
+use td_db::io::{Clock, SystemClock};
 use td_db_client::client::{Client, Outcome, Refusal, Transport, TransportError};
 use td_db_client::schema::Schema;
 use td_db_client::wire::{AbortReason, Admin, Arg, CallIn, Kind, TxnHead, BUF};
@@ -531,6 +532,69 @@ fn a_failed_assertion_while_served_stops_the_server() {
     });
     assert!(r.is_err());
     served(&store, &run, || assert!(put(&run, 2)));
+}
+
+/// A server told to stops when the wall clock jumps ahead, and nothing
+/// it wrote has the time from after the jump. One that is not follows.
+#[test]
+fn a_clock_that_jumps_ahead_ends_the_server_and_is_not_written() {
+    const JUMP: i64 = 7_200_000;
+    let dir = td_fs::TempDir::new_in(&short_root().unwrap(), "tdcj").unwrap();
+    let store = dir.path().join("store");
+    let run = dir.path().join("run");
+    std::fs::create_dir(&run).unwrap();
+    let new = NewStore {
+        size: 64 << 20,
+        log_bytes: file::default_log(64 << 20),
+        schema: Some(V1.as_bytes()),
+    };
+    file::create(&store, &new).unwrap();
+    let g = std::fs::metadata("/proc/self").unwrap().gid();
+    let options = |extra: &str| Options {
+        store: &store,
+        run: &run,
+        config: Config::parse(&format!("connections 4\nrole app group {g}\n{extra}")).unwrap(),
+    };
+    let with = |ahead: &'static AtomicI64| {
+        move |o: &Options<'_>| {
+            crate::server::AHEAD_MS.set(ahead);
+            serve(o)
+        }
+    };
+    // How far the store's clock is ahead.
+    let ahead = || {
+        let mut now = 0u64;
+        served(&store, &run, || {
+            let b = Budget::new(16 << 20).unwrap();
+            let s = Schema::parse(V1.as_bytes(), &b).unwrap();
+            let mut c = Client::new(Sock(app(&run)), &s, &b).unwrap();
+            c.hello(&digest(V1.as_bytes()), "t").unwrap();
+            now = c.now().unwrap();
+        });
+        i64::try_from(now).unwrap() - SystemClock::new().wall_ms()
+    };
+    static AHEAD: AtomicI64 = AtomicI64::new(0);
+    let opts = options("clock-jump-ms 300000\n");
+    let (exit, ()) = serving_using(&opts, with(&AHEAD), || {
+        assert!(put(&run, 1));
+        AHEAD.store(JUMP, Ordering::SeqCst);
+        // Nobody asks it to end.
+        let until = Instant::now() + Duration::from_secs(20);
+        while UnixStream::connect(run.join("admin/socket")).is_ok() {
+            assert!(Instant::now() < until, "it goes on");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    });
+    assert_eq!(exit, Exit::Stopped);
+    assert!(ahead() < 60_000);
+    static FOLLOWED: AtomicI64 = AtomicI64::new(0);
+    let (exit, ()) = serving_using(&options(""), with(&FOLLOWED), || {
+        FOLLOWED.store(JUMP, Ordering::SeqCst);
+        assert!(put(&run, 1_000_000));
+        call(&mut admin(&run), Admin::Checkpoint, &[adm::STOP]).unwrap();
+    });
+    assert_eq!(exit, Exit::Stopped);
+    assert!(ahead() > 6_000_000);
 }
 
 /// Review L4: a start whose file layer could not read the newest

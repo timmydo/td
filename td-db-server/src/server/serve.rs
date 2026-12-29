@@ -1,6 +1,7 @@
 //! Opening the store, binding the sockets, and the generations.
 
 use super::archiver::{Archiver, ARCHIVER_BYTES};
+use super::clock::ServerClock;
 use super::log::Log;
 use super::tset::{self, Sets, SET_BYTES};
 use super::wake::Wake;
@@ -25,7 +26,6 @@ use td_alloc::{Budget, BudgetVec};
 use td_db::cache::Cache;
 use td_db::db::{Db, DbConfig, MAX_READERS};
 use td_db::engine::{Engine, GrowState};
-use td_db::io::SystemClock;
 use td_db::layout::BLOCK64;
 use td_db::superblock::{FLAG_ARCHIVE, FLAG_BARRIER};
 use td_db::types::Type;
@@ -561,6 +561,8 @@ fn serve_in(opts: &Options<'_>, given: Option<Budget>) -> Result<Exit, Fail> {
     // store is opened, not when a generation builds its gate.
     super::exec_shares(cfg.roles(), cfg.executors).map_err(Fail::Msg)?;
     check_start(opts.run, &cfg)?;
+    // From before the store opens, which may take long.
+    let clock = ServerClock::new(cfg.clock_jump_ms);
     // The engine selects the superblock again: one other than the file
     // layer's, after a copy read for one and not the other, is selected
     // and opened again (DESIGN.md §3).
@@ -570,7 +572,7 @@ fn serve_in(opts: &Options<'_>, given: Option<Budget>) -> Result<Exit, Fail> {
     };
     let mut tries = 0;
     loop {
-        match serve_opened(opts, &mut memory, &stoppers) {
+        match serve_opened(opts, &clock, &mut memory, &stoppers) {
             Err(Fail::Store(_, e))
                 if file::reselect(&e)
                     && !memory.taken
@@ -594,6 +596,7 @@ struct Memory {
 /// recover it, and serve it, taking its budget once recovered.
 fn serve_opened(
     opts: &Options<'_>,
+    clock: &ServerClock,
     memory: &mut Memory,
     stoppers: &Stoppers,
 ) -> Result<Exit, Fail> {
@@ -621,7 +624,7 @@ fn serve_opened(
         grow_below: cfg.grow_below / BLOCK64,
         tail: opened.tail > 0,
     };
-    let db = Db::new(cache, SystemClock::new(), &dbc).map_err(|e| Fail::Store("open", e))?;
+    let db = Db::new(cache, clock, &dbc).map_err(|e| Fail::Store("open", e))?;
     let (engine, report) = Engine::open_retrying(&db).map_err(|e| Fail::Store("recovery", e))?;
     // Before the slots, whose uploads and tickets hold its buffers.
     let sets = Sets::new(b, upload_sets(&cfg))

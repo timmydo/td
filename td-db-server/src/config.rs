@@ -187,6 +187,9 @@ pub struct Config {
     /// The longest a backup, or an online verify, holds its checkpoint
     /// (DESIGN.md §17).
     pub backup_max_ms: u32,
+    /// A wall clock that jumps ahead by more is not followed, and ends
+    /// the server (DESIGN.md §16); 0 follows any.
+    pub clock_jump_ms: u32,
     /// The directory of the log archive's epoch directories (DESIGN.md
     /// §17): named exactly when the store's archive flag is set.
     pub archive: Option<Dir>,
@@ -233,6 +236,7 @@ impl Default for Config {
             write_timeout_ms: 10_000,
             admin_idle_ms: 600_000,
             backup_max_ms: 3_600_000,
+            clock_jump_ms: 0,
             archive: None,
             max_size: MAX_SIZE_DEFAULT,
             grow_step: GROW_STEP_DEFAULT,
@@ -269,6 +273,7 @@ const UPLOADS: u32 = MAX_UPLOADS as u32;
 const MAX_SIZE_KEY: u32 = 4096;
 const GROW_STEP_KEY: u32 = 8192;
 const GROW_BELOW_KEY: u32 = 16384;
+const CLOCK_JUMP_KEY: u32 = 32768;
 
 impl Config {
     pub fn roles(&self) -> &[Role] {
@@ -314,6 +319,7 @@ impl Config {
                 "upload-timeout-ms" => 256,
                 "uploads-per-connection" => 512,
                 "backup-max-ms" => 1024,
+                "clock-jump-ms" => CLOCK_JUMP_KEY,
                 "archive" => 2048,
                 "max-size" => MAX_SIZE_KEY,
                 "grow-step" => GROW_STEP_KEY,
@@ -369,6 +375,10 @@ impl Config {
                 "backup-max-ms" => {
                     c.backup_max_ms =
                         small(v, 1, 86_400_000, "backup-max-ms: 1 to 86400000").map_err(err)?
+                }
+                "clock-jump-ms" => {
+                    c.clock_jump_ms =
+                        small(v, 0, 86_400_000, "clock-jump-ms: 0 to 86400000").map_err(err)?
                 }
                 "archive" => {
                     let what = "archive: an absolute directory path, at most 512 bytes";

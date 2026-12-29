@@ -183,13 +183,19 @@ finishes the message it is sending and records the answer, since otherwise it
 could go out twice, and a text that is being added to the search index is
 completed. The services go on by themselves once the clock can be used.
 
-The store's own server writes the clock too, from when the store is made. So
-after a start of the machine it does not open the store before the clock can be
-used, and `status` names `machine-clock` until then. With a network that takes
-seconds. A machine that starts while the network is down waits for ten minutes
-and then uses its own clock, unless the time service refused it in this start:
-nobody can reach the mail for those ten minutes, and other servers send again
-what they could not deliver.
+The store's own server writes the clock too, from when the store is made. When
+the clock jumps ahead by more than five minutes while it runs, it writes no time
+from after the jump. It ends, and `td-mta` starts it again once the clock can be
+used, which is at once when the time service put a late clock right. A server
+that has not heard the time from the network since it started cannot tell which
+of the two times is right, and goes on with the new one.
+
+So after a start of the machine too, the store is not opened before the clock
+can be used, and `status` names `machine-clock` until then. With a network that
+takes seconds. A machine that starts while the network is down waits for ten
+minutes and then uses its own clock, unless the time service refused it in this
+start: nobody can reach the mail for those ten minutes, and other servers send
+again what they could not deliver.
 
 ## Not supported
 

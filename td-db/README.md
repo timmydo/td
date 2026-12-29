@@ -553,6 +553,7 @@ file, naming the line, and `serve` exits 2.
 | `write-timeout-ms` | 10000 | 1 to 600,000 | How long an answer may wait for the client to read it. |
 | `admin-idle-ms` | 600000 | 1 to 86,400,000 | How long an admin connection may idle. |
 | `backup-max-ms` | 3600000 | 1 to 86,400,000 | The longest a backup, export or online verify holds its checkpoint. |
+| `clock-jump-ms` | 0 | 0 to 86,400,000 | When the wall clock jumps ahead by more than this against the time that has passed, the server does not follow it and stops, with status 0. 0: any clock is followed. |
 | `archive` | none | an absolute path, at most 512 bytes, one word | The log archive's directory. Named exactly when the store's archive is enabled ("Log archive"). |
 | `max-size` | 64G | 0, or 4M to 1T, in whole 8 KiB blocks | The largest the server grows the store to. A store already larger serves at its size and does not grow. 0: the store keeps its size. |
 | `grow-step` | 1G | 0, or 8M to 1T, in whole 8 KiB blocks | What one growth adds, at most the store's size. 0: the store grows only when the admin asks (`grow --run`). |

@@ -3396,6 +3396,7 @@ uploads-per-connection 2   # 1 to 16
 write-timeout-ms 10000
 admin-idle-ms 600000
 backup-max-ms 3600000      # 1 to 86,400,000: a backup's hold
+clock-jump-ms 0            # 0 to 86,400,000; 0: follow any clock
 archive DIR                # absolute, plain, one word, <= 512 bytes
 max-size 64G               # 0, or 4 MiB to 1 TiB; 0: never grows
 grow-step 1G               # 0, or 8 MiB to 1 TiB; 0: only by `Grow`
@@ -4023,6 +4024,16 @@ answers the store clock as a group would read it then: the wall clock,
 at least the published `now_ms`, so never behind a `now()` a snapshot
 can read or a commit already answered, and `Fatal` when the server
 cannot read it; it is the client's base for a `Txn`'s `expires_ms`.
+
+A wall clock that jumps ahead would stay in the store for good. With
+`clock-jump-ms` the server compares it with the time that has passed on
+the monotonic clock since it last read it, from before the store opens.
+Once it is ahead by more, the server reads it as going on from before
+the jump and stops in order, with exit status 0, within a tick; its last
+groups and checkpoint have the time from before the jump. A smaller
+correction and a clock set back are followed. Whoever starts the server
+again decides whether the clock can be used, so this is off by default:
+on a machine that slept, the wall clock is ahead and right.
 
 `Stats` returns, per tree: rows, pages, bytes; per blob store: count,
 bytes, reserved; per slot: role, state, snapshot age, current
