@@ -1400,42 +1400,45 @@ impl Launcher {
     pub(crate) fn cache(
         &self,
         verb: CacheVerb,
-        name: &str,
-    ) -> Result<Receiver<CacheAnswer>, String> {
-        if !consent::application_name(name) {
-            return Err("invalid application name".into());
+        name: String,
+    ) -> Result<Receiver<CacheAnswer>, &'static str> {
+        if !consent::application_name(&name) {
+            return Err("invalid application name");
         }
         let (reply, answer) = mpsc::sync_channel(1);
         match self
             .control
-            .try_send(ControlWork::Cache((verb, name.to_string(), reply)))
+            .try_send(ControlWork::Cache((verb, name, reply)))
         {
             Ok(()) => Ok(answer),
-            Err(TrySendError::Full(_)) => Err("an application request is already pending".into()),
-            Err(TrySendError::Disconnected(_)) => Err("program authority is unavailable".into()),
+            Err(TrySendError::Full(_)) => Err("an application request is already pending"),
+            Err(TrySendError::Disconnected(_)) => Err("program authority is unavailable"),
         }
     }
 
     /// Queues a grant request, its name in the registry's grammar and its
     /// path within the table's bound; root answers on the receiver.
-    pub(crate) fn grants(&self, request: GrantRequest) -> Result<Receiver<GrantAnswer>, String> {
+    pub(crate) fn grants(
+        &self,
+        request: GrantRequest,
+    ) -> Result<Receiver<GrantAnswer>, &'static str> {
         // Root ends the generation on a malformed request; refused here.
         if !consent::application_name(&request.name) {
-            return Err("invalid account name".into());
+            return Err("invalid account name");
         }
         let pathless = matches!(request.verb, GrantVerb::List | GrantVerb::Network(_));
         if pathless != request.path.is_empty() || request.path.len() > GRANT_PATH_BYTES {
-            return Err("invalid grant path".into());
+            return Err("invalid grant path");
         }
         // An application's network is its declaration's.
         if matches!(request.verb, GrantVerb::Network(_)) && request.kind != GrantKind::Sandbox {
-            return Err("only a sandbox's network is set".into());
+            return Err("only a sandbox's network is set");
         }
         let (reply, answer) = mpsc::sync_channel(1);
         match self.control.try_send(ControlWork::Grants(request, reply)) {
             Ok(()) => Ok(answer),
-            Err(TrySendError::Full(_)) => Err("an application request is already pending".into()),
-            Err(TrySendError::Disconnected(_)) => Err("program authority is unavailable".into()),
+            Err(TrySendError::Full(_)) => Err("an application request is already pending"),
+            Err(TrySendError::Disconnected(_)) => Err("program authority is unavailable"),
         }
     }
 
@@ -1446,14 +1449,20 @@ impl Launcher {
     }
 
     pub fn supervise(&self, request: Supervised) -> Result<(), String> {
+        let admission = crate::allocation::Alloc::UNLIMITED;
+        self.queue_supervised(request)
+            .map_err(|why| crate::allocation::string_in(&admission, why).unwrap_or_default())
+    }
+
+    pub(crate) fn queue_supervised(&self, request: Supervised) -> Result<(), &'static str> {
         // Root ends the generation on a malformed name; refused here.
         if !consent::application_name(request.name()) {
-            return Err("invalid application name".into());
+            return Err("invalid application name");
         }
         match self.send.try_send(Work::Supervised(request)) {
             Ok(()) => Ok(()),
-            Err(TrySendError::Full(_)) => Err("authority request already pending".into()),
-            Err(TrySendError::Disconnected(_)) => Err("program authority is unavailable".into()),
+            Err(TrySendError::Full(_)) => Err("authority request already pending"),
+            Err(TrySendError::Disconnected(_)) => Err("program authority is unavailable"),
         }
     }
 
@@ -3323,13 +3332,17 @@ mod tests {
         assert!(receive.try_recv().is_err());
         // A control-socket request waits apart: a full control queue
         // leaves the physical one free, and the other way about.
-        assert!(launcher.cache(CacheVerb::Status, "firefox").is_ok());
-        assert!(launcher.cache(CacheVerb::Status, "firefox").is_err());
+        assert!(launcher.cache(CacheVerb::Status, "firefox".into()).is_ok());
+        assert!(launcher.cache(CacheVerb::Status, "firefox".into()).is_err());
         assert!(launcher.launch().is_ok());
-        assert!(launcher.cache(CacheVerb::Install, "firefox").is_err());
+        assert!(launcher
+            .cache(CacheVerb::Install, "firefox".into())
+            .is_err());
         assert!(requests.try_recv().is_ok());
-        assert!(launcher.cache(CacheVerb::Install, "firefox").is_ok());
-        assert!(launcher.cache(CacheVerb::Install, "Firefox").is_err());
+        assert!(launcher.cache(CacheVerb::Install, "firefox".into()).is_ok());
+        assert!(launcher
+            .cache(CacheVerb::Install, "Firefox".into())
+            .is_err());
         drop(receive);
         assert!(launcher.launch().is_err());
     }
@@ -3364,7 +3377,10 @@ checked=never\nrefused=none\nprogress=none\n";
         assert_eq!(asked.requests, [b"\x24\x04firefox".to_vec()]);
         let (launcher, _queued) = Queued::launcher();
         for bad in ["", "Firefox", "../firefox", "fire fox", &"a".repeat(65)] {
-            assert!(launcher.cache(CacheVerb::Status, bad).is_err(), "{bad}");
+            assert!(
+                launcher.cache(CacheVerb::Status, bad.into()).is_err(),
+                "{bad}"
+            );
         }
     }
 

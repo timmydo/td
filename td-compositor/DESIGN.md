@@ -8001,6 +8001,14 @@ inferred from the conversation. `launch` takes the runtime lock as the
 card's press does. Without the paired authority, as in a direct
 development session, every application request is an `error`.
 
+The control thread reserves names and grant paths before queuing
+them. It formats a cache status or grant listing in the same
+request's allowance before sending any bytes. A failed reservation
+discards the partial answer and returns `unavailable out of memory`.
+The acknowledgements for started operations, launches and completed
+grant changes are static, so acknowledging success cannot run out
+of reply storage.
+
 The control socket admits only the human's kernel credentials, so any
 program running as the human can make these requests, and the
 repository user accepted that in exchange for no secure prompt

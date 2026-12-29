@@ -4,7 +4,7 @@ td-compositor/src/attention.rs	allocation-macro	6
 td-compositor/src/attention.rs	heap-owner	5
 td-compositor/src/attention.rs	unchecked-growth-or-clone	10
 td-compositor/src/authority.rs	allocating-constructor	2
-td-compositor/src/authority.rs	allocating-conversion	30
+td-compositor/src/authority.rs	allocating-conversion	29
 td-compositor/src/authority.rs	allocation-macro	5
 td-compositor/src/authority.rs	heap-owner	1
 td-compositor/src/authority.rs	unchecked-growth-or-clone	24
@@ -29,10 +29,10 @@ td-compositor/src/conn.rs	allocating-constructor	1
 td-compositor/src/conn.rs	allocating-conversion	20
 td-compositor/src/conn.rs	allocation-macro	35
 td-compositor/src/conn.rs	unchecked-growth-or-clone	4
-td-compositor/src/control.rs	allocating-conversion	10
-td-compositor/src/control.rs	allocation-macro	31
-td-compositor/src/control.rs	heap-owner	2
-td-compositor/src/control.rs	unchecked-growth-or-clone	12
+td-compositor/src/control.rs	allocating-conversion	9
+td-compositor/src/control.rs	allocation-macro	16
+td-compositor/src/control.rs	heap-owner	1
+td-compositor/src/control.rs	unchecked-growth-or-clone	6
 td-compositor/src/copier.rs	allocating-conversion	1
 td-compositor/src/copier.rs	allocation-macro	2
 td-compositor/src/copier.rs	heap-owner	1

@@ -20,6 +20,7 @@
 //! mode-0600 sockets in their private runtime directories.
 
 use crate::allocation::{self, Alloc};
+use std::borrow::Cow;
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -1685,15 +1686,15 @@ fn apply_parsed(
             format_args!("error window @{handle} is floating and cannot be arranged\n"),
         )
         .unwrap_or(NO_MEMORY),
-        Ok(Answer::FollowsParent(child, root)) => allocation::format_into(
+        Ok(Answer::FollowsParent(child, family_root)) => allocation::format_into(
             &mut storage,
-            format_args!("error window @{child} follows @{root}; send that one\n"),
+            format_args!("error window @{child} follows @{family_root}; send that one\n"),
         )
         .unwrap_or(NO_MEMORY),
-        Ok(Answer::FamilyStuck(child, root)) => allocation::format_into(
+        Ok(Answer::FamilyStuck(child, family_root)) => allocation::format_into(
             &mut storage,
             format_args!(
-                "error window @{child} follows @{root}, which is floating and cannot be arranged\n"
+                "error window @{child} follows @{family_root}, which is floating and cannot be arranged\n"
             ),
         )
         .unwrap_or(NO_MEMORY),
@@ -1951,16 +1952,9 @@ fn converse(
         Some(authority),
     ) = (&request, authority)
     {
-        let reply = application_answer_in(admission, runtime, authority, *request, deadline);
-        return write_before(
-            &mut stream,
-            if reply.is_empty() {
-                NO_MEMORY.as_bytes()
-            } else {
-                reply.as_bytes()
-            },
-            deadline,
-        );
+        let reply = application_answer_in(admission, runtime, authority, *request, deadline)
+            .unwrap_or(Cow::Borrowed(NO_MEMORY));
+        return write_before(&mut stream, reply.as_bytes(), deadline);
     }
     apply_parsed(runtime, request, seat, |part| {
         write_before(&mut stream, part.as_bytes(), deadline)
@@ -1978,40 +1972,51 @@ const AUTHORITY_WAIT: Duration = Duration::from_secs(3);
 const GRANT_AUTHORITY_WAIT: Duration = Duration::from_secs(4);
 const ANSWER_MARGIN: Duration = Duration::from_millis(500);
 
+// Completed actions must not need another reservation to acknowledge them.
+type ApplicationReply = Result<Cow<'static, str>, allocation::FormatError>;
+
+fn application_text(admission: &Alloc, args: std::fmt::Arguments<'_>) -> ApplicationReply {
+    allocation::format_in(admission, args).map(Cow::Owned)
+}
+
 fn application_answer_in(
     admission: &crate::allocation::Alloc,
     runtime: &Mutex<Runtime>,
     authority: &crate::authority::Launcher,
     request: Request,
     deadline: Instant,
-) -> String {
+) -> ApplicationReply {
     match request {
-        Request::Launch(name) => launch_answer(runtime, authority, name.as_str()),
+        Request::Launch(name) => launch_answer_in(admission, runtime, authority, name.as_str()),
         Request::Application { verb, name } => {
             let wait = deadline
                 .saturating_duration_since(Instant::now())
                 .saturating_sub(ANSWER_MARGIN)
                 .min(AUTHORITY_WAIT);
-            let answer = match authority.cache(verb, name.as_str()) {
+            let queued = allocation::string_in(admission, name.as_str())
+                .map_err(|_| allocation::FormatError::Allocation)?;
+            let answer = match authority.cache(verb, queued) {
                 Ok(answer) => answer.recv_timeout(wait),
-                Err(error) => return format!("unavailable {error}\n"),
+                Err(error) => {
+                    return application_text(admission, format_args!("unavailable {error}\n"))
+                }
             };
             match answer {
-                Ok(answer) => cache_answer(name.as_str(), answer),
+                Ok(answer) => cache_answer_in(admission, name.as_str(), answer),
                 // Sent or not, root may have started it: its status says.
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    "unavailable the program authority did not answer in time\n".into()
-                }
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                    "unavailable the program authority is unavailable\n".into()
-                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(Cow::Borrowed(
+                    "unavailable the program authority did not answer in time\n",
+                )),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Ok(Cow::Borrowed(
+                    "unavailable the program authority is unavailable\n",
+                )),
             }
         }
         request => {
             let grant = match request.grant_request_in(admission) {
                 Ok(Some(grant)) => grant,
-                Ok(None) => return "unavailable not an application request\n".into(),
-                Err(_) => return String::new(),
+                Ok(None) => return Ok(Cow::Borrowed("unavailable not an application request\n")),
+                Err(_) => return Err(allocation::FormatError::Allocation),
             };
             let wait = deadline
                 .saturating_duration_since(Instant::now())
@@ -2019,18 +2024,20 @@ fn application_answer_in(
                 .min(GRANT_AUTHORITY_WAIT);
             let answer = match authority.grants(grant) {
                 Ok(answer) => answer.recv_timeout(wait),
-                Err(error) => return format!("unavailable {error}\n"),
+                Err(error) => {
+                    return application_text(admission, format_args!("unavailable {error}\n"))
+                }
             };
             match answer {
-                Ok(answer) => grant_answer(answer),
+                Ok(answer) => grant_answer_in(admission, answer),
                 // Sent or not, root may have changed the table: a listing
                 // says.
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    "unavailable the program authority did not answer in time\n".into()
-                }
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                    "unavailable the program authority is unavailable\n".into()
-                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(Cow::Borrowed(
+                    "unavailable the program authority did not answer in time\n",
+                )),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Ok(Cow::Borrowed(
+                    "unavailable the program authority is unavailable\n",
+                )),
             }
         }
     }
@@ -2040,57 +2047,64 @@ fn application_answer_in(
 /// listing's `network<TAB>off|host` line for a sandbox, then its
 /// `ACCESS<TAB>DIRECTORY` lines, or what a change did, one word; the
 /// writer's refusal is an `error` with its reason.
-pub(crate) fn grant_answer(answer: GrantAnswer) -> String {
-    match answer {
+fn grant_answer_in(admission: &Alloc, answer: GrantAnswer) -> ApplicationReply {
+    let line = match answer {
         GrantAnswer::Listed { network, rows } => {
-            let mut body = String::from(match network {
+            let header = match network {
                 None => "ok\n",
                 Some(GrantNetwork::Off) => "ok\nnetwork\toff\n",
                 Some(GrantNetwork::Host) => "ok\nnetwork\thost\n",
-            });
+            };
+            let mut body = allocation::format_in(admission, format_args!("{header}"))?;
             for (access, path) in rows {
-                body.push_str(&format!("{}\t{path}\n", access.word()));
+                allocation::write_fmt_in(
+                    admission,
+                    &mut body,
+                    format_args!("{}\t{path}\n", access.word()),
+                )?;
             }
-            body
+            return Ok(Cow::Owned(body));
         }
-        GrantAnswer::Done(outcome) => format!(
-            "ok\n{}\n",
-            match outcome {
-                GrantOutcome::Added => "added",
-                GrantOutcome::Changed => "changed",
-                GrantOutcome::Unchanged => "unchanged",
-                GrantOutcome::Revoked => "revoked",
-            }
-        ),
-        GrantAnswer::Refused(reason) => format!("error {reason}\n"),
-        GrantAnswer::Unstarted => {
-            "unavailable root could not run the grant table's writer\n".into()
+        GrantAnswer::Done(outcome) => match outcome {
+            GrantOutcome::Added => "ok\nadded\n",
+            GrantOutcome::Changed => "ok\nchanged\n",
+            GrantOutcome::Unchanged => "ok\nunchanged\n",
+            GrantOutcome::Revoked => "ok\nrevoked\n",
+        },
+        GrantAnswer::Refused(reason) => {
+            return application_text(admission, format_args!("error {reason}\n"))
         }
-        GrantAnswer::Live => "error a live session grants nothing\n".into(),
-        GrantAnswer::Moved => {
-            "unavailable the grants changed while they were read; ask again\n".into()
-        }
-        GrantAnswer::Unfinished => "unavailable the grants took too long to read\n".into(),
-    }
+        GrantAnswer::Unstarted => "unavailable root could not run the grant table's writer\n",
+        GrantAnswer::Live => "error a live session grants nothing\n",
+        GrantAnswer::Moved => "unavailable the grants changed while they were read; ask again\n",
+        GrantAnswer::Unfinished => "unavailable the grants took too long to read\n",
+    };
+    Ok(Cow::Borrowed(line))
 }
 
 /// A table application's card activation, asked by name: raise its window,
 /// or, once root says it is installed, have root start its unit and show
 /// the launch on the bar, as the card's row would.
-fn launch_answer(
+fn launch_answer_in(
+    admission: &Alloc,
     runtime: &Mutex<Runtime>,
     authority: &crate::authority::Launcher,
     name: &str,
-) -> String {
+) -> ApplicationReply {
     let Ok(mut runtime) = runtime.lock() else {
-        return "unavailable compositor runtime is poisoned\n".into();
+        return Ok(Cow::Borrowed(
+            "unavailable compositor runtime is poisoned\n",
+        ));
     };
     if runtime.launcher_row(name).is_none() {
-        return format!("error {name} has no launcher entry\n");
+        return application_text(
+            admission,
+            format_args!("error {name} has no launcher entry\n"),
+        );
     }
     // The card cannot be pressed behind the lock surface either.
     if runtime.session_locked() {
-        return "error the session is locked\n".into();
+        return Ok(Cow::Borrowed("error the session is locked\n"));
     }
     let mut sent = Ok(());
     let outcome = match runtime.activate_application(name) {
@@ -2099,58 +2113,93 @@ fn launch_answer(
         // card shows no application before root's first answer.
         Ok(false) => match runtime.application_installed(name) {
             Some(Some(false)) => {
-                return format!("error {name} is not installed; install it in td-software\n")
+                return application_text(
+                    admission,
+                    format_args!("error {name} is not installed; install it in td-software\n"),
+                )
             }
             // Root has not answered, or its row is settling.
             None => {
-                return format!(
+                return application_text(
+                    admission,
+                    format_args!(
                     "unavailable root has not said whether {name} is installed; ask again shortly\n"
+                ),
                 )
             }
-            Some(_) => runtime.launch_application(name, || {
-                sent = authority.supervise(crate::authority::Supervised::Start(name.to_string()));
-                sent.clone()
-            }),
+            Some(_) => {
+                let queued = allocation::string_in(admission, name)
+                    .map_err(|_| allocation::FormatError::Allocation)?;
+                runtime.launch_application(name, || {
+                    sent = authority.queue_supervised(crate::authority::Supervised::Start(queued));
+                    sent.map_err(|reason| {
+                        allocation::string_in(admission, reason).unwrap_or_default()
+                    })
+                })
+            }
         },
         Err(error) => Err(error),
     };
     // `ok` is the card's press handled: a window raised, `0d` queued, or
     // a pending launch joined.
-    match outcome.and(sent) {
-        Ok(()) => "ok\n".into(),
-        Err(error) => format!("unavailable {error}\n"),
+    match outcome.as_ref().map_err(String::as_str).and(sent) {
+        Ok(()) => Ok(Cow::Borrowed("ok\n")),
+        Err("") => Err(allocation::FormatError::Allocation),
+        Err(error) => application_text(admission, format_args!("unavailable {error}\n")),
     }
 }
 
 /// Root's answer as the control socket gives it: `ok` for a started
 /// operation, or a status's body, `operation=`, `last=` and `record=`
 /// lines and then td-app's record as root relayed it.
-pub(crate) fn cache_answer(name: &str, answer: CacheAnswer) -> String {
+fn cache_answer_in(admission: &Alloc, name: &str, answer: CacheAnswer) -> ApplicationReply {
     let status = match answer {
-        CacheAnswer::Started => return "ok\n".into(),
-        CacheAnswer::Busy => return format!("error an operation on {name} is already running\n"),
-        CacheAnswer::Unstarted => return "unavailable root could not start the operation\n".into(),
-        CacheAnswer::Live => return "error a live session installs no applications\n".into(),
+        CacheAnswer::Started => return Ok(Cow::Borrowed("ok\n")),
+        CacheAnswer::Busy => {
+            return application_text(
+                admission,
+                format_args!("error an operation on {name} is already running\n"),
+            )
+        }
+        CacheAnswer::Unstarted => {
+            return Ok(Cow::Borrowed(
+                "unavailable root could not start the operation\n",
+            ))
+        }
+        CacheAnswer::Live => {
+            return Ok(Cow::Borrowed(
+                "error a live session installs no applications\n",
+            ))
+        }
         CacheAnswer::Full => {
-            return "unavailable root is following too many applications; ask again shortly\n"
-                .into()
+            return Ok(Cow::Borrowed(
+                "unavailable root is following too many applications; ask again shortly\n",
+            ))
         }
         CacheAnswer::Unread => {
-            return format!(
-                "unavailable root is reading {name}'s status first; ask again shortly\n"
+            return application_text(
+                admission,
+                format_args!(
+                    "unavailable root is reading {name}'s status first; ask again shortly\n"
+                ),
             )
         }
         CacheAnswer::Status(status) => status,
     };
-    let mut body = format!(
-        "ok\noperation={}\n",
-        status.operation.map_or("none", CacheVerb::word)
-    );
+    let mut body = allocation::format_in(
+        admission,
+        format_args!(
+            "ok\noperation={}\n",
+            status.operation.map_or("none", CacheVerb::word)
+        ),
+    )?;
+    let mut append =
+        |args: std::fmt::Arguments<'_>| allocation::write_fmt_in(admission, &mut body, args);
     match &status.last {
-        None => body.push_str("last=none\n"),
-        Some((verb, None)) => body.push_str(&format!("last={}\tok\n", verb.word())),
+        None => append(format_args!("last=none\n"))?,
+        Some((verb, None)) => append(format_args!("last={}\tok\n", verb.word()))?,
         Some((verb, Some(reason))) => {
-            body.push_str(&format!("last={}\tfailed\t{reason}\n", verb.word()));
+            append(format_args!("last={}\tfailed\t{reason}\n", verb.word()))?;
         }
     }
     let (state, record) = match &status.record {
@@ -2159,8 +2208,8 @@ pub(crate) fn cache_answer(name: &str, answer: CacheAnswer) -> String {
         CacheRecord::Older(record) => ("older", record.as_str()),
         CacheRecord::Failed => ("failed", ""),
     };
-    body.push_str(&format!("record={state}\n{record}"));
-    body
+    append(format_args!("record={state}\n{record}"))?;
+    Ok(Cow::Owned(body))
 }
 
 /// Read one line, bounded in BYTES by `request_limit` and in TIME by
@@ -3166,13 +3215,20 @@ mod tests {
         request: Request,
         deadline: Instant,
     ) -> String {
-        application_answer_in(
-            &crate::allocation::Alloc::UNLIMITED,
-            runtime,
-            authority,
-            request,
-            deadline,
-        )
+        let admission = Alloc::UNLIMITED;
+        application_answer_in(&admission, runtime, authority, request, deadline)
+            .unwrap()
+            .into_owned()
+    }
+    fn cache_answer(name: &str, answer: CacheAnswer) -> String {
+        let admission = Alloc::UNLIMITED;
+        cache_answer_in(&admission, name, answer)
+            .unwrap()
+            .into_owned()
+    }
+    fn grant_answer(answer: GrantAnswer) -> String {
+        let admission = Alloc::UNLIMITED;
+        grant_answer_in(&admission, answer).unwrap().into_owned()
     }
     fn ask(path: &Path, request: Request) -> Result<String, ControlFailure> {
         static POLICY: crate::allocation::Alloc = crate::allocation::Alloc::UNLIMITED;
@@ -6497,6 +6553,88 @@ mod tests {
     }
 
     #[test]
+    fn authority_reports_never_send_partial_success_and_actions_need_no_reply_allocation() {
+        use crate::authority::CacheStatus;
+        let (runtime, _frame) = session(SurfaceKey {
+            client: 1,
+            object: 3,
+        });
+        let (launcher, queued) = crate::authority::Queued::launcher();
+        let exchange = |line: &str, attempts| {
+            let (server, mut client) = UnixStream::pair().unwrap();
+            client.write_all(line.as_bytes()).unwrap();
+            converse(
+                &Alloc::new(attempts),
+                server,
+                &runtime,
+                None,
+                false,
+                Some(&launcher),
+            )
+            .unwrap();
+            let mut answer = String::new();
+            client.read_to_string(&mut answer).unwrap();
+            answer
+        };
+        let worker = thread::spawn(move || {
+            for _ in 0..2 {
+                let (request, reply) = queued.grants(IO_TIMEOUT).unwrap();
+                assert_eq!(request.verb, GrantVerb::List);
+                reply
+                    .send(GrantAnswer::Listed {
+                        network: Some(GrantNetwork::Host),
+                        rows: vec![
+                            (GrantAccess::ReadOnly, "Pictures".into()),
+                            (GrantAccess::ReadWrite, "x".repeat(900)),
+                        ],
+                    })
+                    .unwrap();
+            }
+            for _ in 0..2 {
+                let (verb, _, reply) = queued.cache(IO_TIMEOUT).unwrap();
+                assert_eq!(verb, CacheVerb::Status);
+                reply
+                    .send(CacheAnswer::Status(CacheStatus {
+                        operation: None,
+                        last: Some((CacheVerb::Remove, Some("refused".into()))),
+                        record: CacheRecord::Current(format!("name={}\n", "x".repeat(900))),
+                    }))
+                    .unwrap();
+            }
+            let (_, reply) = queued.grants(IO_TIMEOUT).unwrap();
+            reply.send(GrantAnswer::Done(GrantOutcome::Added)).unwrap();
+            let (verb, _, reply) = queued.cache(IO_TIMEOUT).unwrap();
+            assert_eq!(verb, CacheVerb::Install);
+            reply.send(CacheAnswer::Started).unwrap();
+            queued
+        });
+        // Reserve the queued name and a prefix, then fail on a later row.
+        let grants = "grants sandbox work\n";
+        assert_eq!(exchange(grants, 2), NO_MEMORY);
+        assert_eq!(
+            exchange(grants, usize::MAX),
+            format!("ok\nnetwork\thost\nro\tPictures\nrw\t{}\n", "x".repeat(900))
+        );
+        let status = "status firefox\n";
+        assert_eq!(exchange(status, 2), NO_MEMORY);
+        assert_eq!(
+            exchange(status, usize::MAX),
+            format!(
+                "ok\noperation=none\nlast=remove\tfailed\trefused\nrecord=current\nname={}\n",
+                "x".repeat(900)
+            )
+        );
+        assert_eq!(
+            exchange("grant application firefox ro Pictures\n", 2),
+            "ok\nadded\n"
+        );
+        assert_eq!(exchange("install firefox\n", 1), "ok\n");
+        let queued = worker.join().unwrap();
+        assert_eq!(exchange("install firefox\n", 0), NO_MEMORY);
+        assert!(queued.cache(Duration::ZERO).is_none());
+    }
+
+    #[test]
     fn roots_answer_reads_as_a_status_line_and_its_record() {
         use crate::authority::CacheStatus;
         let record = "format=1\nname=firefox\nkind=image\n".to_string();
@@ -7191,8 +7329,13 @@ mod tests {
         // A refusal asks root again, in case the set is stale.
         assert!(installed.take_due());
         let launch = Request::parse("launch mail").unwrap();
+        assert!(matches!(
+            application_answer_in(&Alloc::new(0), &runtime, &launcher, launch, deadline),
+            Err(allocation::FormatError::Allocation)
+        ));
+        assert_eq!(queued.supervised(), None);
         assert_eq!(
-            application_answer(&runtime, &launcher, launch, deadline),
+            application_answer_in(&Alloc::new(1), &runtime, &launcher, launch, deadline).unwrap(),
             "ok\n"
         );
         assert_eq!(

@@ -10655,12 +10655,21 @@ td_login() {
     /// range the workspace constant is pinned to is the layout's.
     #[test]
     fn the_placement_evidence_reads_the_report_the_compositor_writes() {
-        let control = include_str!("../../../td-compositor/src/control.rs");
-        assert!(control.contains(
-            "\"workspace active={} occupied={}\\nopen-with shown={shown} rows={} settled={settled}\\n\","
-        ));
-        assert!(control.contains("occupied.join(\",\")"));
-        assert!(control.contains("\"window id={} object={}:{} workspace={} x={} y={} width={} \\"));
+        let mut control = include_str!("../../../td-compositor/src/control.rs");
+        for fragment in [
+            r#"\nworkspace active={} occupied=","#,
+            "for (at, number) in self.occupied.iter().enumerate() {",
+            "if at != 0 {",
+            r#"out.write_str(",")?;"#,
+            r#"write!(out, "{number}")?;"#,
+            r#""\nopen-with shown={shown} rows={} settled={settled}","#,
+            "\"window id={} object={}:{} workspace={} x={} y={} width={} \\",
+        ] {
+            let Some((_, rest)) = control.split_once(fragment) else {
+                panic!("missing or out of order in the compositor report: {fragment}");
+            };
+            control = rest;
+        }
         let layout = include_str!("../../../td-compositor/src/layout.rs");
         assert!(layout.contains("pub(crate) const INITIAL_WORKSPACE: u8 = 1;"));
         assert!(layout.contains("pub(crate) const FINAL_WORKSPACE: u8 = 9;"));
