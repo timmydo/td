@@ -643,14 +643,14 @@ stall/total deadlines remain runtime responsibilities.
 ## Active td-mail creation overlay
 
 This profile explicitly permits a resident overlay in place of the full
-creation-map disk contract above. It holds at most 64 distinct prepared keys
+creation-map disk contract above. It holds at most 256 distinct prepared keys
 across Email and Mailbox creation in one request, including refused keys.
-Each entry holds two fixed bounded ID buffers; a separate fixed 64-slot index
+Each entry holds two fixed bounded ID buffers; a separate fixed 256-slot index
 keeps sorted lookup while prepared slot numbers remain stable. This is an
 allocation charged to the original request's td-alloc child, within its
 jmap_method_bytes allowance and the aggregate body-worker budget. The fixed
 sorted index stays inline. Growth holds old and new entry arrays charged
-simultaneously, with capacity at most 64 entries; its payload peak is at most
+simultaneously, with capacity at most 256 entries; its payload peak is at most
 twice that ceiling plus the index. Returned completion owners retain the
 charge through encoding or cancellation; dropping the overlay releases it.
 It cannot grow with mailbox size or the initial creation map. Reservations

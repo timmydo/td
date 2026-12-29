@@ -273,10 +273,10 @@ fn sources(list: &str) -> impl Iterator<Item = &str> {
     first.map_or("", |(_, all)| all).split_ascii_whitespace()
 }
 
-/// For each of these crates, by its folder, when its library in cargo's
-/// folder `deps` was last built and the list of its sources. Other crates'
-/// tests share the folder and see the same crates in folders of their own,
-/// whose libraries are not in this program.
+/// For each of these crates, by its folder and this one first, when its
+/// library in cargo's folder `deps` was last built and the list of its
+/// sources. Other crates' tests share the folder and see the same crates in
+/// folders of their own, whose libraries are not in this program.
 fn libraries(deps: &Path, crates: &[PathBuf]) -> Vec<Option<(SystemTime, String)>> {
     let mut last = vec![None; crates.len()];
     for entry in std::fs::read_dir(deps).unwrap() {
@@ -292,14 +292,19 @@ fn libraries(deps: &Path, crates: &[PathBuf]) -> Vec<Option<(SystemTime, String)
         let Some(at) = crates.iter().position(|home| home.ends_with(&folder)) else {
             continue;
         };
-        let list = path.with_file_name(name.trim_start_matches("lib"));
+        let list = path.with_file_name(name.strip_prefix("lib").unwrap());
         let built = std::fs::metadata(&path).and_then(|file| file.modified());
         let (Ok(built), Ok(list)) = (built, std::fs::read_to_string(list.with_extension("d")))
         else {
             continue;
         };
-        let home = &crates[at];
-        if sources(&list).any(|source| home.join(source).starts_with(home)) {
+        // Cargo shortens the paths of the crate it was run for. For any but
+        // this one that was a run of its own, in whichever folder.
+        let own = |source| match at {
+            0 => crates[0].join(source).starts_with(&crates[0]),
+            _ => Path::new(source).starts_with(&crates[at]),
+        };
+        if sources(&list).any(own) {
             last[at] = last[at].take().max(Some((built, list)));
         }
     }
@@ -327,11 +332,13 @@ fn a_library_that_another_crates_tests_built_is_not_the_programs() {
         30,
         &dir.path().join("other/td-acme/src/lib.rs"),
     );
-    // Cargo names the sources of the crate it runs for from its folder.
+    // Cargo names the sources of the crate it runs for from its folder,
+    // which is this one only for this crate.
+    build("td_acme-4", 40, Path::new("src/lib.rs"));
     let mta = build("td_mta-1", 10, Path::new("src/lib.rs"));
     let none = dir.path().join("ours/td-dns");
-    let found = libraries(dir.path(), &[ours, own, none]);
-    assert_eq!(found, [acme, mta, None]);
+    let found = libraries(dir.path(), &[own, ours, none]);
+    assert_eq!(found, [mta, acme, None]);
 }
 
 /// Write to `status` what the time service says when it heard that it is

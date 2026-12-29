@@ -22,15 +22,15 @@ impl<'a> Headers<'a> {
         cap: usize,
         current: &dyn Fn() -> bool,
     ) -> Checked<Self> {
-        let prefix = raw.get(..cap + 2).unwrap_or(raw);
+        let prefix = raw.get(..cap.saturating_add(2)).unwrap_or(raw);
         let mut scan = Scanner::new(0, cap as u64);
         let mut fields = Vec::new();
         let mut offset = 0usize;
         let mut meter = Meter::new(
             Deadline::at(Tick(1)),
             Charge {
-                io_bytes: (2 * (cap + 3)) as u64,
-                records: (2 * (cap + 3)) as u64,
+                io_bytes: cap.saturating_add(3).saturating_mul(2) as u64,
+                records: cap.saturating_add(3).saturating_mul(2) as u64,
                 ..Charge::default()
             },
         );

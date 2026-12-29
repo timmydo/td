@@ -312,6 +312,7 @@ trait MailRead: crate::email_response::Source<Error = ports::Error> {
     /// too long for one state of the store.
     fn moved(&mut self) -> bool;
     fn check(&mut self) -> Result<(), Error>;
+    /// All of them in the order of their ids, by which they are looked up.
     fn mailboxes(&mut self) -> Result<Vec<crate::storage::Mailbox>, Error>;
     fn query(
         &mut self,

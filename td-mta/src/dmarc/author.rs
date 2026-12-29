@@ -33,7 +33,7 @@ impl Scan<'_> {
     }
 
     fn find_from<'a>(&mut self, raw: &'a [u8], limit: usize) -> Result<&'a [u8], Error> {
-        let prefix = raw.get(..limit + 2).unwrap_or(raw);
+        let prefix = raw.get(..limit.saturating_add(2)).unwrap_or(raw);
         let mut scanner = headers::Scanner::new(0, limit as u64);
         let mut from = None;
         let mut pos = 0;
@@ -166,7 +166,7 @@ pub(crate) fn domain(
     limit: usize,
     current: &dyn Fn() -> bool,
 ) -> Result<String, Error> {
-    let budget = (2 * (limit + 3) + 64 * MAX_FROM) as u64;
+    let budget = limit.saturating_add(3 + 32 * MAX_FROM).saturating_mul(2) as u64;
     let mut scan = Scan {
         current,
         meter: Meter::new(
