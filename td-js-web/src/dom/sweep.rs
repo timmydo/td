@@ -228,7 +228,9 @@ impl Dom {
                     .ok_or(bad)?,
             ));
         }
-        if op == 1.0 {
+        if op == 4.0 && self.sweep.is_some() {
+            self.image_interest = false;
+        } else if op == 1.0 {
             self.sweep.as_mut().ok_or(bad)?.pairs = None;
             call.collect_weak_keys(2, 3, || check(host))?;
         } else if op == 2.0 {

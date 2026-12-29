@@ -7,6 +7,7 @@
 //! page's subresource over `http`.
 
 use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -1279,6 +1280,7 @@ pub struct RequestPolicy<'a> {
     stream: Option<&'a Cell<Option<td_fetch_client::Download>>>,
     fields: Option<Fields<'a>>,
     crossed: Option<&'a Cell<bool>>,
+    opaque: Option<&'a AtomicBool>,
     method: FetchMethod,
     body: Option<Body<'a>>,
 }
@@ -1294,6 +1296,7 @@ impl<'a> RequestPolicy<'a> {
             stream: None,
             fields: None,
             crossed: None,
+            opaque: None,
             method: FetchMethod::Get,
             body: None,
         }
@@ -1318,6 +1321,23 @@ impl<'a> RequestPolicy<'a> {
         Self {
             others: Others::Taking,
             ..Self::local(origin, false).judged(admits)
+        }
+    }
+
+    /// Record even refused redirects. A retry or return to the
+    /// original site cannot make this picture observable again.
+    pub fn tracking(self, opaque: &'a AtomicBool) -> Self {
+        Self {
+            opaque: Some(opaque),
+            ..self
+        }
+    }
+
+    fn observe(&self, target: &Url) {
+        if let Some(flag) = self.opaque {
+            if target.origin() != self.origin {
+                flag.store(true, Ordering::SeqCst);
+            }
         }
     }
 
@@ -1378,6 +1398,7 @@ impl<'a> RequestPolicy<'a> {
             stream: (request.allow_stream && request.method == FetchMethod::Get).then_some(stream),
             fields: Some(Fields::new(&request.headers)?),
             crossed: Some(crossed),
+            opaque: None,
             method: request.method,
             body,
         })
@@ -1538,6 +1559,9 @@ pub fn subresource_request(
         ..ask
     };
     let mut url = asked(&bound, url);
+    if let Some(b) = &bound {
+        b.observe(&url);
+    }
     let mut on_site =
         !foreign && site.holds(&url) && bound.is_none_or(|b| url.origin() == b.origin);
     let mut crossed = false;
@@ -1694,6 +1718,7 @@ pub fn subresource_request(
             Ok(Reference::Other { .. }) | Err(_) => return Err(Failure::Redirect),
         };
         if let Some(b) = &mut bound {
+            b.observe(&next);
             b.redirect(reply.status, url.origin() != next.origin());
         }
         url = next;
@@ -3249,6 +3274,33 @@ pub mod tests {
             }
             self.table.get(url, ask, cookie)
         }
+    }
+    #[test]
+    fn script_pictures_remember_even_a_refused_foreign_redirect() {
+        let endpoint = "https://example.org/img";
+        let opaque = AtomicBool::new(false);
+        let run = |table: &Table| {
+            let policy =
+                RequestPolicy::passive("https://example.org", &|_, _| true).tracking(&opaque);
+            subresource_request(
+                &Screen::NONE,
+                table,
+                &jar(),
+                &site_of("https://example.org/"),
+                false,
+                url(endpoint),
+                SHEET,
+                &|| false,
+                Some(policy),
+            )
+        };
+        assert_eq!(
+            run(&Table::default().redirect(endpoint, "http://other.org/mixed")),
+            Err(Failure::Mixed)
+        );
+        assert!(opaque.load(Ordering::SeqCst));
+        assert!(run(&Table::default().sheet(endpoint, "OK")).is_ok());
+        assert!(opaque.load(Ordering::SeqCst));
     }
 
     #[test]

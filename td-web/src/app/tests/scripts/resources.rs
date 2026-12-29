@@ -1,5 +1,7 @@
 use super::*;
 
+mod dynamic;
+
 const ONE: &str = "https://example.org/one.png";
 const TWO: &str = "https://example.org/two.png";
 const FACE: &str = "https://example.org/i.woff";
@@ -221,7 +223,7 @@ fn resource_blocking_still_applies() {
 }
 
 #[test]
-fn changed_image_sets_never_reset_the_page_allowance() {
+fn changed_image_sets_continue_after_eight_revisions() {
     let html = "<p id=t>click</p><img id=x src='/one.png'>
         <script>
         const x=document.getElementById('x'), t=document.getElementById('t');
@@ -237,8 +239,8 @@ fn changed_image_sets_never_reset_the_page_allowance() {
         dispatch(&mut app);
         pictured(&mut app);
     }
-    assert_eq!(table.urls().iter().filter(|url| *url == ONE).count(), 8);
-    assert!(fits(&app).is_empty());
+    assert_eq!(table.urls().iter().filter(|url| *url == ONE).count(), 9);
+    assert_eq!(fits(&app).len(), 1);
     assert!(page_text(&app).contains("step 16"));
 }
 
@@ -273,7 +275,7 @@ fn a_script_can_reveal_a_skipped_drawing_without_changing_its_subtree() {
 }
 
 #[test]
-fn scripted_drawings_need_no_image_grant_and_share_the_revision_limit() {
+fn scripted_drawings_need_no_image_grant_and_can_keep_changing() {
     let html = r#"<p>click</p><svg width="36" height="40"><rect id=r width="10" height="10"/></svg>
         <script>let i=0;document.addEventListener("click",()=>document.getElementById("r").setAttribute("width",String(++i)))</script>"#;
     let (blocked, _) = load(site().reply(
@@ -290,7 +292,7 @@ fn scripted_drawings_need_no_image_grant_and_share_the_revision_limit() {
         dispatch(&mut app);
         pictured(&mut app);
     }
-    assert!(fits(&app).is_empty());
+    assert_eq!(fits(&app).len(), 1);
 }
 
 #[test]
@@ -392,10 +394,10 @@ fn require_complete_font_responses() {
 }
 
 #[test]
-fn many_images_share_one_attempt_allowance() {
+fn many_images_can_reuse_the_same_slots() {
     let html = format!("{}<script>1</script>", "<img src='/one.png'>".repeat(68));
     let (_, table) = load(replies(site().page(HERE, "text/html", &html)));
-    assert_eq!(table.urls().iter().filter(|url| *url == ONE).count(), 64);
+    assert_eq!(table.urls().iter().filter(|url| *url == ONE).count(), 68);
 }
 
 #[test]

@@ -151,6 +151,14 @@ fn writable(e: &td_html::document::Element, name: &str, public_input: bool) -> b
         if super::markup::anchor(e, name) {
             return true;
         }
+        if (e.name.as_str() == "img" && matches!(name, "src" | "srcset"))
+            || (e.name.as_str() == "source" && name == "srcset")
+        {
+            return true;
+        }
+        if name == "form" {
+            return public_input || e.name.as_str() == "button";
+        }
         if super::markup::routes(name) {
             return false;
         }
@@ -626,6 +634,7 @@ impl Dom {
                 match name {
                     "class" => self.class_edits = self.class_edits.saturating_add(1),
                     "name" => self.name_edits = self.name_edits.saturating_add(1),
+                    "form" => self.lookups.forget_form(),
                     _ => {}
                 }
                 let identity = name == "id";

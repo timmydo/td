@@ -337,7 +337,9 @@ fn a_move_in_the_history_leaves_the_base_of_all_a_page_names() {
                 "{element}<link id=j rel=icon href=j.png>{EACH}<img src=q.png>
                 <script>let n=0;document.addEventListener('click',()=>{{
                     if(!n++) return history.pushState({{}},'','/ok/page');
-                    for(const id of ['j','x']) document.getElementById(id).remove()}})</script>"
+                    for(const id of ['j','x']) document.getElementById(id).remove();
+                    const r=document.createElement('img');
+                    r.src='r.png'; document.body.appendChild(r)}})</script>"
             );
             let table = Table::default().sheet(&format!("{first}s.css"), "p{color:red}");
             let (mut app, table) = load(HERE, policy, &html, table);
@@ -350,7 +352,8 @@ fn a_move_in_the_history_leaves_the_base_of_all_a_page_names() {
             assert_eq!(loaded, names.map(at), "{said}");
             for asks in [
                 vec![],
-                vec![format!("{first}i.png"), format!("{first}q.png")],
+                // q.png survives. Only the fallback icon and the new image load.
+                vec![format!("{first}i.png"), format!("{first}r.png")],
             ] {
                 let before = asked(&table).len();
                 dispatch(&mut app);

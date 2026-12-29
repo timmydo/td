@@ -1328,8 +1328,15 @@ these same edits. tabIndex reads a signed decimal prefix in range,
 defaulting to zero for links with href, non-hidden inputs, buttons,
 selects, textareas, frames, summaries and objects and to −1 otherwise.
 HTMLLabelElement reflects htmlFor as for. HTMLImageElement and
-HTMLInputElement reflect alt. Read dir as a lower-case known direction
-or an empty string.
+HTMLInputElement reflect alt. HTMLImageElement also reflects src
+and srcset, and HTMLSourceElement reflects srcset. The src getter
+joins the reference against the live judged base as for anchor href.
+Source sets keep the attribute text. Only these HTML elements admit
+the corresponding image attribute edits. They change the document
+only. The browser selects the picture from the published tree and
+applies its normal request policy. Creating a detached picture does
+not request anything. The HTML fragment restrictions still apply.
+Read dir as a lower-case known direction or an empty string.
 The hidden getter reports false, true or `until-found`. That state
 stays hidden during page searches. Element also reflects role and
 the ariaLabel, ariaLive, ariaExpanded, ariaPressed, ariaHidden,
@@ -1578,11 +1585,12 @@ of it is live: no script sees an older tree through it.
   one element's attributes and depth, and then, where the mark or 32
   other hashes hold its slots, the walk it would be with no table. So
   100,000 elements of one id are 100,000 entries of one step.
-- One form's control list is kept while no id has changed and the index
-  stands or, for a detached form or where there was no room to keep the
-  index, no node has moved. length, item and an index charge a step where
-  it is kept. Making it costs a query, one lookup of the form's id and,
-  for each control in the tree, its attributes and depth.
+- One form's control list is kept while no id or form attribute has
+  changed and the index stands or, for a detached form or where there
+  was no room to keep the index, no node has moved. length, item and
+  an index charge a step where it is kept. Making it costs a query,
+  one lookup of the form's id and, for each control in the tree, its
+  attributes and depth.
 
 ## HTML fragments
 
@@ -1758,6 +1766,23 @@ Controls inside shadow trees cannot submit forms. The collection
 check also runs at 48 roots, then on further growth or refusal at
 the root limit. A shadow root provides no privacy boundary.
 
+## Picture completion
+
+`StoredSession::observes_images` reports load or error listeners on
+window and DOM targets, including document capture and assigned
+handlers. Duplicate registrations, removal, once dispatch and
+collection of discarded wrappers update this scheduling hint. A
+detached wrapper may still be observed until collection. The hint
+grants no authority.
+
+Only the browser decides whether a current image request can report
+its result. It must establish same origin throughout the request and
+redirects before calling `StoredSession::image_event`. Recheck the tab
+grant and the attached HTML img by full node identity. Dispatch a
+trusted load or error Event with capture, without bubbling, cancellation,
+composition or user activation. The event includes no image metadata
+or content. No drawing or style sheet access is added.
+
 ## Script events
 
 Window, nodes and standalone EventTarget objects accept listeners.
@@ -1928,7 +1953,11 @@ paint and submission code (td-js/DESIGN.md, "Form state").
 An HTML form's live elements collection covers inputs, buttons,
 textareas and selects in tree order, including controls associated by
 the form attribute ("Task lookups"). Named lookup returns the first
-match. An input or button exposes its form and a live ValidityState. The JS checks
+match. Only a public input or an HTML button can write, remove or
+toggle its form attribute. Each such edit discards the cached control
+list. The form property itself stays read-only. Form destinations
+and submission overrides remain protected.
+An input or button exposes its form and a live ValidityState. The JS checks
 cover required public fields, lengths in UTF-16 units on nonempty
 user-edited public text and search values, and custom errors on
 eligible public controls and submit buttons. A script write or reset

@@ -51,6 +51,7 @@ pub(super) struct Dom {
     attribute_name: BudgetString,
     pub controls: Controls,
     pub canvases: Option<canvas::Bitmaps>,
+    pub image_interest: bool,
     pub errors: u32,
     timer_origin: Option<u64>,
     pub next_timer: Option<u64>,
@@ -249,6 +250,7 @@ impl Dom {
             lookups: lookup::Lookups::new(seed),
             scratch,
             attribute_name,
+            image_interest: false,
             errors: 0,
             timer_origin: None,
             next_timer: None,
@@ -1247,6 +1249,10 @@ impl Host for Environment<'_> {
         }
         if is(b"error") {
             dom.errors = dom.errors.saturating_add(1);
+            return Ok(Reply::Undefined);
+        }
+        if is(b"imageInterest") {
+            dom.image_interest = call.number(1)? == 1.;
             return Ok(Reply::Undefined);
         }
         if is(b"body") || is(b"head") {

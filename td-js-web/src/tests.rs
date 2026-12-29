@@ -1336,6 +1336,7 @@ mod events;
 mod forms;
 mod markup;
 mod observers;
+mod pictures;
 mod spa;
 mod storage;
 mod style;

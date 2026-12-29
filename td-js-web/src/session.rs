@@ -1284,6 +1284,32 @@ impl Session {
         self.finish(host, out).map(|_| ())
     }
 
+    pub(crate) fn observes_images(&self) -> bool {
+        self.page.stopped.is_none() && !self.page.engine.suspended() && self.page.dom.image_interest
+    }
+
+    pub(crate) fn image_event(
+        &mut self,
+        host: &mut dyn PageHost,
+        node: NodeId,
+        loaded: bool,
+    ) -> Result<(), Termination> {
+        if !self.attached(host, node)?
+            || !self.observes_images()
+            || !self
+                .page
+                .document()
+                .node(node)
+                .and_then(|n| n.element())
+                .is_some_and(|e| e.namespace == Namespace::Html && e.name.as_str() == "img")
+        {
+            return Ok(());
+        }
+        let event = if loaded { "load" } else { "error" };
+        let out = self.page.step(host, Task::Dispatch(event, node), SLICE)?;
+        self.dispatched(host, out).map(|_| ())
+    }
+
     /// Current public edit state. HTML snapshots preserve default attributes.
     pub fn control(&self, target: NodeId) -> Option<Control<'_>> {
         self.page.control(target)

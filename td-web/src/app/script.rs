@@ -13,6 +13,7 @@ enum Turn {
     Socket(usize),
     Request,
     Timer,
+    Image,
 }
 
 fn turn(
@@ -21,12 +22,14 @@ fn turn(
     socket: Option<usize>,
     request: bool,
     timer: bool,
+    image: bool,
 ) -> Option<Turn> {
     let ready = [
         download.map(Turn::Download),
         socket.map(Turn::Socket),
         request.then_some(Turn::Request),
         timer.then_some(Turn::Timer),
+        image.then_some(Turn::Image),
     ];
     for offset in 0..ready.len() {
         let index = (*next + offset) % ready.len();
@@ -460,6 +463,19 @@ impl App {
         script.observation_wait(self.want(), self.current.view.frame(&self.pane()).scroll())
     }
 
+    fn image_ready(&self) -> bool {
+        self.current
+            .doc
+            .script
+            .as_ref()
+            .is_some_and(|s| s.watch.images && s.running())
+            && self
+                .current
+                .pictures
+                .as_ref()
+                .is_some_and(super::Pictures::has_event)
+    }
+
     pub(super) fn timer_wait(&self) -> Option<u64> {
         let script = self.current.doc.script.as_ref()?;
         if self.current.task.is_some()
@@ -473,7 +489,9 @@ impl App {
         {
             return None;
         }
-        if script.running() && script.history.as_ref().is_some_and(|h| h.queued.is_some()) {
+        if self.image_ready()
+            || script.running() && script.history.as_ref().is_some_and(|h| h.queued.is_some())
+        {
             return Some(0);
         }
         let next = script
@@ -493,6 +511,7 @@ impl App {
             return;
         };
         let observe = self.observation_wait() == Some(0);
+        let image = self.image_ready();
         let doc = &mut self.current.doc;
         let Some(script) = doc.script.as_mut() else {
             return;
@@ -530,6 +549,7 @@ impl App {
             socket,
             request_ready,
             timer,
+            image,
         ) {
             Some(Turn::Download(i)) => Event::Download(i),
             Some(Turn::Socket(i)) => Event::Socket(i),
@@ -541,6 +561,17 @@ impl App {
                 Event::Request(request)
             }
             Some(Turn::Timer) => Event::Timer,
+            Some(Turn::Image) => {
+                let Some((node, loaded)) = self
+                    .current
+                    .pictures
+                    .as_mut()
+                    .and_then(super::Pictures::take_event)
+                else {
+                    return;
+                };
+                Event::Image(node, loaded)
+            }
             None if observe => Event::Observe,
             None => return,
         };
@@ -753,7 +784,7 @@ impl App {
         });
         let mut safe = page.is_none_or(|page| {
             if images_changed {
-                self.let_go_pictures();
+                self.replace_pictures(&page);
             }
             if sheets_changed {
                 self.let_go_fonts();
@@ -792,9 +823,7 @@ impl App {
                 follow_link,
                 &follow.edits,
             );
-            if images_changed {
-                self.start_pictures();
-            } else {
+            if !images_changed {
                 // A style edit can reveal a previously skipped drawing.
                 if let (Some(pictures), Some(laid)) = (
                     self.current.pictures.as_mut(),
@@ -1135,16 +1164,17 @@ impl App {
 #[test]
 fn continuous_downloads_and_ready_requests_leave_due_timer_turns() {
     let mut next = 0;
-    assert_eq!(turn(&mut next, None, None, false, false), None);
+    assert_eq!(turn(&mut next, None, None, false, false, false), None);
     for _ in 0..2 {
         for expected in [
             Turn::Download(2),
             Turn::Socket(3),
             Turn::Request,
             Turn::Timer,
+            Turn::Image,
         ] {
             assert_eq!(
-                turn(&mut next, Some(2), Some(3), true, true),
+                turn(&mut next, Some(2), Some(3), true, true, true),
                 Some(expected)
             );
         }
@@ -1153,15 +1183,15 @@ fn continuous_downloads_and_ready_requests_leave_due_timer_turns() {
     // before the next poll. The due timer still gets a turn.
     for _ in 0..2 {
         assert_eq!(
-            turn(&mut next, Some(0), None, false, true),
+            turn(&mut next, Some(0), None, false, true, false),
             Some(Turn::Download(0))
         );
         assert_eq!(
-            turn(&mut next, Some(0), None, true, true),
+            turn(&mut next, Some(0), None, true, true, false),
             Some(Turn::Request)
         );
         assert_eq!(
-            turn(&mut next, Some(0), None, false, true),
+            turn(&mut next, Some(0), None, false, true, false),
             Some(Turn::Timer)
         );
     }

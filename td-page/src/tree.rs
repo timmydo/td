@@ -1280,11 +1280,6 @@ impl Tree {
     /// Compare drawing contents and source identities. Candidates
     /// borrow spans of their original holders.
     pub fn same_images(&self, other: &Self) -> bool {
-        let source = |id| {
-            ["srcset", "sizes", "media", "type"]
-                .iter()
-                .all(|name| self.attribute(id, name) == other.attribute(id, name))
-        };
         self.same_base(other)
             && self.past() == other.past()
             && self.pictures() == other.pictures()
@@ -1292,13 +1287,25 @@ impl Tree {
                 if self.drawing(id) || other.drawing(id) {
                     return self.drawing(id) && other.drawing(id) && self.same_drawing(other, id);
                 }
-                let before = PictureSources::new(&self.document, id);
-                let after = PictureSources::new(&other.document, id);
-                self.src(id) == other.src(id)
-                    && source(id)
-                    && before.eq(after)
-                    && PictureSources::new(&self.document, id).all(source)
+                self.same_image_inputs(other, id)
             })
+    }
+
+    /// For one HTML img listed by both trees, compare its sources
+    /// without assuming the rest of the list is unchanged. The caller
+    /// checks same_base once for the whole list.
+    pub fn same_image_inputs(&self, other: &Self, id: NodeId) -> bool {
+        let source = |id| {
+            ["srcset", "sizes", "media", "type"]
+                .iter()
+                .all(|name| self.attribute(id, name) == other.attribute(id, name))
+        };
+        let before = PictureSources::new(&self.document, id);
+        let after = PictureSources::new(&other.document, id);
+        self.src(id) == other.src(id)
+            && source(id)
+            && before.eq(after)
+            && PictureSources::new(&self.document, id).all(source)
     }
 
     /// The `img` elements that name a picture, and inline drawings, that

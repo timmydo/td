@@ -436,8 +436,8 @@ fn inert_storage_keeps_navigation_fetches_and_private_fields_fixed() {
             ["input","type"],["input","autocomplete"],["input","value"],["input","name"],
             ["input","inputmode"],["textarea","inputmode"],
             ["input","form"],["input","formaction"],["button","formtarget"],
-            ["area","href"],["base","target"],["a","ping"],["base","href"],["img","src"],
-            ["img","srcset"],["link","rel"],["meta","http-equiv"],["form","action"],
+            ["area","href"],["base","target"],["a","ping"],["base","href"],["source","src"],
+            ["link","imagesrcset"],["link","rel"],["meta","http-equiv"],["form","action"],
             ["iframe","srcdoc"],["script","nonce"],["div","xlink:href"]
         ]){
             const e=tag==="input"?password:document.createElement(tag);

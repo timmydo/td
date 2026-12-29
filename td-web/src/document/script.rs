@@ -229,6 +229,7 @@ pub struct Watch {
     pub ui: td_js_web::UiInterest,
     pub active: bool,
     pub last: bool,
+    pub images: bool,
     sampled: Option<(Want, (f64, f64))>,
     earliest: u64,
 }
@@ -357,12 +358,12 @@ pub(super) fn start(
     let mut host = Clock::new(epoch, stopped, &grant.activity);
     let page = layout.page;
     let resources = shared(prepared.resources()).ok()?;
-    let limit = |kind, attempts, inline| {
+    let limit = |kind, inline| {
         let resources = resources.as_ref()?;
-        Limit::new(url, page, (resources, kind), attempts, inline)
+        Limit::new(url, page, (resources, kind), inline)
     };
-    let images = limit(Resource::Image, 64, false);
-    let fonts = limit(Resource::Font, 16, prepared.inline_style_imports());
+    let images = limit(Resource::Image, false);
+    let fonts = limit(Resource::Font, prepared.inline_style_imports());
     host.layout = Some(layout);
     host.tally = grant.told();
     host.history = grant.history;
@@ -403,6 +404,7 @@ pub(super) fn start(
     let activity = grant.activity.try_clone().ok()?;
     let next = next_task(&session);
     let watch = Watch {
+        images: session.observes_images(),
         active: session.observations().is_some(),
         ui: session.ui_interest(),
         ..Watch::default()
@@ -511,6 +513,7 @@ pub enum Event {
     Reset(NodeId, BudgetShared<Tree>),
     Timer,
     Observe,
+    Image(NodeId, bool),
     Traverse(i32),
     Fragment(BudgetString),
     Request(Request),
@@ -850,6 +853,12 @@ impl Task {
                     .ok()?;
                 Some(false)
             }
+            Event::Image(node, loaded) => {
+                session
+                    .image_event(storage, &mut host, *node, *loaded)
+                    .ok()?;
+                Some(false)
+            }
             Event::Request(request) => request.deliver(session, storage, &mut host),
             Event::Download(i) => downloads.deliver(*i, session, storage, &mut host),
             Event::Socket(index) => sockets.deliver(*index, session, storage, &mut host),
@@ -935,6 +944,7 @@ impl Task {
             watch.active = pending.is_some();
             watch.ui = session.ui_interest();
             watch.last = matches!(self.event, Event::Observe);
+            watch.images = session.observes_images();
             if watch.last {
                 watch.sampled = Some((self.want, self.scroll));
                 watch.earliest = elapsed(self.epoch).saturating_add(16);

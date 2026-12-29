@@ -485,6 +485,23 @@ impl StoredSession {
         self.inner.disclose(&mut access, owner)
     }
 
+    /// Scheduling hint only. The browser still verifies the image source.
+    pub fn observes_images(&self) -> bool {
+        self.inner.observes_images()
+    }
+
+    /// Report one same-origin image result approved by the browser.
+    pub fn image_event(
+        &mut self,
+        storage: &mut Storage,
+        host: &mut dyn PageHost,
+        node: NodeId,
+        loaded: bool,
+    ) -> Result<(), Termination> {
+        let mut access = self.access(storage, host)?;
+        self.inner.image_event(&mut access, node, loaded)
+    }
+
     /// Public values from a completed task, as for Session::control.
     pub fn control(&self, target: NodeId) -> Option<super::Control<'_>> {
         self.inner.control(target)

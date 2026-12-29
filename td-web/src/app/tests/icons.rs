@@ -262,10 +262,7 @@ fn icons_use_scripted_image_policy_even_without_an_img_element() {
         assert!(app.current.doc.script.is_some());
         assert_eq!(app.tab_icon(0).is_some(), permit);
         assert_eq!(asks(&table, "i.png").len(), usize::from(permit));
-        // One that is refused spends none of the page's requests.
-        let pictures = app.current.pictures.as_ref().unwrap();
-        let left = 64 - usize::from(permit);
-        assert_eq!(pictures.attempts_left(), Some(left));
+        assert_eq!(app.slots.out(), 0);
     }
 }
 

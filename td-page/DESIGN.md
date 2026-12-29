@@ -201,6 +201,10 @@ checks the base as it was judged, ordered node identities and all image
 candidate inputs, including each picture's preceding sources. Inline SVG
 requires equal node contents and links throughout the drawing.
 The equality walk is iterative and the drawing roots are disjoint.
+When the set changes, a host may still keep an individual HTML image
+listed in both trees under the same node ID (including its generation)
+if the page policy, `same_base` and `same_image_inputs` agree. The latter
+compares the image and its candidate holders independently of list order.
 
 `Laid::client_box` reads an immutable layout in CSS pixels at a supplied
 scroll position. Block geometry gives the border rectangle and padding

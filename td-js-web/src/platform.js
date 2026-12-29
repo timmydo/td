@@ -52,6 +52,7 @@
                     if(name==="a")proto=HTMLAnchorElement.prototype;
                     if(name==="label")proto=HTMLLabelElement.prototype;
                     if(name==="img")proto=HTMLImageElement.prototype;
+                    if(name==="source")proto=HTMLSourceElement.prototype;
                     if(forms && name==="form")proto=forms.form;
                     if(forms && name==="button")proto=forms.button;
                 }
@@ -63,6 +64,21 @@
         return node;
     }
 
+    // Only a scheduling hint. During collection, count wrappers back in
+    // when they survive and report a lost last listener via sweep itself.
+    let imageCount=0, trackingImages=false;
+    function imageListener(s,delta) {
+        if(s.id===null && s!==state(window))return;
+        const before=imageCount;
+        imageCount+=delta;
+        if(!before || !imageCount)native("imageInterest",imageCount?1:0);
+    }
+    function imageWrapper(node,delta) {
+        const s=state(node);
+        for(let p=s.head;p;p=p.next)
+            if(p.type==="load" || p.type==="error") imageCount+=delta;
+    }
+
     const WeakTable=WeakMap, KeySet=Set, forKeys=Set.prototype.forEach;
     // Give the collector a private ephemeron per detached wrapper.
     // This frame must return before tracing so its temporary references
@@ -70,11 +86,13 @@
     function weaken(pairs) {
         if(!pairs.length) return null;
         const groups=new Table(), weak=new WeakTable();
+        trackingImages=imageCount!==0;
         let used=false;
         for(let i=0;i<pairs.length;i+=4) {
             const id=apply(charCode,pairs,[i])*512+apply(charCode,pairs,[i+1]);
             const node=apply(get,wrappers,[id]);
             if(!node) continue;
+            if(imageCount) imageWrapper(node,-1);
             const root=apply(charCode,pairs,[i+2])*512+apply(charCode,pairs,[i+3]);
             let group=apply(get,groups,[root]);
             if(!group) {
@@ -95,11 +113,13 @@
             const live=new KeySet();
             native("sweep",1,weak,live);
             apply(forKeys,live,[node=>{
+                if(trackingImages) imageWrapper(node,1);
                 const id=nodeId(node);
                 apply(put,wrappers,[id,node]);
                 if(tracked)countWrapper(node,1);
                 native("sweep",2,id);
             }]);
+            if(trackingImages && !imageCount) native("sweep",4);
         }
         native("sweep",3,uiMask);
     }
@@ -344,6 +364,7 @@
 
     let interest;
     function remove(s, entry) {
+        if(entry.type==="load" || entry.type==="error") imageListener(s,-1);
         if (entry.previous) entry.previous.next = entry.next;
         else s.head = entry.next;
         if (entry.next) entry.next.previous = entry.previous;
@@ -374,6 +395,7 @@
     function appendListener(s,type,callback,capture,once,passive,handler) {
         if(interest) interest(s,type,true);
         const entry = {type, callback, capture, once, passive, handler, previous:s.tail, next:null, removed:false};
+        if(type==="load" || type==="error") imageListener(s,1);
         if (s.tail) s.tail.next=entry;
         else s.head=entry;
         s.tail=entry;
@@ -2281,26 +2303,34 @@
         if(native("localName",id)!==name)throw new BadReceiver("Illegal invocation");
         return id;
     }
-    function anchorHref(node) {
-        const raw=native("getAttribute",htmlTagId(node,"a"),"href");
+    function reflectedURL(node,tag,key) {
+        const raw=native("getAttribute",htmlTagId(node,tag),key);
         if(raw===null)return "";
         const base=native("baseURI");
         return base===null?raw:native("url","join",raw,base)??raw;
     }
     class HTMLAnchorElement extends HTMLElement {
-        get href(){return anchorHref(this);}
+        get href(){return reflectedURL(this,"a","href");}
         set href(value){edit("setAttribute",htmlTagId(this,"a"),"href",string(value));}
         get target(){return native("getAttribute",htmlTagId(this,"a"),"target")??"";}
         set target(value){edit("setAttribute",htmlTagId(this,"a"),"target",string(value));}
         get rel(){return native("getAttribute",htmlTagId(this,"a"),"rel")??"";}
         set rel(value){edit("setAttribute",htmlTagId(this,"a"),"rel",string(value));}
-        toString(){return anchorHref(this);}
+        toString(){return reflectedURL(this,"a","href");}
     }
     class HTMLLabelElement extends HTMLElement {
         get htmlFor(){return native("getAttribute",htmlTagId(this,"label"),"for")??"";}
         set htmlFor(value){edit("setAttribute",htmlTagId(this,"label"),"for",string(value));}
     }
+    class HTMLSourceElement extends HTMLElement {
+        get srcset(){return native("getAttribute",htmlTagId(this,"source"),"srcset")??"";}
+        set srcset(value){edit("setAttribute",htmlTagId(this,"source"),"srcset",string(value));}
+    }
     class HTMLImageElement extends HTMLElement {
+        get src(){return reflectedURL(this,"img","src");}
+        set src(value){edit("setAttribute",htmlTagId(this,"img"),"src",string(value));}
+        get srcset(){return native("getAttribute",htmlTagId(this,"img"),"srcset")??"";}
+        set srcset(value){edit("setAttribute",htmlTagId(this,"img"),"srcset",string(value));}
         get alt(){return native("getAttribute",htmlTagId(this,"img"),"alt")??"";}
         set alt(value){edit("setAttribute",htmlTagId(this,"img"),"alt",string(value));}
     }
@@ -2827,7 +2857,7 @@
     window.self=window;
     window.window=window;
     for(const type of [Node,Element,HTMLElement,HTMLDetailsElement,HTMLIFrameElement,HTMLInputElement,HTMLScriptElement,
-                       HTMLAnchorElement,HTMLLabelElement,HTMLImageElement,Document,DocumentFragment,ShadowRoot,CharacterData,Text,Comment,DocumentType,NodeList,HTMLCollection])
+                       HTMLAnchorElement,HTMLLabelElement,HTMLImageElement,HTMLSourceElement,Document,DocumentFragment,ShadowRoot,CharacterData,Text,Comment,DocumentType,NodeList,HTMLCollection])
         define(window,type.name,{value:type,configurable:true,writable:true});
     for(const target of [Node,Node.prototype]) {
         constant(target,"ELEMENT_NODE",1);

@@ -14,6 +14,8 @@
 //! decoded and laid alike, after its inline pictures, at most
 //! `MAX_BACKGROUNDS`.
 
+mod events;
+use events::Pending;
 pub(crate) mod icon;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -443,6 +445,11 @@ fn take_into(
 ) -> bool {
     let mut any = false;
     for (at, (place, entry)) in places.iter_mut().zip(entries.iter_mut()).enumerate() {
+        if matches!(entry.state, State::Asked) || choices.get(at).is_some_and(|c| c.asked) {
+            if let Some(pending) = &entry.pending {
+                pending.transfer(place);
+            }
+        }
         if !matches!(place, Place::Ready(..)) {
             continue;
         }
@@ -458,6 +465,7 @@ fn take_into(
                     *came = came.saturating_add(1);
                     choice.arrived = Some((inline, *came));
                     choice.instead = None;
+                    entry.finish(true);
                 }
                 Outcome::Refused(why) => {
                     let refused = choice.next.take();
@@ -472,6 +480,8 @@ fn take_into(
                     }
                     if choice.next.is_some() || choice.lower {
                         *next = (*next).min(at);
+                    } else {
+                        entry.finish(false);
                     }
                 }
             }
@@ -515,6 +525,7 @@ fn take_into(
             .get_mut(at)
             .and_then(|choice| choice.then.take().map(|then| (choice, then)))
         else {
+            entry.finish(matches!(entry.state, State::Shown { .. }));
             continue;
         };
         match entry.state {
@@ -538,9 +549,13 @@ fn take_backdrops(
     backdrops: &mut [Backdrop],
     came: &mut u32,
     has_icon: bool,
+    pending: Option<&Pending>,
 ) -> bool {
     let mut any = false;
     let places = places.get_mut(MAX_PICTURES..).unwrap_or_default();
+    if let (Some(icon), Some(place)) = (pending, places.first_mut()) {
+        icon.transfer(place);
+    }
     for (at, (place, backdrop)) in places.iter_mut().zip(backdrops.iter_mut()).enumerate() {
         if !matches!(place, Place::Ready(..)) {
             continue;
@@ -685,6 +700,8 @@ struct Entry {
     /// An inline drawing (`Tree::drawing`), not an `img`.
     drawing: bool,
     state: State,
+    pending: Option<BudgetShared<Pending>>,
+    event: Option<bool>,
     /// An inline drawing's: the look the picture it shows, or the one
     /// asked, was painted for.
     look: Option<Look>,
@@ -728,6 +745,8 @@ enum Named {
 /// The window's pictures of the page it shows.
 pub struct Pictures {
     entries: BudgetVec<Entry>,
+    event_next: usize,
+    icon_pending: Option<BudgetShared<Pending>>,
     /// Its background pictures, in the order its layouts first named
     /// them, and the ways its styles name them.
     backdrops: BudgetVec<Backdrop>,
@@ -932,12 +951,21 @@ impl Pictures {
         if nodes.is_empty() && !backgrounds && icon.is_none() {
             return Ok(None);
         }
-        let term = page.child(term.saturating_add(Budget::metadata_bytes()))?;
+        let bytes = term.saturating_add(Budget::metadata_bytes());
+        let term = match &access {
+            Some(limit) => limit.picture_term(page, bytes)?,
+            None => page.child(bytes)?,
+        };
         let mut entries = td_alloc::BudgetVec::with_capacity(&term, nodes.len())?;
         for &node in nodes {
+            let drawing = tree.drawing(node);
             entries.try_push(Entry {
                 node,
-                drawing: tree.drawing(node),
+                drawing,
+                event: None,
+                pending: (access.is_some() && !drawing)
+                    .then(|| BudgetShared::new(&term, Pending::default()))
+                    .transpose()?,
                 state: State::Wanted,
                 look: None,
             })?;
@@ -994,6 +1022,10 @@ impl Pictures {
         };
         let made = Self {
             entries,
+            event_next: 0,
+            icon_pending: (inbox.access.is_some() && inbox.icon_origin.is_some())
+                .then(|| BudgetShared::new(&term, Pending::default()))
+                .transpose()?,
             backdrops,
             keys: BudgetVec::new(&term)?,
             backdrop_next: 0,
@@ -1154,6 +1186,7 @@ impl Pictures {
             std::slice::from_mut(icon),
             &mut self.came,
             true,
+            self.icon_pending.as_deref(),
         )
     }
 
@@ -1184,6 +1217,7 @@ impl Pictures {
             &mut self.backdrops,
             &mut self.came,
             self.inbox.icon_origin.is_some(),
+            self.icon_pending.as_deref(),
         );
         pictures || backdrops
     }
@@ -1262,7 +1296,17 @@ impl Pictures {
             }
             let url = match td_url::resolve(asker.base, src) {
                 Ok(Reference::Fetch { url, .. }) => match self.inbox.access.as_ref() {
-                    Some(limit) => limit.asked(url),
+                    Some(limit) => {
+                        let url = limit.asked(url);
+                        if url.origin() != limit.origin() {
+                            if let Some(pending) =
+                                self.entries.get(at).and_then(|e| e.pending.as_ref())
+                            {
+                                pending.opaque.store(true, Ordering::SeqCst);
+                            }
+                        }
+                        url
+                    }
                     None => url,
                 },
                 Ok(Reference::Other { .. }) | Err(_) => {
@@ -1305,11 +1349,7 @@ impl Pictures {
             // nothing, its picture's state its own.
             let asked = (|| {
                 Ok::<_, BudgetError>(Asked {
-                    owed: Owed {
-                        at,
-                        inbox: self.inbox.try_clone()?,
-                        armed: false,
-                    },
+                    owed: self.owed(at)?,
                     url: BudgetString::copy(&self.term, &text)?,
                     density: chosen.density,
                     scale: self.environment.resolution_dppx,
@@ -1337,12 +1377,6 @@ impl Pictures {
         }
         // Its inline pictures all asked: its background pictures.
         self.ask_backdrops(asker);
-    }
-
-    /// The requests a page with script may still make for pictures.
-    #[cfg(test)]
-    pub fn attempts_left(&self) -> Option<usize> {
-        self.inbox.access.as_ref().map(|access| access.left())
     }
 
     /// The background pictures wanted asked for, in the order the
@@ -1393,11 +1427,7 @@ impl Pictures {
             };
             let asked = (|| {
                 Ok::<_, BudgetError>(Asked {
-                    owed: Owed {
-                        at: place,
-                        inbox: self.inbox.try_clone()?,
-                        armed: false,
-                    },
+                    owed: self.owed(place)?,
                     url: BudgetString::copy(&self.term, backdrop.url.as_str())?,
                     density: 1.0,
                     scale: self.environment.resolution_dppx,
@@ -1453,6 +1483,7 @@ impl Pictures {
             let url = self.backdrops.get(at).ok_or(BudgetError::Limit)?;
             Ok::<_, BudgetError>(Data {
                 owed: Owed {
+                    pending: None,
                     at: place,
                     inbox: self.inbox.try_clone()?,
                     armed: true,
@@ -1671,6 +1702,7 @@ impl Pictures {
             let inbox = self.inbox.try_clone()?;
             Ok::<_, BudgetError>(Data {
                 owed: Owed {
+                    pending: None,
                     at,
                     inbox,
                     armed: true,
@@ -1801,6 +1833,7 @@ impl Pictures {
             });
             let drawn = Drawn {
                 owed: Owed {
+                    pending: None,
                     at,
                     inbox,
                     armed: true,
@@ -1827,11 +1860,17 @@ impl Pictures {
 
     fn refuse(&mut self, at: usize, why: Why) {
         self.mark(at, State::Refused(why));
+        if let Some(entry) = self.entries.get_mut(at) {
+            entry.finish(false);
+        }
     }
 
     /// Picture `at`, or its replacement, asked for; `data_at` is a
     /// `data:` ask's alone, and `data` sets it after.
     fn asked(&mut self, at: usize, replacing: bool) {
+        if let Some(entry) = self.entries.get_mut(at) {
+            entry.event = None;
+        }
         if self.data_at == Some(at) {
             self.data_at = None;
         }
@@ -1852,6 +1891,9 @@ impl Pictures {
         match self.choices.get_mut(at).filter(|_| replacing) {
             Some(choice) => {
                 choice.next = None;
+                if let Some(entry) = self.entries.get_mut(at) {
+                    entry.finish(false);
+                }
                 choice.then = None;
                 self.next = self.next.max(at + 1);
             }
@@ -1880,6 +1922,11 @@ impl Pictures {
             .ok()
             .flatten()
             .filter(|&below| worth(tree, img, is, below, env, term));
+        if choice.next.is_none() {
+            if let Some(entry) = self.entries.get_mut(at) {
+                entry.finish(false);
+            }
+        }
     }
 
     /// Picture `at`, wanted: when it fell below a candidate refused, the
@@ -2452,6 +2499,7 @@ impl Pictures {
     /// come, taken under the same lock, are kept, so none is let go
     /// here. Whether any was still out.
     pub fn stop(&mut self) -> bool {
+        self.discard_events();
         if !self.out() {
             return false;
         }
@@ -2461,6 +2509,7 @@ impl Pictures {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         self.inbox.gone.store(true, Ordering::SeqCst);
+        self.close_pending(false);
         take_into(
             places.as_mut_slice(),
             &mut self.entries,
@@ -2473,6 +2522,7 @@ impl Pictures {
             &mut self.backdrops,
             &mut self.came,
             self.inbox.icon_origin.is_some(),
+            self.icon_pending.as_deref(),
         );
         drop(places);
         let mut any = false;
@@ -2502,6 +2552,7 @@ impl Pictures {
     /// answer is let go where it is put. What has come stays until the
     /// pictures are dropped, on the render thread.
     pub fn leave(&self) {
+        self.close_pending(false);
         self.inbox.close();
     }
 
@@ -2719,6 +2770,7 @@ impl Drop for Pictures {
     /// thread's, as the window lets its pictures go.
     fn drop(&mut self) {
         self.inbox.clear();
+        self.close_pending(true);
         #[cfg(test)]
         tell(self.inbox.told.as_ref(), "pictures");
     }
@@ -2771,6 +2823,7 @@ struct Asked {
 struct Owed {
     at: usize,
     inbox: BudgetShared<Inbox>,
+    pending: Option<BudgetShared<Pending>>,
     armed: bool,
 }
 
@@ -2781,7 +2834,13 @@ impl Owed {
     }
 
     fn gone(&self) -> bool {
-        self.inbox.stopped()
+        match &self.pending {
+            Some(pending) => {
+                pending.gone.load(Ordering::SeqCst)
+                    || self.inbox.access.as_ref().is_some_and(|a| a.stopped())
+            }
+            None => self.inbox.stopped(),
+        }
     }
 
     /// `outcome` put, and owed no more: each picture asked is put once,
@@ -2795,14 +2854,21 @@ impl Owed {
     fn answer_read(mut self, outcome: Outcome, read: Option<(f64, f64)>) {
         self.armed = false;
         let read = read.map(|(width, height)| (width as f32, height as f32));
-        drop(self.inbox.put_read(self.at, outcome, read));
+        match &self.pending {
+            Some(pending) => pending.put(outcome),
+            None => drop(self.inbox.put_read(self.at, outcome, read)),
+        }
     }
 }
 
 impl Drop for Owed {
     fn drop(&mut self) {
         if self.armed {
-            drop(self.inbox.put(self.at, Outcome::Refused(Why::Failed)));
+            let failure = Outcome::Refused(Why::Failed);
+            match &self.pending {
+                Some(pending) => pending.put(failure),
+                None => drop(self.inbox.put(self.at, failure)),
+            }
         }
     }
 }
@@ -2839,8 +2905,7 @@ fn spawn(fetcher: &fetch::Shared, asked: Asked, slot: Slot) -> Result<(), ()> {
                 }
             };
             let access = owed.inbox.access.as_ref();
-            let gone =
-                || owed.inbox.gone.load(Ordering::SeqCst) || access.is_some_and(|a| a.stopped());
+            let gone = || owed.gone();
             let screen = Screen::subresource(
                 &blocking,
                 tally.as_ref(),
@@ -2859,7 +2924,12 @@ fn spawn(fetcher: &fetch::Shared, asked: Asked, slot: Slot) -> Result<(), ()> {
                             .upgrading(access.is_some_and(|a| a.upgrades())),
                     ),
                     None => access.map(|a| {
-                        RequestPolicy::passive(a.origin(), &judge).upgrading(a.upgrades())
+                        let policy =
+                            RequestPolicy::passive(a.origin(), &judge).upgrading(a.upgrades());
+                        match &owed.pending {
+                            Some(pending) => policy.tracking(&pending.opaque),
+                            None => policy,
+                        }
                     }),
                 };
                 fetch::subresource_request(
@@ -3533,6 +3603,7 @@ pub(crate) mod tests {
             .iter()
             .filter(|place| matches!(place, Place::Ready(..)))
             .count()
+            + pictures.pending().filter(|p| p.ready()).count()
     }
 
     /// How many of `pictures` are asked for and not yet answered.
@@ -3693,6 +3764,7 @@ pub(crate) mod tests {
             let inbox = BudgetShared::new(fixture, empty_inbox()).unwrap();
             let asked = Asked {
                 owed: Owed {
+                    pending: None,
                     at: 0,
                     inbox: inbox.try_clone().unwrap(),
                     armed: false,
@@ -5682,6 +5754,7 @@ pub(crate) mod tests {
     fn an_answer_owed_is_put_once() {
         let inbox = BudgetShared::new(&Budget::new(1 << 20).unwrap(), empty_inbox()).unwrap();
         let owed = |at| Owed {
+            pending: None,
             at,
             inbox: inbox.try_clone().unwrap(),
             armed: true,
@@ -5760,6 +5833,7 @@ pub(crate) mod tests {
         assert!(held.put(0, outcome).is_none());
         // Owed and dropped: failed. Handed back: owed no more.
         drop(Owed {
+            pending: None,
             at: 1,
             inbox: inbox(&pictures),
             armed: true,
@@ -5782,6 +5856,7 @@ pub(crate) mod tests {
         let outcome = decoded(&png(2, 2), None, (1.0, 1.0), &pictures.term, &held, true);
         assert!(held.put(0, outcome).is_none());
         Owed {
+            pending: None,
             at: 1,
             inbox: inbox(&pictures),
             armed: true,
@@ -5893,6 +5968,7 @@ pub(crate) mod tests {
         let mut each = BudgetVec::new(term).unwrap();
         each.try_push(Drawn {
             owed: Owed {
+                pending: None,
                 at: 0,
                 inbox: inbox.try_clone().unwrap(),
                 armed: true,

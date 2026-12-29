@@ -3444,50 +3444,57 @@ impl App {
     /// laid for now, and again by `rechoose` for another (DESIGN.md §10,
     /// "Subresources").
     fn start_pictures(&mut self) {
-        let Some(url) = self.current.doc.url.as_ref() else {
-            return;
-        };
-        let Some(page) = self.current.doc.page() else {
-            return;
-        };
+        self.current.pictures = self
+            .current
+            .doc
+            .page()
+            .and_then(|page| self.collect_pictures(page));
+        self.gather_backgrounds();
+    }
+
+    fn collect_pictures(&self, page: &pipeline::Page) -> Option<Pictures> {
+        let url = self.current.doc.url.as_ref()?;
         if page.tree.source() != Source::Markup || page.rung == Rung::Text {
-            return;
+            return None;
         }
-        let want = self.want();
-        let environment = want.environment();
-        // Background pictures only where the page's styles name a URL.
-        let access = if let Some(script) = &self.current.doc.script {
-            let Some(access) = script
-                .images
-                .as_ref()
-                .and_then(crate::subresource::assets::Limit::revision)
-            else {
-                return;
-            };
-            Some(access)
-        } else {
-            None
+        let access = match &self.current.doc.script {
+            Some(script) => Some(crate::subresource::assets::Limit::revision(
+                script.images.as_ref()?,
+            )?),
+            None => None,
         };
         let backgrounds =
             access.is_none() && td_page::sheets::names_url(&page.tree, page.sheets.as_deref());
-        // Refused for memory, the pictures keep their placeholders.
-        if let Ok(pictures) = Pictures::new_with(
+        let pictures = Pictures::new_with(
             &page.tree,
             url,
             &page.budget,
             self.pictures_term,
             self.fit_work,
-            &environment,
+            &self.want().environment(),
             backgrounds,
             access,
-        ) {
-            self.current.pictures = pictures;
-        }
+        )
+        .ok()??;
         #[cfg(test)]
-        if let (Some(work), Some(pictures)) = (self.paint_work, &self.current.pictures) {
+        if let Some(work) = self.paint_work {
             pictures.give_paint(work);
         }
-        self.gather_backgrounds();
+        Some(pictures)
+    }
+
+    /// Transfer unchanged requests before retiring the old snapshot.
+    fn replace_pictures(&mut self, page: &pipeline::Page) {
+        let mut next = self.collect_pictures(page);
+        if let (Some(current), Some(old), Some(new)) = (
+            self.current.doc.page(),
+            self.current.pictures.as_mut(),
+            next.as_mut(),
+        ) {
+            new.inherit(old, &current.tree, &page.tree);
+        }
+        self.let_go_pictures();
+        self.current.pictures = next;
     }
 
     /// The background pictures the layout shown names, wanted (DESIGN.md
@@ -3568,6 +3575,15 @@ impl App {
                 tally: self.current.tally.as_ref(),
             };
             pictures.ask(&asker);
+        }
+        if self
+            .current
+            .doc
+            .script
+            .as_ref()
+            .is_some_and(|s| !s.watch.images)
+        {
+            pictures.discard_events();
         }
         let renderer = &self.renderer;
         if pictures.repainted(now, |old| renderer.let_go(old)) {
@@ -4200,6 +4216,12 @@ impl App {
         if self.current.doc.script.as_ref().is_some_and(|script| {
             script.timer_wait().is_some()
                 || script.watch.active
+                || script.watch.images
+                    && self
+                        .current
+                        .pictures
+                        .as_ref()
+                        .is_some_and(|p| p.busy() || p.has_event())
                 || script.request.is_some()
                 || script.sockets.active()
                 || script.downloads.active()

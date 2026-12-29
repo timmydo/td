@@ -296,6 +296,11 @@ impl Lookups {
         }
     }
 
+    /// A form attribute changes ownership without moving a control.
+    pub fn forget_form(&mut self) {
+        self.form = None;
+    }
+
     /// The document's first element with the id `key`.
     pub fn by_id(
         &mut self,

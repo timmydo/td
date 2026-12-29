@@ -2935,7 +2935,7 @@ of the document's lifetime. Suppressing author styles with F9 keeps
 an unchanged set across edits. Embedded styles still update. There are
 no further sheet requests.
 
-The first displayed snapshot may load raster img elements including
+Each displayed snapshot may load raster img elements including
 srcset and picture candidates, and page fonts. Every hop must be
 HTTPS and pass the page's image or font permission in
 td-js-web/DESIGN.md, "Policy-aware admission", under the same public
@@ -2945,7 +2945,7 @@ The usual picture and font waits, slots, byte budgets, decoding and
 settlement rules apply. Require status 200, no Content-Range, and
 one explicit supported raster or font type. Skip data URLs and
 CSS backgrounds. Inline SVG in the connected tree is the page's own
-markup and needs no image permission; it uses the revision allowance.
+markup and needs no image permission.
 Paint these drawings from their snapshot without external resources.
 Stop new attempts and redirect hops when the script stops.
 
@@ -2971,12 +2971,12 @@ A script reads none of the bytes. An answer that is not of the
 expected type is dropped, so no page, JSON or script passes as a sheet
 or a picture. `drawImage` and `createPattern` take only a canvas;
 there is no `createImageBitmap`, `naturalWidth`, `complete`,
-`currentSrc`, `document.styleSheets` or `sheet`, and no `load` or
-`error` event of an image or a style sheet. Performance entries cover
-only the page's own marks and give no resource timings. Adding any of
-these resource APIs must first mark other origins' pictures and
-sheets, taint the canvas and
-hold the rules of a sheet not granted by CORS from script. A script
+`currentSrc`, `document.styleSheets` or `sheet`. No `load` or
+`error` event tells of another origin's image or of a style sheet.
+Performance entries cover only the page's own marks and give no
+resource timings. Before exposing any such foreign results, mark
+other origins' pictures and sheets, taint the canvas and hold the
+rules of a sheet not granted by CORS from script. A script
 does learn sizes and computed styles, as in every browser; since the
 request carried no cookie, they are what the site answers anyone. No
 subresource is cached, so none tells of an earlier visit.
@@ -3032,13 +3032,36 @@ what its 13 rows hold. The counts live in the page's `Tally`.
 Settled images with unchanged inputs and fonts with unchanged sheet
 sources remain available across tasks. A task uses these resources
 for both private measurements and publication. The window waits for
-the task before consuming new answers. On publication, changed image
-inputs (`Tree::same_images`) or changed sheet sources retire their
-respective sets before collecting new ones. This cancels outstanding
-requests and isolates their late answers. A new base affects both.
-Each document may collect up to eight sets per kind, with at most
-64 image and 16 font fetch attempts in total across the sets,
-including retries. A refused set leaves placeholders or system fonts.
+the task before consuming new answers. A new base affects both.
+
+Each picture collection keeps its requests and results for one
+displayed snapshot. Changed image inputs (`Tree::same_images`) or an
+icon edit cause the window to match entries before retiring the old
+collection. Keep a raster request or its result only if its full node
+identity, selected sources and judged base survive. A removed or
+changed source loses that request and its pending event. A late
+answer cannot become another element's picture. All collections of
+one scripted page share the same pictures budget and stop signal.
+The six picture slots refill as work finishes. There is no lifetime
+count of picture attempts or revisions. The ordinary per-candidate
+fallback, response, decode and displayed-set limits still apply.
+The status row counts missing pictures as for other pages.
+
+For a connected HTML `img`, an eligible same-origin load or failure
+can send one non-bubbling `load` or `error` event. A policy refusal
+needs no request. No handler gets activation. Escape also stops the
+script while a watched image or its event is pending. A successful
+load waits for settlement and layout. Skip delivery without listener
+interest. The window selects one result at a time in rotation with
+downloads, sockets, fetch responses and timers. It makes no request
+for a detached image. An event cannot expose the result of a
+request that crossed origins, even on a return hop, refusal, retry
+or fallback. These restrictions also apply to newly created images
+and later edits to `src`, `srcset` or a picture source.
+
+Changes to sheet sources retire the font collection. The same page
+can still collect at most eight font sets and attempt 16 font fetches
+including retries. A refused font set leaves system fonts.
 
 Element geometry reads (td-js-web/DESIGN.md, "Synchronous
 measurements") run on the render thread. The host lays out a private
@@ -4674,7 +4697,7 @@ integrity, non-anonymous crossorigin or an unsupported type. No
 implicit request, redirect, cookies or fallback after failure.
 
 Use the image blocker, public picture slots and deadline, and for a
-scripted page its image policy, attempt count and revision limit.
+scripted page its image policy and shared pictures budget.
 An edit to the eligible icon href list also revises the picture
 collection. A new collection can request the icon again.
 Require a complete 200 response with one PNG, JPEG, GIF, WebP or
