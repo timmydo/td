@@ -298,6 +298,30 @@ fn a_later_push_into_a_kept_path_ends_the_policy_s_approval() {
     assert!(lands(&pile, LOWER));
 }
 
+/// The owner's word on the review is none on the paths: the policy approves
+/// what it approves, and no more.
+#[test]
+#[ignore = "requires host Git"]
+fn the_policy_approves_an_accepted_push_as_any_other() {
+    for (file, approved) in [(FREE, true), (KEY, false)] {
+        let pile = pile(KEEPS);
+        let f = &pile.f;
+        pile.start(LOWER, &pile.base);
+        pile.push(LOWER, file, "new\n");
+        pile.prepare();
+        opinion::review_on(f, LOWER, "wait", "Fix it.");
+        opinion::remarks::accept::accepted(f, LOWER);
+        f.run(LAND);
+        assert_eq!(policy(&pile, LOWER), approved);
+        let main = pile.main();
+        assert!(!pile.check("pass").is_empty());
+        f.run(LAND);
+        assert_eq!(pile.main() != main, approved);
+        let log = f.run(&["landing-log", "repo"]);
+        assert_eq!(log.ends_with(" accepted policy\n"), approved, "{log}");
+    }
+}
+
 #[test]
 #[ignore = "requires host Git"]
 fn a_push_into_a_kept_path_leaves_the_group_that_is_checked() {

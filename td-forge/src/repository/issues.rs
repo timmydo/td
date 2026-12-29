@@ -297,6 +297,36 @@ pub(super) fn file(area: &str, draft: &Draft<'_>, by: By<'_>) -> Result<u64, Fai
     })
 }
 
+/// File what the reviews of a landed push found, and say so in the landing's
+/// record in the same step.
+pub(super) fn file_findings(
+    landed: &[u8; 32],
+    draft: &Draft<'_>,
+    actor: &str,
+) -> Result<u64, Failure> {
+    connect(|db| {
+        let file = CallIn {
+            statement: db.statement("file_issue")?,
+            args: &[
+                Arg::Value(Text("other")),
+                Arg::Value(Text(draft.title)),
+                Arg::Value(Text(draft.description)),
+                Arg::Value(Text(actor)),
+            ],
+        };
+        let settle = CallIn {
+            statement: db.statement("settle_findings")?,
+            args: &[Arg::Value(Bytes(landed)), Arg::Value(Value::Bool(true))],
+        };
+        let mut filed = None;
+        match db.returning(&[file, settle], &mut |r| filed = number(&r, 0).ok()) {
+            Err(Failure::Refs(refs::Error::Limit)) => return Err(Refused::Full.into()),
+            result => result?,
+        };
+        filed.ok_or_else(|| Failure::IssueFiled(invalid()))
+    })
+}
+
 /// The description with a line more, without its first lines that begin with
 /// `- ` where it has no room.
 fn with_line(admission: &impl Reservations, old: &str, line: &str) -> Result<String, Failure> {

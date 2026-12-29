@@ -13,6 +13,7 @@ mod files;
 mod history;
 mod issues;
 mod landed;
+pub(super) use landed::findings::file as file_findings;
 mod lines;
 pub(super) use lines::readable;
 mod log;

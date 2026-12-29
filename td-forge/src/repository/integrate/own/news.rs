@@ -292,7 +292,11 @@ impl<A: Reservations, W: Write> Teller<'_, A, W> {
                 && r.at.revision == branch.revision
                 && r.hold == remarks::Hold::Held
         };
-        let (mut count, mut newest, mut held) = (0, None, None);
+        let open = matches!(branch.end, End::Open);
+        let accepts = |r: &remarks::Remark| {
+            open && r.at.revision == branch.revision && r.hold == remarks::Hold::Accepted
+        };
+        let (mut count, mut newest, mut held, mut accepted) = (0, None, None, false);
         if let Some(last) = said.first() {
             let word = Word::through(&self.epoch, last.at)?;
             td_alloc::push_in(self.admission, &mut self.mark, word)
@@ -309,6 +313,22 @@ impl<A: Reservations, W: Write> Teller<'_, A, W> {
             count += 1;
             newest = newest.or(Some(remark));
             held = held.or(Some(remark).filter(|r| holds(r)));
+            accepted |= accepts(remark);
+        }
+        // Told also to a caller that knew the comment, which the way back
+        // does not change.
+        let back = said
+            .iter()
+            .find(|r| r.at.revision == branch.revision && r.hold == remarks::Hold::TakenBack)
+            .filter(|_| open && !said.iter().any(accepts));
+        if let Some(back) = back {
+            self.say(
+                name,
+                format_args!("back {} {}", back.at.revision, back.at.ordinal),
+                format_args!(
+                    "the owner no longer accepts the push despite its review: push the fix"
+                ),
+            )?;
         }
         let Some(newest) = newest else {
             return Ok(());
@@ -326,6 +346,12 @@ impl<A: Reservations, W: Write> Teller<'_, A, W> {
         if let Some(held) = held {
             let (by, author) = (held.by(), held.author.as_str());
             write!(self.out, "; {by} {author} holds the push until it is fixed")?;
+        }
+        if accepted {
+            write!(
+                self.out,
+                "; the owner accepted the push despite its review, so its findings need no push"
+            )?;
         }
         Ok(writeln!(self.out)?)
     }

@@ -1,6 +1,8 @@
 //! What the owner and agents say of a PR, and their holds.
 use super::*;
 use crate::inbox::integrate::review::sessions::issues::{site, Site};
+#[path = "accept.rs"]
+pub(in crate::inbox::integrate) mod accept;
 
 /// An agent's request over its key: its output and its standard error.
 fn agent(f: &Fixture, name: &str, line: &str, text: &[u8]) -> Result<String, String> {
@@ -482,6 +484,12 @@ fn holds_from_before_agents_had_them_mean_the_same() {
             f.reject(&["lift-hold", "repo", name]);
             stop(&f, "beta", name, "Hold.");
             assert_eq!(state(name), "await-fix");
+            lift(&f, "beta", name).unwrap();
+            // None of them was an acceptance either.
+            review_on(&f, name, "wait", "No.");
+            assert_eq!(state(name), "await-fix");
+            accept::accepted(&f, name);
+            assert_eq!(state(name), "pass");
         }
     }
 }

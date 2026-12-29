@@ -1,6 +1,7 @@
 //! What landed on main, the newest first (DESIGN.md, "What landed").
 use super::*;
 use opinion::{Gate, Review};
+pub(super) mod findings;
 pub(super) mod forward;
 
 /// The landings of one page.
@@ -110,10 +111,14 @@ impl Landing {
             from: id(7)?,
             to: id(8)?,
             read: [id(6)?, id(5)?],
-            stood: match text(r, 15)? {
-                "passed" => "",
-                "none" => ", without a review",
-                "wait" => ", though a review, an agent or you asked for a fix",
+            stood: match (text(r, 16)?, text(r, 15)?) {
+                ("unfiled", _) => {
+                    ", and you accepted it despite its review, whose findings are not filed as an issue"
+                }
+                ("open" | "filed", _) => ", and you accepted it despite its review",
+                (_, "passed") => "",
+                (_, "none") => ", without a review",
+                (_, "wait") => ", though a review, an agent or you asked for a fix",
                 _ => ", before the forge knew reviews",
             },
             by: By::Hand { unchecked: false },
@@ -210,6 +215,7 @@ const ANY: Gate = Gate {
     wait: false,
     held: None,
     allowed: true,
+    accepted: false,
     awaits: awaited::Awaited::NONE,
 };
 

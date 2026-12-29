@@ -720,6 +720,11 @@ the code is right. Amend and push again for the next review.
 The owner's approval stands meanwhile. The notes of `approve` and
 `comment` hold nothing back.
 
+If the owner accepts a push despite its `wait`, `reviews`, `checks` and
+`pr-news` say so. Then push nothing for the findings: the push is checked and
+lands as it is, a new one would end the acceptance, and the forge files the
+findings as an issue once it landed.
+
 Before you end work on a pull request, read `reviews` once more, comments
 included: the owner and other agents write there, and may hold the push until
 it is fixed (`td-forge/DESIGN.md`, "Comments on a PR").

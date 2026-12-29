@@ -484,11 +484,16 @@ pub(super) fn approvals(
             };
             write!(out, "; it took commits of {from} since")?;
         }
-        writeln!(out)?;
+        writeln!(out, "{}", item.map_or("", accepted))?;
     }
     for item in items {
         if let Some(asks) = asks(admission, path, item, &look)? {
-            writeln!(out, "{} asks {} - - - - {asks}", item.name, item.revision)?;
+            let accepted = accepted(item);
+            writeln!(
+                out,
+                "{} asks {} - - - - {asks}{accepted}",
+                item.name, item.revision
+            )?;
         }
     }
     for e in &ended {

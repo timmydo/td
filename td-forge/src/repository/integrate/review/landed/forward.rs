@@ -7,8 +7,8 @@ use td_git::pack::Revision;
 
 /// What a form's body begins with.
 pub(in super::super) const NAME: &str = "fix=";
-const LEAD: &str = "Landed PR: ";
-const COMMIT: &str = ", commit ";
+pub(super) const LEAD: &str = "Landed PR: ";
+pub(super) const COMMIT: &str = ", commit ";
 /// The issues of one landing that its entry links.
 const SHOWN: usize = 8;
 /// What "and N more" below a list may take.
@@ -147,13 +147,13 @@ fn form(page: &mut Page<'_, impl Reservations>, sent: &Sent<'_>, typed: &str) ->
 }
 
 /// An issue's text as it is put together.
-struct Text<'a, A> {
-    admission: &'a A,
-    out: Vec<u8>,
+pub(super) struct Text<'a, A> {
+    pub(super) admission: &'a A,
+    pub(super) out: Vec<u8>,
 }
 
 impl<A: Reservations> Text<'_, A> {
-    fn add(&mut self, parts: &[&str]) -> Result<(), Failure> {
+    pub(super) fn add(&mut self, parts: &[&str]) -> Result<(), Failure> {
         for part in parts {
             td_alloc::extend_from_slice_in(self.admission, &mut self.out, part.as_bytes())
                 .map_err(|_| refs::Error::Allocation)?;
@@ -199,7 +199,7 @@ impl<A: Reservations> Text<'_, A> {
 
 /// The first of the owner's words that fit a title, with "…" where their
 /// line goes on.
-fn title(words: &str, buf: &mut [u8; store::MAX_TITLE]) -> Result<usize, Failure> {
+pub(super) fn title(words: &str, buf: &mut [u8; store::MAX_TITLE]) -> Result<usize, Failure> {
     const CUT: &str = "…";
     const MOST: usize = store::MAX_TITLE - CUT.len();
     fn put(buf: &mut [u8], at: usize, text: &str) -> Result<usize, Failure> {

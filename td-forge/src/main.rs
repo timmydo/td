@@ -451,6 +451,8 @@ fn run() -> Result<(), Failure> {
     if let Some(
         op @ ("land"
         | "land-now"
+        | "accept-review"
+        | "unaccept-review"
         | "publish"
         | "publish-through"
         | "publish-queue"

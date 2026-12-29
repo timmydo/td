@@ -249,7 +249,7 @@ fn render(
         }
         short(page, result)?;
         page.text(".")?;
-        page.text(opinions::landed(db, token)?)?;
+        opinions::landed(db, page, token)?;
         let group = automatic::checked(db, page, token)?;
         page.markup(format_args!(
             "</p><details><summary>Commit ID</summary><code>{result}</code></details>"

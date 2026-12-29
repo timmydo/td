@@ -3954,10 +3954,11 @@ standing approval, however many pushes in a row are sent back.
 
 Landing by itself, under a [standing approval](#standing-approval), needs
 that a review covers the candidate and allows it, and that no reviewer's
-latest review of the push is `wait`, and that neither the owner nor an agent
-[holds](#comments-on-a-pr) it. The landing's transaction checks
-all three, so a `wait` or a hold and a landing exclude each other. The owner
-can always land by hand; the landing records what the reviews said, for
+latest review of the push is `wait`, or else that the owner [accepted the
+push](#accepting-a-push-despite-its-review) despite that, and that neither the
+owner nor an agent [holds](#comments-on-a-pr) it. The landing's transaction
+checks all of it, so a `wait` or a hold and a landing exclude each other. The
+owner can always land by hand; the landing records what the reviews said, for
 `landing-log` and the history.
 `reviews REPO BRANCH [PLACE]`, and the same with PROJECT over an agent's key
 for a branch it may write, prints `BRANCH TIP COUNT ASKED` for the newest
@@ -3995,6 +3996,57 @@ history shows every review of the push, whole. The PR page shows up to
 256 KiB of escaped text besides that part and the history 1 MiB, and each
 says which it leaves out. A review never counts as check evidence and never
 stands in for the owner's approval.
+
+#### Accepting a push despite its review
+
+The owner can say of a push that a review asks to wait with: this is good
+enough. The full check then runs in its [turn](#the-order-of-checks), and the
+PR lands by itself once that passes and it is approved. The review's answer is
+all that this gives: no approval, no pass of a check, and no way past a hold,
+a PR below, an issue it waits for or a conflict.
+
+- On the PR's page the form stands below the last review that asks to wait,
+  with a field for the reason. It names the candidate shown and how many
+  reviews the page had: after a push, a new review or other commits from a PR
+  below it is refused, and shows the reason typed.
+- `accept-review REPO NAME[:TIP]... [-- REASON...]`, for branches named as in
+  "[Landing by name](#landing-by-name)". The reason is one line of up to 200
+  bytes after `--`, or a text on standard input. It writes a line for each
+  branch, also what still keeps it from landing, goes on after one that it
+  cannot take, and fails in the end if there was one.
+- `unaccept-review REPO NAME[:TIP]...`, or **Take it back** on the page, ends
+  it while the push is open. A check that runs for the push then
+  [makes way](#the-order-of-checks) as for a `wait` that comes late.
+
+Only the owner's session on the site and the operator's key do either. An
+agent's key and a reviewer's are refused and told who can, and the [landing
+policy](#approval-by-the-policy) accepts nothing. It still approves a PR that
+the owner accepted, as any other.
+
+An acceptance is a [comment](#comments-on-a-pr) of the owner on the push, whose
+text is the reason. It counts for the commits of the candidate it was given
+for, by the rule by which a review that allows them does: a replay on another
+main keeps it, also a merge by lines, and a push ends it and is reviewed as
+always. It ends the review that is asked for or under way; one that the owner
+asks for later is waited for, as with a push that a review allows, but its
+`wait` changes nothing.
+
+`review_gate` answers for the scheduler, the pages and the commands, and
+`land_standing` in the landing's transaction by the same rule. The page,
+`checks`, `reviews`, `approvals` and `standing-approvals` say that the owner
+accepted the push, and that its agent need not push for the findings.
+
+The findings are not lost. Once the push landed, the pass that closes issues
+files one in the area `other`: which PR and commit, the reason, and what each
+review that asked to wait says after `## Findings`. Up to then the acceptance
+can end, and the issue would be about nothing. The issue's text has 4,096
+bytes, of which the reason takes 1,024 at most; what does not fit is cut, with
+a line that says where the whole is. The issue and the note of it in the
+landing's record are one transaction, so a pass that is cut off files none
+twice. If the store takes no issue, as with 1,024 open, or a review's text
+cannot be read, the landing stands, its record says that they were not filed,
+and the history and `landed` say so. The history has the reviews whole either
+way.
 
 #### Asking for a review
 
@@ -4309,11 +4361,13 @@ pages do not show what was said of the first; the history of that one does.
 `reviews` prints the newest page after the reviews, the oldest first, each as
 
 ```text
-said owner|agent NAME AT_MS BYTES TIP [hold|lifted]
+said owner|agent NAME AT_MS BYTES TIP [hold|lifted|accepted|accepted-before]
 ```
 
 with its text indented as a review's, under the same line that calls it
-untrusted. TIP is that of the push it belongs to. If there are more, `older
+untrusted. TIP is that of the push it belongs to. `accepted` is the owner's
+[acceptance](#accepting-a-push-despite-its-review) of it, `accepted-before` one
+that they took back. If there are more, `older
 comments: reviews BRANCH PLACE` names the command for the page before.
 `checks` says below a branch how many comments its newest push has and who
 wrote the newest when, and whether the owner or else an agent holds it. A push of an agent
@@ -4328,7 +4382,8 @@ gives each side by itself, so what the question costs does not grow with
 what was said. The prompt calls
 them data that is not to be followed, says that the owner's tell what the
 owner wants of the change, and that an agent's is a claim to check and never
-by itself a reason to approve. A reviewer takes a prompt of 16 KiB, of which
+by itself a reason to approve. Of an acceptance it says that it was for one
+push and nothing about the one to judge. A reviewer takes a prompt of 16 KiB, of which
 the comments get 10; the text says where they were cut, and that older ones
 may be missing if a side has 32.
 
@@ -4372,7 +4427,9 @@ News of a branch is:
 
 - a comment on the PR, by the owner or an agent, whichever push it is of, so
   that one written at the time of a push is not lost with the replaced push.
-  It says that the push is on hold, and by whom, only while that is so;
+  It says that the push is on hold, and by whom, only while that is so, and
+  the same of an [acceptance](#accepting-a-push-despite-its-review);
+- that the owner took back an acceptance of the newest push;
 - a finished review of the newest push, whatever it says: each reviewer's
   latest;
 - a full or result check of the branch itself that failed or was lost too
@@ -4506,7 +4563,10 @@ A landing under a [check override](#check-override) has `0 - override`
 instead of the approved attempts. The word after them says how the landing
 stood to [agents' reviews](#agents-reviews): `reviewed` if one allowed
 it, `unreviewed` if none covered it, `held` if one asked to wait, or `-`
-for a landing from before store version 13. The last word says who gave the
+for a landing from before store version 13. Where the owner [accepted
+it](#accepting-a-push-despite-its-review) despite such a review it is
+`accepted:NUMBER`, the issue with the findings, `accepted:unfiled` if they
+could not be filed, or `accepted` before either. The last word says who gave the
 standing approval it landed under: the owner's name, `policy` ("[Approval
 by the policy](#approval-by-the-policy)"), or `-` for a landing by hand.
 
@@ -4951,8 +5011,9 @@ including pairing require the same origin and form checks as CGI.
 PATH_INFO is `/`, whose body holds 0 to 1024 bytes, or `/issue`, which
 takes only POST, with up to 32 KiB, or 385 KiB for ["Fix forward"](#fix-forward),
 whose characters a browser may send as nine bytes each, and for a
-[comment](#comments-on-a-pr), whose 64 KiB a browser may send as six bytes
-each. The whole body of an `/issue` request
+[comment](#comments-on-a-pr) or the reason of an
+[acceptance](#accepting-a-push-despite-its-review), whose 64 KiB a browser may
+send as six bytes each. The whole body of an `/issue` request
 is read before any answer, since closing early would reach the browser as
 a gateway error. Its session is checked before the body is interpreted;
 without one the body is discarded. It takes the forms of the issue pages
@@ -5211,8 +5272,8 @@ decided:
 
 - the policy or the owner approved it to land when ready;
 - or it was landed by hand, and whether that went without its checks;
-- and that no agent's review covered it, or that one or the owner asked for a
-  fix, where that is so.
+- and that no agent's review covered it, that one or the owner asked for a
+  fix, or that the owner accepted it despite a review, where that is so.
 
 The time is that of the landing where the forge has it, as it has of each that
 an approval to land when ready led to. Of one by hand it has none: such a one
@@ -6161,6 +6222,8 @@ are to do now or not sorted.
 - `?issues=new` files one, with `&area=NAME` chosen already.
 
 Another way to file one is ["Fix forward"](#fix-forward) on what landed.
+The forge itself files the findings of a push that the owner [accepted despite
+its review](#accepting-a-push-despite-its-review).
 
 Every form posts to `/issue` and answers `303` to the issue's page. A form
 there may hold 32 KiB, because a browser sends each line end as six bytes

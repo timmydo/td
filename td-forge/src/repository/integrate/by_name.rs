@@ -719,6 +719,131 @@ fn unapproved(out: &mut impl Write, name: &str, why: &Failure) -> Result<(), Fai
     Ok(crate::report(why, out)?)
 }
 
+/// `accept-review REPO NAME[:TIP]... [-- REASON...]`, with the reason else on
+/// standard input, or `unaccept-review REPO NAME[:TIP]...`.
+pub(super) fn accept(
+    admission: &impl Reservations,
+    path: &Path,
+    command: &str,
+    mut args: impl Iterator<Item = OsString>,
+    mut out: impl Write,
+) -> Result<(), Failure> {
+    let accepts = command == "accept-review";
+    let mut specs = Vec::new();
+    let mut worded = false;
+    for word in args.by_ref() {
+        if accepts && word == "--" {
+            worded = true;
+            break;
+        }
+        parse(arg(&word)?)?;
+        td_alloc::push_in(admission, &mut specs, word)
+            .map_err(|_| Failure::from(refs::Error::Allocation))?;
+    }
+    if specs.is_empty() {
+        return Err(Failure::Usage);
+    }
+    let mut buf = [0; overrides::REASON];
+    let mut said = Vec::new();
+    let reason = if worded {
+        overrides::joined(args, &mut buf)?.as_bytes()
+    } else {
+        if accepts {
+            said = opinion::said(admission, io::stdin().lock())?;
+        }
+        said.as_slice()
+    };
+    if accepts && reason.is_empty() {
+        return Err(Failure::Review(
+            "accept-review needs a reason, after -- or on standard input",
+        ));
+    }
+    let mut failed = false;
+    for spec in &specs {
+        let (name, start) = parse(arg(spec)?)?;
+        let shown = short(name.as_str());
+        let done = push(name.as_str(), start).and_then(|(revision, tip)| {
+            let actor = overrides::CLI_ACTOR;
+            if accepts {
+                let seen = opinion::accept::Seen {
+                    revision,
+                    page: None,
+                };
+                opinion::accept::accept(admission, path, actor, (name.as_str(), seen), reason)?;
+            } else {
+                opinion::accept::take_back(path, actor, name.as_str(), Some(revision))?;
+            }
+            Ok(tip)
+        });
+        match done {
+            Ok(tip) if accepts => {
+                write!(
+                    out,
+                    "{shown}: accepted despite its review, {}: it lands once its full check passes",
+                    Brief(tip)
+                )?;
+                let (approved, held) = connect(|db| {
+                    db.snapshot(|db| {
+                        let approved = standing::of_branch(admission, db, name.as_str())?;
+                        let push = newest(db, name.as_str())?.ok_or(Failure::MissingBranch)?;
+                        Ok((approved.is_some(), opinion::remarks::is_held(db, push)?))
+                    })
+                })
+                // It is done, so nothing here may say that it is not.
+                .unwrap_or((true, false));
+                if !approved {
+                    write!(out, " and you approve it: land-when-ready {shown}")?;
+                }
+                if held {
+                    write!(out, "; a hold still keeps it: lift-hold {shown}")?;
+                }
+                writeln!(out)?;
+            }
+            Ok(tip) => writeln!(
+                out,
+                "{shown}: no longer accepted, {}: its review asks for a fix",
+                Brief(tip)
+            )?,
+            Err(e) => {
+                failed = true;
+                let what = if accepts { "accepted" } else { "changed" };
+                write!(out, "{shown}: not {what}: ")?;
+                crate::report(&e, &mut out)?;
+            }
+        }
+        out.flush()?;
+    }
+    if failed {
+        return Err(Failure::Review(if accepts {
+            "not all were accepted"
+        } else {
+            "not all were changed"
+        }));
+    }
+    Ok(())
+}
+
+/// The open push of a branch, whose commit begins with `start`.
+fn push(name: &str, start: Option<&str>) -> Result<(u64, Id), Failure> {
+    connect(|db| {
+        db.snapshot(|db| {
+            let open = opinion::remarks::newest_open(db, name)?;
+            let revision = open.ok_or(stop("it has no open push"))?;
+            let (format, _) = current(db)?;
+            let mut tip = None;
+            db.query("newest_push", &[Arg::Value(Text(name))], |r| {
+                tip = Id::from_hex(format, text(&r, 1)?);
+                Ok(())
+            })?;
+            let tip = tip.ok_or_else(invalid)?;
+            match names(tip, start)? {
+                true => Ok((revision, tip)),
+                false => Err(Failure::Unlandable(Stop::Pushed(tip))),
+            }
+        })
+    })
+}
+
 /// The open PR of NAME[:TIP], if it takes a standing approval. The outer
 /// failure is not the PR's.
 fn takes<'a>(

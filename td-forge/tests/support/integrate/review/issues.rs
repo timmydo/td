@@ -12,7 +12,22 @@ impl Site {
     }
 
     pub(in super::super::super) fn post(&self, form: &str, status: u16) -> String {
-        let head = format!("CONTENT_LENGTH\0{}\0SCGI\x001\0REQUEST_METHOD\0POST\0PATH_INFO\0/issue\0QUERY_STRING\0\0HTTPS\0on\0HTTP_HOST\0{HOST}\0HTTP_COOKIE\0{}\0CONTENT_TYPE\0application/x-www-form-urlencoded\0HTTP_ORIGIN\0https://{HOST}\0HTTP_SEC_FETCH_SITE\0same-origin\0", form.len(), self.token);
+        self.post_from(&format!("https://{HOST}"), form, status)
+    }
+
+    /// The same from a page of `origin`.
+    pub(in super::super::super) fn post_from(
+        &self,
+        origin: &str,
+        form: &str,
+        status: u16,
+    ) -> String {
+        let site = if origin.ends_with(HOST) {
+            "same-origin"
+        } else {
+            "cross-site"
+        };
+        let head = format!("CONTENT_LENGTH\0{}\0SCGI\x001\0REQUEST_METHOD\0POST\0PATH_INFO\0/issue\0QUERY_STRING\0\0HTTPS\0on\0HTTP_HOST\0{HOST}\0HTTP_COOKIE\0{}\0CONTENT_TYPE\0application/x-www-form-urlencoded\0HTTP_ORIGIN\0{origin}\0HTTP_SEC_FETCH_SITE\0{site}\0", form.len(), self.token);
         send(&self.fd, &head, form.as_bytes(), status)
     }
 

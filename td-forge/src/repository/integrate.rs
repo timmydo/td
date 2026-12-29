@@ -229,6 +229,9 @@ pub(crate) fn run(
     if command == "land-now" {
         return by_name::land_now(admission, path, args, out);
     }
+    if opinion::accept::COMMANDS.contains(&command) {
+        return by_name::accept(admission, path, command, args, out);
+    }
     // Their first word is a ticket, or else a branch.
     let mut args = args.peekable();
     if by_name::COMMANDS.contains(&command)
@@ -310,6 +313,7 @@ pub(crate) fn run(
                 sweep = Some(std::time::Instant::now());
             }
             issues::close_landed(&mut out)?;
+            review::file_findings(admission, path, &mut out);
             restart::tell(path);
             Ok(())
         });

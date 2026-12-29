@@ -23,6 +23,11 @@ pub(in crate::repository) const AGENT: &[&str] = &[
     "news",
 ];
 
+/// What the agent of a push that the owner accepted is told.
+pub(super) const ACCEPTED: &str =
+    "The owner accepted this push despite its review: push nothing for its findings, \
+     a push ends that";
+
 /// Printable ASCII, tabs and line feeds stay. Submitted code chose the rest.
 fn plain(byte: u8) -> bool {
     matches!(byte, b'\t' | b'\n' | b' '..=b'~')
@@ -97,7 +102,16 @@ pub(super) fn words(look: &order::Look, mark: &Mark, out: &mut impl Write) -> io
     };
     out.write_all(b"waits ")?;
     waits(look, mark, review::status_of(item, Some(mark)).1, out)?;
-    writeln!(out)
+    writeln!(out, "{}", accepted(item))
+}
+
+/// What a line on an approval says more of a push that the owner accepted.
+fn accepted(item: &queue::Item) -> &'static str {
+    if item.gate.accepted {
+        "; the owner accepted it despite its review"
+    } else {
+        ""
+    }
 }
 
 /// A branch that waits on a group has that check in place of its full one.
@@ -285,6 +299,9 @@ pub(in crate::repository) fn agent<'a>(
                         opinion::Holder::Agent => "An agent",
                     };
                     writeln!(out, "    {who} holds this push until it is fixed")?;
+                }
+                if item.gate.accepted {
+                    writeln!(out, "    {ACCEPTED}")?;
                 }
             }
             return Ok(out.flush()?);

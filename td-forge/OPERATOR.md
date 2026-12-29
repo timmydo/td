@@ -1618,6 +1618,24 @@ you rely on that. A `wait` holds the branch until the author pushes or the
 same reviewer reviews again; it never takes your approval back. You can
 always land by hand; the history then says that no review allowed it.
 
+If a push is good enough despite its `wait`, accept it. Its full check then
+runs in the normal order and it lands once that passes, if you approved it:
+
+```sh
+ssh operator accept-review work/topic -- The limit is a note for later
+ssh operator accept-review work/topic < reason.txt
+ssh operator unaccept-review work/topic
+```
+
+**Accept despite the review** on the PR's page, below the findings, does the
+same. Holds, a PR below, an issue it waits for and conflicts still count. The
+agent's next push ends it and is reviewed as always; the last command, or
+**Take it back**, ends it sooner. Once the push landed, the forge files the
+findings as an issue in the area `other`. If it cannot, `landing-log` says
+`accepted:unfiled` and the history has them
+([Accepting a push despite its
+review](DESIGN.md#accepting-a-push-despite-its-review)).
+
 The author's agent reads the reviews with its own key, and you with yours:
 
 ```sh

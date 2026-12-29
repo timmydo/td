@@ -118,6 +118,8 @@ const FORMS: &[&str] = &[
     "land-when-ready REPO --all",
     "override-checks REPO NAME[:TIP] REASON...",
     "land-now REPO NAME[:TIP]... -- REASON...",
+    "accept-review REPO NAME[:TIP]... [-- REASON...]",
+    "unaccept-review REPO NAME[:TIP]...",
     "candidate-bundle|candidate-diff|candidate-diff-series|candidate-series REPO TICKET",
     "approve REPO TICKET RESULT ATTEMPT EVIDENCE [RECORD_ATTEMPT RECORD_EVIDENCE]",
     "approve REPO TICKET RESULT 0 -",

@@ -2,7 +2,7 @@
 //! the form for the owner's part (DESIGN.md, "Comments on a PR").
 use super::*;
 use opinion::remarks::{self, At, By, Hold, Remark};
-use opinion::Review;
+use opinion::{Gate, Review, Verdict};
 use td_alloc::SmallText;
 
 /// A comment's text whole, however much its escapes grow it: the texts of a
@@ -181,6 +181,8 @@ fn remark(
         }
         Hold::Held => " &middot; Held that push",
         Hold::Lifted => " &middot; Hold lifted",
+        Hold::Accepted => " &middot; <strong>Accepted despite the review</strong>",
+        Hold::TakenBack => " &middot; Accepted despite the review, then taken back",
     })?;
     page.text("</span></article>")?;
     let Ok(text) = said.load(page.admission, objects) else {
@@ -189,15 +191,59 @@ fn remark(
     opinions::words(page, &text, room)
 }
 
+/// What a form names that accepts a push: that, how many reviews of it the
+/// page has, and the candidate shown.
+struct Accept {
+    revision: u64,
+    reviews: usize,
+    ticket: [u8; 32],
+}
+
+impl std::fmt::Display for Accept {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let ticket = Id::Sha256(self.ticket);
+        write!(f, "{}.{}.{ticket}", self.revision, self.reviews)
+    }
+}
+
+impl Accept {
+    fn parse(value: &str) -> Result<Self, Failure> {
+        let mut parts = value.splitn(3, '.');
+        let mut next = || parts.next().ok_or(Failure::Usage);
+        Ok(Self {
+            revision: revision_number(next()?)?,
+            reviews: usize::try_from(revision_number(next()?)?).map_err(|_| Failure::Usage)?,
+            ticket: checks::digest(next()?)?,
+        })
+    }
+
+    fn form(&self, page: &mut Page<'_, impl Reservations>, text: &str) -> Render {
+        page.markup(format_args!(r#"<form method="post" action="/issue" class="comment" id="accept"><input type="hidden" name="accept" value="{self}"><p>Good enough as it is? Accepted, this push gets its full check in its turn and lands once that passes and you have approved it: only this review's fix is skipped, not a hold, a PR below, an issue it waits for or a conflict.</p><label>Reason<textarea name="text" rows="2" required maxlength="{}">
+"#, opinion::MAX_TEXT))?;
+        page.escape(text.as_bytes(), true)?;
+        page.text("</textarea></label><button>Accept despite the review</button></form>")
+    }
+}
+
+/// That the owner accepted the page's own push, and the way back.
+fn accepted(page: &mut Page<'_, impl Reservations>, revision: u64) -> Render {
+    page.markup(format_args!(r#"<form method="post" action="/issue" id="accept"><p><strong>You accepted this push despite its review.</strong> It lands once its full check passes and it is approved. Its agent need not push for the findings: a push ends this and is reviewed as always.</p><button name="unaccept" value="{revision}">Take it back</button></form>"#))
+}
+
 /// The entries by time, then what the owner can add. `own` are the reviews
-/// of the page's own push, the one that leads the page among them.
+/// of the page's own push, the one that leads the page among them, and
+/// `accept` is its candidate, if that is all of the push.
 pub(super) fn show(
     page: &mut Page<'_, impl Reservations>,
     objects: &Objects,
     talk: &Talk,
     (own, leads): (&[Review], Option<&Review>),
+    accept: Option<(&[u8; 32], Gate)>,
     paired: bool,
 ) -> Render {
+    let mut accept = accept.filter(|_| talk.open && paired);
+    let waits = |r: &&Review| r.latest && r.verdict == Verdict::Wait;
+    let asks = own.iter().filter(waits).max_by_key(|r| r.at_ms);
     let mut entries: Vec<Entry<'_>> = Vec::new();
     let latest = own.iter().filter(|r| r.latest).map(Entry::Own);
     let before = own.iter().filter(|r| !r.latest);
@@ -222,6 +268,20 @@ pub(super) fn show(
             Entry::Own(review) => {
                 let leads = leads.is_some_and(|r| std::ptr::eq(r, *review));
                 opinions::entry(page, objects, review, leads, &mut reviews)?;
+                // Beside the findings, the last ones if there are several.
+                if !asks.is_some_and(|r| std::ptr::eq(r, *review)) {
+                    continue;
+                }
+                match accept.take() {
+                    Some((_, gate)) if gate.accepted => accepted(page, talk.revision)?,
+                    Some((ticket, gate)) if gate.wait => Accept {
+                        revision: talk.revision,
+                        reviews: own.len(),
+                        ticket: *ticket,
+                    }
+                    .form(page, "")?,
+                    _ => {}
+                }
             }
             Entry::Review(revision, review) => {
                 opinions::brief(page, review)?;
@@ -234,6 +294,9 @@ pub(super) fn show(
         }
     }
     page.text("</div>")?;
+    if accept.is_some_and(|(_, gate)| gate.accepted) {
+        accepted(page, talk.revision)?;
+    }
     if talk.open && paired {
         if let Some(held) = &talk.held {
             held.show(page, talk.revision)?;
@@ -262,7 +325,7 @@ pub(super) fn section(
         return Ok(());
     }
     page.text("<h2>Comments and reviews</h2>")?;
-    show(page, objects, talk, (&[], None), paired)
+    show(page, objects, talk, (&[], None), None, paired)
 }
 
 /// The branch that a push is of.
@@ -341,6 +404,9 @@ struct Sent<'a> {
     told: bool,
     text: &'a str,
     hold: bool,
+    /// It was to accept the push. That needs a look at the PR's findings, so
+    /// its form is not here for another state than was shown.
+    accept: Option<&'a Accept>,
 }
 
 fn again(
@@ -355,25 +421,33 @@ fn again(
     page.markup(format_args!(
         r#"</h1></div><p class="overview" role="alert"><strong>Not saved: {why}</strong>"#
     ))?;
-    if let Some(now) = sent.now.filter(|now| *now != sent.revision) {
+    let look = |now: &u64| *now != sent.revision || sent.accept.is_some();
+    if let Some(now) = sent.now.filter(look) {
         page.markup(format_args!(
             r#" <a href="/?push={now}">Look at the newest push</a>"#
         ))?;
     }
     page.text("</p>")?;
     match sent.now {
-        Some(now) => {
+        Some(_) if sent.accept.is_some() && !sent.told => {
+            if let Some(accept) = sent.accept {
+                accept.form(page, sent.text)?;
+            }
+        }
+        Some(now) if sent.accept.is_none() => {
             let to = if sent.told { now } else { sent.revision };
             form(page, to, sent.text, sent.hold)?;
         }
-        None => opinions::words(page, sent.text.as_bytes(), &mut { ROOM })?,
+        _ => opinions::words(page, sent.text.as_bytes(), &mut { ROOM })?,
     }
     Ok(page.text("</main></body></html>")?)
 }
 
 /// Whether a form of `/issue` is one of this page's.
 pub(super) fn takes(body: &str) -> bool {
-    body.starts_with("say=") || body.starts_with("lift=")
+    ["say=", "lift=", "accept=", "unaccept="]
+        .iter()
+        .any(|field| body.starts_with(field))
 }
 
 fn apply(
@@ -389,14 +463,27 @@ fn apply(
         remarks::lift(admission, path, By::Owner(actor), &name, Some(revision))?;
         return Ok(Ok(connect(|db| place(db, &name, revision))?));
     }
-    let value = body.strip_prefix("say=").ok_or(Failure::Usage)?;
+    if let Some(value) = body.strip_prefix("unaccept=") {
+        let revision = revision_number(value)?;
+        let name = connect(|db| topic(admission, db, revision))?;
+        opinion::accept::take_back(path, actor, &name, Some(revision))?;
+        return Ok(Ok(connect(|db| place(db, &name, revision))?));
+    }
+    let (value, accepts) = match body.strip_prefix("accept=") {
+        Some(value) => (value, true),
+        None => (body.strip_prefix("say=").ok_or(Failure::Usage)?, false),
+    };
     let (push, rest) = value.split_once("&text=").ok_or(Failure::Usage)?;
-    let (raw, hold) = match rest.split_once("&hold=") {
+    let (raw, hold) = match rest.split_once("&hold=").filter(|_| !accepts) {
         Some((raw, "on")) => (raw, true),
         Some(_) => return Err(Failure::Usage),
         None => (rest, false),
     };
-    let revision = revision_number(push)?;
+    let accept = accepts.then(|| Accept::parse(push)).transpose()?;
+    let revision = match &accept {
+        Some(accept) => accept.revision,
+        None => revision_number(push)?,
+    };
     let mut buf = td_alloc::filled_vec(admission, raw.len(), 0u8).map_err(short)?;
     let len = feedback::decode(raw, &mut buf)?.len();
     let typed = buf.get_mut(..len).ok_or_else(invalid)?;
@@ -405,12 +492,31 @@ fn apply(
     let text = std::str::from_utf8(typed).map_err(|_| Failure::Usage)?;
     let name = connect(|db| topic(admission, db, revision))?;
     let (mut why, status) = match opinion::said(admission, typed) {
-        Ok(said) if said.is_empty() => ("a comment needs a text.", "422 Unprocessable Content"),
+        Ok(said) if said.is_empty() => (
+            if accepts {
+                "it needs a reason."
+            } else {
+                "a comment needs a text."
+            },
+            "422 Unprocessable Content",
+        ),
         Err(Failure::Refs(refs::Error::Limit)) => (
             "a comment holds at most 64 KiB of text.",
             "422 Unprocessable Content",
         ),
         Err(e) => return Err(e),
+        Ok(said) if accept.is_some() => {
+            let page = accept.as_ref().map(|a| (a.reviews, a.ticket));
+            let seen = opinion::accept::Seen { revision, page };
+            match opinion::accept::accept(admission, path, actor, (&name, seen), &said) {
+                Ok(()) => return Ok(Ok(connect(|db| place(db, &name, revision))?)),
+                Err(Failure::Refs(refs::Error::Stale) | Failure::Review(_)) => (
+                    "the push, its commits or its reviews changed since you read them. Look at the PR again.",
+                    PASSED,
+                ),
+                Err(e) => return Err(e),
+            }
+        }
         Ok(said) => {
             let by = By::Owner(actor);
             match remarks::post(admission, path, by, (&name, Some(revision)), hold, &said) {
@@ -438,7 +544,7 @@ fn apply(
         })
     })?;
     let told = status == PASSED;
-    if other && told {
+    if other && told && !accepts {
         why = "the PR you wrote for is over, and its branch has a new one. Read that, then send this again if it belongs there.";
     }
     let sent = Sent {
@@ -448,6 +554,7 @@ fn apply(
         told,
         text,
         hold,
+        accept: accept.as_ref(),
     };
     again(page, actor, why, &sent)?;
     Ok(Err(status))
@@ -466,11 +573,15 @@ pub(super) fn submit(out: impl Write, path: &Path, actor: &str, body: &str) -> R
         Ok(Err(status)) => respond(out, status, &page.body),
         Err(Failure::Usage) => respond(out, "400 Bad Request", b"Invalid review request."),
         Err(Failure::MissingCandidate) => respond(out, "404 Not Found", b"No such push."),
-        // The end of a hold: nothing holds that push now.
+        // The end of a hold or of an acceptance: that push has none now.
         Err(Failure::Review(_) | Failure::Refs(refs::Error::Stale)) => respond(
             out,
             "409 Conflict",
-            b"That hold has ended already. <a href=\"/?\">Queue</a>",
+            if body.starts_with("lift=") {
+                &b"That hold has ended already. <a href=\"/?\">Queue</a>"[..]
+            } else {
+                &b"That push is not accepted any more. <a href=\"/?\">Queue</a>"[..]
+            },
         ),
         Err(failure) => {
             log(Some("comment form"), started, &failure);

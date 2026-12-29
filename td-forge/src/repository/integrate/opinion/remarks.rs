@@ -11,7 +11,7 @@ const WHOLE: u64 = i64::MAX as u64;
 /// The longest branch name, with room to spare.
 const NAME: usize = 256;
 /// How often a comment is tried that others came before.
-const RACES: usize = 16;
+pub(super) const RACES: usize = 16;
 
 /// Where a page of a PR begins: at a push, before its comment `ordinal`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,6 +59,10 @@ pub(in super::super) enum Hold {
     None,
     Held,
     Lifted,
+    /// The owner accepts the push with it, despite its reviews.
+    Accepted,
+    /// They did, and took that back.
+    TakenBack,
 }
 
 /// One comment, without its text.
@@ -85,10 +89,12 @@ impl Remark {
             digest: bytes(r, 4)?,
             size: number(r, 5)?,
             at_ms: number(r, 6)?,
-            hold: match text(r, 7)? {
-                "none" => Hold::None,
-                "held" => Hold::Held,
-                "lifted" => Hold::Lifted,
+            hold: match (text(r, 7)?, flag(r, 8)?) {
+                ("none", false) => Hold::None,
+                ("held", false) => Hold::Held,
+                ("lifted", false) => Hold::Lifted,
+                ("accept", true) => Hold::Accepted,
+                ("lifted", true) => Hold::TakenBack,
                 _ => return Err(invalid().into()),
             },
         })
@@ -124,6 +130,25 @@ impl Remark {
     pub(in super::super) fn by(&self) -> &'static str {
         by(self.owner)
     }
+
+    /// Whether it says that the push is accepted, or was.
+    fn accepts(&self) -> bool {
+        matches!(self.hold, Hold::Accepted | Hold::TakenBack)
+    }
+}
+
+/// What the owner said when they accepted a push, if they did not take that
+/// back.
+pub(in super::super) fn acceptance(
+    db: &mut Db<'_>,
+    revision: u64,
+) -> Result<Option<Remark>, Failure> {
+    let mut said = None;
+    db.query("acceptance", &[Arg::Value(Uint(revision))], |r| {
+        said = Some(Remark::read(&r)?);
+        Ok(())
+    })?;
+    Ok(said)
 }
 
 fn by(owner: bool) -> &'static str {
@@ -289,6 +314,9 @@ pub(super) fn discussed(
     Ok((list, full))
 }
 
+/// An acceptance is of one push. A reviewer judges what it reads all the same.
+const ACCEPTED: &str = "let one push of this PR go on despite the findings of its review. \
+     That says nothing of what you judge now. They said:";
 const CUT: &str = "\n(The comments go on, but no more of them fits here.)\n";
 const OLDER: &str =
     "\n(These are the newest 32 of the owner or of the agents. Older ones may be missing.)\n";
@@ -311,8 +339,9 @@ pub(super) fn quote(
         let mut rest = out.get_mut(used..room).ok_or_else(invalid)?;
         let free = rest.len();
         let (by, author) = (remark.by(), remark.author.as_str());
+        let how = if remark.accepts() { ACCEPTED } else { "said:" };
         let wrote =
-            writeln!(rest, "The {by} {author} said:").and_then(|()| quoted(text, &mut rest));
+            writeln!(rest, "The {by} {author} {how}").and_then(|()| quoted(text, &mut rest));
         used += free - rest.len();
         match wrote {
             Ok(()) => {}
@@ -334,7 +363,7 @@ pub(super) fn quote(
 
 /// How many comments a push has and who wrote the newest.
 pub(in crate::repository) struct News {
-    count: u64,
+    pub(super) count: u64,
     author: SmallText<64>,
     owner: bool,
     at_ms: u64,
@@ -453,7 +482,7 @@ pub(in super::super) fn is_open(
 }
 
 /// The branch's current push, `shown` if it is given.
-fn open(db: &mut Db<'_>, topic: &str, shown: Option<u64>) -> Result<u64, Failure> {
+pub(super) fn open(db: &mut Db<'_>, topic: &str, shown: Option<u64>) -> Result<u64, Failure> {
     let revision = newest_open(db, topic)?.ok_or(CLOSED)?;
     if shown.is_some_and(|s| s != revision) {
         return Err(refs::Error::Stale.into());
@@ -481,10 +510,15 @@ pub(in super::super) fn held_by_owner(db: &mut Db<'_>, revision: u64) -> Result<
     Ok(holder(db, revision, true)?.is_some())
 }
 
+/// Whether anyone holds a push.
+pub(in super::super) fn is_held(db: &mut Db<'_>, revision: u64) -> Result<bool, Failure> {
+    Ok(held_by_owner(db, revision)? || holder(db, revision, false)?.is_some())
+}
+
 /// Whether `by` has a hold on a push that it can lift.
 fn lifts(db: &mut Db<'_>, revision: u64, by: By<'_>) -> Result<bool, Failure> {
     let By::Agent(actor) = by else {
-        return Ok(held_by_owner(db, revision)? || holder(db, revision, false)?.is_some());
+        return is_held(db, revision);
     };
     let mut held = false;
     let args = [Arg::Value(Uint(revision)), Arg::Value(Text(actor))];
@@ -750,6 +784,8 @@ pub(super) fn print(
             // A hold ends with its push, unless it is lifted before.
             Hold::Held => b" hold\n",
             Hold::Lifted => b" lifted\n",
+            Hold::Accepted => b" accepted\n",
+            Hold::TakenBack => b" accepted-before\n",
         })?;
         let data = r.load(admission, objects)?;
         quoted(std::str::from_utf8(&data).map_err(|_| invalid())?, out)?;

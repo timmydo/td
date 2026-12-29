@@ -275,6 +275,24 @@ fn a_hold_ends_a_push_s_check_for_another() {
     });
 }
 
+/// The owner accepts it despite that review, which lets the check go on, and
+/// takes that back.
+#[test]
+#[ignore = "requires host Git"]
+fn an_acceptance_taken_back_ends_a_push_s_check_for_another() {
+    ends_its_check(|f, sent| {
+        opinion::review_on(f, sent, "wait", "Fix it.");
+        opinion::remarks::accept::accepted(f, sent);
+        let base = main_id(f);
+        push_on(f, &base, C, "c/c", "new\n");
+        f.run(PREPARE);
+        f.run(LAND);
+        assert!(plan(f, sent).status(f).starts_with("running "));
+        opinion::remarks::stop(f, "beta", C, "Not this one.");
+        f.run(&["unaccept-review", "repo", sent]);
+    });
+}
+
 #[test]
 #[ignore = "requires host Git"]
 fn an_issue_opened_again_ends_a_push_s_check_for_another() {

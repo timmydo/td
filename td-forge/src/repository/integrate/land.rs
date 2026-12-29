@@ -426,10 +426,15 @@ fn landings(
             full: pass(11)?,
             record: pass(13)?,
         };
-        let reviewed = match text(&r, 15)? {
-            "passed" => "reviewed",
-            "none" => "unreviewed",
-            "wait" => "held",
+        let mut buf = [0; 32];
+        let reviewed = match (text(&r, 16)?, text(&r, 15)?) {
+            ("filed", _) => format_into(&mut buf, format_args!("accepted:{}", number(&r, 17)?))
+                .map_err(|_| invalid())?,
+            ("unfiled", _) => "accepted:unfiled",
+            ("open", _) => "accepted",
+            (_, "passed") => "reviewed",
+            (_, "none") => "unreviewed",
+            (_, "wait") => "held",
             _ => "-",
         };
         line(

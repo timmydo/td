@@ -332,6 +332,8 @@ pub(in super::super) fn ask(
             if let By::Agent(_) = by {
                 let refused = if gate.wait {
                     Some("a review of this push asks for a fix: push one")
+                } else if gate.accepted {
+                    Some("the owner accepted this push despite its review")
                 } else if gate.allowed {
                     Some("a review already allows this push")
                 } else {
@@ -927,6 +929,7 @@ mod tests {
         let gate = |wait, allowed| Gate {
             wait,
             allowed,
+            accepted: false,
             held: None,
             awaits: awaited::Awaited::NONE,
         };

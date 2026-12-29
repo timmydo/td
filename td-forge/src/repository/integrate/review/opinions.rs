@@ -271,7 +271,9 @@ pub(super) fn show(
     if !gate.allowed && latest().any(|r| r.verdict != Verdict::Wait) {
         page.text("<p>An approval below was for other commits of this push. It does not count for this result, which needs a review of its own.</p>")?;
     }
-    talk::show(page, objects, talk, (list, leads), paired)
+    // Not for a part of a push: a review is of a whole one.
+    let accept = progress.map(|_| (token, gate));
+    talk::show(page, objects, talk, (list, leads), accept, paired)
 }
 
 /// History's record: every review of the push, by reviewer.
@@ -374,19 +376,34 @@ pub(super) fn caution(page: &mut Page<'_, impl Reservations>, gate: Gate) -> Ren
 }
 
 /// How a landing stood to the reviews, for its history.
-pub(super) fn landed(db: &mut Db<'_>, ticket: &[u8; 32]) -> Result<&'static str, Failure> {
-    let mut said = "";
+pub(super) fn landed(
+    db: &mut Db<'_>,
+    page: &mut Page<'_, impl Reservations>,
+    ticket: &[u8; 32],
+) -> Result<(), Failure> {
     db.query("landed", &[Arg::Value(Bytes(ticket))], |r| {
         let held = matches!(r.get(2), Some(Value::Bool(true)));
-        said = match text(&r, 1)? {
+        let (accepted, issue) = (text(&r, 3)?, number(&r, 4)?);
+        page.text(match text(&r, 1)? {
             "none" => " No agent's review covered it.",
             // An agent may have asked for one as well.
             "wait" if held => " The owner had asked for a fix.",
+            "wait" if accepted != "-" => {
+                " The owner accepted it despite a review that asked for a fix."
+            }
             "wait" => " An agent's review or hold had asked for a fix.",
             "passed" => " An agent's review allowed it.",
             _ => "",
-        };
+        })?;
+        match accepted {
+            "open" => page.text(" An issue with the review's findings is filed shortly.")?,
+            "filed" => page.markup(format_args!(
+                r#" The review's findings are <a href="/?issue={issue}">issue #{issue}</a>."#
+            ))?,
+            "unfiled" => page
+                .text(" The review's findings could not be filed as an issue; they stand below.")?,
+            _ => {}
+        }
         Ok(())
-    })?;
-    Ok(said)
+    })
 }

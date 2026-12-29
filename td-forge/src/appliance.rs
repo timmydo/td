@@ -377,6 +377,8 @@ pub(super) const FORWARDED: &[&str] = &[
     "repack-main",
     "land",
     "land-now",
+    "accept-review",
+    "unaccept-review",
     "landing-log",
     "landing-policy",
     "land-when-ready",

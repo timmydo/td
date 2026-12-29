@@ -395,6 +395,16 @@ fn asked() -> Result<String, Failure> {
     Ok(original)
 }
 
+/// Say who may, to a key that asks for what only the owner does.
+fn owners(original: &str) -> Result<(), Failure> {
+    use integrate::opinion::accept;
+    let op = original.split(' ').next().unwrap_or_default();
+    if accept::COMMANDS.contains(&op) {
+        return Err(accept::OWNER_ONLY);
+    }
+    Ok(())
+}
+
 /// A reviewer's session: a Git read of main and every branch, the next
 /// review asked for, the commits it is of, or one review. It holds no
 /// grant and writes nothing else.
@@ -412,6 +422,7 @@ fn serve_reviewer(
     if let Some(to) = original.strip_prefix(REPORT) {
         return report(admission, path, Kind::Reviewer, (project, reviewer), to);
     }
+    owners(&original)?;
     if let Some(op @ ("review" | "review-next" | "review-stands" | "review-bundle")) = words.next()
     {
         if words.next() != Some(project) {
@@ -468,6 +479,7 @@ fn serve(
         integrate::check_name(project)?;
         return report(admission, path, Kind::Agent, (project, actor), to);
     }
+    owners(&original)?;
     let checking = integrate::own::AGENT;
     if let Some(op) = words
         .next()

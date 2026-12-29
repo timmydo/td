@@ -1680,6 +1680,38 @@ fn a_failed_pr_keeps_back_those_on_top_of_it() {
     assert_eq!(pile.line.land(), [LOWER, UPPER]);
 }
 
+/// One of a stack accepted despite its review stands in the line as if that
+/// had allowed it, whatever becomes of the one below.
+#[test]
+#[ignore = "requires host Git"]
+fn a_stack_lands_with_one_push_accepted_despite_its_review() {
+    for sent in [UPPER, LOWER] {
+        let pile = Pile::two("branch");
+        approved(&pile, &[LOWER, UPPER]);
+        let (tip, under) = (pile.tip(sent), pile.under(sent));
+        let line = format!("review td.git {sent} {tip} {under} wait m high");
+        assert!(opinion::posted(&pile.f, "critic", &line, "Fix it."));
+        // Only what is below it is checked, and nothing on top of it.
+        let alone = (sent == UPPER).then_some(LOWER);
+        assert_eq!(named(&pile.check("pass")), alone, "{sent}");
+        opinion::remarks::accept::accepted(&pile.f, sent);
+        if sent == UPPER {
+            // The one below is another push now, and this one the same.
+            pile.amend(LOWER, "a/lower.rs", "again\n");
+            pile.prepare();
+            opinion::review_on(&pile.f, LOWER, "approve", "");
+        }
+        assert_eq!(pile.line.land(), Vec::<String>::new());
+        assert_eq!(named(&pile.check("pass")), Some(UPPER), "{sent}");
+        assert_eq!(pile.line.land(), [LOWER, UPPER]);
+        let log = pile.f.run(&["landing-log", "repo"]);
+        for (topic, line) in [LOWER, UPPER].iter().zip(log.lines()) {
+            let accepted = line.contains(" accepted");
+            assert_eq!(accepted, *topic == sent, "{log}");
+        }
+    }
+}
+
 /// The PRs of a stack stay in order: one goes into a half only with those
 /// below it, and those on top of the bad one wait for it.
 #[test]

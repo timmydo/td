@@ -370,6 +370,32 @@ fn each_comment_and_review_is_news_once() {
     assert_eq!(w.next().len(), 2);
 }
 
+/// The agent need not push for what a review found, until the owner takes
+/// that back.
+#[test]
+#[ignore = "requires host Git"]
+fn an_accepted_push_is_news_and_so_is_its_end() {
+    use remarks::accept::accepted;
+    let (f, ..) = unreviewed("branch");
+    grant(&f);
+    review(&f, "wait", "Fix it.");
+    let mut w = Watcher::new(&f, &[TOPIC]);
+    w.once(&["work/topic: a review by critic: wait"]);
+    accepted(&f, TOPIC);
+    let comment = "work/topic: a comment by owner operator";
+    let more = "the owner accepted the push despite its review, so its findings need no push";
+    w.once(&[&format!("{comment}; {more}")]);
+    let back = "work/topic: the owner no longer accepts the push despite its review: push the fix";
+    f.run(&["unaccept-review", "repo", TOPIC]);
+    w.once(&[back]);
+    accepted(&f, TOPIC);
+    w.once(&[&format!("{comment}; {more}")]);
+    // The next push ends it, which is the author's own doing.
+    f.run(&["unaccept-review", "repo", TOPIC]);
+    edit(&f, "a/more", "more\n");
+    w.once(NONE);
+}
+
 /// The one that comes just before a push is not lost with the push it was
 /// said of.
 #[test]
