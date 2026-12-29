@@ -627,26 +627,45 @@ fn no_request_for_userinfo_or_other_schemes() {
 }
 
 #[test]
-fn redirect_error_checks_status_before_location_and_follow_stops_at_five() {
+fn redirect_error_checks_status_before_location_and_follow_stops_at_twenty() {
     let mut table = site()
         .page(
             DOC,
             "text/html",
             r#"<p id=x>before</p><script>
         const read=p=>p.then(r=>r.status+":"+r.redirected,e=>e.name);
+        const xhr=path=>new Promise(done=>{
+          const x=new XMLHttpRequest();
+          x.open("GET",path);
+          x.onload=()=>done(x.status);
+          x.onerror=()=>done("failed");
+          x.send();
+        });
         Promise.all([read(fetch("api",{redirect:"error"})),read(fetch("api")),
-          read(fetch("/1")), read(fetch("/0"))])
+          read(fetch("/1")),read(fetch("/0"))])
+          .then(a=>Promise.all([a.join(" "),xhr("/1"),xhr("/0")]))
           .then(a=>document.getElementById("x").textContent=a.join(" "));
     </script>"#,
         )
         .reply(API, 302, &[], b"")
-        .page("https://example.org/6", "text/plain", "ok");
-    for i in 0..6 {
+        .page("https://example.org/21", "text/plain", "ok");
+    for i in 0..21 {
         table = table.redirect(&format!("https://example.org/{i}"), &format!("/{}", i + 1));
     }
     let (mut app, table) = start(table);
-    wait(&mut app, "TypeError 302:false 200:true TypeError");
-    assert_eq!(table.sent().len(), 1 + 2 + 6 + 6);
+    wait(
+        &mut app,
+        "TypeError 302:false 200:true TypeError 200 failed",
+    );
+    assert_eq!(table.sent().len(), 1 + 2 + 4 * 21);
+    assert_eq!(
+        table
+            .urls()
+            .iter()
+            .filter(|url| url.as_str() == "https://example.org/21")
+            .count(),
+        2
+    );
 }
 
 #[test]

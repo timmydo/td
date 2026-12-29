@@ -24,8 +24,8 @@ mod headers;
 pub(crate) use headers::response as response_headers;
 use headers::{Fields, Head};
 
-/// The most redirects one navigation follows.
-pub const MAX_REDIRECTS: usize = 5;
+/// Fetch §4.5 counts redirects followed, excluding the initial request.
+pub const MAX_REDIRECTS: usize = 20;
 /// The cells of the redirecting address a refusal names: it is said in
 /// one line of the window.
 const NAMED: usize = 60;
@@ -2547,22 +2547,33 @@ pub mod tests {
     }
 
     #[test]
-    fn too_many_redirects_or_a_foreign_scheme_is_an_error() {
-        let mut table = Table::default();
-        for n in 0..=MAX_REDIRECTS {
-            table = table.redirect(&format!("https://example.org/{n}"), &format!("/{}", n + 1));
+    fn navigation_follows_twenty_redirects_and_never_requests_the_next_target() {
+        for (start, follows) in [(1, true), (0, false)] {
+            let mut table = Table::default().page("https://example.org/21", "text/plain", "done");
+            for n in start..21 {
+                table = table.redirect(&format!("https://example.org/{n}"), &format!("/{}", n + 1));
+            }
+            let result = navigate(
+                &Screen::NONE,
+                &table,
+                &jar(),
+                url(&format!("https://example.org/{start}")),
+                Context::SameSite,
+                &going,
+                None,
+            );
+            if follows {
+                assert_eq!(result.unwrap().url.text(), "https://example.org/21");
+            } else {
+                let err = result.unwrap_err();
+                assert!(err.contains("more than 20"), "{err}");
+            }
+            assert_eq!(table.urls().len(), 21);
         }
-        let err = navigate(
-            &Screen::NONE,
-            &table,
-            &jar(),
-            url("https://example.org/0"),
-            Context::SameSite,
-            &going,
-            None,
-        )
-        .unwrap_err();
-        assert!(err.contains("more than 5"), "{err}");
+    }
+
+    #[test]
+    fn a_redirect_to_a_foreign_scheme_is_an_error() {
         let table = Table::default().redirect("https://example.org/", "mailto:a@example.org");
         let err = navigate(
             &Screen::NONE,

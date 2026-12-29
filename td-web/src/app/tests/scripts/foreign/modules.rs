@@ -240,9 +240,9 @@ fn module_integrity_never_enables_opaque_classics_or_credentials() {
 #[test]
 fn module_redirect_and_source_bounds_apply_per_import() {
     for (hops, bytes, expected) in [
-        (5, 4 << 20, "ok!"),
-        (6, 200, "ok"),
-        (5, (4 << 20) + 1, "ok"),
+        (20, 4 << 20, "ok!"),
+        (21, 200, "ok"),
+        (20, (4 << 20) + 1, "ok"),
     ] {
         let markup = format!("<p>ok</p><script type=module>import '{SCRIPT}'</script>");
         let mut table = under("", &markup);
@@ -259,7 +259,7 @@ fn module_redirect_and_source_bounds_apply_per_import() {
         }
         let body = format!("{RUN}{}", " ".repeat(bytes - RUN.len()));
         let (app, table) = enabled(table.reply(&at, 200, &[JS, NULL], body.as_bytes()));
-        assert_eq!(table.urls().len(), 8);
+        assert_eq!(table.urls().len(), 2 + 21);
         assert_eq!(page_text(&app).trim(), expected);
     }
 }

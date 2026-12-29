@@ -503,9 +503,9 @@ fn trial_classic_requires_javascript_and_a_public_allowed_redirect_chain() {
 #[test]
 fn trial_classic_limits_are_per_response_and_chain() {
     for (redirects, size, expected) in [
-        (5, 4 << 20, "ok!"),
-        (6, 128, "ok"),
-        (5, (4 << 20) + 1, "ok"),
+        (20, 4 << 20, "ok!"),
+        (21, 128, "ok"),
+        (20, (4 << 20) + 1, "ok"),
     ] {
         let mut table = Table::default().page(HERE, "text/html", TAG);
         let mut at = SCRIPT.to_string();
@@ -520,7 +520,7 @@ fn trial_classic_limits_are_per_response_and_chain() {
         trial_load(&mut app, HERE);
         trial_toggle(&mut app, false);
         assert_eq!(page_text(&app).trim(), expected);
-        assert_eq!(table.urls().len(), 8);
+        assert_eq!(table.urls().len(), 2 + 21);
     }
 }
 

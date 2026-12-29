@@ -373,9 +373,9 @@ fn added_sources_check_every_hop_and_never_expose_foreign_errors() {
 fn added_sources_have_the_same_redirect_and_byte_limits() {
     let markup = loader("", SCRIPT);
     for (hops, bytes, expected) in [
-        (5, 4 << 20, "ok!+"),
-        (6, 200, "ok-"),
-        (5, (4 << 20) + 1, "ok-"),
+        (20, 4 << 20, "ok!+"),
+        (21, 200, "ok-"),
+        (20, (4 << 20) + 1, "ok-"),
     ] {
         let mut table = under("", &markup);
         let mut at = SCRIPT.to_string();
@@ -387,7 +387,7 @@ fn added_sources_have_the_same_redirect_and_byte_limits() {
         let body = format!("{RUN}{}", " ".repeat(bytes - RUN.len()));
         let (app, table) = trial(table.page(&at, JS.1, &body), false);
         assert_eq!(page_text(&app).trim(), expected);
-        assert_eq!(table.urls().len(), 8);
+        assert_eq!(table.urls().len(), 2 + 21);
     }
 }
 

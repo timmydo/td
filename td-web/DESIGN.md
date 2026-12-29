@@ -486,11 +486,15 @@ be relayed in full. Report-only policies, other response fields and
 bodies keep their ordinary bounds.
 
 **Redirects are td-web's.** Every request asks the service to follow
-none (`redirects 0`), and td-web follows a `3xx` with a `location`
-itself, at most `MAX_REDIRECTS` (5) hops, joining each location against
-the URL that answered. Following them itself is what lets td-web know
-the URL a document came from, which its relative links resolve
-against; the cookie jar (§6, "Cookies") needs it too, to send each
+none (`redirects 0`). For a 301, 302, 303, 307 or 308 with a
+`location`, td-web joins the target against the URL that answered.
+Where redirects are allowed, a navigation, save or subresource
+request follows up to 20 (`MAX_REDIRECTS`), as in
+[Fetch §4.5](https://fetch.spec.whatwg.org/#http-redirect-fetch).
+The initial request does not count. A further redirect fails before
+the browser requests its target.
+Following redirects itself gives td-web the final document URL
+for resolving relative links. The cookie jar (§6) can send each
 hop its cookies and keep each hop's `set-cookie`. A form's POST is
 redirected as WHATWG's fetch says: a `303`, `301` or `302` answering
 it is followed as a GET with no body; a `307` or `308` sends it again,
@@ -2926,7 +2930,7 @@ was in a shadow tree at the start of execution.
 Generated inline text, fragment markup including `innerHTML` and
 copied elements stay inert.
 
-The initial URL and up to five redirects each require HTTPS after
+The initial URL and every redirect (§4) each require HTTPS after
 any policy upgrade, public reach, a pass through script blocking and
 permission under every enforcing policy (td-js-web/DESIGN.md,
 "Policy-aware admission"). None sends a referrer. The first hop
@@ -3439,9 +3443,10 @@ requests send Origin null and continue to require a CORS grant.
 Credentials default to same-origin, and include has that same ceiling.
 Omit sends and keeps no cookies. Neither does the first cross-origin
 hop, even on another port, or any hop thereafter.
-The host follows at most five redirects and rejects a redirect with
-multiple locations. In error mode it rejects any redirect status,
-even without a Location (Fetch §4.4). It sends no referrer.
+Fetch and XMLHttpRequest use the redirect limit in §4 and reject
+a redirect with multiple locations. In error mode Fetch rejects
+any redirect status, even without a Location (Fetch §4.4).
+Neither sends a referrer.
 Only the final response's headers can reach script. Always withhold
 Set-Cookie and Set-Cookie2. After any cross-origin hop, allow only
 Cache-Control, Content-Language, Content-Length, Content-Type,
