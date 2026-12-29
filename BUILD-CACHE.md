@@ -380,6 +380,17 @@ or not, since only build output goes. In both cases
 - no process of its owner uses it, looked for as above: a shell or an
   agent that is open there keeps it.
 
+If the disk of the clone has less than 40 GiB free, the command goes on,
+after all that, with the worktrees unused for at least a day, the longest
+unused first, until what went makes up for what lacks. It goes by the
+sizes of the folders, so a dry run names the same ones. Files that share
+their blocks free less than their size, and the next pass takes more. A
+check of the forge needs 32 GiB, and builds go on beside it. No worktree
+used within a day loses anything unless its work is over: a night is no
+end of work, and a disk may note only one run of a program a day. The
+pass of `ready` does not do this, as it is too short to compare all
+worktrees.
+
 What goes is build output that the next build there makes again by itself
 and without the network, release outputs included:
 

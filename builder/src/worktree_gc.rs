@@ -971,6 +971,13 @@ mod cargo_cache {
     /// Any other checkout may be work to go on with. Three days outlast a
     /// weekend, and what goes costs one build, no work.
     const UNLANDED_IDLE: Duration = Duration::from_secs(3 * 24 * 3600);
+    /// Without room on the disk the longest unused go sooner, but none used
+    /// within a day: a night is no end of work, and a disk may note only one
+    /// run of a program a day.
+    const SHORT_IDLE: Duration = Duration::from_secs(24 * 3600);
+    /// A disk with less free is short. A check of the forge needs 32 GiB
+    /// (td-forge, `space.rs`); a quarter more, as builds go on beside it.
+    const ROOM: u64 = 40 << 30;
     /// Between the automatic passes over them, as a checkout can fall idle
     /// at any time but not sooner than that.
     const LANDED_INTERVAL: Duration = LANDED_IDLE;
@@ -1854,6 +1861,31 @@ mod cargo_cache {
         }
     }
 
+    /// The bytes that a file in `dir` could take.
+    fn free(dir: &Path) -> io::Result<u64> {
+        let out = Command::new("stat")
+            .args(["-f", "-c", "%a %S", "--"])
+            .arg(dir)
+            .output()?;
+        std::str::from_utf8(&out.stdout)
+            .ok()
+            .filter(|_| out.status.success())
+            .and_then(|text| text.trim_end().split_once(' '))
+            .and_then(|(blocks, size)| blocks.parse::<u64>().ok()?.checked_mul(size.parse().ok()?))
+            .ok_or_else(|| io::Error::other("cannot tell the free disk space"))
+    }
+
+    /// The bytes that the disk of `dir` lacks for `ROOM`. Btrfs counts what
+    /// went as free only after its next commit, so a disk without room is
+    /// asked again after one.
+    fn lacking(dir: &Path) -> io::Result<u64> {
+        if free(dir)? >= ROOM {
+            return Ok(0);
+        }
+        Command::new("sync").args(["-f", "--"]).arg(dir).output()?;
+        Ok(ROOM.saturating_sub(free(dir)?))
+    }
+
     /// How long after its last use a checkout loses its build output.
     #[derive(Clone, Copy)]
     pub(super) struct Rules {
@@ -1861,6 +1893,10 @@ mod cargo_cache {
         now: SystemTime,
         landed: Duration,
         unlanded: Duration,
+        /// The same without room on the disk.
+        short: Duration,
+        /// What the disk of a folder lacks.
+        lacking: fn(&Path) -> io::Result<u64>,
     }
 
     impl Rules {
@@ -1869,6 +1905,8 @@ mod cargo_cache {
                 now: SystemTime::now(),
                 landed: LANDED_IDLE,
                 unlanded: UNLANDED_IDLE,
+                short: SHORT_IDLE,
+                lacking,
             }
         }
     }
@@ -1889,7 +1927,10 @@ mod cargo_cache {
         proc: &'a Path,
         main: String,
         upstream: Upstream,
-        rules: Rules,
+        now: SystemTime,
+        landed: Duration,
+        /// The least that one whose work is not over was unused.
+        open: Duration,
     }
 
     impl Pass<'_> {
@@ -1907,11 +1948,6 @@ mod cargo_cache {
         /// Whether the build output of a checkout goes. What costs least is
         /// asked first.
         fn judge(&self, row: &Worktree) -> io::Result<Found> {
-            let Rules {
-                now,
-                landed,
-                unlanded,
-            } = self.rules;
             let admission = &self.admission;
             let root = &row.path;
             if row.primary || !directory(root) || !regular(&child(admission, root, ".git")?) {
@@ -1936,13 +1972,17 @@ mod cargo_cache {
                 return Ok(Found::Stays("a recorded run"));
             }
             let mut used = last_change(&admin)?;
-            if since(now, used) < landed {
+            if since(self.now, used) < self.landed {
                 return Ok(Found::Stays("recent activity"));
             }
             let open = self.open(row, &admin)?;
-            let idle = if open.is_some() { unlanded } else { landed };
+            let idle = if open.is_some() {
+                self.open
+            } else {
+                self.landed
+            };
             let stays = open.unwrap_or("recent activity");
-            if since(now, used) < idle {
+            if since(self.now, used) < idle {
                 return Ok(Found::Stays(stays));
             }
             if !ignored(root)? {
@@ -1954,7 +1994,7 @@ mod cargo_cache {
                     used = used.max(last_run(path)?);
                 }
             }
-            if since(now, used) < idle {
+            if since(self.now, used) < idle {
                 return Ok(Found::Stays(stays));
             }
             let locked = child(admission, &admin, "locked")?;
@@ -1968,7 +2008,7 @@ mod cargo_cache {
                 return Ok(Found::Stays("locked"));
             }
             Ok(match open {
-                Some(_) => Found::Unused(found, since(now, used)),
+                Some(_) => Found::Unused(found, since(self.now, used)),
                 None => Found::Landed(found),
             })
         }
@@ -2012,6 +2052,34 @@ mod cargo_cache {
             }
             gone.iter()
                 .fold(0u64, |sum, (_, size)| sum.saturating_add(*size))
+        }
+
+        /// Clears a checkout whose output goes, an open one if it was unused
+        /// for `idle`, or says why it stays. The bytes that went, if any did,
+        /// or how long an open one was unused if that is less.
+        fn take(
+            &self,
+            row: &Worktree,
+            idle: Duration,
+            automatic: bool,
+            dry: bool,
+        ) -> Result<Option<u64>, Duration> {
+            let (found, unused) = match self.judge(row) {
+                Err(e) => {
+                    eprintln!("Cargo cache GC: {}: {e}", row.path.display());
+                    return Ok(None);
+                }
+                Ok(Found::Stays(why)) => {
+                    if !automatic {
+                        println!("keep {}: {why}", row.path.display());
+                    }
+                    return Ok(None);
+                }
+                Ok(Found::Landed(found)) => (found, None),
+                Ok(Found::Unused(_, unused)) if unused < idle => return Err(unused),
+                Ok(Found::Unused(found, unused)) => (found, Some(unused)),
+            };
+            Ok(Some(self.free(row, &found, unused, dry)))
         }
     }
 
@@ -2129,6 +2197,22 @@ mod cargo_cache {
         let mut file = if automatic { Some(mark(&stamp)?) } else { None };
         check_proc_visibility(proc)?;
         whole_history(&repo, &common)?;
+        // An automatic pass sees too few checkouts to tell which was unused
+        // for the longest.
+        let lacks = match automatic {
+            true => 0,
+            false => (rules.lacking)(&common).unwrap_or_else(|e| {
+                eprintln!("Cargo cache GC: {e}");
+                0
+            }),
+        };
+        if lacks > 0 {
+            eprintln!(
+                "Cargo cache GC: the disk lacks {} MiB of {} GiB free",
+                lacks >> 20,
+                ROOM >> 30
+            );
+        }
         let pass = Pass {
             admission,
             repo: &repo,
@@ -2136,7 +2220,13 @@ mod cargo_cache {
             proc,
             main,
             upstream: Upstream::default(),
-            rules,
+            now: rules.now,
+            landed: rules.landed,
+            open: if lacks > 0 {
+                rules.short
+            } else {
+                rules.unlanded
+            },
         };
         let mut last = Vec::new();
         if let Some(file) = &mut file {
@@ -2150,27 +2240,35 @@ mod cargo_cache {
         let (before, rest) = rows.split_at_checked(next).unwrap_or((&rows, &[]));
         let (mut bytes, mut trees) = (0u64, 0u64);
         let mut stopped = None;
+        let mut waiting = Vec::new();
         for row in rest.iter().chain(before) {
             if !more() {
                 break;
             }
             stopped = Some(row);
-            let (found, unused) = match pass.judge(row) {
-                Err(e) => {
-                    eprintln!("Cargo cache GC: {}: {e}", row.path.display());
-                    continue;
+            match pass.take(row, rules.unlanded, automatic, dry) {
+                Ok(None) => (),
+                Ok(Some(size)) => {
+                    trees = trees.saturating_add(1);
+                    bytes = bytes.saturating_add(size);
                 }
-                Ok(Found::Stays(why)) => {
-                    if !automatic {
-                        println!("keep {}: {why}", row.path.display());
-                    }
-                    continue;
-                }
-                Ok(Found::Landed(found)) => (found, None),
-                Ok(Found::Unused(found, idle)) => (found, Some(idle)),
-            };
-            trees = trees.saturating_add(1);
-            bytes = bytes.saturating_add(pass.free(row, &found, unused, dry));
+                Err(unused) => allocation::push_in(&pass.admission, &mut waiting, (unused, row))
+                    .map_err(io::Error::other)?,
+            }
+        }
+        waiting.sort_unstable_by_key(|(unused, _)| std::cmp::Reverse(*unused));
+        for (unused, row) in waiting {
+            // Judged anew, as one may have been taken up meanwhile.
+            if bytes >= lacks {
+                println!(
+                    "keep {}: unused for {} day(s), and there is room",
+                    row.path.display(),
+                    unused.as_secs() / (24 * 3600)
+                );
+            } else if let Ok(Some(size)) = pass.take(row, rules.short, automatic, dry) {
+                trees = trees.saturating_add(1);
+                bytes = bytes.saturating_add(size);
+            }
         }
         if let (Some(file), Some(row)) = (&mut file, stopped) {
             file.set_len(0)?;
@@ -2962,22 +3060,69 @@ mod cargo_cache {
             fs::remove_file(runs.join("1.run")).unwrap();
 
             // Someone runs a program from there now and then.
+            run_in(&tree, 24 * 28);
+            stays("a program that ran");
+            run_in(&tree, 0);
+            // This pass itself reads the tag.
+            read_in(&tree.join("target/CACHEDIR.TAG"), 24 * 28);
+            pass_after(&repo, &proc, 24 * 30);
+            assert!(!has_output(&tree));
+        }
+
+        fn read_in(file: &Path, hours: u64) {
+            let times = fs::FileTimes::new().set_accessed(after(hours).now);
+            fs::File::open(file).unwrap().set_times(times).unwrap();
+        }
+
+        /// Makes the last run of a program in the checkout one in `hours`.
+        fn run_in(tree: &Path, hours: u64) {
             use std::os::unix::fs::PermissionsExt;
             let program = tree.join("target/release/tool");
             fs::write(&program, "").unwrap();
             fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
-            let read = |path: &Path, hours: u64| {
-                let at = after(hours).now;
-                let times = fs::FileTimes::new().set_accessed(at);
-                fs::File::open(path).unwrap().set_times(times).unwrap();
+            read_in(&program, hours);
+        }
+
+        #[test]
+        fn without_room_the_longest_unused_go_until_there_is_some() {
+            let (_root, repo, proc) = clone();
+            // Unused for 40, 50 and 45 hours, and for 20.
+            let trees = [("a", 20), ("b", 10), ("c", 15), ("d", 40)].map(|(name, hours)| {
+                let tree = open_checkout(&repo, name);
+                run_in(&tree, hours);
+                tree
+            });
+            let run = |lacking, automatic, dry| {
+                let rules = Rules {
+                    lacking,
+                    ..after(60)
+                };
+                sweep_landed(&repo, &proc, rules, automatic, dry, || true).unwrap();
+                trees.each_ref().map(|tree| has_output(tree))
             };
-            read(&program, 24 * 28);
-            stays("a program that ran");
-            read(&program, 0);
-            // This pass itself reads the tag.
-            read(&tree.join("target/CACHEDIR.TAG"), 24 * 28);
-            pass_after(&repo, &proc, 24 * 30);
-            assert!(!has_output(&tree));
+            let all = [true; 4];
+            assert_eq!(run(|_| Ok(0), false, false), all, "room");
+            let unknown = |_: &Path| Err(io::Error::other("no disk"));
+            assert_eq!(run(unknown, false, false), all, "who knows");
+            assert_eq!(run(|_| Ok(1), true, false), all, "a push");
+            assert_eq!(run(|_| Ok(1), false, true), all, "dry");
+            assert_eq!(run(|_| Ok(1), false, false), [true, false, true, true]);
+            // One of these has far more than 8 KiB, and both have not 1 MiB.
+            assert_eq!(run(|_| Ok(8192), false, false), [true, false, false, true]);
+            assert_eq!(
+                run(|_| Ok(u64::MAX), false, false),
+                [false, false, false, true]
+            );
+        }
+
+        #[test]
+        fn the_room_is_that_of_the_disk() {
+            let root = TempDir::new("td-room").unwrap();
+            let there = free(&root).unwrap();
+            assert!(there > 0);
+            assert!(lacking(&root).unwrap() <= ROOM);
+            assert!(free(&root.join("gone")).is_err());
+            assert!(lacking(&root.join("gone")).is_err());
         }
 
         #[test]

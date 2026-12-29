@@ -1,4 +1,4 @@
-//! Build folders of landed branches in the clones of the account that runs
+//! Build output that nobody uses in the clones of the account that runs
 //! the worker (DESIGN.md, "Room on the disk"). td-builder's own cleanup says
 //! what may go; this says where and when it runs.
 use super::*;
@@ -133,7 +133,7 @@ impl Sweeper {
             if !std::mem::replace(&mut last.noted, true) {
                 let _ = writeln!(
                     io::stderr().lock(),
-                    "td-forge: build folders of landed branches stay until a check has built a td-builder of main here"
+                    "td-forge: build output of idle worktrees stays until a check has built a td-builder of main here"
                 );
             }
             return true;
@@ -143,7 +143,7 @@ impl Sweeper {
         if let Err(e) = &good {
             let _ = writeln!(
                 io::stderr().lock(),
-                "td-forge: cannot clear build folders of landed branches: {e}"
+                "td-forge: cannot clear build output of idle worktrees: {e}"
             );
         }
         self.keep(largest);
@@ -191,7 +191,7 @@ fn pass(
                 if !over() {
                     let _ = writeln!(
                         io::stderr().lock(),
-                        "td-forge: cannot clear build folders of landed branches in {clone:?}: {e}"
+                        "td-forge: cannot clear build output of idle worktrees in {clone:?}: {e}"
                     );
                 }
             }

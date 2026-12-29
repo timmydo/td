@@ -1325,7 +1325,8 @@ runs `td-builder worktree-gc --landed-caches` there. That removes what a next
 build makes again by itself, never code or a branch
 ([BUILD-CACHE.md](../BUILD-CACHE.md#build-output-of-idle-worktrees)): an hour
 after the last use if a worktree's work landed, and otherwise after three days
-in which nobody used it.
+in which nobody used it. While the disk has less than 40 GiB free, the longest
+unused go first, after one day.
 A landing counts once the clone has fetched it. The worker must run as the
 account that owns the clones. Its log names what was removed. The devboxes page
 and `ssh td-forge machines` then name the branches whose build output takes

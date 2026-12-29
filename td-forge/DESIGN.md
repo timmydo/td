@@ -2355,13 +2355,13 @@ path on each line. In each the worker runs `td-builder worktree-gc
 --landed-caches`, whose rules alone say what goes (`../BUILD-CACHE.md`, "Build
 output of idle worktrees"): what a build makes again by itself, an hour after
 the last use of a worktree whose work landed and three days after that of any
-other, never code or a branch. Its log names the folders that went, with their
-branch and size. The td-builder is the one
-of the profile, or the last that the worker built from main
-([the check tool](#the-check-tool)); until it has built one, only its log says
-that nothing was cleared. Without the file nothing runs. It is no part of the
-profile, so a worker from before it goes on unchanged, and it is read at each
-pass, so a change needs no restart.
+other, or one day while the disk has less than 40 GiB free, never code or a
+branch. Its log names the folders that went, with their branch and size. The
+td-builder is the one of the profile, or the last that the worker built from
+main ([the check tool](#the-check-tool)); until it has built one, only its log
+says that nothing was cleared. Without the file nothing runs. It is no part of
+the profile, so a worker from before it goes on unchanged, and it is read at
+each pass, so a change needs no restart.
 
 A pass runs when the worker starts and once an hour, beside the slots: no
 check waits for it. A slot without room runs one before it removes the above, as
