@@ -4530,7 +4530,8 @@ query acme_profile(profile text(64)) for acme, owner {
 -- `revision` it read (no `slot`), which must still be the row's
 -- (stale), so the state td-mta read is the state it claims. Neither
 -- (sixteen slots taken, the profile new) inserts nothing and the claim
--- finds no row, Conflict, as PostgreSQL's. Both is Integrity. Returns
+-- finds no row, Conflict, as PostgreSQL's. Both is Integrity, and so is
+-- a slot from the acme login: only the owner makes a profile. Returns
 -- the new revision only: a 32,768-byte state would pass a command's
 -- 16 KiB result. A state past the inline limit is held in td-db's
 -- overflow pages (td-db DESIGN.md 8).
@@ -4539,6 +4540,7 @@ command acme_claim(profile text(64), settings bytes(32), owner bytes(16),
         for acme, owner {
     require one store_identity
         where singleton = true and ($slot is null or $revision is null)
+            and ($slot is null or caller() = 'owner')
         else integrity;
     require none acme_profiles using acme_profiles_profile_key
         where profile = $profile

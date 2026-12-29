@@ -304,9 +304,11 @@ fn claim_port(
             ((0..16).find(|x| !taken.contains(x)), None)
         }
     };
+    // The owner makes a profile, by accepting the terms.
+    let role = if slot.is_some() { OWNER } else { ACME };
     match m.txn(
         e,
-        ACME,
+        role,
         &[claim_call(
             profile, settings, owner, initial, slot, revision,
         )],
@@ -393,19 +395,23 @@ fn acme_claims_are_postgres_s() {
         step(m, e, &mut rows, now, "beta", SETTINGS, B_OWNER, Some(3));
         // A profile read as new but created since, its slot (3) still
         // free: the profile guard alone refuses.
-        refusals(
-            m,
-            e,
-            db,
-            ACME,
-            &[],
-            &[("d7_acme", vec![])],
-            vec![(
-                "a new profile created since",
-                vec![claim_call("beta", SETTINGS, B_OWNER, b"s", Some(3), None)],
-                refused(m, 0, "stale"),
-            )],
-        );
+        // The free slot and an absent profile are not enough for the acme
+        // login, which makes none.
+        for (role, profile, code) in [(OWNER, "beta", "stale"), (ACME, "omega", "integrity")] {
+            refusals(
+                m,
+                e,
+                db,
+                role,
+                &[],
+                &[("d7_acme", vec![])],
+                vec![(
+                    "a new profile",
+                    vec![claim_call(profile, SETTINGS, B_OWNER, b"s", Some(3), None)],
+                    refused(m, 0, code),
+                )],
+            );
+        }
         // Another owner while the lease lives, and other settings.
         step(m, e, &mut rows, now, "alpha", SETTINGS, B_OWNER, None);
         step(m, e, &mut rows, now, "alpha", OTHER_SETTINGS, A_OWNER, None);
@@ -468,11 +474,6 @@ fn acme_claims_are_postgres_s() {
                 refused(m, 0, "integrity"),
             ),
             (
-                "a new profile's slot taken since",
-                vec![claim_call("omega", SETTINGS, B_OWNER, b"s", Some(0), None)],
-                End::Refused(0, st),
-            ),
-            (
                 "an absent profile read as new, created since",
                 vec![claim_call("beta", SETTINGS, B_OWNER, b"s", None, None)],
                 End::Refused(0, st),
@@ -484,6 +485,12 @@ fn acme_claims_are_postgres_s() {
             ),
         ];
         refusals(m, e, db, ACME, &[], &dumps, cases);
+        let taken = (
+            "a new profile's slot taken since",
+            vec![claim_call("omega", SETTINGS, B_OWNER, b"s", Some(0), None)],
+            End::Refused(0, st),
+        );
+        refusals(m, e, db, OWNER, &[], &dumps, vec![taken]);
         // The revision as read claims.
         assert_eq!(
             ok(m.txn(
