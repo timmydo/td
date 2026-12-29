@@ -361,7 +361,10 @@ fn git_command(dir: &Path, db: &Path) -> Command {
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("TD_FORGE_TEST", SERVER)
         .env("TD_FORGE_RUN", db)
+        // Git repacks in the background after a fetch, under a test that reads.
         .args([
+            "-c",
+            "maintenance.auto=false",
             "-c",
             "user.name=Tester",
             "-c",
