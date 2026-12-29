@@ -15,9 +15,11 @@ use crate::runtime::Runtime;
 use crate::scene::Fraction;
 use crate::screenshot::ScreenshotAction;
 use crate::sys;
+#[cfg(test)]
 use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{Read, Write};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
@@ -1687,10 +1689,20 @@ fn lid_admitted(attention_enabled: bool, connected: Option<&crate::authority::An
 /// switches `read_lid` reads, which only `lid` admits: an unadmitted lid
 /// switch is not opened at all. Either way no lid switch reaches an
 /// ordinary reader, which would take it for a keyboard or pointer.
-fn admit_lids(paths: Vec<PathBuf>, sysfs: &Path, lid: bool) -> (Vec<PathBuf>, Vec<PathBuf>) {
-    let (lids, ordinary): (Vec<PathBuf>, Vec<PathBuf>) =
-        paths.into_iter().partition(|path| lid_switch(sysfs, path));
-    (ordinary, if lid { lids } else { Vec::new() })
+fn admit_lids(
+    paths: &mut Vec<PathBuf>,
+    sysfs: &Path,
+    lid: bool,
+    admitted: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    let admission = crate::allocation::Alloc::UNLIMITED;
+    for path in paths.extract_if(.., |path| lid_switch(sysfs, path)) {
+        if lid {
+            crate::allocation::push_in(&admission, admitted, path)
+                .map_err(|_| input_storage_failure())?;
+        }
+    }
+    Ok(())
 }
 
 /// Whether a node shares its USB device with a FIDO interface: a security
@@ -4102,9 +4114,9 @@ pub(crate) const INPUT_REMOVED_MARKER: &str = "TD-INPUT-REMOVED";
 #[derive(Default)]
 struct Roster {
     entries: Vec<RosterEntry>,
-    retired: BTreeSet<u64>,
+    retired: Vec<u64>,
     /// Unadmitted lid switches' inodes, never opened again while present.
-    lids: BTreeSet<u64>,
+    lids: Vec<u64>,
     next_device: usize,
 }
 
@@ -4129,6 +4141,12 @@ impl Roster {
         let device = self.next_device;
         let next = device.checked_add(1).ok_or("input device ids exhausted")?;
         let admission = crate::allocation::Alloc::UNLIMITED;
+        crate::allocation::reserve_vec(
+            &admission,
+            &mut self.retired,
+            self.entries.len().saturating_add(1),
+        )
+        .map_err(|_| input_storage_failure())?;
         crate::allocation::push_in(
             &admission,
             &mut self.entries,
@@ -4157,11 +4175,10 @@ impl Roster {
             .entries
             .iter()
             .position(|entry| entry.device == device)?;
-        let entry = self.entries.remove(at);
         if !lost {
-            self.retired.insert(entry.inode);
+            remember(&mut self.retired, self.entries.get(at)?.inode).ok()?;
         }
-        Some(entry)
+        Some(self.entries.remove(at))
     }
 }
 
@@ -4446,12 +4463,88 @@ fn open_node(path: &Path) -> std::io::Result<(File, u64)> {
     Ok((file, inode))
 }
 
-/// `/dev/input`'s `eventN` entries: name, path and listed inode.
-type Listing = Vec<(std::ffi::OsString, PathBuf, u64)>;
+/// Scratch is retained across polls. Only event nodes are kept.
+#[derive(Default)]
+struct Scan {
+    nodes: Vec<(std::ffi::OsString, u64)>,
+    present: Vec<u64>,
+    path: Vec<u8>,
+}
+
+enum ScanError {
+    Read(std::io::Error),
+    Short,
+}
+
+impl From<std::io::Error> for ScanError {
+    fn from(error: std::io::Error) -> Self {
+        if error.kind() == std::io::ErrorKind::OutOfMemory {
+            Self::Short
+        } else {
+            Self::Read(error)
+        }
+    }
+}
+
+impl From<crate::allocation::Error> for ScanError {
+    fn from(_: crate::allocation::Error) -> Self {
+        Self::Short
+    }
+}
+
+// Device names come from read_dir, so no absolute or multi-component name.
+fn node_path<'a>(
+    admission: &crate::allocation::Alloc,
+    parent: &Path,
+    name: &std::ffi::OsStr,
+    bytes: &'a mut Vec<u8>,
+) -> Result<&'a Path, crate::allocation::Error> {
+    bytes.clear();
+    crate::allocation::extend_from_slice_in(admission, bytes, parent.as_os_str().as_bytes())?;
+    if !bytes.is_empty() && bytes.last() != Some(&b'/') {
+        crate::allocation::push_in(admission, bytes, b'/')?;
+    }
+    crate::allocation::extend_from_slice_in(admission, bytes, name.as_bytes())?;
+    Ok(Path::new(std::ffi::OsStr::from_bytes(bytes)))
+}
+
+// One slot reserved per possible outcome before a poll or reader begins.
+fn remember(inodes: &mut Vec<u64>, inode: u64) -> Result<(), String> {
+    if let Err(at) = inodes.binary_search(&inode) {
+        let admission = crate::allocation::Alloc::new(0);
+        crate::allocation::push_in(&admission, inodes, inode)
+            .map_err(|_| input_storage_failure())?;
+        if let Some(tail) = inodes.get_mut(at..) {
+            tail.rotate_right(1);
+        }
+    }
+    Ok(())
+}
+
+impl Scan {
+    fn prepare(
+        &self,
+        admission: &crate::allocation::Alloc,
+        candidates: &mut Vec<Candidate>,
+        roster: &mut Roster,
+    ) -> Result<(), crate::allocation::Error> {
+        let count = self.nodes.len();
+        // Readers can end at any time. Even if every reader fails and
+        // every candidate retires in this poll, end() needs no growth.
+        crate::allocation::reserve_vec(
+            admission,
+            &mut roster.retired,
+            roster.entries.len().saturating_add(count),
+        )?;
+        crate::allocation::reserve_vec(admission, &mut roster.lids, count)?;
+        crate::allocation::reserve_vec(admission, candidates, count)
+    }
+}
 
 /// A node the poll has seen and not admitted: when, and what it has said.
 #[derive(Clone, Copy)]
 struct Candidate {
+    inode: u64,
     first_seen: Instant,
     refused_said: bool,
     transient_said: bool,
@@ -4479,7 +4572,9 @@ struct Hotplug {
     attention_enabled: bool,
     lid: bool,
     storage: crate::allocation::Alloc,
-    candidates: std::collections::BTreeMap<u64, Candidate>,
+    scan_storage: crate::allocation::Alloc,
+    candidates: Vec<Candidate>,
+    scan: Scan,
     /// The directory read's last failure or overflow was said.
     directory_said: bool,
 }
@@ -4496,7 +4591,9 @@ impl Hotplug {
             attention_enabled,
             lid,
             storage: crate::allocation::Alloc::UNLIMITED,
-            candidates: std::collections::BTreeMap::new(),
+            scan_storage: crate::allocation::Alloc::UNLIMITED,
+            candidates: Vec::new(),
+            scan: Scan::default(),
             directory_said: false,
         }
     }
@@ -4549,22 +4646,46 @@ impl Hotplug {
 
     /// The `eventN` entries of `/dev/input` with their listed inodes, at
     /// most `INPUT_DIRECTORY_ENTRIES` read, and whether there were more.
-    fn listing(&self) -> Result<(Listing, bool), String> {
+    fn listing(&self, scan: &mut Scan) -> Result<bool, ScanError> {
         use std::os::unix::fs::DirEntryExt;
-        let entries = fs::read_dir(&self.input_dir)
-            .map_err(|e| format!("read {}: {e}", self.input_dir.display()))?;
-        let mut listing = Vec::new();
+        scan.nodes.clear();
+        scan.present.clear();
+        let entries = fs::read_dir(&self.input_dir)?;
+        let mut overflow = false;
         for (index, entry) in entries.enumerate() {
             if index >= INPUT_DIRECTORY_ENTRIES {
-                return Ok((listing, true));
+                overflow = true;
+                break;
             }
-            let entry = entry.map_err(|e| format!("read input entry: {e}"))?;
+            let entry = entry?;
             let name = entry.file_name();
             if name.to_str().is_some_and(event_name) {
-                listing.push((name, entry.path(), entry.ino()));
+                crate::allocation::push_in(&self.scan_storage, &mut scan.present, entry.ino())?;
+                crate::allocation::push_in(
+                    &self.scan_storage,
+                    &mut scan.nodes,
+                    (name, entry.ino()),
+                )?;
             }
         }
-        Ok((listing, false))
+        scan.present.sort_unstable();
+        let longest = scan
+            .nodes
+            .iter()
+            .map(|(name, _)| name.len())
+            .max()
+            .unwrap_or(0);
+        scan.path.clear();
+        crate::allocation::reserve_vec(
+            &self.scan_storage,
+            &mut scan.path,
+            self.input_dir
+                .as_os_str()
+                .len()
+                .saturating_add(1)
+                .saturating_add(longest),
+        )?;
+        Ok(overflow)
     }
 
     /// One poll: admits what it can, in read order, and never sleeps on a
@@ -4576,45 +4697,97 @@ impl Hotplug {
         bindings: &Mutex<KeyBindings>,
         io: &mut HotplugIo<'_>,
     ) -> Result<(), String> {
-        let listing = match self.listing() {
-            Ok((listing, overflow)) => {
-                self.say_directory(overflow.then(|| {
-                    format!(
-                        "{} has more than {INPUT_DIRECTORY_ENTRIES} entries; reading the first",
-                        self.input_dir.display()
-                    )
-                }));
-                listing
+        let mut scan = std::mem::take(&mut self.scan);
+        let result = self.scan_once(&mut scan, now, roster, bindings, io);
+        scan.nodes.clear();
+        self.scan = scan;
+        result
+    }
+
+    fn scan_short(&mut self) {
+        if !self.directory_said {
+            let _ = std::io::stderr()
+                .lock()
+                .write_all(b"td-compositor: no memory for input scan, retrying\n");
+            self.directory_said = true;
+        }
+    }
+
+    fn scan_once(
+        &mut self,
+        scan: &mut Scan,
+        now: Instant,
+        roster: &Mutex<Roster>,
+        bindings: &Mutex<KeyBindings>,
+        io: &mut HotplugIo<'_>,
+    ) -> Result<(), String> {
+        let overflow = match self.listing(scan) {
+            Ok(overflow) => overflow,
+            Err(ScanError::Read(error)) => {
+                self.say_directory(Some(format!("read {}: {error}", self.input_dir.display())));
+                return Ok(());
             }
-            Err(error) => {
-                self.say_directory(Some(error));
+            Err(ScanError::Short) => {
+                self.scan_short();
                 return Ok(());
             }
         };
-        let present: BTreeSet<u64> = listing.iter().map(|(_, _, inode)| *inode).collect();
-        self.candidates.retain(|inode, _| present.contains(inode));
-        let (candidates, mut live) = {
+        let mut live = {
             let mut roster = lock(roster, "input roster")?;
-            roster.retired.retain(|inode| present.contains(inode));
-            roster.lids.retain(|inode| present.contains(inode));
-            let candidates: Vec<_> = listing
-                .into_iter()
-                .filter(|(name, _, inode)| {
-                    !roster.entries.iter().any(|entry| entry.name == *name)
-                        && !roster.retired.contains(inode)
-                        && !roster.lids.contains(inode)
-                })
-                .collect();
-            (candidates, roster.entries.len())
-        };
-        for (name, path, listed) in candidates {
-            let state = *self.candidates.entry(listed).or_insert(Candidate {
-                first_seen: now,
-                refused_said: false,
-                transient_said: false,
-                incomplete_said: false,
-                bound_said: false,
+            if scan
+                .prepare(&self.scan_storage, &mut self.candidates, &mut roster)
+                .is_err()
+            {
+                drop(roster);
+                self.scan_short();
+                return Ok(());
+            }
+            let present = |inode: &u64| scan.present.binary_search(inode).is_ok();
+            self.candidates
+                .retain(|candidate| present(&candidate.inode));
+            roster.retired.retain(present);
+            roster.lids.retain(present);
+            scan.nodes.retain(|(name, inode)| {
+                !roster.entries.iter().any(|entry| entry.name == *name)
+                    && roster.retired.binary_search(inode).is_err()
+                    && roster.lids.binary_search(inode).is_err()
             });
+            roster.entries.len()
+        };
+        self.say_directory(overflow.then(|| {
+            format!(
+                "{} has more than {INPUT_DIRECTORY_ENTRIES} entries; reading the first",
+                self.input_dir.display()
+            )
+        }));
+        for (name, listed) in scan.nodes.drain(..) {
+            let path = node_path(&self.scan_storage, &self.input_dir, &name, &mut scan.path)
+                .map_err(|_| input_storage_failure())?;
+            let at = match self.candidate(listed) {
+                Ok(at) => at,
+                Err(at) => {
+                    crate::allocation::push_in(
+                        &self.scan_storage,
+                        &mut self.candidates,
+                        Candidate {
+                            inode: listed,
+                            first_seen: now,
+                            refused_said: false,
+                            transient_said: false,
+                            incomplete_said: false,
+                            bound_said: false,
+                        },
+                    )
+                    .map_err(|_| input_storage_failure())?;
+                    if let Some(tail) = self.candidates.get_mut(at..) {
+                        tail.rotate_right(1);
+                    }
+                    at
+                }
+            };
+            let Some(&state) = self.candidates.get(at) else {
+                continue;
+            };
             let patient = now.saturating_duration_since(state.first_seen) < HOTPLUG_PATIENCE;
             if live >= MAX_READERS {
                 if !state.bound_said {
@@ -4626,13 +4799,13 @@ impl Hotplug {
                 }
                 continue;
             }
-            match self.admit(&name, &path, listed, state, patient, roster, bindings, io)? {
+            match self.admit(name, path, listed, state, patient, roster, bindings, io)? {
                 Outcome::Yes => {
-                    self.candidates.remove(&listed);
+                    self.candidates.remove(at);
                     live = live.saturating_add(1);
                 }
                 Outcome::Drop => {
-                    self.candidates.remove(&listed);
+                    self.candidates.remove(at);
                 }
                 Outcome::Wait => {}
             }
@@ -4640,8 +4813,17 @@ impl Hotplug {
         Ok(())
     }
 
+    fn candidate(&self, inode: u64) -> Result<usize, usize> {
+        self.candidates
+            .binary_search_by_key(&inode, |candidate| candidate.inode)
+    }
+
     fn mark(&mut self, listed: u64, change: impl FnOnce(&mut Candidate)) {
-        if let Some(state) = self.candidates.get_mut(&listed) {
+        if let Some(state) = self
+            .candidate(listed)
+            .ok()
+            .and_then(|at| self.candidates.get_mut(at))
+        {
             change(state);
         }
     }
@@ -4650,7 +4832,7 @@ impl Hotplug {
     #[allow(clippy::too_many_arguments)]
     fn admit(
         &mut self,
-        name: &std::ffi::OsStr,
+        name: std::ffi::OsString,
         path: &Path,
         listed: u64,
         state: Candidate,
@@ -4664,7 +4846,7 @@ impl Hotplug {
         // reused name can only make a later node read as a lid and wait for
         // its own recreation, since its inode is not the one remembered.
         if !self.lid && lid_switch(&self.sysfs, path) {
-            lock(roster, "input roster")?.lids.insert(listed);
+            remember(&mut lock(roster, "input roster")?.lids, listed)?;
             return Ok(Outcome::Drop);
         }
         // 1. The cutoff generation before the open, then the open.
@@ -4692,10 +4874,16 @@ impl Hotplug {
             // Descriptors or memory short for now: not the node's fault.
             Err(error) if matches!(error.raw_os_error(), Some(EMFILE | ENFILE | ENOMEM)) => {
                 if !state.transient_said {
-                    say_line(&format!(
-                        "td-compositor: input {} not opened yet: {error}",
-                        path.display()
-                    ));
+                    if error.raw_os_error() == Some(ENOMEM) {
+                        let _ = std::io::stderr()
+                            .lock()
+                            .write_all(b"td-compositor: no memory to open input, retrying\n");
+                    } else {
+                        say_line(&format!(
+                            "td-compositor: input {} not opened yet: {error}",
+                            path.display()
+                        ));
+                    }
                     self.mark(listed, |state| state.transient_said = true);
                 }
                 return Ok(Outcome::Wait);
@@ -4706,7 +4894,7 @@ impl Hotplug {
                      not retried until it is recreated",
                     path.display()
                 ));
-                lock(roster, "input roster")?.retired.insert(listed);
+                remember(&mut lock(roster, "input roster")?.retired, listed)?;
                 return Ok(Outcome::Drop);
             }
         };
@@ -4714,7 +4902,7 @@ impl Hotplug {
         // only now is remembered by the descriptor's inode.
         let lid = lid_switch(&self.sysfs, path);
         if lid && !self.lid {
-            lock(roster, "input roster")?.lids.insert(inode);
+            remember(&mut lock(roster, "input roster")?.lids, inode)?;
             return Ok(Outcome::Drop);
         }
         let paired = self.attention_enabled && !lid;
@@ -4758,7 +4946,7 @@ impl Hotplug {
                          not retried until it is recreated",
                         path.display()
                     ));
-                    lock(roster, "input roster")?.retired.insert(inode);
+                    remember(&mut lock(roster, "input roster")?.retired, inode)?;
                     return Ok(Outcome::Drop);
                 }
             }
@@ -4781,12 +4969,19 @@ impl Hotplug {
             }
             return Ok(Outcome::Wait);
         }
+        let Ok(bytes) =
+            crate::allocation::copy_vec(&self.scan_storage, path.as_os_str().as_bytes())
+        else {
+            if !state.transient_said {
+                let _ = std::io::stderr()
+                    .lock()
+                    .write_all(b"td-compositor: no memory for input reader path, retrying\n");
+                self.mark(listed, |state| state.transient_said = true);
+            }
+            return Ok(Outcome::Wait);
+        };
         // 4. The roster entry, then the seat's record, then the reader.
-        let device = lock(roster, "input roster")?.admit(
-            name.to_os_string(),
-            inode,
-            announcement.clone(),
-        )?;
+        let device = lock(roster, "input roster")?.admit(name, inode, announcement.clone())?;
         let (timeline, closed) = {
             let mut bindings = lock(bindings, "input bindings")?;
             let late = bindings.attention != AttentionState::Closed;
@@ -4809,7 +5004,7 @@ impl Hotplug {
             say_line(&announcement.line(INPUT_ADDED_MARKER, device));
         }
         let spawned = (io.spawn)(Admission {
-            path: path.to_path_buf(),
+            path: PathBuf::from(std::ffi::OsString::from_vec(bytes)),
             file,
             device,
             lid,
@@ -4884,17 +5079,24 @@ fn admit_startup<T>(
     devices: Opened<T>,
     lids: Opened<T>,
 ) -> Result<(Admitted<T>, Admitted<T>), String> {
-    let mut admit = |(path, (file, inode)): (PathBuf, (T, u64))| {
-        let name = path.file_name().unwrap_or_default().to_os_string();
-        roster.admit(name, inode, None).map(|id| (path, file, id))
-    };
-    Ok((
-        devices
-            .into_iter()
-            .map(&mut admit)
-            .collect::<Result<_, _>>()?,
-        lids.into_iter().map(&mut admit).collect::<Result<_, _>>()?,
-    ))
+    let admission = crate::allocation::Alloc::UNLIMITED;
+    let mut ordinary = crate::allocation::with_capacity_in(&admission, devices.len())
+        .map_err(|_| input_storage_failure())?;
+    let mut switches = crate::allocation::with_capacity_in(&admission, lids.len())
+        .map_err(|_| input_storage_failure())?;
+    for (nodes, readers) in [(devices, &mut ordinary), (lids, &mut switches)] {
+        for (path, (file, inode)) in nodes {
+            let bytes = crate::allocation::copy_vec(
+                &admission,
+                path.file_name().unwrap_or_default().as_bytes(),
+            )
+            .map_err(|_| input_storage_failure())?;
+            let id = roster.admit(std::ffi::OsString::from_vec(bytes), inode, None)?;
+            crate::allocation::push_in(&admission, readers, (path, file, id))
+                .map_err(|_| input_storage_failure())?;
+        }
+    }
+    Ok((ordinary, switches))
 }
 
 fn event_name(name: &str) -> bool {
@@ -4903,17 +5105,29 @@ fn event_name(name: &str) -> bool {
 }
 
 fn event_paths(input_dir: &Path) -> Result<Vec<PathBuf>, String> {
-    let entries =
-        fs::read_dir(input_dir).map_err(|e| format!("read {}: {e}", input_dir.display()))?;
+    let read_error = |error: std::io::Error| {
+        if error.kind() == std::io::ErrorKind::OutOfMemory {
+            input_storage_failure()
+        } else {
+            format!("read {}: {error}", input_dir.display())
+        }
+    };
+    let entries = fs::read_dir(input_dir).map_err(read_error)?;
     let mut paths = Vec::new();
+    let admission = crate::allocation::Alloc::UNLIMITED;
     for entry in entries {
-        let entry = entry.map_err(|e| format!("read input entry: {e}"))?;
+        let entry = entry.map_err(read_error)?;
         let name = entry.file_name();
         if name.to_str().is_some_and(event_name) {
-            paths.push(entry.path());
+            let mut bytes = Vec::new();
+            node_path(&admission, input_dir, &name, &mut bytes)
+                .map_err(|_| input_storage_failure())?;
+            let path = PathBuf::from(std::ffi::OsString::from_vec(bytes));
+            crate::allocation::push_in(&admission, &mut paths, path)
+                .map_err(|_| input_storage_failure())?;
         }
     }
-    paths.sort();
+    paths.sort_unstable();
     if paths.is_empty() {
         return Err(format!("{} has no event devices", input_dir.display()));
     }
@@ -4926,10 +5140,13 @@ fn open_event_devices<T>(
     paths: Vec<PathBuf>,
     mut open: impl FnMut(&Path) -> std::io::Result<T>,
 ) -> Result<Vec<(PathBuf, T)>, String> {
-    let mut devices = Vec::with_capacity(paths.len());
+    let admission = crate::allocation::Alloc::UNLIMITED;
+    let mut devices = crate::allocation::with_capacity_in(&admission, paths.len())
+        .map_err(|_| input_storage_failure())?;
     for path in paths {
         match open(&path) {
-            Ok(device) => devices.push((path, device)),
+            Ok(device) => crate::allocation::push_in(&admission, &mut devices, (path, device))
+                .map_err(|_| input_storage_failure())?,
             Err(error)
                 if matches!(
                     error.kind(),
@@ -4940,6 +5157,9 @@ fn open_event_devices<T>(
                     "td-compositor: skipping unavailable input {}: {error}",
                     path.display()
                 );
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::OutOfMemory => {
+                return Err(input_storage_failure())
             }
             Err(error) => return Err(format!("open input {}: {error}", path.display())),
         }
@@ -5874,8 +6094,10 @@ pub fn start(
         LaunchBackend::Direct(_) => (crate::authority::Login::default(), None),
     };
     let lid = lid_admitted(attention_enabled, connected.as_ref());
-    let (paths, lids) = admit_lids(event_paths(input_dir)?, Path::new(SYSFS_INPUT), lid);
     let sysfs = Path::new(SYSFS_INPUT);
+    let mut paths = event_paths(input_dir)?;
+    let mut lid_paths = Vec::new();
+    admit_lids(&mut paths, sysfs, lid, &mut lid_paths)?;
     let mut devices = open_event_devices(paths, open_node)?;
     // A USB device still probing is left to the poll ("Probe
     // completeness"): its FIDO interface may not have its descriptor yet.
@@ -5883,7 +6105,8 @@ pub fn start(
     if attention_enabled {
         defer_probing(sysfs, &mut devices);
     }
-    let lids = open_lids(lids);
+    let mut lids = Vec::new();
+    open_lids(lid_paths, &mut lids)?;
     let count = devices.len().saturating_add(lids.len());
     let roster = Arc::new(Mutex::new(Roster::default()));
     let (devices, lids) = admit_startup(
@@ -5992,8 +6215,10 @@ pub fn start(
 /// Opens the admitted lid switches. One that cannot be opened is reported
 /// and left out, as an unavailable input is: resume detection still sees
 /// the suspend a close would have preceded.
-fn open_lids(paths: Vec<PathBuf>) -> Vec<(PathBuf, (File, u64))> {
-    let mut lids = Vec::with_capacity(paths.len());
+fn open_lids(paths: Vec<PathBuf>, lids: &mut Opened<File>) -> Result<(), String> {
+    let admission = crate::allocation::Alloc::UNLIMITED;
+    crate::allocation::reserve_vec_exact(&admission, lids, paths.len())
+        .map_err(|_| input_storage_failure())?;
     for path in paths {
         match open_node(&path) {
             Ok(file) => {
@@ -6002,7 +6227,8 @@ fn open_lids(paths: Vec<PathBuf>) -> Vec<(PathBuf, (File, u64))> {
                     "td-compositor: {} is a lid switch; closing it locks",
                     path.display()
                 );
-                lids.push((path, file));
+                crate::allocation::push_in(&admission, lids, (path, file))
+                    .map_err(|_| input_storage_failure())?;
             }
             Err(error) => {
                 let _ = writeln!(
@@ -6013,7 +6239,7 @@ fn open_lids(paths: Vec<PathBuf>) -> Vec<(PathBuf, (File, u64))> {
             }
         }
     }
-    lids
+    Ok(())
 }
 
 #[cfg(test)]
@@ -6147,7 +6373,7 @@ mod tests {
         assert!(roster.retired.is_empty());
         // Any other end retires the inode its descriptor named.
         roster.end(2, false);
-        assert_eq!(roster.retired, BTreeSet::from([41]));
+        assert_eq!(roster.retired, [41]);
         assert_eq!(
             roster.entries,
             [RosterEntry {
@@ -6161,7 +6387,7 @@ mod tests {
         // no-op.
         assert_eq!(roster.admit("event0".into(), 40, None).unwrap(), 3);
         roster.end(0, false);
-        assert_eq!(roster.retired, BTreeSet::from([41]));
+        assert_eq!(roster.retired, [41]);
         roster.next_device = usize::MAX;
         assert!(roster.admit("event3".into(), 43, None).is_err());
         assert_eq!(roster.entries.len(), 2);
@@ -6215,7 +6441,7 @@ mod tests {
         drop(held);
         {
             let roster = roster.lock().unwrap();
-            assert_eq!(roster.retired, BTreeSet::from([10]));
+            assert_eq!(roster.retired, [10]);
             assert_eq!(roster.entries.len(), 5);
             assert!(roster.entries.iter().all(|entry| entry.device != 4));
         }
@@ -6224,7 +6450,7 @@ mod tests {
         retire_reader(&bindings, &roster, 5, true);
         assert!(bindings.lock().unwrap().devices.is_empty());
         let roster = roster.lock().unwrap();
-        assert_eq!(roster.retired, BTreeSet::from([10]));
+        assert_eq!(roster.retired, [10]);
         assert_eq!(roster.entries.len(), 4);
     }
 
@@ -8428,6 +8654,65 @@ mod tests {
     }
 
     #[test]
+    fn cold_poll_refusals_precede_publication_and_reuse_the_scan() {
+        // Two listing buffers, path scratch, retired, lids, candidates,
+        // then the owned path passed to the new reader.
+        for attempts in 0..=7 {
+            let mut poll = Poll::new(false, false);
+            poll.node("event1");
+            poll.hotplug.scan_storage = crate::allocation::Alloc::new(attempts);
+            poll.tick_at(0);
+            if attempts < 7 {
+                assert!(poll.ids().is_empty());
+                assert_eq!(poll.opens, usize::from(attempts == 6));
+                assert!(poll.roster.lock().unwrap().entries.is_empty());
+                assert!(poll.bindings.lock().unwrap().devices.is_empty());
+                poll.hotplug.scan_storage = crate::allocation::Alloc::UNLIMITED;
+                poll.tick_at(1);
+            }
+            assert_eq!(poll.ids(), [0]);
+            poll.hotplug.scan_storage = crate::allocation::Alloc::new(0);
+            retire_reader(&poll.bindings, &poll.roster, 0, false);
+            let opens = poll.opens;
+            poll.tick_at(2);
+            assert_eq!(poll.opens, opens);
+            assert!(!poll.hotplug.directory_said);
+            assert_eq!(poll.roster.lock().unwrap().retired, [poll.inode("event1")]);
+        }
+    }
+
+    #[test]
+    fn a_short_scan_preserves_the_roster_and_retries_the_directory() {
+        let mut poll = Poll::new(false, false);
+        poll.node("event1");
+        poll.node("event2");
+        poll.refused.insert("event2".into());
+        poll.tick_at(0);
+        assert_eq!(poll.ids(), [0]);
+        retire_reader(&poll.bindings, &poll.roster, 0, false);
+        let seen = poll.opens;
+        for i in 3..=12 {
+            poll.node(&format!("event{i}"));
+        }
+        poll.hotplug.scan_storage = crate::allocation::Alloc::new(1);
+        poll.tick_at(1);
+        assert_eq!(poll.opens, seen);
+        assert_eq!(poll.ids(), [0]);
+        assert!(poll.hotplug.candidate(poll.inode("event2")).is_ok());
+        assert!(poll
+            .roster
+            .lock()
+            .unwrap()
+            .retired
+            .contains(&poll.inode("event1")));
+        poll.hotplug.scan_storage = crate::allocation::Alloc::UNLIMITED;
+        poll.refused.clear();
+        poll.tick_at(2);
+        assert_eq!(poll.ids().len(), 12);
+        assert!(poll.hotplug.candidates.is_empty());
+    }
+
+    #[test]
     fn input_storage_refusal_defers_only_the_new_reader() {
         for attempts in [1, 0, 2] {
             let mut poll = Poll::new(false, false);
@@ -8445,7 +8730,7 @@ mod tests {
             poll.tick_at(1);
             if attempts < 2 {
                 assert_eq!(poll.ids(), [0]);
-                assert!(poll.hotplug.candidates.contains_key(&poll.inode("event2")));
+                assert!(poll.hotplug.candidate(poll.inode("event2")).is_ok());
                 assert_eq!(poll.bindings.lock().unwrap().devices.len(), 1);
                 let roster = poll.roster.lock().unwrap();
                 assert_eq!(roster.entries.len(), 1);
@@ -8477,7 +8762,7 @@ mod tests {
         poll.tick_at(0);
         poll.tick_at(6);
         assert!(poll.spawned.is_empty());
-        assert!(poll.hotplug.candidates.contains_key(&poll.inode("event3")));
+        assert!(poll.hotplug.candidate(poll.inode("event3")).is_ok());
         poll.refused.clear();
         poll.tick_at(7);
         assert_eq!(poll.ids(), [0]);
@@ -8524,17 +8809,14 @@ mod tests {
         poll.clock = Some(libc_eintr());
         poll.tick_at(0);
         assert!(poll.spawned.is_empty());
-        assert!(poll.hotplug.candidates.contains_key(&poll.inode("event5")));
+        assert!(poll.hotplug.candidate(poll.inode("event5")).is_ok());
         poll.clock = Some(ENODEV);
         poll.tick_at(1);
         assert!(poll.spawned.is_empty());
         assert!(poll.roster.lock().unwrap().retired.is_empty());
         poll.clock = Some(25);
         poll.tick_at(2);
-        assert_eq!(
-            poll.roster.lock().unwrap().retired,
-            BTreeSet::from([poll.inode("event5")])
-        );
+        assert_eq!(poll.roster.lock().unwrap().retired, [poll.inode("event5")]);
         poll.clock = None;
         poll.tick_at(3);
         assert!(poll.spawned.is_empty());
@@ -8574,7 +8856,7 @@ mod tests {
         assert!(unadmitted.spawned.is_empty());
         assert_eq!(
             unadmitted.roster.lock().unwrap().lids,
-            BTreeSet::from([unadmitted.inode("event1")])
+            [unadmitted.inode("event1")]
         );
         unadmitted.tick_at(1);
         assert_eq!(unadmitted.opens, 0);
@@ -8589,7 +8871,7 @@ mod tests {
         poll.tick_at(0);
         assert!(poll.spawned.is_empty());
         assert!(poll.roster.lock().unwrap().retired.is_empty());
-        assert!(poll.hotplug.candidates.contains_key(&poll.inode("event6")));
+        assert!(poll.hotplug.candidate(poll.inode("event6")).is_ok());
         poll.transient = None;
         poll.refused.clear();
         poll.tick_at(1);
@@ -8609,7 +8891,7 @@ mod tests {
         {
             let roster = poll.roster.lock().unwrap();
             assert!(roster.entries.is_empty());
-            assert_eq!(roster.retired, BTreeSet::from([inode]));
+            assert_eq!(roster.retired, [inode]);
         }
         let bindings = poll.bindings.lock().unwrap();
         assert!(bindings.devices.iter().all(|state| !state.attention_late));
@@ -18417,11 +18699,13 @@ mod tests {
             .collect();
         let lids = [paths[0].clone(), paths[1].clone()];
         let ordinary: Vec<PathBuf> = paths[2..].to_vec();
-        assert_eq!(
-            admit_lids(paths.clone(), &tree.0, true),
-            (ordinary.clone(), lids.to_vec())
-        );
-        assert_eq!(admit_lids(paths, &tree.0, false), (ordinary, Vec::new()));
+        for admit in [true, false] {
+            let mut nodes = paths.clone();
+            let mut switches = Vec::new();
+            admit_lids(&mut nodes, &tree.0, admit, &mut switches).unwrap();
+            assert_eq!(nodes, ordinary);
+            assert_eq!(switches, if admit { lids.to_vec() } else { Vec::new() });
+        }
     }
 
     /// A lid switch is admitted in the paired profile alone, on root's

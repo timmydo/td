@@ -8803,6 +8803,15 @@ not the directory listing's, except a failed open's, which is the
 listing's and is pruned with it. The roster lock and the bindings lock
 are never held together.
 
+The poll reuses the directory list, sorted inodes, candidate records
+and a path buffer. Before pruning or opening anything it reserves room
+for all listed nodes to wait, become unadmitted lids or retire, and
+for every live reader to retire. Each startup reader also has retirement
+space before it starts, so a failed reader can leave the roster without
+allocating an inode record. Failed scan reservations leave the previous
+records intact and the poll retries next tick. A reader path that cannot
+be retained leaves just that candidate waiting.
+
 A name with no live entry, whose inode is neither retired nor a
 remembered unadmitted lid switch, is a candidate. Per candidate the
 thread keeps state across ticks and never sleeps on one. Where startup's
@@ -8872,7 +8881,9 @@ reported once per transition and retried. A poisoned lock ends the
 hotplug thread with a diagnostic, as it ends a reader: hotplug then
 stops for that generation, saying so, while existing readers continue.
 
-Startup keeps its order: it opens every admitted handle before any
+Startup reserves device lists as they grow. A refusal fails startup
+before any reader starts, so td-svc can retry the whole generation.
+Startup keeps its order. It opens every admitted handle before any
 reader starts and skips a refused node, which the poll now retries. One
 change: a startup node whose USB device reads incomplete is closed and
 left to the poll as a candidate, so a key plugged in just before a

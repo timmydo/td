@@ -4309,13 +4309,13 @@ pub struct MappedRegion {
         assert!(input.contains("    for (path, file, device) in lids {\n"));
         assert!(input.contains(
             "        if lid && !self.lid {\n            \
-             lock(roster, \"input roster\")?.lids.insert(inode);\n            \
+             remember(&mut lock(roster, \"input roster\")?.lids, inode)?;\n            \
              return Ok(Outcome::Drop);\n        }\n"
         ));
         assert!(input.contains(
             "    let mut hotplug = Hotplug::new(input_dir, sysfs, attention_enabled, lid);\n"
         ));
-        assert!(input.contains("    let lids = open_lids(lids);\n"));
+        assert!(input.contains("    open_lids(lid_paths, &mut lids)?;\n"));
         // Each reader, a lid's included, is retired once it returns, by its
         // device's loss only when it ended Ok.
         assert_eq!(
@@ -4327,7 +4327,8 @@ pub struct MappedRegion {
         );
         assert!(input.contains(
             "    let lid = lid_admitted(attention_enabled, connected.as_ref());\n    \
-             let (paths, lids) = admit_lids(event_paths(input_dir)?, Path::new(SYSFS_INPUT), lid);\n"
+             let sysfs = Path::new(SYSFS_INPUT);\n    let mut paths = event_paths(input_dir)?;\n    \
+             let mut lid_paths = Vec::new();\n    admit_lids(&mut paths, sysfs, lid, &mut lid_paths)?;\n"
         ));
         assert!(input.contains(
             "    attention_enabled && connected.is_some_and(crate::authority::Answer::locks)\n}"
