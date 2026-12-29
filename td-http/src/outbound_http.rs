@@ -16,8 +16,11 @@ use td_transport::{
 };
 
 const MAX_HEAD: usize = 16384;
+/// How long the other side may say nothing while it is waited for, however
+/// far off the deadline is.
+const STILL: Duration = Duration::from_secs(60);
 use crate::outgoing::{validate, Validated};
-pub use crate::outgoing::{Error, Request, MAX_BODY};
+pub use crate::outgoing::{Error, Request, MAX_AUTHORIZATION, MAX_BODY};
 pub struct Response {
     pub status: u16,
     pub nonce: Option<String>,
@@ -56,14 +59,33 @@ impl Client<'_> {
     ) -> Result<Response, Error> {
         self.exchange_inner(request, Some(200), sink)
     }
+    /// [`Client::exchange_success`] with no other end than the deadline, for
+    /// a body that takes longer than a minute on a slow line. A peer that
+    /// says nothing for a minute ends it all the same.
+    pub fn exchange_long(
+        &self,
+        request: Request<'_>,
+        sink: impl FnMut(&[u8]) -> Result<(), Error>,
+    ) -> Result<Response, Error> {
+        self.exchange_until(request, self.deadline, Some(200), sink)
+    }
     fn exchange_inner(
         &self,
         request: Request<'_>,
         expected_status: Option<u16>,
+        sink: impl FnMut(&[u8]) -> Result<(), Error>,
+    ) -> Result<Response, Error> {
+        let minute = Instant::now() + STILL;
+        self.exchange_until(request, self.deadline.min(minute), expected_status, sink)
+    }
+    fn exchange_until(
+        &self,
+        request: Request<'_>,
+        deadline: Instant,
+        expected_status: Option<u16>,
         mut sink: impl FnMut(&[u8]) -> Result<(), Error>,
     ) -> Result<Response, Error> {
         let checked = validate(self.origin, request)?;
-        let deadline = self.deadline.min(Instant::now() + Duration::from_secs(60));
         let mut transport = connect(self, checked.uri(), deadline)?;
         exchange_on(
             &mut transport,
@@ -140,12 +162,13 @@ fn connected(
         Box::new([0; TLS_WIRE_BYTES]),
     )
     .map_err(|refusal| transport_error(refusal.error()))?;
+    let first = deadline.min(Instant::now() + STILL);
     while transport.handshake().map_err(transport_error)?.is_none() {
         if !transport
-            .wait_handshake_input(deadline)
+            .wait_handshake_input(first)
             .map_err(transport_error)?
         {
-            pause(deadline)?;
+            pause(first)?;
         }
     }
     Ok(transport)
@@ -178,6 +201,7 @@ fn exchange_on(
     let reader = Wire {
         transport,
         deadline,
+        still: STILL,
     };
     receive_framed(
         reader,
@@ -197,22 +221,21 @@ fn pause_check(deadline: Instant) -> Result<(), Error> {
 struct Wire<'a> {
     transport: &'a mut Connection,
     deadline: Instant,
+    /// How long one read may wait.
+    still: Duration,
 }
 impl Read for Wire<'_> {
     fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        let end = self.deadline.min(Instant::now() + self.still);
         loop {
-            if Instant::now() >= self.deadline {
+            if Instant::now() >= end {
                 return Err(io::ErrorKind::TimedOut.into());
             }
             match self.transport.read(output).map_err(transport_io_error)? {
                 IoProgress::Bytes(n) if n > 0 && n <= output.len() => return Ok(n),
                 IoProgress::Closed => return Ok(0),
                 IoProgress::Pending => {
-                    if !self
-                        .transport
-                        .wait_input(self.deadline)
-                        .map_err(transport_io_error)?
-                    {
+                    if !self.transport.wait_input(end).map_err(transport_io_error)? {
                         std::thread::sleep(Duration::from_millis(1));
                     }
                 }

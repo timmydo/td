@@ -2,6 +2,8 @@
 use crate::endpoint::HttpsUri;
 use core::fmt::{self, Display};
 pub const MAX_BODY: usize = 64 * 1024 * 1024;
+/// The longest value that a request signs in with.
+pub const MAX_AUTHORIZATION: usize = 4096;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
     Invalid,
@@ -41,7 +43,7 @@ pub fn validate<'a>(origin: &str, request: Request<'a>) -> Result<Validated<'a>,
         || !header(request.accept, 256)
         || request
             .authorization
-            .is_some_and(|value| !header(value, 4096))
+            .is_some_and(|value| !header(value, MAX_AUTHORIZATION))
     {
         return Err(Error::Invalid);
     }

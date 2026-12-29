@@ -45,6 +45,11 @@ on HTTP/1.0. It rules out reuse for implicit or absent bodies. Streamed output r
 rejects non-200 status before invoking the sink. Connection reuse is
 explicit and sequential with a single retained connection, at most
 32 requests, four seconds idle and 60 seconds total per connection.
+Any other exchange has a connection of its own and 60 seconds, or the
+caller's deadline if that is nearer. A long exchange has the caller's
+deadline alone, for a body that a slow line takes longer for. Whatever
+the deadline, a peer that sends nothing for 60 seconds while it is waited
+for ends the exchange.
 An error discards the connection. Callers decide whether a request is
 safe to repeat.
 

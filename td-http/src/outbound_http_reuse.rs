@@ -151,6 +151,7 @@ mod tests {
                         let mut reader = BufReader::new(Wire {
                             transport: &mut tls,
                             deadline,
+                            still: STILL,
                         });
                         let mut storage = [0; MAX_HEAD];
                         assert_eq!(
@@ -308,12 +309,17 @@ mod tests {
     }
     #[test]
     fn stalled_input_returns_deadline_without_an_elapsed_time_assertion() {
-        peer(&[], |client| {
-            let mut wire = Wire {
-                transport: &mut client.retained.as_mut().unwrap().transport,
-                deadline: Instant::now() + Duration::from_millis(10),
-            };
-            assert_eq!(io_error(wire.read(&mut [0]).unwrap_err()), Error::Deadline);
-        });
+        let (short, long) = (Duration::from_millis(10), Duration::from_secs(50));
+        // The deadline ends it, or silence before that.
+        for (deadline, still) in [(short, long), (long, short)] {
+            peer(&[], |client| {
+                let mut wire = Wire {
+                    transport: &mut client.retained.as_mut().unwrap().transport,
+                    deadline: Instant::now() + deadline,
+                    still,
+                };
+                assert_eq!(io_error(wire.read(&mut [0]).unwrap_err()), Error::Deadline);
+            });
+        }
     }
 }
