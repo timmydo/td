@@ -2054,9 +2054,14 @@ pub mod tests {
         assert_eq!(sink.refusal, Some(LARGE));
         assert_eq!(sink.reply.body.capacity(), 0);
         drop(other);
-        assert_eq!(sink.body(max).unwrap().len(), max);
-        assert_eq!(budget.used(), budget.limit());
+        sink.refusal = None;
+        sink.body(3).unwrap().copy_from_slice(b"abc");
+        assert_eq!(sink.reply.body, b"abc");
+        assert_eq!(sink.refusal, None);
         drop(sink);
+        // Check admission at the limit without allocating a 64 MiB reply.
+        nav.admit(max).unwrap();
+        assert_eq!(budget.used(), budget.limit());
         drop(nav);
         assert_eq!(budget.used(), td_alloc::Budget::metadata_bytes());
     }
