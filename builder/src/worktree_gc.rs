@@ -978,6 +978,11 @@ mod cargo_cache {
     /// A disk with less free is short. A check of the forge needs 32 GiB
     /// (td-forge, `space.rs`); a quarter more, as builds go on beside it.
     const ROOM: u64 = 40 << 30;
+    /// Set by the forge's worker (`BUILD-CACHE.md`): the pushes that are
+    /// approved and reviewed and wait for their check, each a line `COMMIT
+    /// refs/heads/BRANCH`. A variable, as a td-builder from before it would
+    /// refuse a word that it does not know.
+    pub(super) const WAITING: &str = "TD_WAITING_PUSHES";
     /// Between the automatic passes over them, as a checkout can fall idle
     /// at any time but not sooner than that.
     const LANDED_INTERVAL: Duration = LANDED_IDLE;
@@ -1910,7 +1915,7 @@ mod cargo_cache {
 
     /// How long after its last use a checkout loses its build output.
     #[derive(Clone, Copy)]
-    pub(super) struct Rules {
+    pub(super) struct Rules<'a> {
         /// When the pass began, which it takes for the present throughout.
         now: SystemTime,
         landed: Duration,
@@ -1919,9 +1924,11 @@ mod cargo_cache {
         short: Duration,
         /// What the disk of a folder lacks.
         lacking: fn(&Path) -> io::Result<u64>,
+        /// The pushes that wait for their check, as `WAITING` has them.
+        pub(super) waiting: &'a str,
     }
 
-    impl Rules {
+    impl Rules<'_> {
         pub(super) fn new() -> Self {
             Self {
                 now: SystemTime::now(),
@@ -1929,6 +1936,7 @@ mod cargo_cache {
                 unlanded: UNLANDED_IDLE,
                 short: SHORT_IDLE,
                 lacking,
+                waiting: "",
             }
         }
     }
@@ -1978,6 +1986,8 @@ mod cargo_cache {
         Landed(Vec<PathBuf>),
         /// Not landed, and its last use so long ago.
         Unused(Vec<PathBuf>, Duration),
+        /// Its push only waits for its check, and it was used since.
+        Waits(Vec<PathBuf>),
     }
 
     /// One pass over the checkouts of a clone.
@@ -1990,6 +2000,7 @@ mod cargo_cache {
         upstream: Upstream,
         now: SystemTime,
         landed: Duration,
+        waiting: &'a str,
         /// The least that one whose work is not over was unused.
         open: Duration,
     }
@@ -2004,6 +2015,23 @@ mod cargo_cache {
                 return Ok(Some("uncommitted or untracked files"));
             }
             Ok(operation_in_progress(admin).then_some("Git operation in progress"))
+        }
+
+        /// Whether the checkout stands at a push that waits for its check,
+        /// and has nothing beside it.
+        fn waits(&self, root: &Path, admin: &Path) -> io::Result<bool> {
+            if self.waiting.is_empty() {
+                return Ok(false);
+            }
+            let head = text(root, &["rev-parse", "--verify", "HEAD^{commit}"])?;
+            // Empty where no branch is checked out.
+            let branch = text(root, &["branch", "--show-current"])?;
+            let listed = self.waiting.lines().any(|line| {
+                line.split_once(' ').is_some_and(|(id, name)| {
+                    id == head && name.strip_prefix("refs/heads/") == Some(&branch)
+                })
+            });
+            Ok(listed && clean(root)? && !operation_in_progress(admin))
         }
 
         /// Whether the build output of a checkout goes. What costs least is
@@ -2049,7 +2077,8 @@ mod cargo_cache {
                 return Ok(recent);
             }
             let open = self.open(row, &admin)?;
-            let idle = if open.is_some() {
+            let waits = open.is_some() && self.waits(root, &admin)?;
+            let idle = if open.is_some() && !waits {
                 self.open
             } else {
                 self.landed
@@ -2080,19 +2109,20 @@ mod cargo_cache {
                 return Ok(Found::Stays("locked"));
             }
             Ok(match open {
+                Some(_) if waits && since(self.now, used.at) < self.open => Found::Waits(found),
                 Some(_) => Found::Unused(found, since(self.now, used.at)),
                 None => Found::Landed(found),
             })
         }
 
         /// Removes `found` from a checkout and says so, each folder with its
-        /// size, and how long it was `unused` if its work is not over;
+        /// size, and why they go;
         /// `dry` only says it. The bytes that went.
         fn free(
             &self,
             row: &Worktree,
             found: &[PathBuf],
-            unused: Option<Duration>,
+            why: std::fmt::Arguments<'_>,
             dry: bool,
         ) -> u64 {
             let admission = &self.admission;
@@ -2114,51 +2144,71 @@ mod cargo_cache {
             if !gone.is_empty() {
                 let (did, name) = (if dry { "would remove" } else { "removed" }, Name(row));
                 let sizes = Sizes(&row.path, &gone);
-                match unused {
-                    Some(idle) => eprintln!(
-                        "Cargo cache GC: {did} of {name}, unused for {} day(s): {sizes}",
-                        idle.as_secs() / (24 * 3600)
-                    ),
-                    None => eprintln!("Cargo cache GC: {did} of {name}, landed: {sizes}"),
-                }
+                eprintln!("Cargo cache GC: {did} of {name}, {why}: {sizes}");
             }
             gone.iter()
                 .fold(0u64, |sum, (_, size)| sum.saturating_add(*size))
         }
 
-        /// Clears a checkout whose output goes, an open one if it was unused
-        /// for `idle`, or says why it stays. The bytes that went, if any did,
-        /// or how long an open one was unused if that is less.
+        /// Clears a checkout whose output goes, or says why it stays. One that
+        /// `most` spares may go later. The bytes that went, if any did.
         fn take(
             &self,
             row: &Worktree,
-            idle: Duration,
+            most: Most,
             automatic: bool,
             dry: bool,
-        ) -> Result<Option<u64>, Duration> {
-            let (found, unused) = match self.judge(row) {
+        ) -> Result<Option<u64>, Later> {
+            let keep = |why: std::fmt::Arguments<'_>| {
+                if !automatic {
+                    println!("keep {}: {why}", row.path.display());
+                }
+                Ok(None)
+            };
+            let free = |found: &[PathBuf], why: std::fmt::Arguments<'_>| {
+                Ok(Some(self.free(row, found, why, dry)))
+            };
+            match self.judge(row) {
                 Err(e) => {
                     eprintln!("Cargo cache GC: {}: {e}", row.path.display());
-                    return Ok(None);
+                    Ok(None)
                 }
-                Ok(Found::Stays(why)) => {
-                    if !automatic {
-                        println!("keep {}: {why}", row.path.display());
+                Ok(Found::Stays(why)) => keep(format_args!("{why}")),
+                Ok(Found::Recent(why)) => keep(format_args!("{why}")),
+                Ok(Found::Landed(found)) => free(&found, format_args!("landed")),
+                Ok(Found::Unused(found, unused)) => {
+                    if matches!(most, Most::Unused(idle) if unused < idle) {
+                        return Err(Later::Unused(unused));
                     }
-                    return Ok(None);
+                    let days = unused.as_secs() / (24 * 3600);
+                    free(&found, format_args!("unused for {days} day(s)"))
                 }
-                Ok(Found::Recent(why)) => {
-                    if !automatic {
-                        println!("keep {}: {why}", row.path.display());
+                Ok(Found::Waits(found)) => match most {
+                    Most::Unused(_) => {
+                        let sizes = found.iter().map(|path| size(path).unwrap_or(0));
+                        Err(Later::Waits(sizes.fold(0, u64::saturating_add)))
                     }
-                    return Ok(None);
-                }
-                Ok(Found::Landed(found)) => (found, None),
-                Ok(Found::Unused(_, unused)) if unused < idle => return Err(unused),
-                Ok(Found::Unused(found, unused)) => (found, Some(unused)),
-            };
-            Ok(Some(self.free(row, &found, unused, dry)))
+                    Most::Waits => free(&found, format_args!("waits for its check")),
+                },
+            }
         }
+    }
+
+    /// What a pass takes of the checkouts whose work is not over.
+    #[derive(Clone, Copy)]
+    enum Most {
+        /// Those unused for so long.
+        Unused(Duration),
+        /// And those that wait for their check.
+        Waits,
+    }
+
+    /// What it may take of them later.
+    enum Later {
+        /// One unused for so long.
+        Unused(Duration),
+        /// One that waits for its check, with output of so many bytes.
+        Waits(u64),
     }
 
     /// Writes `build-folders MIB BRANCH` for each checkout that has any, the
@@ -2246,7 +2296,7 @@ mod cargo_cache {
     pub(super) fn sweep_landed(
         repo: &Path,
         proc: &Path,
-        rules: Rules,
+        rules: Rules<'_>,
         automatic: bool,
         dry: bool,
         mut more: impl FnMut() -> bool,
@@ -2300,6 +2350,7 @@ mod cargo_cache {
             upstream: Upstream::default(),
             now: rules.now,
             landed: rules.landed,
+            waiting: if lacks > 0 { rules.waiting } else { "" },
             open: if lacks > 0 {
                 rules.short
             } else {
@@ -2318,32 +2369,40 @@ mod cargo_cache {
         let (before, rest) = rows.split_at_checked(next).unwrap_or((&rows, &[]));
         let (mut bytes, mut trees) = (0u64, 0u64);
         let mut stopped = None;
-        let mut waiting = Vec::new();
+        let (mut unused, mut waiting) = (Vec::new(), Vec::new());
         for row in rest.iter().chain(before) {
             if !more() {
                 break;
             }
             stopped = Some(row);
-            match pass.take(row, rules.unlanded, automatic, dry) {
+            match pass.take(row, Most::Unused(rules.unlanded), automatic, dry) {
                 Ok(None) => (),
                 Ok(Some(size)) => {
                     trees = trees.saturating_add(1);
                     bytes = bytes.saturating_add(size);
                 }
-                Err(unused) => allocation::push_in(&pass.admission, &mut waiting, (unused, row))
-                    .map_err(io::Error::other)?,
+                Err(Later::Unused(time)) => {
+                    allocation::push_in(&pass.admission, &mut unused, (time, row))
+                        .map_err(io::Error::other)?
+                }
+                Err(Later::Waits(size)) => {
+                    allocation::push_in(&pass.admission, &mut waiting, (size, row))
+                        .map_err(io::Error::other)?
+                }
             }
         }
-        waiting.sort_unstable_by_key(|(unused, _)| std::cmp::Reverse(*unused));
-        for (unused, row) in waiting {
+        // The longest unused first, then the largest of those that wait.
+        unused.sort_unstable_by_key(|(time, _)| std::cmp::Reverse(*time));
+        waiting.sort_unstable_by_key(|(size, _)| std::cmp::Reverse(*size));
+        let unused = unused
+            .into_iter()
+            .map(|(_, row)| (row, Most::Unused(rules.short)));
+        let waiting = waiting.into_iter().map(|(_, row)| (row, Most::Waits));
+        for (row, most) in unused.chain(waiting) {
             // Judged anew, as one may have been taken up meanwhile.
             if bytes >= lacks {
-                println!(
-                    "keep {}: unused for {} day(s), and there is room",
-                    row.path.display(),
-                    unused.as_secs() / (24 * 3600)
-                );
-            } else if let Ok(Some(size)) = pass.take(row, rules.short, automatic, dry) {
+                println!("keep {}: there is room without it", row.path.display());
+            } else if let Ok(Some(size)) = pass.take(row, most, automatic, dry) {
                 trees = trees.saturating_add(1);
                 bytes = bytes.saturating_add(size);
             }
@@ -2783,7 +2842,7 @@ mod cargo_cache {
             (root, repo, proc)
         }
 
-        fn at_once() -> Rules {
+        fn at_once() -> Rules<'static> {
             Rules {
                 landed: Duration::ZERO,
                 ..Rules::new()
@@ -3060,7 +3119,7 @@ mod cargo_cache {
         }
 
         /// The rules as they will be after `hours`.
-        fn after(hours: u64) -> Rules {
+        fn after(hours: u64) -> Rules<'static> {
             let mut rules = Rules::new();
             rules.now += Duration::from_secs(hours * 3600);
             rules
@@ -3160,12 +3219,13 @@ mod cargo_cache {
                     upstream: Upstream::default(),
                     now: after(hours).now,
                     landed: LANDED_IDLE,
+                    waiting: "",
                     open: SHORT_IDLE,
                 };
                 match pass.judge(&row(&repo)).unwrap() {
                     Found::Stays(why) => why.to_owned(),
                     Found::Recent(why) => why.to_string(),
-                    Found::Landed(_) | Found::Unused(..) => "goes".to_owned(),
+                    _ => "goes".to_owned(),
                 }
             };
             assert_eq!(why(0), "used 0 hour(s) ago by Git, kept for 1");
@@ -3271,6 +3331,68 @@ mod cargo_cache {
                 run(|_| Ok(u64::MAX), false, false),
                 [false, false, false, true]
             );
+        }
+
+        /// Ten checkouts used five hours before `after(30)`, but for the
+        /// first, which nobody used for 30, and the last, used just then.
+        fn waiting_checkouts(repo: &Path) -> ([(&'static str, PathBuf); 10], String) {
+            let names = [
+                "idle", "small", "large", "moved", "renamed", "changed", "merging", "locked",
+                "unlisted", "used",
+            ];
+            let mut list = String::new();
+            let trees = names.map(|name| {
+                let tree = open_checkout(repo, name);
+                let head = text(&tree, &["rev-parse", "HEAD"]).unwrap();
+                match name {
+                    "idle" => return (name, tree),
+                    "large" => fs::write(tree.join("target/large"), vec![1; 1 << 20]).unwrap(),
+                    "changed" => fs::write(tree.join("file"), "mine").unwrap(),
+                    "locked" => {
+                        let path = tree.to_str().unwrap();
+                        drop(git(repo, &["worktree", "lock", path]).unwrap());
+                    }
+                    "merging" => {
+                        let admin = text(&tree, &["rev-parse", "--absolute-git-dir"]).unwrap();
+                        fs::write(Path::new(&admin).join("MERGE_HEAD"), &head).unwrap();
+                    }
+                    _ => (),
+                }
+                let line = match name {
+                    "unlisted" => String::new(),
+                    "renamed" => format!("{head} refs/heads/other\n"),
+                    "moved" => format!("{} refs/heads/moved\n", "0".repeat(40)),
+                    _ => format!("{head} refs/heads/{name}\n"),
+                };
+                list += &line;
+                run_in(&tree, if name == "used" { 30 } else { 25 });
+                (name, tree)
+            });
+            (trees, list)
+        }
+
+        #[test]
+        fn without_room_the_largest_that_wait_for_their_check_go_last() {
+            let (_root, repo, proc) = clone();
+            let (trees, list) = waiting_checkouts(&repo);
+            let run = |lacking, waiting, dry| -> Vec<&str> {
+                let rules = Rules {
+                    lacking,
+                    waiting,
+                    ..after(30)
+                };
+                sweep_landed(&repo, &proc, rules, false, dry, || true).unwrap();
+                let gone = trees.iter().filter(|(_, tree)| !has_output(tree));
+                gone.map(|(name, _)| *name).collect()
+            };
+            let none: [&str; 0] = [];
+            assert_eq!(run(|_| Ok(0), &list, false), none, "room");
+            assert_eq!(run(|_| Ok(u64::MAX), &list, true), none, "dry");
+            assert_eq!(run(|_| Ok(1), &list, false), ["idle"]);
+            assert_eq!(run(|_| Ok(u64::MAX), "", false), ["idle"], "no list");
+            assert_eq!(run(|_| Ok(1), &list, false), ["idle", "large"]);
+            let rest = run(|_| Ok(u64::MAX), &list, false);
+            assert_eq!(rest, ["idle", "small", "large"]);
         }
 
         #[test]
@@ -3606,10 +3728,13 @@ pub fn cli(args: &[String]) -> ExitCode {
             if cache_only || days.is_some() {
                 return Err(io::Error::other(USAGE));
             }
+            let waiting = std::env::var(cargo_cache::WAITING).unwrap_or_default();
+            let mut rules = cargo_cache::Rules::new();
+            rules.waiting = &waiting;
             return cargo_cache::sweep_landed(
                 &std::env::current_dir()?,
                 Path::new("/proc"),
-                cargo_cache::Rules::new(),
+                rules,
                 false,
                 dry,
                 || true,

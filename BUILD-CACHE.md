@@ -388,10 +388,22 @@ unused first, until what went makes up for what lacks. It goes by the
 sizes of the folders, so a dry run names the same ones. Files that share
 their blocks free less than their size, and the next pass takes more. A
 check of the forge needs 32 GiB, and builds go on beside it. No worktree
-used within a day loses anything unless its work is over: a night is no
-end of work, and a disk may note only one run of a program a day. The
-pass of `ready` does not do this, as it is too short to compare all
-worktrees.
+used within a day loses anything unless its work is over or, as below, only
+waits for its check: a night is no end of work, and a disk may note only
+one run of a program a day. The pass of `ready` does not do this, as it is
+too short to compare all worktrees.
+
+If that is not enough either, worktrees go whose push only waits for its
+check, the largest first and again only until there is room. The caller
+names those pushes in the environment variable `TD_WAITING_PUSHES`, a line
+`COMMIT refs/heads/BRANCH` for each. The forge's worker sets it, for this
+command alone, to what the forge tells it (`td-forge/DESIGN.md`, "What a
+machine reports"); without it this step does nothing. The list is only
+advice. The worktree itself must stand at exactly that commit on exactly
+that branch, be clean, with no untracked file and no Git operation in
+progress, and be unused for an hour, and all the rules above hold for it
+too. Its work is done, so what goes costs a compile only if the push comes
+back. The log says of each that it "waits for its check".
 
 What goes is build output that the next build there makes again by itself
 and without the network, release outputs included:
