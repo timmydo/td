@@ -408,6 +408,7 @@ and where it says so more memory or disk.
 | Changes remembered for a device that was away | the last 50,000 | the store | the device reads its list again from the start | |
 | Words of a message that can be searched | the first 8 MiB of its text | the index | the rest is not found, and the answer to a search says that it was not complete | |
 | Accounts | 16 | memory | the command says so | |
+| Lines in the report of an account's copy | 8 MiB each for messages and for folders, some 60,000 lines | memory | the report says how many more there are; its numbers count all of them | |
 | Devices of an account | 256 that are not revoked | | the command says so | `device-list` |
 
 A mailbox of ten years with 500,000 messages, 1,000 folders and 50 GB meets
@@ -645,6 +646,27 @@ never duplicates it. Each run compares the source with the receipts:
 A run refuses a source that lists no messages when an earlier run found some.
 Message bytes, received dates, folders, memberships, keywords, read state,
 drafts and sent mail are kept exactly.
+
+### What comes changed or not at all
+
+What this server cannot hold of a message or folder is left out, and the
+rest comes. The report names each: the message's id there, its folder and
+what is missing.
+
+| There | Here |
+| --- | --- |
+| A flag that JMAP does not allow | the message without it |
+| A folder that is not in the list | the message in its other folders, else in the inbox |
+| No time that can be read | that of the message before it |
+| No thread id | a thread of its own |
+| A folder name that is not allowed, or that two folders in one place have | another name: without what is not allowed, or with a number |
+| A role or a place in the order that no folder may have, or a role that two folders have | the folder without the role, or behind the others |
+| A folder in one that is not there, or in itself | at the top |
+| A new name that a folder made here has | the old name, until the new one is free |
+
+A message is not copied if it is longer than 64 MiB, has no bytes, or if the
+old server does not give its id or its bytes. The others go on, the report
+says why, and every run tries it again.
 
 ### What a copy leaves out
 

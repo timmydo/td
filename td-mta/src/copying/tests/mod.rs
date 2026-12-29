@@ -15,6 +15,10 @@ pub(crate) struct Mail {
     /// In milliseconds since 1970.
     pub received: i64,
     pub bytes: Vec<u8>,
+    /// What is said of these fields instead.
+    pub wrong: Vec<(&'static str, String)>,
+    /// What always comes instead of its bytes.
+    pub breaks: Option<Error>,
 }
 
 /// An account of a server that speaks JMAP as the old version does.
@@ -31,6 +35,8 @@ pub(crate) struct Fake {
     pub moves: Option<(usize, String, i64)>,
     /// What is said instead of an answer.
     pub says: Option<String>,
+    /// How many calls get this error in an answer that is a good one.
+    pub errs: (usize, &'static str),
     /// Messages that go away between the list and what it says of them.
     pub vanish: Vec<String>,
 }
@@ -46,6 +52,7 @@ impl Default for Fake {
             most: usize::MAX,
             moves: None,
             says: None,
+            errs: (0, ""),
             vanish: Vec::new(),
         }
     }
@@ -66,6 +73,8 @@ pub(crate) fn mail(id: &str, received: i64) -> Mail {
         keywords: vec!["$seen".into()],
         received,
         bytes: format!("Subject: {id}\r\n\r\nText of {id}.\r\n").into_bytes(),
+        wrong: Vec::new(),
+        breaks: None,
     }
 }
 
@@ -115,13 +124,20 @@ impl Fake {
             let blob = rest.strip_suffix("/message.eml?type=message%2Frfc822");
             let id = blob.unwrap().strip_prefix("b-").unwrap();
             let mail = self.mail.iter().find(|mail| mail.id == id);
-            return Ok(mail.ok_or(Error::Gone)?.bytes.clone());
+            let mail = mail.ok_or(Error::Gone)?;
+            return mail.breaks.map_or(Ok(mail.bytes.clone()), Err);
         }
         assert_eq!(ask.url, API);
         let request = std::str::from_utf8(ask.body.unwrap()).unwrap();
         let request = td_json::parse(request).unwrap();
         let first = &request["methodCalls"][0];
         assert_eq!(first[1]["accountId"], json!(self.account.as_str()));
+        if self.errs.0 > 0 {
+            self.errs.0 -= 1;
+            let error = json!({"type": self.errs.1});
+            let answer = json!({"methodResponses": [["error", error, "g"]]});
+            return Ok(answer.to_string().into_bytes());
+        }
         if first[0] == json!("Mailbox/get") {
             assert_eq!(first[1]["ids"], Json::Null);
             return Ok(json!({"methodResponses": [["Mailbox/get", {
@@ -142,28 +158,36 @@ impl Fake {
             .take(self.most.min(first[1]["limit"].as_u64().unwrap() as usize))
             .collect();
         let ids: Vec<_> = listed.iter().map(|one| Text(&one.id).to_string()).collect();
+        let query = format!("{{\"accountId\":\"one\",\"ids\":[{}]}}", ids.join(","));
+        if request["methodCalls"][1].is_null() {
+            let answer = format!("{{\"methodResponses\":[[\"Email/query\",{query},\"q\"]]}}");
+            return Ok(answer.into_bytes());
+        }
         let all: Vec<_> = listed
             .iter()
             .filter(|one| !self.vanish.contains(&one.id))
             .map(|one| {
-                format!(
-                    "{{\"id\":{},\"blobId\":\"b-{}\",\"threadId\":{},\"mailboxIds\":{},\
-                     \"keywords\":{},\"size\":{},\"receivedAt\":\"{}\"}}",
-                    Text(&one.id),
-                    one.id,
-                    Text(&one.thread),
-                    set(&one.folders),
-                    set(&one.keywords),
-                    one.bytes.len(),
-                    date(one.received)
-                )
+                let usual = [
+                    ("id", Text(&one.id).to_string()),
+                    ("blobId", format!("\"b-{}\"", one.id)),
+                    ("threadId", Text(&one.thread).to_string()),
+                    ("mailboxIds", set(&one.folders)),
+                    ("keywords", set(&one.keywords)),
+                    ("size", one.bytes.len().to_string()),
+                    ("receivedAt", format!("\"{}\"", date(one.received))),
+                ];
+                let said = usual.iter().map(|(field, usual)| {
+                    let wrong = one.wrong.iter().find(|(wrong, _)| wrong == field);
+                    let value = wrong.map_or(usual, |(_, value)| value);
+                    format!("\"{field}\":{value}")
+                });
+                format!("{{{}}}", said.collect::<Vec<_>>().join(","))
             })
             .collect();
         let gone = std::mem::take(&mut self.vanish);
         let answer = format!(
-            "{{\"methodResponses\":[[\"Email/query\",{{\"accountId\":\"one\",\"ids\":[{}]}},\"q\"],\
+            "{{\"methodResponses\":[[\"Email/query\",{query},\"q\"],\
              [\"Email/get\",{{\"accountId\":\"one\",\"list\":[{}]}},\"g\"]]}}",
-            ids.join(","),
             all.join(",")
         );
         self.mail.retain(|one| !gone.contains(&one.id));
@@ -282,27 +306,152 @@ fn a_message_is_what_the_list_and_its_bytes_say() {
         blob: "b/?#",
         ..*message
     };
-    fake.borrow_mut().says = Some("x".repeat(message.size));
-    assert_eq!(source.body(&message, &budget).unwrap().len(), message.size);
-    for size in [message.size - 1, message.size + 1] {
-        fake.borrow_mut().says = Some("x".repeat(size));
-        let refused = source.body(&message, &budget).err();
-        let about = if size < message.size {
-            "size"
-        } else {
-            "length"
-        };
-        assert_eq!(refused, Some(Error::Answer(about)));
-    }
-    // No memory is taken for a length that no message here may have.
-    let asked = fake.borrow().asked;
-    let long = Message {
-        size: MESSAGE + 1,
-        ..message
+    let size = message.size.unwrap();
+    fake.borrow_mut().says = Some("x".repeat(size));
+    assert_eq!(source.body(&message, &budget).unwrap().len(), size);
+}
+
+#[test]
+fn a_message_without_a_time_has_that_of_the_one_listed_before_it() {
+    let undated = |id: &str, received| Mail {
+        wrong: vec![("receivedAt", "null".into())],
+        ..mail(id, received)
     };
-    let refused = source.body(&long, &budget).err();
-    assert_eq!(refused, Some(Error::Answer("size")));
-    assert_eq!(fake.borrow().asked, asked);
+    let fake = RefCell::new(Fake {
+        mail: vec![
+            undated("a", 0),
+            mail("b", 1_500),
+            undated("c", 2_000),
+            undated("d", 2_100),
+            mail("e", 3_000),
+            undated("f", 9_000),
+        ],
+        ..Fake::default()
+    });
+    for limit in [1, 2, 6] {
+        let budget = budget();
+        let mut room = Room::new(&budget).unwrap();
+        let mut source = Source::open(&fake, SESSION, &mut room).unwrap();
+        let mut mark = Some(Mark::default());
+        let mut all = Vec::new();
+        while let Some(at) = mark {
+            let (page, next) = source.page(at, limit, &mut room).unwrap();
+            all.extend(page.iter().map(|one| (one.id.to_owned(), one.received)));
+            mark = next;
+        }
+        all.dedup();
+        let ids: Vec<_> = all.iter().map(|(id, _)| &**id).collect();
+        assert_eq!(ids, ["a", "b", "c", "d", "e", "f"], "{limit}");
+        let seconds: Vec<_> = all.iter().map(|(_, at)| at / 1000).collect();
+        assert_eq!(seconds, [0, 1, 1, 1, 3, 3], "{limit}");
+    }
+}
+
+/// The length in the list is only a hint, but bytes that differ from it are
+/// asked for twice.
+#[test]
+fn a_message_has_the_bytes_that_come_whatever_the_list_says() {
+    let fake = RefCell::new(Fake {
+        mail: vec![mail("a", 0)],
+        ..Fake::default()
+    });
+    let budget = Budget::new(2 * MESSAGE).unwrap();
+    let mut room = Room::new(&budget).unwrap();
+    let mut source = Source::open(&fake, SESSION, &mut room).unwrap();
+    let (page, _) = source.page(Mark::default(), PAGE, &mut room).unwrap();
+    let real = fake.borrow().mail[0].bytes.clone();
+    for (size, asks) in [
+        (Some(real.len()), 1),
+        (Some(real.len() - 1), 2),
+        (Some(real.len() + 1), 2),
+        (Some(0), 2),
+        (Some(MESSAGE + 1), 2),
+        (None, 2),
+    ] {
+        let message = Message { size, ..page[0] };
+        let asked = fake.borrow().asked;
+        let bytes = source.body(&message, &budget).unwrap();
+        assert_eq!(&bytes[..], &real[..], "{size:?}");
+        assert_eq!(fake.borrow().asked, asked + asks, "{size:?}");
+    }
+    // An answer that broke off once is not what counts.
+    fake.borrow_mut().says = Some("Subj".into());
+    assert_eq!(&source.body(&page[0], &budget).unwrap()[..], &real[..]);
+    // Longer ones do not fit here, and there is nothing in an empty one.
+    fake.borrow_mut().mail[0].bytes = vec![b'x'; MESSAGE];
+    let bytes = source.body(&page[0], &budget).unwrap();
+    assert_eq!(bytes.len(), MESSAGE);
+    drop(bytes);
+    fake.borrow_mut().mail[0].bytes.push(b'x');
+    let refused = source.body(&page[0], &budget).err();
+    assert_eq!(refused, Some(Error::Answer("length")));
+    fake.borrow_mut().mail[0].bytes.clear();
+    let refused = source.body(&page[0], &budget).err();
+    assert_eq!(refused, Some(Error::Answer("nothing")));
+}
+
+#[test]
+fn a_message_is_taken_without_what_is_wrong_with_it() {
+    let less = |field: &'static str, value: &str| -> Vec<String> {
+        let fake = RefCell::new(Fake {
+            mail: vec![
+                mail("before", 7_500),
+                Mail {
+                    wrong: vec![(field, value.into())],
+                    ..mail("m", 9_000)
+                },
+            ],
+            ..Fake::default()
+        });
+        let budget = budget();
+        let mut room = Room::new(&budget).unwrap();
+        let mut source = Source::open(&fake, SESSION, &mut room).unwrap();
+        let mark = Mark {
+            second: Some(7),
+            seen: 1,
+        };
+        let (page, next) = source.page(mark, PAGE, &mut room).unwrap();
+        let [message] = &page[..] else {
+            panic!("one message");
+        };
+        assert_eq!(message.id, "m", "{field} {value}");
+        assert!(message.keywords().all(is_keyword), "{field} {value}");
+        let less = message.less(|id| id == "in");
+        let less = less.map(|less| format!("{less:?}")).collect();
+        // The list goes on behind it, whatever its time is.
+        drop(page);
+        let mut next = next;
+        for _ in 0..2 {
+            next = next.and_then(|mark| source.page(mark, PAGE, &mut room).unwrap().1);
+        }
+        assert_eq!(next, None, "{field} {value}");
+        less
+    };
+    assert!(less("size", "5").is_empty());
+    let long = format!("\"{}\"", "x".repeat(256));
+    for (field, value, expected) in [
+        ("keywords", "null", "Flags"),
+        ("keywords", "[\"$seen\"]", "Flags"),
+        ("keywords", "{\"Seen\":true}", "Flag(\"Seen\")"),
+        ("keywords", "{\"a b\":true,\"c\":true}", "Flag(\"a b\")"),
+        ("mailboxIds", "[\"in\"]", "Folders"),
+        ("mailboxIds", "{\"in\":false}", "Folders"),
+        ("mailboxIds", "{\"in\":true,\"x\":true}", "Folder(\"x\")"),
+        ("mailboxIds", "{\"in\":true,\"\":true}", "Folder(\"\")"),
+        ("threadId", "[]", "Thread"),
+        ("threadId", long.as_str(), "Thread"),
+        ("receivedAt", "\"2024-13-01T00:00:00Z\"", "Time"),
+        ("receivedAt", "\"2024-01-01T00:00:00+01:00\"", "Time"),
+        ("receivedAt", "\"2024-01-01T00:00:00.Z\"", "Time"),
+        ("receivedAt", "\"now\"", "Time"),
+        ("receivedAt", "5", "Time"),
+    ] {
+        assert_eq!(less(field, value), [expected], "{field} {value}");
+    }
+    // The length is only a hint.
+    for value in ["-1", "1.5", "99999999999999999999999", "null"] {
+        assert!(less("size", value).is_empty(), "{value}");
+    }
 }
 
 #[test]
@@ -347,8 +496,7 @@ fn folders_come_all_at_once_with_all_that_is_copied() {
     let budget = budget();
     let mut room = Room::new(&budget).unwrap();
     let mut source = Source::open(&fake, SESSION, &mut room).unwrap();
-    let all: Result<Vec<_>, _> = source.folders(&mut room).unwrap().collect();
-    let all = all.unwrap();
+    let all: Vec<_> = source.folders(&mut room).unwrap().collect();
     assert_eq!(all.len(), 301);
     let inbox = Folder {
         id: "in",
@@ -357,6 +505,7 @@ fn folders_come_all_at_once_with_all_that_is_copied() {
         role: Some("inbox"),
         order: 3,
         subscribed: true,
+        less: FolderLess::default(),
     };
     assert_eq!(all[300], inbox);
     assert_eq!(all[7].parent, Some("in"));
@@ -381,6 +530,98 @@ fn folders_come_all_at_once_with_all_that_is_copied() {
         },
     ] {
         assert_ne!(other.state().unwrap(), state);
+    }
+}
+
+#[test]
+fn a_folder_is_taken_without_what_is_wrong_with_it() {
+    let long = "x".repeat(65);
+    let far = "y".repeat(256);
+    let usual = || folder("a", "A", Some("in"), Some("sent"));
+    let clean = Folder {
+        id: "a",
+        name: "A",
+        parent: Some("in"),
+        role: Some("sent"),
+        order: 3,
+        subscribed: true,
+        less: FolderLess::default(),
+    };
+    let without = |role, order, parent| FolderLess {
+        role,
+        order,
+        parent,
+    };
+    let last = (1 << 31) - 1;
+    let role = |said, less| {
+        let less = without(Some(less), false, false);
+        let role = None;
+        (
+            "role",
+            said,
+            Folder {
+                role,
+                less,
+                ..clean
+            },
+        )
+    };
+    let order = |said, order, wrong| {
+        let less = without(None, wrong, false);
+        let one = Folder {
+            order,
+            less,
+            ..clean
+        };
+        ("sortOrder", said, one)
+    };
+    let parent = |said| {
+        let less = without(None, false, true);
+        let one = Folder {
+            parent: None,
+            less,
+            ..clean
+        };
+        ("parentId", said, one)
+    };
+    for (field, said, expected) in [
+        role(json!("Inbox"), "Inbox"),
+        role(json!("all_mail"), "all_mail"),
+        role(json!(""), ""),
+        role(json!(7), ""),
+        role(json!(long.as_str()), &long),
+        order(json!(0), 0, false),
+        order(json!(last), last, false),
+        order(json!(1u64 << 31), last, true),
+        order(json!(u64::from(u32::MAX)), last, true),
+        order(json!(-1), last, true),
+        order(json!("3"), last, true),
+        parent(json!(7)),
+        parent(json!("")),
+        parent(json!(far.as_str())),
+        ("name", json!(7), Folder { name: "", ..clean }),
+        ("id", json!(far.as_str()), Folder { id: "", ..clean }),
+        (
+            "isSubscribed",
+            json!("yes"),
+            Folder {
+                subscribed: false,
+                ..clean
+            },
+        ),
+    ] {
+        let mut one = usual();
+        let what = format!("{field} {said:?}");
+        one.insert(field, said);
+        let fake = RefCell::new(Fake {
+            folders: vec![one],
+            ..Fake::default()
+        });
+        let budget = budget();
+        let mut room = Room::new(&budget).unwrap();
+        let mut source = Source::open(&fake, SESSION, &mut room).unwrap();
+        let all: Vec<_> = source.folders(&mut room).unwrap().collect();
+        assert_eq!(all, [expected], "{what}");
     }
 }
 
@@ -417,22 +658,7 @@ fn what_no_server_says_is_refused_and_says_about_what() {
         ("id", "7"),
         ("id", long.as_str()),
         ("blobId", "null"),
-        ("threadId", "[]"),
-        ("mailboxIds", "[\"in\"]"),
-        ("mailboxIds", "{\"in\":false}"),
-        ("mailboxIds", "{\"\":true}"),
-        ("keywords", "null"),
-        // A client could not read the message any more.
-        ("keywords", "{\"Seen\":true}"),
-        ("keywords", "{\"two words\":true}"),
-        ("size", "-1"),
-        ("size", "1.5"),
-        ("size", "99999999999999999999999"),
-        ("receivedAt", "\"2024-13-01T00:00:00Z\""),
-        ("receivedAt", "\"2024-01-01T00:00:00+01:00\""),
-        ("receivedAt", "\"2024-01-01T00:00:00.Z\""),
-        ("receivedAt", "\"now\""),
-        ("receivedAt", "5"),
+        ("blobId", long.as_str()),
     ] {
         let refused = told(&with(field, value));
         assert_eq!(refused, Some(Error::Answer("message")), "{field} {value}");
@@ -453,6 +679,10 @@ fn what_no_server_says_is_refused_and_says_about_what() {
         ),
         (
             page(listed, "\"error\",{\"type\":\"serverFail\"}"),
+            Error::Fails,
+        ),
+        (
+            page(listed, "\"error\",{\"type\":\"serverUnavailable\"}"),
             Error::Away,
         ),
         (
@@ -508,12 +738,33 @@ fn a_server_without_a_mail_account_or_with_strange_addresses_is_refused() {
         let refused = Source::open(&fake, SESSION, &mut room).err();
         assert_eq!(refused, Some(Error::Answer("session")), "{said}");
     }
+    // An address that a message could make too long, or that asks for what
+    // is not known, is told at once and not by each message.
+    let many = "{blobId}".repeat(11);
+    for (download, good) in [
+        ("https://old.test/{accountId}/{blobId}", true),
+        ("https://old.test/{accountId}/{digest}", false),
+        ("https://old.test/{blobId", false),
+        (many.as_str(), false),
+    ] {
+        let fake = RefCell::new(Fake {
+            says: Some(format!(
+                "{{\"primaryAccounts\":{{\"urn:ietf:params:jmap:mail\":\"one\"}},\
+                 \"apiUrl\":\"a\",\"downloadUrl\":\"{download}\"}}"
+            )),
+            ..Fake::default()
+        });
+        let mut room = Room::new(&budget).unwrap();
+        let refused = Source::open(&fake, SESSION, &mut room).err();
+        let expected = (!good).then_some(Error::Answer("address"));
+        assert_eq!(refused, expected, "{download}");
+    }
 }
 
 #[test]
 fn a_message_is_known_by_the_first_id_that_it_gives_itself() {
     let end = Instant::now() + Duration::from_secs(60);
-    let id = |bytes: &[u8]| message_id(bytes, end).unwrap();
+    let id = |bytes: &[u8]| message_id(bytes, end);
     let long = format!("Message-ID: <{}@a>\r\n\r\n", "x".repeat(1003));
     let far = format!("X: {}\r\nMessage-ID: <a@b>\r\n\r\n", "x".repeat(5000));
     for (bytes, expected) in [
@@ -599,6 +850,7 @@ fn a_failure_there_is_told_from_one_that_waiting_ends() {
         (E::Status(404), Error::Gone),
         (E::Status(429), Error::Away),
         (E::Status(503), Error::Away),
+        (E::Status(500), Error::Fails),
         (E::Transport, Error::Away),
         (E::Deadline, Error::Away),
         (E::Status(302), Error::Answer("status")),

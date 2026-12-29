@@ -1,0 +1,121 @@
+//! What a run found, in words for the owner. What the other server says of
+//! a message is quoted with everything escaped that is not plain text.
+use crate::{
+    copying::{self, Less},
+    ports::Error,
+};
+use std::fmt::{self, Write};
+use td_alloc::{Budget, BudgetError, BudgetString};
+
+/// How long the text may get: some 60,000 messages. It is held in memory
+/// while the run goes on. The numbers in it always count everything.
+const MOST: usize = 8 << 20;
+
+/// Why a message or a folder is not as it is there.
+#[derive(Clone, Copy)]
+pub(super) enum Why {
+    There(copying::Error),
+    /// The account here has no folder at all.
+    NoFolder,
+    /// There is no memory for it.
+    Room,
+}
+
+impl fmt::Display for Why {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use copying::Error as There;
+        let text = match self {
+            Self::There(There::Gone) => "its bytes are not there",
+            Self::There(There::Answer("length")) => {
+                "it is longer than the 64 MiB that a message may have here"
+            }
+            Self::There(There::Answer("nothing")) => "it has no bytes there",
+            Self::There(There::Answer("fails")) => "the other server fails at it each time",
+            Self::There(There::Answer("message")) => {
+                "the other server does not say where its bytes are"
+            }
+            Self::There(There::Answer("address")) => "the address of its bytes is wrong",
+            Self::There(_) => "the answer of the other server was not understood",
+            Self::NoFolder => "there is no folder here for it",
+            Self::Room => "there was no memory for it",
+        };
+        out.write_str(text)
+    }
+}
+
+impl fmt::Display for Less<'_> {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Flag(flag) => write!(out, "the flag {flag:?}, which JMAP does not allow"),
+            Self::Flags => out.write_str("its flags, which were not understood"),
+            Self::Folder(id) => write!(
+                out,
+                "its place in the folder with the id {id:?}, which is not in the list of folders there"
+            ),
+            Self::Folders => out.write_str("a folder of its own: it went to the inbox"),
+            Self::Time => out.write_str(
+                "its time, which was not understood: it has that of the message before it",
+            ),
+            Self::Thread => out.write_str("its thread, which was not understood"),
+        }
+    }
+}
+
+/// Write `more` behind `text`.
+pub(super) fn write(text: &mut BudgetString, more: fmt::Arguments<'_>) -> Result<(), Error> {
+    struct Writer<'a>(&'a mut BudgetString);
+    impl Write for Writer<'_> {
+        fn write_str(&mut self, part: &str) -> fmt::Result {
+            self.0.try_push_str(part).map_err(|_| fmt::Error)
+        }
+    }
+    Writer(text).write_fmt(more).map_err(|_| Error::Capacity)
+}
+
+/// The folder that a message is in, if it is in one.
+pub(super) struct Place<'a>(pub(super) Option<&'a str>);
+
+impl fmt::Display for Place<'_> {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.map_or(Ok(()), |name| write!(out, " in {name:?}"))
+    }
+}
+
+/// The lines about single messages and folders.
+pub(super) struct Report {
+    text: BudgetString,
+    /// How many more there are than have room.
+    more: u64,
+}
+
+impl Report {
+    pub(super) fn new(budget: &Budget) -> Result<Self, BudgetError> {
+        Ok(Self {
+            text: BudgetString::new(budget)?,
+            more: 0,
+        })
+    }
+    pub(super) fn clear(&mut self) {
+        self.text.clear();
+        self.more = 0;
+    }
+    /// Add a line. No room for it is no fault of the copy.
+    pub(super) fn line(&mut self, line: fmt::Arguments<'_>) {
+        let before = self.text.len();
+        let line = write(&mut self.text, format_args!("{line}\n"));
+        if line.is_err() || self.text.len() > MOST {
+            self.text.truncate(before);
+            self.more += 1;
+        }
+    }
+}
+
+impl fmt::Display for Report {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.write_str(&self.text)?;
+        if self.more > 0 {
+            writeln!(out, "{} more lines have no room here", self.more)?;
+        }
+        Ok(())
+    }
+}

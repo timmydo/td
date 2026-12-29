@@ -6,13 +6,17 @@
 use crate::{
     admission::work::Meter,
     clock::RuntimeClock,
+    format::{
+        key::is_keyword,
+        row::{is_role, MAX_SORT_ORDER},
+    },
     limits::MIB,
     outbound_http,
-    ports::{self, Tick},
-    receiving_headers::{own_identifier, HeaderError, Work},
+    ports::Tick,
+    receiving_headers::{own_identifier, Work},
 };
 use std::time::Instant;
-use td_alloc::{Alloc, Budget, BudgetVec, Buffer};
+use td_alloc::{Alloc, Budget, BudgetString, BudgetVec, Buffer};
 use td_crypto::{Crypto, Digest, Provider};
 use td_json::arena::{parse, Document, Object, ParseLimits, Token, Value};
 
@@ -25,6 +29,14 @@ const ANSWER: usize = 1 << 20;
 /// The longest answer that lists the folders, which come all at once: more
 /// than this server says of as many folders as an account may have.
 const FOLDERS: usize = 8 << 20;
+/// The longest address there, and the longest request, which names the
+/// account three times.
+const ADDRESS: usize = 8 << 10;
+const REQUEST: usize = 8 << 10;
+/// How often the other server may fail at one message, while it answers
+/// otherwise, until that one is left to the next pass. The pauses between
+/// add up to seconds, so a thousand such messages take hours and not days.
+pub const FAILS: usize = 4;
 /// The longest message, which is also the longest that this server keeps.
 pub const MESSAGE: usize = crate::storage::MAX_BODY_BYTES as usize;
 
@@ -32,6 +44,8 @@ pub const MESSAGE: usize = crate::storage::MAX_BODY_BYTES as usize;
 pub enum Error {
     /// It did not answer, or not now.
     Away,
+    /// It says that it failed.
+    Fails,
     /// It refuses the sign-in.
     SignIn,
     /// It has not what was asked for. It may be gone since it was listed.
@@ -74,12 +88,17 @@ pub trait Remote {
     fn wait(&mut self) -> Result<(), Error> {
         Err(Error::Away)
     }
+
+    /// What was asked for came. An answer may also say that the server is
+    /// away.
+    fn answered(&mut self) {}
 }
 
 /// Takes the parts of an answer; nothing where it begins, or begins again.
 type Take<'a> = dyn FnMut(Option<&[u8]>) -> Result<(), outbound_http::Error> + 'a;
 
-/// [`Remote::ask`] until the server is there.
+/// [`Remote::ask`] until the server is there. One that fails is for the
+/// caller to ask again: it may do so at this request only.
 fn ask(remote: &mut dyn Remote, ask: Ask<'_>, take: &mut Take<'_>) -> Result<(), Error> {
     loop {
         take(None).map_err(refused)?;
@@ -95,7 +114,8 @@ fn refused(error: outbound_http::Error) -> Error {
     match error {
         E::Status(401 | 403) => Error::SignIn,
         E::Status(404 | 410) => Error::Gone,
-        E::Status(429 | 500..=599) | E::Transport | E::Deadline => Error::Away,
+        E::Status(500) => Error::Fails,
+        E::Status(429 | 501..=599) | E::Transport | E::Deadline => Error::Away,
         E::Status(_) => Error::Answer("status"),
         E::Invalid => Error::Answer("address"),
         E::Capacity | E::Sink => Error::Answer("length"),
@@ -126,7 +146,7 @@ impl Mark {
     }
 }
 
-/// A folder there.
+/// A folder there. Its id and name are empty if it has none.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Folder<'a> {
     pub id: &'a str,
@@ -135,6 +155,15 @@ pub struct Folder<'a> {
     pub role: Option<&'a str>,
     pub order: u32,
     pub subscribed: bool,
+    pub less: FolderLess<'a>,
+}
+
+/// What of a folder no folder here may have, so that it comes without it.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct FolderLess<'a> {
+    pub role: Option<&'a str>,
+    pub order: bool,
+    pub parent: bool,
 }
 
 impl Folder<'_> {
@@ -150,35 +179,82 @@ impl Folder<'_> {
     }
 }
 
-/// A message there, as the list shows it.
+/// A message there, as the list shows it. Whatever of it cannot be used is
+/// left out ([`Message::less`]): only its id and that of its bytes have to be
+/// right, as nothing can be asked for without them.
 #[derive(Clone, Copy)]
 pub struct Message<'a> {
     pub id: &'a str,
     pub blob: &'a str,
-    pub thread: &'a str,
-    pub size: usize,
-    /// In milliseconds since 1970.
+    pub thread: Option<&'a str>,
+    /// What the list says, if it says one.
+    pub size: Option<usize>,
+    /// In milliseconds since 1970. The time of the messages before it if it
+    /// has none.
     pub received: i64,
-    folders: Object<'a>,
-    keywords: Object<'a>,
+    dated: bool,
+    folders: Option<Object<'a>>,
+    keywords: Option<Object<'a>>,
+}
+
+/// What a message is copied without.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Less<'a> {
+    /// A flag that JMAP does not allow. Stored, nobody could read the
+    /// message any more.
+    Flag(&'a str),
+    /// What stands for its flags is no list of them.
+    Flags,
+    /// A folder that the account does not have.
+    Folder(&'a str),
+    /// It is in no folder that the account has.
+    Folders,
+    /// It has no time of its own.
+    Time,
+    /// It is a thread of its own, as nothing says which one it is in.
+    Thread,
+}
+
+/// The names in a set whose value is true.
+fn names<'a>(set: Option<Object<'a>>) -> impl Iterator<Item = &'a str> {
+    let set = set.into_iter().flatten();
+    set.filter_map(|(name, on)| (on.as_bool() == Some(true)).then_some(name))
 }
 
 impl<'a> Message<'a> {
     /// The folders it is in, in the order of their ids.
-    pub fn folders(&self) -> impl ExactSizeIterator<Item = &'a str> {
-        self.folders.map(|(id, _)| id)
+    pub fn folders(&self) -> impl Iterator<Item = &'a str> {
+        names(self.folders)
     }
-    /// Its flags, in order.
-    pub fn keywords(&self) -> impl ExactSizeIterator<Item = &'a str> {
-        self.keywords.map(|(word, _)| word)
+    /// Its flags that can be stored, in order.
+    pub fn keywords(&self) -> impl Iterator<Item = &'a str> {
+        names(self.keywords).filter(|word| is_keyword(word))
+    }
+    /// What it is copied without, if `has` says which folders there are.
+    pub fn less(&self, has: impl Fn(&str) -> bool) -> impl Iterator<Item = Less<'a>> {
+        let flags = names(self.keywords).filter(|word| !is_keyword(word));
+        let some = self.folders().any(&has);
+        let folders = self.folders().filter(move |id| !has(id));
+        let whole = [
+            (self.keywords.is_none(), Less::Flags),
+            (!some, Less::Folders),
+            (!self.dated, Less::Time),
+            (self.thread.is_none(), Less::Thread),
+        ];
+        let whole = whole
+            .into_iter()
+            .filter_map(|(is, what)| is.then_some(what));
+        whole
+            .chain(flags.map(Less::Flag))
+            .chain(folders.map(Less::Folder))
     }
     /// What tells this state of the message from another one. Its bytes,
     /// size and time are always the same.
     pub fn state(&self) -> Result<[u8; 32], Error> {
         let mut state = State::new(b"message")?;
         for list in [self.folders, self.keywords] {
-            state.part(&(list.len() as u64).to_be_bytes())?;
-            for (one, _) in list {
+            state.part(&(names(list).count() as u64).to_be_bytes())?;
+            for one in names(list) {
                 state.text(Some(one))?;
             }
         }
@@ -259,9 +335,10 @@ impl<'b> Room<'b> {
 /// An account of another server.
 pub struct Source<R> {
     remote: R,
-    account: String,
-    api: String,
-    download: String,
+    session: BudgetString,
+    account: BudgetString,
+    api: BudgetString,
+    download: BudgetString,
 }
 
 impl<R: Remote> Source<R> {
@@ -273,20 +350,48 @@ impl<R: Remote> Source<R> {
             body: None,
             most: ANSWER,
         };
-        room.ask(&mut remote, ask)?;
+        while let Err(error) = room.ask(&mut remote, ask) {
+            if error != Error::Fails {
+                return Err(error);
+            }
+            remote.wait()?;
+        }
+        remote.answered();
+        let budget = room.budget;
         let root = room.document()?.root();
         let word = |name| text(root.get(name)).ok_or(Error::Answer("session"));
         let mail = root.get("primaryAccounts");
         let mail = mail.and_then(|all| all.get("urn:ietf:params:jmap:mail"));
         let (api, download) = (word("apiUrl")?, word("downloadUrl")?);
-        let admission = Alloc::UNLIMITED;
-        let own = |text| td_alloc::string_in(&admission, text);
-        Ok(Self {
+        let own = |text| BudgetString::copy(budget, text).map_err(|_| Error::Capacity);
+        let source = Self {
             account: own(name(mail, "session")?)?,
+            session: own(session)?,
             api: own(api)?,
             download: own(download)?,
             remote,
-        })
+        };
+        // The address of any message fits, or none is asked for.
+        let longest = std::str::from_utf8(&[b'%'; 255]).map_err(|_| Error::Answer("address"))?;
+        source.address(longest, &mut [0; ADDRESS])?;
+        if source.api.len() > ADDRESS {
+            return Err(Error::Answer("address"));
+        }
+        Ok(source)
+    }
+
+    /// Where the bytes `blob` are.
+    fn address<'r>(&self, blob: &str, room: &'r mut [u8; ADDRESS]) -> Result<&'r str, Error> {
+        let url = Template {
+            template: &self.download,
+            fields: [
+                ("accountId", &self.account),
+                ("blobId", blob),
+                ("name", "message.eml"),
+                ("type", "message/rfc822"),
+            ],
+        };
+        td_alloc::format_into(room, format_args!("{url}")).map_err(|_| Error::Answer("address"))
     }
 
     /// Its id there.
@@ -303,7 +408,7 @@ impl<R: Remote> Source<R> {
     pub fn folders<'r>(
         &mut self,
         room: &'r mut Room<'_>,
-    ) -> Result<impl ExactSizeIterator<Item = Result<Folder<'r>, Error>>, Error> {
+    ) -> Result<impl ExactSizeIterator<Item = Folder<'r>>, Error> {
         let account = Text(&self.account);
         call(
             &mut self.remote,
@@ -317,23 +422,8 @@ impl<R: Remote> Source<R> {
             ),
         )?;
         let list = self.list(room.document()?.root(), "Mailbox/get", 0)?;
-        Ok(list.map(|one| {
-            let wrong = Error::Answer("folder");
-            let maybe = |field: &str| match one.get(field) {
-                None => Ok(None),
-                Some(value) if value.is_null() => Ok(None),
-                value => name(value, "folder").map(Some),
-            };
-            let order = one.get("sortOrder").map_or(Some(0), number);
-            Ok(Folder {
-                id: name(one.get("id"), "folder")?,
-                name: text(one.get("name")).ok_or(wrong)?,
-                parent: maybe("parentId")?,
-                role: maybe("role")?,
-                order: order.and_then(|n| u32::try_from(n).ok()).ok_or(wrong)?,
-                subscribed: one.get("isSubscribed").and_then(Value::as_bool) == Some(true),
-            })
-        }))
+        self.remote.answered();
+        Ok(list.map(folder))
     }
 
     /// The messages behind `mark`, at most `limit`, and where the list goes
@@ -347,17 +437,18 @@ impl<R: Remote> Source<R> {
         room: &'r mut Room<'_>,
     ) -> Result<(BudgetVec<Message<'r>>, Option<Mark>), Error> {
         let account = Text(&self.account);
-        let after = After(mark.second);
-        let position = mark.seen;
+        let query = Query {
+            account: &self.account,
+            mark,
+            limit,
+        };
         call(
             &mut self.remote,
             &self.api,
             room,
             ANSWER,
             format_args!(
-                "[[\"Email/query\",{{\"accountId\":{account},{after}\"sort\":[{{\"property\":\
-                 \"receivedAt\",\"isAscending\":true}}],\"position\":{position},\
-                 \"limit\":{limit}}},\"q\"],[\"Email/get\",{{\"accountId\":{account},\
+                "[{query},[\"Email/get\",{{\"accountId\":{account},\
                  \"#ids\":{{\"resultOf\":\"q\",\"name\":\"Email/query\",\"path\":\"/ids\"}},\
                  \"properties\":[\"id\",\"blobId\",\"threadId\",\"mailboxIds\",\"keywords\",\
                  \"size\",\"receivedAt\"]}},\"g\"]]"
@@ -367,7 +458,9 @@ impl<R: Remote> Source<R> {
         let root = room.document()?.root();
         let listed = result(root, "Email/query", 0, &self.account)?;
         let listed = listed.get("ids").and_then(Value::as_array);
-        let listed = listed.ok_or(Error::Answer("list"))?.len();
+        let listed = listed.ok_or(Error::Answer("list"))?;
+        let ids = listed;
+        let listed = listed.len();
         let mut messages = BudgetVec::new(budget).map_err(|_| Error::Capacity)?;
         let mut next = mark;
         let list = self.list(root, "Email/get", 1)?;
@@ -377,9 +470,27 @@ impl<R: Remote> Source<R> {
         if list.len() > listed {
             return Err(Error::Answer("list"));
         }
+        self.remote.answered();
         for one in list {
             let message = message(one)?;
             messages.try_push(message).map_err(|_| Error::Capacity)?;
+        }
+        for at in 0..messages.len() {
+            let undated = messages.get(at).filter(|one| !one.dated);
+            let Some(id) = undated.map(|one| one.id) else {
+                continue;
+            };
+            // Whoever knows the order knows its place in it.
+            let before = ids.take_while(|one| one.as_str() != Some(id));
+            let time = |id: Value<'_>| {
+                let mut dated = messages.iter().filter(|one| one.dated);
+                dated.find(|one| Some(one.id) == id.as_str())
+            };
+            let time = before.filter_map(time).map(|one| one.received).last();
+            let time = time.unwrap_or(mark.second.unwrap_or(0).saturating_mul(1000));
+            if let Some(message) = messages.get_mut(at) {
+                message.received = time;
+            }
         }
         // The answer may have another order, and lacks what went meanwhile.
         messages.sort_unstable_by_key(|one| (one.received, one.id));
@@ -400,44 +511,102 @@ impl<R: Remote> Source<R> {
         Ok((messages, Some(next)))
     }
 
-    /// The bytes of `message`, which has not more than [`MESSAGE`].
-    pub fn body(&mut self, message: &Message<'_>, budget: &Budget) -> Result<Buffer<u8>, Error> {
-        let size = Some(message.size).filter(|size| (1..=MESSAGE).contains(size));
-        let size = size.ok_or(Error::Answer("size"))?;
-        let admission = Alloc::UNLIMITED;
-        let url = Template {
-            template: &self.download,
-            fields: [
-                ("accountId", &self.account),
-                ("blobId", message.blob),
-                ("name", "message.eml"),
-                ("type", "message/rfc822"),
-            ],
+    /// The id of the message behind `mark`, if there is one. That much is
+    /// known also of one that [`Source::page`] cannot give.
+    pub fn next<'r>(
+        &mut self,
+        mark: Mark,
+        room: &'r mut Room<'_>,
+    ) -> Result<Option<&'r str>, Error> {
+        let query = Query {
+            account: &self.account,
+            mark,
+            limit: 1,
         };
-        let url = td_alloc::format_in(&admission, format_args!("{url}"));
-        let url = url.map_err(|_| Error::Answer("address"))?;
-        let mut bytes = Buffer::filled(budget, size, 0u8).map_err(|_| Error::Capacity)?;
-        let mut done = 0;
+        let calls = format_args!("[{query}]");
+        call(&mut self.remote, &self.api, room, ANSWER, calls)?;
+        let listed = result(room.document()?.root(), "Email/query", 0, &self.account)?;
+        let listed = listed.get("ids").and_then(Value::as_array);
+        let mut listed = listed.ok_or(Error::Answer("list"))?;
+        self.remote.answered();
+        // Whatever it is, there is one.
+        Ok(listed.next().map(|id| id.as_str().unwrap_or_default()))
+    }
+
+    /// The bytes of `message`. More than [`MESSAGE`] are [`Error::Answer`]
+    /// about its `"length"`, and none about `"nothing"`.
+    pub fn body(&mut self, message: &Message<'_>, budget: &Budget) -> Result<BudgetVec<u8>, Error> {
+        let listed = message.size.filter(|size| (1..=MESSAGE).contains(size));
+        let size = listed.unwrap_or(MESSAGE);
+        let first = self.bytes(message, size, budget);
+        let bytes = match (first, listed) {
+            (Ok(bytes), Some(size)) if bytes.len() == size => bytes,
+            (Err(error), _) if error != Error::Answer("length") => return Err(error),
+            // Either the list is wrong, or this was not all of it. What comes
+            // a second time counts.
+            (first, _) => {
+                drop(first);
+                self.bytes(message, MESSAGE, budget)?
+            }
+        };
+        if bytes.is_empty() {
+            return Err(Error::Answer("nothing"));
+        }
+        Ok(bytes)
+    }
+
+    fn bytes(
+        &mut self,
+        message: &Message<'_>,
+        size: usize,
+        budget: &Budget,
+    ) -> Result<BudgetVec<u8>, Error> {
+        let mut room = [0; ADDRESS];
+        let url = self.address(message.blob, &mut room)?;
+        let mut bytes = BudgetVec::filled(budget, size, 0u8).map_err(|_| Error::Capacity)?;
+        let mut done;
+        let mut fails = 0;
         let request = Ask {
-            url: &url,
+            url,
             body: None,
             most: size,
         };
-        ask(&mut self.remote, request, &mut |part| {
-            let Some(part) = part else {
-                done = 0;
-                return Ok(());
-            };
-            let end = done + part.len();
-            let room = bytes.get_mut(done..end).ok_or(outbound_http::Error::Sink)?;
-            room.copy_from_slice(part);
-            done = end;
-            Ok(())
-        })?;
-        if done != size {
-            return Err(Error::Answer("size"));
+        loop {
+            done = 0;
+            let asked = self.remote.ask(request, &mut |part| {
+                let end = done + part.len();
+                let room = bytes.get_mut(done..end).ok_or(outbound_http::Error::Sink)?;
+                room.copy_from_slice(part);
+                done = end;
+                Ok(())
+            });
+            match asked {
+                Err(Error::Away) => self.remote.wait()?,
+                Err(Error::SignIn) if self.is_well() => return Err(Error::Answer("refused")),
+                Err(Error::Fails) => {
+                    fails += 1;
+                    // One message must not hold up all others for ever.
+                    if fails % FAILS == 0 && self.is_well() {
+                        return Err(Error::Answer("fails"));
+                    }
+                    self.remote.wait()?;
+                }
+                done => break done?,
+            }
         }
+        self.remote.answered();
+        bytes.truncate(done);
         Ok(bytes)
+    }
+
+    /// Whether it answers, though it fails at something.
+    fn is_well(&mut self) -> bool {
+        let ask = Ask {
+            url: &self.session,
+            body: None,
+            most: ANSWER,
+        };
+        self.remote.ask(ask, &mut |_| Ok(())).is_ok()
     }
 
     /// The objects that the `index`th answer lists.
@@ -461,9 +630,9 @@ fn call(
     most: usize,
     calls: std::fmt::Arguments<'_>,
 ) -> Result<(), Error> {
-    let admission = Alloc::UNLIMITED;
-    let body = td_alloc::format_in(
-        &admission,
+    let mut buffer = [0; REQUEST];
+    let body = td_alloc::format_into(
+        &mut buffer,
         format_args!(
             "{{\"using\":[\"urn:ietf:params:jmap:core\",\"urn:ietf:params:jmap:mail\"],\
              \"methodCalls\":{calls}}}"
@@ -497,7 +666,8 @@ fn result<'r>(
     let value = parts.next().ok_or(Error::Answer("jmap"))?;
     if named == Some("error") {
         return Err(match text(value.get("type")) {
-            Some("serverUnavailable" | "serverFail") => Error::Away,
+            Some("serverUnavailable") => Error::Away,
+            Some("serverFail") => Error::Fails,
             Some("requestTooLarge") => Error::Answer("length"),
             _ => Error::Answer("jmap-error"),
         });
@@ -508,44 +678,53 @@ fn result<'r>(
     Ok(value)
 }
 
-fn message(one: Value<'_>) -> Result<Message<'_>, Error> {
-    let wrong = Error::Answer("message");
-    let set = |field: &str| {
-        let set = one.get(field).and_then(Value::as_object).ok_or(wrong)?;
-        let mut all = set;
-        let good =
-            all.all(|(name, on)| (1..=255).contains(&name.len()) && on.as_bool() == Some(true));
-        if good {
-            Ok(set)
-        } else {
-            Err(wrong)
-        }
-    };
-    let size = one.get("size").and_then(number).ok_or(wrong)?;
-    let keywords = set("keywords")?;
-    if !keywords
-        .map(|(word, _)| word)
-        .all(crate::format::key::is_keyword)
-    {
-        return Err(wrong);
+fn folder(one: Value<'_>) -> Folder<'_> {
+    let maybe = |field: &str| one.get(field).filter(|value| !value.is_null());
+    let role = text(maybe("role")).filter(|role| is_role(role));
+    let order = one.get("sortOrder").map_or(Some(0), number);
+    let fit = order.and_then(|n| u32::try_from(n).ok());
+    let fit = fit.filter(|n| *n <= MAX_SORT_ORDER);
+    let parent = name(maybe("parentId"), "folder").ok();
+    Folder {
+        id: name(one.get("id"), "folder").unwrap_or_default(),
+        name: text(one.get("name")).unwrap_or_default(),
+        parent,
+        role,
+        // The end is the nearest to what is behind it.
+        order: fit.unwrap_or(MAX_SORT_ORDER),
+        subscribed: one.get("isSubscribed").and_then(Value::as_bool) == Some(true),
+        less: FolderLess {
+            role: maybe("role")
+                .filter(|_| role.is_none())
+                .map(|role| text(Some(role)).unwrap_or_default()),
+            order: fit.is_none(),
+            parent: maybe("parentId").is_some() && parent.is_none(),
+        },
     }
+}
+
+/// One without a time has none yet.
+fn message(one: Value<'_>) -> Result<Message<'_>, Error> {
+    let set = |field: &str| one.get(field).and_then(Value::as_object);
+    let size = one.get("size").and_then(number);
+    let received = text(one.get("receivedAt")).and_then(time);
     Ok(Message {
         id: name(one.get("id"), "message")?,
         blob: name(one.get("blobId"), "message")?,
-        thread: name(one.get("threadId"), "message")?,
-        // One that is too long for this machine is for this server too.
-        size: usize::try_from(size).unwrap_or(usize::MAX),
-        received: text(one.get("receivedAt")).and_then(time).ok_or(wrong)?,
-        folders: set("mailboxIds")?,
-        keywords,
+        thread: name(one.get("threadId"), "message").ok(),
+        size: size.and_then(|size| usize::try_from(size).ok()),
+        received: received.unwrap_or(0),
+        dated: received.is_some(),
+        folders: set("mailboxIds"),
+        keywords: set("keywords"),
     })
 }
 
 /// The message id that a message gives itself, by which an answer finds its
 /// thread. None if its header cannot be read: it is copied all the same.
-pub(crate) fn message_id(bytes: &[u8], end: Instant) -> Result<Option<String>, Error> {
+pub(crate) fn message_id(bytes: &[u8], end: Instant) -> Option<String> {
     let clock = RuntimeClock::new();
-    let deadline = clock.deadline_before(end).map_err(|_| Error::Capacity)?;
+    let deadline = clock.deadline_before(end).ok()?;
     let mut meter = Meter::new(deadline, crate::search_index::MESSAGE);
     let mut last = Tick(0);
     let mut work = Work {
@@ -555,21 +734,19 @@ pub(crate) fn message_id(bytes: &[u8], end: Instant) -> Result<Option<String>, E
         last: &mut last,
     };
     let admission = Alloc::UNLIMITED;
-    match own_identifier(&admission, bytes, MIB, &mut work) {
-        Err(HeaderError::Work(ports::Error::Deadline)) => Err(Error::Capacity),
-        Err(_) => Ok(None),
-        Ok(id) => Ok(id),
-    }
+    own_identifier(&admission, bytes, MIB, &mut work)
+        .ok()
+        .flatten()
 }
 
 fn text(value: Option<Value<'_>>) -> Option<&str> {
     value?.as_str()
 }
 
-/// An id or a name of at most 255 bytes.
+/// An id of at most 255 bytes, which no text in the store may have a NUL in.
 fn name<'a>(value: Option<Value<'a>>, about: &'static str) -> Result<&'a str, Error> {
     text(value)
-        .filter(|name| (1..=255).contains(&name.len()))
+        .filter(|name| (1..=255).contains(&name.len()) && !name.contains('\0'))
         .ok_or(Error::Answer(about))
 }
 
@@ -598,6 +775,25 @@ struct Text<'a>(&'a str);
 impl std::fmt::Display for Text<'_> {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         td_json::write_escaped(self.0, out)
+    }
+}
+
+/// The call that lists at most `limit` messages behind `mark`.
+struct Query<'a> {
+    account: &'a str,
+    mark: Mark,
+    limit: usize,
+}
+impl std::fmt::Display for Query<'_> {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { mark, limit, .. } = self;
+        let (account, after, position) = (Text(self.account), After(mark.second), mark.seen);
+        write!(
+            out,
+            "[\"Email/query\",{{\"accountId\":{account},{after}\"sort\":[{{\"property\":\
+             \"receivedAt\",\"isAscending\":true}}],\"position\":{position},\
+             \"limit\":{limit}}},\"q\"]"
+        )
     }
 }
 

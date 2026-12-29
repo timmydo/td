@@ -141,6 +141,12 @@ pub enum Row<'a> {
 
 pub const MAX_MAILBOX_NAME: usize = 1024;
 pub const MAX_ROLE: usize = 64;
+pub const MAX_SORT_ORDER: u32 = (1 << 31) - 1;
+/// Whether a folder may have this role.
+pub fn is_role(text: &str) -> bool {
+    let good = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-';
+    (1..=MAX_ROLE).contains(&text.len()) && text.bytes().all(good)
+}
 pub const MAX_ADDRESS: usize = 254;
 pub const MAX_RECIPIENTS: u32 = 1000;
 pub const MAX_RECEIPT_BYTES: usize = 32768;
@@ -370,15 +376,12 @@ impl Row<'_> {
             }
             Self::Mailbox(v) => {
                 text(v.name, MAX_MAILBOX_NAME, true)?;
-                if v.sort_order >= 1 << 31 {
+                if v.sort_order > MAX_SORT_ORDER {
                     return Err(Error::InvalidValue);
                 }
                 if let Some(role) = v.role {
                     text(role, MAX_ROLE, true)?;
-                    if !role
-                        .bytes()
-                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-                    {
+                    if !is_role(role) {
                         return Err(Error::InvalidValue);
                     }
                 }

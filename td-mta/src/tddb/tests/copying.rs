@@ -1,6 +1,6 @@
 //! Copying an account from a made-up server.
 use super::{
-    super::{Copy, Count, Halt, Unfit},
+    super::{Copy, Count, Halt},
     blobs::{download, usage},
     changes::{ask, emails, folder, set},
     *,
@@ -71,6 +71,28 @@ fn state(site: &Site) -> (String, u64, u64, bool) {
     td_mta_schema::snapshot::service(&mut db, 5000, &site.epoch, read)
         .unwrap()
         .unwrap()
+}
+
+/// What the store keeps of what the last run found.
+fn report(site: &Site) -> String {
+    let mut db = connect(&site.mail, &site.run, Role::Owner, &site.budget);
+    let args = [Arg::Value(Value::Bytes(ALICE.as_bytes()))];
+    let read = |db: &mut Writer<'_, RoleSocket>| {
+        let mut handle = None;
+        td_mta_schema::snapshot::singleton(db, "copy_report", &args, |row| {
+            match row.get(0) {
+                Some(Value::Blob(blob)) => handle = Some(*blob),
+                other => panic!("a report: {other:?}"),
+            }
+            Ok(())
+        })?;
+        let mut bytes = vec![0; 64 << 10];
+        let read = db.blob_read(&handle.unwrap(), 0, &mut bytes).unwrap();
+        bytes.truncate(read);
+        Ok(bytes)
+    };
+    let bytes = td_mta_schema::snapshot::service(&mut db, 5000, &site.epoch, read).unwrap();
+    String::from_utf8(bytes).unwrap()
 }
 
 /// Which run the store has open, or had. None was ever opened: 1.
@@ -210,6 +232,7 @@ fn an_account_is_copied_with_all_that_belongs_to_it() {
         there: 4,
         here: 4,
         failed: 0,
+        less: 0,
     };
     assert_eq!(copy(&site, &fake), Ok(all));
     assert_eq!(state(&site), ("complete".into(), 4, 4, false));
@@ -286,6 +309,7 @@ fn an_account_is_copied_with_all_that_belongs_to_it() {
         there: 5,
         here: 5,
         failed: 0,
+        less: 0,
     };
     assert_eq!(copy(&site, &fake), Ok(all));
     // The session, and twice the folders, a page and the end; one body.
@@ -386,6 +410,7 @@ fn a_message_whose_time_changes_there_is_copied_once() {
             there: 4,
             here: 4,
             failed: 0,
+            less: 0,
         };
         assert_eq!(copy(&site, &fake), Ok(all), "{id}");
         assert_eq!(fake.borrow().moves, None);
@@ -398,24 +423,323 @@ fn a_message_that_cannot_be_copied_does_not_stop_the_others() {
     let site = Site::new();
     open(&site);
     let mut account = account();
-    account.mail[2].folders = vec!["nowhere".into()];
+    let bad = |id: &str, breaks| Mail {
+        breaks: Some(breaks),
+        ..mail(id, 1_002)
+    };
     account.mail.push(Mail {
         bytes: Vec::new(),
         ..mail("empty", 9)
     });
+    account.mail.push(bad("gone", There::Gone));
+    account.mail.push(bad("fails", There::Fails));
+    account.mail.push(bad("refused", There::SignIn));
     account.mail.push(Mail {
-        folders: vec!["".into()],
-        ..mail("wrong", 1_002)
+        wrong: vec![("blobId", "null".into())],
+        ..mail("say \"\u{202e}\n", 1_003)
     });
     let fake = RefCell::new(account);
     let count = Count {
-        there: 6,
-        here: 3,
-        failed: 3,
+        there: 9,
+        here: 4,
+        failed: 5,
+        less: 0,
+    };
+    assert_eq!(copy_by(&site, &site.run, &fake, 1000), Ok(count));
+    let ended = "not complete, see the report";
+    assert_eq!(state(&site), (ended.into(), 9, 4, false));
+    assert_eq!(seen(&site).len(), 4);
+    let report = report(&site);
+    let mut lines: Vec<_> = report.lines().collect();
+    lines[5..].sort_unstable();
+    assert_eq!(
+        lines,
+        [
+            ended,
+            "9 messages there",
+            "4 of them are here",
+            "5 could not be copied",
+            "0 messages and folders are not the same here",
+            "message \"empty\" in \"Eingang\" is not copied: it has no bytes there",
+            "message \"fails\" in \"Eingang\" is not copied: \
+             the other server fails at it each time",
+            "message \"gone\" in \"Eingang\" is not copied: its bytes are not there",
+            "message \"refused\" in \"Eingang\" is not copied: \
+             the answer of the other server was not understood",
+            "message \"say \\\"\\u{202e}\\n\" is not copied: \
+             the other server does not say where its bytes are",
+        ]
+    );
+    // It is copied by the next run if the other server has it again.
+    for mail in &mut fake.borrow_mut().mail {
+        mail.breaks = None;
+    }
+    open(&site);
+    let count = Count {
+        there: 9,
+        here: 7,
+        failed: 2,
+        less: 0,
     };
     assert_eq!(copy(&site, &fake), Ok(count));
-    assert_eq!(state(&site), ("not complete".into(), 6, 3, false));
-    assert_eq!(seen(&site).len(), 3);
+}
+
+/// Whatever the other server says of a folder or message, td-mail reads the
+/// account afterwards, and each of them is in it.
+#[test]
+fn an_account_can_be_read_whatever_its_folders_and_messages_were() {
+    let site = Site::new();
+    open(&site);
+    let long = "x".repeat(255);
+    let wide = "\u{e9}".repeat(600);
+    let mut list = vec![there("in", "Eingang", None, Some("inbox"))];
+    for (n, (field, value)) in [
+        ("name", json!("")),
+        ("name", json!(7)),
+        ("name", json!("\0")),
+        ("name", json!("a\nb\u{7f}\u{85}")),
+        ("name", json!("Cafe\u{301}")),
+        ("name", json!("/")),
+        ("name", json!("..")),
+        ("name", json!("Same")),
+        ("name", json!("Same")),
+        ("name", json!("same")),
+        ("name", json!("Eingang")),
+        ("name", json!(wide.as_str())),
+        ("name", json!("\u{fffe}\u{202e}")),
+        ("role", json!("Inbox")),
+        ("role", json!("inbox")),
+        ("role", json!("all_mail")),
+        ("role", json!("trash")),
+        ("role", json!("trash")),
+        ("role", json!("unheard-of")),
+        ("role", json!("r".repeat(64).as_str())),
+        ("role", json!("r".repeat(65).as_str())),
+        ("role", json!("\u{e9}")),
+        ("role", json!("")),
+        ("sortOrder", json!((1u64 << 31) - 1)),
+        ("sortOrder", json!(1u64 << 31)),
+        ("sortOrder", json!(u64::MAX)),
+        ("sortOrder", json!(-1)),
+        ("isSubscribed", Json::Null),
+        ("parentId", json!("nowhere")),
+        ("parentId", json!("f29")),
+        ("parentId", json!("f31")),
+        ("parentId", json!("f30")),
+        ("id", json!("f0")),
+        ("id", json!("")),
+        ("id", json!(long.as_str())),
+        ("id", json!("\0")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut one = there(&format!("f{n}"), &format!("F{n}"), None, None);
+        one.insert(field, value);
+        list.push(one);
+    }
+    let listed = list.len();
+    let words: String = (0..2000).map(|n| format!("\"w{n}\":true,")).collect();
+    let mut all = Vec::new();
+    for (n, (field, value)) in [
+        ("id", format!("\"{long}\"")),
+        ("threadId", format!("\"{long}\"")),
+        ("threadId", "\"\"".into()),
+        ("threadId", "\"\\u0000\"".into()),
+        (
+            "mailboxIds",
+            "{\"f0\":true,\"f12\":true,\"f33\":true}".into(),
+        ),
+        ("mailboxIds", "{}".into()),
+        ("mailboxIds", "{\"in\":null}".into()),
+        ("keywords", "{\"\":true}".into()),
+        ("keywords", format!("{{\"{long}\":true,\"{long}y\":true}}")),
+        ("keywords", "{\"\\u00e9\":true,\"\\u0000\":true}".into()),
+        ("keywords", "{\"a\\\\b\":true,\"(\":true,\"~\":true}".into()),
+        ("keywords", format!("{{{words}\"$seen\":true}}")),
+        ("size", "0".into()),
+        ("size", "18446744073709551616".into()),
+        ("receivedAt", "\"0000-01-01T00:00:00Z\"".into()),
+        ("receivedAt", "\"0000-01-01T00:00:00.001Z\"".into()),
+        ("receivedAt", "\"1969-12-31T23:59:59.999Z\"".into()),
+        ("receivedAt", "\"9999-12-31T23:59:59.999Z\"".into()),
+        ("receivedAt", "\"9999-12-31T23:59:60Z\"".into()),
+        ("receivedAt", "\"+10000-01-01T00:00:00Z\"".into()),
+        ("receivedAt", "\"2024-02-30T00:00:00Z\"".into()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        all.push(Mail {
+            wrong: vec![(field, value)],
+            ..mail(&format!("m{n}"), 1_000 * n as i64)
+        });
+    }
+    let headers = [
+        "Message-ID: <>".to_owned(),
+        format!("Message-ID: <{}@a>", "x".repeat(996)),
+        format!("Message-ID: <{}@a>", "x".repeat(1002)),
+        "Message-ID: <\u{e9}\0@a>".to_owned(),
+        "Date: yesterday\r\nFrom: \0\r\nSubject: =?x?B?".to_owned(),
+        "no header".to_owned(),
+    ];
+    for (n, header) in headers.iter().enumerate() {
+        all.push(Mail {
+            bytes: format!("{header}\r\n\r\nText").into_bytes(),
+            ..mail(&format!("h{n}"), 1_000_000 + n as i64)
+        });
+    }
+    let sent = all.len();
+    let fake = RefCell::new(Fake {
+        folders: list,
+        mail: all,
+        ..Fake::default()
+    });
+    let count = copy(&site, &fake);
+    let count = count.unwrap_or_else(|error| panic!("{error:?}: {:?}", state(&site)));
+    assert_eq!((count.here, count.failed), (sent as u64, 0));
+    let text = report(&site);
+    // Each is there under a name of its own, but for the three whose ids are
+    // no ids.
+    let held = folders(&site);
+    assert_eq!(held.len(), listed - 3, "{held:#?}\n{text}");
+    let ids = emails(&site);
+    assert_eq!(ids.len(), sent);
+    for ids in ids.chunks(8) {
+        let args = json!({"ids": ids.to_vec()});
+        let answer = ask(site.service(), &site.password, "Email/get", args);
+        let list = answer["list"].as_array().map(|list| list.len());
+        assert_eq!(list, Some(ids.len()), "{answer:?}");
+    }
+    assert_eq!(seen(&site).len(), sent);
+    // The next run changes nothing of it, whatever the order.
+    let before = (folders(&site), seen(&site));
+    fake.borrow_mut().folders.reverse();
+    open(&site);
+    assert_eq!(copy(&site, &fake), Ok(count));
+    assert_eq!(report(&site), text);
+    assert_eq!((folders(&site), seen(&site)), before);
+}
+
+/// A server that answers, but says each time that it cannot, is left alone
+/// for longer and longer.
+#[test]
+fn a_server_that_says_that_it_is_away_is_asked_less_and_less() {
+    for error in ["serverUnavailable", "serverFail"] {
+        let site = Site::new();
+        open(&site);
+        let fake = RefCell::new(Fake {
+            errs: (12, error),
+            ..account()
+        });
+        let waited = RefCell::new(Vec::new());
+        let wait = |pause: Duration| {
+            waited.borrow_mut().push(pause.as_secs());
+            true
+        };
+        let copy = Copy {
+            store: site.service().store,
+            epoch: StoreEpoch::from_bytes(site.epoch),
+            account: ALICE,
+            run: store_run(&site),
+            wait: &wait,
+        };
+        assert_eq!(copy.run(&fake, SESSION).unwrap().here, 4);
+        let expected = [1, 2, 4, 8, 16, 32, 64, 128, 256, 300, 300, 300];
+        assert_eq!(*waited.borrow(), expected, "{error}");
+    }
+}
+
+/// The second pass counts anew, which nobody has to see.
+#[test]
+fn what_the_store_says_of_a_copy_does_not_fall_back() {
+    let site = Site::new();
+    open(&site);
+    let fake = RefCell::new(account());
+    // The first pass asks for the folders, a page, its messages and the end.
+    let whole = 1 + 3 + 4 + 1;
+    fake.borrow_mut().fails = Some((whole, There::Away));
+    let seen = Cell::new(0);
+    let wait = |_: Duration| {
+        seen.set(seen.get() + 1);
+        assert_eq!(fake.try_borrow().map(|fake| fake.asked).ok(), Some(whole));
+        let waiting = "waiting for the other server".into();
+        assert_eq!(state(&site), (waiting, 4, 4, true));
+        true
+    };
+    let copy = Copy {
+        store: site.service().store,
+        epoch: StoreEpoch::from_bytes(site.epoch),
+        account: ALICE,
+        run: store_run(&site),
+        wait: &wait,
+    };
+    assert_eq!(copy.run(&fake, SESSION).unwrap().here, 4);
+    assert_eq!(seen.get(), 1);
+}
+
+#[test]
+fn a_message_comes_without_what_cannot_be_stored_of_it() {
+    let site = Site::new();
+    open(&site);
+    let mut account = account();
+    let more = |id: &str, received, folders: &[&str], wrong| Mail {
+        folders: folders.iter().map(|one| one.to_string()).collect(),
+        wrong,
+        ..mail(id, received)
+    };
+    let flags = vec![("keywords", "{\"$seen\":true,\"Two words\":true}".into())];
+    account.mail = vec![
+        more("flag", 1_000, &["work"], flags),
+        more("half", 2_000, &["work", "nowhere"], Vec::new()),
+        more("lost", 3_000, &["nowhere"], Vec::new()),
+        more("time", 4_000, &["in"], vec![("receivedAt", "7".into())]),
+    ];
+    let fake = RefCell::new(account);
+    let count = Count {
+        there: 4,
+        here: 4,
+        failed: 0,
+        less: 4,
+    };
+    let expected = [
+        ("flag", "Work", "1970-01-01T00:00:01Z"),
+        ("half", "Work", "1970-01-01T00:00:02Z"),
+        ("lost", "Eingang", "1970-01-01T00:00:03Z"),
+    ];
+    // The next run finds nothing new, and says the same of them.
+    for _ in 0..2 {
+        assert_eq!(copy(&site, &fake), Ok(count));
+        let ended = "complete, see the report";
+        assert_eq!(state(&site), (ended.into(), 4, 4, false));
+        let held = seen(&site);
+        assert_eq!(held.len(), 4);
+        for (id, folder, time) in expected {
+            let of = |one: &&Seen| one.0.starts_with(&format!("Subject: {id}\r\n"));
+            let one = held.iter().find(of).unwrap();
+            assert_eq!(one.1, [folder], "{id}");
+            assert_eq!(one.2, ["$seen"], "{id}");
+            assert_eq!(one.3, time, "{id}");
+        }
+        let report = report(&site);
+        let mut lines: Vec<_> = report.lines().skip(5).collect();
+        lines.sort_unstable();
+        let folder = "is here without its place in the folder with the id \"nowhere\", \
+                      which is not in the list of folders there";
+        assert_eq!(
+            lines,
+            [
+                "message \"flag\" in \"Work\" is here without the flag \"Two words\", \
+                 which JMAP does not allow",
+                &format!("message \"half\" in \"Work\" {folder}"),
+                "message \"lost\" is here without a folder of its own: it went to the inbox",
+                &format!("message \"lost\" {folder}"),
+                "message \"time\" in \"Eingang\" is here without its time, \
+                 which was not understood: it has that of the message before it",
+            ]
+        );
+        open(&site);
+    }
 }
 
 #[test]
@@ -499,6 +823,42 @@ fn a_folder_made_anew_there_takes_the_place_of_the_old_one() {
     assert_eq!(emails(&site), ids);
 }
 
+/// A folder here has the name that one there gets. The mail goes on.
+#[test]
+fn a_folder_whose_new_name_is_taken_here_keeps_the_old_one() {
+    let site = Site::new();
+    open(&site);
+    let fake = RefCell::new(account());
+    copy(&site, &fake).unwrap();
+    let own = folder(&site, "Party");
+    fake.borrow_mut().folders[1] = there("work", "Party", None, None);
+    fake.borrow_mut().mail.push(Mail {
+        folders: vec!["work".into()],
+        ..mail("m5", 2_000)
+    });
+    let count = Count {
+        there: 5,
+        here: 5,
+        failed: 0,
+        less: 1,
+    };
+    open(&site);
+    assert_eq!(copy(&site, &fake), Ok(count));
+    let line = "\nthe folder \"Party\" is here as it was before: \
+                another folder here has this name, \
+                or the one that it is in there is not here\n";
+    assert!(report(&site).ends_with(line));
+    let new = seen(&site).into_iter().find(|one| one.0.contains("m5"));
+    assert_eq!(new.unwrap().1, ["Work"]);
+    // It gets the name as soon as it is free.
+    let gone = json!({"destroy": [own]});
+    ask(site.service(), &site.password, "Mailbox/set", gone);
+    open(&site);
+    assert_eq!(copy(&site, &fake), Ok(Count { less: 0, ..count }));
+    let new = seen(&site).into_iter().find(|one| one.0.contains("m5"));
+    assert_eq!(new.unwrap().1, ["Party"]);
+}
+
 /// What a run of before does, whose process does not know of it.
 #[test]
 fn a_run_ends_when_the_copy_is_opened_again() {
@@ -543,12 +903,6 @@ fn a_copy_ends_when_the_operator_or_the_store_says_so() {
     let what = "another account than before".into();
     assert_eq!(state(&site), (what, 0, 0, false));
     open(&site);
-    // A folder here has the name that one there gets.
-    folder(&site, "Party");
-    fake.borrow_mut().folders[1] = there("work", "Party", None, None);
-    assert_eq!(copy(&site, &fake), Err(Halt::Folder(Unfit::Taken)));
-    let what = "a folder name is taken here".into();
-    assert_eq!(state(&site), (what, 0, 0, false));
     // A restored store is another one.
     renew_epoch(site.service().store, &[ALICE, BOB]);
     assert_eq!(copy(&site, &fake), Err(Halt::Store(Error::Conflict)));
