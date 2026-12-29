@@ -2,7 +2,7 @@
 use super::{columns, Card, CELL_WIDTH};
 use core::fmt::{self, Write};
 
-const CARD: [u8; 4] = [0x18, 0x20, 0x28, 0];
+pub(crate) const CARD: [u8; 4] = [0x18, 0x20, 0x28, 0];
 pub const WAVE_LENGTH: usize = 80;
 type Rect = (usize, usize, usize, usize);
 type Color = [u8; 4];
@@ -48,6 +48,7 @@ pub struct View<'a> {
     pub target: Option<Rect>,
     pub opening: bool,
     pub choices: bool,
+    pub approval: Option<&'a crate::Approval>,
 }
 
 struct Heading {
@@ -122,6 +123,9 @@ impl<T> Card<T> {
                 card,
             ));
             return;
+        }
+        if let Some(approval) = view.approval {
+            return approval.paint((width, height), &mut draw);
         }
         let w = width.saturating_sub(16).min(800);
         let columns = columns(width);

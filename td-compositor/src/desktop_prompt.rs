@@ -2,6 +2,9 @@
 //! after checking the current seat, destination and live task.
 use super::*;
 
+/// How long a command shows before a key can run it.
+const COMMAND_ARMS: Duration = Duration::from_millis(700);
+
 fn valid_field(field: &[u8]) -> bool {
     let text = field.split(|b| *b == 0).next().unwrap_or_default();
     text.iter().all(|b| (32..=126).contains(b))
@@ -599,6 +602,115 @@ impl Runtime {
         crate::allocation::copy_vec(&self.admission, &p.audio).map_err(|_| String::new())
     }
 
+    fn command_live(&mut self, id: u64) -> bool {
+        self.agent_live(id)
+            && self.agent_scene_available()
+            && self.prompt_mut().is_some_and(|p| {
+                !p.card.paused
+                    && p.lease.is_none()
+                    && p.task
+                        .as_ref()
+                        .is_some_and(|t| !t.summarizing && t.can_continue())
+            })
+    }
+
+    /// Shows a command and why the person is asked. The answer is
+    /// one byte on `stream`, and nothing else but the person's key sends
+    /// `Run`. A closed stream answers no.
+    pub(crate) fn ask_command(
+        &mut self,
+        id: u64,
+        field: &[u8],
+        mut stream: std::os::unix::net::UnixStream,
+    ) {
+        use std::io::Write;
+        use td_agent_prompt::{Approval, Verdict, APPROVAL_SECONDS};
+        if self.agent_live(id) && self.prompt_mut().is_some_and(|p| p.lease.is_some()) {
+            let _ = stream.write_all(&[Verdict::Unattended.byte()]);
+            return;
+        }
+        if !self.command_live(id) || stream.set_nonblocking(true).is_err() {
+            return;
+        }
+        let size = self.desktop_dimensions();
+        let Some(approval) = field
+            .split_at_checked(td_agent_prompt::QUESTION)
+            .and_then(|(command, why)| Approval::new(command, why))
+            .filter(|approval| approval.fits(size.width, size.height))
+        else {
+            let _ = stream.write_all(&[Verdict::Hidden.byte()]);
+            return;
+        };
+        let now = Instant::now();
+        if let Some(p) = self.prompt_mut().filter(|p| p.command.is_none()) {
+            let until = now + Duration::from_secs(APPROVAL_SECONDS);
+            p.lengthen(until + Duration::from_secs(10));
+            p.command = Some(crate::screenshot::CommandRequest {
+                id,
+                approval,
+                armed: now + COMMAND_ARMS,
+                until,
+                stream,
+            });
+        }
+        if self.asking() {
+            self.repaint();
+        }
+    }
+
+    /// Whether the key was the open command's to take.
+    fn command_key(&mut self, key: td_agent_prompt::Key, now: Instant) -> bool {
+        use td_agent_prompt::Verdict;
+        let size = self.desktop_dimensions();
+        let Some(request) = self.prompt_mut().and_then(|p| p.command.as_ref()) else {
+            return false;
+        };
+        let Some(verdict) = request.approval.answer(key) else {
+            return false;
+        };
+        let (id, armed) = (request.id, now >= request.armed);
+        // The display can shrink under an open card.
+        let shown = request.approval.fits(size.width, size.height);
+        match verdict {
+            Some(Verdict::Run) if !armed => {}
+            Some(Verdict::Run) if !shown => self.settle_command(Verdict::Hidden, now),
+            Some(Verdict::Run) if !self.command_live(id) => {
+                if let Some(p) = self.prompt_mut() {
+                    p.command = None;
+                }
+            }
+            Some(verdict) => self.settle_command(verdict, now),
+            None => {}
+        }
+        true
+    }
+
+    fn settle_command(&mut self, verdict: td_agent_prompt::Verdict, now: Instant) {
+        use std::io::Write;
+        use td_agent_prompt::{Verdict, RUN_SECONDS};
+        if let Some(p) = self.prompt_mut() {
+            if let Some(mut request) = p.command.take() {
+                if verdict == Verdict::Run {
+                    // The command's own time, and a while to report it.
+                    p.lengthen(now + Duration::from_secs(RUN_SECONDS + 10));
+                }
+                let _ = request.stream.write_all(&[verdict.byte()]);
+            }
+        }
+    }
+
+    /// Answers a command nobody answered in time.
+    pub(super) fn expire_command(&mut self, now: Instant) -> bool {
+        let expired = self
+            .prompt_mut()
+            .and_then(|p| p.command.as_ref())
+            .is_some_and(|request| now >= request.until);
+        if expired {
+            self.settle_command(td_agent_prompt::Verdict::Unanswered, now);
+        }
+        expired
+    }
+
     pub(super) fn prompt_action(&mut self, action: ScreenshotAction) -> Result<(), String> {
         use td_agent_prompt::{Action, Input, Key, Stop};
 
@@ -606,6 +718,9 @@ impl Runtime {
         let Some(key) = action.prompt_key() else {
             return Ok(());
         };
+        if self.command_key(key, Instant::now()) {
+            return Ok(());
+        }
         let Some(p) = self.prompt_mut().filter(|p| p.remote.is_none()) else {
             return Ok(());
         };

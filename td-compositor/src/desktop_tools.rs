@@ -511,6 +511,9 @@ impl Runtime {
             p.finish(b"Task timed out.");
             return true;
         }
+        if p.command.is_some() {
+            return self.expire_command(now);
+        }
         let Some(mut link) = task.follow_up.take() else {
             return false;
         };

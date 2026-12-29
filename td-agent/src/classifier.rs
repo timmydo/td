@@ -5,9 +5,15 @@
 
 use td_json::Json;
 
+use crate::client;
 use crate::config::Client;
+use crate::conversation::{charge, failed_cost};
+use crate::cost::Pricing;
+use crate::key::Secret;
+use crate::models::Model;
 
 use crate::prompts::{Name, Prompts};
+use crate::store::Basis;
 
 /// The reasoning stage's policy text.
 pub const POLICY: &str = include_str!("../prompt/classifier.txt");
@@ -715,6 +721,227 @@ pub fn combine(
             _ => None,
         },
         reason: format!("{jev_said}; {reasoning_said}"),
+    }
+}
+
+type Sent = Result<td_fetch_client::Response, td_fetch_client::Error>;
+
+/// The models both stages are asked with, found before anything is.
+#[derive(Clone)]
+pub struct Stages {
+    /// Jev's endpoint and price, or why it cannot be asked.
+    jev: Result<(String, Option<Pricing>), String>,
+    model: Option<Model>,
+}
+
+/// One stage's request: its members, their size and what it may cost.
+pub struct Stage {
+    pub head: String,
+    pub bytes: u64,
+    pub reserved: u64,
+    pricing: Option<Pricing>,
+}
+
+/// Both stages' requests about one action, Jev's with its endpoint.
+pub struct Requests {
+    pub reasoning: Stage,
+    pub jev: Result<(String, Stage), String>,
+}
+
+/// What a stage said, and what its request came to.
+pub struct Heard<T> {
+    pub said: T,
+    pub usage: Option<client::Usage>,
+    pub cost: (u64, Basis),
+    pub outcome: String,
+}
+
+impl Stages {
+    /// `find` looks a model up, or says why it cannot be asked; its first
+    /// word is the configuration key that names it.
+    pub fn find(
+        client: &Client,
+        find: impl Fn(&str, &str) -> Result<Option<Model>, String>,
+    ) -> Result<Self, String> {
+        // Auto mode asks Jev whatever `data_collection` says of a
+        // conversation's own requests (DESIGN.md §11).
+        let jev = match jev_url(&client.base_url) {
+            None => {
+                Err("`base_url` does not end in `/v1`, beside which Jev's endpoint is".to_string())
+            }
+            Some(url) => {
+                find("`classifier_fast_model`", &client.classifier_fast_model).and_then(|model| {
+                    let pricing = model.and_then(|m| m.pricing);
+                    match jev_unbounded(pricing) {
+                        Some(why) => Err(why),
+                        None => Ok((url, pricing)),
+                    }
+                })
+            }
+        };
+        if let (Err(why), true) = (&jev, client.jev_required) {
+            return Err(format!("Jev is unavailable, and `jev_required`: {why}"));
+        }
+        let model = find("`classifier_model`", &client.classifier_model)
+            .map_err(|why| format!("the reasoning stage cannot be asked: {why}"))?;
+        if model.as_ref().is_some_and(|m| !m.supports("max_tokens")) {
+            return Err(format!(
+                "{} takes no max_tokens; set `classifier_model` to a model that does",
+                client.classifier_model
+            ));
+        }
+        Ok(Self { jev, model })
+    }
+
+    fn output(&self) -> u64 {
+        crate::limit::CLASSIFIER
+            .limit(self.model.as_ref(), None)
+            .most
+    }
+
+    /// The most two requests of `bytes` each may cost.
+    pub fn most(&self, bytes: u64) -> u64 {
+        let cost = |pricing: Option<Pricing>, output| {
+            pricing.map_or(0, |p| p.reserve(bytes.div_ceil(4), output))
+        };
+        cost(self.model.as_ref().and_then(|m| m.pricing), self.output())
+            .saturating_add(self.jev.as_ref().map_or(0, |(_, p)| cost(*p, 0)))
+    }
+
+    /// Both requests about `state`, or why they are not asked.
+    pub fn requests(
+        self,
+        client: &Client,
+        state: &Json,
+        prompts: &Prompts,
+    ) -> Result<Requests, String> {
+        let stage = |head: String, pricing: Option<Pricing>, output| {
+            let bytes = head.len() as u64 + 2;
+            Stage {
+                reserved: pricing.map_or(0, |p| p.reserve(bytes.div_ceil(4), output)),
+                head,
+                bytes,
+                pricing,
+            }
+        };
+        let output = self.output();
+        let reasoning = stage(
+            reasoning_head(client, output, state, prompts),
+            self.model.as_ref().and_then(|m| m.pricing),
+            output,
+        );
+        // Jev's request: its body, without braces, as a head; billed by
+        // its input alone.
+        let jev = self.jev.map(|(url, pricing)| {
+            let body = jev_body(&client.classifier_fast_model, state, prompts);
+            let head = body
+                .strip_prefix('{')
+                .and_then(|b| b.strip_suffix('}'))
+                .unwrap_or_default()
+                .to_string();
+            (url, stage(head, pricing, 0))
+        });
+        // Each request is logged whole, escaped once more: one past a
+        // line of the log is not asked, its text not cut.
+        if !logged(&reasoning.head) || jev.as_ref().is_ok_and(|(_, jev)| !logged(&jev.head)) {
+            return Err(
+                "its request would be past the bound of a line of the conversation's log".into(),
+            );
+        }
+        Ok(Requests { reasoning, jev })
+    }
+}
+
+impl Requests {
+    /// The most both may cost.
+    pub fn reserved(&self) -> u64 {
+        self.reasoning
+            .reserved
+            .saturating_add(self.jev.as_ref().map_or(0, |(_, jev)| jev.reserved))
+    }
+
+    /// Asks the two at once, Jev on a thread of its own. The second reply
+    /// is Jev's, when it was asked.
+    pub fn send(&self, client: &Client, key: &Secret) -> (Sent, Option<Sent>) {
+        let asked = self.jev.as_ref().ok().map(|(url, jev)| {
+            let (url, body, key) = (url.clone(), format!("{{{}}}", jev.head), key.clone());
+            std::thread::Builder::new().spawn(move || {
+                let headers = client::headers(key.expose());
+                let headers: Vec<(&str, &str)> =
+                    headers.iter().map(|(n, v)| (*n, v.as_str())).collect();
+                td_fetch_client::post(&url, &headers, body.as_bytes(), Some(client::MAX_REPLY))
+            })
+        });
+        let sent = crate::conversation::post(client, key, &format!("{{{}}}", self.reasoning.head));
+        let replied = asked.map(|spawned| match spawned {
+            Ok(thread) => thread.join().unwrap_or_else(|_| {
+                Err(td_fetch_client::Error::Io(
+                    "the thread asking Jev failed".into(),
+                ))
+            }),
+            // Never sent, so nothing is charged.
+            Err(e) => Err(td_fetch_client::Error::Refused(format!(
+                "no thread could ask Jev: {e}"
+            ))),
+        });
+        (sent, replied)
+    }
+}
+
+impl Stage {
+    /// The reasoning stage's reply.
+    pub fn reasoning(&self, sent: Sent) -> Heard<Result<(Verdict, String), String>> {
+        match client::classify(sent) {
+            Ok(completion) => {
+                let said = reasoning_verdict(completion.content.as_deref().unwrap_or_default());
+                Heard {
+                    outcome: match &said {
+                        Ok((verdict, _)) => format!("answered {}", verdict.word()),
+                        Err(why) => why.clone(),
+                    },
+                    said,
+                    usage: completion.usage,
+                    cost: charge(completion.usage, self.pricing, self.reserved),
+                }
+            }
+            Err(failure) => {
+                let (usage, cost) = failed_cost(&failure, self.reserved);
+                Heard {
+                    said: Err(format!("its request failed: {}", failure.outcome())),
+                    usage,
+                    cost,
+                    outcome: failure.outcome(),
+                }
+            }
+        }
+    }
+
+    /// Jev's reply.
+    pub fn fast(&self, sent: Sent) -> Heard<Fast> {
+        match client::reply(sent) {
+            Ok((value, _)) => {
+                let usage = jev_usage(&value);
+                let (said, outcome) = match jev_answers(&value) {
+                    Ok(jev) => (Fast::Answered(jev), "answered".to_string()),
+                    Err(why) => (Fast::Failed(why.clone()), why),
+                };
+                Heard {
+                    said,
+                    usage,
+                    cost: charge(usage, self.pricing, self.reserved),
+                    outcome,
+                }
+            }
+            Err(failure) => {
+                let (usage, cost) = failed_cost(&failure, self.reserved);
+                Heard {
+                    said: Fast::Failed(failure.outcome()),
+                    usage,
+                    cost,
+                    outcome: failure.outcome(),
+                }
+            }
+        }
     }
 }
 

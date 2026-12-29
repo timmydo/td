@@ -13929,6 +13929,96 @@ mod tests {
     }
 
     #[test]
+    fn a_command_waits_for_the_persons_own_key() {
+        use std::io::Read;
+        use td_agent_prompt::Verdict;
+        use ScreenshotAction::*;
+        let (mut rt, _) = recorded(false);
+        let _queue = app_launcher(&mut rt);
+        app_window(&mut rt, 1, "td-news");
+        for action in [Ask, Type(b'x'), Submit] {
+            rt.screenshot(action).unwrap();
+        }
+        let (id, ..) = rt.take_agent_capture().unwrap();
+        let ask = |rt: &mut Runtime, id: u64, command: &[u8]| {
+            let mut field = [0; td_agent_prompt::QUESTION + td_agent_prompt::WHY];
+            field[..command.len()].copy_from_slice(command);
+            let (stream, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+            peer.set_read_timeout(Some(Duration::from_millis(50)))
+                .unwrap();
+            rt.ask_command(id, &field, stream);
+            peer
+        };
+        // The byte that came, nothing for a closed stream, or none yet.
+        let heard = |mut peer: &std::os::unix::net::UnixStream| {
+            let mut byte = [0];
+            match peer.read(&mut byte) {
+                Ok(1) => Some(Verdict::parse(byte[0])),
+                Ok(_) => Some(None),
+                Err(_) => None,
+            }
+        };
+        let arm = |rt: &mut Runtime| {
+            rt.prompt_mut().unwrap().command.as_mut().unwrap().armed = Instant::now();
+        };
+        let peer = ask(&mut rt, id, b"ls -l");
+        assert_eq!(heard(&peer), None);
+        // A second request cannot replace what is on the display.
+        assert_eq!(heard(&ask(&mut rt, id, b"rm -r x")), Some(None));
+        // Neither a key already on its way, nor any other, runs it.
+        rt.screenshot(Type(b'y')).unwrap();
+        arm(&mut rt);
+        for action in [Submit, Type(b'x'), Type(b' ')] {
+            rt.screenshot(action).unwrap();
+        }
+        assert_eq!(heard(&peer), None);
+        assert!(rt.agent_live(id));
+        rt.screenshot(Type(b'y')).unwrap();
+        assert_eq!(heard(&peer), Some(Some(Verdict::Run)));
+        assert!(rt.agent_live(id));
+        assert!(rt.prompt_mut().unwrap().command.is_none());
+        let left = rt.prompt_mut().unwrap().pending.as_ref().unwrap().1 - Instant::now();
+        assert!(left > Duration::from_secs(td_agent_prompt::RUN_SECONDS));
+
+        let peer = ask(&mut rt, id, b"ls");
+        rt.screenshot(Type(b'n')).unwrap();
+        assert_eq!(heard(&peer), Some(Some(Verdict::Refused)));
+        assert_eq!(
+            heard(&ask(&mut rt, id, b"echo \x1b[2K")),
+            Some(Some(Verdict::Hidden))
+        );
+        assert_eq!(
+            heard(&ask(&mut rt, id, &[b'\n', b'x'].repeat(500))),
+            Some(Some(Verdict::Hidden))
+        );
+        assert_eq!(heard(&ask(&mut rt, id + 1, b"ls")), Some(None));
+
+        let peer = ask(&mut rt, id, b"ls");
+        let until = rt.prompt_mut().unwrap().command.as_ref().unwrap().until;
+        assert!(!rt.advance_desktop_task(Instant::now()));
+        assert!(rt.advance_desktop_task(until));
+        assert_eq!(heard(&peer), Some(Some(Verdict::Unanswered)));
+        assert!(rt.agent_live(id));
+
+        // A background goal has no one at the prompt.
+        let (lease, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        lease.set_nonblocking(true).unwrap();
+        rt.prompt_mut().unwrap().lease = Some(lease);
+        assert_eq!(
+            heard(&ask(&mut rt, id, b"ls")),
+            Some(Some(Verdict::Unattended))
+        );
+        rt.prompt_mut().unwrap().lease = None;
+
+        // Canceling the task takes the command with it.
+        let peer = ask(&mut rt, id, b"ls");
+        arm(&mut rt);
+        rt.screenshot(Backspace).unwrap();
+        assert_eq!(heard(&peer), Some(None));
+        assert!(!rt.agent_live(id));
+    }
+
+    #[test]
     fn desktop_grid_selects_duplicate_windows_and_switches_workspace() {
         use ScreenshotAction::*;
         let (mut rt, _) = recorded(false);

@@ -493,7 +493,7 @@ mod tests {
         assert!(request(&a, root, 0, || false).is_none());
         let command = tool_command(
             (root, 120u64.to_be_bytes()),
-            (root, &source::Repository::installed()),
+            (root, &source::Repository::installed(), None),
             &state,
             &a,
             &answer,

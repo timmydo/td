@@ -3,9 +3,11 @@
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
+mod approval;
 mod apps;
 mod caption;
 mod desktop;
+pub use approval::{Approval, Verdict, APPROVAL_SECONDS, RUN_SECONDS, WHY};
 pub use apps::{App, AppLayout, AppRequest, AppStep};
 pub use caption::{add_caption, peak, quiet_clip, Segments, BLOCK_BYTES};
 pub use desktop::{
@@ -13,6 +15,7 @@ pub use desktop::{
     Tile,
 };
 mod paint;
+use paint::CARD;
 mod watch;
 pub use paint::{Draw, Microphone, Progress, View, WAVE_LENGTH};
 pub use watch::{WatchTarget, WATCH_TARGETS};

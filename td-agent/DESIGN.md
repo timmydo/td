@@ -717,7 +717,8 @@ live target validation, bounded input, rendering and capture on request.
 Keep scheduling, model and skill selection, preferences, monitoring
 decisions and recovery in td-agent. Desktop grants restrict direct file
 tools only. A requested action in an ordinary terminal can exercise all
-of the human's authority. No separate desktop approval card intervenes.
+of the human's authority. No approval card intervenes there. A command the
+model runs itself with `run_command` is decided first (below).
 
 The installed desktop's td-svc unit starts the primary's broker at boot
 and on activation. The idle exit and sole-writer lock still apply.
@@ -1444,7 +1445,52 @@ letters, digits, dots, hyphens and underscores, up to 255 bytes. Skip
 patterns, comments and other directives. Never expand includes or send
 the config, key paths or credentials. Leave resolution to the SSH client.
 
-Each round is a fresh Chat Completions request. Offer `ssh_aliases`, `skill`, `search_td_source`,
+For work a command line program does, the model calls `run_command` with
+one command line. It is the one tool for all of them, so td's forge or
+any other program needs none of its own: the model finds how one is
+called in its help or, for td's, in the source and documentation. It
+runs `sh -c` as the person, in their home, outside any jail, with a
+command's environment and what locates their session and SSH agent
+(`git::kept_env`), no input and no terminal, for at most 60 seconds.
+The model gets the exit status and 3,500 bytes of each end of the
+output, untrusted. A task that ends takes the command with it. Only the
+shell itself is stopped, so a program it started can go on.
+
+It is decided as a command in an unconfined workspace is (§8, §11). The
+person's rules for every workspace come first: a deny refuses it, before
+and after anyone is asked, and an ask or an unread file makes it the
+person's. An allow grants nothing. Then the classifier judges it, with
+`prompt/classifier-unconfined.txt` and the same two stages, settings and
+threshold as a conversation. Its state holds the person's request and up
+to three earlier ones as `human`, and among `untrusted` the command
+whole, the answers between those requests, and the task's calls by tool,
+so that a page or a window read before it shows. The text of those
+reads is left out, as a conversation's is. Allowed by both stages, the
+command runs with nobody asked.
+
+A request spoken as direct audio is put in words first, once in a task
+and only when it proposes a command the classifier is to judge. The
+round sends the recording again in a request of its own, to the desktop
+model, with the caption instruction and nothing of the desktop, the
+conversation or the proposed command. So no page and no reply shapes the
+words; the last `human` entry is what that request heard. They are what
+the microphone heard, though: a misheard word, another voice or a video
+playing aloud counts as the person's. Text only the classifier reads can
+be any UTF-8 but control, invisible and direction characters. This is
+reserved and charged with the classifier's requests.
+
+What the classifier does not allow is the person's: the prompt shows the
+whole command and why they are asked, and the compositor takes their key
+(td-compositor/DESIGN.md, "Desktop questions"). So is a command the
+classifier was not asked about: in `ask` mode, for a recording that
+could not be put in words, and without its models, a price or room
+under a limit. One refused goes back to the model as refused. One too
+long to show whole, or not in plain ASCII, is not run. A background goal
+has nobody at the prompt, so there only the classifier can allow one.
+As in an unconfined workspace no breaker counts refusals: the prompt
+stays in `auto`. Asking is reserved beside the round and charged to it.
+
+Each round is a fresh Chat Completions request. Offer `run_command`, `ssh_aliases`, `skill`, `search_td_source`,
 `read_td_source`, `list_windows`, `read_window`, `search_history`, `get_window`,
 `app_navigate`, `app_search`, `mail_draft`,
 `list_apps`, `tile_windows`, `switch_workspace`, `save_layout`, `load_layout`,
@@ -1585,7 +1631,8 @@ ASCII bytes go to the foreground job at the current caret. Set
 commands and interactive programs can act on individual characters.
 Read the viewport again to check the result of queued input. The model gets
 a separate instruction and the request, with no general agent tools,
-other chats, workspace or classifier. Only a rate limit is retried.
+other chats or workspace. The classifier judges `run_command` alone, not
+terminal input. Only a rate limit is retried.
 
 The compositor queues the fixed Agent launch on initial submission,
 reusing any outstanding launch that has yet to check in.
@@ -6422,6 +6469,7 @@ flag lets injected text lower its own bar.
 | network policy `open`, shared directories, limits, remotes, rules, modes | human | human |
 | `host_shell` (only when configured) | human | human |
 | in an unconfined workspace: a command, or a file tool reaching outside its roots (§8) | human | classifier |
+| the desktop prompt's `run_command` (§2, "Desktop questions") | human | classifier |
 
 Creating a conversation and its workspace from a template, and manual
 archiving and deletion, are the human's own acts (§7). Automatic

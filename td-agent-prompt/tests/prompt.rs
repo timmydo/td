@@ -169,6 +169,7 @@ fn view() -> View<'static> {
         target: None,
         opening: false,
         choices: false,
+        approval: None,
     }
 }
 
@@ -292,4 +293,80 @@ fn a_live_caption_leaves_room_for_the_last_hands_free_answer() {
         },
     );
     assert_eq!(visible, 512);
+}
+
+#[test]
+fn a_command_is_shown_whole_or_not_offered() {
+    let mut field = [0; td_agent_prompt::QUESTION];
+    let command = format!("printf '%s' '{}' |\nssh host issue-new", "word ".repeat(60));
+    field[..command.len()].copy_from_slice(command.as_bytes());
+    let why = [b'w'; td_agent_prompt::WHY];
+    let approval = Approval::new(&field, &why).unwrap();
+    let card = Card::<()>::default();
+    for (size, whole) in [((1024, 768), true), ((800, 600), true), ((800, 160), false)] {
+        assert_eq!(approval.fits(size.0, size.1), whole, "{size:?}");
+        let mut shown = String::new();
+        let mut lines = 0;
+        card.paint(
+            size,
+            View {
+                approval: Some(&approval),
+                ..view()
+            },
+            |op| {
+                if let Draw::Text((x, y), text, _, (left, top, width, height)) = op {
+                    if whole {
+                        assert!(x + text.len() * CELL_WIDTH <= left + width, "{text}");
+                        assert!(y + 16 <= top + height && y + 16 <= size.1, "{text}");
+                    }
+                    if text == ">" {
+                        lines += 1;
+                    } else {
+                        shown.push_str(text);
+                    }
+                }
+            },
+        );
+        assert!(shown.contains(&command.replace('\n', "")), "{shown}");
+        assert!(shown.contains(std::str::from_utf8(&why).unwrap()));
+        assert_eq!(lines, 2);
+    }
+    assert!(!approval.fits(200, 4000));
+    for bad in [
+        b"".as_slice(),
+        b" \n ",
+        b"echo \x1b[2K",
+        b"echo\rrm",
+        b"a\0b",
+        b"a\tb",
+        "caf\u{e9}".as_bytes(),
+        "ls \u{202e}".as_bytes(),
+        &[b'x'; td_agent_prompt::QUESTION + 1],
+    ] {
+        assert!(Approval::new(bad, b"").is_none(), "{bad:?}");
+    }
+}
+
+#[test]
+fn only_y_runs_a_command() {
+    let approval = Approval::new(b"ls", b"").unwrap();
+    for byte in 0..=255 {
+        assert_eq!(
+            approval.answer(Key::Type(byte)),
+            Some(match byte {
+                b'y' | b'Y' => Some(Verdict::Run),
+                b'n' | b'N' => Some(Verdict::Refused),
+                _ => None,
+            })
+        );
+    }
+    assert_eq!(approval.answer(Key::Submit), Some(None));
+    for key in [Key::Pause, Key::Tab, Key::Backspace, Key::PointerPress] {
+        assert_eq!(approval.answer(key), None);
+    }
+    for byte in 0..=255 {
+        assert!(Verdict::parse(byte).is_none_or(|v| v.byte() == byte));
+    }
+    assert_eq!(Verdict::parse(1), Some(Verdict::Run));
+    assert_eq!(Verdict::parse(5), None);
 }

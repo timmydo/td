@@ -1214,6 +1214,22 @@ request belongs to td-agent (its DESIGN.md, "Desktop questions").
 Opcode 23 delivers a completed caption with its serial and 2048
 zero-padded bytes. Opcode 24 previews the same field and returns the
 liveness byte. Accept both only for a live caption request.
+Opcode 25 asks the person whether the agent may run a command as them.
+It takes the number, 2048 zero-padded command bytes and 512 bytes of why
+they are asked, and answers one byte: 1 to run it, 0 refused, 2 for no
+answer within 90 seconds, 3 when the command is not printable ASCII and
+newlines or the display cannot show every row of it, 4 for a background
+goal, which has nobody at the prompt. A closed socket answers no. Show
+the whole command, each line marked, below the reason, which a model
+wrote part of. Only `Y` on the seat that holds the prompt runs it, and
+only once the card has been up for 700 ms. `N` refuses it. Enter and
+other text do nothing, and the keys that cancel the task drop the
+command with it. Recheck the task, the seat and the display's size at
+the key. One command waits at a time, and a second request is closed.
+While the card waits and after `Y`, the round gets the time that takes,
+never past its task. The compositor runs nothing: any process that can
+open this socket already has the person's authority, so the card keeps
+the agent to the person's answer and grants a caller nothing.
 Opcode 7 takes the same fields as a reply. It previews text
 without committing history, acting or enabling copy. It returns the same liveness
 byte as opcode 4. Closing the session rejects later previews.

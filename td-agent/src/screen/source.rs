@@ -749,7 +749,7 @@ mod tests {
             };
             super::super::tool_command(
                 (root, round.to_be_bytes()),
-                (root, &repo),
+                (root, &repo, None),
                 &instructions,
                 &a,
                 &answer,

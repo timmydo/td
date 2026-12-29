@@ -242,7 +242,7 @@ mod tests {
             };
             tool_command(
                 (root, serial.to_be_bytes()),
-                (root, &Repository::installed()),
+                (root, &Repository::installed(), None),
                 &instructions,
                 &a,
                 &response,

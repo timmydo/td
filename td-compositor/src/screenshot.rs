@@ -905,6 +905,17 @@ impl Recording {
     }
 }
 
+/// A command the agent asked to run, until the person answers. Dropping
+/// it closes the stream, which the agent reads as no permission.
+pub(crate) struct CommandRequest {
+    pub id: u64,
+    pub approval: td_agent_prompt::Approval,
+    /// A key already on its way when the card came up answers nothing.
+    pub armed: Instant,
+    pub until: Instant,
+    pub stream: UnixStream,
+}
+
 /// The prompt owns one submission. The pixels leave it at most once.
 pub(crate) struct Prompt {
     pub card: Card<PromptTile>,
@@ -925,9 +936,17 @@ pub(crate) struct Prompt {
     pub task: Option<Task>,
     pub page: Option<(PromptTile, u64)>,
     pub apps: Option<AppPlan>,
+    pub command: Option<CommandRequest>,
 }
 
 impl Prompt {
+    /// Gives the round under way longer, never past its task.
+    pub fn lengthen(&mut self, to: Instant) {
+        if let (Some(task), Some((_, until, _))) = (&self.task, &mut self.pending) {
+            *until = task.until.min(to).max(*until);
+        }
+    }
+
     pub fn first_serial(&self) -> Option<u64> {
         self.pending
             .as_ref()?
@@ -991,6 +1010,7 @@ impl Prompt {
             task: None,
             page: None,
             apps: None,
+            command: None,
         }
     }
 
@@ -1091,6 +1111,7 @@ impl Prompt {
         self.page = None;
         self.apps = None;
         self.pending = None;
+        self.command = None;
         self.context = String::new();
     }
 
@@ -1121,6 +1142,7 @@ impl Prompt {
             page: self.page.is_some(),
             opening: self.apps.is_some(),
             choices: self.choices.is_some(),
+            approval: self.command.as_ref().map(|c| &c.approval),
             viewer: self.viewer.map(|v| v.is_some()),
             local_mic: self.local_mic,
             hands_free: self.hands_free.is_some(),
@@ -1779,7 +1801,7 @@ pub(crate) fn deliver(mut stream: UnixStream, runtime: &Mutex<Runtime>) -> Resul
             }
             return Ok(());
         }
-        [3] | [4] | [6] | [7] | [11] | [14] | [20] | [23] | [24] => {
+        [3] | [4] | [6] | [7] | [11] | [14] | [20] | [23] | [24] | [25] => {
             let mut id = [0; 8];
             stream.read_exact(&mut id).map_err(|_| String::new())?;
             if matches!(request, [4] | [14] | [20]) {
@@ -1795,8 +1817,10 @@ pub(crate) fn deliver(mut stream: UnixStream, runtime: &Mutex<Runtime>) -> Resul
                 drop(rt);
                 return crate::control::write_answer(&mut stream, &[u8::from(live)], deadline);
             }
-            let mut answer = [0; td_agent_prompt::QUESTION];
-            let size = if matches!(request, [23] | [24]) {
+            let mut answer = [0; td_agent_prompt::QUESTION + td_agent_prompt::WHY];
+            let size = if request == [25] {
+                answer.len()
+            } else if matches!(request, [23] | [24]) {
                 td_agent_prompt::QUESTION
             } else {
                 512
@@ -1815,6 +1839,11 @@ pub(crate) fn deliver(mut stream: UnixStream, runtime: &Mutex<Runtime>) -> Resul
                     return Ok(());
                 }
                 rest = rest.get_mut(count..).ok_or_else(String::new)?;
+            }
+            if request == [25] {
+                let mut rt = runtime.lock().map_err(|_| String::new())?;
+                rt.ask_command(u64::from_be_bytes(id), answer, stream);
+                return Ok(());
             }
             if matches!(request, [23] | [24]) {
                 let id = u64::from_be_bytes(id);

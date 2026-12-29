@@ -3141,7 +3141,7 @@ impl Session {
                     *slot = crate::screen::Worker::start(
                         (self.state.root(), pickup),
                         instructions.as_ref(),
-                        &self.client,
+                        (&self.client, self.mode),
                         self.supervisor.screen_key(),
                         (self.desktop_model.as_deref(), &self.speech),
                         &self.screen_models,
