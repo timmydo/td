@@ -1790,9 +1790,7 @@ fn recipe_checks(root: &Path) -> Result<(), String> {
         }
     }
 
-    // Longest first, by what each took when it last executed here: the gate
-    // ends when its longest check does, so that check must not start last.
-    // Best effort — without a history the list order stands.
+    // The median from this host, with a cold start for the kernel.
     let durations = run_out_env(
         &eval_s,
         &["check-history", "--durations"],
@@ -1802,8 +1800,11 @@ fn recipe_checks(root: &Path) -> Result<(), String> {
     .map(|text| parse_check_durations(&text))
     .unwrap_or_default();
     let order = longest_first(&work, &durations);
-    let width = recipe_check_width(work.len());
-    let borrowing = recipe_check_borrowing(width, work.len());
+    let independent = work
+        .len()
+        .saturating_sub(usize::from(kernel_pair(&work, &order).is_some()));
+    let width = recipe_check_width(independent);
+    let borrowing = recipe_check_borrowing(width, independent);
     if borrowing > 0 {
         println!(
             ">> recipe-checks: {} check(s), {width} at a time on the gate's grant and up to \
@@ -2361,14 +2362,33 @@ fn parse_check_durations(text: &str) -> std::collections::BTreeMap<String, f64> 
     text.lines()
         .filter_map(|line| {
             let (check, secs) = line.split_once('\t')?;
-            Some((check.to_string(), secs.trim().parse::<f64>().ok()?))
+            let seconds = secs.trim().parse::<f64>().ok()?;
+            (seconds.is_finite() && seconds >= 0.0).then(|| (check.to_string(), seconds))
         })
         .collect()
 }
 
-/// The positions of `work` in the order to start them: longest recorded
-/// first, and a check with no record before every recorded one, since what
-/// it costs is unknown. Ties keep the list order.
+// Start the kernel directly before kexec's other inputs.
+fn cold_kernel_priority(spec: &str) -> Option<f64> {
+    match spec {
+        "linux-x86-64-test" => Some(f64::INFINITY),
+        "kexec-spike-x86-64-test" => Some(f64::MAX),
+        _ => None,
+    }
+}
+
+/// The two checks build the same kernel. Keep them on one worker so a
+/// cache waiter cannot sit on a second compiler grant.
+fn kernel_pair(work: &[(String, usize)], order: &[usize]) -> Option<(usize, usize)> {
+    let mut kernels = order.iter().copied().filter(|&i| {
+        work.get(i)
+            .is_some_and(|(spec, _)| cold_kernel_priority(spec).is_some())
+    });
+    Some((kernels.next()?, kernels.next()?))
+}
+
+/// Longest recorded first. A guest without history starts the kernel
+/// before anything else. Ties keep catalog order.
 fn longest_first(
     work: &[(String, usize)],
     durations: &std::collections::BTreeMap<String, f64>,
@@ -2376,9 +2396,13 @@ fn longest_first(
     let mut order: Vec<usize> = (0..work.len()).collect();
     let secs = |i: usize| {
         work.get(i)
-            .and_then(|(spec, index)| durations.get(&format!("{spec}#{index}")))
-            .copied()
-            .unwrap_or(f64::INFINITY)
+            .and_then(|(spec, index)| {
+                durations
+                    .get(&format!("{spec}#{index}"))
+                    .copied()
+                    .or_else(|| cold_kernel_priority(spec))
+            })
+            .unwrap_or_default()
     };
     order.sort_by(|a, b| secs(*b).total_cmp(&secs(*a)));
     order
@@ -2397,6 +2421,18 @@ impl BorrowLedger {
         BorrowLedger {
             file: std::env::var_os(crate::check_memory::BORROWED_BYTES_FILE_ENV).map(PathBuf::from),
             held: std::sync::Mutex::new(0),
+        }
+    }
+
+    fn loan(&self, budget: u64, jobs: usize) -> Option<Borrowed<'_>> {
+        self.file.as_ref()?;
+        let permit = crate::check_memory::recipe_loan(budget, jobs)?;
+        match Borrowed::publish(self, permit) {
+            Ok(loan) => Some(loan),
+            Err(error) => {
+                eprintln!("recipe-checks: no extra jobs: {error}");
+                None
+            }
         }
     }
 
@@ -2480,7 +2516,13 @@ fn run_recipe_checks_concurrently(
             work.len()
         ));
     }
-    let next = std::sync::atomic::AtomicUsize::new(0);
+    let pair = kernel_pair(work, order);
+    let starts = order
+        .iter()
+        .copied()
+        .filter(|&i| pair.is_none_or(|(_, second)| i != second));
+    let pending = std::sync::Mutex::new(starts.peekable());
+    let queue = || pending.lock().unwrap_or_else(|e| e.into_inner());
     type Slot = Option<Result<(CheckOutcome, std::time::Duration), String>>;
     let slots: Vec<std::sync::Mutex<Slot>> =
         work.iter().map(|_| std::sync::Mutex::new(None)).collect();
@@ -2492,17 +2534,30 @@ fn run_recipe_checks_concurrently(
         / u64::try_from(width).unwrap_or(1).max(1);
     let ledger = BorrowLedger::from_env();
     let borrowed_runs = std::sync::atomic::AtomicUsize::new(0);
+    let workers = width.saturating_add(borrowing).max(1);
+    let cpus = crate::gates::nproc();
+    let jobs = cpus / workers;
 
     // One check, start to slot: the step every worker repeats.
-    let run_one = |slot: usize, budget: u64| {
+    let run_one = |slot: usize, budget: u64, extra: Option<Borrowed<'_>>| {
         let Some((spec, index)) = work.get(slot) else {
             return;
         };
-        if crate::host_bin::forge_live_log() {
-            println!("================ recipe-check {spec}#{index} ================");
+        let budget = budget.saturating_add(extra.as_ref().map_or(0, |loan| loan.bytes));
+        let granted = crate::check_memory::jobs_for_budget(budget, cpus);
+        {
+            let _held = pen.lock().unwrap_or_else(|e| e.into_inner());
+            println!(
+                ">> recipe-check {spec}#{index}: {granted} compiler job(s), {} MiB",
+                budget >> 20
+            );
+            if crate::host_bin::forge_live_log() {
+                println!("================ recipe-check {spec}#{index} ================");
+            }
         }
         let started = std::time::Instant::now();
         let done = run_recipe_check(eval, spec, *index, eval_s, stage0_base, budget);
+        drop(extra);
         let took = started.elapsed();
         // Printed HERE, as each check lands, rather than after the whole
         // set: a gate that shows nothing for ten minutes is one nobody can
@@ -2531,25 +2586,34 @@ fn run_recipe_checks_concurrently(
             }
         }
     };
+    let run_next = |budget| {
+        // Grant in queue order. A later worker could otherwise win the
+        // loan after the first took the kernel but before it asked.
+        let (slot, extra) = {
+            let mut pending = queue();
+            let Some(slot) = pending.next() else {
+                return 0;
+            };
+            (slot, ledger.loan(budget, jobs))
+        };
+        run_one(slot, budget, extra);
+        if let Some((_, second)) = pair.filter(|(first, _)| slot == *first) {
+            run_one(second, budget, ledger.loan(budget, jobs));
+            return 2;
+        }
+        1
+    };
 
     std::thread::scope(|scope| {
         for _worker in 0..width {
-            let (next, run_one) = (&next, &run_one);
-            scope.spawn(move || loop {
-                let Some(&slot) = order.get(next.fetch_add(1, Relaxed)) else {
-                    return;
-                };
-                run_one(slot, worker_budget);
-            });
+            scope.spawn(|| while run_next(worker_budget) != 0 {});
         }
         // A borrowing worker takes a check only once it holds tokens for it,
         // and publishes them before the check starts. It gives up when the
         // list is spoken for, which also ends a wait for tokens.
         for _worker in 0..borrowing {
-            let (next, run_one, ledger, borrowed_runs, pen) =
-                (&next, &run_one, &ledger, &borrowed_runs, &pen);
-            scope.spawn(move || loop {
-                let exhausted = || next.load(Relaxed) >= order.len();
+            scope.spawn(|| loop {
+                let exhausted = || queue().peek().is_none();
                 if exhausted() {
                     return;
                 }
@@ -2557,7 +2621,7 @@ fn run_recipe_checks_concurrently(
                 // a host that never lends reads as that and not as idleness.
                 let borrowed =
                     crate::check_memory::borrow_permit(RECIPE_CHECK_PEAK_TOKENS, &exhausted)
-                        .and_then(|permit| Borrowed::publish(ledger, permit));
+                        .and_then(|permit| Borrowed::publish(&ledger, permit));
                 let borrowed = match borrowed {
                     Ok(borrowed) => borrowed,
                     Err(e) => {
@@ -2568,13 +2632,12 @@ fn run_recipe_checks_concurrently(
                         return;
                     }
                 };
-                let Some(&slot) = order.get(next.fetch_add(1, Relaxed)) else {
-                    return;
-                };
-                borrowed_runs.fetch_add(1, Relaxed);
-                // Unpublished by the drop, once the check's processes are gone.
-                run_one(slot, borrowed.bytes);
+                let ran = run_next(borrowed.bytes);
                 drop(borrowed);
+                if ran == 0 {
+                    return;
+                }
+                borrowed_runs.fetch_add(ran, Relaxed);
             });
         }
     });
@@ -4198,8 +4261,7 @@ mod tests {
         assert_eq!(recipe_check_borrowing_for(1, 61, 1), 0);
     }
 
-    /// The longest recorded check starts first, an unrecorded one before it,
-    /// and equal times keep the list order.
+    /// A new check does not displace one known to take a long time.
     #[test]
     fn checks_start_longest_first() {
         let work: Vec<(String, usize)> = ["a", "b", "rust", "new", "c"]
@@ -4210,9 +4272,21 @@ mod tests {
             "a#1\t10.0\nb#1\t5.0\nrust#1\t600.0\nc#1\t10.0\nbad line\nx#1\tnope\n",
         );
         assert_eq!(durations.len(), 4);
-        assert_eq!(longest_first(&work, &durations), vec![3, 2, 0, 4, 1]);
+        assert_eq!(longest_first(&work, &durations), vec![2, 0, 4, 1, 3]);
         let none = std::collections::BTreeMap::new();
         assert_eq!(longest_first(&work, &none), vec![0, 1, 2, 3, 4]);
+
+        let cold = vec![
+            ("a".into(), 1),
+            ("kexec-spike-x86-64-test".into(), 1),
+            ("linux-x86-64-test".into(), 1),
+        ];
+        let order = longest_first(&cold, &none);
+        assert_eq!(order, [2, 1, 0]);
+        assert_eq!(kernel_pair(&cold, &order), Some((2, 1)));
+        assert_eq!(kernel_pair(&cold, &[1, 0, 2]), Some((1, 2)));
+        assert_eq!(kernel_pair(&cold, &[2, 0, 1]), Some((2, 1)));
+        assert_eq!(kernel_pair(&cold, &[0, 2]), None);
     }
 
     /// The published figure is what the watchdog adds: a running total,
@@ -4234,6 +4308,27 @@ mod tests {
         ledger.adjust(4, false).unwrap();
         ledger.adjust(9, false).unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "0");
+
+        // A worker and its extra jobs are separate loans. Releasing
+        // the jobs must not take the worker out of the watchdog budget.
+        use crate::check_memory::{HostBudget, TokenPool, GIB};
+        let host = HostBudget::from_observed(40 * GIB, &[]).unwrap();
+        let pool = TokenPool::create(&dir.join("tokens"), &host).unwrap();
+        let claim = |n| pool.acquire(n, 0, &|| true).unwrap();
+        let worker = Borrowed::publish(&ledger, claim(4)).unwrap();
+        let jobs = Borrowed::publish(&ledger, claim(6)).unwrap();
+        let published = || {
+            std::fs::read_to_string(&file)
+                .unwrap()
+                .parse::<u64>()
+                .unwrap()
+        };
+        assert_eq!(published(), 10 * GIB);
+        drop(jobs);
+        assert_eq!(published(), 4 * GIB);
+        drop(worker);
+        assert_eq!(published(), 0);
+        assert_eq!(claim(pool.count()).bytes(), host.work_bytes);
         let unpublished = BorrowLedger {
             file: None,
             held: std::sync::Mutex::new(0),
@@ -4356,7 +4451,10 @@ mod tests {
         std::os::unix::fs::PermissionsExt::set_mode(&mut perm, 0o755);
         std::fs::set_permissions(&script, perm).unwrap();
 
-        let work: Vec<(String, usize)> = (1..=9).map(|i| ("spec".to_string(), i)).collect();
+        let mut work: Vec<(String, usize)> = (1..=9).map(|i| ("spec".to_string(), i)).collect();
+        // In reverse the first kernel check fails. Its partner still runs.
+        work[7].0 = "kexec-spike-x86-64-test".into();
+        work[6].0 = "linux-x86-64-test".into();
         // Started in REVERSE, so the results being in work order is the
         // pool's doing. The fixture must never borrow real host tokens.
         let reversed: Vec<usize> = (0..work.len()).rev().collect();

@@ -416,6 +416,14 @@ impl TokenPool {
         aborted: &dyn Fn() -> bool,
     ) -> Result<PlanGrant, String> {
         let maximum = cpus.max(1).saturating_mul(2);
+        if reserve != 0 {
+            if let Some(loan) = self.idle_loan(base, maximum, aborted)? {
+                return Ok(PlanGrant {
+                    base,
+                    extra: Some(loan),
+                });
+            }
+        }
         if let Some(spare) = plan_spare_tokens(self.count, base, reserve, maximum) {
             // Like Cargo, run on the admitted base even if no loan is
             // available. Waiting for a loan could strand multiple bases.
@@ -434,6 +442,19 @@ impl TokenPool {
             base: 0,
             extra: Some(permit),
         })
+    }
+
+    // Check for other holders and take the loan in one admission.
+    fn idle_loan(
+        &self,
+        base: usize,
+        maximum: usize,
+        aborted: &dyn Fn() -> bool,
+    ) -> Result<Option<MemoryPermit>, String> {
+        match plan_spare_tokens(self.count, base, 0, maximum) {
+            Some(spare) if spare >= 2 => self.admit_with_base(2, spare, 0, base, true, aborted),
+            _ => Ok(None),
+        }
     }
 
     fn lend_beside_targets(
@@ -461,19 +482,43 @@ impl TokenPool {
         guest: bool,
     ) -> Option<MemoryPermit> {
         let maximum = cpus.max(1).saturating_mul(2);
-        let lend = |reserve: usize, alone: bool| {
-            let spare = plan_spare_tokens(self.count, base, reserve, maximum)?;
-            if spare < 2 {
-                return None;
+        if guest {
+            if let Ok(Some(loan)) = self.idle_loan(base, maximum, &|| false) {
+                return Some(loan);
             }
-            self.admit_with_base(2, spare, reserve, base, alone, &|| false)
-                .ok()?
-        };
-        guest
-            .then(|| lend(0, true))
-            .flatten()
-            .or_else(|| lend(base.saturating_add(gate), false))
+        }
+        self.extra_jobs(base, maximum, base.saturating_add(gate))
     }
+
+    fn extra_jobs(&self, base: usize, maximum: usize, reserve: usize) -> Option<MemoryPermit> {
+        let spare = plan_spare_tokens(self.count, base, reserve, maximum)?;
+        if spare < 2 {
+            return None;
+        }
+        self.admit_with_base(2, spare, reserve, base, false, &|| false)
+            .ok()?
+    }
+}
+
+/// A single-request guest leaves one token for a store probe. On a
+/// shared host the next request still needs its base and first gate.
+fn recipe_reserve() -> Result<usize, String> {
+    if crate::stage0::forge_mode() {
+        Ok(1)
+    } else {
+        borrow_reserve()
+    }
+}
+
+pub fn recipe_loan(share: u64, jobs: usize) -> Option<MemoryPermit> {
+    let base = usize::try_from(share.div_ceil(TOKEN_BYTES)).ok()?;
+    let maximum = jobs.saturating_mul(2);
+    if maximum.saturating_sub(base) < 2 {
+        return None;
+    }
+    TokenPool::from_env()
+        .ok()?
+        .extra_jobs(base, maximum, recipe_reserve().ok()?)
 }
 
 // Token availability already excludes the base lock. Live headroom
@@ -490,17 +535,14 @@ fn plan_spare_tokens(count: usize, base: usize, reserve: usize, maximum: usize) 
     Some(spare.min(maximum.saturating_sub(base)))
 }
 
-/// Borrow `tokens` beyond a running gate's grant from tokens nothing holds,
-/// leaving a new request's base grant and one gate grant free, so another
-/// worktree's check is always admitted and runs its first gate; its further
-/// concurrent gates may wait behind a borrowed check.
+/// Each additional recipe worker leaves the same reserve as its jobs.
 pub fn borrow_permit(tokens: usize, aborted: &dyn Fn() -> bool) -> Result<MemoryPermit, String> {
     let pool = TokenPool::from_env()?;
-    pool.acquire(tokens, borrow_reserve()?, aborted)
+    pool.acquire(tokens, recipe_reserve()?, aborted)
 }
 
 /// `tokens` beyond what this hosted request holds, all or none, from tokens
-/// nothing holds now, leaving what `borrow_permit` leaves; it waits only
+/// nothing holds now, leaving a base and a gate free; it waits only
 /// for the short admission lock, never for tokens. None outside the check
 /// host, when that many are not free, or under memory pressure. Each lane
 /// of a hosted cargo preflight phase beyond its first takes one.
@@ -636,9 +678,8 @@ fn borrow_reserve() -> Result<usize, String> {
     Ok(parse_env_usize(BASE_TOKENS_ENV)?.saturating_add(parse_env_usize(GATE_TOKENS_ENV)?))
 }
 
-/// How many `tokens`-sized borrows the pool can admit at once beside the
-/// borrower's own request (its base and gate grants) and the reserve
-/// `borrow_permit` leaves: 0 outside the check host.
+/// Bound worker count by the shared-host policy even in a guest, where
+/// surplus memory can fund jobs instead of more competing builds.
 pub fn borrowable_grants(tokens: usize) -> usize {
     let (Ok(count), Ok(reserve)) = (hosted_token_count(), borrow_reserve()) else {
         return 0;
@@ -1472,6 +1513,30 @@ mod tests {
     }
 
     #[test]
+    fn a_recipe_check_adds_jobs_only_while_the_pool_can_pay() {
+        let temp = crate::test_temp::TempDir::new("td-check-jobs").unwrap();
+        let budget = HostBudget::from_observed(40 * GIB, &[]).unwrap();
+        let mut pool = TokenPool::create(&temp, &budget).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        let late = || std::time::Instant::now() > deadline;
+        let _request = base_permit(&pool, &budget, &late).unwrap();
+        let _gate = pool.acquire(8, 0, &late).unwrap();
+        // Each worker has four tokens of the gate already.
+        let loan = pool.extra_jobs(4, 10, 1).unwrap();
+        assert_eq!(loan.bytes(), 6 * GIB);
+        assert!(pool.extra_jobs(4, 10, 12).is_none());
+        let other = pool.extra_jobs(4, 32, 1).unwrap();
+        assert_eq!(other.bytes(), 10 * GIB);
+        let _probe = pool.acquire(1, 0, &late).unwrap();
+        assert!(pool.extra_jobs(4, 10, 1).is_none());
+        drop((loan, other));
+        let _returned = pool.acquire(16, 0, &late).unwrap();
+        pool.lendable = |_| 5 * GIB;
+        drop(_returned);
+        assert!(pool.extra_jobs(4, 10, 1).is_none());
+    }
+
+    #[test]
     fn image_loan_counts_the_base_against_headroom_and_rounds_down() {
         assert_eq!(plan_loan_tokens(16, 6, 4), 2);
         assert_eq!(plan_loan_tokens(16, 7, 4), 2);
@@ -1508,12 +1573,33 @@ mod tests {
     }
 
     #[test]
-    fn image_build_leaves_a_request_and_its_gate_free() {
+    fn idle_image_build_uses_eight_cpus_within_live_headroom() {
+        let temp = crate::test_temp::TempDir::new("td-plan-idle").unwrap();
+        let budget = HostBudget::from_observed(24 * GIB, &[]).unwrap();
+        let pool = TokenPool::create(&temp.join("free"), &budget).unwrap();
+        let base = budget.base_tokens;
+        let reserve = plan_peer_reserve(base, budget.gate_tokens, "builders");
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        let late = || std::time::Instant::now() > deadline;
+        let _base = base_permit(&pool, &budget, &late).unwrap();
+        let plan = pool.plan_grant(base, reserve, 8, &late).unwrap();
+        assert_eq!(plan.bytes(), 8 * BUILD_JOB_TOKEN_BYTES);
+        assert!(pool.admit(3, 3, 0, &late).unwrap().is_none());
+
+        let mut limited = TokenPool::create(&temp.join("limited"), &budget).unwrap();
+        limited.lendable = |_| 11 * GIB;
+        let _base = base_permit(&limited, &budget, &late).unwrap();
+        let plan = limited.plan_grant(base, reserve, 8, &late).unwrap();
+        assert_eq!(plan.bytes(), 5 * BUILD_JOB_TOKEN_BYTES);
+    }
+
+    #[test]
+    fn image_build_leaves_a_request_and_its_gate_free_when_busy() {
         let temp = crate::test_temp::TempDir::new("td-plan-reserve").unwrap();
         let budget = HostBudget {
-            work_bytes: 8 * TOKEN_BYTES,
+            work_bytes: 9 * TOKEN_BYTES,
             reserve_bytes: 0,
-            token_count: 8,
+            token_count: 9,
             base_tokens: 2,
             gate_tokens: 2,
         };
@@ -1521,6 +1607,7 @@ mod tests {
         let deadline = std::time::Instant::now() + Duration::from_secs(60);
         let late = || std::time::Instant::now() > deadline;
         let _base = base_permit(&pool, &budget, &late).unwrap();
+        let _other = pool.acquire(1, 0, &late).unwrap();
         let _busy = pool.acquire(2, 0, &late).unwrap();
         let reserve = plan_peer_reserve(2, 2, "builders");
         let plan = pool.plan_grant(2, reserve, 8, &late).unwrap();

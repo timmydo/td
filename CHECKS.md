@@ -678,21 +678,31 @@ that expects to.
 
 ## Recipe-check scheduling
 
-The gate starts its checks longest first, by each check's median executed
-time in that history (`check-history --durations`), with a check that has
-none starting before every recorded one: the gate ends when its longest
-check does. It runs one check per 4 GiB of its own grant, and on the check
-host it adds workers that each borrow 4 GiB of tokens no request holds,
-only while a new request's base grant and one gate grant stay free, so
-another worktree's check is always admitted and runs its first gate; its
-further concurrent gates may wait behind a borrowed check. The borrowers
-are as many as the pool can admit beside this request's own grants and
-that reserve, and the CPUs hold at the jobs a 4 GiB check gets: two on a
-32-token host, none when another worktree's check holds the slack. A
-borrower takes a check only once it holds its tokens, and the gate
-publishes what it borrows to the file gate-run's tree-memory watchdog adds
-to the gate's budget (`TD_GATE_BORROWED_BYTES_FILE`); without that file it
-borrows nothing.
+The gate starts the longest checks first by median executed time
+(`check-history --durations`). On a cold start Linux comes first,
+so the kernel need not wait for kexec's other dependencies. Other
+unknown checks follow the measured ones in catalog order.
+The Linux and kexec checks use the same kernel. One worker runs them in
+succession so the second can take the first build's cached output
+(BUILD-CACHE.md, "Concurrent recipe builds"). Each still gets its own
+verdict, including when the first fails.
+
+Each 4 GiB of the gate's grant pays for one worker. Additional workers
+borrow 4 GiB apiece. The gate plans as many as would fit beside a
+peer's base and gate, even in a guest. The available CPUs at two jobs
+per worker and the number of independent checks also bound that width.
+A borrower takes work only after admission.
+
+When a check starts, it can add compiler jobs up to its share of the
+CPUs divided across all planned workers. Each additional job costs two
+GiB of idle tokens, held until the evaluator exits. The loan never waits
+for tokens. Both kinds of loan leave the peer reservation on a shared
+host and one GiB for a store gate in a single-request forge guest.
+Live headroom must cover the worker's own share as well as the loan.
+Before use the gate publishes both kinds of loans to the file gate-run's
+tree-memory watchdog adds to the gate's budget
+(`TD_GATE_BORROWED_BYTES_FILE`).
+Without that file it borrows nothing.
 
 ## Forcing a full run
 
@@ -1186,26 +1196,28 @@ claims available memory tokens before starting the child, hence before
 the evaluator takes its build-cache lock. It uses two GiB per compiler
 job, up to the available CPU count.
 
-Image builds normally reserve a base and a gate for another check.
-Only UID 985 in exactly `/system/td-admin/build` on cgroup v2 skips
-this reservation. The service runs one job at a time and gives its
-build account a private check host (td-update/ADMIN.md).
+When the host holds only this build's base, the build can borrow all
+the idle tokens it can use. The pool tests that condition and locks the
+loan in one admission. On an 18 GiB pool with eight CPUs this gives
+eight jobs from a four GiB base and a twelve GiB loan. A check arriving
+later may wait for the build to finish.
 
-When the pool fits the base and any peer reservation and the base
-covers at least one job, the image build uses its base and borrows
-extra tokens in pairs.
-The loan calculation subtracts the compiler's share of the base from
-live memory headroom before rounding down to whole jobs.
+With other tokens held, the build leaves a base and a gate free for a
+peer if the pool fits that reservation beside its base. Only UID 985
+in exactly `/system/td-admin/build` on cgroup v2 skips this reservation
+even then. The service runs one job at a time and gives its build
+account a private check host (td-update/ADMIN.md).
+
+Loans come in pairs. The pool subtracts the compiler's share of the
+base from live memory headroom before rounding down to whole jobs.
 If busy peers or memory pressure prevent lending, the build runs on
-its admitted base. On a shared 32 GiB pool the build can use its four GiB
-base plus up to 16 GiB in loans for ten jobs, leaving 12 GiB free.
-Peers can still compete for that capacity.
-
-On smaller pools the build waits for a separate compiler grant of at
-least two GiB and takes up to two GiB per CPU from the remaining
-capacity. The wrapper says when it starts waiting and prints the
-compiler job count and grant. Where the client cannot size a host (fewer
-than three tokens, or unreadable memory figures), the wrapper runs its
+its admitted base. Where the base cannot fund one job, or the pool
+cannot fit the reservation and no idle loan was made, the build waits
+for a separate compiler grant of at least two GiB and takes up to two
+GiB per CPU from the remaining capacity. The wrapper says when it starts
+waiting and prints the compiler job count and grant. Where the client
+cannot size a host (fewer than three tokens, or unreadable memory
+figures), the wrapper runs its
 child unhosted, granted one compiler job, in a PID namespace that dies
 with the wrapper, and says why. An idle host lingers fifteen minutes and
 serves the account's later requests. The grant is held until the child
