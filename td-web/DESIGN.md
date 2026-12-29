@@ -5543,6 +5543,24 @@ td-layout counting the cut lines and placing the first (`Layout::cuts`,
 td-layout/DESIGN.md §4, "Long lines"), and the status row says so;
 `pre-wrap` breaks there instead, so a text page is never cut.
 
+**Inner scrolling.** The window keeps a private view of the layout
+for scrolling boxes (`td-page/DESIGN.md`, `Laid::with_box_scrolling`).
+The wheel starts at the pointer. Scrolling keys start at the focused
+control or link, otherwise at the pointer. A control's own key actions
+still come first. A movement the box cannot take passes to its nearest
+outer scroll box, then the page. Wheel rows and columns pass separately.
+Ctrl+Home and Ctrl+End go straight to the page. Moving an offset uses
+the displayed layout and requires no script task. A scroll box's
+clipped content adds no extra travel to the page.
+
+Find, keyboard focus, selection extension and a fragment jump reveal
+places from the innermost box out. A relayout or script publication
+carries offsets by node generation and pseudo-element. An in-memory
+history entry can keep nonzero offsets in the window budget for Back
+or Forward. Session files store none of them. A refused inner view
+keeps the uncut layout and the status row reports that inner scroll
+bars did not fit.
+
 **The top's place.** What the reader sees is kept as an anchor: the
 place where the first line reaching below the pane's top begins, and
 the CSS pixels from that line's top to the pane's. A relayout, `F8` or
@@ -6080,9 +6098,10 @@ Every draw is clipped to the pane
 and the damage; a box whose `overflow` is `hidden` or `clip` clips its
 descendants to its padding box, but an absolutely positioned one, which
 its containing block's clip holds, and what lies in it (CSS 2.2
-§11.1.1; a fixed one none). The window draws `auto` and `scroll` as
-`visible` until it can route input to td-page's inner scroll bars
-(td-page/DESIGN.md, `Laid::with_box_scrolling`). A paint visits
+§11.1.1; a fixed one none). Boxes with a range for `auto` or
+`scroll` clip their content to the padding edge. The window draws
+overlay thumbs above each box's in-flow children (above, “Inner
+scrolling”). A paint visits
 only the boxes, lines and markers meeting the damage, through an index
 by height made with each layout and charged with it: each run of 64
 entries keeps the span its ink covers, and of a run meeting the damage

@@ -197,6 +197,40 @@ fn scrolling_a_dense_page_overlaps_even_when_the_description_fills() {
 }
 
 #[test]
+fn desktop_scroll_obeys_the_extent_outside_the_box() {
+    let mut a = app(site().page(
+        "https://example.org/short",
+        "text/html",
+        "<div style='height:30px;overflow:auto'><div style='height:3000px'>first</div></div>",
+    ));
+    typed(&mut a, "example.org/short");
+    act(&mut a, "scroll bottom");
+    assert_eq!(a.current.view.y, 0);
+}
+
+#[test]
+fn moving_an_inner_box_restarts_the_visible_excerpt() {
+    let html=format!("<body style=margin:0><div style='height:32px;overflow:auto'><div style='height:80px'>first</div>second</div><pre>{}</pre>",format!("{}\n","a".repeat(120)).repeat(45));
+    let mut a = app(site().page("https://example.org/long", "text/html", &html));
+    a.surface = Surface::new(1800, 1400, Scale::default()).unwrap();
+    typed(&mut a, "example.org/long");
+    act(&mut a, "scroll down");
+    assert!(describe(&mut a).contains("Continuing after"));
+    let pane = a.pane();
+    a.motion(Some((pane.rect.x + pane.inset + 4, pane.rect.y + 8)));
+    a.input(
+        Input::Wheel {
+            rows: 10,
+            columns: 0,
+        },
+        &mut Board::default(),
+    );
+    let frame = describe(&mut a);
+    assert!(!frame.contains("Continuing after"));
+    assert!(frame.contains("second"));
+}
+
+#[test]
 fn a_same_pane_fragment_navigation_restarts_the_visible_excerpt() {
     let html = format!("<pre>{}</pre>", format!("{}\n", "a".repeat(120)).repeat(45));
     let mut a = app(site().page("https://example.org/long", "text/html", &html));

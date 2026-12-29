@@ -168,7 +168,7 @@ impl App {
         }
         self.current
             .view
-            .node_at(&laid, measure, &pane, x, y)
+            .node_at(self.current.inner.over(&laid), measure, &pane, x, y)
             .or_else(|| Some(laid.tree().document().root()))
     }
 
@@ -562,10 +562,11 @@ impl App {
         let Some(old) = current.doc.page() else {
             return false;
         };
-        let (Some(before), Some(after)) = (&old.laid, &page.laid) else {
+        let (Some(before), Some(after)) = (current.shown(), &page.laid) else {
             return false;
         };
-        old.rung == page.rung
+        !current.inner.refused
+            && old.rung == page.rung
             && old.notes == page.notes
             && page.tree.title().is_empty()
             && current.doc.title.is_none()
@@ -876,6 +877,7 @@ impl App {
         let title = (!title.is_empty())
             .then(|| td_alloc::string_in(&page.budget, title).ok())
             .flatten();
+        self.current.inner.update(&page, &self.window_budget);
         self.renderer
             .let_go(Dropped::Page(std::mem::replace(old, page)));
         self.current.doc.title = title;
@@ -897,7 +899,7 @@ impl App {
         view.at = 0;
         if let Some(laid) = self.current.doc.page().and_then(|page| page.laid.as_ref()) {
             view.focus = focused.and_then(|node| view.index_of(laid, node));
-            view.clamp(laid, &pane);
+            view.clamp(self.current.inner.over(laid), &pane);
             self.redraw |= old_scroll != (view.x, view.y);
         }
         if refreshed {

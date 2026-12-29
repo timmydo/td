@@ -38,6 +38,8 @@ struct Port {
 }
 
 pub(super) struct Scrolls {
+    pub(super) extent: Rect,
+    revision: u64,
     ports: BudgetVec<Port>,
     spaces: BudgetVec<Space>,
     thumbs: BudgetVec<u32>,
@@ -201,7 +203,11 @@ impl Scrolls {
         let before = (p.x, p.y);
         p.x = step(p.x, dx, p.range.x);
         p.y = step(p.y, dy, p.range.y);
-        before != (p.x, p.y)
+        let changed = before != (p.x, p.y);
+        if changed {
+            self.revision = self.revision.wrapping_add(1);
+        }
+        changed
     }
 
     fn build(
@@ -275,6 +281,8 @@ impl Scrolls {
             }
         }
         let mut result = Self {
+            extent: Rect::default(),
+            revision: 0,
             thumbs: td_alloc::BudgetVec::with_capacity(memory, ports.len())?,
             thumb_spans: BudgetVec::new(memory)?,
             thumb_bands: BudgetVec::new(memory)?,
@@ -285,6 +293,7 @@ impl Scrolls {
             layered: BudgetVec::new(memory)?,
             markers: BudgetVec::new(memory)?,
         };
+        result.extent = result.page_extent(laid, cancel)?;
         result.index_all(laid, memory, cancel)?;
         for (i, pos) in saved.iter().enumerate() {
             if i.is_multiple_of(4096) && cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
@@ -368,7 +377,57 @@ impl Laid {
             .map_or(0.0, |p| p.x)
     }
 
-    pub(crate) fn box_scrolling(&self) -> bool {
+    /// Offer a movement in CSS pixels to the nearest port under a
+    /// focused node or pointer. At an edge, try each outer port.
+    pub fn scroll_from(
+        &mut self,
+        focus: Option<NodeId>,
+        pointer: Option<(f64, f64)>,
+        scroll: (f64, f64),
+        dx: f64,
+        dy: f64,
+    ) -> bool {
+        let at = if let Some(node) = focus {
+            core::iter::successors(Some(node), |&n| self.tree().document().node(n)?.parent())
+                .find_map(|n| self.geometry_of(n))
+        } else {
+            pointer.and_then(|(x, y)| self.pointed_box(x, y, scroll, false))
+        };
+        let density = self.want.density();
+        let (Some(s), Some(at)) = (self.scroll.as_mut(), at) else {
+            return false;
+        };
+        let mut slot = s.space(at).port;
+        while let Some(p) = s.ports.get(slot as usize) {
+            let parent = p.outer.port;
+            let port = p.range.geometry;
+            if s.adjust(port, dx, dy, density) {
+                return true;
+            }
+            slot = parent;
+        }
+        false
+    }
+
+    /// Bring a block's border into its parents' ports.
+    pub fn reveal_element(&mut self, node: NodeId) {
+        let Some(at) = self.geometry_of(node) else {
+            return;
+        };
+        let Some(parent) = self.clip_parent(at) else {
+            return;
+        };
+        if let Some(g) = self.geometry(at) {
+            self.reveal_rect(parent, g.border, None);
+        }
+    }
+
+    /// Within this view, each movement invalidates text continuations.
+    pub fn scroll_revision(&self) -> u64 {
+        self.scroll.as_ref().map_or(0, |s| s.revision)
+    }
+
+    pub fn box_scrolling(&self) -> bool {
         self.scroll.is_some()
     }
     pub(crate) fn motion(&self, at: Option<u32>) -> (f64, f64) {
@@ -457,6 +516,61 @@ impl Scrolls {
             bands.try_push(bounds)?;
         }
         Ok(bands)
+    }
+
+    // Layout counts the uncut content so plain views can reach it.
+    // For a scrolling view the page stops at each outer port. Its
+    // descendants contribute only to that port's own range.
+    fn page_extent(&self, laid: &Laid, cancel: Option<&AtomicBool>) -> Result<Rect, Error> {
+        let mut area = Rect::default();
+        let raw = laid.layout.overflow;
+        if laid.layout.height > raw.y + raw.height {
+            area.height = laid.layout.height;
+        }
+        let check = |i: usize| {
+            if i.is_multiple_of(4096) && cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                Err(Error::Cancelled)
+            } else {
+                Ok(())
+            }
+        };
+        let moving = |owner: Option<u32>| owner.is_some_and(|at| self.space(at).port != NONE);
+        let mut include = |x: f64, y: f64| {
+            area.width = area.width.max(x);
+            area.height = area.height.max(y);
+        };
+        for (i, &at) in laid.painted().iter().enumerate() {
+            check(i)?;
+            if !laid.pinned(at) && !moving(laid.clip_parent(at)) {
+                if let Some(g) = laid.geometry(at) {
+                    let b = g.border;
+                    include(b.x + b.width, b.y + b.height);
+                }
+            }
+        }
+        for (i, line) in laid.lines().iter().enumerate() {
+            check(i)?;
+            let block = laid.line_geometry(line);
+            if !moving(block) && !block.is_some_and(|at| laid.pinned(at)) {
+                include(crate::text::horizontal(line).1, line.y + line.height);
+                for image in line.replaced.iter() {
+                    include(image.x + image.width, image.y + image.height);
+                }
+            }
+        }
+        for (i, m) in laid.layout.markers.iter().enumerate() {
+            check(i)?;
+            let at = laid.geometry_of(m.item);
+            let owner = if m.inside {
+                at
+            } else {
+                at.and_then(|g| laid.clip_parent(g))
+            };
+            if !moving(owner) && !at.is_some_and(|g| laid.pinned(g)) {
+                include(m.x + m.width, m.y + m.height);
+            }
+        }
+        Ok(area)
     }
 
     fn index_all(
@@ -557,10 +671,29 @@ impl Laid {
     /// Reveal a text place from its innermost port outwards. Page
     /// scrolling, if needed, follows this operation in the window.
     pub fn reveal_in_boxes(&mut self, measure: &mut dyn FontMetrics, place: crate::text::Place) {
+        self.reveal_place(measure, place, None);
+    }
+
+    /// Align a fragment target at its scroll margin within each port.
+    pub fn reveal_fragment(
+        &mut self,
+        measure: &mut dyn FontMetrics,
+        place: crate::text::Place,
+        margin: f64,
+    ) {
+        self.reveal_place(measure, place, Some(margin));
+    }
+
+    fn reveal_place(
+        &mut self,
+        measure: &mut dyn FontMetrics,
+        place: crate::text::Place,
+        margin: Option<f64>,
+    ) {
         if self.scroll.is_none() {
             return;
         }
-        let Some((i, mut x)) = crate::text::locate(self, measure, place) else {
+        let Some((i, x)) = crate::text::locate(self, measure, place) else {
             return;
         };
         let Some(line) = self.lines().get(i) else {
@@ -569,7 +702,25 @@ impl Laid {
         let Some(block) = self.line_geometry(line) else {
             return;
         };
-        let (mut y, height) = (line.y, line.height);
+        self.reveal_rect(
+            block,
+            Rect {
+                x,
+                y: line.y,
+                width: 1.0 / self.want.density(),
+                height: line.height,
+            },
+            margin,
+        );
+    }
+
+    fn reveal_rect(&mut self, block: u32, rect: Rect, margin: Option<f64>) {
+        let Rect {
+            mut x,
+            mut y,
+            width,
+            height,
+        } = rect;
         let density = self.want.density();
         let Some(s) = self.scroll.as_mut() else {
             return;
@@ -579,8 +730,11 @@ impl Laid {
         while let Some(port) = s.ports.get(slot as usize) {
             let range = port.range;
             let r = range.port;
-            let dx = reveal(x - port.x, 1.0 / density, r.x, r.width);
-            let dy = reveal(y - port.y, height, r.y, r.height);
+            let dx = reveal(x - port.x, width, r.x, r.width);
+            let dy = match margin {
+                Some(top) => y - port.y - r.y - top,
+                None => reveal(y - port.y, height, r.y, r.height),
+            };
             if s.set(slot as usize, dx, dy, density, true) {
                 changed = Some(slot);
             }
@@ -596,7 +750,22 @@ impl Laid {
         }
     }
 
-    pub(crate) fn line_y(&self, line: &Line) -> f64 {
+    pub(crate) fn page_size(&self) -> (Rect, f64) {
+        self.scroll
+            .as_ref()
+            .map_or((self.layout.overflow, self.layout.height), |s| {
+                (s.extent, s.extent.height)
+            })
+    }
+
+    pub fn inner_line(&self, line: &Line) -> bool {
+        self.scroll.as_ref().is_some_and(|s| {
+            self.line_geometry(line)
+                .is_some_and(|at| s.space(at).port != NONE)
+        })
+    }
+
+    pub fn line_y(&self, line: &Line) -> f64 {
         line.y - self.motion(self.line_geometry(line)).1
     }
 
@@ -674,13 +843,27 @@ impl Laid {
     }
 
     pub(crate) fn thumb_at(&self, frame: &Frame, x: i64, y: i64) -> bool {
+        let mut work = usize::MAX;
+        self.thumb_over(frame, x, y, None, &mut work)
+            .unwrap_or(true)
+    }
+
+    pub(crate) fn thumb_over(
+        &self,
+        frame: &Frame,
+        x: i64,
+        y: i64,
+        mut cover: Option<usize>,
+        work: &mut usize,
+    ) -> Option<bool> {
         let Some(s) = self.scroll.as_ref() else {
-            return false;
+            return Some(false);
         };
         let scroll = frame.scroll();
         let py = y.saturating_sub(frame.y) as f64 / frame.density();
         let px = x.saturating_sub(frame.x) as f64 / frame.density();
         for (chunk, &raw) in s.thumb_spans.iter().enumerate() {
+            *work = work.checked_sub(1)?;
             let span = s.span(&s.thumb_bands, chunk, raw);
             // Paint rounds the port edges to the device pixel grid.
             let holds = |y: f64| span.meets(y, y + 1.0 / frame.density());
@@ -690,6 +873,7 @@ impl Laid {
             let start = chunk * CHUNK;
             let end = (start + CHUNK).min(s.thumbs.len());
             for &at in s.thumbs.get(start..end).unwrap_or(&[]) {
+                *work = work.checked_sub(1)?;
                 let f = if self.pinned(at) {
                     frame.pinned()
                 } else {
@@ -700,13 +884,14 @@ impl Laid {
                     .into_iter()
                     .flatten()
                     .any(|r| r.contains(x, y))
-                    && self.layer_at(px, py, scroll) <= self.inner_layer(at)
+                    && *cover.get_or_insert_with(|| self.layer_at(px, py, scroll))
+                        <= self.inner_layer(at)
                 {
-                    return true;
+                    return Some(true);
                 }
             }
         }
-        false
+        Some(false)
     }
 }
 

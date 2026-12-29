@@ -319,14 +319,21 @@ each run in sight use their own offsets and clips. Cache the combined
 offset and clip at each port. Moving it updates just that subtree,
 parent before child, so paint never walks ancestors to find a clip.
 Each overlay thumb is indexed in its box's inner layer and drawn
-after that layer's content.
+after that layer's content. Omit glyph centres under a thumb from the
+visible prose report. Charge each span and thumb visited.
+
+`scroll_from` starts with the focused node or the box under a point,
+then tries each enclosing port until one moves. The caller scrolls the
+page if none moves. Supply CSS pixels. Page travel excludes descendants
+of scrolling boxes. `reveal_element` brings a block's border into view.
 
 `box_positions` remembers moved boxes only. Supply it on a replacement
 layout of the same document. Restore by node with its generation and
 pseudo-element, clamping to the new range. For a search hit or other
 text place, call `reveal_in_boxes` before moving the view to the place.
-It adjusts the innermost box first. Neither operation runs scripts or
-requires another layout.
+It adjusts the innermost box first. For a fragment jump,
+`reveal_fragment` aligns the line to its top margin in each port.
+These operations run no scripts and require no new layout.
 
 A caller with a live scripting-enabled HTML document can give
 `Tree::from_snapshot` an immutable copy charged to the page's tree

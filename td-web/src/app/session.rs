@@ -280,6 +280,7 @@ fn restored(budget: &Budget, value: &[u8], flags: u8) -> Option<Parked> {
         url,
         fragment,
         top: None,
+        boxes: None,
         posted: None,
         encoding: None,
         context,

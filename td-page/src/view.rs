@@ -114,7 +114,8 @@ impl View {
 
     /// Scrolled into the page's extent.
     pub fn clamp(&mut self, laid: &Laid, pane: &Pane) {
-        let (right, bottom) = pane.scroll_limits(laid.layout.overflow, laid.layout.height);
+        let (area, height) = laid.page_size();
+        let (right, bottom) = pane.scroll_limits(area, height);
         self.x = self.x.clamp(0, right);
         self.y = self.y.clamp(0, bottom);
     }
@@ -220,11 +221,15 @@ impl View {
             .flat_map(move |chunk| (chunk * CHUNK)..((chunk + 1) * CHUNK).min(count))
             .filter(move |&at| {
                 laid.lines().get(at).is_some_and(|l| {
-                    let y = laid.line_y(l);
-                    y < bottom && y + l.height > top && !stays(scrolls, laid, l) && {
-                        let clip = laid.line_clip(l);
-                        l.y < f64::from(clip.bottom) && l.y + l.height > f64::from(clip.top)
-                    }
+                    let clip = laid.line_clip(l);
+                    let start = l.y.max(f64::from(clip.top));
+                    let end = (l.y + l.height).min(f64::from(clip.bottom));
+                    let dy = laid.motion(laid.line_geometry(l)).1;
+                    clip.left < clip.right
+                        && start < end
+                        && start - dy < bottom
+                        && end - dy > top
+                        && !stays(scrolls, laid, l)
                 })
             })
     }

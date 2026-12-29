@@ -144,19 +144,18 @@ impl App {
         let saved = history.advance(position, top);
         if let Some(spot) = saved {
             let pane = self.pane();
-            let current = &mut self.current;
-            if let Some(laid) = current.doc.page().and_then(|p| p.laid.as_ref()) {
-                current.view.x = spot.x;
-                current.view.y = spot.y;
+            if let Some((laid, view)) = self.current.shown_view() {
+                view.x = spot.x;
+                view.y = spot.y;
                 if let Some(anchor) = spot.anchor.and_then(|a| {
                     Some(td_page::view::Anchor {
                         place: text::revive(laid, a.place)?,
                         ..a
                     })
                 }) {
-                    current.view.restore(laid, &pane, anchor);
+                    view.restore(laid, &pane, anchor);
                 } else {
-                    current.view.clamp(laid, &pane);
+                    view.clamp(laid, &pane);
                 }
             }
         } else if moved && hash {

@@ -71,6 +71,7 @@ pub(super) struct Snapshot {
 pub(super) struct Continuation {
     pane: Pane,
     scroll: (i64, i64),
+    boxes: u64,
     skip: usize,
 }
 
@@ -213,7 +214,12 @@ impl App {
         snapshot.down_step = None;
         snapshot.next_excerpt = None;
         let continuation = self.current.excerpt.take().filter(|c| {
-            c.pane == self.pane() && c.scroll == (self.current.view.x, self.current.view.y)
+            c.pane == self.pane()
+                && c.scroll == (self.current.view.x, self.current.view.y)
+                && self
+                    .current
+                    .shown()
+                    .is_some_and(|laid| c.boxes == laid.scroll_revision())
         });
         let skip = continuation.as_ref().map_or(0, |c| c.skip);
         if let Some(mut reading) = text
@@ -386,7 +392,7 @@ impl App {
             }
             "scroll" => {
                 let pane = self.pane();
-                let laid = self.current.laid()?.try_clone().ok()?;
+                let (laid, view) = self.current.shown_view()?;
                 let step = (pane.height() - pane.line).max(1);
                 let delta = match value {
                     "up" => -step,
@@ -395,9 +401,11 @@ impl App {
                     "bottom" => i64::MAX,
                     _ => return None,
                 };
-                let start = self.current.view.y;
-                self.current.view.scroll(&laid, &pane, delta, 0);
-                let end = self.current.view.y;
+                let start = view.y;
+                view.scroll(laid, &pane, delta, 0);
+                let end = view.y;
+                let scroll = (view.x, end);
+                let boxes = laid.scroll_revision();
                 if value != "down" || end != start {
                     self.current.excerpt = None;
                 }
@@ -407,7 +415,8 @@ impl App {
                     if let Some(skip) = self.desktop.next_excerpt {
                         self.current.excerpt = Some(Continuation {
                             pane,
-                            scroll: (self.current.view.x, end),
+                            scroll,
+                            boxes,
                             skip,
                         });
                         let _ = write!(out, "More visible text. Read the next excerpt.");

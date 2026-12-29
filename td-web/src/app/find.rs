@@ -159,7 +159,10 @@ impl App {
             measure_of(&self.current.doc, &mut self.current.measure, &self.renderer)
         {
             if let Ok(laid) = laid.try_clone() {
-                step_hit(&mut self.current.view, &laid, measure, &pane, forward);
+                let view = &mut self.current.view;
+                let before = (view.x, view.y);
+                step_hit(view, &laid, measure, &pane, forward);
+                self.current.inner.match_found(view, measure, &pane, before);
             }
         }
         self.refresh_hover();

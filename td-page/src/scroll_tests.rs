@@ -360,6 +360,79 @@ mod cases {
         );
     }
     #[test]
+    fn distant_thumbs_do_not_cut_a_description_short() {
+        let html = format!(
+            "<body style=margin:0><pre>{}</pre>{}",
+            "abcdefghijklmnopqrstuvwxyz0123456789\n".repeat(42),
+            "<div style='height:30px;overflow:auto'><div style='height:60px'>x</div></div>"
+                .repeat(1024)
+        );
+        let page = page(&html);
+        let mut pane = pane();
+        pane.rect.height = 1350;
+        let frame = view().frame(&pane);
+        let mut count = 0;
+        let painted = crate::paint::paint_described(
+            &page,
+            &mut measure(WANT),
+            &frame,
+            frame.pane,
+            &Marks::default(),
+            &mut Scratch::new_empty(),
+            &mut |_| {},
+            Some(&mut |_| {
+                count += 1;
+                true
+            }),
+        );
+        assert!(!painted.cut);
+        assert!(!painted.description_cut);
+        assert!(count > 1024);
+    }
+
+    #[test]
+    fn described_links_skip_letters_covered_by_a_scroll_thumb() {
+        let page=page("<body style=margin:0><div style='height:60px;width:22px;overflow:auto;white-space:nowrap'>\
+            <div style='height:100px'><a href=/one>one</a></div></div>");
+        let frame = view().frame(&pane());
+        let mut links = Vec::new();
+        let painted = crate::paint::paint_described(
+            &page,
+            &mut measure(WANT),
+            &frame,
+            frame.pane,
+            &Marks::default(),
+            &mut Scratch::new_empty(),
+            &mut |_| {},
+            Some(&mut |glyph| {
+                if glyph.link.is_some() {
+                    links.push(glyph.at);
+                }
+                true
+            }),
+        );
+        assert!(!painted.description_cut);
+        assert!(!links.is_empty());
+        for (x, y) in links {
+            assert_eq!(
+                view().link_at(&page, &mut measure(WANT), &pane(), x, y),
+                Some(0)
+            );
+        }
+    }
+
+    #[test]
+    fn an_empty_clip_does_not_supply_a_page_anchor() {
+        let page=page("<body style=margin:0><div style='width:0;height:20px;overflow:hidden'>lost</div><div>shown</div>");
+        let memory = Budget::new(4 << 20).unwrap();
+        let shown = crate::search::find(&page, "shown", &memory).unwrap()[0].start;
+        assert_eq!(
+            view().anchor(&page, &pane()).unwrap().place.node,
+            shown.node
+        );
+    }
+
+    #[test]
     fn the_thumb_moves_and_masks_the_link_it_covers() {
         let mut page = page(&LINKS.replace("120px", "22px"));
         let thumb = |page: &Laid| {

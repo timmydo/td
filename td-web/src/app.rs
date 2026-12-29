@@ -81,6 +81,7 @@ mod navigation;
 pub(crate) mod passkey;
 mod script;
 mod script_sites;
+mod scroll;
 mod search;
 mod session;
 mod session_link;
@@ -136,6 +137,7 @@ struct Entry {
     url: Url,
     fragment: Option<String>,
     top: Option<Anchor>,
+    boxes: Option<scroll::Saved>,
     posted: Option<Posted>,
     /// The encoding the person chose for its page, kept as it is gone back
     /// to (DESIGN.md §5, "Encodings").
@@ -219,6 +221,12 @@ impl Entry {
                 None => None,
             },
             top: self.top,
+            boxes: self
+                .boxes
+                .as_ref()
+                .map(BudgetShared::try_clone)
+                .transpose()
+                .ok()?,
             posted: match &self.posted {
                 Some(posted) => Some(posted.try_share()?),
                 None => None,
@@ -550,6 +558,7 @@ struct Loading {
     fragment: Option<String>,
     motion: Motion,
     top: Option<Anchor>,
+    boxes: Option<scroll::Saved>,
     /// Taken to be let go on the render thread when it is stopped.
     answer: Option<Receiver<Option<Arrival>>>,
     stopped: Stopped,
@@ -833,6 +842,7 @@ fn refill(entry: &mut EntryModel, value: &str, area: bool) {
 }
 
 struct Current {
+    inner: scroll::Inner,
     refresh: Option<u64>,
     doc: Document,
     task: Option<script::PageTask>,
@@ -918,6 +928,7 @@ impl Current {
             None => fragment,
         };
         Self {
+            inner: scroll::Inner::default(),
             refresh: None,
             doc,
             task: None,
@@ -958,8 +969,18 @@ impl Current {
         }
     }
 
+    /// The shared base for work that needs to keep a reference.
     fn laid(&self) -> Option<&BudgetShared<Laid>> {
         self.doc.page()?.laid.as_ref()
+    }
+
+    fn shown(&self) -> Option<&Laid> {
+        Some(self.inner.over(self.laid()?))
+    }
+
+    fn shown_view(&mut self) -> Option<(&Laid, &mut View)> {
+        let base = self.doc.page()?.laid.as_ref()?;
+        Some((self.inner.over(base), &mut self.view))
     }
 }
 
@@ -1983,6 +2004,7 @@ impl App {
                 url,
                 fragment,
                 top,
+                boxes,
                 answer,
                 stopped,
                 motion,
@@ -2001,6 +2023,7 @@ impl App {
                 url,
                 fragment,
                 top,
+                boxes,
                 // A body that carried files' bytes is let go, as its answer
                 // would have let it go: never sent again.
                 posted: posted.map(Posted::kept),
@@ -2386,6 +2409,7 @@ impl App {
             url,
             fragment,
             top: None,
+            boxes: None,
             posted: None,
             encoding: None,
             context: request.context,
@@ -2593,6 +2617,7 @@ impl App {
             url,
             fragment: None,
             top: None,
+            boxes: None,
             posted: None,
             encoding,
             context: Context::SameSite,
@@ -2670,6 +2695,7 @@ impl App {
             url,
             fragment: None,
             top: None,
+            boxes: None,
             posted: None,
             encoding: None,
             context: Context::SameSite,
@@ -2768,13 +2794,33 @@ impl App {
         let found = match target.and_then(|node| view::target_place(laid, node)) {
             Some(place) => {
                 let at = text::line_of(laid, place);
-                current.view.home();
-                // A fixed box's line is shown however the page is
-                // scrolled: the page is not scrolled to it.
-                if let Some(line) = laid.lines().get(at).filter(|l| !text::pinned(laid, l)) {
-                    current.view.y = ((line.y - margin) * pane.density()).floor() as i64;
+                let shown = current.inner.over(laid);
+                if shown
+                    .lines()
+                    .get(at)
+                    .is_some_and(|line| shown.inner_line(line))
+                {
+                    if let Some((_, measure)) =
+                        measure_of(&current.doc, &mut current.measure, &self.renderer)
+                    {
+                        if let Some(inner) = current.inner.shown.as_mut() {
+                            inner.reveal_fragment(measure, place, margin);
+                            current.view.reveal(inner, measure, &pane, place);
+                        }
+                    } else {
+                        current.view.show_line(shown, &pane, at, None);
+                    }
+                } else {
+                    let laid = shown;
+                    current.view.home();
+                    // A fixed box's line is shown however the page is
+                    // scrolled: the page is not scrolled to it.
+                    if let Some(line) = laid.lines().get(at).filter(|l| !text::pinned(laid, l)) {
+                        current.view.y =
+                            ((laid.line_y(line) - margin) * pane.density()).floor() as i64;
+                    }
+                    current.view.clamp(laid, &pane);
                 }
-                current.view.clamp(laid, &pane);
                 true
             }
             None => {
@@ -2795,6 +2841,7 @@ impl App {
             url,
             fragment,
             top: None,
+            boxes: None,
             posted: None,
             encoding: None,
             context,
@@ -2854,6 +2901,7 @@ impl App {
             url,
             fragment,
             top,
+            boxes,
             posted,
             encoding,
             context: _,
@@ -2873,6 +2921,7 @@ impl App {
                     url,
                     fragment,
                     top,
+                    boxes: boxes.as_ref().and_then(|saved| saved.try_clone().ok()),
                     posted,
                     encoding,
                     context,
@@ -3027,6 +3076,7 @@ impl App {
             fragment,
             motion,
             top,
+            boxes,
             answer: Some(answer),
             stopped,
             room,
@@ -3163,11 +3213,12 @@ impl App {
         } else {
             loading.posted.take()
         };
-        self.install(
+        self.install_at(
             doc,
             fragment,
             if preview { None } else { loading.top },
             reader,
+            if preview { None } else { loading.boxes.take() },
         );
         if !preview && !reader && !loading.source && self.current.doc.posted.is_none() {
             self.arm_refresh();
@@ -3287,6 +3338,17 @@ impl App {
         top: Option<Anchor>,
         beside: bool,
     ) {
+        self.install_at(doc, fragment, top, beside, None);
+    }
+
+    fn install_at(
+        &mut self,
+        doc: Document,
+        fragment: Option<String>,
+        top: Option<Anchor>,
+        beside: bool,
+        boxes: Option<scroll::Saved>,
+    ) {
         self.menu = None;
         // A press on the page before it is not on this one.
         self.gesture.cancel();
@@ -3318,6 +3380,9 @@ impl App {
             site.touch();
         }
         let old = std::mem::replace(&mut self.current, Current::new(doc, fragment));
+        if let Some(page) = self.current.doc.page() {
+            self.current.inner.install(page, boxes, &self.window_budget);
+        }
         if beside {
             if let Some((page, _)) = self.reading.take() {
                 self.let_go_current(page);
@@ -3338,11 +3403,8 @@ impl App {
         };
         match revived {
             Some(anchor) => {
-                if let Some(laid) = self.current.laid() {
-                    let laid = laid.try_clone();
-                    if let Ok(laid) = laid {
-                        self.current.view.restore(&laid, &pane, anchor);
-                    }
+                if let Some((laid, view)) = self.current.shown_view() {
+                    view.restore(laid, &pane, anchor);
                 }
                 self.apply_fragment(false);
                 if self.current.pending_style.is_some() {
@@ -3644,6 +3706,7 @@ impl App {
         Some(Entry {
             url: self.current.visible_url()?.clone(),
             fragment: self.current.fragment.clone(),
+            boxes: self.current.inner.save(&self.window_budget).ok().flatten(),
             top: self
                 .anchor()
                 .or_else(|| self.current.relayout.as_ref().and_then(|r| r.top)),
@@ -3666,8 +3729,9 @@ impl App {
 
     /// The top's place in the layout shown.
     fn anchor(&self) -> Option<Anchor> {
-        let laid = self.current.laid()?;
-        self.current.view.anchor(laid, &self.pane())
+        self.current
+            .view
+            .anchor(self.current.shown()?, &self.pane())
     }
 
     /// The entry a step `motion` goes to: the last back or forward.
@@ -4015,6 +4079,7 @@ impl App {
             url,
             fragment,
             top,
+            boxes,
             answer,
             stopped,
             restores,
@@ -4033,6 +4098,7 @@ impl App {
                 url,
                 fragment,
                 top,
+                boxes,
                 posted,
                 encoding,
                 context: request.context,
@@ -4049,6 +4115,7 @@ impl App {
         // The worker dropping the document may be busy with another page.
         script::cancel_request(&old.doc);
         drop(old.pending_style);
+        drop(old.inner);
         let Current {
             doc,
             task,
@@ -4543,7 +4610,7 @@ impl App {
     /// The focused link's element in the layout shown.
     fn focused(&self) -> Option<NodeId> {
         let at = self.current.view.focus?;
-        let laid = self.current.laid()?;
+        let laid = self.current.shown()?;
         self.current.view.ring(laid).get(at).map(|&(node, _)| node)
     }
 
@@ -4660,6 +4727,9 @@ impl App {
                 l.styled().uses_target(),
             )
         });
+        if !keep {
+            self.current.inner.suspend(&self.window_budget);
+        }
         let old = if keep {
             page.laid.as_ref().and_then(|laid| laid.try_clone().ok())
         } else {
@@ -4681,6 +4751,7 @@ impl App {
             if let Some(page) = self.current.doc.page_mut() {
                 if page.laid.is_none() {
                     page.laid = again.old;
+                    self.current.inner.update(page, &self.window_budget);
                 }
             }
             self.current.again = true;
@@ -4713,6 +4784,7 @@ impl App {
                     if let Some(page) = self.current.doc.page_mut() {
                         if page.laid.is_none() {
                             page.laid = again.old;
+                            self.current.inner.update(page, &self.window_budget);
                         }
                     }
                 }
@@ -4780,6 +4852,10 @@ impl App {
                         self.current.again = true;
                     }
                 }
+                if !same {
+                    self.current.inner = scroll::Inner::default();
+                }
+                self.current.inner.update(&page, &self.window_budget);
                 let old = std::mem::replace(shown, page);
                 let states = |page: &td_page::pipeline::Page| {
                     page.laid.as_ref().map(|l| {
@@ -4811,19 +4887,20 @@ impl App {
                 self.current.measure = None;
                 let pane = self.pane();
                 if let Some(laid) = self.current.laid().and_then(|laid| laid.try_clone().ok()) {
+                    let laid = self.current.inner.over(&laid);
                     let view = &mut self.current.view;
                     if same {
-                        view.focus = focused.and_then(|node| view.index_of(&laid, node));
+                        view.focus = focused.and_then(|node| view.index_of(laid, node));
                         match top {
-                            Some(top) => view.restore(&laid, &pane, top),
-                            None => view.clamp(&laid, &pane),
+                            Some(top) => view.restore(laid, &pane, top),
+                            None => view.clamp(laid, &pane),
                         }
                     } else {
                         view.focus = None;
                         view.hits = None;
                         view.at = 0;
                         view.selection = None;
-                        view.clamp(&laid, &pane);
+                        view.clamp(laid, &pane);
                     }
                 }
                 // Stepped down to another tree, rung 3's: no picture of
@@ -4895,6 +4972,7 @@ impl App {
                 self.current.pending_style = None;
                 self.current.reveal_target = false;
                 self.current.restore_target = None;
+                self.current.inner = scroll::Inner::default();
                 let old = std::mem::replace(&mut self.current.doc.body, Body::Resources);
                 if let Body::Page(page) = old {
                     self.renderer.let_go(Dropped::Page(page));
@@ -4980,7 +5058,10 @@ impl App {
                     self.current.view.selection = None;
                     return;
                 }
-                let first = self.current.view.first_hit_shown(&laid, &pane);
+                let first = self
+                    .current
+                    .view
+                    .first_hit_shown(self.current.inner.over(&laid), &pane);
                 self.current.view.at = first;
                 if let Some((_, measure)) =
                     measure_of(&self.current.doc, &mut self.current.measure, &self.renderer)
@@ -4991,7 +5072,9 @@ impl App {
                             anchor: hit.start,
                             focus: hit.end,
                         }));
+                        let before = (view.x, view.y);
                         view.reveal(&laid, measure, &pane, hit.start);
+                        self.current.inner.match_found(view, measure, &pane, before);
                     }
                 }
             }
@@ -5170,21 +5253,21 @@ impl App {
 
     fn scroll(&mut self, rows: isize) {
         let pane = self.pane();
-        let Some(laid) = self.current.laid().and_then(|laid| laid.try_clone().ok()) else {
+        let Some((laid, view)) = self.current.shown_view() else {
             return;
         };
         let dy = (rows as i64).saturating_mul(pane.line);
-        self.current.view.scroll(&laid, &pane, dy, 0);
+        view.scroll(laid, &pane, dy, 0);
         self.refresh_hover();
     }
 
     fn scroll_across(&mut self, columns: i64) {
         let pane = self.pane();
-        let Some(laid) = self.current.laid().and_then(|laid| laid.try_clone().ok()) else {
+        let Some((laid, view)) = self.current.shown_view() else {
             return;
         };
         let dx = columns.saturating_mul(pane.inset);
-        self.current.view.scroll(&laid, &pane, 0, dx);
+        view.scroll(laid, &pane, 0, dx);
     }
 
     fn interaction_changed(&mut self) {
@@ -5223,7 +5306,10 @@ impl App {
         let hovered = point.and_then(|(x, y)| {
             let (laid, measure) =
                 measure_of(&self.current.doc, &mut self.current.measure, &self.renderer)?;
-            let id = self.current.view.node_at(&laid, measure, &pane, x, y)?;
+            let id =
+                self.current
+                    .view
+                    .node_at(self.current.inner.over(&laid), measure, &pane, x, y)?;
             let node = laid.tree().document().node(id)?;
             if node.element().is_some() {
                 Some(id)
@@ -5320,8 +5406,9 @@ impl App {
         let (laid, measure) =
             measure_of(&self.current.doc, &mut self.current.measure, &self.renderer)?;
         let laid = laid.try_clone().ok()?;
-        let (_, item) = self.current.view.spot(&laid, measure, &pane, x, y)?;
-        unlinked_image(&laid, item, &self.current.view, &pane, (x, y))
+        let laid = self.current.inner.over(&laid);
+        let (_, item) = self.current.view.spot(laid, measure, &pane, x, y)?;
+        unlinked_image(laid, item, &self.current.view, &pane, (x, y))
     }
 
     /// Where an image in no link opens: its chosen candidate or its
@@ -5829,7 +5916,11 @@ impl App {
         let Ok(laid) = laid.try_clone() else {
             return;
         };
-        let Some(point) = self.current.view.control_at(&laid, measure, &pane, x, y) else {
+        let Some(point) =
+            self.current
+                .view
+                .control_at(self.current.inner.over(&laid), measure, &pane, x, y)
+        else {
             return;
         };
         let (Some(field), Some(style)) = (
@@ -6028,7 +6119,9 @@ impl App {
             return;
         };
         view.selection = None;
+        let before = (view.x, view.y);
         view.focus_entry(&laid, measure, &pane, at);
+        self.current.inner.focus(view, measure, &pane, before);
         self.track_field();
         self.redraw = true;
     }
@@ -6083,6 +6176,7 @@ impl App {
                     url,
                     fragment,
                     top: None,
+                    boxes: None,
                     posted: Some(Posted {
                         once: false,
                         body: Some(body),
@@ -6239,6 +6333,20 @@ impl App {
         }
         let pane = self.pane();
         let page = ((pane.height() - pane.line).max(pane.line) / pane.line.max(1)) as isize;
+        let delta = match chord {
+            "Up" => (0, -pane.line),
+            "Down" => (0, pane.line),
+            "Left" => (-ACROSS.saturating_mul(pane.inset), 0),
+            "Right" => (ACROSS.saturating_mul(pane.inset), 0),
+            "PageUp" | "S-space" => (0, -(page as i64).saturating_mul(pane.line)),
+            "PageDown" | "space" => (0, (page as i64).saturating_mul(pane.line)),
+            "Home" => (0, i64::MIN),
+            "End" => (0, i64::MAX),
+            _ => (0, 0),
+        };
+        if self.scroll_inside(delta.0, delta.1, true) {
+            return;
+        }
         match chord {
             "Up" => return self.scroll(-1),
             "Down" => return self.scroll(1),
@@ -6285,14 +6393,25 @@ impl App {
         let view = &mut self.current.view;
         match chord {
             "Home" | "C-Home" => view.home(),
-            "End" | "C-End" => view.end(&laid, &pane),
+            "End" | "C-End" => view.end(self.current.inner.over(&laid), &pane),
             // A focused link lets the selection go.
             "Tab" | "S-Tab" => {
                 view.selection = None;
                 self.current.keyboard_focus = true;
-                view.step_link(&laid, measure, &pane, chord == "Tab");
+                let before = (view.x, view.y);
+                view.step_link(
+                    self.current.inner.over(&laid),
+                    measure,
+                    &pane,
+                    chord == "Tab",
+                );
+                self.current.inner.focus(view, measure, &pane, before);
             }
-            "n" | "N" | "S-n" => step_hit(view, &laid, measure, &pane, chord == "n"),
+            "n" | "N" | "S-n" => {
+                let before = (view.x, view.y);
+                step_hit(view, &laid, measure, &pane, chord == "n");
+                self.current.inner.match_found(view, measure, &pane, before);
+            }
             "C-a" => view.select_all(&laid),
             _ => return,
         }
@@ -6340,8 +6459,11 @@ impl App {
             return;
         };
         let view = &mut self.current.view;
-        if let Some(focus) = view.extend_selection(&laid, measure, &pane, motion) {
-            view.reveal(&laid, measure, &pane, focus);
+        if let Some(focus) =
+            view.extend_selection(self.current.inner.over(&laid), measure, &pane, motion)
+        {
+            let laid = self.current.inner.reveal(&laid, measure, focus);
+            view.reveal(laid, measure, &pane, focus);
         }
         self.refresh_hover();
     }
@@ -7358,11 +7480,12 @@ impl App {
         else {
             return;
         };
+        let laid = self.current.inner.over(&laid);
         if laid.styled().uses_active() {
             self.press_node = self
                 .current
                 .view
-                .node_at(&laid, measure, &pane, x, y)
+                .node_at(laid, measure, &pane, x, y)
                 .and_then(|id| {
                     let n = laid.tree().document().node(id)?;
                     if n.element().is_some() {
@@ -7373,20 +7496,20 @@ impl App {
                 });
         }
         let summary = link
-            .and_then(|at| self.current.view.ring(&laid).get(at))
+            .and_then(|at| self.current.view.ring(laid).get(at))
             .is_some_and(|&(id, _)| laid.tree().is_summary(id));
         let label = if link.is_none() || summary {
             self.current
                 .view
-                .node_at(&laid, measure, &pane, x, y)
+                .node_at(laid, measure, &pane, x, y)
                 .and_then(|hit| crate::forms::labelled(laid.tree(), hit))
-                .filter(|&id| self.current.view.index_of(&laid, id).is_some())
+                .filter(|&id| self.current.view.index_of(laid, id).is_some())
         } else {
             None
         };
         gesture.press(
             &mut self.current.view,
-            &laid,
+            laid,
             measure,
             &pane,
             Press {
@@ -7398,7 +7521,7 @@ impl App {
                 link.filter(|_| !summary || label.is_none())
                     .map(|at| Target::Link(at, behind))
                     .or_else(|| {
-                        unlinked_image(&laid, item, view, &pane, (x, y))
+                        unlinked_image(laid, item, view, &pane, (x, y))
                             .map(|node| Target::Image(node, behind))
                     })
                     .or_else(|| label.map(Target::Label))
@@ -7510,8 +7633,12 @@ impl App {
         if let Some((laid, measure)) =
             measure_of(&self.current.doc, &mut self.current.measure, &self.renderer)
         {
-            self.gesture
-                .reselect(&mut self.current.view, &laid, measure, &pane);
+            self.gesture.reselect(
+                &mut self.current.view,
+                self.current.inner.over(&laid),
+                measure,
+                &pane,
+            );
         }
     }
 
@@ -7520,7 +7647,9 @@ impl App {
         let (laid, measure) =
             measure_of(&self.current.doc, &mut self.current.measure, &self.renderer)?;
         let laid = laid.try_clone().ok()?;
-        self.current.view.link_at(&laid, measure, &pane, x, y)
+        self.current
+            .view
+            .link_at(self.current.inner.over(&laid), measure, &pane, x, y)
     }
 
     /// The status row's line as it is painted, its addresses cut to fit.
@@ -7636,7 +7765,10 @@ impl App {
         if self.current.relayout.is_some() {
             add_part(format_args!("laying out"));
         }
-        if let Some(laid) = self.current.laid() {
+        if self.current.inner.refused {
+            add_part(format_args!("no room for inner scroll bars"));
+        }
+        if let Some(laid) = self.current.shown() {
             // Said only of a page not shown whole.
             let (bottom, lines) = self.current.view.bottom(laid, &self.pane());
             if bottom < lines || self.current.view.y > 0 {
@@ -8144,9 +8276,16 @@ impl Handler for App {
             }
             Input::Wheel { rows, columns } => {
                 self.message = None;
-                self.scroll(rows);
-                // A column across is a `Left` or `Right` press's cells.
-                self.scroll_across((columns as i64).saturating_mul(ACROSS));
+                let pane = self.pane();
+                if rows != 0
+                    && !self.scroll_inside(0, (rows as i64).saturating_mul(pane.line), false)
+                {
+                    self.scroll(rows);
+                }
+                let cells = (columns as i64).saturating_mul(ACROSS);
+                if cells != 0 && !self.scroll_inside(cells.saturating_mul(pane.inset), 0, false) {
+                    self.scroll_across(cells);
+                }
                 self.refresh_hover();
                 self.reselect();
             }
@@ -8627,7 +8766,7 @@ impl App {
                                 _ => canvas.draw(draw),
                             };
                             paint::paint_described(
-                                &laid,
+                                self.current.inner.over(&laid),
                                 measure,
                                 &frame,
                                 bounds,
@@ -8908,6 +9047,7 @@ mod tests {
     mod requests;
     mod script_sites;
     mod scripts;
+    mod scroll;
     mod search;
     mod session;
     mod session_history;
@@ -9926,6 +10066,7 @@ mod tests {
                 url: Url::parse(address).unwrap(),
                 fragment: None,
                 top: None,
+                boxes: None,
                 posted: None,
                 encoding: None,
                 context: Context::SameSite,
@@ -10507,6 +10648,7 @@ mod tests {
             let entry = || Entry {
                 url: Url::parse("https://example.org/a").unwrap(),
                 fragment: Some("here".into()),
+                boxes: None,
                 top: Some(Anchor {
                     place: Place::default(),
                     dy: 12.0,
@@ -12770,6 +12912,7 @@ mod tests {
                 fragment: None,
                 motion: Motion::New,
                 top: None,
+                boxes: None,
                 answer: None,
                 stopped: Stopped(Arc::new(AtomicBool::new(false)), None),
                 room,
@@ -13252,11 +13395,29 @@ mod tests {
             let a = glyphs.iter().find(|g| g.1 == 'a').unwrap();
             let b = glyphs.iter().find(|g| g.1 == 'b').unwrap();
             assert_eq!(b.0 - a.0, 4 * CELL_WIDTH as i64);
-            app.scroll_across(10000);
-            assert!(app.current.view.x > 0);
-            assert!(painted(&mut app).iter().any(|g| g.1 == 'd'));
-            app.scroll_across(-10000);
+            // The pre owns the horizontal range. The page stays put.
+            app.motion(Some(point(&app, 0, 1)));
+            let mut board = Board::default();
+            app.input(
+                Input::Wheel {
+                    rows: 0,
+                    columns: 10000,
+                },
+                &mut board,
+            );
             assert_eq!(app.current.view.x, 0);
+            let end = painted(&mut app);
+            assert!(end.iter().any(|g| g.1 == 'd'));
+            assert!(!end.iter().any(|g| g.1 == 'a'));
+            app.input(
+                Input::Wheel {
+                    rows: 0,
+                    columns: -10000,
+                },
+                &mut board,
+            );
+            assert_eq!(app.current.view.x, 0);
+            assert!(painted(&mut app).iter().any(|g| g.1 == 'a'));
         }
     }
 
@@ -16376,7 +16537,7 @@ mod tests {
             measure_of(&app.current.doc, &mut app.current.measure, &app.renderer).unwrap();
         let mut glyphs = Vec::new();
         paint::paint(
-            &laid,
+            app.current.inner.over(&laid),
             measure,
             &frame,
             app.surface.bounds(),

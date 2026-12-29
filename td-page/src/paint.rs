@@ -2669,6 +2669,7 @@ pub struct PageChar {
 }
 
 struct Reading<'a> {
+    frame: Frame,
     report: Option<&'a mut dyn FnMut(PageChar) -> bool>,
     layer: usize,
     scroll: (f64, f64),
@@ -2696,6 +2697,21 @@ impl Reading<'_> {
                 return;
             }
         }
+        if laid.box_scrolling() {
+            let Some(covered) = laid.thumb_over(
+                &self.frame,
+                glyph.at.0,
+                glyph.at.1,
+                Some(self.layer),
+                &mut self.work,
+            ) else {
+                self.report = None;
+                return;
+            };
+            if covered {
+                return;
+            }
+        }
         if self.report.as_mut().is_some_and(|report| !report(glyph)) {
             self.report = None;
         }
@@ -2717,6 +2733,7 @@ pub fn paint_described(
 ) -> Painted {
     let observing = report.is_some();
     let mut reading = Reading {
+        frame: *frame,
         report,
         layer: 0,
         scroll: frame.scroll(),
@@ -3837,6 +3854,7 @@ mod tests {
             &mut tints,
             &mut stack,
             &mut Reading {
+                frame: far,
                 report: None,
                 layer: 0,
                 scroll: far.scroll(),
