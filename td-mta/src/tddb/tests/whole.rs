@@ -34,6 +34,7 @@ use std::{
         Mutex, RwLock,
     },
     thread,
+    time::SystemTime,
 };
 use td_crypto::{
     ClientConfig, ClockHandle, IdentitySelection, ServerConfig, ServerIdentity, TlsProtocol,
@@ -242,38 +243,20 @@ fn program() -> PathBuf {
         at += 1;
     }
     assert!(crates.len() > 20, "{crates:?}");
-    // Cargo keeps a list of sources by the program's other name, and one by
-    // each library, whose newest is the last that was built.
-    let (mut main, mut libraries) = (None, vec![None; crates.len()]);
-    for entry in std::fs::read_dir(tests.parent().unwrap()).unwrap() {
+    // Cargo keeps a list of sources by the program's other name.
+    let deps = tests.parent().unwrap();
+    let main = std::fs::read_dir(deps).unwrap().find_map(|entry| {
         let path = entry.unwrap().path();
-        let Ok(other) = std::fs::metadata(&path) else {
-            continue;
-        };
-        let name = path.file_name().unwrap().to_str().unwrap();
-        if other.ino() == file.ino() {
-            main = Some(path.with_extension("d"));
-        } else if let Some((library, _)) = name
-            .strip_suffix(".rlib")
-            .and_then(|name| name.strip_prefix("lib")?.rsplit_once('-'))
-        {
-            let home = library.replace('_', "-");
-            let list = path.with_file_name(name.trim_start_matches("lib"));
-            if let Some(at) = crates.iter().position(|dir| dir.ends_with(&home)) {
-                let list = Some((other.modified().unwrap(), list.with_extension("d")));
-                libraries[at] = libraries[at].take().max(list);
-            }
-        }
-    }
+        let same = std::fs::metadata(&path).is_ok_and(|other| other.ino() == file.ino());
+        same.then(|| std::fs::read_to_string(path.with_extension("d")).unwrap())
+    });
     let mut lists = vec![(main.expect(help), &crates[0])];
-    for (library, home) in libraries.into_iter().zip(&crates) {
+    for (library, home) in libraries(deps, &crates).into_iter().zip(&crates) {
         let (_, list) = library.unwrap_or_else(|| panic!("{home:?}: {help}"));
         lists.push((list, home));
     }
     for (list, home) in lists {
-        let list = std::fs::read_to_string(list).unwrap();
-        let (_, sources) = list.lines().next().unwrap().split_once(": ").unwrap();
-        for source in sources.split_ascii_whitespace() {
+        for source in sources(&list) {
             let changed = std::fs::metadata(home.join(source)).and_then(|file| file.modified());
             assert!(
                 changed.is_ok_and(|changed| changed <= built),
@@ -282,6 +265,73 @@ fn program() -> PathBuf {
         }
     }
     program
+}
+
+/// The sources that a list of cargo's names.
+fn sources(list: &str) -> impl Iterator<Item = &str> {
+    let first = list.lines().next().and_then(|line| line.split_once(": "));
+    first.map_or("", |(_, all)| all).split_ascii_whitespace()
+}
+
+/// For each of these crates, by its folder, when its library in cargo's
+/// folder `deps` was last built and the list of its sources. Other crates'
+/// tests share the folder and see the same crates in folders of their own,
+/// whose libraries are not in this program.
+fn libraries(deps: &Path, crates: &[PathBuf]) -> Vec<Option<(SystemTime, String)>> {
+    let mut last = vec![None; crates.len()];
+    for entry in std::fs::read_dir(deps).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_str().unwrap();
+        let Some((library, _)) = name
+            .strip_suffix(".rlib")
+            .and_then(|name| name.strip_prefix("lib")?.rsplit_once('-'))
+        else {
+            continue;
+        };
+        let folder = library.replace('_', "-");
+        let Some(at) = crates.iter().position(|home| home.ends_with(&folder)) else {
+            continue;
+        };
+        let list = path.with_file_name(name.trim_start_matches("lib"));
+        let built = std::fs::metadata(&path).and_then(|file| file.modified());
+        let (Ok(built), Ok(list)) = (built, std::fs::read_to_string(list.with_extension("d")))
+        else {
+            continue;
+        };
+        let home = &crates[at];
+        if sources(&list).any(|source| home.join(source).starts_with(home)) {
+            last[at] = last[at].take().max(Some((built, list)));
+        }
+    }
+    last
+}
+
+#[test]
+fn a_library_that_another_crates_tests_built_is_not_the_programs() {
+    let dir = TempDir::new("mail-libraries").unwrap();
+    let ours = dir.path().join("ours/td-acme");
+    let own = dir.path().join("ours/td-mta");
+    let build = |name: &str, seconds, source: &Path| {
+        let file = std::fs::File::create(dir.path().join(format!("lib{name}.rlib"))).unwrap();
+        let built = SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
+        file.set_modified(built).unwrap();
+        let list = format!("/deps/{name}.d: {}\n", source.display());
+        std::fs::write(dir.path().join(format!("{name}.d")), &list).unwrap();
+        Some((built, list))
+    };
+    build("td_acme-1", 10, &ours.join("src/old.rs"));
+    let acme = build("td_acme-2", 20, &ours.join("src/lib.rs"));
+    // Newer, and its folder is gone.
+    build(
+        "td_acme-3",
+        30,
+        &dir.path().join("other/td-acme/src/lib.rs"),
+    );
+    // Cargo names the sources of the crate it runs for from its folder.
+    let mta = build("td_mta-1", 10, Path::new("src/lib.rs"));
+    let none = dir.path().join("ours/td-dns");
+    let found = libraries(dir.path(), &[ours, own, none]);
+    assert_eq!(found, [acme, mta, None]);
 }
 
 /// Write to `status` what the time service says when it heard that it is
