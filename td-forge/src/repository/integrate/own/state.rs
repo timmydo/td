@@ -153,12 +153,13 @@ pub(super) fn status(
     let root = directory(path)?;
     let look = order::Look::new(admission, path)?;
     let policy = standing::policy(admission, path)?;
-    let (pause, (machines, jobs), reviewers, last) = read(path, |db, format| {
+    let (pause, (machines, jobs), reviewers, last, mirrors) = read(path, |db, format| {
         Ok((
             standing::pause(db)?,
             machines(admission, db, &root)?,
             opinion::wanted::reviewers(admission, db)?,
             moved(admission, db, format)?,
+            mirror::behind(admission, db, format)?,
         ))
     })?;
     let now = checks::timestamp_ms();
@@ -195,6 +196,17 @@ pub(super) fn status(
         write!(out, " by {by} at {}", At(pause.at_ms))?;
     }
     writeln!(out)?;
+    for mirror in &mirrors {
+        let (landings, more) = mirror.landings();
+        writeln!(
+            out,
+            "mirror {} {} behind {landings}{} since {}",
+            mirror.name,
+            mirror.state,
+            if more { "+" } else { "" },
+            At(mirror.since_ms)
+        )?;
+    }
     writeln!(out, "update {}", restart::update())?;
     let store = crate::repository::schema_version().unwrap_or(0);
     writeln!(out, "runs {} store {store}", restart::running())?;

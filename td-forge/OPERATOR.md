@@ -317,6 +317,11 @@ printed.
 
 ### Update the forge
 
+`td-admin update-from-source` builds main from GitHub, not from the forge.
+If the queue page says that this mirror is behind main, the update misses
+landings: wait until the page says so no longer, or [see to the
+mirror](#catch-up-or-recover) first.
+
 Update with `td-admin update-from-source --when-idle`. Once the new system
 is installed, the forge starts no other full check and restarts when the
 running ones have ended, at the latest two hours later. The queue page says

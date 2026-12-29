@@ -236,6 +236,10 @@ impl Mirror {
         }
     }
 
+    pub(super) fn interrupted(&self) -> bool {
+        self.last.as_ref().is_some_and(|l| l.outcome == "uncertain")
+    }
+
     fn show(&self, name: &str, mut out: impl Write) -> Result<(), Failure> {
         let state = self.state();
         write!(out, "{name} {state} {} ", self.confirmed)?;
@@ -261,6 +265,104 @@ impl Mirror {
         }
         Ok(writeln!(out)?)
     }
+}
+
+/// The most landings that `behind` counts: one page of them.
+const COUNTED: usize = 32;
+
+/// A mirror and what main has that it did not confirm.
+pub(super) struct Behind {
+    pub(super) name: String,
+    pub(super) state: &'static str,
+    /// The last send has no known outcome and is over.
+    pub(super) interrupted: bool,
+    landings: usize,
+    /// When main took the first of them, 0 if that is not recorded.
+    pub(super) since_ms: u64,
+}
+
+impl Behind {
+    /// How many landings, where a full page may not be all of them.
+    pub(super) fn landings(&self) -> (usize, bool) {
+        (self.landings, self.landings >= COUNTED)
+    }
+}
+
+/// Up to 32 names in order, after `after`.
+fn names(
+    admission: &impl Reservations,
+    db: &mut Db<'_>,
+    after: &str,
+) -> Result<Vec<String>, Failure> {
+    let mut names = Vec::new();
+    db.query("mirror_names", &[Arg::Value(Text(after))], |r| {
+        let name = text(&r, 0)?;
+        check_name(name).map_err(|_| invalid())?;
+        let name = td_alloc::string_in(admission, name).map_err(|_| refs::Error::Allocation)?;
+        td_alloc::push_in(admission, &mut names, name).map_err(|_| refs::Error::Allocation)?;
+        Ok(())
+    })?;
+    Ok(names)
+}
+
+/// Every mirror by name, with how far it is behind main as recorded.
+pub(super) fn behind(
+    admission: &impl Reservations,
+    db: &mut Db<'_>,
+    format: Format,
+) -> Result<Vec<Behind>, Failure> {
+    let mut all: Vec<Behind> = Vec::new();
+    loop {
+        let after = all.last().map_or("", |last| &last.name);
+        let names = names(admission, db, after)?;
+        if names.is_empty() {
+            return Ok(all);
+        }
+        for name in names {
+            let mirror = Mirror::read(admission, db, format, &name)?;
+            let mut item = Behind {
+                name,
+                state: mirror.state(),
+                interrupted: mirror.interrupted(),
+                landings: 0,
+                since_ms: 0,
+            };
+            if let Some(next) = &mirror.next {
+                let after = next.generation.checked_sub(1).ok_or_else(invalid)?;
+                item.landings = queued(admission, db, format, after, false)?.len();
+                item.since_ms = moved_ms(db, next)?;
+            }
+            td_alloc::push_in(admission, &mut all, item).map_err(|_| refs::Error::Allocation)?;
+        }
+    }
+}
+
+/// `behind`, in a snapshot of its own.
+pub(super) fn lag(admission: &impl Reservations, path: &Path) -> Result<Vec<Behind>, Failure> {
+    connect(|db| {
+        Objects::open(path, &db.ready.store_id, false)?;
+        db.snapshot(|db| {
+            let (format, _) = current(db)?;
+            behind(admission, db, format)
+        })
+    })
+}
+
+/// When main took `entry`; a landing by hand has no time.
+fn moved_ms(db: &mut Db<'_>, entry: &Landing) -> Result<u64, Failure> {
+    let mut at_ms = 0;
+    if entry.entry == Entry::Landing {
+        standing::landed(db, &entry.ticket, |by| {
+            at_ms = by.landed_ms;
+            Ok(())
+        })?;
+    } else {
+        db.query("main_set", &[Arg::Value(Bytes(&entry.ticket))], |r| {
+            at_ms = number(&r, 7)?;
+            Ok(())
+        })?;
+    }
+    Ok(at_ms)
 }
 
 pub(in crate::repository) fn check_name(name: &str) -> Result<(), Failure> {
@@ -306,18 +408,8 @@ pub(super) fn page(
             if require_protection && !protected(db)? {
                 return Err(invalid().into());
             }
-            let mut names = Vec::new();
-            db.query("mirror_names", &[Arg::Value(Text(after))], |r| {
-                let name = text(&r, 0)?;
-                check_name(name).map_err(|_| invalid())?;
-                let name =
-                    td_alloc::string_in(admission, name).map_err(|_| refs::Error::Allocation)?;
-                td_alloc::push_in(admission, &mut names, name)
-                    .map_err(|_| refs::Error::Allocation)?;
-                Ok(())
-            })?;
             let mut page = Vec::new();
-            for name in names {
+            for name in names(admission, db, after)? {
                 let mirror = Mirror::read(admission, db, format, &name)?;
                 td_alloc::push_in(admission, &mut page, (name, mirror))
                     .map_err(|_| refs::Error::Allocation)?;

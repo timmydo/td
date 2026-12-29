@@ -945,7 +945,7 @@ fn warm_clone_and_review_pages_are_bounded() {
     // main's landing policy once, for the buttons that approve. It already
     // queries each PR's state, and reads what each sits on.
     for (name, query, status, queries, rows) in [
-        ("queue", String::new(), 200, 53, 40),   // (52, 38)
+        ("queue", String::new(), 200, 55, 40),   // (54, 38)
         ("PR", format!("pr={pr}"), 200, 37, 20), // (37, 18)
         // Three of them find what was said of it, and two more those of each
         // earlier push.
@@ -1304,7 +1304,7 @@ fn issue_pages_are_bounded() {
     let mut before = handler.totals();
     // As for the other pages, a little above today's (queries, rows).
     for (name, query, queries, rows) in [
-        ("queue without PRs", "", 11, 5),
+        ("queue without PRs", "", 14, 5),
         ("list", "issues=open", 4, 1030),
         ("last page", "issues=open&page=21", 4, 1030),
         ("search", "issues=open&find=nothing", 4, 1030),

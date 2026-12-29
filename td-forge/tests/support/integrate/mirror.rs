@@ -1155,3 +1155,60 @@ fn a_send_lasts_and_is_tried_again_after_it_stood_still() {
     assert!(!f.scratch.join("slow").exists());
     assert!(status().starts_with("peer current "));
 }
+
+#[test]
+#[ignore = "requires host Git"]
+fn agents_and_the_queue_page_see_a_mirror_that_is_behind() {
+    let (f, base) = start("sha1", "branch");
+    let grant = "refs/heads/elsewhere/";
+    f.run(&["set-agent", "repo", "gamma", "0", grant, "trusted-sha1"]);
+    let mirrors = || {
+        let mut ask = f.command(&["ssh", "repo", "td.git", "gamma"]);
+        let out = ask.env("SSH_ORIGINAL_COMMAND", "status td.git").output();
+        let out = String::from_utf8(out.unwrap().stdout).unwrap();
+        assert!(out.contains("\nlanding "), "{out}");
+        let lines = out.lines().filter(|l| l.starts_with("mirror "));
+        lines.map(str::to_owned).collect::<Vec<_>>()
+    };
+    let p = landed(&f, &base, 3, "one");
+    assert!(mirrors().is_empty());
+    bare(&f, "peer", "sha1");
+    f.git(&["push", "peer", &format!("{base}:{MAIN}")]);
+    register(&f, "peer", &p, &base);
+    // A landing by hand has no time.
+    assert_eq!(mirrors(), ["mirror peer pending behind 1 since -"]);
+    let page = review::view(&f, "");
+    assert!(
+        page.contains(
+            "Mirror peer is 1 landing behind main. Behind main, waiting to send. \
+             An update that builds main from there may miss landings."
+        ),
+        "{page}"
+    );
+    send(&f, "peer", &p);
+    assert_eq!(mirrors(), ["mirror peer current behind 0 since -"]);
+    assert!(!review::view(&f, "").contains("Mirror peer"));
+
+    let mut main = p.tip.clone();
+    for n in 1..=32 {
+        let name = format!("refs/heads/n{n}");
+        f.git(&["checkout", "-q", "-B", &format!("n{n}"), &main]);
+        f.git(&["commit", "-q", "--allow-empty", "-m", "next"]);
+        f.git(&["bundle", "create", "next.bundle", &name]);
+        f.run(&["update-refs", "repo", &name, "-", "next.bundle"]);
+        f.run(&["set-main", "repo", &name, &main, "catch", "up"]);
+        main = f.git(&["rev-parse", "HEAD"]);
+        if n == 1 || n >= 31 {
+            let said = mirrors();
+            let more = if n == 32 { "+" } else { "" };
+            let line = said.first().unwrap();
+            let head = format!("mirror peer pending behind {n}{more} since 20");
+            assert!(line.starts_with(&head) && line.ends_with('Z'), "{line}");
+        }
+    }
+    let page = review::view(&f, "");
+    assert!(
+        page.contains("Mirror peer is 32 or more landings behind main since 20"),
+        "{page}"
+    );
+}

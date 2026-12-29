@@ -2840,6 +2840,11 @@ belongs to the line before it. Times are UTC, as in `2026-12-26T21:10Z`.
 - `check-policy VERSION SCOPE SUITE`;
 - `landing on|off`, or `landing paused by NAME at TIME`. It is off while main
   has no valid [landing policy](#landing-policy);
+- `mirror NAME STATE behind N since TIME`, one line for each
+  [mirror](#mirror-destinations). STATE is that of `mirror-status`. N counts
+  the landings, the owner's `set-main` included, that it has not confirmed;
+  `32+` is 32 or more. TIME is when main took the first of them, `-` for a
+  landing by hand. It is recorded progress: nobody asks the destination;
 - `update WORD COMMIT job N since TIME`, and `restarts-by TIME` while a
   restart waits. WORD is that of root's update service (`../td-update/ADMIN.md`,
   "Restart when idle"), or `runs` once the system it installed is the running
@@ -2881,6 +2886,7 @@ anything while it holds a database snapshot, so a slow reader pins none.
 
 What a stolen agent key therefore reads, besides every commit: who approved
 what and when, the reasons the owner gave for [setting main](#set-main),
+the names of the mirrors and how far each is,
 the names and load of builders and reviewers, the names, host names,
 accounts, td-mux session names, free memory and disk of the machines that
 report themselves, which commit the forge runs and when it restarts, and
@@ -5471,6 +5477,9 @@ recorded". Full commit IDs stay in collapsed details; attempt numbers
 and generations stay on the CLI.
 A page uses one local snapshot. Never contact a peer or include the
 transport binding or restore token. Link pending PRs to history.
+The queue page names each mirror that is not `current`, with its state, how
+many landings it is behind and since when, as `status` counts them. An
+update that builds main from such a destination may miss landings.
 
 GET with `builders` shows each enrolled machine, its last editor,
 priority and slot limit. List idle and busy sessions. Available

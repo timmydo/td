@@ -840,6 +840,7 @@ fn inbox(page: &mut Page<'_, impl Reservations>, path: &Path, paired: bool) -> R
             r#"<div class="overview" id="restart">{waiting}</div>"#
         ))?;
     }
+    behind(page, path)?;
     capacity::full(page, path)?;
     pool::cleaned(path, |name, found| match found.verdict {
         ready::Verdict::Pass => Ok(()),
@@ -1703,6 +1704,50 @@ fn decision(
     Ok(())
 }
 
+/// What a mirror's state means, in words.
+fn publication(state: &str, interrupted: bool) -> Result<&'static str, Failure> {
+    Ok(match state {
+        "pending" => "Behind main, waiting to send",
+        "current" => "Up to date",
+        "sending" => "Sending",
+        "retry" if interrupted => "Last send interrupted, retry needed",
+        "retry" => "Last send failed, retry needed",
+        "diverged" => "Diverged, needs the owner",
+        "refused" => "Refused, needs the owner",
+        "restore" => "Restore reconciliation needed",
+        _ => return Err(invalid().into()),
+    })
+}
+
+/// The mirrors that do not have this main, since an update may build main
+/// from one of them.
+fn behind(page: &mut Page<'_, impl Reservations>, path: &Path) -> Result<(), Failure> {
+    for mirror in mirror::lag(page.admission, path)? {
+        if mirror.state == "current" {
+            continue;
+        }
+        page.text(r#"<p class="behind">Mirror "#)?;
+        page.escape(mirror.name.as_bytes(), false)?;
+        let (landings, more) = mirror.landings();
+        if landings > 0 {
+            let or_more = if more { " or more" } else { "" };
+            let plural = if landings == 1 { "" } else { "s" };
+            page.markup(format_args!(
+                " is {landings}{or_more} landing{plural} behind main"
+            ))?;
+            if mirror.since_ms > 0 {
+                page.markup(format_args!(" since {}", overrides::Utc(mirror.since_ms)))?;
+            }
+        }
+        let words = publication(mirror.state, mirror.interrupted)?;
+        page.markup(format_args!(
+            ". {words}. An update that builds main from there may miss landings. \
+             <a href=\"?mirrors=\">Publication status</a></p>"
+        ))?;
+    }
+    Ok(())
+}
+
 fn destinations(
     page: &mut Page<'_, impl Reservations>,
     path: &Path,
@@ -1724,21 +1769,7 @@ fn destinations(
     }
     for (name, mirror) in &entries {
         let state = mirror.state();
-        let interrupted = mirror
-            .last
-            .as_ref()
-            .is_some_and(|last| last.outcome == "uncertain");
-        let status = match state {
-            "pending" => "Behind main, waiting to send",
-            "current" => "Up to date",
-            "sending" => "Sending",
-            "retry" if interrupted => "Last send interrupted, retry needed",
-            "retry" => "Last send failed, retry needed",
-            "diverged" => "Diverged, needs the owner",
-            "refused" => "Refused, needs the owner",
-            "restore" => "Restore reconciliation needed",
-            _ => return Err(invalid().into()),
-        };
+        let status = publication(state, mirror.interrupted())?;
         page.text("<h2>")?;
         page.escape(name.as_bytes(), false)?;
         page.markup(format_args!("</h2><p><strong>{status}</strong></p>"))?;
