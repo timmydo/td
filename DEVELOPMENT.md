@@ -112,8 +112,9 @@ from the new path; external tools may still remember the old path. Moving
 a checkout does not reclaim its build-cache space. Use the landed-worktree
 cleanup (`BUILD-CACHE.md`, "Reclaiming landed worktrees") when removal is
 appropriate, and preserve retained review traces during any cleanup.
-`ready` removes the Cargo `target` folders of idle worktrees whose work
-landed (`BUILD-CACHE.md`, "Build folders of landed worktrees").
+`ready` removes the build output of idle worktrees, an hour after the last
+use where the work landed and three days after it elsewhere
+(`BUILD-CACHE.md`, "Build output of idle worktrees").
 
 ## Choose the branch lifetime
 

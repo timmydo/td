@@ -223,7 +223,7 @@ blocks.
 A check starts only with 32 GiB free. For that the worker removes, in
 this order and only as far as needed:
 
-1. build folders of landed branches, in the clones that the worker is given
+1. build output of idle worktrees, in the clones that the worker is given
    (`DESIGN.md`, "Room on the disk");
 2. system images and guests that neither the enrollment nor main uses;
 3. downloaded files unused for 30 days;

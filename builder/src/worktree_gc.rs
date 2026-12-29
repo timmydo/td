@@ -967,7 +967,10 @@ mod cargo_cache {
     const INTERVAL: Duration = Duration::from_secs(24 * 3600);
     /// A landed checkout is done unless its agent goes on in it, which shows
     /// within the hour. One that comes back later compiles again.
-    pub(super) const LANDED_IDLE: Duration = Duration::from_secs(3600);
+    const LANDED_IDLE: Duration = Duration::from_secs(3600);
+    /// Any other checkout may be work to go on with. Three days outlast a
+    /// weekend, and what goes costs one build, no work.
+    const UNLANDED_IDLE: Duration = Duration::from_secs(3 * 24 * 3600);
     /// Between the automatic passes over them, as a checkout can fall idle
     /// at any time but not sooner than that.
     const LANDED_INTERVAL: Duration = LANDED_IDLE;
@@ -1016,7 +1019,28 @@ mod cargo_cache {
     }
 
     fn old(path: &Path, now: SystemTime, idle: Duration) -> io::Result<bool> {
-        Ok(now.duration_since(last_change(path)?).unwrap_or_default() >= idle)
+        Ok(since(now, last_change(path)?) >= idle)
+    }
+
+    /// How long before `now` something at `at` was.
+    fn since(now: SystemTime, at: SystemTime) -> Duration {
+        now.duration_since(at).unwrap_or_default()
+    }
+
+    /// When a program below `path` was last read, as by running it. Cleanups
+    /// read no programs. A disk may note only one read a day.
+    fn last_run(path: &Path) -> io::Result<SystemTime> {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = path.symlink_metadata()?;
+        let mut newest = SystemTime::UNIX_EPOCH;
+        if meta.is_dir() {
+            for entry in fs::read_dir(path)? {
+                newest = newest.max(last_run(&entry?.path())?);
+            }
+        } else if meta.is_file() && meta.permissions().mode() & 0o111 != 0 {
+            newest = meta.accessed()?;
+        }
+        Ok(newest)
     }
 
     // Inspect a finalized rustc incremental session. A new file kind
@@ -1830,76 +1854,135 @@ mod cargo_cache {
         }
     }
 
-    /// One pass over the landed checkouts of a clone.
-    struct Landed<'a> {
+    /// How long after its last use a checkout loses its build output.
+    #[derive(Clone, Copy)]
+    pub(super) struct Rules {
+        /// When the pass began, which it takes for the present throughout.
+        now: SystemTime,
+        landed: Duration,
+        unlanded: Duration,
+    }
+
+    impl Rules {
+        pub(super) fn new() -> Self {
+            Self {
+                now: SystemTime::now(),
+                landed: LANDED_IDLE,
+                unlanded: UNLANDED_IDLE,
+            }
+        }
+    }
+
+    /// What a pass finds of a checkout.
+    enum Found {
+        Stays(&'static str),
+        Landed(Vec<PathBuf>),
+        /// Not landed, and its last use so long ago.
+        Unused(Vec<PathBuf>, Duration),
+    }
+
+    /// One pass over the checkouts of a clone.
+    struct Pass<'a> {
         admission: allocation::Alloc,
         repo: &'a Path,
         common: &'a Path,
         proc: &'a Path,
         main: String,
         upstream: Upstream,
-        idle: Duration,
+        rules: Rules,
     }
 
-    impl Landed<'_> {
-        /// The build output of a landed checkout nobody works in, or why
-        /// it stays. What costs least is asked first.
-        fn folders(&self, row: &Worktree) -> io::Result<Result<Vec<PathBuf>, &'static str>> {
+    impl Pass<'_> {
+        /// Why the work of a checkout is not over, if it is not.
+        fn open(&self, row: &Worktree, admin: &Path) -> io::Result<Option<&'static str>> {
+            if !work_landed(self.repo, row, &self.main, &self.upstream)? {
+                return Ok(Some("no work that has landed"));
+            }
+            if !clean(&row.path)? {
+                return Ok(Some("uncommitted or untracked files"));
+            }
+            Ok(operation_in_progress(admin).then_some("Git operation in progress"))
+        }
+
+        /// Whether the build output of a checkout goes. What costs least is
+        /// asked first.
+        fn judge(&self, row: &Worktree) -> io::Result<Found> {
+            let Rules {
+                now,
+                landed,
+                unlanded,
+            } = self.rules;
             let admission = &self.admission;
             let root = &row.path;
             if row.primary || !directory(root) || !regular(&child(admission, root, ".git")?) {
-                return Ok(Err("not a linked checkout"));
+                return Ok(Found::Stays("not a linked checkout"));
             }
             let real = fs::canonicalize(root)?;
             if real != *root {
-                return Ok(Err("not a linked checkout"));
+                return Ok(Found::Stays("not a linked checkout"));
             }
             if self.repo.starts_with(root) {
-                return Ok(Err("current checkout"));
+                return Ok(Found::Stays("current checkout"));
             }
             let found = output(admission, root)?;
             if found.is_empty() {
-                return Ok(Err("no build output"));
+                return Ok(Found::Stays("no build output"));
             }
             let admin = fs::canonicalize(text(root, &["rev-parse", "--absolute-git-dir"])?)?;
             if admin.parent() != Some(child(admission, self.common, "worktrees")?.as_path()) {
-                return Ok(Err("not a linked checkout"));
+                return Ok(Found::Stays("not a linked checkout"));
             }
             if crate::run_record::any_live(root)? {
-                return Ok(Err("a recorded run"));
+                return Ok(Found::Stays("a recorded run"));
             }
-            let now = SystemTime::now();
-            if !old(&admin, now, self.idle)? {
-                return Ok(Err("recent activity"));
+            let mut used = last_change(&admin)?;
+            if since(now, used) < landed {
+                return Ok(Found::Stays("recent activity"));
             }
-            if !work_landed(self.repo, row, &self.main, &self.upstream)? {
-                return Ok(Err("no work that has landed"));
+            let open = self.open(row, &admin)?;
+            let idle = if open.is_some() { unlanded } else { landed };
+            let stays = open.unwrap_or("recent activity");
+            if since(now, used) < idle {
+                return Ok(Found::Stays(stays));
             }
-            if !clean(root)? || !ignored(root)? {
-                return Ok(Err("uncommitted or untracked files"));
+            if !ignored(root)? {
+                return Ok(Found::Stays("build output that Git does not ignore"));
             }
-            if operation_in_progress(&admin) {
-                return Ok(Err("Git operation in progress"));
+            used = used.max(last_change(root)?);
+            if open.is_some() {
+                for path in &found {
+                    used = used.max(last_run(path)?);
+                }
             }
-            if !old(root, now, self.idle)? {
-                return Ok(Err("recent activity"));
+            if since(now, used) < idle {
+                return Ok(Found::Stays(stays));
             }
             let locked = child(admission, &admin, "locked")?;
             let owner = root.metadata()?.uid();
             // ssh-agent and the like hide from their own user. Were one of
             // them at work here, it would cost a rebuild.
             if process_uses_or(self.proc, &[real, admin], owner, |_| Ok(false))? {
-                return Ok(Err("live process uses checkout or Git metadata"));
+                return Ok(Found::Stays("live process uses checkout or Git metadata"));
             }
             if locked.symlink_metadata().is_ok() {
-                return Ok(Err("locked"));
+                return Ok(Found::Stays("locked"));
             }
-            Ok(Ok(found))
+            Ok(match open {
+                Some(_) => Found::Unused(found, since(now, used)),
+                None => Found::Landed(found),
+            })
         }
 
         /// Removes `found` from a checkout and says so, each folder with its
-        /// size; `dry` only says it. The bytes that went.
-        fn free(&self, row: &Worktree, found: &[PathBuf], dry: bool) -> u64 {
+        /// size, and how long it was `unused` if its work is not over;
+        /// `dry` only says it. The bytes that went.
+        fn free(
+            &self,
+            row: &Worktree,
+            found: &[PathBuf],
+            unused: Option<Duration>,
+            dry: bool,
+        ) -> u64 {
             let admission = &self.admission;
             let mut gone = Vec::new();
             let mut each = || -> io::Result<()> {
@@ -1917,12 +2000,15 @@ mod cargo_cache {
                 eprintln!("Cargo cache GC: {}: {e}", row.path.display());
             }
             if !gone.is_empty() {
-                eprintln!(
-                    "Cargo cache GC: {} of {}: {}",
-                    if dry { "would remove" } else { "removed" },
-                    Name(row),
-                    Sizes(&row.path, &gone)
-                );
+                let (did, name) = (if dry { "would remove" } else { "removed" }, Name(row));
+                let sizes = Sizes(&row.path, &gone);
+                match unused {
+                    Some(idle) => eprintln!(
+                        "Cargo cache GC: {did} of {name}, unused for {} day(s): {sizes}",
+                        idle.as_secs() / (24 * 3600)
+                    ),
+                    None => eprintln!("Cargo cache GC: {did} of {name}, landed: {sizes}"),
+                }
             }
             gone.iter()
                 .fold(0u64, |sum, (_, size)| sum.saturating_add(*size))
@@ -2008,13 +2094,13 @@ mod cargo_cache {
         Ok(file)
     }
 
-    /// Removes the build output of the landed checkouts, one checkout after
+    /// Removes the build output of idle checkouts, one checkout after
     /// another while `more` says so. An `automatic` pass goes on where the
     /// one before stopped, and says only what it removed.
     pub(super) fn sweep_landed(
         repo: &Path,
         proc: &Path,
-        idle: Duration,
+        rules: Rules,
         automatic: bool,
         dry: bool,
         mut more: impl FnMut() -> bool,
@@ -2043,14 +2129,14 @@ mod cargo_cache {
         let mut file = if automatic { Some(mark(&stamp)?) } else { None };
         check_proc_visibility(proc)?;
         whole_history(&repo, &common)?;
-        let pass = Landed {
+        let pass = Pass {
             admission,
             repo: &repo,
             common: &common,
             proc,
             main,
             upstream: Upstream::default(),
-            idle,
+            rules,
         };
         let mut last = Vec::new();
         if let Some(file) = &mut file {
@@ -2069,15 +2155,22 @@ mod cargo_cache {
                 break;
             }
             stopped = Some(row);
-            match pass.folders(row) {
-                Err(e) => eprintln!("Cargo cache GC: {}: {e}", row.path.display()),
-                Ok(Err(_)) if automatic => (),
-                Ok(Err(why)) => println!("keep {}: {why}", row.path.display()),
-                Ok(Ok(found)) => {
-                    trees = trees.saturating_add(1);
-                    bytes = bytes.saturating_add(pass.free(row, &found, dry));
+            let (found, unused) = match pass.judge(row) {
+                Err(e) => {
+                    eprintln!("Cargo cache GC: {}: {e}", row.path.display());
+                    continue;
                 }
-            }
+                Ok(Found::Stays(why)) => {
+                    if !automatic {
+                        println!("keep {}: {why}", row.path.display());
+                    }
+                    continue;
+                }
+                Ok(Found::Landed(found)) => (found, None),
+                Ok(Found::Unused(found, idle)) => (found, Some(idle)),
+            };
+            trees = trees.saturating_add(1);
+            bytes = bytes.saturating_add(pass.free(row, &found, unused, dry));
         }
         if let (Some(file), Some(row)) = (&mut file, stopped) {
             file.set_len(0)?;
@@ -2086,7 +2179,7 @@ mod cargo_cache {
         }
         if trees > 0 || !automatic {
             eprintln!(
-                "Cargo cache GC: {} up to {} MiB of build output in {trees} landed worktree(s), which the next build there makes again",
+                "Cargo cache GC: {} up to {} MiB of build output in {trees} worktree(s); the next build in one makes it again",
                 if dry { "would free" } else { "freed" },
                 bytes >> 20
             );
@@ -2514,8 +2607,19 @@ mod cargo_cache {
             (root, repo, proc)
         }
 
+        fn at_once() -> Rules {
+            Rules {
+                landed: Duration::ZERO,
+                ..Rules::new()
+            }
+        }
+
         fn pass(repo: &Path, proc: &Path, idle: Duration) {
-            sweep_landed(repo, proc, idle, false, false, || true).unwrap();
+            let rules = Rules {
+                landed: idle,
+                ..Rules::new()
+            };
+            sweep_landed(repo, proc, rules, false, false, || true).unwrap();
         }
 
         #[test]
@@ -2568,7 +2672,7 @@ mod cargo_cache {
             // Under an hour.
             pass(&repo, &proc, LANDED_IDLE);
             assert!(tree.join("target").exists());
-            sweep_landed(&repo, &proc, Duration::ZERO, false, true, || true).unwrap();
+            sweep_landed(&repo, &proc, at_once(), false, true, || true).unwrap();
             assert!(tree.join("target").exists(), "dry");
             pass(&repo, &proc, Duration::ZERO);
             for target in ["target", "td-example/target"] {
@@ -2628,7 +2732,7 @@ mod cargo_cache {
             stays("a run that goes on");
             fs::write(runs.join("1.run"), record(start + 1)).unwrap();
 
-            sweep_landed(&tree, &proc, Duration::ZERO, false, false, || true).unwrap();
+            sweep_landed(&tree, &proc, at_once(), false, false, || true).unwrap();
             assert!(tree.join("target").exists(), "current");
 
             git(&tree, &["commit", "--allow-empty", "-m", "more"]).unwrap();
@@ -2752,7 +2856,7 @@ mod cargo_cache {
             let all = std::fs::read_dir(tree.join(".td-build-cache"))
                 .unwrap()
                 .count();
-            sweep_landed(&repo, &proc, Duration::ZERO, false, true, || true).unwrap();
+            sweep_landed(&repo, &proc, at_once(), false, true, || true).unwrap();
             assert!(made.iter().all(|path| path.join("some").exists()), "dry");
             pass(&repo, &proc, Duration::ZERO);
             for path in &made {
@@ -2766,6 +2870,114 @@ mod cargo_cache {
                 .unwrap()
                 .count();
             assert_eq!(all - left, 7);
+        }
+
+        /// A checkout `name` with a commit of its own, and output of each kind.
+        fn open_checkout(repo: &Path, name: &str) -> PathBuf {
+            let tree = repo.with_file_name(name);
+            let path = tree.to_str().unwrap();
+            git(repo, &["worktree", "add", "-b", name, path, "main"]).unwrap();
+            git(&tree, &["commit", "--allow-empty", "-m", name]).unwrap();
+            build_folder(&tree.join("target"));
+            outputs_of(&tree);
+            tree
+        }
+
+        /// The rules as they will be after `hours`.
+        fn after(hours: u64) -> Rules {
+            let mut rules = Rules::new();
+            rules.now += Duration::from_secs(hours * 3600);
+            rules
+        }
+
+        fn has_output(tree: &Path) -> bool {
+            let found = output(&allocation::Alloc::UNLIMITED, tree).unwrap();
+            assert!(found.is_empty() || found.len() == OUTPUT.len() + 1);
+            !found.is_empty()
+        }
+
+        fn pass_after(repo: &Path, proc: &Path, hours: u64) {
+            sweep_landed(repo, proc, after(hours), false, false, || true).unwrap();
+        }
+
+        #[test]
+        fn an_open_checkout_unused_for_three_days_loses_only_build_output() {
+            let (_root, repo, proc) = clone();
+            let tree = open_checkout(&repo, "open");
+            fs::write(tree.join("file"), "changed").unwrap();
+            fs::write(tree.join("td-example/new"), "untracked").unwrap();
+            fs::create_dir_all(tree.join(".td-build-cache/agent-scratch")).unwrap();
+            fs::write(tree.join(".td-build-cache/agent-scratch/note"), "mine").unwrap();
+            let admin = PathBuf::from(text(&tree, &["rev-parse", "--absolute-git-dir"]).unwrap());
+            // In the middle of a merge, too.
+            fs::write(
+                admin.join("MERGE_HEAD"),
+                text(&repo, &["rev-parse", "main"]).unwrap(),
+            )
+            .unwrap();
+            let state = || {
+                let refs = text(&repo, &["show-ref"]).unwrap();
+                (refs, text(&tree, &["status", "--porcelain=v1"]).unwrap())
+            };
+            let before = state();
+            pass_after(&repo, &proc, 71);
+            assert!(has_output(&tree), "under three days");
+            sweep_landed(&repo, &proc, after(73), false, true, || true).unwrap();
+            assert!(has_output(&tree), "dry");
+            pass_after(&repo, &proc, 73);
+            assert!(!has_output(&tree));
+            assert_eq!(state(), before);
+            assert_eq!(fs::read(tree.join("file")).unwrap(), b"changed");
+            assert!(tree.join("td-example/new").exists());
+            assert!(tree.join(".td-build-cache/agent-scratch/note").exists());
+        }
+
+        #[test]
+        fn an_open_checkout_in_use_keeps_its_build_output() {
+            let (_root, repo, proc) = clone();
+            let tree = open_checkout(&repo, "open");
+            let stays = |why: &str| {
+                pass_after(&repo, &proc, 24 * 30);
+                assert!(has_output(&tree), "{why}");
+            };
+            let task = proc.join("123/task/123");
+            fs::create_dir_all(task.join("fd")).unwrap();
+            let owner = fs::metadata(&tree).unwrap().uid();
+            let status = format!("Uid:\t{owner} {owner} {owner} {owner}\nState:\tS\n");
+            fs::write(task.join("status"), status).unwrap();
+            fs::write(task.join("maps"), "").unwrap();
+            symlink(tree.join("td-example"), task.join("cwd")).unwrap();
+            stays("a shell");
+            fs::remove_file(task.join("cwd")).unwrap();
+
+            let path = tree.to_str().unwrap();
+            git(&repo, &["worktree", "lock", path]).unwrap();
+            stays("locked");
+            git(&repo, &["worktree", "unlock", path]).unwrap();
+
+            let runs = tree.join(".td-build-cache/runs");
+            fs::create_dir_all(&runs).unwrap();
+            fs::write(runs.join("1.run"), "").unwrap();
+            stays("a recorded run");
+            fs::remove_file(runs.join("1.run")).unwrap();
+
+            // Someone runs a program from there now and then.
+            use std::os::unix::fs::PermissionsExt;
+            let program = tree.join("target/release/tool");
+            fs::write(&program, "").unwrap();
+            fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+            let read = |path: &Path, hours: u64| {
+                let at = after(hours).now;
+                let times = fs::FileTimes::new().set_accessed(at);
+                fs::File::open(path).unwrap().set_times(times).unwrap();
+            };
+            read(&program, 24 * 28);
+            stays("a program that ran");
+            read(&program, 0);
+            // This pass itself reads the tag.
+            read(&tree.join("target/CACHEDIR.TAG"), 24 * 28);
+            pass_after(&repo, &proc, 24 * 30);
+            assert!(!has_output(&tree));
         }
 
         #[test]
@@ -2892,7 +3104,7 @@ mod cargo_cache {
             // The primary checkout, the fixture's own and the first of these.
             let run = |trees: u8| {
                 let mut left = trees;
-                sweep_landed(&repo, &proc, Duration::ZERO, true, false, || {
+                sweep_landed(&repo, &proc, at_once(), true, false, || {
                     let more = left > 0;
                     left = left.saturating_sub(1);
                     more
@@ -3041,8 +3253,8 @@ pub(crate) fn automatic_cache_gc(repo: &Path) {
     }
 }
 
-/// Before the checks or the push that `ready` is run for, so that finished
-/// work makes room for it. `td.cargoCacheGC=false` turns it off.
+/// Before the checks or the push that `ready` is run for, so that worktrees
+/// nobody uses make room for it. `td.cargoCacheGC=false` turns it off.
 pub(crate) fn automatic_landed_gc(repo: &Path) {
     let config = ["config", "--local", "--bool", "--get", "td.cargoCacheGC"];
     if text(repo, &config).is_ok_and(|v| v == "false") {
@@ -3053,7 +3265,7 @@ pub(crate) fn automatic_landed_gc(repo: &Path) {
     if let Err(e) = cargo_cache::sweep_landed(
         repo,
         Path::new("/proc"),
-        cargo_cache::LANDED_IDLE,
+        cargo_cache::Rules::new(),
         true,
         false,
         more,
@@ -3094,7 +3306,7 @@ pub fn cli(args: &[String]) -> ExitCode {
             return cargo_cache::sweep_landed(
                 &std::env::current_dir()?,
                 Path::new("/proc"),
-                cargo_cache::LANDED_IDLE,
+                cargo_cache::Rules::new(),
                 false,
                 dry,
                 || true,

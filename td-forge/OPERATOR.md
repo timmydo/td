@@ -1304,7 +1304,7 @@ remove `SCRATCH/landed` while the worker is disabled. It does so by itself
 once a week.
 
 The worker takes no check with less than 32 GiB free on the scratch's file
-system. It clears the build folders of landed branches first, if you name
+system. It clears the build output of idle worktrees first, if you name
 your clones as below, then unused system images, then kept disks. If the
 queue page then says that the machine takes no checks, as do the devboxes
 page, `ssh td-forge machines` and the branches that wait, free space on it;
@@ -1312,8 +1312,8 @@ the worker goes on by itself within half a minute. Give the scratch 60 GB:
 with less than 32 GiB beside the kept disk, each check removes it first
 and builds everything anew.
 
-If agents work in clones on the same disk, let the worker clear what their
-landed branches leave there. Name each clone, by the absolute path of its
+If agents work in clones on the same disk, let the worker clear what builds
+leave there. Name each clone, by the absolute path of its
 primary checkout, on a line of its own:
 
 ```sh
@@ -1321,12 +1321,14 @@ echo "$HOME/src/td" >> ~/.td-forge-worker/worktrees
 ```
 
 When it starts, once an hour and whenever a check lacks room, the worker
-runs `td-builder worktree-gc --landed-caches` there. That removes the Cargo
-`target` folders of landed, clean worktrees that were idle for an hour, never
-code or a branch ([BUILD-CACHE.md](../BUILD-CACHE.md#build-folders-of-landed-worktrees)).
+runs `td-builder worktree-gc --landed-caches` there. That removes what a next
+build makes again by itself, never code or a branch
+([BUILD-CACHE.md](../BUILD-CACHE.md#build-output-of-idle-worktrees)): an hour
+after the last use if a worktree's work landed, and otherwise after three days
+in which nobody used it.
 A landing counts once the clone has fetched it. The worker must run as the
-account that owns the clones. Its log says what was freed. The devboxes page
-and `ssh td-forge machines` then name the branches whose build folders take
+account that owns the clones. Its log names what was removed. The devboxes page
+and `ssh td-forge machines` then name the branches whose build output takes
 the most: remove those by hand if room is still short. Remove the file to stop
 this.
 

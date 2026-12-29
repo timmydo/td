@@ -24,8 +24,8 @@ usage: td-builder ready [options]
   `Commit messages`), and refuse a branch that grows AGENTS.md past its word
   budget. Without --record-only, also run the bounded checks over the
   committed diff here, as the forge does.
-  First remove the build folders of idle worktrees whose work landed
-  (BUILD-CACHE.md, `Build folders of landed worktrees`).
+  First remove the build output of worktrees that nobody uses
+  (BUILD-CACHE.md, `Build output of idle worktrees`).
 
 options:
   --base <ref>    base to land on (default: origin/main, falling back to main)
