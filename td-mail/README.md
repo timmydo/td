@@ -44,9 +44,12 @@ A server that offers it, as td-mta does, answers a long search in steps. The
 list shows what was found so far and the title says `searching, N found so
 far`, while td-mail asks on until it has a page. Found messages can be read
 meanwhile, `l` asks for the next page and Escape ends the search. If the search
-stops with an error, what it found stays, and `l` goes on from there. A list
-found in more than one step is not brought up to date when mail arrives; `g`
-searches again. The CLI waits until it has the page it was asked for.
+stops with an error, as when the connection is lost, what it found stays, and
+`l` goes on from there. Reading, marking, moving and deleting messages and new
+mail leave the search where it is; `g` and running the folder's rules begin it
+anew, and leaving the folder ends it. A list found in more than one step is not brought
+up to date when mail arrives or td-mail is idle; `g` searches again. The CLI
+waits until it has the page it was asked for.
 A server may leave out the number of all results when counting them takes too
 long; the title then has none.
 

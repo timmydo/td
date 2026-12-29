@@ -3746,6 +3746,141 @@ mod frame_tests {
         ));
     }
 
+    fn message(id: &str, received: &str) -> crate::jmap::types::Email {
+        crate::jmap::types::Email {
+            id: id.to_string(),
+            thread_id: None,
+            from: None,
+            to: None,
+            cc: None,
+            reply_to: None,
+            subject: Some(format!("About {id}")),
+            received_at: Some(received.to_string()),
+            sent_at: None,
+            preview: None,
+            text_body: None,
+            html_body: None,
+            body_values: std::collections::HashMap::new(),
+            keywords: std::collections::HashMap::new(),
+            mailbox_ids: std::collections::HashMap::new(),
+            message_id: None,
+            references: None,
+            attachments: None,
+            extra: std::collections::HashMap::new(),
+        }
+    }
+
+    /// The whole window, with the clock put past the idle interval between
+    /// the steps of a search that finds nothing for long.
+    #[test]
+    fn a_long_search_reaches_its_end_whatever_else_the_window_does() {
+        use crate::jmap::types::Next;
+        let (_state, mut session, commands, responses) = session(false);
+        session.setup.offline = false;
+        session.sync_interval = Some(Duration::from_secs(60));
+        key(&mut session, "Return");
+        for chord in ["s", "q", "x", "Return"] {
+            key(&mut session, chord);
+        }
+        assert_eq!(session.stack.depth(), 2);
+        let asked = |commands: &Receiver<BackendCommand>| {
+            let searches = commands.try_iter().filter_map(|command| match command {
+                BackendCommand::QueryEmails {
+                    search_query: Some(_),
+                    search_id,
+                    search_from,
+                    position,
+                    ..
+                } => Some((search_id, search_from, position)),
+                _ => None,
+            });
+            searches.collect::<Vec<_>>()
+        };
+        let begun = asked(&commands);
+        let [(Some(id), None, 0)] = begun[..] else {
+            panic!("{begun:?}");
+        };
+        let answer =
+            |position, emails: Vec<crate::jmap::types::Email>, next| BackendResponse::Emails {
+                pushed: false,
+                search_skipped: 0,
+                search_next: Some(next),
+                filtered: true,
+                search_id: Some(id),
+                mailbox_id: "1".into(),
+                loaded: emails.len() as u32,
+                emails: Ok(emails),
+                total: None,
+                position,
+                thread_counts: std::collections::HashMap::new(),
+            };
+        let idle = |session: &mut Session| {
+            let past = Instant::now() - Duration::from_secs(61);
+            session.last_sync = past;
+            session.last_user_activity = past;
+            session.poll(0);
+        };
+        for step in 1..=9u32 {
+            let found = match step {
+                5 => vec![message("one", "2026-02-01T09:00:00Z")],
+                _ => Vec::new(),
+            };
+            let place = format!("place {step}");
+            let begins = u32::from(step > 5);
+            let answer = answer(begins, found, Next::At(place.clone()));
+            responses.send(answer).unwrap();
+            session.poll(0);
+            let next = u32::from(step >= 5);
+            assert_eq!(asked(&commands), [(Some(id), Some(place), next)], "{step}");
+            // What happens before the next answer asks for no other search.
+            match step {
+                2 => {
+                    responses
+                        .send(BackendResponse::MailboxStateChanged)
+                        .unwrap();
+                    responses
+                        .send(BackendResponse::RefreshedMailboxes(
+                            MailboxRefresh::Changes,
+                            Ok(vec![mailbox("1", "INBOX", "inbox", 13, 4)]),
+                        ))
+                        .unwrap();
+                }
+                3 => {
+                    let surface = session.surface;
+                    session.input(Input::Resize(surface), &mut NoClipboard);
+                }
+                4 => {
+                    session.reconnect(0);
+                }
+                6 => {
+                    key(&mut session, "Return");
+                    assert_eq!(session.stack.depth(), 3, "the message is open");
+                }
+                8 => {
+                    key(&mut session, "q");
+                    assert_eq!(session.stack.depth(), 2);
+                }
+                _ => {}
+            }
+            idle(&mut session);
+            idle(&mut session);
+            assert_eq!(asked(&commands), [], "{step}");
+        }
+        responses.send(answer(1, Vec::new(), Next::End)).unwrap();
+        session.poll(0);
+        idle(&mut session);
+        assert_eq!(asked(&commands), []);
+        assert!(!session.shown().contains("searching"));
+        // Left, it is not gone on with.
+        key(&mut session, "q");
+        assert_eq!(session.stack.depth(), 1);
+        key(&mut session, "Return");
+        let late = answer(1, Vec::new(), Next::At("late".into()));
+        responses.send(late).unwrap();
+        idle(&mut session);
+        assert_eq!(asked(&commands), []);
+    }
+
     #[test]
     fn active_browsing_checks_folder_counts_at_the_interval_without_push() {
         let (mut session, _state, test_cmds, work_cmds) = two_accounts();
@@ -4153,27 +4288,6 @@ mod frame_tests {
         assert!(asked(&test_cmds, "t1"));
         assert!(asked(&work_cmds, "w1"));
 
-        let message = |id: &str, received: &str| crate::jmap::types::Email {
-            id: id.to_string(),
-            thread_id: None,
-            from: None,
-            to: None,
-            cc: None,
-            reply_to: None,
-            subject: Some(format!("About {id}")),
-            received_at: Some(received.to_string()),
-            sent_at: None,
-            preview: None,
-            text_body: None,
-            html_body: None,
-            body_values: std::collections::HashMap::new(),
-            keywords: std::collections::HashMap::new(),
-            mailbox_ids: std::collections::HashMap::new(),
-            message_id: None,
-            references: None,
-            attachments: None,
-            extra: std::collections::HashMap::new(),
-        };
         let answer = |inbox: &str, email| BackendResponse::Emails {
             pushed: false,
             search_skipped: 0,

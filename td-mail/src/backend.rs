@@ -1,7 +1,7 @@
 use crate::cache::Cache;
 use crate::config::{RetentionPolicyConfig, SpamConfig};
 use crate::jmap::client::{Deletion, JmapClient, JmapError, Search};
-use crate::jmap::types::{Email, Identity, Mailbox};
+use crate::jmap::types::{Email, Identity, Mailbox, Next};
 use crate::regex::UserRegex;
 use crate::rules::{self, CompiledRule};
 use crate::spam::{self, SharedModel};
@@ -229,8 +229,8 @@ pub enum BackendResponse {
         position: u32,
         loaded: u32,
         search_skipped: u32,
-        /// Where the search goes on, if more may be found.
-        search_next: Option<String>,
+        /// What is behind the messages, if the server said so.
+        search_next: Option<Next>,
         filtered: bool,
         search_id: Option<u64>,
         thread_counts: HashMap<String, (usize, usize)>,
@@ -2556,19 +2556,20 @@ fn backend_loop(
                         client.query_emails(&mailbox_id, limit, position, search, received, total)
                     };
                     let page = || {
+                        let admission = td_alloc::Alloc::UNLIMITED;
                         let mut query = ask(page_size, position, search_from.as_deref())?;
                         // The command line waits for the whole page, however long
                         // the search takes. A window shows what there is and asks on.
                         while origin.starts_with("cli") {
                             let loaded = query.ids.len() as u32;
-                            let Some(from) = query.search_next.take_if(|_| loaded < page_size)
-                            else {
-                                break;
+                            let from = match query.search_next.take() {
+                                Some(Next::At(from)) if loaded < page_size => from,
+                                _ => break,
                             };
                             let at = query.position.saturating_add(loaded);
                             let more = ask(page_size - loaded, at, Some(&from))?;
                             for id in more.ids {
-                                td_alloc::push_in(&td_alloc::Alloc::UNLIMITED, &mut query.ids, id)
+                                td_alloc::push_in(&admission, &mut query.ids, id)
                                     .map_err(|_| JmapError::Memory)?;
                             }
                             query.search_skipped =

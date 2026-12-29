@@ -522,6 +522,15 @@ pub struct EmailQueryResponse {
 
 impl EmailQueryResponse {
     /// An uncapped or server-capped short first page exhausted the query.
+    /// What is behind the page, where the search was asked for in `steps`.
+    pub fn next(&mut self, steps: bool, limit: u32) -> Option<Next> {
+        match self.search_next.take() {
+            Some(place) => Some(Next::At(place)),
+            // A page for no messages says nothing of what there is.
+            None => (steps && limit > 0).then_some(Next::End),
+        }
+    }
+
     pub fn prefix_total(&self, requested: u32) -> Option<u32> {
         self.total.or_else(|| {
             let loaded = u32::try_from(self.ids.len()).ok()?;
@@ -552,13 +561,21 @@ impl EmailQueryResponse {
     }
 }
 
+/// What a server that takes a search in steps says is behind its answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Next {
+    /// The search goes on from this place.
+    At(String),
+    /// It has looked at everything.
+    End,
+}
+
 #[derive(Debug)]
 pub struct EmailQueryResult {
     pub ids: Vec<String>,
     pub total: Option<u32>,
     pub search_skipped: u32,
-    /// Set if the search has not looked at everything: where it goes on.
-    pub search_next: Option<String>,
+    pub search_next: Option<Next>,
     pub position: u32,
 }
 
@@ -1393,6 +1410,20 @@ mod tests {
         };
         assert_eq!(format!("{}", addr), "(unknown)");
     }
+    #[test]
+    fn no_place_to_go_on_from_is_the_end_of_a_search_in_steps() {
+        let page = |next: Json| {
+            let value =
+                json!({"accountId":"a", "queryState":"q", "ids":["one"], "searchNext":next});
+            EmailQueryResponse::from_json(&value).unwrap()
+        };
+        let place = Some(Next::At("place".into()));
+        assert_eq!(page(json!("place")).next(true, 1), place);
+        assert_eq!(page(json!(null)).next(true, 1), Some(Next::End));
+        assert_eq!(page(json!(null)).next(true, 0), None);
+        assert_eq!(page(json!(null)).next(false, 1), None);
+    }
+
     #[test]
     fn a_short_page_that_is_not_finished_is_no_total() {
         let page = |next: Json| {

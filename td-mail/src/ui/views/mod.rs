@@ -961,7 +961,7 @@ fn pushed_page(
         loaded: query.ids.len() as u32,
         position: query.position,
         search_skipped: query.search_skipped,
-        search_next: query.search_next,
+        search_next: query.search_next.map(crate::jmap::types::Next::At),
         emails: Ok(emails),
         filtered: false,
         search_id: None,

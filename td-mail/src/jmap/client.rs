@@ -1053,17 +1053,14 @@ impl JmapClient {
 
         let partial = self.partial_search && search.is_some();
         let steps = self.search_steps && search.is_some();
+        let admission = td_alloc::Alloc::UNLIMITED;
         let mut using = vec!["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"];
         if partial {
             using.push(PARTIAL_SEARCH_CAPABILITY);
         }
         if steps {
-            td_alloc::push_in(
-                &td_alloc::Alloc::UNLIMITED,
-                &mut using,
-                SEARCH_STEPS_CAPABILITY,
-            )
-            .map_err(|_| JmapError::Memory)?;
+            td_alloc::push_in(&admission, &mut using, SEARCH_STEPS_CAPABILITY)
+                .map_err(|_| JmapError::Memory)?;
         }
         let mut arguments = json!({
             "accountId": self.account_id,
@@ -1077,9 +1074,9 @@ impl JmapClient {
         if let (Some(from), Json::Obj(fields)) =
             (search.and_then(|search| search.from), &mut arguments)
         {
-            let name = td_alloc::string_in(&td_alloc::Alloc::UNLIMITED, "searchFrom")
-                .map_err(|_| JmapError::Memory)?;
-            td_alloc::push_in(&td_alloc::Alloc::UNLIMITED, fields, (name, from.into()))
+            let name =
+                td_alloc::string_in(&admission, "searchFrom").map_err(|_| JmapError::Memory)?;
+            td_alloc::push_in(&admission, fields, (name, from.into()))
                 .map_err(|_| JmapError::Memory)?;
         }
         let request = JmapRequest {
@@ -1091,7 +1088,7 @@ impl JmapClient {
 
         if let Some(method_response) = response.method_responses.first() {
             if method_response.0 == "Email/query" {
-                let query_response =
+                let mut query_response =
                     EmailQueryResponse::from_json(&method_response.1).map_err(JmapError::Parse)?;
                 let next = query_response.search_next.as_deref();
                 // To ask on from the same place would never end.
@@ -1119,12 +1116,13 @@ impl JmapClient {
                 } else {
                     query_response.total
                 };
+                let search_next = query_response.next(steps, limit);
                 return Ok(EmailQueryResult {
                     ids: query_response.ids,
                     total,
                     position: query_response.position,
                     search_skipped: query_response.search_skipped,
-                    search_next: query_response.search_next,
+                    search_next,
                 });
             }
             return Err(Self::method_error("Email/query", method_response));
