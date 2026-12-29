@@ -1,0 +1,20 @@
+# Production allocation debt: path, operation, count. See td-alloc/DESIGN.md.
+td-tpm/src/auth.rs	allocating-constructor	3
+td-tpm/src/auth.rs	allocating-conversion	4
+td-tpm/src/auth.rs	unchecked-growth-or-clone	2
+td-tpm/src/device_pin.rs	heap-owner	1
+td-tpm/src/lib.rs	allocating-constructor	5
+td-tpm/src/lib.rs	allocating-conversion	14
+td-tpm/src/lib.rs	allocation-macro	7
+td-tpm/src/lib.rs	heap-owner	2
+td-tpm/src/lib.rs	unchecked-growth-or-clone	17
+td-tpm/src/lockout.rs	allocating-constructor	3
+td-tpm/src/lockout.rs	allocating-conversion	2
+td-tpm/src/lockout.rs	allocation-macro	1
+td-tpm/src/lockout.rs	heap-owner	2
+td-tpm/src/lockout.rs	unchecked-growth-or-clone	1
+td-tpm/src/session.rs	allocating-constructor	7
+td-tpm/src/session.rs	allocating-conversion	1
+td-tpm/src/session.rs	allocation-macro	3
+td-tpm/src/session.rs	heap-owner	3
+td-tpm/src/session.rs	unchecked-growth-or-clone	18

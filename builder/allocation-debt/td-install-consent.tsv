@@ -1,0 +1,4 @@
+# Production allocation debt: path, operation, count. See td-alloc/DESIGN.md.
+td-install-consent/src/installation_consent.rs	allocating-constructor	3
+td-install-consent/src/installation_consent.rs	heap-owner	1
+td-install-consent/src/installation_consent.rs	unchecked-growth-or-clone	27

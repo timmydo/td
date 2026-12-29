@@ -1,0 +1,13 @@
+# Production allocation debt: path, operation, count. See td-alloc/DESIGN.md.
+td-acme/src/http.rs	direct-reservation	1
+td-acme/src/http.rs	unchecked-growth-or-clone	1
+td-acme/src/lib.rs	allocating-conversion	3
+td-acme/src/lib.rs	allocation-macro	13
+td-acme/src/lib.rs	unchecked-growth-or-clone	10
+td-acme/src/order.rs	allocating-conversion	12
+td-acme/src/order.rs	allocation-macro	1
+td-acme/src/order.rs	heap-owner	1
+td-acme/src/order.rs	unchecked-growth-or-clone	6
+td-acme/src/wire.rs	allocating-constructor	4
+td-acme/src/wire.rs	allocation-macro	2
+td-acme/src/wire.rs	unchecked-growth-or-clone	14

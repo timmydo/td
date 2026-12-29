@@ -1,0 +1,15 @@
+# Production allocation debt: path, operation, count. See td-alloc/DESIGN.md.
+td-taskmgr-model/src/action_plan.rs	allocating-conversion	3
+td-taskmgr-model/src/action_plan.rs	unchecked-growth-or-clone	3
+td-taskmgr-model/src/budget.rs	direct-reservation	2
+td-taskmgr-model/src/budget.rs	heap-owner	1
+td-taskmgr-model/src/budget.rs	unchecked-growth-or-clone	6
+td-taskmgr-model/src/device_selection.rs	unchecked-growth-or-clone	2
+td-taskmgr-model/src/hierarchy.rs	unchecked-growth-or-clone	1
+td-taskmgr-model/src/history.rs	unchecked-growth-or-clone	1
+td-taskmgr-model/src/identities.rs	unchecked-growth-or-clone	4
+td-taskmgr-model/src/parsers.rs	unchecked-growth-or-clone	2
+td-taskmgr-model/src/projection.rs	unchecked-growth-or-clone	2
+td-taskmgr-model/src/ranking.rs	unchecked-growth-or-clone	2
+td-taskmgr-model/src/snapshot.rs	heap-owner	1
+td-taskmgr-model/src/snapshot.rs	unchecked-growth-or-clone	4

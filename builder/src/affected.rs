@@ -3872,6 +3872,14 @@ pub(crate) fn gate_crates_cli(
             }
             Err(e) => fail(&e),
         },
+        [op, flag, crates @ ..]
+            if op == "allocation-inventory" && flag == "--write" && !crates.is_empty() =>
+        {
+            match crate::allocation_guard::write(&root, crates) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => fail(&e),
+            }
+        }
         [op] if op == "allocations" => match crate::allocation_guard::check(&root) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => fail(&e),
@@ -4032,6 +4040,7 @@ pub(crate) fn gate_crates_cli(
         }
         _ => {
             eprintln!("usage: td-builder gate-crates locks|allocations|allocation-inventory");
+            eprintln!("       td-builder gate-crates allocation-inventory --write CRATE...");
             eprintln!("       td-builder gate-crates cargo-cmds");
             eprintln!("       td-builder gate-crates fmt --all [--write]");
             eprintln!("       td-builder gate-crates net-test");
@@ -12719,21 +12728,12 @@ mod tests {
     /// crate's change it changes nothing: not its legs and not its recipe-checks scope.
     #[test]
     fn the_debt_inventory_selects_the_guard_and_no_crate_legs() {
-        for path in [
-            crate::allocation_guard::INVENTORY,
-            "builder/allocation-debt/td-mta.tsv",
-        ] {
-            selects_the_guard_and_no_crate_legs(path);
-        }
-    }
-
-    fn selects_the_guard_and_no_crate_legs(inventory: &str) {
         let root = repo_root();
         if discover_gate_crates(&root).is_err() {
             eprintln!("SKIP: no roster crates (builder-only sandbox)");
             return;
         }
-        let inventory = inventory.to_string();
+        let inventory = "builder/allocation-debt/td-mta.tsv".to_string();
         // Outside every staged local-source tree, so no recipe key holds it.
         let roster = std::fs::read_to_string(root.join("seed/local-source-roster.txt")).unwrap();
         for line in roster.lines().filter(|l| !l.starts_with('#')) {
@@ -12746,6 +12746,9 @@ mod tests {
         }
         // Nor in the engine fingerprint, which every memo key holds.
         assert!(!inventory.starts_with("builder/src/"));
+        // Nor in a crate step's key, a builder-coupled crate's either.
+        let crates = discover_gate_crates(&root).unwrap();
+        assert_eq!(class(&crates, &inventory), Class::Nothing);
         let selection = compute_selection(&root, std::slice::from_ref(&inventory));
         assert_eq!(selection.preflights, ["cargo-test"]);
         assert!(selection.targets.is_empty(), "{:?}", selection.targets);

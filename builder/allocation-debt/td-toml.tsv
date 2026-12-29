@@ -1,0 +1,5 @@
+# Production allocation debt: path, operation, count. See td-alloc/DESIGN.md.
+td-toml/src/lib.rs	allocating-constructor	1
+td-toml/src/lib.rs	allocating-conversion	11
+td-toml/src/lib.rs	allocation-macro	44
+td-toml/src/lib.rs	unchecked-growth-or-clone	60

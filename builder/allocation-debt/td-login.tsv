@@ -1,0 +1,26 @@
+# Production allocation debt: path, operation, count. See td-alloc/DESIGN.md.
+td-login/src/cgroup.rs	allocating-conversion	2
+td-login/src/cgroup.rs	allocation-macro	13
+td-login/src/creds.rs	allocating-constructor	1
+td-login/src/creds.rs	allocation-macro	10
+td-login/src/creds.rs	unchecked-growth-or-clone	2
+td-login/src/db.rs	allocating-conversion	6
+td-login/src/db.rs	allocation-macro	17
+td-login/src/db.rs	unchecked-growth-or-clone	2
+td-login/src/exec_as.rs	allocating-conversion	3
+td-login/src/exec_as.rs	allocation-macro	6
+td-login/src/exec_as.rs	unchecked-growth-or-clone	2
+td-login/src/login.rs	allocating-conversion	1
+td-login/src/login.rs	allocation-macro	19
+td-login/src/login.rs	unchecked-growth-or-clone	5
+td-login/src/main.rs	allocating-conversion	5
+td-login/src/main.rs	allocation-macro	14
+td-login/src/main.rs	unchecked-growth-or-clone	3
+td-login/src/session.rs	allocating-constructor	1
+td-login/src/session.rs	allocating-conversion	4
+td-login/src/session.rs	allocation-macro	2
+td-login/src/session.rs	unchecked-growth-or-clone	5
+td-login/src/status.rs	allocation-macro	6
+td-login/src/status.rs	unchecked-growth-or-clone	1
+td-login/src/tty.rs	allocation-macro	17
+td-login/src/tty.rs	unchecked-growth-or-clone	1

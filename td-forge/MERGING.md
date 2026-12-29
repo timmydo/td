@@ -15,9 +15,8 @@ Landing replays each commit and merges by lines a file that main changed
 too. It stops where the two edits overlap or adjoin. An agent then
 rebases by hand, if one is still around and notices.
 
-Shared files are the ordinary case in td: two branches open at once
-usually both change `builder/allocation-debt.tsv`, `td-forge/DESIGN.md` or
-`builder/src/affected.rs`.
+Shared files are common in td: two branches open at once often both change
+`td-forge/DESIGN.md` or `builder/src/affected.rs`.
 
 A merge by lines knows only where text sits. It accepts two edits that contradict each other in
 different places: a function renamed on main and called by its old name

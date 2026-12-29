@@ -1,0 +1,7 @@
+# Production allocation debt: path, operation, count. See td-alloc/DESIGN.md.
+td-software-model/src/grants.rs	allocating-conversion	2
+td-software-model/src/grants.rs	heap-owner	1
+td-software-model/src/grants.rs	unchecked-growth-or-clone	2
+td-software-model/src/registry.rs	allocating-conversion	3
+td-software-model/src/snapshot.rs	allocating-conversion	2
+td-software-model/src/snapshot.rs	allocation-macro	1

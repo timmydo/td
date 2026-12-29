@@ -4,18 +4,16 @@ use std::fs;
 use std::path::Path;
 
 type Inventory = BTreeMap<(String, String), usize>;
-/// The debt of every crate in one list. A tree has this file or `LISTS`.
-pub(crate) const INVENTORY: &str = "builder/allocation-debt.tsv";
 /// A list per crate that has any debt, `NAME.tsv`.
 const LISTS: &str = "builder/allocation-debt";
+/// The one list `LISTS` replaced, which a branch from before may bring back.
+const RETIRED: &str = "builder/allocation-debt.tsv";
 
 /// Whether `path` records debt: only this guard reads it.
 pub(crate) fn is_record(path: &str) -> bool {
-    path == INVENTORY
-        || path
-            .strip_prefix(LISTS)
-            .and_then(|rest| rest.strip_prefix('/')?.strip_suffix(".tsv"))
-            .is_some_and(|name| !name.contains('/'))
+    path.strip_prefix(LISTS)
+        .and_then(|rest| rest.strip_prefix('/')?.strip_suffix(".tsv"))
+        .is_some_and(|name| !name.contains('/'))
 }
 
 fn tokens(code: &str) -> Vec<String> {
@@ -728,15 +726,58 @@ fn inventory(root: &Path) -> Result<Inventory, String> {
     Ok(out)
 }
 
-pub(crate) fn render(root: &Path) -> Result<String, String> {
+fn rows<'a>(
+    found: impl Iterator<Item = (&'a (String, String), &'a usize)>,
+) -> Result<String, String> {
+    use std::fmt::Write;
     let mut text = String::from(
         "# Production allocation debt: path, operation, count. See td-alloc/DESIGN.md.\n",
     );
-    for ((path, operation), count) in inventory(root)? {
-        use std::fmt::Write;
+    for ((path, operation), count) in found {
         writeln!(text, "{path}\t{operation}\t{count}").map_err(|e| e.to_string())?;
     }
     Ok(text)
+}
+
+pub(crate) fn render(root: &Path) -> Result<String, String> {
+    rows(inventory(root)?.iter())
+}
+
+/// The crate a scanned path is in.
+fn owner(path: &str) -> &str {
+    path.split('/').next().unwrap_or(path)
+}
+
+fn remove(path: &Path) -> Result<(), String> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(named(path, e)),
+        _ => Ok(()),
+    }
+}
+
+/// Write the lists of `crates` from their sources, and delete the retired
+/// one. A crate without debt, or that is gone, keeps no list.
+pub(crate) fn write(root: &Path, crates: &[String]) -> Result<(), String> {
+    let found = inventory(root)?;
+    let lists = root.join(LISTS);
+    let list = |name: &String| lists.join(format!("{name}.tsv"));
+    for name in crates {
+        if name.contains('/') || !(root.join(name).is_dir() || list(name).is_file()) {
+            return Err(format!("{name} is no crate"));
+        }
+    }
+    fs::create_dir_all(&lists).map_err(|e| named(&lists, e))?;
+    for name in crates {
+        let file = list(name);
+        let own = found.iter().filter(|((path, _), _)| owner(path) == name);
+        let mut own = own.peekable();
+        if own.peek().is_none() {
+            remove(&file)?;
+        } else {
+            fs::write(&file, rows(own)?).map_err(|e| named(&file, e))?;
+        }
+    }
+    remove(&root.join(RETIRED))
 }
 
 fn parse(text: &str) -> Result<Inventory, String> {
@@ -765,31 +806,45 @@ fn parse(text: &str) -> Result<Inventory, String> {
 
 fn recorded(root: &Path) -> Result<Inventory, String> {
     let lists = root.join(LISTS);
-    let entries = match fs::read_dir(&lists) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return parse(&read(&root.join(INVENTORY))?);
-        }
-        found => found.map_err(|e| named(&lists, e))?,
-    };
-    if fs::symlink_metadata(root.join(INVENTORY)).is_ok() {
-        return Err(format!(
-            "{INVENTORY} and {LISTS}/ both record allocation debt; delete the file"
-        ));
-    }
     let mut out = Inventory::new();
-    for entry in entries {
+    for entry in fs::read_dir(&lists).map_err(|e| named(&lists, e))? {
         let entry = entry.map_err(|e| named(&lists, e))?;
         crate_list(&entry, &mut out).map_err(|e| format!("{}: {e}", entry.path().display()))?;
     }
     Ok(out)
 }
 
+/// What a tree that still has the retired list is told.
+fn retired(root: &Path) -> Result<String, String> {
+    let gone = format!("{RETIRED} is no longer read: each crate has its own list in {LISTS}/");
+    let recorded = recorded(root).map_err(|e| format!("{gone}; {e}"))?;
+    let found = inventory(root)?;
+    let mut crates: Vec<&str> = Vec::new();
+    for (key, _) in found
+        .iter()
+        .filter(|(key, count)| recorded.get(key) != Some(count))
+        .chain(recorded.iter().filter(|(key, _)| !found.contains_key(key)))
+    {
+        crates.push(owner(&key.0));
+    }
+    crates.sort_unstable();
+    crates.dedup();
+    if crates.is_empty() {
+        return Ok(format!("{gone}. Those are right; delete the old file"));
+    }
+    Ok(format!(
+        "{gone}. `td-builder gate-crates allocation-inventory --write {}` writes the \
+         lists this tree changes and deletes the old file; review their diff",
+        crates.join(" ")
+    ))
+}
+
 /// Add the rows of one crate's list to `out`.
 fn crate_list(entry: &fs::DirEntry, out: &mut Inventory) -> Result<(), String> {
     let name = entry.file_name();
     let regular = entry.file_type().map_err(|e| e.to_string())?.is_file();
-    let owner = name.to_str().filter(|_| regular);
-    let owner = owner
+    let krate = name.to_str().filter(|_| regular);
+    let krate = krate
         .and_then(|name| name.strip_suffix(".tsv"))
         .ok_or("not a crate's list, NAME.tsv")?;
     let rows = parse(&fs::read_to_string(entry.path()).map_err(|e| e.to_string())?)?;
@@ -797,8 +852,8 @@ fn crate_list(entry: &fs::DirEntry, out: &mut Inventory) -> Result<(), String> {
         return Err("a crate without debt has no list; delete it".into());
     }
     for ((path, operation), count) in rows {
-        if path.split_once('/').map(|(top, _)| top) != Some(owner) {
-            return Err(format!("{path} is no file of {owner}"));
+        if owner(&path) != krate {
+            return Err(format!("{path} is no file of {krate}"));
         }
         out.insert((path, operation), count);
     }
@@ -806,6 +861,9 @@ fn crate_list(entry: &fs::DirEntry, out: &mut Inventory) -> Result<(), String> {
 }
 
 pub(crate) fn check(root: &Path) -> Result<(), String> {
+    if fs::symlink_metadata(root.join(RETIRED)).is_ok() {
+        return Err(retired(root)?);
+    }
     check_owned_boundary(root)?;
     for (paths, checked) in STORAGE_SOURCES {
         for path in *paths {
@@ -1299,11 +1357,10 @@ mod tests {
     }
 
     #[test]
-    fn a_list_per_crate_takes_the_place_of_the_one_list() {
-        for path in [INVENTORY, "builder/allocation-debt/td-a.tsv"] {
-            assert!(is_record(path), "{path}");
-        }
+    fn each_crate_has_its_own_list() {
+        assert!(is_record("builder/allocation-debt/td-a.tsv"));
         for path in [
+            RETIRED,
             "builder/allocation-debt/../a.tsv",
             "builder/allocation-debt/a.rs",
             "builder/allocation-debts.tsv",
@@ -1313,20 +1370,14 @@ mod tests {
         let temp = crate::test_temp::TempDir::new("allocation-lists").unwrap();
         let root = temp.path();
         let rows = |owner: &str| format!("# debt\n{owner}/src/lib.rs\tallocation-macro\t2\n");
-        fs::create_dir_all(root.join("builder")).unwrap();
-        assert!(recorded(root).unwrap_err().contains(INVENTORY));
-        fs::write(root.join(INVENTORY), rows("td-a") + &rows("td-b")).unwrap();
-        let one = recorded(root).unwrap();
-        assert_eq!(one.len(), 2);
-
-        fs::create_dir(root.join(LISTS)).unwrap();
+        assert!(recorded(root).unwrap_err().contains(LISTS));
+        fs::create_dir_all(root.join(LISTS)).unwrap();
         let list = |name: &str| root.join(LISTS).join(name);
         for owner in ["td-a", "td-b"] {
             fs::write(list(&format!("{owner}.tsv")), rows(owner)).unwrap();
         }
-        assert!(recorded(root).unwrap_err().contains("delete the file"));
-        fs::remove_file(root.join(INVENTORY)).unwrap();
-        assert_eq!(recorded(root).unwrap(), one);
+        let both = parse(&(rows("td-a") + &rows("td-b"))).unwrap();
+        assert_eq!(recorded(root).unwrap(), both);
 
         for (name, text, why) in [
             (
@@ -1346,6 +1397,56 @@ mod tests {
         }
         fs::create_dir(list("td-c.tsv")).unwrap();
         assert!(recorded(root).unwrap_err().contains("not a crate's list"));
+    }
+
+    /// A branch from before the split brings the one list back. The gate
+    /// names the command that carries its changes over, for its crates alone.
+    #[test]
+    fn a_retired_list_is_refused_with_the_command_that_carries_it_over() {
+        let temp = crate::test_temp::TempDir::new("allocation-retired").unwrap();
+        let root = temp.path();
+        let source = |name: &str, text: &str| {
+            fs::create_dir_all(root.join(name).join("src")).unwrap();
+            fs::write(root.join(name).join("Cargo.toml"), "").unwrap();
+            fs::write(root.join(name).join("src/lib.rs"), text).unwrap();
+        };
+        let args =
+            |names: &[&str]| -> Vec<String> { names.iter().map(|n| n.to_string()).collect() };
+        for name in ["td-a", "td-b", "td-c", "td-d"] {
+            source(name, "fn f() { vec![1]; }");
+        }
+        write(root, &args(&["td-a", "td-b", "td-c", "td-d"])).unwrap();
+        let list = |name: &str| root.join(LISTS).join(name);
+        let untouched = fs::read(list("td-a.tsv")).unwrap();
+
+        fs::write(root.join(RETIRED), "").unwrap();
+        let error = check(root).unwrap_err();
+        assert!(error.contains("delete the old file"), "{error}");
+        assert!(!error.contains("--write"), "{error}");
+
+        // More debt, none left, a crate gone and a new one.
+        source("td-b", "fn f() { vec![1]; vec![2]; }");
+        source("td-c", "fn f() {}");
+        fs::remove_dir_all(root.join("td-d")).unwrap();
+        source("td-e", "fn f() { vec![1]; }");
+        let error = check(root).unwrap_err();
+        assert!(
+            error.contains(
+                "`td-builder gate-crates allocation-inventory --write td-b td-c td-d td-e`"
+            ),
+            "{error}"
+        );
+        for wrong in ["td-x", "../td-a", "td-a/src"] {
+            assert!(write(root, &args(&["td-b", wrong]))
+                .unwrap_err()
+                .contains(wrong));
+        }
+        assert!(check(root).unwrap_err().contains(RETIRED));
+        write(root, &args(&["td-b", "td-c", "td-d", "td-e"])).unwrap();
+        assert!(!root.join(RETIRED).exists());
+        compare(&recorded(root).unwrap(), &inventory(root).unwrap()).unwrap();
+        assert_eq!(fs::read(list("td-a.tsv")).unwrap(), untouched);
+        assert!(!list("td-c.tsv").exists() && !list("td-d.tsv").exists());
     }
 
     #[test]
@@ -1460,8 +1561,7 @@ mod tests {
         )
         .unwrap();
         assert!(check(root).is_err());
-        fs::create_dir_all(root.join("builder")).unwrap();
-        fs::write(root.join(INVENTORY), render(root).unwrap()).unwrap();
+        write(root, &["td-alloc".to_string(), "td-example".to_string()]).unwrap();
         assert!(check(root).is_ok());
         let html = root.join("td-html/src/html5/tokenizer.rs");
         fs::write(&html, "fn leaked() { let x = Vec::<u8>::new(); }").unwrap();

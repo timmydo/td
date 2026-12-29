@@ -870,7 +870,8 @@ recipe check has its memo key. A Cargo step of one crate has the SHA-256 of
 - every file outside the crates that is every step's, such as the root
   manifest, lock and `.cargo/`, and the engine files that a step is run
   and judged with;
-- for a builder-coupled crate also `builder/` and this td-builder's bytes.
+- for a builder-coupled crate also `builder/`, but for the allocation debt
+  lists, which no step reads, and this td-builder's bytes.
 
 `a_path_that_selects_a_step_is_in_its_key` holds the key to the selection:
 a path that would run a step changes its key, but for one under `builder/`

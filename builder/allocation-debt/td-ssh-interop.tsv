@@ -1,0 +1,6 @@
+# Production allocation debt: path, operation, count. See td-alloc/DESIGN.md.
+td-ssh-interop/src/main.rs	allocating-constructor	1
+td-ssh-interop/src/main.rs	allocating-conversion	133
+td-ssh-interop/src/main.rs	allocation-macro	108
+td-ssh-interop/src/main.rs	heap-owner	2
+td-ssh-interop/src/main.rs	unchecked-growth-or-clone	32

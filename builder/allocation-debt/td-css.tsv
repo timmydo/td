@@ -1,0 +1,23 @@
+# Production allocation debt: path, operation, count. See td-alloc/DESIGN.md.
+td-css/src/calc/tests.rs	allocating-conversion	5
+td-css/src/calc/tests.rs	allocation-macro	4
+td-css/src/cascade/sheet_tests.rs	allocating-conversion	75
+td-css/src/cascade/sheet_tests.rs	allocation-macro	68
+td-css/src/cascade/sheet_tests.rs	unchecked-growth-or-clone	18
+td-css/src/cascade/tests.rs	allocating-conversion	25
+td-css/src/cascade/tests.rs	allocation-macro	46
+td-css/src/cascade/tests.rs	unchecked-growth-or-clone	4
+td-css/src/conditions/tests.rs	allocating-conversion	6
+td-css/src/conditions/tests.rs	allocation-macro	7
+td-css/src/selectors/tests.rs	allocating-conversion	17
+td-css/src/selectors/tests.rs	allocation-macro	13
+td-css/src/selectors/tests.rs	unchecked-growth-or-clone	7
+td-css/src/syntax/tests.rs	allocating-conversion	20
+td-css/src/syntax/tests.rs	allocation-macro	29
+td-css/src/syntax/tests.rs	unchecked-growth-or-clone	1
+td-css/src/test_tree.rs	allocating-conversion	2
+td-css/src/test_tree.rs	allocation-macro	1
+td-css/src/values/layout/tests.rs	allocation-macro	7
+td-css/src/variables/tests.rs	allocating-conversion	10
+td-css/src/variables/tests.rs	allocation-macro	16
+td-css/src/variables/tests.rs	unchecked-growth-or-clone	3

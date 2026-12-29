@@ -1,0 +1,14 @@
+# Production allocation debt: path, operation, count. See td-alloc/DESIGN.md.
+td-btrfs-format/src/format.rs	allocating-constructor	12
+td-btrfs-format/src/format.rs	allocation-macro	1
+td-btrfs-format/src/format.rs	unchecked-growth-or-clone	20
+td-btrfs-format/src/fstree.rs	allocating-conversion	4
+td-btrfs-format/src/fstree.rs	unchecked-growth-or-clone	8
+td-btrfs-format/src/layout.rs	allocation-macro	2
+td-btrfs-format/src/layout.rs	unchecked-growth-or-clone	1
+td-btrfs-format/src/superblock.rs	allocating-conversion	1
+td-btrfs-format/src/superblock.rs	unchecked-growth-or-clone	1
+td-btrfs-format/src/tree.rs	allocating-constructor	5
+td-btrfs-format/src/tree.rs	allocating-conversion	2
+td-btrfs-format/src/tree.rs	allocation-macro	1
+td-btrfs-format/src/tree.rs	unchecked-growth-or-clone	17

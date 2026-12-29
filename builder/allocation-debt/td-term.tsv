@@ -1,0 +1,16 @@
+# Production allocation debt: path, operation, count. See td-alloc/DESIGN.md.
+td-term/src/app.rs	allocating-constructor	4
+td-term/src/app.rs	allocating-conversion	10
+td-term/src/app.rs	allocation-macro	38
+td-term/src/app.rs	heap-owner	2
+td-term/src/app.rs	unchecked-growth-or-clone	31
+td-term/src/job.rs	allocating-conversion	7
+td-term/src/job.rs	allocation-macro	2
+td-term/src/main.rs	allocating-conversion	3
+td-term/src/main.rs	allocation-macro	13
+td-term/src/main.rs	unchecked-growth-or-clone	1
+td-term/src/ready.rs	allocating-conversion	6
+td-term/src/ready.rs	allocation-macro	24
+td-term/src/session.rs	allocating-conversion	16
+td-term/src/session.rs	allocation-macro	15
+td-term/src/session.rs	unchecked-growth-or-clone	6

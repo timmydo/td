@@ -1,0 +1,11 @@
+# Production allocation debt: path, operation, count. See td-alloc/DESIGN.md.
+td-vt/src/vt.rs	allocating-conversion	2
+td-vt/src/vt.rs	unchecked-growth-or-clone	11
+td-vt/src/vt_keys.rs	unchecked-growth-or-clone	6
+td-vt/src/vt_spec.rs	allocating-constructor	5
+td-vt/src/vt_spec.rs	allocating-conversion	39
+td-vt/src/vt_spec.rs	allocation-macro	105
+td-vt/src/vt_spec.rs	unchecked-growth-or-clone	62
+td-vt/src/vt_terminfo.rs	allocating-conversion	1
+td-vt/src/vt_terminfo.rs	allocation-macro	1
+td-vt/src/vt_terminfo.rs	unchecked-growth-or-clone	24

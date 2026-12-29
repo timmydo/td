@@ -200,13 +200,15 @@ Mixed adapter modules remain covered by the debt ratchet alone.
 The repository allocation guard is a source-level ratchet over production
 Rust. It excludes recognized test-only code and literals/comments, scans
 new files too, and compares each file's recognized allocation operations
-with a committed debt inventory. Direct std reservation calls also count,
+with the committed debt inventory, one list per crate under
+`builder/allocation-debt/`. Direct std reservation calls also count,
 so new code uses the shared admission path. New operation categories or
 increases require migrating to td-alloc or a specifically reviewed debt amendment.
 Removed debt must be removed from the inventory. Inspect it with
 `td-builder gate-crates allocations`; produce a candidate inventory with
-`td-builder gate-crates allocation-inventory`. Review changes before replacing
-the committed inventory; generation is not approval. The allocator
+`td-builder gate-crates allocation-inventory`, and write the lists of named
+crates with `--write CRATE...`. Review changes before committing
+them; generation is not approval. The allocator
 implementation's reserved growth operations are recorded explicitly too;
 it has no directory-wide exemption. The host guard itself retains the
 control plane's allocating source scanner, filesystem reads, ordered maps

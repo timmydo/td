@@ -1,0 +1,20 @@
+# Production allocation debt: path, operation, count. See td-alloc/DESIGN.md.
+td-disks/src/data.rs	allocating-conversion	9
+td-disks/src/data.rs	allocation-macro	3
+td-disks/src/data.rs	unchecked-growth-or-clone	1
+td-disks/src/main.rs	allocating-conversion	9
+td-disks/src/main.rs	allocation-macro	2
+td-disks/src/main.rs	unchecked-growth-or-clone	2
+td-disks/src/media.rs	allocating-conversion	66
+td-disks/src/media.rs	allocation-macro	64
+td-disks/src/media.rs	unchecked-growth-or-clone	9
+td-disks/src/probe.rs	allocating-conversion	8
+td-disks/src/probe.rs	allocation-macro	4
+td-disks/src/probe.rs	unchecked-growth-or-clone	4
+td-disks/src/runtime.rs	allocating-conversion	18
+td-disks/src/runtime.rs	allocation-macro	21
+td-disks/src/runtime.rs	heap-owner	2
+td-disks/src/runtime.rs	unchecked-growth-or-clone	10
+td-disks/src/setting.rs	allocating-conversion	4
+td-disks/src/setting.rs	allocation-macro	8
+td-disks/src/setting.rs	unchecked-growth-or-clone	2

@@ -1,0 +1,27 @@
+# Production allocation debt: path, operation, count. See td-alloc/DESIGN.md.
+td-btrfs/src/check.rs	allocating-conversion	8
+td-btrfs/src/check.rs	allocation-macro	98
+td-btrfs/src/check.rs	unchecked-growth-or-clone	26
+td-btrfs/src/export.rs	allocating-conversion	2
+td-btrfs/src/export.rs	allocation-macro	9
+td-btrfs/src/export.rs	unchecked-growth-or-clone	15
+td-btrfs/src/format.rs	allocation-macro	1
+td-btrfs/src/fs.rs	allocating-constructor	2
+td-btrfs/src/fs.rs	allocating-conversion	1
+td-btrfs/src/fs.rs	allocation-macro	7
+td-btrfs/src/fs.rs	unchecked-growth-or-clone	29
+td-btrfs/src/main.rs	allocating-conversion	4
+td-btrfs/src/main.rs	allocation-macro	7
+td-btrfs/src/main.rs	unchecked-growth-or-clone	1
+td-btrfs/src/mkfs.rs	allocating-constructor	2
+td-btrfs/src/mkfs.rs	allocating-conversion	13
+td-btrfs/src/mkfs.rs	allocation-macro	19
+td-btrfs/src/mkfs.rs	unchecked-growth-or-clone	58
+td-btrfs/src/read.rs	allocating-constructor	1
+td-btrfs/src/read.rs	allocating-conversion	2
+td-btrfs/src/read.rs	allocation-macro	18
+td-btrfs/src/read.rs	unchecked-growth-or-clone	7
+td-btrfs/src/source.rs	allocating-constructor	1
+td-btrfs/src/source.rs	allocating-conversion	3
+td-btrfs/src/source.rs	allocation-macro	13
+td-btrfs/src/source.rs	unchecked-growth-or-clone	7

@@ -1,0 +1,11 @@
+# Production allocation debt: path, operation, count. See td-alloc/DESIGN.md.
+td-transport/src/resolver.rs	allocating-constructor	4
+td-transport/src/resolver.rs	allocation-macro	1
+td-transport/src/resolver.rs	unchecked-growth-or-clone	2
+td-transport/src/tls_io_tests.rs	allocating-constructor	1
+td-transport/src/tls_io_tests.rs	allocating-conversion	3
+td-transport/src/tls_io_tests.rs	allocation-macro	10
+td-transport/src/tls_io_tests.rs	heap-owner	9
+td-transport/src/tls_io_tests.rs	unchecked-growth-or-clone	40
+td-transport/src/transport_tests.rs	allocating-conversion	1
+td-transport/src/transport_tests.rs	allocation-macro	1

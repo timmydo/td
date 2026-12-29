@@ -1,0 +1,7 @@
+# Production allocation debt: path, operation, count. See td-alloc/DESIGN.md.
+td-avif/src/container.rs	allocating-conversion	1
+td-avif/src/container.rs	unchecked-growth-or-clone	1
+td-avif/src/lib.rs	unchecked-growth-or-clone	1
+td-avif/src/tests.rs	allocating-conversion	5
+td-avif/src/tests.rs	allocation-macro	4
+td-avif/src/tests.rs	unchecked-growth-or-clone	30

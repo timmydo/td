@@ -1,0 +1,8 @@
+# Production allocation debt: path, operation, count. See td-alloc/DESIGN.md.
+td-inflate/src/deflate.rs	allocating-constructor	1
+td-inflate/src/deflate.rs	allocating-conversion	1
+td-inflate/src/deflate.rs	allocation-macro	1
+td-inflate/src/deflate.rs	unchecked-growth-or-clone	9
+td-inflate/src/gzip.rs	allocating-conversion	4
+td-inflate/src/gzip.rs	heap-owner	1
+td-inflate/src/gzip.rs	unchecked-growth-or-clone	4

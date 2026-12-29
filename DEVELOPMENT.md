@@ -137,15 +137,23 @@ several increments: the commit is the checkpoint unit.
 ## Allocation source guard
 
 `td-builder gate-crates allocations` checks production Rust against the
-reviewed inventory in `builder/allocation-debt.tsv`, or, in a tree that
-has it, in `builder/allocation-debt/` with one list per crate, `NAME.tsv`.
-The cargo-test and net-test preflights run it before Cargo. `gate-crates
-locks` also runs it. Nothing else reads the inventory, and it sits outside
-every staged crate tree, so no recipe key holds it: a change to it selects
-the cargo-test preflight, no crate's legs and no recipe check. Inventory
-growth is a reviewed debt amendment, never a routine way to make a guard
-pass. The allocator contract, scanner limits and
-migration rules live in `td-alloc/DESIGN.md`.
+reviewed debt inventory in `builder/allocation-debt/`: one list per crate,
+`NAME.tsv`. A crate without debt has none, and a new crate needs no entry
+anywhere else. The cargo-test and net-test preflights run it before Cargo.
+`gate-crates locks` also runs it. Nothing else reads the lists, and they
+sit outside every staged crate tree, so no recipe key holds them: a change
+to one selects the cargo-test preflight, no crate's legs and no recipe
+check. Inventory growth is a reviewed debt amendment, never a routine way
+to make a guard pass. The allocator contract, scanner limits and migration
+rules live in `td-alloc/DESIGN.md`.
+
+`td-builder gate-crates allocation-inventory --write CRATE...` writes the
+lists of the crates it is given from their sources. Where a rebase stops at
+a crate's list, or at `builder/allocation-debt.tsv`, which the gate refuses
+and answers with the crates to name, settle the sources, build td-builder
+from that tree, run the command, `git add -A builder` and continue.
+Generation is not approval: the lists' diff is to show what the commit's
+own did.
 
 ## Seed tables
 

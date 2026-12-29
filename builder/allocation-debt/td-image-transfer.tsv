@@ -1,0 +1,7 @@
+# Production allocation debt: path, operation, count. See td-alloc/DESIGN.md.
+td-image-transfer/src/erofs.rs	unchecked-growth-or-clone	8
+td-image-transfer/src/main.rs	allocating-conversion	9
+td-image-transfer/src/main.rs	allocation-macro	1
+td-image-transfer/src/transfer.rs	allocating-conversion	1
+td-image-transfer/src/transfer.rs	allocation-macro	1
+td-image-transfer/src/transfer.rs	unchecked-growth-or-clone	10

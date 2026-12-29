@@ -1,0 +1,14 @@
+# Production allocation debt: path, operation, count. See td-alloc/DESIGN.md.
+td-ui/src/client.rs	allocating-conversion	1
+td-ui/src/control_worker.rs	allocating-conversion	1
+td-ui/src/proc_status.rs	allocating-conversion	3
+td-ui/src/proc_status.rs	allocation-macro	1
+td-ui/src/sys.rs	unchecked-growth-or-clone	1
+td-ui/src/wayland.rs	heap-owner	1
+td-ui/src/wayland.rs	unchecked-growth-or-clone	3
+td-ui/tools/import-libvterm.rs	allocating-constructor	2
+td-ui/tools/import-libvterm.rs	allocating-conversion	73
+td-ui/tools/import-libvterm.rs	allocation-macro	112
+td-ui/tools/import-libvterm.rs	direct-reservation	1
+td-ui/tools/import-libvterm.rs	heap-owner	2
+td-ui/tools/import-libvterm.rs	unchecked-growth-or-clone	110

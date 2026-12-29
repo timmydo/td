@@ -1,0 +1,25 @@
+# Production allocation debt: path, operation, count. See td-alloc/DESIGN.md.
+td-html/src/document/fragment_tests.rs	allocating-conversion	6
+td-html/src/document/fragment_tests.rs	allocation-macro	4
+td-html/src/document/fragment_tests.rs	unchecked-growth-or-clone	24
+td-html/src/document/mutable_tests.rs	allocating-conversion	17
+td-html/src/document/mutable_tests.rs	allocation-macro	52
+td-html/src/document/mutable_tests.rs	unchecked-growth-or-clone	31
+td-html/src/document/tests.rs	allocating-conversion	11
+td-html/src/document/tests.rs	allocation-macro	9
+td-html/src/document/tests.rs	unchecked-growth-or-clone	19
+td-html/src/extract_tests.rs	allocating-conversion	6
+td-html/src/extract_tests.rs	allocation-macro	5
+td-html/src/extract_tests.rs	unchecked-growth-or-clone	2
+td-html/src/html5/tests.rs	allocating-conversion	7
+td-html/src/html5/tests.rs	allocation-macro	43
+td-html/src/html5/tests.rs	unchecked-growth-or-clone	1
+td-html/src/lib.rs	allocating-constructor	5
+td-html/src/lib.rs	allocating-conversion	27
+td-html/src/lib.rs	allocation-macro	16
+td-html/src/lib.rs	heap-owner	1
+td-html/src/lib.rs	unchecked-growth-or-clone	62
+td-html/src/reference.rs	unchecked-growth-or-clone	4
+td-html/src/reference_tests.rs	allocating-conversion	11
+td-html/src/reference_tests.rs	allocation-macro	6
+td-html/src/reference_tests.rs	unchecked-growth-or-clone	5

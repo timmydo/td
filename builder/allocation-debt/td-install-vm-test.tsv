@@ -1,0 +1,18 @@
+# Production allocation debt: path, operation, count. See td-alloc/DESIGN.md.
+td-install-vm-test/src/admin.rs	allocating-conversion	20
+td-install-vm-test/src/admin.rs	allocation-macro	13
+td-install-vm-test/src/admin.rs	heap-owner	3
+td-install-vm-test/src/admin.rs	unchecked-growth-or-clone	4
+td-install-vm-test/src/encrypted.rs	allocating-conversion	34
+td-install-vm-test/src/encrypted.rs	allocation-macro	51
+td-install-vm-test/src/encrypted.rs	heap-owner	4
+td-install-vm-test/src/encrypted.rs	unchecked-growth-or-clone	8
+td-install-vm-test/src/encrypted_boot.rs	allocating-constructor	1
+td-install-vm-test/src/encrypted_boot.rs	allocating-conversion	11
+td-install-vm-test/src/encrypted_boot.rs	allocation-macro	28
+td-install-vm-test/src/encrypted_boot.rs	heap-owner	1
+td-install-vm-test/src/encrypted_boot.rs	unchecked-growth-or-clone	3
+td-install-vm-test/src/main.rs	allocating-constructor	3
+td-install-vm-test/src/main.rs	allocating-conversion	58
+td-install-vm-test/src/main.rs	allocation-macro	156
+td-install-vm-test/src/main.rs	unchecked-growth-or-clone	29

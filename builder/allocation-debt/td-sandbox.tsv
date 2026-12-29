@@ -1,0 +1,5 @@
+# Production allocation debt: path, operation, count. See td-alloc/DESIGN.md.
+td-sandbox/src/lib.rs	allocating-conversion	2
+td-sandbox/src/relay.rs	allocating-conversion	5
+td-sandbox/src/relay.rs	heap-owner	3
+td-sandbox/src/relay.rs	unchecked-growth-or-clone	15

@@ -1,0 +1,4 @@
+# Production allocation debt: path, operation, count. See td-alloc/DESIGN.md.
+td-dua-model/src/tree.rs	allocating-conversion	2
+td-dua-model/src/tree.rs	allocation-macro	3
+td-dua-model/src/tree.rs	unchecked-growth-or-clone	11

@@ -142,7 +142,7 @@ any refused glyph's is, and `push_contour` leaves the contours before
 it as they were, its points taken back (`Grow::truncate`) whichever
 store refused. `clear` empties all three stores. The default stores' `Vec` growth
 is the allocation debt
-`builder/allocation-debt.tsv` records for `td-font/src/sfnt.rs`; `Grow`
+`builder/allocation-debt/td-font.tsv` records for `td-font/src/sfnt.rs`; `Grow`
 keeps `sfnt.rs` naming nothing but `td_std`, so every mounter (§2)
 compiles it as before.
 
@@ -303,7 +303,7 @@ into, or `Charged`, storage a caller holds and charges to its own budget
 (any `sfnt::Held`, a byte slice owner such as td-alloc's
 `BudgetVec<u8>`), shared behind one `Arc`, so the bytes stay charged
 until the last face or measure holding them drops. The `Arc` a charged
-owner is put behind is the allocation debt `builder/allocation-debt.tsv`
+owner is put behind is the allocation debt `builder/allocation-debt/td-font.tsv`
 records for `td-font/src/sfnt.rs`, its contents charged to the caller.
 The type lives in `sfnt.rs` because td-coverage's `face`, which every mounter
 compiles beside it, holds it (td-ui/DESIGN.md, "Page faces").

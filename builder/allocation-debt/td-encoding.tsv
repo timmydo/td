@@ -1,0 +1,4 @@
+# Production allocation debt: path, operation, count. See td-alloc/DESIGN.md.
+td-encoding/src/encoding.rs	allocating-constructor	3
+td-encoding/src/encoding.rs	allocating-conversion	1
+td-encoding/src/encoding.rs	unchecked-growth-or-clone	3

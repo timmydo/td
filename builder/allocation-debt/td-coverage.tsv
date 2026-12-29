@@ -1,0 +1,4 @@
+# Production allocation debt: path, operation, count. See td-alloc/DESIGN.md.
+td-coverage/src/atlas.rs	unchecked-growth-or-clone	2
+td-coverage/src/face.rs	heap-owner	1
+td-coverage/src/face.rs	unchecked-growth-or-clone	2

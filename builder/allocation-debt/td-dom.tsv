@@ -1,0 +1,3 @@
+# Production allocation debt: path, operation, count. See td-alloc/DESIGN.md.
+td-dom/src/tests.rs	allocating-conversion	7
+td-dom/src/tests.rs	allocation-macro	1

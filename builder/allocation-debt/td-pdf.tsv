@@ -1,0 +1,2 @@
+# Production allocation debt: path, operation, count. See td-alloc/DESIGN.md.
+td-pdf/src/filter.rs	allocating-constructor	1

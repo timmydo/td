@@ -1,0 +1,21 @@
+# Production allocation debt: path, operation, count. See td-alloc/DESIGN.md.
+td-txt/src/grep.rs	allocating-constructor	3
+td-txt/src/grep.rs	allocating-conversion	19
+td-txt/src/grep.rs	allocation-macro	15
+td-txt/src/grep.rs	direct-reservation	3
+td-txt/src/grep.rs	unchecked-growth-or-clone	27
+td-txt/src/lib.rs	allocating-constructor	2
+td-txt/src/lib.rs	allocating-conversion	63
+td-txt/src/lib.rs	allocation-macro	34
+td-txt/src/lib.rs	unchecked-growth-or-clone	62
+td-txt/src/main.rs	allocating-conversion	5
+td-txt/src/main.rs	allocation-macro	1
+td-txt/src/main.rs	unchecked-growth-or-clone	1
+td-txt/src/sed.rs	allocating-conversion	66
+td-txt/src/sed.rs	allocation-macro	28
+td-txt/src/sed.rs	direct-reservation	1
+td-txt/src/sed.rs	unchecked-growth-or-clone	68
+td-txt/src/util.rs	allocating-constructor	2
+td-txt/src/util.rs	allocating-conversion	12
+td-txt/src/util.rs	allocation-macro	2
+td-txt/src/util.rs	unchecked-growth-or-clone	37

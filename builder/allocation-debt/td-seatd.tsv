@@ -1,0 +1,4 @@
+# Production allocation debt: path, operation, count. See td-alloc/DESIGN.md.
+td-seatd/src/main.rs	allocating-conversion	35
+td-seatd/src/main.rs	allocation-macro	59
+td-seatd/src/main.rs	unchecked-growth-or-clone	13

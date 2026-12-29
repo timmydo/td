@@ -1,0 +1,7 @@
+# Production allocation debt: path, operation, count. See td-alloc/DESIGN.md.
+td-alloc/src/lib.rs	direct-reservation	4
+td-alloc/src/lib.rs	unchecked-growth-or-clone	7
+td-alloc/src/raw.rs	raw-allocator	4
+td-alloc/src/storage.rs	allocating-constructor	8
+td-alloc/src/storage.rs	direct-reservation	4
+td-alloc/src/storage.rs	unchecked-growth-or-clone	7

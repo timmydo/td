@@ -1,0 +1,15 @@
+# Production allocation debt: path, operation, count. See td-alloc/DESIGN.md.
+td-vm-guest/src/development.rs	allocating-constructor	1
+td-vm-guest/src/development.rs	allocating-conversion	15
+td-vm-guest/src/development.rs	allocation-macro	4
+td-vm-guest/src/development.rs	heap-owner	1
+td-vm-guest/src/development.rs	unchecked-growth-or-clone	4
+td-vm-guest/src/main.rs	allocating-conversion	29
+td-vm-guest/src/main.rs	allocation-macro	14
+td-vm-guest/src/main.rs	unchecked-growth-or-clone	3
+td-vm-guest/src/power.rs	allocating-conversion	2
+td-vm-guest/src/power.rs	allocation-macro	6
+td-vm-guest/src/power.rs	unchecked-growth-or-clone	1
+td-vm-guest/src/workspace.rs	allocating-conversion	30
+td-vm-guest/src/workspace.rs	allocation-macro	19
+td-vm-guest/src/workspace.rs	unchecked-growth-or-clone	1

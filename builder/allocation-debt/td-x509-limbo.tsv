@@ -1,0 +1,7 @@
+# Production allocation debt: path, operation, count. See td-alloc/DESIGN.md.
+td-x509-limbo/src/bin/td-x509-roots.rs	allocating-conversion	6
+td-x509-limbo/src/bin/td-x509-roots.rs	allocation-macro	15
+td-x509-limbo/src/bin/td-x509-roots.rs	unchecked-growth-or-clone	5
+td-x509-limbo/src/main.rs	allocating-conversion	5
+td-x509-limbo/src/main.rs	allocation-macro	18
+td-x509-limbo/src/main.rs	unchecked-growth-or-clone	9

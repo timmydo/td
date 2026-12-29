@@ -1,0 +1,27 @@
+# Production allocation debt: path, operation, count. See td-alloc/DESIGN.md.
+td-netd/src/confinement.rs	allocating-conversion	5
+td-netd/src/confinement.rs	allocation-macro	11
+td-netd/src/genl.rs	allocating-constructor	1
+td-netd/src/genl.rs	allocating-conversion	3
+td-netd/src/genl.rs	unchecked-growth-or-clone	13
+td-netd/src/main.rs	allocating-constructor	1
+td-netd/src/main.rs	allocating-conversion	29
+td-netd/src/main.rs	allocation-macro	26
+td-netd/src/main.rs	heap-owner	2
+td-netd/src/main.rs	unchecked-growth-or-clone	30
+td-netd/src/privilege.rs	allocating-conversion	4
+td-netd/src/privilege.rs	allocation-macro	7
+td-netd/src/privilege.rs	unchecked-growth-or-clone	1
+td-netd/src/sha1.rs	unchecked-growth-or-clone	2
+td-netd/src/sys.rs	allocation-macro	1
+td-netd/src/wifi.rs	allocating-conversion	30
+td-netd/src/wifi.rs	allocation-macro	42
+td-netd/src/wifi.rs	heap-owner	1
+td-netd/src/wifi.rs	unchecked-growth-or-clone	22
+td-netd/src/wpa.rs	allocating-constructor	2
+td-netd/src/wpa.rs	allocating-conversion	6
+td-netd/src/wpa.rs	allocation-macro	6
+td-netd/src/wpa.rs	unchecked-growth-or-clone	15
+td-netd/src/wpa/tests.rs	allocating-conversion	11
+td-netd/src/wpa/tests.rs	allocation-macro	12
+td-netd/src/wpa/tests.rs	unchecked-growth-or-clone	6

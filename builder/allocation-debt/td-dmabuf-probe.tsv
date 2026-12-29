@@ -1,0 +1,3 @@
+# Production allocation debt: path, operation, count. See td-alloc/DESIGN.md.
+td-dmabuf-probe/src/main.rs	allocating-conversion	3
+td-dmabuf-probe/src/sysfs.rs	allocating-conversion	2

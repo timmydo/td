@@ -1,0 +1,16 @@
+# Production allocation debt: path, operation, count. See td-alloc/DESIGN.md.
+td-update/src/admin.rs	allocating-conversion	47
+td-update/src/admin.rs	allocation-macro	46
+td-update/src/admin.rs	heap-owner	1
+td-update/src/admin.rs	unchecked-growth-or-clone	7
+td-update/src/apply.rs	allocating-conversion	5
+td-update/src/apply.rs	allocation-macro	6
+td-update/src/apply.rs	heap-owner	1
+td-update/src/apply.rs	unchecked-growth-or-clone	1
+td-update/src/bar.rs	allocating-conversion	1
+td-update/src/main.rs	allocating-conversion	25
+td-update/src/main.rs	allocation-macro	17
+td-update/src/publisher_recovery.rs	allocating-conversion	21
+td-update/src/publisher_recovery.rs	allocation-macro	4
+td-update/src/upstream.rs	allocating-conversion	1
+td-update/src/upstream.rs	allocation-macro	4
