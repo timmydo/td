@@ -368,7 +368,8 @@ td-builder worktree-gc --landed-caches --dry-run
 td-builder worktree-gc --landed-caches
 ```
 
-which also says why each other worktree keeps its output. A worktree
+which also says why each other worktree keeps its output, and of one that was
+used lately when, by what, and for how long that counts. A worktree
 loses it an hour after the last use if its work is over: it has landed, by
 the rule below, and the worktree is clean, with no Git operation in
 progress. Any other loses it three days after the last use, changed files

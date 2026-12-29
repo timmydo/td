@@ -1933,9 +1933,48 @@ mod cargo_cache {
         }
     }
 
+    /// The last use of a checkout that keeps its output for it.
+    #[derive(Clone, Copy)]
+    struct Used {
+        at: SystemTime,
+        by: &'static str,
+    }
+
+    impl Used {
+        fn or(self, at: SystemTime, by: &'static str) -> Self {
+            if at > self.at {
+                Self { at, by }
+            } else {
+                self
+            }
+        }
+    }
+
+    /// Why a checkout keeps its output: its last use so long ago, how long
+    /// that counts, and what makes it so long.
+    struct Recent {
+        ago: Duration,
+        by: &'static str,
+        idle: Duration,
+        open: Option<&'static str>,
+    }
+
+    impl std::fmt::Display for Recent {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            let hours = |time: Duration| time.as_secs() / 3600;
+            let (ago, idle) = (hours(self.ago), hours(self.idle));
+            write!(f, "used {ago} hour(s) ago by {}, kept for {idle}", self.by)?;
+            match self.open {
+                Some(open) => write!(f, ": {open}"),
+                None => Ok(()),
+            }
+        }
+    }
+
     /// What a pass finds of a checkout.
     enum Found {
         Stays(&'static str),
+        Recent(Recent),
         Landed(Vec<PathBuf>),
         /// Not landed, and its last use so long ago.
         Unused(Vec<PathBuf>, Duration),
@@ -1993,9 +2032,21 @@ mod cargo_cache {
             if crate::run_record::any_live(root)? {
                 return Ok(Found::Stays("a recorded run"));
             }
-            let mut used = git_change(&admin)?;
-            if since(self.now, used) < self.landed {
-                return Ok(Found::Stays("recent activity"));
+            let mut used = Used {
+                at: git_change(&admin)?,
+                by: "Git",
+            };
+            let recent = |used: Used, idle, open| {
+                let (ago, by) = (since(self.now, used.at), used.by);
+                (ago < idle).then_some(Found::Recent(Recent {
+                    ago,
+                    by,
+                    idle,
+                    open,
+                }))
+            };
+            if let Some(recent) = recent(used, self.landed, None) {
+                return Ok(recent);
             }
             let open = self.open(row, &admin)?;
             let idle = if open.is_some() {
@@ -2003,21 +2054,20 @@ mod cargo_cache {
             } else {
                 self.landed
             };
-            let stays = open.unwrap_or("recent activity");
-            if since(self.now, used) < idle {
-                return Ok(Found::Stays(stays));
+            if let Some(recent) = recent(used, idle, open) {
+                return Ok(recent);
             }
             if !ignored(root)? {
                 return Ok(Found::Stays("build output that Git does not ignore"));
             }
-            used = used.max(last_change(root)?);
+            used = used.or(last_change(root)?, "a change in it");
             if open.is_some() {
                 for path in &found {
-                    used = used.max(last_run(path)?);
+                    used = used.or(last_run(path)?, "a program in its output");
                 }
             }
-            if since(self.now, used) < idle {
-                return Ok(Found::Stays(stays));
+            if let Some(recent) = recent(used, idle, open) {
+                return Ok(recent);
             }
             let locked = child(admission, &admin, "locked")?;
             let owner = root.metadata()?.uid();
@@ -2030,7 +2080,7 @@ mod cargo_cache {
                 return Ok(Found::Stays("locked"));
             }
             Ok(match open {
-                Some(_) => Found::Unused(found, since(self.now, used)),
+                Some(_) => Found::Unused(found, since(self.now, used.at)),
                 None => Found::Landed(found),
             })
         }
@@ -2092,6 +2142,12 @@ mod cargo_cache {
                     return Ok(None);
                 }
                 Ok(Found::Stays(why)) => {
+                    if !automatic {
+                        println!("keep {}: {why}", row.path.display());
+                    }
+                    return Ok(None);
+                }
+                Ok(Found::Recent(why)) => {
                     if !automatic {
                         println!("keep {}: {why}", row.path.display());
                     }
@@ -3083,6 +3139,53 @@ mod cargo_cache {
             assert!(has_output(&tree), "under three days");
             pass_after(&repo, &proc, 97);
             assert!(!has_output(&tree));
+        }
+
+        #[test]
+        fn the_reason_to_keep_output_names_the_last_use() {
+            let (_root, repo, proc) = clone();
+            let tree = open_checkout(&repo, "open");
+            let row = |repo: &Path| {
+                let rows = worktrees(repo).unwrap();
+                rows.into_iter().find(|row| row.path == tree).unwrap()
+            };
+            let why = |hours: u64| {
+                let common = repo.join(".git");
+                let pass = Pass {
+                    admission: allocation::Alloc::UNLIMITED,
+                    repo: &repo,
+                    common: &common,
+                    proc: &proc,
+                    main: origin_main(&repo).unwrap(),
+                    upstream: Upstream::default(),
+                    now: after(hours).now,
+                    landed: LANDED_IDLE,
+                    open: SHORT_IDLE,
+                };
+                match pass.judge(&row(&repo)).unwrap() {
+                    Found::Stays(why) => why.to_owned(),
+                    Found::Recent(why) => why.to_string(),
+                    Found::Landed(_) | Found::Unused(..) => "goes".to_owned(),
+                }
+            };
+            assert_eq!(why(0), "used 0 hour(s) ago by Git, kept for 1");
+            let open = "kept for 24: no work that has landed";
+            assert_eq!(why(5), format!("used 5 hour(s) ago by Git, {open}"));
+            run_in(&tree, 20);
+            assert_eq!(
+                why(25),
+                format!("used 5 hour(s) ago by a program in its output, {open}")
+            );
+            // Written later than the Git files, by a build.
+            let times = fs::FileTimes::new().set_modified(after(10).now);
+            let file = fs::File::open(tree.join("target/debug/build/a/out/file")).unwrap();
+            file.set_times(times).unwrap();
+            run_in(&tree, 0);
+            assert_eq!(
+                why(26),
+                format!("used 16 hour(s) ago by a change in it, {open}")
+            );
+            assert_eq!(why(40), "goes");
         }
 
         #[test]
