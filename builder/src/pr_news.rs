@@ -5,7 +5,8 @@ use std::io::{self, Write};
 use std::process::{Command, ExitCode, Output, Stdio};
 use std::time::Duration;
 
-const USAGE: &str = "usage: td-builder pr-news [--once] [since=MARK] BRANCH...";
+const USAGE: &str = "usage: td-builder pr-news [--once] [since=MARK] WHAT...
+WHAT is a branch, push=BRANCH, issue=N, end=BRANCH or end=#N";
 
 /// Twenty agents then ask the forge one question of about 50 ms every three
 /// seconds, and news is a minute late at most.
@@ -74,7 +75,49 @@ fn watch<T>(
     }
 }
 
-fn ask(host: &str, project: &str, words: &[String]) -> io::Result<(Answer, Output)> {
+/// An answer without news may still be a mark, `mark X`, where the forge now
+/// tells of what changes from there. It becomes the word that asks from there
+/// on, `since=X`, which with no newline is as long: this grows no storage.
+fn go_on(mut said: Vec<u8>) -> Option<String> {
+    let mark = said.strip_prefix(b"mark ")?.strip_suffix(b"\n")?;
+    if mark.contains(&b'\n') {
+        return None;
+    }
+    said.rotate_right(1);
+    said.get_mut(..6)?.copy_from_slice(b"since=");
+    String::from_utf8(said).ok()
+}
+
+/// What to ask: the words as given, or from a later mark on.
+fn asked<'a>(words: &'a [String], since: Option<&'a str>) -> impl Iterator<Item = &'a str> {
+    let given = move |w: &&str| since.is_none() || !w.starts_with("since=");
+    since
+        .into_iter()
+        .chain(words.iter().map(String::as_str).filter(given))
+}
+
+/// The word that a forge from before it took for a branch: a newer one names
+/// the branch or the issue alone.
+fn unknown<'a>(words: &'a [String], why: &[u8]) -> Option<&'a str> {
+    let why = String::from_utf8_lossy(why);
+    let new = |w: &&String| {
+        ["#", "issue=", "push=", "end="]
+            .iter()
+            .any(|p| w.starts_with(p))
+    };
+    let named = |w: &&String| {
+        why.lines()
+            .filter_map(|l| l.strip_prefix("td-forge: ")?.strip_suffix(':'))
+            .any(|l| l == w.as_str())
+    };
+    words.iter().filter(new).find(named).map(String::as_str)
+}
+
+fn ask<'a>(
+    host: &str,
+    project: &str,
+    words: impl Iterator<Item = &'a str>,
+) -> io::Result<(Answer, Output)> {
     let out = Command::new("ssh")
         // Neither a question nor a dead connection may hold it for ever.
         .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=30"])
@@ -108,13 +151,32 @@ fn run(args: &[String]) -> io::Result<u8> {
         )?;
         return Ok(1);
     };
-    let question = || ask(host, project, words);
+    let mut since = None;
+    let mut question = || {
+        let (answer, mut said) = ask(host, project, asked(words, since.as_deref()))?;
+        if answer == Answer::Nothing {
+            since = go_on(std::mem::take(&mut said.stdout)).or(since.take());
+        }
+        Ok((answer, said))
+    };
     let (answer, said) = match once {
         true => question()?,
         false => watch(question, || std::thread::sleep(PAUSE))?,
     };
     io::stderr().write_all(&said.stderr)?;
     io::stdout().write_all(&said.stdout)?;
+    // So that nothing between this and the next watch goes untold.
+    let mark = since.as_deref().and_then(|w| w.strip_prefix("since="));
+    if let Some(mark) = mark.filter(|_| answer != Answer::News) {
+        writeln!(io::stdout(), "mark {mark}")?;
+    }
+    if let Some(word) = unknown(words, &said.stderr).filter(|_| answer == Answer::Refused) {
+        writeln!(
+            io::stderr(),
+            "td-builder pr-news: the forge on {host} is older than `{word}' and took it for a \
+             branch. It learns it with its next update; until then ask without it."
+        )?;
+    }
     match answer {
         Answer::News => return Ok(0),
         Answer::Nothing => writeln!(io::stdout(), "nothing new")?,
@@ -187,6 +249,42 @@ mod tests {
         mixed.extend(vec![LATER; most - 1]);
         mixed.push(0);
         assert_eq!(watched(&mixed).0, Answer::News);
+    }
+
+    #[test]
+    fn it_goes_on_from_the_mark_of_an_answer() {
+        // An older forge says nothing.
+        for none in ["", "\n", "mark 2,3", "work/a: x\nmark 2,3\n", "mark 2\nx\n"] {
+            assert_eq!(go_on(none.into()), None, "{none:?}");
+        }
+        let since = go_on(b"mark 2,3\n".to_vec());
+        assert_eq!(since.as_deref(), Some("since=2,3"));
+        assert_eq!(go_on(b"mark \n".to_vec()).as_deref(), Some("since="));
+        let words = ["since=1,2", "work/a", "issue=1001"].map(str::to_owned);
+        assert!(asked(&words, None).eq(["since=1,2", "work/a", "issue=1001"]));
+        assert!(asked(&words, since.as_deref()).eq(["since=2,3", "work/a", "issue=1001"]));
+    }
+
+    #[test]
+    fn a_forge_that_does_not_know_a_word_is_told_from_one_that_refuses_it() {
+        let words = ["since=1", "work/a", "issue=1001", "end=work/b"].map(str::to_owned);
+        // What each says, the older one first.
+        for (why, want) in [
+            (
+                "td-forge: issue=1001:\ntd-forge: branch not found\n",
+                Some("issue=1001"),
+            ),
+            (
+                "td-forge: end=work/b:\ntd-forge: access denied\n",
+                Some("end=work/b"),
+            ),
+            ("td-forge: issue 1001:\ntd-forge: no such issue\n", None),
+            ("td-forge: work/b:\ntd-forge: branch not found\n", None),
+            ("td-forge: work/a:\ntd-forge: branch not found\n", None),
+            ("td-forge: access denied\n", None),
+        ] {
+            assert_eq!(unknown(&words, why.as_bytes()), want, "{why}");
+        }
     }
 
     #[test]

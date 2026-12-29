@@ -47,14 +47,18 @@ impl<'a> Watcher<'a> {
     }
 
     /// The news, without the times. None is a status of its own and says
-    /// nothing.
+    /// nothing but a mark, where there is one to go on from.
     fn next(&mut self) -> Vec<String> {
         let out = ask(self.f, &self.line(), "");
         let said = String::from_utf8(out.stdout).unwrap();
         let why = String::from_utf8(out.stderr).unwrap();
         assert_eq!(why, "");
         if out.status.code() == Some(3) {
-            assert_eq!(said, "");
+            if let Some(mark) = said.strip_prefix("mark ") {
+                self.mark = mark.trim_end().to_owned();
+            } else {
+                assert_eq!(said, "");
+            }
             return Vec::new();
         }
         assert!(out.status.success(), "{said}");
@@ -88,6 +92,180 @@ fn untimed(line: &str) -> String {
     };
     let after = rest.split_once(" UTC").unwrap().1;
     format!("{before}{after}")
+}
+
+const NONE: &[&str] = &[];
+
+fn version(f: &Fixture, issue: &str) -> String {
+    let shown = f.run(&["issue", "repo", issue]);
+    shown.split(' ').next().unwrap().to_owned()
+}
+
+fn close(f: &Fixture, issue: &str) {
+    let version = version(f, issue);
+    crate::inbox::integrate::issues::write(f, &["issue-close", "repo", issue, &version], "done");
+}
+
+fn reopen(f: &Fixture, issue: &str) {
+    f.run(&["issue-reopen", "repo", issue, &version(f, issue)]);
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn what_becomes_of_an_issue_is_news_once() {
+    use crate::inbox::integrate::issues::{file, write};
+    let (f, ..) = world("branch", RULES);
+    grant(&f);
+    file(&f, "other", "One");
+    let mut w = Watcher::new(&f, &["issue=1001"]);
+    let mut end = Watcher::new(&f, &["end=#1001"]);
+    // How it stands is no news, but what changes from there is.
+    w.once(NONE);
+    assert_ne!(w.mark, "");
+    f.run(&["issue-claim", "repo", "1001", "work/a"]);
+    w.once(&["#1001: claimed by work/a"]);
+    f.run(&["issue-claim", "repo", "1001", "work/a"]);
+    w.once(NONE);
+    f.run(&["issue-release", "repo", "1001"]);
+    w.once(&["#1001: its claim was released"]);
+    let edit = |area: &str, text: &str| {
+        let version = version(&f, "1001");
+        write(&f, &["issue-edit", "repo", "1001", &version, area], text);
+    };
+    edit("other", "One\n\nMore.");
+    w.once(&["#1001: its text or area changed"]);
+    f.run(&["issue-area", "repo", "add", "forge"]);
+    edit("forge", "One\n\nMore.");
+    w.once(&["#1001: its text or area changed"]);
+    // The owner's order is not its text.
+    f.run(&[
+        "issue-priority",
+        "repo",
+        "1001",
+        &version(&f, "1001"),
+        "now",
+    ]);
+    w.once(NONE);
+    // Who waits for the end alone heard nothing of all that.
+    end.once(NONE);
+    assert_eq!(end.mark, "");
+    close(&f, "1001");
+    let shown = f.run(&["issue", "repo", "1001"]);
+    let changed = shown.lines().find_map(|l| l.strip_prefix("changed "));
+    let who = changed.unwrap().split(' ').next().unwrap();
+    let by_hand = format!("#1001: closed by {who}, not by a landing");
+    for w in [&mut w, &mut end] {
+        w.once(&[&by_hand]);
+    }
+    // One who asks for the first time hears at once that it is over.
+    for says in ["issue=1001", "#1001", "end=issue=1001"] {
+        Watcher::new(&f, &[says]).once(&[&by_hand]);
+    }
+    reopen(&f, "1001");
+    f.run(&["issue-claim", "repo", "1001", "work/b"]);
+    for w in [&mut w, &mut end] {
+        w.once(&["#1001: opened again"]);
+    }
+    f.run(&["issue-release", "repo", "1001"]);
+    w.once(&["#1001: its claim was released"]);
+    // Closed, opened and closed between two questions is one more end.
+    close(&f, "1001");
+    w.once(&[&by_hand]);
+    reopen(&f, "1001");
+    close(&f, "1001");
+    w.once(&[&by_hand]);
+    // Named twice it is told once.
+    let mut twice = Watcher::new(&f, &["issue=1001", "end=#1001"]);
+    twice.once(&[&by_hand]);
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn who_waits_for_an_issue_s_pr_hears_of_its_landing() {
+    use crate::inbox::integrate::issues::file;
+    let line = Line::on(world("branch", RULES));
+    let f = &line.f;
+    grant(f);
+    f.run(&["set-agent", "repo", "beta", "0", ALL, "trusted-sha1"]);
+    file(f, "other", "One");
+    f.run(&["close-landed", "repo"]);
+    let text = "a\n\nFixes #1001\n\nChecks: none";
+    group::push_saying(f, &line.base, second::A, "c/a", "new\n", text);
+    f.run(PREPARE);
+    let mut w = Watcher::new(f, &["issue=1001"]);
+    let mut end = Watcher::new(f, &["end=work/a"]);
+    w.once(NONE);
+    line.approve(second::A);
+    // A review is no end.
+    end.once(NONE);
+    line.check("pass");
+    assert_eq!(line.land(), [second::A]);
+    end.once(&["work/a: landed"]);
+    f.run(&["close-landed", "repo"]);
+    let main = main_id(f);
+    w.once(&[&format!("#1001: closed by the landing of work/a as {main}")]);
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn another_push_is_news_to_who_asks_for_it() {
+    let line = Line::on(world("branch", RULES));
+    let f = &line.f;
+    grant(f);
+    line.push(second::A, "c/a", "1\n");
+    f.run(PREPARE);
+    let mut push = Watcher::new(f, &["push=work/a"]);
+    let mut own = Watcher::new(f, &[second::A]);
+    push.once(NONE);
+    line.approve(second::A);
+    tell(f, second::A, "Rename it.");
+    push.once(NONE);
+    assert_eq!(own.next().len(), 2);
+    line.push(second::A, "c/a", "2\n");
+    f.run(PREPARE);
+    let tip = f.git(&["rev-parse", "my-a"]);
+    push.once(&[&format!("work/a: pushed again, now {tip}")]);
+    own.once(NONE);
+    let del = format!(":{}", second::A);
+    f.run(&["set-agent", "repo", "alpha", "1", ALL, "trusted-sha1"]);
+    ssh::git_ssh(f, &["push", "host:td.git", &del], true);
+    push.once(&["work/a: gone: the branch was deleted and did not land"]);
+}
+
+/// The list keeps 4096 closed ones. One that it dropped is no number that was
+/// never given out.
+#[test]
+#[ignore = "requires host Git"]
+fn an_issue_that_the_list_dropped_is_closed() {
+    use crate::inbox::integrate::issues::file;
+    use td_db_types::Value::{self, Text, Uint};
+    const SCHEMA: &[u8] = include_bytes!("../../../forge.tdb");
+    let (f, ..) = world("branch", RULES);
+    grant(&f);
+    file(&f, "other", "One");
+    let mut w = Watcher::new(&f, &["issue=1001"]);
+    w.once(NONE);
+    let new = [Text("other"), Text("One"), Text(""), Text("operator")];
+    let numbers: Vec<u64> = (1001..=5097).collect();
+    for part in numbers.chunks(128) {
+        let closes: Vec<[Value<'_>; 4]> = part
+            .iter()
+            .map(|n| [Uint(*n), Uint(1), Text("done"), Text("operator")])
+            .collect();
+        let mut calls: Vec<(&str, &[Value<'_>])> = Vec::new();
+        for close in &closes {
+            calls.extend([("close_issue", close.as_slice()), ("file_issue", &new)]);
+        }
+        assert!(f.db.txn_as(SCHEMA, &calls).1);
+    }
+    let gone = (1001..=1128).find(|n| {
+        let shown = f.command(&["issue", "repo", &n.to_string()]).output();
+        !shown.unwrap().status.success()
+    });
+    let gone = gone.unwrap();
+    let word = format!("issue={gone}");
+    let mut w = Watcher::new(&f, &[&word]);
+    w.once(&[&format!("#{gone}: closed; the list no longer has it")]);
 }
 
 fn grant(f: &Fixture) {
@@ -387,6 +565,20 @@ fn a_wrong_question_is_refused_and_a_database_that_is_away_is_not() {
         ("news td.git work/new", "branch not found"),
         ("news td.git work/topic elsewhere/x", "access denied"),
         ("news td.git main", "main"),
+        (
+            "news td.git issue=1001",
+            "td-forge: issue 1001:\ntd-forge: no such issue",
+        ),
+        ("news td.git #1001", "td-forge: issue 1001:"),
+        ("news td.git end=#7", "td-forge: issue 7:"),
+        ("news td.git issue=x", "no issue has the number in issue=x"),
+        (
+            "news td.git issue=01",
+            "no issue has the number in issue=01",
+        ),
+        // The name alone: only an older forge gives such a word back.
+        ("news td.git push=work/none", "td-forge: work/none:"),
+        ("news td.git end=work/none", "td-forge: work/none:"),
         ("news other.git work/topic", ""),
     ] {
         refused(line, why);
@@ -437,4 +629,11 @@ fn a_question_costs_a_few_queries() {
     // Its newest push, end, state and beginning, the two sides' comments and
     // the reviews.
     assert!(two - one <= 10, "{one} {two}");
+    // Less for who wants less, and one query for an issue that is open.
+    use crate::inbox::integrate::issues::file;
+    file(f, "other", "One");
+    for (more, most) in [("push=work/b", 6), ("end=work/b", 6), ("issue=1001", 1)] {
+        let two = work(&format!("work/a {more}"));
+        assert!(two - one <= most, "{more}: {one} {two}");
+    }
 }

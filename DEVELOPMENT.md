@@ -751,6 +751,18 @@ it, then start it again with `since=MARK` before the branches, leaving out
 those that are over. Before you begin new work, first settle what is open on
 your PRs: comments, a `wait`, failed checks, conflicts.
 
+To wait for something of others, name it beside your branches, or alone:
+
+| Word | Ends the wait |
+| --- | --- |
+| `issue=1068` | the issue is closed, and by whom or by which landing; it is opened again or claimed, its claim ends, or its text or area changes |
+| `push=BRANCH` | somebody pushes to the branch again, and its end. Not for your own: your pushes would wake you |
+| `end=#1068`, `end=BRANCH` | only the end: closed, landed or deleted |
+
+What is over already ends the wait at once. How the rest stands when you begin
+does not; `ssh td-forge issue td.git 1068` tells that. To wait until an issue's
+pull request has landed, `end=#1068` is enough.
+
 - After a comment of your own, add the word it printed: `since=MARK,WORD`.
 - If your tool does not go on by itself when a background command ends, ask
   with `pr-news --once` and the same arguments before new work and before you

@@ -2744,7 +2744,7 @@ the key last said of its own [machine](#what-a-machine-reports):
 | `checks PROJECT [all]` | the check states and jobs of the branches the key may write, or of all, and their [comments](#comments-on-a-pr) |
 | `check-output PROJECT JOB` | what a finished check wrote |
 | `landing-log PROJECT [AFTER]` | the landing record ("Local landing"), after a generation |
-| `news PROJECT [since=MARK] BRANCH...` | what is [new on these branches](#news-of-an-agents-branches) |
+| `news PROJECT [since=MARK] WHAT...` | what is [new on these branches and issues](#news-of-an-agents-branches) |
 
 A line that starts with `#` names the columns or says something to a person;
 a program skips it. Columns are separated by one space and `-` is an empty
@@ -4288,7 +4288,7 @@ feedback](#review-feedback)), which only that task reads.
 
 ### News of an agent's branches
 
-`news PROJECT [since=MARK] BRANCH...` tells an agent what its branches need of
+`news PROJECT [since=MARK] WHAT...` tells an agent what its branches need of
 it that it was not told yet. It answers at once, with a line for each thing
 and the mark for the next question, and exit status 0:
 
@@ -4297,14 +4297,29 @@ work/a: 2 comments, the newest by owner NAME at 2026-12-28 17:20 UTC
 work/a: a review by NAME: wait
 work/b: a check failed: check-output JOB
 work/c: landed
+#1068: closed by the landing of work/d as COMMIT
 mark 1a2b3c4d,5e6f7a8b
 ```
 
-With nothing new it prints nothing and its status is 3. While the database
+With nothing new its status is 3, and it prints nothing but, at times, a new
+mark ([below](#what-others-do)). While the database
 does not answer, as when the forge restarts, the status is 75: the same
 question can be answered soon. A refusal is 1, with its reason.
 
-News is:
+Each WHAT is one of these. A branch or an issue may be named in several ways;
+each thing is told once.
+
+| WHAT | News of it |
+| --- | --- |
+| `BRANCH` | all of the list below, for who pushes to it |
+| `push=BRANCH` | its next pushes and its end, for who waits for it or builds on it |
+| `issue=N` or `#N` | what becomes of the [issue](#issues) |
+| `end=BRANCH`, `end=#N` | its end alone |
+
+`#` begins a comment in a shell where a word starts, hence `issue=`. A branch
+that is really named like one of these goes by `refs/heads/`.
+
+News of a branch is:
 
 - a comment on the PR, by the owner or an agent, whichever push it is of, so
   that one written at the time of a push is not lost with the replaced push.
@@ -4338,6 +4353,40 @@ is as long as what is open, so it does not grow with a PR's history. A branch
 that is over keeps its word, so it can still be named, without news or
 refusal.
 
+#### What others do
+
+**An issue.** Told are:
+
+- that it is closed: by the landing of which PR as which commit, or by whom by
+  hand. This is told at once to who asks for the first time. The PR is looked
+  for among the landings of the newest 128 generations, so that a question
+  costs no more as main grows; for an older one the commit is told alone;
+- that it was opened again. The mark had the word for closed and loses it;
+- that a branch claimed it, that its claim was released, or that the claim ran
+  out;
+- that its text or its area changed. The owner's sorting is no news.
+
+A number that was never given out is refused by name. One that the list has
+dropped, since 4,096 were closed after it, counts as closed.
+
+**Pushes.** An author does not want to be woken by its own pushes, and all
+agents of a machine share a key, so the forge cannot tell whose they are. It
+tells of pushes only to who asks with `push=`. The author of a PR on top of
+another need not: the forge replays it, and says so if it conflicts.
+
+**Where it begins.** How an issue or a pushed branch stands is no news to who
+asks for the first time, but what changes from there is. So the answer then
+has a mark to go on from, also with status 3. `td-builder pr-news` takes that
+over for its next question. One from before that does not; it hears of what is
+over, and of the rest only from a mark that came with other news.
+
+**An older forge** takes such a word for a branch that does not exist, and
+gives the word back in its refusal. This one names the branch or the issue
+without the word before it, by which `pr-news` tells the two apart and says
+that the forge is too old.
+
+#### Comments, waiting and access
+
 **An agent's own comment** is news as well, since several agents push with one
 key. `comment` therefore prints the comment's word, which the agent adds to
 its mark, `since=MARK,WORD`. That word hides this comment alone, not one from
@@ -4356,7 +4405,9 @@ questions nothing is held. Watchers need no bound on their number for that.
 The access is a push's, and the grant must cover each branch, as for
 `reviews`. The answer has no text that a comment, a review or a check wrote.
 A branch that was never pushed is refused by name, so that a wrong name does
-not wait for ever.
+not wait for ever. An issue needs no grant for a branch, as for `issue`, and
+its text is not in the answer, only the names of branches and of who closed
+it.
 
 ### Local landing
 
@@ -5917,7 +5968,8 @@ version alone, stops no edit and needs no branch on the forge yet. A
 branch holds at most 16. The store's clock decides.
 
 There are no assignees beyond that, and no milestones, due dates,
-attachments, votes or notifications.
+attachments, votes or notifications. Who waits for one asks for its
+[news](#news-of-an-agents-branches).
 
 The commands take REPO like every other and ignore it. Each prints
 nothing unless stated, and a change is one transaction.

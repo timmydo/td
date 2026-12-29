@@ -1620,7 +1620,9 @@ does not land by itself until its next push. The last line, or **Lift the
 hold**, ends that sooner. The agent sees the comment when it reads `reviews`
 or `checks` or pushes, and within about a minute if it left `td-builder pr-news`
 running, which wakes a tool that goes on when a background command ends; any
-other sees it when it next asks. It answers with
+other sees it when it next asks. The same command waits for an issue to be
+closed, or for a branch of another agent (`../DEVELOPMENT.md`, "News of your
+PRs"). It answers with
 `ssh -T host comment td.git work/topic`.
 
 An agent can hold a PR too, with `hold` after the branch. The page then names
