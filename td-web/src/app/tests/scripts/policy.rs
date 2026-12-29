@@ -64,7 +64,10 @@ fn a_form_goes_where_its_list_lets_it_and_so_does_each_redirect() {
             if hops == 0 {
                 assert_eq!(app.message.as_deref(), Some(BLOCKED), "{said}");
             } else if blocked {
-                assert!(page_text(&app).contains("form redirect blocked"), "{said}");
+                assert!(
+                    page_text(&app).contains("redirect blocked by content security policy"),
+                    "{said}"
+                );
                 app.reload();
                 settle(&mut app);
                 assert!(!table.urls().iter().any(|url| url == DONE), "{said}");

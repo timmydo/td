@@ -1130,7 +1130,7 @@ fn follow(
                 let next = match &first.forms {
                     Some(forms) => forms
                         .hop(next)
-                        .ok_or("form redirect blocked by content security policy")?,
+                        .ok_or("redirect blocked by content security policy")?,
                     None => next,
                 };
                 // A later reload may expose this address to a script even

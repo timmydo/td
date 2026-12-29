@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn location_uses_the_final_address_and_never_navigates() {
+fn location_uses_the_final_address_and_the_judged_base() {
     let start = "https://initial.example/go";
     let final_url = "https://example.org/posts/new?q=1";
     let markup = r#"<base href="../links/"><p id=x>before</p>
@@ -9,15 +9,21 @@ fn location_uses_the_final_address_and_never_navigates() {
           if(document.URL===location.href && document.documentURI===String(location) &&
              location===document.location && location.href==="https://example.org/posts/new?q=1" &&
              location.hash==="" && document.referrer==="" &&
-             document.baseURI==="https://example.org/links/" &&
-             !Reflect.set(window,"location","/other") && !Reflect.set(location,"href","/other"))
+             document.baseURI==="https://example.org/links/") {
             document.getElementById('x').textContent='ok';
+            document.addEventListener('click',()=>{
+              if (Reflect.set(window,"location","/other"))
+                Reflect.set(location,"href","next");
+            });
+          }
         </script>"#;
-    let table = Arc::new(Table::default().redirect(start, final_url).page(
-        final_url,
-        "text/html",
-        markup,
-    ));
+    let next = "https://example.org/links/next";
+    let table = Arc::new(
+        Table::default()
+            .redirect(start, final_url)
+            .page(final_url, "text/html", markup)
+            .page(next, "text/html", "<p>next</p>"),
+    );
     let mut app = app_over(table.clone());
     app.script = true;
     app.open("https://initial.example/go#private");
@@ -25,6 +31,13 @@ fn location_uses_the_final_address_and_never_navigates() {
     relaid(&mut app);
     assert_eq!(page_text(&app).trim(), "ok");
     assert_eq!(table.urls(), [start, final_url]);
+    app.click_at(point(&app, 0, 1), 5000);
+    wait(&mut app, |app| {
+        app.current.task.is_none() && app.loading.is_none()
+    });
+    assert_eq!(table.urls(), [start, final_url, next]);
+    assert_eq!(app.address.text(), next);
+    assert!(table.reach()[2].1);
 }
 
 fn address_point(app: &App, column: i64) -> (i64, i64) {

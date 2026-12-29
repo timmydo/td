@@ -3240,6 +3240,38 @@ address (td-js-web/DESIGN.md). The referrer is empty. The profile
 visit, form submission, cookie grant and resource requests still
 use the original fetched document. A local traversal makes no visit.
 
+**Script navigation.** Only a scripted GET document with the live
+history grant can ask to navigate through location. This includes
+the href setter, assign, replace and reload. A same-document
+fragment stays in the renderer. A change of fragment scrolls to
+the target even on a replacement. One request to leave the page
+can come back from startup or from any successful task, whether
+or not it changed the layout. The window validates the absolute
+HTTP or HTTPS URL and separates the fragment. Reload must name
+the live entry, including any address written by pushState.
+
+Each such request uses the current tab and a fresh GET. A script
+cannot replay a POST, open a tab or read a previous page's address.
+The request has public reach, uses cross-site navigation cookies
+even for the same host and passes the usual blocklist checks.
+As a precaution this first implementation applies the page's
+form-action and upgrade rules to Location as well, including each
+redirect. A refused target reports the policy decision. Replace and
+reload bypass the document cache and retain the current history
+slot. The address row continues to name the page shown.
+
+The window honors intervening input, browser prompts and pending
+history steps before a script request. A running task cannot take
+navigation away from the address row. While editing a private field,
+only a click on a link or button can navigate away, even when its
+handler cancels the default action. The same target must still be
+under the pointer when the handler finishes. A direct form or
+credential request takes precedence. The next navigation
+uses the ordinary asynchronous loader and retires the initiating
+script, so Escape stops a chain even if the source set a timer.
+Other Location components, navigation from POST documents and
+script-controlled new windows remain unavailable.
+
 Only an admitted HTTPS page whose policy permits same-origin
 connections gets `fetch`. Its references resolve
 against the final document URL, independently of the element base.

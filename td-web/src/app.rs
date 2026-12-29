@@ -515,6 +515,8 @@ enum Motion {
     Back,
     Forward,
     Reload,
+    /// A script replaces the current entry with a public GET.
+    Replace,
     Refresh,
     /// The page shown's reader view, made beside it (DESIGN.md,
     /// "Reader view").
@@ -1222,6 +1224,8 @@ pub struct App {
     picture_slots: usize,
     surface: Surface,
     focus: Focus,
+    /// The load or script turn still precedes the next user action.
+    allow_location: bool,
     address: EntryModel,
     query: EntryModel,
     /// The encoding row's label, as typed.
@@ -1704,6 +1708,7 @@ impl App {
             paint_work: None,
             surface,
             focus: Focus::Address,
+            allow_location: false,
             address: entry(MAX_ADDRESS)?,
             query: entry(MAX_QUERY)?,
             encodings: entry(MAX_LABEL)?,
@@ -2039,7 +2044,8 @@ impl App {
                 resume: Some(request),
                 source,
             };
-            (motion == Motion::New || restores).then_some((motion == Motion::New, entry))
+            (matches!(motion, Motion::New | Motion::Replace) || restores)
+                .then_some((motion == Motion::New, entry))
         });
         let shown = match self.current.held.take() {
             Some(held) => Some(held),
@@ -2918,7 +2924,7 @@ impl App {
         let request = fetch::Resent {
             forms,
             context,
-            public: (restores || matches!(motion, Motion::New | Motion::Refresh))
+            public: (restores || matches!(motion, Motion::New | Motion::Replace | Motion::Refresh))
                 && resume.as_ref().is_some_and(|r| r.public),
             tainted: false,
         };
@@ -2945,7 +2951,7 @@ impl App {
         if posted.is_some() || behind.is_some() {
             fetch::cache::Cache::retire(&mut self.page_cache);
         }
-        let cache = if motion != Motion::Refresh
+        let cache = if !matches!(motion, Motion::Refresh | Motion::Replace)
             && !self.private
             && posted.is_none()
             && behind.is_none()
@@ -3076,6 +3082,7 @@ impl App {
             return;
         }
         self.end_loading();
+        self.allow_location = true;
         script::cancel_request(&self.current.doc);
         self.loading = Some(Loading {
             allow_window_requests: motion == Motion::New && !restores && fragment.is_none(),
@@ -3214,7 +3221,7 @@ impl App {
                     push_bounded(&mut self.back, here);
                 }
             }
-            Motion::Reload | Motion::Refresh | Motion::Reader => {}
+            Motion::Reload | Motion::Replace | Motion::Refresh | Motion::Reader => {}
         }
         let posted = if loading.previewed.is_some() {
             self.current.posted.take()
@@ -3266,6 +3273,15 @@ impl App {
             self.loading = Some(loading);
         } else {
             self.current.tally = Some(loading.tally);
+            if let Some(destination) = self
+                .current
+                .doc
+                .script
+                .as_mut()
+                .and_then(|script| script.initial_navigation.take())
+            {
+                self.script_navigate(destination);
+            }
         }
     }
 
@@ -3774,6 +3790,7 @@ impl App {
             | Motion::Chosen
             | Motion::Form
             | Motion::Reload
+            | Motion::Replace
             | Motion::Refresh
             | Motion::Reader => None,
         }
@@ -3794,6 +3811,7 @@ impl App {
             | Motion::Chosen
             | Motion::Form
             | Motion::Reload
+            | Motion::Replace
             | Motion::Refresh
             | Motion::Reader => None,
         };
@@ -8253,6 +8271,23 @@ impl Handler for App {
             }
             _ => {}
         }
+        if matches!(
+            input,
+            Input::Key { .. }
+                | Input::Close
+                | Input::Focus(false)
+                | Input::Pointer {
+                    phase: PointerPhase::Press,
+                    ..
+                }
+                | Input::CancelPointer
+                | Input::Wheel { .. }
+                | Input::Paste(_)
+                | Input::PasteImage { .. }
+                | Input::Context { .. }
+        ) {
+            self.allow_location = false;
+        }
         if self.passkey.is_some() {
             self.key_input(input);
             return self.flow();
@@ -8631,6 +8666,7 @@ impl Handler for App {
         if self.passkey.is_some() {
             return self.flow();
         }
+        self.allow_location = false;
         self.discard_draft();
         if self.menu.take().is_some() || self.switcher.take().is_some() {
             self.refresh_hover();

@@ -85,14 +85,7 @@ pub(super) fn call<'a>(
         let Ok(Reference::Fetch { url, fragment }) = reference else {
             return Ok(Reply::Null);
         };
-        out.clear();
-        out.try_push_str(url.origin()).map_err(Termination::from)?;
-        out.try_push_str(url.path_and_query())
-            .map_err(Termination::from)?;
-        if let Some(fragment) = fragment {
-            out.try_push('#').map_err(Termination::from)?;
-            escape(host, out, &fragment, Part::Fragment)?;
-        }
+        serialize(host, out, &url, fragment.as_deref())?;
     } else if decode {
         form_decode(host, out, &input)?;
     } else if encode {
@@ -114,6 +107,22 @@ pub(super) fn call<'a>(
         return Ok(Reply::Null);
     }
     Ok(Reply::Text(out))
+}
+
+pub(super) fn serialize(
+    host: &mut dyn Host,
+    out: &mut BudgetString,
+    url: &Url,
+    fragment: Option<&str>,
+) -> Result<(), Termination> {
+    out.clear();
+    out.try_push_str(url.origin())?;
+    out.try_push_str(url.path_and_query())?;
+    if let Some(fragment) = fragment {
+        out.try_push('#')?;
+        escape(host, out, fragment, Part::Fragment)?;
+    }
+    Ok(())
 }
 
 // address() can infer a missing scheme or missing slashes for the

@@ -56,6 +56,7 @@ fn script_builds_an_inline_svg_without_fetching_foreign_content() {
 mod compatibility;
 mod computed;
 mod controls;
+mod destinations;
 mod foreign;
 mod geometry;
 mod left_out;

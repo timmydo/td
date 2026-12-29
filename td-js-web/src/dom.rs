@@ -1070,10 +1070,11 @@ impl Host for Environment<'_> {
             return Ok(Reply::Bool(dom.history.is_some()));
         }
         if is(b"history") {
+            let base = dom.base.as_ref().and_then(|base| base.url.as_deref());
             let history = dom.history.as_mut();
             return history
                 .ok_or(BindingError::Type("History unavailable"))?
-                .call(self.host, call);
+                .call(self.host, base, call);
         }
         if is(b"documentURL") {
             return Ok(dom.address().map_or(Reply::Null, Reply::Text));

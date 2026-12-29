@@ -408,6 +408,11 @@ impl StoredSession {
             .map_err(|t| self.inner.stop(t))
     }
 
+    /// Drain the most recent GET request for the browser's own policy checks.
+    pub fn take_navigation(&mut self) -> Option<crate::Navigation> {
+        self.inner.take_navigation()
+    }
+
     pub fn history(&self) -> Option<crate::HistoryState<'_>> {
         self.inner.history()
     }

@@ -254,6 +254,7 @@ pub struct Script {
     pub downloads: Downloads,
     pub next_turn: usize,
     pub history: Option<History>,
+    pub initial_navigation: Option<td_js_web::Navigation>,
     pub images: Option<Access>,
     pub fonts: Option<Access>,
     /// What its sheets may be asked under; none off `https`.
@@ -398,6 +399,7 @@ pub(super) fn start(
         Some(state) => Some(History::new(Position::capture(state, origin, page)?, page)?),
         None => None,
     };
+    let initial_navigation = session.take_navigation();
     let request = Request::take(&mut session, false, encoding)?;
     let mut sockets = Sockets::default();
     sockets.refresh(&mut session)?;
@@ -437,6 +439,7 @@ pub(super) fn start(
             next_turn: 0,
             downloads: Downloads::default(),
             history,
+            initial_navigation,
             images,
             fonts,
             resources,
@@ -531,6 +534,7 @@ pub struct Update {
     pub direct: Option<(NodeId, BudgetShared<crate::app::passkey::Answer>)>,
     pub watch: Watch,
     pub history: Option<Position>,
+    pub navigation: Option<td_js_web::Navigation>,
     pub sockets: Sockets,
     pub downloads: Downloads,
     pub page: Option<Page>,
@@ -923,6 +927,7 @@ impl Task {
         });
         sockets.refresh(session)?;
         downloads.refresh();
+        let navigation = session.take_navigation();
         let history = Position::changed(self.history.as_deref(), session.history(), &self.page)?;
         let request = if self.take_request {
             let import_first = matches!(&self.event, Event::Request(r) if r.was_fetch());
@@ -963,6 +968,7 @@ impl Task {
                 direct,
                 watch,
                 history,
+                navigation,
                 sockets,
                 downloads,
                 page: None,
@@ -1012,6 +1018,7 @@ impl Task {
                 direct,
                 watch,
                 history,
+                navigation,
                 sockets,
                 downloads,
                 page: Some(page),
@@ -1111,6 +1118,7 @@ impl Task {
             direct,
             watch,
             history,
+            navigation,
             sockets,
             downloads,
             page: Some(page),

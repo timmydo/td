@@ -415,9 +415,14 @@ impl Session {
         self.page.dom.history.as_ref()?.state()
     }
 
+    pub(crate) fn take_navigation(&mut self) -> Option<crate::Navigation> {
+        self.history()?;
+        self.page.dom.history.as_mut()?.take_navigation()
+    }
+
     /// Traverse only entries owned by this session.
     pub fn traverse(&mut self, host: &mut dyn PageHost, delta: i32) -> Result<bool, Termination> {
-        self.move_history(host, None, delta)
+        self.move_history(host, "traverse", |history, _| history.traverse(delta))
     }
     /// Follow a same-document fragment, excluding the leading '#'.
     pub fn fragment(
@@ -425,14 +430,19 @@ impl Session {
         host: &mut dyn PageHost,
         fragment: &str,
     ) -> Result<bool, Termination> {
-        self.move_history(host, Some(fragment), 0)
+        self.move_history(host, "fragment", |history, host| {
+            history.fragment(host, fragment)
+        })
     }
 
     fn move_history(
         &mut self,
         host: &mut dyn PageHost,
-        fragment: Option<&str>,
-        delta: i32,
+        event: &'static str,
+        apply: impl FnOnce(
+            &mut crate::history::History,
+            &mut dyn PageHost,
+        ) -> Result<Option<BudgetString>, Termination>,
     ) -> Result<bool, Termination> {
         if let Some(stop) = self.page.stopped {
             return Err(stop);
@@ -441,11 +451,7 @@ impl Session {
         let Some(history) = self.page.dom.history.as_mut() else {
             return Ok(false);
         };
-        let (event, previous) = if let Some(fragment) = fragment {
-            ("fragment", history.fragment(host, fragment))
-        } else {
-            ("traverse", history.traverse(delta))
-        };
+        let previous = apply(history, host);
         let Some(previous) = previous.map_err(|e| self.stop(e))? else {
             return Ok(false);
         };
@@ -1527,6 +1533,11 @@ impl Session {
             match motion {
                 super::history::Motion::Traverse(delta) => self.traverse(host, delta)?,
                 super::history::Motion::Fragment(hash) => self.fragment(host, &hash)?,
+                super::history::Motion::Location(request) => {
+                    let push = request.kind == crate::NavigationKind::Assign;
+                    let event = if push { "fragment" } else { "replaceFragment" };
+                    self.move_history(host, event, |history, _| history.land(request.url, push))?
+                }
             };
             return Ok(true);
         }

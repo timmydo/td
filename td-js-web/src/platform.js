@@ -2839,10 +2839,15 @@
     const address=native("documentURL");
     if(address!==null) {
         const location=window.location;
-        define(document,"location",{enumerable:true,get(){
+        const exposed={__proto__:null,enumerable:true,get(){
             state(this,Document);
             return location;
-        }});
+        }};
+        if(native("hasHistory")) exposed.set={set(value){
+            state(this,Document);
+            location.href=value;
+        }}.set;
+        define(document,"location",exposed);
         for(const name of ["URL","documentURI","referrer"]) {
             define(Document.prototype,name,{enumerable:true,configurable:true,get(){
                 state(this,Document);
@@ -3229,7 +3234,7 @@
         }
         moveHistory=(type,oldURL)=>{
             const next=native("documentURL");
-            if(type==="fragment") remember(true,null);
+            if(type==="fragment" || type==="replaceFragment") remember(type==="fragment",null);
             else {
                 at=native("history","index");
                 current=cloneData(entries[at]);
@@ -3403,7 +3408,7 @@
         if(typeof type==="number") return reply.fetch(type,id,payload,code,flags,signature);
         if(type==="socket") return reply.socket(id,payload,code,flags);
         if(type==="worker") return workerReply(id,payload);
-        if(type==="fragment" || type==="traverse") return moveHistory(type,id);
+        if(type==="fragment" || type==="replaceFragment" || type==="traverse") return moveHistory(type,id);
         if(type==="timer") return fireTimer();
         if(type==="observe") return observe();
         if(type==="disclose"){

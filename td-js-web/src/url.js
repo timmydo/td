@@ -325,6 +325,24 @@
         }
         define(Location.prototype,Symbol.toStringTag,{value:"Location",configurable:true});
         const location=create(Location.prototype), history=native("hasHistory");
+        function navigate(receiver,op,value) {
+            if(receiver!==location) throw new Bad("Illegal invocation");
+            const text=rawString(value);
+            if(text.length>2048 || !native("history",op,apply(well,text,[])))
+                throw new Bad("Invalid URL");
+        }
+        if(history) {
+            const methods={
+                assign(url){ required(arguments.length); navigate(this,"assign",url); },
+                replace(url){ required(arguments.length); navigate(this,"locationReplace",url); },
+                reload(){
+                    if(this!==location) throw new Bad("Illegal invocation");
+                    native("history","reload");
+                }
+            };
+            for(const name of ["assign","replace","reload"])
+                define(location,name,{enumerable:true,value:methods[name]});
+        }
         for(const name of ["href","origin","protocol","host","hostname","port","pathname","search","hash"]) {
             const d={__proto__:null,enumerable:true,get(){
                 if(this!==location) throw new Bad("Illegal invocation");
@@ -333,6 +351,9 @@
                 if(name==="search") return u.query.length>1?u.query:"";
                 return name==="pathname"?u.path:u[name];
             }};
+            if(history && name==="href") d.set={set(value) {
+                navigate(this,"assign",value);
+            }}.set;
             if(history && name==="hash") d.set={set(value) {
                 if(this!==location) throw new Bad("Illegal invocation");
                 const text=rawString(value);
@@ -348,10 +369,15 @@
         }.toString});
         define(globalThis,"Location",{value:Location,writable:true,configurable:true});
         const realm=globalThis;
-        define(realm,"location",{enumerable:true,get(){
+        const exposed={__proto__:null,enumerable:true,get(){
             if(this!==realm) throw new Bad("Illegal invocation");
             return location;
-        }});
+        }};
+        if(history) exposed.set={set(value){
+            if(this!==realm) throw new Bad("Illegal invocation");
+            location.href=value;
+        }}.set;
+        define(realm,"location",exposed);
     }
     return (body,limit)=>serialize(state(params,body).list,limit);
 })

@@ -136,7 +136,8 @@ impl App {
         };
         let pushed = position.current.pushes != history.position.current.pushes;
         let moved = position.current.entry != history.position.current.entry;
-        let hash = position.current.fragment_entry;
+        let hash = position.current.fragment_entry
+            && (moved || position.fragment != self.current.fragment);
         if pushed {
             self.forward.clear();
         }
@@ -158,7 +159,7 @@ impl App {
                     view.clamp(laid, &pane);
                 }
             }
-        } else if moved && hash {
+        } else if hash {
             self.show_fragment();
         } else if moved && !pushed {
             self.current.view.home();

@@ -9,6 +9,7 @@ mod dom;
 mod fetch;
 mod geometry;
 mod history;
+pub use history::{Navigation, NavigationKind};
 pub mod isolate;
 use isolate::{Callback, Engine};
 #[derive(Debug, Clone, Copy)]

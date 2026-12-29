@@ -1,6 +1,9 @@
 use super::*;
 #[derive(Default)]
-struct Site(bool);
+struct Site {
+    cancelled: bool,
+    no_history: bool,
+}
 impl Host for Site {
     fn allow_compile_strings(&self) -> bool {
         false
@@ -19,12 +22,12 @@ impl Host for Site {
         None
     }
     fn cancelled(&self) -> bool {
-        self.0
+        self.cancelled
     }
 }
 impl PageHost for Site {
     fn has_history(&self) -> bool {
-        true
+        !self.no_history
     }
     fn initial_fragment(&self) -> Option<&str> {
         Some("old id")
@@ -32,12 +35,34 @@ impl PageHost for Site {
 }
 
 fn start(src: &str) -> (Site, Storage, StoredSession) {
-    let mut site = Site::default();
+    start_on(src, false, true)
+}
+
+fn start_on(src: &str, isolated: bool, grant: bool) -> (Site, Storage, StoredSession) {
+    let link = isolated.then_some(crate::isolate::Link {
+        key: LOCATION_KEY,
+        call: super::isolate::relay,
+    });
+    start_link(src, link, grant)
+}
+
+fn start_link(
+    src: &str,
+    link: Option<crate::isolate::Link>,
+    grant: bool,
+) -> (Site, Storage, StoredSession) {
+    let mut site = Site {
+        no_history: !grant,
+        ..Site::default()
+    };
     let b = Budget::new(32 << 20).unwrap();
     let mut store = Storage::new(&b).unwrap();
-    let queue = Session::prepare_scripts(src, &b, &mut site, false, "https://app.test/a/home")
+    let mut queue = Session::prepare_scripts(src, &b, &mut site, false, "https://app.test/a/home")
         .unwrap()
         .unwrap();
+    if let Some(link) = link {
+        queue.isolate(link);
+    }
     let page = store
         .start(
             "https://app.test",
@@ -54,6 +79,266 @@ fn start(src: &str) -> (Site, Storage, StoredSession) {
         .unwrap()
         .unwrap();
     (site, store, page)
+}
+
+const LOCATION_KEY: u64 = 0x4c4f43;
+
+fn both(mut run: impl FnMut(bool)) {
+    run(false);
+    run(true);
+    super::isolate::release(LOCATION_KEY);
+}
+
+#[test]
+fn location_assign_and_replace_are_local_for_fragments() {
+    both(|isolated| {
+        let (mut host, mut store, mut page) = start_on(
+            r##"<script>
+            history.replaceState("first","","#first");
+            history.pushState("second","","#second");
+            history.back();
+            let n=0;
+            onhashchange=e=>{
+                if(!e.isTrusted || e.newURL!==location.href) throw 1;
+                if(++n===1) {
+                    if(history.state!=="first") throw 2;
+                    location.replace("#other id");
+                } else if(n===2) {
+                    if(location.hash!=="#other%20id" || history.length!==2 || history.state!==null)throw 3;
+                    history.forward();
+                } else if(n===3) {
+                    if(history.state!=="second") throw 4;
+                    location.assign("#third");
+                }
+            };
+            </script>"##,
+            isolated,
+            true,
+        );
+        for (entry, length, hash) in [
+            (0, 2, "first"),
+            (0, 2, "other%20id"),
+            (1, 2, "second"),
+            (2, 3, "third"),
+        ] {
+            assert!(page.run_due_timer(&mut store, &mut host).unwrap());
+            assert_eq!(page.errors(), 0, "{isolated} {hash}");
+            let h = page.history().unwrap();
+            assert_eq!(h.entry, entry);
+            assert_eq!(h.back + h.forward + 1, length);
+            assert_eq!(h.url, format!("https://app.test/a/home#{hash}"));
+            assert_eq!(h.fragment_entry, matches!(entry, 2) || hash == "other%20id");
+        }
+    });
+}
+
+#[test]
+fn location_setters_share_local_history_and_reject_invalid_inputs() {
+    both(|isolated| {
+        let (mut host, mut store, mut page) = start_on(
+            r##"<script>
+            const loc=location;
+            for(const text of ["javascript:alert(1)","data:text/html,test","file:///a","https://name@host/x",
+                 "ftp://example.org/x","x".repeat(2049),"☀".repeat(700)]) {
+                try{loc.assign(text);throw 1}catch(e){if(!(e instanceof TypeError))throw e}
+            }
+            for(const fail of [()=>loc.assign(),()=>loc.replace(),()=>loc.assign.call({},"/"),
+               ()=>loc.reload.call({}),()=>Reflect.set(loc,"href","/",{}),
+               ()=>Reflect.set(window,"location","/",{}),()=>Reflect.set(document,"location","/",{})]) {
+                try{fail();throw 2}catch(e){if(!(e instanceof TypeError))throw e}
+            }
+            location.href="#one";
+            onhashchange=()=>{
+                if(location.hash==="#one") window.location="#two";
+                else if(location.hash==="#two") document.location="#three";
+                if(window.location!==loc || document.location!==loc)throw 3;
+            };
+            </script>"##,
+            isolated,
+            true,
+        );
+        assert_eq!(page.errors(), 0, "{isolated}");
+        assert!(page.take_navigation().is_none());
+        for hash in ["one", "two", "three"] {
+            assert!(page.run_due_timer(&mut store, &mut host).unwrap());
+            assert_eq!(page.errors(), 0, "{hash}");
+            assert_eq!(
+                page.history().unwrap().url,
+                format!("https://app.test/a/home#{hash}")
+            );
+        }
+    })
+}
+
+#[test]
+fn location_without_get_history_remains_read_only() {
+    both(|isolated| {
+        let (_, _, mut page) = start_on(
+            r#"<script>
+        if("history" in window || "assign" in location || "replace" in location || "reload" in location)throw 1;
+        if(Reflect.set(location,"href","/next") || Reflect.set(window,"location","/next") ||
+           Reflect.set(document,"location","/next") || location.href!=="https://app.test/a/home")throw 2;
+        </script>"#,
+            isolated,
+            false,
+        );
+        assert_eq!(page.errors(), 0);
+        assert!(page.history().is_none());
+        assert!(page.take_navigation().is_none());
+    });
+}
+
+#[test]
+fn location_intents_are_canonical_and_drained_once() {
+    use crate::NavigationKind::{Assign, Reload, Replace};
+    for (script, kind, want) in [
+        (
+            "location.href='../X Y?q#é'",
+            Assign,
+            "https://app.test/X%20Y?q#%C3%A9",
+        ),
+        (
+            "window.location='?p=1'",
+            Assign,
+            "https://app.test/assets/?p=1",
+        ),
+        (
+            "document.location='//EXAMPLE.org:443/z'",
+            Assign,
+            "https://example.org/z",
+        ),
+        (
+            "location.assign('http://OTHER.org:80/x')",
+            Assign,
+            "http://other.org/x",
+        ),
+        (
+            "location.replace('#id')",
+            Replace,
+            "https://app.test/assets/#id",
+        ),
+        (
+            "location.href='/x';location.reload()",
+            Reload,
+            "https://app.test/a/home#old%20id",
+        ),
+        (
+            "history.pushState(1,'','/route#now');location.reload()",
+            Reload,
+            "https://app.test/route#now",
+        ),
+        (
+            "location.assign('next');document.querySelector('base').remove()",
+            Assign,
+            "https://app.test/assets/next",
+        ),
+    ] {
+        both(|isolated| {
+            let html = format!("<base href=/assets/><script>{script}</script>");
+            let (_, _, mut page) = start_on(&html, isolated, true);
+            assert_eq!(page.errors(), 0, "{script}");
+            let intent = page.take_navigation().unwrap();
+            assert_eq!(intent.kind, kind, "{script}");
+            assert_eq!(intent.url.as_str(), want, "{script}");
+            assert!(page.take_navigation().is_none());
+        });
+    }
+}
+
+#[test]
+fn location_obeys_last_request_in_mixed_local_and_remote_turns() {
+    both(|isolated| {
+        let (mut host, mut store, mut page) = start_on(
+            r##"<script>
+            history.pushState(3,"","/next");
+            history.back();
+            location.hash="stale";
+            location.assign("/first");
+            location.replace("last");
+            setTimeout(()=>{location.reload();location="#local"},0);
+            onhashchange=()=>{if(location.hash==="#local"){location.href="/never";history.back()}};
+            onpopstate=()=>{location.assign("/other");history.replaceState(4,"","/safe")};
+        </script>"##,
+            isolated,
+            true,
+        );
+        assert_eq!(page.errors(), 0);
+        let intent = page.take_navigation().unwrap();
+        assert_eq!(intent.kind, crate::NavigationKind::Replace);
+        assert_eq!(intent.url.as_str(), "https://app.test/last");
+        for url in ["/next", "/next#local", "/safe"] {
+            assert!(page.run_due_timer(&mut store, &mut host).unwrap(), "{url}");
+            assert_eq!(page.errors(), 0);
+            assert!(page.take_navigation().is_none());
+            assert_eq!(
+                page.history().unwrap().url,
+                format!("https://app.test{url}")
+            );
+        }
+        assert!(!page.run_due_timer(&mut store, &mut host).unwrap());
+    });
+}
+
+#[test]
+fn location_cannot_be_granted_or_populated_by_a_site_message() {
+    use crate::isolate::Link;
+    thread_local! { static PROBES: std::cell::Cell<usize> = const {std::cell::Cell::new(0)}; }
+    for grant in [false, true] {
+        let link = Link {
+            key: LOCATION_KEY + u64::from(grant),
+            call: |key, msg, service| {
+                super::isolate::relay(key, msg, &mut |req, out| {
+                    if req.ends_with(b"navigation-probe") {
+                        // Bypass all JavaScript wrappers by issuing the binding directly.
+                        let invalid = if key == LOCATION_KEY { 8 } else { 2 }; // type error or false
+                        for (op, url) in [
+                            ("assign", "javascript:bad()"),
+                            ("locationReplace", "https://user@host/"),
+                            ("push", "https://app.test/x#raw fragment"),
+                            ("replace", "https://app.test/x#raw fragment"),
+                        ] {
+                            let mut bytes = b"B\x01\x03".to_vec();
+                            for field in ["history", op, url] {
+                                bytes.push(2);
+                                bytes.extend_from_slice(&(field.len() as u32).to_le_bytes());
+                                bytes.extend_from_slice(field.as_bytes());
+                            }
+                            service(&bytes, out)?;
+                            assert_eq!(out.get(6..), Some([invalid].as_slice()), "{op}");
+                            PROBES.set(PROBES.get() + 1);
+                        }
+                    }
+                    service(req, out)
+                })
+            },
+        };
+        let (_, _, mut page) = start_link(
+            "<script>document.documentElement.getAttribute('navigation-probe')</script>",
+            Some(link),
+            grant,
+        );
+        assert_eq!(page.errors(), 0);
+        assert_eq!(page.history().map(|h| h.revision), grant.then_some(0));
+        assert!(page.take_navigation().is_none());
+        super::isolate::release(link.key);
+    }
+    assert_eq!(PROBES.get(), 8);
+}
+
+#[test]
+fn location_uses_the_judged_base_after_a_policy_refusal() {
+    let (_, mut page) = under(
+        "base-uri 'self'; script-src 'unsafe-inline'",
+        "<base href='https://elsewhere.test/a/'><script>
+            history.pushState(null,'','/else/next');
+            location.assign('x');
+        </script>",
+    );
+    assert_eq!(page.errors(), 0);
+    assert_eq!(
+        page.take_navigation().unwrap().url.as_str(),
+        "https://app.test/a/x"
+    );
 }
 
 #[test]
@@ -135,7 +420,7 @@ fn entries_are_bounded_same_origin_and_replace_forward_history() {
         ("https://app.test/new#next", 63, 0)
     );
     assert_eq!(s.errors(), 0);
-    site.0 = true;
+    site.cancelled = true;
     assert_eq!(
         s.traverse(&mut store, &mut site, -1),
         Err(Termination::Cancelled)

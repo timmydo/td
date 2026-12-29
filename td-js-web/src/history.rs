@@ -5,7 +5,20 @@ use super::{
 };
 use td_alloc::{BudgetString, BudgetVec};
 use td_js::{Binding, BindingError, Fault, Reply, StrView, Termination};
-use td_url::{Url, MAX_URL};
+use td_url::{Reference, Url, MAX_URL};
+
+/// An untrusted request for the browser to judge as a fresh GET.
+pub struct Navigation {
+    pub url: BudgetString,
+    pub kind: NavigationKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NavigationKind {
+    Assign,
+    Replace,
+    Reload,
+}
 
 const LIMIT: usize = 64;
 const BAD: Termination = Termination::Fault(Fault::Corrupt);
@@ -18,6 +31,7 @@ struct Entry {
 pub(super) enum Motion {
     Traverse(i32),
     Fragment(BudgetString),
+    Location(Navigation),
 }
 
 pub(super) struct History {
@@ -26,6 +40,7 @@ pub(super) struct History {
     revision: u64,
     pushes: u64,
     pending: BudgetVec<Motion>,
+    navigation: Option<Navigation>,
 }
 
 pub(super) fn without_hash(url: &str) -> &str {
@@ -78,6 +93,7 @@ impl History {
             revision: 0,
             pushes: 0,
             pending: BudgetVec::new(b)?,
+            navigation: None,
         })
     }
 
@@ -92,6 +108,10 @@ impl History {
             forward: self.entries.len() - self.index - 1,
             fragment_entry: entry.fragment,
         })
+    }
+
+    pub fn take_navigation(&mut self) -> Option<Navigation> {
+        self.navigation.take()
     }
 
     pub fn due(&self) -> bool {
@@ -119,13 +139,14 @@ impl History {
         } else {
             let entry = self.entries.get_mut(self.index).ok_or(BAD)?;
             entry.url = url;
-            entry.fragment = false;
+            entry.fragment = fragment;
         }
         self.revision = self.revision.checked_add(1).ok_or(BAD)?;
         Ok(())
     }
 
     pub fn traverse(&mut self, delta: i32) -> Result<Option<BudgetString>, Termination> {
+        self.cancel_location();
         let Some(next) = self
             .index
             .checked_add_signed(delta as isize)
@@ -144,21 +165,90 @@ impl History {
         host: &mut dyn PageHost,
         fragment: &str,
     ) -> Result<Option<BudgetString>, Termination> {
+        self.cancel_location();
         let current = self.current()?;
         let Some(url) = target(host, current, fragment)? else {
             return Ok(None);
         };
+        self.land(url, true)
+    }
+
+    pub fn land(
+        &mut self,
+        url: BudgetString,
+        push: bool,
+    ) -> Result<Option<BudgetString>, Termination> {
+        let current = self.current()?;
         if current.as_str() == url.as_str() {
             return Ok(None);
         }
         let previous = BudgetString::copy(current.budget(), current)?;
-        self.write(url, true, true)?;
+        self.write(url, push, true)?;
         Ok(Some(previous))
+    }
+
+    fn cancel_location(&mut self) {
+        self.navigation = None;
+        if matches!(self.pending.first(), Some(Motion::Location(_))) {
+            self.pending.clear();
+        }
+    }
+
+    // Site calls are untrusted. Resolve here against the frozen base,
+    // never against an address supplied by the script as its base.
+    fn request(
+        &mut self,
+        host: &mut dyn PageHost,
+        base: Option<&Url>,
+        call: &mut Binding<'_>,
+        kind: NavigationKind,
+    ) -> Result<Reply<'static>, BindingError> {
+        let current = self.current()?;
+        let url = if kind == NavigationKind::Reload {
+            BudgetString::copy(current.budget(), current).map_err(Termination::from)?
+        } else {
+            let mut input = BudgetString::new(current.budget()).map_err(Termination::from)?;
+            if !bounded_string(host, &mut input, call.text(2)?, MAX_URL)? {
+                return Ok(Reply::Bool(false));
+            }
+            call.charge(input.len() as u32);
+            let own;
+            let base = if let Some(base) = base {
+                base
+            } else {
+                own = super::url::canonical_document(without_hash(current)).ok_or(BAD)?;
+                &own
+            };
+            let Ok(Reference::Fetch { url, fragment }) = td_url::resolve(base, &input) else {
+                return Ok(Reply::Bool(false));
+            };
+            super::url::serialize(host, &mut input, &url, fragment.as_deref())?;
+            if input.len() > MAX_URL {
+                return Ok(Reply::Bool(false));
+            }
+            input
+        };
+        call.charge(url.len() as u32);
+        let local = kind != NavigationKind::Reload
+            && url.contains('#')
+            && without_hash(current) == without_hash(&url);
+        let navigation = Navigation { url, kind };
+        self.pending.clear();
+        self.navigation = None;
+        if local {
+            self.pending
+                .try_push(Motion::Location(navigation))
+                .map_err(Termination::from)?;
+        } else {
+            self.navigation = Some(navigation);
+        }
+        Ok(Reply::Bool(true))
     }
 
     pub fn call(
         &mut self,
         host: &mut dyn PageHost,
+        base: Option<&Url>,
         call: &mut Binding<'_>,
     ) -> Result<Reply<'static>, BindingError> {
         check(host)?;
@@ -169,6 +259,15 @@ impl History {
         }
         if is(b"length") {
             return Ok(Reply::Number(self.entries.len() as f64));
+        }
+        if is(b"assign") {
+            return self.request(host, base, call, NavigationKind::Assign);
+        }
+        if is(b"locationReplace") {
+            return self.request(host, base, call, NavigationKind::Replace);
+        }
+        if is(b"reload") {
+            return self.request(host, base, call, NavigationKind::Reload);
         }
         let go = is(b"go");
         let hash = is(b"fragment");
@@ -184,6 +283,7 @@ impl History {
         if go {
             let delta = call.number(2)? as i32;
             if delta != 0 {
+                self.cancel_location();
                 queue(&mut self.pending, Motion::Traverse(delta))?;
             }
             return Ok(Reply::Undefined);
@@ -194,6 +294,7 @@ impl History {
         }
         call.charge(url.len() as u32);
         if hash {
+            self.cancel_location();
             queue(&mut self.pending, Motion::Fragment(url))?;
             return Ok(Reply::Undefined);
         }
@@ -203,6 +304,16 @@ impl History {
         if !same_origin(self.current()?, &url) {
             return Ok(Reply::Bool(false));
         }
+        // A forged push or replacement must not smuggle an unescaped
+        // fragment into a subsequent reload.
+        if let Some((_, hash)) = url.split_once('#') {
+            let canonical =
+                super::url::escaped_fragment(hash, url.budget()).map_err(Termination::from)?;
+            if canonical.as_deref() != Some(hash) {
+                return Ok(Reply::Bool(false));
+            }
+        }
+        self.cancel_location();
         self.write(url, push, false)?;
         Ok(Reply::Bool(true))
     }

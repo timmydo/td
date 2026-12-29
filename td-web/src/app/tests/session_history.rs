@@ -157,6 +157,9 @@ fn a_post_answer_keeps_its_prompt_and_original_url() {
                 br#"
           <p id=x>before</p><script>
           document.getElementById('x').textContent=typeof history;
+          try { location.href='/not-a-get' } catch (_) {}
+          try { location.replace('/wrong') } catch (_) {}
+          try { location.reload() } catch (_) {}
           history.replaceState(null,'','/wrong');
           </script>"#,
             ),

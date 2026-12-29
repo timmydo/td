@@ -692,8 +692,37 @@ fragment directly between turns. Traversals restore a fresh copy of
 the entry state and dispatch a trusted popstate on window. A fragment
 navigation creates a null-state entry. A changed fragment in either
 operation dispatches hashchange with oldURL and newURL. Both events
-use Event with read-only data fields. There is no reload, automatic
+use Event with read-only data fields. There is no automatic
 cross-document traversal, persistent state or scrollRestoration API.
+
+## Script navigation
+
+Only a session with the GET history grant also has Location methods
+and writable href, window.location and document.location. The three
+assignments act like `assign`. For `assign` and `replace`, the binding
+resolves a reference against the judged base at the time of the call.
+Without a base element it takes the current document URL. Reject
+credentials, other schemes and invalid references with TypeError. Both
+the input and the canonical HTTP(S) address including its escaped
+fragment must fit 2048 UTF-8 bytes. `reload` takes the current document
+URL including its fragment, ignoring any base or argument.
+
+A non-reload destination with a fragment and the same fetch URL
+stays local. A due turn pushes a null-state entry for an assignment
+or replaces the current one in place for `replace`. The latter retains
+the entry number and forward entries. A different fragment dispatches
+hashchange without popstate. An unchanged destination does nothing.
+
+A successful Location request supersedes queued history motions and
+any earlier navigation request. A subsequent history write, nonzero
+traversal request or hash assignment cancels that pending Location
+request. The host drains `StoredSession::take_navigation` after startup
+and each completed task. It gets at most one untrusted request with
+a canonical URL and an assign, replace or reload disposition. A
+stopped or suspended session publishes none. The host decides whether
+to start a GET and applies the browser's navigation rules to it and
+its redirects. No request reads the tab's other visits or authorizes
+any network operation in the page engine.
 
 ## URLs and query parameters
 

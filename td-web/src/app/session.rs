@@ -85,7 +85,7 @@ impl App {
         if let Some(load) = self
             .loading
             .as_ref()
-            .filter(|l| l.motion == Motion::New || l.restores)
+            .filter(|l| matches!(l.motion, Motion::New | Motion::Replace) || l.restores)
         {
             return (load.posted.is_none() && !load.source).then_some((
                 &load.url,

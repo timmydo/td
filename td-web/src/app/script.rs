@@ -51,6 +51,7 @@ pub(super) fn cancel_request(doc: &super::Document) {
     }
 }
 
+mod destinations;
 mod edits;
 mod forms;
 mod history;
@@ -300,6 +301,7 @@ impl App {
             );
             return;
         }
+        self.allow_location = self.location_available() || self.location_click(&click);
         let Some(page) = self.current.doc.page() else {
             return;
         };
@@ -597,6 +599,9 @@ impl App {
         let Some(page) = self.current.doc.page() else {
             return;
         };
+        self.allow_location = self.location_available()
+            && follow.click.is_none()
+            && !matches!(event, Event::Reset(..));
         let origin = match &event {
             Event::Reset(form, _) => Origin::Reset(*form),
             _ => Origin::Background(follow),
@@ -674,6 +679,7 @@ impl App {
             direct,
             watch,
             history,
+            navigation,
             sockets,
             downloads,
             page,
@@ -725,6 +731,17 @@ impl App {
                         || !self.same_display(updated)
                 });
         }
+        // Publication can drop an editor. Remember when navigation
+        // depended on the click and recheck its hit on the new layout.
+        let leaving_editor = navigation.is_some() && !self.location_available();
+        let navigation = navigation.filter(|_| {
+            self.allow_location
+                && (!leaving_editor
+                    || matches!(&origin, Origin::Click(c) if self.location_click(c)))
+                && submission.is_none()
+                && passkey.is_none()
+                && direct.is_none()
+        });
         let submission = submission.filter(|_| !background && history.is_none());
         let stable = history.is_none();
         // Public writes cannot remove the editor. Keep it during a
@@ -812,13 +829,14 @@ impl App {
                 && direct.is_none()
                 && passkey.is_none()
                 && !prevented;
+            // Location supplies its own destination. Preserve the base
+            // check and recheck the live button or link after publication.
+            let check_base = form_click
+                || !background && passkey.is_some()
+                || leaving_editor && navigation.is_some();
             let safe = self.publish(
                 page,
-                if form_click || !background && passkey.is_some() {
-                    &Action::Plain
-                } else {
-                    action
-                },
+                if check_base { &Action::Plain } else { action },
                 background || keep_editor,
                 follow_link,
                 &follow.edits,
@@ -894,6 +912,22 @@ impl App {
         {
             follow.click = click;
             return self.post_background(event, follow);
+        }
+        if !traversing {
+            if let Some(destination) = navigation {
+                if leaving_editor {
+                    if safe
+                        && stable
+                        && click.as_ref().is_some_and(|c| {
+                            self.location_click(c) && self.script_hit(c.x, c.y) == Some(c.target)
+                        })
+                    {
+                        self.load_location(destination);
+                    }
+                    return;
+                }
+                return self.script_navigate(destination);
+            }
         }
         if let Some(node) = blur {
             return self.post_background(Event::Change(node), follow);
