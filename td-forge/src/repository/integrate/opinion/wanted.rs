@@ -928,6 +928,7 @@ mod tests {
             wait,
             allowed,
             held: None,
+            awaits: awaited::Awaited::NONE,
         };
         let ask = |open, tries| Ask {
             revision: 7,

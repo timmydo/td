@@ -1,5 +1,6 @@
 //! Local protected main and operator integration policy.
 use super::*;
+mod awaited;
 mod builders;
 mod by_name;
 pub(crate) use by_name::Stop;

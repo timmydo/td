@@ -39,6 +39,8 @@ struct Push {
     fix: Option<Holder>,
     /// A review asks for a fix.
     wait: bool,
+    /// It is to land after an issue that is open.
+    after: bool,
     /// A review allows it, and none is awaited.
     reviewed: bool,
     /// Branches may land by themselves now.
@@ -83,6 +85,8 @@ pub(super) enum Why {
     Fix,
     /// A remark holds it.
     Held(Holder),
+    /// It waits for an issue.
+    After,
     /// Nothing lands by itself now.
     Landing,
     Review,
@@ -111,6 +115,8 @@ impl Push {
             Err(Why::Held(who))
         } else if self.wait {
             Err(Why::Fix)
+        } else if self.after {
+            Err(Why::After)
         } else if exact && !self.landing {
             Err(Why::Landing)
         } else if exact && !self.reviewed {
@@ -240,6 +246,7 @@ impl std::fmt::Display for Said {
                 "No full check: the owner asked for a fix. Push one"
             }
             Self::Not(Why::Held(Holder::Agent)) => "No full check: an agent holds it. Push a fix",
+            Self::Not(Why::After) => "No full check: it waits for an issue",
             Self::Not(Why::Landing) => "Waiting for automatic landing, which is paused or off",
             Self::Not(Why::Review) => "Waiting for a review that allows it",
         })
@@ -247,12 +254,12 @@ impl std::fmt::Display for Said {
 }
 
 impl Said {
-    /// Whether a page that names the owner's hold and the PR below, and of
-    /// an approved branch the checks lost and what its landing waits for,
-    /// does not say it already.
+    /// Whether a page that names the owner's hold, the PR below and an issue
+    /// it waits for, and of an approved branch the checks lost and what its
+    /// landing waits for, does not say it already.
     pub(super) fn news(&self, approved: bool) -> bool {
         match self {
-            Self::Not(Why::Owner | Why::Below) => false,
+            Self::Not(Why::Owner | Why::Below | Why::After) => false,
             Self::Not(Why::Lost | Why::Landing | Why::Review) => !approved,
             _ => true,
         }
@@ -353,6 +360,7 @@ impl Push {
             asked: found.is_some_and(|f| f.asked),
             approved: mark.is_some(),
             wait: item.gate.wait,
+            after: item.gate.awaits.holds(),
             fix: item.gate.held,
             reviewed: !item.gate.missing() && !standing::awaited(item.review),
             landing,
@@ -690,14 +698,15 @@ fn taken(db: &mut Db<'_>, job: &[u8; 32]) -> Result<Option<bool>, Failure> {
     Ok(taken)
 }
 
-/// End the running full check of each push that a review sends back, if
-/// another push waits for one: nothing lands on it. It is no lost attempt.
+/// End the running full check of each push that a review sends back or that
+/// waits for an issue, if another push waits for one: nothing lands on it. It
+/// is no lost attempt.
 pub(super) fn make_way(admission: &impl Reservations, path: &Path) -> Result<(), Failure> {
     let any = connect(|db| {
         db.snapshot(|db| {
             let mut any = false;
-            db.query("review_gates", &[], |r| {
-                any |= opinion::Gate::read(&r)?.asks_fix();
+            db.query("stopped_running", &[], |_| {
+                any = true;
                 Ok::<_, Failure>(())
             })?;
             Ok(any)
@@ -709,7 +718,8 @@ pub(super) fn make_way(admission: &impl Reservations, path: &Path) -> Result<(),
     let queue = queue::select(admission, path, queue::View::Blockers)?;
     let marked = standing::marks(admission, path, &queue.items)?;
     let mut jobs = Vec::new();
-    for item in queue.items.iter().filter(|item| item.gate.asks_fix()) {
+    let stopped = |gate: &opinion::Gate| gate.asks_fix() || gate.awaits.holds();
+    for item in queue.items.iter().filter(|item| stopped(&item.gate)) {
         let mark = marked.1.iter().find(|m| m.consent.topic == item.name);
         let own = item.prepared.as_ref().map(|p| (&p.checks.full, false));
         let exact = mark.and_then(|m| m.waits.as_ref());
@@ -758,6 +768,7 @@ mod tests {
         approved: false,
         fix: None,
         wait: false,
+        after: false,
         reviewed: false,
         landing: true,
         waited_ms: 0,
@@ -767,7 +778,7 @@ mod tests {
     #[test]
     fn each_state_has_its_turn_or_a_reason() {
         let mut seen = 0;
-        for bits in 0..1u32 << 10 {
+        for bits in 0..1u32 << 11 {
             let bit = |n: u32| bits >> n & 1 == 1;
             for due in [Due::Nothing, Due::Result, Due::Full, Due::Exact] {
                 let push = Push {
@@ -778,6 +789,7 @@ mod tests {
                     lost: bit(3),
                     asked: bit(7),
                     wait: bit(4),
+                    after: bit(10),
                     approved: bit(5),
                     reviewed: bit(6),
                     landing: bit(8),
@@ -797,6 +809,7 @@ mod tests {
                     (asked, Ok(Turn::Ready)),
                     (push.fix.is_some(), Err(Why::Held(Holder::Agent))),
                     (push.wait, Err(Why::Fix)),
+                    (push.after, Err(Why::After)),
                     (exact && !push.landing, Err(Why::Landing)),
                     (exact && !push.reviewed, Err(Why::Review)),
                     (push.approved && push.reviewed, Ok(Turn::Ready)),
@@ -816,7 +829,7 @@ mod tests {
                 seen += 1;
             }
         }
-        assert_eq!(seen, 4 << 10);
+        assert_eq!(seen, 4 << 11);
     }
 
     #[test]

@@ -613,6 +613,56 @@ pub(super) fn named(
     Ok(())
 }
 
+/// What a PR waits for, with a link where the site has a page for it.
+pub(super) fn awaited(
+    page: &mut Page<'_, impl Reservations>,
+    awaits: &awaited::Awaited,
+    links: bool,
+) -> Result<(), Error> {
+    let Some((number, title, more)) = awaits.open() else {
+        return page.markup(format_args!("{awaits}"));
+    };
+    page.text("Waits for ")?;
+    if links {
+        page.markup(format_args!(r#"<a href="/?issue={number}">"#))?;
+    }
+    page.markup(format_args!("#{number} "))?;
+    page.plain_text(title.as_bytes(), true)?;
+    if links {
+        page.text("</a>")?;
+    }
+    page.markup(format_args!("{more}"))
+}
+
+/// The PR page's note on the issues its commits wait for: every open one.
+pub(super) fn waited(
+    page: &mut Page<'_, impl Reservations>,
+    db: &mut Db<'_>,
+    ticket: &[u8; 32],
+    awaits: &awaited::Awaited,
+) -> Result<(), Failure> {
+    if awaits.holds() {
+        page.text(r#"<p class="overview" id="issues">"#)?;
+        if awaits.open().is_none() {
+            page.markup(format_args!("{awaits}.<br>"))?;
+        }
+        let mut lead = "Waits until these are closed: ";
+        db.query("waited_titles", &[Arg::Value(Bytes(ticket))], |r| {
+            page.text(lead)?;
+            lead = "";
+            let number = number(&r, 0)?;
+            page.markup(format_args!(r#"<a href="/?issue={number}">#{number} "#))?;
+            page.plain_text(text(&r, 1)?.as_bytes(), true)?;
+            Ok(page.text("</a><br>")?)
+        })?;
+        page.text("Until then it gets no full check and does not land by itself.</p>")?;
+    }
+    if let Some(own) = awaits.own() {
+        page.markup(format_args!("<p>{own}.</p>"))?;
+    }
+    Ok(())
+}
+
 /// The queue page's link, with how many issues wait for the owner.
 pub(super) fn link(page: &mut Page<'_, impl Reservations>) -> Result<(), Failure> {
     let mut waiting = 0;

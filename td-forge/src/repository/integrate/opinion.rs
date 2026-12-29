@@ -1,6 +1,7 @@
 //! Agents' reviews of candidates and what they let land by itself
 //! (DESIGN.md, "Agents' reviews").
 use super::*;
+use awaited::Awaited;
 use td_alloc::SmallText;
 pub(in crate::repository) mod remarks;
 pub(in crate::repository) mod wanted;
@@ -88,13 +89,15 @@ pub(super) struct Gate {
     pub(super) held: Option<Holder>,
     /// A review allows this very candidate.
     pub(super) allowed: bool,
+    /// The issues that it waits for.
+    pub(super) awaits: Awaited,
 }
 
 impl Gate {
     /// Whether it cannot land by itself. The landing transaction decides
     /// the same again.
     pub(super) fn holds(self) -> bool {
-        self.asks_fix() || self.missing()
+        self.asks_fix() || self.awaits.holds() || self.missing()
     }
 
     /// Whether nothing is due but a push that has the fix.
@@ -193,8 +196,10 @@ fn newest(db: &mut Db<'_>, format: Format, topic: &str) -> Result<(u64, Id), Fai
 }
 
 impl Gate {
+    /// Without how the issues stand that its commits name to wait for.
     pub(super) fn read(r: &Row<'_>) -> Result<Self, Failure> {
         Ok(Self {
+            awaits: Awaited::unread(flag(r, 6)?),
             wait: flag(r, 2)?,
             allowed: flag(r, 3)?,
             held: match (flag(r, 4)?, flag(r, 5)?) {
@@ -212,7 +217,11 @@ pub(super) fn gate(db: &mut Db<'_>, ticket: &[u8; 32]) -> Result<Gate, Failure> 
         found = Some(Gate::read(&r)?);
         Ok(())
     })?;
-    found.ok_or(Failure::MissingCandidate)
+    let mut gate = found.ok_or(Failure::MissingCandidate)?;
+    if gate.awaits.named {
+        gate.awaits = Awaited::read(db, ticket)?;
+    }
+    Ok(gate)
 }
 
 /// The same for every prepared item of the queue, and how its review
@@ -228,6 +237,11 @@ pub(super) fn gates(db: &mut Db<'_>, items: &mut [queue::Item]) -> Result<(), Fa
         }
         Ok(())
     })?;
+    for item in items.iter_mut().filter(|item| item.gate.awaits.named) {
+        if let Some(p) = &item.prepared {
+            item.gate.awaits = Awaited::read(db, &p.ticket)?;
+        }
+    }
     wanted::mark(db, items)
 }
 
@@ -673,6 +687,7 @@ mod tests {
                 wait,
                 allowed,
                 held,
+                awaits: Awaited::NONE,
             };
             assert!(gate(Some(Holder::Owner)).holds());
             assert!(gate(Some(Holder::Agent)).holds());

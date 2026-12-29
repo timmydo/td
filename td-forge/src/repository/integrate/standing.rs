@@ -1589,6 +1589,7 @@ fn list(admission: &impl Reservations, path: &Path, mut out: impl Write) -> Resu
                             Some(main) if main.failed() => "fail-main",
                             _ if mark.state != "pass" => mark.state,
                             _ if mark.gate.asks_fix() => "await-fix",
+                            _ if mark.gate.awaits.holds() => "await-issue",
                             _ if mark.gate.missing() => "await-review",
                             Some(_) => "await-main",
                             None => mark.state,

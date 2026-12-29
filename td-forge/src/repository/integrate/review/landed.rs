@@ -210,6 +210,7 @@ const ANY: Gate = Gate {
     wait: false,
     held: None,
     allowed: true,
+    awaits: awaited::Awaited::NONE,
 };
 
 /// A landing by hand came after what is known to be before it. The one below

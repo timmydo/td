@@ -2,6 +2,8 @@
 use super::review::{done, follow, form, post, submit, view, visible};
 use super::*;
 
+#[path = "awaits.rs"]
+mod awaits;
 #[path = "group.rs"]
 mod group;
 #[path = "line.rs"]
@@ -96,11 +98,15 @@ fn world(scope: &str, rules: &str) -> (Fixture, String) {
 
 /// Write one file, commit it and push the branch.
 fn edit(f: &Fixture, file: &str, text: impl AsRef<[u8]>) {
+    edit_saying(f, file, text, file);
+}
+
+fn edit_saying(f: &Fixture, file: &str, text: impl AsRef<[u8]>, message: &str) {
     let path = f.scratch.join(file);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, text).unwrap();
     f.git(&["add", file]);
-    f.submit(file);
+    f.submit(message);
 }
 
 /// Rewrite the branch as one commit on `base` and push it.
@@ -761,10 +767,29 @@ fn the_landing_transaction_rechecks_every_condition() {
         ("nothing but another review", |f, _, _| {
             opinion::review(f, "comment", "Yes.");
         }),
+        ("nothing: its issue is closed", |_, _, _| {}),
+        ("its issue is open again", |f, _, _| {
+            f.run(&["issue-reopen", "repo", "1001", "2"]);
+        }),
     ];
     for (name, late) in cases {
         let (f, base, p) = match *name {
             "no review" => unreviewed("branch"),
+            name if name.contains("its issue") => {
+                let (f, base) = world("branch", RULES);
+                super::issues::file(&f, "other", "One");
+                super::issues::write(&f, &["issue-close", "repo", "1001", "1"], "done");
+                edit_saying(
+                    &f,
+                    "a/x.rs",
+                    lines("a/x.rs", 10),
+                    "x\n\nAfter: #1001\n\nChecks: a",
+                );
+                let p = ready(&f);
+                stand(&f, &p);
+                allow(&f);
+                (f, base, p)
+            }
             _ => approved("branch"),
         };
         assert_eq!(f.run(LAND), "");

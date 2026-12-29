@@ -1489,7 +1489,8 @@ waiting BRANCH REV:TIP KEY ATTEMPT
 - The last two serve only a landing by itself, so they are refused while
   automatic landing is paused or main's policy allows none, and while the
   branch, or one of the group's, has no place in [the line](#the-line), as
-  on hold, where a review asks for a fix or none allows it yet, or where a
+  on hold, where a review asks for a fix or none allows it yet, where it
+  [waits for an issue](#waiting-for-an-issue), or where a
   check of its own failed or was lost too often. The refusal names the
   branch, and says why and what lifts it. If it comes after the retry,
   the check waits or ends like one that was never retried. The queue, the
@@ -1568,6 +1569,7 @@ These get no check. The first that holds is the reason told:
   review, the end of the hold, a push or a [check override](#check-override)
   ends this. Where no review comes, for want of a reviewer or because it
   failed, checks go on;
+- for its full check, a PR that [waits for an issue](#waiting-for-an-issue);
 - for the full check on a moved main, any time at which nothing may land by
   itself: automatic landing is paused or main's policy allows none, or no
   review allows the push yet.
@@ -1580,7 +1582,7 @@ by neither the turn nor these reasons, but for that check. A PR on another
 has no check of its own in any case.
 
 A review that asks to wait, or a [hold](#comments-on-a-pr), can arrive while
-the push's full check runs.
+the push's full check runs, and an issue that it waits for can be reopened.
 The next landing pass then ends that check, as no lost attempt, if a
 full check of another push waits for a builder. Otherwise it goes on: its
 result still tells the author something. A check that no connected builder
@@ -1742,7 +1744,8 @@ where it does not, the group ends without having failed. It is given out only
 while each of them has a place in [the line](#the-line), and the claim's
 transaction refuses it where main or a branch's push, approval, hold or
 decision is another than when the group was put together. Once one is on hold
-or held by a comment, or a review of it asks to wait or is awaited, the next landing pass ends the
+or held by a comment, or waits for an issue, or a review of it asks to wait or
+is awaited, the next landing pass ends the
 group; the same branches, put together again, get the second run still due.
 Once the second run has failed, the check has. If it is lost, "Lost jobs"
 applies, and what is handed out after that is still the second run. A
@@ -2708,7 +2711,8 @@ Lines of four spaces say more. Where a check of the branch is due and does
 not run, one has [the reason](#the-order-of-checks), such as `Waiting for a
 builder: 2 checks go first`. For an approved branch one starts `approved: `,
 or `approved by the policy: `, and says what its landing waits for, as the
-PR page does. One that starts `not approved: ` says why
+PR page does. One of a branch that is not approved names [the issue it waits
+for](#waiting-for-an-issue). One that starts `not approved: ` says why
 [the policy](#approval-by-the-policy) leaves the branch to the owner, and
 which kept paths it touches.
 While an installed update waits for the running checks, a line before the
@@ -3163,8 +3167,9 @@ checks, in the order given. It adds no authority. For each branch it runs
 the transactions of `override-checks`, `approve` and `land`, each on its
 own and under all its guards, and it has no more rights than these: it is a
 command of the operator's key, and no agent, builder or reviewer can ask for
-it. As with any landing by hand, a review that asks to wait does not stop
-it. It says so, and the landing log records `held`. Where the current checks
+it. As with any landing by hand, neither a review that asks to wait nor an
+[issue that it waits for](#waiting-for-an-issue) stops it. It says so, and
+for a review the landing log records `held`. Where the current checks
 pass it skips the override and approves that pass; a pass that a replay by
 lines [does not carry over](#standing-approval) is refused as it is by hand.
 
@@ -3310,7 +3315,8 @@ pass, both under split policy, and whose full check ran on the exact
 candidate, it lands that candidate as "Local landing" describes.
 One transaction rechecks that automatic landing is
 not paused, the standing approval, that it is not on hold, the exact
-check, the review that allows the candidate, that none asks to wait, the
+check, the review that allows the candidate, that none asks to wait, that no
+[issue it waits for](#waiting-for-an-issue) is open, the
 absence of an override, and every guard of an approval and a
 landing, then records the approval, the landing and the standing
 approval that authorized it. A push, retry, decision, cancellation, hold,
@@ -3377,7 +3383,8 @@ APPROVAL BRANCH TICKET ACTOR AT_MS STATE PREPARED KEY JOB PLACE
 TICKET is the approved candidate and PREPARED the current one with its
 `candidate-status` state. In place of `pass`, `await-fix` says that an
 agent's review asks for a fix or that a comment holds the push, the owner's or
-an agent's, `await-review` that no review
+an agent's, `await-issue` that it [waits for an
+issue](#waiting-for-an-issue), `await-review` that no review
 allows the candidate yet, and `await-main` that the full check has yet
 to pass on the current main. `fail-main` says that it failed there. While
 it waits for that check or the check failed, KEY is that check's, which
@@ -4314,6 +4321,9 @@ News is:
   or with the PR below it, a merge commit, headers the forge does not land,
   nothing left to land, and the owner's `changes`, `deferred` or `rejected`.
   Each counts once for a push, so main's moves do not repeat a conflict;
+- that it [waits for an issue](#waiting-for-an-issue), once for the first
+  open one, whatever is pushed, as its author named it. What only a push mends
+  there, and an `After:` line without effect, counts once for a push;
 - the end: it landed, it was deleted, or an operator replaced it. A renamed
   branch was deleted. A name that is pushed again is a new PR.
 
@@ -5056,8 +5066,10 @@ checks pass", with its place in [the line](#the-line), such as "2nd in
 line", and groups of its own: "Landing when ready", which comes before all
 others and is in the order of the line, and "On hold". One that an agent's
 review or a [comment](#comments-on-a-pr) holds is under "Waiting for a fix"
-([Agents' reviews](#agents-reviews)). One whose full check failed
-on the current main is under "Failed checks", and its badge says so and
+([Agents' reviews](#agents-reviews)), and one that [waits for an
+issue](#waiting-for-an-issue) is under "Waiting for an issue". One whose full
+check failed on the current main is under "Failed checks", and its badge says
+so and
 leads to that check's log. One that conflicts with main is with the
 blocked ones.
 The web surface calls a prepared submission a PR: its URLs name the
@@ -5943,20 +5955,24 @@ description may hold line feeds and tabs. Every change, the owner's
 sorting included, makes a new version. A closed issue takes no change but
 being reopened.
 
-A commit names the issues it finishes in a paragraph of its own, right
+A commit names the issues it finishes, and those that must be closed before
+it lands ([below](#waiting-for-an-issue)), in a paragraph of its own, right
 above its `Checks:` line, or above the `Next:` block if it has one. The
-paragraph holds nothing but lines of this form:
+paragraph holds nothing but lines of these forms, and there may be several
+such paragraphs, one after the other:
 
 ```text
 Fixes #1001
+After: #1002
 ```
 
 The form is exact, so that a message quoting or reverting such a commit
 closes nothing. Preparing a PR reads these lines from the commits
 selected for landing and stores the numbers with the candidate in the
 transaction that prepares it, each with the commit that will be on main,
-the first of several. A candidate names up to 32 different ones; more are
-ignored, and the PR page says so. A number that names no issue does
+the first of several. A candidate names up to 32 different ones, both forms
+together, which bounds that transaction; more `Fixes` lines are
+ignored, and the PR page says so. A number that names no issue closes
 nothing. The PR page shows the open issues its candidate names, and an
 issue's page the branches whose current candidate names it, so no link
 outlives a push, a landing or a deleted branch.
@@ -5971,6 +5987,57 @@ An issue reopened after its pass stays open. It prints
 landing pass. The first pass closes nothing and takes the log's end as
 its place, which `prepare-live` does before it lands anything. `set-main`
 has no candidate and closes nothing.
+
+#### Waiting for an issue
+
+A PR whose own commits say `After: #1002` waits while issue 1002 is open. It
+is for work that must follow other work which has no branch on the forge yet;
+where there is a branch, a [stack](#stacks) does this without a line.
+
+While it waits, the PR is prepared, reviewed and approved like any other, by
+the owner or by [the policy](#approval-by-the-policy), and keeps its
+approval. It gets no full check, is in no [group](#a-group), has no place in
+[the line](#the-line) and does not land by itself; the landing's transaction
+checks that again. Its result check goes on. Once the issue is closed, by a
+landing or by hand, the next pass takes the PR up, without a push. The owner
+can land it by hand at any time, and the page and `land-now` then say that it
+was to wait.
+
+"Waits for #1002" with the issue's title is said on the PR's page, where all
+its open ones are listed, in its row of the queue, by `checks`, `approvals`
+and `standing-approvals`, and once for each branch and issue by
+[`news`](#news-of-an-agents-branches). The paired site links the issue.
+
+- **Several lines**, in one commit or in more, all count. The PR waits until
+  the last of them is closed.
+- **On top of another PR**, only the PR's own commits count. If the one below
+  waits, the upper one waits with it, as a PR lands after the one it is on;
+  its page names that PR and not the issue.
+- **An issue that the PR finishes too**, with `Fixes` in any of its own
+  commits, holds nothing up, as only this landing closes it. The PR's page,
+  `checks` and `news` say that the line has no effect.
+- **A number that no issue ever had** makes the PR wait, and all these places
+  say that there is no such issue and that only a push mends it. An issue
+  that was closed and since deleted from the list counts as closed: numbers
+  are given in order and never twice, so the next one tells.
+- **More than the 32 issues a candidate may name**: if an `After:` line is
+  among those left out, the PR waits, and all these places say that some were
+  not read and that only a push mends it.
+- **Two PRs that wait for each other's issue** both say what they wait for.
+  The forge does not look for circles. A push or the owner ends one: by
+  closing an issue, or by landing one of them by hand.
+- **An issue reopened** before the PR has landed makes it wait again. A full
+  check that runs by then is treated like that of a push that a review sends
+  back ([The order of checks](#the-order-of-checks)), and a group that it is
+  in ends.
+
+An `After:` line among the closing lines themselves, beside `Checks:`, counts
+as well. In any other form or place it is only text. So that no PR lands too
+early for that without a word, the check of a commit's message, which
+`td-builder ready` and td-review share, refuses a line `After: #...` in the
+closing lines or right above them that the forge would not read.
+
+#### The list and its pages
 
 At most 1,024 issues are open; filing or reopening one more is refused.
 At most 4,096 closed ones are kept, and then the one closed longest ago

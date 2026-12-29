@@ -7,6 +7,8 @@ use standing::{Beyond, Consent, Mark, Pause, Place, Waiting};
 pub(super) struct Switch<'a> {
     pub(super) pause: &'a Pause,
     pub(super) policy: standing::Policy,
+    /// The site has pages for issues.
+    pub(super) issues: bool,
 }
 
 /// The PR's own approval or override is the owner's to land; the
@@ -144,6 +146,10 @@ fn words(
         together(page, group, mark.lack)?;
     } else {
         let waits = mark.wanting(state);
+        if waits.issue {
+            issues::awaited(page, &mark.gate.awaits, switch.issues)?;
+            return Ok(false);
+        }
         page.markup(format_args!("{waits}"))?;
         return Ok(waits.review);
     }

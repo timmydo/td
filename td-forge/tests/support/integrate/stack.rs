@@ -1045,6 +1045,34 @@ fn an_issue_names_the_pr_on_another_that_closes_it() {
     assert!(named(&pile));
 }
 
+/// The one on top names no issue: it waits with the one below, as always.
+#[test]
+#[ignore = "requires host Git"]
+fn a_pr_on_one_that_waits_for_an_issue_waits_with_it() {
+    let pile = Pile::two("branch");
+    let f = &pile.f;
+    issues::file(f, "other", "One");
+    f.git(&["checkout", "-q", &local(LOWER)]);
+    let text = "Lower\n\nAfter: #1001\n\nChecks: all";
+    f.git(&["commit", "-q", "--amend", "-m", text]);
+    f.git(&["checkout", "-q", "work"]);
+    pile.start(UPPER, &local(LOWER));
+    pile.push(UPPER, "a/upper.rs", "upper\n");
+    pile.send(LOWER);
+    pile.prepare();
+    for topic in [LOWER, UPPER] {
+        allowed(&pile, topic);
+    }
+    assert!(pile.check("pass").is_empty());
+    assert!(pile.line.land().is_empty());
+    let list = f.run(&["standing-approvals", "repo"]);
+    assert_eq!(list.matches("Waits for #1001 \"One\"").count(), 1, "{list}");
+    assert!(!pile.page(UPPER).contains("#1001"));
+    issues::write(f, &["issue-close", "repo", "1001", "1"], "done");
+    while !pile.check("pass").is_empty() {}
+    assert_eq!(pile.line.land(), [LOWER, UPPER]);
+}
+
 /// Approved once the one below had landed, and approved before that
 /// changed: only the second was on a version main never got.
 #[test]

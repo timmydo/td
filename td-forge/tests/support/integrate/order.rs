@@ -257,10 +257,25 @@ fn a_hold_ends_a_push_s_check_for_another() {
     });
 }
 
+#[test]
+#[ignore = "requires host Git"]
+fn an_issue_opened_again_ends_a_push_s_check_for_another() {
+    ends_its_check(|f, _| {
+        f.run(&["issue-reopen", "repo", "1001", "2"]);
+    });
+}
+
 /// A push that `send_back` stops loses its running check once another waits.
+/// It is to land after an issue that is closed.
 fn ends_its_check(send_back: impl Fn(&Fixture, &str)) {
-    let (f, base) = pushed_all("branch", &[A]);
+    let (f, base) = pushed_all("branch", &[]);
     let (sent, other) = (A, B);
+    crate::inbox::integrate::issues::file(&f, "other", "One");
+    let close = ["issue-close", "repo", "1001", "1"];
+    crate::inbox::integrate::issues::write(&f, &close, "done");
+    let after = "a\n\nAfter: #1001\n\nChecks: none";
+    group::push_saying(&f, &base, sent, "c/a", "new\n", after);
+    f.run(PREPARE);
     let bin = schedule::bridge(f.scratch.path());
     f.run(&["set-builder", "repo", "z", "0", "1", "1"]);
     let _held = live(&f, &bin, "z", "held", "wait");

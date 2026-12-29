@@ -351,6 +351,20 @@ one is reviewed at once, and checked together with those below it once all
 are approved to land when ready, or else after they have landed
 (`td-forge/DESIGN.md`, "Stacks").
 
+If what yours must follow has no branch on the forge yet, but an issue,
+there is nothing to stack on. Push yours as usual and name the issue in a
+commit message, in the paragraph that also takes `Fixes` lines:
+
+```text
+After: #1001
+```
+
+The pull request is reviewed and may be approved like any other, but gets no
+full check and does not land by itself until that issue is closed. Then it
+goes on without a push. Where there is a branch, stack instead: that needs
+no line, and the two are checked together (`td-forge/DESIGN.md`, "Waiting
+for an issue").
+
 ### Drafts
 
 To keep unfinished work on the forge, push it as a draft, under `draft/`:
@@ -723,7 +737,8 @@ target/release/td-builder pr-news BRANCH...
 ```
 
 It ends once one of them has a comment, a review, one that failed or finds no
-reviewer, a failed check, a conflict or its landing to tell of, and prints that and a line `mark MARK`. Deal with
+reviewer, a failed check, a conflict, an issue it waits for or its landing to
+tell of, and prints that and a line `mark MARK`. Deal with
 it, then start it again with `since=MARK` before the branches, leaving out
 those that are over. Before you begin new work, first settle what is open on
 your PRs: comments, a `wait`, failed checks, conflicts.
@@ -765,7 +780,9 @@ included. It ignores the `Reviewed-by`, `Review-effort` and
 A commit that finishes an issue says so in a paragraph of its own above the
 `Checks:` line, and above a `Next:` block, holding only lines of the form
 `Fixes #1001`. The forge closes the issue once the commit has landed. The
-message must make sense without the issue.
+message must make sense without the issue. A line `After: #1001` there names
+an issue that has to be closed first ("Pull requests on top of others").
+`ready` refuses one that the forge would not read.
 
 # Design documents
 

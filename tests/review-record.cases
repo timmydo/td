@@ -99,6 +99,96 @@ subject
 Fixes #1001
 Checks: green
 
+case fixes-paragraph ready
+subject
+
+Why.
+
+Fixes #1001
+
+Checks: green
+
+case after-paragraph ready
+subject
+
+Why.
+
+After: #1001
+
+Checks: green
+
+case after-and-fixes ready
+subject
+
+After: #1001
+Fixes #1002
+
+Next: the rest
+
+Checks: green
+
+case after-and-fixes-apart ready
+subject
+
+Fixes #1002
+
+After: #1001
+
+Checks: green
+
+case after-among-the-closing-lines ready
+subject
+
+After: #1001
+Checks: green
+
+case after-two-in-a-line not-ready
+subject
+
+After: #1001, #1002
+
+Checks: green
+
+case after-lower-case not-ready
+subject
+
+after: #1001
+Checks: green
+
+case after-in-prose not-ready
+subject
+
+Why.
+After: #1001
+
+Checks: green
+
+case after-further-up not-ready
+subject
+
+After: # 1001
+
+Fixes #1002
+
+Checks: green
+
+case after-that-names-no-issue ready
+subject
+
+Before: 10 s
+After: 3 s
+
+Checks: green
+
+case after-quoted ready
+subject
+
+Write it so:
+
+    After: #1001
+
+Checks: green
+
 case two-checks-one-empty not-ready
 subject
 

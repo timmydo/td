@@ -334,7 +334,7 @@ pub(super) fn waits(page: &mut Page<'_, impl Reservations>, state: &str, gate: G
         "your approval"
     };
     page.text(r#"<p class="overview" id="waits"><strong>Waiting for "#)?;
-    let parts = [checks, review, Some(owner)];
+    let parts = [checks, review, gate.awaits.part(), Some(owner)];
     let count = parts.iter().flatten().count();
     for (i, part) in parts.iter().flatten().enumerate() {
         page.text(match i {
@@ -358,6 +358,9 @@ pub(super) fn caution(page: &mut Page<'_, impl Reservations>, gate: Gate) -> Ren
             "<p>An agent holds this for a fix. Landing this now is recorded as against that.</p>",
         )?,
         None => {}
+    }
+    if gate.awaits.holds() {
+        page.text("<p>It was to land after an issue is closed. Landing this now does not wait for that.</p>")?;
     }
     if gate.wait {
         page.text(

@@ -81,7 +81,10 @@ fn waits(look: &order::Look, mark: &Mark, state: &str, out: &mut impl Write) -> 
                 "{did} together with {others} other approved PR{s}{then}"
             )
         }
-        _ => write!(out, "{}", mark.wanting(state)),
+        _ => match mark.wanting(state) {
+            waits if waits.issue => write!(out, "{}", mark.gate.awaits),
+            waits => write!(out, "{waits}"),
+        },
     }
 }
 
@@ -134,8 +137,19 @@ fn show(
     }
     place(mark, &look.marks, out)?;
     writeln!(out, " {}", item.below().unwrap_or("-"))?;
-    if let Some(told) = look.plan.tell(item.revision) {
+    let awaits = &item.gate.awaits;
+    let told = look.plan.tell(item.revision);
+    // An approval's own line names the issue.
+    let bare = awaits.holds() && mark.is_none();
+    if bare {
+        writeln!(out, "    {awaits}")?;
+    }
+    let after = |t: &order::Told| t.said == order::Said::Not(order::Why::After);
+    if let Some(told) = told.filter(|t| !(bare && after(t))) {
         writeln!(out, "    {told}")?;
+    }
+    if let Some(own) = awaits.own() {
+        writeln!(out, "    {own}")?;
     }
     if let Some(mark) = mark {
         out.write_all(if mark.consent.by_policy() {

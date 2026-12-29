@@ -107,6 +107,33 @@ fn owner(f: &Fixture, topic: &str) -> String {
 
 #[test]
 #[ignore = "requires host Git"]
+fn a_wait_for_an_issue_is_news_once() {
+    use crate::inbox::integrate::issues::{file, write};
+    let (f, base) = world("branch", RULES);
+    grant(&f);
+    file(&f, "other", "One");
+    let mut w = Watcher::new(&f, &[OTHER]);
+    let push = |nth: &str, says: &str| {
+        let text = format!("{nth}\n\n{says}\n\nChecks: none");
+        group::push_saying(&f, &base, OTHER, "c/x", nth, &text);
+        f.run(PREPARE);
+    };
+    push("1", "After: #1001");
+    w.once(&["work/other: waits for #1001 \"One\""]);
+    // Its author knows it for the next push.
+    push("2", "After: #1001");
+    assert_eq!(w.next(), Vec::<String>::new());
+    write(&f, &["issue-close", "repo", "1001", "1"], "done");
+    assert_eq!(w.next(), Vec::<String>::new());
+    // What only a push mends is news of each push.
+    for nth in ["3", "4"] {
+        push(nth, "After: #1010");
+        w.once(&["work/other: waits for #1010, but there is no such issue: push a message that names the right one"]);
+    }
+}
+
+#[test]
+#[ignore = "requires host Git"]
 fn each_comment_and_review_is_news_once() {
     let (mut f, ..) = unreviewed("branch");
     grant(&f);

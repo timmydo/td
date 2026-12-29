@@ -14,6 +14,22 @@ pub(super) struct Line {
 
 /// Push a commit that writes `file`, a branch's first one on `base`.
 pub(super) fn push_on(f: &Fixture, base: &str, topic: &str, file: &str, text: &str) {
+    let mut message = format!("{topic} {file}");
+    if file.ends_with(".md") {
+        message += "\n\nReview-waiver: docs-only\nChecks: read";
+    }
+    push_saying(f, base, topic, file, text, &message);
+}
+
+/// The same with this commit message.
+pub(super) fn push_saying(
+    f: &Fixture,
+    base: &str,
+    topic: &str,
+    file: &str,
+    text: &str,
+    message: &str,
+) {
     let local = topic.replace("refs/heads/work/", "my-");
     if !f.run(&["show-ref", "repo"]).contains(topic) {
         f.run(&["fork-ref", "repo", MAIN, base, topic]);
@@ -25,11 +41,7 @@ pub(super) fn push_on(f: &Fixture, base: &str, topic: &str, file: &str, text: &s
     fs::create_dir_all(f.scratch.join(file).parent().unwrap()).unwrap();
     fs::write(f.scratch.join(file), text).unwrap();
     f.git(&["add", file]);
-    let mut text = format!("{topic} {file}");
-    if file.ends_with(".md") {
-        text += "\n\nReview-waiver: docs-only\nChecks: read";
-    }
-    f.git(&["commit", "-m", &text]);
+    f.git(&["commit", "--allow-empty", "-m", message]);
     let root = f.scratch.path();
     let receive = format!(r#"--receive-pack="$TD_FORGE_TEST" receive-pack {topic}"#);
     let url = format!("file://{}/repo", root.display());

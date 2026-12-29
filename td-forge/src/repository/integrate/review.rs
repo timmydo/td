@@ -723,6 +723,7 @@ const GROUPS: &[(&str, &str)] = &[
     ("approve", "Ready to approve"),
     ("hold", "On hold"),
     ("fix", "Waiting for a fix"),
+    ("issue", "Waiting for an issue"),
     ("failed", "Failed checks"),
     ("blocked", "Preparation blocked"),
     ("checks", "Waiting for checks"),
@@ -766,6 +767,9 @@ pub(super) fn status_of(item: &queue::Item, mark: Option<&Mark>) -> (&'static st
         Some(mark) if mark.consent.held && open && state != "overridden" => "hold",
         _ if open && item.gate.asks_fix() => "fix",
         Some(mark) if mark.waits.as_ref().is_some_and(Main::failed) => "failed",
+        _ if open && group != "failed" && state != "overridden" && item.gate.awaits.holds() => {
+            "issue"
+        }
         Some(_) if state == "pass" || waits => "standing",
         _ => group,
     };
@@ -848,6 +852,7 @@ fn inbox(page: &mut Page<'_, impl Reservations>, path: &Path, paired: bool) -> R
     let (pause, marks) = standing::marks(page.admission, path, &queue.items)?;
     let switch = automatic::Switch {
         pause: &pause,
+        issues: paired,
         // Only a branch that is approved or can be waits for it.
         policy: if marks.is_empty()
             && !queue
@@ -960,6 +965,10 @@ fn inbox(page: &mut Page<'_, impl Reservations>, path: &Path, paired: bool) -> R
             if let Some(asks) = &asks {
                 page.text("<br>")?;
                 automatic::waiting(page, asks)?;
+            }
+            if mark(item).is_none() && link.is_some() && item.gate.awaits.holds() {
+                page.text("<br>")?;
+                issues::awaited(page, &item.gate.awaits, paired)?;
             }
             if let Some(mark) = mark(item) {
                 told = automatic::note(page, mark, &switch, state)?;
@@ -1359,6 +1368,7 @@ fn detail(
         connect(|db| {
             db.snapshot(|db| {
                 if paired {
+                    issues::waited(&mut named, db, token, &gate.awaits)?;
                     issues::named(&mut named, db, token)?;
                 }
                 mark = standing::mark(page.admission, db, &ticket.topic, token, gate)?;
@@ -1457,6 +1467,7 @@ fn detail(
             Some(mark) => {
                 let switch = automatic::Switch {
                     pause: &pause,
+                    issues: paired,
                     policy: rules,
                 };
                 automatic::panel(page, token, mark, &switch, state)?;

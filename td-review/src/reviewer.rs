@@ -24,6 +24,46 @@ fn review(line: &str) -> bool {
     })
 }
 
+/// Whether a line names an issue in one of the two forms the forge reads.
+fn names_issue(line: &str) -> bool {
+    let digits = ["Fixes #", "After: #"]
+        .iter()
+        .find_map(|form| line.strip_prefix(form));
+    digits
+        .is_some_and(|n| !n.starts_with('0') && n.parse::<u64>().is_ok_and(|_| !n.starts_with('+')))
+}
+
+/// Whether the closing lines, or a paragraph above them where the forge looks
+/// for issues, have an `After:` line that it would pass over, so that the
+/// commit would land too early.
+fn unread_after(body: &str) -> bool {
+    let after = |line: &str| {
+        trailer(line).is_some_and(|(key, value)| {
+            key.eq_ignore_ascii_case("after") && value.trim_start().starts_with('#')
+        })
+    };
+    let mut blocks = body
+        .trim_end()
+        .rsplit("\n\n")
+        .map(|block| block.trim_matches('\n'))
+        .filter(|block| !block.is_empty())
+        .peekable();
+    let closing = blocks.next().unwrap_or_default();
+    if closing
+        .lines()
+        .any(|line| after(line) && !names_issue(line))
+    {
+        return true;
+    }
+    blocks.next_if(|block| block.starts_with("Next:"));
+    for block in blocks {
+        if !block.lines().all(names_issue) {
+            return block.lines().any(after);
+        }
+    }
+    false
+}
+
 /// What is wrong with a commit's record, if anything is.
 pub fn problem(message: &str) -> Option<&'static str> {
     // The subject is no trailer, though `checks: ...` reads like one.
@@ -51,6 +91,11 @@ pub fn problem(message: &str) -> Option<&'static str> {
     let above = body.lines().rev().nth(closing().count());
     if above.is_none_or(|line| !line.trim().is_empty()) && !closing().any(review) {
         return Some("no blank line above the lines that close the message");
+    }
+    if unread_after(body) {
+        return Some(
+            "an After line is not `After: #N` in a paragraph of such lines above the Checks line",
+        );
     }
     None
 }

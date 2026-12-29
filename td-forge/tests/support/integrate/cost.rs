@@ -1423,3 +1423,55 @@ fn closing_landed_issues_is_bounded() {
     assert_eq!(f.run(&["issues", "repo"]).lines().count(), 32);
     limits.finish();
 }
+
+/// What `After:` lines add to a landing pass and to the page: nothing for a PR
+/// without them, and a fixed number of queries for one with them.
+#[test]
+#[ignore = "requires host Git"]
+fn waiting_for_issues_adds_a_few_queries_a_pr() {
+    use td_db_types::Value::{self, Text};
+    const SCHEMA: &[u8] = include_bytes!("../../../forge.tdb");
+    let f = forge();
+    let args: &[Value<'_>] = &[Text("other"), Text("Title"), Text(""), Text("operator")];
+    assert!(f.db.txn_as(SCHEMA, &vec![("file_issue", args); 32]).1);
+    branch(&f, "rules");
+    fs::write(f.scratch.join("client/auto-land.policy"), "auto-land 1\n").unwrap();
+    f.git(&["-C", "client", "add", "auto-land.policy"]);
+    f.git(&["-C", "client", "commit", "-q", "-m", "rules"]);
+    push(&f);
+    let rules = f.git(&["-C", "client", "rev-parse", "HEAD"]);
+    let main = land(&f, "rules", &rules, &main_tip(&f));
+    let (tip, _) = branch(&f, "a");
+    let (pr, _) = prepare_pr(&f, "a", &tip, &main, 0);
+    f.run(&["land-when-ready", "repo", &pr, &tip]);
+
+    let mut limits = Limits::new("waiting-for-issues");
+    let mut costs = |what: &str, pr: &str, pass: [u64; 2], shown: [u64; 2]| {
+        let land = ["land-ready", "repo"];
+        let out = f.command(&land).env("TD_FORGE_WORK", "1").output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let (html, page) = page(&f, &format!("pr={pr}"), 200);
+        for (step, w, [queries, rows]) in [
+            ("pass", Work::parse(&out.stderr), pass),
+            ("page", page, shown),
+        ] {
+            let step = format!("{step} {what}");
+            limits.at_most(&step, "queries", w.queries, queries);
+            limits.at_most(&step, "rows", w.rows, rows);
+            limits.warm_read(&step, w);
+        }
+        html
+    };
+    let html = costs("without", &pr, [35, 24], [70, 48]); // 34, 21; 68, 44
+    assert!(!html.contains("Waits for"));
+    let names: Vec<_> = (1001..=1032).map(|n| format!("After: #{n}")).collect();
+    let text = format!("a\n\n{}\n\nChecks: none", names.join("\n"));
+    let args = ["commit", "-q", "--allow-empty", "-m", &text];
+    f.git(&[&["-C", "client"], &args[..]].concat());
+    let tip = f.git(&["-C", "client", "rev-parse", "HEAD"]);
+    push(&f);
+    let (pr, _) = prepare_pr(&f, "a", &tip, &main, 0);
+    let html = costs("with 32", &pr, [39, 156], [76, 184]); // 38, 149; 74, 176
+    assert!(html.contains("Waits for") && html.contains(" and 31 other issues"));
+    limits.finish();
+}

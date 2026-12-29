@@ -490,12 +490,31 @@ pub(super) fn release(number: u64, branch: Option<&str>, by: By<'_>) -> Result<(
 }
 
 /// How many different issues one candidate may name.
-const MAX_NAMED: usize = 32;
+pub(super) const MAX_NAMED: usize = 32;
 
-/// The issues a candidate's commits finish, each with its commit on main.
+/// What a commit says of an issue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Says {
+    Fixes,
+    After,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Name {
+    number: u64,
+    /// The first commit that finishes it, as it will be on main.
+    fixes: Option<Id>,
+    /// The candidate is to land after it is closed.
+    after: bool,
+}
+
+/// The issues a candidate's commits finish or wait for.
 pub(super) struct Named {
-    list: [Option<(u64, Id)>; MAX_NAMED],
+    list: [Option<Name>; MAX_NAMED],
+    /// Some that they finish are left out.
     more: bool,
+    /// Some that they wait for are.
+    unread: bool,
 }
 
 impl Named {
@@ -503,22 +522,29 @@ impl Named {
         Self {
             list: [None; MAX_NAMED],
             more: false,
+            unread: false,
         }
     }
 
     pub(super) fn commit(&mut self, id: Id, body: &[u8]) {
-        fixes(body, |number| {
-            for slot in &mut self.list {
-                match slot {
-                    Some((named, _)) if *named == number => return,
-                    Some(_) => {}
-                    None => {
-                        *slot = Some((number, id));
-                        return;
-                    }
+        names(body, |says, number| {
+            let mut slots = self.list.iter_mut();
+            let Some(slot) = slots.find(|s| s.is_none_or(|name| name.number == number)) else {
+                match says {
+                    Says::Fixes => self.more = true,
+                    Says::After => self.unread = true,
                 }
+                return;
+            };
+            let name = slot.get_or_insert(Name {
+                number,
+                fixes: None,
+                after: false,
+            });
+            match says {
+                Says::Fixes => name.fixes = name.fixes.or(Some(id)),
+                Says::After => name.after = true,
             }
-            self.more = true;
         });
     }
 
@@ -530,37 +556,55 @@ impl Named {
         ticket: &[u8; 32],
         prepare: CallIn<'_>,
     ) -> Result<bool, Failure> {
-        let statement = db.statement("name_issue")?;
         let mut names = [[0; 64]; MAX_NAMED];
-        let mut args = [[Arg::Value(Uint(0)); 4]; MAX_NAMED];
-        for ((name, args), (number, id)) in names
-            .iter_mut()
-            .zip(&mut args)
-            .zip(self.list.iter().flatten())
-        {
+        let mut fixes = [[Arg::Value(Uint(0)); 4]; MAX_NAMED];
+        let fixed = self.list.iter().flatten();
+        let fixed = fixed.filter_map(|name| Some((name.number, name.fixes?)));
+        let mut finishes = 0;
+        for ((name, args), (number, id)) in names.iter_mut().zip(&mut fixes).zip(fixed) {
+            finishes += 1;
             let name = format_into(name, format_args!("{id}")).map_err(|_| invalid())?;
             *args = [
                 Arg::Value(Bytes(ticket)),
-                Arg::Value(Uint(*number)),
+                Arg::Value(Uint(number)),
                 Arg::Value(Text(name)),
                 Arg::Value(Value::Bool(self.more)),
             ];
         }
+        // Number 0, which is no issue's, stands for those left out.
+        let after = self.list.iter().flatten().filter(|name| name.after);
+        let after = after.map(|name| (name.number, name.fixes.is_some()));
+        let after = after.chain(self.unread.then_some((0, false)));
+        let mut waits = 0;
+        let mut waited = [[Arg::Value(Uint(0)); 3]; MAX_NAMED + 1];
+        for (args, (number, own)) in waited.iter_mut().zip(after) {
+            waits += 1;
+            *args = [
+                Arg::Value(Bytes(ticket)),
+                Arg::Value(Uint(number)),
+                Arg::Value(Value::Bool(own)),
+            ];
+        }
+        let (name, wait) = (db.statement("name_issue")?, db.statement("name_wait")?);
+        let fixes = fixes.iter().take(finishes).map(|args| CallIn {
+            statement: name,
+            args,
+        });
+        let waited = waited.iter().take(waits).map(|args| CallIn {
+            statement: wait,
+            args,
+        });
         let look = [Arg::Value(Bytes(ticket))];
         let look = CallIn {
             statement: db.statement("take_commits")?,
             args: &look,
         };
-        let n = self.list.iter().flatten().count();
-        let mut all = [look; MAX_NAMED + 2];
-        for (slot, call) in all
-            .iter_mut()
-            .zip(calls(prepare, statement, &args))
-            .take(n + 1)
-        {
+        let mut all = [look; 2 * MAX_NAMED + 3];
+        let calls = std::iter::once(prepare).chain(fixes).chain(waited);
+        for (slot, call) in all.iter_mut().zip(calls) {
             *slot = call;
         }
-        db.txn(all.get(..n + 2).ok_or_else(invalid)?)
+        db.txn(all.get(..finishes + waits + 2).ok_or_else(invalid)?)
     }
 }
 
@@ -591,11 +635,16 @@ fn trailer(line: &str) -> Option<&str> {
     named.then_some(key)
 }
 
-/// The numbers a commit says it finishes: lines `Fixes #1001` alone in a
-/// paragraph right above the trailers, or above a `Next:` block before those.
-/// Older commits close with review lines too. Quoted or anywhere else the
-/// lines are only text.
-fn fixes(body: &[u8], mut take: impl FnMut(u64)) {
+/// The numbers a commit says it finishes or waits for: lines `Fixes #1001`
+/// and `After: #1001` alone in the paragraphs right above the trailers, or
+/// above a `Next:` block before those. Older commits close with review lines
+/// too. Quoted or anywhere else the lines are only text.
+fn names(body: &[u8], mut take: impl FnMut(Says, u64)) {
+    let line = |line: &str| {
+        let of = |prefix| Some(whole(line.strip_prefix(prefix)?).ok()?);
+        let fixes = of("Fixes #").map(|n| (Says::Fixes, n));
+        fixes.or_else(|| Some((Says::After, of("After: #")?)))
+    };
     let Some(at) = body.windows(2).position(|pair| pair == b"\n\n") else {
         return;
     };
@@ -615,23 +664,28 @@ fn fixes(body: &[u8], mut take: impl FnMut(u64)) {
                     .any(|name| name.eq_ignore_ascii_case(key(line)))
             })
     };
-    if !blocks.next().is_some_and(trailers) {
+    let Some(closing) = blocks.next().filter(|block| trailers(block)) else {
         return;
-    }
+    };
     let mut block = blocks.next();
     if block.is_some_and(|block| block.starts_with("Next:")) {
         block = blocks.next();
     }
-    // The first paragraph is the subject.
-    let (Some(block), Some(_)) = (block, blocks.next()) else {
-        return;
-    };
-    let number = |line: &str| {
-        line.strip_prefix("Fixes #")
-            .and_then(|digits| whole(digits).ok())
-    };
-    if block.split('\n').all(|line| number(line).is_some()) {
-        block.split('\n').filter_map(number).for_each(&mut take);
+    // `After:` reads as a trailer too. Passed over there it would let the PR
+    // land too early without a word. The first paragraph is the subject.
+    if block.is_some() {
+        for (says, number) in closing.split('\n').filter_map(line) {
+            take(says, number);
+        }
+    }
+    while let (Some(text), Some(above)) = (block, blocks.next()) {
+        if text.split('\n').any(|text| line(text).is_none()) {
+            return;
+        }
+        for (says, number) in text.split('\n').filter_map(line) {
+            take(says, number);
+        }
+        block = Some(above);
     }
 }
 
@@ -1159,7 +1213,10 @@ mod tests {
         let found = |message: &str| {
             let mut numbers = Vec::new();
             let body = format!("tree 1\nauthor A\n\n{message}");
-            fixes(body.as_bytes(), |n| numbers.push(n));
+            names(body.as_bytes(), |says, n| {
+                assert_eq!(says, Says::Fixes);
+                numbers.push(n);
+            });
             numbers
         };
         let ends = |text: &str| found(&format!("Subject\n\n{text}\n\n{END}"));
@@ -1212,14 +1269,66 @@ mod tests {
             assert_eq!(found(message), [], "{message:?}");
         }
         let mut none = 0;
-        fixes(b"no message", |n| none += n);
+        names(b"no message", |_, n| none += n);
         let mut one = 0;
-        fixes(b"author \xff\n\nS\n\nFixes #1\n\nReviewed-by: a", |n| {
+        names(b"author \xff\n\nS\n\nFixes #1\n\nReviewed-by: a", |_, n| {
             one += n
         });
         assert_eq!(one, 1);
-        fixes(b"a\n\nb\xff\n\nFixes #1\n\nReviewed-by: a", |n| none += n);
+        names(b"a\n\nb\xff\n\nFixes #1\n\nReviewed-by: a", |_, n| {
+            none += n
+        });
         assert_eq!(none, 0);
+    }
+
+    #[test]
+    fn a_wait_is_read_above_the_trailers_and_among_them() {
+        let found = |message: &str| {
+            let mut said = Vec::new();
+            names(format!("tree 1\n\n{message}").as_bytes(), |says, n| {
+                said.push((says, n));
+            });
+            said.sort_unstable_by_key(|(_, n)| *n);
+            said
+        };
+        let (fixes, after) = (Says::Fixes, Says::After);
+        for (text, want) in [
+            ("Why.\n\nAfter: #1\n\nChecks: a", &[(after, 1)][..]),
+            ("After: #1\n\nNext: the rest\n\nChecks: a", &[(after, 1)]),
+            // One paragraph, or one for each, in any order.
+            (
+                "Fixes #1\nAfter: #2\nAfter: #3\n\nChecks: a",
+                &[(fixes, 1), (after, 2), (after, 3)],
+            ),
+            (
+                "Fixes #1\n\nAfter: #2\n\nChecks: a",
+                &[(fixes, 1), (after, 2)],
+            ),
+            (
+                "After: #1\n\n\nFixes #2\n\nChecks: a",
+                &[(after, 1), (fixes, 2)],
+            ),
+            // It looks like a trailer.
+            ("Why.\n\nAfter: #1\nChecks: a", &[(after, 1)]),
+            (
+                "Fixes #1\n\nChecks: a\nAfter: #2",
+                &[(fixes, 1), (after, 2)],
+            ),
+            // Only text.
+            ("After: #1\n\nWhy.\n\nChecks: a", &[]),
+            ("Why.\nAfter: #1\n\nChecks: a", &[]),
+            ("After: #1\nand more\n\nChecks: a", &[]),
+            ("After: #1, #2\n\nChecks: a", &[]),
+            ("After #1\n\nChecks: a", &[]),
+            ("after: #1\n\nChecks: a", &[]),
+            ("> After: #1\n\nChecks: a", &[]),
+            ("After: #01\n\nChecks: a", &[]),
+            ("After: #1", &[]),
+        ] {
+            assert_eq!(found(&format!("Subject\n\n{text}\n")), want, "{text:?}");
+        }
+        assert_eq!(found("After: #1\n\nChecks: a\n"), []);
+        assert_eq!(found("After: #1\nChecks: a\n"), []);
     }
 
     #[test]
@@ -1234,14 +1343,25 @@ mod tests {
         named.commit(id(2), body(15, 32).as_bytes());
         assert!(!named.more);
         let list: Vec<_> = named.list.iter().flatten().copied().collect();
-        let first = (1..=20).map(|n| (n, id(1)));
+        let name = |number, by| Name {
+            number,
+            fixes: Some(id(by)),
+            after: false,
+        };
+        let first = (1..=20).map(|n| name(n, 1));
         assert_eq!(
             list,
             first
-                .chain((21..=32).map(|n| (n, id(2))))
+                .chain((21..=32).map(|n| name(n, 2)))
                 .collect::<Vec<_>>()
         );
         named.commit(id(3), body(32, 33).as_bytes());
-        assert!(named.more);
+        assert!(named.more && !named.unread);
+        // One that it waits for takes a place of the same 32.
+        named.commit(id(4), b"t\n\nS\n\nAfter: #32\n\nChecks: a");
+        let last = named.list.last().copied().flatten().unwrap();
+        assert!(last.after && last.fixes == Some(id(2)) && !named.unread);
+        named.commit(id(4), b"t\n\nS\n\nAfter: #34\n\nChecks: a");
+        assert!(named.unread);
     }
 }

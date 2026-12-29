@@ -1836,8 +1836,8 @@ the log of that job, whose address ends in the job's ID.
 The next free builder then takes the check. The answer `waiting` names the
 branch, the push, the check's key and the attempt. A refusal says why: another
 attempt came since, the push, main or the approval changed, or nothing may
-land by itself now, as while the branch is on hold, its review asks for a fix
-or landing is paused. Lift that first, then retry.
+land by itself now, as while the branch is on hold, its review asks for a
+fix, it waits for an issue or landing is paused. Lift that first, then retry.
 
 Take back one approval by the ID the list prints first, or stop all
 automatic landing and start it again:
@@ -1868,8 +1868,9 @@ PREPARED, to approve them too. Without a ticket only your own hold ends
 ([commits that change hands](DESIGN.md#commits-that-change-hands)).
 
 The queue, a PR's page and `checks` say why a push is not checked yet: it
-waits for a builder behind so many others, you or an agent hold it, a review asks for a
-fix, or its commits are over what a check takes. A push that a review sends
+waits for a builder behind so many others, you or an agent hold it, a review
+asks for a fix, it waits for an issue, or its commits are over what a check
+takes. A push that a review sends
 back gets no full check until it is pushed again or that reviewer thinks
 otherwise; to check it anyway, retry its last check, or land it without
 ([the order of checks](DESIGN.md#the-order-of-checks)).
@@ -2316,7 +2317,8 @@ isolation with a disposable repository first.
    when its newest push passes its checks and an agent's review allows it,
    [whatever is pushed](#land-when-ready) meanwhile. Both pages say what
    it waits for, such as **Lands when checks pass and an agent's review
-   allows it**, **Waiting for a fix: a review asks for one** or **Waiting
+   allows it**, **Waiting for a fix: a review asks for one**, **Waits for
+   #1001** with an issue's title, or **Waiting
    for the full check on the current main**, which is due again whenever
    main moved after the PR's checks passed. **What changed since you approved**
    shows only that difference and the commits you have not approved; it
@@ -2453,6 +2455,12 @@ A commit that says `Fixes #1001` above its `Checks:` line closes that
 issue once it has landed. `prepare-live` does this; without it, run
 `td-forge close-landed REPO` after landing. The first run only marks where
 to start, so run it once before the first such landing.
+
+A commit that says `After: #1001` there keeps its PR from being checked in
+full and from landing by itself until that issue is closed. Its approval
+stays, and it goes on by itself then. To let it go at once, close the issue,
+or land the PR by hand ([waiting for an
+issue](DESIGN.md#waiting-for-an-issue)).
 
 An agent claims an issue for its branch before it starts, and the list
 shows the branch. A claim ends by itself after a day without a push. To

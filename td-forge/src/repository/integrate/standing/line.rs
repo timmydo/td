@@ -54,6 +54,8 @@ impl Mark {
             Some(
                 "has a review that asks for a fix: a push lifts that, or that reviewer's next word",
             )
+        } else if self.gate.awaits.holds() {
+            Some("waits for an issue: see checks, and retry once that is closed")
         } else if self.reviewing() {
             Some("waits for a review that is asked for: retry once one allows it")
         } else if self.gate.missing() {

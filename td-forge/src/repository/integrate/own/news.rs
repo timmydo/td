@@ -256,6 +256,26 @@ impl<A: Reservations, W: Write> Teller<'_, A, W> {
         if matches!(state, "stale" | "landed" | "approved" | "overridden") {
             return Ok(());
         }
+        let awaits = &item.gate.awaits;
+        if awaits.holds() {
+            match awaits.open() {
+                // Known once for all pushes: its author named the issue.
+                Some((n, ..)) => self.say(
+                    name,
+                    format_args!("after {n} {name}"),
+                    format_args!("{awaits:#}"),
+                )?,
+                None => self.say(
+                    name,
+                    format_args!("after-none {revision}"),
+                    format_args!("{awaits:#}"),
+                )?,
+            }
+        }
+        if let Some(own) = awaits.own() {
+            let word = format_args!("after-own {revision}");
+            self.say(name, word, format_args!("{own}"))?;
+        }
         if let Some((stands, asked)) = branch.stuck {
             let text = match stands {
                 Progress::Failed => "the review failed; ask again with review-request",

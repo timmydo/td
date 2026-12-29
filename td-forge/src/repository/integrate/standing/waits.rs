@@ -9,6 +9,8 @@ pub(in super::super) struct Waits {
     then: &'static str,
     /// It says how the review stands.
     pub(in super::super) review: bool,
+    /// It waits for an issue, of which the gate says more.
+    pub(in super::super) issue: bool,
 }
 
 impl std::fmt::Display for Waits {
@@ -22,6 +24,7 @@ pub(in super::super) const PART: Waits = Waits {
     first: "Only its first commits are selected: yours to land",
     then: "",
     review: false,
+    issue: false,
 };
 
 /// What the full check on the current main is behind.
@@ -64,7 +67,8 @@ impl Mark {
     pub(in super::super) fn lacking(&self) -> bool {
         let failed = self.given_up || self.waits.as_ref().is_some_and(Main::failed);
         let whole = self.pending() && !failed && !self.part;
-        whole && !self.gate.asks_fix() && (self.gate.missing() || self.reviewing())
+        let stopped = self.gate.asks_fix() || self.gate.awaits.holds();
+        whole && !stopped && (self.gate.missing() || self.reviewing())
     }
 
     /// How the review stands that the candidate lacks.
@@ -94,6 +98,7 @@ impl Mark {
             first,
             then: "",
             review: false,
+            issue: false,
         };
         let main = self.unmet(state);
         let then = if main.is_some() || self.later {
@@ -105,6 +110,7 @@ impl Mark {
             first,
             then,
             review: true,
+            issue: false,
         };
         let after = "Approved to land when ready, after the PR below";
         match state {
@@ -126,6 +132,10 @@ impl Mark {
             _ if main.is_some_and(Check::failed) => {
                 says("Check failed on the current main: lands once a new push or a retry passes")
             }
+            _ if self.gate.awaits.holds() => Waits {
+                issue: true,
+                ..says("Waits for an issue")
+            },
             "stacked" => says(after),
             "pass" => match (self.lacks(), main) {
                 (Some(lacks), _) => review(lacks),
