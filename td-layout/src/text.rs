@@ -82,7 +82,8 @@ pub fn fit(
         0.0,
         styled.budget(),
         &mut pending,
-    )?;
+    )?
+    .indent(width)?;
     let (laid, lines, end) = count(styled, flow, &run, cap, &mut counters)?;
     Ok(Fit {
         laid,

@@ -3977,9 +3977,9 @@ oblique are italic; a size is its computed pixels times the scale,
 rounded to a whole device pixel and clamped to td-ui's prose size
 bound, `prose::MIN_SIZE` to `MAX_SIZE` (6 to 192, `Size::clamped`),
 the same size in td-layout's measuring and in the paint.
-Small caps, `text-transform` and `text-indent` are not applied
-(td-layout keeps the last two unapplied); `letter-spacing` is, as
-td-layout lays it.
+td-layout applies `text-transform`, first-line `text-indent` and
+`letter-spacing` while measuring and laying out text (td-layout/DESIGN.md
+§4). Small caps remain unsupported.
 
 ### Subresources
 
@@ -5254,7 +5254,9 @@ text (below, "Generated text"). Matches
 are places, so they outlive a relayout; showing one
 scrolls its line into the pane, and each is marked by the pixels its
 glyphs span, the advances replayed through the layout's metrics, since
-td-layout keeps no glyphs.
+td-layout keeps no glyphs. Find and copy use text before CSS case
+conversion. Where several painted glyphs represent one source scalar,
+their shared source range selects them together.
 
 **Selection** is two places, kept unchanged by scrolling, a relayout,
 `F8` and a resize. A point of the pane falls on a line by its height

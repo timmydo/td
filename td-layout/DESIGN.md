@@ -263,7 +263,7 @@ DOM node: `StyledDocument::fragment_text` reads either kind's text and
 `generated_box` names a generated one's box. Offsets are into decoded DOM
 text, not source HTML bytes. A fragment cannot cross text nodes. Contiguous
 unaltered source may coalesce, up to `MAX_FRAGMENT_SCALARS` (1,024)
-scalars a fragment, past which the run starts another fragment where
+displayed scalars a fragment, past which the run starts another fragment where
 the last ended: a painter then finds its clip by fragments' x and
 width, skipping those wholly before it, and replays at most that many
 scalars before the clip in a line, however long the line. A collapsed
@@ -371,9 +371,32 @@ prose contract: this differs from CSS pre/pre-wrap. A bare empty inline
 sequence does not generate a line; an explicit newline does, and
 preserves the following empty line. This differs from prose's
 empty-input one-line rule.
-Text-transform and text-indent are retained in the style but initially
-not applied. Block content widths are floored to whole pixels for the
-prose-compatible break test; output positions retain subpixel precision.
+Block content widths are floored to whole pixels for the prose-compatible
+break test. Output positions retain subpixel precision.
+
+**Case and the first line.** For `text-transform`, measure and replay
+the same display scalars after whitespace processing. Uppercase and
+lowercase use Rust core's unconditional Unicode mappings. Capitalize
+uppercases the first letter of an alphanumeric word. Apostrophes,
+U+2019, underscore and marks U+0300 through U+036F continue a word.
+A change of inline style, a node boundary or a soft wrap does not
+start one. A hard break or an atomic inline does. Locale-specific
+and contextual casing, distinct titlecase mappings and full Unicode
+word segmentation are outside this subset.
+
+Treat an expansion as one source unit for wrapping and cutting.
+Each output scalar takes its own advance and letter spacing, with
+the same source byte range. The fragment keeps the word state at
+its start. Its displayed scalar bound includes expansions. Extra
+scalars each cost one work unit during measurement and layout.
+Intrinsic widths use the same transform.
+
+The initial pen of a block's first inline sequence includes its
+signed `text-indent`, rounded to 1/64 px, resolving percentages
+against the block's content width before floats narrow the line.
+Intrinsic measurements use zero for the percentage basis. Wrapping,
+tabs and alignment see this pen. Later lines and inline sequences
+after a block child have no indent. No source space is synthesized.
 
 **Tab stops.** Where white space is preserved, a tab advances to the
 next multiple of the tab interval measured from its line's start pen,

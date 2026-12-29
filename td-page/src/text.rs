@@ -794,9 +794,19 @@ impl<'a, F: FnMut(Event<'a>) -> ControlFlow<()>> Walker<'a, '_, F> {
                     let mut flow = ControlFlow::Continue(());
                     let mut reported = false;
                     let each = &mut self.each;
-                    plain(laid, measure, line, f, |e| {
+                    let text = fragment_text(laid, f);
+                    source_extents(laid, measure, line, f, None, |e, _| {
                         reported = true;
-                        flow = each(Event::Scalar(e.shown, e.start, e.end, e.width == 0.0));
+                        let c = if f.display == DisplayText::Source {
+                            (e.start.offset as usize)
+                                .checked_sub(f.range.start)
+                                .and_then(|at| text.get(at..))
+                                .and_then(|s| s.chars().next())
+                                .unwrap_or(e.shown)
+                        } else {
+                            e.shown
+                        };
+                        flow = each(Event::Scalar(c, e.start, e.end, e.width == 0.0));
                         flow
                     });
                     flow?;
@@ -1690,6 +1700,36 @@ pub(crate) fn replay(
     }
 }
 
+/// Case conversion can give several glyphs the same source range.
+/// The caret and the first ellipsis boundary see one source unit.
+pub(crate) fn source_extents(
+    laid: &Laid,
+    measure: &mut (impl FontMetrics + ?Sized),
+    line: &Line,
+    f: &TextFragment,
+    direction: Option<bool>,
+    mut each: impl FnMut(Extent, bool) -> ControlFlow<()>,
+) -> bool {
+    let mut held: Option<(Extent, bool)> = None;
+    let ok = replay(laid, measure, line, f, direction, |e, rtl, _| {
+        if let Some((previous, _)) = held.as_mut().filter(|(p, _)| p.start == e.start) {
+            let right = (previous.x + previous.width).max(e.x + e.width);
+            previous.x = previous.x.min(e.x);
+            previous.width = right - previous.x;
+            return ControlFlow::Continue(());
+        }
+        if let Some((previous, dir)) = held.take() {
+            each(previous, dir)?;
+        }
+        held = Some((e, rtl));
+        ControlFlow::Continue(())
+    });
+    if let Some((e, rtl)) = held {
+        let _ = each(e, rtl);
+    }
+    ok
+}
+
 fn plain(
     laid: &Laid,
     measure: &mut (impl FontMetrics + ?Sized),
@@ -1982,7 +2022,7 @@ fn place_on(
                 // Whether a scalar with an advance came before: a mark of
                 // none after it is its, and `settle` keeps them together.
                 let mut based = false;
-                directed(laid, measure, line, f, |e, rtl, _| {
+                source_extents(laid, measure, line, f, direction(laid, f), |e, rtl| {
                     if e.width > 0.0 {
                         based = true;
                         if x >= e.x && x < e.x + e.width {
@@ -2069,7 +2109,7 @@ pub fn locate(laid: &Laid, measure: &mut dyn FontMetrics, place: Place) -> Optio
                 x = f.x + f.width;
                 if place < item.end || (place == item.end && direction(laid, f).is_some()) {
                     let mut based = false;
-                    directed(laid, measure, line, f, |e, rtl, _| {
+                    source_extents(laid, measure, line, f, direction(laid, f), |e, rtl| {
                         if place <= e.start {
                             // Marks draw at the glyph pen. The RTL caret
                             // after their base stays on its left edge.
@@ -2206,6 +2246,70 @@ mod tests {
             "hello"
         );
         assert_eq!(all(&laid("<ol style='user-select:none'><li>one<li><span style='user-select:text'>two</span></ol>")), "two");
+    }
+
+    #[test]
+    fn transform_mixed_direction_expansion_has_two_outer_caret_edges() {
+        let laid = laid("<p dir=rtl style='text-transform:uppercase'>ŉ</p>");
+        let line = &laid.lines()[0];
+        let f = &line.fragments[0];
+        let mut m = measure(WANT);
+        let mut points = Vec::new();
+        assert!(source_extents(
+            &laid,
+            &mut m,
+            line,
+            f,
+            direction(&laid, f),
+            |e, rtl| {
+                points.push((e.start, e.end, rtl));
+                ControlFlow::Continue(())
+            }
+        ));
+        let (start, end, rtl) = points[0];
+        let (left, right) = (f.x, f.x + f.width);
+        assert_eq!(
+            locate(&laid, &mut m, start).unwrap().1,
+            if rtl { right } else { left }
+        );
+        assert_eq!(
+            locate(&laid, &mut m, end).unwrap().1,
+            if rtl { left } else { right }
+        );
+    }
+
+    #[test]
+    fn transform_paints_expansions_but_copy_find_and_motion_read_source() {
+        let laid = laid(
+            "<body style='margin:0'><p style='text-indent:14px;text-transform:uppercase'>ßeta</p>",
+        );
+        let line = &laid.lines()[0];
+        let mut m = measure(WANT);
+        let mut visual = Vec::new();
+        assert!(extents(&laid, &mut m, line, &line.fragments[0], |e| visual.push(e)));
+        assert_eq!(visual.iter().map(|e| e.shown).collect::<String>(), "SSETA");
+        assert_eq!(visual[0].x, 14.);
+        let from = visual[0].start;
+        let to = visual[0].end;
+        assert_eq!(visual[1].start, from);
+        assert_eq!(visual[1].end, to);
+        assert_eq!(mv(&laid, from, Move::Right), to);
+        assert_eq!(mv(&laid, to, Move::Left), from);
+        for (fraction, expected) in [(0.8, from), (1.2, to)] {
+            assert_eq!(
+                place_at(&laid, &mut m, 14. + fraction * visual[0].width, line.y + 1.)
+                    .unwrap()
+                    .0,
+                expected
+            );
+        }
+        assert_eq!(locate(&laid, &mut m, to).unwrap().1, visual[2].x);
+        assert_eq!(all(&laid), "ßeta");
+        let page = Budget::new(16 << 20).unwrap();
+        assert_eq!(crate::search::find(&laid, "ßeta", &page).unwrap().len(), 1);
+        assert!(crate::search::find(&laid, "SSETA", &page)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]

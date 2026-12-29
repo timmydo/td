@@ -1567,6 +1567,10 @@ impl Laid {
         let Some(style) = self.styled.style(text.style) else {
             return false;
         };
+        // Equal raw advances need not survive case conversion.
+        if keyword(style, Property::TextTransform) != "none" {
+            return false;
+        }
         before.bytes().zip(after.bytes()).all(|(a, b)| {
             if a == b {
                 return true;

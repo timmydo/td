@@ -5,7 +5,9 @@
 //! uses. Work is charged per box and scalar, as layout's is.
 use super::table::{units, up, Measured};
 use super::*;
-use crate::inline::{advance, letter_spacing, shown, tab_advance, tab_interval, white_space};
+use crate::inline::{
+    advance, letter_spacing, shown, tab_advance, tab_interval, transformed, white_space,
+};
 
 /// Work a measured block, table or image costs: its style read, its
 /// edges resolved and its children gathered or size taken take some ten
@@ -18,6 +20,8 @@ fn whole(units: i64) -> i64 {
 /// An inline sequence measured so far.
 #[derive(Default)]
 struct Measure {
+    /// Only the first solid item consumes this. An empty line drops it.
+    indent: i64,
     /// The line's pen, its last non-space's end.
     line: i64,
     /// Spaces after it, laid only if a non-space follows on the line.
@@ -44,6 +48,7 @@ impl Measure {
         self.word_pending = 0;
     }
     fn solid(&mut self, advance: i64) {
+        let advance = advance.saturating_add(core::mem::take(&mut self.indent));
         self.line = self
             .line
             .saturating_add(self.pending)
@@ -55,6 +60,16 @@ impl Measure {
             .saturating_add(advance);
         self.word_pending = 0;
     }
+    fn atomic(&mut self, least: i64, most: i64, soft: bool) {
+        if soft {
+            self.opportunity();
+        }
+        self.solid(least);
+        self.line = self.line.saturating_add(most.saturating_sub(least));
+        if soft {
+            self.opportunity();
+        }
+    }
     fn space(&mut self, advance: i64, soft: bool) {
         self.pending = self.pending.saturating_add(advance);
         if soft {
@@ -64,6 +79,7 @@ impl Measure {
         }
     }
     fn hard_break(&mut self) {
+        self.indent = 0;
         self.opportunity();
         self.max = self.max.max(whole(self.line));
         self.line = 0;
@@ -73,6 +89,13 @@ impl Measure {
 }
 
 impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
+    fn intrinsic_indent(&self, strut: StyleId) -> Result<i64, Error> {
+        let style = self.styled.style(strut).ok_or(Error::Invalid)?;
+        Ok(units(
+            length(style, Property::TextIndent, Some(0.)).unwrap_or(0.),
+        ))
+    }
+
     /// The intrinsic widths of the content of a block container, the
     /// siblings from `first` up to `until`, in whole px as 1/64 px.
     pub(super) fn content_intrinsic(
@@ -107,6 +130,7 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
         let (mut min, mut max) = measured?;
         // A marker before nothing inline is a line of its own.
         if let Some((advance, _)) = lead {
+            let advance = advance.saturating_add(self.intrinsic_indent(strut)?);
             min = min.max(whole(advance));
             max = max.max(whole(advance));
         }
@@ -125,6 +149,7 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
             let (least, most) = match event {
                 Event::Block(id) => {
                     if let Some((advance, _)) = lead.take() {
+                        let advance = advance.saturating_add(self.intrinsic_indent(strut)?);
                         min = min.max(whole(advance));
                         max = max.max(whole(advance));
                     }
@@ -352,6 +377,10 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
         depth: usize,
     ) -> Result<(i64, i64), Error> {
         let mut m = Measure::new();
+        let mut in_word = false;
+        if range.start == 0 {
+            m.indent = self.intrinsic_indent(strut)?;
+        }
         let mut stops: Option<i64> = None;
         // An inside marker: whole, a wrap opportunity after it where its
         // item wraps, and spaces after it dropped as at a line's start.
@@ -393,18 +422,9 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
                         .ok_or(Error::Invalid)?;
                     let role = self.role(&b)?;
                     let (least, most) = self.block_intrinsic(id, b, role, depth + 1)?;
-                    if soft {
-                        m.opportunity();
-                        m.min = m.min.max(whole(least));
-                        m.line = m.line.saturating_add(m.pending).saturating_add(most);
-                        m.pending = 0;
-                    } else {
-                        m.word = m.word.saturating_add(m.word_pending).saturating_add(least);
-                        m.word_pending = 0;
-                        m.line = m.line.saturating_add(m.pending).saturating_add(most);
-                        m.pending = 0;
-                    }
+                    m.atomic(least, most, soft);
                     m.last_space = false;
+                    in_word = false;
                     m.previous_cr = false;
                     continue;
                 }
@@ -422,6 +442,7 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
                     .ok_or(Error::Invalid)?;
                     let (preserve, newline, soft) = white_space(style);
                     let spacing = letter_spacing(style);
+                    let mode = keyword(style, Property::TextTransform);
                     for scalar in text.chars() {
                         self.counters.step(1)?;
                         if m.previous_cr && scalar == '\n' && newline {
@@ -431,6 +452,7 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
                         m.previous_cr = scalar == '\r' && newline;
                         if newline && matches!(scalar, '\n' | '\r') {
                             m.hard_break();
+                            in_word = false;
                             m.previous_cr = scalar == '\r';
                             continue;
                         }
@@ -440,6 +462,7 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
                         }
                         m.last_space = !preserve && ascii_space;
                         let (shown, _) = shown(scalar, preserve);
+                        let glyphs = transformed(mode, shown, &mut in_word);
                         if shown == '\t' {
                             let interval = match stops {
                                 Some(interval) => interval,
@@ -451,18 +474,24 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
                                     interval
                                 }
                             };
-                            let pen = m.line.saturating_add(m.pending);
+                            let pen = m.line.saturating_add(m.pending).saturating_add(m.indent);
                             m.space(tab_advance(pen, interval), soft);
                         } else if shown == ' ' {
                             m.space(advance(self.metrics, style, ' ', spacing), soft);
                         } else {
-                            m.solid(advance(self.metrics, style, shown, spacing));
+                            for (i, glyph) in glyphs.enumerate() {
+                                if i != 0 {
+                                    self.counters.step(1)?;
+                                }
+                                m.solid(advance(self.metrics, style, glyph, spacing));
+                            }
                         }
                     }
                 }
                 BoxKind::Break => {
                     self.counters.step(1)?;
                     m.hard_break();
+                    in_word = false;
                 }
                 BoxKind::Image => {
                     self.counters.step(MEASURE_BOX)?;
@@ -480,19 +509,13 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
                     let (least, most) = self.image_intrinsic(&b)?;
                     let around = up(margin.horizontal());
                     let soft = !matches!(keyword(style, Property::WhiteSpace), "pre" | "nowrap");
-                    if soft {
-                        // A wrap opportunity on each side (DESIGN.md §5).
-                        m.opportunity();
-                        m.min = m.min.max(whole(least + around));
-                        m.line = m
-                            .line
-                            .saturating_add(m.pending)
-                            .saturating_add(most + around);
-                        m.pending = 0;
-                    } else {
-                        m.solid(most + around);
-                    }
+                    m.atomic(
+                        if soft { least } else { most } + around,
+                        most + around,
+                        soft,
+                    );
                     m.last_space = false;
+                    in_word = false;
                     m.previous_cr = false;
                 }
                 _ => return Err(Error::Invalid),

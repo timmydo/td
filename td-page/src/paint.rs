@@ -1563,9 +1563,16 @@ fn ellipsis<'a>(
     let marker = crate::page::px(measure.advance(style, '…'));
     let x = area.x + area.width - marker;
     let first = line.fragments.first()?;
-    let first_style = laid.styled().style(first.style)?;
-    let ch = text::fragment_text(laid, first).chars().next()?;
-    let start = first.x + crate::page::px(measure.advance(first_style, ch));
+    // Preserve the first whole source scalar, even if case expands it.
+    if !p.work(first.range.len()) {
+        return None;
+    }
+    let mut edge = None;
+    text::source_extents(laid, measure, line, first, None, |e, _| {
+        edge = Some(e.x + e.width);
+        ControlFlow::Break(())
+    });
+    let start = edge?;
     (marker > 0.0 && start <= x).then_some((style, x))
 }
 
@@ -3022,6 +3029,16 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn transform_applies_to_generated_text_and_first_ellipsis_glyph() {
+        let rendered = |width| {
+            let html=format!("<style>div::before{{content:'ß'}}</style><div style='white-space:nowrap;overflow:hidden;text-overflow:ellipsis;width:{width}px;text-transform:uppercase'>iabcde</div>");
+            glyphs(&draws_in(&html, Marks::default(), false).0)
+        };
+        assert_eq!(rendered(240), "SSIABCDE");
+        assert!(!rendered(17).contains('…'));
     }
 
     #[test]

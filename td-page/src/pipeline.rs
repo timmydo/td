@@ -1170,6 +1170,58 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn transform_refresh_remeasures_script_text_before_replay() {
+        let page = Budget::new(64 << 20).unwrap();
+        let cancel = AtomicBool::new(false);
+        for mode in ["none", "uppercase", "lowercase", "capitalize"] {
+            let tree = |value| {
+                let html =
+                    format!("<p style='font-family:monospace;text-transform:{mode}'>{value}</p>");
+                let doc = td_html::document::parse(&html).unwrap();
+                BudgetShared::new(&page, Tree::from_snapshot(doc, &page).unwrap()).unwrap()
+            };
+            let mut measure = measure(WANT);
+            let old = measure_layout(
+                &tree("b"),
+                80,
+                None,
+                WANT,
+                &mut measure,
+                &cancel,
+                &page,
+                || false,
+                None,
+            )
+            .unwrap();
+            let new = text_layout(&old, &tree("d"), &mut measure, &cancel)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                core::ptr::eq(old.lines(), new.lines()),
+                mode == "none",
+                "{mode}"
+            );
+            let line = &new.lines()[0];
+            let mut glyphs = String::new();
+            assert!(crate::text::extents(
+                &new,
+                &mut measure,
+                line,
+                &line.fragments[0],
+                |e| glyphs.push(e.shown)
+            ));
+            assert_eq!(
+                glyphs,
+                if matches!(mode, "uppercase" | "capitalize") {
+                    "D"
+                } else {
+                    "d"
+                }
+            );
+        }
+    }
+
+    #[test]
     fn css_controls_reuse_requires_a_cascade_independent_of_public_text() {
         let page = Budget::new(64 << 20).unwrap();
         for (selector, reuse) in [

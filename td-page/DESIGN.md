@@ -23,13 +23,16 @@ preserves digit order inside right-to-left runs.
 
 One preliminary replay measures advances into fixed stack buffers
 bounded by td-layout's MAX_FRAGMENT_SCALARS. The normal replay visits
-source places in logical order with those visual positions. Paint,
-hit halves and caret positions agree. Copy, find and page descriptions
-keep the source scalars. Only painted glyphs mirror common brackets
+source places in logical order with those visual positions. CSS case
+expansions use one source range and separate glyph advances. Hit tests
+and caret motion treat their combined extent as one source unit. Paint,
+hit halves and caret positions agree. Copy and find keep source scalars. Page
+descriptions reflect CSS case conversion in DOM order. Only painted
+glyphs mirror common brackets
 and use contextual Arabic presentation forms. Nonspacing marks allow
 joining, as do tatweel and ZWJ. ZWNJ interrupts it. A page font that
 lacks the presentation glyph keeps the original scalar. Layout uses
-the original advances.
+the advances after CSS case conversion and before presentation shaping.
 
 This is fragment-local. There is no reordering across markup, collapsed
 space fragments or wrap boundaries, CSS direction override, general
@@ -344,8 +347,9 @@ The node index, decorations, sheet bases and font rules stay shared.
 The old layout continues to see the old document.
 
 For up to 64 KiB across changed text nodes, equal-length changes
-in ordinary text boxes can also keep the geometry, stacking and line
-indexes. At most 4096 differing bytes are measured across those nodes.
+in ordinary text boxes with `text-transform: none` can also keep the
+geometry, stacking and line indexes. At most 4096 differing bytes are
+measured across those nodes.
 Each differing byte must replace one ASCII letter or digit
 with another of equal scalar advance in that style. Thus byte offsets,
 line breaking, space folding and measurement are unchanged. Vertical

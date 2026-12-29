@@ -860,6 +860,9 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
             &mut self.pending,
         )?
         .naming(block);
+        if range.start == 0 {
+            flow = flow.indent(container.width)?;
+        }
         if nesting {
             flow.nesting(&mut self.nested, &self.boxes, offset);
         }
@@ -1999,7 +2002,7 @@ fn permute<T>(items: &mut [T], to: &mut [u32]) -> Result<(), Error> {
     }
     Ok(())
 }
-fn length(style: &ComputedStyle, p: Property, basis: Option<f64>) -> Option<f64> {
+pub(crate) fn length(style: &ComputedStyle, p: Property, basis: Option<f64>) -> Option<f64> {
     match style.get(p) {
         Some(ComputedValue::Length(Length::Px(n))) => Some(*n),
         Some(ComputedValue::Length(Length::Percent(percent))) => {
@@ -2590,6 +2593,91 @@ mod tests {
             })
             .unwrap()
     }
+    #[test]
+    fn text_indent_changes_only_the_first_line_and_used_width() {
+        for (html, css, xs) in [
+            (
+                "<p>abcde<br>f",
+                "p{width:40px;text-indent:20%}",
+                vec![8., 0., 0.],
+            ),
+            (
+                "<p>a<br>b",
+                "p{width:40px;text-indent:calc(25% - 2px);text-align:center}",
+                vec![20., 16.],
+            ),
+            ("<p>abcde", "p{width:32px;text-indent:-8px}", vec![-8.]),
+            (
+                "<div>a<p>b</p>c</div>",
+                "div{text-indent:12px}",
+                vec![12., 12., 0.],
+            ),
+            ("<p>a<br>b", "p{text-indent:5.5px}", vec![5.5, 0.]),
+        ] {
+            let doc = td_html::document::parse(html).unwrap();
+            let styled =
+                StyledDocument::new(&doc, &sheets(css), html.len(), Limits::default()).unwrap();
+            let out = layout(&styled, &mut Metrics, &Request::new(400., 300.)).unwrap();
+            assert_eq!(
+                out.lines
+                    .iter()
+                    .map(|l| l.fragments[0].x)
+                    .collect::<Vec<_>>(),
+                xs,
+                "{css}"
+            );
+        }
+    }
+
+    fn badge_width(child: &str, indent: i32) -> f64 {
+        let html = format!("<div id=badge>{child}</div>");
+        let doc = td_html::document::parse(&html).unwrap();
+        let css=sheets(&format!("#badge{{display:inline-block;text-indent:{indent}px}} p{{text-indent:0;width:20px}} i{{display:inline-block;width:30px}} img{{width:30px;height:4px}} li{{list-style-position:inside}}"));
+        let styled = StyledDocument::new(&doc, &css, html.len(), Limits::default()).unwrap();
+        let out = layout(&styled, &mut Metrics, &Request::new(20., 300.)).unwrap();
+        find(&doc, &out, "badge").content.width
+    }
+
+    #[test]
+    fn indent_does_not_widen_empty_lines() {
+        for child in [
+            "\n  <p>x</p>",
+            "<br>",
+            "<em style='position:absolute'>x</em>",
+        ] {
+            assert_eq!(badge_width(child, 40), badge_width(child, 0), "{child}");
+        }
+    }
+
+    #[test]
+    fn indent_belongs_to_initial_replaced_or_atomic_item() {
+        for child in ["<img src=x>", "<i></i>"] {
+            assert_eq!(badge_width(child, 10), 40., "{child}");
+            assert_eq!(badge_width(child, -10), 20., "{child}");
+        }
+    }
+
+    #[test]
+    fn indent_applies_to_standalone_inside_marker() {
+        for child in ["<li></li>", "<li><div></div></li>"] {
+            assert_eq!(
+                badge_width(child, 40),
+                badge_width(child, 0) + 40.,
+                "{child}"
+            );
+        }
+    }
+
+    #[test]
+    fn transform_and_indent_agree_with_intrinsic_measurement() {
+        let html = "<p><span id=badge>ß</span></p>";
+        let doc = td_html::document::parse(html).unwrap();
+        let css = sheets("span{display:inline-block;text-transform:uppercase;text-indent:4px}");
+        let styled = StyledDocument::new(&doc, &css, html.len(), Limits::default()).unwrap();
+        let out = layout(&styled, &mut Metrics, &Request::new(400., 300.)).unwrap();
+        assert_eq!(find(&doc, &out, "badge").content.width, 20.);
+    }
+
     #[test]
     fn widths_box_sizing_and_percentage_edges() {
         let html = "<div id=outer><p id=inner>x</p></div>";

@@ -51,6 +51,8 @@ pub struct TextFragment {
     pub range: Range<usize>,
     pub style: StyleId,
     pub display: DisplayText,
+    /// Whether this fragment starts within a word, for capitalization.
+    pub in_word: bool,
     pub x: f64,
     pub width: f64,
     /// A `::before` or `::after`'s text, no DOM text's (DESIGN.md,
@@ -288,7 +290,7 @@ pub(crate) struct Pending {
     space: bool,
     /// A preserved tab: its advance is its stop interval until queued.
     tab: bool,
-    atomic: Option<Atomic>,
+    content: Content,
     /// DOM text, or generated text with `range` in the generated text.
     source: Source,
 }
@@ -306,16 +308,25 @@ impl Source {
         self != Self::Dom
     }
 }
-/// An item laid whole: an image, an inside list marker, or an
-/// inline-block, its index among the items and its border box from its
-/// margin box's top left.
+/// A source scalar or an atomic item. Keep case metadata in the space
+/// occupied by an inline-block's geometry when laying one of those.
 #[derive(Clone, Copy)]
-enum Atomic {
+enum Content {
+    Text {
+        in_word: bool,
+        glyphs: u8,
+    },
     /// Its width, height and left margin, and how far its border box
     /// rises above the baseline.
     Image(f64, f64, f64, f64),
     Marker(MarkerKind, i32),
+    /// An inline-block's item index and border box relative to its margin box.
     Apart(u32, [f64; 4]),
+}
+impl Content {
+    fn atomic(self) -> bool {
+        !matches!(self, Self::Text { .. })
+    }
 }
 /// A list item's marker, measured: its item, style, text and line metrics,
 /// all in 1/64 CSS px.
@@ -533,7 +544,8 @@ pub fn wrap_text_with_budget(
     counters.step(runs.len())?;
     let mut sink = AllLines(BudgetVec::new(memory)?);
     let mut pending = BudgetVec::new(memory)?;
-    let mut flow = Flow::new(styled, metrics, width, strut, 0.0, memory, &mut pending)?;
+    let mut flow = Flow::new(styled, metrics, width, strut, 0.0, memory, &mut pending)?
+        .indent(f64::from(width))?;
     for run in runs {
         flow.text(run, &mut counters, &mut sink)?;
     }
@@ -563,6 +575,8 @@ pub(crate) struct Flow<'s, 'd, 'm, M> {
     width: u32,
     pending: &'m mut BudgetVec<Pending>,
     pen: i64,
+    indent: i64,
+    in_word: bool,
     after_space: Option<usize>,
     last_space: bool,
     after_newline: bool,
@@ -637,6 +651,8 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
             width,
             pending,
             pen: 0,
+            indent: 0,
+            in_word: false,
             after_space: None,
             last_space: true,
             after_newline: false,
@@ -665,6 +681,24 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
             unsettled: None,
         })
     }
+    /// Set only on the first inline sequence of a block. Its own
+    /// content width is the basis even when a float shortens a line.
+    pub fn indent(mut self, basis: f64) -> Result<Self, Error> {
+        let style = self.styled.style(self.strut).ok_or(Error::Invalid)?;
+        let px = crate::block::length(style, Property::TextIndent, Some(basis)).unwrap_or(0.);
+        self.indent = round(px * 64.) as i64;
+        self.pen = self.indent;
+        Ok(self)
+    }
+
+    fn start_pen(&self) -> i64 {
+        if self.emitted == 0 {
+            self.indent
+        } else {
+            0
+        }
+    }
+
     /// Its lines name `block`; without, none.
     pub fn naming(mut self, block: Option<BoxId>) -> Self {
         self.block = block;
@@ -735,7 +769,7 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
         let queued = self.waiting.as_ref().is_some_and(|w| !w.is_empty());
         // An inside marker alone holds no place: the float comes first.
         let content = match self.pending.first() {
-            Some(p) if matches!(p.atomic, Some(Atomic::Marker(..))) => self.pending.len() > 1,
+            Some(p) if matches!(p.content, Content::Marker(..)) => self.pending.len() > 1,
             first => first.is_some(),
         };
         if content {
@@ -785,7 +819,7 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
     pub fn absolute(&mut self, index: usize, x: f64, counters: &mut Counters) -> Result<(), Error> {
         counters.step(1)?;
         let content = match self.pending.first() {
-            Some(p) if matches!(p.atomic, Some(Atomic::Marker(..))) => self.pending.len() > 1,
+            Some(p) if matches!(p.content, Content::Marker(..)) => self.pending.len() > 1,
             first => first.is_some(),
         };
         if content {
@@ -917,6 +951,7 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
         let (preserve, newline, soft) = white_space(style);
         let (above, below) = vertical(self.metrics, style)?;
         let spacing = letter_spacing(style);
+        let mode = keyword(style, Property::TextTransform);
         for (at, scalar) in text.char_indices() {
             counters.step(1)?;
             if self.previous_cr && scalar == '\n' && newline {
@@ -937,17 +972,28 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
             self.last_space = !preserve && ascii_space;
             let space = matches!(shown, ' ' | '\t');
             let offset = run.range.start + at;
+            let in_word = self.in_word;
+            let glyphs = transformed(mode, shown, &mut self.in_word);
             // A cut line drops it unmeasured; its work is charged above.
             if self.cut.is_some() && self.drops(space, soft) {
                 let place = if generated { 0 } else { offset };
                 self.drop_item(run.node, place, space, soft, counters)?;
                 continue;
             }
+            let mut count = 1u8;
             let (advance, tab) = if shown == '\t' {
                 // The interval: queue lays it from the pen it then has.
                 (self.stops()?, true)
             } else {
-                (advance(self.metrics, style, shown, spacing), false)
+                let mut width = 0i64;
+                for (i, glyph) in glyphs.enumerate() {
+                    if i != 0 {
+                        counters.step(1)?;
+                        count += 1;
+                    }
+                    width += advance(self.metrics, style, glyph, spacing);
+                }
+                (width, false)
             };
             let item = Pending {
                 node: run.node,
@@ -960,7 +1006,10 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
                 below,
                 space,
                 tab,
-                atomic: None,
+                content: Content::Text {
+                    in_word,
+                    glyphs: count,
+                },
                 source: match (generated, first) {
                     (false, _) => Source::Dom,
                     (true, true) => Source::Starts,
@@ -1022,7 +1071,7 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
                 below,
                 space: false,
                 tab: false,
-                atomic: Some(Atomic::Image(width, height, left, rise)),
+                content: Content::Image(width, height, left, rise),
                 source: Source::Dom,
             },
             // Its soft break was taken above; with the pending line
@@ -1035,6 +1084,7 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
             self.after_space = Some(self.pending.len());
         }
         self.last_space = false;
+        self.in_word = false;
         self.previous_cr = false;
         Ok(())
     }
@@ -1101,7 +1151,7 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
                 below,
                 space: false,
                 tab: false,
-                atomic: Some(Atomic::Apart(slot, border)),
+                content: Content::Apart(slot, border),
                 source: Source::Dom,
             },
             // As an image's: its soft break was taken above.
@@ -1113,6 +1163,7 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
             self.after_space = Some(self.pending.len());
         }
         self.last_space = false;
+        self.in_word = false;
         self.previous_cr = false;
         Ok(())
     }
@@ -1141,7 +1192,7 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
                 below: marker.below,
                 space: false,
                 tab: false,
-                atomic: Some(Atomic::Marker(marker.kind, marker.ordinal)),
+                content: Content::Marker(marker.kind, marker.ordinal),
                 source: Source::Dom,
             },
             soft,
@@ -1170,6 +1221,7 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
         self.restart();
         self.last_space = true;
         self.after_newline = true;
+        self.in_word = false;
         self.previous_cr = false;
         Ok(())
     }
@@ -1289,7 +1341,7 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
     /// makes a Split that trims trailing spaces, or follows an atomic, a
     /// Wrap.
     fn soft_end(&self, next: &Pending) -> LineEnd {
-        if next.atomic.is_some() || self.opportunity(false) || self.cut_space {
+        if next.content.atomic() || self.opportunity(false) || self.cut_space {
             LineEnd::Wrap
         } else {
             LineEnd::Split
@@ -1361,7 +1413,7 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
         counters.step(self.pending.len())?;
         // From the new line's start: a tab the tail holds (one laid where
         // its run does not wrap) meets its stop again.
-        let mut pen: i64 = 0;
+        let mut pen = self.start_pen();
         for p in self.pending.iter_mut() {
             p.pen = pen;
             if p.tab {
@@ -1413,7 +1465,7 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
             self.settle(usize::MAX);
         }
         self.pending.clear();
-        self.pen = 0;
+        self.pen = self.start_pen();
         self.after_space = None;
         self.cut = None;
         self.cut_counted = false;
@@ -1448,7 +1500,7 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
         let pending = self.pending.get(..end).ok_or(Error::Invalid)?;
         // A space trimmed, or an atomic's edge, is no split word.
         let line_end = if line_end == LineEnd::Split
-            && (end < count || pending.last().is_some_and(|p| p.atomic.is_some()))
+            && (end < count || pending.last().is_some_and(|p| p.content.atomic()))
         {
             LineEnd::Wrap
         } else {
@@ -1486,7 +1538,7 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
             let end = (p.pen + p.advance) as f64 / 64.0;
             bounds.left = bounds.left.min(x).min(end);
             bounds.right = bounds.right.max(x).max(end);
-            if let Some(Atomic::Image(width, height, left, rise)) = p.atomic {
+            if let Content::Image(width, height, left, rise) = p.content {
                 let image_x = x + left;
                 let image_y = self.y + (above as f64 / 64.0 - rise);
                 bounds.left = bounds.left.min(image_x);
@@ -1494,7 +1546,7 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
                 bounds.top = bounds.top.min(image_y);
                 bounds.bottom = bounds.bottom.max(image_y + height);
             }
-            if let Some(Atomic::Apart(_, [left, top, width, height])) = p.atomic {
+            if let Content::Apart(_, [left, top, width, height]) = p.content {
                 let box_x = x + left;
                 let box_y = self.y + (above - p.above) as f64 / 64.0 + top;
                 bounds.left = bounds.left.min(box_x);
@@ -1528,7 +1580,7 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
             // Scalars in the last text fragment.
             let mut run = 0usize;
             for p in pending {
-                if let Some(Atomic::Marker(kind, ordinal)) = p.atomic {
+                if let Content::Marker(kind, ordinal) = p.content {
                     if counters.fragments >= counters.limits.fragments {
                         return Err(Error::Limit("MAX_FRAGMENTS"));
                     }
@@ -1547,7 +1599,7 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
                     marker = Some(measured.fragment(end, self.y + above as f64 / 64.0, true));
                     continue;
                 }
-                if let Some(Atomic::Image(width, height, left, rise)) = p.atomic {
+                if let Content::Image(width, height, left, rise) = p.content {
                     if counters.fragments >= counters.limits.fragments {
                         return Err(Error::Limit("MAX_FRAGMENTS"));
                     }
@@ -1567,7 +1619,7 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
                     )?;
                     continue;
                 }
-                if let Some(Atomic::Apart(_, [left, top, width, height])) = p.atomic {
+                if let Content::Apart(_, [left, top, width, height]) = p.content {
                     if counters.fragments >= counters.limits.fragments {
                         return Err(Error::Limit("MAX_FRAGMENTS"));
                     }
@@ -1587,6 +1639,9 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
                     )?;
                     continue;
                 }
+                let Content::Text { in_word, glyphs } = p.content else {
+                    return Err(Error::Invalid);
+                };
                 if let Some(last) = fragments.last_mut().filter(|f| {
                     f.node == p.node
                         && f.style == p.style
@@ -1595,11 +1650,11 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
                         && f.display == DisplayText::Source
                         && p.display == DisplayText::Source
                         && f.range.end == p.range.start
-                        && run < crate::MAX_FRAGMENT_SCALARS
+                        && run + usize::from(glyphs) <= crate::MAX_FRAGMENT_SCALARS
                 }) {
                     last.range.end = p.range.end;
                     last.width = (p.pen + p.advance) as f64 / 64.0 - last.x;
-                    run += 1;
+                    run += usize::from(glyphs);
                 } else {
                     if counters.fragments >= counters.limits.fragments {
                         return Err(Error::Limit("MAX_FRAGMENTS"));
@@ -1611,6 +1666,7 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
                             range: p.range.start..p.range.end,
                             style: p.style,
                             display: p.display,
+                            in_word,
                             x: p.pen as f64 / 64.0,
                             width: p.advance as f64 / 64.0,
                             generated: p.source.generated(),
@@ -1618,7 +1674,7 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
                         self.memory,
                         counters,
                     )?;
-                    run = 1;
+                    run = usize::from(glyphs);
                 }
             }
             sink.line(
@@ -1653,7 +1709,7 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
     ) -> Result<(), Error> {
         let pending = self.pending.get(..end).ok_or(Error::Invalid)?;
         for p in pending {
-            let Some(Atomic::Apart(index, _)) = p.atomic else {
+            let Content::Apart(index, _) = p.content else {
                 continue;
             };
             counters.step(1)?;
@@ -1718,6 +1774,15 @@ pub fn replay_until(
         DisplayText::Space => ' ',
         DisplayText::Replacement => '\u{fffd}',
     };
+    let mode = keyword(style, Property::TextTransform);
+    let mapped = || {
+        let mut in_word = fragment.in_word;
+        text.char_indices().flat_map(move |(at, scalar)| {
+            let start = fragment.range.start + at;
+            let end = start + scalar.len_utf8();
+            transformed(mode, shown(scalar), &mut in_word).map(move |glyph| (start..end, glyph))
+        })
+    };
     let add = |a: i64, b: i64| a.checked_add(b).ok_or(Error::Invalid);
     let mut interval = 0;
     let mut first_tab = None;
@@ -1726,7 +1791,7 @@ pub fn replay_until(
         interval = tab_interval(metrics, block, letter_spacing(block))?;
         let mut before: i64 = 0;
         let mut after: Option<i64> = None;
-        for scalar in text.chars() {
+        for (_, scalar) in mapped() {
             after = match (scalar, after) {
                 ('\t', None) => Some(0),
                 ('\t', Some(pen)) => Some(add(pen, tab_advance(pen, interval))?),
@@ -1751,8 +1816,7 @@ pub fn replay_until(
     }
     let mut pen: i64 = 0;
     let mut origin: i64 = 0;
-    for (at, scalar) in text.char_indices() {
-        let shown = shown(scalar);
+    for (range, shown) in mapped() {
         let advance = if shown != '\t' {
             advance(metrics, style, shown, spacing)
         } else if let Some(tab) = first_tab.take() {
@@ -1761,10 +1825,8 @@ pub fn replay_until(
         } else {
             tab_advance(pen.checked_sub(origin).ok_or(Error::Invalid)?, interval)
         };
-        // Within the node's text, which `get` bounded above.
-        let start = fragment.range.start + at;
         if each(Replayed {
-            range: start..start + scalar.len_utf8(),
+            range,
             shown,
             pen,
             advance,
@@ -1809,6 +1871,21 @@ pub(crate) fn shown(scalar: char, preserve: bool) -> (char, DisplayText) {
         (scalar, DisplayText::Source)
     }
 }
+/// Keep a word across inline nodes, fragment splits and soft wraps.
+/// Apostrophes and common combining marks continue a preceding word.
+pub(crate) fn transformed(mode: &str, c: char, in_word: &mut bool) -> impl Iterator<Item = char> {
+    let initial = !*in_word;
+    *in_word = c.is_alphanumeric()
+        || (!initial && matches!(c, '\'' | '\u{2019}' | '_' | '\u{300}'..='\u{36f}'));
+    let upper = mode == "uppercase" || (mode == "capitalize" && initial && c.is_alphabetic());
+    let lower = mode == "lowercase";
+    (!upper && !lower)
+        .then_some(c)
+        .into_iter()
+        .chain(upper.then(|| char::to_uppercase(c)).into_iter().flatten())
+        .chain(lower.then(|| char::to_lowercase(c)).into_iter().flatten())
+}
+
 /// letter-spacing in 1/64 CSS px.
 pub(crate) fn letter_spacing(style: &ComputedStyle) -> f64 {
     match style.get(Property::LetterSpacing) {
@@ -2374,6 +2451,90 @@ mod tests {
         let result = wrap_text(&styled, metrics, &runs, width, runs[0].style).unwrap();
         result.lines.iter().map(|l| shown(&styled, l)).collect()
     }
+    #[test]
+    fn transform_replays_glyphs_at_their_original_bytes() {
+        for (css, html, width, want) in [
+            ("uppercase", "<p>iße</p>", 16, vec!["I", "SS", "E"]),
+            ("lowercase", "<p>Mİ</p>", 100, vec!["mi\u{307}"]),
+            (
+                "capitalize",
+                "<p>dé<b>jà</b> vu don't 'stop' a-b</p>",
+                500,
+                vec!["Déjà Vu Don't 'Stop' A-B"],
+            ),
+            (
+                "capitalize",
+                "<p>helloworld</p>",
+                16,
+                vec!["He", "ll", "ow", "or", "ld"],
+            ),
+            (
+                "none",
+                "<p>a<b style='text-transform:capitalize'>bc def</b></p>",
+                500,
+                vec!["abc Def"],
+            ),
+            ("uppercase", "<pre>i\tß</pre>", 500, vec!["I\tSS"]),
+        ] {
+            let doc = td_html::document::parse(html).unwrap();
+            let styled = StyledDocument::new(
+                &doc,
+                &sheets(&format!("body{{text-transform:{css}}}")),
+                html.len(),
+                Limits::default(),
+            )
+            .unwrap();
+            let runs = runs(&styled);
+            let style = runs[0].style;
+            let out = wrap_text(&styled, &mut Widths, &runs, width, style).unwrap();
+            let lines: Vec<_> = out
+                .lines
+                .iter()
+                .map(|line| {
+                    replayed(&styled, &mut Widths, line, style)
+                        .into_iter()
+                        .map(|e| e.1)
+                        .collect::<String>()
+                })
+                .collect();
+            assert_eq!(lines, want, "{html}");
+            if html == "<p>iße</p>" {
+                let line = &out.lines[1];
+                assert_eq!(
+                    replayed(&styled, &mut Widths, line, style),
+                    [(1..3, 'S', 0., 8.), (1..3, 'S', 8., 8.)]
+                );
+            }
+            if html.contains('\t') {
+                assert_eq!(out.lines[0].width, 80.);
+            }
+        }
+    }
+
+    #[test]
+    fn transform_caps_each_fragments_display_scalars() {
+        let html = format!("<p>{}</p>", "ﬃ".repeat(crate::MAX_FRAGMENT_SCALARS));
+        let doc = td_html::document::parse(&html).unwrap();
+        let styled = StyledDocument::new(
+            &doc,
+            &sheets("p{text-transform:uppercase}"),
+            html.len(),
+            Limits::default(),
+        )
+        .unwrap();
+        let runs = runs(&styled);
+        let style = runs[0].style;
+        let out = wrap_text(&styled, &mut Widths, &runs, 50000, style).unwrap();
+        let mut count = 0;
+        for f in &out.lines[0].fragments {
+            let mut n = 0;
+            replay(&styled, &mut Widths, f, style, |_| n += 1).unwrap();
+            assert!(n <= crate::MAX_FRAGMENT_SCALARS);
+            count += n;
+        }
+        assert_eq!(count, 3 * crate::MAX_FRAGMENT_SCALARS);
+    }
+
     #[test]
     fn tabs_advance_to_stops_from_the_line_start() {
         for (text, x) in [
