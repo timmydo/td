@@ -253,6 +253,20 @@ impl Refusal {
                  and restore again. Bytes that are lacking"
             }
             "newer" => "restore it on a system as new as the one it comes from",
+            "refused" => {
+                "the store's server did not begin the change. The backup is whole: restore \
+                 it on a system of its own version, and do not update that one before a newer \
+                 system is there"
+            }
+            "failed" => {
+                "what is stored does not fit this system. The backup is whole: restore it on a \
+                 system of its own version, and do not update that one before a newer system is \
+                 there"
+            }
+            "stuck" => {
+                "the change had not moved for half an hour. The backup is whole: restore \
+                 it again, and if that ends the same, on a system of its own version"
+            }
             _ => {
                 "restore it on a system of its own version, and update that one from version to \
                  version"
@@ -766,13 +780,13 @@ mod tests {
     fn a_store_that_needs_a_person_names_the_way_out() {
         let dir = td_fs::TempDir::new("mail-change").unwrap();
         let program = dir.path().join("database");
-        for (version, migration, short, code, help) in [
-            (6, "prepared", 5000, "no-room", "lacking: 5000"),
-            (6, "prepared", 0, "refused", "rollback"),
-            (6, "failed", 0, "failed", "rollback"),
-            (6, "begun", 0, "stuck", "rollback"),
-            (5, "none", 0, "older", "in between"),
-            (8, "none", 0, "newer", "update-from-source"),
+        for (version, migration, short, code, help, backup) in [
+            (6, "prepared", 5000, "no-room", "lacking: 5000", "more"),
+            (6, "prepared", 0, "refused", "rollback", "did not begin"),
+            (6, "failed", 0, "failed", "rollback", "does not fit"),
+            (6, "begun", 0, "stuck", "rollback", "half an hour"),
+            (5, "none", 0, "older", "in between", "version to version"),
+            (8, "none", 0, "newer", "update-from-source", "as new as"),
         ] {
             let script = format!(
                 "#!/bin/sh\nprintf 'version {version}\\nmigration {migration}\\n\
@@ -793,6 +807,7 @@ mod tests {
             assert!(why.help.contains(&format!("version {version}")));
             // Neither goes on by itself nor back with the system.
             let why = Refusal::unfit(place);
+            assert!(why.help.contains(backup), "{}", why.help);
             assert_eq!((why.stage, why.code), ("store", code));
             assert!(why.help.contains(&format!("version {version}")));
             assert_eq!(why.help.contains("lacking: 5000"), short > 0);
