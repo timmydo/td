@@ -95,6 +95,11 @@ to the active td store. A `TD_STORE_DIR=/td/store` build is hashed for and
 built at `/td/store`; there is no post-hoc prefix rewrite and no Nix runtime
 dependency.
 
+The EROFS writer rejects any regular file in the staged system root with
+the setuid or setgid bit set, even if no execute bit is set. It checks
+the mode it would write to the inode. Directories may use setgid for
+group inheritance.
+
 ## Foreign application payloads
 
 td's target graph contains no foreign binary other than the Debian build

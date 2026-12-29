@@ -13,7 +13,8 @@
 //!
 //! Names and symlink targets retain raw bytes. Sorted traversal, root ownership,
 //! zero timestamps and deterministic compression produce identical images from
-//! identical trees. Modes and hard-link identity are preserved. The complete
+//! identical trees. Regular files with setuid or setgid bits are refused.
+//! Modes and hard-link identity are preserved for accepted trees. The complete
 //! tree and output are held in memory; compact inodes limit files to <4 GiB.
 //! Unit tests round-trip the format; the kernel and integration boot oracles
 //! prove real-kernel mount and compressed data readback.
@@ -202,19 +203,22 @@ fn walk(
         }
         (S_IFLNK as u16 | 0o777, Body::Symlink { target })
     } else if ft.is_file() {
+        let perm = (meta.mode() & 0o7777) as u16;
+        let invalid_file = |reason: &str| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("file {} (mode {perm:04o}) {reason}", path.display()),
+            )
+        };
+        if perm & 0o6000 != 0 {
+            return Err(invalid_file("has setuid or setgid bits"));
+        }
         let data = fs::read(path)?;
         // Compact inodes carry a 32-bit i_size; a >=4 GiB file would need the extended
         // (64-byte) inode. Refuse rather than truncate silently.
         if data.len() > u32::MAX as usize {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "file {} exceeds the 4 GiB compact-inode size limit",
-                    path.display()
-                ),
-            ));
+            return Err(invalid_file("exceeds the 4 GiB compact-inode size limit"));
         }
-        let perm = (meta.mode() & 0o7777) as u16;
         (S_IFREG as u16 | perm, Body::File { data })
     } else {
         // FIFO / socket / char / block device.
@@ -1309,22 +1313,31 @@ mod tests {
     }
 
     #[test]
-    fn suid_bit_preserved() {
-        let d = tmpdir("suid");
-        let root = d.join("r");
-        fs::create_dir_all(root.join("bin")).unwrap();
-        let su = root.join("bin/su");
-        fs::write(&su, b"x").unwrap();
-        set_mode(&su, 0o4755);
+    fn rejects_setuid_and_setgid_regular_files() {
+        let root = tmpdir("setid");
+        let dir = root.join("td/store/pkg");
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("helper");
+        fs::write(&file, b"x").unwrap();
+        for mode in [0o4755, 0o2755, 0o6644, 0o2644] {
+            set_mode(&file, mode);
+            let Err(error) = build_image(&root) else {
+                panic!("packed a regular file with mode {mode:04o}");
+            };
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert!(error.to_string().contains("td/store/pkg/helper"));
+            assert!(error.to_string().contains(&format!("{mode:04o}")));
+        }
+    }
+
+    #[test]
+    fn preserves_setgid_directories() {
+        let root = tmpdir("setgid-dir");
+        let dir = root.join("captures");
+        fs::create_dir(&dir).unwrap();
+        set_mode(&dir, 0o2750);
         let img = build_image(&root).unwrap();
-        let ino = lookup(&img, &["bin", "su"]);
-        assert_eq!(
-            u32::from(ino.mode) & 0o4000,
-            0o4000,
-            "setuid bit dropped (mode {:o})",
-            ino.mode
-        );
-        fs::remove_dir_all(&d).unwrap();
+        assert_eq!(lookup(&img, &["captures"]).mode & 0o7777, 0o2750);
     }
 
     #[test]

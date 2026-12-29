@@ -689,7 +689,7 @@ mod account_ledger_reader {
     }
 }
 
-/// Hash-visible EROFS producer format. Change when packed bytes change.
-pub const EROFS_FORMAT: &str = "zstd-shared-extents-v2";
+/// Change when packed bytes or the trees the EROFS writer accepts change.
+pub const EROFS_FORMAT: &str = "zstd-shared-extents-v3";
 
 pub mod native_cache;
