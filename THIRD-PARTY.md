@@ -28,6 +28,7 @@ Permissive terms, which ask that the notice travel with the code.
 
 | Where | What | From | Terms |
 |---|---|---|---|
+| `td-brotli/data/dictionary.bin`, `td-brotli/src/dictionary.rs` | static dictionary and word transform constants | IETF [RFC 7932](https://www.rfc-editor.org/rfc/rfc7932.txt), Appendices A and B, J. Alakuijala and Z. Szabadka | Revised BSD ([IETF notice](td-brotli/data/LICENSE-IETF)) |
 | `td-widgets/src/font_data.rs` | font data, converted by td's importer | GNU Unifont 16.0.04 | OFL-1.1 (`td-widgets/assets/unifont-OFL-1.1.txt`, `unifont-COPYING`) |
 | `td-unicode/unicode/17.0.0/`, `td-unicode/src/unicode_tables.rs` | Unicode Character Database, and tables generated from it | Unicode, Inc. | Unicode-3.0 (`td-unicode/unicode/17.0.0/license.txt`) |
 | `td-x509/src/roots.rs` | names and keys of the CAs in the pinned `cacert.pem` | Mozilla, as curl renders its trust store | MPL-2.0 (https://mozilla.org/MPL/2.0/), as the bundle says |

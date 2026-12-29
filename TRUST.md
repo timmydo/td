@@ -199,6 +199,10 @@ test holds the committed bytes to them, and compiled into the programs
 that read them as rules under td-adblock's bounds, so they are part of
 those programs' local source, not a seed. So is td's table of public
 roots, made from the pinned trust store (`td-tls/DESIGN.md`, "Roots").
+The Brotli static dictionary is also committed local data. Its bytes
+decode the hex in RFC 7932 Appendix A. `td-brotli/data/README.md`
+pins the RFC and extracted table. Tests check the SHA-256 of the table
+and the RFC checksums for the dictionary, transforms and context maps.
 Adding a pin of
 this class is a reviewed pin; data a td program would execute or load as
 code belongs to no class here and needs an amendment to this file.
