@@ -275,6 +275,10 @@ fn viewport(
 }
 
 impl PageHost for Clock<'_> {
+    fn window_state(&self) -> td_js_web::WindowState {
+        self.window
+    }
+
     fn scripts(&mut self, step: td_js_web::script::Step) {
         if let Some(tally) = self.tally {
             tally.scripts().step(step);

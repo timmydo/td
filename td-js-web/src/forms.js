@@ -224,7 +224,8 @@
     }
     setProto(SubmitEvent.prototype,Event.prototype);
     setProto(SubmitEvent,Event);
-    let clicking=false,requested=false;
+    let clicking=false,requested=false,inSynthetic=false;
+    const clicks=new WeakMap();
     function request(self,id,button,target,explicit){
         if(apply(get,submitting,[self]))return true;
         apply(put,submitting,[self,true]);
@@ -239,19 +240,39 @@
             const event=new SubmitEvent("submit",{__proto__:null,bubbles:true,cancelable:true,
                 submitter:button??null});
             if(dispatch(self,event,true))return true;
-            if(explicit && clicking && !requested){
+            if(explicit && clicking && !inSynthetic && !requested){
                 native("requestSubmit",id,target??-1);
                 requested=true;
             }
             return false;
         }finally{apply(put,submitting,[self,false]);}
     }
-    function click(id,event,activation){
+    function blocked(id){
         for(let p=id;p!==null;p=activationParent(p)){
             if(native("kind",p)!==1)continue;
             const name=tag(p);
-            if((name==="button" || name==="input") && barred(p,false))return true;
+            if((name==="button" || name==="input" || name==="textarea" || name==="select" ||
+                name==="option" || name==="optgroup") && barred(p,false))return true;
         }
+        return false;
+    }
+    function synthetic(target,event,id=undefined){
+        if(id!==undefined) {
+            if(apply(get,clicks,[target]) || blocked(id))return;
+            apply(put,clicks,[target,true]);
+        }
+        // A nested script dispatch cannot borrow a host click or the
+        // authority to submit a form after a credential completes.
+        const outer=inSynthetic;
+        inSynthetic=true;
+        try{return dispatch(target,event,false);}
+        finally{
+            inSynthetic=outer;
+            if(id!==undefined)apply(put,clicks,[target,false]);
+        }
+    }
+    function click(id,event,activation){
+        if(blocked(id))return true;
         clicking=true;requested=false;
         try{
             if(event && (dispatch(wrap(id),event,true) || requested))return true;
@@ -283,7 +304,7 @@
     }
     function credential(createKey,options){
         return new Future((resolve,reject)=>{
-            if(!clicking || prompt || requested)throw denied();
+            if(inSynthetic || !clicking || prompt || requested)throw denied();
             const key=options.publicKey;
             const rp=createKey?key.rp.id:key.rpId;
             const choice=createKey?key.authenticatorSelection:key;
@@ -324,7 +345,7 @@
     }
     class HTMLFormElement extends Element {
         submit(){
-            if(!native("directSubmit",form(this)))throw denied();
+            if(inSynthetic || !native("directSubmit",form(this)))throw denied();
         }
         get elements(){return elements(this);}
         get length(){return controls(form(this)).length;}
@@ -469,5 +490,5 @@
         define(type.prototype,Symbol.toStringTag,{value:type.name,configurable:true});
         define(globalThis,type.name,{value:type,writable:true,configurable:true});
     }
-    return {__proto__:null,form:HTMLFormElement.prototype,button:HTMLButtonElement.prototype,click,finish,collect};
+    return {__proto__:null,form:HTMLFormElement.prototype,button:HTMLButtonElement.prototype,click,synthetic,blocked,finish,collect};
 })

@@ -345,6 +345,20 @@ then tries each enclosing port until one moves. The caller scrolls the
 page if none moves. Supply CSS pixels. Page travel excludes descendants
 of scrolling boxes. `reveal_element` brings a block's border into view.
 
+On scripted layouts, `Laid::scroll_target` locates a block directly.
+For inline targets the shared geometry indexes text and replaced
+fragments by their containing block and enclosing element's tree
+rank. An interrupting in-flow block contributes its border to the
+surrounding flow. Skip ordinary text directly in blocks. Count the
+index's retained capacity in `Laid::bytes` on relayout.
+
+Find the target's nearest ancestor with geometry and its last
+descendant within the document depth bound. Two binary searches
+isolate its rank interval in that flow. Only those pieces consume
+visits. A target inside an interrupting block finds its own pieces
+in the inner flow. Resolve motion and fixed layers in the requesting
+view. This lookup moves no inner box.
+
 `box_positions` remembers moved boxes only. Supply it on a replacement
 layout of the same document. Restore by node with its generation and
 pseudo-element, clamping to the new range. For a search hit or other

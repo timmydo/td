@@ -6,6 +6,7 @@
 //! positions for inner scroll bars over the shared layout.
 
 mod scroll;
+mod scroll_target;
 use core::sync::atomic::{AtomicBool, Ordering};
 pub use scroll::BoxPosition;
 use td_math::f64 as math;
@@ -580,7 +581,42 @@ struct Bounds {
     area: bool,
 }
 
+fn last_rank<E>(
+    tree: &Tree,
+    mut last: NodeId,
+    visit: &mut impl FnMut() -> Result<(), E>,
+) -> Result<u32, E> {
+    while let Some(child) = tree.document().node(last).and_then(|n| n.last_child()) {
+        visit()?;
+        last = child;
+    }
+    Ok(tree.rank(last))
+}
+
 impl Bounds {
+    // If every box is empty the first one wins. An ::after follows
+    // the last descendant, with the innermost ::after first.
+    fn order<E>(
+        &self,
+        tree: &Tree,
+        target: (NodeId, u32),
+        id: NodeId,
+        pseudo: Option<PseudoElement>,
+        visit: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<(u32, u32), E> {
+        let rank = tree.rank(id);
+        if !self.area && pseudo == Some(PseudoElement::After) {
+            let end = if id == target.0 {
+                target.1
+            } else {
+                last_rank(tree, id, visit)?
+            };
+            Ok((end, u32::MAX - rank))
+        } else {
+            Ok((rank, 0))
+        }
+    }
+
     fn include(&mut self, rank: (u32, u32), rect: Rect) {
         if self.first.is_none_or(|(old, _)| rank < old) {
             self.first = Some((rank, rect));
@@ -663,6 +699,8 @@ pub struct Geometry {
     /// Links that laid a fragment or replaced box, in tree order, each
     /// with the line its first lies on.
     links: BudgetVec<(NodeId, u32)>,
+    /// Inline scroll targets by containing geometry and tree rank, on scripted pages only.
+    scroll_pieces: BudgetVec<scroll_target::Piece>,
     /// Its links and its laid form controls, in tree order, each with
     /// its first line: td-web's focus ring.
     focusables: BudgetVec<(NodeId, u32)>,
@@ -1867,7 +1905,10 @@ impl Laid {
             kept += 1;
         }
         focusables.truncate(kept);
+        let scroll_pieces =
+            scroll_target::index(&styled, &layout, &node_geometry, &parents, memory, cancel)?;
         let geometry = Geometry {
+            scroll_pieces,
             layout,
             want,
             other_pictures: pictures.is_some(),
@@ -2773,32 +2814,8 @@ impl Laid {
         if first == NONE || self.styled.box_of(node).is_none() {
             return Ok(ClientBox::default());
         }
-        let last_rank = |mut last, charge: &mut dyn FnMut() -> Result<(), E>| -> Result<u32, E> {
-            while let Some(child) = tree.document().node(last).and_then(|n| n.last_child()) {
-                charge()?;
-                last = child;
-            }
-            Ok(tree.rank(last))
-        };
-        let range = first..=last_rank(node, &mut visit)?;
-        // An ::after lies beyond the last descendant, innermost first.
-        let order = |id,
-                     pseudo,
-                     area: bool,
-                     charge: &mut dyn FnMut() -> Result<(), E>|
-         -> Result<(u32, u32), E> {
-            let rank = tree.rank(id);
-            if !area && pseudo == Some(PseudoElement::After) {
-                let end = if id == node {
-                    *range.end()
-                } else {
-                    last_rank(id, charge)?
-                };
-                Ok((end, u32::MAX - rank))
-            } else {
-                Ok((rank, 0))
-            }
-        };
+        let end = last_rank(tree, node, &mut visit)?;
+        let range = first..=end;
         let inside = |id| range.contains(&tree.rank(id));
         let mut bounds = Bounds::default();
         let mut client = ClientBox::default();
@@ -2832,7 +2849,10 @@ impl Laid {
                 rect.x -= scroll.0;
                 rect.y -= scroll.1;
             }
-            bounds.include(order(g.node, g.pseudo, bounds.area, &mut visit)?, rect);
+            bounds.include(
+                bounds.order(tree, (node, end), g.node, g.pseudo, &mut visit)?,
+                rect,
+            );
         }
         for line in self.lines() {
             visit()?;
@@ -2860,7 +2880,7 @@ impl Laid {
                         .and_then(|id| styled.box_node(id))
                         .and_then(|b| b.pseudo);
                     bounds.include(
-                        order(text.node, pseudo, bounds.area, &mut visit)?,
+                        bounds.order(tree, (node, end), text.node, pseudo, &mut visit)?,
                         Rect {
                             x: text.x - dx,
                             y: line.y - dy,
@@ -2987,6 +3007,9 @@ impl Laid {
         self.layout
             .output_bytes
             .saturating_add(spans)
+            .saturating_add(
+                self.scroll_pieces.capacity() * core::mem::size_of::<scroll_target::Piece>(),
+            )
             .saturating_add(self.scroll.as_ref().map_or(0, scroll::Scrolls::bytes))
             .saturating_add(
                 (self.painted.capacity() + self.parents.capacity() + self.node_geometry.capacity())

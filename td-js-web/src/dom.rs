@@ -10,6 +10,7 @@ mod markup;
 mod nodes;
 mod style;
 mod sweep;
+pub(crate) mod window;
 use controls::{Controls, Field};
 use td_alloc::{BudgetError, BudgetShared, BudgetString, BudgetVec};
 use td_css::selectors::{Element, MatchBudget, SelectorList};
@@ -55,6 +56,7 @@ pub(super) struct Dom {
     pub next_timer: Option<u64>,
     pub observations: Option<bool>,
     pub ui: crate::UiInterest,
+    pub window: crate::WindowRequests,
     pub activating: bool,
     pub completing: bool,
     pub direct: Option<NodeId>,
@@ -252,6 +254,7 @@ impl Dom {
             next_timer: None,
             observations: None,
             ui: crate::UiInterest::default(),
+            window: crate::WindowRequests::default(),
             activating: false,
             completing: false,
             direct: None,
@@ -913,6 +916,9 @@ impl Host for Environment<'_> {
         }
         if is(b"hasGeometry") {
             return Ok(Reply::Bool(self.host.has_geometry()));
+        }
+        if is(b"window") {
+            return dom.window_call(self.host, call);
         }
         if is(b"hasViewport") {
             return Ok(Reply::Bool(self.host.viewport().is_some()));

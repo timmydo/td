@@ -53,6 +53,7 @@ mod forms;
 mod history;
 mod keys;
 mod ui;
+mod window;
 pub(super) use edits::edit_queue_full;
 use edits::{Edit, Edits};
 use keys::Keys;
@@ -98,6 +99,7 @@ pub(super) fn admit(reply: &Reply, budget: &td_alloc::Budget, mut grant: Grant) 
 }
 
 pub(super) struct PageTask {
+    allow_window_requests: bool,
     task: Pending,
     origin: Origin,
 }
@@ -313,7 +315,10 @@ impl App {
             page,
             (self.current.pictures.as_ref(), self.current.fonts.as_ref()),
             self.want(),
-            self.current.view.frame(&self.pane()).scroll(),
+            (
+                self.current.view.frame(&self.pane()).scroll(),
+                self.window_state(),
+            ),
             Event::Click(
                 match click.action {
                     Action::Forwarded(id) => id,
@@ -335,6 +340,7 @@ impl App {
             self.current.again = true;
         }
         self.current.task = Some(PageTask {
+            allow_window_requests: self.window_available() && self.allows_click_request(&click),
             task,
             origin: Origin::Click(click),
         });
@@ -570,14 +576,21 @@ impl App {
             page,
             (self.current.pictures.as_ref(), self.current.fonts.as_ref()),
             self.want(),
-            scroll,
+            (scroll, self.window_state()),
             event,
         ) {
             if let Some(relayout) = self.current.relayout.take() {
                 self.cancel_relayout(relayout);
                 self.current.again = true;
             }
-            self.current.task = Some(PageTask { task, origin });
+            let allow_window_requests = self.window_available()
+                && matches!(&origin,
+                Origin::Background(next) if next.click.is_none());
+            self.current.task = Some(PageTask {
+                task,
+                origin,
+                allow_window_requests,
+            });
         } else {
             self.stop_script();
             self.message = Some(Cow::Borrowed("script stopped: render queue or memory full"));
@@ -623,6 +636,7 @@ impl App {
             return;
         };
         let Ok(Update {
+            window,
             controls_only,
             submission,
             passkey,
@@ -654,7 +668,12 @@ impl App {
             };
             return;
         };
-        let Some(PageTask { origin, .. }) = self.current.task.take() else {
+        let Some(PageTask {
+            origin,
+            allow_window_requests,
+            ..
+        }) = self.current.task.take()
+        else {
             return;
         };
         if let Some(script) = self.current.doc.script.as_mut() {
@@ -716,6 +735,13 @@ impl App {
             }
             Origin::Background(queued) => (queued, None),
         };
+        let permit = allow_window_requests
+            && stable
+            && self.window_available()
+            && blur.is_none()
+            && submission.is_none()
+            && direct.is_none()
+            && passkey.is_none();
         let mut click = follow.click.take();
         let move_to = history.map(|p| {
             let top = crate::document::script::history::Scroll {
@@ -862,11 +888,16 @@ impl App {
                 if safe && self.script_hit(click.x, click.y) == Some(click.target) {
                     self.request_submit(request, &click.action);
                 }
-            } else if safe && !prevented {
-                self.script_default(click)
+            } else {
+                if safe && !prevented {
+                    self.script_default(click);
+                }
+                if permit && self.current.task.is_none() {
+                    self.apply_window_requests(window);
+                }
             }
         } else {
-            self.finish_key(follow.keys, prevented);
+            self.finish_key(follow.keys, prevented, permit.then_some(window));
         }
     }
 

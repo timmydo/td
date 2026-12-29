@@ -201,6 +201,11 @@ impl ResolvedStyle<'_> {
 }
 
 pub trait PageHost: Host {
+    /// Public focus and root viewport at the start of this task.
+    fn window_state(&self) -> crate::WindowState {
+        crate::WindowState::default()
+    }
+
     /// Which script elements run.
     fn scripts(&mut self, _step: crate::script::Step) {}
 

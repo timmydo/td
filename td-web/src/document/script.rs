@@ -75,6 +75,7 @@ impl Activity {
 }
 
 struct Clock<'a> {
+    window: td_js_web::WindowState,
     epoch: Instant,
     activity: &'a Activity,
     stopped: &'a AtomicBool,
@@ -89,6 +90,7 @@ impl<'a> Clock<'a> {
     fn new(epoch: Instant, stopped: &'a AtomicBool, activity: &'a Activity) -> Self {
         Self {
             epoch,
+            window: td_js_web::WindowState::default(),
             activity,
             stopped,
             cookie: None,
@@ -232,6 +234,7 @@ pub struct Watch {
 }
 
 pub struct Script {
+    pub initial_window: td_js_web::WindowRequests,
     pub local_forms: bool,
     /// What the page's policies say of its base, forms and links.
     pub rules: Option<BudgetShared<Resources>>,
@@ -404,6 +407,7 @@ pub(super) fn start(
         ui: session.ui_interest(),
         ..Watch::default()
     };
+    let initial_window = session.take_window_requests();
     let live = BudgetShared::new(
         &budget,
         Mutex::new(Running {
@@ -420,6 +424,7 @@ pub(super) fn start(
     .ok()?;
     Some((
         Script {
+            initial_window,
             local_forms,
             rules,
             site,
@@ -516,6 +521,7 @@ pub enum Event {
 /// A task updates the window's copy of the next deadline even if
 /// nothing in the document changed.
 pub struct Update {
+    pub window: td_js_web::WindowRequests,
     pub controls_only: bool,
     pub submission: Option<td_js_web::FormRequest>,
     pub passkey: Option<td_js_web::PasskeyRequest>,
@@ -563,6 +569,7 @@ impl Pending {
 }
 
 pub struct Task {
+    window: td_js_web::WindowState,
     retained: usize,
     watch: Watch,
     refit: Option<(BudgetShared<td_page::page::Laid>, u64)>,
@@ -682,13 +689,14 @@ impl Script {
             Option<&crate::fonts::Fonts>,
         ),
         want: Want,
-        scroll: (f64, f64),
+        (scroll, window): ((f64, f64), td_js_web::WindowState),
         event: Event,
     ) -> Option<Pending> {
         let cancel = BudgetShared::new(&page.budget, AtomicBool::new(false)).ok()?;
         let answer = BudgetShared::new(&page.budget, Mutex::new(None)).ok()?;
         let images = images.filter(|p| p.for_layout());
         let task = Task {
+            window,
             track_icons: self.images.is_some(),
             retained: page.laid.as_ref().map_or_else(
                 || page.tree.document().charged_bytes(),
@@ -769,6 +777,7 @@ impl Task {
             None => return None,
         };
         let mut host = Clock::new(self.epoch, stopped, &grant.activity);
+        host.window = self.window;
         let mut layout = Layout::for_task(self);
         if matches!(self.event, Event::Observe) {
             layout.use_published(clean);
@@ -875,6 +884,7 @@ impl Task {
             }
             return None;
         };
+        let window = session.take_window_requests();
         let layout = host.layout.take();
         let passkey = session
             .take_passkey()
@@ -936,6 +946,7 @@ impl Task {
         };
         if !dirty {
             return Some(Update {
+                window,
                 controls_only,
                 submission,
                 passkey,
@@ -984,6 +995,7 @@ impl Task {
         {
             *published = session.layout_version();
             return Some(Update {
+                window,
                 controls_only,
                 submission,
                 passkey,
@@ -1082,6 +1094,7 @@ impl Task {
             page.sheets = sheets;
         }
         (page.tree.source() == Source::Markup).then_some(Update {
+            window,
             controls_only,
             submission,
             passkey,

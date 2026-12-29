@@ -1816,6 +1816,36 @@ attribute text, grant user activation or turn uncaught exceptions
 into error events. The binding supports ordinary Event values only
 for resource errors.
 
+## Window requests
+
+PageHost supplies a WindowState for the task. It defaults to no public
+focus and zero root offsets. Storage forwards this view unchanged.
+Only the current document's public focus and root scroll positions are
+available. No private editor, browser controls or history enter this
+view. Reading document.activeElement checks the live identity,
+connection and public key policy. Without an eligible enabled element
+it returns body, then documentElement, then null.
+
+HTMLElement.focus accepts preventScroll, and blur requests release
+of that same element. Only blur on the focus target pending in this
+turn, or on the current active element when no focus is pending,
+records a request. Window scrollX and scrollY (also pageXOffset and
+pageYOffset) are in CSS pixels. scroll and scrollTo request absolute
+positions, and scrollBy requests a displacement. Either form accepts
+two numbers or a dictionary with left and top. Omitted axes remain
+in place. Nonfinite coordinates become zero. Element.scrollIntoView
+accepts top or bottom alignment. False or a block value of end selects
+the bottom. The other block alignments use the top. This subset
+addresses the page root only, without animation or inline alignment.
+
+A request leaves the current view unchanged. One pending focus change
+and one pending scroll replace earlier requests of the same kind.
+The binding resolves each node to a connected, full NodeId before
+recording a request. After the task the host drains both with
+take_window_requests and checks the targets, focus policy and current
+layout after publication. Only the window may redirect input or move
+the page.
+
 ## Page keys and public edits
 
 Session and StoredSession expose an opt-in event API for the
@@ -1919,6 +1949,15 @@ check only that target for submission. Without window hit testing,
 stop at the first actionable element. Reentry on that form is ignored. Keyboard
 submission stays with the window. Direct submit is limited to the website
 credential completion described below.
+
+HTMLElement.click dispatches a fresh untrusted PointerEvent. Disabled
+controls suppress it and a recursive click on the same element is
+ignored. This dispatch performs no default action, including form
+submission, navigation, checkbox changes or opening a file chooser.
+Synchronous handlers under click() and dispatchEvent() cannot spend
+or replace an enclosing host click's authority to request a submission
+or a credential. They also cannot submit directly during credential
+completion. Returning restores the enclosing dispatch.
 
 Only during host click dispatch may a successful requestSubmit
 leave a pending navigation intent. A failed explicit request leaves

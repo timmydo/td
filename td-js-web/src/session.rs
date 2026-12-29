@@ -1218,6 +1218,15 @@ impl Session {
         result
     }
 
+    /// The browser rechecks these intents against the published document.
+    pub fn take_window_requests(&mut self) -> crate::WindowRequests {
+        if self.page.stopped.is_some() || self.page.engine.suspended() {
+            crate::WindowRequests::default()
+        } else {
+            core::mem::take(&mut self.page.dom.window)
+        }
+    }
+
     pub fn ui_interest(&self) -> crate::UiInterest {
         if self.page.stopped.is_some() || self.page.engine.suspended() {
             crate::UiInterest::default()

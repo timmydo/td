@@ -5,6 +5,7 @@ use td_js::{Host, StrView, Termination};
 
 #[derive(Default)]
 struct Clock {
+    window: crate::WindowState,
     stop: bool,
     ms: u64,
     strings: bool,
@@ -13,6 +14,9 @@ struct Clock {
     steps: Vec<crate::script::Step>,
 }
 impl PageHost for Clock {
+    fn window_state(&self) -> crate::WindowState {
+        self.window
+    }
     fn scripts(&mut self, step: crate::script::Step) {
         script::left_out::step(&mut self.steps, step);
     }
@@ -1340,6 +1344,7 @@ mod tasks;
 mod text;
 mod ui;
 mod url;
+mod window;
 mod workers;
 
 mod fetch;

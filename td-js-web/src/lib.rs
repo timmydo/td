@@ -66,6 +66,7 @@ mod storage;
 mod ui;
 mod url;
 mod workers;
+pub use dom::window::{FocusRequest, ScrollRequest, WindowRequests, WindowState};
 pub use session::{ImportRequest, Prepared, Session};
 pub use storage::{Databases, Storage, StoredSession, DATABASE_BYTES};
 pub use ui::{UiEvent, UiInterest, UiKind};

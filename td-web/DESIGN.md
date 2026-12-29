@@ -3436,6 +3436,36 @@ on one target combine, as do pending scroll notifications. A full
 queue omits further notifications with a notice. The renderer checks
 attachment and interest again on delivery.
 
+A script can request focus on a public text or search field, checkbox
+or link in the displayed focus ring. A blur request must name the
+focused element. The window shares only that public focus and the
+page offsets in CSS pixels as of the start of the task. A password,
+other private editor, draft prompt, menu, drag, address row or other
+window interaction prevents a script from taking the keys. A click on a
+plain button can focus a public field. A click on an editor keeps
+its own default action. A synthetic click delivers an untrusted event
+with no permission to navigate, send a form, choose files or request
+a credential.
+
+After publication, check the last request of each kind against the
+displayed tree, including node generation, and the window's focus.
+Only the shown page owns requests. New input, leaving the tab, a
+navigation or a history step supersedes them. Startup requests on a
+new page yield to a fragment or a restored position. A change of
+focus discards held page keys and updates the editor. A key's default
+edit goes to its original control before focus can change. The normal
+focus and scroll events report changes in a later task.
+
+Focus reveals the target unless preventScroll was requested. An
+explicit scroll follows focus. Scrolling is immediate and clamped
+to the page. scrollIntoView aligns to the top or bottom and moves
+horizontally to reveal the target. It looks up block geometry directly.
+For an inline, look up only the target subtree's fragments in the
+layout index. Report an omission if that one request would measure
+more than 16,384 candidates. Align a wide target at the left and
+leave pinned targets in place. Neither request moves a nested
+scrolling box. Scrolling by the person never waits for a script.
+
 On a scripted page, the document or a focused link can receive
 `keydown` and `keyup` for printable characters, arrows, PageUp, PageDown,
 Home, End, Space and Shift+Space. Browser commands (including find and

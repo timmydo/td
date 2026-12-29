@@ -384,7 +384,7 @@
         constructor() {register(this,null,EventTarget);}
         addEventListener(type, callback, options) { listen(this??window,type,callback,options,true); }
         removeEventListener(type, callback, options) { listen(this??window,type,callback,options,false); }
-        dispatchEvent(event) {return !dispatch(this??window,event,false);}
+        dispatchEvent(event) {return !forms.synthetic(this??window,event);}
     }
 
     const events=new WeakMap(), Failure=DOMException;
@@ -1628,6 +1628,21 @@
         return true;
     }
     class Element extends ParentNode {
+        scrollIntoView(options=undefined) {
+            const id=receiver(this);
+            let top=true;
+            if(options!=null && (typeof options==="object" || typeof options==="function")) {
+                scrollBehavior(options);
+                const block=options.block;
+                if(block!==undefined) {
+                    const value=string(block);
+                    if(value!=="start" && value!=="center" && value!=="end" && value!=="nearest")
+                        throw new BadReceiver("Invalid scroll alignment");
+                    top=value!=="end";
+                }
+            } else if(options!=null)top=!!options;
+            native("window","into",id,+top);
+        }
         get shadowRoot(){receiver(this);return apply(weakGet,shadowRoots,[this])??null;}
         attachShadow(options) {
             const id=receiver(this), mode=string(options?.mode);
@@ -2055,6 +2070,19 @@
     }
     const hasBreak=String.prototype.includes;
     class HTMLElement extends Element {
+        focus(options=undefined) {
+            const id=htmlId(this);
+            if(options!=null && typeof options!=="object" && typeof options!=="function")
+                throw new BadReceiver("Expected focus options");
+            const prevent=!!options?.preventScroll;
+            if(!forms.blocked(id))native("window","focus",id,+prevent);
+        }
+        blur(){native("window","blur",htmlId(this));}
+        click() {
+            const id=htmlId(this);
+            forms.synthetic(this,new PointerEvent("click",{__proto__:null,view:window,
+                pointerId:-1,bubbles:true,cancelable:true,composed:true}),id);
+        }
         get innerText(){return innerTextOf(htmlId(this));}
         set innerText(v){
             const id=htmlId(this), text=v===null?"":string(v);
@@ -2690,6 +2718,12 @@
     }
     let readyState="interactive";
     class Document extends ParentNode {
+        get activeElement() {
+            const id=state(this,Document).id;
+            const active=native("window","active");
+            if(active!==null && !forms.blocked(active))return wrap(active);
+            return wrap(native("body")??native("firstChild",id,1));
+        }
         get currentScript() {
             state(this,Document);
             return wrap(native("currentScript"));
@@ -2804,6 +2838,46 @@
         constant(target,"DOCUMENT_FRAGMENT_NODE",11);
     }
     window.document=document;
+    // The window owns motion. A request leaves this turn's snapshot intact.
+    function scrollPage(self,args,kind) {
+        if((self??window)!==window)throw new BadReceiver("Expected a window");
+        let x,y;
+        if(args.length>1) {
+            x=+args[0];
+            y=+args[1];
+        } else {
+            const options=args[0];
+            if(options==null)return;
+            if(typeof options!=="object" && typeof options!=="function")throw new BadReceiver("Expected scroll options");
+            scrollBehavior(options);
+            const left=options.left;
+            if(left!==undefined)x=+left;
+            const top=options.top;
+            if(top!==undefined)y=+top;
+        }
+        if(x!==undefined || y!==undefined)
+            native("window",kind,x??0,y??0,(x===undefined?0:1)|(y===undefined?0:2));
+    }
+    function scrollBehavior(options) {
+        const behavior=options.behavior;
+        if(behavior!==undefined) {
+            const value=string(behavior);
+            if(value!=="auto" && value!=="instant" && value!=="smooth")
+                throw new BadReceiver("Invalid scroll behavior");
+        }
+    }
+    const scrolling={
+        scrollTo(){scrollPage(this,arguments,"to");},
+        scrollBy(){scrollPage(this,arguments,"by");}
+    };
+    window.scroll=window.scrollTo=scrolling.scrollTo;
+    window.scrollBy=scrolling.scrollBy;
+    for(const [name,axis] of [["scrollX","x"],["pageXOffset","x"],["scrollY","y"],["pageYOffset","y"]]) {
+        define(window,name,{enumerable:true,configurable:true,get(){
+            if((this??window)!==window)throw new BadReceiver("Expected a window");
+            return native("window",axis);
+        }});
+    }
     Object.setPrototypeOf(window,EventTarget.prototype);
     for(const [name,value] of [["Attr",Attr],["NamedNodeMap",NamedNodeMap],
                                ["MutationObserver",MutationObserver],["MutationRecord",MutationRecord],["EventTarget",EventTarget],["Event",Event],["CustomEvent",CustomEvent]]) {

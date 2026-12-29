@@ -454,6 +454,10 @@ impl StoredSession {
         self.inner.click_at(&mut access, target, activation, data)
     }
 
+    pub fn take_window_requests(&mut self) -> super::WindowRequests {
+        self.inner.take_window_requests()
+    }
+
     pub fn ui_interest(&self) -> super::UiInterest {
         self.inner.ui_interest()
     }
@@ -694,6 +698,10 @@ impl StoredSession {
 }
 
 impl crate::PageHost for Access<'_> {
+    fn window_state(&self) -> crate::WindowState {
+        self.host.window_state()
+    }
+
     fn scripts(&mut self, step: crate::script::Step) {
         self.host.scripts(step);
     }

@@ -255,7 +255,7 @@ impl App {
             td_js_web::UiKind::KeyDown
         };
         if !self.listens(kind) {
-            return self.finish_key(keys, false);
+            return self.finish_key(keys, false, None);
         }
         self.post_background(
             Event::Key(key.target, key.key),
@@ -266,12 +266,18 @@ impl App {
         );
     }
 
-    pub(super) fn finish_key(&mut self, mut keys: Keys, prevented: bool) {
+    pub(super) fn finish_key(
+        &mut self,
+        mut keys: Keys,
+        prevented: bool,
+        window: Option<td_js_web::WindowRequests>,
+    ) {
         if let Some(key) = keys.current {
             if Some(key.target) != self.key_target() {
-                return;
-            }
-            if !prevented && !key.key.up {
+                // The target left the focus ring. Discard its default
+                // and queued keys, but keep the handler's requests.
+                keys.waiting = None;
+            } else if !prevented && !key.key.up {
                 if let Some(chord) = key.scroll {
                     self.page_key(chord);
                     self.redraw = true;
@@ -291,12 +297,24 @@ impl App {
                     }
                     if let Some(task) = self.current.task.as_mut() {
                         if let Origin::Background(follow) = &mut task.origin {
-                            follow.keys.waiting = keys.waiting;
+                            follow.keys.waiting = keys.waiting.take();
                         }
-                        return;
                     }
                 }
             }
+        }
+        // The edit belongs to the original field. A queued release
+        // must see the new focus or be discarded with the held keys.
+        if let Some(requests) = window {
+            // Permission was checked before publication. Retire the
+            // public editor if this very task removed its focus stop.
+            if self.current.field.is_some() && self.focused().is_none() {
+                self.track_field();
+            }
+            self.apply_window_requests(requests);
+        }
+        if self.current.task.is_some() {
+            return;
         }
         if let Some(next) = keys.waiting.as_mut().and_then(|queue| queue.remove(0)) {
             if Some(next.target) == self.key_target() {

@@ -148,12 +148,7 @@ impl App {
             return;
         };
         let root = page.tree.document().root();
-        let focus = if self.focus == crate::app::Focus::Page {
-            self.focused()
-                .filter(|&id| self.focused_control().is_none() || page.tree.public(id).is_some())
-        } else {
-            None
-        };
+        let focus = self.public_focus();
         let old = core::mem::replace(&mut self.current.ui.focused, focus);
         if old != focus {
             self.current.ui.down = keys::Down::default();

@@ -64,6 +64,7 @@ mod resources;
 mod sheets;
 mod submission;
 mod text;
+mod window;
 mod workers;
 
 const HERE: &str = "https://example.org/script";

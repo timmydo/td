@@ -553,6 +553,7 @@ struct Saving {
 }
 
 struct Loading {
+    allow_window_requests: bool,
     activity: Option<BudgetShared<document::script::Activity>>,
     url: Url,
     fragment: Option<String>,
@@ -1987,6 +1988,7 @@ impl App {
     /// navigation out, a relayout of it cancelled; its history and the
     /// entry of the page it shows or was going to given back.
     fn leave_tab(&mut self, keep: bool) -> Left {
+        self.revoke_window_requests();
         self.leave_reader();
         self.current.ui = script::Ui::default();
         // A page whose relayout let its layout go is paper until that
@@ -3076,6 +3078,7 @@ impl App {
         self.end_loading();
         script::cancel_request(&self.current.doc);
         self.loading = Some(Loading {
+            allow_window_requests: motion == Motion::New && !restores && fragment.is_none(),
             activity,
             url,
             fragment,
@@ -3225,6 +3228,12 @@ impl App {
             reader,
             if preview { None } else { loading.boxes.take() },
         );
+        if let Some(script) = self.current.doc.script.as_mut() {
+            let requests = std::mem::take(&mut script.initial_window);
+            if !preview && loading.allow_window_requests && self.current.fragment.is_none() {
+                self.apply_window_requests(requests);
+            }
+        }
         if !preview && !reader && !loading.source && self.current.doc.posted.is_none() {
             self.arm_refresh();
         }
@@ -7669,7 +7678,10 @@ impl App {
                 self.current.view.focus = None;
                 self.follow_src(image, behind);
             }
-            Click::Plain => self.current.view.focus = None,
+            Click::Plain => {
+                self.current.view.focus = None;
+                self.track_field();
+            }
         }
     }
 
@@ -8196,6 +8208,7 @@ impl Handler for App {
     }
 
     fn input(&mut self, input: Input<'_>, clipboard: &mut dyn Clipboard) -> Flow {
+        self.revoke_window_requests();
         match input {
             // The key that asked is still down: no answer.
             Input::Key { repeat: true, .. } if self.quit_asked == QUIT_ASKED => return self.flow(),
@@ -8591,6 +8604,7 @@ impl Handler for App {
     /// closes that tab; elsewhere it does nothing, pasting no primary
     /// selection (DESIGN.md, "Tabs").
     fn middle(&mut self, x: i64, y: i64) -> Flow {
+        self.revoke_window_requests();
         self.quit_asked = 0;
         if self.passkey.is_some() {
             return self.flow();
@@ -12984,6 +12998,7 @@ mod tests {
             let (released, given) = mpsc::channel();
             let (_ask, room) = mpsc::channel();
             app.loading = Some(Loading {
+                allow_window_requests: false,
                 activity: None,
                 url: Url::parse("https://example.org/g.gif").unwrap(),
                 fragment: None,
