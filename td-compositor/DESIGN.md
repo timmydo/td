@@ -4637,18 +4637,22 @@ authorize a buffer in the new mapping generation.
 `xdg_toplevel.set_title` is RETAINED, keyed by surface: it is what names a
 window, and a client MAY send it once, before its first buffer, and never
 again — some resend on every tab or directory change, but a compositor cannot
-ask, so one that drops a title may never see another. It is bounded at 256
-CHARACTERS — a client's string in a map that outlives the request, and counted
-in characters rather than bytes so truncation cannot split a UTF-8 sequence.
-An empty title is stored as NO title, so what draws one has a single absent
-case rather than two that look identical on screen. `set_app_id` does not name
-or decorate a window, but it IS retained, on exactly the terms above and for
-exactly the lifetime below: the control channel addresses windows by it, which
-§15 argues for at length. That reverses this paragraph's older rule, which was
-that the app id is compared without retaining client text at all. Only the
-retention is new — the comparison still reads the request rather than what is
-stored. When the compositor is given one expected application id and a
-readiness-socket path, the request is compared at the wire boundary. A matching surface key is held only until the
+ask, so one that drops a title may never see another. The scene retains at
+most 256 characters per title or app id, preserving UTF-8 boundaries.
+Empty text clears the entry. App ids identify windows for the control
+channel, independently of their displayed titles.
+
+The server borrows both strings from the request. The scene stores each
+kind in surface-key order, so the first match among duplicate app ids is
+stable. A rename reuses the existing text buffer when it fits. The runtime
+reserves space for a new observer candidate, text and table entry before
+publishing a change. A refusal preserves the previous values until client
+teardown. After releasing the runtime lock the server attempts a
+`wl_display.error` with `no_memory` and disconnects only that client.
+
+When the compositor has an expected application id and a readiness socket,
+it compares the complete wire id, including any suffix beyond the retained
+prefix. A matching surface key is held until the
 configured application's first successfully painted mapped toplevel wakes a
 capacity-one channel. A dedicated thread publishes a session-admitted socket;
 before that commit the path does not exist. The match must precede the commit;
@@ -4656,11 +4660,9 @@ a later app id cannot bless a mapped scene whose framebuffer paint may have
 failed. Replacing an id before mapping clears the candidate. The socket is
 boot evidence, not application identity: app ids are client assertions, and
 the image's authenticated launch and sole selected application provide the
-attribution around this behavioral observation. Setting a title does not
-repaint
-by itself — a client that puts its progress or its filename in its title would
-otherwise repaint the whole screen per keystroke — so a renamed window shows
-its new name at the next repaint anything else asks for.
+attribution around this behavioral observation. A changed title on a
+mapped window requests a repaint. An unchanged title or a title set
+before mapping needs no extra paint.
 
 A title's lifetime is its xdg_toplevel OBJECT's, not its mapped pixels'. It
 survives every unmap, because a null-buffer attach is both the transient unmap

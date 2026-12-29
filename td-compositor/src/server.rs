@@ -8172,23 +8172,32 @@ impl Client {
                 // below is retained too, for the control report to address
                 // windows by, and separately compared with the configured
                 // readiness oracle.
-                2 => {
-                    let title = args.string()?;
+                2 | 3 => {
+                    let text = args.string_ref()?;
                     args.finish()?;
                     let key = self.toplevel_key(message.object, xdg_surface)?;
-                    self.runtime
-                        .lock()
-                        .map_err(poisoned("runtime lock poisoned"))?
-                        .set_title(key, title)
-                }
-                3 => {
-                    let app_id = args.string()?;
-                    args.finish()?;
-                    let key = self.toplevel_key(message.object, xdg_surface)?;
-                    self.runtime
-                        .lock()
-                        .map_err(poisoned("runtime lock poisoned"))?
-                        .set_application_id(key, &app_id)
+                    let stored = {
+                        let mut runtime = self
+                            .runtime
+                            .lock()
+                            .map_err(poisoned("runtime lock poisoned"))?;
+                        if message.opcode == 2 {
+                            runtime.set_title(key, text)
+                        } else {
+                            runtime.set_application_id(key, text)
+                        }
+                    };
+                    if stored.is_err() {
+                        let _ = writeln!(
+                            std::io::stderr(),
+                            "td-compositor: client {}: no memory for window text",
+                            self.id
+                        );
+                        if let Ok(mut outbound) = self.outbound.lock() {
+                            outbound.no_memory(b"Out of label memory\0");
+                        }
+                    }
+                    Ok(())
                 }
                 7 | 8 => {
                     args.i32()?;
@@ -13207,6 +13216,71 @@ mod tests {
             .unwrap();
         client.insert(11, Object::DecorationManager).unwrap();
         (client, peer, runtime, framebuffer_path)
+    }
+
+    #[test]
+    fn window_text_refusal_leaves_the_next_client_free_to_name_its_window() {
+        let dir = crate::temp_dir::TempDir::new("td-window-text").unwrap();
+        let keymap = keymap_file(dir.path()).unwrap();
+        for (opcode, needed) in [(2, 2), (3, 3)] {
+            let mut request = wire::Builder::new();
+            request.string("org.td.terminal").unwrap();
+            let bytes = request.message(10, opcode).unwrap();
+            for attempts in 0..needed {
+                let framebuffer = Framebuffer::test_file(
+                    &dir.path().join(format!("fb-{opcode}-{attempts}")),
+                    8,
+                    8,
+                    32,
+                )
+                .unwrap();
+                let mut runtime = Runtime::new(framebuffer);
+                let (wake, _ready) = std::sync::mpsc::sync_channel(1);
+                runtime
+                    .watch_application(
+                        "org.td.terminal".to_string(),
+                        APPLICATION_CONTENT_RGBS,
+                        wake,
+                    )
+                    .unwrap();
+                let runtime = Arc::new(Mutex::new(runtime));
+                for (id, limit) in [(1, attempts), (2, needed)] {
+                    let (server, mut peer) = UnixStream::pair().unwrap();
+                    let mut client =
+                        Client::new(id, server, Arc::clone(&runtime), keymap.shared()).unwrap();
+                    install_foreign_toplevel(&mut client, 5, 9, 10, 50);
+                    runtime.lock().unwrap().admission = allocation::Alloc::new(limit);
+                    let result =
+                        dispatch_buffered(&mut client, &mut bytes.as_slice(), &mut VecDeque::new())
+                            .unwrap();
+                    let key = SurfaceKey {
+                        client: id,
+                        object: 5,
+                    };
+                    let locked = runtime.lock().unwrap();
+                    if limit < needed {
+                        assert_eq!(result, DispatchOutcome::Disconnected);
+                        let messages = receive_messages(&mut peer, 1);
+                        let error = &messages[0];
+                        assert_eq!((error.object, error.opcode), (1, 0));
+                        let mut args = wire::Cursor::new(&error.payload);
+                        assert_eq!(args.u32().unwrap(), 1);
+                        assert_eq!(args.u32().unwrap(), WL_DISPLAY_ERROR_NO_MEMORY);
+                        assert!(args.string_ref().unwrap().contains("memory"));
+                        args.finish().unwrap();
+                        assert_eq!(locked.title(key), None);
+                        assert_eq!(locked.client_app_ids(id).next(), None);
+                    } else {
+                        assert_eq!(result, DispatchOutcome::NeedInput);
+                        if opcode == 2 {
+                            assert_eq!(locked.title(key).as_deref(), Some("org.td.terminal"));
+                        } else {
+                            assert_eq!(locked.client_app_ids(id).next(), Some("org.td.terminal"));
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn install_foreign_toplevel(

@@ -1,3 +1,4 @@
+use crate::allocation;
 use crate::bar::{self, BAR_HEIGHT};
 use crate::buffer::{
     BufferCeiling, BufferCharge, DamageRect, DamageRegion, Opacity, Surface, Unshown,
@@ -928,6 +929,59 @@ pub(crate) fn least_output_height(rows: usize) -> usize {
 const MAX_POPUP_DEPTH: usize = 32;
 pub(crate) const MAX_SUBSURFACE_DEPTH: usize = 32;
 
+/// Sorted by surface so lookups and the choice among duplicate app ids
+/// keep the same order. A rename normally reuses both the row and text.
+#[derive(Default)]
+struct WindowText(Vec<(SurfaceKey, String)>);
+
+impl WindowText {
+    fn locate(&self, key: &SurfaceKey) -> Result<usize, usize> {
+        self.0.binary_search_by_key(key, |(key, _)| *key)
+    }
+
+    fn get(&self, key: &SurfaceKey) -> Option<&String> {
+        self.0.get(self.locate(key).ok()?).map(|(_, value)| value)
+    }
+
+    fn remove(&mut self, key: &SurfaceKey) -> Option<String> {
+        let index = self.locate(key).ok()?;
+        Some(self.0.remove(index).1)
+    }
+
+    fn set(
+        &mut self,
+        admission: &allocation::Alloc,
+        key: SurfaceKey,
+        text: &str,
+    ) -> Result<bool, allocation::Error> {
+        let text = match text.char_indices().nth(MAX_TITLE_CHARS) {
+            Some((offset, _)) => text.get(..offset).unwrap_or_default(),
+            None => text,
+        };
+        if text.is_empty() {
+            return Ok(self.remove(&key).is_some());
+        }
+        match self.locate(&key) {
+            Ok(index) => {
+                let (_, old) = self.0.get_mut(index).ok_or(allocation::Error)?;
+                if old == text {
+                    return Ok(false);
+                }
+                let extra = text.len().saturating_sub(old.len());
+                allocation::reserve_string_in(admission, old, extra)?;
+                old.clear();
+                allocation::push_str_in(admission, old, text)?;
+            }
+            Err(index) => {
+                let owned = allocation::string_in(admission, text)?;
+                allocation::reserve_vec(admission, &mut self.0, 1)?;
+                self.0.insert(index, (key, owned));
+            }
+        }
+        Ok(true)
+    }
+}
+
 pub struct Scene {
     pub(crate) viewport: Option<crate::desktop_viewport::Viewport>,
     surfaces: BTreeMap<SurfaceKey, Surface>,
@@ -978,13 +1032,13 @@ pub struct Scene {
     /// Walks over what a paint draws, whose number bounds a paint's work.
     #[cfg(test)]
     walks: std::cell::Cell<usize>,
-    titles: BTreeMap<SurfaceKey, String>,
+    titles: WindowText,
     /// The client's `xdg_toplevel.set_app_id`, kept for the same lifetime and
     /// on the same terms as `titles`. Retained at all only because the control
     /// report needs a name a CALLER can predict: a surface key is stable while
     /// the window lives but says nothing about what the window is, and an
     /// agent asked to put "the browser" somewhere has to be able to find it.
-    app_ids: BTreeMap<SurfaceKey, String>,
+    app_ids: WindowText,
     /// The name a control caller addresses a window by, and the reason it is
     /// not the `SurfaceKey`: `object` is a Wayland object id, which a client
     /// may reuse once it has destroyed the surface holding it, so an id read
@@ -1085,8 +1139,8 @@ impl Scene {
             portal_dialog_order: Vec::new(),
             #[cfg(test)]
             walks: std::cell::Cell::new(0),
-            titles: BTreeMap::new(),
-            app_ids: BTreeMap::new(),
+            titles: WindowText::default(),
+            app_ids: WindowText::default(),
             handles: BTreeMap::new(),
             // From 1, so that 0 is never a handle any window has: a reader
             // that defaults an absent number gets something that resolves to
@@ -2341,25 +2395,19 @@ impl Scene {
     /// survives every unmap and is dropped by `remove`, `forget_title` and
     /// client teardown. An input region can ride `discard_pixels` because the
     /// client re-supplies one on every commit; nothing re-supplies a title.
+    pub fn set_title_in(
+        &mut self,
+        admission: &allocation::Alloc,
+        key: SurfaceKey,
+        title: &str,
+    ) -> Result<bool, allocation::Error> {
+        self.titles.set(admission, key, title)
+    }
+
+    #[cfg(test)]
     pub fn set_title(&mut self, key: SurfaceKey, title: String) -> bool {
-        // The string is a client's, so it is bounded here rather than trusted.
-        // It outlives the request in a map that lives as long as the client,
-        // and nothing downstream would ever shorten it.
-        let title = match title.char_indices().nth(MAX_TITLE_CHARS) {
-            Some((offset, _)) => title.get(..offset).unwrap_or_default().to_string(),
-            None => title,
-        };
-        // An EMPTY title is no title rather than a title that is blank, so
-        // whatever draws one has a single absent case to answer rather than
-        // two that look the same on screen.
-        if title.is_empty() {
-            return self.titles.remove(&key).is_some();
-        }
-        if self.titles.get(&key) == Some(&title) {
-            return false;
-        }
-        self.titles.insert(key, title);
-        true
+        let admission = allocation::Alloc::UNLIMITED;
+        self.set_title_in(&admission, key, &title).unwrap()
     }
 
     /// Drop a title because its ROLE OBJECT went, which is the one teardown
@@ -2387,19 +2435,19 @@ impl Scene {
     /// The toplevel's app id, as `xdg_toplevel.set_app_id` gave it, bounded
     /// and stored on `set_title`'s terms. Empty is absent, so a reader has one
     /// absent case rather than two that look alike.
+    pub fn set_app_id_in(
+        &mut self,
+        admission: &allocation::Alloc,
+        key: SurfaceKey,
+        app_id: &str,
+    ) -> Result<bool, allocation::Error> {
+        self.app_ids.set(admission, key, app_id)
+    }
+
+    #[cfg(test)]
     pub fn set_app_id(&mut self, key: SurfaceKey, app_id: &str) -> bool {
-        let app_id = match app_id.char_indices().nth(MAX_TITLE_CHARS) {
-            Some((offset, _)) => app_id.get(..offset).unwrap_or_default(),
-            None => app_id,
-        };
-        if app_id.is_empty() {
-            return self.app_ids.remove(&key).is_some();
-        }
-        if self.app_ids.get(&key).map(String::as_str) == Some(app_id) {
-            return false;
-        }
-        self.app_ids.insert(key, app_id.to_string());
-        true
+        let admission = allocation::Alloc::UNLIMITED;
+        self.set_app_id_in(&admission, key, app_id).unwrap()
     }
 
     /// Wind the counter FORWARD, so a test can reach its end without minting
@@ -2437,6 +2485,7 @@ impl Scene {
 
     pub(crate) fn client_app_ids(&self, client: u64) -> impl Iterator<Item = &str> {
         self.app_ids
+            .0
             .iter()
             .filter(move |(key, _)| key.client == client)
             .map(|(_, id)| id.as_str())
@@ -2453,8 +2502,9 @@ impl Scene {
 
     pub(crate) fn mapped_app_ids(&self) -> impl Iterator<Item = (SurfaceKey, &str)> {
         self.app_ids
+            .0
             .iter()
-            .filter(|(key, _)| self.is_mapped(**key))
+            .filter(|(key, _)| self.is_mapped(*key))
             .map(|(key, id)| (*key, id.as_str()))
     }
 
@@ -2565,8 +2615,8 @@ impl Scene {
         self.grabs.retain(|key| key.client != client);
         self.portal_dialogs.retain(|key| key.client != client);
         self.portal_dialog_order.retain(|key| key.client != client);
-        self.titles.retain(|key, _| key.client != client);
-        self.app_ids.retain(|key, _| key.client != client);
+        self.titles.0.retain(|(key, _)| key.client != client);
+        self.app_ids.0.retain(|(key, _)| key.client != client);
         self.handles.retain(|key, _| key.client != client);
         // Cursor surfaces are not in `surfaces`, so the sweep above misses
         // them: a departing client's retained cursor pixels would be held
@@ -6019,6 +6069,26 @@ mod tests {
             "the clipped surface escaped the output"
         );
         assert!(frame.as_chunks::<4>().0.contains(&[1, 2, 3, 0]));
+    }
+
+    #[test]
+    fn window_text_growth_is_atomic_and_renames_reuse_capacity() {
+        let mut names = WindowText::default();
+        let initial = allocation::Alloc::new(2);
+        let key = SurfaceKey {
+            client: 1,
+            object: 7,
+        };
+        assert_eq!(names.set(&initial, key, "terminal"), Ok(true));
+        assert_eq!(names.set(&initial, key, "é"), Ok(true));
+        assert_eq!(names.set(&initial, key, "é"), Ok(false));
+        assert_eq!(
+            names.set(&initial, key, &"X".repeat(256)),
+            Err(allocation::Error)
+        );
+        assert_eq!(names.get(&key).map(String::as_str), Some("é"));
+        assert_eq!(names.set(&initial, key, ""), Ok(true));
+        assert_eq!(names.get(&key), None);
     }
 
     #[test]

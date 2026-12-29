@@ -5303,7 +5303,7 @@ mod tests {
             locked
                 .set_application_id(window, "x title=forged")
                 .expect("app id");
-            locked.set_title(window, "real".to_string()).expect("title");
+            locked.set_title(window, "real").expect("title");
         }
         let listed = layout_of(&runtime);
         let record = record_for(&listed, handle_of(&listed, window));

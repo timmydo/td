@@ -1149,7 +1149,7 @@ struct CompoundSettle {
 struct ApplicationReady {
     expected_app_id: String,
     expected_content_rgbs: [[u8; 3]; 2],
-    candidates: BTreeSet<SurfaceKey>,
+    candidates: Vec<SurfaceKey>,
     /// Latest bounded color counts for surfaces owned by a candidate client.
     /// A child may commit before its synchronized parent edge takes effect;
     /// the parent commit attributes this retained observation when it makes
@@ -1173,6 +1173,16 @@ struct ApplicationReady {
     unpresented: Option<(SurfaceKey, SurfaceKey, [usize; 2], u64)>,
     /// The epoch a cursor drawn for the proved client waits on, likewise.
     cursor_due: Option<u64>,
+}
+
+impl ApplicationReady {
+    fn remove_candidate(&mut self, key: SurfaceKey) -> bool {
+        let Ok(index) = self.candidates.binary_search(&key) else {
+            return false;
+        };
+        self.candidates.remove(index);
+        true
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1383,7 +1393,7 @@ impl Runtime {
         self.application_ready = Some(ApplicationReady {
             expected_app_id,
             expected_content_rgbs,
-            candidates: BTreeSet::new(),
+            candidates: Vec::new(),
             surface_content: BTreeMap::new(),
             diagnosed_messages: 0,
             wake,
@@ -5189,8 +5199,12 @@ impl Runtime {
     /// Deferring instead would not do. `flush_paint` is driven from the input
     /// loop, so a rename on an idle machine would sit owed and unpainted, and
     /// the band would show the previous name with nothing on screen to say so.
-    pub fn set_title(&mut self, key: SurfaceKey, title: String) -> Result<(), String> {
-        if self.scene.set_title(key, title) && self.scene.is_mapped(key) {
+    pub fn set_title(
+        &mut self,
+        key: SurfaceKey,
+        title: &str,
+    ) -> Result<(), crate::allocation::Error> {
+        if self.scene.set_title_in(&self.admission, key, title)? && self.scene.is_mapped(key) {
             self.repaint();
         }
         Ok(())
@@ -5206,14 +5220,35 @@ impl Runtime {
     /// report now needs a name a caller can predict. The oracle reads the
     /// ARGUMENT rather than what is stored, so bounding the stored copy
     /// cannot change which app ids match.
-    pub fn set_application_id(&mut self, key: SurfaceKey, app_id: &str) -> Result<(), String> {
-        // Retained BEFORE the oracle, and deliberately: the oracle returns
-        // early when no application is configured, which is every ordinary
-        // session, so retaining below it would store an app id only on the
-        // boot-observer path and leave the control report empty exactly where
-        // a caller uses it. The oracle's own comparison is untouched — it
-        // reads the argument, not what is stored.
-        if self.scene.set_app_id(key, app_id)
+    pub fn set_application_id(
+        &mut self,
+        key: SurfaceKey,
+        app_id: &str,
+    ) -> Result<(), crate::allocation::Error> {
+        // Stage candidate growth before publishing any change to the scene.
+        let mut insert_at = None;
+        if let Some(ready) = &mut self.application_ready {
+            if ready.expected_app_id == app_id {
+                if let Err(index) = ready.candidates.binary_search(&key) {
+                    crate::allocation::reserve_vec(&self.admission, &mut ready.candidates, 1)?;
+                    insert_at = Some(index);
+                }
+            }
+        }
+        let changed = self.scene.set_app_id_in(&self.admission, key, app_id)?;
+        let mut matched = false;
+        if let Some(ready) = &mut self.application_ready {
+            if let Some(index) = insert_at {
+                ready.candidates.insert(index, key);
+                matched = true;
+            } else if ready.expected_app_id != app_id {
+                ready.remove_candidate(key);
+                ready
+                    .surface_content
+                    .retain(|surface, _| surface.client != key.client);
+            }
+        }
+        if changed
             && self.prompt_mut().is_some_and(|p| {
                 p.apps.is_some() || p.selected_tile().is_some_and(|t| t.surface.key == key)
             })
@@ -5223,22 +5258,8 @@ impl Runtime {
                 self.repaint();
             }
         }
-        let mapped = self.scene.is_mapped(key);
-        let matched = {
-            let Some(ready) = self.application_ready.as_mut() else {
-                return Ok(());
-            };
-            if ready.expected_app_id == app_id {
-                ready.candidates.insert(key)
-            } else {
-                ready.candidates.remove(&key);
-                ready
-                    .surface_content
-                    .retain(|surface, _| surface.client != key.client);
-                false
-            }
-        };
         if matched && self.application_diagnostic_slot() {
+            let mapped = self.scene.is_mapped(key);
             eprintln!(
                 "td-compositor: application observer matched app id \
                  client={} surface={} mapped={mapped}",
@@ -5425,7 +5446,7 @@ impl Runtime {
         let matching = self.application_ready.as_ref().is_some_and(|ready| {
             ready.published_client.is_none()
                 && self.scene.is_mapped(root)
-                && ready.candidates.contains(&root)
+                && ready.candidates.binary_search(&root).is_ok()
                 && content_pixels
                     .iter()
                     .all(|count| *count >= MIN_APPLICATION_CONTENT_PIXELS)
@@ -5458,7 +5479,7 @@ impl Runtime {
             && self.scene.mapped_subsurface_root(content_surface) == Some(root)
             && self.application_ready.as_ref().is_some_and(|ready| {
                 ready.published_client.is_none()
-                    && ready.candidates.contains(&root)
+                    && ready.candidates.binary_search(&root).is_ok()
                     && ready.surface_content.get(&content_surface) == Some(&content_pixels)
             })
     }
@@ -5470,7 +5491,9 @@ impl Runtime {
         let Some(content_pixels) = self
             .application_ready
             .as_ref()
-            .filter(|ready| ready.published_client.is_none() && ready.candidates.contains(&root))
+            .filter(|ready| {
+                ready.published_client.is_none() && ready.candidates.binary_search(&root).is_ok()
+            })
             .and_then(|ready| ready.surface_content.get(&key))
             .copied()
         else {
@@ -5710,7 +5733,7 @@ impl Runtime {
         self.scene.forget_title(key);
         self.forget_close_request(key);
         if let Some(ready) = self.application_ready.as_mut() {
-            if ready.candidates.remove(&key) {
+            if ready.remove_candidate(key) {
                 ready
                     .surface_content
                     .retain(|surface, _| surface.client != key.client);
@@ -5740,7 +5763,7 @@ impl Runtime {
         self.forget_drag(|dragged| dragged == key);
         if let Some(ready) = self.application_ready.as_mut() {
             ready.surface_content.remove(&key);
-            if ready.candidates.remove(&key) {
+            if ready.remove_candidate(key) {
                 ready
                     .surface_content
                     .retain(|surface, _| surface.client != key.client);
@@ -11675,7 +11698,7 @@ mod tests {
             client: 1,
             object: 10,
         };
-        rt.set_title(key, "Firefox".into()).unwrap();
+        rt.set_title(key, "Firefox").unwrap();
         let mut public = vec![0; 120 * 80 * 4];
         rt.scene.render_screenshot(&mut public, 120, 80, 480);
         assert!(rt.screenshot(ScreenshotAction::Ask).unwrap());
@@ -16455,7 +16478,7 @@ mod tests {
             object: 1,
         };
         runtime.commit(window, surface([1, 2, 3, 0])).unwrap();
-        runtime.set_title(window, "BUSY".to_string()).unwrap();
+        runtime.set_title(window, "BUSY").unwrap();
         assert!(runtime.pace_frame_callbacks(3, vec![50], start).is_empty());
         runtime.output_watchdog(start).unwrap();
         assert!(runtime.display.refusing() && runtime.paint_pending());
@@ -24897,6 +24920,39 @@ mod tests {
     }
 
     #[test]
+    fn refused_app_id_preserves_the_observer_and_the_visible_name() {
+        let dir = crate::temp_dir::TempDir::new("td-observer-name").unwrap();
+        let framebuffer = Framebuffer::test_file(&dir.path().join("fb"), 8, 8, 32).unwrap();
+        let mut runtime = Runtime::new(framebuffer);
+        let (wake, _ready) = mpsc::sync_channel(1);
+        runtime
+            .watch_application("chosen".to_string(), APPLICATION_CONTENT_RGBS, wake)
+            .unwrap();
+        let key = SurfaceKey {
+            client: 9,
+            object: 3,
+        };
+        runtime.set_application_id(key, "chosen").unwrap();
+        runtime.admission = crate::allocation::Alloc::new(0);
+        assert!(runtime.set_application_id(key, &"x".repeat(256)).is_err());
+        assert_eq!(runtime.scene.app_id(key), Some("chosen"));
+        assert!(runtime
+            .application_ready
+            .as_ref()
+            .unwrap()
+            .candidates
+            .contains(&key));
+        runtime.set_application_id(key, "new").unwrap();
+        assert_eq!(runtime.scene.app_id(key), Some("new"));
+        assert!(runtime
+            .application_ready
+            .as_ref()
+            .unwrap()
+            .candidates
+            .is_empty());
+    }
+
+    #[test]
     fn application_window_wakes_only_after_a_matching_successful_map() {
         let path = std::env::temp_dir().join(format!(
             "td-runtime-application-ready-{}-{}",
@@ -25856,7 +25912,7 @@ mod tests {
         // title. Nothing is on screen to repaint, and `fail_next_repaint` is
         // what proves no paint was taken rather than that one was harmless.
         runtime.fail_next_repaint();
-        runtime.set_title(key, "FIRST".to_string()).unwrap();
+        runtime.set_title(key, "FIRST").unwrap();
         runtime.clear_repaint_failure();
 
         runtime.commit(key, surface([1, 2, 3, 0])).unwrap();
@@ -25865,21 +25921,21 @@ mod tests {
         // Renaming a MAPPED window paints, because its band is on screen and
         // nothing else is going to come along and repaint it: `flush_paint`
         // runs from the input loop, and an idle machine has no input.
-        runtime.set_title(key, "SECOND".to_string()).unwrap();
+        runtime.set_title(key, "SECOND").unwrap();
         let renamed = fs::read(&cleanup.0).unwrap();
         assert_ne!(renamed, named, "the new name never reached the screen");
 
         // The same title again owes nothing — a client that resends its title
         // on every commit is the case this is for.
         runtime.fail_next_repaint();
-        runtime.set_title(key, "SECOND".to_string()).unwrap();
+        runtime.set_title(key, "SECOND").unwrap();
         runtime.clear_repaint_failure();
         assert_eq!(fs::read(&cleanup.0).unwrap(), renamed);
 
         // And a refused paint leaves the screen owed: the scene holds a name
         // the screen has not shown.
         runtime.fail_next_repaint();
-        runtime.set_title(key, "THIRD".to_string()).unwrap();
+        runtime.set_title(key, "THIRD").unwrap();
         assert!(runtime.paint_pending());
         runtime.try_flush_paint().unwrap();
         assert_ne!(fs::read(&cleanup.0).unwrap(), renamed);
