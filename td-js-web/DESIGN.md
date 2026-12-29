@@ -686,6 +686,13 @@ socket address with its `wss:` scheme. Only its internal `https:`
 spelling can use the two extra scheme bytes. A transport may have
 a smaller wire limit.
 
+The window may record the size of a refused script navigation or
+request. When the installer already knows that the UTF-16 length
+exceeds the limit, report it in those units and skip conversion.
+Otherwise report the rejected UTF-8 byte count, including the origin
+when joining a reference. Do not report address text. The notification
+returns no page state to a script and grants no additional requests.
+
 Use the caller's memory for the parser. Charge its temporary
 strings together, and keep the stored base charged once across shared
 handles. Policy copies keep their own charges. Check a borrowed Load

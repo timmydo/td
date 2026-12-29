@@ -527,6 +527,7 @@ fn spawn(fetcher: &fetch::Shared, asked: Asked, slot: Slot) -> Result<(), ()> {
                     | Failure::Large
                     | Failure::Mixed
                     | Failure::Redirect
+                    | Failure::TooLong(_)
                     | Failure::Away(_)
                     | Failure::Policy
                     | Failure::Blocked,

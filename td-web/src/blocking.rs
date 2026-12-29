@@ -172,9 +172,11 @@ impl Tally {
         self.scripts().add(why, count, origin, self.0.budget());
     }
 
-    /// All counted, which tells a change.
+    /// Changes to the status row, including replaced address notices.
     pub fn told(&self) -> usize {
-        self.count().saturating_add(self.scripts().told())
+        self.count()
+            .saturating_add(self.scripts().told())
+            .saturating_add(self.scripts().address_updates())
     }
 }
 

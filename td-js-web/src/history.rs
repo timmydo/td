@@ -1,6 +1,6 @@
 //! One live document's entries. The host alone navigates away.
 use super::{
-    dom::{bounded_string, check},
+    dom::{bounded_address, check},
     HistoryState, PageHost,
 };
 use crate::address::{self, MAX_URL};
@@ -69,7 +69,11 @@ fn target(
     let mut url = BudgetString::copy(old.budget(), base)?;
     url.try_push('#')?;
     super::url::escape(host, &mut url, fragment, super::url::Part::Fragment)?;
-    Ok((url.len() <= MAX_URL).then_some(url))
+    if url.len() > MAX_URL {
+        host.long_address(address::Length::Bytes(url.len()));
+        return Ok(None);
+    }
+    Ok(Some(url))
 }
 
 impl History {
@@ -209,7 +213,7 @@ impl History {
             BudgetString::copy(current.budget(), current).map_err(Termination::from)?
         } else {
             let mut input = BudgetString::new(current.budget()).map_err(Termination::from)?;
-            if !bounded_string(host, &mut input, call.text(2)?, MAX_URL)? {
+            if !bounded_address(host, &mut input, call.text(2)?, MAX_URL)? {
                 return Ok(Reply::Bool(false));
             }
             call.charge(input.len() as u32);
@@ -221,12 +225,13 @@ impl History {
                 &own
             };
             let Some(Reference::Fetch { url, fragment }) =
-                address::optional(address::resolve(current.budget(), base, &input))?
+                address::attempted(host, address::resolve(current.budget(), base, &input))?
             else {
                 return Ok(Reply::Bool(false));
             };
             super::url::serialize(host, &mut input, &url, fragment.as_deref())?;
             if input.len() > MAX_URL {
+                host.long_address(address::Length::Bytes(input.len()));
                 return Ok(Reply::Bool(false));
             }
             input
@@ -292,7 +297,7 @@ impl History {
             return Ok(Reply::Undefined);
         }
         let mut url = BudgetString::new(self.entries.budget()).map_err(Termination::from)?;
-        if !bounded_string(host, &mut url, call.text(2)?, MAX_URL)? {
+        if !bounded_address(host, &mut url, call.text(2)?, MAX_URL)? {
             return Ok(Reply::Bool(false));
         }
         call.charge(url.len() as u32);

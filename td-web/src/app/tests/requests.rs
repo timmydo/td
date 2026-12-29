@@ -15,6 +15,158 @@ fn start(site: Table) -> (App, Arc<Table>) {
     (app, table)
 }
 
+fn refused_script_address(action: &str, length: usize) {
+    let html = format!(
+        "<script>const prefix='https://example.org/private-token?';try{{{action}}}catch(e){{}}</script>"
+    );
+    let (app, table) = start(Table::default().page(DOC, "text/html; charset=utf-8", &html));
+    assert_eq!(table.urls(), [DOC]);
+    let status = app.status_text();
+    assert!(
+        status.contains("address") && status.contains(&length.to_string()),
+        "{status}"
+    );
+    assert!(
+        status.contains(&crate::address::MAX_URL.to_string()),
+        "{status}"
+    );
+    assert!(!status.contains("private-token"));
+}
+
+#[test]
+fn refused_address_length_script_navigation_names_only_the_size() {
+    let bytes = crate::address::MAX_URL + 1;
+    refused_script_address(
+        &format!("location.assign(prefix+'x'.repeat({bytes}-prefix.length))"),
+        bytes,
+    );
+}
+
+#[test]
+fn refused_address_length_includes_the_origin_after_joining() {
+    let bytes = crate::address::MAX_URL + 1;
+    let path = bytes - "https://example.org/".len();
+    refused_script_address(&format!("location.replace('/'+'x'.repeat({path}))"), bytes);
+}
+
+#[test]
+fn refused_address_length_of_an_oversized_fetch_is_visible() {
+    let bytes = crate::address::MAX_URL + 3;
+    refused_script_address(
+        &format!("fetch(prefix+'x'.repeat({bytes}-prefix.length)).catch(()=>{{}})"),
+        bytes,
+    );
+}
+
+#[test]
+fn refused_address_length_counts_the_bytes_of_a_unicode_reference() {
+    let count = crate::address::MAX_URL / 2 + 1;
+    refused_script_address(&format!("location.assign('é'.repeat({count}))"), count * 2);
+}
+
+#[test]
+fn refused_address_length_resolved_fetch_counts_the_origin() {
+    let bytes = crate::address::MAX_URL + 1;
+    let path = bytes - "https://example.org/".len();
+    let html = format!(
+        r#"<p id=x>started</p><script>
+        fetch('/'+'x'.repeat({path})).catch(()=>document.getElementById("x").textContent="done")
+        </script>"#
+    );
+    let (mut app, table) = start(Table::default().page(DOC, "text/html", &html));
+    wait(&mut app, "done");
+    assert_eq!(table.urls(), [DOC]);
+    let status = app.status_text();
+    assert!(
+        status.contains("address") && status.contains(&bytes.to_string()),
+        "{status}"
+    );
+}
+
+#[test]
+fn refused_address_length_repaints_without_a_dom_change() {
+    let (mut app, _) = start(Table::default().page(DOC, "text/html", "<p>unchanged</p>"));
+    app.poll(0);
+    let tally = app.current.tally.as_ref().unwrap().try_clone().unwrap();
+    for bytes in [crate::address::MAX_URL + 1, crate::address::MAX_URL + 2] {
+        app.redraw = false;
+        tally
+            .scripts()
+            .long_address(td_js_web::address::Length::Bytes(bytes));
+        app.poll(0);
+        assert!(app.redraw);
+        assert!(app.status_text().contains(&bytes.to_string()));
+        assert_eq!(tally.scripts().told(), 0);
+    }
+}
+
+#[test]
+fn refused_address_length_across_script_requests() {
+    let max = crate::address::MAX_URL;
+    let long = |prefix: &str, bytes: usize| format!("{prefix}{}", "a".repeat(bytes - prefix.len()));
+    let upgraded = long("http://example.org/private-token?", max);
+    let direct = long("https://example.org/private-token?", max + 1);
+    let relative = long("/private-token?", max + 1 - "https://example.org".len());
+    for (case, target, location) in [
+        ("direct", direct.as_str(), None),
+        ("upgrade", upgraded.as_str(), None),
+        ("join", "api", Some(relative.as_str())),
+        ("redirect upgrade", "api", Some(upgraded.as_str())),
+        ("service", "api", None),
+    ] {
+        for method in ["GET", "POST"] {
+            for own in [false, true] {
+                let headers = if own { r#"{"x-test":"yes"}"# } else { "{}" };
+                let set = if own {
+                    r#"xhr.setRequestHeader("x-test","yes");"#
+                } else {
+                    ""
+                };
+                for (kind, action) in [
+                    (
+                        "fetch",
+                        format!(
+                            r#"fetch(target,{{method:"{method}",headers:{headers}}}).catch(done)"#
+                        ),
+                    ),
+                    (
+                        "xhr",
+                        format!(
+                            r#"const xhr=new XMLHttpRequest();xhr.open("{method}",target);{set}xhr.onerror=done;xhr.send()"#
+                        ),
+                    ),
+                ] {
+                    let html = format!(
+                        r#"<p id=x>pending</p><script>
+                        const target="{target}",done=()=>document.getElementById("x").textContent="done";
+                        try{{{action}}}catch(e){{done()}}
+                    </script>"#
+                    );
+                    let fields = [
+                        ("content-type", "text/html"),
+                        ("content-security-policy", "upgrade-insecure-requests"),
+                    ];
+                    let mut site = Table::default().reply(DOC, 200, &fields, html.as_bytes());
+                    if let Some(location) = location {
+                        site = site.redirect(API, location);
+                    } else if case == "service" {
+                        site.refused_redirect = Some(API);
+                    }
+                    let (mut app, table) = start(site);
+                    wait(&mut app, "done");
+                    let status = app.status_text();
+                    assert!(
+                        status.contains("65537") && status.contains("limit 65536 bytes"),
+                        "{case} {kind} {method} headers={own}: {status}"
+                    );
+                    assert!(!status.contains("private-token"));
+                    assert_eq!(table.urls().len(), 1 + usize::from(target == "api"));
+                }
+            }
+        }
+    }
+}
+
 fn wait(app: &mut App, want: &str) {
     let deadline = std::time::Instant::now() + WAIT;
     while std::time::Instant::now() < deadline {

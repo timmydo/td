@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Mutex, PoisonError};
 
 use td_alloc::{Budget, BudgetString};
+use td_js_web::address::Length;
 use td_js_web::script::{LeftOut, Loss, Step};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -65,6 +66,8 @@ pub struct Scripts {
     /// The page is shown with what its scripts did.
     begun: AtomicBool,
     memory: AtomicBool,
+    overlong: Mutex<Option<crate::address::TooLong>>,
+    address_updates: AtomicUsize,
     /// The reasons told.
     counts: [AtomicUsize; REASONS],
     hosts: Mutex<Hosts>,
@@ -79,6 +82,8 @@ impl Default for Scripts {
             waiting: AtomicUsize::new(usize::MAX),
             begun: AtomicBool::new(false),
             memory: AtomicBool::new(false),
+            overlong: Mutex::new(None),
+            address_updates: AtomicUsize::new(0),
             counts: Default::default(),
             hosts: Mutex::default(),
         }
@@ -182,6 +187,15 @@ impl Scripts {
         told(&self.shares())
     }
 
+    pub fn long_address(&self, length: impl Into<crate::address::TooLong>) {
+        *self.overlong.lock().unwrap_or_else(PoisonError::into_inner) = Some(length.into());
+        self.address_updates.fetch_add(1, SeqCst);
+    }
+
+    pub fn address_updates(&self) -> usize {
+        self.address_updates.load(SeqCst)
+    }
+
     /// What the status row says. Scripts the page itself forbids are no
     /// loss, so only the panel counts them.
     pub fn status(&self) -> Option<impl fmt::Display> {
@@ -190,7 +204,8 @@ impl Scripts {
         let site = share(&shares, Reason::Site);
         let all = told(&shares).saturating_sub(share(&shares, Reason::Policy));
         let memory = self.out_of_memory();
-        (memory || rules || all > 0).then(|| {
+        let overlong = *self.overlong.lock().unwrap_or_else(PoisonError::into_inner);
+        (memory || rules || all > 0 || overlong.is_some()).then(|| {
             let reason = fmt::from_fn(move |f| {
                 if memory {
                     return f.write_str(if all > 0 {
@@ -198,6 +213,26 @@ impl Scripts {
                     } else {
                         "script stopped: out of memory"
                     });
+                }
+                if let Some(crate::address::TooLong {
+                    length,
+                    limit,
+                    partial,
+                }) = overlong
+                {
+                    let (count, unit) = match length {
+                        Length::Bytes(n) => (n, "bytes"),
+                        Length::Utf16(n) => (n, "UTF-16 units"),
+                    };
+                    let qualifier = if partial { "at least " } else { "" };
+                    write!(
+                        f,
+                        "address too long ({qualifier}{count} {unit}, limit {limit} bytes)"
+                    )?;
+                    if !rules && all == 0 {
+                        return Ok(());
+                    }
+                    f.write_str(" · ")?;
                 }
                 if rules {
                     return f.write_str("no script runs, for a rule of the page's policy (Ctrl+I)");

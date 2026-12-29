@@ -225,6 +225,10 @@ dropped; DATA before the final head is refused. A malformed response resets its 
 head over the configured list size or field count, a field over
 `MAX_FIELD`, or the handler's refusal resets it with CANCEL. Either way
 the handler hears `Ended::Refused` and the connection goes on.
+When a Location in a final response exceeds the field scratch and
+causes the refusal, `Handler::oversized_location` first receives
+its decoded byte count. This uses the length checked by HPACK,
+without storing the value or changing table processing.
 
 **Flow control.** DATA past the connection's window is a connection
 FLOW_CONTROL_ERROR, past a stream's a stream FLOW_CONTROL_ERROR; padding

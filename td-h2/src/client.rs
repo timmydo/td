@@ -145,6 +145,9 @@ pub trait Handler {
     /// `head`. Informational heads and trailers are not passed. An error
     /// refuses the response: the stream is reset and `ended` follows.
     fn field(&mut self, stream: u32, name: &[u8], value: &[u8]) -> Result<(), &'static str>;
+    /// Decoded length of a final Location that exceeded field scratch.
+    /// The stream is still refused and ended normally.
+    fn oversized_location(&mut self, _stream: u32, _bytes: usize) {}
     /// `stream`'s final head is complete, with this status.
     fn head(&mut self, stream: u32, status: u16);
     /// Body octets of `stream`, which count against its window until the
@@ -1252,6 +1255,7 @@ impl<const STREAMS: usize, B: AsRef<[u8]> + AsMut<[u8]>, S: AsMut<[u8]>> Connect
             trailer: phase == Some(Phase::Body),
             ..HeadCheck::default()
         };
+        let mut oversized_location = None;
         let decoded = match phase {
             // A stream already gone, or past its end: decoded for the
             // table's sake and dropped.
@@ -1262,13 +1266,21 @@ impl<const STREAMS: usize, B: AsRef<[u8]> + AsMut<[u8]>, S: AsMut<[u8]>> Connect
                 self.decoder
                     .decode(input, self.scratch.as_mut(), limits, |_, _| Ok(()))
             }
-            Some(_) => self
-                .decoder
-                .decode(input, self.scratch.as_mut(), limits, |name, value| {
+            Some(_) => self.decoder.decode_with_overflow(
+                input,
+                self.scratch.as_mut(),
+                limits,
+                |name, bytes| {
+                    if name == b"location" {
+                        oversized_location = Some(bytes);
+                    }
+                },
+                |name, value| {
                     check.field(name, value, &mut |name, value| {
                         handler.field(stream, name, value)
                     })
-                }),
+                },
+            ),
         };
         if let Err(error) = decoded {
             if error.is_compression_error() {
@@ -1300,7 +1312,14 @@ impl<const STREAMS: usize, B: AsRef<[u8]> + AsMut<[u8]>, S: AsMut<[u8]>> Connect
             Err(DecodeError::TooManyFields) => {
                 return refuse(ErrorCode::CANCEL, "response head over its fields")
             }
-            Err(_) => return refuse(ErrorCode::CANCEL, "response field over its size"),
+            Err(_) => {
+                if let Some(bytes) = oversized_location
+                    .filter(|_| !check.trailer && check.status.is_some_and(|s| s >= 200))
+                {
+                    handler.oversized_location(stream, bytes);
+                }
+                return refuse(ErrorCode::CANCEL, "response field over its size");
+            }
             Ok(()) => {}
         }
         if phase == Phase::Body {

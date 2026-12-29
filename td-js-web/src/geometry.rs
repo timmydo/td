@@ -206,6 +206,9 @@ pub trait PageHost: Host {
         crate::WindowState::default()
     }
 
+    /// An address a script tried to use exceeded the browser limit.
+    fn long_address(&mut self, _length: crate::address::Length) {}
+
     /// Which script elements run.
     fn scripts(&mut self, _step: crate::script::Step) {}
 

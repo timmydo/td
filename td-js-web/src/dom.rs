@@ -139,8 +139,32 @@ pub(super) fn bounded_string(
     input: StrView<'_>,
     limit: usize,
 ) -> Result<bool, BindingError> {
-    if input.len() > limit {
+    Ok(convert_string(host, out, input, limit, false)?.is_none())
+}
+
+pub(super) fn bounded_address(
+    host: &mut dyn crate::PageHost,
+    out: &mut BudgetString,
+    input: StrView<'_>,
+    limit: usize,
+) -> Result<bool, BindingError> {
+    if let Some(length) = convert_string(host, out, input, limit, true)? {
+        host.long_address(length);
         return Ok(false);
+    }
+    Ok(true)
+}
+
+fn convert_string(
+    host: &mut dyn Host,
+    out: &mut BudgetString,
+    input: StrView<'_>,
+    limit: usize,
+    measure: bool,
+) -> Result<Option<crate::address::Length>, BindingError> {
+    use crate::address::Length;
+    if input.len() > limit {
+        return Ok(Some(Length::Utf16(input.len())));
     }
     let mut bytes = 0usize;
     for (i, ch) in char::decode_utf16(input.units()).enumerate() {
@@ -148,16 +172,20 @@ pub(super) fn bounded_string(
             check(host)?;
         }
         bytes = bytes.saturating_add(ch.unwrap_or(char::REPLACEMENT_CHARACTER).len_utf8());
-        if bytes > limit {
-            return Ok(false);
+        if !measure && bytes > limit {
+            return Ok(Some(Length::Bytes(bytes)));
         }
+    }
+    if bytes > limit {
+        let extra = limit.saturating_sub(crate::address::MAX_URL);
+        return Ok(Some(Length::Bytes(bytes - extra)));
     }
     if bytes > out.capacity() {
         *out = td_alloc::BudgetString::with_capacity(out.budget(), bytes)
             .map_err(Termination::from)?;
     }
     string(host, out, input)?;
-    Ok(true)
+    Ok(None)
 }
 
 fn string(host: &mut dyn Host, out: &mut BudgetString, v: StrView<'_>) -> Result<(), BindingError> {

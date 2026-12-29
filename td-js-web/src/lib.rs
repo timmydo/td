@@ -200,7 +200,9 @@ fn platform(
     // Combine only trusted installers, without retaining a separate
     // copy of platform.js in the binary for every grant combination.
     let parts: &[&[u8]] = &[
-        br#"((native,root)=>{const maxAddress=native("url","limit"),serializeForm=("#,
+        br#"((native,root)=>{const maxAddress=native("url","limit"),
+        addressFits=s=>s.length<=maxAddress||native("url","overlong",s.length),
+        serializeForm=("#,
         include_bytes!("url.js"),
         b")(native);return (",
         SETUP,

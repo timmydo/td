@@ -158,11 +158,17 @@ impl Exchange {
             }
             Job::Fetch(req) => req,
         };
-        let (Reference::Fetch { url, .. }, target_room) =
+        let refused = |why: &fetch::Failure| {
+            if let fetch::Failure::TooLong(length) = why {
+                tally.scripts().long_address(*length);
+            }
+        };
+        let resolved =
             crate::address::resolve(req.reference.budget(), &doc, req.reference.as_str())
-                .ok()?
-                .into_charged()
-        else {
+                .map_err(fetch::redirect_failure)
+                .inspect_err(refused)
+                .ok()?;
+        let (Reference::Fetch { url, .. }, target_room) = resolved.into_charged() else {
             return None;
         };
         let url = if req.upgrades { url.upgraded() } else { url };
@@ -198,6 +204,7 @@ impl Exchange {
             &|| self.gone(),
             Some(bound),
         )
+        .inspect_err(refused)
         .ok()?;
         if self.gone() || loaded.reply.body.len() as u64 > ask.limit {
             return None;

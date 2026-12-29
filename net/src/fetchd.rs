@@ -1577,11 +1577,20 @@ fn send_origin(
                     "response over {MAX_HEADERS} headers"
                 )));
             }
-            let address = browser && name == "location" && index == 0;
-            if address && value.len() > td_url::BROWSER.max_bytes() {
-                return Err(Fault::Refused("redirect address over browser bound".into()));
-            }
-            if !address && "header ".len() + name.len() + ": ".len() + value.len() + 1 > MAX_LINE {
+            if browser && name == "location" {
+                let limit = if index == 0 {
+                    td_url::BROWSER.max_bytes()
+                } else {
+                    transport::REPEATED_LOCATION
+                };
+                if value.len() > limit {
+                    return Err(Fault::Refused(transport::location_length(
+                        value.len(),
+                        limit,
+                        false,
+                    )));
+                }
+            } else if "header ".len() + name.len() + ": ".len() + value.len() + 1 > MAX_LINE {
                 return Err(Fault::Refused(format!(
                     "response header over {MAX_LINE} bytes"
                 )));
@@ -3053,6 +3062,16 @@ mod tests {
                 Some(Instant::now() + Duration::from_secs(5)),
             );
             assert_eq!(result.is_ok(), extra == 0);
+            if let Err(error) = &result {
+                let limit = td_h2::client::MAX_FIELD - "location".len();
+                assert_eq!(
+                    error.to_string(),
+                    format!(
+                        "refused: redirect address is {} bytes, limit {limit} bytes",
+                        limit + extra
+                    )
+                );
+            }
             if let Ok(response) = result {
                 assert!(response.location().is_none());
             }
@@ -3082,6 +3101,15 @@ mod tests {
             );
             server.join();
             assert_eq!(reply.is_ok(), extra == 0);
+            if let Err(error) = &reply {
+                assert_eq!(
+                    error.line(),
+                    format!(
+                        "error refused: redirect address is {} bytes, limit {max} bytes",
+                        max + extra
+                    )
+                );
+            }
             if let Ok(reply) = reply {
                 assert_eq!(
                     reply
@@ -3145,6 +3173,22 @@ mod tests {
     }
 
     #[test]
+    fn browser_address_refusals_trim_ows_and_count_the_second_location() {
+        let limit = MAX_LINE - "header location: \n".len();
+        let bytes = limit + 1;
+        let location = "x".repeat(bytes);
+        let error = browser_head(format!(
+            "HTTP/1.1 302 Found\r\nLocation: /first\r\nLocation: \t{location} \t\r\n\r\n"
+        ))
+        .err()
+        .unwrap();
+        assert_eq!(
+            error.to_string(),
+            format!("refused: redirect address is {bytes} bytes, limit {limit} bytes")
+        );
+    }
+
+    #[test]
     fn browser_address_refusals_do_not_repeat_long_queries() {
         let bytes = td_url::BROWSER.max_bytes();
         let query = format!(
@@ -3170,8 +3214,90 @@ mod tests {
             .unwrap()
             .line();
         assert!(!error.contains("secret"));
-        assert!(error.contains("redirect address"), "{error}");
+        assert_eq!(
+            error,
+            format!(
+                "error refused: redirect address is {} bytes, limit {bytes} bytes",
+                bytes + 1
+            )
+        );
         assert_eq!(server.join().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn browser_address_refusals_name_the_h2_decoded_length() {
+        use crate::transport::h2::tests::{Server, Spoken, ONLY_H2};
+        let limit = td_url::BROWSER.max_bytes();
+        let bytes = limit + 37;
+        let target = format!("/?secret={}", "a".repeat(bytes - "/?secret=".len()));
+        let server = Server::start(ONLY_H2, 1, move |_, spoken| {
+            let Spoken::H2(mut peer) = spoken else {
+                panic!("expected h2");
+            };
+            let request = peer.request().unwrap();
+            peer.head(
+                request.stream,
+                302,
+                &[("location", target.as_bytes())],
+                true,
+            );
+            peer.echo();
+        });
+        TEST_ROOTS.with(|roots| *roots.borrow_mut() = Some(transport::h2::tests::roots()));
+        let wire = request_bytes(
+            &format!(
+                "method GET\nurl https://localhost:{}/?private\nredirects 0\n",
+                server.port
+            ),
+            b"",
+        );
+        let error = perform(
+            browser_request(&wire).unwrap(),
+            LENIENT,
+            Duration::from_secs(5),
+        )
+        .err()
+        .unwrap()
+        .line();
+        server.join();
+        assert_eq!(
+            error,
+            format!("error refused: redirect address is {bytes} bytes, limit {limit} bytes")
+        );
+    }
+
+    #[test]
+    fn browser_address_refusals_count_a_complete_location_in_an_unfinished_head() {
+        let bytes = td_url::BROWSER.max_bytes() + 1;
+        let mut head = format!("HTTP/1.1 302 Found\nLocation: {}\nX: ", "x".repeat(bytes));
+        head.push_str(&"y".repeat((128 << 10) - head.len()));
+        let error = browser_head(head).err().unwrap();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "refused: redirect address is {bytes} bytes, limit {} bytes",
+                bytes - 1
+            )
+        );
+    }
+
+    #[test]
+    fn browser_address_refusals_distinguish_a_cut_off_location() {
+        let limit = td_url::BROWSER.max_bytes();
+        let prefix = "HTTP/1.1 302 Found\r\nLoCaTiOn:\t";
+        let partial = format!(
+            "{prefix}/?secret={}",
+            "x".repeat((128 << 10) - prefix.len() - "/?secret=".len())
+        );
+        let error = browser_head(partial).err().unwrap();
+        let error = origin_fault("https://h/?private", error).line();
+        let seen = (128 << 10) - prefix.len();
+        assert_eq!(
+            error,
+            format!(
+                "error refused: redirect address is at least {seen} bytes, limit {limit} bytes"
+            )
+        );
     }
 
     #[test]

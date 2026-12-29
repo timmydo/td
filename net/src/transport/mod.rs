@@ -115,8 +115,8 @@ pub(crate) enum Error {
     Proxy(String),
     /// The origin's answer is not HTTP/1.1 td-h1 reads one way.
     Protocol(String),
-    /// The client's resolver (`Resolve`) refused the destination, for
-    /// the reason given.
+    /// A destination policy or browser redirect length limit refused
+    /// the request or response.
     Refused(String),
 }
 
@@ -1315,6 +1315,53 @@ enum Next {
     Final(Final),
 }
 
+pub(crate) const REPEATED_LOCATION: usize =
+    td_fetch_protocol::protocol::MAX_LINE - "header location: \n".len();
+
+/// Never include either address: the original request may also be signed.
+pub(crate) fn location_length(bytes: usize, limit: usize, partial: bool) -> String {
+    let length = td_fetch_protocol::protocol::LocationLength {
+        bytes,
+        limit,
+        partial,
+    };
+    let admission = td_alloc::Alloc::UNLIMITED;
+    td_alloc::format_in(&admission, format_args!("{length}")).unwrap_or_default()
+}
+
+/// td-h1 emits fields only for a complete head. At its byte cap, use
+/// only the bytes already held to explain a refusal, never to follow it.
+fn capped_location(input: &[u8]) -> Option<Error> {
+    let mut lines = input.split_inclusive(|b| *b == b'\n');
+    let status = lines.next()?.strip_suffix(b"\n")?;
+    let status = status.strip_suffix(b"\r").unwrap_or(status);
+    if td_h1::response::parse_status_line(status).ok()?.1 < 200 {
+        return None;
+    }
+    let mut limit = td_url::BROWSER.max_bytes();
+    for line in lines.take(MAX_FIELDS) {
+        let complete = line.strip_suffix(b"\n");
+        let line = complete.unwrap_or(line);
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if !line
+            .get(.."location:".len())
+            .is_some_and(|n| n.eq_ignore_ascii_case(b"location:"))
+        {
+            continue;
+        }
+        let value = td_h1::trim_ows(line.get("location:".len()..)?);
+        if value.len() > limit {
+            return Some(Error::Refused(location_length(
+                value.len(),
+                limit,
+                complete.is_none(),
+            )));
+        }
+        limit = REPEATED_LOCATION;
+    }
+    None
+}
+
 /// Read heads from `conn` up to a 100 or the final head, skipping every
 /// other informational head; at most `MAX_INTERIM` informational heads,
 /// 100s included, in one exchange.
@@ -1327,26 +1374,37 @@ fn next_head(conn: &mut Conn, asked: Asked, heads: &mut Heads) -> Result<Next, E
     loop {
         let mut headers = Vec::new();
         let mut location = None;
+        let mut oversized = None;
         let parsed = td_h1::response::parse(&heads.input, asked, limits, |name, value| {
             let name = std::str::from_utf8(name).map_err(|_| "a field name not ASCII")?;
             if heads.browser && name.eq_ignore_ascii_case("location") {
-                if location.is_none() {
-                    if value.len() > td_url::BROWSER.max_bytes() {
-                        return Err("redirect address over browser bound");
-                    }
-                    location = Some(value.len());
-                } else if value.len()
-                    > td_fetch_protocol::protocol::MAX_LINE - "header location: \n".len()
-                {
-                    return Err("repeated redirect address over line bound");
+                let limit = if location.is_some() {
+                    REPEATED_LOCATION
+                } else {
+                    td_url::BROWSER.max_bytes()
+                };
+                if value.len() > limit {
+                    oversized = Some((value.len(), limit));
+                    return Err("redirect address over bound");
                 }
+                location.get_or_insert(value.len());
             }
             let copy = td_alloc::copy_vec(&td_alloc::Alloc::UNLIMITED, value)
                 .map_err(|_| "no room for response header")?;
             headers.push((name.to_ascii_lowercase(), copy));
             Ok(())
         })
-        .map_err(|error| Error::Protocol(unread(error)))?;
+        .map_err(|error| {
+            if let Some((bytes, limit)) = oversized {
+                return Error::Refused(location_length(bytes, limit, false));
+            }
+            if heads.browser && matches!(error, td_h1::Error::TooLarge("response head")) {
+                if let Some(why) = capped_location(&heads.input) {
+                    return why;
+                }
+            }
+            Error::Protocol(unread(error))
+        })?;
         let ordinary = match &parsed {
             Parsed::Incomplete => 0,
             Parsed::Interim { consumed, .. } => *consumed,

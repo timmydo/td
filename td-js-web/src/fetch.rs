@@ -268,7 +268,7 @@ impl Queue {
 
     pub fn call(
         &mut self,
-        host: &mut dyn Host,
+        host: &mut dyn crate::PageHost,
         call: &mut Binding<'_>,
     ) -> Result<Reply<'static>, BindingError> {
         let control = call.number(1)?;
@@ -312,7 +312,10 @@ impl Queue {
         let same_origin_only = self.same_origin_only || flags & 2 != 0;
         let reject_redirects = flags & 4 != 0;
         let b = self.pending.budget();
-        let reference = text(b, host, call.text(4)?, MAX_URL)?;
+        let mut reference = BudgetString::new(b).map_err(Termination::from)?;
+        if !super::dom::bounded_address(host, &mut reference, call.text(4)?, MAX_URL)? {
+            return Err(refused());
+        }
         let headers = text(b, host, call.text(7)?, MAX_FIELDS)?;
         let allow_stream = method == FetchMethod::Get && flags & 32 != 0;
         let body = match (flags & !32) >> 3 {

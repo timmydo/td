@@ -279,6 +279,12 @@ impl PageHost for Clock<'_> {
         self.window
     }
 
+    fn long_address(&mut self, length: td_js_web::address::Length) {
+        if let Some(tally) = self.tally {
+            tally.scripts().long_address(length);
+        }
+    }
+
     fn scripts(&mut self, step: td_js_web::script::Step) {
         if let Some(tally) = self.tally {
             tally.scripts().step(step);

@@ -462,7 +462,11 @@ preflights, with the remaining exchange deadline.
 The fragment stays in the window. The service receives the HTTP(S)
 URL without it. Address parsing, joining against a base and the final
 encoded address are bounded. An overlong address is refused whole.
-Where the length is known the window gives it and the limit in bytes.
+The window gives the refused length and the byte limit. The status
+row keeps only the most recent rejected script address size for this
+page, in bytes or, before conversion, UTF-16 units. It never stores
+the address in the notice. A redirect cut short by the response
+head limit can give only a lower bound.
 Host names and the desktop portal retain their own smaller bounds.
 
 The browser opts in through its reply sink. A long `Location` uses

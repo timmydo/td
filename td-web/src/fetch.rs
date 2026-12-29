@@ -403,6 +403,15 @@ pub trait Fetcher: Send + Sync {
 
     fn get(&self, url: &str, ask: Ask, cookie: &str) -> Result<Reply, String>;
 
+    /// The resource path preserves typed refusals until the window sees them.
+    #[cfg(not(test))]
+    fn resource_get(&self, url: &str, ask: Ask, cookie: &str) -> Result<Reply, Failure>;
+
+    #[cfg(test)]
+    fn resource_get(&self, url: &str, ask: Ask, cookie: &str) -> Result<Reply, Failure> {
+        self.get(url, ask, cookie).map_err(fixture_failure)
+    }
+
     /// Counted fixture transports already hold the body.
     fn document(
         &self,
@@ -484,7 +493,7 @@ pub trait Fetcher: Send + Sync {
         reply: &mut Reply,
     ) -> Result<Option<td_fetch_client::Download>, Failure> {
         if fields.is_empty() {
-            *reply = self.get(url, ask, cookie).map_err(|_| Failure::Fetch)?;
+            *reply = self.resource_get(url, ask, cookie)?;
         } else {
             self.script(
                 url,
@@ -824,7 +833,7 @@ impl Fetcher for Service {
             stopped,
             (reply, &self.0),
         )
-        .map_err(|_| Failure::Fetch)
+        .map_err(script_failure)
     }
 
     fn socket(&self, link: &crate::subresource::socket::Connection, origin: &str) {
@@ -877,32 +886,17 @@ impl Fetcher for Service {
             left,
             &mut BrowserSink::new(storage, &self.0),
         )
-        .map_err(|why| match outgrown(&why) {
-            Some(LARGE) => Failure::Large,
-            _ => Failure::Fetch,
-        })?;
+        .map_err(script_failure)?;
         Ok(())
     }
 
     fn get(&self, url: &str, ask: Ask, cookie: &str) -> Result<Reply, String> {
-        let all = [
-            ("accept", ask.accept),
-            ("user-agent", USER_AGENT),
-            ("cookie", cookie),
-        ];
-        let headers = match all.split_last() {
-            Some((_, without)) if cookie.is_empty() => without,
-            _ => &all,
-        };
-        let within = match ask.deadline {
-            Some(deadline) => match deadline.checked_duration_since(Instant::now()) {
-                Some(left) if !left.is_zero() => Some(left),
-                // Past it, nothing is asked.
-                _ => return Err(LATE.into()),
-            },
-            None => None,
-        };
-        self.exchange("GET", url, headers, &[], ask, within)
+        self.counted_get(url, ask, cookie)
+            .map_err(|why| self.describe(why))
+    }
+
+    fn resource_get(&self, url: &str, ask: Ask, cookie: &str) -> Result<Reply, Failure> {
+        self.counted_get(url, ask, cookie).map_err(script_failure)
     }
 
     /// A form's POST: the service follows none of its redirects, and a
@@ -921,10 +915,48 @@ impl Fetcher for Service {
             _ => &all,
         };
         self.exchange("POST", url, headers, body.bytes, ask, None)
+            .map_err(|why| self.describe(why))
     }
 }
 
 impl Service {
+    fn counted_get(
+        &self,
+        url: &str,
+        ask: Ask,
+        cookie: &str,
+    ) -> Result<Reply, td_fetch_client::Error> {
+        let all = [
+            ("accept", ask.accept),
+            ("user-agent", USER_AGENT),
+            ("cookie", cookie),
+        ];
+        let headers = match all.split_last() {
+            Some((_, without)) if cookie.is_empty() => without,
+            _ => &all,
+        };
+        let within = match ask.deadline {
+            Some(deadline) => match deadline.checked_duration_since(Instant::now()) {
+                Some(left) if !left.is_zero() => Some(left),
+                // Past it, nothing is asked.
+                _ => {
+                    return Err(td_fetch_client::Error::Transport(
+                        td_alloc::string_in(&self.0, LATE).unwrap_or_default(),
+                    ))
+                }
+            },
+            None => None,
+        };
+        self.exchange("GET", url, headers, &[], ask, within)
+    }
+
+    fn describe(&self, why: td_fetch_client::Error) -> String {
+        match outgrown(&why) {
+            Some(LARGE) => LARGE.into(),
+            _ => td_alloc::format_in(&self.0, format_args!("{why}")).unwrap_or_default(),
+        }
+    }
+
     fn exchange(
         &self,
         method: &str,
@@ -933,7 +965,7 @@ impl Service {
         bytes: &[u8],
         ask: Ask,
         within: Option<std::time::Duration>,
-    ) -> Result<Reply, String> {
+    ) -> Result<Reply, td_fetch_client::Error> {
         let mut reply = Reply::default();
         reply.status = td_fetch_client::browser_into(
             method,
@@ -944,11 +976,7 @@ impl Service {
             ask.public,
             within,
             &mut BrowserSink::new(&mut reply, &self.0),
-        )
-        .map_err(|why| match outgrown(&why) {
-            Some(LARGE) => LARGE.into(),
-            _ => td_alloc::format_in(&self.0, format_args!("{why}")).unwrap_or_default(),
-        })?;
+        )?;
         Ok(reply)
     }
 }
@@ -1356,6 +1384,7 @@ pub enum Failure {
     Mixed,
     /// Past `MAX_REDIRECTS`, or to a `location` td-web does not take.
     Redirect,
+    TooLong(crate::address::TooLong),
     /// A hop to this one of another origin, where only the page's own is
     /// taken.
     Away(crate::address::Held<Url>),
@@ -1366,6 +1395,48 @@ pub enum Failure {
     Policy,
     /// A hop a filter list blocks, not asked.
     Blocked,
+}
+
+impl From<td_fetch_client::LocationLength> for Failure {
+    fn from(length: td_fetch_client::LocationLength) -> Self {
+        Self::TooLong(crate::address::TooLong {
+            length: td_js_web::address::Length::Bytes(length.bytes),
+            limit: length.limit,
+            partial: length.partial,
+        })
+    }
+}
+
+pub(super) fn redirect_failure(why: td_url::AddressError) -> Failure {
+    match why {
+        td_url::AddressError::Length { bytes, max } => td_fetch_client::LocationLength {
+            bytes,
+            limit: max,
+            partial: false,
+        }
+        .into(),
+        _ => Failure::Redirect,
+    }
+}
+
+fn script_failure(why: td_fetch_client::Error) -> Failure {
+    if let td_fetch_client::Error::Refused(reason) = &why {
+        if let Some(length) = td_fetch_client::LocationLength::parse(reason) {
+            return length.into();
+        }
+    }
+    match outgrown(&why) {
+        Some(LARGE) => Failure::Large,
+        _ => Failure::Fetch,
+    }
+}
+
+#[cfg(test)]
+fn fixture_failure(why: String) -> Failure {
+    match why.as_str() {
+        LARGE => Failure::Large,
+        _ => Failure::Fetch,
+    }
 }
 
 /// Fetches `url`, a subresource of a page of `site`, as `ask` says but
@@ -1747,7 +1818,7 @@ pub fn subresource_request(
         if late || stopped() {
             return Err(Failure::Stopped);
         }
-        check_address(&url, None).map_err(|_| Failure::Redirect)?;
+        check_address(&url, None).map_err(redirect_failure)?;
         let cross = crossed || bound.is_some_and(|b| url.origin() != b.origin);
         let granted = cross && bound.is_some_and(|b| b.others == Others::Granting);
         if cross && bound.is_none_or(|b| b.others == Others::Refused) {
@@ -1820,12 +1891,7 @@ pub fn subresource_request(
             download = fetcher.live_get(&target, ask, cookie, fields, stopped, &mut reply)?;
             reply
         } else {
-            fetcher
-                .get(&target, ask, cookie)
-                .map_err(|why| match why.as_str() {
-                    LARGE => Failure::Large,
-                    _ => Failure::Fetch,
-                })?
+            fetcher.resource_get(&target, ask, cookie)?
         };
         if bound.is_some_and(|b| b.method == FetchMethod::Head) && !reply.body.is_empty() {
             return Err(Failure::Fetch);
@@ -1888,12 +1954,14 @@ pub fn subresource_request(
         let _location = reply
             .redirect_room(&budget, location.len())
             .map_err(|_| Failure::Fetch)?;
-        let (next, redirect_room) = match crate::address::resolve(&budget, &url, location)
-            .map(crate::address::Held::into_charged)
-        {
-            Ok((Reference::Fetch { url, .. }, room)) => (asked(&bound, url), room),
-            Ok((Reference::Other { .. }, _)) | Err(_) => return Err(Failure::Redirect),
+        let (Reference::Fetch { url: next, .. }, redirect_room) =
+            crate::address::resolve(&budget, &url, location)
+                .map_err(redirect_failure)?
+                .into_charged()
+        else {
+            return Err(Failure::Redirect);
         };
+        let next = asked(&bound, next);
         if let Some(b) = &mut bound {
             b.observe(&next);
             b.redirect(reply.status, url.origin() != next.origin());
@@ -1911,6 +1979,35 @@ pub mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex;
 
+    #[test]
+    fn script_redirect_refusals_keep_only_the_counts() {
+        for qualifier in ["", "at least "] {
+            let reason = format!("redirect address is {qualifier}9000 bytes, limit 8192 bytes");
+            let notice = crate::address::TooLong {
+                length: td_js_web::address::Length::Bytes(9000),
+                limit: 8192,
+                partial: !qualifier.is_empty(),
+            };
+            assert_eq!(
+                script_failure(td_fetch_client::Error::Refused(reason)),
+                Failure::TooLong(notice)
+            );
+            let scripts = crate::left_out::Scripts::default();
+            scripts.long_address(notice);
+            let status = scripts.status().unwrap().to_string();
+            assert!(
+                status.contains(&format!("{qualifier}9000 bytes, limit 8192 bytes")),
+                "{status}"
+            );
+        }
+        assert_eq!(
+            script_failure(td_fetch_client::Error::Refused(
+                "redirect address is 9000 bytes, limit 8192 bytes?private".into()
+            )),
+            Failure::Fetch
+        );
+    }
+
     impl Clone for Reply {
         fn clone(&self) -> Self {
             assert!(self.location_room.is_none());
@@ -1927,6 +2024,7 @@ pub mod tests {
     #[derive(Default)]
     pub struct Table {
         pub answers: Vec<(String, Reply)>,
+        pub refused_redirect: Option<&'static str>,
         /// Replies as long as this in place of their bytes' own length.
         pub claimed: Vec<(String, u64)>,
         pub asked: Mutex<Vec<(String, Ask)>>,
@@ -2187,6 +2285,9 @@ pub mod tests {
             hop: ScriptHop<'_>,
             storage: &mut Reply,
         ) -> Result<(), Failure> {
+            if self.refused_redirect == Some(url) {
+                return self.resource_get(url, ask, cookie).map(|_| ());
+            }
             self.origins.lock().unwrap().push(origin.into());
             *storage = match hop {
                 ScriptHop::Preflight { method, names } => {
@@ -2228,11 +2329,22 @@ pub mod tests {
                     }
                 }
             }
-            .map_err(|why| match why.as_str() {
-                LARGE => Failure::Large,
-                _ => Failure::Fetch,
-            })?;
+            .map_err(fixture_failure)?;
             Ok(())
+        }
+        fn resource_get(&self, url: &str, ask: Ask, cookie: &str) -> Result<Reply, Failure> {
+            if self.refused_redirect == Some(url) {
+                self.asked.lock().unwrap().push((url.into(), ask));
+                let length = td_fetch_client::LocationLength {
+                    bytes: 65537,
+                    limit: 65536,
+                    partial: false,
+                };
+                return Err(script_failure(td_fetch_client::Error::Refused(
+                    length.to_string(),
+                )));
+            }
+            self.get(url, ask, cookie).map_err(fixture_failure)
         }
         fn get(&self, url: &str, ask: Ask, cookie: &str) -> Result<Reply, String> {
             self.asked.lock().unwrap().push((url.into(), ask));

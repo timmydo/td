@@ -439,6 +439,10 @@ impl Exchange {
 #[derive(Clone)]
 enum Outcome {
     Complete,
+    Location {
+        bytes: usize,
+        limit: usize,
+    },
     /// The server did not process the request, or it was never sent.
     Unprocessed,
     /// The stream (`protocol`) or the connection failed, as said.
@@ -451,6 +455,9 @@ enum Outcome {
 impl Outcome {
     fn error(&self) -> Error {
         match self {
+            Outcome::Location { bytes, limit } => {
+                Error::Refused(super::location_length(*bytes, *limit, false))
+            }
             Outcome::Complete => Error::Protocol("the response is complete".into()),
             Outcome::Unprocessed => {
                 Error::Protocol("the server did not process the request".into())
@@ -793,7 +800,7 @@ impl Reading {
 }
 
 /// Where td-h2 hands what it read: the board.
-struct Deliver<'a>(&'a mut Board);
+struct Deliver<'a>(&'a mut Board, bool);
 
 impl client::Handler for Deliver<'_> {
     fn field(&mut self, stream: u32, name: &[u8], value: &[u8]) -> Result<(), &'static str> {
@@ -803,6 +810,9 @@ impl client::Handler for Deliver<'_> {
         // Location value by this connection's block and scratch.
         let location = name == "location" && !exchange.fields.iter().any(|(n, _)| n == name);
         if !location && name.len().saturating_add(value.len()) > client::MAX_FIELD {
+            if name == "location" {
+                self.oversized_location(stream, value.len());
+            }
             return Err("response field over the bound");
         }
         exchange.ordinary_bytes = exchange
@@ -816,6 +826,22 @@ impl client::Handler for Deliver<'_> {
             .map_err(|_| "no room for response field")?;
         exchange.fields.push((name.to_string(), copy));
         Ok(())
+    }
+
+    fn oversized_location(&mut self, stream: u32, bytes: usize) {
+        if !self.1 {
+            return;
+        }
+        if let Some(exchange) = self.0.stream(stream) {
+            let limit = if exchange.fields.iter().any(|(name, _)| name == "location") {
+                client::MAX_FIELD - "location".len()
+            } else {
+                td_url::BROWSER.max_bytes()
+            };
+            exchange
+                .end
+                .get_or_insert(Outcome::Location { bytes, limit });
+        }
     }
 
     fn head(&mut self, stream: u32, status: u16) {
@@ -844,8 +870,8 @@ impl client::Handler for Deliver<'_> {
         exchange.sent_end = true;
         exchange.outbound = Vec::new();
         if exchange.end.is_some() {
-            // A reset after the response's end: the server wants no more
-            // of the request's body.
+            // A reset after completion, or a Location refusal with
+            // its decoded size already recorded.
             return;
         }
         exchange.end = Some(if why.unprocessed() && exchange.status.is_none() {
@@ -1083,7 +1109,7 @@ impl Driver {
             out.clear();
             let received = {
                 let mut board = self.link.lock().map_err(|error| error.to_string())?;
-                let received = client.receive(&self.plain, &mut Deliver(&mut board));
+                let received = client.receive(&self.plain, &mut Deliver(&mut board, self.browser));
                 control(client, &mut out);
                 board.taking &= client.failure().is_none() && client.goaway().is_none();
                 board.room = client.can_open();
@@ -1191,7 +1217,7 @@ impl Driver {
         let Ok(mut board) = self.link.lock() else {
             return;
         };
-        client.closed(&mut Deliver(&mut board));
+        client.closed(&mut Deliver(&mut board, self.browser));
         over(&mut board, why);
         self.link.changed.notify_all();
     }

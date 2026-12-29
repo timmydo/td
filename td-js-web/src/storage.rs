@@ -766,6 +766,9 @@ impl crate::PageHost for Access<'_> {
     ) -> Result<crate::Geometry, Termination> {
         self.host.geometry(view, node, call)
     }
+    fn long_address(&mut self, length: crate::address::Length) {
+        self.host.long_address(length);
+    }
     fn has_history(&self) -> bool {
         self.host.has_history()
     }

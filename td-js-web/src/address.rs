@@ -6,6 +6,27 @@ use td_url::{AddressError, Buffers, Reference, Url, BROWSER};
 
 pub const MAX_URL: usize = BROWSER.max_bytes();
 
+/// The window only gets a count. For a string rejected before conversion
+/// the count is the length already known to the script engine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Length {
+    Bytes(usize),
+    Utf16(usize),
+}
+
+pub(super) fn attempted<T>(
+    host: &mut dyn crate::PageHost,
+    result: Result<T, AddressError>,
+) -> Result<Option<T>, Termination> {
+    if let Err(AddressError::Length { bytes, max }) = &result {
+        // The socket parser alone uses an extended internal spelling.
+        host.long_address(Length::Bytes(
+            bytes.saturating_sub(max.saturating_sub(MAX_URL)),
+        ));
+    }
+    optional(result)
+}
+
 // Only the private HTTPS spelling of a wss: URL has a longer scheme.
 pub(super) const SOCKET: td_url::Addresses =
     td_url::Addresses::new(MAX_URL + "https:".len() - "wss:".len());

@@ -135,7 +135,7 @@ enum Text {
     Block(usize, usize),
     Scratch(usize, usize),
     /// Longer than the scratch could hold.
-    Oversized,
+    Oversized(usize),
 }
 
 fn resolve<'a>(text: Text, block: &'a [u8], scratch: &'a [u8]) -> &'a [u8] {
@@ -143,7 +143,7 @@ fn resolve<'a>(text: Text, block: &'a [u8], scratch: &'a [u8]) -> &'a [u8] {
         Text::Static(bytes) => bytes,
         Text::Block(start, end) => block.get(start..end).unwrap_or_default(),
         Text::Scratch(start, end) => scratch.get(start..end).unwrap_or_default(),
-        Text::Oversized => &[],
+        Text::Oversized(_) => &[],
     }
 }
 
@@ -151,7 +151,7 @@ fn text_len(text: Text) -> usize {
     match text {
         Text::Static(bytes) => bytes.len(),
         Text::Block(start, end) | Text::Scratch(start, end) => end.saturating_sub(start),
-        Text::Oversized => usize::MAX,
+        Text::Oversized(len) => len,
     }
 }
 
@@ -178,7 +178,7 @@ fn read_string(
         .checked_add(decoded)
         .and_then(|stop| scratch.get_mut(at..stop))
     else {
-        return Ok(Text::Oversized);
+        return Ok(Text::Oversized(decoded));
     };
     let written = huffman::decode(raw, slot).map_err(DecodeError::Huffman)?;
     Ok(Text::Scratch(at, at.saturating_add(written)))
@@ -277,6 +277,17 @@ impl<const CAP: usize> Decoder<CAP> {
         block: &[u8],
         scratch: &mut [u8],
         limits: Limits,
+        emit: impl FnMut(&[u8], &[u8]) -> Result<(), &'static str>,
+    ) -> Result<(), DecodeError> {
+        self.decode_with_overflow(block, scratch, limits, |_, _| {}, emit)
+    }
+
+    pub(crate) fn decode_with_overflow(
+        &mut self,
+        block: &[u8],
+        scratch: &mut [u8],
+        limits: Limits,
+        mut oversized: impl FnMut(&[u8], usize),
         mut emit: impl FnMut(&[u8], &[u8]) -> Result<(), &'static str>,
     ) -> Result<(), DecodeError> {
         if scratch.len() < self.allowed {
@@ -329,7 +340,7 @@ impl<const CAP: usize> Decoder<CAP> {
                                 slot.copy_from_slice(name);
                                 Text::Scratch(0, name.len())
                             }
-                            None => Text::Oversized,
+                            None => Text::Oversized(name.len()),
                         }
                     }
                 }
@@ -347,6 +358,9 @@ impl<const CAP: usize> Decoder<CAP> {
                     self.table.clear();
                 }
                 tally.started = true;
+                if tally.refused.is_none() {
+                    oversized(resolve(name, block, scratch), text_len(value));
+                }
                 tally.refuse(DecodeError::FieldTooLarge);
                 continue;
             }

@@ -24,7 +24,7 @@
         constructor(url,protocols=undefined) {
             if(!arguments.length || protocols!==undefined) throw new Bad("Expected socket URL only");
             let ref=string(url);
-            if(ref.length>maxAddress) throw new Failure("Invalid URL","SyntaxError");
+            if(!addressFits(ref)) throw new Failure("Invalid URL","SyntaxError");
             let start=0,end=ref.length;
             while(start<end && ref[start]<=" ")start++;
             while(end>start && ref[end-1]<=" ")end--;

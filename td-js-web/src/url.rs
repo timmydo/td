@@ -23,7 +23,7 @@ pub(super) fn base<'a>(
 }
 
 pub(super) fn call<'a>(
-    host: &mut dyn Host,
+    host: &mut dyn crate::PageHost,
     call: &mut Binding<'_>,
     out: &'a mut BudgetString,
 ) -> Result<Reply<'a>, BindingError> {
@@ -35,13 +35,21 @@ pub(super) fn call<'a>(
     if is(b"componentLimit") {
         return Ok(Reply::Number(COMPONENT as f64));
     }
+    if is(b"overlong") {
+        let units = call.number(2)? as usize;
+        if units > MAX_URL {
+            host.long_address(address::Length::Utf16(units));
+        }
+        return Ok(Reply::Bool(false));
+    }
     let socket = is(b"socket");
     let policy = if socket {
         address::SOCKET
     } else {
         td_url::BROWSER
     };
-    let join = socket || is(b"join");
+    let request = socket || is(b"request");
+    let join = request || is(b"join");
     let parse = join || is(b"parse");
     let encode = is(b"encode");
     let decode = is(b"decode");
@@ -57,7 +65,12 @@ pub(super) fn call<'a>(
     };
     let mut input = BudgetString::new(out.budget()).map_err(Termination::from)?;
     let limit = if form { COMPONENT } else { policy.max_bytes() };
-    if !bounded_string(host, &mut input, call.text(2)?, limit)? {
+    let fits = if request {
+        super::dom::bounded_address(host, &mut input, call.text(2)?, limit)?
+    } else {
+        bounded_string(host, &mut input, call.text(2)?, limit)?
+    };
+    if !fits {
         return if form {
             Err(BindingError::Range("Form component too long"))
         } else {
@@ -83,7 +96,12 @@ pub(super) fn call<'a>(
         } else {
             return Ok(Reply::Null);
         };
-        let Some(Reference::Fetch { url, fragment }) = address::optional(reference)? else {
+        let result = if request {
+            address::attempted(host, reference)?
+        } else {
+            address::optional(reference)?
+        };
+        let Some(Reference::Fetch { url, fragment }) = result else {
             return Ok(Reply::Null);
         };
         serialize(host, out, &url, fragment.as_deref())?;
@@ -105,6 +123,9 @@ pub(super) fn call<'a>(
     }
     call.charge(out.len() as u32);
     if !form && out.len() > limit {
+        if request {
+            host.long_address(address::Length::Bytes(out.len() - (limit - MAX_URL)));
+        }
         return Ok(Reply::Null);
     }
     Ok(Reply::Text(out))

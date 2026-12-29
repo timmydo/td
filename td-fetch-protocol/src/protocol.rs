@@ -31,6 +31,59 @@ pub fn over_limit(reason: &str) -> bool {
         .and_then(|rest| rest.strip_suffix(" bytes"))
         .is_some_and(|limit| !limit.is_empty() && limit.bytes().all(|b| b.is_ascii_digit()))
 }
+
+/// A refused browser Location. The wire carries no address text.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LocationLength {
+    pub bytes: usize,
+    pub limit: usize,
+    pub partial: bool,
+}
+
+impl LocationLength {
+    const PREFIX: &str = "redirect address is ";
+    const LOWER_BOUND: &str = "at least ";
+    const LIMIT: &str = " bytes, limit ";
+    const UNIT: &str = " bytes";
+
+    pub fn parse(reason: &str) -> Option<Self> {
+        let text = reason.strip_prefix(Self::PREFIX)?;
+        let (count, partial) = match text.strip_prefix(Self::LOWER_BOUND) {
+            Some(rest) => (rest, true),
+            None => (text, false),
+        };
+        let (bytes, limit) = count.strip_suffix(Self::UNIT)?.split_once(Self::LIMIT)?;
+        let number = |text: &str| {
+            text.bytes()
+                .all(|b| b.is_ascii_digit())
+                .then(|| text.parse::<usize>().ok())
+                .flatten()
+        };
+        Some(Self {
+            bytes: number(bytes)?,
+            limit: number(limit)?,
+            partial,
+        })
+    }
+}
+
+impl fmt::Display for LocationLength {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(Self::PREFIX)?;
+        if self.partial {
+            f.write_str(Self::LOWER_BOUND)?;
+        }
+        write!(
+            f,
+            "{}{}{}{}",
+            self.bytes,
+            Self::LIMIT,
+            self.limit,
+            Self::UNIT
+        )
+    }
+}
+
 /// Redirects followed for GET, at most; a client may ask for as many or
 /// fewer with `redirects N`, to follow them itself, and more is refused
 /// whatever the method. POST follows none: a redirected body is a
@@ -262,6 +315,29 @@ impl Scope<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn location_length_round_trips_only_counts() {
+        for partial in [false, true] {
+            let message = LocationLength {
+                bytes: 65537,
+                limit: 65536,
+                partial,
+            };
+            let text = message.to_string();
+            assert_eq!(LocationLength::parse(&text), Some(message));
+            assert_eq!(LocationLength::parse(&format!("{text}?private")), None);
+        }
+        assert_eq!(
+            LocationLength::parse("redirect address is +2 bytes, limit 1 bytes"),
+            None
+        );
+        assert_eq!(
+            LocationLength::parse("redirect address is 2 bytes, limit x bytes"),
+            None
+        );
+    }
+
     #[test]
     fn browser_address_bound_does_not_change_headers_or_other_callers() {
         let text = "x".repeat(65536);

@@ -3,6 +3,23 @@ use td_alloc::{Budget, Charge};
 pub use td_js_web::address::MAX_URL;
 use td_url::{AddressError, Reference, Url};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TooLong {
+    pub length: td_js_web::address::Length,
+    pub limit: usize,
+    pub partial: bool,
+}
+
+impl From<td_js_web::address::Length> for TooLong {
+    fn from(length: td_js_web::address::Length) -> Self {
+        Self {
+            length,
+            limit: MAX_URL,
+            partial: false,
+        }
+    }
+}
+
 pub(crate) struct Held<T> {
     value: T,
     room: Option<Charge>,

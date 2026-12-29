@@ -329,7 +329,7 @@
         function navigate(receiver,op,value) {
             if(receiver!==location) throw new Bad("Illegal invocation");
             const text=rawString(value);
-            if(text.length>maxAddress || !native("history",op,apply(well,text,[])))
+            if(!addressFits(text) || !native("history",op,apply(well,text,[])))
                 throw new Bad("Invalid URL");
         }
         if(history) {
@@ -358,7 +358,7 @@
             if(history && name==="hash") d.set={set(value) {
                 if(this!==location) throw new Bad("Illegal invocation");
                 const text=rawString(value);
-                if(text.length<=maxAddress) native("history","fragment",part(text,0,1)==="#"?part(text,1):text);
+                if(addressFits(text)) native("history","fragment",part(text,0,1)==="#"?part(text,1):text);
             }}.set;
             define(location,name,d);
         }

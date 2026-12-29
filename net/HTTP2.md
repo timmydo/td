@@ -164,6 +164,10 @@ frame limits and the server's own request limits are unchanged.
 Interim heads and trailers use the same bounded connection scratch
 and are discarded without copying fields into a delivered head.
 
+A browser Location refused for its length reports its decoded byte
+count and the limit that applied. The refusal names neither address.
+A block refused before decoding has no such count.
+
 ## The retry rule
 
 A request is sent again once, on a new connection, when the server says
