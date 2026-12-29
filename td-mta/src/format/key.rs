@@ -6,6 +6,17 @@ use super::{
 use crate::ids::{BlobId, EmailId, InstanceId, MailboxId, SubmissionId, ThreadId};
 
 pub const MAX_KEYWORD_BYTES: usize = 255;
+
+/// Whether a flag may be stored: one that may not would make its message
+/// unreadable.
+pub fn is_keyword(text: &str) -> bool {
+    (1..=MAX_KEYWORD_BYTES).contains(&text.len())
+        && text.bytes().all(|b| {
+            (0x21..=0x7e).contains(&b)
+                && !b.is_ascii_uppercase()
+                && !matches!(b, b'(' | b')' | b'{' | b']' | b'%' | b'*' | b'"' | b'\\')
+        })
+}
 pub const MAX_ANCHOR_BYTES: usize = 1004;
 pub const MAX_SOURCE_IDS_BYTES: usize = 999;
 pub const MAX_SOURCE_ID_BYTES: usize = MAX_SOURCE_IDS_BYTES - 1;
@@ -142,11 +153,7 @@ impl<'a> Key<'a> {
         self.encoded_len()?;
         match self {
             Self::Keyword(_, keyword) => {
-                if !keyword.bytes().all(|b| {
-                    (0x21..=0x7e).contains(&b)
-                        && !b.is_ascii_uppercase()
-                        && !matches!(b, b'(' | b')' | b'{' | b']' | b'%' | b'*' | b'"' | b'\\')
-                }) {
+                if !is_keyword(keyword) {
                     return Err(Error::InvalidValue);
                 }
             }

@@ -1,0 +1,609 @@
+//! A made-up server, and what is taken from it.
+#![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
+use super::*;
+use std::{cell::RefCell, time::Duration};
+use td_json::{json, Json};
+
+pub(crate) const SESSION: &str = "https://old.test/.well-known/jmap";
+const API: &str = "https://old.test/jmap/";
+
+pub(crate) struct Mail {
+    pub id: String,
+    pub thread: String,
+    pub folders: Vec<String>,
+    pub keywords: Vec<String>,
+    /// In milliseconds since 1970.
+    pub received: i64,
+    pub bytes: Vec<u8>,
+}
+
+/// An account of a server that speaks JMAP as the old version does.
+pub(crate) struct Fake {
+    pub account: String,
+    pub folders: Vec<Json>,
+    pub mail: Vec<Mail>,
+    /// How many requests came, and what the one of this number gets.
+    pub asked: usize,
+    pub fails: Option<(usize, Error)>,
+    /// The most messages it lists at once.
+    pub most: usize,
+    /// A message gets another time before the request of this number.
+    pub moves: Option<(usize, String, i64)>,
+    /// What is said instead of an answer.
+    pub says: Option<String>,
+    /// Messages that go away between the list and what it says of them.
+    pub vanish: Vec<String>,
+}
+
+impl Default for Fake {
+    fn default() -> Self {
+        Self {
+            account: "one".into(),
+            folders: vec![folder("in", "Inbox", None, Some("inbox"))],
+            mail: Vec::new(),
+            asked: 0,
+            fails: None,
+            most: usize::MAX,
+            moves: None,
+            says: None,
+            vanish: Vec::new(),
+        }
+    }
+}
+
+pub(crate) fn folder(id: &str, name: &str, parent: Option<&str>, role: Option<&str>) -> Json {
+    json!({
+        "id": id, "name": name, "parentId": parent, "role": role,
+        "sortOrder": 3, "isSubscribed": true, "totalEmails": 1
+    })
+}
+
+pub(crate) fn mail(id: &str, received: i64) -> Mail {
+    Mail {
+        id: id.into(),
+        thread: format!("t-{id}"),
+        folders: vec!["in".into()],
+        keywords: vec!["$seen".into()],
+        received,
+        bytes: format!("Subject: {id}\r\n\r\nText of {id}.\r\n").into_bytes(),
+    }
+}
+
+fn date(milliseconds: i64) -> String {
+    let civil = td_civil::unix_to_civil_utc_checked(milliseconds.div_euclid(1000)).unwrap();
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+        civil.year,
+        civil.month,
+        civil.day,
+        civil.hour,
+        civil.minute,
+        civil.second,
+        milliseconds.rem_euclid(1000)
+    )
+}
+
+fn set(names: &[String]) -> String {
+    let one = |name| format!("{}:true", Text(name));
+    let all: Vec<_> = names.iter().map(|name| one(name)).collect();
+    format!("{{{}}}", all.join(","))
+}
+
+impl Fake {
+    fn say(&mut self, ask: Ask<'_>) -> Result<Vec<u8>, Error> {
+        self.asked += 1;
+        if let Some((_, id, time)) = self.moves.take_if(|(at, ..)| *at == self.asked) {
+            let mut mail = self.mail.iter_mut();
+            mail.find(|mail| mail.id == id).unwrap().received = time;
+        }
+        if let Some((_, error)) = self.fails.filter(|(at, _)| *at == self.asked) {
+            return Err(error);
+        }
+        if let Some(said) = self.says.take() {
+            return Ok(said.into_bytes());
+        }
+        if ask.url == SESSION {
+            let account = Text(&self.account);
+            return Ok(format!(
+                "{{\"primaryAccounts\":{{\"urn:ietf:params:jmap:mail\":{account}}},\
+                 \"apiUrl\":\"{API}\",\"downloadUrl\":\"https://old.test/jmap/download/\
+                 {{accountId}}/{{blobId}}/{{name}}?type={{type}}\"}}"
+            )
+            .into_bytes());
+        }
+        if let Some(rest) = ask.url.strip_prefix("https://old.test/jmap/download/one/") {
+            let blob = rest.strip_suffix("/message.eml?type=message%2Frfc822");
+            let id = blob.unwrap().strip_prefix("b-").unwrap();
+            let mail = self.mail.iter().find(|mail| mail.id == id);
+            return Ok(mail.ok_or(Error::Gone)?.bytes.clone());
+        }
+        assert_eq!(ask.url, API);
+        let request = std::str::from_utf8(ask.body.unwrap()).unwrap();
+        let request = td_json::parse(request).unwrap();
+        let first = &request["methodCalls"][0];
+        assert_eq!(first[1]["accountId"], json!(self.account.as_str()));
+        if first[0] == json!("Mailbox/get") {
+            assert_eq!(first[1]["ids"], Json::Null);
+            return Ok(json!({"methodResponses": [["Mailbox/get", {
+                "accountId": self.account.as_str(), "state": "s",
+                "list": self.folders.clone(), "notFound": []
+            }, "g"]]})
+            .to_string()
+            .into_bytes());
+        }
+        assert_eq!(first[0], json!("Email/query"));
+        let after = first[1]["filter"]["after"].as_str();
+        let after = after.map_or(i64::MIN, |date| time(date).unwrap());
+        self.mail
+            .sort_by(|a, b| (a.received, &a.id).cmp(&(b.received, &b.id)));
+        let listed = self.mail.iter().filter(|one| one.received >= after);
+        let listed: Vec<_> = listed
+            .skip(first[1]["position"].as_u64().unwrap() as usize)
+            .take(self.most.min(first[1]["limit"].as_u64().unwrap() as usize))
+            .collect();
+        let ids: Vec<_> = listed.iter().map(|one| Text(&one.id).to_string()).collect();
+        let all: Vec<_> = listed
+            .iter()
+            .filter(|one| !self.vanish.contains(&one.id))
+            .map(|one| {
+                format!(
+                    "{{\"id\":{},\"blobId\":\"b-{}\",\"threadId\":{},\"mailboxIds\":{},\
+                     \"keywords\":{},\"size\":{},\"receivedAt\":\"{}\"}}",
+                    Text(&one.id),
+                    one.id,
+                    Text(&one.thread),
+                    set(&one.folders),
+                    set(&one.keywords),
+                    one.bytes.len(),
+                    date(one.received)
+                )
+            })
+            .collect();
+        let gone = std::mem::take(&mut self.vanish);
+        let answer = format!(
+            "{{\"methodResponses\":[[\"Email/query\",{{\"accountId\":\"one\",\"ids\":[{}]}},\"q\"],\
+             [\"Email/get\",{{\"accountId\":\"one\",\"list\":[{}]}},\"g\"]]}}",
+            ids.join(","),
+            all.join(",")
+        );
+        self.mail.retain(|one| !gone.contains(&one.id));
+        Ok(answer.into_bytes())
+    }
+}
+
+impl Remote for &RefCell<Fake> {
+    fn ask(
+        &mut self,
+        ask: Ask<'_>,
+        take: &mut dyn FnMut(&[u8]) -> Result<(), outbound_http::Error>,
+    ) -> Result<(), Error> {
+        let answer = self.borrow_mut().say(ask)?;
+        for part in answer.chunks(7) {
+            take(part).map_err(refused)?;
+        }
+        Ok(())
+    }
+}
+
+fn budget() -> Budget {
+    Budget::new(64 << 20).unwrap()
+}
+
+/// The ids on each page.
+fn pages(fake: &RefCell<Fake>, limit: usize) -> Result<Vec<Vec<String>>, Error> {
+    let budget = budget();
+    let mut room = Room::new(&budget)?;
+    let mut source = Source::open(fake, SESSION, &mut room)?;
+    let (mut mark, mut pages) = (Mark::default(), Vec::new());
+    loop {
+        let (page, next) = source.page(mark, limit, &mut room)?;
+        let Some(next) = next else {
+            return Ok(pages);
+        };
+        pages.push(page.iter().map(|one| one.id.into()).collect());
+        mark = next;
+    }
+}
+
+/// What the account says when `said` comes instead of its page.
+fn told(said: &str) -> Option<Error> {
+    let fake = RefCell::new(Fake::default());
+    let budget = budget();
+    let mut room = Room::new(&budget).unwrap();
+    let mut source = Source::open(&fake, SESSION, &mut room).unwrap();
+    fake.borrow_mut().says = Some(said.into());
+    source.page(Mark::default(), 4, &mut room).err()
+}
+
+#[test]
+fn the_list_shows_every_message_once_however_many_came_in_one_second() {
+    let mut mail: Vec<_> = (0..23)
+        .map(|n| self::mail(&format!("m{n:02}"), 5000 + n))
+        .collect();
+    mail.push(self::mail("before", -1));
+    mail.push(self::mail("later", 7999));
+    mail.push(self::mail("last", 253_402_300_799_999));
+    let fake = RefCell::new(Fake {
+        mail,
+        ..Fake::default()
+    });
+    for limit in [1, 2, 7, 26, 256] {
+        let pages = pages(&fake, limit).unwrap();
+        assert!(pages.iter().all(|page| page.len() <= limit));
+        let all: Vec<_> = pages.concat();
+        let expected: Vec<_> = fake
+            .borrow()
+            .mail
+            .iter()
+            .map(|one| one.id.clone())
+            .collect();
+        assert_eq!(all, expected, "{limit}");
+    }
+}
+
+#[test]
+fn a_page_whose_messages_all_went_is_not_the_end() {
+    let fake = RefCell::new(Fake {
+        mail: (0..5).map(|n| self::mail(&format!("m{n}"), 5000)).collect(),
+        vanish: vec!["m0".into(), "m1".into()],
+        ..Fake::default()
+    });
+    // What moved up past the mark may be left for the next pass.
+    let listed = pages(&fake, 2).unwrap();
+    assert_eq!(listed, [vec![], vec!["m4"], vec!["m3", "m4"]]);
+    let listed = pages(&fake, 2).unwrap();
+    assert_eq!(listed, [vec!["m2", "m3"], vec!["m4"]]);
+}
+
+#[test]
+fn a_message_is_what_the_list_and_its_bytes_say() {
+    let mut one = mail("a/b?", 1_700_000_000_123);
+    one.folders = vec!["zz".into(), "in".into()];
+    one.keywords = vec!["a:b/c'".into(), "$flagged".into()];
+    let fake = RefCell::new(Fake {
+        mail: vec![one],
+        ..Fake::default()
+    });
+    let budget = budget();
+    let mut room = Room::new(&budget).unwrap();
+    let mut source = Source::open(&fake, SESSION, &mut room).unwrap();
+    assert_eq!(source.account(), "one");
+    let (page, _) = source.page(Mark::default(), PAGE, &mut room).unwrap();
+    let [message] = &page[..] else {
+        panic!("one message");
+    };
+    assert_eq!(message.id, "a/b?");
+    assert_eq!(message.received, 1_700_000_000_123);
+    assert_eq!(message.folders().collect::<Vec<_>>(), ["in", "zz"]);
+    let keywords: Vec<_> = message.keywords().collect();
+    assert_eq!(keywords, ["$flagged", "a:b/c'"]);
+    // Its address is one, whatever the id has in it.
+    let message = Message {
+        blob: "b/?#",
+        ..*message
+    };
+    fake.borrow_mut().says = Some("x".repeat(message.size));
+    assert_eq!(source.body(&message, &budget).unwrap().len(), message.size);
+    for size in [message.size - 1, message.size + 1] {
+        fake.borrow_mut().says = Some("x".repeat(size));
+        let refused = source.body(&message, &budget).err();
+        let about = if size < message.size {
+            "size"
+        } else {
+            "length"
+        };
+        assert_eq!(refused, Some(Error::Answer(about)));
+    }
+    // No memory is taken for a length that no message here may have.
+    let asked = fake.borrow().asked;
+    let long = Message {
+        size: MESSAGE + 1,
+        ..message
+    };
+    let refused = source.body(&long, &budget).err();
+    assert_eq!(refused, Some(Error::Answer("size")));
+    assert_eq!(fake.borrow().asked, asked);
+}
+
+#[test]
+fn the_state_of_a_message_changes_with_its_flags_and_folders() {
+    let state = |folders: &[&str], keywords: &[&str]| {
+        let mut one = mail("m", 0);
+        one.folders = folders.iter().map(|one| one.to_string()).collect();
+        one.keywords = keywords.iter().map(|one| one.to_string()).collect();
+        let fake = RefCell::new(Fake {
+            mail: vec![one],
+            ..Fake::default()
+        });
+        let budget = budget();
+        let mut room = Room::new(&budget).unwrap();
+        let mut source = Source::open(&fake, SESSION, &mut room).unwrap();
+        let (page, _) = source.page(Mark::default(), PAGE, &mut room).unwrap();
+        page[0].state().unwrap()
+    };
+    let one = state(&["a", "b"], &["c"]);
+    assert_eq!(state(&["b", "a"], &["c"]), one);
+    for (folders, keywords) in [
+        (&["a", "b"][..], &["d"][..]),
+        (&["a", "b"], &[]),
+        (&["a"], &["b", "c"]),
+        (&["ab"], &["c"]),
+        (&["a", "b", "c"], &[]),
+    ] {
+        assert_ne!(state(folders, keywords), one);
+    }
+}
+
+#[test]
+fn folders_come_all_at_once_with_all_that_is_copied() {
+    let mut folders: Vec<_> = (0..300)
+        .map(|n| folder(&format!("f{n}"), "Work", Some("in"), None))
+        .collect();
+    folders.push(folder("in", "Inbox", None, Some("inbox")));
+    let fake = RefCell::new(Fake {
+        folders,
+        ..Fake::default()
+    });
+    let budget = budget();
+    let mut room = Room::new(&budget).unwrap();
+    let mut source = Source::open(&fake, SESSION, &mut room).unwrap();
+    let all: Result<Vec<_>, _> = source.folders(&mut room).unwrap().collect();
+    let all = all.unwrap();
+    assert_eq!(all.len(), 301);
+    let inbox = Folder {
+        id: "in",
+        name: "Inbox",
+        parent: None,
+        role: Some("inbox"),
+        order: 3,
+        subscribed: true,
+    };
+    assert_eq!(all[300], inbox);
+    assert_eq!(all[7].parent, Some("in"));
+    let state = inbox.state().unwrap();
+    for other in [
+        Folder {
+            name: "Inbo",
+            ..inbox
+        },
+        Folder {
+            parent: Some(""),
+            ..inbox
+        },
+        Folder {
+            role: None,
+            ..inbox
+        },
+        Folder { order: 4, ..inbox },
+        Folder {
+            subscribed: false,
+            ..inbox
+        },
+    ] {
+        assert_ne!(other.state().unwrap(), state);
+    }
+}
+
+#[test]
+fn what_no_server_says_is_refused_and_says_about_what() {
+    let page =
+        |query: &str, get: &str| format!("{{\"methodResponses\":[[{query},\"q\"],[{get},\"g\"]]}}");
+    let listed = "\"Email/query\",{\"accountId\":\"one\",\"ids\":[\"m\"]}";
+    let got = |message: &str| {
+        let get = format!("\"Email/get\",{{\"accountId\":\"one\",\"list\":[{message}]}}");
+        page(listed, &get)
+    };
+    let with = |field: &str, value: &str| {
+        let all = [
+            ("id", "\"m\""),
+            ("blobId", "\"b\""),
+            ("threadId", "\"t\""),
+            ("mailboxIds", "{\"in\":true}"),
+            ("keywords", "{}"),
+            ("size", "5"),
+            ("receivedAt", "\"2024-01-01T00:00:00Z\""),
+        ];
+        let one = |(name, usual): &(&str, &str)| {
+            let value = if *name == field { value } else { usual };
+            format!("\"{name}\":{value}")
+        };
+        let all: Vec<_> = all.iter().map(one).collect();
+        got(&format!("{{{}}}", all.join(",")))
+    };
+    assert_eq!(told(&with("", "")), None);
+    let long = format!("\"{}\"", "x".repeat(256));
+    for (field, value) in [
+        ("id", "\"\""),
+        ("id", "7"),
+        ("id", long.as_str()),
+        ("blobId", "null"),
+        ("threadId", "[]"),
+        ("mailboxIds", "[\"in\"]"),
+        ("mailboxIds", "{\"in\":false}"),
+        ("mailboxIds", "{\"\":true}"),
+        ("keywords", "null"),
+        // A client could not read the message any more.
+        ("keywords", "{\"Seen\":true}"),
+        ("keywords", "{\"two words\":true}"),
+        ("size", "-1"),
+        ("size", "1.5"),
+        ("size", "99999999999999999999999"),
+        ("receivedAt", "\"2024-13-01T00:00:00Z\""),
+        ("receivedAt", "\"2024-01-01T00:00:00+01:00\""),
+        ("receivedAt", "\"2024-01-01T00:00:00.Z\""),
+        ("receivedAt", "\"now\""),
+        ("receivedAt", "5"),
+    ] {
+        let refused = told(&with(field, value));
+        assert_eq!(refused, Some(Error::Answer("message")), "{field} {value}");
+    }
+    let get = "\"Email/get\",{\"accountId\":\"one\",\"list\":[]}";
+    for (said, error) in [
+        (String::new(), Error::Answer("json")),
+        ("[".repeat(100), Error::Answer("json")),
+        ("7".into(), Error::Answer("jmap")),
+        (page(get, listed), Error::Answer("jmap")),
+        (
+            page(&listed.replace("one", "two"), get),
+            Error::Answer("jmap"),
+        ),
+        (
+            page(&listed.replace("[\"m\"]", "7"), get),
+            Error::Answer("list"),
+        ),
+        (
+            page(listed, "\"error\",{\"type\":\"serverFail\"}"),
+            Error::Away,
+        ),
+        (
+            page(listed, "\"error\",{\"type\":\"tooLong\"}"),
+            Error::Answer("jmap-error"),
+        ),
+        (" ".repeat(ANSWER + 1), Error::Answer("length")),
+    ] {
+        let start: String = said.chars().take(60).collect();
+        assert_eq!(told(&said), Some(error), "{start}");
+    }
+}
+
+#[test]
+fn a_list_that_goes_back_in_time_is_refused() {
+    let fake = RefCell::new(Fake {
+        mail: vec![mail("a", 5000), mail("b", 6000)],
+        ..Fake::default()
+    });
+    let budget = budget();
+    let mut room = Room::new(&budget).unwrap();
+    let mut source = Source::open(&fake, SESSION, &mut room).unwrap();
+    let mark = Mark {
+        second: Some(7),
+        seen: 0,
+    };
+    fake.borrow_mut().says = Some(
+        "{\"methodResponses\":[[\"Email/query\",{\"accountId\":\"one\",\"ids\":[\"m\"]},\"q\"],\
+         [\"Email/get\",{\"accountId\":\"one\",\"list\":[{\"id\":\"m\",\"blobId\":\"b\",\
+         \"threadId\":\"t\",\"mailboxIds\":{},\"keywords\":{},\"size\":5,\
+         \"receivedAt\":\"1970-01-01T00:00:06.999Z\"}]},\"g\"]]}"
+            .into(),
+    );
+    let refused = source.page(mark, 4, &mut room).err();
+    assert_eq!(refused, Some(Error::Answer("order")));
+}
+
+#[test]
+fn a_server_without_a_mail_account_or_with_strange_addresses_is_refused() {
+    let budget = budget();
+    for said in [
+        "{}",
+        "{\"primaryAccounts\":{},\"apiUrl\":\"a\",\"downloadUrl\":\"d\"}",
+        "{\"primaryAccounts\":{\"urn:ietf:params:jmap:mail\":\"\"},\"apiUrl\":\"a\",\
+          \"downloadUrl\":\"d\"}",
+        "{\"primaryAccounts\":{\"urn:ietf:params:jmap:mail\":\"one\"},\"apiUrl\":\"a\"}",
+    ] {
+        let fake = RefCell::new(Fake {
+            says: Some(said.into()),
+            ..Fake::default()
+        });
+        let mut room = Room::new(&budget).unwrap();
+        let refused = Source::open(&fake, SESSION, &mut room).err();
+        assert_eq!(refused, Some(Error::Answer("session")), "{said}");
+    }
+}
+
+#[test]
+fn a_message_is_known_by_the_first_id_that_it_gives_itself() {
+    let end = Instant::now() + Duration::from_secs(60);
+    let id = |bytes: &[u8]| message_id(bytes, end).unwrap();
+    let long = format!("Message-ID: <{}@a>\r\n\r\n", "x".repeat(1003));
+    let far = format!("X: {}\r\nMessage-ID: <a@b>\r\n\r\n", "x".repeat(5000));
+    for (bytes, expected) in [
+        (
+            "Subject: a\r\nMessage-ID:\r\n <a@b>\r\n\r\nText",
+            Some("a@b"),
+        ),
+        (
+            "message-id: <a@b>\r\nMessage-ID: <c@d>\r\n\r\n",
+            Some("a@b"),
+        ),
+        ("Message-ID: <a@b>\r\n", Some("a@b")),
+        (far.as_str(), Some("a@b")),
+        ("Subject: a\r\n\r\nMessage-ID: <a@b>\r\n", None),
+        ("Message-ID: none\r\n\r\n", None),
+        (long.as_str(), None),
+        ("", None),
+        ("no header at all", None),
+    ] {
+        let start: String = bytes.chars().take(40).collect();
+        assert_eq!(id(bytes.as_bytes()).as_deref(), expected, "{start}");
+    }
+    assert_eq!(id(&[0xff; 5000]), None);
+}
+
+#[test]
+fn an_answer_that_breaks_off_is_asked_for_again() {
+    struct Breaks<'a>(&'a RefCell<Fake>, usize);
+    impl Remote for Breaks<'_> {
+        fn ask(
+            &mut self,
+            ask: Ask<'_>,
+            take: &mut dyn FnMut(&[u8]) -> Result<(), outbound_http::Error>,
+        ) -> Result<(), Error> {
+            if self.1.is_multiple_of(2) {
+                return self.0.ask(ask, take);
+            }
+            take(b"[1").map_err(refused)?;
+            Err(Error::Away)
+        }
+        fn wait(&mut self) -> Result<(), Error> {
+            self.1 -= 1;
+            Ok(())
+        }
+    }
+    let fake = RefCell::new(Fake {
+        mail: vec![mail("a", 0)],
+        ..Fake::default()
+    });
+    let budget = budget();
+    let mut room = Room::new(&budget).unwrap();
+    let mut source = Source::open(Breaks(&fake, 1), SESSION, &mut room).unwrap();
+    source.remote.1 = 3;
+    let (page, _) = source.page(Mark::default(), PAGE, &mut room).unwrap();
+    source.remote.1 = 5;
+    let bytes = source.body(&page[0], &budget).unwrap();
+    assert_eq!(&bytes[..], &fake.borrow().mail[0].bytes[..]);
+}
+
+#[test]
+fn an_address_takes_no_field_that_is_not_known() {
+    let filled = |template| {
+        let template = Template {
+            template,
+            fields: [("a", "1/2"), ("b", "\u{e9}"), ("c", "~"), ("d", "")],
+        };
+        let admission = Alloc::UNLIMITED;
+        td_alloc::format_in(&admission, format_args!("{template}")).ok()
+    };
+    assert_eq!(
+        filled("x/{a}/{b}{c}?{d}").as_deref(),
+        Some("x/1%2F2/%C3%A9~?")
+    );
+    assert_eq!(filled("x/{e}"), None);
+    assert_eq!(filled("x/{a"), None);
+}
+
+#[test]
+fn a_failure_there_is_told_from_one_that_waiting_ends() {
+    use outbound_http::Error as E;
+    for (said, error) in [
+        (E::Status(401), Error::SignIn),
+        (E::Status(404), Error::Gone),
+        (E::Status(429), Error::Away),
+        (E::Status(503), Error::Away),
+        (E::Transport, Error::Away),
+        (E::Deadline, Error::Away),
+        (E::Status(302), Error::Answer("status")),
+        (E::Invalid, Error::Answer("address")),
+    ] {
+        assert_eq!(refused(said), error);
+    }
+}

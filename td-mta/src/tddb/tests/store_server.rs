@@ -58,9 +58,12 @@ impl Store {
             Role::Acme,
             Role::Upkeep,
             Role::Owner,
+            Role::Copy,
         ];
+        let has = |role: &&Role| schema.contains(&format!("\nrole {};", role.name()));
         let roles: String = roles
             .iter()
+            .filter(has)
             .map(|role| {
                 format!(
                     "role {} group {group} idle-ms 300000 uploads 4\n",

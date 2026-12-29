@@ -298,6 +298,20 @@ impl<'a> Headers<'a> {
             }
         }
     }
+    /// The identifier that the message gives itself.
+    fn own(
+        &self,
+        admission: &td_alloc::Alloc,
+        work: &mut Work<'_>,
+    ) -> Result<Option<String>, Error> {
+        let mut scratch = [0; crate::format::key::MAX_ANCHOR_BYTES];
+        let Some(item) = self.identifiers.own else {
+            return Ok(None);
+        };
+        candidate(self.source, item, &mut scratch, work)?
+            .map(|id| copy_identifier(admission, id, work))
+            .transpose()
+    }
     /// Shared nearest-first thread evidence from original root headers.
     pub fn thread_identifiers(
         &self,
@@ -322,17 +336,7 @@ impl<'a> Headers<'a> {
                 }
             }
         }
-        let own = self
-            .identifiers
-            .own
-            .map(|item| {
-                candidate(self.source, item, &mut scratch, work)?
-                    .map(|id| copy_identifier(admission, id, work))
-                    .transpose()
-            })
-            .transpose()?
-            .flatten()
-            .unwrap_or_default();
+        let own = self.own(admission, work)?.unwrap_or_default();
         if !own.is_empty() {
             td_alloc::push_in(
                 admission,
@@ -546,6 +550,26 @@ pub(crate) fn trace(
         return Err(ports::Error::Capacity);
     }
     Ok(output)
+}
+
+/// The identifier that a whole message gives itself, in a header of at most
+/// `limit` bytes.
+pub(crate) fn own_identifier(
+    admission: &td_alloc::Alloc,
+    message: &[u8],
+    limit: usize,
+    work: &mut Work<'_>,
+) -> Result<Option<String>, HeaderError> {
+    let mut header = Headers::resident(message, limit);
+    for part in message.chunks(1000) {
+        if Headers::push(&mut header, part, false, work)? {
+            break;
+        }
+    }
+    if !header.complete() && !Headers::push(&mut header, &[], true, work)? {
+        return Ok(None);
+    }
+    Ok(header.own(admission, work)?)
 }
 
 fn copy_identifier(

@@ -66,6 +66,7 @@ mod answering;
 mod blobs;
 mod certificate;
 mod changes;
+mod copying;
 mod drafts;
 mod lasting;
 mod relay;

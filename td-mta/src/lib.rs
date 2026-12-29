@@ -246,6 +246,7 @@ pub mod application_log;
 pub use td_acme as acme;
 
 pub mod account_configuration;
+pub mod copying;
 
 pub mod outbound_credentials;
 pub use td_http::outbound_http;
