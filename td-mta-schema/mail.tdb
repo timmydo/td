@@ -17,7 +17,7 @@
 -- to 65,536 bytes; search fields and candidate text stay within their
 -- maxima.
 
-store mail version 2;
+store mail version 3;
 
 -- td-mta's store epoch: a restored store gets a new one, which no
 -- request prepared for the old one passes.
@@ -659,4 +659,51 @@ table mailbox_counts {
         on delete cascade(1),
     check (unread <= total and threads <= total),
     check (unread_threads <= threads and unread_threads <= unread),
+}
+
+-- An account whose mail is copied from another server, and how far that is.
+-- It never holds the password of the account there.
+table copies {
+    account bytes(16),
+    -- The other server, who signs in there, and the account's id there once
+    -- that server has named it.
+    source text(255),
+    login text(255),
+    remote text(255)?,
+    -- The switch: this server counts from here on, so nothing but new mail
+    -- is taken from there.
+    only_new bool,
+    running bool,
+    state text(32),
+    -- The messages seen there and those of them that are here.
+    there u64,
+    here u64,
+    started_at time,
+    seen_at time,
+    -- When any of the above changed last.
+    moved_at time,
+    primary key (account),
+    foreign key (account) references accounts,
+    check (len(source) >= 1),
+    check (len(login) >= 1),
+    check (len(state) >= 1),
+}
+
+-- What was copied: the id there, and the object here. An object that is gone
+-- here keeps its row, or it would be copied again. The kinds are those of
+-- changes. `state` is a digest of what the other server said of it last, and
+-- `changed` the object's as the copy left it, so another one says that it was
+-- changed here since.
+table copied {
+    account bytes(16),
+    kind u8,
+    source text(255),
+    object bytes(16),
+    state bytes(32),
+    changed u64,
+    primary key (account, kind, source),
+    foreign key (account) references accounts,
+    index copied_object (account, kind, object),
+    check (kind in (1, 2, 3)),
+    check (len(source) >= 1),
 }

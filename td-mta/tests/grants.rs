@@ -116,9 +116,12 @@ fn grants() -> BTreeMap<String, BTreeSet<String>> {
         .iter()
         .map(|role| schema.text(*role))
         .collect();
+    // No service runs as `copy` yet, and none can: the image gives it no
+    // socket. The one that will is listed above with its files.
+    let apart = ["owner", "copy"];
     let held = |bits: u64| {
         let held = roles.iter().enumerate();
-        held.filter(move |(index, role)| bits & (1 << index) != 0 && **role != "owner")
+        held.filter(move |(index, role)| bits & (1 << index) != 0 && !apart.contains(role))
             .map(|(_, role)| (*role).to_owned())
             .collect()
     };

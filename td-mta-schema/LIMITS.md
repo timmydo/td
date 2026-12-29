@@ -214,6 +214,18 @@ with active devices, with no limit across pages.
 | `service_seen` | 32 / 600,000 / 5 / 5 | the width of what a service says; the ms between two starts that are counted together, and how many are | 1 | cannot be longer: td-mta's own words; more starts say nothing new, and refuse nothing | a start ten minutes after the last one | `service::a_service_says_what_it_does`; `service::starts_soon_after_one_another_are_counted` (600,000, 5) |
 | `receive_authentication`, `receive_signature` | 16 / 16 / 16 / 9 / 253 / 9 / 253 / 253 / 10 / 4; 16 / 16 / 16 / 9 / 14 / 253 / 253 | 16 accounts a delivery's call | 1 | none: a configuration holds at most 16 accounts | n/a | none |
 
+### Copying an account
+
+| Name | Value | Meaning, where | Cat | At it | What clears it | Test |
+| --- | --- | --- | --- | --- | --- | --- |
+| `copy_open`, `copy_seen` | 16 / 255 / 255 / 16; 16 / 255 / 32 / 16 | the address, the login and the other server's id of the account, 255 bytes each | 1 | an argument past its width is refused before sending | n/a | none |
+| `copies` | 16 / 64 | a page of 64 accounts' copies | 1 | the next page | n/a | none |
+| `copy_begin` | 16 / 16 / 18,446,744,073,709,550,590 | sequence headroom as publish_begin | 2 | Capacity at sequence exhaustion: the copy ends | nothing | none |
+| `copied_rows`, `copied_page`, `copied_objects` | 16 / 255 / 256 / 256; 16 / 255 / 256; 16 / 16 / 256 / 256 | ids of the other server, 255 bytes (JMAP's own limit for an id), and 256 a call or page | 1 | the next call or page | n/a | none |
+| `copied_put`, `copied_drop` | 16 / 255 / 16 / 32; 16 / 255 / 256 | the same | 1 | a further call | n/a | none |
+| `copy_mailbox` | 16 / 16 / 1,024 / 16 / 64 / 2 | a folder's name (JMAP's `maxSizeMailboxName`) and role | 1 | the copy reports the folder | n/a | none |
+| `copy_email` | 16 / 16 / 16 / 16 / 32 / 1,004 / 3 / 2 / 3 / 2 / 2 | a Message-ID, as `thread_anchor`'s | 1 | td-mta names none | n/a | `copy::the_largest_message_is_copied` (256 folders, 1,024 flags) |
+
 ### Statements whose numbers are widths and codes
 
 These hold no array length and no bound: a row by key, or one row's
@@ -387,7 +399,7 @@ time. Everything else here that goes by age goes by the store's own clock.
 
 | What is kept | Its room, and what refuses past it | What adds | What removes, and when that does not run | When it is full |
 | --- | --- | --- | --- | --- |
-| accounts | 64-bit sequence: `publish_begin`, `receive_deliver`, `receive_notice`, `attempt_claim`, `relay_begin`; as many as the configuration names | every change counts up; `account-create` | nothing; a million changes a second last 500,000 years | - |
+| accounts | 64-bit sequence: `publish_begin`, `receive_deliver`, `receive_notice`, `attempt_claim`, `relay_begin`, `copy_begin`; as many as the configuration names | every change counts up; `account-create` | nothing; a million changes a second last 500,000 years | - |
 | blobs, account_usage, blob_search | the account's bytes and bodies: `receive_deliver`, `receive_notice`, `draft_create`, `submission_publish`, `upload_publish`, `notice_publish` | a message in, a draft, an upload, a sent copy | the person's deleting; what is sent, 30 days after its end; an upload, below. The copy in a folder and the one sent are one body | receiving answers 452, writing `overQuota`; before that `status` says `account-nearly-full` |
 | emails, memberships, keywords, threads, thread_anchors, mailbox_threads, mailbox_counts, smtp_receipt_recipients, email_authentication, email_dkim_signatures | none of their own: a message has a bounded number of each, and one request `keywords_add`, `keywords_remove` | a message | the message's deleting | - |
 | mailboxes | 10,000 an account, counted by td-mta; `mailbox_create` and `account_folder` for an id that was used | a folder made; an account made | the person's deleting; those with a role stay | `overQuota`; mail comes as before |
@@ -404,6 +416,8 @@ time. Everything else here that goes by age goes by the store's own clock.
 | config_versions, config_selection | none: a text of at most 192 KiB | an operator's change | nothing | - |
 | acme_profiles | 16 sets of the certificate's names | `accept-terms` for a new one | the same command first forgets all but the one the services show | - |
 | application_logs, application_log_state | a ring of 65,536, and 600 a minute | an event | the oldest is written over; 30 days | events past 600 a minute are counted, not kept |
+| copies | one row an account | `account-copy` | nothing | - |
+| copied | none: a row for each folder, thread and message there | the copy | the copy, with what the other server deleted | the store grows by the row and its index, about 400 bytes a message |
 | store_identity, runtime_barrier, services | one row, one row, one a service | setting up | - | - |
 
 What td-db keeps for it all:

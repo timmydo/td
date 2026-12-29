@@ -23,6 +23,7 @@ pub enum Role {
     Acme,
     Upkeep,
     Owner,
+    Copy,
 }
 
 impl Role {
@@ -34,6 +35,7 @@ impl Role {
             Self::Acme => "acme",
             Self::Upkeep => "upkeep",
             Self::Owner => "owner",
+            Self::Copy => "copy",
         }
     }
 }

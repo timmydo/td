@@ -194,8 +194,8 @@ fn status_tells_of_a_store_of_another_version() {
         let (well, line) = place.told("status", b"");
         assert!(well, "{line}");
         assert_eq!(line["store_change"], json!(expected), "{line}");
-        assert_eq!(line["store_version"], json!(1));
-        assert_eq!(line["system_version"], json!(2));
+        assert_eq!(line["store_version"], json!(2));
+        assert_eq!(line["system_version"], json!(3));
         assert_eq!(line["attention"], json!([]));
     };
     told("waiting-for-system");
@@ -215,8 +215,8 @@ fn status_tells_of_a_store_of_another_version() {
         std::thread::sleep(Duration::from_millis(20));
     }
 
-    let current = "\nstore mail version 2;\n";
-    let next = td_mta_schema::SCHEMA.replace(current, "\nstore mail version 3;\n");
+    let current = "\nstore mail version 3;\n";
+    let next = td_mta_schema::SCHEMA.replace(current, "\nstore mail version 4;\n");
     let place = Place::with(&next, nowhere);
     place.hear(0);
     let (well, line) = place.told("status", b"");
@@ -266,8 +266,8 @@ fn a_backup_of_the_version_before_is_restored() {
 /// backup was to go to.
 #[test]
 fn a_backup_that_is_not_restored_says_what_to_do_with_it() {
-    let current = "\nstore mail version 2;\n";
-    let next = td_mta_schema::SCHEMA.replace(current, "\nstore mail version 3;\n");
+    let current = "\nstore mail version 3;\n";
+    let next = td_mta_schema::SCHEMA.replace(current, "\nstore mail version 4;\n");
     let mut newer = Server::create(&next);
     newer.start();
     let copy = newer.file("copy");

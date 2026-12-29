@@ -2728,22 +2728,22 @@ fn a_cut_mailbox_page_resumes_by_token() {
 // ---- which roles hold which statement -----------------------------------
 
 const STATEMENTS: &[(&str, &str)] = &[
-    ("account_state", "frontend receive relay owner"),
+    ("account_state", "frontend receive relay owner copy"),
     ("selection_state", "frontend receive relay upkeep owner"),
     ("device_credential", "frontend owner"),
-    ("mailbox_list", "frontend owner"),
+    ("mailbox_list", "frontend owner copy"),
     ("mailbox_count_list", "frontend owner"),
-    ("emails_changed", "frontend owner"),
+    ("emails_changed", "frontend owner copy"),
     ("flag_keywords", "frontend owner"),
-    ("email_memberships", "frontend owner"),
+    ("email_memberships", "frontend owner copy"),
     ("mailbox_rows", "frontend owner"),
     ("publish_begin", "frontend owner"),
-    ("emails_touch", "frontend owner"),
-    ("keywords_add", "frontend owner"),
-    ("keywords_remove", "frontend owner"),
-    ("memberships_add", "frontend owner"),
-    ("memberships_remove", "frontend owner"),
-    ("mailboxes_touch", "frontend owner"),
+    ("emails_touch", "frontend owner copy"),
+    ("keywords_add", "frontend owner copy"),
+    ("keywords_remove", "frontend owner copy"),
+    ("memberships_add", "frontend owner copy"),
+    ("memberships_remove", "frontend owner copy"),
+    ("mailboxes_touch", "frontend owner copy"),
     ("route_owner", "relay owner"),
     ("route_claim", "relay owner"),
     ("route_renew", "relay owner"),
@@ -2752,7 +2752,7 @@ const STATEMENTS: &[(&str, &str)] = &[
     ("account_usage", "receive owner"),
     ("submission_publish", "frontend owner"),
     ("recipients_add", "frontend owner"),
-    ("email_page_asc", "frontend owner"),
+    ("email_page_asc", "frontend owner copy"),
     ("email_page_asc_in", "frontend owner"),
     ("email_page_desc", "frontend owner"),
     ("email_page_desc_tie", "frontend owner"),
@@ -2775,19 +2775,22 @@ const STATEMENTS: &[(&str, &str)] = &[
     ("due_recipients", "relay owner"),
     ("attempt_row", "relay owner"),
     ("attempt_claim", "relay owner"),
-    ("destroy_rows", "frontend owner"),
-    ("email_keywords", "frontend owner"),
-    ("email_anchors", "frontend owner"),
-    ("email_destroy", "frontend owner"),
-    ("email_destroy_wide", "frontend owner"),
-    ("blobs_retire", "frontend relay owner"),
-    ("threads_settle", "frontend owner"),
-    ("mailbox_destroy_state", "frontend owner"),
-    ("mailbox_destroy", "frontend owner"),
+    ("destroy_rows", "frontend owner copy"),
+    ("email_keywords", "frontend owner copy"),
+    ("email_anchors", "frontend owner copy"),
+    ("email_destroy", "frontend owner copy"),
+    ("email_destroy_wide", "frontend owner copy"),
+    ("blobs_retire", "frontend relay owner copy"),
+    ("threads_settle", "frontend owner copy"),
+    ("mailbox_destroy_state", "frontend owner copy"),
+    ("mailbox_destroy", "frontend owner copy"),
     ("change_page", "frontend owner"),
     ("history_excess", "upkeep owner"),
     ("history_cut", "upkeep owner"),
-    ("store_epoch", "frontend receive relay acme upkeep owner"),
+    (
+        "store_epoch",
+        "frontend receive relay acme upkeep owner copy",
+    ),
     ("store_install", "owner"),
     ("account_create", "owner"),
     ("account_folder", "owner"),
@@ -2799,18 +2802,18 @@ const STATEMENTS: &[(&str, &str)] = &[
     ("selection_publish", "owner"),
     ("material", "owner"),
     ("material_add", "owner"),
-    ("email_metadata", "frontend owner"),
-    ("blob_read", "frontend owner"),
+    ("email_metadata", "frontend owner copy"),
+    ("blob_read", "frontend owner copy"),
     ("blob_lease", "frontend owner"),
     ("search_descriptors", "frontend owner"),
-    ("email_mailboxes_after", "frontend owner"),
-    ("email_keywords_after", "frontend owner"),
+    ("email_mailboxes_after", "frontend owner copy"),
+    ("email_keywords_after", "frontend owner copy"),
     ("email_authentications", "frontend owner"),
     ("email_signatures", "frontend owner"),
     ("email_total", "frontend owner"),
     ("email_total_in", "frontend owner"),
-    ("thread_state", "frontend owner"),
-    ("thread_emails", "frontend owner"),
+    ("thread_state", "frontend owner copy"),
+    ("thread_emails", "frontend owner copy"),
     ("submission_row", "frontend owner"),
     ("submission_page_asc", "frontend owner"),
     ("submission_page_desc", "frontend owner"),
@@ -2881,7 +2884,7 @@ const STATEMENTS: &[(&str, &str)] = &[
     ("services", "owner"),
     (
         "runtime_admission",
-        "frontend receive relay acme upkeep owner",
+        "frontend receive relay acme upkeep owner copy",
     ),
     ("maintenance_enter", "owner"),
     ("receive_notice", "receive owner"),
@@ -2892,6 +2895,17 @@ const STATEMENTS: &[(&str, &str)] = &[
     ("recovery_release", "owner"),
     ("search_prepare_blobs", "upkeep owner"),
     ("search_put", "upkeep owner"),
+    ("copy_open", "owner"),
+    ("copies", "owner copy"),
+    ("copy_seen", "copy"),
+    ("copy_begin", "copy"),
+    ("copied_rows", "copy"),
+    ("copied_page", "copy"),
+    ("copied_objects", "copy"),
+    ("copied_put", "copy"),
+    ("copied_drop", "copy"),
+    ("copy_mailbox", "copy"),
+    ("copy_email", "copy"),
 ];
 
 /// The commands that change the store without naming its epoch, by the
@@ -2950,13 +2964,10 @@ fn a_write_from_what_was_read_names_the_store() {
     assert!(missing.is_empty(), "{missing:?}");
 }
 
-/// The upkeep reads mail from strangers. Whoever takes it over reads that mail
-/// and can spoil the search and the change history, but reaches no password,
-/// key, configuration or queue, and changes no message.
-#[test]
-fn upkeep_reads_mail_and_changes_none() {
+/// The tables that the statements of a role read and write.
+fn reaches(role: &str) -> [BTreeSet<String>; 2] {
     let held = STATEMENTS.iter();
-    let held = held.filter(|(_, roles)| roles.split(' ').any(|role| role == "upkeep"));
+    let held = held.filter(|(_, roles)| roles.split(' ').any(|one| one == role));
     let (mut reads, mut writes) = (BTreeSet::new(), BTreeSet::new());
     for (name, _) in held {
         let mut starts = ["query", "command"].iter();
@@ -2974,11 +2985,23 @@ fn upkeep_reads_mail_and_changes_none() {
                 _ => true,
             };
         }
-        if words.contains(&"accounts") && words.contains(&"update") {
-            let set = "update accounts set floor = $floor where";
+        if words.windows(2).any(|pair| pair == ["update", "accounts"]) {
+            let set = match role {
+                "upkeep" => "update accounts set floor = $floor where",
+                _ => "update accounts set sequence = sequence + 1 where",
+            };
             assert!(words.join(" ").contains(set), "{name}");
         }
     }
+    [reads, writes]
+}
+
+/// The upkeep reads mail from strangers. Whoever takes it over reads that mail
+/// and can spoil the search and the change history, but reaches no password,
+/// key, configuration or queue, and changes no message.
+#[test]
+fn upkeep_reads_mail_and_changes_none() {
+    let [reads, writes] = reaches("upkeep");
     let seen = [
         "accounts",
         "blob_search",
@@ -2994,6 +3017,53 @@ fn upkeep_reads_mail_and_changes_none() {
     assert!(writes.iter().eq(&changed), "{writes:?}");
 }
 
+/// A copy reads what another server sends. Whoever takes it over reads,
+/// changes and deletes the mail of every account, but reaches no password,
+/// key or configuration, hands in nothing to be sent, and opens no copy.
+#[test]
+fn a_copy_reaches_mail_and_nothing_else() {
+    let [reads, writes] = reaches("copy");
+    let seen = [
+        "account_usage",
+        "accounts",
+        "blobs",
+        "changes",
+        "copied",
+        "copies",
+        "emails",
+        "keywords",
+        // Whether a body is still held by an upload or a message handed in.
+        "leases",
+        "mailbox_counts",
+        "mailboxes",
+        "memberships",
+        "runtime_barrier",
+        "store_identity",
+        "submissions",
+        "thread_anchors",
+        "threads",
+    ];
+    assert!(reads.iter().eq(&seen), "{reads:?}");
+    let changed = [
+        "account_usage",
+        "accounts",
+        "blobs",
+        "changes",
+        "copied",
+        "copies",
+        "emails",
+        "keywords",
+        "mailbox_counts",
+        "mailbox_threads",
+        "mailboxes",
+        "memberships",
+        "smtp_receipt_recipients",
+        "thread_anchors",
+        "threads",
+    ];
+    assert!(writes.iter().eq(&changed), "{writes:?}");
+}
+
 #[test]
 fn the_statements_and_their_roles_are_pinned() {
     let b = budget();
@@ -3001,7 +3071,7 @@ fn the_statements_and_their_roles_are_pinned() {
     let roles: Vec<&str> = sch.roles().iter().map(|r| sch.text(*r)).collect();
     assert_eq!(
         roles,
-        ["frontend", "receive", "relay", "acme", "upkeep", "owner"]
+        ["frontend", "receive", "relay", "acme", "upkeep", "owner", "copy"]
     );
     let got: Vec<(String, String)> = sch
         .statements()

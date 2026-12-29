@@ -1,21 +1,31 @@
-use std::fmt::{self, Write as _};
+use std::fmt;
 
 /// A version of the mail schema before the one given, for the tests that take
 /// a store from one to the other. No store with mail ever had it: it lacks a
-/// role, a table, an index and the statements that need them, and grants the
-/// others to fewer.
+/// role, two tables, an index and the statements that need them, and grants
+/// the others to fewer.
 pub struct Earlier<'a>(pub &'a str);
 
-/// The lines that it lacks.
+/// The lines that it lacks. An index is built, all else is there at once.
 const LINES: &[&str] = &[
-    "role upkeep;",
+    "role copy;",
     "    index emails_received_asc (account, received_at, id),",
 ];
 /// How the declarations begin that it lacks, each to a line with only `}`.
 const DECLARATIONS: &[&str] = &[
-    "table services ",
-    "command service_seen(",
-    "query services(",
+    "table copies ",
+    "table copied ",
+    "command copy_open(",
+    "query copies(",
+    "command copy_seen(",
+    "command copy_begin(",
+    "query copied_rows(",
+    "query copied_page(",
+    "query copied_objects(",
+    "command copied_put(",
+    "command copied_drop(",
+    "command copy_mailbox(",
+    "command copy_email(",
     "query email_page_asc(",
     "query email_page_asc_in(",
     "query email_total(",
@@ -33,19 +43,14 @@ impl fmt::Display for Earlier<'_> {
                 inside = true;
             } else if LINES.contains(&line) {
                 changes += 1;
-            } else if line == "store mail version 2;" {
+            } else if line == "store mail version 3;" {
                 versions += 1;
-                out.write_str("store mail version 1;\n")?;
+                out.write_str("store mail version 2;\n")?;
             } else {
-                for (n, part) in line.split("for upkeep, owner").enumerate() {
-                    if n > 0 {
-                        out.write_str("for owner")?;
-                    }
-                    for kept in part.split(", upkeep") {
-                        out.write_str(kept)?;
-                    }
+                match line.strip_suffix(", copy {") {
+                    Some(kept) => writeln!(out, "{kept} {{")?,
+                    None => writeln!(out, "{line}")?,
                 }
-                out.write_char('\n')?;
             }
         }
         if versions == 1 && changes == LINES.len() + DECLARATIONS.len() {

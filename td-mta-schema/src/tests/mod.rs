@@ -2,6 +2,7 @@
 //! executor runs its statements.
 
 mod accounts;
+mod copy;
 mod counters;
 mod derived;
 mod exec;
@@ -39,9 +40,9 @@ fn schema_parses_and_plans() {
         panic!("mail.tdb does not plan: {e}");
     }
     assert_eq!(s.store(), "mail");
-    assert_eq!(s.version(), 2);
+    assert_eq!(s.version(), 3);
     assert!(s.table("route_owner_receipts").is_none());
-    assert_eq!(s.tables().len(), 38);
+    assert_eq!(s.tables().len(), 40);
 }
 
 /// A store serves only the text it was made with, comments included. Before
@@ -52,7 +53,7 @@ fn the_schema_is_the_one_of_the_stores_that_exist() {
     let digest: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
     assert_eq!(
         digest,
-        "8e638a838b9b1123ad31f8917a80f450c544e5fd49b4385d667be24673441e3e"
+        "29dd9dbb4cbb50455a63286d3ed5e7905d74c603d7832615af86df9eff82bbdc"
     );
 }
 
@@ -89,7 +90,7 @@ fn keys_and_rows_are_within_limits() {
     let want = [
         ("thread_anchors".to_string(), 1037),
         ("thread_anchors.anchors_email".to_string(), 1037),
-        ("keywords".to_string(), 288),
+        ("copied.copied_object".to_string(), 289),
     ];
     assert_eq!(top, want, "the widest keys, margin {}", KEY_MAX - 1037);
     let mut rows: Vec<(String, u32)> = s

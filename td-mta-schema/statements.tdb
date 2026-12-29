@@ -28,14 +28,15 @@
 --
 -- Each td-mta service connects under its own role; owner runs the
 -- operator's commands and may run nearly every statement. upkeep reads
--- mail from strangers to index it, so it may run only what that takes.
-
+-- mail from strangers to index it, so it may run only what that takes. copy
+-- fills an account from another server, and reads what that server sends.
 role frontend;
 role receive;
 role relay;
 role acme;
 role upkeep;
 role owner;
+role copy;
 
 -- A commit that leaves the relay something to send notifies it; the
 -- relay waits on it.
@@ -61,7 +62,7 @@ abort barrier = 15;
 -- ---- what every publication reads first ---------------------------------
 
 query account_state(account bytes(16))
-        for frontend, receive, relay, owner {
+        for frontend, receive, relay, owner, copy {
     select sequence, floor from accounts where id = $account
 }
 
@@ -84,7 +85,8 @@ query device_credential(account bytes(16), device bytes(16))
 
 -- An account's folders from `first`, by id. td-mta reads on behind the
 -- last of a full page, so it lists as many as there are.
-query mailbox_list(account bytes(16), first bytes(16)) for frontend, owner {
+query mailbox_list(account bytes(16), first bytes(16))
+        for frontend, owner, copy {
     select id, name, parent_id, role, sort_order, subscribed, changed
     from mailboxes where account = $account and id >= $first
     order by key limit 1024
@@ -117,7 +119,8 @@ query mailbox_count_list(account bytes(16), first bytes(16))
 -- ---- Email/set flags and filing -----------------------------------------
 
 -- The requested emails that exist, and their changed.
-query emails_changed(account bytes(16), ids [bytes(16); 256]) for frontend, owner {
+query emails_changed(account bytes(16), ids [bytes(16); 256])
+        for frontend, owner, copy {
     select id, changed from emails
     where account = $account and id in $ids
     limit 256
@@ -135,7 +138,7 @@ query flag_keywords(account bytes(16), ids [bytes(16); 256]) for frontend, owner
 -- Each email's memberships with their mailbox's changed, 257 at most an
 -- email so that td-mta sees one past its 256 mailboxes.
 query email_memberships(account bytes(16), ids [bytes(16); 15])
-        for frontend, owner {
+        for frontend, owner, copy {
     select e.id, m.mailbox_id, m.changed, b.changed as mailbox_changed
     from emails as e
         join memberships as m limit 257
@@ -185,7 +188,7 @@ command publish_begin(account bytes(16), old u64,
 -- change ordinals start at 0, so this is the first call after
 -- publish_begin.
 command emails_touch(account bytes(16), next u64, emails [bytes(16); 256])
-        for frontend, owner {
+        for frontend, owner, copy {
     require one accounts where id = $account and sequence = $next else stale;
     for email, n in $emails {
         require one emails where account = $account and id = email
@@ -208,7 +211,7 @@ command emails_touch(account bytes(16), next u64, emails [bytes(16); 256])
 -- whole publication fits one Txn's calls and row writes (fit.rs
 -- FlagBatch, which counts these calls and their rows).
 command keywords_add(account bytes(16), next u64, keyword text(255),
-                     emails [bytes(16); 256]) for frontend, owner {
+                     emails [bytes(16); 256]) for frontend, owner, copy {
     require one accounts where id = $account and sequence = $next else stale;
     let held = select count(*) from memberships
         where account = $account and email_id in $emails
@@ -252,7 +255,7 @@ command keywords_add(account bytes(16), next u64, keyword text(255),
 -- memberships read before the deletes, bounded and fitted as
 -- keywords_add's.
 command keywords_remove(account bytes(16), next u64, keyword text(255),
-                        emails [bytes(16); 256]) for frontend, owner {
+                        emails [bytes(16); 256]) for frontend, owner, copy {
     require one accounts where id = $account and sequence = $next else stale;
     let held = select count(*) from memberships
         where account = $account and email_id in $emails
@@ -305,7 +308,7 @@ command keywords_remove(account bytes(16), next u64, keyword text(255),
 -- refuses Capacity a batch whose calls or row writes do not fit (fit.rs
 -- FlagBatch), never splitting it over Txns.
 command memberships_add(account bytes(16), next u64, mailbox bytes(16),
-                        emails [bytes(16); 256]) for frontend, owner {
+                        emails [bytes(16); 256]) for frontend, owner, copy {
     require one accounts where id = $account and sequence = $next else stale;
     for email in $emails {
         insert memberships (account, email_id, mailbox_id, changed)
@@ -344,7 +347,7 @@ command memberships_add(account bytes(16), next u64, mailbox bytes(16),
 -- snapshot showed (else integrity), and moves the mailbox counts as
 -- memberships_add does.
 command memberships_remove(account bytes(16), next u64, mailbox bytes(16),
-                           emails [bytes(16); 256]) for frontend, owner {
+                           emails [bytes(16); 256]) for frontend, owner, copy {
     require one accounts where id = $account and sequence = $next else stale;
     for email in $emails {
         require one memberships
@@ -384,7 +387,7 @@ command memberships_remove(account bytes(16), next u64, mailbox bytes(16),
 -- in id order and as `first` the count of the change rows before them.
 command mailboxes_touch(account bytes(16), next u64, first u32,
                         mailboxes [bytes(16); 256])
-        for frontend, owner {
+        for frontend, owner, copy {
     require one accounts where id = $account and sequence = $next else stale;
     for mailbox, n in $mailboxes {
         require one mailboxes where account = $account and id = mailbox
@@ -623,7 +626,7 @@ command recipients_add(account bytes(16), next u64, submission bytes(16),
 -- Oldest first, ties by id: from (at, after) inclusive, td-mta passing
 -- the successor of the last row's key to continue.
 query email_page_asc(account bytes(16), at time, after bytes(16),
-                     upper time) for frontend, owner {
+                     upper time) for frontend, owner, copy {
     select id, received_at, changed from emails using emails_received_asc
     where account = $account and (received_at, id) >= ($at, $after)
         and received_at <= $upper
@@ -1252,7 +1255,7 @@ command attempt_claim(account bytes(16), old u64, selection u64,
 -- receipt_count tells td-mta whether email_destroy's bounds hold the
 -- email's receipt recipients.
 query destroy_rows(account bytes(16), ids [bytes(16); 256])
-        for frontend, owner {
+        for frontend, owner, copy {
     select e.id, e.changed, e.blob_id, b.changed as blob_changed,
         e.thread_id, t.changed as thread_changed, e.receipt_count
     from emails as e
@@ -1266,7 +1269,7 @@ query destroy_rows(account bytes(16), ids [bytes(16); 256])
 -- so that td-mta sees an excess. Three emails keep the join below 4,096
 -- rows.
 query email_keywords(account bytes(16), ids [bytes(16); 3])
-        for frontend, owner {
+        for frontend, owner, copy {
     select e.id, k.keyword, k.changed
     from emails as e
         join keywords as k limit 1025
@@ -1277,7 +1280,7 @@ query email_keywords(account bytes(16), ids [bytes(16); 3])
 
 -- The emails' anchors, two at most an email; the destroy deletes one.
 query email_anchors(account bytes(16), ids [bytes(16); 256])
-        for frontend, owner {
+        for frontend, owner, copy {
     select e.id, a.changed
     from emails as e
         join thread_anchors as a using anchors_email limit 2
@@ -1305,7 +1308,7 @@ query email_anchors(account bytes(16), ids [bytes(16); 256])
 -- the authentication and search rows the deletes cascade to), never
 -- splitting it over Txns.
 command email_destroy(account bytes(16), next u64, first u32,
-                      emails [bytes(16); 16]) for frontend, owner {
+                      emails [bytes(16); 16]) for frontend, owner, copy {
     require one accounts where id = $account and sequence = $next else stale;
     require one accounts
         where id = $account and ($first = 0 or exists(select operation
@@ -1365,7 +1368,7 @@ command email_destroy(account bytes(16), next u64, first u32,
 -- an email past email_destroy's bounds, counted and fitted with them
 -- (fit.rs DestroyBatch).
 command email_destroy_wide(account bytes(16), next u64, first u32,
-                           email bytes(16)) for frontend, owner {
+                           email bytes(16)) for frontend, owner, copy {
     require one accounts where id = $account and sequence = $next else stale;
     require one accounts
         where id = $account and ($first = 0 or exists(select operation
@@ -1422,7 +1425,7 @@ command email_destroy_wide(account bytes(16), next u64, first u32,
 -- at most, its body and its search row's two texts, so a destroy of 256
 -- emails, 16 calls of 16, stays within a Txn's 1,024.
 command blobs_retire(account bytes(16), next u64, blobs [bytes(16); 16])
-        for frontend, relay, owner {
+        for frontend, relay, owner, copy {
     require one accounts where id = $account and sequence = $next else stale;
     for blob in $blobs {
         let gone = delete from blobs
@@ -1456,7 +1459,7 @@ command blobs_retire(account bytes(16), next u64, blobs [bytes(16); 16])
 -- delete returned the row.
 command threads_settle(account bytes(16), next u64, first u32,
                        threads [bytes(16); 64])
-        for frontend, owner {
+        for frontend, owner, copy {
     require one accounts where id = $account and sequence = $next else stale;
     require one accounts
         where id = $account and ($first = 0 or exists(select operation
@@ -1490,7 +1493,7 @@ command threads_settle(account bytes(16), next u64, first u32,
 -- Whether a folder may go: td-mta answers Forbidden (a role), HasChild,
 -- HasEmail or NotFound from it.
 query mailbox_destroy_state(account bytes(16), mailbox bytes(16))
-        for frontend, owner {
+        for frontend, owner, copy {
     select role, changed,
         exists(select id from mailboxes as c using mailboxes_parent
             where c.account = $account and c.parent_id = $mailbox) as has_child,
@@ -1504,7 +1507,7 @@ query mailbox_destroy_state(account bytes(16), mailbox bytes(16))
 -- hold that at commit. Its one cascade is its mailbox_counts row, zeros
 -- once it holds no email.
 command mailbox_destroy(account bytes(16), next u64, mailbox bytes(16))
-        for frontend, owner {
+        for frontend, owner, copy {
     require one accounts where id = $account and sequence = $next else stale;
     require one mailboxes
         where account = $account and id = $mailbox and role is null
@@ -1575,7 +1578,7 @@ command history_cut(account bytes(16), floor u64, epoch bytes(16))
 -- The store's epoch, which td-mta compares with the one it knows in
 -- every snapshot. No row until store_install.
 query store_epoch()
-        for frontend, receive, relay, acme, upkeep, owner {
+        for frontend, receive, relay, acme, upkeep, owner, copy {
     select epoch from store_identity where singleton = true
 }
 
@@ -1771,7 +1774,7 @@ command material_add(id bytes(16), kind u8, length u32, checksum bytes(32),
 -- reads the body by blob_read, since a snapshot gives only so many blobs,
 -- and holds the bytes to `length` and `digest`.
 query email_metadata(account bytes(16), ids [bytes(16); 16])
-        for frontend, owner {
+        for frontend, owner, copy {
     select e.id, e.blob_id, e.thread_id, e.received_at, e.changed,
         b.length, b.digest, b.created_at, b.changed as blob_changed,
         t.changed as thread_changed
@@ -1789,7 +1792,7 @@ query email_metadata(account bytes(16), ids [bytes(16); 16])
 -- unexpired at the clock it observed, and answers for any other as for a
 -- missing one.
 query blob_read(account bytes(16), blob bytes(16))
-        for frontend, owner {
+        for frontend, owner, copy {
     select b.length, b.digest, b.created_at, b.changed, b.body,
         exists(select id from emails as e using emails_blob
             where e.account = b.account and e.blob_id = b.id) as by_email,
@@ -1822,7 +1825,7 @@ query search_descriptors(account bytes(16), blobs [bytes(16); 16],
 -- id after it. The foreign key holds the mailbox.
 query email_mailboxes_after(account bytes(16), email bytes(16),
                             after bytes(16))
-        for frontend, owner {
+        for frontend, owner, copy {
     select m.mailbox_id, m.changed, b.changed as mailbox_changed
     from memberships as m
         join mailboxes as b on b.account = m.account and b.id = m.mailbox_id
@@ -1837,7 +1840,7 @@ query email_mailboxes_after(account bytes(16), email bytes(16),
 -- len >= 1).
 query email_keywords_after(account bytes(16), email bytes(16),
                            after text(255))
-        for frontend, owner {
+        for frontend, owner, copy {
     select keyword, changed from keywords
     where account = $account and email_id = $email and keyword > $after
     order by key limit 257
@@ -1901,12 +1904,12 @@ query email_total_in(account bytes(16), mailbox bytes(16), lower time,
 -- and all zeros first, then the last row's received_at and the successor
 -- of its id.
 query thread_state(account bytes(16), thread bytes(16))
-        for frontend, owner {
+        for frontend, owner, copy {
     select changed from threads where account = $account and id = $thread
 }
 
 query thread_emails(account bytes(16), thread bytes(16), at time,
-                    after bytes(16)) for frontend, owner {
+                    after bytes(16)) for frontend, owner, copy {
     select id, received_at, changed from emails using emails_thread_received
     where account = $account and thread_id = $thread
         and (received_at, id) >= ($at, $after)
@@ -3800,7 +3803,7 @@ query services() for owner {
 -- What every snapshot checks first (src/snapshot.rs): the store's epoch
 -- and whether it is closed.
 query runtime_admission()
-        for frontend, receive, relay, acme, upkeep, owner {
+        for frontend, receive, relay, acme, upkeep, owner, copy {
     select i.epoch, b.blocked
     from store_identity as i
         join runtime_barrier as b on b.singleton = true
@@ -4115,3 +4118,213 @@ command search_put(epoch bytes(16), account bytes(16), blob bytes(16),
             incomplete = $incomplete;
 }
 
+
+-- ---- copying an account from another server ------------------------------
+--
+-- The operator's command opens a copy, and the service that copies runs as
+-- `copy`. It lists the folders and messages there, asks copied_rows which of
+-- them are here, and sends one Txn for each that is not, or that is another
+-- there than it was: copy_begin, copy_mailbox or copy_email, the calls that a
+-- client's change makes, and copied_put. So a copy that is cut off goes on
+-- behind the last Txn, and a second one copies nothing twice.
+
+-- Opens an account's copy, or opens it again. Another source than before is
+-- `conflict`: its ids mean other messages. A copy that is past the switch is
+-- `policy`, unless it goes on taking only new mail or is told to go back.
+command copy_open(account bytes(16), source text(255), login text(255),
+                  only_new bool, go_back bool, epoch bytes(16)) for owner {
+    require one store_identity where singleton = true and epoch = $epoch
+        else epoch;
+    require one accounts where id = $account else missing;
+    require none copies where account = $account and source != $source
+        else conflict;
+    require none copies
+        where account = $account and only_new and not $only_new
+            and not $go_back
+        else policy;
+    insert copies (account, source, login, remote, only_new, running, state,
+            there, here, started_at, seen_at, moved_at)
+        values ($account, $source, $login, null, $only_new, true, 'starting',
+            0, 0, now(), now(), now())
+        on conflict update set login = $login, only_new = $only_new,
+            running = true, state = 'starting', there = 0, here = 0,
+            started_at = now(), seen_at = now(), moved_at = now();
+}
+
+-- The copies by account, a page. td-mta reads on behind the last.
+query copies(first bytes(16)) for owner, copy {
+    select account, source, login, remote, only_new, running, state, there,
+        here, started_at, seen_at, moved_at
+    from copies where account >= $first
+    order by key limit 64
+}
+
+-- How far a copy is, and whether it goes on. The account's id there is kept
+-- once it is known; another one later is `conflict`.
+command copy_seen(account bytes(16), remote text(255)?, state text(32),
+                  there u64, here u64, running bool, epoch bytes(16))
+        for copy {
+    require one store_identity where singleton = true and epoch = $epoch
+        else epoch;
+    require one copies where account = $account else missing;
+    require none copies
+        where account = $account and remote is not null
+            and $remote is not null and remote != $remote
+        else conflict;
+    update copies set remote = coalesce(remote, $remote), state = $state,
+            there = $there, here = $here, running = $running, seen_at = now(),
+            moved_at = case when state != $state or there != $there
+                or here != $here or running != $running then now()
+                else moved_at end
+        where account = $account;
+}
+
+-- The guarded head of every write of a copy, as publish_begin is a
+-- device's: the store, a copy under way (else `missing`), and the account's
+-- sequence as the snapshot read it, which it advances and returns.
+command copy_begin(account bytes(16), old u64, epoch bytes(16)) for copy {
+    require one store_identity where singleton = true and epoch = $epoch
+        else epoch;
+    require one copies where account = $account and running else missing;
+    require one accounts where id = $account and sequence = $old else stale;
+    -- The room left past this is for final reservations (relay_begin).
+    require one accounts where id = $account
+            and sequence <= 18446744073709550590
+        else capacity;
+    let next = update accounts set sequence = sequence + 1
+        where id = $account returning sequence;
+    return next;
+}
+
+-- What was copied of these ids there, of one kind.
+query copied_rows(account bytes(16), kind u8, sources [text(255); 256])
+        for copy {
+    select source, object, state, changed from copied
+    where account = $account and kind = $kind and source in $sources
+    limit 256
+}
+
+-- All that was copied of one kind, a page behind `after`, to ask the other
+-- server which are gone. No id is empty, so an empty one begins.
+query copied_page(account bytes(16), kind u8, after text(255)) for copy {
+    select source, object, state, changed from copied
+    where account = $account and kind = $kind and source > $after
+    order by key limit 256
+}
+
+-- Which of these objects here were copied: the others are this server's own.
+query copied_objects(account bytes(16), kind u8, objects [bytes(16); 256])
+        for copy {
+    select object, source from copied using copied_object
+    where account = $account and kind = $kind and object in $objects
+    limit 256
+}
+
+-- Notes what one id there is here, or is now, in the Txn that made it so.
+command copied_put(account bytes(16), next u64, kind u8, source text(255),
+                   object bytes(16), state bytes(32)) for copy {
+    require one accounts where id = $account and sequence = $next else stale;
+    insert copied (account, kind, source, object, state, changed)
+        values ($account, $kind, $source, $object, $state, $next)
+        on conflict update set object = $object, state = $state,
+            changed = $next;
+}
+
+-- Forgets ids that the other server has deleted, with what they were here.
+command copied_drop(account bytes(16), next u64, kind u8,
+                    sources [text(255); 256]) for copy {
+    require one accounts where id = $account and sequence = $next else stale;
+    for gone in $sources {
+        delete from copied
+            where account = $account and kind = $kind and source = gone;
+    }
+}
+
+-- One folder as it is there, made here or changed to it, after copy_begin.
+-- td-mta decides in the snapshot which folder here it is, by copied_rows, the
+-- role or the parent and name, and holds that no two have one role or place
+-- and that none lies in itself.
+command copy_mailbox(account bytes(16), next u64, mailbox bytes(16),
+                     made bool, name text(1024), parent bytes(16)?,
+                     role text(64)?, sort_order u32, subscribed bool)
+        for copy {
+    require one accounts where id = $account and sequence = $next else stale;
+    require none mailboxes
+        where account = $account and id = $mailbox and $made
+        else conflict;
+    require none changes using changes_identity
+        where account = $account and kind = 1 and object = $mailbox and $made
+        else conflict;
+    let fresh = select id from accounts where id = $account and $made;
+    for f in fresh {
+        insert mailboxes (account, id, name, parent_id, role, sort_order,
+                subscribed, changed)
+            values ($account, $mailbox, $name, $parent, $role, $sort_order,
+                $subscribed, $next);
+    }
+    require one mailboxes where account = $account and id = $mailbox
+        else missing;
+    update mailboxes set name = $name, parent_id = $parent, role = $role,
+            sort_order = $sort_order, subscribed = $subscribed,
+            changed = $next
+        where account = $account and id = $mailbox and not $made;
+    insert changes (account, sequence, operation, kind, action, object)
+        values ($account, $next, 0, 1, case when $made then 1 else 2 end,
+            $mailbox);
+}
+
+-- One message as it is there, after copy_begin: its body, its thread made or
+-- marked changed, its time and its message id. It is in no folder yet, which
+-- no email may stay: td-mta adds its flags with keywords_add, a call each,
+-- then its folders with memberships_add, and marks those with mailboxes_touch
+-- behind the two change rows of this. All of one message is one Txn, but for
+-- flags that do not fit in it: td-mta then notes with copied_put a state that
+-- is not the source's, and adds the rest as a change. The account's bytes are
+-- counted and not held to a cap: what an account may use is the store's room.
+command copy_email(account bytes(16), next u64, email bytes(16),
+                   thread bytes(16), new_thread bool, blob bytes(16),
+                   body blob, bytes u64, digest bytes(32), received time,
+                   message_id text(1004)?) for copy {
+    require one accounts where id = $account and sequence = $next else stale;
+    require none emails where account = $account and id = $email
+        else conflict;
+    require none changes using changes_identity
+        where account = $account and kind = 3 and object = $email
+        else conflict;
+    require none threads
+        where account = $account and id = $thread and $new_thread
+        else conflict;
+    require none changes using changes_identity
+        where account = $account and kind = 2 and object = $thread
+            and $new_thread
+        else conflict;
+    require none blobs where account = $account and id = $blob
+        else conflict;
+    insert blobs (account, id, length, digest, created_at, changed, body)
+        values ($account, $blob, $bytes, $digest, now(), $next, $body);
+    require one account_usage where account = $account else integrity;
+    update account_usage set body_bytes = body_bytes + $bytes,
+            blob_count = blob_count + 1
+        where account = $account;
+    let fresh = select id from accounts where id = $account and $new_thread;
+    for f in fresh {
+        insert threads (account, id, changed) values ($account, $thread, $next);
+    }
+    require one threads where account = $account and id = $thread
+        else missing;
+    update threads set changed = $next
+        where account = $account and id = $thread and not $new_thread;
+    insert emails (account, id, blob_id, thread_id, received_at, changed)
+        values ($account, $email, $blob, $thread, $received, $next);
+    let anchored = select id from accounts
+        where id = $account and $message_id is not null;
+    for x in anchored {
+        insert thread_anchors (account, message_id, email_id, changed)
+            values ($account, coalesce($message_id, '?'), $email, $next);
+    }
+    insert changes (account, sequence, operation, kind, action, object)
+        values ($account, $next, 0, 3, 1, $email);
+    insert changes (account, sequence, operation, kind, action, object)
+        values ($account, $next, 1, 2,
+            case when $new_thread then 1 else 2 end, $thread);
+}
