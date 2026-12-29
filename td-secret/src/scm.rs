@@ -50,150 +50,152 @@ pub fn discard_received(fds: &[RawFd]) {
     close_all(fds);
 }
 
-fn align_cmsg(value: usize) -> Result<usize, String> {
-    value
-        .checked_add(CMSG_ALIGN - 1)
-        .map(|sum| sum & !(CMSG_ALIGN - 1))
-        .ok_or_else(|| "ancillary length overflow".to_string())
+// Every rights record spends at least one header and four bytes per fd.
+// No kernel delivery that fits the existing control buffer can overflow.
+pub const MAX_RIGHTS: usize = (CONTROL_CAPACITY - CMSG_HEADER) / size_of::<RawFd>();
+
+#[derive(Debug)]
+pub struct Rights {
+    slots: [RawFd; MAX_RIGHTS],
+    len: usize,
 }
 
-fn read_usize(bytes: &[u8]) -> Result<usize, String> {
-    let raw: [u8; std::mem::size_of::<usize>()] = bytes
-        .get(..std::mem::size_of::<usize>())
-        .ok_or_else(|| "truncated ancillary usize".to_string())?
-        .try_into()
-        .map_err(|_| "truncated ancillary usize".to_string())?;
-    Ok(usize::from_ne_bytes(raw))
+impl Rights {
+    pub fn pop(&mut self) -> Option<RawFd> {
+        self.len = self.len.checked_sub(1)?;
+        self.slots.get(self.len).copied()
+    }
 }
 
-fn read_i32(bytes: &[u8]) -> Result<i32, String> {
-    let raw: [u8; 4] = bytes
-        .get(..4)
-        .ok_or_else(|| "truncated ancillary i32".to_string())?
-        .try_into()
-        .map_err(|_| "truncated ancillary i32".to_string())?;
-    Ok(i32::from_ne_bytes(raw))
+impl std::ops::Deref for Rights {
+    type Target = [RawFd];
+
+    fn deref(&self) -> &[RawFd] {
+        self.slots.get(..self.len).unwrap_or_default()
+    }
 }
 
-/// Every `SCM_RIGHTS` descriptor in `control`, or every one closed and the
-/// first refusal. A content refusal is recorded while the framing stays
-/// walkable, so later rights are found and closed; a structural error
-/// returns at once, closing what was collected.
-fn parse_fds(control: &[u8]) -> Result<Vec<RawFd>, String> {
-    let mut fds = Vec::new();
-    let mut refusal = None;
-    let mut offset = 0usize;
-    while offset < control.len() {
-        let remaining = match control.get(offset..) {
-            Some(value) => value,
-            None => {
-                close_all(&fds);
-                return Err("ancillary offset escaped buffer".into());
+impl IntoIterator for Rights {
+    type Item = RawFd;
+    type IntoIter = std::iter::Take<std::array::IntoIter<RawFd, MAX_RIGHTS>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.slots.into_iter().take(self.len)
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum Failure {
+    Reason(&'static str),
+    Length(usize),
+    Unsupported(i32, i32),
+    Width(usize),
+    Invalid(RawFd),
+    System(isize),
+}
+
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Reason(text) => f.write_str(text),
+            Self::Length(length) => write!(f, "invalid ancillary length {length}"),
+            Self::Unsupported(level, kind) => {
+                write!(f, "unsupported ancillary message level={level} type={kind}")
             }
-        };
-        if remaining.len() < CMSG_HEADER {
-            if remaining.iter().all(|byte| *byte == 0) {
+            Self::Width(len) => write!(f, "invalid SCM_RIGHTS payload length {len}"),
+            Self::Invalid(fd) => write!(f, "received invalid descriptor {fd}"),
+            Self::System(value) => match raw_errno(*value) {
+                // Formatting the OS message itself can allocate.
+                Some(error) => write!(
+                    f,
+                    "recvmsg: {} (os error {})",
+                    error.kind(),
+                    value.unsigned_abs()
+                ),
+                None => write!(f, "recvmsg returned {value}"),
+            },
+        }
+    }
+}
+
+/// Only the returned prefix owns numbers. On failure all are closed.
+fn parse_fds_in<'a>(control: &[u8], slots: &'a mut [RawFd]) -> Result<&'a [RawFd], Failure> {
+    let mut used = 0;
+    let result = walk(control, slots, &mut used);
+    let fds = slots.get(..used).unwrap_or_default();
+    if let Err(error) = result {
+        close_all(fds);
+        return Err(error);
+    }
+    Ok(fds)
+}
+
+/// A content refusal still leaves the rest of the framing walkable.
+/// A structural error stops at the last trusted boundary.
+fn walk(mut control: &[u8], slots: &mut [RawFd], used: &mut usize) -> Result<(), Failure> {
+    let mut refusal = None;
+    while !control.is_empty() {
+        let Some((header, _)) = control.split_first_chunk::<CMSG_HEADER>() else {
+            if control.iter().all(|byte| *byte == 0) {
                 break;
             }
-            close_all(&fds);
-            return Err("truncated ancillary header".into());
-        }
-        let length = match read_usize(remaining) {
-            Ok(value) => value,
-            Err(error) => {
-                close_all(&fds);
-                return Err(error);
-            }
+            return Err(Failure::Reason("truncated ancillary header"));
         };
-        if length < CMSG_HEADER || length > remaining.len() {
-            close_all(&fds);
-            return Err(format!("invalid ancillary length {length}"));
-        }
-        let level = match remaining.get(8..12).map(read_i32) {
-            Some(Ok(value)) => value,
-            Some(Err(error)) => {
-                close_all(&fds);
-                return Err(error);
-            }
-            None => {
-                close_all(&fds);
-                return Err("missing cmsg level".into());
-            }
+        let (length, fields) = header
+            .split_first_chunk::<8>()
+            .ok_or(Failure::Reason("missing cmsg length"))?;
+        let length = usize::from_ne_bytes(*length);
+        let [level, kind] = fields.as_chunks::<4>().0 else {
+            return Err(Failure::Reason("missing ancillary level or type"));
         };
-        let kind = match remaining.get(12..16).map(read_i32) {
-            Some(Ok(value)) => value,
-            Some(Err(error)) => {
-                close_all(&fds);
-                return Err(error);
-            }
-            None => {
-                close_all(&fds);
-                return Err("missing cmsg type".into());
-            }
-        };
-        let Some(data) = remaining.get(CMSG_HEADER..length) else {
-            close_all(&fds);
-            return Err("ancillary data escaped message".into());
-        };
+        let level = i32::from_ne_bytes(*level);
+        let kind = i32::from_ne_bytes(*kind);
+        let data = control
+            .get(CMSG_HEADER..length)
+            .ok_or(Failure::Length(length))?;
         if level != SOL_SOCKET || kind != SCM_RIGHTS {
-            refusal.get_or_insert_with(|| {
-                format!("unsupported ancillary message level={level} type={kind}")
-            });
+            refusal.get_or_insert(Failure::Unsupported(level, kind));
         } else {
-            if data.is_empty() || data.len() % 4 != 0 {
-                refusal.get_or_insert_with(|| {
-                    format!("invalid SCM_RIGHTS payload length {}", data.len())
-                });
+            let (numbers, tail) = data.as_chunks::<4>();
+            if numbers.is_empty() || !tail.is_empty() {
+                refusal.get_or_insert(Failure::Width(data.len()));
             }
-            for raw in data.as_chunks::<4>().0 {
+            for raw in numbers {
                 let fd = i32::from_ne_bytes(*raw);
-                if fd >= 0 {
-                    fds.push(fd);
+                if fd < 0 {
+                    refusal.get_or_insert(Failure::Invalid(fd));
+                } else if let Some(slot) = slots.get_mut(*used) {
+                    *slot = fd;
+                    *used += 1;
                 } else {
-                    refusal.get_or_insert_with(|| format!("received invalid descriptor {fd}"));
+                    let _ = close_raw(fd);
+                    refusal.get_or_insert(Failure::Reason("no room for received descriptors"));
                 }
             }
         }
-        let advance = match align_cmsg(length) {
-            Ok(value) => value,
-            Err(error) => {
-                close_all(&fds);
-                return Err(error);
-            }
-        };
-        offset = match offset.checked_add(advance) {
-            Some(value) => value,
-            None => {
-                close_all(&fds);
-                return Err("ancillary offset overflow".into());
-            }
-        };
-        if offset > control.len() {
-            if length == remaining.len() {
-                break;
-            }
-            close_all(&fds);
-            return Err("aligned ancillary message escaped buffer".into());
+        if length == control.len() {
+            break;
         }
+        let advance = length
+            .checked_next_multiple_of(CMSG_ALIGN)
+            .ok_or(Failure::Reason("ancillary length overflow"))?;
+        control = control
+            .get(advance..)
+            .ok_or(Failure::Reason("aligned ancillary message escaped buffer"))?;
     }
-    if let Some(error) = refusal {
-        close_all(&fds);
-        Err(error)
-    } else {
-        Ok(fds)
-    }
+    refusal.map_or(Ok(()), Err)
 }
 
 pub struct Received {
     pub count: usize,
-    pub fds: Vec<RawFd>,
+    pub fds: Rights,
 }
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum ReceiveError {
     Disconnected,
     TimedOut,
-    Failure(String),
+    Failure(Failure),
 }
 
 impl fmt::Display for ReceiveError {
@@ -201,7 +203,7 @@ impl fmt::Display for ReceiveError {
         match self {
             Self::Disconnected => formatter.write_str("recvmsg: peer disconnected"),
             Self::TimedOut => formatter.write_str("recvmsg: receive timed out"),
-            Self::Failure(error) => formatter.write_str(error),
+            Self::Failure(error) => error.fmt(formatter),
         }
     }
 }
@@ -217,18 +219,35 @@ fn receive_result(value: isize) -> Result<usize, ReceiveError> {
         ) {
             return Err(ReceiveError::TimedOut);
         }
-        return Err(ReceiveError::Failure(format!("recvmsg: {error}")));
+        return Err(ReceiveError::Failure(Failure::System(value)));
     }
-    usize::try_from(value)
-        .map_err(|_| ReceiveError::Failure(format!("recvmsg: invalid result {value}")))
+    usize::try_from(value).map_err(|_| ReceiveError::Failure(Failure::System(value)))
 }
 
 /// One message into `bytes` and the descriptors that came with it, parsed
 /// from at most `CONTROL_CAPACITY` ancillary bytes. Truncated ancillary data
 /// is refused, its descriptors closed.
 pub fn recv_with_fds(stream: &UnixStream, bytes: &mut [u8]) -> Result<Received, ReceiveError> {
+    let mut slots = [-1; MAX_RIGHTS];
+    let (count, numbers) = recv_with_fds_into(stream, bytes, &mut slots)?;
+    let len = numbers.len();
+    Ok(Received {
+        count,
+        fds: Rights { slots, len },
+    })
+}
+
+/// Reuse the caller's descriptor storage. Adopt or discard the returned
+/// numbers before reading again. On refusal no descriptor remains live.
+pub fn recv_with_fds_into<'a>(
+    stream: &UnixStream,
+    bytes: &mut [u8],
+    slots: &'a mut [RawFd],
+) -> Result<(usize, &'a [RawFd]), ReceiveError> {
     if bytes.is_empty() {
-        return Err(ReceiveError::Failure("recv buffer is empty".into()));
+        return Err(ReceiveError::Failure(Failure::Reason(
+            "recv buffer is empty",
+        )));
     }
     let mut control = ControlBuffer([0u8; CONTROL_CAPACITY]);
     let mut iov = IoVec {
@@ -251,20 +270,20 @@ pub fn recv_with_fds(stream: &UnixStream, bytes: &mut [u8]) -> Result<Received, 
         }
     };
     let control_len = message.control_len.min(control.0.len());
-    let fds = parse_fds(
-        control
-            .0
-            .get(..control_len)
-            .ok_or_else(|| ReceiveError::Failure("invalid ancillary length".into()))?,
-    )
-    .map_err(ReceiveError::Failure)?;
+    let control = control
+        .0
+        .get(..control_len)
+        .ok_or(ReceiveError::Failure(Failure::Reason(
+            "invalid ancillary length",
+        )))?;
+    let fds = parse_fds_in(control, slots).map_err(ReceiveError::Failure)?;
     if message.flags & MSG_CTRUNC != 0 {
-        close_all(&fds);
-        return Err(ReceiveError::Failure(
-            "ancillary descriptor data was truncated".into(),
-        ));
+        close_all(fds);
+        return Err(ReceiveError::Failure(Failure::Reason(
+            "ancillary descriptor data was truncated",
+        )));
     }
-    Ok(Received { count, fds })
+    Ok((count, fds))
 }
 
 fn sendmsg_result(value: isize) -> io::Result<Option<usize>> {
@@ -404,7 +423,7 @@ mod tests {
             handed_over.push((raw, identity, pin));
         }
 
-        let error = parse_fds(&control).unwrap_err();
+        let error = parse_fds_in(&control, &mut [-1; MAX_RIGHTS]).unwrap_err();
         for (raw, identity, pin) in handed_over {
             // A parallel test may already hold `raw`, so its availability
             // settles nothing. What must be true is that the number no longer
@@ -424,15 +443,85 @@ mod tests {
             );
             drop(pin);
         }
-        error
+        error.to_string()
+    }
+
+    #[test]
+    fn short_descriptor_storage_closes_the_batch_and_allows_the_next() {
+        let (writer, mut observer) = UnixStream::pair().unwrap();
+        observer.set_nonblocking(true).unwrap();
+        let mut control = [0u8; 48];
+        for (record, length) in control
+            .as_chunks_mut::<24>()
+            .0
+            .iter_mut()
+            .zip([24usize, 20])
+        {
+            record[..8].copy_from_slice(&length.to_ne_bytes());
+            record[8..12].copy_from_slice(&SOL_SOCKET.to_ne_bytes());
+            record[12..16].copy_from_slice(&SCM_RIGHTS.to_ne_bytes());
+        }
+        // The second right exhausts storage. The next header is still valid.
+        for at in [16, 20, 40] {
+            let fd = writer.try_clone().unwrap().into_raw_fd();
+            control[at..at + 4].copy_from_slice(&fd.to_ne_bytes());
+        }
+        drop(writer);
+        let mut slots = [-1];
+        let refused = parse_fds_in(&control, &mut slots);
+        if let Ok(numbers) = &refused {
+            discard_received(numbers);
+        }
+        assert_eq!(
+            refused.unwrap_err().to_string(),
+            "no room for received descriptors"
+        );
+        let mut byte = [0];
+        assert_eq!(std::io::Read::read(&mut observer, &mut byte).unwrap(), 0);
+
+        let (writer, mut observer) = UnixStream::pair().unwrap();
+        let fd = writer.into_raw_fd();
+        control[40..44].copy_from_slice(&fd.to_ne_bytes());
+        let next = parse_fds_in(&control[24..], &mut slots).unwrap();
+        assert_eq!(next, &[fd]);
+        discard_received(next);
+        observer.set_nonblocking(true).unwrap();
+        assert_eq!(std::io::Read::read(&mut observer, &mut byte).unwrap(), 0);
+    }
+
+    #[test]
+    fn descriptor_refusal_does_not_poison_the_next_receive() {
+        let (sender, receiver) = UnixStream::pair().unwrap();
+        let (writer, mut observer) = UnixStream::pair().unwrap();
+        observer.set_nonblocking(true).unwrap();
+        send_with_fd(&sender, b"a", writer.as_raw_fd()).unwrap();
+        drop(writer);
+        let mut byte = [0];
+        assert_eq!(
+            recv_with_fds_into(&receiver, &mut byte, &mut []),
+            Err(ReceiveError::Failure(Failure::Reason(
+                "no room for received descriptors"
+            )))
+        );
+        assert_eq!(std::io::Read::read(&mut observer, &mut byte).unwrap(), 0);
+
+        let (writer, mut observer) = UnixStream::pair().unwrap();
+        observer.set_nonblocking(true).unwrap();
+        send_with_fd(&sender, b"b", writer.as_raw_fd()).unwrap();
+        drop(writer);
+        let mut slots = [-1];
+        let (count, fds) = recv_with_fds_into(&receiver, &mut byte, &mut slots).unwrap();
+        assert_eq!((count, byte, fds.len()), (1, *b"b", 1));
+        discard_received(fds);
+        assert_eq!(std::io::Read::read(&mut observer, &mut byte).unwrap(), 0);
     }
 
     #[test]
     fn malformed_ancillary_headers_are_bounded() {
-        assert!(parse_fds(&[1; CMSG_HEADER - 1]).is_err());
+        assert!(parse_fds_in(&[1; CMSG_HEADER - 1], &mut []).is_err());
         let mut header = [0u8; CMSG_HEADER];
         header[..8].copy_from_slice(&15usize.to_ne_bytes());
-        assert!(parse_fds(&header).is_err());
+        assert!(parse_fds_in(&header, &mut []).is_err());
     }
 
     #[test]
@@ -504,7 +593,7 @@ mod tests {
         control[24..28].copy_from_slice(&SOL_SOCKET.to_ne_bytes());
         control[28..32].copy_from_slice(&100i32.to_ne_bytes());
         assert_eq!(
-            parse_fds(&control).unwrap_err(),
+            parse_fds_in(&control, &mut []).unwrap_err().to_string(),
             "unsupported ancillary message level=1 type=99"
         );
     }
@@ -517,7 +606,7 @@ mod tests {
         control[12..16].copy_from_slice(&99i32.to_ne_bytes());
         control[16..].fill(1);
         assert_eq!(
-            parse_fds(&control).unwrap_err(),
+            parse_fds_in(&control, &mut []).unwrap_err().to_string(),
             "truncated ancillary header"
         );
     }
@@ -560,9 +649,14 @@ mod tests {
             Err(ReceiveError::Disconnected)
         );
         assert_eq!(receive_result(ERRNO_EAGAIN), Err(ReceiveError::TimedOut));
-        assert!(matches!(
-            receive_result(ERRNO_ECONNABORTED),
-            Err(ReceiveError::Failure(_))
-        ));
+        let error = receive_result(ERRNO_ECONNABORTED).unwrap_err();
+        assert!(matches!(error, ReceiveError::Failure(_)));
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "recvmsg: {} (os error 103)",
+                io::ErrorKind::ConnectionAborted
+            )
+        );
     }
 }

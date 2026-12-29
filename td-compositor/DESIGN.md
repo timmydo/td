@@ -5385,9 +5385,12 @@ descriptors. If either reservation fails, it logs the refusal and attempts
 a stack-built `wl_display.error` with `no_memory` under the write deadline,
 then closes that connection. Dispatch borrows each complete request and
 moves only the last incomplete one before the next read. No limit applies
-to the number of requests in a stream. The shared ancillary parser still
-allocates its own descriptor list per receive with rights. Request handlers
-and event encoding have their own storage.
+to the number of requests in a stream. The ancillary parser keeps received
+descriptor numbers inline. The 1,024-byte control buffer holds at least
+one 16-byte header whenever it carries descriptors, leaving space for at
+most 252 four-byte numbers. This covers even a batch the server refuses
+for exceeding the pending queue. Request handlers and event encoding have
+their own storage.
 
 The server advertises `wl_seat` version 7 as `td-seat0` with keyboard and
 pointer capabilities. Every `wl_keyboard` receives a dependency-free,

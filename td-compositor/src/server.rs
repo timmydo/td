@@ -8331,6 +8331,54 @@ impl RequestBuffers {
     }
 }
 
+#[derive(Debug)]
+enum ClientFault {
+    Receive(sys::ReceiveError),
+    DescriptorOverflow,
+    Reason(&'static str),
+    Other(String),
+}
+
+// Keep receive, cleanup and both worker errors without growing a list
+// or joining text before the listener can report the channel.
+#[derive(Debug)]
+struct ClientFailure {
+    cause: Option<ClientFault>,
+    cleanup: [Option<String>; 3],
+}
+
+impl From<String> for ClientFailure {
+    fn from(error: String) -> Self {
+        Self {
+            cause: Some(ClientFault::Other(error)),
+            cleanup: [None, None, None],
+        }
+    }
+}
+
+impl std::fmt::Display for ClientFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.cause {
+            Some(ClientFault::Receive(error)) => write!(f, "{error}")?,
+            Some(ClientFault::DescriptorOverflow) => {
+                write!(f, "client queued more than {MAX_PENDING_FDS} descriptors")?
+            }
+            Some(ClientFault::Reason(text)) => f.write_str(text)?,
+            Some(ClientFault::Other(text)) => f.write_str(text)?,
+            None => {}
+        }
+        let mut separate = self.cause.is_some();
+        for error in self.cleanup.iter().flatten() {
+            if separate {
+                f.write_str("; ")?;
+            }
+            f.write_str(error)?;
+            separate = true;
+        }
+        Ok(())
+    }
+}
+
 fn serve_client_with_access(
     stream: UnixStream,
     id: u64,
@@ -8339,7 +8387,7 @@ fn serve_client_with_access(
     place: ClientPlace,
     protected: bool,
     deadline: WriteDeadline,
-) -> Result<(), String> {
+) -> Result<(), ClientFailure> {
     let access = place.access;
     let Ok(RequestBuffers { mut bytes, mut fds }) = RequestBuffers::reserve(&place.receive) else {
         let _ = writeln!(
@@ -8363,12 +8411,12 @@ fn serve_client_with_access(
             Ok(subscription) => subscription,
             Err(error) => {
                 runtime.unregister_client_resources(id);
-                return Err(error);
+                return Err(ClientFailure::from(error));
             }
         },
         Err(poisoned) => {
             poisoned.into_inner().unregister_client_resources(id);
-            return Err("runtime lock poisoned".to_string());
+            return Err(ClientFailure::from("runtime lock poisoned".to_string()));
         }
     };
     let (receiver, stop) = subscription.split();
@@ -8391,7 +8439,7 @@ fn serve_client_with_access(
             let mut runtime = poisoned.into_inner();
             runtime.unsubscribe(id);
             runtime.unregister_client_resources(id);
-            return Err("runtime lock poisoned".into());
+            return Err(ClientFailure::from("runtime lock poisoned".to_string()));
         }
     };
     let keyboard_subscription = match keyboard_subscription {
@@ -8403,7 +8451,7 @@ fn serve_client_with_access(
                 runtime.unregister_popups(id);
                 runtime.unregister_client_resources(id);
             }
-            return Err(error);
+            return Err(ClientFailure::from(error));
         }
     };
     let (keyboard_receiver, keyboard_stop) = keyboard_subscription.split();
@@ -8445,7 +8493,9 @@ fn serve_client_with_access(
                 runtime.unregister_popups(id);
                 runtime.unregister_client_resources(id);
             }
-            return Err(format!("spawn Wayland configure worker {id}: {error}"));
+            return Err(ClientFailure::from(format!(
+                "spawn Wayland configure worker {id}: {error}"
+            )));
         }
     };
     let worker_seat_stop = keyboard_stop.clone();
@@ -8491,45 +8541,47 @@ fn serve_client_with_access(
                 runtime.unregister_client_resources(id);
             }
             let _ = configure_thread.join();
-            return Err(format!("spawn Wayland seat worker {id}: {error}"));
+            return Err(ClientFailure::from(format!(
+                "spawn Wayland seat worker {id}: {error}"
+            )));
         }
     };
     let mut used = 0;
+    let mut rights = [-1; sys::MAX_RIGHTS];
     let outcome = loop {
         let incoming = bytes.get_mut(used..).unwrap_or_default();
-        let received = match sys::recv_with_fds(&client.stream, incoming) {
+        let (count, received) = match sys::recv_with_fds_into(&client.stream, incoming, &mut rights)
+        {
             Ok(value) => value,
             Err(sys::ReceiveError::Disconnected) => break Ok(()),
-            Err(sys::ReceiveError::TimedOut) => match access {
-                ClientAccess::Public => {
-                    break Err("recvmsg: unexpected Wayland receive timeout".into())
-                }
-                ClientAccess::Portal => {
-                    break Err("private portal Wayland client inactivity timeout".into())
-                }
-            },
-            Err(sys::ReceiveError::Failure(error)) => break Err(error),
+            Err(sys::ReceiveError::TimedOut) => {
+                break Err(ClientFault::Reason(match access {
+                    ClientAccess::Public => "recvmsg: unexpected Wayland receive timeout",
+                    ClientAccess::Portal => "private portal Wayland client inactivity timeout",
+                }));
+            }
+            Err(error) => break Err(ClientFault::Receive(error)),
         };
-        if received.fds.len() > MAX_PENDING_FDS.saturating_sub(fds.len()) {
-            sys::discard_received(&received.fds);
-            break Err(format!(
-                "client queued more than {MAX_PENDING_FDS} descriptors"
-            ));
+        if received.len() > MAX_PENDING_FDS.saturating_sub(fds.len()) {
+            sys::discard_received(received);
+            break Err(ClientFault::DescriptorOverflow);
         }
         // VecDeque took the reserved Vec's capacity. The check above
         // admits the whole batch, even when the queue wraps.
-        fds.extend(received.fds);
-        if received.count == 0 {
+        fds.extend(received.iter().copied());
+        if count == 0 {
             break Ok(());
         }
-        used = used.saturating_add(received.count);
+        used = used.saturating_add(count);
         let Some(mut pending) = bytes.get(..used) else {
-            break Err("recvmsg byte count escaped input buffer".to_string());
+            break Err(ClientFault::Reason(
+                "recvmsg byte count escaped input buffer",
+            ));
         };
         match dispatch_buffered(&mut client, &mut pending, &mut fds) {
             Ok(DispatchOutcome::NeedInput) => {}
             Ok(DispatchOutcome::Disconnected) => break Ok(()),
-            Err(error) => break Err(error),
+            Err(error) => break Err(ClientFault::Other(error)),
         }
         let remaining = pending.len();
         if remaining != 0 && remaining < used {
@@ -8568,16 +8620,14 @@ fn serve_client_with_access(
         .join()
         .map_err(|_| format!("Wayland seat worker {id} panicked"))
         .and_then(|result| result);
-    let mut errors = Vec::new();
-    for result in [outcome, cleanup, joined, seat_joined] {
-        if let Err(error) = result {
-            errors.push(error);
-        }
-    }
-    if errors.is_empty() {
+    let cleanup = [cleanup.err(), joined.err(), seat_joined.err()];
+    if outcome.is_ok() && cleanup.iter().all(Option::is_none) {
         Ok(())
     } else {
-        Err(errors.join("; "))
+        Err(ClientFailure {
+            cause: outcome.err(),
+            cleanup,
+        })
     }
 }
 
@@ -8591,6 +8641,7 @@ fn serve_client(
     let deadline = WriteDeadline::for_access(ClientAccess::Public);
     let ((), place) = admit_client(&runtime, ClientAccess::Public, Ok(()))?;
     serve_client_with_access(stream, id, runtime, keymap, place, false, deadline)
+        .map_err(|error| error.to_string())
 }
 
 fn keymap_directory(path: &Path) -> Result<&Path, String> {
@@ -11126,7 +11177,10 @@ mod tests {
             panic!("the server took 200000 unanswered syncs without disconnecting");
         });
         let error = worker.join().unwrap().unwrap_err();
-        assert!(error.contains("client left the event stalled"), "{error}");
+        assert!(
+            error.to_string().contains("client left the event stalled"),
+            "{error}"
+        );
         writer.join().unwrap();
         drop(peer);
         let _ = fs::remove_file(framebuffer_path);
@@ -27979,7 +28033,7 @@ mod tests {
         assert!(ClientPermit::acquire(ClientAccess::Portal).is_err());
         for worker in workers {
             let error = worker.join().unwrap().unwrap_err();
-            assert!(error.contains("inactivity timeout"), "{error}");
+            assert!(error.to_string().contains("inactivity timeout"), "{error}");
         }
         assert_eq!(ACTIVE_PORTAL_CLIENTS.load(Ordering::Relaxed), 0);
         let mut released = Vec::new();

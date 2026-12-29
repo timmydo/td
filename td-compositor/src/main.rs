@@ -3049,6 +3049,7 @@ pub struct MappedRegion {
         }
         for operation in [
             "pub fn recv_with_fds(",
+            "pub fn recv_with_fds_into",
             "pub fn send_with_fd(",
             "pub fn send_prefix_with_fd(",
         ] {
@@ -3528,6 +3529,7 @@ pub struct MappedRegion {
         // Scan every family against every module, including other admitted
         // syscall users. The union of the module roster is not confinement.
         const FAMILIES: &[(&[&str], &[&str])] = &[
+            (&["sys::recv_with_fds_into("], &["server.rs"]),
             (
                 TRANSPORT,
                 &["client.rs", "conn.rs", "copier.rs", "server.rs"],

@@ -12,7 +12,10 @@ use std::os::unix::net::UnixStream;
 #[cfg_attr(not(feature = "target-recipe"), path = "../../td-secret/src/scm.rs")]
 #[cfg_attr(feature = "target-recipe", path = "secret/scm.rs")]
 mod scm;
-pub use scm::{discard_received, recv_with_fds, send_prefix_with_fd, send_with_fd, ReceiveError};
+pub use scm::{
+    discard_received, recv_with_fds, recv_with_fds_into, send_prefix_with_fd, send_with_fd,
+    ReceiveError, MAX_RIGHTS,
+};
 
 const SYS_CLOSE: usize = 3;
 const SYS_POLL: usize = 7;
