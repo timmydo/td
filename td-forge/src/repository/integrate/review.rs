@@ -1726,10 +1726,12 @@ fn behind(page: &mut Page<'_, impl Reservations>, path: &Path) -> Result<(), Fai
         if mirror.state == "current" {
             continue;
         }
-        page.text(r#"<p class="behind">Mirror "#)?;
+        page.text(r#"<p class="overview">Mirror "#)?;
         page.escape(mirror.name.as_bytes(), false)?;
         let (landings, more) = mirror.landings();
-        if landings > 0 {
+        if landings == 0 {
+            page.text(": ")?;
+        } else {
             let or_more = if more { " or more" } else { "" };
             let plural = if landings == 1 { "" } else { "s" };
             page.markup(format_args!(
@@ -1738,10 +1740,11 @@ fn behind(page: &mut Page<'_, impl Reservations>, path: &Path) -> Result<(), Fai
             if mirror.since_ms > 0 {
                 page.markup(format_args!(" since {}", overrides::Utc(mirror.since_ms)))?;
             }
+            page.text(". ")?;
         }
         let words = publication(mirror.state, mirror.interrupted)?;
         page.markup(format_args!(
-            ". {words}. An update that builds main from there may miss landings. \
+            "{words}. An update that builds main from there may miss landings. \
              <a href=\"?mirrors=\">Publication status</a></p>"
         ))?;
     }

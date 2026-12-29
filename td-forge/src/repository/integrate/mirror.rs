@@ -267,8 +267,8 @@ impl Mirror {
     }
 }
 
-/// The most landings that `behind` counts: one page of them.
-const COUNTED: usize = 32;
+/// The rows of a page, of names or of landings. `behind` counts one of these.
+const PAGE: usize = 32;
 
 /// A mirror and what main has that it did not confirm.
 pub(super) struct Behind {
@@ -284,7 +284,7 @@ pub(super) struct Behind {
 impl Behind {
     /// How many landings, where a full page may not be all of them.
     pub(super) fn landings(&self) -> (usize, bool) {
-        (self.landings, self.landings >= COUNTED)
+        (self.landings, self.landings >= PAGE)
     }
 }
 
@@ -315,9 +315,7 @@ pub(super) fn behind(
     loop {
         let after = all.last().map_or("", |last| &last.name);
         let names = names(admission, db, after)?;
-        if names.is_empty() {
-            return Ok(all);
-        }
+        let last = names.len() < PAGE;
         for name in names {
             let mirror = Mirror::read(admission, db, format, &name)?;
             let mut item = Behind {
@@ -333,6 +331,9 @@ pub(super) fn behind(
                 item.since_ms = moved_ms(db, next)?;
             }
             td_alloc::push_in(admission, &mut all, item).map_err(|_| refs::Error::Allocation)?;
+        }
+        if last {
+            return Ok(all);
         }
     }
 }

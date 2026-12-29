@@ -4937,7 +4937,9 @@ reads `sending` while nobody holds the lock has no publisher any more, and
 the queue takes it over: the attempt becomes `uncertain` and the same
 landing is tried under the next number. The queue reads the attempt first
 and then looks for the lock, and starting an attempt requires the number it
-read, so of two processes that take over at once only one sends.
+read, so of two processes that take over at once only one sends. It reads
+the state again when it starts one: if the other process ended meanwhile
+with `diverged` or `refused`, nothing is sent and the queue stops.
 
 An orderly restart ends the publishers: td-svc sends SIGTERM, which they do
 not handle, and kills the unit's whole leaf at its deadline

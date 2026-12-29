@@ -253,6 +253,9 @@ impl Peer<'_> {
         selected: Option<(&[u8; 32], &str, u64)>,
         live: bool,
     ) -> Result<(), Failure> {
+        if live && restart::cuts_off() {
+            return Ok(());
+        }
         let (ready, items, mut prior) = connect(|db| {
             Objects::open(self.path, &db.ready.store_id, false)?;
             let root = directory(self.path)?;
@@ -275,17 +278,10 @@ impl Peer<'_> {
                 {
                     return Err(refs::Error::Stale.into());
                 }
-                if mirror.pending == "sending" {
-                    // The attempt was read first, so its process had the lock.
-                    if held(&root, self.name)? {
-                        return Err(Failure::MirrorSending);
-                    }
-                    let _ = writeln!(
-                        io::stderr().lock(),
-                        "td-forge: attempt {} to mirror {} ended without an outcome, trying again",
-                        mirror.attempt,
-                        self.name
-                    );
+                // The attempt was read first, so its process had the lock. If
+                // that is free now, `publish` sees the outcome it stored.
+                if mirror.pending == "sending" && held(&root, self.name)? {
+                    return Err(Failure::MirrorSending);
                 }
                 let Some(first) = mirror.next else {
                     if selected.is_some() {
@@ -335,6 +331,7 @@ impl Peer<'_> {
             argv,
             binding,
         } = *self;
+        let mut cut_off = false;
         // The lock is held until the outcome is stored.
         let (_sending, ready, source, tip, old, attempt, entry) = connect(|db| {
             if batch.is_some_and(|pin| {
@@ -350,8 +347,12 @@ impl Peer<'_> {
                     return Err(Failure::MirrorBinding);
                 }
                 let next = mirror.next.ok_or(refs::Error::Stale)?;
+                // Only the operator's own `publish` goes on from the others.
+                let goes_on = matches!(mirror.pending, "pending" | "retry" | "sending");
+                cut_off = batch.is_some() && mirror.pending == "sending";
                 if mirror.attempt != prior
                     || mirror.restore.is_some()
+                    || (batch.is_some() && !goes_on)
                     || &next.ticket != ticket
                     || next.result != Id::from_hex(format, result).ok_or(Failure::Usage)?
                 {
@@ -395,6 +396,12 @@ impl Peer<'_> {
             )?;
             Ok((sending, db.ready, source, tip, old, attempt, entry))
         })?;
+        if cut_off {
+            let _ = writeln!(
+                io::stderr().lock(),
+                "td-forge: attempt {prior} to mirror {name} ended without an outcome, trying again"
+            );
+        }
         let reply = deliver(admission, argv, tip, old, &source);
         let mut buf = [0; 64];
         let (outcome, observed, cause) = match &reply {

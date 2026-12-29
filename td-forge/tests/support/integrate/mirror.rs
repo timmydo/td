@@ -1180,7 +1180,8 @@ fn agents_and_the_queue_page_see_a_mirror_that_is_behind() {
     let page = review::view(&f, "");
     assert!(
         page.contains(
-            "Mirror peer is 1 landing behind main. Behind main, waiting to send. \
+            "<p class=\"overview\">Mirror peer is 1 landing behind main. \
+             Behind main, waiting to send. \
              An update that builds main from there may miss landings."
         ),
         "{page}"

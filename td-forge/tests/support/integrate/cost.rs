@@ -1304,7 +1304,7 @@ fn issue_pages_are_bounded() {
     let mut before = handler.totals();
     // As for the other pages, a little above today's (queries, rows).
     for (name, query, queries, rows) in [
-        ("queue without PRs", "", 14, 5),
+        ("queue without PRs", "", 13, 5),
         ("list", "issues=open", 4, 1030),
         ("last page", "issues=open&page=21", 4, 1030),
         ("search", "issues=open&find=nothing", 4, 1030),

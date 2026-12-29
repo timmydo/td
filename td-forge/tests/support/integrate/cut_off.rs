@@ -3,6 +3,9 @@ use super::mirror::{bare, held_transfer, landed, register};
 use super::ready::wait_for;
 use super::schedule::Service;
 use super::*;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::sync::mpsc;
 
 const STATUS: &[&str] = &["mirror-status", "repo", "peer"];
 const LOG: &[&str] = &["mirror-log", "repo", "peer"];
@@ -128,4 +131,121 @@ fn a_restored_store_still_waits_for_resume_mirror() {
     assert_eq!(f.run(LOG), format!("1 4 {} sending -\n", p.ticket));
     let page = review::view(&f, "");
     assert!(page.contains("Mirror peer is 1 landing behind main. Restore reconciliation needed."));
+
+    // One that has every landing waits for it too.
+    let token = row.split_whitespace().last().unwrap();
+    f.run(&[
+        "resume-mirror",
+        "repo",
+        "peer",
+        token,
+        "--",
+        &receiver(),
+        "peer",
+    ]);
+    fs::remove_file(f.scratch.join("peer/refs/heads/main.lock")).unwrap();
+    mirror::send(&f, "peer", &p);
+    f.db.restore(f.scratch.path());
+    let page = review::view(&f, "");
+    assert!(page.contains("Mirror peer: Restore reconciliation needed. An update"));
+}
+
+/// A way to the store of `f` whose second connection waits for a word, which
+/// it asks for first.
+fn gate(f: &Fixture) -> (std::path::PathBuf, mpsc::Receiver<()>, mpsc::Sender<()>) {
+    let run = f.db.run().join("gate");
+    for dir in [run.clone(), run.join("forge")] {
+        td_fs::private_dir(&dir).unwrap();
+    }
+    let at = run.join("forge/socket");
+    let door = UnixListener::bind(&at).unwrap();
+    fs::set_permissions(&at, fs::Permissions::from_mode(0o600)).unwrap();
+    let store = f.db.run().join("forge/socket");
+    let ((asks, asked), (go, word)) = (mpsc::channel(), mpsc::channel());
+    std::thread::spawn(move || {
+        for n in 1..=3 {
+            let mut near = door.accept().unwrap().0;
+            if n == 2 {
+                asks.send(()).unwrap();
+                word.recv().unwrap();
+            }
+            let mut far = UnixStream::connect(&store).unwrap();
+            let mut back = (far.try_clone().unwrap(), near.try_clone().unwrap());
+            std::thread::spawn(move || std::io::copy(&mut back.0, &mut back.1));
+            std::thread::spawn(move || {
+                let _ = std::io::copy(&mut near, &mut far);
+                let _ = far.shutdown(std::net::Shutdown::Both);
+            });
+        }
+    });
+    (run, asked, go)
+}
+
+/// `refused` and `diverged` wait for the owner. A queue that read `sending`
+/// and found the lock free must not miss that the send ended so.
+#[test]
+#[ignore = "requires host Git"]
+fn a_send_that_ends_for_the_owner_meanwhile_is_not_tried_again() {
+    for outcome in ["refused", "diverged"] {
+        let (f, base) = start("sha1", "branch");
+        let a = landed(&f, &base, 3, "one");
+        bare(&f, "peer", "sha1");
+        f.git(&["push", "peer", &format!("{base}:{MAIN}")]);
+        register(&f, "peer", &a, &base);
+        mirror::send(&f, "peer", &a);
+        let hold = f.scratch.join("hold");
+        fs::write(&hold, "").unwrap();
+        let wait = format!("while [ -e '{}' ]; do sleep 0.1; done", hold.display());
+        hook(&f, "pre-receive", &wait);
+        if outcome == "refused" {
+            f.git(&[
+                "-C",
+                "peer",
+                "config",
+                "receive.denyNonFastForwards",
+                "true",
+            ]);
+        } else {
+            // Somebody else moves its main right after the update.
+            let moves = format!("git update-ref {MAIN} {base}");
+            hook(&f, "post-receive", &moves);
+        }
+        set_main::rewind_branch(&f, &base, "back");
+        set_main::set_main(&f, set_main::REWIND, &a.tip);
+        let recv = receiver();
+        let args = ["publish-queue", "repo", "peer", "--", &recv, "peer"];
+        let (mut first, _) = held_transfer(&f, f.command(&args));
+
+        // The first is taken for one that has let go of its lock.
+        fs::remove_file(f.scratch.join("repo/mirror-peer")).unwrap();
+        let (run, asked, go) = gate(&f);
+        let mut second = f.command(&args);
+        second.env("TD_FORGE_RUN", run);
+        let second = second.stderr(std::process::Stdio::piped()).spawn().unwrap();
+        asked.recv().unwrap();
+        fs::remove_file(&hold).unwrap();
+        assert!(!first.wait().unwrap().success());
+        let row = f.run(STATUS);
+        assert!(row.starts_with(&format!("peer {outcome} ")), "{row}");
+        let log = f.run(LOG);
+        go.send(()).unwrap();
+
+        let out = second.wait_with_output().unwrap();
+        assert!(!out.status.success(), "{out:?}");
+        assert_eq!(f.run(LOG), log);
+        assert_eq!(f.run(STATUS), row);
+        let said = said(&out);
+        assert!(
+            said.contains("Stale") && !said.contains("trying again"),
+            "{said}"
+        );
+    }
+}
+
+fn hook(f: &Fixture, name: &str, text: &str) {
+    let hooks = f.scratch.join("peer/hooks");
+    fs::create_dir_all(&hooks).unwrap();
+    let at = hooks.join(name);
+    fs::write(&at, format!("#!/bin/sh\n{text}\n")).unwrap();
+    fs::set_permissions(&at, fs::Permissions::from_mode(0o700)).unwrap();
 }

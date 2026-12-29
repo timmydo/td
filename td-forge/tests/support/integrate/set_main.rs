@@ -4,9 +4,9 @@ use super::ssh::{fixture, git_ssh, land_files, pin_of, read};
 use super::*;
 
 const WHY: &str = "catch up with history that already passed";
-const REWIND: &str = "refs/heads/rewind";
+pub(super) const REWIND: &str = "refs/heads/rewind";
 
-fn set_main(f: &Fixture, branch: &str, old: &str) -> String {
+pub(super) fn set_main(f: &Fixture, branch: &str, old: &str) -> String {
     let mut args = vec!["set-main", "repo", branch, old];
     args.extend(WHY.split(' '));
     let out = f.run(&args);
@@ -20,7 +20,7 @@ fn set_main(f: &Fixture, branch: &str, old: &str) -> String {
 }
 
 /// A branch the operator imports at a commit off `base` that main lacks.
-fn rewind_branch(f: &Fixture, base: &str, file: &str) -> String {
+pub(super) fn rewind_branch(f: &Fixture, base: &str, file: &str) -> String {
     let back = f.git(&["rev-parse", "--abbrev-ref", "HEAD"]);
     f.git(&["checkout", "-B", "rewind", base]);
     fs::write(f.scratch.join(file), "rewound").unwrap();
