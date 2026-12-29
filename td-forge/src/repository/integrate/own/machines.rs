@@ -315,6 +315,7 @@ pub(in super::super) fn print(
         out,
         "# report time host account system load cores memory-free memory-mib disk-free disk-gib"
     )?;
+    writeln!(out, "# build-folders mib branch")?;
     writeln!(out, "# session name state")?;
     for (first, keys) in rows(&keys) {
         let by = match first.started.as_str() {
@@ -352,6 +353,9 @@ pub(in super::super) fn print(
                 Or(r.disk.map(|d| d.0)),
                 Or(r.disk.map(|d| d.1)),
             )?;
+            for (mib, name) in r.folders() {
+                writeln!(out, "build-folders {mib} {name}")?;
+            }
             match r.sessions() {
                 None => writeln!(out, "# its td-mux could not be asked")?,
                 Some(sessions) => {

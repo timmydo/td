@@ -2265,6 +2265,7 @@ system COMMIT
 load AVERAGE CORES
 memory FREE TOTAL
 disk FREE TOTAL
+build-folders SIZE BRANCH
 sessions N
 session NAME attached|detached|unavailable
 ```
@@ -2273,15 +2274,19 @@ session NAME attached|detached|unavailable
 the one the program runs as, whose td-mux sessions follow, and `system` the
 commit of the td system that runs. The load is the average of the last
 minute, memory is in MiB and the disk, in GiB, the one that checks or reviews
-are built on, or DIR's. What the machine cannot tell is left out: without a
-`sessions` line td-mux did not answer within ten seconds, or not as expected.
+are built on, or DIR's. A `build-folders` line, of which at most ten come,
+says how many MiB the Cargo `target` folders of a branch take in a clone that
+the worker [clears](#room-on-the-disk). What the machine cannot tell is left
+out: without a `sessions` line td-mux did not answer within ten seconds, or
+not as expected.
 Names are those that `ssh` and td-mux take, up to 64 letters, digits, `.`, `_`
 and `-`, 32 for a session, and begin with a letter or digit.
+A branch is up to 100 printable ASCII characters without a space.
 Nothing of what a session shows is sent. A report has at most 16 KiB, which
 holds the 256 sessions that td-mux allows. The forge refuses an empty one and
 one with a line that is not whole, comes twice or has another value than its
-word allows, and passes over a word it does not know, so that a later program
-can say more.
+word allows. It keeps the first ten `build-folders` lines and passes over a
+word it does not know, so that a later program can say more.
 
 A worker sends `td-forge state 1` and LF over its transport, the 32 suite
 bytes, the length as a big-endian 16-bit number and the text. A reviewer
@@ -2325,7 +2330,8 @@ them it has.
 each of its keys `key builder|reviewer|agent NAME online|away LAST-SEEN
 RUNNING`, for a builder without [room](#room-on-the-disk) `no-room FREE NEEDED`
 in GiB, `report TIME HOST ACCOUNT SYSTEM LOAD CORES MEMORY-FREE MEMORY
-DISK-FREE DISK` and a `session NAME STATE` for each session. RUNNING is the
+DISK-FREE DISK`, `build-folders MIB BRANCH` for each of the largest, and a
+`session NAME STATE` for each session. RUNNING is the
 number of checks or reviews the forge has given it.
 
 #### Room on the disk
@@ -2375,6 +2381,13 @@ old, and so do the requests `builders` and `machines`. A branch whose full check
 waits for a builder says it with [its reason](#the-order-of-checks), of the
 first such builder by name. A forge from before this request refuses it, which
 the worker logs; it waits all the same.
+
+td-builder ends with a line `build-folders MIB BRANCH` for each worktree that
+keeps such folders, landed or not. The worker keeps the ten largest over all
+clones, a name of more than 100 characters cut, and sends them with [the
+machine's report](#what-a-machine-reports) until the next pass. An older
+td-builder prints no such line and an older forge passes over them. So who may
+read `machines` also learns the names of branches that were never pushed.
 
 A check that ends with less than 2 GiB free, in an error or as a `fail`,
 has no verdict. The worker breaks the assignment's transport, the forge
@@ -2766,7 +2779,7 @@ the key last said of its own [machine](#what-a-machine-reports):
 | `status PROJECT` | a summary: main and its policy, the update, and counts of the rest |
 | `approvals PROJECT` | which pull requests are approved, for which push, and what each waits for |
 | `builders PROJECT` | the builders, what each checks now, the last check of main from an empty disk, and the reviewers |
-| `machines PROJECT` | the machines, as each [reports itself](#what-a-machine-reports), with its td-mux sessions |
+| `machines PROJECT` | the machines, as each [reports itself](#what-a-machine-reports), with its td-mux sessions and largest build folders |
 | `checks PROJECT [all]` | the check states and jobs of the branches the key may write, or of all, and their [comments](#comments-on-a-pr) |
 | `check-output PROJECT JOB` | what a finished check wrote |
 | `landing-log PROJECT [AFTER]` | the landing record ("Local landing"), after a generation |

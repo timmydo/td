@@ -1325,8 +1325,10 @@ runs `td-builder worktree-gc --landed-caches` there. That removes the Cargo
 `target` folders of landed, clean worktrees that were idle for an hour, never
 code or a branch ([BUILD-CACHE.md](../BUILD-CACHE.md#build-folders-of-landed-worktrees)).
 A landing counts once the clone has fetched it. The worker must run as the
-account that owns the clones. Its log says what was freed. Remove the file to
-stop this.
+account that owns the clones. Its log says what was freed. The devboxes page
+and `ssh td-forge machines` then name the branches whose build folders take
+the most: remove those by hand if room is still short. Remove the file to stop
+this.
 
 On a clean td system with only public runtime inputs in `/td/store`,
 prepare a private directory outside the checkout and worker inputs.

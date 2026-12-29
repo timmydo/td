@@ -123,7 +123,8 @@ fn machines_report_themselves_by_their_keys() {
 
     let whole = format!(
         "machine box2\nhost td-server\naccount alex\nsystem {COMMIT}\nload 1.25 32\n\
-         memory 9216 65536\ndisk 90 900\nsessions 3\nsession checks detached\n\
+         memory 9216 65536\ndisk 90 900\nbuild-folders 5300 work/<big>\n\
+         build-folders 40 small\nsessions 3\nsession checks detached\n\
          session work attached\nsession stuck unavailable\n"
     );
     assert!(builder(&f, "box", &whole));
@@ -132,6 +133,7 @@ fn machines_report_themselves_by_their_keys() {
         format!(
             "machine box2 --machine\nkey builder box online 0\n\
              report td-server alex {COMMIT} 1.25 32 9216 65536 90 900\n\
+             build-folders 5300 work/<big>\nbuild-folders 40 small\n\
              session checks detached\nsession work attached\nsession stuck unavailable\n\
              machine - -\nkey reviewer critic online 0"
         )
@@ -145,6 +147,7 @@ fn machines_report_themselves_by_their_keys() {
         "Load 1.25 on 32 cores.",
         "9 of 64 GB memory free.",
         "90 of 900 GB disk free.",
+        "<p>Largest build folders: <bdi>work/&lt;big&gt;</bdi> 5 GB, <bdi>small</bdi> 40 MB.</p>",
         "td <code>0123456789ab</code>.",
         "It calls itself <bdi>td-server</bdi>.",
         "td-mux sessions of <bdi>alex</bdi>.",

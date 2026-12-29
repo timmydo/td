@@ -1640,12 +1640,41 @@ mod cargo_cache {
         Ok(bytes)
     }
 
+    /// The build folders of the checkout at `root`, which Cargo has tagged.
+    fn built(admission: &allocation::Alloc, root: &Path) -> io::Result<Vec<PathBuf>> {
+        let mut found = Vec::new();
+        let target = child(admission, root, "target")?;
+        let standalone = crates(admission, root)?;
+        let standalone = standalone
+            .iter()
+            .map(|path| child(admission, path, "target"));
+        for target in std::iter::once(Ok(target)).chain(standalone) {
+            let target = target?;
+            if tagged(admission, &target)? {
+                allocation::push_in(admission, &mut found, target).map_err(io::Error::other)?;
+            }
+        }
+        Ok(found)
+    }
+
     /// What a file at `path` keeps from the disk, each hard link its share.
+    /// One that a running build removes meanwhile keeps nothing.
     fn size(path: &Path) -> io::Result<u64> {
-        let meta = path.symlink_metadata()?;
+        let gone = |e: io::Error| match e.kind() {
+            io::ErrorKind::NotFound => Ok(0),
+            _ => Err(e),
+        };
+        let meta = match path.symlink_metadata() {
+            Ok(meta) => meta,
+            Err(e) => return gone(e),
+        };
         let mut bytes = meta.blocks().saturating_mul(512);
         if meta.is_dir() {
-            for entry in fs::read_dir(path)? {
+            let entries = match fs::read_dir(path) {
+                Ok(entries) => entries,
+                Err(e) => return gone(e),
+            };
+            for entry in entries {
                 bytes = bytes.saturating_add(size(&entry?.path())?);
             }
             return Ok(bytes);
@@ -1714,18 +1743,7 @@ mod cargo_cache {
             if self.repo.starts_with(root) {
                 return Ok(Err("current checkout"));
             }
-            let mut found = Vec::new();
-            let target = child(admission, root, "target")?;
-            let standalone = crates(admission, root)?;
-            let standalone = standalone
-                .iter()
-                .map(|path| child(admission, path, "target"));
-            for target in std::iter::once(Ok(target)).chain(standalone) {
-                let target = target?;
-                if tagged(admission, &target)? {
-                    allocation::push_in(admission, &mut found, target).map_err(io::Error::other)?;
-                }
-            }
+            let found = built(admission, root)?;
             if found.is_empty() {
                 return Ok(Err("no build folder"));
             }
@@ -1764,6 +1782,53 @@ mod cargo_cache {
                 return Ok(Err("locked"));
             }
             Ok(Ok(found))
+        }
+    }
+
+    /// Writes `build-folders MIB BRANCH` for each checkout that has any, the
+    /// largest first.
+    fn list(
+        admission: &allocation::Alloc,
+        rows: &[Worktree],
+        mut out: impl io::Write,
+    ) -> io::Result<()> {
+        let mut all = Vec::new();
+        for row in rows.iter().filter(|row| directory(&row.path)) {
+            let sum = || -> io::Result<u64> {
+                built(admission, &row.path)?
+                    .iter()
+                    .try_fold(0u64, |sum, target| Ok(sum.saturating_add(size(target)?)))
+            };
+            match sum() {
+                Ok(0) => (),
+                Ok(bytes) => allocation::push_in(admission, &mut all, (bytes, row))
+                    .map_err(io::Error::other)?,
+                Err(e) => eprintln!("Cargo cache GC: {}: {e}", row.path.display()),
+            }
+        }
+        all.sort_unstable_by_key(|(bytes, _)| std::cmp::Reverse(*bytes));
+        for (bytes, row) in all {
+            writeln!(out, "build-folders {} {}", bytes >> 20, Name(row))?;
+        }
+        Ok(())
+    }
+
+    /// The branch of a checkout, or its folder's name without one, as one
+    /// printable word.
+    struct Name<'a>(&'a Worktree);
+
+    impl std::fmt::Display for Name<'_> {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            use std::fmt::Write;
+            let branch = self.0.branch.as_str();
+            let name = match branch.strip_prefix("refs/heads/").unwrap_or(branch) {
+                "" => self.0.path.file_name().unwrap_or("?".as_ref()),
+                branch => branch.as_ref(),
+            };
+            name.as_encoded_bytes().iter().try_for_each(|byte| {
+                let plain = byte.is_ascii_graphic();
+                f.write_char(if plain { char::from(*byte) } else { '?' })
+            })
         }
     }
 
@@ -1810,7 +1875,7 @@ mod cargo_cache {
         )?)?;
         let admission = allocation::Alloc::UNLIMITED;
         let stamp = child(&admission, &common, "td-landed-cache-gc")?;
-        let _lock = match GcLock::take(&common) {
+        let lock = match GcLock::take(&common) {
             // The next push tries again.
             Err(_) if automatic => return Ok(()),
             lock => lock?,
@@ -1886,6 +1951,11 @@ mod cargo_cache {
                 if dry { "would free" } else { "freed" },
                 bytes >> 20
             );
+        }
+        if !automatic {
+            // It only reads from here, so another cleanup need not wait.
+            drop(lock);
+            list(&pass.admission, &rows, io::stdout().lock())?;
         }
         Ok(())
     }
@@ -2307,6 +2377,35 @@ mod cargo_cache {
 
         fn pass(repo: &Path, proc: &Path, idle: Duration) {
             sweep_landed(repo, proc, idle, false, false, || true).unwrap();
+        }
+
+        #[test]
+        fn what_stays_is_listed_by_its_size() {
+            let (_root, repo, proc) = clone();
+            landed_checkout(&repo, "done");
+            let open = repo.with_file_name("open");
+            let detached = repo.with_file_name("no\u{e9} name");
+            for (tree, args) in [(&open, "-bwork/open"), (&detached, "--detach")] {
+                git(
+                    &repo,
+                    &["worktree", "add", args, tree.to_str().unwrap(), "main"],
+                )
+                .unwrap();
+                build_folder(&tree.join("target"));
+            }
+            fs::write(open.join("target/large"), vec![1; 3 << 20]).unwrap();
+            build_folder(&open.join("td-example/target"));
+            // Without Cargo's tag it is no build folder.
+            fs::create_dir(repo.join("target")).unwrap();
+            fs::write(repo.join("target/file"), "mine").unwrap();
+            pass(&repo, &proc, Duration::ZERO);
+            let rows = worktrees(&repo).unwrap();
+            let mut said = Vec::new();
+            list(&allocation::Alloc::UNLIMITED, &rows, &mut said).unwrap();
+            // td-forge reads these lines (its DESIGN.md, "Room on the disk").
+            let words = "build-folders 3 work/open\nbuild-folders 0 no???name\n";
+            assert_eq!(String::from_utf8(said).unwrap(), words);
+            assert_eq!(size(&open.join("target/gone")).unwrap(), 0);
         }
 
         #[test]

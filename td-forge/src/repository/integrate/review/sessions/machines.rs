@@ -185,6 +185,7 @@ fn reporter(
         page.markup(format_args!(" It calls itself <bdi>{host}</bdi>."))?;
     }
     page.text("</p>")?;
+    folders(page, &report)?;
     let of = report.account.unwrap_or("its account");
     let Some(mut sessions) = report.sessions() else {
         return page.markup(format_args!(
@@ -220,4 +221,23 @@ fn reporter(
         page.text("</article>")?;
     }
     Ok(())
+}
+
+/// Whose build folders take the most, in the clones that the worker clears.
+fn folders(page: &mut Page<'_, impl Reservations>, report: &machine::Report<'_>) -> Render {
+    let mut open = false;
+    for (mib, name) in report.folders() {
+        page.text(if open {
+            ", "
+        } else {
+            "<p>Largest build folders: "
+        })?;
+        open = true;
+        branch(page, name)?;
+        match mib >> 10 {
+            0 => page.markup(format_args!(" {mib} MB"))?,
+            gib => page.markup(format_args!(" {gib} GB"))?,
+        }
+    }
+    page.text(if open { ".</p>" } else { "" })
 }

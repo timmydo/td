@@ -5,8 +5,12 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 /// Room for a whole report. td-mux has at most 256 sessions, whose lines
-/// come to 14 KiB, and what goes before them to less than 1 KiB.
+/// come to 14 KiB, and what goes before them to less than 2 KiB.
 pub(super) const LIMIT: usize = 16 << 10;
+/// The build folders that a report names: enough to see what fills a disk.
+pub(super) const FOLDERS: usize = 10;
+/// The most of a folder's name. Git allows a branch twice that.
+pub(super) const FOLDER_NAME: usize = 100;
 /// Between two reports.
 const EVERY: Duration = Duration::from_secs(60);
 /// A machine is away once three reports in a row did not come.
@@ -43,6 +47,8 @@ pub(super) struct Report<'a> {
     pub memory: Option<(u64, u64)>,
     /// Free and in all, in GiB.
     pub disk: Option<(u64, u64)>,
+    /// The largest build folders, in MiB and by branch.
+    folders: [Option<(u64, &'a str)>; FOLDERS],
     /// Their lines, if td-mux could be asked.
     sessions: Option<&'a str>,
 }
@@ -69,6 +75,12 @@ impl<'a> Report<'a> {
                 "load" => once(&mut report.load, load(value)?)?,
                 "memory" => once(&mut report.memory, part(value)?)?,
                 "disk" => once(&mut report.disk, part(value)?)?,
+                "build-folders" => {
+                    let found = folder(value)?;
+                    if let Some(slot) = report.folders.iter_mut().find(|f| f.is_none()) {
+                        *slot = Some(found);
+                    }
+                }
                 "sessions" => {
                     report.sessions = Some(rest);
                     let mut count = 0;
@@ -83,6 +95,11 @@ impl<'a> Report<'a> {
             }
         }
         Some(report)
+    }
+
+    /// The size in MiB and the name of each build folder.
+    pub(super) fn folders(&self) -> impl Iterator<Item = (u64, &'a str)> + '_ {
+        self.folders.iter().flatten().copied()
     }
 
     /// Each session's name and state.
@@ -122,6 +139,15 @@ fn part(value: &str) -> Option<(u64, u64)> {
     let (free, all) = value.split_once(' ')?;
     let (free, all) = (free.parse().ok()?, all.parse().ok()?);
     (free <= all).then_some((free, all))
+}
+
+/// What a branch's build folders take, and its name, which the machine says
+/// and Git's rules or none may have shaped.
+fn folder(value: &str) -> Option<(u64, &str)> {
+    let (mib, name) = value.split_once(' ')?;
+    let whole =
+        (1..=FOLDER_NAME).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_graphic());
+    whole.then_some((mib.parse().ok()?, name))
 }
 
 fn entry(line: &str) -> Option<(&str, &str)> {
@@ -183,6 +209,10 @@ fn gather<'a>(
     if let Ok((free, all)) = ready::disk(dir) {
         let (free, all) = (free >> 30, all >> 30);
         add(&mut out, |out| writeln!(out, "disk {free} {all}"));
+    }
+    for folder in ready::largest().iter().flatten() {
+        let (mib, name) = (folder.mib, folder.name.as_str());
+        add(&mut out, |out| writeln!(out, "build-folders {mib} {name}"));
     }
     let mut text = [0; LIMIT];
     if let Some(list) = said(Command::new("td-mux").arg("list"), &over, &mut text) {
@@ -334,7 +364,8 @@ mod tests {
     fn a_report_says_only_what_its_words_can() {
         let text = format!(
             "machine box-2\nhost td-server\naccount alex\nsystem {COMMIT}\nload 12.05 32\n\
-             memory 900 64000\ndisk 90 900\nlater a b\nsessions 2\nsession main attached\n\
+             memory 900 64000\ndisk 90 900\nlater a b\nbuild-folders 5000 work/<b>\n\
+             build-folders 0 a..\nsessions 2\nsession main attached\n\
              session a.b_c-1 detached\n"
         );
         let report = Report::parse(&text).unwrap();
@@ -349,6 +380,8 @@ mod tests {
             (report.memory, report.disk),
             (Some((900, 64000)), Some((90, 900)))
         );
+        let folders: Vec<_> = report.folders().collect();
+        assert_eq!(folders, [(5000, "work/<b>"), (0, "a..")]);
         let mut sessions = report.sessions().unwrap();
         assert_eq!(sessions.next(), Some(("main", "attached")));
         assert_eq!(sessions.next(), Some(("a.b_c-1", "detached")));
@@ -376,6 +409,13 @@ mod tests {
             "memory 3 2\n",
             "memory 3\n",
             "disk 1 2 3\n",
+            "build-folders 1\n",
+            "build-folders a b\n",
+            "build-folders 1 \n",
+            "build-folders 1 a b\n",
+            "build-folders 1 a\x1b[1m\n",
+            "build-folders 1 \u{e9}\n",
+            &format!("build-folders 1 {}\n", "x".repeat(FOLDER_NAME + 1)),
             "sessions 1\n",
             "sessions 0\nsession a attached\n",
             "sessions 1\nsession a attached",
@@ -402,11 +442,17 @@ mod tests {
         writeln!(out, "system {COMMIT}{}", "0".repeat(24)).unwrap();
         writeln!(out, "load 123456789.00 {}", u64::MAX).unwrap();
         writeln!(out, "memory 1 {0}\ndisk 1 {0}", u64::MAX).unwrap();
+        // One more than are kept.
+        let folder = "x".repeat(FOLDER_NAME);
+        for _ in 0..=FOLDERS {
+            writeln!(out, "build-folders {} {folder}", u64::MAX).unwrap();
+        }
         sessions(&list, &mut out).unwrap();
         let used = out.position() as usize;
         let text = std::str::from_utf8(buf.get(..used).unwrap()).unwrap();
         let report = Report::parse(text).unwrap();
         assert_eq!(report.sessions().unwrap().count(), 256);
+        assert_eq!(report.folders().count(), FOLDERS);
         assert!(sessions("a detached\n", &mut io::sink()).is_err());
     }
 

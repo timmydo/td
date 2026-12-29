@@ -405,6 +405,11 @@ stopped at, so each has its turn. It prints one line if it freed anything.
 It does not fetch: a landing counts once this clone has it. A busy
 repository GC lock leaves the pass to the next push.
 
+The command ends with a line `build-folders MIB BRANCH` for each worktree
+that keeps some, the largest first, or with the folder's name where no branch
+is checked out. That counts a file with several names once in all, and shows
+what to remove by hand. Other cleanups need not wait for the count.
+
 A check worker of the forge runs the command over all worktrees once an
 hour, and when its disk lacks room for a check, in the clones it is given
 (`td-forge/DESIGN.md`, "Room on the disk").
