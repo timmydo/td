@@ -358,8 +358,8 @@ meanwhile holds a copy of that until it execs.
 # Build folders of landed worktrees
 
 Work that has landed leaves gigabytes behind in each worktree. `ready`
-therefore begins, also with `--record-only`, by removing the Cargo
-`target` folders of finished worktrees of this clone. It is on by default;
+therefore begins, also with `--record-only`, by removing the build output
+of finished worktrees of this clone. It is on by default;
 `git config --local td.cargoCacheGC false` turns it off. A forge guest and
 a check host do not run it. Run it by hand, over all worktrees, with
 
@@ -377,13 +377,32 @@ loses them when
 - nothing in it or in its private Git metadata changed for an hour;
 - no process of its owner uses it, looked for as above.
 
-What goes is `target` at the root, in `net` and in top-level `td-*`
-crates, whole, release outputs included. Each must be a real directory
-with Cargo's tag that Git ignores and tracks nothing of. The primary and
-the invoking checkout, code, branches, `.td-build-cache` with its scratch
-and review traces, and everything else stay. An agent that returns to such
-a worktree compiles again. Lock the worktree with Git to keep its folders,
-for instance where a script runs a program from them.
+What goes is build output that the next build there makes again by itself
+and without the network, release outputs included:
+
+| Folder | Made by | What it costs again |
+| --- | --- | --- |
+| `target` at the root, in `net` and in top-level `td-*` crates | Cargo | compiling; `td-builder` itself first, as Cargo runs tests through it |
+| `crypto-target` | `td-builder`'s builds of the crypto crates | compiling |
+| `target` and `home` in `recipe-eval` | `td-builder`, for the recipe evaluator | compiling it |
+| `native-vendor` | `td-builder`'s offline Cargo builds, from the archives in `crate-vendor` | unpacking |
+| `crypto-rust-VERSION-HASH` | `gate-crates crypto-portable-prepare`, from the archives it is given at each call | unpacking |
+| `native-vendor-N-N`, `crypto-home-N-N`, `crypto-portable-N-N` | a run that was killed | nothing |
+
+All but the first are below `.td-build-cache`. The list is `OUTPUT` in
+`builder/src/worktree_gc.rs`, and whatever is not on it stays: scratch,
+review traces, logs, verdicts, `crate-vendor`, whose archives may need the
+network, `crypto-artifact-HASH`, which is a result that people cite, and
+`stage0`, which is small. Each folder must be a real directory; no
+symbolic link is followed. A `target` must carry Cargo's tag, so one that
+only holds a copied `td-builder` stays. If Git tracks a file in a `target`
+or in `.td-build-cache`, or does not ignore them, all stay.
+
+The primary and the invoking checkout, code and branches stay. An agent
+that returns to such a worktree compiles again. Lock the worktree with Git
+to keep its folders, for instance where a script runs a program from them.
+Each pass names the folders that it removed with their sizes, and a dry run
+those that it would remove.
 
 Work counts as landed here when none of the commits main lacks is a merge
 and main has, since the merge base, a commit with the whole message of
@@ -401,7 +420,7 @@ the sweep below.
 
 An automatic pass begins at most once an hour in a clone, and starts on no
 further worktree after four seconds. The next goes on after the one it
-stopped at, so each has its turn. It prints one line if it freed anything.
+stopped at, so each has its turn. It prints only what it removed.
 It does not fetch: a landing counts once this clone has it. A busy
 repository GC lock leaves the pass to the next push.
 
@@ -416,8 +435,9 @@ hour, and when its disk lacks room for a check, in the clones it is given
 
 Two rules are laxer than for removing a worktree, as nothing is lost. A
 process that the kernel hides from its own user, such as ssh-agent, does
-not keep the folders. And a removal that is interrupted leaves a folder
-without fingerprints, which Cargo builds anew and a later pass removes.
+not keep the folders. And a removal that is interrupted leaves a `target`
+without fingerprints, which Cargo builds anew, or `cleared-N-N` in place of
+a folder below `.td-build-cache`. A later pass removes both.
 
 # Idle Cargo caches
 

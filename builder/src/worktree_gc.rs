@@ -1523,7 +1523,7 @@ mod cargo_cache {
         Ok(true)
     }
 
-    /// Whether Git tracks nothing in the build folders and ignores them.
+    /// Whether Git tracks nothing in the build output and ignores it.
     fn ignored(root: &Path) -> io::Result<bool> {
         git(
             root,
@@ -1537,7 +1537,7 @@ mod cargo_cache {
                 "target",
                 ":(glob)td-*/target/**",
                 "net/target",
-                ".td-build-cache/crypto-target",
+                ".td-build-cache",
             ],
         )
         .map(|out| out.is_empty())
@@ -1640,8 +1640,55 @@ mod cargo_cache {
         Ok(bytes)
     }
 
-    /// The build folders of the checkout at `root`, which Cargo has tagged.
-    fn built(admission: &allocation::Alloc, root: &Path) -> io::Result<Vec<PathBuf>> {
+    /// What the end of a name in `OUTPUT` must be.
+    #[derive(Clone, Copy)]
+    enum Rest {
+        Nothing,
+        /// A version, and the SHA-256 of what is in the folder.
+        Digest,
+        /// The process that made it, and a number: the scratch of a run,
+        /// which removes it unless it is killed.
+        Attempt,
+    }
+
+    impl Rest {
+        fn is(self, rest: &[u8]) -> bool {
+            let number = |part: &[u8]| !part.is_empty() && part.iter().all(u8::is_ascii_digit);
+            let mut parts = rest.rsplitn(2, |b| *b == b'-');
+            let (last, first) = (parts.next().unwrap_or_default(), parts.next());
+            match self {
+                Self::Nothing => rest.is_empty(),
+                Self::Digest => {
+                    last.len() == 64
+                        && last.iter().all(u8::is_ascii_hexdigit)
+                        && first.is_some_and(|version| !version.is_empty())
+                }
+                Self::Attempt => number(last) && first.is_some_and(number),
+            }
+        }
+    }
+
+    /// Before its removal a folder of `OUTPUT` gets this name.
+    const CLEARED: &str = "cleared-";
+
+    /// Below `.td-build-cache`, the folders that the next build there makes
+    /// again by itself, without the network. Any other stays: add one only
+    /// if nothing else reads it (`BUILD-CACHE.md` says who makes each).
+    const OUTPUT: &[(&str, Rest)] = &[
+        (CLEARED, Rest::Attempt),
+        ("crypto-target", Rest::Nothing),
+        ("recipe-eval/target", Rest::Nothing),
+        ("recipe-eval/home", Rest::Nothing),
+        ("native-vendor", Rest::Nothing),
+        ("crypto-rust-", Rest::Digest),
+        ("native-vendor-", Rest::Attempt),
+        ("crypto-home-", Rest::Attempt),
+        ("crypto-portable-", Rest::Attempt),
+    ];
+
+    /// The build output of the checkout at `root`: the `target` folders that
+    /// Cargo has tagged, and those of `OUTPUT`. No link is followed.
+    fn output(admission: &allocation::Alloc, root: &Path) -> io::Result<Vec<PathBuf>> {
         let mut found = Vec::new();
         let target = child(admission, root, "target")?;
         let standalone = crates(admission, root)?;
@@ -1652,6 +1699,32 @@ mod cargo_cache {
             let target = target?;
             if tagged(admission, &target)? {
                 allocation::push_in(admission, &mut found, target).map_err(io::Error::other)?;
+            }
+        }
+        let cache = child(admission, root, ".td-build-cache")?;
+        if !directory(&cache) {
+            return Ok(found);
+        }
+        for (name, rest) in OUTPUT {
+            let below;
+            let (dir, name) = match name.split_once('/') {
+                Some((dir, name)) => {
+                    below = child(admission, &cache, dir)?;
+                    (&below, name)
+                }
+                None => (&cache, *name),
+            };
+            if !directory(dir) {
+                continue;
+            }
+            for entry in fs::read_dir(dir)? {
+                let entry = entry?;
+                let file = entry.file_name();
+                let end = file.as_encoded_bytes().strip_prefix(name.as_bytes());
+                if end.is_some_and(|end| rest.is(end)) && directory(&entry.path()) {
+                    allocation::push_in(admission, &mut found, entry.path())
+                        .map_err(io::Error::other)?;
+                }
             }
         }
         Ok(found)
@@ -1716,6 +1789,47 @@ mod cargo_cache {
         fs::remove_dir_all(target)
     }
 
+    /// Removes the build output at `path` in the checkout at `root`, the
+    /// `turn`th of this pass. One below `.td-build-cache` first loses its
+    /// name, as some builds refuse a folder of which a part is gone: so an
+    /// interruption leaves only work for the next pass.
+    fn clear(
+        admission: &allocation::Alloc,
+        root: &Path,
+        path: &Path,
+        turn: usize,
+    ) -> io::Result<()> {
+        let cache = child(admission, root, ".td-build-cache")?;
+        if !path.starts_with(&cache) {
+            return remove(path);
+        }
+        let named =
+            |name: &std::ffi::OsStr| name.as_encoded_bytes().starts_with(CLEARED.as_bytes());
+        if path.file_name().is_some_and(named) {
+            return fs::remove_dir_all(path);
+        }
+        let mut buf = [0; 64];
+        let name = format_args!("{CLEARED}{}-{turn}", std::process::id());
+        let name = allocation::format_into(&mut buf, name).map_err(io::Error::other)?;
+        let aside = child(admission, &cache, name)?;
+        fs::rename(path, &aside)?;
+        fs::remove_dir_all(aside)
+    }
+
+    /// What went from the checkout at the path, each with its size.
+    struct Sizes<'a>(&'a Path, &'a [(&'a PathBuf, u64)]);
+
+    impl std::fmt::Display for Sizes<'_> {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            for (at, (path, bytes)) in self.1.iter().enumerate() {
+                let name = path.strip_prefix(self.0).unwrap_or(path);
+                let comma = if at > 0 { ", " } else { "" };
+                write!(f, "{comma}{} {} MiB", Word(name.as_os_str()), bytes >> 20)?;
+            }
+            Ok(())
+        }
+    }
+
     /// One pass over the landed checkouts of a clone.
     struct Landed<'a> {
         admission: allocation::Alloc,
@@ -1728,8 +1842,8 @@ mod cargo_cache {
     }
 
     impl Landed<'_> {
-        /// The build folders of a landed checkout nobody works in, or why
-        /// they stay. What costs least is asked first.
+        /// The build output of a landed checkout nobody works in, or why
+        /// it stays. What costs least is asked first.
         fn folders(&self, row: &Worktree) -> io::Result<Result<Vec<PathBuf>, &'static str>> {
             let admission = &self.admission;
             let root = &row.path;
@@ -1743,9 +1857,9 @@ mod cargo_cache {
             if self.repo.starts_with(root) {
                 return Ok(Err("current checkout"));
             }
-            let found = built(admission, root)?;
+            let found = output(admission, root)?;
             if found.is_empty() {
-                return Ok(Err("no build folder"));
+                return Ok(Err("no build output"));
             }
             let admin = fs::canonicalize(text(root, &["rev-parse", "--absolute-git-dir"])?)?;
             if admin.parent() != Some(child(admission, self.common, "worktrees")?.as_path()) {
@@ -1782,6 +1896,37 @@ mod cargo_cache {
             }
             Ok(Ok(found))
         }
+
+        /// Removes `found` from a checkout and says so, each folder with its
+        /// size; `dry` only says it. The bytes that went.
+        fn free(&self, row: &Worktree, found: &[PathBuf], dry: bool) -> u64 {
+            let admission = &self.admission;
+            let mut gone = Vec::new();
+            let mut each = || -> io::Result<()> {
+                for (turn, path) in found.iter().enumerate() {
+                    let size = size(path)?;
+                    if !dry {
+                        clear(admission, &row.path, path, turn)?;
+                    }
+                    allocation::push_in(admission, &mut gone, (path, size))
+                        .map_err(io::Error::other)?;
+                }
+                Ok(())
+            };
+            if let Err(e) = each() {
+                eprintln!("Cargo cache GC: {}: {e}", row.path.display());
+            }
+            if !gone.is_empty() {
+                eprintln!(
+                    "Cargo cache GC: {} of {}: {}",
+                    if dry { "would remove" } else { "removed" },
+                    Name(row),
+                    Sizes(&row.path, &gone)
+                );
+            }
+            gone.iter()
+                .fold(0u64, |sum, (_, size)| sum.saturating_add(*size))
+        }
     }
 
     /// Writes `build-folders MIB BRANCH` for each checkout that has any, the
@@ -1794,7 +1939,7 @@ mod cargo_cache {
         let mut all = Vec::new();
         for row in rows.iter().filter(|row| directory(&row.path)) {
             let sum = || -> io::Result<u64> {
-                built(admission, &row.path)?
+                output(admission, &row.path)?
                     .iter()
                     .try_fold(0u64, |sum, target| Ok(sum.saturating_add(size(target)?)))
             };
@@ -1812,19 +1957,27 @@ mod cargo_cache {
         Ok(())
     }
 
-    /// The branch of a checkout, or its folder's name without one, as one
-    /// printable word.
+    /// The branch of a checkout, or its folder's name without one.
     struct Name<'a>(&'a Worktree);
 
     impl std::fmt::Display for Name<'_> {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            use std::fmt::Write;
             let branch = self.0.branch.as_str();
-            let name = match branch.strip_prefix("refs/heads/").unwrap_or(branch) {
+            Word(match branch.strip_prefix("refs/heads/").unwrap_or(branch) {
                 "" => self.0.path.file_name().unwrap_or("?".as_ref()),
                 branch => branch.as_ref(),
-            };
-            name.as_encoded_bytes().iter().try_for_each(|byte| {
+            })
+            .fmt(f)
+        }
+    }
+
+    /// A name as one printable word.
+    struct Word<'a>(&'a std::ffi::OsStr);
+
+    impl std::fmt::Display for Word<'_> {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            use std::fmt::Write;
+            self.0.as_encoded_bytes().iter().try_for_each(|byte| {
                 let plain = byte.is_ascii_graphic();
                 f.write_char(if plain { char::from(*byte) } else { '?' })
             })
@@ -1855,9 +2008,9 @@ mod cargo_cache {
         Ok(file)
     }
 
-    /// Removes the build folders of the landed checkouts, one checkout after
+    /// Removes the build output of the landed checkouts, one checkout after
     /// another while `more` says so. An `automatic` pass goes on where the
-    /// one before stopped, and prints one line if it freed anything.
+    /// one before stopped, and says only what it removed.
     pub(super) fn sweep_landed(
         repo: &Path,
         proc: &Path,
@@ -1916,27 +2069,14 @@ mod cargo_cache {
                 break;
             }
             stopped = Some(row);
-            let mut clear = || -> io::Result<Option<&'static str>> {
-                let found = match pass.folders(row)? {
-                    Ok(found) => found,
-                    Err(why) => return Ok(Some(why)),
-                };
-                trees = trees.saturating_add(1);
-                for target in found {
-                    let size = size(&target)?;
-                    if !dry {
-                        remove(&target)?;
-                    }
-                    bytes = bytes.saturating_add(size);
-                }
-                Ok(None)
-            };
-            match clear() {
+            match pass.folders(row) {
                 Err(e) => eprintln!("Cargo cache GC: {}: {e}", row.path.display()),
-                Ok(_) if automatic => (),
-                Ok(Some(why)) => println!("keep {}: {why}", row.path.display()),
-                Ok(None) if dry => println!("would clear {}", row.path.display()),
-                Ok(None) => println!("cleared {}", row.path.display()),
+                Ok(Err(_)) if automatic => (),
+                Ok(Err(why)) => println!("keep {}: {why}", row.path.display()),
+                Ok(Ok(found)) => {
+                    trees = trees.saturating_add(1);
+                    bytes = bytes.saturating_add(pass.free(row, &found, dry));
+                }
             }
         }
         if let (Some(file), Some(row)) = (&mut file, stopped) {
@@ -1946,7 +2086,7 @@ mod cargo_cache {
         }
         if trees > 0 || !automatic {
             eprintln!(
-                "Cargo cache GC: {} up to {} MiB of build folders in {trees} landed worktree(s)",
+                "Cargo cache GC: {} up to {} MiB of build output in {trees} landed worktree(s), which the next build there makes again",
                 if dry { "would free" } else { "freed" },
                 bytes >> 20
             );
@@ -2552,6 +2692,156 @@ mod cargo_cache {
             symlink(&outside, target.join("debug/link")).unwrap();
             pass(&repo, &proc, Duration::ZERO);
             assert!(!target.exists() && outside.join("file").exists());
+        }
+
+        /// One folder of each kind in `OUTPUT`, with something in it.
+        fn outputs_of(tree: &Path) -> Vec<PathBuf> {
+            let digest = "0a".repeat(32);
+            let rust = format!("crypto-rust-1.101.0-{digest}");
+            let made = [
+                "cleared-7-0",
+                "crypto-target",
+                "recipe-eval/target",
+                "recipe-eval/home",
+                "native-vendor",
+                &rust,
+                "native-vendor-30237-0",
+                "crypto-home-12-3",
+                "crypto-portable-12-0",
+            ];
+            assert_eq!(made.len(), OUTPUT.len());
+            made.map(|name| {
+                let path = tree.join(".td-build-cache").join(name);
+                fs::create_dir_all(path.join("some/where")).unwrap();
+                fs::write(path.join("some/where/file"), [1; 8192]).unwrap();
+                path
+            })
+            .into()
+        }
+
+        #[test]
+        fn each_kind_of_output_goes_and_what_is_not_named_stays() {
+            let (_root, repo, proc) = clone();
+            let tree = landed_checkout(&repo, "done");
+            let made = outputs_of(&tree);
+            let digest = "0a".repeat(32);
+            let kept = [
+                "agent-scratch/target/file",
+                "agent-scratch/crypto-target/file",
+                "review.log",
+                "crate-vendor/a.crate",
+                "native-vendor.log",
+                "native-vendor-old/file",
+                "native-vendor-1-/file",
+                "native-vendor-1-2-3/file",
+                "crypto-rust-1.101.0-/file",
+                "crypto-target-mine/file",
+                &format!("crypto-artifact-{digest}/file"),
+                &format!("crypto-musl-1.2.5-{digest}/file"),
+                "recipe-eval/recipe-eval-path",
+                "recipe-eval/.recipe-eval-meta",
+                "stage0/store/file",
+                "gate-verdicts/file",
+                "runs-of-mine/file",
+            ]
+            .map(|name| tree.join(".td-build-cache").join(name));
+            for path in &kept {
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, "mine").unwrap();
+            }
+            let all = std::fs::read_dir(tree.join(".td-build-cache"))
+                .unwrap()
+                .count();
+            sweep_landed(&repo, &proc, Duration::ZERO, false, true, || true).unwrap();
+            assert!(made.iter().all(|path| path.join("some").exists()), "dry");
+            pass(&repo, &proc, Duration::ZERO);
+            for path in &made {
+                assert!(!path.exists(), "{}", path.display());
+            }
+            for path in &kept {
+                assert!(path.exists(), "{}", path.display());
+            }
+            // Seven folders beside `recipe-eval`, and nothing left aside.
+            let left = std::fs::read_dir(tree.join(".td-build-cache"))
+                .unwrap()
+                .count();
+            assert_eq!(all - left, 7);
+        }
+
+        #[test]
+        fn output_behind_a_link_or_known_to_git_stays() {
+            let (_root, repo, proc) = clone();
+            let tree = landed_checkout(&repo, "done");
+            let made = outputs_of(&tree);
+            let cache = tree.join(".td-build-cache");
+            let outside = repo.with_file_name("outside");
+            fs::rename(cache.join("recipe-eval"), &outside).unwrap();
+            symlink(&outside, cache.join("recipe-eval")).unwrap();
+            fs::rename(cache.join("crypto-target"), outside.join("crypto")).unwrap();
+            symlink(outside.join("crypto"), cache.join("crypto-target")).unwrap();
+            symlink(&outside, cache.join("native-vendor/link")).unwrap();
+            pass(&repo, &proc, Duration::ZERO);
+            for name in ["target", "home", "crypto"] {
+                assert!(outside.join(name).join("some/where/file").exists());
+            }
+            assert!(cache.join("crypto-target").is_symlink());
+            assert!(!cache.join("native-vendor").exists());
+
+            // The whole of `.td-build-cache` as a link.
+            fs::remove_dir_all(&cache).unwrap();
+            fs::create_dir_all(outside.join("native-vendor/file")).unwrap();
+            symlink(&outside, &cache).unwrap();
+            fs::write(repo.join(".git/info/exclude"), ".td-build-cache\n").unwrap();
+            build_folder(&tree.join("target"));
+            pass(&repo, &proc, Duration::ZERO);
+            assert!(!tree.join("target").exists());
+            assert!(outside.join("native-vendor/file").exists());
+
+            fs::remove_file(&cache).unwrap();
+            outputs_of(&tree);
+            let file = ".td-build-cache/native-vendor/some/where/file";
+            git(&tree, &["add", "-f", file]).unwrap();
+            git(&tree, &["commit", "-m", "done"]).unwrap();
+            pass(&repo, &proc, Duration::ZERO);
+            assert!(made.iter().all(|path| path.exists()), "tracked");
+        }
+
+        #[test]
+        fn an_interrupted_removal_leaves_no_output_under_its_name() {
+            use std::os::unix::fs::PermissionsExt;
+            let (_root, repo, proc) = clone();
+            let tree = landed_checkout(&repo, "done");
+            let cache = tree.join(".td-build-cache");
+            let vendor = cache.join("native-vendor");
+            fs::create_dir_all(vendor.join("part")).unwrap();
+            fs::write(vendor.join("part/file"), "").unwrap();
+            let mode = |path: &Path, mode| {
+                fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap()
+            };
+            mode(&vendor.join("part"), 0o500);
+            pass(&repo, &proc, Duration::ZERO);
+            assert!(!vendor.exists());
+            let left = fs::read_dir(&cache).unwrap().next().unwrap().unwrap();
+            assert!(left.path().join("part/file").exists());
+            mode(&left.path().join("part"), 0o700);
+            pass(&repo, &proc, Duration::ZERO);
+            assert!(!left.path().exists());
+        }
+
+        #[test]
+        fn what_went_is_said_with_its_size() {
+            let (_root, repo, _) = clone();
+            let tree = landed_checkout(&repo, "done");
+            let gone = [
+                (&tree.join("target"), 5 << 20),
+                (&tree.join(".td-build-cache/crypto-target"), 7 << 30),
+                (&tree.join("td-\u{1b}/target"), 0),
+            ];
+            let said = Sizes(&tree, &gone).to_string();
+            assert_eq!(
+                said,
+                "target 5 MiB, .td-build-cache/crypto-target 7168 MiB, td-?/target 0 MiB"
+            );
         }
 
         #[test]
