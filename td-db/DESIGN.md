@@ -4070,8 +4070,10 @@ the first if that is more, as rows written meanwhile are read too.
 last began, committed a step or activated: a build that moves keeps it
 low, however long it takes. `migration_short_bytes` is what the last
 `Begin` lacked for room, 0 once one had it or nothing is prepared.
-Preparing again in place of what is prepared does not pass through the
-state `none`, which would say that nothing was refused.
+Its state is `none`, `prepared`, `refused` once a `Begin` or an activation
+that builds nothing was, `begun`, `ready` or `failed`. Preparing again in
+place of what was refused keeps `refused` until it begins: `none` or
+`prepared` would say meanwhile that nothing was refused.
 
 The space lines are bytes, in this order:
 

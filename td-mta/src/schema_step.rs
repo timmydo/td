@@ -60,7 +60,9 @@ pub enum State {
     Same,
     /// It has the version before, and nothing was done.
     Before,
-    /// The server did not begin.
+    /// The server is about to begin.
+    Starting,
+    /// It was asked to begin and did not.
     Refused,
     /// Its indexes are being built.
     Building,
@@ -78,6 +80,7 @@ impl State {
         match self {
             Self::Same => "done",
             Self::Before => "waiting",
+            Self::Starting => "starting",
             Self::Refused => "refused",
             Self::Building => "building",
             Self::Built => "built",
@@ -124,7 +127,8 @@ impl Place {
                 } else {
                     match migration {
                         "none" => State::Before,
-                        "prepared" => State::Refused,
+                        "prepared" => State::Starting,
+                        "refused" => State::Refused,
                         "begun" => State::Building,
                         "ready" => State::Built,
                         _ => State::Failed,
@@ -134,7 +138,7 @@ impl Place {
                 most: number("migration_rows_most")?,
                 still: Duration::from_millis(number("migration_idle_ms")?),
                 short: number("migration_short_bytes")?,
-                begun: !matches!(migration, "none" | "prepared"),
+                begun: !matches!(migration, "none" | "prepared" | "refused"),
             })
         };
         read().ok_or_else(|| io::ErrorKind::InvalidData.into())
@@ -144,7 +148,7 @@ impl Place {
     pub fn stuck(&self) -> bool {
         match self.state {
             State::Same => false,
-            State::Before | State::Building | State::Built => self.still > STILL,
+            State::Before | State::Starting | State::Building | State::Built => self.still > STILL,
             State::Refused | State::Failed | State::Unknown => true,
         }
     }
@@ -162,7 +166,10 @@ pub fn advance(db: Database<'_>, version: u64, may: bool) -> io::Result<Place> {
     if !may && place.state != State::Same {
         return Ok(place);
     }
-    if matches!(place.state, State::Before | State::Refused) {
+    if matches!(
+        place.state,
+        State::Before | State::Starting | State::Refused
+    ) {
         // The server reads the schema from a path: here its input.
         let prepared = db.command("prepare", &["--schema", "/proc/self/fd/0"], SCHEMA)?;
         if !prepared.contains("to begin") {
@@ -209,7 +216,8 @@ mod tests {
             (7, "none", State::Same, false, false),
             (7, "failed", State::Same, false, false),
             (6, "none", State::Before, false, true),
-            (6, "prepared", State::Refused, true, true),
+            (6, "prepared", State::Starting, false, true),
+            (6, "refused", State::Refused, true, true),
             (6, "begun", State::Building, false, true),
             (6, "ready", State::Built, false, true),
             (6, "failed", State::Failed, true, true),

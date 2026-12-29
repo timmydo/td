@@ -781,8 +781,8 @@ mod tests {
         let dir = td_fs::TempDir::new("mail-change").unwrap();
         let program = dir.path().join("database");
         for (version, migration, short, code, help, backup) in [
-            (6, "prepared", 5000, "no-room", "lacking: 5000", "more"),
-            (6, "prepared", 0, "refused", "rollback", "did not begin"),
+            (6, "refused", 5000, "no-room", "lacking: 5000", "more"),
+            (6, "refused", 0, "refused", "rollback", "did not begin"),
             (6, "failed", 0, "failed", "rollback", "does not fit"),
             (6, "begun", 0, "stuck", "rollback", "half an hour"),
             (5, "none", 0, "older", "in between", "version to version"),

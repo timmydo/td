@@ -952,6 +952,8 @@ fn a_migration_without_room_for_its_index_does_not_begin() {
     }
     let mut a = f.admin();
     prepare(&mut a, v2.as_bytes(), 4096).unwrap();
+    // Nobody was asked to begin yet.
+    assert_eq!(field(&stats(&f), "migration"), "prepared");
     let refused = activate(&mut a, adm::BEGIN).unwrap_err();
     assert!(
         refused.starts_with("no room: its indexes may take "),
@@ -962,7 +964,7 @@ fn a_migration_without_room_for_its_index_does_not_begin() {
         refused.ends_with(&format!(" and the store and its disk have {left}")),
         "{refused}"
     );
-    assert_eq!(field(&stats(&f), "migration"), "prepared");
+    assert_eq!(field(&stats(&f), "migration"), "refused");
     assert_eq!(stat(&f, "migration_rows_most"), 0);
     let needs = refused.split_ascii_whitespace().nth(6).unwrap();
     let needs: u64 = needs.parse().unwrap();
@@ -980,7 +982,7 @@ fn a_migration_without_room_for_its_index_does_not_begin() {
         });
         while !asks.is_finished() {
             let now = stats(&f);
-            assert_eq!(field(&now, "migration"), "prepared");
+            assert_eq!(field(&now, "migration"), "refused");
             assert_ne!(field(&now, "migration_short_bytes"), "0");
         }
     });

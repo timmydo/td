@@ -366,7 +366,8 @@ pub(crate) struct EngineObs {
     pub maintenance: AtomicU64,
     /// Bytes the server's budget holds, once a generation started.
     pub memory: AtomicU64,
-    /// 0 none, 1 prepared, 2 begun, 3 ready to activate, 4 failed.
+    /// 0 none, 1 prepared, 2 begun, 3 ready to activate, 4 failed,
+    /// 5 prepared and refused.
     pub migration: AtomicU8,
     /// The rows the begun migration's build steps read since it began
     /// or this server took it up, and those there were then to read.

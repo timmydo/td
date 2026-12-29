@@ -1380,6 +1380,7 @@ fn stats(hub: &Hub<'_>, gen: &Gen<'_>, st: &mut St<'_>) -> Next {
         2 => "begun",
         3 => "ready",
         4 => "failed",
+        5 => "refused",
         _ => "none",
     };
     let cache = hub.db.cache();

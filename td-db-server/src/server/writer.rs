@@ -462,10 +462,14 @@ impl<'a, 'c, 'd, 's> Writer<'a, 'c, 'd, 's> {
             let left = self.hub.db.snapshot().and_then(|s| next.left(&s2, &s));
             self.began(left.map_or(0, |l| l.rows));
         }
-        self.hub
-            .engine
-            .migration
-            .store(if begun { 2 } else { 1 }, Ordering::Relaxed);
+        let state = &self.hub.engine.migration;
+        if begun {
+            state.store(2, Ordering::Relaxed);
+        } else if state.load(Ordering::Relaxed) != 5 {
+            // Once refused it stays so until it begins, or whoever asks
+            // again and again would read in between that it was not.
+            state.store(1, Ordering::Relaxed);
+        }
         if let Some(i) = answer_to {
             if let Some(mut g) = self.slot(i) {
                 let mut b = [0u8; 128];
@@ -493,6 +497,14 @@ impl<'a, 'c, 'd, 's> Writer<'a, 'c, 'd, 's> {
             self.unprepared();
         }
         step
+    }
+
+    /// What is prepared was asked to begin, or to activate at once, and did
+    /// not.
+    fn refused(&self) {
+        if self.pending.is_none() {
+            self.hub.engine.migration.store(5, Ordering::Relaxed);
+        }
     }
 
     /// Nothing is prepared any more, unless the store has one pending.
@@ -1106,6 +1118,7 @@ impl<'a, 'c, 'd, 's> Writer<'a, 'c, 'd, 's> {
                 let (left, room) = match (left, self.room()) {
                     (Ok(left), Ok(room)) => (left, room),
                     _ => {
+                        self.refused();
                         refuse(g, "the store's sizes do not read");
                         return None;
                     }
@@ -1116,6 +1129,7 @@ impl<'a, 'c, 'd, 's> Writer<'a, 'c, 'd, 's> {
                     .migration_short
                     .store(short, Ordering::Relaxed);
                 if short > 0 {
+                    self.refused();
                     let mut text = [0u8; 255];
                     refuse(
                         g,
@@ -1162,7 +1176,10 @@ impl<'a, 'c, 'd, 's> Writer<'a, 'c, 'd, 's> {
                             }
                         }
                     }
-                    o => refuse(g, outcome_message(&o)),
+                    o => {
+                        self.refused();
+                        refuse(g, outcome_message(&o));
+                    }
                 }
                 None
             }
@@ -1203,6 +1220,7 @@ impl<'a, 'c, 'd, 's> Writer<'a, 'c, 'd, 's> {
                         Some(Step::End(End::Swap))
                     }
                     o => {
+                        self.refused();
                         refuse(g, outcome_message(&o));
                         None
                     }
