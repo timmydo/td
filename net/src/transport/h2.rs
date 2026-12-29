@@ -29,6 +29,7 @@ use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use rustls::ClientConnection;
+use td_fetch_protocol::protocol::MAX_BROWSER_HEADERS;
 use td_h2::client::{self, Ended, OpenError, SendError};
 
 use super::{head_limit, Body, Error, Payload, Reach, Response, State, MAX_FIELDS};
@@ -85,11 +86,7 @@ type H2<'a> = client::Connection<STREAMS, &'a mut [u8], &'a mut [u8]>;
 /// Both HPACK buffers belong to, and stay charged to, this connection.
 fn buffers(browser: bool) -> Result<(BudgetVec<u8>, BudgetVec<u8>), td_alloc::BudgetError> {
     let block = head_limit(browser);
-    let field = if browser {
-        td_url::BROWSER.max_bytes().saturating_add("location".len())
-    } else {
-        client::MAX_FIELD
-    };
+    let field = if browser { block } else { client::MAX_FIELD };
     let budget = Budget::new(
         Budget::metadata_bytes()
             .saturating_add(block)
@@ -392,9 +389,6 @@ impl Board {
     }
 }
 
-/// RFC 9113 field list size includes 32 bytes per field and the status.
-const STATUS_BYTES: usize = 32 + ":status".len() + 3;
-
 /// One request on a connection, from its head to its response's end.
 struct Exchange {
     ticket: u64,
@@ -410,7 +404,6 @@ struct Exchange {
     /// server wants no more of it.
     sent_end: bool,
     fields: Vec<(String, Vec<u8>)>,
-    ordinary_bytes: usize,
     status: Option<u16>,
     /// Body octets received and not yet read, at most the stream window.
     inbound: Vec<u8>,
@@ -426,6 +419,14 @@ struct Exchange {
 }
 
 impl Exchange {
+    fn location_limit(&self) -> usize {
+        if self.fields.iter().any(|(name, _)| name == "location") {
+            client::MAX_FIELD - "location".len()
+        } else {
+            td_url::BROWSER.max_bytes()
+        }
+    }
+
     /// It waits on the server alone: its stream is open, its response has
     /// not ended, and its reader holds nothing the server could be held
     /// back by. A request that went still counts until the driver
@@ -439,6 +440,7 @@ impl Exchange {
 #[derive(Clone)]
 enum Outcome {
     Complete,
+    NoMemory,
     Location {
         bytes: usize,
         limit: usize,
@@ -455,6 +457,7 @@ enum Outcome {
 impl Outcome {
     fn error(&self) -> Error {
         match self {
+            Outcome::NoMemory => Error::Io(io::ErrorKind::OutOfMemory.into()),
             Outcome::Location { bytes, limit } => {
                 Error::Refused(super::location_length(*bytes, *limit, false))
             }
@@ -560,7 +563,6 @@ pub(super) fn exchange(
             body_done: !head.body,
             sent_end: false,
             fields: Vec::new(),
-            ordinary_bytes: STATUS_BYTES,
             status: None,
             inbound: Vec::new(),
             released: 0,
@@ -806,29 +808,15 @@ impl client::Handler for Deliver<'_> {
     fn field(&mut self, stream: u32, name: &[u8], value: &[u8]) -> Result<(), &'static str> {
         let exchange = self.0.stream(stream).ok_or("the request went")?;
         let name = std::str::from_utf8(name).map_err(|_| "a field name not ASCII")?;
-        // The decoder also bounds the whole list and the first
-        // Location value by this connection's block and scratch.
-        let location = name == "location" && !exchange.fields.iter().any(|(n, _)| n == name);
-        // Enforcing policies can fill the ordinary head. Unlike the
-        // first Location, their values count in full below.
-        let policy = self.1 && name == "content-security-policy";
-        if !location && !policy && name.len().saturating_add(value.len()) > client::MAX_FIELD {
-            if name == "location" {
-                self.oversized_location(stream, value.len());
-            }
-            return Err("response field over the bound");
+        if self.1 && name == "location" && value.len() > exchange.location_limit() {
+            self.oversized_location(stream, value.len());
+            return Err("redirect address over bound");
         }
-        exchange.ordinary_bytes = exchange
-            .ordinary_bytes
-            .saturating_add(32 + name.len())
-            .saturating_add(if location { 0 } else { value.len() });
-        if exchange.ordinary_bytes > super::MAX_HEAD {
-            return Err("response headers over the bound");
-        }
-        let copy = td_alloc::copy_vec(&td_alloc::Alloc::UNLIMITED, value)
-            .map_err(|_| "no room for response field")?;
-        exchange.fields.push((name.to_string(), copy));
-        Ok(())
+        let admission = td_alloc::Alloc::UNLIMITED;
+        super::push_response_field(&admission, &mut exchange.fields, name, value).map_err(|_| {
+            exchange.end.get_or_insert(Outcome::NoMemory);
+            super::NO_FIELD_SPACE
+        })
     }
 
     fn oversized_location(&mut self, stream: u32, bytes: usize) {
@@ -836,11 +824,7 @@ impl client::Handler for Deliver<'_> {
             return;
         }
         if let Some(exchange) = self.0.stream(stream) {
-            let limit = if exchange.fields.iter().any(|(name, _)| name == "location") {
-                client::MAX_FIELD - "location".len()
-            } else {
-                td_url::BROWSER.max_bytes()
-            };
+            let limit = exchange.location_limit();
             exchange
                 .end
                 .get_or_insert(Outcome::Location { bytes, limit });
@@ -873,8 +857,7 @@ impl client::Handler for Deliver<'_> {
         exchange.sent_end = true;
         exchange.outbound = Vec::new();
         if exchange.end.is_some() {
-            // A reset after completion, or a Location refusal with
-            // its decoded size already recorded.
+            // A reset after completion or a field refusal already recorded.
             return;
         }
         exchange.end = Some(if why.unprocessed() && exchange.status.is_none() {
@@ -1232,7 +1215,12 @@ fn config(browser: bool) -> client::Config {
         stream_window: STREAM_WINDOW,
         connection_window: STREAM_WINDOW.saturating_mul(STREAMS as u32),
         max_header_list: u32::try_from(head_limit(browser)).unwrap_or(u32::MAX),
-        max_fields: MAX_FIELDS,
+        // The HTTP/2 decoder counts :status as one field.
+        max_fields: if browser {
+            MAX_BROWSER_HEADERS + 1
+        } else {
+            MAX_FIELDS
+        },
     }
 }
 

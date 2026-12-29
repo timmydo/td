@@ -1,6 +1,37 @@
 use super::*;
 
 #[test]
+fn attachment_retains_only_the_safe_name_and_saves_it_verbatim() {
+    let temp = home();
+    let header = format!(
+        "attachment; extra={}; filename=../hello.pdf",
+        "x".repeat(200 << 10)
+    );
+    let table = Arc::new(Table::default().reply(
+        "https://example.org/file",
+        200,
+        &[
+            ("content-type", "application/octet-stream"),
+            ("content-disposition", &header),
+        ],
+        b"%PDF-1.7 test",
+    ));
+    let mut app = app_over(table.clone());
+    app.home = Some(temp.to_path_buf());
+    typed(&mut app, "example.org/file");
+    assert!(app.current.doc.holds());
+    assert_eq!(app.current.doc.save_name.as_deref(), Some("_hello.pdf"));
+    key(&mut app, "C-s");
+    assert!(save_done(&mut app).contains("_hello.pdf"));
+    assert_eq!(
+        std::fs::read(temp.join("Downloads/_hello.pdf")).unwrap(),
+        b"%PDF-1.7 test"
+    );
+    assert_eq!(table.urls(), ["https://example.org/file"]);
+    idle(&app);
+}
+
+#[test]
 fn html_attachments_are_offered_for_saving_without_running_or_refetching_them() {
     let temp = home();
     let markup = b"<title>Should not open</title><script src='/script.js'></script>";

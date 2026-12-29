@@ -36,7 +36,7 @@ fn the_last_directive_in_a_long_policy_controls_inline_scripts() {
     for (source, expected) in [("'none'", "."), ("'unsafe-inline'", "ran")] {
         let policy = format!(
             "default-src 'self';{}script-src {source}",
-            " ".repeat(20_124)
+            " ".repeat(80 << 10)
         );
         let headers = [MIME, (CSP, policy.as_str())];
         let (app, table) = visit(Table::default().reply(DOC, 200, &headers, INLINE.as_bytes()));
@@ -310,7 +310,7 @@ fn interrupted_local_form_keeps_its_redirect_rule_across_tabs() {
 fn policy_refusal_precedes_any_external_request() {
     let html = br#"<base href="/"><p id=x>.</p><script src="/main.js"></script>
         <script nonce=A>document.getElementById('x').textContent='ran'</script>"#;
-    let large = "a".repeat((64 << 10) + 1);
+    let large = "a".repeat((256 << 10) + 1);
     let many = "script-src *, ".repeat(33);
     for extra in [
         "sandbox allow-scripts",

@@ -1,5 +1,76 @@
 //! Fetch replies advance one borrowed line at a time.
-use crate::protocol::PROTOCOL;
+use crate::protocol::{
+    HEADER_FRAMING, MAX_BROWSER_HEAD, MAX_BROWSER_HEADERS, MAX_HEADERS, MAX_LINE, PROTOCOL,
+};
+
+/// Identical limits for the origin worker's output and the client's input.
+/// The HTTP codecs count origin framing. Here only names and values survive.
+pub struct ReplyLimits {
+    fields_left: usize,
+    bytes_left: usize,
+    address: usize,
+    location: bool,
+}
+
+impl ReplyLimits {
+    /// Zero selects an ordinary client.
+    pub fn new(address: usize) -> Self {
+        Self {
+            fields_left: if address == 0 {
+                MAX_HEADERS
+            } else {
+                MAX_BROWSER_HEADERS
+            },
+            bytes_left: MAX_BROWSER_HEAD,
+            address,
+            location: false,
+        }
+    }
+
+    /// Called only for an unterminated line that filled the ordinary buffer.
+    pub fn long_line(&self, prefix: &[u8]) -> Option<usize> {
+        if self.address == 0 || self.fields_left == 0 {
+            return None;
+        }
+        let field = prefix.strip_prefix(b"header ")?;
+        let mut bound = self.bytes_left + HEADER_FRAMING;
+        if field
+            .get(.."location:".len())?
+            .eq_ignore_ascii_case(b"location:")
+        {
+            if self.location {
+                return None;
+            }
+            bound = bound.min(
+                self.address
+                    .saturating_add("location".len() + HEADER_FRAMING),
+            );
+        }
+        (bound > MAX_LINE).then_some(bound)
+    }
+
+    pub fn admit(&mut self, name: &str, value: &str) -> Option<()> {
+        self.fields_left = self.fields_left.checked_sub(1)?;
+        if self.address == 0 {
+            // The reader already enforced the ordinary wire line length.
+            return Some(());
+        }
+        let bytes = name.len().checked_add(value.len())?;
+        self.bytes_left = self.bytes_left.checked_sub(bytes)?;
+        if name.eq_ignore_ascii_case("location") {
+            let limit = if self.location {
+                MAX_LINE - HEADER_FRAMING - "location".len()
+            } else {
+                self.address
+            };
+            self.location = true;
+            if value.len() > limit {
+                return None;
+            }
+        }
+        Some(())
+    }
+}
 
 /// How a reply head said its body comes.
 #[derive(Debug, PartialEq, Eq)]
@@ -156,6 +227,24 @@ pub fn body_size(framing: Framing, limit: u64) -> Result<usize, BodyError> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_browser_header_lines_can_extend_and_location_is_special() {
+        let mut prefix = [b'x'; MAX_LINE];
+        let mut limits = ReplyLimits::new(65536);
+        assert_eq!(limits.long_line(&prefix), None);
+        prefix[..7].copy_from_slice(b"header ");
+        assert_eq!(ReplyLimits::new(0).long_line(&prefix), None);
+        assert_eq!(
+            limits.long_line(&prefix),
+            Some(MAX_BROWSER_HEAD + HEADER_FRAMING)
+        );
+        prefix[..17].copy_from_slice(b"header LOCATION: ");
+        assert_eq!(limits.long_line(&prefix), Some(65536 + 18));
+        limits.admit("Location", "/").unwrap();
+        assert_eq!(limits.long_line(&prefix), None);
+        assert!(limits.admit("location", &"x".repeat(MAX_LINE)).is_none());
+    }
+
     #[test]
     fn frame_failures_preserve_the_last_accepted_total() {
         let mut large = u64::MAX - 1;

@@ -469,21 +469,21 @@ the address in the notice. A redirect cut short by the response
 head limit can give only a lower bound.
 Host names and the desktop portal retain their own smaller bounds.
 
-The browser opts in through its reply sink. A long `Location` uses
-charged scratch for the wire line. The reply keeps the copied field
-charged until released, even on a successful response. Such responses
-bypass the page cache. Only the first Location can exceed the ordinary
-line bound. Apply the address limit again after a policy upgrade or
-fragment inheritance, including a background navigation before the
-tab is selected.
+The browser opts in through its reply sink. Only the first Location
+can exceed the ordinary line bound. Apply the address limit again
+after a policy upgrade or fragment inheritance, including a background
+navigation before the tab is selected.
 
-**Long script policies.** Enforcing `Content-Security-Policy` fields
-share the script parser's 64 KiB value budget. They still count in
-full toward the origin's response head limit. A line over 8 KiB uses
-charged scratch and the reply keeps a charge for each such value.
-These replies also bypass the page cache. Refuse a policy that cannot
-be relayed in full. Report-only policies, other response fields and
-bodies keep their ordinary bounds.
+**Response headers.** The browser accepts a 256 KiB HTTP/1 head or
+decoded HTTP/2 list with up to 256 regular fields. This includes
+Location and all policy fields. The service and client recheck the
+total name and value bytes on the local wire. The browser charges
+scratch for lines over 8 KiB. Replies keep charges for long fields,
+long Locations and fields past the first 64 or the first 64 KiB of
+names and values. These replies bypass the page cache. Script policies must
+survive the relay in full. The script parser admits up to 256 KiB
+of policy headers and keeps separate limits on meta policies, rule
+count and keys. Body limits are independent of the head.
 
 **Redirects are td-web's.** Every request asks the service to follow
 none (`redirects 0`). For a 301, 302, 303, 307 or 308 with a
@@ -807,14 +807,15 @@ following a link, before anything is fetched.
 The name is the `content-disposition`'s `filename*` (RFC 8187, in UTF-8
 or ISO-8859-1), else its `filename`, a quoted string's escapes undone,
 else the last segment of the URL's path percent-decoded as UTF-8, else
-`download`, each bounded already by the fetch service's 8 KiB head line
+`download`, each bounded already by the browser's response head
 or td-url's URL; whichever is taken loses its control characters and
 the format characters td's grant paths refuse (td-authd/DESIGN.md,
 "Workload grant table"), has each `/` and `\` made `_`, drops dots and
 spaces from its start, in any mix, until neither leads, and spaces from
 its end, so it is one name in Downloads and no hidden file, `.` or
 `..`, and is cut at a character to `MAX_NAME` (200) bytes, an extension
-of at most 16 bytes kept however long the name; one with nothing left
+of at most 16 bytes kept however long the name. A held answer keeps
+only this safe name for repeated saves. A name with nothing left
 falls to the next. A save never overwrites. The worker opens an
 unnamed file with `O_TMPFILE` and mode 0600 through the directory's
 `/proc/self/fd` path. It writes the body and syncs the file before
@@ -3451,7 +3452,8 @@ Only the final response's headers can reach script. Always withhold
 Set-Cookie and Set-Cookie2. After any cross-origin hop, allow only
 Cache-Control, Content-Language, Content-Length, Content-Type,
 Expires, Last-Modified, Pragma and fields Access-Control-Expose-Headers
-grants. A wildcard there grants all except the cookie fields. A
+grants. Apply the same exposure checks to long and short fields.
+A wildcard grants all except the cookie fields. A
 malformed list grants nothing. Deliver the bounded body unchanged. Text and JSON reads decode UTF-8, replacing malformed
 sequences and stripping one leading BOM. Binary and Blob reads keep
 every byte. HTTP error statuses resolve normally. Denied,

@@ -90,8 +90,8 @@ pub struct Document {
     /// What the status row says once it has nothing better to say: the
     /// encoding, how much of the reply was read.
     pub note: Option<String>,
-    /// The reply's `content-disposition`, which names a saved file.
-    pub disposition: Option<String>,
+    /// The safe, bounded filename of a held reply, when known.
+    pub save_name: Option<String>,
     /// The answer to a form's POST (DESIGN.md §11, "Forms"): not fetched
     /// again unasked, as a save or a reload would.
     pub posted: Option<crate::fetch::Resent>,
@@ -169,7 +169,7 @@ impl Document {
             status,
             title: None,
             note: None,
-            disposition: None,
+            save_name: None,
             posted: None,
             resume: None,
             refetch: None,
@@ -535,6 +535,9 @@ impl Document {
                     None => None,
                 };
                 let mut doc = Self::own(Some(url), status, &said, want, fonts, &memory);
+                if held.is_some() {
+                    doc.save_name = delivery.name.take();
+                }
                 doc.held = held;
                 doc.pdf = pdf;
                 Some(Ok(doc))
@@ -609,7 +612,7 @@ impl ContentType {
     }
 }
 
-/// Whether to offer a save directly and the candidate name for PDF detection.
+/// Whether to offer a save directly and its safe name for saving and PDF detection.
 #[derive(Default)]
 pub struct Delivery {
     pub attachment: bool,

@@ -1433,28 +1433,22 @@ fn arrive(
                     }
                     grant
                 });
-            let content_type = loaded.reply.header("content-type").map(str::to_string);
-            // Moved out, not copied: it names a saved file.
+            let body = std::mem::take(&mut loaded.reply.body);
+            let content_type = loaded.reply.header("content-type");
             let disposition = attachment
-                .or_else(|| {
-                    loaded
-                        .reply
-                        .headers
-                        .iter()
-                        .position(|(name, _)| name == "content-disposition")
-                })
-                .map(|at| loaded.reply.headers.swap_remove(at).1);
-            // The name it would be saved under, for whether a reply served
-            // as `application/octet-stream` is a PDF: no other type needs it.
-            let octets = content_type.as_deref().is_some_and(|kind| {
+                .and_then(|at| loaded.reply.headers.get(at))
+                .map(|(_, value)| value.as_str())
+                .or_else(|| loaded.reply.header("content-disposition"));
+            // Octet streams need the URL fallback too for PDF detection.
+            let octets = content_type.is_some_and(|kind| {
                 kind.split(';').next().is_some_and(|essence| {
                     essence
                         .trim()
                         .eq_ignore_ascii_case("application/octet-stream")
                 })
             });
-            let name = octets
-                .then(|| save::name(renderer.budget(), disposition.as_deref(), &loaded.url).ok())
+            let name = (disposition.is_some() || octets)
+                .then(|| save::name(renderer.budget(), disposition, &loaded.url).ok())
                 .flatten();
             let (destination, room) = loaded
                 .url
@@ -1464,13 +1458,8 @@ fn arrive(
                 renderer.budget(),
                 destination,
                 loaded.reply.status,
-                (
-                    content_type.as_deref(),
-                    sheets.encoding,
-                    sheets.source,
-                    script,
-                ),
-                loaded.reply.body,
+                (content_type, sheets.encoding, sheets.source, script),
+                body,
                 want,
                 document::Delivery {
                     attachment: attachment.is_some(),
@@ -1536,7 +1525,6 @@ fn arrive(
                     }
                 }
             };
-            doc.disposition = disposition;
             // A document with no URL, made of a failure, has no entry to
             // send again.
             doc.posted = loaded.posted.filter(|_| doc.url.is_some());
@@ -4629,7 +4617,7 @@ impl App {
         // save and for td-pdf-view.
         let doc = &self.current.doc;
         let held = match doc.held() {
-            Some(body) => match doc.disposition.as_deref() {
+            Some(body) => match doc.save_name.as_deref() {
                 Some(named) => match td_alloc::string_in(&admission, named) {
                     Ok(named) => Some((body, Some(named))),
                     Err(_) => {

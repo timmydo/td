@@ -9,6 +9,19 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 
+#[test]
+fn response_field_refusal_publishes_nothing() {
+    let mut fields = Vec::new();
+    for attempts in 0..3 {
+        let admission = td_alloc::Alloc::new(attempts);
+        assert!(push_response_field(&admission, &mut fields, "X-Test", b"value").is_err());
+        assert!(fields.is_empty());
+    }
+    let admission = td_alloc::Alloc::new(3);
+    push_response_field(&admission, &mut fields, "X-Test", b"value").unwrap();
+    assert!(matches!(fields.as_slice(), [(name, value)] if name == "x-test" && value == b"value"));
+}
+
 /// A loopback origin answering one connection: it records the request
 /// head, writes `reply`, then holds the connection `hold` before closing.
 struct Origin {

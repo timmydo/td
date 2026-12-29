@@ -1447,7 +1447,6 @@ fn heads_past_the_room_of_one_pass_wait_for_the_next() {
                 body_done: true,
                 sent_end: false,
                 fields: Vec::new(),
-                ordinary_bytes: STATUS_BYTES,
                 status: None,
                 inbound: Vec::new(),
                 released: 0,

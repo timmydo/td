@@ -227,14 +227,15 @@ pub(super) fn saved(
     cookies: &Cookies,
     directory: &File,
     url: Url,
-    payload: Payload<'_>,
+    mut payload: Payload<'_>,
     state: &SaveState,
 ) -> Option<Cow<'static, str>> {
     let admission = &state.admission;
     let fetched;
-    let (name, body, from, stream, length) = match &payload {
-        Payload::Held(body, disposition) => (
-            save::name(admission, disposition.as_deref(), &url),
+    let (name, body, from, stream, length) = match &mut payload {
+        Payload::Held(body, name) => (
+            name.take()
+                .map_or_else(|| save::name(admission, None, &url), Ok),
             body.as_slice(),
             match fetcher
                 .address_budget()

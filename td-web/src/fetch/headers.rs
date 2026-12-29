@@ -244,7 +244,7 @@ pub(super) fn allowed(reply: &Reply, names: &str) -> bool {
 }
 
 pub(crate) fn response(reply: &Reply, cross: bool, budget: &Budget) -> Option<BudgetString> {
-    if reply.headers.len() > MAX_HEADERS {
+    if reply.headers.len() > td_fetch_client::MAX_BROWSER_HEADERS {
         return None;
     }
     let mut out = BudgetString::new(budget).ok()?;
@@ -273,7 +273,7 @@ pub(crate) fn response(reply: &Reply, cross: bool, budget: &Budget) -> Option<Bu
         {
             continue;
         }
-        if key.len() + value.len() > MAX_LINE || !valid(value) {
+        if !valid(value) {
             continue;
         }
         out.try_push_str(key).ok()?;
@@ -350,6 +350,34 @@ mod tests {
         assert!(!simple("range", "bytes=-4"));
         assert!(!simple("range", "bytes=1-3,5-7"));
         assert!(!simple("range", "bytes=+1-3"));
+    }
+
+    #[test]
+    fn browser_response_preserves_long_exposed_fields_and_hides_cookies() {
+        let budget = Budget::new(2 << 20).unwrap();
+        let mut reply = Reply::default();
+        let wide = "x".repeat(20_124);
+        for name in [
+            "content-security-policy",
+            "location",
+            "x-private",
+            "set-cookie",
+            "set-cookie2",
+        ] {
+            reply.headers.push((name.into(), wide.clone()));
+        }
+        reply.headers.push((
+            "access-control-expose-headers".into(),
+            "content-security-policy, location, set-cookie, set-cookie2".into(),
+        ));
+        let visible = format!("content-security-policy:{wide}\nlocation:{wide}\n");
+        let cross = response(&reply, true, &budget).unwrap();
+        assert_eq!(cross.as_str(), visible);
+        let local = response(&reply, false, &budget).unwrap();
+        assert!(local.starts_with(&visible));
+        assert!(local.contains("x-private:"));
+        assert!(!local.contains("set-cookie:"));
+        assert!(!local.contains("set-cookie2:"));
     }
 
     #[test]

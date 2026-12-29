@@ -60,7 +60,7 @@ fn seconds(text: &str) -> Option<u64> {
 
 fn freshness(reply: &Reply, now: u64) -> Option<Duration> {
     // A cached hit would need its own long header allowance.
-    if reply.status != 200 || reply.location_room.is_some() || reply.policy_room.is_some() {
+    if reply.status != 200 || reply.location_room.is_some() || reply.header_room.is_some() {
         return None;
     }
     let mut lifetime = None;
@@ -127,7 +127,7 @@ fn copy(budget: &Budget, source: &Reply) -> Option<Reply> {
         headers,
         body: td_alloc::copy_vec(budget, &source.body).ok()?,
         location_room: None,
-        policy_room: None,
+        header_room: None,
     })
 }
 
@@ -258,6 +258,36 @@ impl Cache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn browser_response_charges_excess_bytes_and_short_field_count() {
+        use td_fetch_client::ReplySink;
+        for (count, size, charged) in [
+            (8, 8000, false),
+            (32, 8000, true),
+            (63, 1, false),
+            (64, 1, true),
+        ] {
+            let budget = Budget::new(1 << 20).unwrap();
+            let before = budget.used();
+            let mut reply = Reply {
+                status: 200,
+                ..Reply::default()
+            };
+            let mut sink = BrowserSink::new(&mut reply, &budget);
+            sink.header("cache-control", "public, max-age=300").unwrap();
+            let value = "x".repeat(size);
+            for _ in 0..count {
+                sink.header("x", &value).unwrap();
+            }
+            assert_eq!(freshness(&reply, 0).is_none(), charged, "{count} by {size}");
+            assert_eq!(budget.used() > before, charged);
+            assert!(budget.used() - before >= (count * size).saturating_sub(64 << 10));
+            drop(reply);
+            assert_eq!(budget.used(), before);
+        }
+    }
 
     #[test]
     #[allow(clippy::unwrap_used)]

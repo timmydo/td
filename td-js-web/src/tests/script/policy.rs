@@ -288,8 +288,14 @@ fn policy_bounds_are_sticky() {
     assert!(!p.header("default-src *"));
     assert!(!p.valid());
     assert!(!p.external(None));
+    let mut policy = Policy::new(&b).unwrap();
+    assert!(policy.header(&"x".repeat(256 << 10)));
+    assert!(!policy.header("x"));
+    let mut meta = Policy::new(&b).unwrap();
+    assert!(meta.meta(&"x".repeat(64 << 10)));
+    assert!(!meta.meta("x"));
     for value in [
-        "x".repeat(65537),
+        "x".repeat((256 << 10) + 1),
         format!("script-src {}", "'nonce-allow' ".repeat(257)),
         String::from("script-src 'self'\r\n"),
     ] {

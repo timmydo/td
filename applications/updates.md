@@ -574,9 +574,9 @@ td-inflate for content decoding. So:
    for the most redirects it will have followed for it, `body N`, a
    blank line, and N bytes. The service replies `td-fetch 1`,
    `status 200`, `header` lines, `body N`, a blank line and N bytes, or
-   `td-fetch 1`, `error reason`, a blank line. A line is at most 8 KiB
-   and a head at most 64 headers, in either direction; an `error` line
-   is cut at the bound, not refused.
+   `td-fetch 1`, `error reason`, a blank line. The ordinary limits
+   are 8 KiB per line and 64 headers per head in either direction.
+   An `error` line is cut at the bound.
 
    Only the browser's service (`--websockets`) allows a longer HTTP
    address. With `redirects 0`, the standard roots, no Unix endpoint
@@ -586,14 +586,15 @@ td-inflate for content decoding. So:
    for redirect checks. The origin worker gets the same allowance for
    a stream with those same restrictions. The browser judges each hop.
 
-   In these replies, enforcing `Content-Security-Policy` lines may
-   also exceed 8 KiB. Their values together fit 64 KiB and each field
-   still counts in full toward the origin's ordinary head limit.
-   Refuse the reply if a policy cannot be relayed intact as UTF-8.
+   These browser replies take up to 256 KiB of HTTP/1 head bytes or
+   HTTP/2 decoded list bytes, including Location, with at most 256
+   regular fields. A field can use the remaining head space, subject
+   to the Location limits above. Both the relay and the client bound
+   the sum of name and value bytes again, excluding local framing.
    The browser supplies scratch from its budget for each long line.
-   Report-only policies, other fields, WebSocket requests and all
-   other services keep the ordinary bounds. The browser allowance is
-   part of both connection pool keys.
+   Refuse a reply if an enforcing policy cannot be relayed as UTF-8.
+   WebSocket upgrades and other services keep their existing bounds.
+   The browser allowance is part of both connection pool keys.
 
    The service refuses any scheme but
    `http` and `https`; a host that names, or resolves to, a loopback,
@@ -814,8 +815,9 @@ td-inflate for content decoding. So:
    The stream transport has only idle bounds, so an
    origin can keep one going as long as it likes, a byte within each
    bound at a time, and a blocking read is not interrupted from outside.
-   The transport holds a response head to 64 KiB and a chunk-size line
-   to 4 KiB, but the memory bound below does not rest on that. So a
+   The transport caps a response head at 64 KiB (256 KiB for the
+   browser) and a chunk-size line at 4 KiB. The memory bound below
+   is independent of those limits. So a
    streamed request's exchange with its origin
    runs in a process of its own, `td-fetchd origin`, the same binary
    started again under that name, which reads the request on its stdin
@@ -922,7 +924,7 @@ td-inflate for content decoding. So:
    decoder tables. There are at most eight HTTP/2 connections kept and,
    beside them, those carrying requests no kept one could take, at most
    one for each counted request in flight. Each holds about 90 KiB of
-   protocol state (about 205 KiB for a browser connection), TLS's
+   protocol state (about 524 KiB for a browser connection), TLS's
    buffers, about 96 KiB read ahead, 32 KiB of
    plaintext and its driver's output buffer (one pass over the board,
    its control output beside it small: heads opened

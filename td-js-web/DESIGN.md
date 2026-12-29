@@ -447,9 +447,10 @@ inline style elements; `Prepared::inline_style_imports` reports that
 narrower permission. These checks apply to requests. Local styling of
 the document remains independent of policy.
 
-The header and meta sets each admit at most 32 policies, 64 KiB of
-ASCII input and 256 nonce, digest or HTTPS origin keys. A refusal is sticky and
-prevents the whole scripting parse from being used.
+The header and meta sets each admit at most 32 policies and 256 nonce,
+digest or HTTPS origin keys. Header values share 256 KiB of ASCII
+input to match the browser response head. Meta values share 64 KiB.
+A refusal is sticky and prevents the whole scripting parse from being used.
 
 ## Script elements and response types
 

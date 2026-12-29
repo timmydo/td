@@ -148,23 +148,24 @@ its body handed over ahead of the windows and at most one stream window,
 256 KiB, of its response received and not yet read, since the driver
 gives a window back only as the request reads. The connection's window is
 sixteen stream windows, so responses held unread cannot stall another.
-An ordinary response head holds at most 64 KiB and 128 fields.
+An ordinary response head holds at most 64 KiB and 128 fields,
+including :status.
 
-A browser connection for requests with redirects disabled can take a
-64 KiB Location. Its key includes this choice. The driver borrows its
-block and field scratch from a byte budget per connection. Browser
-connections allow 128 KiB for the encoded block and decoded header
-list, with 64 KiB plus the name for Location scratch, about 205 KiB
-of protocol state altogether. Only the first Location value can use
-the extra room in a delivered response head. An enforcing
-Content-Security-Policy field can fill the ordinary 64 KiB head.
-Its name, value and 32 bytes of overhead all count, including for
-each repeated policy. This uses the same field scratch. Every other
-field, including further Locations and report-only policies, keeps
-the 16 KiB field and 64 KiB aggregate bounds. The fetch service also
-checks its own line limits before relaying these fields. Field counts,
-dynamic tables, frame limits and the server's own request limits are
-unchanged.
+A browser connection for requests with redirects disabled has its
+own pool key. The driver borrows its HPACK buffers from a byte budget
+per connection. Browser connections allow 256 KiB each for the
+encoded block and field scratch, about 524 KiB of protocol state
+altogether. The decoded list allows 256 regular fields plus :status
+and 256 KiB total. Each name, value and 32 bytes of overhead count,
+including :status and every Location. HTTP/1 allows 256 field lines
+and 256 KiB from the status line through the blank line.
+
+The first browser Location value can use up to 64 KiB within the
+head. Further Locations keep the 16 KiB field limit including the
+name on HTTP/2 and must fit the fetch protocol's ordinary line with
+its framing on HTTP/1. The fetch service checks its own line limits
+before relaying fields. Dynamic tables, frame limits and the
+server's own request limits are unchanged.
 Interim heads and trailers use the same bounded connection scratch
 and are discarded without copying fields into a delivered head.
 

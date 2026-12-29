@@ -25,6 +25,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rustls::ClientConfig;
+use td_fetch_protocol::protocol::{MAX_BROWSER_HEAD, MAX_BROWSER_HEADERS};
 use td_h1::response::{Asked, Framing, Parsed};
 
 mod conn;
@@ -59,15 +60,14 @@ pub(crate) fn direct_tls(
 
 /// The ordinary response head, status line through blank line.
 const MAX_HEAD: usize = 64 * 1024;
-/// The browser needs room for one full-size Location beside the head.
 fn head_limit(browser: bool) -> usize {
     if browser {
-        MAX_HEAD.saturating_add(td_url::BROWSER.max_bytes())
+        MAX_BROWSER_HEAD
     } else {
         MAX_HEAD
     }
 }
-/// The most field lines in one response head.
+/// The most field lines in an ordinary response head.
 const MAX_FIELDS: usize = 128;
 /// A chunk-size line, extensions included, and a body's trailers.
 const CHUNK_LIMITS: td_h1::chunked::Limits = td_h1::chunked::Limits {
@@ -1318,6 +1318,20 @@ enum Next {
 pub(crate) const REPEATED_LOCATION: usize =
     td_fetch_protocol::protocol::MAX_LINE - "header location: \n".len();
 
+const NO_FIELD_SPACE: &str = "no room for response field";
+
+fn push_response_field(
+    admission: &td_alloc::Alloc,
+    fields: &mut Vec<(String, Vec<u8>)>,
+    name: &str,
+    value: &[u8],
+) -> Result<(), td_alloc::Error> {
+    let mut name = td_alloc::string_in(admission, name)?;
+    name.make_ascii_lowercase();
+    let value = td_alloc::copy_vec(admission, value)?;
+    td_alloc::push_in(admission, fields, (name, value))
+}
+
 /// Never include either address: the original request may also be signed.
 pub(crate) fn location_length(bytes: usize, limit: usize, partial: bool) -> String {
     let length = td_fetch_protocol::protocol::LocationLength {
@@ -1339,7 +1353,7 @@ fn capped_location(input: &[u8]) -> Option<Error> {
         return None;
     }
     let mut limit = td_url::BROWSER.max_bytes();
-    for line in lines.take(MAX_FIELDS) {
+    for line in lines.take(MAX_BROWSER_HEADERS) {
         let complete = line.strip_suffix(b"\n");
         let line = complete.unwrap_or(line);
         let line = line.strip_suffix(b"\r").unwrap_or(line);
@@ -1366,19 +1380,24 @@ fn capped_location(input: &[u8]) -> Option<Error> {
 /// other informational head; at most `MAX_INTERIM` informational heads,
 /// 100s included, in one exchange.
 fn next_head(conn: &mut Conn, asked: Asked, heads: &mut Heads) -> Result<Next, Error> {
+    let admission = td_alloc::Alloc::UNLIMITED;
     let limits = td_h1::response::Limits {
         max_head: head_limit(heads.browser),
-        max_fields: MAX_FIELDS,
+        max_fields: if heads.browser {
+            MAX_BROWSER_HEADERS
+        } else {
+            MAX_FIELDS
+        },
     };
     let mut chunk = [0u8; READ_SIZE];
     loop {
         let mut headers = Vec::new();
-        let mut location = None;
+        let mut location = false;
         let mut oversized = None;
         let parsed = td_h1::response::parse(&heads.input, asked, limits, |name, value| {
             let name = std::str::from_utf8(name).map_err(|_| "a field name not ASCII")?;
             if heads.browser && name.eq_ignore_ascii_case("location") {
-                let limit = if location.is_some() {
+                let limit = if location {
                     REPEATED_LOCATION
                 } else {
                     td_url::BROWSER.max_bytes()
@@ -1387,14 +1406,14 @@ fn next_head(conn: &mut Conn, asked: Asked, heads: &mut Heads) -> Result<Next, E
                     oversized = Some((value.len(), limit));
                     return Err("redirect address over bound");
                 }
-                location.get_or_insert(value.len());
+                location = true;
             }
-            let copy = td_alloc::copy_vec(&td_alloc::Alloc::UNLIMITED, value)
-                .map_err(|_| "no room for response header")?;
-            headers.push((name.to_ascii_lowercase(), copy));
-            Ok(())
+            push_response_field(&admission, &mut headers, name, value).map_err(|_| NO_FIELD_SPACE)
         })
         .map_err(|error| {
+            if matches!(error, td_h1::Error::Refused(NO_FIELD_SPACE)) {
+                return Error::Io(io::ErrorKind::OutOfMemory.into());
+            }
             if let Some((bytes, limit)) = oversized {
                 return Error::Refused(location_length(bytes, limit, false));
             }
@@ -1405,14 +1424,7 @@ fn next_head(conn: &mut Conn, asked: Asked, heads: &mut Heads) -> Result<Next, E
             }
             Error::Protocol(unread(error))
         })?;
-        let ordinary = match &parsed {
-            Parsed::Incomplete => 0,
-            Parsed::Interim { consumed, .. } => *consumed,
-            Parsed::Final { consumed, .. } => consumed.saturating_sub(location.unwrap_or(0)),
-        };
-        if ordinary > MAX_HEAD {
-            return Err(Error::Protocol("too large: response head".into()));
-        }
+
         match parsed {
             Parsed::Incomplete => {
                 let room = limits
@@ -1428,7 +1440,7 @@ fn next_head(conn: &mut Conn, asked: Asked, heads: &mut Heads) -> Result<Next, E
                         "the connection closed before the response head ended".into(),
                     ));
                 }
-                td_alloc::reserve_vec(&td_alloc::Alloc::UNLIMITED, &mut heads.input, n)
+                td_alloc::reserve_vec(&admission, &mut heads.input, n)
                     .map_err(|_| Error::Io(io::ErrorKind::OutOfMemory.into()))?;
                 heads
                     .input

@@ -6,14 +6,15 @@ use td_alloc::{Budget, BudgetString, BudgetVec};
 use td_js::Termination;
 
 const MAX_POLICIES: usize = 32;
-const MAX_BYTES: usize = 64 << 10;
+const MAX_HEADER_BYTES: usize = 256 << 10;
+const MAX_META_BYTES: usize = 64 << 10;
 const MAX_KEYS: usize = 256;
 
 pub struct Policy {
     rules: BudgetVec<Rule>,
     lists: BudgetVec<Lists>,
     valid: bool,
-    bytes_left: usize,
+    bytes_used: usize,
     keys_left: usize,
     strings: bool,
     upgrades: bool,
@@ -235,7 +236,7 @@ impl Policy {
             rules: BudgetVec::new(b)?,
             lists: BudgetVec::new(b)?,
             valid: true,
-            bytes_left: MAX_BYTES,
+            bytes_used: 0,
             keys_left: MAX_KEYS,
             strings: true,
             upgrades: false,
@@ -261,7 +262,12 @@ impl Policy {
             return false;
         }
         self.valid = false;
-        if value.len() > self.bytes_left
+        let limit = if meta {
+            MAX_META_BYTES
+        } else {
+            MAX_HEADER_BYTES
+        };
+        if value.len() > limit.saturating_sub(self.bytes_used)
             || (meta && value.contains(','))
             || !value
                 .bytes()
@@ -269,7 +275,7 @@ impl Policy {
         {
             return false;
         }
-        self.bytes_left -= value.len();
+        self.bytes_used += value.len();
         for policy in value.split(',') {
             if self.rules.len() >= MAX_POLICIES || self.rule(policy, meta).is_none() {
                 return false;

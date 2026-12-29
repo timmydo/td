@@ -499,7 +499,7 @@ fn hidden(c: char) -> bool {
 /// any mix until neither leads (no hidden file, no `.` or `..`), spaces
 /// from its end, and at most `MAX_NAME` bytes, cut at a character and
 /// keeping a short extension; none when nothing is left. `raw` is bounded
-/// already, by the fetch service's 8 KiB head line or by td-url's URL.
+/// already, by the browser's response head or by td-url's URL.
 fn safe(admission: &impl Reservations, raw: &str) -> Result<Option<String>, td_alloc::Error> {
     let mut kept = String::new();
     td_alloc::reserve_string_in(admission, &mut kept, raw.len())?;

@@ -93,10 +93,10 @@ use td_alloc::{Budget, BudgetShared};
 
 pub(crate) use td_fetch_protocol::protocol::PROTOCOL;
 use td_fetch_protocol::protocol::{
-    bulk_scope, Method, BROWSER_CSP_PREFIX, MAX_BROWSER_CSP, MAX_DEADLINE, MAX_HEADERS, MAX_LINE,
-    MAX_REDIRECTS, MAX_REQUEST_BODY, MAX_RESPONSE_BODY, MAX_TLS_CA, MIN_DEADLINE, OVER_LIMIT,
+    bulk_scope, Method, MAX_BROWSER_HEADERS, MAX_DEADLINE, MAX_HEADERS, MAX_LINE, MAX_REDIRECTS,
+    MAX_REQUEST_BODY, MAX_RESPONSE_BODY, MAX_TLS_CA, MIN_DEADLINE, OVER_LIMIT,
 };
-use td_fetch_protocol::reply::MAX_CHUNK;
+use td_fetch_protocol::reply::{ReplyLimits, MAX_CHUNK};
 
 /// Requests read and counted requests served at once; the rest wait in the
 /// listen queue. The request body is dropped before reading the response.
@@ -788,7 +788,7 @@ fn handle(
 
 fn read_line(reader: &mut impl BufRead) -> Result<Option<String>, Fault> {
     let admission = td_alloc::Alloc::UNLIMITED;
-    head_line(reader, &admission, None, 0)
+    head_line(reader, &admission, None, None)
 }
 
 /// Only extend a line after its exact framing prefix has arrived.
@@ -796,7 +796,7 @@ fn head_line(
     reader: &mut impl BufRead,
     admission: &dyn td_alloc::Reservations,
     address: Option<&[u8]>,
-    policy_left: usize,
+    reply: Option<&ReplyLimits>,
 ) -> Result<Option<String>, Fault> {
     // Both read_until calls have their entire allowance reserved.
     let no_room = |_| Fault::Refused(String::new());
@@ -813,8 +813,8 @@ fn head_line(
     if read == MAX_LINE && raw.last() != Some(&b'\n') {
         if let Some(prefix) = address.filter(|p| raw.starts_with(p)) {
             bound = td_url::BROWSER.max_bytes().saturating_add(prefix.len() + 1);
-        } else if policy_left > 0 && raw.starts_with(BROWSER_CSP_PREFIX) {
-            bound = policy_left.saturating_add(BROWSER_CSP_PREFIX.len() + 1);
+        } else if let Some(bytes) = reply.and_then(|limits| limits.long_line(&raw)) {
+            bound = bytes;
         }
         if bound > read {
             let remaining = bound.saturating_sub(read);
@@ -874,7 +874,7 @@ fn http_request(
             reader,
             &admission,
             (browser && url.is_none()).then_some(b"url "),
-            0,
+            None,
         )?
         .ok_or_else(|| Fault::Malformed("head ended without a blank line".into()))?;
         if line.is_empty() {
@@ -1499,6 +1499,9 @@ fn origin_fault(url: &str, error: transport::Error) -> Fault {
     };
     match error {
         transport::Error::Refused(reason) => Fault::Refused(reason),
+        transport::Error::Io(error) if error.kind() == io::ErrorKind::OutOfMemory => {
+            Fault::Refused(String::new())
+        }
         other => Fault::Transport(format!("{url}: {other}")),
     }
 }
@@ -1558,13 +1561,20 @@ fn send_origin(
     // Each distinct name once, in the order first sent, its values in
     // order. Never discard a malformed grant or redirect, which could
     // make an ambiguous response look authorized.
+    let max_fields = if browser {
+        MAX_BROWSER_HEADERS
+    } else {
+        MAX_HEADERS
+    };
+    let admission = td_alloc::Alloc::UNLIMITED;
+    let no_room = |_| Fault::Refused(String::new());
     let mut relayed = Vec::new();
     let mut named: Vec<&str> = Vec::new();
     for (name, _) in response.fields() {
         if named.contains(&name) || CONNECTION_HEADERS.contains(&name) {
             continue;
         }
-        named.push(name);
+        td_alloc::push_in(&admission, &mut named, name).map_err(no_room)?;
         // Dropping one policy can allow script the origin forbade.
         let policy = browser && name == "content-security-policy";
         if (policy
@@ -1595,9 +1605,9 @@ fn send_origin(
             .filter_map(|value| std::str::from_utf8(value).ok())
             .enumerate()
         {
-            if relayed.len() >= MAX_HEADERS {
+            if relayed.len() >= max_fields {
                 return Err(Fault::Refused(format!(
-                    "response over {MAX_HEADERS} headers"
+                    "response over {max_fields} headers"
                 )));
             }
             if browser && name == "location" {
@@ -1613,16 +1623,16 @@ fn send_origin(
                         false,
                     )));
                 }
-            } else if !policy
+            } else if !browser
                 && "header ".len() + name.len() + ": ".len() + value.len() + 1 > MAX_LINE
             {
                 return Err(Fault::Refused(format!(
                     "response header over {MAX_LINE} bytes"
                 )));
             }
-            let value = td_alloc::string_in(&td_alloc::Alloc::UNLIMITED, value)
-                .map_err(|_| Fault::Refused("no room for response header".into()))?;
-            relayed.push((name.to_string(), value));
+            let name = td_alloc::string_in(&admission, name).map_err(no_room)?;
+            let value = td_alloc::string_in(&admission, value).map_err(no_room)?;
+            td_alloc::push_in(&admission, &mut relayed, (name, value)).map_err(no_room)?;
         }
     }
     drop(named);
@@ -2050,21 +2060,18 @@ fn read_origin_head(output: &mut impl BufRead, browser: bool) -> Result<String, 
     let admission = td_alloc::Alloc::UNLIMITED;
     let mut text = td_alloc::format_in(&admission, format_args!("{PROTOCOL}\n{status}\n"))
         .map_err(|_| None)?;
-    let mut location = false;
-    let mut policy_left = MAX_BROWSER_CSP;
-    for count in 0..=MAX_HEADERS {
-        let extend = browser && count < MAX_HEADERS;
-        let line = head_line(
-            output,
-            &admission,
-            (extend && !location).then_some(b"header location: "),
-            if extend { policy_left } else { 0 },
-        )
-        .map_err(|fault| match fault {
-            Fault::Refused(_) => None,
-            _ => broken(),
-        })?
-        .ok_or(None)?;
+    let mut limits = ReplyLimits::new(if browser {
+        td_url::BROWSER.max_bytes()
+    } else {
+        0
+    });
+    loop {
+        let line = head_line(output, &admission, None, Some(&limits))
+            .map_err(|fault| match fault {
+                Fault::Refused(_) => None,
+                _ => broken(),
+            })?
+            .ok_or(None)?;
         if line == "stream" {
             blank(output)?;
             td_alloc::push_str_in(&admission, &mut text, "stream\n\n").map_err(|_| None)?;
@@ -2073,17 +2080,13 @@ fn read_origin_head(output: &mut impl BufRead, browser: bool) -> Result<String, 
         let Some(field) = line.strip_prefix("header ") else {
             return Err(broken());
         };
-        if let Some((name, value)) = field.split_once(':') {
-            location |= name.eq_ignore_ascii_case("location");
-            if browser && name.eq_ignore_ascii_case("content-security-policy") {
-                let value = value.strip_prefix(' ').unwrap_or(value);
-                policy_left = policy_left.checked_sub(value.len()).ok_or_else(broken)?;
-            }
-        }
+        let (name, value) = field.split_once(':').ok_or_else(broken)?;
+        limits
+            .admit(name, value.strip_prefix(' ').unwrap_or(value))
+            .ok_or_else(broken)?;
         td_alloc::write_fmt_in(&admission, &mut text, format_args!("{line}\n"))
             .map_err(|_| None)?;
     }
-    Err(broken())
 }
 
 fn read_origin_frame(output: &mut impl BufRead) -> Result<Option<Vec<u8>>, Unheard> {
@@ -2410,9 +2413,7 @@ fn stream_from_origin(
         }
         Err(fault) => return write_fault(output, &fault),
     }
-    let mut head = reply_head(status, &headers);
-    head.push_str("stream\n\n");
-    output.write_all(head.as_bytes())?;
+    write_head(output, status, &headers, format_args!("stream"))?;
     output.flush()?;
     let mut reader = response.into_body();
     let mut buffer = vec![0u8; MAX_CHUNK];
@@ -2510,18 +2511,33 @@ fn refused_v4(v4: Ipv4Addr, policy: Policy) -> Option<&'static str> {
 }
 
 fn write_reply(writer: &mut impl Write, reply: &Reply) -> io::Result<()> {
-    let mut head = reply_head(reply.status, &reply.headers);
-    head.push_str(&format!("body {}\n\n", reply.body.len()));
-    writer.write_all(head.as_bytes())?;
+    write_head(
+        writer,
+        reply.status,
+        &reply.headers,
+        format_args!("body {}", reply.body.len()),
+    )?;
     writer.write_all(&reply.body)?;
     writer.flush()
 }
 
-/// The reply head to its framing line: the protocol, the status and the
-/// origin's headers.
-fn reply_head(status: u16, headers: &[(String, String)]) -> String {
-    let mut head = format!("{PROTOCOL}\nstatus {status}\n");
+/// Prepare the whole head before publishing any field.
+fn write_head(
+    writer: &mut impl Write,
+    status: u16,
+    headers: &[(String, String)],
+    framing: std::fmt::Arguments<'_>,
+) -> io::Result<()> {
+    let admission = td_alloc::Alloc::UNLIMITED;
+    let mut head = td_alloc::format_in(&admission, format_args!("{PROTOCOL}\nstatus {status}\n"))
+        .map_err(|_| io::ErrorKind::OutOfMemory)?;
     for (name, value) in headers {
+        let len = name
+            .len()
+            .saturating_add(value.len())
+            .saturating_add(td_fetch_protocol::protocol::HEADER_FRAMING);
+        td_alloc::reserve_string_in(&admission, &mut head, len)
+            .map_err(|_| io::ErrorKind::OutOfMemory)?;
         head.push_str("header ");
         head.push_str(name);
         head.push_str(": ");
@@ -2534,7 +2550,9 @@ fn reply_head(status: u16, headers: &[(String, String)]) -> String {
         );
         head.push('\n');
     }
-    head
+    td_alloc::write_fmt_in(&admission, &mut head, format_args!("{framing}\n\n"))
+        .map_err(|_| io::ErrorKind::OutOfMemory)?;
+    writer.write_all(head.as_bytes())
 }
 
 fn write_fault(writer: &mut impl Write, fault: &Fault) -> io::Result<()> {
@@ -3048,7 +3066,11 @@ mod tests {
                 format!("Location: /ok\r\nLocation: {long}"),
                 false,
             ),
-            ("aggregate", format!("Location: /ok\r\nx: {full}"), false),
+            (
+                "aggregate",
+                format!("Location: /ok\r\nx: {}", "x".repeat(256 << 10)),
+                false,
+            ),
             (
                 "ordinary extra",
                 format!("Location: {full}\r\nLocation: /ok"),
@@ -3065,8 +3087,8 @@ mod tests {
     }
 
     #[test]
-    fn browser_address_no_extra_room_for_interim_heads() {
-        let long = "x".repeat(td_url::BROWSER.max_bytes());
+    fn browser_response_bounds_interim_heads_too() {
+        let long = "x".repeat(256 << 10);
         let reply = format!("HTTP/1.1 103 Early Hints\r\nLocation: {long}\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
         assert!(browser_head(reply).is_err());
     }
@@ -3229,6 +3251,15 @@ mod tests {
     }
 
     #[test]
+    fn browser_response_storage_refusal_does_not_format_a_diagnostic() {
+        let fault = origin_fault(
+            "https://h/",
+            transport::Error::Io(io::ErrorKind::OutOfMemory.into()),
+        );
+        assert!(matches!(fault, Fault::Refused(text) if text.is_empty()));
+    }
+
+    #[test]
     fn browser_address_refusals_do_not_repeat_long_queries() {
         let bytes = td_url::BROWSER.max_bytes();
         let query = format!(
@@ -3310,7 +3341,7 @@ mod tests {
     fn browser_address_refusals_count_a_complete_location_in_an_unfinished_head() {
         let bytes = td_url::BROWSER.max_bytes() + 1;
         let mut head = format!("HTTP/1.1 302 Found\nLocation: {}\nX: ", "x".repeat(bytes));
-        head.push_str(&"y".repeat((128 << 10) - head.len()));
+        head.push_str(&"y".repeat((256 << 10) - head.len()));
         let error = browser_head(head).err().unwrap();
         assert_eq!(
             error.to_string(),
@@ -3327,11 +3358,11 @@ mod tests {
         let prefix = "HTTP/1.1 302 Found\r\nLoCaTiOn:\t";
         let partial = format!(
             "{prefix}/?secret={}",
-            "x".repeat((128 << 10) - prefix.len() - "/?secret=".len())
+            "x".repeat((256 << 10) - prefix.len() - "/?secret=".len())
         );
         let error = browser_head(partial).err().unwrap();
         let error = origin_fault("https://h/?private", error).line();
-        let seen = (128 << 10) - prefix.len();
+        let seen = (256 << 10) - prefix.len();
         assert_eq!(
             error,
             format!(
@@ -3364,7 +3395,7 @@ mod tests {
         assert_eq!(read_origin_head(&mut head.as_bytes(), true).unwrap(), head);
         assert!(read_origin_head(&mut head.as_bytes(), false).is_err());
         for bad in [
-            head.replace("location", "x"),
+            head.replace("header location", "unexpected key"),
             head.replace("location: ", "location: x"),
         ] {
             assert!(read_origin_head(&mut bad.as_bytes(), true).is_err());
@@ -5255,12 +5286,14 @@ mod tests {
     }
 
     #[test]
-    fn browser_policy_passes_http1_and_only_for_browser_responses() {
-        let policy = "x".repeat(MAX_LINE);
+    fn browser_response_wide_http1_fields_require_browser_scope() {
+        let policy = "x".repeat(20_124);
         for (browser, name, allowed) in [
             (true, "Content-Security-Policy", true),
             (false, POLICY, false),
-            (true, "content-security-policy-report-only", false),
+            (true, "content-security-policy-report-only", true),
+            (true, "link", true),
+            (false, "link", false),
         ] {
             let response =
                 format!("HTTP/1.1 200 OK\r\n{name}: {policy}\r\nContent-Length: 0\r\n\r\n");
@@ -5278,23 +5311,38 @@ mod tests {
             assert_eq!(server.join().unwrap().len(), 1);
             assert_eq!(reply.is_ok(), allowed);
             if let Ok(reply) = reply {
-                assert!(reply.headers.contains(&(POLICY.into(), policy.clone())));
+                assert!(reply
+                    .headers
+                    .contains(&(name.to_ascii_lowercase(), policy.clone())));
             }
         }
     }
 
     #[test]
-    fn browser_policy_keeps_other_field_and_head_limits() {
-        let policy = vec![b'X'; 20_124];
-        assert!(h2_policy(false, POLICY, vec![policy.clone()]).is_err());
-        for name in ["content-security-policy-report-only", "x-ordinary"] {
-            assert!(h2_policy(true, name, vec![policy.clone()]).is_err());
+    fn browser_response_fields_share_the_http2_list_budget() {
+        let wide = vec![b'X'; 20_124];
+        for name in [
+            "content-security-policy-report-only",
+            "link",
+            "reporting-endpoints",
+            "x-ordinary",
+        ] {
+            assert!(h2_policy(false, name, vec![wide.clone()]).is_err());
+            let reply = h2_policy(true, name, vec![wide.clone()]).unwrap();
+            assert_eq!(reply.headers[0].1.as_bytes(), wide);
         }
-        // The ordinary list counts :status and 32 bytes per field.
-        let room = MAX_BROWSER_CSP - (32 + ":status".len() + 3) - (32 + POLICY.len());
+        let room = (256 << 10) - (32 + ":status".len() + 3) - (32 + POLICY.len());
         assert!(h2_policy(true, POLICY, vec![vec![b'X'; room]]).is_ok());
         assert!(h2_policy(true, POLICY, vec![vec![b'X'; room + 1]]).is_err());
-        assert!(h2_policy(true, POLICY, vec![policy; 4]).is_err());
+        assert!(h2_policy(true, POLICY, vec![wide; 14]).is_err());
+    }
+
+    #[test]
+    fn browser_response_accepts_many_small_headers_but_still_bounds_work() {
+        let values = vec![b"v".to_vec(); 256];
+        assert_eq!(h2_policy(true, "x", values).unwrap().headers.len(), 256);
+        assert!(h2_policy(true, "x", vec![b"v".to_vec(); 257]).is_err());
+        assert!(h2_policy(false, "x", vec![b"v".to_vec(); 65]).is_err());
     }
 
     #[test]
@@ -5308,32 +5356,33 @@ mod tests {
     #[test]
     fn browser_policy_line_refuses_without_publishing_a_prefix() {
         let line = format!("header {POLICY}: {}", "x".repeat(20_124));
+        let limits = ReplyLimits::new(td_url::BROWSER.max_bytes());
         let wire = format!("{line}\n");
         for attempts in [0, 1] {
             let admission = td_alloc::Alloc::new(attempts);
             let mut input = wire.as_bytes();
-            let result = head_line(&mut input, &admission, None, MAX_BROWSER_CSP);
+            let result = head_line(&mut input, &admission, None, Some(&limits));
             assert!(matches!(result, Err(Fault::Refused(reason)) if reason.is_empty()));
             assert_eq!(input.len(), wire.len() - attempts * MAX_LINE);
         }
         let admission = td_alloc::Alloc::new(2);
         assert_eq!(
-            head_line(&mut wire.as_bytes(), &admission, None, MAX_BROWSER_CSP).unwrap(),
+            head_line(&mut wire.as_bytes(), &admission, None, Some(&limits)).unwrap(),
             Some(line)
         );
     }
 
     #[test]
-    fn browser_policy_worker_checks_the_shared_policy_allowance_beside_location() {
-        let size = MAX_BROWSER_CSP;
-        let policy = "x".repeat(size / 2);
+    fn browser_response_worker_counts_short_and_long_fields_together() {
         let location = "a".repeat(td_url::BROWSER.max_bytes());
+        let size = (256 << 10) - "location".len() - location.len() - 2 * POLICY.len();
+        let policy = "x".repeat(size / 2);
         let head = format!("{PROTOCOL}\nstatus 200\nheader {POLICY}: {policy}\nheader location: {location}\nheader {POLICY}: {policy}\nstream\n\n");
         assert_eq!(read_origin_head(&mut head.as_bytes(), true).unwrap(), head);
         assert!(read_origin_head(&mut head.as_bytes(), false).is_err());
         for bad in [
             head.replace("stream\n", &format!("header {POLICY}: x\nstream\n")),
-            head.replace(POLICY, "content-security-policy-report-only"),
+            head.replace("header location:", "header Location-Longer:"),
             head.replace(
                 "stream\n",
                 &format!("header location: {location}\nstream\n"),
@@ -5344,7 +5393,7 @@ mod tests {
     }
 
     #[test]
-    fn browser_address_room_does_not_extend_other_response_headers() {
+    fn browser_response_keeps_multiple_ordinary_fields_above_64_kib() {
         use crate::transport::h2::tests::{Server, Spoken, ONLY_H2};
         let server = Server::start(ONLY_H2, 1, |_, spoken| {
             let Spoken::H2(mut peer) = spoken else {
@@ -5369,7 +5418,7 @@ mod tests {
             LENIENT,
             Duration::from_secs(5)
         )
-        .is_err());
+        .is_ok());
         server.join();
     }
 

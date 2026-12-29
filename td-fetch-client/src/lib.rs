@@ -31,12 +31,12 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 pub use protocol::{
-    over_limit, LocationLength, MAX_HEADERS, MAX_LINE, MAX_REQUEST_BODY, MAX_TLS_CA,
+    over_limit, LocationLength, HEADER_FRAMING, MAX_BROWSER_HEAD, MAX_BROWSER_HEADERS, MAX_HEADERS,
+    MAX_LINE, MAX_REQUEST_BODY, MAX_TLS_CA,
 };
 use protocol::{script_https, MAX_RESPONSE_BODY as DEFAULT_LIMIT, PROTOCOL};
 use reply::MAX_CHUNK;
-/// Value bytes in an enforcing policy line that needs no extra scratch.
-pub const MAX_INLINE_CSP: usize = MAX_LINE - protocol::BROWSER_CSP_PREFIX.len() - 1;
+
 const SOCKET_DIRECTORY: &str = "td-fetch";
 const SOCKET_FILE: &str = "socket";
 /// The service answers a counted request within its budgets (a minute for
@@ -338,8 +338,7 @@ pub trait ReplySink {
     fn address_limit(&self) -> usize {
         0
     }
-    /// Scratch for the first Location or an enforcing Content-Security-Policy
-    /// line in a browser reply if it exceeds the ordinary bound.
+    /// Caller-owned scratch for a browser reply field beyond the ordinary line.
     fn header_buffer(
         &mut self,
         _bytes: usize,
@@ -1363,30 +1362,13 @@ fn parse_head(
     let mut scratch = [0; MAX_LINE];
     let first = read_line(reader, &mut scratch)?;
     let mut reply = reply::Reply::begin(first).map_err(reply_error)?;
-    let mut headers = 0;
-    let mut location = false;
-    let browser = storage.address_limit() != 0;
-    let mut policy_left = protocol::MAX_BROWSER_CSP;
+    let mut limits = reply::ReplyLimits::new(storage.address_limit());
     loop {
         let mut long;
         let line = if let Some(n) = read_part(reader, &mut scratch, 0)? {
             line_text(&scratch, n)?
         } else {
-            const LOCATION: &[u8] = b"header location: ";
-            if !browser || headers >= MAX_HEADERS {
-                return Err(over_line());
-            }
-            let (limit, prefix) = if !location && scratch.starts_with(LOCATION) {
-                (storage.address_limit(), LOCATION)
-            } else if scratch.starts_with(protocol::BROWSER_CSP_PREFIX) {
-                (policy_left, protocol::BROWSER_CSP_PREFIX)
-            } else {
-                return Err(over_line());
-            };
-            let bytes = limit
-                .checked_add(prefix.len() + 1)
-                .filter(|n| *n > MAX_LINE)
-                .ok_or_else(over_line)?;
+            let bytes = limits.long_line(&scratch).ok_or_else(over_line)?;
             long = storage
                 .header_buffer(bytes)
                 .filter(|buf| buf.len() == bytes)
@@ -1400,14 +1382,7 @@ fn parse_head(
         match reply.line(line).map_err(reply_error)? {
             reply::Line::More => {}
             reply::Line::Header(name, value) => {
-                if headers >= MAX_HEADERS {
-                    return Err(Error::Io("too many response headers".into()));
-                }
-                headers += 1;
-                location |= name.eq_ignore_ascii_case("location");
-                if browser && name.eq_ignore_ascii_case("content-security-policy") {
-                    policy_left = policy_left.checked_sub(value.len()).ok_or_else(over_line)?;
-                }
+                limits.admit(name, value).ok_or_else(over_line)?;
                 storage
                     .header(name, value)
                     .ok_or_else(|| Error::Io(String::new()))?;
@@ -1422,7 +1397,7 @@ fn reply_error(err: reply::Invalid<'_>) -> Error {
     Error::Io(match err {
         Protocol(first) => format!("the reply began {first:?}, not {PROTOCOL:?}"),
         Status(value) => format!("status {value:?}"),
-        Header(value) => format!("header line {value:?}"),
+        Header(_) => "malformed reply header".into(),
         Duplicate => "a reply framed twice".into(),
         Length(value) => format!("body {value:?}"),
         Fault(value) => return fault(value),
@@ -1779,16 +1754,16 @@ mod tests {
                 assert_eq!(sink.fields, if ok { 2 } else { 1 });
             }
         }
-        let fields = "header x: ok\n".repeat(MAX_HEADERS);
+        let fields = "header x: ok\n".repeat(MAX_BROWSER_HEADERS);
         let text = format!("{PROTOCOL}\nstatus 302\n{fields}header location: {long}\nbody 0\n\n");
         let mut sink = Sink::default();
         assert!(parse_head(&mut text.as_bytes(), &mut sink).is_err());
         assert_eq!(sink.buffers, 0);
-        assert_eq!(sink.fields, MAX_HEADERS);
+        assert_eq!(sink.fields, MAX_BROWSER_HEADERS);
     }
 
     #[test]
-    fn browser_scratch_is_only_for_long_locations_and_enforcing_policies() {
+    fn browser_scratch_follows_the_remaining_head_budget() {
         struct Sink {
             room: bool,
             used: bool,
@@ -1820,16 +1795,19 @@ mod tests {
             ("location", 65536, false, false, true),
             ("content-security-policy", 20124, true, true, true),
             ("content-security-policy", 65536, true, true, true),
-            ("content-security-policy", 65537, true, false, true),
+            ("content-security-policy", 65537, true, true, true),
             ("content-security-policy", 20124, false, false, true),
             (
                 "content-security-policy-report-only",
                 20124,
                 true,
-                false,
-                false,
+                true,
+                true,
             ),
-            ("x", 8192, true, false, false),
+            ("link", 8192, true, true, true),
+            ("reporting-endpoints", 20124, false, false, true),
+            ("x", (256 << 10) - 1, true, true, true),
+            ("x", 256 << 10, true, false, true),
         ] {
             let text = format!(
                 "{PROTOCOL}\nstatus 302\nheader {name}: {}\nbody 0\n\n",
@@ -1854,8 +1832,12 @@ mod tests {
         for framing in ["body 0", "stream"] {
             for extra in [0, 1] {
                 let first = "default-src 'self'";
-                let last = "a".repeat(protocol::MAX_BROWSER_CSP - first.len() + extra);
                 let location = "b".repeat(MAX_LINE);
+                let prior = first.len()
+                    + location.len()
+                    + "location".len()
+                    + 2 * "content-security-policy".len();
+                let last = "a".repeat(MAX_BROWSER_HEAD - prior + extra);
                 let text = format!(
                     "{PROTOCOL}\nstatus 302\nheader Content-Security-Policy: {first}\n\
                      header location: {location}\nheader content-security-policy: {last}\n{framing}\n\n"

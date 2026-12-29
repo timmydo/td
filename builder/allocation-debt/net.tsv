@@ -33,10 +33,10 @@ net/src/fetch.rs	allocating-conversion	9
 net/src/fetch.rs	allocation-macro	16
 net/src/fetch.rs	unchecked-growth-or-clone	2
 net/src/fetchd.rs	allocating-constructor	2
-net/src/fetchd.rs	allocating-conversion	24
-net/src/fetchd.rs	allocation-macro	86
+net/src/fetchd.rs	allocating-conversion	23
+net/src/fetchd.rs	allocation-macro	84
 net/src/fetchd.rs	heap-owner	4
-net/src/fetchd.rs	unchecked-growth-or-clone	26
+net/src/fetchd.rs	unchecked-growth-or-clone	22
 net/src/fetchd/fetch_pool.rs	unchecked-growth-or-clone	2
 net/src/flathub.rs	allocating-conversion	3
 net/src/flathub.rs	allocation-macro	5
@@ -136,10 +136,10 @@ net/src/transport/conn.rs	allocating-conversion	5
 net/src/transport/conn.rs	allocation-macro	4
 net/src/transport/conn.rs	heap-owner	5
 net/src/transport/h2.rs	allocating-constructor	1
-net/src/transport/h2.rs	allocating-conversion	16
+net/src/transport/h2.rs	allocating-conversion	15
 net/src/transport/h2.rs	allocation-macro	15
 net/src/transport/h2.rs	heap-owner	1
-net/src/transport/h2.rs	unchecked-growth-or-clone	16
+net/src/transport/h2.rs	unchecked-growth-or-clone	15
 net/src/transport/h2/tests.rs	allocating-conversion	47
 net/src/transport/h2/tests.rs	allocation-macro	11
 net/src/transport/h2/tests.rs	heap-owner	24
@@ -148,7 +148,7 @@ net/src/transport/mod.rs	allocating-constructor	2
 net/src/transport/mod.rs	allocating-conversion	9
 net/src/transport/mod.rs	allocation-macro	16
 net/src/transport/mod.rs	heap-owner	5
-net/src/transport/mod.rs	unchecked-growth-or-clone	13
+net/src/transport/mod.rs	unchecked-growth-or-clone	12
 net/src/transport/tests.rs	allocating-conversion	93
 net/src/transport/tests.rs	allocation-macro	56
 net/src/transport/tests.rs	heap-owner	9
