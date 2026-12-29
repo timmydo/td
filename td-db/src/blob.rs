@@ -35,7 +35,7 @@ pub const CHUNK: u64 = 64 << 10;
 /// Extents one blob may have.
 pub const MAX_RUNS: usize = 64;
 /// Uploads in progress at once, and their reserved bytes in total.
-pub const MAX_UPLOADS: usize = 16;
+pub const MAX_UPLOADS: usize = 24;
 pub const MAX_RESERVED: u64 = 2 << 30;
 /// The default and largest `blob_max`.
 pub const DEFAULT_BLOB_MAX: u64 = 64 << 20;
@@ -479,7 +479,7 @@ impl<S: Storage, C: Clock> Db<S, C> {
     /// Begin uploading a blob of `length` bytes whose SHA-256 is `id`
     /// (DESIGN.md §11): reserve its extents, at most 64 runs, highest
     /// first. It and its ticket are released when dropped or once
-    /// `timeout_ms` passes unlinked. `Busy` when 16 uploads or 2 GiB are
+    /// `timeout_ms` passes unlinked. `Busy` when 24 uploads or 2 GiB are
     /// reserved, or when the grid cannot spare the blocks and what
     /// linking them and the open writer group need but that group's
     /// claim, uploads' reservations (the caller's own among them) or

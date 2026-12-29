@@ -949,8 +949,9 @@ fn the_widest_search_txn_commits() {
         account(m, e, &mut w, &a1, 50);
         let ids: Vec<_> = (0..8).map(|n| bid(0x10, n, 1)).collect();
         blobs(m, db, e, &mut w, &a1, b"body", None, 5, true, &ids);
-        // td-db holds 16 uploads at once: a 17th waits for one.
-        let held: Vec<_> = (0..16u8).map(|n| upload(db, &[n; 3])).collect();
+        // The store holds so many uploads at once: one more waits for one.
+        let held = 0..td_db::blob::MAX_UPLOADS as u8;
+        let held: Vec<_> = held.map(|n| upload(db, &[n; 3])).collect();
         let extra = db.begin_upload(3, &td_db::checksum::sha256(b"xyz"), 60_000);
         assert!(format!("{:?}", extra.err()).contains("uploads"));
         drop(held);

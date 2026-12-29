@@ -362,7 +362,7 @@ impl Config {
                 }
                 "uploads-per-connection" => {
                     c.uploads_per_connection =
-                        small(v, 1, UPLOADS, "uploads-per-connection: 1 to 16").map_err(err)?
+                        small(v, 1, UPLOADS, "uploads-per-connection: 1 to 24").map_err(err)?
                 }
                 "write-timeout-ms" => {
                     c.write_timeout_ms =
@@ -500,7 +500,7 @@ impl Config {
                 "group" => gid = Some(small(v, 1, u32::MAX - 1, "role: group a GID")?),
                 "reserve" => r.reserve = small(v, 0, CONNECTIONS_MAX, "role: reserve")?,
                 "quota" => quota = Some(small(v, 1, CONNECTIONS_MAX, "role: quota")?),
-                "uploads" => r.uploads = small(v, 0, UPLOADS, "role: uploads 0 to 16")?,
+                "uploads" => r.uploads = small(v, 0, UPLOADS, "role: uploads 0 to 24")?,
                 "executors" => {
                     r.executors = small(v, 1, CONNECTIONS_MAX, "role: executors 1 to the pool")?
                 }
@@ -637,7 +637,7 @@ mod tests {
             ("snapshot-max-ms 300001", 1),
             ("statement-deadline-ms 30001", 1),
             ("upload-timeout-ms 3600001", 1),
-            ("uploads-per-connection 17", 1),
+            ("uploads-per-connection 25", 1),
             ("executors 0", 1),
             ("role admin group 1", 1),
             ("role 9mail group 1", 1),
@@ -646,7 +646,7 @@ mod tests {
             ("role mail group 1 group 2", 1),
             ("role mail group 1 colour 2", 1),
             ("role mail group 1 reserve", 1),
-            ("role mail group 1 uploads 17", 1),
+            ("role mail group 1 uploads 25", 1),
             ("role mail group 1 executors 0", 1),
             ("executors 2\nrole a group 1 executor-reserve 3", 0),
             (

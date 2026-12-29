@@ -549,7 +549,7 @@ file, naming the line, and `serve` exits 2.
 | `statement-deadline-ms` | 5000 | 1 to 30,000 | A query's deadline, from its request's last byte. |
 | `blob-max` | 67108864 (64 MiB) | 1 to 1,073,741,824 | The largest blob an upload may declare; larger is `TooLarge`. |
 | `upload-timeout-ms` | 300000 | 1 to 3,600,000 | The longest an upload, or its ticket not yet used, is held. |
-| `uploads-per-connection` | 2 | 1 to 16 | Uploads and unused tickets one connection may hold. |
+| `uploads-per-connection` | 2 | 1 to 24 | Uploads and unused tickets one connection may hold. |
 | `write-timeout-ms` | 10000 | 1 to 600,000 | How long an answer may wait for the client to read it. |
 | `admin-idle-ms` | 600000 | 1 to 86,400,000 | How long an admin connection may idle. |
 | `backup-max-ms` | 3600000 | 1 to 86,400,000 | The longest a backup, export or online verify holds its checkpoint. |
@@ -570,7 +570,7 @@ A `role` line is
 | `reserve` | 0 | 0 to 508 | Connection slots held for this role whatever others use. |
 | `quota` | every slot | 1 to 508 | The most slots the role may hold. |
 | `idle-ms` | 60000 | 1 to 86,400,000 | How long a connection may idle outside a snapshot (inside one the limit is 30 s). |
-| `uploads` | 4 | 0 to 16 | Uploads and unused tickets the role's connections may hold together. |
+| `uploads` | 4 | 0 to 24 | Uploads and unused tickets the role's connections may hold together. |
 | `executors` | the pool less the other roles' reserves | 1 to 508 | The most executors the role's queries hold at once. |
 | `executor-reserve` | 1 when the pool has one per role, else 0 | 0 to 508 | Executors held for this role. |
 
@@ -586,8 +586,8 @@ a `grow-step` or `grow-below` other than 0 beside `max-size 0`,
 
 Things to know:
 
-- The store holds 16 uploads at once, so the roles' `uploads` only
-  guarantee each role its share while they sum to 16 or less.
+- The store holds 24 uploads at once, so the roles' `uploads` only
+  guarantee each role its share while they sum to 24 or less.
 - A role the configuration names but the active schema does not declare
   gets its socket, and its `Hello` is answered `Denied` ("a role the
   schema does not declare"). A role the schema declares but the
@@ -877,7 +877,7 @@ Within that, the configuration divides the server's capacity:
   100 ms, then is answered `Busy` ("the role's executors are in use").
 - **Uploads.** A connection holds at most `uploads-per-connection`
   uploads and unused tickets, a role's connections together at most its
-  `uploads`, and the store 16. A role none of whose statements takes a
+  `uploads`, and the store 24. A role none of whose statements takes a
   `blob` parameter cannot upload at all.
 - **Statements.** A role may call exactly the queries and commands that
   name it in `for`. Anything else is `Denied` ("not granted").

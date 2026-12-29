@@ -70,7 +70,7 @@ pub struct DbConfig {
     pub snapshot_max_ms: u64,
     /// The largest blob, 1 byte to
     /// [`BLOB_MAX_CEILING`](crate::blob::BLOB_MAX_CEILING); its chunk
-    /// hashes are preallocated for each of the 16 upload slots.
+    /// hashes are preallocated for each of the 24 upload slots.
     pub blob_max: u64,
     /// The largest block count the store may reach while this engine
     /// serves it; 0 for its own size (DESIGN.md §10). The free set's

@@ -2342,15 +2342,17 @@ log=/var/log/svc/mta-upkeep.log
 
 /// The store server's settings: each role's socket admits its account. When
 /// the clock jumps ahead the server ends, and `td-mta appliance database`
-/// waits until it can be used before it serves again. The uploads sum to 16,
-/// all that the store has, so no role can take another's.
+/// waits until it can be used before it serves again. The uploads sum to no
+/// more than the store has, so no role can take another's. Receiving has two
+/// for each message that it takes at once: a message for several accounts can
+/// need one of its own for one that is full, and keeps the first meanwhile.
 const MAIL_DATABASE: &str = "\
 connections 64
 cache-frames 8192
 max-size 256G
 clock-jump-ms 300000
 role owner group 970 reserve 4 uploads 2
-role receive group 971 reserve 8 uploads 4
+role receive group 971 reserve 8 uploads 8
 role relay group 972 reserve 4 uploads 3
 role frontend group 973 reserve 16 uploads 4
 role acme group 974 reserve 2 uploads 1
@@ -21630,10 +21632,21 @@ mod server_tests {
         }
         assert_eq!(MAIL_DATABASE.matches("role ").count(), 6);
         let uploads = MAIL_DATABASE.lines().filter_map(|line| {
-            let (_, uploads) = line.split_once(" uploads ")?;
-            uploads.parse::<u32>().ok()
+            let (role, uploads) = line.split_once(" uploads ")?;
+            let role = role.split(' ').nth(1)?;
+            Some((role, uploads.parse::<usize>().ok()?))
         });
-        assert_eq!(uploads.collect::<Vec<_>>(), [2, 4, 3, 4, 1, 2]);
+        let uploads: Vec<_> = uploads.collect();
+        // As the crates that own them have them.
+        let own = |source: &str, name: &str| -> usize {
+            let (_, rest) = source.split_once(&format!("{name}: usize = ")).unwrap();
+            rest.split_once(';').unwrap().0.parse().unwrap()
+        };
+        let all = own(include_str!("../../../td-db/src/blob.rs"), "MAX_UPLOADS");
+        let limits = include_str!("../../../td-mta/src/limits.rs");
+        assert!(uploads.contains(&("receive", 2 * own(limits, "SMTP_DATA_JOBS"))));
+        assert_eq!(uploads.len(), 6);
+        assert!(uploads.iter().map(|(_, uploads)| uploads).sum::<usize>() <= all);
         assert!(MAIL_DATABASE.contains("\nclock-jump-ms 300000\n"));
         // The image check looks into no other directory under /etc.
         let steps = real_root_steps(&TEST_ALLOC, &MAIL).unwrap();

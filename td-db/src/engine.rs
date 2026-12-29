@@ -10727,7 +10727,7 @@ mod tests {
         assert!(!db.take_pressed());
     }
 
-    /// Bounds on uploads: 16 at once, the reserved total, `blob_max`,
+    /// Bounds on uploads: so many at once, the reserved total, `blob_max`,
     /// space, lengths and digests; and deadlines: an expired upload or
     /// ticket is refused and its extents go back, as dropped ones do.
     #[test]
@@ -10740,8 +10740,8 @@ mod tests {
             Some(Error::Invalid("store not open"))
         );
         let mut e = Engine::create(&db, &options(4 << 20)).unwrap();
-        let small: Vec<_> = (0..16)
-            .map(|i| db.begin_upload(1, &[i; 32], 60_000).unwrap())
+        let small: Vec<_> = (0..crate::blob::MAX_UPLOADS)
+            .map(|i| db.begin_upload(1, &[i as u8; 32], 60_000).unwrap())
             .collect();
         assert_eq!(
             db.begin_upload(1, &[99; 32], 60_000).err(),

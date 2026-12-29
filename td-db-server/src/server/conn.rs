@@ -773,7 +773,7 @@ fn request<'d>(hub: &Hub<'d>, gen: &Gen<'_>, i: usize, frame: &[u8], st: &mut St
             if schema_role.is_none() {
                 return send(st, &Answer::SchemaChanged);
             }
-            // The store's uploads are 16 in all: a role without a
+            // The store's uploads are 24 in all: a role without a
             // statement to link one takes none, and the others their
             // share (DESIGN.md §11).
             if !gen.blobs.get(st.role).copied().unwrap_or(false) {

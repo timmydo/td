@@ -3367,7 +3367,7 @@ executor is held because the executor's next rows need the frame's
 room: it must go within 1 s (`HELD_WRITE`) or the connection closes, so
 a peer that reads nothing holds no executor longer than that.
 
-Uploads share the store's 16 (section 11): a role holding no
+Uploads share the store's 24 (section 11): a role holding no
 command with a `blob` parameter is refused `BlobBegin` (`Denied`); a
 connection holds at most `uploads-per-connection` uploads and unlinked
 tickets, and a role's connections together at most its `uploads`, past
@@ -3376,7 +3376,7 @@ either `Busy`; an upload's deadline is the client's, at most
 deadline passes, a new `BlobBegin` drops the upload, a ticket for the
 same blob on the connection supersedes it (a transaction links the
 connection's newest), or the connection closes. The shares guarantee a role its uploads only while the roles'
-`uploads` sum to at most 16, which the defaults give four roles.
+`uploads` sum to at most 24, which the defaults give six roles.
 
 The configuration is a text file of `key value` lines, `#` starting a
 comment; a word is UTF-8 and ends at ASCII whitespace, a control
@@ -3391,7 +3391,7 @@ snapshot-max-ms 30000      # 1 to 300,000
 statement-deadline-ms 5000 # 1 to 30,000
 blob-max 67108864          # 1 to 1 GiB
 upload-timeout-ms 300000   # 1 to 3,600,000
-uploads-per-connection 2   # 1 to 16
+uploads-per-connection 2   # 1 to 24
 write-timeout-ms 10000
 admin-idle-ms 600000
 backup-max-ms 3600000      # 1 to 86,400,000: a backup's hold
@@ -3411,7 +3411,7 @@ A role is named as the schema declares it, by the grammar's rule for a
 role's name (section 13: case-sensitive, neither reserved nor
 `migration`), `admin` excepted; its group
 is numeric; its quota defaults to every slot, its idle limit to 60 s and
-its uploads to 4 (0 to 16), and its executor share as above, the
+its uploads to 4 (0 to 24), and its executor share as above, the
 reserves at most the pool. At most 16 roles, and their reserves at most
 the slots. A role the configuration names and the active schema does not
 declare is answered `Denied` at `Hello`.
@@ -5102,7 +5102,7 @@ before it was set keep their binding.
 | Inline key + value | 4,000 bytes |
 | Row value | 64 KiB, past the inline limit in at most 8 overflow pages |
 | Blob | default 64 MiB, ceiling 1 GiB; 64 KiB chunks; 64 extents |
-| Blob uploads in progress | 16, 2 GiB reserved in total; deadline at most 1 h; as served, 2 a connection and 4 a role by default, the deadline at most `upload-timeout-ms` (300 s) |
+| Blob uploads in progress | 24, 2 GiB reserved in total; deadline at most 1 h; as served, 2 a connection and 4 a role by default, the deadline at most `upload-timeout-ms` (300 s) |
 | Blob changes per transaction | 1,024 |
 | Tables / trees | 256 / 4,096, of which a client's 4,093 |
 | Distinct trees created or dropped per transaction | 8,192 |
@@ -5177,7 +5177,7 @@ before it was set keep their binding.
 | Backup stream | frames of at most 1 MiB; runs of 1 to 127 blocks |
 | Log archive | a segment's entries end once past 16 MiB, so under 16 MiB plus a largest entry; one archiver a directory; a listing of 1,048,576 segments and a prune's 1,048,576 linked blobs within their budgets; recovery's cache to 8,192 + 65,536 frames |
 | Export stream | bodies of at most 256 KiB; a source of 1 MiB; 4,096 index entries a frame |
-| Import batch | 256 rows, 1 MiB, 16 uploads, 1,024 blob references; halved past a transaction's bounds or the log ring; `--drop` 64 names |
+| Import batch | 256 rows, 1 MiB, 24 uploads, 1,024 blob references; halved past a transaction's bounds or the log ring; `--drop` 64 names |
 | Verify | a bit a block, a block a level; 1,000 findings listed a pass; blob ids counted 65,536 a pass |
 
 Every loop in the engine is bounded by one of these or by the file
