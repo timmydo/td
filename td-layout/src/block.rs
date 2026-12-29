@@ -501,8 +501,15 @@ struct Waiting {
     end: f64,
 }
 #[derive(Clone, Copy)]
+enum InlineEdge {
+    Open,
+    Resume,
+    Close,
+}
+#[derive(Clone, Copy)]
 enum Event {
     Inline(BoxId),
+    Edge(BoxId, InlineEdge),
     Block(BoxId),
     /// A float, met within an inline sequence or between blocks, which
     /// it does not divide (DESIGN.md §5, "Floats").
@@ -521,7 +528,7 @@ impl Event {
     fn flows(self) -> bool {
         matches!(
             self,
-            Self::Inline(_) | Self::Float(_) | Self::Atomic(_) | Self::Absolute(_)
+            Self::Inline(_) | Self::Edge(..) | Self::Float(_) | Self::Atomic(_) | Self::Absolute(_)
         )
     }
 }
@@ -655,21 +662,40 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
             len: 0,
             extra: None,
         };
-        let mut stack: Option<BudgetVec<BoxId>> = None;
+        let mut stack: Option<BudgetVec<(Option<BoxId>, Option<BoxId>)>> = None;
         let mut next = first;
         while let Some(id) = next.filter(|id| Some(*id) != until) {
             self.counters.step(1)?;
             let b = *self.styled.box_node(id).ok_or(Error::Invalid)?;
             if b.kind == BoxKind::Inline {
+                let decorated =
+                    crate::inline::edges::needed(self.styled.style(b.style).ok_or(Error::Invalid)?);
+                if decorated {
+                    events.add(
+                        Event::Edge(id, InlineEdge::Open),
+                        &mut self.counters,
+                        self.memory,
+                    )?;
+                }
                 if let Some(child) = b.first_child {
-                    if let Some(sibling) = b.next_sibling {
+                    if b.next_sibling.is_some() || decorated {
                         if stack.is_none() {
                             stack = Some(BudgetVec::new(self.memory)?);
                         }
-                        stack.as_mut().ok_or(Error::Invalid)?.try_push(sibling)?;
+                        stack
+                            .as_mut()
+                            .ok_or(Error::Invalid)?
+                            .try_push((b.next_sibling, decorated.then_some(id)))?;
                     }
                     next = Some(child);
                     continue;
+                }
+                if decorated {
+                    events.add(
+                        Event::Edge(id, InlineEdge::Close),
+                        &mut self.counters,
+                        self.memory,
+                    )?;
                 }
             } else {
                 let style = self.styled.style(b.style).ok_or(Error::Invalid)?;
@@ -699,10 +725,38 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
                     &mut self.counters,
                     self.memory,
                 )?;
+                // A block finishes this inline sequence. Continue its
+                // enclosing decorations in the next, without another
+                // left side or horizontal advance.
+                if block && !(out || floats || atomic) {
+                    if let Some(stack) = &stack {
+                        self.counters.step(stack.len())?;
+                        for &(_, active) in stack.iter() {
+                            if let Some(parent) = active {
+                                events.add(
+                                    Event::Edge(parent, InlineEdge::Resume),
+                                    &mut self.counters,
+                                    self.memory,
+                                )?;
+                            }
+                        }
+                    }
+                }
             }
-            next = b
-                .next_sibling
-                .or_else(|| stack.as_mut().and_then(BudgetVec::pop));
+            next = b.next_sibling;
+            while next.is_none() {
+                let Some((sibling, closing)) = stack.as_mut().and_then(BudgetVec::pop) else {
+                    break;
+                };
+                if let Some(id) = closing {
+                    events.add(
+                        Event::Edge(id, InlineEdge::Close),
+                        &mut self.counters,
+                        self.memory,
+                    )?;
+                }
+                next = sibling;
+            }
         }
         Ok(events)
     }
@@ -772,7 +826,11 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
                     run.previous_margin = Some(dims.margin.bottom);
                     at += 1;
                 }
-                Event::Inline(_) | Event::Float(_) | Event::Atomic(_) | Event::Absolute(_) => {
+                Event::Inline(_)
+                | Event::Edge(..)
+                | Event::Float(_)
+                | Event::Atomic(_)
+                | Event::Absolute(_) => {
                     let start = at;
                     while events.get(at).is_some_and(|e| e.flows()) {
                         at += 1;
@@ -887,6 +945,19 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
             let event = events.get(index).ok_or(Error::Invalid)?;
             let id = match event {
                 Event::Inline(id) => id,
+                Event::Edge(id, edge) => {
+                    if !matches!(edge, InlineEdge::Close) {
+                        flow.open(
+                            *id,
+                            container.width,
+                            matches!(edge, InlineEdge::Open),
+                            &mut self.counters,
+                        )?;
+                    } else {
+                        flow.close(*id, container.width, &mut self.counters, &mut sink)?;
+                    }
+                    continue;
+                }
                 Event::Float(_) => {
                     flow.float(next_item, &mut self.counters)?;
                     next_item += 1;
@@ -900,13 +971,14 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
                 Event::Atomic(id) => {
                     let b = self.styled.box_node(*id).ok_or(Error::Invalid)?;
                     // The breaks around it are its parent's.
-                    let parent = b.parent.and_then(|p| self.styled.box_node(p));
-                    let style = parent
-                        .and_then(|p| self.styled.style(p.style))
+                    let parent = b
+                        .parent
+                        .and_then(|p| self.styled.box_node(p))
                         .ok_or(Error::Invalid)?;
+                    let style = self.styled.style(parent.style).ok_or(Error::Invalid)?;
                     flow.inline_block(
                         next_item,
-                        (b.node, b.style),
+                        (b.node, b.style, parent.style),
                         style,
                         &mut self.counters,
                         &mut sink,
@@ -965,6 +1037,10 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
                         ImageRun {
                             node: b.node,
                             style: b.style,
+                            parent: b
+                                .parent
+                                .and_then(|p| self.styled.box_node(p))
+                                .map_or(strut, |p| p.style),
                             width: dims.width + decor.horizontal(),
                             height,
                             margin: [
@@ -1421,6 +1497,7 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
             if dx != 0.0 || dy != 0.0 {
                 for line in self.lines.get_mut(lines.0..lines.1).ok_or(Error::Invalid)? {
                     line.y += dy;
+                    line.move_inlines(dx, &mut self.counters)?;
                     for f in &mut line.fragments {
                         f.x += dx;
                     }
@@ -1931,6 +2008,7 @@ impl LineSink for Positioned<'_> {
         *self.first = false;
         let local_y = line.y;
         line.y += self.dy;
+        line.move_inlines(shift, counters)?;
         for f in &mut line.fragments {
             f.x += shift;
             if !coordinate(f.x + f.width) {

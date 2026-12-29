@@ -837,6 +837,905 @@ mod cases {
 
     const IB: &str = "#b{display:inline-block}";
 
+    #[test]
+    fn inline_edges_trailing_space_keeps_the_whole_word() {
+        for width in [40., 34.] {
+            let p = Laid::new("a <span>bc </span>def", "span{padding-right:4px}", width);
+            let text: Vec<_> = p.lines().into_iter().map(|(_, _, s)| s).collect();
+            if width == 40. {
+                assert_eq!(text, ["a bc", "def"]);
+            } else {
+                assert_eq!(text, ["a", "bc", "def"]);
+            }
+        }
+    }
+
+    fn compare_inline_edges(text: &str, css: &str, expected: f64) {
+        assert_eq!(checked_inline_width(text, css), expected, "{text} {css}");
+    }
+
+    fn checked_inline_width(text: &str, css: &str) -> f64 {
+        let wide = Laid::new(text, css, 800.);
+        let widths = |p: &Laid| p.out.lines.iter().map(|l| l.width).collect::<Vec<_>>();
+        let lines = widths(&wide);
+        let expected = lines.iter().copied().fold(0., f64::max);
+        let html = format!("<div id=b>{text}</div>");
+        let style = format!("#b{{display:inline-block}}{css}");
+        let sized = Laid::new(&html, &style, 800.);
+        assert_eq!(sized.border("b").width, expected, "{text} {css}");
+        let fitted = Laid::new(text, css, expected);
+        assert_eq!(widths(&fitted), lines, "{text} {css}");
+        let narrow = Laid::new(&html, &style, 0.);
+        // Wrapping at every opportunity independently gives the
+        // tight lower bound, including when the measured box is too wide.
+        let tight = Laid::new(text, css, 0.);
+        let least = tight.out.lines.iter().map(|l| l.width).fold(0., f64::max);
+        assert_eq!(narrow.border("b").width, least, "{text} {css}");
+        for (room, p) in [(0., &narrow), (800., &sized)] {
+            let width = p.border("b").width;
+            for l in &p.out.lines {
+                assert!(
+                    l.width <= width,
+                    "{text} {css} {room} {} > {width}",
+                    l.width
+                );
+            }
+        }
+        expected
+    }
+
+    fn check_inline_min(text: &str, mode: &str, expected: f64) {
+        let css = format!("span{{white-space:{mode};background:yellow}}");
+        let html = format!("<div id=b>{text}</div>");
+        let style = format!("#b{{display:inline-block}}{css}");
+        let narrow = Laid::new(&html, &style, 0.);
+        let width = narrow.border("b").width;
+        let fitted = Laid::new(text, &css, expected);
+        assert!(fitted.out.lines.iter().all(|l| l.width <= expected));
+        assert_eq!(width, expected, "{text} {mode}");
+    }
+
+    #[test]
+    fn inline_controls_fit_the_opening_side() {
+        for (html, css) in [
+            ("aaaa <span>&#xad;</span>", "span{padding-left:20px}"),
+            (
+                "aaaa<wbr><span>&#x200b;</span>",
+                "span{padding-left:20px;padding-right:5px;margin-right:-5px}",
+            ),
+        ] {
+            assert_eq!(widths(html, css, 32.), [32., 20.], "{html}");
+            assert_eq!(checked_inline_width(html, css), 52.);
+        }
+    }
+
+    #[test]
+    fn inline_controls_descend_past_floats() {
+        for side in ["left", "right"] {
+            for edge in ["padding-left:30px", "padding-right:30px", "padding:0 15px"] {
+                let html = "<div></div><span>&#x200b;</span>";
+                let css = format!("div{{float:{side};width:16px;height:30px}}span{{{edge}}}");
+                for (room, y) in [(40., 30.), (46., 0.)] {
+                    let p = Laid::new(html, &css, room);
+                    let line = &p.out.lines[0];
+                    assert_eq!(line.y, y, "{css} {room}");
+                    assert_eq!(line.width, 30.);
+                    assert_eq!(line.inlines()[0].border.width, 30.);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn inline_controls_consume_the_initial_indent() {
+        let css = "#b{text-indent:15px}span{padding:0 10px}";
+        for (tail, expected) in [("", 35.), ("<br>a", 35.), ("a", 43.)] {
+            let html = format!("<div id=b><span>&#x200b;</span>{tail}</div>");
+            let style = format!("#b{{display:inline-block}}{css}");
+            for room in [0., 800.] {
+                let p = Laid::new(&html, &style, room);
+                assert_eq!(p.border("b").width, expected, "{html} {room}");
+                let direct = Laid::new(&html, css, room);
+                assert_eq!(direct.out.lines[0].width, expected, "{html} {room}");
+                if tail.starts_with("<br>") {
+                    assert_eq!(direct.out.lines[1].width, 8.);
+                }
+            }
+        }
+    }
+
+    fn check_control(c: char, html: &str, css: &str) {
+        let doc = td_html::document::parse(html).unwrap();
+        let direct =
+            StyledDocument::new(&doc, &sheets(css), html.len(), Limits::default()).unwrap();
+        let style = format!("#b{{display:inline-block}}{css}");
+        for room in [0., 800.] {
+            let width = Laid::new(html, &style, room).border("b").width;
+            let laid = layout(&direct, &mut Metrics, &Request::new(room, 600.)).unwrap();
+            let widest = laid.lines.iter().map(|l| l.width).fold(0., f64::max);
+            assert_eq!(width, widest, "{html:?} {css} room {room}");
+            let fit = layout(&direct, &mut Metrics, &Request::new(width, 600.)).unwrap();
+            if room > 0. {
+                assert_eq!(fit.lines.len(), laid.lines.len(), "{html:?} {css} {width}");
+            }
+            let mut seen = false;
+            for line in &fit.lines {
+                assert!(
+                    line.width <= width,
+                    "{html:?} {css} {room} {} > {width}",
+                    line.width
+                );
+                for f in &line.fragments {
+                    crate::inline::replay(&direct, &mut Metrics, f, f.style, |e| {
+                        seen |= e.shown == c || (c == '\u{ad}' && e.shown == '-');
+                    })
+                    .unwrap();
+                }
+            }
+            assert!(seen, "{html:?} {css} {room}");
+        }
+    }
+
+    #[test]
+    fn inline_controls_measure_wrap_and_replay() {
+        for c in ['\u{ad}', '\u{200b}', '\u{200d}', '\u{2060}', '\u{feff}'] {
+            for sides in [
+                "padding-left:20px",
+                "padding-right:20px",
+                "padding:0 10px",
+                "background:red",
+            ] {
+                for indent in [0, 15, -4] {
+                    for mode in ["pre-wrap", "normal", "pre", "nowrap", "break-spaces"] {
+                        let css = format!(
+                            "#b{{text-indent:{indent}px}}span{{white-space:{mode};{sides}}}"
+                        );
+                        for (before, after) in [
+                            ("", ""),
+                            ("", "a"),
+                            ("aaaa ", ""),
+                            ("aaaa<wbr>", ""),
+                            ("aaaa ", "a"),
+                            ("a ", "\t"),
+                            ("", "\t\tb"),
+                            ("a", "\u{200b}"),
+                            ("", "<br>b"),
+                            ("a ", " b"),
+                            ("a ", "\u{2060}a"),
+                            ("a ", "\t\t"),
+                            ("a ", "<wbr>"),
+                            ("a ", "<br>"),
+                        ] {
+                            let html = format!("<div id=b>{before}<span>{c}{after}</span></div>");
+                            check_control(c, &html, &css);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn inline_edges_replay_a_dash_with_both_sides() {
+        let css = "span{padding:0 5px}";
+        for (html, room, expected) in [
+            ("<span>ab\u{ad}</span>cd", 34., "ab-"),
+            ("ab<span>\u{ad}</span>cd", 34., "ab-"),
+            ("<span>a \u{200b}</span>b", 18., "a\u{200b}"),
+        ] {
+            let doc = td_html::document::parse(html).unwrap();
+            let styled =
+                StyledDocument::new(&doc, &sheets(css), html.len(), Limits::default()).unwrap();
+            let out = layout(&styled, &mut Metrics, &Request::new(room, 600.)).unwrap();
+            let line = &out.lines[0];
+            assert_eq!(line.width, room, "{html:?}");
+            assert_eq!(line.end(), LineEnd::Wrap);
+            let mut shown = String::new();
+            for f in &line.fragments {
+                crate::inline::replay(&styled, &mut Metrics, f, f.style, |e| {
+                    if e.advance > 0 || e.shown == '\u{200b}' {
+                        shown.push(e.shown);
+                    }
+                })
+                .unwrap();
+            }
+            assert_eq!(shown, expected, "{html:?}");
+            checked_inline_width(html, css);
+        }
+    }
+
+    #[test]
+    fn inline_edges_min_after_hanging_gap() {
+        check_inline_min("aaaa <span>   </span>", "pre-wrap", 32.);
+        check_inline_min("a <span> </span>", "pre", 8.);
+    }
+
+    #[test]
+    fn inline_edges_min_after_image() {
+        check_inline_min("<img width=40 height=10><span>   </span>", "pre-wrap", 40.);
+    }
+
+    #[test]
+    fn inline_edges_min_repeated_kept_tabs() {
+        check_inline_min("<span>a\t\t</span>", "pre-wrap", 64.);
+        check_inline_min("<span>a\t\t</span>", "pre", 128.);
+    }
+
+    #[test]
+    fn inline_edges_kept_space_before_moved_right_side_wraps() {
+        let p = Laid::new(
+            "a <span>b  </span>",
+            "span{white-space:pre-wrap;padding-right:10px}",
+            32.,
+        );
+        let ends = p.out.lines.iter().map(|l| l.end()).collect::<Vec<_>>();
+        assert_eq!(ends, [LineEnd::Wrap, LineEnd::Wrap, LineEnd::End]);
+    }
+
+    #[test]
+    fn inline_edges_keep_spaces_fitting_their_own_line() {
+        for mode in ["pre", "pre-wrap", "break-spaces"] {
+            let css = format!("span{{white-space:{mode};background:yellow}}");
+            compare_inline_edges("xxxx a<span>     </span>", &css, 88.);
+            let p = Laid::new("xxxx a<span>     </span>", &css, 48.);
+            assert!(p.out.lines.iter().all(|l| l.width <= 48.));
+            assert_eq!(
+                p.lines().iter().map(|l| l.2.as_str()).collect::<String>(),
+                "xxxxa     "
+            );
+        }
+    }
+
+    #[test]
+    fn inline_edges_compare_kept_spaces_before_the_next_word() {
+        compare_inline_edges(
+            "xxxx a<span>     b</span>",
+            "span{white-space:pre-wrap;padding:0 5px}",
+            106.,
+        );
+    }
+
+    #[test]
+    fn inline_edges_wrap_a_kept_tab_using_the_actual_pen() {
+        let css = "span{white-space:pre-wrap;background:yellow}";
+        compare_inline_edges("<span>abcdef c\td</span>", css, 136.);
+        let p = Laid::new("<span>abcdef c\td</span>", css, 64.);
+        assert!(p.out.lines.iter().all(|l| l.width <= 64.));
+        assert_eq!(
+            p.lines().iter().map(|l| l.2.as_str()).collect::<String>(),
+            "abcdef c\td"
+        );
+        let exact = Laid::new("<span>abc\t</span>", css, 64.);
+        assert_eq!(exact.out.lines.len(), 1);
+    }
+
+    #[test]
+    fn inline_edges_kept_spaces_descend_beside_a_float() {
+        let p = Laid::new(
+            "<div></div><span>a   </span>",
+            "div{float:left;width:24px;height:30px}span{white-space:pre;background:red}",
+            40.,
+        );
+        assert_eq!(p.lines(), [(30., 0., "a   ".into())]);
+    }
+
+    #[test]
+    fn inline_edges_count_kept_spaces_past_the_limit() {
+        let limits = Limits {
+            line_scalars: 2,
+            ..Limits::default()
+        };
+        let pre = Laid::with(
+            "<span>a  </span>",
+            "span{white-space:pre;background:red}",
+            80.,
+            limits,
+        );
+        assert_eq!(pre.out.cuts.lines, 1);
+        let wrap = Laid::with(
+            "<span>a  </span>",
+            "span{white-space:pre-wrap;background:red}",
+            80.,
+            limits,
+        );
+        assert_eq!(wrap.out.cuts.lines, 0);
+        assert_eq!(wrap.lines(), [(0., 0., "a ".into()), (20., 0., " ".into())]);
+    }
+
+    #[test]
+    fn inline_edges_blank_has_the_same_minimum_as_empty() {
+        for (lead, width) in [("a", 38.), ("aaaa", 62.), ("<img width=8 height=8>", 30.)] {
+            for content in ["", " "] {
+                let html = format!("<div id=b>{lead}<span>{content}</span></div>");
+                let p = Laid::new(&html, "#b{display:inline-block}span{padding:0 15px}", 0.);
+                assert_eq!(p.border("b").width, width, "{html}");
+                assert!(p.out.lines.iter().all(|l| l.width <= width));
+            }
+        }
+    }
+
+    /// Compare the natural (unconstrained) line with the measured
+    /// maximum, then fit the same content at its minimum.
+    #[test]
+    fn inline_edges_short_sequences_measure_like_the_lines() {
+        let neighbors = ["", "a", "a ", " a", "a a", "<img width=8 height=8>"];
+        for mode in ["normal", "pre", "pre-wrap", "break-spaces", "nowrap"] {
+            let css = format!("span{{white-space:{mode};padding:0 5px}}");
+            for left in neighbors {
+                for inside in [
+                    "",
+                    "a",
+                    " ",
+                    "  ",
+                    " a",
+                    "a ",
+                    "a b",
+                    "\t",
+                    "a\t",
+                    "a\t\t",
+                    "a  ",
+                    "a \tb",
+                    "<img width=8 height=8>",
+                    "<img width=8 height=8> ",
+                ] {
+                    for right in neighbors {
+                        let text = format!("{left}<span>{inside}</span>{right}");
+                        checked_inline_width(&text, &css);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn inline_edges_compare_kept_spaces() {
+        for (text, style, width) in [
+            ("<span>a   </span>", "pre-wrap;padding:0 5px", 42.),
+            ("<span>a   </span>", "pre;background:yellow", 32.),
+            ("<span>a </span>", "nowrap;background:yellow", 16.),
+            ("<span>a  </span>", "break-spaces;vertical-align:super", 24.),
+            ("<span>  </span>", "pre-wrap;padding:0 5px", 26.),
+            ("<span>a\t</span>", "pre-wrap;padding:0 5px", 69.),
+            ("<span>a<i>  </i></span>", "pre-wrap;padding:0 5px", 34.),
+            (
+                "<span><img width=20 height=10> </span>",
+                "nowrap;padding:0 5px",
+                38.,
+            ),
+        ] {
+            compare_inline_edges(text, &format!("span{{white-space:{style}}}"), width);
+        }
+    }
+
+    #[test]
+    fn inline_edges_compare_kept_space_after_a_collapsed_gap() {
+        compare_inline_edges(
+            "a <span> </span>",
+            "span{white-space:pre;background:red}",
+            24.,
+        );
+    }
+
+    #[test]
+    fn inline_edges_compare_tab_when_its_word_moves() {
+        compare_inline_edges(
+            "<span>ab c\t</span>",
+            "span{white-space:pre-wrap;padding:0 5px}",
+            69.,
+        );
+    }
+
+    #[test]
+    fn inline_edges_compare_breaks_inside_a_badge() {
+        for (text, css, width) in [
+            ("<span><br>a</span>", "span{padding-left:10px}", 18.),
+            ("<span><br><br>a</span>", "span{padding:0 10px}", 28.),
+            ("<span>a<br></span>", "span{padding-right:10px}", 10.),
+            ("<span><br></span>", "span{padding:0 10px}", 20.),
+            ("a<span></span>b", "span{padding:0 5px}", 26.),
+            (
+                "<span><img width=8 height=8></span>",
+                "span{padding:0 5px}",
+                18.,
+            ),
+        ] {
+            compare_inline_edges(text, css, width);
+        }
+    }
+
+    #[test]
+    fn inline_edges_compare_interrupted_sides() {
+        for (text, width) in [
+            ("<span><div>a</div></span>", 8.),
+            ("<span>a<div>a</div></span>", 28.),
+            ("<span><div>a</div>b</span>", 28.),
+            ("<span><i><div>a</div></i></span>", 8.),
+        ] {
+            compare_inline_edges(text, "span{padding:0 20px}i{padding:0 7px}", width);
+        }
+    }
+
+    #[test]
+    fn inline_edges_trim_only_hanging_spaces_in_an_empty_badge() {
+        let css = "span{padding:0 10px;border:1px solid}";
+        for tail in ["", "<br>"] {
+            let text = format!("a<span> </span>{tail}");
+            let laid = Laid::new(&text, css, 100.);
+            let line = &laid.out.lines[0];
+            assert_eq!(line.inlines()[0].border.width, 22.);
+            assert_eq!(laid.lines()[0].2, "a");
+            compare_inline_edges(&text, css, 30.);
+        }
+        compare_inline_edges("a<span> </span>b", css, 46.);
+        compare_inline_edges("a<span> </span> b", css, 46.);
+        compare_inline_edges("a<span><span> </span></span>", css, 52.);
+        compare_inline_edges("a <span></span>", css, 38.);
+        let wrapped = Laid::new("a<span> </span>b", css, 30.);
+        assert_eq!(
+            wrapped.lines(),
+            [(0., 0., "a".into()), (20., 0., "b".into())]
+        );
+        assert_eq!(wrapped.out.lines[0].inlines()[0].border.width, 22.);
+    }
+
+    #[test]
+    fn inline_edges_nowrap_images_before_a_soft_space() {
+        let p = Laid::new(
+            "<span><img width=10 height=10><img width=10 height=10><b> </b></span>",
+            "span{white-space:nowrap;padding-right:10px}b{white-space:normal}",
+            24.,
+        );
+        assert_eq!(p.out.lines.len(), 1);
+        assert_eq!(p.out.lines[0].width, 30.);
+    }
+
+    #[test]
+    fn inline_edges_no_second_left_edge_after_break() {
+        let p = Laid::new("<span>a<br></span> b", "span{padding-left:10px}", 100.);
+        assert!(p.out.lines[1].inlines().is_empty());
+        assert_eq!(p.lines()[1].2, "b");
+    }
+
+    #[test]
+    fn inline_edges_preserved_spaces_and_nowrap_keep_their_sides() {
+        for ws in ["pre", "pre-wrap"] {
+            let p = Laid::new(
+                "<span>   </span>b",
+                &format!("span{{white-space:{ws};padding:0 5px;border:1px solid}}"),
+                100.,
+            );
+            let l = &p.out.lines[0];
+            assert_eq!(l.inlines().len(), 1);
+            assert_eq!(l.inlines()[0].border.width, l.width - 8.);
+            assert_eq!(l.fragments.last().unwrap().x, l.width - 8.);
+        }
+        let p = Laid::new(
+            "a<span><i> </i>b</span>",
+            "span{padding-left:10px}i{white-space:nowrap;padding-left:4px}",
+            100.,
+        );
+        let l = &p.out.lines[0];
+        let gap = l.fragments.iter().find(|f| f.x == 22.).unwrap().width;
+        assert_eq!(l.fragments.last().unwrap().x, 22. + gap);
+    }
+
+    #[test]
+    fn inline_edges_top_and_bottom_align_a_whole_subtree() {
+        let p = Laid::new(
+            "<span><img width=10 height=30>x</span><i>y<b>z</b></i>",
+            "span{vertical-align:top}i{vertical-align:bottom}b{vertical-align:-16px}",
+            100.,
+        );
+        let l = &p.out.lines[0];
+        assert_eq!(l.height, 36.);
+        assert_eq!(l.replaced[0].y, 0.);
+        assert_eq!(l.text_baseline(0), 30.);
+        assert_eq!(l.text_baseline(1), 15.);
+        assert_eq!(l.text_baseline(2), 31.);
+        let p = Laid::new(
+            "<span><i>x</i><b>y</b></span>",
+            "span{vertical-align:top}i{vertical-align:10px}b{vertical-align:bottom}",
+            100.,
+        );
+        let l = &p.out.lines[0];
+        assert_eq!(l.height, 30.);
+        assert_eq!(l.text_baseline(0), 15.);
+        assert_eq!(l.text_baseline(1), 25.);
+        assert_eq!(l.inlines()[0].border.y, 10.);
+    }
+
+    #[test]
+    fn inline_edges_empty_decoration_can_have_zero_net_advance() {
+        let p = Laid::new(
+            "a<span></span>b",
+            "span{margin-left:-8px;padding-left:8px;background:red}",
+            100.,
+        );
+        assert_eq!(p.out.lines[0].width, 16.);
+        assert_eq!(p.out.lines[0].inlines()[0].border.width, 8.);
+    }
+
+    #[test]
+    fn inline_edges_stay_with_an_image() {
+        let p = Laid::new(
+            "<div id=b><span><img width=20 height=10></span></div>",
+            "#b{display:inline-block}span{padding:0 10px}",
+            30.,
+        );
+        assert_eq!(p.border("b").width, 40.);
+    }
+    #[test]
+    fn inline_edges_move_below_a_float() {
+        let p = Laid::new(
+            "<div></div><span>abc</span>",
+            "div{float:left;width:16px;height:30px}span{padding-right:4px}",
+            40.,
+        );
+        assert_eq!(p.lines(), [(30., 0., "abc".into())]);
+    }
+
+    #[test]
+    fn inline_edges_keep_the_initial_indent_and_trim_later_spaces() {
+        for content in ["<img width=20 height=10>", "<i id=b></i>"] {
+            let css = "div{white-space:pre-wrap}span{border:1px solid;padding:4px}i{display:inline-block;width:20px;height:10px}";
+            for (first, width) in [("", 46.), ("a", 30.)] {
+                let html = format!("<div>{first}  <span>{content}</span></div>");
+                let p = Laid::new(&html, css, 20.);
+                let l = p.out.lines.last().unwrap();
+                assert_eq!(l.width, width);
+                assert_eq!(l.inlines()[0].border.width, 30.);
+            }
+        }
+    }
+
+    #[test]
+    fn inline_edges_preserve_opportunities_around_images() {
+        let p = Laid::new(
+            "a <span><img width=10 height=10></span>def",
+            "span{padding-right:6px}",
+            28.,
+        );
+        assert_eq!(p.out.lines[1].width, 16.);
+        assert_eq!(p.lines()[2].2, "def");
+        let p = Laid::new(
+            "<div></div><span><img width=10 height=10><img width=10 height=10></span>",
+            "div{float:left;width:16px;height:60px}span{padding-right:6px}",
+            40.,
+        );
+        assert_eq!(p.out.lines[0].y, 0.);
+        assert_eq!(p.out.lines[0].width, 10.);
+    }
+
+    #[test]
+    fn inline_edges_closing_side_respects_nowrap_content() {
+        let p = Laid::new(
+            "a <span><i>bc</i></span>",
+            "span{padding-right:10px}i{white-space:nowrap}",
+            20.,
+        );
+        assert_eq!(p.lines()[1].2, "bc");
+        assert_eq!(p.out.lines[1].width, 26.);
+    }
+
+    #[test]
+    fn inline_edges_window_refunds_each_slice() {
+        let html =
+            "<table><tr><td><span>a</span><tr><td><span>b</span><tr><td><span>c</span></table>";
+        let doc = td_html::document::parse(html).unwrap();
+        let sheets = sheets("span{padding:2px}table{border-spacing:0}");
+        let styled = StyledDocument::new(
+            &doc,
+            &sheets,
+            html.len(),
+            Limits {
+                fragments: 2,
+                ..Limits::default()
+            },
+        )
+        .unwrap();
+        let mut request = Request::new(120., 100.);
+        request.window = Some(45.0..55.0);
+        let partial = layout(&styled, &mut Metrics, &request).unwrap();
+        assert_eq!(partial.lines.len(), 1);
+        assert_eq!(partial.lines[0].inlines().len(), 1);
+    }
+
+    #[test]
+    fn inline_edges_intrinsic_trailing_space() {
+        for (width, following) in [(100., ""), (20., ""), (20., "cd")] {
+            let p = Laid::new(
+                &format!("<div id=b><span>ab </span>{following}</div>"),
+                "#b{display:inline-block}span{padding-right:10px}",
+                width,
+            );
+            assert_eq!(p.border("b").width, 26.);
+        }
+    }
+
+    #[test]
+    fn inline_edges_end_after_a_hard_break() {
+        let p = Laid::new(
+            "<span>aa<br></span>",
+            "span{border:2px solid;padding:0 6px}",
+            80.,
+        );
+        let line = &p.out.lines[1];
+        assert_eq!(line.width, 8.);
+        let b = line.inlines()[0];
+        assert!(!b.first && b.last);
+    }
+
+    #[test]
+    fn inline_edges_include_unbroken_spaces_inside_the_border() {
+        let p = Laid::new(
+            "a<span> x </span>b",
+            "span{background:red;border:1px solid}",
+            80.,
+        );
+        let b = p.out.lines[0].inlines()[0].border;
+        assert_eq!((b.x, b.width), (8., 26.));
+    }
+
+    #[test]
+    fn inline_edges_ignore_empty_raised_child() {
+        let p = Laid::new(
+            "<span><i></i>x</span>",
+            "span{vertical-align:top}i{vertical-align:20px}",
+            80.,
+        );
+        assert_eq!(p.out.lines[0].height, 20.);
+    }
+
+    #[test]
+    fn inline_edges_replay_unbroken_spaces_and_nested_sides() {
+        for html in [
+            "a<span> hi </span>b",
+            "a<span> <i>x</i> </span>b",
+            "a<span><i> x </i></span>b",
+            "a<span> hi</span>b",
+            "a<span>hi </span>b",
+        ] {
+            let doc = td_html::document::parse(html).unwrap();
+            let sheets =
+                sheets("span{margin:0 20px;padding:0 8px;border:2px solid}i{padding:0 2px}");
+            let styled = StyledDocument::new(&doc, &sheets, html.len(), Limits::default()).unwrap();
+            let out = layout(&styled, &mut Metrics, &Request::new(200., 100.)).unwrap();
+            let l = &out.lines[0];
+            for f in &l.fragments {
+                crate::inline::replay(&styled, &mut Metrics, f, f.style, |_| {}).unwrap();
+            }
+            let outer = l.inlines()[0].border;
+            assert_eq!(outer.x, 28.);
+            for f in l.fragments.iter().skip(1).take(l.fragments.len() - 2) {
+                assert!(
+                    f.x >= outer.x + 10. && f.x + f.width <= outer.x + outer.width - 10.,
+                    "{html}: {l:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn inline_edges_measure_empty_elements_as_items() {
+        for (html, css, room, want) in [
+            ("a <span></span>", "padding:0 10px", 80., 36.),
+            ("a <span></span>dddd", "padding:0 10px", 20., 52.),
+            ("<span></span> a", "padding-left:10px", 8., 10.),
+        ] {
+            let p = Laid::new(
+                &format!("<div id=b>{html}</div>"),
+                &format!("#b{{display:inline-block}}span{{{css}}}"),
+                room,
+            );
+            assert_eq!(p.border("b").width, want);
+        }
+    }
+
+    #[test]
+    fn inline_edges_clamp_negative_padding() {
+        let p = Laid::new(
+            "<span>x</span>",
+            "span{padding:min(-10px, 5%);border:1px solid}",
+            60.,
+        );
+        assert_eq!(p.out.lines[0].width, 10.);
+        assert_eq!(p.out.lines[0].inlines()[0].border.height, 22.);
+    }
+
+    #[test]
+    fn inline_edges_atomic_keeps_parent_wrap_policy() {
+        let p = Laid::new(
+            "<span><i>a<img width=20 height=10></i></span>",
+            "span{padding-right:10px}i{white-space:nowrap}",
+            30.,
+        );
+        assert_eq!(p.out.lines[0].width, 38.);
+    }
+
+    #[test]
+    fn inline_edges_keep_neighboring_cells_in_a_single_row() {
+        let p = Laid::new(
+            "<span><i id=a>x</i><i id=b>y</i></span>",
+            "span{background:blue}i{display:table-cell}",
+            100.,
+        );
+        assert_eq!(p.border("a").y, p.border("b").y);
+        assert!(p.border("b").x > p.border("a").x);
+    }
+
+    #[test]
+    fn inline_edges_charge_fragments_and_keep_slices_in_a_window() {
+        let html = "<span>aa<br>bb<br>cc</span>";
+        let doc = td_html::document::parse(html).unwrap();
+        let sheets = sheets("span{padding:4px;border:1px solid}");
+        let styled = StyledDocument::new(&doc, &sheets, html.len(), Limits::default()).unwrap();
+        let mut request = Request::new(120., 100.);
+        let full = layout(&styled, &mut Metrics, &request).unwrap();
+        request.window = Some(21.0..39.0);
+        let partial = layout(&styled, &mut Metrics, &request).unwrap();
+        assert_eq!(partial.lines.as_slice(), &full.lines[1..2]);
+        assert!(partial.output_bytes < full.output_bytes);
+        request.window = None;
+        request.bytes = Some(full.page_bytes - 1);
+        assert!(matches!(
+            layout(&styled, &mut Metrics, &request),
+            Err(Error::Limit("MAX_PAGE_BYTES"))
+        ));
+        let limited = StyledDocument::new(
+            &doc,
+            &sheets,
+            html.len(),
+            Limits {
+                fragments: 5,
+                ..Limits::default()
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            layout(&limited, &mut Metrics, &Request::new(120., 100.)),
+            Err(Error::Limit("MAX_FRAGMENTS"))
+        ));
+    }
+
+    #[test]
+    fn inline_edges_keep_leading_padding_after_a_trimmed_space() {
+        let p = Laid::new("ab<span> cd</span>", "span{padding:0 4px}", 24.);
+        assert_eq!(p.lines(), [(0., 0., "ab".into()), (20., 4., "cd".into())]);
+        let piece = p.out.lines[1].inlines()[0];
+        assert!(piece.first && piece.last);
+        assert_eq!(piece.border.width, 24.);
+        let p = Laid::new(
+            "<span><i></i>x</span>",
+            "span{padding-left:8px}i{vertical-align:super}",
+            50.,
+        );
+        assert_eq!(p.out.lines[0].fragments[0].x, 8.);
+    }
+
+    #[test]
+    fn inline_edges_measure_only_the_first_and_last_slices() {
+        let p = Laid::new(
+            "a <span>bc de fg</span>",
+            "span{margin:0 2px;border:1px solid;padding:4px 3px}",
+            32.,
+        );
+        let pieces = p
+            .out
+            .lines
+            .iter()
+            .flat_map(|l| l.inlines())
+            .map(|s| (s.first, s.last, rect(s.border)))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            pieces,
+            [
+                (true, false, (2., -5., 20., 30.)),
+                (false, false, (0., -5., 16., 30.)),
+                (false, true, (0., -5., 20., 30.))
+            ]
+        );
+        let p = Laid::new(
+            "<span></span>a",
+            "span{padding:3px 5px;border:1px solid;margin-left:4px}",
+            30.,
+        );
+        assert_eq!(p.out.lines[0].fragments[0].x, 16.);
+        assert_eq!(
+            rect(p.out.lines[0].inlines()[0].border),
+            (4., -4., 12., 28.)
+        );
+    }
+
+    #[test]
+    fn inline_edges_align_keywords_and_nested_text() {
+        for (align, rise) in [
+            ("super", 6.40625),
+            ("sub", -3.203125),
+            ("middle", -1.),
+            ("text-top", 0.),
+            ("text-bottom", 0.),
+            ("bottom", 0.),
+            ("top", 0.),
+        ] {
+            let p = Laid::new(
+                "a<span>b</span>c",
+                &format!("span{{vertical-align:{align}}}"),
+                80.,
+            );
+            let l = &p.out.lines[0];
+            assert_eq!(l.baseline - l.text_baseline(1), rise, "{align}");
+            assert_eq!(l.text_baseline(0), l.text_baseline(2));
+        }
+    }
+
+    #[test]
+    fn inline_edges_move_a_word_and_slice_the_badge_once_per_side() {
+        let css = "span{padding:4px 3px;border:1px solid;margin:11px 2px}";
+        let p = Laid::new("a <span>bc de</span>f", css, 32.);
+        assert_eq!(
+            p.lines(),
+            [
+                (0., 0., "a".into()),
+                (20., 6., "bc".into()),
+                (40., 0., "def".into())
+            ]
+        );
+        assert_eq!(
+            p.out.lines.iter().map(|l| l.width).collect::<Vec<_>>(),
+            [8., 22., 30.]
+        );
+        assert_eq!(p.out.lines[2].fragments.last().unwrap().x, 22.);
+        let p = Laid::new("a <span>bc</span>", css, 40.);
+        assert_eq!(p.lines(), [(0., 0., "a".into()), (20., 6., "bc".into())]);
+        assert_eq!(p.out.lines[1].width, 28.);
+    }
+
+    #[test]
+    fn inline_edges_in_nested_generated_and_intrinsic_content() {
+        let css="span{padding:0 10%;margin-left:-2px}i{border:2px solid}span::before{content:'x';padding-left:4px}";
+        let p = Laid::new("<span><i>y</i>z</span>", css, 100.);
+        assert_eq!(p.out.lines[0].width, 50.);
+        assert_eq!(
+            p.out.lines[0]
+                .fragments
+                .iter()
+                .map(|f| f.x)
+                .collect::<Vec<_>>(),
+            [12., 22., 32.]
+        );
+        let p = Laid::new(
+            "<div id=b><span>xyz</span></div>",
+            "#b{display:inline-block}span{padding:0 4px;margin-right:2px}",
+            120.,
+        );
+        assert_eq!(p.border("b").width, 34.);
+    }
+
+    #[test]
+    fn inline_edges_shift_text_and_atomic_baselines() {
+        let p = Laid::new(
+            "a<span>b<i>c</i></span>d",
+            "span{vertical-align:6px}i{vertical-align:-50%;line-height:20px}",
+            100.,
+        );
+        let l = &p.out.lines[0];
+        assert_eq!((l.baseline, l.height), (21., 30.));
+        let p = Laid::new(
+            "a<img width=10 height=30>b",
+            "img{vertical-align:bottom}",
+            100.,
+        );
+        let l = &p.out.lines[0];
+        assert_eq!((l.baseline, l.height, l.replaced[0].y), (25., 30., 0.));
+        let p = Laid::new(
+            "a<span id=b>b</span>c",
+            "#b{display:inline-block;vertical-align:5px}",
+            100.,
+        );
+        assert_eq!((p.out.lines[0].baseline, p.out.lines[0].height), (20., 25.));
+        assert_eq!(p.border("b").y, 0.);
+    }
+
     /// Shrink-to-fit, placed where its line puts it, a placeholder its
     /// border box there, and its lines right after the line holding it.
     #[test]

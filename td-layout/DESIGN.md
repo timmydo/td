@@ -390,13 +390,18 @@ break-word` implies `anywhere`. These breaks respect combining runs,
 ZWJ sequences, flag pairs, emoji modifiers and Hangul syllables,
 without attempting full grapheme shaping. Keep the latest emergency
 break in case a cluster or a nowrap run overflows later. Trailing
-spaces are dropped. Invisible controls alone neither end the trailing
-spaces nor make a line of their own at a soft break. Advances
+hanging spaces are dropped. Invisible controls alone neither end the trailing
+spaces nor make a line of their own at a soft break. A control that
+carries an inline edge uses the initial indent and checks the edge
+for fit, including beside floats. Spaces before that control still
+hang unless a visible dash follows. Advances
 accumulate in 1/64 px and round half up once when testing the whole
 pixel line width.
 
 td requires a solid item before any ordinary, emergency or intrinsic
-break. Spaces, tabs, format controls and `wbr` cannot supply it.
+break. Hanging spaces and tabs, format controls and `wbr` cannot
+supply it. Kept spaces and tabs inside decorated spans count as
+solid items.
 Some browsers break after preserved leading spaces. td keeps that
 indent with the first word, image or inline box even if it overflows.
 The word itself may still split where its wrapping policy permits.
@@ -406,17 +411,28 @@ nowrap collapse HTML ASCII whitespace across inline nodes and drop an
 initial collapsed space; pre-line also drops collapsed spaces after a
 newline, preserves newlines and collapses other spaces; pre, pre-wrap
 and break-spaces preserve spaces and newlines, break-spaces laid as
-pre-wrap (its spaces hang and are dropped at a line's end, as below).
+pre-wrap (its spaces hang outside decorated boxes, as below).
 nowrap and pre suppress soft wrapping. Where white space collapses, a tab
 is a collapsed space, as prose lays it; where it is preserved, a tab
 advances to the next stop (below). In preserving modes, CR and CRLF in
 DOM text become one newline; prose instead displays a literal CR as
 U+FFFD. Apart from the mandatory breaks listed above, remaining
 control scalars display U+FFFD.
-Preformatted trailing spaces and tabs are still dropped to preserve the
-prose contract: this differs from CSS pre/pre-wrap. A bare empty inline
-sequence does not generate a line; an explicit newline does, and
-preserves the following empty line. This differs from prose's
+Outside decorated boxes preformatted trailing spaces and tabs still
+drop, as in prose. Within them preserved spaces and spaces with no
+wrapping keep their advances and the closing decoration. Collapsed
+hanging spaces cannot trigger an early split on that closing edge.
+A gap alone in a badge can allow a wrap after the badge. Only an
+opportunity already present before the gap permits a normal wrap
+before the badge. Kept spaces count toward fit beside floats and
+against the line width. A kept space after a wrapping gap or image
+can start a line. When one overflows, try moving the word and its
+kept spaces before breaking inside the run. A break inside that
+run ends the line with `Wrap`. Measure minimum width at all of
+these opportunities. Check a tab from the actual pen at each
+candidate position, including after a wrap.
+A bare empty inline sequence does not generate a line; an explicit newline does,
+and preserves the following empty line. This differs from prose's
 empty-input one-line rule.
 Block content widths are floored to whole pixels for the prose-compatible
 break test. Output positions retain subpixel precision.
@@ -490,7 +506,10 @@ width, and what it reported before is what `replay` reports. A painter
 stops so at its clip's right edge, which a line of tens of thousands of
 scalars otherwise replays whole for every paint.
 
-**Long lines.** `Limits::line_scalars` (`MAX_LINE_SCALARS`, clamped to
+**Long lines.** For the cut rules below a space means a hanging
+space. Kept spaces and tabs inside decorated spans count as visible
+non-spaces. Dropping one counts as a cut and one in a wrapping
+mode can start the next line. `Limits::line_scalars` (`MAX_LINE_SCALARS`, clamped to
 at least 1) bounds the scalars, replaced elements and inside list
 marker (§5, "List markers"), which takes one slot, one line holds
 pending. A line that reaches it is not refused. If the line holds a
@@ -573,19 +592,65 @@ the geometry-producing boxes, allowing layout to admit and allocate its
 geometry array once at the exact required capacity.
 
 Line height uses participating text scalars, replaced elements and explicit
-breaks, with CSS line-height and half-leading around the baseline. Empty
-inline boxes and discarded spaces do not contribute additional struts in
-this first model. A preserved newline
-contributes its own metrics to the line it ends, without a text fragment. Inline replaced elements
-align to the baseline. Initial text-align supports left/start, right/end
-and center; justify uses left. Vertical-align other than baseline is
-deferred. Letter spacing contributes to scalar advances, clamped so an
-advance cannot be negative. Inline non-replaced margins, borders and
-padding and inline relative offsets are deferred; a pseudo-element's
-text is laid as text is ("Generated content", below) and a list item's
-marker as "List markers" says. An HTML br uses the
-explicit-newline rule, including its own metrics and the following
-empty line.
+breaks, with CSS line-height and half-leading around the baseline. A
+preserved newline contributes its metrics to the line it ends. Initial
+text-align supports left/start, right/end and center. Justify uses left.
+Letter spacing contributes to scalar advances, clamped so an advance
+cannot be negative. An HTML br uses the explicit-newline rule, including
+its own metrics and the following empty line.
+
+**Inline edges and baselines.** In a run of inline content, the left
+margin, border and padding wrap with the first item and the right
+edges with the last. Keep the opening and closing sides as separate
+events on pending spans in tree order. The fit calculation counts
+the sides even if an intervening space will hang. Once the line
+ends, place the sides around the spaces that survived and give each
+item its final position in one forward walk. Join adjacent text only
+where the advances touch. A side consumes no extra scalar slot.
+Margins can be negative. Inline vertical margins have no
+effect. Vertical padding and borders paint outside the strut without
+increasing the line's height (CSS 2.2 §10.8). Percentages of margins
+and padding use the containing width, zero in intrinsic measurement.
+Line layout and intrinsic measurement use the same item rules for
+trailing spaces, wrapping and closing sides. An opening before a
+hard break waits for its first item. An interrupting block ends
+the run and resumes its ancestors without another opening. An empty
+run on either side of that block contributes no horizontal advance.
+An empty element with padding, borders or horizontal margins can
+contribute an item without source bytes. If it contains only a
+collapsible space, keep the sides when that space ends the line and
+show the space inside the sides when content follows on the line.
+Generated inline boxes use the same rules.
+
+Carry a word's edges when it moves to the next line. A closing edge
+can force a wrap, but never wraps onto a line by itself. Each line
+retains the border rectangles in opening order (`Line::inlines`),
+relative to the top of that line in y. The first and last slices
+alone have a left and right side respectively. Keep a slice even for
+an inline whose only decoration is a visible background colour, so
+nested fills follow their own heights. One slice costs one fragment.
+The extra arrays use the same admission as text fragments
+and leave undecorated lines in their compact representation. Open and
+recently closed inline spans use the caller's scratch budget. Each
+visit spends work. The queue keeps the same item size by carrying
+the text's source offset, byte count and rise in the text variant.
+
+A length in `vertical-align` raises the baseline and a percentage
+uses the element's own line height. Shifts accumulate in descendants.
+Text-top and text-bottom use the parent's line metrics. Approximate
+x-height as half an em for middle and use 0.4 and 0.2 of the parent's
+em for super and sub. Top and bottom place an aligned subtree's edges
+against the finished line, growing its descent then ascent where
+needed. Include the root strut and the extents of its descendants
+except those starting independent top or bottom alignment groups.
+`Line::text_baseline` reports the resulting baseline of a text
+fragment. Inline images and inline-blocks use their own baselines
+before the same shift. After an intervening block resume the open
+decorations on the next run in nesting order, with no new left side.
+A preserved newline or br can leave the closing side on an empty
+continuation. A block interrupting an otherwise empty first or last
+slice can still drop the side on that slice. Relative offsets remain
+deferred.
 
 ## 5. Block flow and replaced elements
 
@@ -662,7 +727,7 @@ its line centred down it. The line's baseline then passes there, the
 box and its top margin rising that far above it and the rest of its
 height and its bottom margin, signed as an inline-block's are, below,
 so the box's text stands on the line's baseline with the text about
-it. No other `vertical-align` is applied to inline content.
+it. Apply the alignment of §4 to this natural baseline.
 
 **Intrinsic sizes.** `Request::intrinsic` names the caller's
 `IntrinsicSizes` lookup, `Sync` so a request stays `Send` and `Sync`,
@@ -1116,9 +1181,8 @@ lays no piece.
 
 Counters and images in `content` are invalid in td-css, so their
 declarations are dropped, and `quotes` is not computed. There
-is no `::marker`, `::first-line` or `::first-letter`, and a
-pseudo-element's inline margins, borders and padding are deferred as
-any inline box's are ("Fonts and inline flow").
+is no `::marker`, `::first-line` or `::first-letter`. An inline
+pseudo-element takes the edges and alignment of §4.
 
 ### Floats
 
@@ -1353,8 +1417,8 @@ from it on. Its line's start is reported in flow (`LineSink::measure`),
 before any relative offset, since its boxes were laid with the offset:
 an offset on its container moves it once.
 
-**Baseline.** Its line aligns it at its baseline, the `vertical-align`
-initial value; no other value is read. Its baseline is that of its last
+**Baseline.** Its line applies `vertical-align` (§4) to the following
+natural baseline. Its baseline is that of its last
 line box in flow at any depth, a nested block's included, else, where it
 lays none or its `overflow` is neither `visible` nor `clip` (which, like
 `visible`, makes no scroll container), its bottom margin edge (§10.8.1).
@@ -1389,8 +1453,7 @@ width added to its line's with any space before it; where its parent
 does not wrap, its min-content width is added to the piece around it
 that nothing breaks and its max-content width to the line.
 
-**Departures and later increments.** `vertical-align` other than
-`baseline` is not read. A table never gives an inline-block's baseline,
+**Departures and later increments.** A table never gives an inline-block's baseline,
 but an inline table gives its own. Its lines are their own block's
 paragraphs, between two places of the line holding it: td-web reads its
 text where it lies in that line and the line's paragraph as going on
@@ -2813,7 +2876,7 @@ The layout limits supplement, not weaken, td-html and td-css limits.
 | MAX_CASCADE_WORK | 128,000,000 | weighted cascade units per styled document |
 | MAX_LINE_SCALARS | 65,536 | pending single-line scratch; a line past it breaks or is cut (§4) |
 | MAX_LINES | 1,048,576 | counted lines, emitted or not |
-| MAX_FRAGMENTS | 1,048,576 | emitted text, replaced and marker fragments |
+| MAX_FRAGMENTS | 1,048,576 | emitted text, replaced and marker fragments and decorated inline slices |
 | MAX_FRAGMENT_SCALARS | 1,024 | scalars one text fragment coalesces (§3) |
 | MAX_MARKER_BYTES | 17 | one list marker's text (§5, "List markers") |
 | MAX_TABLE_COLUMNS | 4,096 | one table's grid columns (§5, "Tables") |

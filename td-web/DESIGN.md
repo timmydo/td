@@ -6012,10 +6012,14 @@ order, then every glyph, in each paint layer in turn (below,
    negative margin paints its red after that sibling, where Flexbox 1
    §5.4 paints the first item whole before the second. An inline-block's box paints here, and its lines in
    step 3 with the page's.
-3. Each line's content: the backgrounds of a fragment's inline
-   ancestors behind its extent, as one fill, since all lie over that
-   extent: the innermost opaque one with the translucent ones inside it
-   blended over it, however deep; the grounds of what is marked, by the
+3. Each line paints its decorated inline boxes in opening order
+   with their backgrounds and straight borders (td-layout/DESIGN.md
+   §4). Text uses the baseline of its fragment. Each inline
+   background has its own rectangle, even without a border.
+   Leave out the inline-block border rectangles already painted
+   in step 2. Transparent parts of an inline-block can therefore
+   show the underlying block instead of an inline background.
+   Then the grounds of what is marked, by the
    glyphs' extents, find's matches on `INACTIVE_SELECTION` and the
    selection and the link under the pointer, else the focused link, on
    `SELECTED`; the underlines, overlines and line-throughs it takes
@@ -7038,14 +7042,14 @@ td-layout's
 (td-layout/DESIGN.md §5, "Floats", "Inline-blocks"), their boxes
 painted after the in-flow boxes around them ("Painting") but their
 lines with the page's, not each painted whole as CSS 2.2 appendix E
-does; an inline-block's `vertical-align` other than `baseline` is
-td-layout's later increment; table layout beyond
+does. Other limits include table layout beyond
 td-layout's automatic one; of generated content
 (td-layout/DESIGN.md, "Generated content"), counters and images in
 `content`; the `quotes` property, which td does not compute, so every
 `open-quote` and `close-quote` shows the English marks and a page's
 `q { quotes: none }` is not honoured; `::marker`, `::first-line` and
-`::first-letter`; and a pseudo-element's inline
+`::first-letter`; inline corner radii and shadows; when a block
+leaves an empty slice, continuation of a pseudo-element's inline
 margins, borders and padding, as any inline box's; presentational
 attributes; a page's fonts beyond "Web fonts" (CFF2, shaping,
 synthesis); an inline box's background picture and
@@ -7298,8 +7302,8 @@ order; each is its own design amendment when it starts:
   collections), colour emoji and variable fonts, each waiting for
   td-font's reader, which td-ui's faces use, to take that form
   (td-font/DESIGN.md §4).
-- **Layout beyond normal flow**, as td-layout gains it: inline-block's
-  `vertical-align`, find across an inline-block's edge (a browser's
+- **Layout beyond normal flow**, as td-layout gains it, including
+  find across an inline-block's edge (a browser's
   text runs on into it), a copy ending where a line starts with an
   inline-block taking the newline its first text would, then the rest
   of flexbox (`wrap-reverse` and `column-reverse`, a column's wrapping

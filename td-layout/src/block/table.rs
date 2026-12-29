@@ -237,11 +237,17 @@ impl<'e> Walk<'e> {
                     None => None,
                 },
                 Kids::Events { events, at, end } => {
+                    while *at < *end
+                        && matches!(events.get(*at), Some(Event::Edge(_, InlineEdge::Resume)))
+                    {
+                        *at += 1;
+                    }
                     if *at < *end {
                         let event = events.get(*at).ok_or(Error::Invalid)?;
                         *at += 1;
                         Some(match event {
                             Event::Inline(id)
+                            | Event::Edge(id, _)
                             | Event::Block(id)
                             | Event::Float(id)
                             | Event::Atomic(id)
@@ -410,8 +416,13 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
         let mut next = end;
         while let Some(event) = events.get(next).copied() {
             let b = match event {
+                Event::Edge(_, InlineEdge::Resume) => {
+                    next += 1;
+                    continue;
+                }
                 Event::Block(id)
                 | Event::Inline(id)
+                | Event::Edge(id, _)
                 | Event::Float(id)
                 | Event::Atomic(id)
                 | Event::Absolute(id) => *self.styled.box_node(id).ok_or(Error::Invalid)?,
@@ -2228,7 +2239,7 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
                 self.lines.swap(write, read);
                 write += 1;
             } else {
-                let gone = line.fragments.len() + line.replaced.len();
+                let gone = line.fragments.len() + line.replaced.len() + line.inlines().len();
                 self.counters.fragments = self.counters.fragments.saturating_sub(gone);
             }
         }

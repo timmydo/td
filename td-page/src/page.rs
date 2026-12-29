@@ -523,8 +523,13 @@ pub(crate) fn underline_offset(style: &ComputedStyle) -> Option<f64> {
 /// A line's box, where its fills fall, and its glyphs' ink.
 fn line_extent(styled: &Styled, measure: &mut Measure, scale: f64, line: &Line) -> Extent {
     let (mut top, mut bottom) = (line.y, line.y + line.height);
-    let baseline = line.y + line.baseline;
-    for fragment in line.fragments.iter() {
+    for piece in line.inlines() {
+        let y = line.y + piece.border.y;
+        top = top.min(y);
+        bottom = bottom.max(y + piece.border.height);
+    }
+    for (index, fragment) in line.fragments.iter().enumerate() {
+        let baseline = line.y + line.text_baseline(index);
         if let Some(style) = styled.style(fragment.style) {
             let (above, below) = measure.glyph_ink(style, baseline, scale);
             top = top.min(above);
@@ -1842,7 +1847,12 @@ impl Laid {
                 .fragments
                 .iter()
                 .map(|f| f.node)
-                .chain(line.replaced.iter().map(|r| r.node));
+                .chain(line.replaced.iter().map(|r| r.node))
+                .chain(
+                    line.inlines()
+                        .iter()
+                        .filter_map(|p| styled.styled().box_node(p.id).map(|b| b.node)),
+                );
             for node in nodes {
                 if let Some(link) = tree.link(node) {
                     if links.last().is_some_and(|(last, _)| *last == link) {
@@ -2889,6 +2899,21 @@ impl Laid {
             };
             let inner = self.motion(at);
             let (dx, dy) = (dx + inner.0, dy + inner.1);
+            for piece in line.inlines() {
+                visit()?;
+                let Some(b) = styled.box_node(piece.id) else {
+                    continue;
+                };
+                if inside(b.node) {
+                    let mut rect = piece.border;
+                    rect.x -= dx;
+                    rect.y += line.y - dy;
+                    bounds.include(
+                        bounds.order(tree, (node, end), b.node, b.pseudo, &mut visit)?,
+                        rect,
+                    );
+                }
+            }
             for text in line.fragments.iter() {
                 visit()?;
                 if inside(text.node) {

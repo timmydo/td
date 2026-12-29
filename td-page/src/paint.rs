@@ -1576,6 +1576,159 @@ fn ellipsis<'a>(
     (marker > 0.0 && start <= x).then_some((style, x))
 }
 
+// Inline-blocks already painted their boxes. Split a fill only
+// where it meets their border rectangles. Negative margins mean
+// those rectangles can overlap and need not be in horizontal order.
+fn inline_fill(p: &mut Painter, line: &Line, frame: &Frame, rect: Rect, color: u32, clip: Rect) {
+    if line.replaced.is_empty() {
+        p.fill(rect, color, clip);
+        return;
+    }
+    let Some(r) = rect
+        .intersection(clip)
+        .and_then(|r| r.intersection(p.damage))
+    else {
+        return;
+    };
+    let right = r.x.saturating_add(i64::from(r.width));
+    let bottom = r.y.saturating_add(i64::from(r.height));
+    let mut y = r.y;
+    while y < bottom {
+        let mut next = bottom;
+        let mut x = r.x;
+        while x < right {
+            let mut gap = right;
+            let mut covered = x;
+            for item in line.replaced.iter() {
+                if !p.work(1) {
+                    return;
+                }
+                if !item.atomic {
+                    continue;
+                }
+                let Some(b) = frame
+                    .rect(item.x, item.y, item.width, item.height)
+                    .and_then(|a| a.intersection(r))
+                else {
+                    continue;
+                };
+                if b.y > y {
+                    next = next.min(b.y);
+                    continue;
+                }
+                let end = b.y.saturating_add(i64::from(b.height));
+                if end <= y {
+                    continue;
+                }
+                next = next.min(end);
+                if b.x > x {
+                    gap = gap.min(b.x);
+                } else {
+                    covered = covered.max(b.x.saturating_add(i64::from(b.width)));
+                }
+            }
+            if covered > x {
+                x = covered;
+            } else {
+                p.fill(
+                    Rect {
+                        x,
+                        y,
+                        width: (gap - x) as u32,
+                        height: (next - y) as u32,
+                    },
+                    color,
+                    clip,
+                );
+                x = gap;
+            }
+        }
+        y = next;
+    }
+}
+
+fn paint_inlines(
+    p: &mut Painter,
+    laid: &Laid,
+    line: &Line,
+    frame: &Frame,
+    clip: Rect,
+    ground: Ground,
+    tints: &mut Chain<Tint>,
+) {
+    let styled = laid.styled();
+    for piece in line.inlines() {
+        if !p.work(1) {
+            return;
+        }
+        let Some(node) = styled.styled().box_node(piece.id) else {
+            continue;
+        };
+        let Some(style) = styled.style(node.style).filter(|s| !hidden(s)) else {
+            continue;
+        };
+        let b = piece.border;
+        let y = line.y + b.y;
+        let Some(rect) = frame.rect(b.x, y, b.width, b.height) else {
+            continue;
+        };
+        let Some(under) = inline_tint(p, tints, styled, piece.id.index()) else {
+            return;
+        };
+        let opacity = times(under.opacity, crate::page::opacity(style));
+        let ground = ground.lay(under.sum, under.alpha);
+        let fade = |c: td_css::values::Color| td_css::values::Color {
+            alpha: times(c.alpha, opacity),
+            ..c
+        };
+        let own = colour_of(style, Property::BackgroundColor).map(fade);
+        if let Some(rgb) = own.and_then(|c| ground.shown(c)) {
+            let color = p.colour(rgb);
+            inline_fill(p, line, frame, rect, color, clip);
+        }
+        let behind = own.map_or(Tint::CLEAR, |c| Tint::CLEAR.with(c));
+        let ground = ground.lay(behind.sum, behind.alpha);
+        let px = |prop| match style.get(prop) {
+            Some(ComputedValue::Length(td_css::values::Length::Px(n))) => *n,
+            _ => 0.,
+        };
+        let top = px(Property::BorderTopWidth);
+        let bottom = px(Property::BorderBottomWidth);
+        let left = if piece.first {
+            px(Property::BorderLeftWidth)
+        } else {
+            0.
+        };
+        let right = if piece.last {
+            px(Property::BorderRightWidth)
+        } else {
+            0.
+        };
+        let sides = [
+            (b.x, y, b.width, top),
+            (b.x + b.width - right, y, right, b.height),
+            (b.x, y + b.height - bottom, b.width, bottom),
+            (b.x, y, left, b.height),
+        ];
+        for (&(kind, colour), (x, y, w, h)) in SIDES.iter().zip(sides) {
+            if w <= 0.
+                || h <= 0.
+                || matches!(
+                    style.get(kind),
+                    None | Some(ComputedValue::Keyword("none" | "hidden"))
+                )
+            {
+                continue;
+            }
+            let c = colour_of(style, colour).unwrap_or_else(|| style.color());
+            if let (Some(rgb), Some(rect)) = (ground.shown(fade(c)), frame.rect(x, y, w, h)) {
+                let color = p.colour(rgb);
+                inline_fill(p, line, frame, rect, color, clip);
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_text(
     p: &mut Painter,
@@ -1583,6 +1736,7 @@ fn paint_text(
     measure: &mut Measure,
     frame: &Frame,
     line: &Line,
+    index: usize,
     f: &TextFragment,
     clip: Rect,
     before: Option<i64>,
@@ -1629,12 +1783,6 @@ fn paint_text(
         // an opaque colour alone, as the one colour it shows as.
         if tint.found {
             let shown = ground.shows(tint.sum, tint.alpha);
-            if let (Some(rect), Some(shown)) =
-                (frame.rect(f.x, line.y, f.width, line.height), shown)
-            {
-                let color = p.colour(shown);
-                p.fill(rect, color, clip);
-            }
             ground = match shown {
                 Some(shown) if ground.flat() => ground.on(shown),
                 _ => ground.lay(tint.sum, tint.alpha),
@@ -1651,7 +1799,7 @@ fn paint_text(
     };
     let ink = p.colour(ink);
     let shown_ground = p.colour(ground.screen());
-    let baseline = frame.y(line.y + line.baseline);
+    let baseline = frame.y(line.y + line.text_baseline(index));
     let top = measure.metrics().top_at(font.size, baseline);
     let link = laid.tree().link(f.node);
     let selectable = styled.selectable(f.node);
@@ -1818,7 +1966,7 @@ fn paint_text(
         .map_or(scale, |n| math::round(n * frame.density()) as i64);
     for (bit, y) in [
         (UNDERLINE, baseline.saturating_add(offset)),
-        (OVERLINE, line_top),
+        (OVERLINE, top),
         (LINE_THROUGH, baseline - size * 3 / 10),
     ] {
         if decorations & bit != 0 {
@@ -2881,7 +3029,8 @@ pub fn paint_described(
                 // At most MAX_STACKED glyphs at a pen, across the fragments
                 // td-layout splits a run into.
                 let mut stack = Stack::NEW;
-                for f in line.fragments.iter() {
+                paint_inlines(&mut p, laid, line, frame, content, ground, &mut tints);
+                for (index, f) in line.fragments.iter().enumerate() {
                     if p.cut {
                         break 'layers;
                     }
@@ -2891,6 +3040,7 @@ pub fn paint_described(
                         measure,
                         frame,
                         line,
+                        index,
                         f,
                         content,
                         edge,
@@ -3103,6 +3253,95 @@ mod tests {
             glyphs(&draws("ab\u{200b}c\u{2060}d", Marks::default()).0),
             "abcd"
         );
+    }
+
+    #[test]
+    fn inline_edges_do_not_cover_an_atomic_box() {
+        let (out,_)=draws("<body style='margin:20px'><span style='background:#ddbb22;border:1px solid'><i style='display:inline-block;background:#123456;border:2px solid #334455;width:60px'>hi</i></span>",Marks::default());
+        assert!(
+            fills(&out)
+                .iter()
+                .any(|(r, c)| *c == 0x123456 && pixel(&out, r.x + 10, r.y + 5) == Some(0x123456)),
+            "{:?}",
+            fills(&out)
+        );
+    }
+
+    #[test]
+    fn inline_edges_overline_follows_shifted_baselines() {
+        let (out,_)=draws("<body style='margin:20px'><span style='text-decoration:overline;color:#112233'>x</span><span style='vertical-align:6px;text-decoration:overline;color:#445566'>y</span>",Marks::default());
+        let boxes = fills(&out);
+        let y = |color| boxes.iter().find(|(_, c)| *c == color).unwrap().0.y;
+        assert_eq!(y(0x112233) - y(0x445566), 6);
+    }
+    #[test]
+    fn inline_edges_resume_after_a_block() {
+        let (out,_)=draws("<body style='margin:20px'><span style='background:#334455;color:white'>before<div>mid</div>after</span>",Marks::default());
+        assert_eq!(
+            fills(&out).iter().filter(|(_, c)| *c == 0x334455).count(),
+            2
+        );
+    }
+
+    #[test]
+    fn inline_edges_paint_backgrounds_in_nesting_order() {
+        let (out,_)=draws("<body style='margin:20px'><span style='background:#334455'><i style='padding:0 8px'>xy</i></span>",Marks::default());
+        assert!(fills(&out)
+            .iter()
+            .any(|(r, c)| *c == 0x334455 && r.width > 16));
+        let (out,_)=draws("<body style='margin:20px'>a<span style='vertical-align:super;border:1px solid #445566'><i style='background:#334455'>xy</i></span>",Marks::default());
+        let rects = fills(&out);
+        let inside = rects.iter().find(|(_, c)| *c == 0x334455).unwrap().0;
+        let border = rects
+            .iter()
+            .find(|(r, c)| *c == 0x445566 && r.width == 1)
+            .unwrap()
+            .0;
+        assert!(
+            inside.y > border.y
+                && inside.y + (inside.height as i64) < border.y + border.height as i64,
+            "{rects:?}"
+        );
+    }
+
+    #[test]
+    fn inline_edges_paint_at_the_reported_shifted_baseline() {
+        let (out, _) = draws(
+            "<body style=margin:0>x<span style='vertical-align:6px'>y</span>z",
+            Marks::default(),
+        );
+        let top = |c| {
+            out.iter()
+                .find_map(|d| match d.primitive {
+                    Primitive::Glyph { y, scalar, .. } if scalar == c => Some(y),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        assert_eq!(top('x'), top('z'));
+        assert_eq!(top('x') - top('y'), 6);
+    }
+
+    #[test]
+    fn inline_edges_paint_open_ends_over_hard_breaks() {
+        let (out,_) = draws(
+"<body style='margin:20px'><span style='border:2px solid #405060;background:#102030;padding:3px 6px'>aa<br>b</span>",Marks::default());
+        let boxes = fills(&out);
+        let sides = boxes
+            .iter()
+            .filter(|(r, c)| *c == 0x405060 && r.width == 2)
+            .count();
+        assert_eq!(sides, 2, "{boxes:?}");
+        assert_eq!(
+            boxes
+                .iter()
+                .filter(|(r, c)| *c == 0x405060 && r.height == 2)
+                .count(),
+            4,
+            "{boxes:?}"
+        );
+        assert!(boxes.iter().any(|(r, c)| *c == 0x102030 && r.height > 22));
+        assert_eq!(glyphs(&out), "aab");
     }
 
     #[test]
@@ -3891,6 +4130,7 @@ mod tests {
             &mut measure,
             &far,
             line,
+            0,
             &line.fragments[0],
             frame().pane,
             None,

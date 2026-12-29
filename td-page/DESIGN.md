@@ -209,14 +209,26 @@ compares the image and its candidate holders independently of list order.
 `Laid::client_box` reads an immutable layout in CSS pixels at a supplied
 scroll position. Block geometry gives the border rectangle and padding
 box dimensions. Fixed layers retain their coordinates. Inline bounds
-combine the advances of text over their full line heights and replaced
-fragments in the subtree. An inline-block or an in-flow block interrupting
-an inline contributes its border box. This approximation omits inline padding and decoration around
-text. A replaced inline uses its border widths to give its client
-dimensions. Other inline client dimensions and absent boxes give zero.
+combine the advances of text over their full line heights, replaced
+fragments and decorated inline slices in the subtree. An inline-block
+or an in-flow block interrupting an inline contributes its border box.
+Include padding and borders, excluding margins. A replaced inline uses
+its border widths to give its client dimensions. Other inline client
+dimensions and absent boxes give zero.
 The caller supplies a work check for each box, line, fragment and tree step
 and can abandon a query without allocating.
 The caller handles any special root or viewport rules.
+
+For styled inline boxes, use td-layout's per-line rectangles for
+painting, ink reach, pointing and the links list. Draw backgrounds
+and straight border sides in opening order. Omit the vertical side
+on a cut through a box. Preserve the inline-block border rectangles
+already painted on this line. Charge each comparison when splitting
+a fill around them. Honor clipping, opacity and pointer events.
+Text and its decorations use each fragment's shifted baseline.
+Padding in a link takes the link's action even where only the
+padding of the line meets the clip. Selection still uses
+the nearest original text boundaries and inserts no extra text.
 
 ### Visible prose
 
@@ -357,8 +369,8 @@ of scrolling boxes. `reveal_element` brings a block's border into view.
 On scripted layouts, `Laid::scroll_target` locates a block directly.
 A zero-size border still gives a position. Return no rectangle for
 a pinned target or an element with no layout pieces.
-For inline targets the shared geometry indexes text and replaced
-fragments by their containing block and enclosing element's tree
+For inline targets the shared geometry indexes text, replaced fragments
+and decorated slices by containing block and enclosing element's tree
 rank. An interrupting in-flow block contributes its border to the
 surrounding flow. Skip ordinary text directly in blocks. Count the
 index's retained capacity in `Laid::bytes` on relayout.

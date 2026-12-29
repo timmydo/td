@@ -5,6 +5,7 @@
 //! uses. Work is charged per box and scalar, as layout's is.
 use super::table::{units, up, Measured};
 use super::*;
+use crate::inline::edges::{self as inline_edges, Close, Item};
 use crate::inline::{
     advance, letter_spacing, shown, tab_advance, tab_interval, transformed, white_space,
 };
@@ -22,12 +23,13 @@ fn whole(units: i64) -> i64 {
 struct Measure {
     /// Only the first solid item consumes this. An empty line drops it.
     indent: i64,
-    /// The line's pen, its last non-space's end.
+    /// The line's pen excluding hanging spaces.
     line: i64,
-    /// Spaces after it, laid only if a non-space follows on the line.
+    /// Hanging spaces, laid if another solid item follows.
     pending: i64,
     /// The piece no opportunity breaks, and spaces inside it pending.
     word: i64,
+    leading: i64,
     word_pending: i64,
     min: i64,
     max: i64,
@@ -35,6 +37,12 @@ struct Measure {
     last_space: bool,
     previous_cr: bool,
     breaks: crate::breaks::Wrapping,
+    depth: usize,
+    previous: Option<BoxId>,
+    /// The last item that can carry a closing side, including controls.
+    last_attached: Option<BoxId>,
+    gap: Option<BoxId>,
+    after_break: bool,
 }
 impl Measure {
     fn new() -> Self {
@@ -48,8 +56,11 @@ impl Measure {
         self.word = 0;
         self.word_pending = 0;
     }
+    fn opening(&mut self) -> i64 {
+        core::mem::take(&mut self.leading).saturating_add(core::mem::take(&mut self.indent))
+    }
     fn solid(&mut self, advance: i64) {
-        let advance = advance.saturating_add(core::mem::take(&mut self.indent));
+        let advance = advance.saturating_add(self.opening());
         self.line = self
             .line
             .saturating_add(self.pending)
@@ -79,11 +90,73 @@ impl Measure {
         self.solid(least);
         self.line = self.line.saturating_add(most.saturating_sub(least));
     }
-    fn space(&mut self, advance: i64) {
-        self.pending = self.pending.saturating_add(advance);
-        self.word_pending = self.word_pending.saturating_add(advance);
+    fn item(&mut self, id: BoxId, rule: Item, least: i64, most: i64) {
+        self.after_break = false;
+        if rule.hangs() {
+            self.gap = Some(id);
+            self.pending = self.pending.saturating_add(most);
+            self.word_pending = self.word_pending.saturating_add(least);
+            return;
+        }
+        self.last_attached = Some(id);
+        self.gap = None;
+        let gap = if matches!(rule, Item::Blank) {
+            self.word_pending = 0;
+            core::mem::take(&mut self.pending)
+        } else {
+            0
+        };
+        self.solid(least);
+        self.pending = gap;
+        self.line = self.line.saturating_add(most.saturating_sub(least));
+    }
+    fn edge(&mut self, id: BoxId, edge: InlineEdge, style: &ComputedStyle) {
+        // Box ids follow tree order. A later item before this close
+        // belongs to the span, even if a child supplied it.
+        let inside = |item: Option<BoxId>| item.is_some_and(|i| i.index() > id.index());
+        if !matches!(edge, InlineEdge::Close) {
+            self.depth += 1;
+            if matches!(edge, InlineEdge::Open) {
+                self.leading = self
+                    .leading
+                    .saturating_add(inline_edges::edge(style, 0., true).advance());
+            } else {
+                self.previous = Some(id);
+            }
+            return;
+        }
+        self.depth = self.depth.saturating_sub(1);
+        let right = inline_edges::edge(style, 0., false);
+        let first = self.previous != Some(id) && !inside(self.previous);
+        let width = right.advance();
+        match inline_edges::closing(
+            style,
+            0.,
+            first,
+            !inside(self.last_attached),
+            inside(self.gap),
+            self.after_break,
+            right,
+        ) {
+            Close::Omit => {}
+            Close::Insert(rule) => {
+                let edge = self.breaks.empty(matches!(rule, Item::Blank));
+                self.note(&edge);
+                self.item(id, rule, width, width);
+                self.last_space = matches!(rule, Item::Blank);
+            }
+            Close::Attach => {
+                // The right side precedes any hanging gap and the
+                // opportunity after the last item.
+                self.line = self.line.saturating_add(width);
+                self.word = self.word.saturating_add(width);
+            }
+        }
     }
     fn hard_break(&mut self) {
+        self.previous = self.last_attached.take().or(self.previous);
+        self.gap = None;
+        self.after_break = true;
         self.breaks = Default::default();
         self.indent = 0;
         self.opportunity();
@@ -174,7 +247,11 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
                         self.block_intrinsic(id, b, role, depth + 1)?
                     }
                 }
-                Event::Inline(_) | Event::Float(_) | Event::Atomic(_) | Event::Absolute(_) => {
+                Event::Inline(_)
+                | Event::Edge(..)
+                | Event::Float(_)
+                | Event::Atomic(_)
+                | Event::Absolute(_) => {
                     let start = at;
                     while events.get(at).is_some_and(|e| e.flows()) {
                         at += 1;
@@ -402,6 +479,16 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
         for index in range {
             let id = match events.get(index).copied() {
                 Some(Event::Inline(id)) => id,
+                Some(Event::Edge(id, edge)) => {
+                    self.counters.step(1)?;
+                    let style = self
+                        .styled
+                        .box_node(id)
+                        .and_then(|b| self.styled.style(b.style))
+                        .ok_or(Error::Invalid)?;
+                    m.edge(id, edge, style);
+                    continue;
+                }
                 // Out of flow: it takes no room in its line (§5,
                 // "Positioning").
                 Some(Event::Absolute(_)) => continue,
@@ -429,7 +516,10 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
                         .ok_or(Error::Invalid)?;
                     let role = self.role(&b)?;
                     let (least, most) = self.block_intrinsic(id, b, role, depth + 1)?;
-                    m.atomic(least, most, white_space(style).2, style);
+                    let soft = white_space(style).2;
+                    let edge = m.breaks.atomic(soft, style);
+                    m.note(&edge);
+                    m.item(id, Item::solid(soft), least, most);
                     m.last_space = false;
                     in_word = false;
                     m.previous_cr = false;
@@ -473,7 +563,9 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
                         }
                         m.last_space = !preserve && ascii_space;
                         let (shown, _) = shown(scalar, preserve);
-                        let boundary = m.breaks.text(shown, source.as_str(), policy, soft, || {
+                        let rule =
+                            Item::text(matches!(shown, ' ' | '\t'), preserve, soft, m.depth > 0);
+                        let boundary = m.breaks.text(shown, source.as_str(), policy, rule, || {
                             advance(self.metrics, style, '-', spacing)
                         });
                         m.note(&boundary);
@@ -489,16 +581,36 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
                                     interval
                                 }
                             };
-                            let pen = m.line.saturating_add(m.pending).saturating_add(m.indent);
-                            m.space(tab_advance(pen, interval));
-                        } else if boundary.space {
-                            m.space(advance(self.metrics, style, ' ', spacing));
-                        } else if !boundary.control {
+                            // A break resets the word's pen before this tab.
+                            let tab = |pen: i64, gap| {
+                                tab_advance(
+                                    pen.saturating_add(gap)
+                                        .saturating_add(m.indent)
+                                        .saturating_add(m.leading),
+                                    interval,
+                                )
+                            };
+                            let least = tab(m.word, m.word_pending);
+                            let most = tab(m.line, m.pending);
+                            m.item(id, rule, least, most);
+                        } else if shown == ' ' {
+                            let width = advance(self.metrics, style, ' ', spacing);
+                            m.item(id, rule, width, width);
+                        } else if boundary.control {
+                            // A control consumes the same opening as ink,
+                            // but preceding spaces hang unless we draw a dash.
+                            m.after_break = false;
+                            m.last_attached = Some(id);
+                            let opening = m.opening();
+                            m.word = m.word.saturating_add(opening);
+                            m.line = m.line.saturating_add(opening);
+                        } else {
                             for (i, glyph) in glyphs.enumerate() {
                                 if i != 0 {
                                     self.counters.step(1)?;
                                 }
-                                m.solid(advance(self.metrics, style, glyph, spacing));
+                                let width = advance(self.metrics, style, glyph, spacing);
+                                m.item(id, rule, width, width);
                             }
                         }
                     }
@@ -531,12 +643,14 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
                     );
                     let (least, most) = self.image_intrinsic(&b)?;
                     let around = up(margin.horizontal());
-                    let soft = !matches!(keyword(style, Property::WhiteSpace), "pre" | "nowrap");
-                    m.atomic(
+                    let soft = white_space(style).2;
+                    let edge = m.breaks.atomic(soft, style);
+                    m.note(&edge);
+                    m.item(
+                        id,
+                        Item::solid(soft),
                         if soft { least } else { most } + around,
                         most + around,
-                        soft,
-                        style,
                     );
                     m.last_space = false;
                     in_word = false;

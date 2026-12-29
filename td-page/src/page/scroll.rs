@@ -807,6 +807,11 @@ impl Scrolls {
             let block = laid.line_geometry(line);
             if !moving(block) && !block.is_some_and(|at| laid.pinned(at)) {
                 include(crate::text::horizontal(line).1, line.y + line.height);
+                for (i, piece) in line.inlines().iter().enumerate() {
+                    check(i)?;
+                    let b = piece.border;
+                    include(b.x + b.width, line.y + b.y + b.height);
+                }
                 for image in line.replaced.iter() {
                     include(image.x + image.width, image.y + image.height);
                 }
@@ -1201,6 +1206,15 @@ fn thumb(track: u32, view: f64, thickness: u32, position: f64, limit: f64) -> (u
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn inline_edges_extend_the_outer_scroll_range() {
+        let memory = Budget::new(4 << 20).unwrap();
+        let page=crate::page::tests::laid("<body style=margin:0><div style='height:10px;overflow:auto'><div style='height:80px'></div></div><span style='padding-bottom:50px'>x</span>").with_box_scrolling(&memory,&[],None).unwrap();
+        let line = page.lines().last().unwrap();
+        let b = line.inlines().last().unwrap().border;
+        assert!(page.scroll.as_ref().unwrap().extent.height >= line.y + b.y + b.height);
+    }
     #[test]
     #[allow(clippy::unwrap_used)]
     fn nested_reveal_refreshes_each_moved_port_once() {

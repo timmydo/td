@@ -406,7 +406,9 @@ impl View {
             // through it, as an icon a `::before` draws in a link.
             // Nor is a pseudo-element's box, but its link is pointed at
             // over it.
-            let (node, layer) = match text::generated_hit(laid, px, py, scroll) {
+            let (node, layer) = match text::generated_hit(laid, px, py, scroll)
+                .or_else(|| text::inline_hit(laid, px, py, scroll))
+            {
                 Some(hit) => hit,
                 None => {
                     let at = laid.pseudo_at(px, py, scroll)?;
@@ -860,6 +862,99 @@ mod tests {
         view.restore(&laid, &pane, anchor);
         assert_eq!(view.y, 37);
         assert_eq!(view.bottom(&laid, &pane), (8, 40));
+    }
+
+    #[test]
+    fn inline_edges_hit_when_the_line_is_only_padding() {
+        let page=laid("<body style='margin:0;line-height:0'><a href=/ok style='line-height:0;padding:10px 20px'>x</a>");
+        let pane = pane();
+        let mut m = measure(WANT);
+        assert_eq!(page.lines()[0].height, 0.);
+        assert_eq!(
+            View::default().link_at(
+                &page,
+                &mut m,
+                &pane,
+                pane.rect.x + pane.inset + 4,
+                pane.rect.y + 4
+            ),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn inline_edges_spaced_link_does_not_activate_in_the_margin() {
+        let page = laid(
+            "<body style=margin:0>a<a href=/ok style='margin:0 20px;border:2px solid'> x </a>b",
+        );
+        let pane = pane();
+        let mut m = measure(WANT);
+        let b = page.lines()[0].inlines()[0].border;
+        for (offset, expected) in [(-18., None), (5., Some(0)), (b.width + 18., None)] {
+            assert_eq!(
+                View::default().link_at(
+                    &page,
+                    &mut m,
+                    &pane,
+                    pane.rect.x + pane.inset + (b.x + offset) as i64,
+                    pane.rect.y + 7
+                ),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn inline_edges_inert_padding_targets_only_an_active_enclosing_link() {
+        let pane = pane();
+        let view = View::default();
+        let mut m = measure(WANT);
+        for (events, expected) in [("auto", Some(0)), ("none", None)] {
+            let page = laid(&format!(
+                "<body id=back style=margin:0><a id=link href=/ok style='pointer-events:{events}'>\
+                 <span style='padding:0 20px;pointer-events:none'>x</span></a>"
+            ));
+            let x = pane.rect.x + pane.inset + 4;
+            let y = pane.rect.y + 7;
+            assert_eq!(view.link_at(&page, &mut m, &pane, x, y), expected);
+            assert_eq!(
+                view.node_at(&page, &mut m, &pane, x, y),
+                page.tree()
+                    .target(if expected.is_some() { "link" } else { "back" })
+            );
+        }
+    }
+
+    #[test]
+    fn inline_edges_are_link_hits_and_select_only_the_text() {
+        let laid = laid(
+"<body style=margin:0><a href=/ok id=badge style='margin-left:5px;padding:4px 12px;border:2px solid'>hi</a> tail");
+        let mut m = measure(WANT);
+        let pane = pane();
+        let view = View::default();
+        let x = pane.rect.x + pane.inset;
+        let y = pane.rect.y + 7;
+        let id = laid.tree().target("badge").unwrap();
+        let line = &laid.lines()[0];
+        let f = &line.fragments[0];
+        let right = x + (f.x + f.width) as i64 + 9;
+        assert_eq!(view.link_at(&laid, &mut m, &pane, x + 3, y), None);
+        assert_eq!(view.link_at(&laid, &mut m, &pane, x + 7, y), Some(0));
+        assert_eq!(view.link_at(&laid, &mut m, &pane, right, y), Some(0));
+        assert_eq!(view.node_at(&laid, &mut m, &pane, right, y), Some(id));
+        let bounds = laid
+            .client_box(id, (0., 0.), || Ok::<_, ()>(()))
+            .unwrap()
+            .border;
+        assert_eq!((bounds.x, bounds.width), (5., f.width + 28.));
+        let a = view.spot(&laid, &mut m, &pane, x + 7, y).unwrap().0;
+        let b = view.spot(&laid, &mut m, &pane, right, y).unwrap().0;
+        let mut selected = String::new();
+        let _ = text::copy(&laid, a, b, &mut |s| {
+            selected.push_str(s);
+            core::ops::ControlFlow::Continue(())
+        });
+        assert_eq!(selected, "hi");
     }
 
     #[test]

@@ -32,7 +32,6 @@ pub(crate) struct Boundary {
 /// trailing spaces hang there. A chosen hyphen belongs to the prefix.
 #[derive(Default)]
 pub(crate) struct Decision {
-    pub space: bool,
     pub control: bool,
     pub ordinary: bool,
     pub intrinsic: bool,
@@ -60,16 +59,29 @@ impl Wrapping {
         ch: char,
         rest: &str,
         policy: Policy,
-        soft: bool,
+        rule: crate::inline::edges::Item,
         dash: impl FnOnce() -> i64,
     ) -> Decision {
         let boundary = self.unicode.boundary(ch, rest, policy);
         let hyphen = self.hyphen.take();
-        if matches!(ch, ' ' | '\t') {
+        let soft = rule.soft();
+        if rule.hangs() {
             // Decide only once the next non-space is known (LB14–18).
             self.soft_space |= soft;
+            return Decision::default();
+        }
+        if rule.keeps_space() {
+            // A kept space consumes a prior opportunity like ink, and
+            // can supply the next one even inside a run of spaces.
+            let ordinary = self.solid && (self.pending() || soft && self.atomic.is_some());
+            self.hint = false;
+            self.atomic = None;
+            self.soft_space = soft;
+            self.solid = true;
+            self.dash_fallback = false;
             return Decision {
-                space: true,
+                ordinary,
+                intrinsic: ordinary,
                 ..Decision::default()
             };
         }
@@ -89,8 +101,23 @@ impl Wrapping {
             emergency: can_split && boundary.emergency,
             hyphen: hyphen.filter(|_| ordinary && !control),
             optional_dash,
-            space: false,
             control,
+        }
+    }
+    /// The sides of an empty box stay together. A space between
+    /// them gives an opportunity after the box, never before it.
+    pub(crate) fn empty(&mut self, blank: bool) -> Decision {
+        let ordinary =
+            self.solid && (self.hint || self.atomic == Some(true) || !blank && self.soft_space);
+        *self = Self {
+            solid: true,
+            atomic: blank.then_some(true),
+            ..Self::default()
+        };
+        Decision {
+            ordinary,
+            intrinsic: ordinary,
+            ..Decision::default()
         }
     }
     /// A hint has no width and pays for a dash only if there is

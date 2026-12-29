@@ -206,6 +206,13 @@ impl Layout {
             };
             let end = ends.get_mut(at as usize).ok_or(Error::Invalid)?;
             end.bottom = end.bottom.max(line.y + line.height);
+            for b in line.inlines() {
+                counters.step(1)?;
+                end.include(
+                    b.border.x + b.border.width,
+                    line.y + b.border.y + b.border.height,
+                );
+            }
             for f in line.fragments.iter() {
                 counters.step(1)?;
                 end.right = end.right.max(f.x + f.width);

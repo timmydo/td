@@ -1788,7 +1788,14 @@ pub fn line_point(laid: &Laid, line: &Line, (x, y): (f64, f64), scroll: (f64, f6
 fn pointable(laid: &Laid, line: &Line) -> bool {
     let texts = line.fragments.iter().map(|f| f.style);
     let replaced = line.replaced.iter().map(|r| r.style);
-    texts.chain(replaced).any(|style| !laid.inert_style(style))
+    texts
+        .chain(replaced)
+        .chain(
+            line.inlines()
+                .iter()
+                .filter_map(|b| laid.styled().styled().box_node(b.id).map(|b| b.style)),
+        )
+        .any(|style| !laid.inert_style(style))
 }
 
 /// `line_at` among the lines `keep` takes.
@@ -1799,6 +1806,17 @@ fn line_near(
     scroll: (f64, f64),
     keep: impl Fn(&Line) -> bool,
 ) -> Option<usize> {
+    line_near_with_bounds(laid, x, y, scroll, false, keep)
+}
+
+fn line_near_with_bounds(
+    laid: &Laid,
+    x: f64,
+    y: f64,
+    scroll: (f64, f64),
+    include_inline: bool,
+    keep: impl Fn(&Line) -> bool,
+) -> Option<usize> {
     let lines = laid.lines();
     let spans = laid.line_spans();
     // Lines of a paint layer below the topmost box under the point lie
@@ -1807,7 +1825,9 @@ fn line_near(
     let floor = laid.layer_at(x, y, scroll);
     let keep = |line: &Line| {
         let block = laid.line_geometry(line);
-        keep(line) && block.map_or(0, |at| laid.inner_layer(at)) >= floor && pointable(laid, line)
+        keep(line)
+            && block.map_or(0, |at| laid.inner_layer(at)) >= floor
+            && (include_inline || pointable(laid, line))
     };
     // How many lines a line lies within.
     let depth = |mut line: usize| {
@@ -1842,8 +1862,16 @@ fn line_near(
             // Dragging can cross a clip edge. Compare distances to
             // the visible part of each line even beyond that edge.
             let clip = laid.line_clip(line);
-            let top = line.y.max(f64::from(clip.top));
-            let bottom = (line.y + line.height).min(f64::from(clip.bottom));
+            let mut top = line.y;
+            let mut bottom = line.y + line.height;
+            if include_inline {
+                for b in line.inlines() {
+                    top = top.min(line.y + b.border.y);
+                    bottom = bottom.max(line.y + b.border.y + b.border.height);
+                }
+            }
+            let top = top.max(f64::from(clip.top));
+            let bottom = bottom.min(f64::from(clip.bottom));
             let (left, right) = horizontal(line);
             let left = left.max(f64::from(clip.left));
             let right = right.min(f64::from(clip.right));
@@ -1902,6 +1930,11 @@ pub fn horizontal(line: &Line) -> (f64, f64) {
     let images = line.replaced.iter().map(|r| (r.x, r.x + r.width));
     texts
         .chain(images)
+        .chain(
+            line.inlines()
+                .iter()
+                .map(|b| (b.border.x, b.border.x + b.border.width)),
+        )
         .fold((f64::INFINITY, f64::NEG_INFINITY), |(l, r), (a, b)| {
             (l.min(a), r.max(b))
         })
@@ -1922,6 +1955,44 @@ fn visible_at(laid: &Laid, line: &Line, x: f64, y: f64, scroll: (f64, f64)) -> b
         && x < f64::from(c.right)
         && y >= f64::from(c.top)
         && y < f64::from(c.bottom)
+}
+
+pub(crate) fn inline_hit(
+    laid: &Laid,
+    x: f64,
+    y: f64,
+    scroll: (f64, f64),
+) -> Option<(NodeId, usize)> {
+    let hit = |line: &Line| {
+        if line.inlines().is_empty() || !visible_at(laid, line, x, y, scroll) {
+            return None;
+        }
+        let (px, py) = line_point(laid, line, (x, y), scroll);
+        line.inlines().iter().rev().find_map(|piece| {
+            let r = piece.border;
+            let top = line.y + r.y;
+            if px < r.x || px >= r.x + r.width || py < top || py >= top + r.height {
+                return None;
+            }
+            let b = laid.styled().styled().box_node(piece.id)?;
+            if hidden(laid, b.style) || !laid.takes_point(b.node, b.style) {
+                None
+            } else if laid.inert_style(b.style) {
+                laid.tree().link(b.node)
+            } else {
+                Some(b.node)
+            }
+        })
+    };
+    let at = line_near_with_bounds(laid, x, y, scroll, true, |line| hit(line).is_some())?;
+    let line = laid.lines().get(at)?;
+    if laid.pseudo_over(line, x, y, scroll).is_some() {
+        return None;
+    }
+    let layer = laid
+        .line_geometry(line)
+        .map_or(0, |at| laid.inner_layer(at));
+    Some((hit(line)?, layer))
 }
 
 pub(crate) fn generated_hit(

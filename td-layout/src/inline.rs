@@ -15,6 +15,11 @@ use td_css::{ComputedStyle, ComputedValue, Property};
 use td_html::document::NodeId;
 use td_math::f64::{floor, round};
 
+#[path = "edges.rs"]
+pub(crate) mod edges;
+pub use edges::InlineBox;
+use edges::{Decorated, Shift, Span};
+
 pub const UNIT: u32 = 64;
 /// Where white space is preserved, a tab advances to the next multiple of
 /// this many spaces' advance from the line's start (CSS tab-size: 8).
@@ -85,6 +90,7 @@ pub struct Fragments<T, M = ()>(FragmentStorage<T, M>);
 enum FragmentStorage<T, M> {
     One(Option<T>, M),
     Many(BudgetVec<T>, M),
+    Decorated(BudgetVec<Decorated<T>>, M),
 }
 impl<T, M: Copy> Fragments<T, M> {
     fn with(meta: M) -> Self {
@@ -111,6 +117,11 @@ impl<T, M: Copy> Fragments<T, M> {
                 values.try_push(value)?;
                 self.0 = FragmentStorage::Many(values, *meta);
             }
+            FragmentStorage::Decorated(d, _) => {
+                let values = &mut d.first_mut().ok_or(Error::Invalid)?.values;
+                counters.admit_growth(values)?;
+                values.try_push(value)?;
+            }
             FragmentStorage::Many(values, _) => {
                 counters.admit_growth(values)?;
                 values.try_push(value)?;
@@ -125,6 +136,7 @@ impl<T, M> core::ops::Deref for Fragments<T, M> {
         match &self.0 {
             FragmentStorage::One(value, _) => value.as_slice(),
             FragmentStorage::Many(values, _) => values,
+            FragmentStorage::Decorated(d, _) => d.first().map_or(&[], |s| s.values.as_slice()),
         }
     }
 }
@@ -133,6 +145,7 @@ impl<T, M> core::ops::DerefMut for Fragments<T, M> {
         match &mut self.0 {
             FragmentStorage::One(value, _) => value.as_mut_slice(),
             FragmentStorage::Many(values, _) => values,
+            FragmentStorage::Decorated(d, _) => d.first_mut().map_or(&mut [], |s| &mut *s.values),
         }
     }
 }
@@ -147,13 +160,20 @@ impl<T: core::fmt::Debug, M: core::fmt::Debug> core::fmt::Debug for Fragments<T,
 impl<T, M> FragmentStorage<T, M> {
     fn tag(&self) -> &M {
         match self {
-            Self::One(_, meta) | Self::Many(_, meta) => meta,
+            Self::One(_, meta) | Self::Many(_, meta) | Self::Decorated(_, meta) => meta,
         }
     }
 }
 impl<T: PartialEq, M: PartialEq> PartialEq for Fragments<T, M> {
     fn eq(&self, other: &Self) -> bool {
-        **self == **other && self.0.tag() == other.0.tag()
+        **self == **other
+            && self.0.tag() == other.0.tag()
+            && self
+                .decoration()
+                .map(|d| (d.boxes.as_slice(), d.rises.as_slice()))
+                == other
+                    .decoration()
+                    .map(|d| (d.boxes.as_slice(), d.rises.as_slice()))
     }
 }
 impl<'a, T, M> IntoIterator for &'a Fragments<T, M> {
@@ -285,23 +305,23 @@ pub struct Replayed {
 #[derive(Clone)]
 pub(crate) struct Pending {
     node: NodeId,
-    range: Range<usize>,
     style: StyleId,
     display: DisplayText,
     pen: i64,
     advance: i64,
+    leading: i64,
+    trailing: i64,
+    anchor: edges::Anchor,
     above: i64,
     below: i64,
-    space: bool,
-    /// A preserved tab: its advance is its stop interval until queued.
-    tab: bool,
+    rule: edges::Item,
     content: Content,
     /// DOM text, or generated text with `range` in the generated text.
     source: Source,
 }
 impl Pending {
     fn solid(&self) -> bool {
-        !self.space && !matches!(self.content, Content::Text { control: true, .. })
+        !self.hangs() && !matches!(self.content, Content::Text { control: true, .. })
     }
 }
 /// Where a pending item's bytes are.
@@ -327,14 +347,24 @@ struct Dash {
 #[derive(Default)]
 struct Choices {
     wrap_at: Option<usize>,
+    // Move the word and kept spaces together before trying inside the run.
+    kept_at: Option<usize>,
     can_split: bool,
+    // A control can carry a side through spaces which still hang.
+    hanging: i64,
     // A later nowrap run or cluster can rule out splitting at overflow.
     emergency_at: Option<usize>,
     // Width required for any deferred dash beside a float.
     deferred: Option<i64>,
 }
 impl Choices {
-    fn remember(&mut self, at: usize, content: Content) {
+    fn remember(&mut self, at: usize, item: &Pending) {
+        let content = item.content;
+        if item.hangs() {
+            self.hanging = self.hanging.saturating_add(item.advance);
+        } else if item.solid() {
+            self.hanging = 0;
+        }
         if self.can_split
             && matches!(
                 content,
@@ -348,7 +378,11 @@ impl Choices {
         }
         self.can_split |= !matches!(content, Content::Text { control: true, .. });
     }
+    fn ordinary(&self) -> Option<usize> {
+        self.wrap_at.or(self.kept_at)
+    }
     fn choose(&mut self, at: usize) {
+        self.kept_at = None;
         self.wrap_at = Some(at);
         self.deferred = None;
     }
@@ -358,9 +392,9 @@ impl Choices {
             return;
         }
         let end = pen + dash.width;
-        if (end + 32).div_euclid(64) <= i64::from(room) || (self.wrap_at.is_none() && !beside) {
+        if (end + 32).div_euclid(64) <= i64::from(room) || (self.ordinary().is_none() && !beside) {
             self.choose(at);
-        } else if self.wrap_at.is_none() && beside {
+        } else if self.ordinary().is_none() && beside {
             self.deferred = Some(self.deferred.map_or(end, |n| n.min(end)));
         }
     }
@@ -370,7 +404,12 @@ impl Choices {
 /// occupied by an inline-block's geometry when laying one of those.
 #[derive(Clone, Copy)]
 enum Content {
+    Empty,
     Text {
+        start: usize,
+        bytes: u8,
+        rise: i64,
+        tab: bool,
         in_word: bool,
         glyphs: u8,
         control: bool,
@@ -385,6 +424,16 @@ enum Content {
     Apart(u32, [f64; 4]),
 }
 impl Content {
+    fn start(self) -> usize {
+        match self {
+            Self::Text { start, .. } => start,
+            _ => 0,
+        }
+    }
+    fn tab(self) -> bool {
+        matches!(self, Self::Text { tab: true, .. })
+    }
+
     fn atomic(self) -> bool {
         !matches!(self, Self::Text { .. })
     }
@@ -621,6 +670,7 @@ pub fn wrap_text_with_budget(
 pub(crate) struct ImageRun {
     pub node: NodeId,
     pub style: StyleId,
+    pub parent: StyleId,
     pub width: f64,
     pub height: f64,
     pub margin: [f64; 4],
@@ -634,6 +684,9 @@ pub(crate) struct Flow<'s, 'd, 'm, M> {
     memory: &'s Budget,
     metrics: &'m mut M,
     width: u32,
+    spans: Option<BudgetVec<Span>>,
+    shift: Shift,
+    leading: i64,
     pending: &'m mut BudgetVec<Pending>,
     pen: i64,
     indent: i64,
@@ -712,6 +765,9 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
             metrics,
             width,
             pending,
+            spans: None,
+            shift: Shift::default(),
+            leading: 0,
             pen: 0,
             indent: 0,
             in_word: false,
@@ -955,7 +1011,7 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
     #[cold]
     #[inline(never)]
     fn descend(&mut self, advance: i64, counters: &mut Counters) -> Result<(), Error> {
-        if self.choices.wrap_at.is_some() || !self.over(self.pen, advance) {
+        if self.choices.ordinary().is_some() || !self.over(self.pen, advance) {
             return Ok(());
         }
         let target = self
@@ -1060,20 +1116,32 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
             }
             let (shown, display) = shown(scalar, preserve);
             self.last_space = !preserve && ascii_space;
-            let space = matches!(shown, ' ' | '\t');
+            let rule = edges::Item::text(
+                matches!(shown, ' ' | '\t'),
+                preserve,
+                soft,
+                self.shift.decorated,
+            );
             let offset = run.range.start + at;
             let in_word = self.in_word;
             let glyphs = transformed(mode, shown, &mut self.in_word);
             // A cut line drops it unmeasured; its work is charged above.
-            if self.cut.is_some() && self.drops(space, soft) {
+            if self.cut.is_some() && self.drops(rule) {
                 let place = if generated { 0 } else { offset };
-                self.drop_item(run.node, place, space, soft, counters)?;
+                self.drop_item(run.node, place, rule, counters)?;
                 continue;
             }
-            let boundary = self.breaks.text(shown, source.as_str(), policy, soft, || {
+            let boundary = self.breaks.text(shown, source.as_str(), policy, rule, || {
                 advance(self.metrics, style, '-', spacing)
             });
-            self.note(&boundary);
+            if boundary.ordinary
+                && rule.keeps_space()
+                && self.pending.last().is_some_and(|p| p.rule.keeps_space())
+            {
+                self.choices.kept_at = Some(self.pending.len());
+            } else {
+                self.note(&boundary);
+            }
             let mut count = 1u8;
             let (advance, tab) = if shown == '\t' {
                 // The interval: queue lays it from the pen it then has.
@@ -1091,16 +1159,21 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
             };
             let item = Pending {
                 node: run.node,
-                range: offset..offset + scalar.len_utf8(),
                 style: run.style,
                 display,
                 pen: 0,
+                leading: 0,
+                trailing: 0,
+                anchor: self.shift.anchor,
                 advance,
-                above,
-                below,
-                space: boundary.space,
-                tab,
+                above: above + self.shift.rise,
+                below: below - self.shift.rise,
+                rule,
                 content: Content::Text {
+                    tab,
+                    rise: self.shift.rise,
+                    start: offset,
+                    bytes: scalar.len_utf8() as u8,
                     in_word,
                     glyphs: count,
                     control: boundary.control,
@@ -1113,7 +1186,7 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
                     (true, false) => Source::Generated,
                 },
             };
-            self.queue(item, soft, counters, sink)?;
+            self.queue(item, counters, sink)?;
             first = false;
         }
         Ok(())
@@ -1126,6 +1199,7 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
     ) -> Result<(), Error> {
         let ImageRun {
             node,
+            parent,
             style,
             width,
             height,
@@ -1147,22 +1221,23 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
         // Signed, as an inline-block's: a negative bottom margin may take
         // it above the baseline, and the line is measured from it.
         let below = round((height + bottom - rise) * 64.0) as i64;
+        let shift = self.align_atomic(style, parent, above, below)?;
         self.queue(
             Pending {
                 node,
-                range: 0..0,
                 style,
                 display: DisplayText::Source,
                 pen: 0,
+                leading: 0,
+                trailing: 0,
+                anchor: shift.anchor,
                 advance,
-                above,
-                below,
-                space: false,
-                tab: false,
-                content: Content::Image(width, height, left, rise),
+                above: above + shift.rise,
+                below: below - shift.rise,
+                rule: edges::Item::solid(soft),
+                content: Content::Image(width, height, left, rise + shift.rise as f64 / 64.),
                 source: Source::Dom,
             },
-            soft,
             counters,
             sink,
         )?;
@@ -1182,7 +1257,7 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
     pub fn inline_block(
         &mut self,
         index: usize,
-        (node, style): (NodeId, StyleId),
+        (node, style, parent_id): (NodeId, StyleId, StyleId),
         parent: &ComputedStyle,
         counters: &mut Counters,
         sink: &mut impl LineSink,
@@ -1218,29 +1293,27 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
         let edge = self.breaks.atomic(soft, parent);
         self.note(&edge);
         if full {
-            if self.pending.iter().any(|p| !p.space) {
-                self.emit(counters, sink, None, LineEnd::Wrap)?;
-            }
-            self.restart();
+            self.finish_or_drop(counters, sink, LineEnd::Wrap)?;
         }
         let above = round(baseline * 64.0) as i64;
         let below = round((item.height - baseline) * 64.0) as i64;
+        let shift = self.align_atomic(style, parent_id, above, below)?;
         self.queue(
             Pending {
                 node,
-                range: 0..0,
                 style,
                 display: DisplayText::Source,
                 pen: 0,
+                leading: 0,
+                trailing: 0,
+                anchor: shift.anchor,
                 advance,
-                above,
-                below,
-                space: false,
-                tab: false,
+                above: above + shift.rise,
+                below: below - shift.rise,
+                rule: edges::Item::solid(soft),
                 content: Content::Apart(slot, border),
                 source: Source::Dom,
             },
-            soft,
             counters,
             sink,
         )?;
@@ -1265,19 +1338,19 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
         self.queue(
             Pending {
                 node: marker.item,
-                range: 0..0,
                 style: marker.style,
                 display: DisplayText::Source,
                 pen: 0,
+                leading: 0,
+                trailing: 0,
+                anchor: self.shift.anchor,
                 advance: marker.advance,
                 above: marker.above,
                 below: marker.below,
-                space: false,
-                tab: false,
+                rule: edges::Item::solid(soft),
                 content: Content::Marker(marker.kind, marker.ordinal),
                 source: Source::Dom,
             },
-            soft,
             counters,
             sink,
         )?;
@@ -1349,10 +1422,19 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
     fn queue(
         &mut self,
         mut item: Pending,
-        soft: bool,
         counters: &mut Counters,
         sink: &mut impl LineSink,
     ) -> Result<(), Error> {
+        let defer = item.hangs() && item.rule.soft() && self.shift.decorated;
+        item.leading = if defer { 0 } else { self.leading };
+        let advance = |pen| {
+            item.leading
+                + if item.content.tab() {
+                    tab_advance(pen + item.leading, item.advance)
+                } else {
+                    item.advance
+                }
+        };
         let split = matches!(
             item.content,
             Content::Text {
@@ -1360,12 +1442,21 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
                 ..
             }
         );
-        if item.solid() && self.choices.wrap_at.is_none() && self.beside.is_some() {
-            self.descend(item.advance, counters)?;
+        let needs_fit = item.solid() || item.leading > 0;
+        let fit = |flow: &Self| {
+            advance(flow.pen)
+                - if item.solid() {
+                    0
+                } else {
+                    flow.choices.hanging
+                }
+        };
+        if needs_fit && self.choices.ordinary().is_none() && self.beside.is_some() {
+            self.descend(fit(self), counters)?;
         }
-        while item.solid() && self.over(self.pen, item.advance) && self.choices.can_split {
+        while needs_fit && self.over(self.pen, fit(self)) && self.choices.can_split {
             // Each pass emits or drops a nonempty prefix.
-            let (keep, end) = match self.choices.wrap_at {
+            let (keep, end) = match self.choices.ordinary() {
                 Some(keep) => (keep, LineEnd::Wrap),
                 None if split => (self.pending.len(), self.soft_end(&item)),
                 None => match self.choices.emergency_at {
@@ -1375,18 +1466,23 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
             };
             self.break_at(keep, end, counters, sink)?;
             if self.beside.is_some() {
-                self.descend(item.advance, counters)?;
+                self.descend(fit(self), counters)?;
             }
         }
         if (self.cut.is_some() || self.pending.len() >= counters.limits.line_scalars)
-            && !self.full(&item, soft, counters, sink)?
+            && !self.full(&item, counters, sink)?
         {
             return Ok(());
         }
-        if item.tab {
-            item.advance = tab_advance(self.pen, item.advance);
+        item.advance = advance(self.pen);
+        if defer {
+            if let Some(spans) = self.spans.as_mut() {
+                edges::skip_space(spans, self.pending.len(), counters)?;
+            }
+        } else {
+            self.leading = 0;
         }
-        self.choices.remember(self.pending.len(), item.content);
+        self.choices.remember(self.pending.len(), &item);
         item.pen = self.pen;
         self.pen = self.pen.checked_add(item.advance).ok_or(Error::Invalid)?;
         if !coordinate(self.pen as f64 / 64.0) {
@@ -1418,7 +1514,6 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
     fn full(
         &mut self,
         item: &Pending,
-        soft: bool,
         counters: &mut Counters,
         sink: &mut impl LineSink,
     ) -> Result<bool, Error> {
@@ -1426,8 +1521,8 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
         if self.cut.is_none() {
             // A full line breaks at its last wrap opportunity, losing
             // nothing: before a non-space, or before a space past it.
-            if let Some(keep) = self.choices.wrap_at.filter(|k| (1..=len).contains(k)) {
-                if keep < len || !item.space {
+            if let Some(keep) = self.choices.ordinary().filter(|k| (1..=len).contains(k)) {
+                if keep < len || !item.hangs() {
                     self.break_at(keep, LineEnd::Wrap, counters, sink)?;
                     // Retaining controls in an indent may free no slot.
                     if self.pending.len() < len {
@@ -1436,16 +1531,13 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
                 }
             }
         }
-        if !self.drops(item.space, soft) {
+        if !self.drops(item.rule) {
             // A wrap opportunity ends a cut line, or breaks a full one as a
             // word wider than the line is split.
             let end = self.soft_end(item);
             // A forced break must keep source controls even on a line
             // of their own. A text cut here keeps them too.
-            if self.pending.iter().any(|p| !p.space) {
-                self.emit(counters, sink, None, end)?;
-            }
-            self.restart();
+            self.finish_or_drop(counters, sink, end)?;
             // A leading control has no solid item on this new line.
             if !item.solid() {
                 self.breaks = Default::default();
@@ -1455,15 +1547,15 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
         let place = if item.source.generated() {
             0
         } else {
-            item.range.start
+            item.content.start()
         };
-        self.drop_item(item.node, place, item.space, soft, counters)?;
+        self.drop_item(item.node, place, item.rule, counters)?;
         Ok(false)
     }
     /// Whether a full or cut line drops an item rather than ending there:
-    /// a non-space ends it where it or a dropped space can wrap.
-    fn drops(&self, space: bool, soft: bool) -> bool {
-        space || !self.opportunity(soft)
+    /// a visible item ends it where it or a dropped gap can wrap.
+    fn drops(&self, rule: edges::Item) -> bool {
+        rule.hangs() || !self.opportunity(rule.soft())
     }
     /// A soft break before `next`, a non-space: inside a word unless it is
     /// atomic or a space, laid or dropped, comes before it. `emit_prefix`
@@ -1483,27 +1575,27 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
             self.cut_opportunity
         } else {
             self.choices.wrap_at == Some(self.pending.len())
+                || self.choices.kept_at == Some(self.pending.len())
         }
     }
-    /// Cut: drop to the line's end. Spaces alone would hang, so only a
-    /// dropped non-space counts the line cut.
+    /// A cut counts once it discards an item that would not hang.
     fn drop_item(
         &mut self,
         node: NodeId,
         offset: usize,
-        space: bool,
-        soft: bool,
+        rule: edges::Item,
         counters: &mut Counters,
     ) -> Result<(), Error> {
-        self.cut_opportunity = space && (self.breaks.pending() || self.opportunity(soft));
+        self.cut_opportunity =
+            rule.hangs() && (self.breaks.pending() || self.opportunity(rule.soft()));
         // A cut ends at its next opportunity. Moving part of its
         // retained prefix would strand the dropped tail on another line.
         self.choices.emergency_at = None;
         self.breaks = Default::default();
-        self.cut_space = space;
+        self.cut_space = rule.hangs();
         let place = self.cut.unwrap_or(Cut { node, offset });
         self.cut = Some(place);
-        if !space && !self.cut_counted {
+        if !rule.hangs() && !self.cut_counted {
             self.cut_counted = true;
             counters.cuts.lines = counters.cuts.lines.checked_add(1).ok_or(Error::Invalid)?;
             counters.cuts.first = counters.cuts.first.or(Some(place));
@@ -1520,6 +1612,7 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
         counters: &mut Counters,
         sink: &mut impl LineSink,
     ) -> Result<(), Error> {
+        let kept_at = self.choices.kept_at;
         self.choices = Choices::default();
         let mut keep = keep.min(self.pending.len());
         let prefix = self.pending.get(..keep).ok_or(Error::Invalid)?;
@@ -1528,16 +1621,18 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
         } else {
             // Drop the indent without losing any source controls in it.
             counters.indents = counters.indents.saturating_add(1);
-            let from = prefix.iter().take_while(|p| p.space).count();
+            let from = prefix.iter().take_while(|p| p.hangs()).count();
             for p in self.pending.get_mut(from..keep).ok_or(Error::Invalid)? {
-                if let Content::Text { control, .. } = &mut p.content {
+                if let Content::Text { control, tab, .. } = &mut p.content {
                     *control = true;
-                    p.tab = false;
-                    p.advance = 0;
+                    *tab = false;
+                    p.advance = p.leading + p.trailing;
                 }
             }
             keep = from;
+            edges::settle(&mut self.spans, keep, counters)?;
         }
+        self.choices.kept_at = kept_at.filter(|&at| at > keep).map(|at| at - keep);
         let remaining = self.pending.len() - keep;
         // Both positions are below the original length: keep <= len,
         // and at < len - keep. Move only the unbroken word's tail.
@@ -1553,11 +1648,13 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
         // its run does not wrap) meets its stop again.
         let mut pen = self.start_pen();
         for (at, p) in self.pending.iter_mut().enumerate() {
-            self.choices.remember(at, p.content);
             p.pen = pen;
-            if p.tab {
-                p.advance = tab_advance(pen, self.stops.ok_or(Error::Invalid)?);
+            if p.content.tab() {
+                p.advance = p.leading
+                    + tab_advance(pen + p.leading, self.stops.ok_or(Error::Invalid)?)
+                    + p.trailing;
             }
+            self.choices.remember(at, p);
             pen = pen.checked_add(p.advance).ok_or(Error::Invalid)?;
             if let Content::Text {
                 hyphen: Some(dash), ..
@@ -1606,6 +1703,20 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
         }
     }
     /// A new line: nothing pending, no break opportunity, no cut.
+    fn finish_or_drop(
+        &mut self,
+        counters: &mut Counters,
+        sink: &mut impl LineSink,
+        end: LineEnd,
+    ) -> Result<(), Error> {
+        if self.pending.iter().any(|p| !p.hangs()) {
+            self.emit(counters, sink, None, end)?;
+        } else {
+            edges::settle(&mut self.spans, self.pending.len(), counters)?;
+        }
+        self.restart();
+        Ok(())
+    }
     fn restart(&mut self) {
         if self.unsettled.as_ref().is_some_and(|u| !u.is_empty()) {
             self.settle(usize::MAX);
@@ -1644,9 +1755,10 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
                 } = last.content
                 {
                     if !dash.optional
-                        || (last.pen + dash.width + 32).div_euclid(64) <= i64::from(self.width)
+                        || (last.pen + last.advance + dash.width + 32).div_euclid(64)
+                            <= i64::from(self.width)
                     {
-                        last.advance = dash.width;
+                        last.advance += dash.width;
                         hyphen = true;
                     }
                 }
@@ -1659,30 +1771,38 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
         counters.lines += 1;
         // Hang whitespace through invisible controls but keep the
         // controls in their original source range for copy and find.
-        let end = prefix.iter().rposition(|p| !p.space).map_or(0, |i| i + 1);
+        let end = prefix.iter().rposition(|p| !p.hangs()).map_or(0, |i| i + 1);
         let mut hang = end;
         if !hyphen {
             for (i, p) in prefix.iter().take(end).enumerate().rev() {
                 if p.solid() {
                     break;
                 }
-                if p.space {
+                if p.hangs() {
                     hang = i;
                 }
             }
-            if let Some(pen) = prefix.get(hang).map(|p| p.pen) {
+            if let Some(mut pen) = prefix.get(hang).map(|p| p.pen) {
                 for p in prefix.iter_mut().take(end).skip(hang) {
                     p.pen = pen;
-                    p.advance = 0;
+                    p.advance = p.leading + p.trailing;
+                    pen += p.advance;
                 }
             }
         }
         let prefix = self.pending.get(..count).ok_or(Error::Invalid)?;
         self.emitted += 1;
-        let pending = self.pending.get(..end).ok_or(Error::Invalid)?;
-        // A space trimmed, or an atomic's edge, is no split word.
+        let start = prefix.first().map(|p| p.content.start());
+        let pending = self.pending.get_mut(..end).ok_or(Error::Invalid)?;
+        edges::position(&mut self.spans, pending, counters)?;
+        let groups = edges::align_groups(&mut self.spans, pending, counters)?;
+        let pending = &*pending;
+        // Spaces and atomic edges are ordinary breaks.
         let line_end = if line_end == LineEnd::Split
-            && (end < count || pending.last().is_some_and(|p| p.content.atomic()))
+            && (end < count
+                || pending
+                    .last()
+                    .is_some_and(|p| p.rule.space() || p.content.atomic()))
         {
             LineEnd::Wrap
         } else {
@@ -1691,8 +1811,7 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
         let (above, below) = extra.map_or((self.above, self.below), |(above, below)| {
             (self.above.max(above), self.below.max(below))
         });
-        let above = pending.iter().map(|p| p.above).fold(above, i64::max);
-        let below = pending.iter().map(|p| p.below).fold(below, i64::max);
+        let (above, below) = edges::dimensions(pending, above, below, groups);
         let height = (above + below).max(0) as f64 / 64.0;
         let width = pending
             .last()
@@ -1710,19 +1829,19 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
             y: self.y,
             height,
             baseline: above as f64 / 64.0,
-            start: prefix.first().map(|p| p.range.start),
+            start,
             band: self.area.as_ref().map(|_| (self.inset, self.room)),
         };
         let band = bounds.band;
         counters.step(pending.len())?;
         for p in pending {
-            let x = p.pen as f64 / 64.0;
+            let x = p.x();
             let end = (p.pen + p.advance) as f64 / 64.0;
             bounds.left = bounds.left.min(x).min(end);
             bounds.right = bounds.right.max(x).max(end);
             if let Content::Image(width, height, left, rise) = p.content {
                 let image_x = x + left;
-                let image_y = self.y + (above as f64 / 64.0 - rise);
+                let image_y = self.y + ((above - p.rise(above, below)) as f64 / 64.0 - rise);
                 bounds.left = bounds.left.min(image_x);
                 bounds.right = bounds.right.max(image_x + width);
                 bounds.top = bounds.top.min(image_y);
@@ -1730,13 +1849,23 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
             }
             if let Content::Apart(_, [left, top, width, height]) = p.content {
                 let box_x = x + left;
-                let box_y = self.y + (above - p.above) as f64 / 64.0 + top;
+                let box_y = self.y + (above - p.above - p.rise(above, below)) as f64 / 64.0 + top;
                 bounds.left = bounds.left.min(box_x);
                 bounds.right = bounds.right.max(box_x + width);
                 bounds.top = bounds.top.min(box_y);
                 bounds.bottom = bounds.bottom.max(box_y + height);
             }
         }
+        let mut fragments = edges::pieces(
+            &self.spans,
+            pending,
+            &mut bounds,
+            (above, below),
+            self.memory,
+            sink.wants(self.y, height),
+            counters,
+        )?;
+        edges::settle(&mut self.spans, count, counters)?;
         for value in [
             bounds.left,
             bounds.top,
@@ -1752,16 +1881,18 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
         let origin = sink.measure(bounds, counters)?;
         self.baseline = Some(self.y + above as f64 / 64.0);
         if self.apart {
-            self.place_boxes(origin, end, above, counters)?;
+            self.place_boxes(origin, end, above, below, counters)?;
         }
         let pending = self.pending.get(..end).ok_or(Error::Invalid)?;
         if sink.wants(self.y, height) {
-            let mut fragments: Fragments<TextFragment> = Fragments::with(());
             let mut replaced = Fragments::with(LineTag::new(self.block, line_end)?);
             let mut marker = None;
             // Scalars in the last text fragment.
             let mut run = 0usize;
             for (at, p) in pending.iter().enumerate() {
+                if matches!(p.content, Content::Empty) {
+                    continue;
+                }
                 let used_hyphen = hyphen && at + 1 == count;
                 if let Content::Marker(kind, ordinal) = p.content {
                     if counters.fragments >= counters.limits.fragments {
@@ -1791,8 +1922,8 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
                         ReplacedFragment {
                             node: p.node,
                             style: p.style,
-                            x: p.pen as f64 / 64.0 + left,
-                            y: above as f64 / 64.0 - rise,
+                            x: p.x() + left,
+                            y: (above - p.rise(above, below)) as f64 / 64. - rise,
                             width,
                             height,
                             atomic: false,
@@ -1811,8 +1942,8 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
                         ReplacedFragment {
                             node: p.node,
                             style: p.style,
-                            x: p.pen as f64 / 64.0 + left,
-                            y: (above - p.above) as f64 / 64.0 + top,
+                            x: p.x() + left,
+                            y: (above - p.above - p.rise(above, below)) as f64 / 64.0 + top,
                             width,
                             height,
                             atomic: true,
@@ -1823,6 +1954,8 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
                     continue;
                 }
                 let Content::Text {
+                    start,
+                    bytes,
                     in_word,
                     glyphs,
                     control,
@@ -1831,15 +1964,16 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
                 else {
                     return Err(Error::Invalid);
                 };
+                let end = start + usize::from(bytes);
                 // A collapsed newline is a separate space fragment.
                 if p.display == DisplayText::Space && (control || at >= hang) {
                     continue;
                 }
                 let mut edges = if used_hyphen { HYPHEN } else { 0 };
-                if control && p.space {
+                if control && p.hangs() {
                     edges |= HANG_START;
                 }
-                if at >= hang && p.space {
+                if at >= hang && p.hangs() {
                     edges |= HANG_END;
                 }
                 if let Some(last) = fragments.last_mut().filter(|f| {
@@ -1849,28 +1983,34 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
                         && p.source != Source::Starts
                         && f.display == DisplayText::Source
                         && p.display == DisplayText::Source
-                        && f.range.end == p.range.start
+                        && f.range.end == start
+                        && f.x + f.width == p.x()
                         && run + usize::from(glyphs) <= crate::MAX_FRAGMENT_SCALARS
                 }) {
-                    last.range.end = p.range.end;
+                    last.range.end = end;
                     last.edges |= edges;
-                    last.width = (p.pen + p.advance) as f64 / 64.0 - last.x;
+                    last.width = p.end() - last.x;
                     run += usize::from(glyphs);
                 } else {
                     if counters.fragments >= counters.limits.fragments {
                         return Err(Error::Limit("MAX_FRAGMENTS"));
                     }
                     counters.fragments += 1;
+                    if let FragmentStorage::Decorated(d, _) = &mut fragments.0 {
+                        let rises = &mut d.first_mut().ok_or(Error::Invalid)?.rises;
+                        counters.admit_growth(rises)?;
+                        rises.try_push(p.rise(above, below) as f64 / 64.)?;
+                    }
                     fragments.add(
                         TextFragment {
                             node: p.node,
-                            range: p.range.start..p.range.end,
+                            range: start..end,
                             style: p.style,
                             display: p.display,
                             edges,
                             in_word,
-                            x: p.pen as f64 / 64.0,
-                            width: p.advance as f64 / 64.0,
+                            x: p.x(),
+                            width: p.end() - p.x(),
                             generated: p.source.generated(),
                         },
                         self.memory,
@@ -1907,6 +2047,7 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
         origin: f64,
         end: usize,
         above: i64,
+        below: i64,
         counters: &mut Counters,
     ) -> Result<(), Error> {
         let pending = self.pending.get(..end).ok_or(Error::Invalid)?;
@@ -1917,8 +2058,8 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
             counters.step(1)?;
             let items = self.items.as_mut().ok_or(Error::Invalid)?;
             let item = items.get_mut(index as usize).ok_or(Error::Invalid)?;
-            let x = origin + p.pen as f64 / 64.0;
-            let y = self.y + (above - p.above) as f64 / 64.0;
+            let x = origin + p.x();
+            let y = self.y + (above - p.above - p.rise(above, below)) as f64 / 64.0;
             if !coordinate(x) || !coordinate(y) {
                 return Err(Error::Limit("MAX_COORDINATE"));
             }

@@ -3,7 +3,7 @@
 use super::*;
 
 /// Containing geometry, enclosing element's rank, line and fragment.
-/// Replaced fragments follow the line's text.
+/// Replaced fragments follow text, then the decorated inline rectangles.
 /// NONE for a line denotes a block, with its geometry index instead.
 pub(super) type Piece = (u32, u32, u32, u32);
 
@@ -72,6 +72,12 @@ pub(super) fn index(
         for (at, item) in line.replaced.iter().enumerate() {
             if !item.atomic {
                 add(flow, item.node, true, number, line.fragments.len() + at)?;
+            }
+        }
+        let first = line.fragments.len() + line.replaced.len();
+        for (at, piece) in line.inlines().iter().enumerate() {
+            if let Some(b) = styled.styled().box_node(piece.id) {
+                add(flow, b.node, true, number, first + at)?;
             }
         }
     }
@@ -166,7 +172,20 @@ impl Laid {
                     },
                 )
             } else {
-                continue;
+                let first = line.fragments.len() + line.replaced.len();
+                let Some(piece) = line.inlines().get(at.saturating_sub(first)) else {
+                    continue;
+                };
+                let Some(b) = self.styled.styled().box_node(piece.id) else {
+                    continue;
+                };
+                let mut rect = piece.border;
+                rect.x -= dx;
+                rect.y += line.y - dy;
+                (
+                    bounds.order(tree, (node, end), b.node, b.pseudo, &mut visit)?,
+                    rect,
+                )
             };
             bounds.include(order, rect);
         }
@@ -194,6 +213,25 @@ mod tests {
             None,
             None,
         )
+    }
+
+    #[test]
+    fn inline_edges_scroll_to_the_client_border_even_without_text() {
+        for label in ["", "x"] {
+            let page = scripted(&format!(
+                "<span id=badge style='padding:3px 7px'>{label}</span>"
+            ));
+            let id = page.tree().target("badge").unwrap();
+            let rect = page
+                .client_box(id, (0., 0.), || Ok::<_, ()>(()))
+                .unwrap()
+                .border;
+            assert!(rect.width >= 14.);
+            assert_eq!(
+                page.scroll_target(id, false, || Ok::<_, ()>(())).unwrap(),
+                Some(rect)
+            );
+        }
     }
 
     #[test]
