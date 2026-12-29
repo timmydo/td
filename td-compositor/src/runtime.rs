@@ -9066,11 +9066,18 @@ impl Runtime {
     /// windows are arranged and this knows which of them are family — and the
     /// whole snapshot is still taken under one lock, so the two halves cannot
     /// describe different instants.
-    pub fn control_snapshot(&self) -> ControlSnapshot {
-        let mut snapshot = self.scene.control_snapshot(
-            self.desktop_dimensions().width,
-            self.desktop_dimensions().height,
-        );
+    pub fn control_snapshot_in<'a, T>(
+        &'a self,
+        admission: &crate::allocation::Alloc,
+        field: impl Fn(&'a str) -> T,
+    ) -> Result<ControlSnapshot<T>, crate::allocation::Error> {
+        let dimensions = self.desktop_dimensions();
+        let mut snapshot = self.scene.control_snapshot_in(
+            admission,
+            dimensions.width,
+            dimensions.height,
+            field,
+        )?;
         for window in &mut snapshot.windows {
             // A parent that has no handle has never taken pixels, which for a
             // retained relationship cannot happen — every insert filters on
@@ -9083,41 +9090,44 @@ impl Runtime {
         // The card, which no window record shows, with whether it would take
         // a key now: an oracle presses only once it says so.
         snapshot.open_with = self.scene.open_with_report(Instant::now());
-        snapshot
+        Ok(snapshot)
     }
 
-    /// The `dmabuf` report's records, one per window `control_snapshot`
+    // Fixtures compare snapshots across mutations and need owned text.
+    #[cfg(test)]
+    pub fn control_snapshot(&self) -> ControlSnapshot<String> {
+        let admission = crate::allocation::Alloc::UNLIMITED;
+        self.control_snapshot_in(&admission, str::to_owned).unwrap()
+    }
+
+    /// The `dmabuf` report's records, one per window `control_snapshot_in`
     /// lists: whether the window's own surface shows a client dmabuf, its
     /// landed copy's middle pixel, and the client's held commits and run of
     /// expired fences. Sampled under the one lock, as the layout is.
-    pub fn dmabuf_windows(
-        &self,
-    ) -> impl ExactSizeIterator<Item = crate::control::DmabufWindow> + '_ {
-        let dimensions = self.desktop_dimensions();
-        self.scene
-            .control_snapshot(dimensions.width, dimensions.height)
-            .windows
-            .into_iter()
-            .map(move |window| {
-                let surface = self.scene.surface(window.key);
-                let dmabuf = surface.is_some_and(|surface| surface.is_dmabuf());
-                crate::control::DmabufWindow {
-                    handle: window.handle,
-                    held: self
-                        .held
-                        .iter()
-                        .filter(|held| held.client == window.key.client)
-                        .count(),
-                    expiries: self
-                        .fence_expiries
-                        .get(&window.key.client)
-                        .copied()
-                        .unwrap_or(0),
-                    dmabuf,
-                    pixel: surface.filter(|_| dmabuf).and_then(middle_pixel),
-                    app_id: window.app_id,
-                }
-            })
+    pub fn dmabuf_windows<'a>(
+        &'a self,
+        snapshot: ControlSnapshot<&'a str>,
+    ) -> impl ExactSizeIterator<Item = crate::control::DmabufWindow<'a>> + 'a {
+        snapshot.windows.into_iter().map(move |window| {
+            let surface = self.scene.surface(window.key);
+            let dmabuf = surface.is_some_and(|surface| surface.is_dmabuf());
+            crate::control::DmabufWindow {
+                handle: window.handle,
+                held: self
+                    .held
+                    .iter()
+                    .filter(|held| held.client == window.key.client)
+                    .count(),
+                expiries: self
+                    .fence_expiries
+                    .get(&window.key.client)
+                    .copied()
+                    .unwrap_or(0),
+                dmabuf,
+                pixel: surface.filter(|_| dmabuf).and_then(middle_pixel),
+                app_id: window.app_id,
+            }
+        })
     }
 
     /// The app ids of `client`'s windows, for a log line that names it.

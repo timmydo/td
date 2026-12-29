@@ -785,8 +785,15 @@ impl std::fmt::Display for Request {
 /// FOCUSED window, so a bare number as a handle would make `send 7` mean
 /// "send the focused window to workspace 7" to the parser and "send window 7
 /// somewhere" to the person, with no way to tell which was meant.
-fn handle_word(handle: u64) -> String {
-    format!("@{handle}")
+struct Handle(Option<u64>);
+
+impl std::fmt::Display for Handle {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(handle) = self.0 {
+            write!(out, "@{handle}")?;
+        }
+        Ok(())
+    }
 }
 
 fn key_time(word: Option<&str>) -> Result<u32, &'static str> {
@@ -1078,7 +1085,7 @@ fn presentation_word(presentation: Presentation) -> &'static str {
 
 /// One window, as the report names it.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ControlWindow {
+pub struct ControlWindow<T> {
     /// What a caller ADDRESSES this window by, and what `id=` prints. Minted
     /// once per window and never reissued, so an id from a stale report names
     /// nothing rather than whatever reused its object number.
@@ -1120,13 +1127,13 @@ pub struct ControlWindow {
     /// this compositor made up — it means nothing to a person and differs
     /// between two runs of the same session — so an agent told to put "the
     /// browser" somewhere has nothing else to match on.
-    pub app_id: Option<String>,
+    pub app_id: Option<T>,
     /// The client's own `xdg_toplevel.set_title`, or `None` from a client that
     /// has set none. NOT the app id, which is its own field beside this one:
     /// a client sets the two separately, and they answer different questions
     /// — a caller matching on what a window IS wants the app id, while one
     /// showing a person which window it is wants the title.
-    pub title: Option<String>,
+    pub title: Option<T>,
 }
 
 /// Everything the report says, sampled under ONE lock. One method rather than
@@ -1134,12 +1141,12 @@ pub struct ControlWindow {
 /// a window list from before a switch beside the workspace number from after
 /// it would be a screen that never existed.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ControlSnapshot {
+pub struct ControlSnapshot<T> {
     pub width: usize,
     pub height: usize,
     pub active_workspace: u8,
     pub occupied: Vec<u8>,
-    pub windows: Vec<ControlWindow>,
+    pub windows: Vec<ControlWindow<T>>,
     /// The open-with card, if it is up.
     pub open_with: Option<OpenWithReport>,
 }
@@ -1182,8 +1189,8 @@ impl std::fmt::Display for Rows {
 /// last means the reader can take the rest of the line and stop. It is one of
 /// TWO fields a client chooses — `app_id` is the other — so it is one of the
 /// two that could forge a record: a title carrying a newline would otherwise
-/// print a `window` line of the client's own writing, and `clean_title` is
-/// what stops that. `clean_app_id` is the same job at a different position —
+/// print a `window` line of the client's own writing, and `Title` is
+/// what stops that. `AppId` is the same job at a different position —
 /// a field that is not last has to be one word as well as one line.
 ///
 /// A reader should take `title` as everything after `" title="`, with the
@@ -1191,70 +1198,79 @@ impl std::fmt::Display for Rows {
 /// `=`, so a reader that hunts for the first `title=` anywhere in the line
 /// can be steered to a client's own text — the one grammar trap a second
 /// client-chosen field before the last one introduces.
-pub fn report(snapshot: &ControlSnapshot) -> String {
-    let mut out = String::new();
-    // `windows` counts the records BELOW, so a reader can tell a report that
-    // stopped early from a shorter one. The answer's body can be abandoned
-    // part way — a deadline, or the socket's write timeout — and §15 named
-    // that limit without closing it: the terminator check refuses a body that
-    // stops mid-record, and this refuses one that stops between records.
-    out.push_str(&format!(
-        "output width={} height={} windows={}\n",
-        snapshot.width,
-        snapshot.height,
-        snapshot.windows.len()
-    ));
-    let occupied: Vec<String> = snapshot
-        .occupied
-        .iter()
-        .map(|number| number.to_string())
-        .collect();
-    // The open-with card follows on every report, up or not, so a reader
-    // waiting for it to close reads `shown=no` rather than a line gone
-    // missing. Its rows are the compositor's own handler names, never a
-    // client's text.
-    let (shown, settled) = match snapshot.open_with {
-        Some(card) => ("yes", if card.settled { "yes" } else { "no" }),
-        None => ("no", "no"),
-    };
-    let rows = snapshot
-        .open_with
-        .map_or_else(|| Some(Default::default()), |card| card.rows);
-    out.push_str(&format!(
-        "workspace active={} occupied={}\nopen-with shown={shown} rows={} settled={settled}\n",
-        snapshot.active_workspace,
-        occupied.join(","),
-        Rows(rows)
-    ));
-    for window in &snapshot.windows {
-        out.push_str(&format!(
-            "window id={} object={}:{} workspace={} x={} y={} width={} \
-             height={} visible={} focused={} fullscreen={} floating={} \
-             parent={} app_id={} title={}\n",
-            handle_word(window.handle),
-            window.key.client,
-            window.key.object,
-            window.workspace,
-            window.rect.x,
-            window.rect.y,
-            window.rect.width,
-            window.rect.height,
-            window.visible,
-            window.focused,
-            window.fullscreen,
-            window.floating,
-            window.parent.map(handle_word).unwrap_or_default(),
-            clean_app_id(window.app_id.as_deref()),
-            clean_title(window.title.as_deref()),
-        ));
+impl<T: AsRef<str>> std::fmt::Display for ControlSnapshot<T> {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // `windows` counts the records BELOW, so a reader can tell a report that
+        // stopped early from a shorter one. The answer's body can be abandoned
+        // part way — a deadline, or the socket's write timeout — and §15 named
+        // that limit without closing it: the terminator check refuses a body that
+        // stops mid-record, and this refuses one that stops between records.
+        write!(
+            out,
+            "output width={} height={} windows={}\nworkspace active={} occupied=",
+            self.width,
+            self.height,
+            self.windows.len(),
+            self.active_workspace
+        )?;
+        for (at, number) in self.occupied.iter().enumerate() {
+            if at != 0 {
+                out.write_str(",")?;
+            }
+            write!(out, "{number}")?;
+        }
+        // The open-with card follows on every report, up or not, so a reader
+        // waiting for it to close reads `shown=no` rather than a line gone
+        // missing. Its rows are the compositor's own handler names, never a
+        // client's text.
+        let (shown, settled) = match self.open_with {
+            Some(card) => ("yes", if card.settled { "yes" } else { "no" }),
+            None => ("no", "no"),
+        };
+        let rows = self
+            .open_with
+            .map_or_else(|| Some(Default::default()), |card| card.rows);
+        writeln!(
+            out,
+            "\nopen-with shown={shown} rows={} settled={settled}",
+            Rows(rows)
+        )?;
+        for window in &self.windows {
+            writeln!(
+                out,
+                "window id={} object={}:{} workspace={} x={} y={} width={} \
+                 height={} visible={} focused={} fullscreen={} floating={} \
+                 parent={} app_id={} title={}",
+                Handle(Some(window.handle)),
+                window.key.client,
+                window.key.object,
+                window.workspace,
+                window.rect.x,
+                window.rect.y,
+                window.rect.width,
+                window.rect.height,
+                window.visible,
+                window.focused,
+                window.fullscreen,
+                window.floating,
+                Handle(window.parent),
+                AppId(window.app_id.as_ref().map(AsRef::as_ref)),
+                Title(window.title.as_ref().map(AsRef::as_ref)),
+            )?;
+        }
+        Ok(())
     }
-    out
+}
+
+#[cfg(test)]
+pub fn report(snapshot: &ControlSnapshot<String>) -> String {
+    snapshot.to_string()
 }
 
 /// One window's record in the `dmabuf` report: what its own surface shows
 /// and what its client holds, sampled under the runtime lock.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DmabufWindow {
+pub struct DmabufWindow<'a> {
     pub handle: u64,
     /// The client's commits held on a fence now: at most two.
     pub held: usize,
@@ -1265,7 +1281,7 @@ pub struct DmabufWindow {
     /// That dmabuf's landed copy, sampled at its middle pixel as red,
     /// green and blue; `None` with no copy landed or no dmabuf shown.
     pub pixel: Option<[u8; 3]>,
-    pub app_id: Option<String>,
+    pub app_id: Option<&'a str>,
 }
 
 /// A sampled pixel as the `dmabuf` report spells it: `rrggbb`, or `none`.
@@ -1281,25 +1297,31 @@ impl std::fmt::Display for Pixel {
 }
 
 /// Render the `dmabuf` report: a count line, then one record per window in
-/// `layout`'s order, `app_id` last for the reason `report` gives `title`.
-pub fn dmabuf_report(windows: impl ExactSizeIterator<Item = DmabufWindow>) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::new();
-    // Writing to a String cannot fail.
-    let _ = writeln!(out, "dmabuf windows={}", windows.len());
+/// `layout`'s order, `app_id` last for the reason the layout gives `title`.
+fn dmabuf_report_in<'a>(
+    admission: &Alloc,
+    windows: impl ExactSizeIterator<Item = DmabufWindow<'a>>,
+) -> Result<String, allocation::FormatError> {
+    let mut out = allocation::format_in(
+        admission,
+        format_args!("dmabuf windows={}\n", windows.len()),
+    )?;
     for window in windows {
-        let _ = writeln!(
-            out,
-            "dmabuf-window id=@{} held={} expiries={} shows={} pixel={} app_id={}",
-            window.handle,
-            window.held,
-            window.expiries,
-            if window.dmabuf { "dmabuf" } else { "other" },
-            Pixel(window.pixel),
-            clean_app_id(window.app_id.as_deref()),
-        );
+        allocation::write_fmt_in(
+            admission,
+            &mut out,
+            format_args!(
+                "dmabuf-window id=@{} held={} expiries={} shows={} pixel={} app_id={}\n",
+                window.handle,
+                window.held,
+                window.expiries,
+                if window.dmabuf { "dmabuf" } else { "other" },
+                Pixel(window.pixel),
+                AppId(window.app_id),
+            ),
+        )?;
     }
-    out
+    Ok(out)
 }
 
 /// A title fit to put on a line of a record: nothing a client sets can end the
@@ -1309,50 +1331,48 @@ pub fn dmabuf_report(windows: impl ExactSizeIterator<Item = DmabufWindow>) -> St
 /// Replaced rather than dropped: a title of nothing but tabs should still
 /// report as a title that is there, and collapsing it to the empty string
 /// would report it as a client that set none.
-fn clean_title(title: Option<&str>) -> String {
-    let Some(title) = title else {
-        return String::new();
-    };
-    title
-        .chars()
-        .map(|character| {
-            if reportable(character) {
+struct Title<'a>(Option<&'a str>);
+
+impl std::fmt::Display for Title<'_> {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use std::fmt::Write;
+        for character in self.0.unwrap_or_default().chars().take(TITLE_LIMIT) {
+            out.write_char(if reportable(character) {
                 character
             } else {
                 ' '
-            }
-        })
-        .take(TITLE_LIMIT)
-        .collect()
+            })?;
+        }
+        Ok(())
+    }
 }
 
 /// The app id, as ONE WORD.
 ///
-/// `clean_title` may keep its spaces because a title is last on its line and
+/// `Title` may keep its spaces because a title is last on its line and
 /// runs to the end of it. Every field before it has to be a single token or
 /// the fields after stop being where a reader expects them, so whitespace is
 /// replaced here as well as everything `reportable` refuses. An app id in the
 /// wild is reverse-DNS and contains none; this is for the client that sends
-/// one anyway, and for the same reason `clean_title` exists.
+/// one anyway, and for the same reason `Title` exists.
 ///
 /// Empty is absent, which is `Scene::set_app_id`'s own rule — a client cannot
 /// store an empty one — so `app_id=` says "this client set none" without a
 /// second marker to explain.
-fn clean_app_id(app_id: Option<&str>) -> String {
-    let Some(app_id) = app_id else {
-        return String::new();
-    };
-    app_id
-        .chars()
-        .map(|character| {
-            if character.is_whitespace() || !reportable(character) {
+struct AppId<'a>(Option<&'a str>);
+
+impl std::fmt::Display for AppId<'_> {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use std::fmt::Write;
+        for character in self.0.unwrap_or_default().chars().take(TITLE_LIMIT) {
+            out.write_char(if character.is_whitespace() || !reportable(character) {
                 '_'
             } else {
                 character
-            }
-        })
-        .take(TITLE_LIMIT)
-        .collect()
+            })?;
+        }
+        Ok(())
+    }
 }
 
 /// Apply one request and answer it. The report is BUILT here, under the
@@ -1373,13 +1393,23 @@ pub fn apply(runtime: &mut Runtime, request: Request) -> Result<Answer, String> 
                 .clipboard_hold(session, hold, action)
                 .map(Answer::Report);
         }
-        Request::Layout => return Ok(Answer::Report(report(&runtime.control_snapshot()))),
         // A window's content is not the control channel's to tell: only the
         // dmabuf test boot, whose oracle reads it, is answered.
         Request::Dmabuf if !runtime.dmabuf_test_mode() => {
             return Ok(Answer::NoSuchRequest(DMABUF_UNKNOWN));
         }
-        Request::Dmabuf => return Ok(Answer::Report(dmabuf_report(runtime.dmabuf_windows()))),
+        Request::Layout | Request::Dmabuf => {
+            let admission = &runtime.admission;
+            let snapshot = runtime
+                .control_snapshot_in(admission, std::convert::identity)
+                .map_err(|_| String::new())?;
+            let report = if request == Request::Layout {
+                allocation::format_in(admission, format_args!("{snapshot}"))
+            } else {
+                dmabuf_report_in(admission, runtime.dmabuf_windows(snapshot))
+            };
+            return report.map(Answer::Report).map_err(|_| String::new());
+        }
         Request::GpuStats => {
             let stats = runtime.gpu_stats().ok_or_else(|| {
                 crate::allocation::string_in(&runtime.admission, "GPU statistics unavailable")
@@ -1406,11 +1436,13 @@ pub fn apply(runtime: &mut Runtime, request: Request) -> Result<Answer, String> 
         }
         Request::LockState => {
             let state = if runtime.session_locked() {
-                "locked"
+                "locked\n"
             } else {
-                "unlocked"
+                "unlocked\n"
             };
-            return Ok(Answer::Report(format!("{state}\n")));
+            return allocation::string_in(&runtime.admission, state)
+                .map(Answer::Report)
+                .map_err(|_| String::new());
         }
         Request::ResumeState => {
             let (resumes, frames) = runtime.resume_state();
@@ -3107,6 +3139,14 @@ mod tests {
                 .unwrap()
         }
     }
+    fn clean_title(title: Option<&str>) -> String {
+        Title(title).to_string()
+    }
+
+    fn clean_app_id(id: Option<&str>) -> String {
+        AppId(id).to_string()
+    }
+
     fn answer_with_input(
         runtime: &Mutex<Runtime>,
         line: &str,
@@ -5697,6 +5737,60 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_report_sends_no_partial_success_and_can_be_retried() {
+        let first = SurfaceKey {
+            client: 1,
+            object: 1,
+        };
+        let second = SurfaceKey {
+            client: 2,
+            object: 2,
+        };
+        let (runtime, _frame) = session_of(&[first, second]);
+        {
+            let mut locked = runtime.lock().unwrap();
+            locked.set_dmabuf_test_mode(true);
+            locked.set_application_id(first, "test id").unwrap();
+            locked.set_title(second, &"界".repeat(TITLE_LIMIT)).unwrap();
+            locked
+                .command(Command::SetPresentation(Presentation::Tabbed))
+                .unwrap();
+        }
+        let exchange = |verb: &[u8], attempts| {
+            let (server, mut client) = UnixStream::pair().unwrap();
+            client.write_all(verb).unwrap();
+            runtime.lock().unwrap().admission = Alloc::new(attempts);
+            let policy = Alloc::UNLIMITED;
+            converse(&policy, server, &runtime, None, false, None).unwrap();
+            let mut answer = String::new();
+            client.read_to_string(&mut answer).unwrap();
+            answer
+        };
+        assert_eq!(exchange(b"lock-state\n", 0), NO_MEMORY);
+        assert_eq!(exchange(b"lock-state\n", 1), "ok\nunlocked\n");
+        for verb in [b"layout\n", b"dmabuf\n"] {
+            let expected = exchange(verb, usize::MAX);
+            assert!(expected.starts_with("ok\n"));
+            assert!(expected.contains("app_id=test_id"));
+            assert!(expected.contains("windows=2\n"));
+            assert_eq!(exchange(verb, 1), NO_MEMORY);
+            // Refuse at each growth point, including after partial output.
+            let mut attempts = 0;
+            loop {
+                let reply = exchange(verb, attempts);
+                if reply == expected {
+                    break;
+                }
+                assert_eq!(reply, NO_MEMORY);
+                assert!(attempts < 64);
+                attempts += 1;
+            }
+            assert_eq!(exchange(verb, attempts - 1), NO_MEMORY);
+            assert_eq!(exchange(verb, usize::MAX), expected);
+        }
+    }
+
+    #[test]
     fn request_storage_preserves_exact_byte_limits_and_the_first_line() {
         for (prefix, limit) in [
             ("layout", REQUEST_LIMIT),
@@ -7360,18 +7454,21 @@ mod tests {
         ] {
             assert!(decode_dmabuf_report(bad).is_err(), "{bad:?}");
         }
+        let admission = Alloc::UNLIMITED;
         assert_eq!(
-            dmabuf_report(
+            dmabuf_report_in(
+                &admission,
                 [DmabufWindow {
                     handle: 7,
                     held: 2,
                     expiries: 1,
                     dmabuf: true,
                     pixel: Some([0xab, 0, 0x0c]),
-                    app_id: Some("td dmabuf\nprobe".into()),
+                    app_id: Some("td dmabuf\nprobe"),
                 }]
                 .into_iter()
-            ),
+            )
+            .unwrap(),
             "dmabuf windows=1\n\
              dmabuf-window id=@7 held=2 expiries=1 shows=dmabuf pixel=ab000c \
              app_id=td_dmabuf_probe\n"

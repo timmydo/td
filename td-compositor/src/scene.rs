@@ -2911,32 +2911,48 @@ impl Scene {
     }
 
     pub fn views(&self, width: usize, height: usize) -> Vec<ViewLayout> {
-        let mut views = self
-            .layout
-            .views(width, self.tiled_height(height), GAP, TITLE_HEIGHT);
-        for view in &mut views {
-            view.rect.y = view.rect.y.saturating_add(BAR_HEIGHT);
-        }
+        let mut views = Vec::new();
+        let Ok(()) = self.visit_views(width, height, |view| {
+            views.push(view);
+            Ok::<_, std::convert::Infallible>(())
+        });
+        views
+    }
+
+    fn visit_views<E>(
+        &self,
+        width: usize,
+        height: usize,
+        mut visit: impl FnMut(ViewLayout) -> Result<(), E>,
+    ) -> Result<(), E> {
         let modal = self.portal_modal();
-        if modal.is_some() {
-            for view in &mut views {
-                view.activated = false;
-            }
-        }
+        self.layout.visit_views(
+            width,
+            self.tiled_height(height),
+            GAP,
+            TITLE_HEIGHT,
+            |mut view| {
+                view.rect.y = view.rect.y.saturating_add(BAR_HEIGHT);
+                if modal.is_some() {
+                    view.activated = false;
+                }
+                visit(view)
+            },
+        )?;
         for key in &self.portal_dialog_order {
             if !self.is_mapped(*key) {
                 continue;
             }
             let placement = self.portal_dialog_placement(*key, width, height);
-            views.push(ViewLayout {
+            visit(ViewLayout {
                 key: *key,
                 rect: placement.rect,
                 visible: modal == Some(*key),
                 activated: modal == Some(*key),
                 fullscreen: false,
-            });
+            })?;
         }
-        views
+        Ok(())
     }
 
     /// The newest mapped portal dialog belonging to the active workspace.
@@ -3088,21 +3104,32 @@ impl Scene {
     /// from the tree rather than read off the runtime's published map: that
     /// one is refreshed by a settle, and an answer is worth more when it
     /// cannot be a frame behind the question that asked it.
-    pub(crate) fn control_snapshot(&self, width: usize, height: usize) -> ControlSnapshot {
-        let windows = self
-            .views(width, height)
-            .into_iter()
-            .filter_map(|view| {
-                // A view whose leaf the layout does not place is a window that
-                // left the tree between the walk and this line, which cannot
-                // happen inside one borrow — and a made-up number would be
-                // worse than the window going unreported.
-                let workspace = self.layout.workspace_of(view.key)?;
-                // Same argument as the workspace above: a mapped toplevel has
-                // been through `commit_parented` and so has a handle, and
-                // inventing one would name a window nothing can resolve.
-                let handle = self.handle(view.key)?;
-                Some(ControlWindow {
+    pub(crate) fn control_snapshot_in<'a, T>(
+        &'a self,
+        admission: &crate::allocation::Alloc,
+        width: usize,
+        height: usize,
+        field: impl Fn(&'a str) -> T,
+    ) -> Result<ControlSnapshot<T>, crate::allocation::Error> {
+        let mut windows = Vec::new();
+        self.visit_views(width, height, |view| {
+            // A view whose leaf the layout does not place is a window that
+            // left the tree between the walk and this line, which cannot
+            // happen inside one borrow — and a made-up number would be
+            // worse than the window going unreported.
+            let Some(workspace) = self.layout.workspace_of(view.key) else {
+                return Ok(());
+            };
+            // Same argument as the workspace above: a mapped toplevel has
+            // been through `commit_parented` and so has a handle, and
+            // inventing one would name a window nothing can resolve.
+            let Some(handle) = self.handle(view.key) else {
+                return Ok(());
+            };
+            crate::allocation::push_in(
+                admission,
+                &mut windows,
+                ControlWindow {
                     handle,
                     key: view.key,
                     workspace,
@@ -3117,22 +3144,26 @@ impl Scene {
                     // why.
                     fullscreen: self.layout.is_fullscreen(view.key),
                     floating: self.portal_dialogs.contains(&view.key),
-                    // Filled by `Runtime::control_snapshot`: the scene holds
+                    // Filled by `Runtime::control_snapshot_in`: the scene holds
                     // the arrangement and the runtime holds the relationships.
                     parent: None,
-                    app_id: self.app_id(view.key).map(str::to_string),
-                    title: self.title(view.key).map(str::to_string),
-                })
-            })
-            .collect();
-        ControlSnapshot {
+                    app_id: self.app_id(view.key).map(&field),
+                    title: self.title(view.key).map(&field),
+                },
+            )
+        })?;
+        let mut occupied = Vec::new();
+        for number in self.layout.workspace_numbers(self.mapped_dialogs()).0 {
+            crate::allocation::push_in(admission, &mut occupied, number)?;
+        }
+        Ok(ControlSnapshot {
             width,
             height,
             active_workspace: self.layout.active_workspace(),
-            occupied: self.workspace_records().0,
+            occupied,
             windows,
             open_with: None,
-        }
+        })
     }
 
     pub(crate) fn layout(&self) -> &Layout {
@@ -3273,12 +3304,14 @@ impl Scene {
     /// outside the tiling roots still holds the workspace it came from, and
     /// the two answers would differ for exactly that window otherwise.
     fn workspace_records(&self) -> (Vec<u8>, Option<u8>) {
-        self.layout.workspace_bar(
-            self.portal_dialogs
-                .iter()
-                .copied()
-                .filter(|key| self.is_mapped(*key)),
-        )
+        self.layout.workspace_bar(self.mapped_dialogs())
+    }
+
+    fn mapped_dialogs(&self) -> impl Iterator<Item = SurfaceKey> + '_ {
+        self.portal_dialogs
+            .iter()
+            .copied()
+            .filter(|key| self.is_mapped(*key))
     }
 
     /// The workspace a PRESS on the strip switches to: the cell under the
@@ -6400,7 +6433,10 @@ mod tests {
         );
         // And an unnamed window is left OUT of the report rather than put in
         // it under a name nothing can resolve.
-        let snapshot = scene.control_snapshot(800, 600);
+        let admission = crate::allocation::Alloc::UNLIMITED;
+        let snapshot = scene
+            .control_snapshot_in(&admission, 800, 600, std::convert::identity)
+            .unwrap();
         assert!(
             snapshot.windows.is_empty(),
             "an unnamed window was reported: {:?}",

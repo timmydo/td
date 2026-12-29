@@ -7525,6 +7525,13 @@ before dispatch. The next caller has a fresh allowance. Status framing
 writes the existing report separately under the same deadline, after
 the runtime lock has been released.
 
+For `layout` and the test boot's `dmabuf`, the placement walk feeds
+a fallible snapshot under that lock. The snapshot borrows window titles
+and application ids while formatting the complete answer. If a snapshot
+or report reservation fails, the compositor discards the partial body
+and sends `unavailable out of memory` as its only status. The same
+refusal applies to `lock-state`. No report imposes a new window limit.
+
 The BODY is terminated on the same argument, one level down. Every record the
 report writes ends in a newline, so a body that does not is one the compositor
 abandoned part way through — which either the deadline or the socket's write
@@ -7689,9 +7696,9 @@ reached a state and then confirmed it was told its own success was an error.
 `parent=<@id>` is in the report for that reason, empty when there is
 none. Without it a caller could see neither the relationship nor a reason for
 the answer it got, which is the same argument `floating` is here on. It is
-filled by `Runtime::control_snapshot` rather than the scene's, because the
-scene holds the arrangement and the runtime holds the relationships — under
-one lock, so the two halves still describe one instant.
+filled by `Runtime::control_snapshot_in`, because the scene holds the
+arrangement and the runtime holds the relationships. One lock covers
+both, so they describe one instant.
 
 The id is a HANDLE the compositor mints, not the window's Wayland identity.
 It is minted the first time a toplevel takes pixels, counts up from 1, and is
@@ -7707,8 +7714,7 @@ so two live windows would answer to one address and a stale one would reach
 whichever the map ordered first. Running out mints NOTHING instead: the window
 is unnamed, the report leaves it out, and no caller can address it. That is
 the same trade this channel makes everywhere else — a missing record beats a
-wrong one — and it is why `Scene::control_snapshot` omits a window it cannot
-name rather than reporting it under an invented number.
+wrong one. `Scene::control_snapshot_in` omits a window it cannot name.
 
 That closes the residual the first increment recorded and could not. `object`
 is a Wayland object id, and a client may reuse one once it has destroyed the

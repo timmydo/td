@@ -1,5 +1,7 @@
 use crate::scene::SurfaceKey;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+#[cfg(test)]
+use std::collections::BTreeSet;
 
 pub(crate) const INITIAL_WORKSPACE: u8 = 1;
 pub(crate) const FINAL_WORKSPACE: u8 = 9;
@@ -230,13 +232,21 @@ impl Node {
     }
 
     fn leaves(&self, keys: &mut Vec<SurfaceKey>) {
+        let Ok(()) = self.visit_leaves(&mut |key| {
+            keys.push(key);
+            Ok::<_, std::convert::Infallible>(())
+        });
+    }
+
+    fn visit_leaves<E>(
+        &self,
+        visit: &mut impl FnMut(SurfaceKey) -> Result<(), E>,
+    ) -> Result<(), E> {
         match self {
-            Node::Leaf(key) => keys.push(*key),
-            Node::Split { children, .. } => {
-                for child in children {
-                    child.leaves(keys);
-                }
-            }
+            Node::Leaf(key) => visit(*key),
+            Node::Split { children, .. } => children
+                .iter()
+                .try_for_each(|child| child.visit_leaves(visit)),
         }
     }
 
@@ -837,20 +847,28 @@ impl Layout {
         &self,
         floating: impl IntoIterator<Item = SurfaceKey>,
     ) -> (Vec<u8>, Option<u8>) {
-        let mut occupied: BTreeSet<u8> = self
+        let (occupied, spare) = self.workspace_numbers(floating);
+        (occupied.collect(), spare)
+    }
+
+    pub fn workspace_numbers(
+        &self,
+        floating: impl IntoIterator<Item = SurfaceKey>,
+    ) -> (impl Iterator<Item = u8>, Option<u8>) {
+        let mut occupied = [false; FINAL_WORKSPACE as usize + 1];
+        let tiled = self
             .workspaces
             .iter()
-            .filter(|(_, workspace)| workspace.root.is_some())
-            .map(|(number, _)| *number)
-            .collect();
-        for key in floating {
-            if let Some(number) = self.homes.get(&key) {
-                occupied.insert(*number);
+            .filter_map(|(number, workspace)| workspace.root.as_ref().map(|_| number));
+        for number in tiled.chain(floating.into_iter().filter_map(|key| self.homes.get(&key))) {
+            if let Some(slot) = occupied.get_mut(usize::from(*number)) {
+                *slot = true;
             }
         }
+        let used = move |number: &u8| occupied.get(usize::from(*number)).copied().unwrap_or(false);
         let spare = (INITIAL_WORKSPACE..=FINAL_WORKSPACE)
-            .find(|number| *number != self.active && !occupied.contains(number));
-        (occupied.into_iter().collect(), spare)
+            .find(|number| *number != self.active && !used(number));
+        ((INITIAL_WORKSPACE..=FINAL_WORKSPACE).filter(used), spare)
     }
 
     /// An empty workspace to send a window TO, and the reason the strip can be
@@ -1412,48 +1430,72 @@ impl Layout {
         visible_placements(workspace, width, height, gap, band)
     }
 
+    #[cfg(test)]
     pub fn views(&self, width: usize, height: usize, gap: usize, band: usize) -> Vec<ViewLayout> {
         let mut views = Vec::new();
+        let Ok(()) = self.visit_views(width, height, gap, band, |view| {
+            views.push(view);
+            Ok::<_, std::convert::Infallible>(())
+        });
+        views
+    }
+
+    pub fn visit_views<E>(
+        &self,
+        width: usize,
+        height: usize,
+        gap: usize,
+        band: usize,
+        mut visit: impl FnMut(ViewLayout) -> Result<(), E>,
+    ) -> Result<(), E> {
         for (number, workspace) in &self.workspaces {
             let workspace_visible = *number == self.active;
-            for mut placement in tiled_placements(workspace, width, height, gap, band) {
-                let fullscreen_leaf = workspace.fullscreen == Some(placement.key);
-                if fullscreen_leaf {
-                    // Undecorated on ANY workspace, not only the visible one:
-                    // the rect is overridden here regardless, and the
-                    // `fullscreen` field below is gated on visibility, so
-                    // deriving the carve from that field would size a hidden
-                    // client for the whole output and carve it for a band it
-                    // does not have.
-                    placement.rect = Rect {
-                        x: 0,
-                        y: 0,
-                        width,
-                        height,
-                    };
-                    // The band goes with it. Nothing reads it here — a
-                    // `ViewLayout` drops it — but a `Placement` whose band
-                    // overlapped its own client area would contradict the
-                    // invariant every other constructor holds.
-                    placement.band = Rect {
-                        x: 0,
-                        y: 0,
-                        width,
-                        height: 0,
-                    };
-                }
-                views.push(ViewLayout {
-                    key: placement.key,
-                    rect: placement.rect,
-                    visible: workspace_visible
-                        && (workspace.fullscreen.is_none() || fullscreen_leaf)
-                        && (fullscreen_leaf || placement.visible),
-                    activated: workspace_visible && placement.focused,
-                    fullscreen: workspace_visible && fullscreen_leaf,
-                });
-            }
+            visit_placements(
+                workspace,
+                width,
+                height,
+                gap,
+                band,
+                true,
+                |mut placement| {
+                    let fullscreen_leaf = workspace.fullscreen == Some(placement.key);
+                    if fullscreen_leaf {
+                        // Undecorated on ANY workspace, not only the visible one:
+                        // the rect is overridden here regardless, and the
+                        // `fullscreen` field below is gated on visibility, so
+                        // deriving the carve from that field would size a hidden
+                        // client for the whole output and carve it for a band it
+                        // does not have.
+                        placement.rect = Rect {
+                            x: 0,
+                            y: 0,
+                            width,
+                            height,
+                        };
+                        // The band goes with it. Nothing reads it here — a
+                        // `ViewLayout` drops it — but a `Placement` whose band
+                        // overlapped its own client area would contradict the
+                        // invariant every other constructor holds.
+                        placement.band = Rect {
+                            x: 0,
+                            y: 0,
+                            width,
+                            height: 0,
+                        };
+                    }
+                    visit(ViewLayout {
+                        key: placement.key,
+                        rect: placement.rect,
+                        visible: workspace_visible
+                            && (workspace.fullscreen.is_none() || fullscreen_leaf)
+                            && (fullscreen_leaf || placement.visible),
+                        activated: workspace_visible && placement.focused,
+                        fullscreen: workspace_visible && fullscreen_leaf,
+                    })
+                },
+            )?;
         }
-        views
+        Ok(())
     }
 
     #[cfg(test)]
@@ -1741,8 +1783,33 @@ fn laid_out(
     band: usize,
     honour_stacking: bool,
 ) -> Vec<Placement> {
+    let mut placements = Vec::new();
+    let Ok(()) = visit_placements(
+        workspace,
+        width,
+        height,
+        gap,
+        band,
+        honour_stacking,
+        |placement| {
+            placements.push(placement);
+            Ok::<_, std::convert::Infallible>(())
+        },
+    );
+    placements
+}
+
+fn visit_placements<E>(
+    workspace: &Workspace,
+    width: usize,
+    height: usize,
+    gap: usize,
+    band: usize,
+    honour_stacking: bool,
+    mut visit: impl FnMut(Placement) -> Result<(), E>,
+) -> Result<(), E> {
     let Some(root) = &workspace.root else {
-        return Vec::new();
+        return Ok(());
     };
     let inset_x = gap.min(width.saturating_sub(1) / 2);
     let inset_y = gap.min(height.saturating_sub(1) / 2);
@@ -1752,38 +1819,29 @@ fn laid_out(
         width: width.saturating_sub(inset_x.saturating_mul(2)),
         height: height.saturating_sub(inset_y.saturating_mul(2)),
     };
-    let mut placements = Vec::new();
+    // A lone leaf takes its workspace's presentation for its buttons.
+    // The unstacked pass always reports the expanded arrangement.
+    let leaf = if honour_stacking && matches!(root, Node::Leaf(_)) {
+        workspace.presentation
+    } else {
+        Presentation::Split
+    };
     let pass = Pass {
         gap,
         band,
         focused: workspace.focused,
         recent: &workspace.recent,
         honour_stacking,
+        leaf,
     };
-    place_node(root, rect, &pass, &mut placements);
-    // A LONE LEAF is presented by its WORKSPACE, the only container it has.
-    // The presentation reaches the band's buttons and NOTHING else: a run of
-    // one leaf is one band over one content rectangle, which is what an
-    // ordinary tile already is, so the geometry is the geometry `place_node`
-    // just produced and `run` stays empty — with it the border that wraps a
-    // window's band together with its client, which a run gives up.
-    //
-    // Not on the UNSTACKED pass, which reports what the arrangement would be
-    // with every group expanded — a grouped container's leaves come back
-    // `Split` there because `place_group` is skipped, and a lone leaf would
-    // otherwise be the one placement in that pass still naming a group.
-    if honour_stacking && matches!(root, Node::Leaf(_)) {
-        if let Some(alone) = placements.first_mut() {
-            alone.presented = workspace.presentation;
-        }
-    }
-    placements
+    place_node(root, rect, &pass, &mut visit)
 }
 
 /// What a placement pass needs beyond the tree and the rectangle it fills.
 /// Bundled rather than passed one by one because `place_node` recurses with
 /// every one of them unchanged, and the list has outgrown a call signature.
 struct Pass<'a> {
+    leaf: Presentation,
     gap: usize,
     band: usize,
     focused: Option<SurfaceKey>,
@@ -1897,6 +1955,13 @@ fn stack_neighbour(node: &Node, key: SurfaceKey, direction: Direction) -> Option
     run.get(usize::try_from(next).ok()?).copied()
 }
 
+fn focus_rank(key: SurfaceKey, recent: &[SurfaceKey]) -> usize {
+    recent
+        .iter()
+        .position(|candidate| *candidate == key)
+        .unwrap_or(usize::MAX)
+}
+
 /// Where in a stack's run the leaf it SHOWS sits: its own most recently
 /// focused. Both the renderer and directional focus ask, and a second copy of
 /// the rule would let them disagree about which window is on screen.
@@ -1907,12 +1972,7 @@ fn stack_neighbour(node: &Node, key: SurfaceKey, direction: Direction) -> Option
 fn shown_index(run: &[SurfaceKey], recent: &[SurfaceKey]) -> usize {
     run.iter()
         .enumerate()
-        .min_by_key(|(_, key)| {
-            recent
-                .iter()
-                .position(|candidate| candidate == *key)
-                .unwrap_or(usize::MAX)
-        })
+        .min_by_key(|(_, key)| focus_rank(**key, recent))
         .map(|(index, _)| index)
         .unwrap_or(0)
 }
@@ -2020,7 +2080,12 @@ fn rebuilt(axis: Axis, mut children: Vec<Node>, presentation: Presentation) -> O
     }
 }
 
-fn place_node(node: &Node, rect: Rect, pass: &Pass, placements: &mut Vec<Placement>) {
+fn place_node<E>(
+    node: &Node,
+    rect: Rect,
+    pass: &Pass,
+    visit: &mut impl FnMut(Placement) -> Result<(), E>,
+) -> Result<(), E> {
     match node {
         Node::Leaf(key) => {
             // The band and the client PARTITION the tile: the band is taken
@@ -2028,7 +2093,7 @@ fn place_node(node: &Node, rect: Rect, pass: &Pass, placements: &mut Vec<Placeme
             // client is what is left. Written once, so the two cannot be made
             // to disagree by subtracting the same number twice.
             let taken = pass.band.min(rect.height);
-            placements.push(Placement {
+            visit(Placement {
                 key: *key,
                 rect: Rect {
                     x: rect.x,
@@ -2044,9 +2109,9 @@ fn place_node(node: &Node, rect: Rect, pass: &Pass, placements: &mut Vec<Placeme
                 },
                 focused: pass.focused == Some(*key),
                 run: None,
-                presented: Presentation::Split,
+                presented: pass.leaf,
                 visible: true,
-            });
+            })
         }
         Node::Split {
             axis,
@@ -2054,13 +2119,13 @@ fn place_node(node: &Node, rect: Rect, pass: &Pass, placements: &mut Vec<Placeme
             presentation,
         } => {
             if let Some(run) = presentation.run().filter(|_| pass.honour_stacking) {
-                place_group(children, rect, run, pass, placements);
-                return;
+                return place_group(node, rect, run, pass, visit);
             }
             let rects = split_rects(rect, *axis, children.len(), pass.gap);
             for (child, child_rect) in children.iter().zip(rects) {
-                place_node(child, child_rect, pass, placements);
+                place_node(child, child_rect, pass, visit)?;
             }
+            Ok(())
         }
     }
 }
@@ -2080,22 +2145,32 @@ fn place_node(node: &Node, rect: Rect, pass: &Pass, placements: &mut Vec<Placeme
 /// between them. The clipping differs with it: a stack too short for its run
 /// is all band and no content, where tabs too narrow simply get thinner and
 /// the content is untouched.
-fn place_group(
-    children: &[Node],
+fn place_group<E>(
+    node: &Node,
     rect: Rect,
     run: Axis,
     pass: &Pass,
-    placements: &mut Vec<Placement>,
-) {
+    visit: &mut impl FnMut(Placement) -> Result<(), E>,
+) -> Result<(), E> {
     let band = pass.band;
-    let mut keys = Vec::new();
-    for child in children {
-        child.leaves(&mut keys);
-    }
+    // Count and rank first so the second walk can emit even the first
+    // band's final geometry without keeping a list of keys or rectangles.
+    let mut count = 0;
+    let mut shown = 0;
+    let mut best = usize::MAX;
+    let Ok(()) = node.visit_leaves(&mut |key| {
+        let rank = focus_rank(key, pass.recent);
+        if rank < best {
+            best = rank;
+            shown = count;
+        }
+        count += 1;
+        Ok::<_, std::convert::Infallible>(())
+    });
     // How much HEIGHT the run costs, which is the one number the two modes
     // disagree about: a band each going down, one band shared going across.
     let taken = match run {
-        Axis::Vertical => band.saturating_mul(keys.len()),
+        Axis::Vertical => band.saturating_mul(count),
         Axis::Horizontal => band,
     }
     .min(rect.height);
@@ -2105,67 +2180,53 @@ fn place_group(
         width: rect.width,
         height: rect.height.saturating_sub(taken),
     };
-    let bands = match run {
-        Axis::Vertical => {
-            let bottom = rect.y.saturating_add(rect.height);
-            (0..keys.len())
-                .map(|index| {
-                    let top = rect
-                        .y
-                        .saturating_add(index.saturating_mul(band))
-                        .min(bottom);
-                    Rect {
-                        x: rect.x,
-                        y: top,
-                        width: rect.width,
-                        height: top.saturating_add(band).min(bottom).saturating_sub(top),
-                    }
-                })
-                .collect()
-        }
-        // No gap, for the reason bands in a stack have none: they are a run
-        // rather than tiles, and a border between them would read as a
-        // separation the arrangement does not have.
-        Axis::Horizontal => split_rects(
-            Rect {
-                x: rect.x,
-                y: rect.y,
-                width: rect.width,
-                height: taken,
-            },
-            Axis::Horizontal,
-            keys.len(),
-            0,
-        ),
-    };
-    // The group's own MOST RECENTLY FOCUSED leaf gets the content, which is
-    // the focused one whenever focus is in the group at all, since focusing is
-    // what puts a leaf at the front of that record. Focus alone would answer
-    // only for the group the operator is in and snap every other one back to
-    // its first leaf. Both fallbacks are for a leaf the record does not name,
-    // which `check_invariants` forbids and no expressible key sequence
-    // reaches; the record cannot say "must be present" without a panic.
-    let shown = shown_index(&keys, pass.recent);
-    for (index, key) in keys.iter().enumerate() {
-        let Some(own) = bands.get(index) else {
-            continue;
+    let bottom = rect.y.saturating_add(rect.height);
+    let mut tabs = split_rects(
+        Rect {
+            height: taken,
+            ..rect
+        },
+        Axis::Horizontal,
+        count,
+        0,
+    );
+    let mut index = 0usize;
+    node.visit_leaves(&mut |key| {
+        let own = match run {
+            Axis::Vertical => {
+                let top = rect
+                    .y
+                    .saturating_add(index.saturating_mul(band))
+                    .min(bottom);
+                Rect {
+                    x: rect.x,
+                    y: top,
+                    width: rect.width,
+                    height: top.saturating_add(band).min(bottom).saturating_sub(top),
+                }
+            }
+            Axis::Horizontal => {
+                let Some(tab) = tabs.next() else {
+                    return Ok(());
+                };
+                tab
+            }
         };
-        placements.push(Placement {
-            key: *key,
+        let visible = index == shown;
+        index += 1;
+        visit(Placement {
+            key,
             rect: content,
-            band: *own,
-            focused: pass.focused == Some(*key),
+            band: own,
+            focused: pass.focused == Some(key),
             run: Some(run),
             presented: Presentation::of_run(run),
-            visible: index == shown,
-        });
-    }
+            visible,
+        })
+    })
 }
 
-fn split_rects(rect: Rect, axis: Axis, count: usize, gap: usize) -> Vec<Rect> {
-    if count == 0 {
-        return Vec::new();
-    }
+fn split_rects(rect: Rect, axis: Axis, count: usize, gap: usize) -> impl Iterator<Item = Rect> {
     let length = match axis {
         Axis::Horizontal => rect.width,
         Axis::Vertical => rect.height,
@@ -2182,8 +2243,7 @@ fn split_rects(rect: Rect, axis: Axis, count: usize, gap: usize) -> Vec<Rect> {
     let base = available.checked_div(count).unwrap_or(0);
     let remainder = available.checked_rem(count).unwrap_or(0);
     let mut offset = 0usize;
-    let mut rects = Vec::with_capacity(count);
-    for index in 0..count {
+    (0..count).map(move |index| {
         let extent = base.saturating_add(usize::from(index < remainder));
         let child = match axis {
             Axis::Horizontal => Rect {
@@ -2199,10 +2259,9 @@ fn split_rects(rect: Rect, axis: Axis, count: usize, gap: usize) -> Vec<Rect> {
                 height: extent,
             },
         };
-        rects.push(child);
         offset = offset.saturating_add(extent).saturating_add(effective_gap);
-    }
-    rects
+        child
+    })
 }
 
 fn directional_target(
@@ -4819,6 +4878,8 @@ mod tests {
 
     #[test]
     fn split_geometry_conserves_odd_extents_and_bounds_every_tile() {
+        let split_rects =
+            |rect, axis, count, gap| super::split_rects(rect, axis, count, gap).collect::<Vec<_>>();
         let rects = split_rects(
             Rect {
                 x: 5,
