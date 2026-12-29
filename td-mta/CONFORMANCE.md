@@ -30,7 +30,10 @@ forwarded-message attachment flow, are searched in separate bounded message
 contexts. Their headers and text participate in matching. Encoded embedded
 messages and other message/* types still cause an explicit interpretation
 error; unsupported content is not silently omitted from search. Query work or deadline exhaustion
-also refuses the method rather than returning a partial match page.
+also refuses the method rather than returning a partial match page, unless the
+client takes the search in steps. A total that takes too long is left out of a
+text search's answer, which RFC 8620 section 5.5 neither forbids nor foresees
+(POLICY.md, "Searches in steps").
 EventSource reports changes to the authenticated account. Activation follows
 the supported td-mail workflow tests, not every reference-table row.
 M22/M24 still own real-client and complete release coverage. API.md and
@@ -50,7 +53,7 @@ V1 targets `urn:ietf:params:jmap:core`, `urn:ietf:params:jmap:mail` and
 `urn:ietf:params:jmap:submission` as the wire vocabulary used by td-mail.
 Enable each surface only with tested support for its intended td-mail flows;
 this is a td-mail compatibility profile, not a claim of full RFC conformance.
-VacationResponse is omitted; td's partial-search and
+VacationResponse is omitted; td's partial-search, search-steps and
 sender-authentication extensions are advertised. The Core
 recommended minimum limits are recommendations; publish our actual bounded
 limits, including 50 MiB uploads and 256-object get/set windows.

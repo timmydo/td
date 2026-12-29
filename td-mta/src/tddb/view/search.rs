@@ -2,7 +2,8 @@
 //! the store's index, and the text kept there to match a query against.
 use super::{
     super::service::{capacity, id, uint},
-    digest, flag, listed_within, successor, time, Bounds, Range, View, EMAILS, PART,
+    digest, flag, listed_within, successor, time, Bounds, Entry, Range, Reached, View, EMAILS,
+    PART,
 };
 use crate::{
     admission::work::{Charge, Meter, Stop},
@@ -10,7 +11,7 @@ use crate::{
     jmap_request::dispatch::{Error as SearchError, SearchFields},
     ports::{Clock, Error, Tick, ViewIdentity},
     search_index,
-    storage::{EmailPage, EmailQuery, EmailScope, MAX_EMAIL_PAGE},
+    storage::{EmailPage, EmailQuery, EmailScope, Place, MAX_EMAIL_PAGE},
     sync::{QueryState, QueryType},
 };
 use td_alloc::{BudgetVec, Buffer};
@@ -52,8 +53,11 @@ pub(super) struct Found {
     snapshot: u64,
     bounds: Bounds,
     term: String,
-    /// None if they are too many to be told apart from all others.
+    behind: Option<Entry>,
+    /// None if they are too many to be told apart from all others. Those
+    /// before `start` are not behind `behind`.
     list: Option<Emails>,
+    start: usize,
     /// Those in `list` whose text in the index, if it has one, lacks the term,
     /// in the order of their ids.
     open: BudgetVec<Id>,
@@ -66,12 +70,23 @@ pub(super) struct Reading {
 }
 
 impl View<'_, '_> {
-    /// The emails that may hold `term`: those whose kept text does, and those
-    /// without one. Without a term these are all the query is about.
+    #[cfg(test)]
     pub(crate) fn search_candidates(
         &mut self,
         query: EmailQuery,
         term: Option<&str>,
+    ) -> Result<EmailPage, Error> {
+        self.search_behind(query, term, None)
+    }
+
+    /// The emails that may hold `term`: those whose kept text does, and those
+    /// without one. Without a term these are all the query is about. They come
+    /// behind `behind`, and `query.position` counts from there.
+    pub(crate) fn search_behind(
+        &mut self,
+        query: EmailQuery,
+        term: Option<&str>,
+        behind: Option<Place>,
     ) -> Result<EmailPage, Error> {
         // A state is told with the first page alone.
         if query.position == 0 {
@@ -79,9 +94,10 @@ impl View<'_, '_> {
         } else {
             self.search_turn()?;
         }
+        let behind = behind.map(|(time, email)| (time, *email.as_bytes()));
         let Some(term) = term else {
             self.found = None;
-            return self.keep(|view| view.search_all(query));
+            return self.keep(|view| view.search_all(query, behind));
         };
         // What holds the term holds its beginning.
         let term = term.get(..term.floor_char_boundary(TERM)).unwrap_or(term);
@@ -89,25 +105,35 @@ impl View<'_, '_> {
         self.keep(|view| {
             let same = |found: &Found| {
                 let state = query.position > 0 || found.identity == view.identity;
-                state && found.bounds == bounds && found.term == term
+                state && (found.bounds, found.behind) == (bounds, behind) && found.term == term
             };
             let found = match view.found.take().filter(same) {
                 Some(found) => found,
                 None => {
                     let mut open = BudgetVec::new(view.budget).map_err(capacity)?;
+                    let list = view.find(&query, term, &mut open)?;
+                    let order = |(time, id): Entry| {
+                        // Emails of one time are in the order of their ids.
+                        let time = i128::from(time);
+                        (if query.ascending { time } else { -time }, id)
+                    };
+                    let before =
+                        |entry: &Entry| behind.is_some_and(|last| order(*entry) <= order(last));
                     Found {
                         identity: view.identity,
                         snapshot: view.snapshot,
                         bounds,
                         term: td_alloc::string_in(view.budget, term).map_err(capacity)?,
-                        list: view.find(&query, term, &mut open)?,
+                        start: list.as_ref().map_or(0, |list| list.partition_point(before)),
+                        behind,
+                        list,
                         open,
                     }
                 }
             };
             let page = match &found.list {
-                Some(list) => view.cut(&query, list),
-                None => view.search_all(query),
+                Some(list) => view.cut(&query, list.get(found.start..).unwrap_or_default()),
+                None => view.search_all(query, behind),
             };
             view.found = Some(found);
             page
@@ -116,8 +142,20 @@ impl View<'_, '_> {
 
     /// A page of all the query is about. It goes on where the last one ended
     /// whatever has come or gone since.
-    fn search_all(&mut self, query: EmailQuery) -> Result<EmailPage, snapshot::Error> {
-        let reached = self.searched.take();
+    fn search_all(
+        &mut self,
+        query: EmailQuery,
+        behind: Option<Entry>,
+    ) -> Result<EmailPage, snapshot::Error> {
+        let reached = if query.position == 0 {
+            behind.map(|last| Reached {
+                bounds: (query.scope, query.after, query.before, query.ascending),
+                position: 0,
+                last,
+            })
+        } else {
+            self.searched.take()
+        };
         let (page, reached) = self.read_query(query, reached)?;
         self.searched = reached;
         Ok(page)

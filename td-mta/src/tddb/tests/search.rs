@@ -932,3 +932,278 @@ fn a_list_shows_the_header_of_a_large_message_without_reading_the_rest() {
         assert_eq!(read, Ok(Some(Err(Error::Capacity))));
     });
 }
+
+/// Alice's search with `args`, by a client that takes the answer in steps.
+fn step(site: &Site, text: &str, args: &Json) -> Json {
+    step_of(site, &json!({"text": text}), args)
+}
+
+fn step_of(site: &Site, filter: &Json, args: &Json) -> Json {
+    let args = args.to_string();
+    let rest = args[1..].trim_start_matches('}');
+    let comma = if rest.is_empty() { "}" } else { "," };
+    let account = local(ALICE);
+    let args = format!("{{\"accountId\":\"{account}\",\"filter\":{filter}{comma}{rest}");
+    let args: Json = args.parse().unwrap();
+    let body = json!({
+        "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail",
+            crate::jmap_request::PARTIAL_SEARCH, crate::jmap_request::SEARCH_STEPS],
+        "methodCalls": [["Email/query", args, "0"]],
+    });
+    let answer = post(site.service(), site.phone.expose(), body).unwrap();
+    answer["methodResponses"][0][1].clone()
+}
+
+fn found(answer: &Json) -> Vec<String> {
+    let ids = answer["ids"].as_array();
+    let ids = ids.unwrap_or_else(|| panic!("{answer}"));
+    ids.iter()
+        .map(|id| id.as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn a_total_that_takes_too_long_is_left_out_of_an_answer() {
+    let mut site = Site::new();
+    let unread = "From: carol@sender.test\r\nContent-Type: message/partial\r\n\r\nNote\r\n";
+    for mail in [unread, MESSAGE, MESSAGE, MESSAGE] {
+        deliver(site.service(), TO, mail);
+    }
+    let mut newest = emails(&site);
+    newest.reverse();
+    let search = |site: &Site, text: &str, limit: usize| {
+        let args = json!({"filter": {"text": text}, "limit": limit, "calculateTotal": true});
+        let answer = ask(site.service(), &site.phone, "Email/query", args);
+        assert_eq!(found(&answer), newest[..limit], "{answer}");
+        assert_eq!(answer["searchNext"], json!(null));
+        answer["total"].clone()
+    };
+    // The page is there before what cannot be read is met.
+    assert_eq!(search(&site, "noon", 2), json!(null));
+    set(&site, &site.password, json!({"destroy": [&newest[3]]}));
+    for text in ["noon", "no"] {
+        for indexed in [false, true] {
+            if indexed {
+                index(&site);
+            }
+            assert_eq!(search(&site, text, 2), json!(3), "{text}");
+            let time = std::mem::replace(&mut site.mail.searching, Duration::ZERO);
+            assert_eq!(search(&site, text, 2), json!(null), "{text}");
+            // The time is over, and there is nothing left to look at.
+            assert_eq!(search(&site, text, 3), json!(3), "{text}");
+            site.mail.searching = time;
+        }
+    }
+}
+
+#[test]
+fn a_search_goes_on_in_steps_and_leaves_nothing_out() {
+    let mut site = naming(4);
+    site.mail.searching = Duration::ZERO;
+    let other = "From: carol@sender.test\r\nSubject: Lunch\r\n\r\nAt the harbour.\r\n";
+    for mail in [other, MESSAGE, other, MESSAGE, MESSAGE, MESSAGE, other] {
+        deliver(site.service(), TO, mail);
+    }
+    index(&site);
+    let mail = emails(&site);
+    let order = |ascending: bool| json!([{"property": "receivedAt", "isAscending": ascending}]);
+    // The index names three of them, not all, or knows nothing of two letters.
+    let texts: [(&str, &[usize], usize); 4] = [
+        ("harbour", &[0, 2, 6], 3),
+        ("noon", &[1, 3, 4, 5], 7),
+        ("ha", &[0, 2, 6], 7),
+        ("qx", &[], 7),
+    ];
+    for (text, places, looked) in texts {
+        for ascending in [true, false] {
+            let mut all: Vec<_> = places.iter().map(|at| mail[*at].clone()).collect();
+            if !ascending {
+                all.reverse();
+            }
+            let (mut ids, mut from, mut steps) = (Vec::new(), json!(null), 0);
+            loop {
+                let args = json!({"sort": order(ascending), "searchFrom": from,
+                    "position": ids.len(), "limit": 10, "calculateTotal": true});
+                let answer = step(&site, text, &args);
+                assert_eq!(answer["position"], json!(ids.len()), "{answer}");
+                assert_eq!(answer["total"], json!(null), "{answer}");
+                ids.extend(found(&answer));
+                steps += 1;
+                assert!(steps <= looked, "{text}");
+                from = answer["searchNext"].clone();
+                if from == json!(null) {
+                    break;
+                }
+            }
+            // Each step looks at one message, however little time it has.
+            assert_eq!((ids, steps), (all, looked), "{text}");
+        }
+    }
+    // A later page asked for without a place is looked for until it begins.
+    let args = json!({"limit": 1, "position": 2});
+    let begins = step(&site, "ha", &args);
+    assert_eq!((found(&begins).len(), &begins["position"]), (0, &json!(2)));
+    let from = begins["searchNext"].clone();
+    let args = json!({"limit": 1, "position": 2, "searchFrom": from});
+    let next = step(&site, "ha", &args);
+    assert_eq!((found(&next).len(), &next["position"]), (0, &json!(2)));
+    // With time enough a page is full, and says where the next begins.
+    site.mail.searching = Duration::from_secs(60);
+    let first = step(&site, "ha", &json!({"limit": 2}));
+    assert_eq!(found(&first), [mail[6].clone(), mail[2].clone()]);
+    // What the place names can go, and new mail can come.
+    set(&site, &site.password, json!({"destroy": [&mail[2]]}));
+    deliver(site.service(), TO, other);
+    let from = first["searchNext"].clone();
+    let args = json!({"limit": 2, "position": 2, "searchFrom": from});
+    let last = step(&site, "ha", &args);
+    assert_eq!(found(&last), [mail[0].clone()]);
+    assert_eq!(last["searchNext"], json!(null));
+    site.mail.searching = Duration::ZERO;
+    // A client that does not take steps gets the whole page.
+    let args = json!({"filter": {"text": "qx"}});
+    let answer = ask(site.service(), &site.phone, "Email/query", args);
+    assert_eq!(found(&answer), [""; 0]);
+    // With time enough there is one step.
+    site.mail.searching = Duration::from_secs(60);
+    let answer = step(&site, "qx", &json!({"calculateTotal": true}));
+    assert_eq!(
+        (&answer["total"], &answer["searchNext"]),
+        (&json!(0), &json!(null))
+    );
+}
+
+#[test]
+fn a_search_in_steps_finds_what_one_without_finds_while_mail_comes_and_goes() {
+    for ascending in [true, false] {
+        for text in ["harbour", "ha"] {
+            let mut site = naming(20);
+            site.mail.searching = Duration::ZERO;
+            let other = "From: carol@sender.test\r\n\r\nAt the harbour.\r\n";
+            for number in 0..11 {
+                deliver(
+                    site.service(),
+                    TO,
+                    [other, MESSAGE][usize::from(number % 4 == 1)],
+                );
+            }
+            index(&site);
+            let mut mail = emails(&site);
+            if !ascending {
+                mail.reverse();
+            }
+            let sort = json!([{"property": "receivedAt", "isAscending": ascending}]);
+            let (mut ids, mut from, mut steps) = (Vec::new(), json!(null), 0);
+            loop {
+                let args = json!({"sort": sort.clone(), "searchFrom": from,
+                    "position": ids.len(), "limit": 50});
+                let answer = step(&site, text, &args);
+                ids.extend(found(&answer));
+                steps += 1;
+                assert!(steps <= 13, "{answer}");
+                from = answer["searchNext"].clone();
+                if from == json!(null) {
+                    break;
+                }
+                if steps == 5 {
+                    // One is found already, one is where the search stopped
+                    // last, and one is behind that.
+                    let last = ids.last().unwrap().clone();
+                    let gone = [&ids[0], &last, &mail[8]];
+                    let done = set(&site, &site.password, json!({"destroy": gone}));
+                    assert_eq!(done["destroyed"].as_array().unwrap().len(), 3);
+                    deliver(site.service(), TO, other);
+                }
+            }
+            assert!(steps > 6, "{steps}");
+            let args = json!({"filter": {"text": text}, "sort": sort, "limit": 50});
+            let answer = ask(site.service(), &site.phone, "Email/query", args);
+            let mut whole = found(&answer);
+            // What came is behind the place in the one order and before it in
+            // the other. What was found and then deleted is no longer there.
+            let left = emails(&site);
+            let new = left.last().unwrap();
+            assert_eq!(ids.contains(new), ascending);
+            whole.retain(|id| ascending || id != new);
+            assert_eq!(ids.iter().filter(|id| !left.contains(id)).count(), 2);
+            ids.retain(|id| left.contains(id));
+            assert_eq!(ids, whole, "{text} {ascending}");
+        }
+    }
+}
+
+#[test]
+fn a_search_goes_on_only_from_a_place_of_its_own() {
+    let mut site = Site::new();
+    site.mail.searching = Duration::ZERO;
+    for _ in 0..3 {
+        deliver(site.service(), TO, MESSAGE);
+    }
+    let next = step(&site, "noon", &json!({}))["searchNext"].clone();
+    let refused = json!({"type": "invalidArguments"});
+    let place = next.as_str().unwrap();
+    for text in [
+        "",
+        &place[1..],
+        &format!("{place}0"),
+        &place.replacen('0', "g", 1),
+    ] {
+        let answer = step(&site, "noon", &json!({"searchFrom": text}));
+        assert_eq!(answer, refused, "{text}");
+    }
+    // Without a text there is no search to go on with.
+    assert_eq!(
+        step(&site, "", &json!({"searchFrom": next.clone()})),
+        refused
+    );
+    // Nor for a client that did not say that it takes steps.
+    let args = json!({"filter": {"text": "noon"}, "searchFrom": next.clone()});
+    let answer = ask(site.service(), &site.phone, "Email/query", args);
+    assert_eq!(answer, refused);
+    // The time in it is not one the filter has.
+    let place = format!("{}{}", "0".repeat(16), &place[16..]);
+    let filter = json!({"operator": "AND", "conditions": [
+        {"text": "noon"}, {"after": "2020-01-01T00:00:00Z"}]});
+    let answer = step_of(&site, &filter, &json!({"searchFrom": place}));
+    assert_eq!(answer, refused);
+}
+
+#[test]
+fn what_is_behind_a_place_is_the_rest_of_the_list() {
+    let site = naming(4);
+    for _ in 0..5 {
+        deliver(site.service(), TO, MESSAGE);
+    }
+    let lunch = "From: carol@sender.test\r\n\r\nAt the harbour.\r\n";
+    for _ in 0..3 {
+        deliver(site.service(), TO, lunch);
+    }
+    index(&site);
+    // The index names the last three, too many to list, or is not asked.
+    for (term, first) in [(Some("harbour"), 5), (Some("noon"), 0), (None, 0)] {
+        for ascending in [true, false] {
+            let query = |position, limit| EmailQuery {
+                ascending,
+                ..newest(position, limit)
+            };
+            view(&site, ALICE, |view| {
+                let all = view.search_behind(query(0, 10), term, None).unwrap().ids;
+                assert_eq!(all.len(), 8 - first);
+                view.prefetch(&all).unwrap();
+                let places: Vec<_> = all.iter().map(|id| view.place(*id).unwrap()).collect();
+                for (at, place) in places.into_iter().enumerate() {
+                    let mut rest = Vec::new();
+                    loop {
+                        let query = query(rest.len() as u64, 2);
+                        let page = view.search_behind(query, term, Some(place)).unwrap();
+                        rest.extend(page.ids);
+                        if !page.has_more {
+                            break;
+                        }
+                    }
+                    assert_eq!(rest, all[at + 1..]);
+                }
+            });
+        }
+    }
+}

@@ -11,7 +11,7 @@ use crate::{
     jmap_request::Mutation,
     ports,
     storage::{
-        EmailPage, EmailQuery, Mailbox, SubmissionMetadata, SubmissionPage, SubmissionQuery,
+        EmailPage, EmailQuery, Mailbox, Place, SubmissionMetadata, SubmissionPage, SubmissionQuery,
         MAX_BODY_BYTES,
     },
     store_fs::PinnedBlob,
@@ -215,12 +215,19 @@ impl MailRead for View<'_, '_> {
     fn query(&mut self, query: EmailQuery) -> Result<EmailPage, Error> {
         View::query(self, query).map_err(storage)
     }
+    fn searching(&self) -> std::time::Duration {
+        View::searching(self)
+    }
+    fn place(&self, id: EmailId) -> Option<Place> {
+        View::place(self, id)
+    }
     fn search_candidates(
         &mut self,
         query: EmailQuery,
         term: Option<&str>,
+        behind: Option<Place>,
     ) -> Result<EmailPage, Error> {
-        View::search_candidates(self, query, term).map_err(storage)
+        View::search_behind(self, query, term, behind).map_err(storage)
     }
     fn query_submissions(&mut self, query: SubmissionQuery) -> Result<SubmissionPage, Error> {
         View::query_submissions(self, query).map_err(storage)

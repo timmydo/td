@@ -12,7 +12,9 @@ use crate::{
     mailbox_response::MailboxCounts,
     ports::{BlobReader, Error, ThreadEmail, ThreadEmails, ViewIdentity},
     sender_authentication::{stored, trace_name, Results},
-    storage::{self, EmailPage, EmailQuery, EmailScope, Mailbox, MAX_EMAIL_PAGE, MAX_MAILBOXES},
+    storage::{
+        self, EmailPage, EmailQuery, EmailScope, Mailbox, Place, MAX_EMAIL_PAGE, MAX_MAILBOXES,
+    },
     store_fs::{PinnedBlob, VerifiedSource},
     sync::{QueryState, QueryType},
 };
@@ -766,6 +768,19 @@ impl View<'_, '_> {
             self.prefetch(&[email])?;
         }
         Ok(known(self))
+    }
+
+    /// How long a search looks on for what its answer need not have.
+    pub(crate) fn searching(&self) -> Duration {
+        self.service.schema.searching
+    }
+
+    /// Where in a list by time `email` is, under the same condition as
+    /// `prefetched`.
+    pub(crate) fn place(&self, email: EmailId) -> Option<Place> {
+        let mut emails = self.emails.iter().flatten();
+        let stored = emails.find(|stored| stored.email.email == email)?;
+        Some((stored.email.received_at, email))
     }
 
     /// Whether `email` exists, of those that `prefetch` was asked for last.

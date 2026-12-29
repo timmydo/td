@@ -1,5 +1,6 @@
 //! The mail store on td-db: its schema and the connections to it.
 use crate::{admission::work::Charge, ports::Error, search_index, storage::MAX_MAILBOXES};
+use std::time::Duration;
 use td_alloc::Budget;
 use td_crypto::{Crypto, Digest, Provider};
 use td_db_client::schema::{ErrorKind, Schema};
@@ -53,6 +54,13 @@ pub use signin::SignIn;
 pub use signs::Sign;
 pub use socket::{endpoint, ConnectError, RoleSocket, STEP};
 
+/// How long a search looks on once it has a page, to count the rest, or for
+/// more of a page that may come in steps. A client that asks for one thing
+/// after another, as td-mail does, waits this long for its next one, and a
+/// request may take twelve times as long. A step is as good as the whole: the
+/// next goes on where it ended.
+const SEARCHING: Duration = Duration::from_secs(5);
+
 /// The schema every connection names in its hello, with the digest of the
 /// same bytes.
 pub struct MailSchema {
@@ -66,6 +74,9 @@ pub struct MailSchema {
     /// What reading one message for its text may cost. Only a test sets it
     /// lower.
     reading: Charge,
+    /// How long a search looks on for what its answer need not have. Only a
+    /// test sets it lower.
+    searching: Duration,
 }
 
 impl MailSchema {
@@ -86,6 +97,7 @@ impl MailSchema {
             handles: 1024,
             folders: MAX_MAILBOXES,
             reading: search_index::MESSAGE,
+            searching: SEARCHING,
         })
     }
 

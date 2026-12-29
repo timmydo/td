@@ -2373,7 +2373,9 @@ Text search streams decoded searchable data with bounded working memory and
 uses the store's index for candidate selection. Queries have stable
 ordering with an ID tie-break and a committed snapshot. Do not silently truncate
 results or report an exact total before computing it. Exhausted work/time
-budgets return the appropriate explicit error; attachment binary contents are
+budgets return the appropriate explicit error, except that a total which takes
+too long is left out and a client may take a search in steps (POLICY.md,
+"Searches in steps"); attachment binary contents are
 not decoded as documents. Index build, rebuild and query must obey section 5.
 Clients may explicitly negotiate partial-search results.
 Only per-message interpretation refusals, and messages whose own work
@@ -2413,7 +2415,7 @@ boundaries and charges bounded batches against the original method meter.
 ### 10.4 Session and mail writes
 
 Authenticated discovery returns one Session per account and allowed origin.
-It advertises Core, Mail, td's partial-search extension, Submission and sender
+It advertises Core, Mail, td's partial-search and search-steps extensions, Submission and sender
 authentication. The Core API
 runs on the bounded HTTPS body worker.
 ADMISSION.md owns its request/response lifetime and quota contract; STORAGE.md

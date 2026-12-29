@@ -4,12 +4,70 @@ use super::{
     Error, Worker,
 };
 use crate::{
-    ids::MailboxId,
+    admission::work::{Charge, Meter},
+    ids::{EmailId, MailboxId},
+    ports::{Clock, Tick},
+    storage::Place,
     sync::{QueryState, QueryType},
     wire,
 };
-use std::ops::Range;
+use std::{ops::Range, time::Duration};
 use td_json::scan;
+/// What a search found for one page.
+struct Searched {
+    page: crate::storage::EmailPage,
+    /// The messages it could not look through.
+    skipped: u64,
+    /// Where the page ends, if there may be more behind it.
+    next: Option<Place>,
+}
+
+/// How far a search looks on for what its answer need not have: for a time,
+/// or half of the time the request has left if that is less, and with half of
+/// the work the method may do. What is left is for the message it is at then
+/// and for the other methods of the request.
+struct Step {
+    end: Tick,
+    least: Charge,
+}
+impl Step {
+    fn begin(work: &Meter, clock: &dyn Clock, most: Duration) -> Result<Self, Error> {
+        let now = clock.monotonic().map_err(Error::Storage)?;
+        let half = work.deadline().tick().0.saturating_sub(now.0) / 2;
+        let most = u64::try_from(most.as_millis()).unwrap_or(u64::MAX);
+        let left = work.remaining();
+        Ok(Self {
+            end: Tick(now.0.saturating_add(half.min(most))),
+            least: Charge {
+                io_bytes: left.io_bytes / 2,
+                records: left.records / 2,
+                ..Charge::default()
+            },
+        })
+    }
+    fn over(&self, work: &Meter, clock: &dyn Clock) -> Result<bool, Error> {
+        let left = work.remaining();
+        Ok(clock.monotonic().map_err(Error::Storage)? >= self.end
+            || left.io_bytes < self.least.io_bytes
+            || left.records < self.least.records)
+    }
+}
+
+/// A place as a client gives it back.
+fn place_text(time: i64, email: EmailId) -> Result<[u8; 48], Error> {
+    let mut text = [0; 48];
+    let (digits, id) = text.split_at_mut(16);
+    wire::hex(&time.to_be_bytes(), digits).map_err(|_| Error::State)?;
+    wire::hex(email.as_bytes(), id).map_err(|_| Error::State)?;
+    Ok(text)
+}
+fn place(text: &[u8]) -> Result<Place, Error> {
+    let (time, id) = text.split_at_checked(16).ok_or(Error::InvalidArguments)?;
+    let time = wire::unhex(time).map_err(|_| Error::InvalidArguments)?;
+    let id = wire::unhex(id).map_err(|_| Error::InvalidArguments)?;
+    Ok((i64::from_be_bytes(time), EmailId::from_bytes(id)))
+}
+
 #[derive(Default)]
 struct Filter {
     mailbox: Option<Option<MailboxId>>,
@@ -97,6 +155,8 @@ struct Arguments {
     include_limit: bool,
     total: bool,
     search: Option<super::email_search::Search>,
+    /// Where the client's last step ended.
+    from: Option<Place>,
 }
 impl Worker<'_, '_, '_, '_, '_> {
     fn email_query_arguments(
@@ -108,6 +168,7 @@ impl Worker<'_, '_, '_, '_, '_> {
         let mut account = None;
         let mut filter = Filter::default();
         let (mut ascending, mut total) = (false, false);
+        let mut from = None;
         let (mut position, mut limit, mut include_limit) = (0, page, true);
         while let Some(item) = fields.next(self)? {
             match item.key.bytes() {
@@ -163,6 +224,9 @@ impl Worker<'_, '_, '_, '_, '_> {
                     }
                 }
                 b"calculateTotal" => total = self.query_boolean(&item)?,
+                b"searchFrom" if !self.search_steps => return Err(Error::InvalidArguments),
+                b"searchFrom" if item.kind == scan::Kind::Null => (),
+                b"searchFrom" => from = Some(place(self.push_string(&item)?.bytes())?),
                 b"position" => {
                     position = u64::try_from(self.query_integer(&item)?)
                         .map_err(|_| Error::InvalidArguments)?
@@ -181,6 +245,14 @@ impl Worker<'_, '_, '_, '_, '_> {
         if account.wire_id()?.local() != Some(self.account) {
             return Err(Error::AccountNotFound);
         }
+        if let Some((time, _)) = from {
+            // Of an answer to this same search.
+            let within = filter.after.is_none_or(|after| after <= time)
+                && filter.before.is_none_or(|before| time < before);
+            if filter.search.is_none() || !within {
+                return Err(Error::InvalidArguments);
+            }
+        }
         Ok(Arguments {
             account,
             mailbox: filter.mailbox,
@@ -192,6 +264,7 @@ impl Worker<'_, '_, '_, '_, '_> {
             include_limit,
             total,
             search: filter.search,
+            from,
         })
     }
 }
@@ -199,18 +272,26 @@ impl Worker<'_, '_, '_, '_, '_> {
     fn search_page(
         &mut self,
         view: &mut dyn super::MailRead,
-        query: crate::storage::EmailQuery,
+        mut query: crate::storage::EmailQuery,
         search: &mut super::email_search::Search,
         limits: &crate::limits::Limits,
-    ) -> Result<(crate::storage::EmailPage, u64), Error> {
+        behind: Option<Place>,
+    ) -> Result<Searched, Error> {
         use crate::storage::EmailPage;
         let mut timer = crate::performance::Timer::start(crate::performance::Phase::JmapSearch);
         if search.matched() {
+            if behind.is_some() {
+                return Err(Error::InvalidArguments);
+            }
             let result = view.query(query);
             if result.is_ok() {
                 timer.succeeded();
             }
-            return result.map(|page| (page, 0));
+            return result.map(|page| Searched {
+                page,
+                skipped: 0,
+                next: None,
+            });
         }
         let (clock, mut work) = self
             .retention
@@ -233,8 +314,15 @@ impl Worker<'_, '_, '_, '_, '_> {
             None
         };
         let batch = 256;
-        let (mut offset, mut matches, mut skipped) = (0u64, 0u64, 0u64);
-        while query.calculate_total || result.ids.len() < query.limit {
+        // The client says how many matches come before a place, so they are not
+        // looked at again, nor what was skipped there: nothing then to count.
+        query.calculate_total &= behind.is_none();
+        let mut matches = behind.map_or(0, |_| query.position);
+        let (mut offset, mut skipped) = (0u64, 0u64);
+        let (mut step, mut counted) = (None, true);
+        // Where the page ends, if it may not be the last.
+        let mut next = None;
+        'pages: while query.calculate_total || result.ids.len() < query.limit {
             self.check()?;
             super::email_search::charge(&mut work, clock.as_ref(), batch as u64)?;
             let page = view.search_candidates(
@@ -245,6 +333,7 @@ impl Worker<'_, '_, '_, '_, '_> {
                     ..query
                 },
                 term.as_deref(),
+                behind,
             )?;
             if page.position != offset || page.ids.len() > batch {
                 return Err(Error::State);
@@ -252,7 +341,12 @@ impl Worker<'_, '_, '_, '_, '_> {
             offset = offset
                 .checked_add(page.ids.len() as u64)
                 .ok_or(Error::StorageCapacity)?;
-            'candidates: for window in page.ids.chunks(crate::storage::MAX_METADATA_IDS) {
+            if step.is_none() {
+                // What every step begins with takes no time of it.
+                step = Some(Step::begin(&work, clock.as_ref(), view.searching())?);
+            }
+            let step = step.as_ref().ok_or(Error::State)?;
+            for window in page.ids.chunks(crate::storage::MAX_METADATA_IDS) {
                 view.search_room()?;
                 view.prefetch_metadata(
                     self.budget,
@@ -261,25 +355,48 @@ impl Worker<'_, '_, '_, '_, '_> {
                 )?;
                 for &id in window {
                     self.check()?;
-                    let matched =
-                        match view.search_email(id, limits, search, clock.as_ref(), &mut work) {
-                            Ok(matched) => matched,
-                            Err(Error::MessageInterpretation | Error::MessageCost)
-                                if self.partial_search =>
-                            {
-                                skipped = skipped.checked_add(1).ok_or(Error::StorageCapacity)?;
-                                false
-                            }
-                            Err(error) => return Err(error),
-                        };
+                    let full = result.ids.len() == query.limit;
+                    let last = !page.has_more && page.ids.last() == Some(&id);
+                    let found = view.search_email(id, limits, search, clock.as_ref(), &mut work);
+                    let matched = match found {
+                        Ok(matched) => matched,
+                        Err(Error::MessageInterpretation | Error::MessageCost)
+                            if self.partial_search =>
+                        {
+                            skipped = skipped.checked_add(1).ok_or(Error::StorageCapacity)?;
+                            false
+                        }
+                        // The page is there, and only the total is not to be had.
+                        Err(Error::MessageInterpretation | Error::MessageCost) if full => {
+                            counted = false;
+                            break 'pages;
+                        }
+                        Err(error) => return Err(error),
+                    };
                     if matched {
                         if matches >= query.position && result.ids.len() < query.limit {
                             result.ids.push(id);
+                            if result.ids.len() == query.limit {
+                                next = view.place(id).filter(|_| !last);
+                            }
                         }
                         matches = matches.checked_add(1).ok_or(Error::StorageCapacity)?;
                         if !query.calculate_total && result.ids.len() == query.limit {
-                            break 'candidates;
+                            break 'pages;
                         }
+                    }
+                    let full = result.ids.len() == query.limit;
+                    let enough = full || (self.search_steps && matches >= query.position);
+                    if enough && !last && step.over(&work, clock.as_ref())? {
+                        if !full {
+                            // One removed meanwhile has no place any more.
+                            let Some(place) = view.place(id) else {
+                                continue;
+                            };
+                            next = Some(place);
+                        }
+                        counted = false;
+                        break 'pages;
                     }
                 }
             }
@@ -287,13 +404,23 @@ impl Worker<'_, '_, '_, '_, '_> {
                 break;
             }
         }
-        if query.calculate_total && skipped == 0 {
+        if query.calculate_total
+            && counted
+            && matches <= query.position.saturating_add(query.limit as u64)
+        {
+            next = None;
+        }
+        if query.calculate_total && counted && skipped == 0 {
             result.total = Some(matches);
         }
         view.check()?;
         super::email_search::charge(&mut work, clock.as_ref(), 0)?;
         timer.succeeded();
-        Ok((result, skipped))
+        Ok(Searched {
+            page: result,
+            skipped,
+            next: next.filter(|_| self.search_steps),
+        })
     }
 
     pub(super) fn email_query(
@@ -332,15 +459,25 @@ impl Worker<'_, '_, '_, '_, '_> {
             limit: arguments.limit,
             calculate_total: arguments.total,
         };
-        let (result, skipped) = if let Some(mut search) = arguments.search {
-            self.search_page(view, query, &mut search, limits)?
+        let searched = arguments.search.is_some();
+        let Searched {
+            page: result,
+            skipped,
+            next,
+        } = if let Some(mut search) = arguments.search {
+            self.search_page(view, query, &mut search, limits, arguments.from)?
         } else {
-            (view.query(query)?, 0)
+            Searched {
+                page: view.query(query)?,
+                skipped: 0,
+                next: None,
+            }
         };
         let state = result.state;
         if result.position != arguments.position
             || result.ids.len() > arguments.limit
-            || (result.total.is_some() != arguments.total && skipped == 0)
+            || (result.total.is_some() && !arguments.total)
+            || (result.total.is_none() && arguments.total && !searched)
         {
             return Err(Error::State);
         }
@@ -368,7 +505,16 @@ impl Worker<'_, '_, '_, '_, '_> {
             self.append(br#","searchSkipped":"#)?;
             self.append(skipped.to_string().as_bytes())?;
         }
-        self.append(br#","ids":["#)?;
+        let ids: &[u8] = br#","ids":["#;
+        let mut parts = [ids, b"", b"", b""];
+        let place;
+        if let Some((time, email)) = next {
+            place = place_text(time, email)?;
+            parts = [br#","searchNext":""#, &place, b"\"", ids];
+        }
+        for part in parts {
+            self.append(part)?;
+        }
         let mut first = true;
         for id in result.ids {
             self.check()?;
@@ -389,5 +535,70 @@ impl Worker<'_, '_, '_, '_, '_> {
         self.check()?;
         let end = self.retention.publish().map_err(Error::Storage)?;
         Ok(start..end)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::ports::{Deadline, Time};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    struct At(AtomicU64);
+    impl Clock for At {
+        fn sample(&self) -> Result<Time, crate::ports::Error> {
+            Ok(Time {
+                utc_ms: 0,
+                monotonic: Tick(self.0.load(Ordering::Relaxed)),
+            })
+        }
+    }
+    const ALL: Charge = Charge {
+        io_bytes: 100,
+        records: 10,
+        output_bytes: 0,
+        unlinks: 0,
+    };
+
+    #[test]
+    fn a_step_ends_at_its_time_or_at_half_of_what_the_request_has_left() {
+        let most = Duration::from_millis(50);
+        for (left, length) in [(1000, 50), (100, 50), (99, 49), (10, 5), (0, 0)] {
+            let clock = At(1000.into());
+            let work = Meter::new(Deadline::after(Tick(0), 1000 + left).unwrap(), ALL);
+            let step = Step::begin(&work, &clock, most).unwrap();
+            if length > 0 {
+                clock.0.store(1000 + length - 1, Ordering::Relaxed);
+                assert_eq!(step.over(&work, &clock), Ok(false), "{left}");
+            }
+            clock.0.store(1000 + length, Ordering::Relaxed);
+            assert_eq!(step.over(&work, &clock), Ok(true), "{left}");
+        }
+    }
+
+    #[test]
+    fn a_step_leaves_half_of_the_work_there_is() {
+        let clock = At(0.into());
+        for (io_bytes, records, over) in [(50, 5, false), (51, 0, true), (0, 6, true)] {
+            let mut work = Meter::new(Deadline::after(Tick(0), 1000).unwrap(), ALL);
+            let step = Step::begin(&work, &clock, Duration::from_millis(50)).unwrap();
+            let charge = Charge {
+                io_bytes,
+                records,
+                ..Charge::default()
+            };
+            work.charge(Tick(0), charge).unwrap();
+            assert_eq!(step.over(&work, &clock), Ok(over));
+        }
+    }
+
+    #[test]
+    fn a_place_comes_back_as_it_was() {
+        for time in [i64::MIN, -1, 0, 1_767_000_000_000, i64::MAX] {
+            let there = (time, EmailId::from_bytes([0xa5; 16]));
+            let text = place_text(there.0, there.1).unwrap();
+            assert_eq!(place(&text), Ok(there));
+            assert_eq!(place(&text[1..]), Err(Error::InvalidArguments));
+        }
     }
 }

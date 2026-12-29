@@ -51,7 +51,7 @@ mod push;
 pub(crate) mod store_read;
 #[path = "thread_get.rs"]
 mod thread_get;
-use super::{MAIL, PARTIAL_SEARCH, SENDER_AUTHENTICATION, SUBMISSION};
+use super::{MAIL, PARTIAL_SEARCH, SEARCH_STEPS, SENDER_AUTHENTICATION, SUBMISSION};
 #[path = "identity_get.rs"]
 mod identity_get;
 #[path = "submission_get.rs"]
@@ -318,10 +318,15 @@ trait MailRead: crate::email_response::Source<Error = ports::Error> {
         &mut self,
         query: crate::storage::EmailQuery,
     ) -> Result<crate::storage::EmailPage, Error>;
+    /// How long a search looks on for what its answer need not have.
+    fn searching(&self) -> std::time::Duration;
+    /// The place of an email of the window prefetched last, if it still exists.
+    fn place(&self, id: crate::ids::EmailId) -> Option<crate::storage::Place>;
     fn search_candidates(
         &mut self,
         query: crate::storage::EmailQuery,
         term: Option<&str>,
+        behind: Option<crate::storage::Place>,
     ) -> Result<crate::storage::EmailPage, Error>;
     fn query_submissions(
         &mut self,
@@ -421,6 +426,7 @@ fn run_inner<'state, 'c, 's, 'sr, 'a>(
     let mut mail = false;
     let mut submission = false;
     let mut partial_search = false;
+    let mut search_steps = false;
     let mut sender_authentication = false;
     for capability in request.using {
         retention.admit_work_turn().map_err(Error::Storage)?;
@@ -428,6 +434,7 @@ fn run_inner<'state, 'c, 's, 'sr, 'a>(
         mail |= capability.as_string_bytes() == Some(MAIL.as_bytes());
         submission |= capability.as_string_bytes() == Some(SUBMISSION.as_bytes());
         partial_search |= capability.as_string_bytes() == Some(PARTIAL_SEARCH.as_bytes());
+        search_steps |= capability.as_string_bytes() == Some(SEARCH_STEPS.as_bytes());
         sender_authentication |=
             capability.as_string_bytes() == Some(SENDER_AUTHENTICATION.as_bytes());
     }
@@ -455,6 +462,7 @@ fn run_inner<'state, 'c, 's, 'sr, 'a>(
         email_updates,
         submission,
         partial_search,
+        search_steps,
         sender_authentication,
         submissions,
         implicit: None,
@@ -581,6 +589,7 @@ struct Worker<'io, 'c, 's, 'sr, 'a> {
     email_updates: bool,
     submission: bool,
     partial_search: bool,
+    search_steps: bool,
     sender_authentication: bool,
     submissions: Option<SubmissionAccess<'io>>,
     implicit: Option<(&'static str, Range<u64>)>,
@@ -1315,6 +1324,7 @@ pub(super) mod tests {
                 email_updates: false,
                 submission: false,
                 partial_search: false,
+                search_steps: false,
                 sender_authentication: false,
                 submissions: None,
                 implicit: None,
@@ -1731,6 +1741,7 @@ pub(super) mod tests {
                 email_updates: false,
                 submission: false,
                 partial_search: false,
+                search_steps: false,
                 sender_authentication: false,
                 submissions: None,
                 implicit: None,

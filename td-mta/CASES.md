@@ -166,6 +166,7 @@ obligations. JSON spelling below denotes decoded text unless called raw bytes.
 - **Q06:** request limit 1000 under query_page=256 returns at most 256 IDs
   and response limit=256. Omitted limit also reports 256. Explicit limit=0
   returns [] but calculateTotal=true still reports the exact result count.
+  Only a text search may leave the count out, when it takes too long.
 - **Q03/Q09:** `<span>Hel</span>lo&nbsp;world &rsquo;` extracts
   `Hello world &rsquo;`. The unsupported named entity remains literal; snippet
   escaping consequently represents its ampersand as `&amp;`. This is a known

@@ -757,7 +757,8 @@ first sorted matching email per thread. Thread/get orders members by
 receivedAt ascending, then ID ascending. Date comparisons normalize instants
 to UTC with checked arithmetic; receivedAt comes from durable receipt/import
 metadata, never the mutable wall clock at query time. calculateTotal=true
-counts the complete post-collapse result, even for limit=0. An absent anchor
+counts the complete post-collapse result, even for limit=0, or leaves the
+total out of a text search that takes too long ("Searches in steps"). An absent anchor
 returns anchorNotFound, never the first page. Omitted query limit uses
 query_page; larger limits return at most query_page with accurate position,
 state and total. Include the response limit whenever the server selects or
@@ -770,7 +771,8 @@ lease covers all runs, intermediate merges, collapse deduplication and snippet
 span files; NFC itself uses no sort lease. Memory does not grow with matching
 rows. Discarded indexes never change answers. A deterministic byte/work
 ceiling returns serverFail; shared pressure or elapsed deadline returns
-serverUnavailable. Neither returns a partial successful ID list, false total,
+serverUnavailable. Neither returns a partial successful ID list (only a client
+that takes a search in steps gets one, marked as unfinished), false total,
 guessed ordering or empty match set.
 
 V1 queryState is the ASCII concatenation q1_, type tag (two lowercase hex
@@ -951,7 +953,8 @@ search evidence, and the message's original body remains available.
 An opted-in Email/query response includes unsigned `searchSkipped`: the
 number of unsearchable candidate messages encountered while computing
 that page, including the matched prefix preceding its requested position.
-Counts on later pages overlap and must not be added together. A positive
+Counts on later pages overlap and must not be added together, except those of
+one search in steps. A positive
 count makes the returned IDs explicitly incomplete; omit `total` even
 when calculateTotal was requested. Position and ordering apply to known
 matches. A page that ends before examining the remaining candidates
@@ -982,6 +985,47 @@ account, rejects unsolicited partial inventory, and shows known matches
 with a persistent incomplete-results warning. Its filtered list responses
 do not replace the unfiltered folder cache. CLI results and warning logs
 expose the skipped count.
+
+## Searches in steps
+
+A text search may have to look at every message, so its time grows with the
+account. Whether a message matches is found for a page first, and only what
+the page need not have is bounded in time: the search looks on for five
+seconds, or half of the time the request has left if that is less, and not
+beyond half of the method's work meter. The other half is for the message it
+is at then. The time begins once the index has named the candidates, and one
+candidate at least is looked at. td-mail does one thing after another, so
+five seconds is what a person may wait for their next wish; it is a twelfth
+of what a request may take.
+
+`total` of a text search is left out where the page is full and the count is
+not finished within that, or meets a message that it cannot search. RFC 8620
+returns a total only if asked for, and knows no answer for one that is too
+slow; the page without it is the truth, and an error would hide the page.
+A total that is given is exact. Queries without a text always give it.
+
+The session advertises `https://timmydouglas.com/ns/mail-search-steps`
+globally and for its account. A request that names it in `using` takes an
+Email/query text search whose page is not full in steps. When a step ends
+the answer has the matches it found and `searchNext`, a string that says where
+it ended; so has one whose page is full. Without `searchNext` there is
+nothing behind the page, unless its limit was zero. The client asks for what
+follows with the same filter and sort, that string as `searchFrom`, and as
+`position` the number of results before it, which the server does not count
+again but answers with. Such an answer has no total, and its `searchSkipped`
+counts only what its own step skipped, so those of the steps add up. A
+`position` without `searchFrom` is looked for as long as the request may take.
+
+`searchNext` holds the time and id of the last message looked at. It stays
+good when that message is removed, and mail that comes later does not shift
+it. `searchFrom` is an invalid argument without a text, without the
+capability, or with a time the filter excludes. Each step answers with the
+state it began in.
+
+Without the capability a page that is not full is looked for until the
+request's deadline or work bound, which then fails the method: an answer
+that is short for want of time never looks like a whole one.
+
 ## Direct-MX sender authentication results
 
 Direct MX records its SPF, DKIM and DMARC observations twice from one

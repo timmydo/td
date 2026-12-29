@@ -20,6 +20,9 @@ pub const MAX_SUBMISSION_PAGE: usize = 1024;
 /// about 5 MB for this many.
 pub const MAX_MAILBOXES: usize = 10_000;
 
+/// An email's place in a list by time, which it keeps.
+pub type Place = (i64, EmailId);
+
 /// The folder filters of td-mail's Email/query.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EmailScope {

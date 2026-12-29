@@ -106,7 +106,7 @@ impl Session {
                 ",\"maxCallsInRequest\":{}",
                 ",\"maxObjectsInGet\":{}",
                 ",\"maxObjectsInSet\":{}",
-                ",\"collationAlgorithms\":[]}},\"urn:ietf:params:jmap:mail\":{{}},\"{partial_search}\":{{}},\"{sender_authentication}\":{{}}{submission_global}}}",
+                ",\"collationAlgorithms\":[]}},\"urn:ietf:params:jmap:mail\":{{}},\"{partial_search}\":{{}},\"{search_steps}\":{{}},\"{sender_authentication}\":{{}}{submission_global}}}",
                 ",\"accounts\":{{\"{}\":{{\"name\":",
             ),
             limits.message_bytes,
@@ -122,6 +122,7 @@ impl Session {
                 .min(crate::store_fs::MAX_EMAIL_DESTROYS),
             id,
             partial_search = crate::jmap_request::PARTIAL_SEARCH,
+            search_steps = crate::jmap_request::SEARCH_STEPS,
             sender_authentication = crate::jmap_request::SENDER_AUTHENTICATION,
             submission_global = if submission { ",\"urn:ietf:params:jmap:submission\":{}" } else { "" },
         ))
@@ -133,13 +134,14 @@ impl Session {
             "\"urn:ietf:params:jmap:core\":{{}},\"urn:ietf:params:jmap:mail\":{{",
             "\"maxMailboxesPerEmail\":null,\"maxMailboxDepth\":null,",
             "\"maxSizeMailboxName\":{},\"maxSizeAttachmentsPerEmail\":{},",
-            "\"emailQuerySortOptions\":[\"receivedAt\"],\"mayCreateTopLevelMailbox\":true}},\"{partial_search}\":{{}},\"{sender_authentication}\":{{}}{submission_account}}}}}}}",
+            "\"emailQuerySortOptions\":[\"receivedAt\"],\"mayCreateTopLevelMailbox\":true}},\"{partial_search}\":{{}},\"{search_steps}\":{{}},\"{sender_authentication}\":{{}}{submission_account}}}}}}}",
             ",\"primaryAccounts\":{{\"urn:ietf:params:jmap:mail\":\"{}\""
         ),
             crate::format::row::MAX_MAILBOX_NAME,
             limits.message_bytes,
             id,
             partial_search = crate::jmap_request::PARTIAL_SEARCH,
+            search_steps = crate::jmap_request::SEARCH_STEPS,
             sender_authentication = crate::jmap_request::SENDER_AUTHENTICATION,
             submission_account = if submission { ",\"urn:ietf:params:jmap:submission\":{\"maxDelayedSend\":0,\"submissionExtensions\":{}}" } else { "" },
         ))
@@ -193,17 +195,26 @@ impl Session {
     }
     /// The request parser accepts exactly the capabilities in this document.
     pub fn capabilities(&self) -> &'static [&'static str] {
-        use crate::jmap_request::{CORE, MAIL, PARTIAL_SEARCH, SENDER_AUTHENTICATION, SUBMISSION};
+        use crate::jmap_request::{
+            CORE, MAIL, PARTIAL_SEARCH, SEARCH_STEPS, SENDER_AUTHENTICATION, SUBMISSION,
+        };
         if self.submission {
             &[
                 CORE,
                 MAIL,
                 SUBMISSION,
                 PARTIAL_SEARCH,
+                SEARCH_STEPS,
                 SENDER_AUTHENTICATION,
             ]
         } else {
-            &[CORE, MAIL, PARTIAL_SEARCH, SENDER_AUTHENTICATION]
+            &[
+                CORE,
+                MAIL,
+                PARTIAL_SEARCH,
+                SEARCH_STEPS,
+                SENDER_AUTHENTICATION,
+            ]
         }
     }
     pub fn origin(&self) -> Result<Origin<'_>, Error> {
@@ -300,7 +311,7 @@ mod tests {
         assert_eq!(core["maxObjectsInGet"].as_u64(), Some(256));
         assert_eq!(core["maxObjectsInSet"].as_u64(), Some(256));
         assert!(core["collationAlgorithms"].as_array().unwrap().is_empty());
-        assert_eq!(value["capabilities"].as_object().unwrap().len(), 4);
+        assert_eq!(value["capabilities"].as_object().unwrap().len(), 5);
         assert_eq!(value["accounts"].as_object().unwrap().len(), 1);
         let object = &value["accounts"]["a07070707070707070707070707070707"];
         assert_eq!(object["name"].as_str(), Some("Personal mail"));
