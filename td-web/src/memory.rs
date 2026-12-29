@@ -108,14 +108,16 @@ mod tests {
         assert!(all + 20_000_000 <= MEMORY_HIGH, "{all}");
         const PIDS_MAX: usize = 54;
         // The writer of sites' files and the one that hands over a session's
-        // link with them.
+        // link with them. The Firefox worker and packaged client run
+        // concurrently. Their memory is reserved in the page root.
         let tasks = 8
+            + 2
             + crate::app::MAX_WORKERS
             + crate::app::MAX_SAVES
             + crate::subresource::MAX_SUBRESOURCES
             + socket::LIMIT
             + DIALS
             + SITE_COUNT * 2;
-        assert!(tasks + 14 <= PIDS_MAX);
+        assert!(tasks + 12 <= PIDS_MAX);
     }
 }

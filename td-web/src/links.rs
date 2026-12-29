@@ -28,7 +28,7 @@ pub const PATH: &str = "/org/td/web";
 pub const INTERFACE: &str = "org.td.web";
 pub const MEMBER: &str = "OpenURL";
 /// The portal's own link bound (td-portal/src/open_uri.rs).
-const MAX_URL_BYTES: usize = 8192;
+pub(crate) const MAX_URL_BYTES: usize = 8192;
 
 static SPEC: Spec = Spec {
     program: "td-web",
@@ -93,7 +93,7 @@ fn taken(admission: &td_alloc::Alloc, call: &Message<'_>) -> Result<String, port
 /// in any case, no whitespace or control character, within the portal's
 /// bound, as the portal admits a link. The window reads it as a typed
 /// address, which td-url encodes or refuses further.
-fn link(url: &str) -> bool {
+pub(crate) fn link(url: &str) -> bool {
     let scheme = url.split_once("://").map(|(scheme, _)| scheme);
     url.len() <= MAX_URL_BYTES
         && !url.chars().any(|c| c.is_whitespace() || c.is_control())

@@ -41,7 +41,7 @@ hold its link-intake name and take the calls by which the portal hands
 it a link (§7), and to ask the portal's FileChooser for the files the
 person picks for a form ("Form controls") or a bookmarks file to import
 (§6, "Bookmarks"), and the portal's OpenURI for a link to a terminal
-session the person follows (§7), and calls no other portal and no
+session or an explicit handoff to Firefox (§7), and calls no other portal and no
 audio service; it listens on no socket but td-ui's
 control socket, and that only when run on a host with one (§8,
 "Driving"); it keeps no cache on disk, and nothing between runs but
@@ -375,7 +375,9 @@ deadline-bound GET connector can have up to four td-fs helper
 threads, including those completing after a caller timeout, for
 38, the writer of site files is one more, 39, and so is the thread that
 hands over a link to a terminal session, which connects itself (§7), for
-40 in all, leaving 14 under 54. Leave this margin since td-svc does not
+40. The handoff to Firefox adds one worker and one td-open for 42
+in all, leaving 12 under 54. Leave this
+margin since td-svc does not
 restart a program that exits on the cap. One CPU,
 twice news's, since a page is made and laid out again on the render
 thread while the window's paints (§10).
@@ -1764,6 +1766,33 @@ fails, and the caller is told so
 (`applications/updates.md#flathub-applications`). td-web opens no file,
 so `OpenFile` stays Firefox's.
 
+**Opening in Firefox.** Only an explicit menu action (§8) asks the
+portal to send one HTTP or HTTPS address to a running Firefox. In
+the web package (`WEB_LINKS_FROM=portal`) a worker runs the packaged
+`/app/bin/td-open --with firefox ADDRESS` with the private handoff
+setting (`applications/updates.md`, "Opening links and attachments").
+The worker checks and reaps the helper, stopping it after 40 seconds.
+It reserves 8 MiB in the page root for its 512 KiB stack and the
+helper's code and buffers. The jail grants stay the same.
+
+On a host without the package the worker uses the same portal client
+directly and reserves 1 MiB for its stack and buffers. The portal
+exchange has 35 seconds. The window shows a timeout after 40 seconds
+even if a host bus blocks in connect. No new worker starts until the
+old one ends, and a late connection sends nothing. The status row
+distinguishes success, a timeout and a refusal. The authenticated
+web caller also learns when Firefox is closed. There is no fallback.
+
+Only the address, including its fragment, leaves the window. Fragment
+bytes outside printable ASCII, spaces, quotes, angle brackets and
+backticks are percent-encoded, preserving existing escapes. The portal's
+8192-byte limit and character rules apply. No cookies, form
+body, files or referring address are passed. A POST result says that
+the form will not be sent again. Private mode requires confirmation
+before its first handoff and warns that Firefox keeps the address in
+history. Changing modes forgets that confirmation. No script action
+or control socket input may activate a handoff or its confirmation.
+
 **Links to a terminal session.** `td-mux://HOST/SESSION`, or
 `td-mux://HOST` for a login, is no page: td-web hands it to the portal's
 OpenURI (`session_link.rs`), and the compositor asks the person on a card
@@ -2023,10 +2052,13 @@ address shows it whole.
 address or selected text, find, back, forward and reload. On an HTTP
 or HTTPS link it also offers copying the resolved link address,
 saving the target into Downloads (§5), and opening the link in a new
-tab, shown immediately or in the background.
-The window charges the saved link to its budget, checks the hit and
-destination again on activation and follows the same cookie rules as
-a middle click. A right press dismissing completion or another menu
+tab, shown immediately or in the background. HTTP and HTTPS pages
+also offer Open in Firefox and, on a link, Open link in Firefox (§7).
+Internal pages, source and reader views offer neither. Firefox takes
+the address held at the right press even if a script edits the link.
+The window charges held addresses to its budget. The other link
+actions check the hit and destination again on activation and follow
+the same cookie rules as a middle click. A right press dismissing completion or another menu
 opens nothing. Copying a selection requires it to still match the one
 at the right press. A page sees none of these gestures.
 

@@ -82,7 +82,7 @@ mod pictures;
 // The portal intake an application's intake runs over (`links.rs`).
 #[path = "../../td-busd/src/portal_intake.rs"]
 mod portal_intake;
-// The portal's OpenURI, which takes a link to a session (`session_link.rs`).
+// OpenURI for terminal links and the Firefox handoff.
 #[path = "../../td-busd/src/portal_open.rs"]
 // Its own tests, compiled here too, keep their unwraps and panics.
 #[cfg_attr(

@@ -81,8 +81,42 @@ const O_NONBLOCK: i32 = 0o4000;
 /// A terminal named as the file must not become this process's.
 const O_NOCTTY: i32 = 0o400;
 
+fn web_link(arguments: &[OsString]) -> Option<&str> {
+    let (Some("firefox"), argument) = self::arguments(arguments).ok()? else {
+        return None;
+    };
+    let link = argument.to_str()?;
+    let scheme = link.split_once("://")?.0;
+    (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")).then_some(link)
+}
+
+fn handoff(arguments: &[OsString]) -> Option<ExitCode> {
+    let link = web_link(arguments)?;
+    let address = std::env::var("DBUS_SESSION_BUS_ADDRESS").ok()?;
+    let path = Path::new(bus_client::unix_path(&address)?);
+    let uid = fs::metadata("/proc/self").ok()?.uid();
+    Some(
+        match portal_open::firefox(path, uid, link, &mut [0u8; portal_open::MAX_FRAME]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(failure) => failure_status(&failure),
+        },
+    )
+}
+
+fn failure_status(failure: &Failure) -> ExitCode {
+    match failure {
+        Failure::NoBrowser => ExitCode::from(portal_open::ABSENT),
+        Failure::TimedOut => ExitCode::from(portal_open::LATE_REPLY),
+        _ => ExitCode::FAILURE,
+    }
+}
+
 fn main() -> ExitCode {
-    match run(std::env::args_os().skip(1).collect()) {
+    let arguments = std::env::args_os().skip(1).collect::<Vec<_>>();
+    if std::env::var_os(portal_open::WEB_HANDOFF).is_some() {
+        return handoff(&arguments).unwrap_or(ExitCode::FAILURE);
+    }
+    match run(arguments) {
         Ok(()) => ExitCode::SUCCESS,
         Err(why) => {
             let _ = writeln!(std::io::stderr().lock(), "td-open: {why}");
@@ -262,6 +296,8 @@ fn open(
         ),
     };
     opened.map_err(|failure| match failure {
+        Failure::NoBrowser => "Firefox is not running".into(),
+        Failure::TimedOut => "the portal did not answer in time".into(),
         Failure::Local(why) => why.into(),
         Failure::Refused(used) => {
             String::from_utf8_lossy(refusal.get(..used).unwrap_or_default()).into_owned()
@@ -311,6 +347,54 @@ mod tests {
         );
         assert!(portal_open::request_path("1.42", TOKEN, &mut buffer).is_none());
         assert!(portal_open::request_path(":1.42", TOKEN, &mut [0u8; 16]).is_none());
+    }
+
+    #[test]
+    fn firefox_receives_only_the_portals_own_handoff_reason() {
+        for (value, expected) in [("no-browser", 3u8), ("timed-out", 4), ("unknown", 1)] {
+            let bytes = message::Builder::signal(Endian::Little, HANDLE, REQUEST, "Response")
+                .serial(1)
+                .body("ua{sv}", |w| {
+                    w.uint32(2);
+                    w.array("{sv}", |w| {
+                        w.dict_entry(|w| {
+                            w.string("td.failure")?;
+                            w.variant("s", |w| w.string(value))
+                        })
+                    })
+                })
+                .unwrap()
+                .encode()
+                .unwrap();
+            let (decoded, _) = message::decode(&bytes, 0).unwrap();
+            let [Value::Uint32(code), Value::Array(result)] = decoded.args() else {
+                panic!("response")
+            };
+            let failure = portal_open::response_failure(*code, result);
+            assert_eq!(failure_status(&failure), ExitCode::from(expected));
+            assert_eq!(
+                failure_status(&portal_open::response_failure(1, result)),
+                ExitCode::FAILURE
+            );
+        }
+        assert_eq!(failure_status(&Failure::Refused(0)), ExitCode::FAILURE);
+    }
+
+    #[test]
+    fn the_paired_web_opener_can_only_hand_http_links_to_firefox() {
+        let list = |list: &[&str]| list.iter().map(OsString::from).collect::<Vec<_>>();
+        for link in ["https://e.test", "HTTP://e.test", "HTTPS://e.test/a"] {
+            assert_eq!(web_link(&list(&["--with", "firefox", link])), Some(link));
+        }
+        for args in [
+            &["--with", "firefox", "/tmp/page"][..],
+            &["--with", "web", "https://e.test"],
+            &["--with", "firefox", "td-mux://tdbox2"],
+            &["--with", "firefox", "file:///etc/profile"],
+            &["https://e.test"],
+        ] {
+            assert_eq!(web_link(&list(args)), None);
+        }
     }
 
     #[test]

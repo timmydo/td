@@ -1491,6 +1491,12 @@ fn finish(
             &pending.path,
             &pending.owner,
             response,
+            (response == FAILED
+                && pending.app.as_deref() == Some("web")
+                && pending.handler == Handler::Firefox
+                && matches!(pending.scheme, "http" | "https")
+                && matches!(outcome, "no-browser" | "timed-out"))
+            .then_some(outcome),
         )?)?;
     }
     Ok(true)
@@ -1517,13 +1523,20 @@ fn response_signal(
     path: &str,
     destination: &str,
     response: u32,
+    reason: Option<&str>,
 ) -> io::Result<Vec<u8>> {
     message::Builder::signal(endian, path, handles::REQUEST_INTERFACE, "Response")
         .destination(destination)
         .serial(serial)
         .body("ua{sv}", |writer| {
             writer.uint32(response);
-            writer.array("{sv}", |_| Ok(()))
+            writer.array("{sv}", |writer| match reason {
+                None => Ok(()),
+                Some(reason) => writer.dict_entry(|writer| {
+                    writer.string("td.failure")?;
+                    writer.variant("s", |writer| writer.string(reason))
+                }),
+            })
         })
         .map_err(wire_error)?
         .encode()
@@ -2162,6 +2175,80 @@ mod tests {
             let mut broker = Broker::new();
             assert_eq!(response(&to_browser(&mut broker, uid, app)), 2, "{uid}");
             assert!(broker.state.open_uris.is_empty());
+        }
+    }
+
+    #[test]
+    fn only_web_gets_a_reason_when_firefox_is_absent() {
+        for (uid, app) in [(65540, "web"), (65538, "news")] {
+            let mut broker = Broker::new();
+            let frame = open_for("https://e.example/a", "firefox");
+            let (call, _) = message::decode(&frame, 0).unwrap();
+            begin(&mut broker.connection, &mut broker.state, &call).unwrap();
+            broker.next();
+            let query = broker.next();
+            broker.answer(
+                &query,
+                BUS_NAME,
+                false,
+                "a{sv}",
+                credentials(uid, Some(app)),
+            );
+            let list = broker.next();
+            broker.answer(&list, BUS_NAME, false, "as", |w| w.array("s", |_| Ok(())));
+            let frame = broker.next();
+            assert_eq!(response(&frame), FAILED);
+            let has = |s: &str| frame.windows(s.len()).any(|b| b == s.as_bytes());
+            assert_eq!(has("td.failure"), app == "web");
+            assert_eq!(has("no-browser"), app == "web");
+            assert!(!has("example"));
+        }
+    }
+
+    #[test]
+    fn failure_details_are_only_for_web_handing_a_link_to_firefox() {
+        for (handler, outcome, reported) in [
+            ("firefox", "timed-out", true),
+            ("firefox", "browser-refused", false),
+            ("web", "no-browser", false),
+            ("web", "timed-out", false),
+        ] {
+            let mut broker = Broker::new();
+            let frame = open_for("https://e.example/a", handler);
+            let (call, _) = message::decode(&frame, 0).unwrap();
+            begin(&mut broker.connection, &mut broker.state, &call).unwrap();
+            broker.next();
+            let query = broker.next();
+            broker.answer(
+                &query,
+                BUS_NAME,
+                false,
+                "a{sv}",
+                credentials(65540, Some("web")),
+            );
+            let _list = broker.next();
+            if outcome == "timed-out" {
+                for pending in broker.state.open_uris.values_mut() {
+                    pending.deadline = Instant::now();
+                }
+                expire(&mut broker.connection, &mut broker.state).unwrap();
+            } else {
+                let (_, pending) = broker.state.open_uris.pop_first().unwrap();
+                finish(
+                    &mut broker.connection,
+                    &mut broker.state,
+                    pending,
+                    FAILED,
+                    outcome,
+                )
+                .unwrap();
+            }
+            let frame = broker.next();
+            assert_eq!(response(&frame), FAILED);
+            let has = |s: &str| frame.windows(s.len()).any(|b| b == s.as_bytes());
+            assert_eq!(has("td.failure"), reported);
+            assert_eq!(has(outcome), reported);
+            assert!(!has("example"));
         }
     }
 

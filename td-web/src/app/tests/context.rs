@@ -5,6 +5,260 @@ fn context(a: &mut App, (x, y): (i64, i64)) {
 }
 
 #[test]
+fn firefox_menu_offers_the_web_page_and_its_http_link() {
+    for scheme in ["http", "https"] {
+        let url = format!("{scheme}://example.org/");
+        let mut a =
+            app(Table::default().page(&url, "text/html", "<a href='/a'>link</a><p>text</p>"));
+        typed(&mut a, &url);
+        let link = point(&a, 0, 1);
+        context(&mut a, link);
+        let menu = framed_text(&mut a);
+        assert!(menu.contains("Open link in Firefox"), "{menu}");
+        assert!(menu.contains("Open in Firefox"), "{menu}");
+        key(&mut a, "Escape");
+        let text = point(&a, 1, 1);
+        context(&mut a, text);
+        let menu = framed_text(&mut a);
+        assert!(!menu.contains("Open link in Firefox"), "{menu}");
+        assert!(menu.contains("Open in Firefox"), "{menu}");
+        key(&mut a, "Escape");
+        key(&mut a, "C-u");
+        settle(&mut a);
+        assert!(a.current.doc.source);
+        context(&mut a, text);
+        assert!(!framed_text(&mut a).contains("Firefox"));
+    }
+}
+
+#[test]
+fn firefox_asks_in_private_mode_and_refuses_driven_input() {
+    let mut a = app(Table::default().page("https://example.org/", "text/html", "<p>text"));
+    a.private = true;
+    typed(&mut a, "example.org/");
+    let text = point(&a, 0, 1);
+    context(&mut a, text);
+    choose(&mut a, 1);
+    let menu = framed_text(&mut a);
+    assert!(menu.contains("Firefox keeps URLs in history"), "{menu}");
+    key(&mut a, "Escape");
+    context(&mut a, text);
+    a.driven = true;
+    choose(&mut a, 1);
+    a.driven = false;
+    assert!(
+        a.status_text().contains("only you can open"),
+        "{}",
+        a.status_text()
+    );
+    assert!(a.menu.is_none());
+}
+
+#[test]
+fn firefox_encodes_the_fragment_and_enforces_the_portal_bound() {
+    let mut a = app(Table::default().page("https://example.org/", "text/html", "<p>page"));
+    typed(&mut a, "example.org/");
+    let (send, seen) = mpsc::channel();
+    a.firefox.test_open = Some(Arc::new(move |url| {
+        send.send(url.to_owned()).unwrap();
+        firefox::Answer::Opened
+    }));
+    let text = point(&a, 0, 1);
+    a.current.fragment = Some("section 1%20<é>\n".into());
+    context(&mut a, text);
+    choose(&mut a, 1);
+    wait(&mut a, |a| a.firefox.pending.is_none());
+    assert_eq!(a.status_text(), "opened in Firefox");
+    assert_eq!(
+        seen.recv_timeout(WAIT).unwrap(),
+        "https://example.org/#section%201%20%3C%C3%A9%3E%0A"
+    );
+    let size = crate::links::MAX_URL_BYTES - "https://example.org/#".len();
+    a.current.fragment = Some("a".repeat(size));
+    context(&mut a, text);
+    choose(&mut a, 1);
+    wait(&mut a, |a| a.firefox.pending.is_none());
+    assert_eq!(
+        seen.recv_timeout(WAIT).unwrap().len(),
+        crate::links::MAX_URL_BYTES
+    );
+    a.current.fragment = Some("a".repeat(size - 1) + " ");
+    context(&mut a, text);
+    choose(&mut a, 1);
+    assert_eq!(a.status_text(), "address too long for Firefox");
+    assert!(seen.try_recv().is_err());
+}
+
+#[test]
+fn firefox_refuses_a_hidden_private_warning_or_no_worker_memory() {
+    let mut a = app(Table::default().page("https://example.org/", "text/html", "<p>page"));
+    a.toggle_private();
+    typed(&mut a, "example.org/");
+    let text = point(&a, 0, 1);
+    context(&mut a, text);
+    let surface = a.surface;
+    a.surface = Surface::new(800, 4 * ROW, Scale::new(1).unwrap()).unwrap();
+    choose(&mut a, 1);
+    assert_eq!(
+        a.status_text(),
+        "enlarge the window for the Firefox warning"
+    );
+    assert!(a.firefox.pending.is_none() && !a.firefox.confirmed);
+    a.surface = surface;
+    a.firefox.confirmed = true;
+    a.toggle_private();
+    a.toggle_private();
+    assert!(a.private && !a.firefox.confirmed);
+    let url = Url::parse("https://example.org/").unwrap();
+    let target = firefox::Target::capture(&a.window_budget, &url, None, false).unwrap();
+    let page = a.renderer.budget();
+    let _room = page.charge(page.limit() - page.used()).unwrap();
+    a.send_firefox(target);
+    assert_eq!(a.status_text(), "no memory to ask Firefox");
+    assert!(a.firefox.pending.is_none() && !a.firefox.confirmed);
+}
+
+#[test]
+fn firefox_is_absent_on_reader_view_and_own_pages() {
+    let dir = td_fs::TempDir::new("td-web-firefox").unwrap();
+    let mut a = app_with_profile(Arc::new(story()), &dir);
+    typed(&mut a, "example.org/story");
+    key(&mut a, "C-M-r");
+    settle(&mut a);
+    assert!(a.reading.is_some());
+    context(&mut a, (260, 130));
+    assert!(a.menu.is_some());
+    assert!(!framed_text(&mut a).contains("Firefox"));
+    key(&mut a, "Escape");
+    key(&mut a, "C-M-r");
+    a.show_history();
+    settle(&mut a);
+    assert!(a.current.doc.own_list);
+    context(&mut a, (260, 130));
+    assert!(!framed_text(&mut a).contains("Firefox"));
+}
+
+#[test]
+fn firefox_gets_the_address_at_the_press_and_only_one_at_a_time() {
+    use std::sync::Mutex;
+    let mut a = app(Table::default().page(
+        "https://example.org/index",
+        "text/html",
+        "<base href='/dir/'><p><a href='first#here'>link</a></p><p style='height:3000px'>more</p>",
+    ));
+    typed(&mut a, "example.org/index");
+    let (sent, seen) = mpsc::channel();
+    let (release, go) = mpsc::channel();
+    let go = Mutex::new(go);
+    a.firefox.test_open = Some(Arc::new(move |url| {
+        sent.send(url.to_owned()).unwrap();
+        go.lock()
+            .unwrap()
+            .recv()
+            .unwrap_or(firefox::Answer::Refused)
+    }));
+    let link = point(&a, 0, 1);
+    context(&mut a, link);
+    a.scroll(8);
+    choose(&mut a, 4);
+    assert_eq!(
+        seen.recv_timeout(WAIT).unwrap(),
+        "https://example.org/dir/first#here"
+    );
+    assert!(a.firefox.pending.is_some());
+    a.poll(0);
+    assert!(a.status_text().contains("asking Firefox"));
+    context(&mut a, (260, 130));
+    key(&mut a, "Escape");
+    assert!(seen.try_recv().is_err());
+    release.send(firefox::Answer::Opened).unwrap();
+    wait(&mut a, |a| a.firefox.pending.is_none());
+    assert_eq!(a.status_text(), "opened in Firefox");
+    assert_eq!(a.address.text(), "https://example.org/index");
+}
+
+#[test]
+fn firefox_distinguishes_a_closed_browser_a_refusal_and_no_answer() {
+    let mut a = app(Table::default().page("https://example.org/", "text/html", "<p>text"));
+    typed(&mut a, "example.org/");
+    for (answer, message) in [
+        (firefox::Answer::Absent, "Firefox is not running"),
+        (firefox::Answer::Refused, "Firefox handoff refused"),
+        (firefox::Answer::Late, "Firefox did not answer in time"),
+    ] {
+        a.firefox.test_open = Some(Arc::new(move |_| answer));
+        let text = point(&a, 0, 1);
+        context(&mut a, text);
+        choose(&mut a, 1);
+        wait(&mut a, |a| a.firefox.pending.is_none());
+        assert_eq!(a.status_text(), message);
+    }
+}
+
+#[test]
+fn firefox_gets_only_the_address_of_a_post_and_requires_private_consent() {
+    let mut a = app(Table::default().page(
+        "https://example.org/start", "text/html",
+        "<form method=post action=/done><input name=x value=secret><input type=submit id=go></form>",
+    ).reply("POST https://example.org/done",200,&[("content-type","text/html")],b"<p>Sent"));
+    a.private = true;
+    let (send, seen) = mpsc::channel();
+    a.firefox.test_open = Some(Arc::new(move |url| {
+        send.send(url.to_owned()).unwrap();
+        firefox::Answer::Opened
+    }));
+    typed(&mut a, "example.org/start");
+    let at = on_control(&a, by_id(&a, "go"));
+    a.mouse(PointerPhase::Press, at, false);
+    a.mouse(PointerPhase::Release, at, false);
+    settle(&mut a);
+    let text = point(&a, 0, 1);
+    context(&mut a, text);
+    choose(&mut a, 1);
+    assert!(a.firefox.pending.is_none());
+    assert!(seen.try_recv().is_err());
+    key(&mut a, "Return"); // Cancel by default.
+    assert!(!a.firefox.confirmed);
+    context(&mut a, text);
+    choose(&mut a, 1);
+    choose(&mut a, 1);
+    wait(&mut a, |a| a.firefox.pending.is_none());
+    assert_eq!(seen.recv_timeout(WAIT).unwrap(), "https://example.org/done");
+    assert!(a.firefox.confirmed);
+    assert!(a.status_text().contains("without sending the form again"));
+    context(&mut a, text);
+    choose(&mut a, 1);
+    assert!(a.menu.is_none());
+    wait(&mut a, |a| a.firefox.pending.is_none());
+    assert_eq!(seen.recv_timeout(WAIT).unwrap(), "https://example.org/done");
+}
+
+#[test]
+fn firefox_never_receives_a_script_click_or_control_menu_action() {
+    let mut a = app(Table::default().page(
+        "https://example.org/", "text/html",
+        "<a href=/x>link</a><script>document.addEventListener('click', e => e.preventDefault())</script>",
+    ));
+    a.script = true;
+    typed(&mut a, "example.org/");
+    let (send, seen) = mpsc::channel();
+    a.firefox.test_open = Some(Arc::new(move |url| {
+        send.send(url.to_owned()).unwrap();
+        firefox::Answer::Opened
+    }));
+    let link = point(&a, 0, 1);
+    a.click_at(link, 5000);
+    wait(&mut a, |a| a.current.task.is_none());
+    assert!(a.menu.is_none());
+    a.driven = true;
+    context(&mut a, link);
+    a.driven = false;
+    choose(&mut a, 4);
+    assert!(a.firefox.pending.is_none());
+    assert!(seen.try_recv().is_err());
+}
+
+#[test]
 fn right_click_opens_a_link_in_a_new_tab_without_changing_the_source() {
     let table = Arc::new(site());
     let mut a = app_over(table.clone());

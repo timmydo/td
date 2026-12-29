@@ -37,10 +37,8 @@ const LINKS_FROM: &str = "portal";
 const LINKS_NAMES: &str = "org.td.web.*";
 
 pub fn recipe() -> Recipe {
-    // td-web is no other program's `BROWSER`, and opens nothing through
-    // one of its own; it takes the links the portal's OpenURI hands it
-    // when a caller asks for td-web (td-web/DESIGN.md §7,
-    // applications/portals.md#order, OpenURI), which this setting turns on.
+    // The intake takes links from the portal. Only an explicit menu
+    // action runs the packaged td-open to hand one to Firefox (§7).
     let Ok(declaration) = ApplicationDeclaration::new("static-runtime", APPLICATION_ENTRY)
         .and_then(|declaration| declaration.with_environment(LINKS_SETTING, LINKS_FROM))
     else {
@@ -72,14 +70,14 @@ pub fn recipe() -> Recipe {
     };
 
     Recipe::mesboot(APPLICATION_NAME, "0.1")
-        .inputs(&[PROGRAM_RECIPE, "td-charset-notice", "td-adblock-notice"])
+        .inputs(&[PROGRAM_RECIPE, "td-open", "td-charset-notice", "td-adblock-notice"])
         .payload_inputs(&["static-runtime"])
         .steps(vec![
             Step::MkDir {
                 path: "{out}/files/bin".into(),
             },
             Step::CopyFiles {
-                files: vec![format!("{{in:{PROGRAM_RECIPE}}}/bin/{PROGRAM}")],
+                files: vec![format!("{{in:{PROGRAM_RECIPE}}}/bin/{PROGRAM}"), "{in:td-open}/bin/td-open".into()],
                 dest: "{out}/files/bin".into(),
             },
             // The profiler's companion contract follows the copied runtime,
@@ -92,7 +90,7 @@ pub fn recipe() -> Recipe {
             Step::CopyFiles {
                 files: vec![format!(
                     "{{in:{PROGRAM_RECIPE}}}/lib/debug/bin/{PROGRAM}.debug"
-                )],
+                ), "{in:td-open}/lib/debug/bin/td-open.debug".into()],
                 dest: "{out}/lib/debug/files/bin".into(),
             },
             Step::CopyFiles {
@@ -151,8 +149,7 @@ mod tests {
         assert_eq!(declaration.runtime(), "static-runtime");
         assert_eq!(declaration.entry(), APPLICATION_ENTRY);
         assert_eq!(declaration.alias(), None);
-        // Not BROWSER, and no opener shipped beside it: the link intake's
-        // setting alone.
+        // The handoff uses a fixed executable. No BROWSER setting.
         assert_eq!(
             declaration.environment().collect::<Vec<_>>(),
             vec![("WEB_LINKS_FROM", "portal")]
@@ -161,6 +158,7 @@ mod tests {
             recipe.inputs,
             Some(vec![
                 PROGRAM_RECIPE.into(),
+                "td-open".into(),
                 "td-charset-notice".into(),
                 "td-adblock-notice".into()
             ])
@@ -179,6 +177,11 @@ mod tests {
         assert!(!permissions.network());
         assert!(!permissions.terminal());
         assert!(permissions.dri());
+        // Forty existing tasks and a worker and helper (§3).
+        assert!(permissions
+            .resources()
+            .pids_max()
+            .is_some_and(|max| max >= 42));
         assert_eq!(permissions.session_bus().count(), 1);
         assert_eq!(
             permissions.to_keyfile(),
@@ -186,6 +189,11 @@ mod tests {
         );
         let steps = recipe.steps.as_ref().expect("steps");
         for (file, dest) in [
+            ("{in:td-open}/bin/td-open".into(), "{out}/files/bin"),
+            (
+                "{in:td-open}/lib/debug/bin/td-open.debug".into(),
+                "{out}/lib/debug/files/bin",
+            ),
             (
                 format!("{{in:{PROGRAM_RECIPE}}}/bin/{PROGRAM}"),
                 "{out}/files/bin",
@@ -201,7 +209,7 @@ mod tests {
         ] {
             assert!(steps.iter().any(|step| matches!(
                 step,
-                Step::CopyFiles { files, dest: to } if files == &[file.clone()] && to == dest
+                Step::CopyFiles { files, dest: to } if files.contains(&file) && to == dest
             )));
         }
         // td-charset's notice ships in the package, copied from the recipe

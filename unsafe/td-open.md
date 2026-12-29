@@ -3,6 +3,9 @@
 One surface record of `UNSAFE.md`, which holds the rule and the
 roster; read it first.
 
+The web package ships td-open for the Firefox handoff. Its paired
+mode accepts only HTTP and HTTPS links and never opens a file.
+
 td-open, the `$BROWSER`/`$OPENER` helper the mail and news packages ship
 (`applications/updates.md#opening-links-and-attachments`), compiles
 td-portal's `td-secret/src/sys.rs` (`unsafe/td-portal.md`) by `#[path]`

@@ -1,5 +1,5 @@
 //! Page actions for a right press. Keep the link that was under the
-//! pointer and require the same node and destination on activation.
+//! pointer. Firefox takes the snapshot itself, even after a page edit.
 use super::*;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -10,6 +10,9 @@ pub(super) enum PageAction {
     SaveLink,
     CopySelection,
     CopyPage,
+    FirefoxLink,
+    FirefoxPage,
+    ConfirmFirefox,
     Find,
     Back,
     Forward,
@@ -19,6 +22,8 @@ pub(super) enum PageAction {
 pub(super) struct PageMenu {
     link: Option<Link>,
     selection: Option<Selection>,
+    firefox: Option<Result<firefox::Target, &'static str>>,
+    driven: bool,
 }
 
 struct Link {
@@ -75,6 +80,8 @@ impl App {
             .selection
             .and_then(Selection::range)
             .is_some();
+        let firefox = self.firefox_page();
+        let ready = self.firefox.pending.is_none();
         let mut items = [
             row(
                 "Open link in new tab",
@@ -101,6 +108,12 @@ impl App {
                 Command::Page(PageAction::SaveLink),
             ),
             row(
+                "Open link in Firefox",
+                "",
+                ready,
+                Command::Page(PageAction::FirefoxLink),
+            ),
+            row(
                 "Copy selection",
                 "Ctrl+C",
                 selected,
@@ -111,6 +124,12 @@ impl App {
                 "",
                 self.current.visible_url().is_some(),
                 Command::Page(PageAction::CopyPage),
+            ),
+            row(
+                "Open in Firefox",
+                "",
+                ready,
+                Command::Page(PageAction::FirefoxPage),
             ),
             row(
                 "Find in page",
@@ -137,11 +156,111 @@ impl App {
                 Command::Page(PageAction::Reload),
             ),
         ];
-        let first = if link.is_some() { 0 } else { 4 };
-        if let Some(shown) = items.get_mut(first..) {
-            let selection = self.current.view.selection;
-            self.show_menu(shown, x, y, Some(PageMenu { link, selection }));
+        let first = if link.is_some() { 0 } else { 5 };
+        let mut count = 0;
+        for item in items.into_iter().skip(first) {
+            if firefox.is_none()
+                && matches!(
+                    item.item,
+                    Item::Action(Command::Page(
+                        PageAction::FirefoxLink | PageAction::FirefoxPage
+                    ))
+                )
+            {
+                continue;
+            }
+            if let Some(slot) = items.get_mut(count) {
+                *slot = item;
+                count += 1;
+            }
         }
+        if let Some(shown) = items.get_mut(..count) {
+            let selection = self.current.view.selection;
+            self.show_menu(
+                shown,
+                x,
+                y,
+                Some(PageMenu {
+                    link,
+                    selection,
+                    firefox,
+                    driven: self.driven,
+                }),
+            );
+        }
+    }
+
+    fn firefox_page(&self) -> Option<Result<firefox::Target, &'static str>> {
+        let doc = &self.current.doc;
+        if doc.source || doc.own_list || self.reading.is_some() {
+            return None;
+        }
+        Some(firefox::Target::capture(
+            &self.window_budget,
+            self.current.visible_url()?,
+            self.current.fragment.as_deref(),
+            doc.posted.is_some() || self.current.posted.is_some(),
+        ))
+    }
+
+    fn firefox_action(&mut self, menu: PageMenu, action: PageAction) {
+        if self.driven || menu.driven {
+            self.message = Some(Cow::Borrowed("only you can open an address in Firefox"));
+            return;
+        }
+        if self.firefox.pending.is_some() {
+            self.message = Some(Cow::Borrowed(firefox::BUSY));
+            return;
+        }
+        let target = if action == PageAction::FirefoxLink {
+            let Some(Link {
+                target: Reference::Fetch { url, fragment },
+                ..
+            }) = menu.link
+            else {
+                return;
+            };
+            firefox::Target::capture(&self.window_budget, &url, fragment.as_deref(), false)
+        } else {
+            let Some(page) = menu.firefox else { return };
+            page
+        };
+        let target = match target {
+            Ok(target) => target,
+            Err(why) => {
+                self.message = Some(Cow::Borrowed(why));
+                return;
+            }
+        };
+        if self.private && !self.firefox.confirmed && action != PageAction::ConfirmFirefox {
+            if self.surface.height < 5 * self.address_rect().height as usize {
+                self.message = Some(Cow::Borrowed("enlarge the window for the Firefox warning"));
+                return;
+            }
+            let mut rows = [
+                row("Firefox keeps URLs in history", "", false, Command::Dismiss),
+                row("Cancel", "Esc", true, Command::Dismiss),
+                row(
+                    "Open in Firefox",
+                    "",
+                    true,
+                    Command::Page(PageAction::ConfirmFirefox),
+                ),
+            ];
+            self.show_menu(
+                &mut rows,
+                0,
+                0,
+                Some(PageMenu {
+                    link: None,
+                    selection: None,
+                    firefox: Some(Ok(target)),
+                    driven: false,
+                }),
+            );
+            return;
+        }
+        self.send_firefox(target);
     }
 
     pub(super) fn page_action(
@@ -206,6 +325,9 @@ impl App {
                         clipboard,
                     );
                 }
+            }
+            PageAction::FirefoxLink | PageAction::FirefoxPage | PageAction::ConfirmFirefox => {
+                self.firefox_action(menu, command)
             }
             PageAction::Find => self.open_find(),
             PageAction::Back => self.step(Motion::Back),

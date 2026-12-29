@@ -1044,9 +1044,10 @@ protection, `sched_get_priority_max` and `_min`, and the resolver,
 `bind` and `sendmmsg`. Only the web launcher below needs `close_range`
 and the two pidfd operations. td-web's `Ctrl+O` reaches `Command`
 only where a td-pdf-view sits beside its program file, which
-td's image never places
-(td-pdf/DESIGN.md §8.5): on td it starts nothing, and finding none makes
-no call the list lacks. Linked code an ordinary path might reach stays,
+td's image never places (td-pdf/DESIGN.md §8.5). The web package
+does run td-open for an explicit Firefox handoff (td-web/DESIGN.md §7).
+It uses the same spawn, wait and local bus calls as News. Linked code
+an ordinary path might reach stays,
 whether or not a test reached it: `pause` is how std parks a thread that
 loses a race to exit; `waitid` is how glibc reaps a spawn whose exec
 failed, so refusing it fails nothing at the time and leaks a zombie

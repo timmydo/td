@@ -105,7 +105,8 @@ pub(super) fn open(bus: &Path, url: &str, operator: &mut impl Write) -> Result<(
             Failure::Local(why) => why,
             Failure::Refused(_) => "the call was refused",
             Failure::Response(1) => "cancelled",
-            Failure::Response(_) => "no running Firefox opened the page",
+            Failure::TimedOut => "the portal did not answer in time",
+            Failure::NoBrowser | Failure::Response(_) => "no running Firefox opened the page",
         };
         // The refusal below is the error; this line only says why.
         let _ = writeln!(operator, "td-infra: desktop portal: {why}");

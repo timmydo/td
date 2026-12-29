@@ -412,14 +412,21 @@ holder, and the `applications/packages.md#what-a-package-is` suffix
 grant lets Firefox hold that profile-suffixed name. (2) `td-open LINK`
 is a td-owned static program, dependency-free Rust that mounts td-busd's
 message codec and client opening (and td-secret's descriptor module),
-built by its own recipe and copied with its debug companion into both
-the `mail` and `news` closures at `/app/bin/td-open`; both manifests set
-`BROWSER=/app/bin/td-open`. It authenticates to the session bus as the
+built by its own recipe and copied with its debug companion into the
+`mail`, `news` and `web` closures at `/app/bin/td-open`. Mail and News set
+`BROWSER=/app/bin/td-open`. Web uses the fixed path only on a person's
+menu action (td-web/DESIGN.md §7). It authenticates to the session bus as the
 application's UID, calls `OpenURI` with its own `handle_token`, waits up
 to 200 seconds for that Request's `Response`, the portal's bound on a
 file whose handler the person picks on the open-with card
 (`applications/portals.md`, OpenURI), and exits 0 only for
-response 0. `td-open --with firefox|web|pdf` also sets the request's
+response 0. The web package's two executables share a private mode.
+With `TD_WEB_FIREFOX_HANDOFF` set, the helper accepts only an explicit
+`--with firefox` and one HTTP or HTTPS link. It runs the same 35-second
+portal request as the host browser. Only this paired invocation uses
+distinct nonzero statuses for a closed Firefox and a timeout. Ordinary
+invocations keep their one failure status.
+`td-open --with firefox|web|pdf` also sets the request's
 `td.handler` option, so a caller may ask for td-web link by link
 (`applications/portals.md`, OpenURI); `--with web` with a file is
 refused before any request, since td-web opens no file, and so is

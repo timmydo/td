@@ -76,6 +76,7 @@ mod behind;
 pub mod control;
 mod desktop;
 mod find;
+mod firefox;
 mod menu;
 mod navigation;
 pub(crate) mod passkey;
@@ -1286,6 +1287,7 @@ pub struct App {
     /// answer to come while one is asked about.
     opener: &'static dyn Opener,
     session: Option<session_link::Asked>,
+    firefox: firefox::Handoff,
     /// Links the portal hands td-web (`links.rs`), when it takes them.
     links: Option<Receiver<String>>,
     /// A press the seam delivered and has not released: its moves are
@@ -1749,6 +1751,7 @@ impl App {
             picker: &pick::NONE,
             opener: &crate::session_link::NONE,
             session: None,
+            firefox: firefox::Handoff::default(),
             choosers,
             driven_press: false,
         })
@@ -7326,6 +7329,7 @@ impl App {
         self.tab = None;
         self.storage.change_mode(self.private, &self.renderer);
         self.script_sites.change_mode(self.private);
+        self.firefox.confirmed = false;
         let _ = self.query.clear();
         self.tabs_counted(before);
         self.let_suggestions_go();
@@ -8547,6 +8551,7 @@ impl Handler for App {
         self.take_links();
         self.settle_pick();
         self.settle_session();
+        self.settle_firefox();
         self.settle_import();
         self.poll_behind();
         self.checkpoint(self.clock.now());
@@ -8600,6 +8605,7 @@ impl Handler for App {
         {
             LOADING_WAIT_MS
         } else if self.links.is_some()
+            || self.firefox.until.is_some()
             || self.current.picking.is_some()
             || self
                 .session
@@ -9126,7 +9132,15 @@ fn run_window(
     static PORTAL: std::sync::OnceLock<pick::Portal> = std::sync::OnceLock::new();
     app.picker = PORTAL.get_or_init(|| pick::Portal::at(bus.as_deref()));
     static DESKTOP: std::sync::OnceLock<Desktop> = std::sync::OnceLock::new();
-    app.opener = DESKTOP.get_or_init(|| Desktop::at(bus.as_deref()));
+    let desktop = DESKTOP.get_or_init(|| Desktop::at(bus.as_deref()));
+    app.opener = desktop;
+    app.firefox.client = if std::env::var_os(crate::links::SETTING).as_deref()
+        == Some(std::ffi::OsStr::new("portal"))
+    {
+        firefox::Client::Package
+    } else {
+        firefox::Client::Host(desktop)
+    };
     let kept = td_ui::theme_file::Kept::host(app.app_id());
     app.dark = kept.0.theme().prefers_dark();
     app.launch(start.as_deref());

@@ -1,9 +1,10 @@
 use crate::types::Recipe;
 
-/// td-open, the link and file opener the `mail` and `news` packages ship
-/// at `/app/bin/td-open` and name as `$BROWSER` (and mail as `$OPENER`)
+/// The web package ships td-open for HTTP and HTTPS links to Firefox.
+/// The `mail` and `news` packages ship it as a link and file opener
+/// at `/app/bin/td-open` and name it as `$BROWSER` (and mail as `$OPENER`)
 /// (applications/updates.md#opening-links-and-attachments). It hands one link to the desktop
-/// portal's `OpenURI`, or one file's descriptor to `OpenFile`, so the applications carry no D-Bus
+/// portal's `OpenURI`, or one file's descriptor to `OpenFile`, so Mail and News need no D-Bus
 /// code of their own. Built as td-news is: a static Cargo build from the checkout's `td-open/`
 /// tree, with td-busd staged beside it for the broker codec and the portal request, and td-secret
 /// for the shared descriptor module (UNSAFE.md, td-portal, UNSAFE.md, td-open) the crate mounts by

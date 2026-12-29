@@ -57,6 +57,14 @@ pub struct Desktop {
 }
 
 impl Desktop {
+    pub fn firefox(&self, link: &str) -> Result<(), Failure> {
+        let path = self.path.as_deref().ok_or(Failure::Local(NO_BUS))?;
+        let uid = std::fs::metadata("/proc/self")
+            .map_err(|_| Failure::Local(NO_BUS))?
+            .uid();
+        portal_open::firefox(path, uid, link, &mut [0u8; portal_open::MAX_FRAME])
+    }
+
     /// The portal on the session bus `address` names, if a unix path.
     pub fn at(address: Option<&str>) -> Self {
         Self {
@@ -100,7 +108,8 @@ fn ask(bus: &Path, link: &str, within: Duration) -> Result<Answer, &'static str>
             Err(Failure::Response(_)) => {
                 Answer::Refused("the desktop did not open the session; try again in a minute")
             }
-            Err(Failure::Refused(_)) => Answer::Refused(REFUSED),
+            Err(Failure::TimedOut) => Answer::Refused("the portal did not answer in time"),
+            Err(Failure::Refused(_) | Failure::NoBrowser) => Answer::Refused(REFUSED),
             Err(Failure::Local(why)) => Answer::Refused(why),
         },
     )
@@ -164,7 +173,12 @@ mod tests {
     }
 
     /// A bus with a portal on it, which takes one call and answers `code`.
-    fn portal(listener: UnixListener, code: Option<u32>) -> Vec<String> {
+    fn portal(
+        listener: UnixListener,
+        code: Option<u32>,
+        firefox: bool,
+        reason: Option<&str>,
+    ) -> Vec<String> {
         let (mut stream, _) = listener.accept().unwrap();
         let mut nul = [1];
         stream.read_exact(&mut nul).unwrap();
@@ -200,7 +214,13 @@ mod tests {
                         stream.write_all(&refused.encode().unwrap()).unwrap();
                         return asked;
                     };
-                    let path = "/org/freedesktop/portal/desktop/request/1_9/td_web_session";
+                    let path = if firefox {
+                        assert!(bytes.windows(10).any(|b| b == b"td.handler"));
+                        assert!(bytes.windows(7).any(|b| b == b"firefox"));
+                        "/org/freedesktop/portal/desktop/request/1_9/td_web_firefox"
+                    } else {
+                        "/org/freedesktop/portal/desktop/request/1_9/td_web_session"
+                    };
                     let reply = reply
                         .sender(":1.5")
                         .body("o", |writer| writer.object_path(path))
@@ -217,7 +237,15 @@ mod tests {
                     .destination(":1.9")
                     .body("ua{sv}", |writer| {
                         writer.uint32(code);
-                        writer.array("{sv}", |_| Ok(()))
+                        writer.array("{sv}", |w| {
+                            if let Some(why) = reason {
+                                w.dict_entry(|w| {
+                                    w.string("td.failure")?;
+                                    w.variant("s", |w| w.string(why))
+                                })?;
+                            }
+                            Ok(())
+                        })
                     })
                     .unwrap();
                     stream.write_all(&response.encode().unwrap()).unwrap();
@@ -259,6 +287,27 @@ mod tests {
         assert_eq!(said.last().unwrap(), "");
     }
 
+    #[test]
+    fn firefox_uses_the_host_bus_without_a_packaged_opener() {
+        for (code, reason, expected) in [
+            (0, None, Ok(())),
+            (2, Some("no-browser"), Err(Failure::NoBrowser)),
+            (2, Some("timed-out"), Err(Failure::TimedOut)),
+            (2, Some("unknown"), Err(Failure::Response(2))),
+            (1, Some("no-browser"), Err(Failure::Response(1))),
+        ] {
+            let dir = td_fs::TempDir::new("td-web-firefox-link").unwrap();
+            let path = dir.path().join("bus");
+            let listener = UnixListener::bind(&path).unwrap();
+            let server = std::thread::spawn(move || portal(listener, Some(code), true, reason));
+            let address = format!("unix:path={}", path.display());
+            let desktop = Desktop::at(Some(&address));
+            let link = "https://example.org/news#here";
+            assert_eq!(desktop.firefox(link), expected);
+            assert_eq!(server.join().unwrap(), ["OpenURI", "", link]);
+        }
+    }
+
     /// The portal gets the link and no word of a page's, and the window
     /// learns yes, no or that it was not opened.
     #[test]
@@ -275,7 +324,7 @@ mod tests {
             let dir = td_fs::TempDir::new("td-web-session-link").unwrap();
             let path = dir.path().join("bus");
             let listener = UnixListener::bind(&path).unwrap();
-            let bus = std::thread::spawn(move || portal(listener, code));
+            let bus = std::thread::spawn(move || portal(listener, code, false, None));
             let address = format!("unix:path={}", path.display());
             let desktop = Desktop::at(Some(&address));
             assert_eq!(desktop.open("td-mux://tdbox2/codex"), answer);

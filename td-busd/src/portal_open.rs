@@ -4,7 +4,7 @@
 //! The portal, not the caller, decides what opens it and by whom.
 //!
 //! td-open, a jailed application's link and file opener, td-web, for a link
-//! to a terminal session, and td-infra, the host operator program that hands
+//! to a terminal session or Firefox, and td-infra, the operator program that hands
 //! its Google sign-in page to the desktop's Firefox, compile this file by
 //! `#[path]` beside td-busd's `bus_client`, `message`, `name` and `wire`;
 //! td-busd does not. Std only, and no raw surface of its own: a file's
@@ -47,7 +47,7 @@ const MAX_NAME: usize = 255;
 /// 254 bytes at most, `/` and the token.
 const MAX_REQUEST_PATH: usize = 512;
 
-const LATE: Failure = Failure::Local("the portal did not answer in time");
+const LATE: Failure = Failure::TimedOut;
 const UNDECODED: Failure = Failure::Local("a bus frame did not decode");
 const UNENCODED: Failure = Failure::Local("a bus message could not be encoded");
 const UNRELATED: Failure = Failure::Local("too much unrelated bus traffic");
@@ -86,7 +86,9 @@ pub struct Request<'a> {
 /// Why a request did not open.
 #[derive(Debug, PartialEq)]
 pub enum Failure {
-    /// This side gave up: a fixed reason.
+    NoBrowser,
+    TimedOut,
+    /// A fixed diagnostic.
     Local(&'static str),
     /// The bus or the portal refused the call. The caller's refusal buffer
     /// holds this many bytes: the error's name and, when it carried text,
@@ -94,6 +96,28 @@ pub enum Failure {
     Refused(usize),
     /// The portal's nonzero Response: 1 cancelled, 2 not opened.
     Response(u32),
+}
+
+/// The private protocol between the web package's two executables.
+/// Other callers use the regular td-open command and exit status.
+pub const WEB_HANDOFF: &str = "TD_WEB_FIREFOX_HANDOFF";
+pub const ABSENT: u8 = 3;
+pub const LATE_REPLY: u8 = 4;
+
+/// A worker or its owning process bounds a stalled connect. A connect
+/// that returns after the deadline sends no request.
+pub fn firefox(bus: &Path, uid: u32, link: &str, frame: &mut [u8]) -> Result<(), Failure> {
+    let request = Request {
+        bus,
+        uid,
+        token: "td_web_firefox",
+        handler: Some("firefox"),
+        deadline: Instant::now()
+            .checked_add(Duration::from_secs(35))
+            .ok_or(LATE)?,
+        connect_thread: None,
+    };
+    open(&request, Target::Link(link), frame, &mut [])
 }
 
 /// Asks the portal to open `target` and waits for its Response, every
@@ -116,7 +140,7 @@ pub fn open(
     };
     let stream = connected.map_err(|error| {
         if error.kind() == ErrorKind::TimedOut {
-            Failure::Local("the session bus did not answer in time")
+            LATE
         } else {
             Failure::Local("cannot reach the session bus")
         }
@@ -215,20 +239,49 @@ pub fn open(
                     && incoming.fields.member == Some("Response") =>
             {
                 match incoming.args() {
-                    [Value::Uint32(code), Value::Array(_)] => response = Some(*code),
+                    [Value::Uint32(code), Value::Array(result)] => {
+                        response = Some(if *code == 0 {
+                            Ok(())
+                        } else {
+                            Err(response_failure(*code, result))
+                        })
+                    }
                     _ => return Err(Failure::Local("the portal sent a malformed response")),
                 }
             }
             _ => {}
         }
-        if let (true, Some(code)) = (answered, response) {
-            return match code {
-                0 => Ok(()),
-                code => Err(Failure::Response(code)),
-            };
+        if answered {
+            if let Some(result) = response.take() {
+                return result;
+            }
         }
     }
     Err(UNRELATED)
+}
+
+/// Only the authenticated portal's matching Response reaches here.
+/// Unknown failure details retain the ordinary response code.
+pub fn response_failure(code: u32, result: &crate::wire::Seq<'_>) -> Failure {
+    if code == 2 {
+        if let Some(reason) = link_failure(result) {
+            return reason;
+        }
+    }
+    Failure::Response(code)
+}
+
+fn link_failure(result: &crate::wire::Seq<'_>) -> Option<Failure> {
+    let fields = result.values(1).ok()?;
+    let pair = fields.first()?.as_seq()?.values(2).ok()?;
+    let [Value::Str("td.failure"), Value::Variant(value)] = pair.as_slice() else {
+        return None;
+    };
+    match value.values(1).ok()?.as_slice() {
+        [Value::Str("no-browser")] => Some(Failure::NoBrowser),
+        [Value::Str("timed-out")] => Some(LATE),
+        _ => None,
+    }
 }
 
 fn portal_call(member: &str, serial: u32) -> Builder<'_> {
@@ -473,16 +526,10 @@ mod tests {
             deadline: Instant::now() + Duration::from_secs(3600),
             serial: 0,
         };
-        let said = |kind: ErrorKind| match client.failure(READ, &kind.into()) {
-            Failure::Local(why) => why,
-            _ => "",
-        };
-        let Failure::Local(late) = LATE else {
-            return Err(ErrorKind::Other.into());
-        };
-        assert_eq!(said(ErrorKind::WouldBlock), late);
-        assert_eq!(said(ErrorKind::TimedOut), late);
-        assert_eq!(said(ErrorKind::BrokenPipe), READ);
+        let said = |kind: ErrorKind| client.failure(READ, &kind.into());
+        assert_eq!(said(ErrorKind::WouldBlock), Failure::TimedOut);
+        assert_eq!(said(ErrorKind::TimedOut), Failure::TimedOut);
+        assert_eq!(said(ErrorKind::BrokenPipe), Failure::Local(READ));
         Ok(())
     }
 }
