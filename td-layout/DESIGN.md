@@ -565,8 +565,8 @@ most negative; parent/child and empty-through margin collapse are deferred
 and their margins add. Block relative offsets move visual geometry, not the space reserved
 in flow. A box whose `position` is `absolute` or `fixed` is laid out of
 flow (below, "Positioning"), and a `sticky` one where a static one would
-be. Overflow is reported geometrically; clipping,
-scroll containers and stacking contexts are consumer/future work.
+be. Layout reports overflow and scroll ranges (below, "Scroll ranges").
+The consumer owns clips, positions within ranges and stacking contexts.
 
 Tables are laid as grids (below, "Tables"). Inline-blocks are laid
 whole in their lines (below, "Inline-blocks"). Flex containers lay
@@ -754,6 +754,59 @@ The caller gives the bitmap dimensions as its intrinsic size, including
 for a clear bitmap. CSS can size the box independently. The attributes
 set the bitmap size through the caller and supply no second layout hint.
 The default keeps laying out the fallback content.
+
+### Scroll ranges
+
+`Layout::scroll_ranges` reports the padding box and the furthest
+horizontal and vertical offsets in CSS px of each non-replaced box
+that scrolls or requests a bar. The root scrolls with the viewport.
+When the root has visible overflow on both axes, its HTML body
+child also leaves scrolling to the viewport. Tables, inline tables,
+rows, columns and their groups have no ranges.
+
+The entries name geometry indices in geometry order. On each axis
+td-css's computed `auto` gives a range when content extends past
+the end of the box. `scroll` always gives
+one, even with zero travel. Other values give none. A box with neither
+range has no entry. This query leaves the layout, including its page
+overflow, unchanged.
+
+The consumer supplies its lookup of an element or pseudo-element's
+geometry and of a geometry's outer clip parent. The latter is the
+nearest ancestor with geometry for an ordinary box, the containing
+block for an absolute box and none for a fixed one (see "Positioning").
+A parent follows its children in the postorder array. This keeps
+scrolling and painting on the same ancestor chain.
+
+A block takes in the bottom edges of its lines, the right edges of
+their text and the right and bottom edges of pictures. An inside list
+marker contributes its right and bottom edges to its item, an outside
+one to the item's clip parent. In postorder each box contributes its
+border box to its clip parent, and on a `visible` axis also the content
+extending past that box.
+
+In-flow content extends the range by its distance beyond the content
+edge, keeping the trailing padding in view at the end. An absolutely
+positioned child is laid against the padding box, so only its extent
+beyond the padding edge adds travel. The same edge applies to its
+outside marker. Distances round to the nearest
+1/64 px so a rounding error at a flush edge cannot create a bar.
+Overflow before the left or top edge has no negative travel. Ink
+overhangs, shadows and trailing margins alone do not extend a range.
+
+The query needs a whole layout. A request with a window sets
+`Layout::windowed` and the query then returns `Error::Invalid`.
+The marker count of the styled document alone cannot say whether
+the result is complete. A table column can contain a styled list
+item that lays no marker even without a window.
+
+The query scans for `auto` or `scroll` first. If found, it makes one
+lookup per line and marker and one per geometry, plus one per outside
+marker for its clip parent. Each geometry uses one pair of transient
+edge coordinates. Scratch and output use the caller's budget,
+separate from `Layout::output_bytes`.
+The pass has its own work count under the styled document's limit,
+with cancellation as in §3. Failure leaves no partial ranges.
 
 ### List markers
 

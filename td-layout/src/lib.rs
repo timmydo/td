@@ -1086,7 +1086,7 @@ impl StyledDocument<'_> {
     pub fn list_item_count(&self) -> usize {
         self.data.list_items.len()
     }
-    /// The list items with a marker, which a whole layout keeps each one of.
+    /// List items styled with a marker, including unlaid table children.
     pub fn marker_count(&self) -> usize {
         self.data.marker_count
     }

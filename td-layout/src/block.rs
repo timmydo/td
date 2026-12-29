@@ -42,7 +42,10 @@ mod position;
 mod position_tests;
 #[cfg(test)]
 mod relay_tests;
+mod scroll;
 mod table;
+
+pub use scroll::ScrollRange;
 
 pub const MAX_VIEWPORT: f64 = td_css::values::MAX_ABSOLUTE_VALUE;
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -188,6 +191,8 @@ pub struct Layout {
     pub height: f64,
     pub overflow: Rect,
     pub line_count: usize,
+    /// Only a window of lines and markers was requested.
+    pub windowed: bool,
     /// Lines cut at Limits::line_scalars, whether retained or not.
     pub cuts: Cuts,
     pub work: usize,
@@ -360,6 +365,7 @@ pub fn layout_with_budget(
             height: engine.bottom - engine.top,
         },
         line_count: engine.counters.lines,
+        windowed: request.window.is_some(),
         cuts: engine.counters.cuts,
         work: engine.counters.work,
         page_bytes: engine.counters.bytes,
@@ -3914,6 +3920,330 @@ mod tests {
             assert_eq!(b.border.width, width);
             assert_eq!(b.border.x, 30.0);
         }
+    }
+
+    /// The fixtures use block parents and positioned block containers.
+    fn ranges(
+        out: &Layout,
+        styled: &StyledDocument<'_>,
+        memory: &Budget,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<BudgetVec<ScrollRange>, Error> {
+        let geometry = |node, pseudo| {
+            out.boxes
+                .iter()
+                .position(|g| g.node == node && g.pseudo == pseudo)
+                .map(|i| i as u32)
+        };
+        let parent = |at: u32| {
+            let g = &out.boxes[at as usize];
+            if keyword(styled.style(g.style)?, Property::Position) == "fixed" {
+                return None;
+            }
+            let mut node = if g.pseudo.is_some() {
+                g.node
+            } else {
+                styled.document().node(g.node)?.parent()?
+            };
+            if keyword(styled.style(g.style)?, Property::Position) == "absolute" {
+                loop {
+                    let ancestor = &out.boxes[geometry(node, None)? as usize];
+                    if crate::positioned(styled.style(ancestor.style)?) {
+                        break;
+                    }
+                    node = styled.document().node(node)?.parent()?;
+                }
+            }
+            geometry(node, None)
+        };
+        out.scroll_ranges(styled, geometry, parent, memory, cancel)
+    }
+
+    #[test]
+    fn scroll_ranges_accept_a_whole_layout_with_an_unlaid_list_item() {
+        let html = "<div><li>ignored</li></div><p>abc</p>";
+        let doc = td_html::document::parse(html).unwrap();
+        for display in ["table-column", "table-column-group"] {
+            let css = sheets(&format!(
+                "div{{display:{display}}}p{{width:8px;overflow:auto;white-space:nowrap}}"
+            ));
+            let styled = StyledDocument::new(&doc, &css, html.len(), Limits::default()).unwrap();
+            let out = layout(&styled, &mut Metrics, &Request::new(400.0, 300.0)).unwrap();
+            assert_eq!(styled.marker_count(), 1);
+            assert!(out.markers.is_empty());
+            let found = ranges(&out, &styled, styled.budget(), None).unwrap();
+            assert_eq!(found.len(), 1);
+            assert_eq!((found[0].x, found[0].y), (Some(16.0), None));
+        }
+    }
+
+    #[test]
+    fn scroll_ranges_use_the_padding_edge_for_absolute_outside_markers() {
+        let html = "<div><li></li></div>";
+        let doc = td_html::document::parse(html).unwrap();
+        for (offset, expected) in [(0, None), (-4, Some(4.0))] {
+            let css = sheets(&format!(
+                "div{{position:relative;width:100px;height:100px;padding:20px;overflow:auto}}\
+                 li{{position:absolute;right:0;bottom:{offset}px;width:10px;height:20px}}"
+            ));
+            let styled = StyledDocument::new(&doc, &css, html.len(), Limits::default()).unwrap();
+            let out = layout(&styled, &mut Metrics, &Request::new(400.0, 300.0)).unwrap();
+            assert_eq!(out.markers.len(), 1);
+            assert!(!out.markers[0].inside);
+            let found = ranges(&out, &styled, styled.budget(), None).unwrap();
+            assert_eq!(found.first().and_then(|r| r.x), None);
+            assert_eq!(found.first().and_then(|r| r.y), expected);
+        }
+    }
+
+    #[test]
+    fn scroll_ranges_leave_body_overflow_to_a_visible_html_viewport() {
+        let html = "<body>abc";
+        let doc = td_html::document::parse(html).unwrap();
+        for (root, count) in [("visible", 0), ("hidden", 1)] {
+            let css = sheets(&format!("html{{overflow:{root}}}body{{overflow:scroll}}"));
+            let styled = StyledDocument::new(&doc, &css, html.len(), Limits::default()).unwrap();
+            let out = layout(&styled, &mut Metrics, &Request::new(400.0, 300.0)).unwrap();
+            let found = ranges(&out, &styled, styled.budget(), None).unwrap();
+            assert_eq!(found.len(), count);
+        }
+    }
+
+    #[test]
+    fn scroll_ranges_use_the_padding_edge_for_absolute_children() {
+        let html = "<div id=port><section><b></b></section></div>";
+        let doc = td_html::document::parse(html).unwrap();
+        for (rule, expected) in [
+            ("inset:0", None),
+            ("right:0;bottom:0;width:4px;height:4px", None),
+            (
+                "right:-3px;bottom:-4px;width:4px;height:4px",
+                Some((3.0, 4.0)),
+            ),
+        ] {
+            let css = sheets(&format!(
+                "div{{position:relative;width:100px;height:100px;padding:20px;overflow:auto}}\
+                 section{{overflow:clip}}b{{position:absolute;{rule}}}"
+            ));
+            let styled = StyledDocument::new(&doc, &css, html.len(), Limits::default()).unwrap();
+            let out = layout(&styled, &mut Metrics, &Request::new(400.0, 300.0)).unwrap();
+            let found = ranges(&out, &styled, styled.budget(), None).unwrap();
+            if let Some((x, y)) = expected {
+                assert_eq!(found.len(), 1);
+                assert_eq!((found[0].x, found[0].y), (Some(x), Some(y)));
+            } else {
+                assert!(found.is_empty(), "{rule}: {:?}", found.as_slice());
+            }
+        }
+    }
+
+    #[test]
+    fn scroll_ranges_ignore_float_roundoff_but_keep_fractional_overflow() {
+        let html = "<div><p></p></div>";
+        let doc = td_html::document::parse(html).unwrap();
+        for (extra, expected) in [("", None), ("width:33.015625px", Some(1.0 / 64.0))] {
+            let css = sheets(&format!(
+                "div{{margin-left:10.3px;width:33.3px;overflow:auto}}\
+                 p{{margin-left:0.3px;{extra}}}"
+            ));
+            let styled = StyledDocument::new(&doc, &css, html.len(), Limits::default()).unwrap();
+            let out = layout(&styled, &mut Metrics, &Request::new(400.0, 300.0)).unwrap();
+            let found = ranges(&out, &styled, styled.budget(), None).unwrap();
+            assert_eq!(found.first().and_then(|r| r.x), expected);
+        }
+    }
+
+    #[test]
+    fn scroll_ranges_include_an_outside_marker_in_its_outer_clip() {
+        let html = "<ul><li></li></ul>";
+        let doc = td_html::document::parse(html).unwrap();
+        let css = sheets(
+            "ul{height:10px;overflow:auto}li{height:1px;overflow:auto;list-style-type:disc}",
+        );
+        let styled = StyledDocument::new(&doc, &css, html.len(), Limits::default()).unwrap();
+        let mut request = Request::new(400.0, 300.0);
+        let out = layout(&styled, &mut Metrics, &request).unwrap();
+        assert!(out.lines.is_empty());
+        assert_eq!(out.markers.len(), 1);
+        request.window = Some(300.0..400.0);
+        let part = layout(&styled, &mut Metrics, &request).unwrap();
+        assert!(matches!(
+            ranges(&part, &styled, styled.budget(), None),
+            Err(Error::Invalid)
+        ));
+        let found = ranges(&out, &styled, styled.budget(), None).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].y, Some(10.0));
+    }
+
+    #[test]
+    fn scroll_ranges_skip_the_viewport_and_table_tracks_without_storage() {
+        let html = "<table><tr><td>abc</td></tr></table>";
+        let doc = td_html::document::parse(html).unwrap();
+        let css = sheets("html,tr,tbody,table{overflow:scroll}");
+        let styled = StyledDocument::new(&doc, &css, html.len(), Limits::default()).unwrap();
+        let out = layout(&styled, &mut Metrics, &Request::new(400.0, 300.0)).unwrap();
+        let tiny = Budget::new(Budget::metadata_bytes()).unwrap();
+        assert!(ranges(&out, &styled, &tiny, None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn scroll_ranges_propagate_only_the_visible_axis_of_generated_content() {
+        let html = "<div></div>";
+        let doc = td_html::document::parse(html).unwrap();
+        let css = sheets(
+            "div{width:8px;height:10px;overflow:auto}\
+             div::before{content:'abc';display:block;height:10px;white-space:nowrap;overflow:visible clip}"
+        );
+        let styled = StyledDocument::new(&doc, &css, html.len(), Limits::default()).unwrap();
+        let out = layout(&styled, &mut Metrics, &Request::new(400.0, 300.0)).unwrap();
+        let found = ranges(&out, &styled, styled.budget(), None).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!((found[0].x, found[0].y), (Some(16.0), None));
+    }
+
+    #[test]
+    fn scroll_ranges_reject_bad_parents_and_exhausted_work() {
+        let html = "<div></div>";
+        let doc = td_html::document::parse(html).unwrap();
+        let css = sheets("div{overflow:scroll}");
+        let styled = StyledDocument::new(&doc, &css, html.len(), Limits::default()).unwrap();
+        let out = layout(&styled, &mut Metrics, &Request::new(400.0, 300.0)).unwrap();
+        for bad in [0, u32::MAX] {
+            assert!(matches!(
+                out.scroll_ranges(&styled, |_, _| None, |_| Some(bad), styled.budget(), None),
+                Err(Error::Invalid)
+            ));
+        }
+        let limited = StyledDocument::new(
+            &doc,
+            &css,
+            html.len(),
+            Limits {
+                work: 0,
+                ..Limits::default()
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            ranges(&out, &limited, limited.budget(), None),
+            Err(Error::Limit("MAX_LAYOUT_WORK"))
+        ));
+    }
+
+    #[test]
+    fn nested_scroll_ranges_stop_at_the_inner_box() {
+        let html = "<div id=outer><div id=inner><p></p></div></div>";
+        let doc = td_html::document::parse(html).unwrap();
+        let css = sheets(
+            "#outer{width:80px;height:40px;overflow:auto;padding:5px;border:2px solid}\
+             #inner{width:90px;height:60px;overflow:hidden auto}p{width:130px;height:100px}",
+        );
+        let styled = StyledDocument::new(&doc, &css, html.len(), Limits::default()).unwrap();
+        let out = layout(&styled, &mut Metrics, &Request::new(400.0, 300.0)).unwrap();
+        let found = ranges(&out, &styled, styled.budget(), None).unwrap();
+        assert_eq!(found.len(), 2);
+        let inner = found[0];
+        let outer = found[1];
+        assert_eq!(
+            &out.boxes[inner.geometry as usize],
+            find(&doc, &out, "inner")
+        );
+        assert_eq!(
+            &out.boxes[outer.geometry as usize],
+            find(&doc, &out, "outer")
+        );
+        assert_eq!((inner.x, inner.y), (None, Some(40.0)));
+        assert_eq!((outer.x, outer.y), (Some(10.0), Some(20.0)));
+        assert_eq!(
+            outer.port,
+            Rect {
+                x: 2.0,
+                y: 2.0,
+                width: 90.0,
+                height: 50.0
+            }
+        );
+    }
+
+    #[test]
+    fn scroll_ranges_count_lines_and_pictures_but_skip_fixed_and_clipped_content() {
+        let html = "<div>abcdef<br><img width=64 height=4><p><b></b></p><i></i></div>";
+        let doc = td_html::document::parse(html).unwrap();
+        let css = sheets(
+            "div{width:32px;height:20px;overflow:auto;white-space:nowrap}\
+             p{height:0;overflow:clip}b,i{display:block;width:200px;height:200px}i{position:fixed}",
+        );
+        let styled = StyledDocument::new(&doc, &css, html.len(), Limits::default()).unwrap();
+        let out = layout(&styled, &mut Metrics, &Request::new(400.0, 300.0)).unwrap();
+        let found = ranges(&out, &styled, styled.budget(), None).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!((found[0].x, found[0].y), (Some(32.0), Some(20.0)));
+    }
+
+    #[test]
+    fn scroll_ranges_visit_each_geometry_and_line_once_for_many_boxes() {
+        let count = 2049;
+        let html = "<div><p>abc</p></div>".repeat(count);
+        let doc = td_html::document::parse(&html).unwrap();
+        let css = sheets("div{width:8px;overflow:auto hidden}p{white-space:nowrap}");
+        let styled = StyledDocument::new(&doc, &css, html.len(), Limits::default()).unwrap();
+        let out = layout(&styled, &mut Metrics, &Request::new(400.0, 300.0)).unwrap();
+        let mut by_node = vec![None; doc.len()];
+        for (i, g) in out.boxes.iter().enumerate() {
+            by_node[g.node.index()] = Some(i as u32);
+        }
+        let mut owners = 0;
+        let mut parents = 0;
+        let found = out
+            .scroll_ranges(
+                &styled,
+                |node, _| {
+                    owners += 1;
+                    by_node[node.index()]
+                },
+                |at| {
+                    parents += 1;
+                    let g = &out.boxes[at as usize];
+                    by_node[doc.node(g.node)?.parent()?.index()]
+                },
+                styled.budget(),
+                None,
+            )
+            .unwrap();
+        assert_eq!((owners, parents), (out.lines.len(), out.boxes.len()));
+        assert_eq!(found.len(), count);
+        assert!(found.iter().all(|r| (r.x, r.y) == (Some(16.0), None)));
+    }
+
+    #[test]
+    fn scroll_ranges_distinguish_a_requested_bar_and_refuse_incomplete_work() {
+        let html = "<div>abc</div><p>abc</p>";
+        let doc = td_html::document::parse(html).unwrap();
+        let css = sheets("div{overflow:scroll auto}p{overflow:auto}");
+        let styled = StyledDocument::new(&doc, &css, html.len(), Limits::default()).unwrap();
+        let mut request = Request::new(400.0, 300.0);
+        let out = layout(&styled, &mut Metrics, &request).unwrap();
+        let found = ranges(&out, &styled, styled.budget(), None).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!((found[0].x, found[0].y), (Some(0.0), None));
+        let tiny = Budget::new(Budget::metadata_bytes()).unwrap();
+        assert!(matches!(
+            ranges(&out, &styled, &tiny, None),
+            Err(Error::Memory(_))
+        ));
+        assert_eq!(tiny.used(), Budget::metadata_bytes());
+        let stop = AtomicBool::new(true);
+        assert!(matches!(
+            ranges(&out, &styled, styled.budget(), Some(&stop)),
+            Err(Error::Cancelled)
+        ));
+        request.window = Some(1_000.0..2_000.0);
+        let part = layout(&styled, &mut Metrics, &request).unwrap();
+        assert!(matches!(
+            ranges(&part, &styled, styled.budget(), None),
+            Err(Error::Invalid)
+        ));
     }
 
     #[test]
