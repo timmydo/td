@@ -5594,7 +5594,7 @@ A document may bring fonts of its own: td-web's pages do, from their
 `@font-face` rules (td-css/DESIGN.md, "Font faces"). td-font holds and
 measures them (td-font/DESIGN.md, "Page fonts"): `prose::PageFaces`,
 re-exported here, up to `MAX_PAGE_FACES` (all u8 indices) of them by place, each
-one style of TrueType outlines, their bytes an `sfnt::FaceBytes`
+one style of TrueType or CFF 1 outlines, their bytes an `sfnt::FaceBytes`
 (`face::FaceBytes` here) a caller may hold in storage charged to its
 budget; a glyph names one by its place, `TextFamily::Page(n)`, and
 `Metrics` measures it where it maps the scalar (`Source::Page`), as
@@ -5639,8 +5639,8 @@ about a nanosecond, a raster, `Raster::page_work_left` what is left. So
 does making a page of such a font at a size not held, 2048 for each of
 its three parses, the first alone where the font refuses the size, at
 every glyph asked for; one with too little left to look its glyph up too
-takes no place. An
-ordinary font's glyph costs a few thousand units once and its pixels
+takes no place. A CFF glyph also pays the interpreter and cubic
+conversion costs from td-coverage's page path. An ordinary font's glyph costs a few thousand units once and its pixels
 after. Once it is spent the page's glyphs draw from the bitmap face, as
 a refused outline's do, until the next raster; those already in the
 atlas are not covered again, so a page whose fonts are merely heavy

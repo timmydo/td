@@ -11,6 +11,37 @@
 
 use td_font::cff::{BuiltIn, Cff, Sink};
 use td_font::sfnt::Error;
+mod fonts;
+
+#[test]
+fn a_large_cid_page_face_can_draw_the_last_glyph() {
+    use td_font::{prose::PageFaces, sfnt};
+    let count = 7000;
+    let mut programs = vec![vec![14]; count];
+    programs[count - 1] = fonts::ARCH.to_vec();
+    let cff = Font {
+        glyphs: programs,
+        cid: Some((vec![vec![]], vec![0; count], (1..count as u16).collect())),
+        ..Font::default()
+    }
+    .build();
+    assert!(Cff::parse(&cff).unwrap().is_cid());
+    let mut builder = fonts::Builder::new(vec![fonts::Glyph::Empty; count]);
+    builder.omit = vec![b"loca", b"glyf"];
+    builder.short_offsets = true;
+    builder.extra.push((*b"CFF ", cff));
+    let ideograph = '文' as u16;
+    builder.format4 = vec![fonts::Segment::Array(ideograph, vec![(count - 1) as u16])];
+    let mut bytes = builder.build();
+    bytes[..4].copy_from_slice(b"OTTO");
+    let font = sfnt::Font::page_metrics(&bytes).unwrap();
+    let id = font.glyph('文').unwrap();
+    assert_eq!(id, (count - 1) as u16);
+    let mut out = sfnt::Outline::default();
+    PageFaces::cff_outline(&font, id, 0.02, &mut out, &mut 0, 11).unwrap();
+    assert!(!out.is_empty());
+    PageFaces::validate(&bytes).unwrap();
+}
 
 #[derive(Clone, Debug, PartialEq)]
 enum Seg {

@@ -254,6 +254,58 @@ impl Builder {
     }
 }
 
+/// An OpenType CFF 1 font with two glyphs, .notdef and 'A'.
+/// Its Type 2 program is one short item in the CharStrings INDEX.
+pub fn cff_face(program: &[u8]) -> Vec<u8> {
+    assert!(program.len() <= 253);
+    let mut cff = vec![
+        1,
+        0,
+        4,
+        1, // version and header
+        0,
+        1,
+        1,
+        1,
+        2,
+        b'A', // Name INDEX
+        0,
+        1,
+        1,
+        1,
+        3,
+        160,
+        17, // Top DICT, CharStrings at 21
+        0,
+        0,
+        0,
+        0, // empty String and Global Subr INDEXes
+        0,
+        2,
+        1,
+        1,
+        2,
+        2 + program.len() as u8,
+        14, // .notdef ends immediately
+    ];
+    cff.extend_from_slice(program);
+    let mut builder = Builder::new(vec![Glyph::Empty, Glyph::Empty]);
+    builder.omit = vec![b"loca", b"glyf"];
+    builder.short_offsets = true;
+    builder.format4 = vec![Segment::Delta(65, 65, 1u16.wrapping_sub(65))];
+    builder.y_max = 500;
+    builder.advance = Some(500);
+    builder.extra.push((*b"CFF ", cff));
+    let mut bytes = builder.build();
+    bytes[..4].copy_from_slice(b"OTTO");
+    bytes
+}
+
+/// From the origin up and around (0,500), (500,500) to (500,0).
+pub const ARCH: &[u8] = &[
+    139, 139, 21, 139, 248, 136, 248, 136, 139, 139, 252, 136, 8, 14,
+];
+
 pub fn assemble(version: u32, tables: &[([u8; 4], Vec<u8>)]) -> Vec<u8> {
     let mut out = version.to_be_bytes().to_vec();
     out.extend_from_slice(&(tables.len() as u16).to_be_bytes());

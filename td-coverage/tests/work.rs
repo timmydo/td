@@ -71,6 +71,29 @@ fn cost(regular: &[u8], bold: Option<&[u8]>, style: Style, scalar: char) -> (u64
 }
 
 #[test]
+fn a_cff_page_charges_character_programs_and_keeps_no_partial_mask() {
+    let new_face = || {
+        Face::page_in(
+            td_coverage::atlas::Atlas::new(&UNLIMITED).unwrap(),
+            std::sync::Arc::<[u8]>::from(fonts::cff_face(fonts::ARCH)).into(),
+            20.0,
+        )
+        .unwrap()
+    };
+    let (slot, left) = look(&mut new_face(), u64::MAX, Style::Regular, 'A');
+    assert!(matches!(slot, Some(Slot::Placed(_))));
+    let cost = u64::MAX - left;
+    assert!(cost > MISS + u64::from(td_font::cff::READ_WORK));
+    let mut face = new_face();
+    for allowed in [MISS, cost - 1] {
+        assert_eq!(look(&mut face, allowed, Style::Regular, 'A'), (None, 0));
+        assert!(face.atlas().is_empty());
+    }
+    assert_eq!(look(&mut face, cost, Style::Regular, 'A'), (slot, 0));
+    assert_eq!(look(&mut face, 0, Style::Regular, 'A'), (slot, 0));
+}
+
+#[test]
 fn work_is_taken_to_the_last_unit_and_spent_whole_past_it() {
     let mut work = Work::new(10);
     assert_eq!(work.take(4), Ok(()));

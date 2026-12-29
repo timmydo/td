@@ -2,4 +2,4 @@
 td-font/src/prose.rs	unchecked-growth-or-clone	2
 td-font/src/prose/page.rs	unchecked-growth-or-clone	1
 td-font/src/sfnt.rs	heap-owner	1
-td-font/src/sfnt.rs	unchecked-growth-or-clone	8
+td-font/src/sfnt.rs	unchecked-growth-or-clone	5

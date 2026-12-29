@@ -38,12 +38,17 @@ pub struct Scratch {
     mask: Mask,
 }
 
+// Supplied only by the crate library. The compositor and recipe
+// evaluator mount this file without the CFF interpreter.
+type CffOutline = fn(&Font<'_>, u16, f32, &mut Outline, &mut Work) -> Result<(), Error>;
+
 #[derive(Clone, Debug)]
 pub struct Face {
     /// Unique to each face made, and each `with_slant`, within the process;
     /// a clone keeps it, since it draws the same glyphs.
     id: u64,
     regular: FaceBytes,
+    cff: Option<CffOutline>,
     /// The bold, italic and bold italic styles, each with its pixels per
     /// font unit, since units per em may differ between styles.
     styles: [Option<(FaceBytes, f32)>; 3],
@@ -90,7 +95,7 @@ impl Face {
     pub fn sized(regular: Arc<[u8]>, bold: Option<Arc<[u8]>>, size: f32) -> Result<Self, Error> {
         let regular = FaceBytes::from(regular);
         let cell = Cell::sized(&regular, size)?;
-        Self::build(regular, bold.map(FaceBytes::from), size, cell, None)
+        Self::build(regular, bold.map(FaceBytes::from), size, cell, None, None)
     }
 
     /// `sized` covering into `atlas`, emptied first, rather than a new
@@ -104,7 +109,14 @@ impl Face {
         atlas.reset();
         let regular = FaceBytes::from(regular);
         let cell = Cell::sized(&regular, size)?;
-        Self::build(regular, bold.map(FaceBytes::from), size, cell, Some(atlas))
+        Self::build(
+            regular,
+            bold.map(FaceBytes::from),
+            size,
+            cell,
+            Some(atlas),
+            None,
+        )
     }
 
     /// A page's own font at `size` pixels per em, covering into `atlas`,
@@ -112,10 +124,15 @@ impl Face {
     /// its cell is not laid on (`Cell::page`: a font with neither `0` nor
     /// `M`, as an icon font is, takes half an em as its width, and one
     /// whose line box is empty an em as its height).
-    pub fn page_in(mut atlas: Atlas, regular: FaceBytes, size: f32) -> Result<Self, Error> {
+    pub(crate) fn page_by(
+        mut atlas: Atlas,
+        regular: FaceBytes,
+        size: f32,
+        cff: CffOutline,
+    ) -> Result<Self, Error> {
         atlas.reset();
         let cell = Cell::page(&regular, size)?;
-        Self::build(regular, None, size, cell, Some(atlas))
+        Self::build(regular, None, size, cell, Some(atlas), Some(cff))
     }
 
     /// `fit` or `sized`, as `sizing` asks.
@@ -136,7 +153,7 @@ impl Face {
             Sizing::Cell { width, height } => Self::fit_bytes(regular, bold, width, height),
             Sizing::PixelsPerEm(size) => {
                 let cell = Cell::sized(&regular, size)?;
-                Self::build(regular, bold, size, cell, None)
+                Self::build(regular, bold, size, cell, None, None)
             }
         }
     }
@@ -203,7 +220,7 @@ impl Face {
         if !range.contains(&pixels_per_em) {
             return Err(Error::Limit("pixels per em"));
         }
-        Self::build(regular, bold, pixels_per_em, cell.bounded()?, None)
+        Self::build(regular, bold, pixels_per_em, cell.bounded()?, None, None)
     }
 
     fn build(
@@ -212,8 +229,13 @@ impl Face {
         pixels_per_em: f32,
         cell: Cell,
         atlas: Option<Atlas>,
+        cff: Option<CffOutline>,
     ) -> Result<Self, Error> {
-        let scale = scale_of(&regular, pixels_per_em)?;
+        let scale = if cff.is_some() {
+            pixels_per_em / f32::from(Font::page_metrics(&regular)?.units_per_em())
+        } else {
+            scale_of(&regular, pixels_per_em)?
+        };
         let bold = bold
             .map(|bold| scale_of(&bold, pixels_per_em).map(|scale| (bold, scale)))
             .transpose()?;
@@ -225,6 +247,7 @@ impl Face {
         Ok(Self {
             id: next_id(),
             regular,
+            cff,
             styles: [bold, None, None],
             scale,
             size: pixels_per_em,
@@ -366,7 +389,7 @@ impl Face {
         let styled = self
             .source(style)
             .and_then(|(bytes, scale)| Some((Font::parse(bytes).ok()?, *scale)));
-        let regular = Font::parse(&self.regular)
+        let regular = Font::page_metrics(&self.regular)
             .ok()
             .map(|font| (font, self.scale));
         let Scratch {
@@ -386,8 +409,13 @@ impl Face {
                 styled.as_ref()?
             };
             let glyph = font.glyph(wanted)?;
-            if font.outline(glyph, outline).is_err() {
-                spent = work.take(MAX_POINTS as u64).is_err();
+            let decoded = if font.cff().is_some() {
+                (self.cff?)(font, glyph, *scale, outline, work)
+            } else {
+                font.outline(glyph, outline)
+            };
+            if let Err(why) = decoded {
+                spent = why == OVERWORK || work.take(MAX_POINTS as u64).is_err();
                 return None;
             }
             let scale = fitted(outline, *scale);

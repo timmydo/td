@@ -5342,15 +5342,20 @@ pictures take, within `PICTURE_SLOTS` ("Slots"), and are asked only
 while no navigation is out. A font's thread hands a
 `2xx` body to the render thread (`Renderer::font`), which decodes it
 into the fonts term ("Memory") and puts it in the page's inbox, a
-place a font: a TrueType font (`00 01 00 00` or `true`) is copied,
+place a font. A TrueType font (`00 01 00 00` or `true`) or OpenType
+CFF 1 font (`OTTO`) is copied,
 WOFF 1.0 and 2.0 decoded by td-woff (td-woff/DESIGN.md), each held to
 `MAX_FONT_BYTES` (4 MiB) and read by td-font's reader before it is kept;
 WOFF 2.0 also caps the transformed stream at 4 MiB, admits Brotli
 scratch from the fonts term and releases it before allocating the
 reconstructed sfnt. Each decode starts with 32 Mi work units
-(td-brotli/DESIGN.md). CFF-flavoured OpenType (`OTTO`, bare or in
-WOFF) and collections are refused as fonts td does not draw, anything
-else as failed. The web package carries the IETF dictionary notice.
+(td-brotli/DESIGN.md). A CFF 1 page face, bare or in either WOFF,
+must pass td-font's sfnt and CFF directory checks before publication.
+Check and charge Type 2 programs as each glyph is drawn. A malformed
+glyph may fall back to bitmap without dropping the other glyphs.
+Scripted pages accept the additional MIME type `font/otf` under the
+same complete-response, site and CORS checks. Collections and CFF2
+are unsupported. The web package carries the IETF dictionary notice.
 A source refused as any of these, too large among them, gives way
 to its rule's next. A font of which none is left leaves its text in the
 next font of its family list or td's faces. The status row names up to
@@ -6952,7 +6957,7 @@ td-layout's automatic one; of generated content
 `q { quotes: none }` is not honoured; `::marker`, `::first-line` and
 `::first-letter`; and a pseudo-element's inline
 margins, borders and padding, as any inline box's; presentational
-attributes; a page's fonts beyond "Web fonts" (CFF, shaping,
+attributes; a page's fonts beyond "Web fonts" (CFF2, shaping,
 synthesis); an inline box's background picture and
 `background-attachment: fixed` (below, "Background pictures"), and
 leaving out the pictures of a box of `opacity: 0`, which paints

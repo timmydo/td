@@ -375,6 +375,37 @@ fn http_admission_does_not_enable_assets() {
 }
 
 #[test]
+fn cff_opentype_recovers_from_a_broken_source_for_a_scripted_page() {
+    let html = concat!(
+        "<style>@font-face{font-family:Arch;src:url(/bad.otf),",
+        "url(/arch.otf) format('opentype'),url(/last.ttf)} ",
+        "p{font-family:Arch}</style><p>A<script>1</script>"
+    );
+    let mime = &[("content-type", "font/otf")];
+    let (mut app, table) = load(
+        site()
+            .page(HERE, "text/html", html)
+            .reply("https://example.org/bad.otf", 200, mime, b"OTTO")
+            .reply(
+                "https://example.org/arch.otf",
+                200,
+                mime,
+                &fonts::tests::cff_face(),
+            ),
+    );
+    assert_eq!(
+        table.urls(),
+        [
+            HERE,
+            "https://example.org/bad.otf",
+            "https://example.org/arch.otf"
+        ]
+    );
+    assert!(laid(&app).fonts().unwrap().faces().maps(0, 'A'));
+    assert!(!notes(&mut app).contains("Arch"));
+}
+
+#[test]
 fn a_scripted_page_loads_only_complete_woff2_responses() {
     let html = "<style>@font-face{font-family:Icons;src:url(/i.woff2) format('woff2')}p{font-family:Icons}</style><p>\u{e000}<script>1</script>";
     let bytes = fonts::tests::woff2(&fonts::tests::ttf(&['\u{e000}'], 900));

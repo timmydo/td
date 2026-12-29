@@ -250,6 +250,7 @@ fn the_manifest_lock_and_sources_are_closed() {
             "face.rs",
             "lib.rs",
             "math.rs",
+            "page.rs",
             "std_math.rs",
             "stroke.rs"
         ])

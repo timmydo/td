@@ -256,6 +256,12 @@ takes `Segment`s in their own units, an `Affine` to device pixels, a
   later lookup given work covers it. A glyph costing just what is left is
   covered. `rasterize`, `glyph` and `glyph_with` are the same with no
   bound, for the pinned faces. `tests/work.rs` holds each cost and refusal.
+  Only the library's page constructor supplies the CFF 1 callback.
+  It charges td-font's `READ_WORK` before a parse, then counts Type 2
+  operations and subdivision pieces even on refusal. A miss that
+  exhausts the raster's work leaves no partial glyph in the atlas.
+  The evaluator and compositor keep their existing TrueType-only
+  constructors and never mount the interpreter.
 
 ## 3. Strokes
 

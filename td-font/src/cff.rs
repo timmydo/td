@@ -853,6 +853,16 @@ impl<'a> Cff<'a> {
         sink: &mut impl Sink,
         operations: &mut u32,
     ) -> Result<(), Error> {
+        self.outline_limited(glyph, sink, operations, MAX_OPERATIONS)
+    }
+
+    pub(crate) fn outline_limited(
+        &self,
+        glyph: u16,
+        sink: &mut impl Sink,
+        operations: &mut u32,
+        limit: u32,
+    ) -> Result<(), Error> {
         let code = self
             .charstrings
             .get(usize::from(glyph))
@@ -877,6 +887,7 @@ impl<'a> Cff<'a> {
             open: false,
             ended: false,
             operations: 0,
+            limit: limit.min(MAX_OPERATIONS),
             segments: 0,
             global: self.global,
             local,
@@ -948,6 +959,7 @@ struct Run<'a, 's, S> {
     open: bool,
     ended: bool,
     operations: u32,
+    limit: u32,
     segments: u32,
     global: Index<'a>,
     local: Index<'a>,
@@ -1074,7 +1086,7 @@ impl<S: Sink> Run<'_, '_, S> {
         while let Some(&b0) = code.get(at) {
             at += 1;
             self.operations += 1;
-            if self.operations > MAX_OPERATIONS {
+            if self.operations > self.limit {
                 return Err(Error::Limit("charstring operations"));
             }
             match b0 {

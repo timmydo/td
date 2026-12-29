@@ -16,4 +16,5 @@ mod math;
 pub mod atlas;
 pub mod coverage;
 pub mod face;
+mod page;
 pub mod stroke;

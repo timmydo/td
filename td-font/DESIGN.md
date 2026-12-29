@@ -310,8 +310,28 @@ The type lives in `sfnt.rs` because td-coverage's `face`, which every mounter
 compiles beside it, holds it (td-ui/DESIGN.md, "Page faces").
 
 `prose::PageFaces` holds up to `MAX_PAGE_FACES` (the full u8 range) of them, each one
-style of TrueType outlines, by place; `add` refuses bytes
-`sfnt::Font::parse` refuses, and a place outside that range (`Limit("page faces")`);
+style of TrueType or CFF 1 outlines. `add` checks the sfnt page metrics,
+the CFF directory and the glyph count. A place outside the range is
+`Limit("page faces")`. For a downloaded face, call `PageFaces::validate`
+before publishing it, while the next source is still available.
+CFF has no loca. A long or short offset flag has no effect on CFF.
+Check each Type 2 program when its glyph is drawn and charge the
+raster for the read, operations and curve pieces. One malformed
+glyph leaves the others usable. The standard
+pinned-face and embedded-program entry points stay TrueType only.
+
+`Font::page_metrics` leaves the CFF bytes opaque to the mounted reader.
+Only a page can supply them for drawing via `PageFaces::cff_outline`.
+Apply each glyph's matrix and units per em. Coordinates beyond
+65536 font units and non-finite results are refused. Split each cubic
+at its midpoint up to ten times until half a pixel bounds the scaled
+third difference on each axis. The quadratic interpolating the ends
+and midpoint then differs per coordinate by less than 1/40 pixel
+before coverage flattening. Each piece spends work and the resulting
+points share the ordinary point and contour limits. `extend_contour`
+keeps the previous end on storage refusal.
+
+`PageFaces` stores the shared bytes for lookup by place.
 `maps` says whether one has a scalar; `same` compares the bytes'
 identity; `with` makes a new set of these and one more, at the first
 empty place, refused as `add` refuses it and these unchanged, so a set

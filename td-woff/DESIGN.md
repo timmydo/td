@@ -15,8 +15,8 @@ by name, never a panic.
 
 - `TrueType`: an sfnt of TrueType outlines, version `00 01 00 00` or
   Apple's `true`, which td-font reads as it is;
-- `Cff`: an sfnt of CFF outlines (`OTTO`), which td-font's face reader
-  refuses by name;
+- `Cff`: an sfnt of CFF outlines (`OTTO`), which td-font reads for page
+  faces when it carries a CFF 1 table;
 - `Collection` (`ttcf`), which td-font refuses;
 - `Woff` (`wOFF`), which `Woff` decodes (below);
 - `Woff2` (`wOF2`), which `Woff2` decodes (below);

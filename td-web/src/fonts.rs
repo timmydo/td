@@ -65,7 +65,7 @@ pub enum Why {
     /// Its fetch failed or was refused, or what came is no font that
     /// reads.
     Failed,
-    /// A font td does not draw: CFF outlines or a collection.
+    /// A font td does not draw: CFF2 outlines or a collection.
     Unsupported,
     /// The fonts term had not the room for it, or it decodes past
     /// `MAX_FONT_BYTES`, or its body is past `MAX_FONT_BODY`.
@@ -697,6 +697,7 @@ fn spawn(fetcher: &fetch::Shared, asked: Asked, slot: Slot) -> Result<(), ()> {
                     "font/woff",
                     "application/font-woff",
                     "font/ttf",
+                    "font/otf",
                     "application/x-font-ttf",
                 ];
                 if (200..300).contains(&loaded.reply.status)
@@ -730,12 +731,11 @@ pub(crate) fn decode(job: Decode) {
 }
 
 /// A font's bytes as td draws them, in storage charged to `term`: a
-/// TrueType sfnt copied, WOFF 1.0 or 2.0 decoded (td-woff), each held to
-/// `MAX_FONT_BYTES` and read by td-font's reader before it is kept; CFF
-/// and collections unsupported.
+/// TrueType or CFF 1 sfnt copied, WOFF 1.0 or 2.0 decoded (td-woff), each held to
+/// `MAX_FONT_BYTES` and read by td-font's reader before it is kept.
 fn decoded(body: &[u8], term: &Budget) -> Answer {
     let bytes = match td_woff::sniff(body) {
-        Container::TrueType => {
+        Container::TrueType | Container::Cff => {
             if body.len() > MAX_FONT_BYTES {
                 return Answer::Refused(Why::Room);
             }
@@ -756,11 +756,15 @@ fn decoded(body: &[u8], term: &Budget) -> Answer {
             Ok(out) => out,
             Err(why) => return Answer::Refused(why),
         },
-        Container::Cff | Container::Collection => return Answer::Refused(Why::Unsupported),
+        Container::Collection => return Answer::Refused(Why::Unsupported),
         Container::Unknown => return Answer::Refused(Why::Failed),
     };
-    if td_ui::sfnt::Font::parse(&bytes).is_err() {
-        return Answer::Refused(Why::Failed);
+    if let Err(error) = td_ui::prose::PageFaces::validate(&bytes) {
+        return Answer::Refused(match error {
+            td_ui::sfnt::Error::Unsupported(_) => Why::Unsupported,
+            td_ui::sfnt::Error::Limit(_) if td_woff::sniff(&bytes) == Container::Cff => Why::Room,
+            _ => Why::Failed,
+        });
     }
     Answer::Font(FaceBytes::charged(bytes))
 }
@@ -774,9 +778,6 @@ fn woff2(body: &[u8], term: &Budget) -> Result<BudgetVec<u8>, Why> {
         _ => Why::Failed,
     };
     let file = td_woff::Woff2::read(body).map_err(reason)?;
-    if file.flavor() == Container::Cff {
-        return Err(Why::Unsupported);
-    }
     if file.stream_len() > MAX_FONT_BYTES {
         return Err(Why::Room);
     }
@@ -799,9 +800,6 @@ fn woff2(body: &[u8], term: &Budget) -> Result<BudgetVec<u8>, Why> {
 /// window charged while it decodes.
 fn woff(body: &[u8], term: &Budget) -> Result<BudgetVec<u8>, Why> {
     let file = Woff::read(body).map_err(|_| Why::Failed)?;
-    if file.flavor() == Container::Cff {
-        return Err(Why::Unsupported);
-    }
     if file.sfnt_len() > MAX_FONT_BYTES {
         return Err(Why::Room);
     }
@@ -1023,7 +1021,54 @@ pub(crate) mod tests {
             tables.push((tag, sfnt[at..at + n].to_vec(), version, n));
         }
         tables.sort_by_key(|(tag, ..)| *tag);
-        packed::wrap(65536, &tables)
+        packed::wrap(be32(sfnt, 0) as u32, &tables)
+    }
+
+    pub(crate) fn cff_face() -> Vec<u8> {
+        encoder::cff_face(encoder::ARCH)
+    }
+
+    #[test]
+    fn cff_as_opentype_woff_and_woff2_uses_only_its_charged_font_storage() {
+        let term = term();
+        let base = term.used();
+        let cff = cff_face();
+        for body in [woff(&cff), woff2(&cff), cff] {
+            let face = font(decoded(&body, &term));
+            assert_eq!(term.used(), base + face.len());
+            drop(face);
+            assert_eq!(term.used(), base);
+        }
+    }
+    #[test]
+    fn a_broken_unused_cff_glyph_keeps_the_face_and_its_other_glyphs() {
+        let mut cff = cff_face();
+        let at = cff
+            .windows(encoder::ARCH.len())
+            .position(|w| w == encoder::ARCH)
+            .unwrap();
+        cff[at - 1] = 8; // .notdef with a curve but no operands.
+        let term = term();
+        for body in [woff(&cff), woff2(&cff), cff] {
+            let bytes = font(decoded(&body, &term));
+            let mut set = td_ui::prose::PageFaces::default();
+            set.add(bytes).unwrap();
+            assert!(set.maps(0, 'A'));
+        }
+    }
+
+    #[test]
+    fn a_broken_cff_directory_is_refused_before_the_font_is_published() {
+        let mut bad = cff_face();
+        let at = bad
+            .windows(encoder::ARCH.len())
+            .position(|w| w == encoder::ARCH)
+            .unwrap();
+        bad[at - 7] = 255; // CharStrings INDEX claims more entries than fit.
+        let term = term();
+        for body in [woff(&bad), woff2(&bad), bad] {
+            assert_eq!(refused(decoded(&body, &term)), Why::Failed);
+        }
     }
 
     #[test]
@@ -1121,11 +1166,12 @@ pub(crate) mod tests {
     #[test]
     fn mutated_fonts_are_kept_or_refused_without_a_panic() {
         let sfnt = ttf(&['m', 'q', '\u{e000}'], 600);
-        let files = [woff(&sfnt), sfnt];
+        let cff = encoder::cff_face(encoder::ARCH);
+        let files = [woff(&sfnt), sfnt, woff2(&cff), cff];
         let term = term();
         let mut state = 0x2545_f491_4f6c_dd1du64;
         for round in 0..2000 {
-            let mut bytes = files[round % 2].clone();
+            let mut bytes = files[round % files.len()].clone();
             state ^= state << 13;
             state ^= state >> 7;
             state ^= state << 17;
@@ -1135,7 +1181,7 @@ pub(crate) mod tests {
                 bytes.truncate(at);
             }
             if let Answer::Font(bytes) = decoded(&bytes, &term) {
-                assert!(td_ui::sfnt::Font::parse(&bytes).is_ok());
+                assert!(td_ui::prose::PageFaces::validate(&bytes).is_ok());
             }
         }
     }

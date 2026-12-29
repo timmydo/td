@@ -3,6 +3,7 @@ use crate::family::{Advance, Family, FamilyLines, Measured, Monospace};
 use crate::metrics::{pixels, BitmapCell, LineBox, Reach, UNIT};
 use td_alloc::Budget;
 mod cache;
+mod cff;
 mod page;
 use crate::metrics::InkBounds;
 use crate::sfnt::{Cell, Error, Font};
@@ -606,7 +607,7 @@ impl Metrics {
         // A page's font where it maps the scalar; elsewhere Sans's.
         if let TextFamily::Page(place) = family {
             let in_page = bytes.page.get(place).and_then(|bytes| {
-                let font = Font::parse(bytes).ok()?;
+                let font = Font::page_metrics(bytes).ok()?;
                 Some(Advance {
                     units: font.advance(font.glyph(scalar)?)?,
                     units_per_em: font.units_per_em(),
@@ -642,7 +643,7 @@ impl Metrics {
 /// Each page font's outline bounds, by place.
 fn page_ink(page: &PageFaces) -> [Option<InkBounds>; MAX_PAGE_FACES] {
     core::array::from_fn(|place| {
-        let font = Font::parse(page.get(u8::try_from(place).ok()?)?).ok()?;
+        let font = Font::page_metrics(page.get(u8::try_from(place).ok()?)?).ok()?;
         Some(InkBounds::from(&font))
     })
 }

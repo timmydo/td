@@ -268,6 +268,19 @@ fn storage_that_refuses_is_named_and_leaves_the_outline_empty() {
 #[test]
 fn a_contour_refused_by_hand_is_taken_back_whole() {
     let triangle = [on(0.0, 0.0), on(1.0, 0.0), on(1.0, 1.0)];
+    let mut partial = Outline::with_storage(capped(3), capped(1), capped(1));
+    assert_eq!(
+        partial.extend_contour(&triangle),
+        Err(Error::Missing("open contour"))
+    );
+    partial.push_contour(&triangle[..1]).unwrap();
+    assert_eq!(
+        partial.extend_contour(&triangle),
+        Err(Error::Refused("points"))
+    );
+    assert_eq!(partial.contours().collect::<Vec<_>>(), [&triangle[..1]]);
+    partial.extend_contour(&triangle[1..]).unwrap();
+    assert_eq!(partial.contours().collect::<Vec<_>>(), [&triangle[..]]);
     // Its points refused, on an empty outline.
     let mut outline = Outline::with_storage(capped(2), capped(4), capped(4));
     assert_eq!(

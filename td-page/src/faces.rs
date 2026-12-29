@@ -26,7 +26,7 @@ pub const MAX_WANT_WORK: usize = 4 << 20;
 const REMEMBERED: usize = 1024;
 
 /// Whether a source's format is one td reads: WOFF 1.0 or 2.0, TrueType,
-/// OpenType (whose CFF flavour it then refuses), or none given.
+/// OpenType with TrueType or CFF 1 outlines, or none given.
 pub fn readable(format: Option<Format>) -> bool {
     matches!(
         format,

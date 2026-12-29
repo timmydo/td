@@ -2128,6 +2128,28 @@ fn page_metrics(faces: &Faces, page: &PageFaces) -> Metrics {
 }
 
 #[test]
+fn a_cff_page_uses_the_sfnt_width_and_paints_the_type_two_curve() {
+    let page = one_page(shared(fonts::cff_face(fonts::ARCH)));
+    let mut faces = faces();
+    let mut metrics = page_metrics(&faces, &page);
+    let family = TextFamily::Page(0);
+    assert_eq!(metrics.advance(family, Style::Regular, 'A'), 512);
+    assert_eq!(metrics.source(family, Style::Regular, 'A'), Source::Page);
+    let surface = Surface::new(40, 40, scale(1)).unwrap();
+    let pixels = painted_page(
+        surface,
+        &mut faces,
+        &page,
+        &[glyph(surface.bounds(), (3, 2), 'A', style(family))],
+    );
+    // The arch is eight pixels wide and six high with empty corners.
+    assert_eq!(pixel(&pixels, surface, (7, 12)), INK | 0xff000000);
+    for at in [(7, 9), (3, 10), (10, 10), (7, 16), (11, 15)] {
+        assert!(untouched(&pixels, surface, at), "{at:?}");
+    }
+}
+
+#[test]
 fn a_page_font_measures_the_scalars_it_maps_and_sans_the_rest() {
     let budget = td_alloc::Budget::new(1 << 20).unwrap();
     let base = budget.used();

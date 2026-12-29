@@ -1,5 +1,5 @@
 //! A document's own fonts beside the prose families (DESIGN.md, "Page
-//! fonts"): each one style of TrueType outlines, by place.
+//! fonts"): each one style of TrueType or CFF 1 outlines, by place.
 use crate::sfnt::{Error, FaceBytes, Font};
 
 /// Every index representable in a page glyph's family.
@@ -24,9 +24,9 @@ impl Default for PageFaces {
 
 impl PageFaces {
     /// Adds a font, refused when its bytes do not parse as a face
-    /// (`sfnt::Font::parse`) or `MAX_PAGE_FACES` are held; its place.
+    /// or when `MAX_PAGE_FACES` are held. Returns its place.
     pub fn add(&mut self, bytes: FaceBytes) -> Result<u8, Error> {
-        Font::parse(&bytes)?;
+        Self::validate(&bytes)?;
         let place = self
             .faces
             .iter()
@@ -56,7 +56,7 @@ impl PageFaces {
     /// Whether the font at `place` has a glyph for `scalar`.
     pub fn maps(&self, place: u8, scalar: char) -> bool {
         self.get(place)
-            .and_then(|bytes| Font::parse(bytes).ok()?.glyph(scalar))
+            .and_then(|bytes| Font::page_metrics(bytes).ok()?.glyph(scalar))
             .is_some()
     }
 

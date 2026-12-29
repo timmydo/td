@@ -113,7 +113,11 @@ impl Cell {
         if !range.contains(&size) {
             return Err(Error::Limit("pixels per em"));
         }
-        let font = Font::parse(regular)?;
+        let font = if page {
+            Font::page_metrics(regular)?
+        } else {
+            Font::parse(regular)?
+        };
         let scale = size / f32::from(font.units_per_em());
         let pixels = |units: f32| {
             let value = units * scale;
@@ -319,7 +323,7 @@ impl<P: Grow<Point>, E: Grow<usize>, F: Grow<u8>> Outline<P, E, F> {
         if points.is_empty() {
             return Err(Error::Malformed("empty contour"));
         }
-        self.reserve(1, points.len())?;
+        self.check_room(1, points.len())?;
         let start = self.points.as_slice().len();
         // Taken back whatever a refusing store appended.
         let grew = grown(self.points.put_slice(points), "points").and_then(|()| {
@@ -332,7 +336,21 @@ impl<P: Grow<Point>, E: Grow<usize>, F: Grow<u8>> Outline<P, E, F> {
         grew
     }
 
-    fn reserve(&self, contours: usize, points: usize) -> Result<(), Error> {
+    /// Add points to the last contour. A failed reservation or a
+    /// missing contour leaves the outline intact.
+    pub fn extend_contour(&mut self, points: &[Point]) -> Result<(), Error> {
+        self.check_room(0, points.len())?;
+        let end = self
+            .ends
+            .as_mut_slice()
+            .last_mut()
+            .ok_or(Error::Missing("open contour"))?;
+        grown(self.points.put_slice(points), "points")?;
+        *end = self.points.as_slice().len();
+        Ok(())
+    }
+
+    fn check_room(&self, contours: usize, points: usize) -> Result<(), Error> {
         if self.ends.as_slice().len().saturating_add(contours) > MAX_CONTOURS {
             return Err(Error::Limit("contours"));
         }
@@ -360,6 +378,7 @@ pub struct Font<'a> {
     hmtx: &'a [u8],
     loca: &'a [u8],
     glyf: &'a [u8],
+    cff: Option<&'a [u8]>,
     /// The Unicode character map `glyph` reads: always present in a face
     /// `parse` admits, possibly absent from a program `parse_program` does.
     cmap: Option<Cmap<'a>>,
@@ -413,7 +432,17 @@ enum Kind {
 impl<'a> Font<'a> {
     /// A face to set text in: it must map Unicode and give its metrics.
     pub fn parse(data: &'a [u8]) -> Result<Self, Error> {
-        Self::parse_as(data, Kind::Face)
+        Self::parse_as(data, Kind::Face, false)
+    }
+
+    /// A page's sfnt metrics, admitting an OTTO container only for
+    /// the separate CFF reader to validate and draw.
+    pub fn page_metrics(data: &'a [u8]) -> Result<Self, Error> {
+        Self::parse_as(data, Kind::Face, true)
+    }
+
+    pub fn cff(&self) -> Option<&'a [u8]> {
+        self.cff
     }
 
     /// A font program as a document embeds it, a subset more often than
@@ -424,20 +453,21 @@ impl<'a> Font<'a> {
     /// both, they are checked as `parse` checks them; a Unicode subtable
     /// `parse` would refuse leaves `glyph` none.
     pub fn parse_program(data: &'a [u8]) -> Result<Self, Error> {
-        Self::parse_as(data, Kind::Program)
+        Self::parse_as(data, Kind::Program, false)
     }
 
-    fn parse_as(data: &'a [u8], kind: Kind) -> Result<Self, Error> {
+    fn parse_as(data: &'a [u8], kind: Kind, page: bool) -> Result<Self, Error> {
         if data.len() > MAX_FONT_BYTES {
             return Err(Error::Limit("font bytes"));
         }
         const DIRECTORY: &str = "table directory";
-        match be_u32(data, 0).ok_or(Error::Truncated(DIRECTORY))? {
-            0x0001_0000 | 0x7472_7565 => {}
+        let otto = match be_u32(data, 0).ok_or(Error::Truncated(DIRECTORY))? {
+            0x0001_0000 | 0x7472_7565 => false,
+            0x4f54_544f if page => true,
             0x4f54_544f => return Err(Error::Unsupported("CFF outlines")),
             0x7474_6366 => return Err(Error::Unsupported("font collection")),
             _ => return Err(Error::Malformed("sfnt version")),
-        }
+        };
         let count = usize::from(be_u16(data, 4).ok_or(Error::Truncated(DIRECTORY))?);
         if count > MAX_TABLES {
             return Err(Error::Limit("tables"));
@@ -533,17 +563,31 @@ impl<'a> Font<'a> {
             }
         };
 
-        let Some(glyf) = find(b"glyf") else {
-            if find(b"CFF ").is_some() || find(b"CFF2").is_some() {
-                return Err(Error::Unsupported("CFF outlines"));
+        let (glyf, loca, cff) = if otto {
+            if find(b"CFF2").is_some() {
+                return Err(Error::Unsupported("CFF2 outlines"));
             }
-            return Err(Error::Missing("glyf"));
+            if find(b"glyf").is_some() || find(b"loca").is_some() {
+                return Err(Error::Unsupported("mixed outlines"));
+            }
+            if be_u32(maxp, 0) != Some(0x0000_5000) {
+                return Err(Error::Malformed("CFF maxp"));
+            }
+            (&[][..], &[][..], Some(table(b"CFF ", "CFF table")?))
+        } else {
+            let Some(glyf) = find(b"glyf") else {
+                if find(b"CFF ").is_some() || find(b"CFF2").is_some() {
+                    return Err(Error::Unsupported("CFF outlines"));
+                }
+                return Err(Error::Missing("glyf"));
+            };
+            let loca = table(b"loca", "loca")?;
+            let entry = if long_offsets { 4 } else { 2 };
+            if loca.len() < entry * (usize::from(glyphs) + 1) {
+                return Err(Error::Truncated("loca"));
+            }
+            (glyf, loca, None)
         };
-        let loca = table(b"loca", "loca")?;
-        let entry = if long_offsets { 4 } else { 2 };
-        if loca.len() < entry * (usize::from(glyphs) + 1) {
-            return Err(Error::Truncated("loca"));
-        }
 
         // A face needs its Unicode map; a program may have none, or only
         // the symbol and Macintosh ones `code_glyph` reads.
@@ -570,6 +614,7 @@ impl<'a> Font<'a> {
             hmtx,
             loca,
             glyf,
+            cff,
             cmap,
             cmap_table,
             post,
@@ -747,6 +792,9 @@ impl<'a> Font<'a> {
         into: &mut Outline<P, E, F>,
     ) -> Result<(), Error> {
         into.clear();
+        if self.cff.is_some() {
+            return Err(Error::Unsupported("CFF outlines"));
+        }
         let mut components = 0;
         let result = self.append(glyph, Transform::IDENTITY, 0, into, &mut components);
         if result.is_err() {
@@ -911,7 +959,7 @@ fn simple<P: Grow<Point>, E: Grow<usize>, F: Grow<u8>>(
     if contours == 0 {
         return Ok(());
     }
-    out.reserve(contours, 0)?;
+    out.check_room(contours, 0)?;
     let mut reader = Reader::new(data, 10);
     // A refusal part way leaves `out` for the caller to clear, as
     // `Font::outline` does.
@@ -926,7 +974,7 @@ fn simple<P: Grow<Point>, E: Grow<usize>, F: Grow<u8>>(
         grown(out.ends.put(base + end + 1), "contours")?;
     }
     let points = previous.map_or(0, |last| last + 1);
-    out.reserve(0, points)?;
+    out.check_room(0, points)?;
     let instructions = usize::from(reader.u16(ITEM)?);
     reader.skip(instructions, ITEM)?;
 
