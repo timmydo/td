@@ -28,6 +28,120 @@ fn wait(app: &mut App, want: &str) {
 }
 
 #[test]
+fn header_live_get_overrides_accept_and_exposes_no_cookies() {
+    let (mut app,table)=start(site()
+        .page(DOC,"text/html",r#"<p>pending</p><script>
+        const r=new Request("api",{credentials:"omit",headers:{Accept:"application/json","X-Token":"test"}});
+        fetch(r).then(async v=>{
+          const h=v.clone().headers;
+          document.querySelector('p').textContent=h.get('x-token')+'/'+h.get('set-cookie2')+'/'+await v.text();
+        });
+        r.headers.set("x-token","late");
+        </script>"#)
+        .reply(API,200,&[("x-token","one"),("X-Token","two"),("Set-Cookie2","no")],b"ok"));
+    wait(&mut app, "one, two/null/ok");
+    assert_eq!(
+        *table.sent_fields.lock().unwrap(),
+        [
+            (API.into(), "accept".into(), "application/json".into()),
+            (API.into(), "x-token".into(), "test".into())
+        ]
+    );
+}
+
+#[test]
+fn header_post_to_get_strips_body_fields_and_asks_for_the_rest() {
+    let (mut app,table)=start(site()
+        .page(DOC,"text/html",r#"<p>pending</p><script>
+        fetch("api",{method:"POST",body:"data",headers:{
+           Authorization:"secret","Content-Type":"application/json","Content-Language":"en",
+           "Content-Encoding":"identity","Content-Location":"/a","X-Token":"ok"}})
+          .then(r=>document.querySelector('p').textContent=r.headers.get("x-value")+"/"+r.headers.get("set-cookie"));
+        </script>"#)
+        .reply(API,303,&[("location",OTHER)],b"")
+        .reply(&format!("OPTIONS {OTHER}"),204,&[
+            ("access-control-allow-origin","*"),("access-control-allow-headers","*")
+        ],b"")
+        .reply(OTHER,200,&[("access-control-allow-origin","*"),
+            ("access-control-expose-headers","*"),("x-value","yes"),("set-cookie","bad")],b"ok"));
+    wait(&mut app, "yes/null");
+    assert_eq!(*table.requested.lock().unwrap(), ["x-token"]);
+    let sent = table.sent_fields.lock().unwrap();
+    assert!(sent.contains(&(API.into(), "content-type".into(), "application/json".into())));
+    assert_eq!(sent.iter().filter(|(url, _, _)| url == OTHER).count(), 1);
+    assert_eq!(
+        sent.last().unwrap(),
+        &(OTHER.into(), "x-token".into(), "ok".into())
+    );
+}
+
+#[test]
+fn header_grants_filter_cross_origin_replies_and_remove_cookies() {
+    for (grant, result) in [
+        ("X-First, x-last", "kept/value/null/null/TypeError"),
+        ("x-first", "denied"),
+    ] {
+        let (mut app, table) = start(site()
+            .page(DOC,"text/html",r#"<p>pending</p><script>
+            const show=t=>document.querySelector('p').textContent=t;
+            fetch("https://example.org:444/api",{headers:{"X-last":"b","X-First":"a",Cookie:"secret"}}).then(r=>{
+               const h=r.headers;
+               let error='';try{h.set('x','v')}catch(e){error=e.name}
+               show(h.get('X-Visible')+'/'+h.get('content-language')+'/'+h.get('x-hidden')+'/'+h.get('Set-Cookie')+'/'+error);
+            }).catch(()=>show('denied'));
+            </script>"#)
+            .reply(&format!("OPTIONS {OTHER}"),204,&[
+                ("access-control-allow-origin","*"),("access-control-allow-headers",grant)
+            ],b"")
+            .reply(OTHER,200,&[("access-control-allow-origin","*"),("x-visible","kept"),
+                ("access-control-expose-headers","X-Visible, Set-Cookie"),("content-language","value"),
+                ("x-hidden","hidden"),("set-cookie","a=b")],b""));
+        wait(&mut app, result);
+        assert_eq!(table.preflights.lock().unwrap().len(), 1);
+        assert_eq!(*table.requested.lock().unwrap(), ["x-first,x-last"]);
+        assert_eq!(table.sent().len(), if result == "denied" { 2 } else { 3 });
+    }
+}
+
+#[test]
+fn header_redirect_strips_authorization_and_preserves_cors_taint_on_return() {
+    let (mut app,table)=start(site()
+        .page(DOC,"text/html",r#"<p>pending</p><script>
+        const x=new XMLHttpRequest();
+        x.open('GET','api'); x.setRequestHeader('Authorization','bearer private');
+        x.onload=()=>document.querySelector('p').textContent=x.getResponseHeader('x-secret')+'/'+x.getAllResponseHeaders().trim();
+        x.onerror=()=>document.querySelector('p').textContent='denied';
+        x.send();
+        </script>"#)
+        .redirect(API,OTHER)
+        .reply(OTHER,302,&[("access-control-allow-origin","*"),("location",ALT)],b"")
+        .reply(ALT,200,&[("access-control-allow-origin","null"),("content-type","text/plain"),
+            ("x-secret","no"),("set-cookie","k=v")],b"ok"));
+    wait(&mut app, "null/content-type: text/plain");
+    assert_eq!(table.urls(), [DOC, API, OTHER, ALT]);
+    assert_eq!(
+        *table.sent_fields.lock().unwrap(),
+        [(API.into(), "authorization".into(), "bearer private".into())]
+    );
+    assert!(table.preflights.lock().unwrap().is_empty());
+}
+
+#[test]
+fn header_authorization_requires_an_explicit_preflight_grant() {
+    for (grant, want) in [("*", "denied"), ("Authorization", "yes")] {
+        let (mut app,table)=start(site()
+            .page(DOC,"text/html",r#"<p>pending</p><script>
+              fetch('https://example.org:444/api',{headers:{authorization:'bearer'}})
+                .then(r=>r.text()).catch(()=>'denied').then(v=>document.querySelector('p').textContent=v);
+            </script>"#)
+            .reply(&format!("OPTIONS {OTHER}"),204,&[("access-control-allow-origin","*"),("access-control-allow-headers",grant)],b"")
+            .reply(OTHER,200,&[("access-control-allow-origin","*")],b"yes"));
+        wait(&mut app, want);
+        assert_eq!(table.preflights.lock().unwrap().len(), 1);
+    }
+}
+
+#[test]
 fn redirect_json_cookie_and_status() {
     let (mut app, table) = start(
         site()

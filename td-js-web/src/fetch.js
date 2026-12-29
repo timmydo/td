@@ -1,5 +1,5 @@
 // Only an explicitly granted session installs this closure.
-((native,blobs,events,installXHR,socket,installLive,serializeForm) => {
+((native,blobs,events,installXHR,socket,installLive,serializeForm,installHeaders) => {
     "use strict";
     const create=Object.create, define=Object.defineProperty, apply=Reflect.apply, keys=Object.keys;
     const Bad=TypeError, Failure=DOMException, make=Promise, parse=JSON.parse;
@@ -26,6 +26,7 @@
     function aborted() {
         return new Failure("Request aborted","AbortError");
     }
+    const headers=installHeaders(string,expose);
     const truncate=Math.trunc;
     class AbortSignal {
         static timeout(milliseconds) {
@@ -235,14 +236,17 @@
                 s.closed=true;
                 s.bytes=undefined;
             }
-            resolve(readBytes(bytes,mode,s.data.type));
+            resolve(readBytes(bytes,mode,mode==="blob"?headers.lookup(s.data.headers,"content-type")??"":undefined));
         });
     }
     function clone(object,table,prototype) {
         const s=state(table,object);
         if(s.used || s.reader) throw new Bad("Body already used");
         if(s.failed) throw new Bad("Body failed");
-        const other=response(s.data,s.bytes,create(prototype),table);
+        const data=create(null), names=keys(s.data);
+        for(let i=0;i<names.length;i++)data[names[i]]=s.data[names[i]];
+        data.headers=headers.copy(s.data.headers);
+        const other=response(data,s.bytes,create(prototype),table);
         // Lock the old stream and fork its private snapshot.
         if(s.stream) {
             response(s.data,s.bytes,object,table);
@@ -282,6 +286,7 @@
     class Request {
         constructor(input,init=undefined){request(arguments.length,input,init,null,this);}
         get url(){return state(requests,this).data.url;}
+        get headers(){return state(requests,this).data.headers;}
         get method(){return state(requests,this).data.verb;}
         get mode(){return state(requests,this).data.mode;}
         get credentials(){return state(requests,this).data.credentials;}
@@ -300,7 +305,7 @@
         constructor(body=null,init=undefined) {
             const options=optionsOf(init), code=options.status, status=code===undefined?200:+code;
             const label=options.statusText, statusText=label===undefined?"":string(label);
-            if(options.headers!==undefined) throw new Bad("Unsupported response headers");
+            const initHeaders=options.headers;
             if(!integer(status)||status<200||status>599) throw new Limit("Invalid response status");
             if(statusText.length>2048) throw new Bad("Invalid status text");
             for(let i=0;i<statusText.length;i++) {
@@ -309,10 +314,12 @@
             }
             if(body!=null && (status===204 || status===205 || status===304)) throw new Bad("Invalid body");
             const value=snapshot(body,4194304);
-            response({__proto__:null,status,statusText,url:"",redirected:false,
-                      empty:body==null,size:value.size,type:value.type},value.bytes,this);
+            const fields=headers.make("response",initHeaders,value.type);
+            response({__proto__:null,status,statusText,url:"",redirected:false,headers:fields,
+                      empty:body==null,size:value.size},value.bytes,this);
         }
         get statusText(){return state(replies,this).data.statusText;}
+        get headers(){return state(replies,this).data.headers;}
         get url(){return state(replies,this).data.url;}
         get status(){return state(replies,this).data.status;}
         get ok(){
@@ -365,8 +372,10 @@
         if((c!==undefined && c!=="omit" && c!=="same-origin" && c!=="include") ||
            (mode!==undefined && mode!=="same-origin" && mode!=="cors") ||
            (redirects!==undefined && redirects!=="error" && redirects!=="follow") ||
-           options.headers!==undefined || options.integrity!==undefined)
+           options.integrity!==undefined)
             throw new Bad("Unsupported fetch option");
+        const supplied=options.headers;
+        const fields=headers.make("request",supplied===undefined && old?old.headers:supplied);
         let body=options.body, type="", kind=0;
         const provided=options.signal;
         let signal=provided===undefined && old?old.controller:provided;
@@ -383,7 +392,9 @@
         }
         if(target) {
             const value=transfer?{bytes:body,size:old.size,type}:snapshot(body,1048576);
-            response({__proto__:null,url,verb:apply(upper,verb,[]),credentials:c||"same-origin",
+            if(!transfer && value.type && headers.lookup(fields,"content-type")===null)
+                headers.append(fields,"content-type",value.type);
+            response({__proto__:null,url,verb:apply(upper,verb,[]),headers:fields,credentials:c||"same-origin",
                 redirect:redirects||"follow",mode:mode||"cors",signal:null,controller:signal,
                 empty:body==null,size:value.size,type:value.type},value.bytes,target,requests);
             if(transfer) transferBody(source);
@@ -418,7 +429,7 @@
         if(transfer) transferBody(source);
         if(abort && abort.aborted) throw abort.reason;
         const flags=(c==="omit"?1:0)+(mode==="same-origin"?2:0)+(redirects==="error"?4:0)+(kind<<3)+(method===0 && !entry.done?32:0);
-        const id=native("fetch",0,method,flags,url,body,type);
+        const id=native("fetch",0,method,flags,url,body,transfer && headers.lookup(fields,"content-type")===null?"":type,headers.encode(fields));
         if(id===null) throw new Bad("Fetch failed");
         entry.signal=signal;
         pending[id]=entry;
@@ -446,15 +457,17 @@
     expose("Response",Response);
     expose("ReadableStream",ReadableStream);
     expose("ReadableStreamDefaultReader",ReadableStreamDefaultReader);
-    installXHR(events,blobs,request,cancel,methodId,string,expose);
-    const answer=(id,status,url,bytes,flags)=>{
+    installXHR(events,blobs,request,cancel,methodId,string,expose,headers);
+    const answer=(id,status,url,bytes,flags,raw)=>{
         const entry=pending[id];
         if(entry.live) return pulls.answer(entry.live,status>0?bytes:null,status<0?aborted():new Bad("Fetch failed"));
         if(!(flags&4)) delete pending[id];
-        if(entry.done) return entry.done(status,url,bytes);
+        const fields=status>0?headers.receive(raw):null;
+        if(entry.done) return entry.done(status,url,bytes,fields);
         if(status<=0) entry.reject(status<0 ? aborted() : new Bad("Fetch failed"));
         else {
             const result=response({__proto__:null,status,statusText:"",url,redirected:!!(flags&1),empty:!!(flags&2),
+                                     headers:fields,type:headers.lookup(fields,"content-type")??"",
                                      signal:entry.signal?state(signals,entry.signal):null,
                                      size:apply(length,bytes,[])},bytes);
             if(flags&4) pulls.open(id,entry,state(replies,result));

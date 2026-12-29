@@ -19,6 +19,9 @@ use crate::blocking::{self, Screen};
 use crate::cookies::{self, Context, Cookies, Site};
 
 pub(crate) mod cache;
+mod headers;
+pub(crate) use headers::response as response_headers;
+use headers::{Fields, Head};
 
 /// The most redirects one navigation follows.
 pub const MAX_REDIRECTS: usize = 5;
@@ -243,11 +246,12 @@ impl From<Context> for Resent {
 pub enum ScriptHop<'a> {
     Preflight {
         method: FetchMethod,
-        media: bool,
+        names: &'a str,
     },
     Request {
         method: FetchMethod,
         body: Option<Body<'a>>,
+        fields: &'a [(&'a str, &'a str)],
     },
 }
 
@@ -263,13 +267,17 @@ fn verb(method: FetchMethod) -> &'static str {
     }
 }
 
-fn preflight_headers(origin: &str, method: FetchMethod) -> [(&str, &str); 5] {
+fn preflight_headers<'a>(
+    origin: &'a str,
+    method: FetchMethod,
+    names: &'a str,
+) -> [(&'a str, &'a str); 5] {
     [
         ("accept", "*/*"),
         ("user-agent", USER_AGENT),
         ("origin", origin),
         ("access-control-request-method", verb(method)),
-        ("access-control-request-headers", "content-type"),
+        ("access-control-request-headers", names),
     ]
 }
 
@@ -428,10 +436,26 @@ pub trait Fetcher: Send + Sync {
         url: &str,
         ask: Ask,
         cookie: &str,
+        fields: &[(&str, &str)],
         _stopped: &dyn Fn() -> bool,
         reply: &mut Reply,
     ) -> Result<Option<td_fetch_client::Download>, Failure> {
-        *reply = self.get(url, ask, cookie).map_err(|_| Failure::Fetch)?;
+        if fields.is_empty() {
+            *reply = self.get(url, ask, cookie).map_err(|_| Failure::Fetch)?;
+        } else {
+            self.script(
+                url,
+                ask,
+                cookie,
+                "",
+                ScriptHop::Request {
+                    method: FetchMethod::Get,
+                    body: None,
+                    fields,
+                },
+                reply,
+            )?;
+        }
         Ok(None)
     }
 
@@ -472,31 +496,6 @@ pub type Shared = Arc<dyn Fetcher>;
 /// The fetch service at `$XDG_RUNTIME_DIR/td-fetch/socket`.
 pub struct Service;
 
-fn script_headers<'a>(
-    accept: &'a str,
-    origin: &'a str,
-    media: &'a str,
-    cookie: &'a str,
-) -> ([(&'a str, &'a str); 5], usize) {
-    let content = ("content-type", media);
-    let credentials = ("cookie", cookie);
-    let (fourth, fifth) = if media.is_empty() {
-        (credentials, content)
-    } else {
-        (content, credentials)
-    };
-    (
-        [
-            ("accept", accept),
-            ("user-agent", USER_AGENT),
-            ("origin", origin),
-            fourth,
-            fifth,
-        ],
-        3 + usize::from(!media.is_empty()) + usize::from(!cookie.is_empty()),
-    )
-}
-
 /// A form POST's head fields, the `cookie` last so that an empty one can
 /// be left off.
 fn form_headers<'a>(
@@ -536,6 +535,7 @@ static GET_CONNECTORS: td_fs::UnixConnectGroup =
     td_fs::UnixConnectGroup::new(crate::subresource::SCRIPT_SLOTS);
 
 fn stream(
+    fields: &[(&str, &str)],
     scope: td_fetch_client::StreamRequest,
     url: &str,
     ask: Ask,
@@ -543,15 +543,11 @@ fn stream(
     stopped: &dyn Fn() -> bool,
     reply: &mut Reply,
 ) -> Result<Option<td_fetch_client::Download>, td_fetch_client::Error> {
-    let all = [
-        ("accept", ask.accept),
-        ("user-agent", USER_AGENT),
-        ("cookie", cookie),
-    ];
-    let headers = match all.split_last() {
-        Some((_, without)) if cookie.is_empty() => without,
-        _ => &all,
-    };
+    let head = Head::request(ask.accept, "", cookie, fields)
+        .map_err(|_| td_fetch_client::Error::Io(String::new()))?;
+    let headers = head
+        .get()
+        .map_err(|_| td_fetch_client::Error::Io(String::new()))?;
     let (status, download) = td_fetch_client::stream_within(
         scope,
         url,
@@ -683,6 +679,7 @@ impl Fetcher for Service {
         reply: &mut Reply,
     ) -> Result<Option<td_fetch_client::Download>, String> {
         stream(
+            &[],
             td_fetch_client::StreamRequest::Download {
                 limit: ask.limit,
                 public: ask.public,
@@ -704,11 +701,13 @@ impl Fetcher for Service {
         url: &str,
         ask: Ask,
         cookie: &str,
+        fields: &[(&str, &str)],
         stopped: &dyn Fn() -> bool,
         reply: &mut Reply,
     ) -> Result<Option<td_fetch_client::Download>, Failure> {
         ask.deadline.ok_or(Failure::Stopped)?;
         stream(
+            fields,
             td_fetch_client::StreamRequest::Script { limit: ask.limit },
             url,
             ask,
@@ -732,20 +731,26 @@ impl Fetcher for Service {
         hop: ScriptHop<'_>,
         storage: &mut Reply,
     ) -> Result<(), Failure> {
-        let (method, bytes, (headers, count)) = match hop {
-            ScriptHop::Preflight { method, media } => (
-                "OPTIONS",
-                &[][..],
-                (preflight_headers(origin, method), 4 + usize::from(media)),
-            ),
-            ScriptHop::Request { method, body } => (
-                verb(method),
-                body.map_or(&[][..], |b| b.bytes),
-                script_headers(ask.accept, origin, body.map_or("", |b| b.media), cookie),
-            ),
-        };
-        let Some(headers) = headers.get(..count) else {
-            return Err(Failure::Fetch);
+        let preflight;
+        let head;
+        let (method, bytes, headers) = match hop {
+            ScriptHop::Preflight { method, names } => {
+                preflight = preflight_headers(origin, method, names);
+                let n = 4 + usize::from(!names.is_empty());
+                (
+                    "OPTIONS",
+                    &[][..],
+                    preflight.get(..n).ok_or(Failure::Fetch)?,
+                )
+            }
+            ScriptHop::Request {
+                method,
+                body,
+                fields,
+            } => {
+                head = Head::request(ask.accept, origin, cookie, fields)?;
+                (verb(method), body.map_or(&[][..], |b| b.bytes), head.get()?)
+            }
         };
         let Some(left) = ask
             .deadline
@@ -1272,6 +1277,8 @@ pub struct RequestPolicy<'a> {
     upgrades: bool,
     reject_redirects: bool,
     stream: Option<&'a Cell<Option<td_fetch_client::Download>>>,
+    fields: Option<Fields<'a>>,
+    crossed: Option<&'a Cell<bool>>,
     method: FetchMethod,
     body: Option<Body<'a>>,
 }
@@ -1285,6 +1292,8 @@ impl<'a> RequestPolicy<'a> {
             upgrades: false,
             reject_redirects,
             stream: None,
+            fields: None,
+            crossed: None,
             method: FetchMethod::Get,
             body: None,
         }
@@ -1332,6 +1341,7 @@ impl<'a> RequestPolicy<'a> {
         origin: &'a str,
         request: &'a td_js_web::FetchRequest,
         stream: &'a Cell<Option<td_fetch_client::Download>>,
+        crossed: &'a Cell<bool>,
     ) -> Option<Self> {
         let body = match &request.body {
             Some(_) if matches!(request.method, FetchMethod::Get | FetchMethod::Head) => {
@@ -1366,6 +1376,8 @@ impl<'a> RequestPolicy<'a> {
             upgrades: request.upgrades,
             reject_redirects: request.reject_redirects,
             stream: (request.allow_stream && request.method == FetchMethod::Get).then_some(stream),
+            fields: Some(Fields::new(&request.headers)?),
+            crossed: Some(crossed),
             method: request.method,
             body,
         })
@@ -1377,29 +1389,23 @@ impl<'a> RequestPolicy<'a> {
             FetchMethod::Get | FetchMethod::Head | FetchMethod::Post
         )
     }
-    fn unsafe_media(&self) -> bool {
-        self.body.is_some_and(|p| {
-            !(p.media.is_empty()
-                || p.media.eq_ignore_ascii_case("text/plain")
-                || p.media.eq_ignore_ascii_case("text/plain;charset=UTF-8")
-                || p.media
-                    .eq_ignore_ascii_case("application/x-www-form-urlencoded")
-                || p.media
-                    .eq_ignore_ascii_case("application/x-www-form-urlencoded;charset=UTF-8"))
-        })
-    }
 
-    fn redirect(&mut self, status: u16) {
-        if (matches!(status, 301 | 302) && self.method == FetchMethod::Post)
-            || (status == 303 && !matches!(self.method, FetchMethod::Get | FetchMethod::Head))
-        {
+    fn redirect(&mut self, status: u16, changed_origin: bool) {
+        let dropped_body = (matches!(status, 301 | 302) && self.method == FetchMethod::Post)
+            || (status == 303 && !matches!(self.method, FetchMethod::Get | FetchMethod::Head));
+        if let Some(f) = &mut self.fields {
+            f.redirect(changed_origin, dropped_body);
+        }
+        if dropped_body {
             self.method = FetchMethod::Get;
             self.body = None;
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn preflight(
         &self,
+        fields: &[(&str, &str)],
         fetcher: &dyn Fetcher,
         url: &str,
         ask: Ask,
@@ -1407,8 +1413,12 @@ impl<'a> RequestPolicy<'a> {
         stopped: &dyn Fn() -> bool,
         reply: &mut Reply,
     ) -> Result<(), Failure> {
-        let media = self.unsafe_media();
-        if self.simple_method() && !media {
+        let names = self
+            .fields
+            .map(|custom| custom.requested(fields))
+            .transpose()?;
+        let names = names.as_deref().unwrap_or("");
+        if self.simple_method() && names.is_empty() {
             return Ok(());
         }
         fetcher
@@ -1422,7 +1432,7 @@ impl<'a> RequestPolicy<'a> {
                 origin,
                 ScriptHop::Preflight {
                     method: self.method,
-                    media,
+                    names,
                 },
                 reply,
             )
@@ -1440,11 +1450,9 @@ impl<'a> RequestPolicy<'a> {
                 reply,
                 "access-control-allow-methods",
                 !self.simple_method(),
-                |s| s == verb(self.method),
+                |s| s == "*" || s == verb(self.method),
             )
-            || !grant_list(reply, "access-control-allow-headers", media, |s| {
-                s.eq_ignore_ascii_case("content-type")
-            })
+            || !headers::allowed(reply, names)
         {
             return Err(Failure::Fetch);
         }
@@ -1466,14 +1474,10 @@ fn grant_list(reply: &Reply, name: &str, required: bool, matches: impl Fn(&str) 
     {
         for token in value.split(',') {
             let token = token.trim_matches([' ', '\t']);
-            if token.is_empty()
-                || !token
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"-_.*".contains(&b))
-            {
+            if !headers::token(token) {
                 return false;
             }
-            found |= token == "*" || matches(token);
+            found |= matches(token);
         }
     }
     found
@@ -1582,17 +1586,29 @@ pub fn subresource_request(
         };
         let target = url.text();
         let mut download = None;
-        let reply = if let Some(b) = bound.filter(|b| granted || b.method != FetchMethod::Get) {
+        let head = match bound.and_then(|b| b.fields) {
+            Some(fields) => fields.prepare(bound.and_then(|b| b.body).map_or("", |b| b.media))?,
+            None => Head::default(),
+        };
+        let fields = head.get()?;
+        let reply = if let Some(b) = bound.filter(|b| {
+            granted || b.method != FetchMethod::Get || (!fields.is_empty() && b.stream.is_none())
+        }) {
             let mut reply = Reply::default();
             if granted {
-                b.preflight(fetcher, &target, ask, origin, stopped, &mut reply)?;
+                b.preflight(fields, fetcher, &target, ask, origin, stopped, &mut reply)?;
             }
             let result = fetcher.script(
                 &target,
                 ask,
                 cookie,
-                origin,
+                if !granted && b.method == FetchMethod::Get {
+                    ""
+                } else {
+                    origin
+                },
                 ScriptHop::Request {
+                    fields,
                     method: b.method,
                     body: b.body,
                 },
@@ -1605,7 +1621,7 @@ pub fn subresource_request(
             reply
         } else if bound.is_some_and(|b| b.stream.is_some()) {
             let mut reply = Reply::default();
-            download = fetcher.live_get(&target, ask, cookie, stopped, &mut reply)?;
+            download = fetcher.live_get(&target, ask, cookie, fields, stopped, &mut reply)?;
             reply
         } else {
             fetcher
@@ -1652,6 +1668,9 @@ pub fn subresource_request(
         let location = match reply.header("location") {
             Some(location) if REDIRECTS.contains(&reply.status) => location,
             _ => {
+                if let Some(flag) = bound.and_then(|b| b.crossed) {
+                    flag.set(cross);
+                }
                 if let Some(stream) = bound.and_then(|b| b.stream) {
                     stream.set(download);
                 }
@@ -1670,13 +1689,14 @@ pub fn subresource_request(
             }
         };
         crossed = cross;
-        if let Some(b) = &mut bound {
-            b.redirect(reply.status);
-        }
-        url = match td_url::resolve(&url, location) {
-            Ok(Reference::Fetch { url, .. }) => url,
+        let next = match td_url::resolve(&url, location) {
+            Ok(Reference::Fetch { url, .. }) => asked(&bound, url),
             Ok(Reference::Other { .. }) | Err(_) => return Err(Failure::Redirect),
         };
+        if let Some(b) = &mut bound {
+            b.redirect(reply.status, url.origin() != next.origin());
+        }
+        url = next;
     }
     Err(Failure::Redirect)
 }
@@ -1706,6 +1726,8 @@ pub mod tests {
         /// Each POST's `origin` header, in order.
         pub post_origins: Mutex<Vec<String>>,
         pub preflights: Mutex<Vec<(String, FetchMethod, bool)>>,
+        pub requested: Mutex<Vec<String>>,
+        pub sent_fields: Mutex<Vec<(String, String, String)>>,
         pub methods: Mutex<Vec<FetchMethod>>,
     }
 
@@ -1735,8 +1757,16 @@ pub mod tests {
     fn origin_bearing_get_and_post_send_only_present_fields() {
         for media in ["", "text/plain"] {
             for cookie in ["", "x=y"] {
-                let (all, n) = script_headers("*/*", "https://example.org", media, cookie);
-                let headers = &all[..n];
+                let fields = [("content-type", media)];
+                let all = Head::request(
+                    "*/*",
+                    "https://example.org",
+                    cookie,
+                    if media.is_empty() { &[] } else { &fields },
+                )
+                .ok()
+                .unwrap();
+                let headers = all.get().ok().unwrap();
                 assert_eq!(
                     &headers[..3],
                     &[
@@ -1944,7 +1974,9 @@ pub mod tests {
         ) -> Result<(), Failure> {
             self.origins.lock().unwrap().push(origin.into());
             *storage = match hop {
-                ScriptHop::Preflight { method, media } => {
+                ScriptHop::Preflight { method, names } => {
+                    self.requested.lock().unwrap().push(names.into());
+                    let media = names.split(',').any(|k| k == "content-type");
                     assert!(cookie.is_empty());
                     assert!(ask.public && ask.deadline.is_some() && ask.limit <= 64 << 10);
                     self.preflights
@@ -1963,7 +1995,17 @@ pub mod tests {
                         .map(|(_, r)| r.clone())
                         .ok_or_else(|| format!("no preflight for {url}"))
                 }
-                ScriptHop::Request { method, body } => {
+                ScriptHop::Request {
+                    method,
+                    body,
+                    fields,
+                } => {
+                    for &(k, v) in fields {
+                        self.sent_fields
+                            .lock()
+                            .unwrap()
+                            .push((url.into(), k.into(), v.into()));
+                    }
                     self.methods.lock().unwrap().push(method);
                     match body {
                         Some(body) => self.post(url, ask, cookie, origin, body),

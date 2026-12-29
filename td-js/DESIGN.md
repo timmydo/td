@@ -2204,9 +2204,11 @@ td-js-web's opt-in fetch queue implements the asynchronous handoff
 and response task (td-js-web/DESIGN.md, "Asynchronous Fetch"). The
 host applies policy, deadlines and the shared slot limits. td-web
 currently grants public HTTPS under the CORS and preflight rules
-in td-web/DESIGN.md §10. Local reach remains to come. The bridge
-subtracts
-the request upload from the maximum reply size.
+in td-web/DESIGN.md §10. The host validates the script's headers,
+asks for each non-simple field at every cross-origin hop and
+returns only the filtered fields of the final response. Local
+reach remains to come. The bridge subtracts the request upload
+from the maximum reply size.
 
 ### Timing
 

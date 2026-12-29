@@ -385,6 +385,7 @@ fn file_reader_shares_blob_brand_with_fetch() {
             &mut host,
             &req.ticket,
             FetchReply::Response {
+                headers: "",
                 status: 200,
                 url: "https://t.example/test",
                 redirected: false,

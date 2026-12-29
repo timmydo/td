@@ -16,6 +16,89 @@ fn load(markup: &str, h: &mut Clock) -> Result<Option<Session>, Termination> {
 }
 
 #[test]
+fn headers_blob_uses_the_current_type_without_reviving_a_deleted_label() {
+    let mut s = session(
+        r#"<p id=x>.</p><script>
+       const n=document.getElementById("x");
+       const req=new Request("https://example.org/",{method:"POST",body:"data"});
+       req.headers.delete("content-type");
+       const r=new Response("data");r.headers.set("Content-Type","application/json");
+       const c=r.clone(); c.headers.delete("Content-Type");
+       Promise.all([r.blob(),c.blob(),req.clone().blob()]).then(([a,b,d])=>{
+           n.textContent=a.type+"/"+b.type+"/"+d.type;
+       });
+       fetch(req);
+    </script>"#,
+    );
+    let sent = s.take_fetch().unwrap();
+    assert!(sent.headers.is_empty());
+    assert_eq!(sent.body.unwrap().content_type(), None);
+    assert_timer_text(&mut s, "application/json//");
+}
+
+#[test]
+fn headers_combine_sort_and_guard_snapshots() {
+    let mut s = session(
+        r#"<p id=x>start</p><script>
+      const n=document.getElementById("x");
+      try {
+        const h = new Headers([["X-z","  a\t"],["x-A","first"],["X-Z","b"]]);
+        if (h.get('X-Z')!=='a, b' || !h.has('x-a') || h.get('absent')!==null) throw 1;
+        const rows=[];
+        h.forEach((v,k,self)=>{if(self!==h)throw 2;rows.push(k+'='+v)});
+        if(rows.join('|')!=='x-a=first|x-z=a, b')throw 3;
+        if([...h.keys()].join()!=='x-a,x-z'||[...h.values()].join()!=='first,a, b'||[...h][1][0]!=='x-z')throw 4;
+        h.delete("X-A"); h.set("Cookie","a=1");
+        const r=new Request("https://example.org/",{method:"POST",headers:h,body:"data"});
+        const c=r.clone();
+        h.set("x-z","later"); c.headers.set("X-z","copy");
+        for(const key of ['Cookie','Set-Cookie','Host','Origin','Referer','Content-Length','Connection',
+           'Sec-Fetch-Site','Proxy-Authorization','Access-Control-Request-Headers','User-Agent']) {
+           r.headers.append(key,'bad');
+           if(r.headers.has(key))throw 5;
+        }
+        r.headers.set('X-HTTP-Method-Override','GET, TRACE');
+        if(r.headers.has('x-http-method-override') || r.headers.get('x-z')!=='a, b')throw 6;
+        if(!r.headers.get('Content-type').startsWith('text/plain'))throw 7;
+        const a=new Response("abc",{headers:{"X-A":"v","set-cookie":"no"}});
+        const b=a.clone();a.headers.delete("x-a");
+        if(b.headers.get('x-A')!=='v'||b.headers.has('set-cookie'))throw 8;
+        for(const fail of [()=>new Headers([['x']]),()=>h.get('bad name'),()=>h.set('ok','bad\r\nname'),
+          ()=>new Headers({'x':'\0'}),()=>h.delete(''),()=>h.set('x','€')]) {
+          let failed=false;try{fail()}catch(e){failed=e instanceof TypeError;}if(!failed)throw 9;
+        }
+        n.textContent='ready';
+      } catch(e) { n.textContent=String(e); }
+    </script>"#,
+    );
+    assert_timer_text(&mut s, "ready");
+}
+
+#[test]
+fn headers_xhr_validates_before_sending_and_resets_on_open() {
+    let mut s = session(
+        r#"<p id=x>start</p><script>
+      const n=document.getElementById("x"),x=new XMLHttpRequest();
+      try {
+        const wrong=(f,name)=>{try{f();return false;}catch(e){return e.name===name;}};
+        if (!wrong(()=>x.setRequestHeader('X','v'),'InvalidStateError'))throw 1;
+        x.open('GET','https://example.org/');
+        if(!wrong(()=>x.setRequestHeader('bad key','v'),'SyntaxError'))throw 2;
+        if(!wrong(()=>x.setRequestHeader('X','a\r\nb'),'SyntaxError'))throw 3;
+        x.setRequestHeader('x-old','no'); x.open('GET','https://example.org/');
+        if(x.getResponseHeader('x')!==null||x.getAllResponseHeaders()!=='')throw 4;
+        x.setRequestHeader('Cookie','ignored');
+        x.setRequestHeader('X-Test',' a ');x.setRequestHeader('x-test','b');x.send();
+        if(!wrong(()=>x.setRequestHeader('X','v'),'InvalidStateError'))throw 5;
+        n.textContent='sent';
+      } catch(e) { n.textContent=String(e); }
+    </script>"#,
+    );
+    assert_timer_text(&mut s, "sent");
+    assert_eq!(s.take_fetch().unwrap().headers.as_str(), "x-test:a, b\n");
+}
+
+#[test]
 fn promise_completes_after_delivery() {
     let mut h = Clock::default();
     let mut s = load(
@@ -48,6 +131,7 @@ fn promise_completes_after_delivery() {
             &mut h,
             &req.ticket,
             FetchReply::Response {
+                headers: "",
                 url: "https://t.example/data",
                 status: 200,
                 body: b"\xef\xbb\xbf{\"key\":\"B\"}",
@@ -66,6 +150,7 @@ fn session(markup: &str) -> Session {
 
 fn response(status: u16, body: &str) -> FetchReply<'_> {
     FetchReply::Response {
+        headers: "",
         url: "https://t.example/",
         status,
         body: body.as_bytes(),
@@ -114,6 +199,7 @@ fn explicit_queue_and_policy_inputs() {
             &mut h,
             &first.ticket,
             FetchReply::Response {
+                headers: "",
                 url: "https://t.example/new",
                 status: 200,
                 body: b"withheld",
@@ -288,7 +374,7 @@ fn bounds_and_task_termination() {
         fetch("bad",{method:"TRACE"}).catch(denied);
         fetch("bad",{method:"POST",body:"€".repeat(349526)}).catch(denied);
         fetch("bad",{body:'no GET body'}).catch(denied);
-        fetch("bad",{headers:{Cookie:"not sent"}}).catch(denied);
+        fetch("bad",{headers:{"bad name":"not sent"}}).catch(denied);
         fetch("x".repeat(2049)).catch(denied);
         for(let i=0;i<5;i++)fetch(i).catch(denied);
     </script>"#,
@@ -490,6 +576,7 @@ fn binary_reads_are_independent_and_never_lend_the_reply() {
             &mut Clock::default(),
             &req.ticket,
             FetchReply::Response {
+                headers: "",
                 status: 200,
                 url: "https://t.example/bytes",
                 redirected: false,
@@ -585,6 +672,7 @@ fn invalid_binary_bodies_and_combined_reply_bound() {
             &mut Clock::default(),
             &req.ticket,
             FetchReply::Response {
+                headers: "",
                 status: 200,
                 url: "https://t.example/upload",
                 redirected: false,
@@ -834,6 +922,7 @@ fn stream_test(markup: &str, status: u16, bytes: &[u8], want: &str) {
         &mut Clock::default(),
         &request.ticket,
         FetchReply::Response {
+            headers: "",
             url: "https://api.example/",
             status,
             body: bytes,
@@ -1067,7 +1156,7 @@ fn constructed_response_streams_private_bytes_and_checks_status() {
             ()=>new Response(null,{statusText:"a\r\nb"}),()=>new Request("bad:"),
             ()=>new Request("https://example.org/",{body:"x"}),
             ()=>new Request("https://example.org/",{method:"POST",body:new Uint8Array(1048577)}),
-            ()=>new Request("https://example.org/",{headers:{cookie:"x"}})
+            ()=>new Request("https://example.org/",{headers:{"bad name":"x"}})
         ]){let threw=false; try{bad()}catch(e){threw=true;}if(!threw)throw 3;}
     </script>"#,
     );

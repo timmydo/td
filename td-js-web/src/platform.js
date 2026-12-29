@@ -3125,7 +3125,7 @@
     const reply=installFetch && installFetch(eventAPI,installSocket,blobs);
     return (type,id,payload,code,flags,signature)=>{
         if(type==="passkey")return forms.finish(id,payload,code,flags,signature);
-        if(typeof type==="number") return reply.fetch(type,id,payload,code,flags);
+        if(typeof type==="number") return reply.fetch(type,id,payload,code,flags,signature);
         if(type==="socket") return reply.socket(id,payload,code,flags);
         if(type==="worker") return workerReply(id,payload);
         if(type==="fragment" || type==="traverse") return moveHistory(type,id);

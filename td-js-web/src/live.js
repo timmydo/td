@@ -76,7 +76,7 @@
                 apply(set,out,[new Bytes(node.bytes),at]);
                 at+=apply(length,node.bytes,[]);
             }
-            value=readBytes(bytes,read.mode);
+            value=readBytes(bytes,read.mode,s.data.type);
         } catch(e) {
             close(s);
             read.reject(e);

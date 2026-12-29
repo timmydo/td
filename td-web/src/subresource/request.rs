@@ -53,6 +53,7 @@ enum Response {
 }
 
 struct Fetched {
+    headers: BudgetString,
     live: Option<BudgetShared<Feed>>,
     url: BudgetString,
     status: u16,
@@ -165,7 +166,8 @@ impl Exchange {
         if !doc.https || !url.https {
             return None;
         }
-        let bound = fetch::RequestPolicy::script(doc.origin(), req, stream)?;
+        let crossed = Cell::new(false);
+        let bound = fetch::RequestPolicy::script(doc.origin(), req, stream, &crossed)?;
         let sent = req.body.as_ref().map_or(0, |b| b.as_bytes().len() as u64);
         let budget = req.reference.budget();
         let site = Site::of(&doc, budget).ok()?;
@@ -209,6 +211,7 @@ impl Exchange {
             None
         };
         Some(Response::Fetch(Fetched {
+            headers: fetch::response_headers(&loaded.reply, crossed.get(), budget)?,
             live,
             url: blocking::page_text(&loaded.url, budget).ok()?,
             status: loaded.reply.status,
@@ -462,16 +465,19 @@ impl Request {
         let reply = match answer {
             Some(Some(Response::Fetch(Fetched {
                 live: Some(_),
+                headers,
                 url,
                 status,
                 redirected,
                 ..
             }))) if !stopped && !req.ticket.cancelled() => FetchReply::Stream {
+                headers: headers.as_str(),
                 url: url.as_str(),
                 status: *status,
                 redirected: *redirected,
             },
             Some(Some(Response::Fetch(r))) if !stopped => FetchReply::Response {
+                headers: r.headers.as_str(),
                 url: r.url.as_str(),
                 status: r.status,
                 body: &r.body,
@@ -554,6 +560,7 @@ mod tests {
             lost: false,
         };
         let response = Fetched {
+            headers: BudgetString::new(&b).unwrap(),
             url: BudgetString::copy(&b, "https://example.org/stream").unwrap(),
             status: 200,
             body: td_alloc::Buffer::copy(&b, &[]).unwrap(),

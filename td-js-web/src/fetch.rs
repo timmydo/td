@@ -9,6 +9,8 @@ const SLOTS: usize = 4;
 const MAX_URL: usize = 2048;
 const MAX_BODY: usize = 1 << 20;
 const MAX_TYPE: usize = 2048;
+// One fetch-service request has at most 64 fields of at most 8 KiB.
+const MAX_FIELDS: usize = 64 * 8192;
 const MAX_RESPONSE: usize = 4 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,6 +89,8 @@ pub struct FetchRequest {
     /// browser's document URL. Never pass this directly to a transport.
     pub reference: BudgetString,
     pub method: FetchMethod,
+    /// Untrusted name:value lines. The host validates all fields at each hop.
+    pub headers: BudgetString,
     pub body: Option<FetchBody>,
     pub credentials: FetchCredentials,
     pub same_origin_only: bool,
@@ -98,9 +102,11 @@ pub struct FetchRequest {
 }
 
 /// The host must filter the final URL and body according to the
-/// request's policy before delivering a response. No raw headers.
+/// request's policy before delivering a response. Include only the final
+/// filtered name:value lines, with LF after each and no cookie fields.
 pub enum FetchReply<'a> {
     Response {
+        headers: &'a str,
         url: &'a str,
         status: u16,
         body: &'a [u8],
@@ -108,6 +114,7 @@ pub enum FetchReply<'a> {
     },
     /// Open a pull-driven response. A null-body status is immediately final.
     Stream {
+        headers: &'a str,
         url: &'a str,
         status: u16,
         redirected: bool,
@@ -159,7 +166,11 @@ impl Queue {
         &mut self,
         ticket: &FetchTicket,
         reply: FetchReply<'a>,
-    ) -> Option<[Argument<'a>; 5]> {
+    ) -> Option<[Argument<'a>; 6]> {
+        let fields = match &reply {
+            FetchReply::Stream { headers, .. } | FetchReply::Response { headers, .. } => *headers,
+            _ => "",
+        };
         let pos = self
             .pending
             .iter()
@@ -183,6 +194,7 @@ impl Queue {
                             Argument::Text(""),
                             Argument::Bytes(bytes),
                             Argument::Number(8.0),
+                            Argument::Text(""),
                         ]);
                     }
                 }
@@ -193,6 +205,7 @@ impl Queue {
             url,
             status,
             redirected,
+            ..
         } = reply
         {
             if p.allow_stream
@@ -213,6 +226,7 @@ impl Queue {
                     Argument::Text(url),
                     Argument::Bytes(&[]),
                     Argument::Number(f64::from(flags)),
+                    Argument::Text(fields),
                 ]);
             }
         } else if matches!(reply, FetchReply::Chunk(_)) {
@@ -225,6 +239,7 @@ impl Queue {
                 url,
                 body,
                 redirected,
+                ..
             } if (200..=599).contains(&status)
                 && url.len() <= MAX_URL
                 && body.len() <= MAX_RESPONSE - p.sent
@@ -247,6 +262,7 @@ impl Queue {
             Argument::Text(url),
             Argument::Bytes(body),
             Argument::Number(f64::from(flags)),
+            Argument::Text(if status > 0 { fields } else { "" }),
         ])
     }
 
@@ -297,6 +313,7 @@ impl Queue {
         let reject_redirects = flags & 4 != 0;
         let b = self.pending.budget();
         let reference = text(b, host, call.text(4)?, MAX_URL)?;
+        let headers = text(b, host, call.text(7)?, MAX_FIELDS)?;
         let allow_stream = method == FetchMethod::Get && flags & 32 != 0;
         let body = match (flags & !32) >> 3 {
             0 => None,
@@ -336,6 +353,7 @@ impl Queue {
         let request = FetchRequest {
             ticket,
             reference,
+            headers,
             method,
             body,
             credentials,

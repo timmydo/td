@@ -21,10 +21,45 @@ fn page(source: &str, host: &mut Clock) -> Session {
 
 fn stream() -> FetchReply<'static> {
     FetchReply::Stream {
+        headers: "",
         url: "https://example.org/path",
         status: 200,
         redirected: false,
     }
+}
+
+#[test]
+fn live_headers_reach_the_reader_and_its_clone_before_the_first_chunk() {
+    let mut host = Clock::default();
+    let mut s = page(
+        r#"<p id=x>.</p><script>
+        const x=document.querySelector('p');
+        fetch('path').then(async r=>{
+            const c=r.clone();
+            x.textContent=c.headers.get("x-field")+' '+r.headers.get("content-type");
+            try { c.headers.delete("x-field"); }catch(e){x.textContent+=' '+e.name;}
+            x.textContent+=' '+(await c.blob()).type;
+        });
+    </script>"#,
+        &mut host,
+    );
+    let req = s.take_fetch().unwrap();
+    let ticket = &req.ticket;
+    let head = FetchReply::Stream {
+        headers: "Content-Type:text/plain\nx-field:a\nx-field:b\n",
+        url: "https://example.org/path",
+        status: 200,
+        redirected: false,
+    };
+    assert!(s.deliver_reply(&mut host, ticket, head).unwrap());
+    assert_timer_text(&mut s, "a, b text/plain TypeError");
+    for chunk in [&b"line"[..], &[]] {
+        assert!(ticket.wants_chunk());
+        assert!(s
+            .deliver_reply(&mut host, ticket, FetchReply::Chunk(chunk))
+            .unwrap());
+    }
+    assert_timer_text(&mut s, "a, b text/plain TypeError text/plain");
 }
 
 #[test]

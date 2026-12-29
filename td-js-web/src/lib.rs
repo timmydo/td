@@ -147,7 +147,9 @@ const FETCH: &[u8] = concat!(
     include_str!("xhr.js"),
     "),socket,(",
     include_str!("live.js"),
-    "),serializeForm)"
+    "),serializeForm,(",
+    include_str!("headers.js"),
+    "))"
 )
 .as_bytes();
 

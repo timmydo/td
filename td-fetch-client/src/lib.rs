@@ -30,8 +30,8 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-pub use protocol::{over_limit, MAX_REQUEST_BODY, MAX_TLS_CA};
-use protocol::{script_https, MAX_LINE, MAX_RESPONSE_BODY as DEFAULT_LIMIT, PROTOCOL};
+pub use protocol::{over_limit, MAX_HEADERS, MAX_LINE, MAX_REQUEST_BODY, MAX_TLS_CA};
+use protocol::{script_https, MAX_RESPONSE_BODY as DEFAULT_LIMIT, PROTOCOL};
 use reply::MAX_CHUNK;
 const SOCKET_DIRECTORY: &str = "td-fetch";
 const SOCKET_FILE: &str = "socket";

@@ -781,8 +781,8 @@ policy pins the queue to same-origin mode, including for XHR.
 
 Request inputs support a URL string or a Request, the seven script methods,
 credentials capped at same-origin, cors or same-origin mode, follow
-or error redirects and AbortSignal. Unsupported methods, request
-headers and integrity options reject. The reference is bounded to
+or error redirects, headers and AbortSignal. Unsupported methods
+and integrity options reject. The reference is bounded to
 2048 bytes and the upload to 1 MiB. A full queue or a refused request
 allocation rejects too.
 Only uppercase PATCH is supported for that method.
@@ -795,14 +795,24 @@ transfers its unconsumed body unless a replacement is supplied.
 A locked or used body cannot be transferred or cloned. Request
 body reads follow Response below, except that the signal cancels
 network work and the resulting response body. Reading the original
-local upload does not depend on its signal. Both constructors reject
-headers.
+local upload does not depend on its signal.
+
+Headers accepts a record or a sequence of pairs. Its private list
+folds names to lower case, joins repeated fields and iterates in
+name order. Request and Response snapshot their initial headers
+and clone the list independently. Request drops [forbidden
+names](https://fetch.spec.whatwg.org/#forbidden-request-header)
+and user-agent. Neither cookie-setting field is visible. Network
+reply lists are immutable. The host receives untrusted name:value
+lines and validates even the fields the binding would refuse.
+One head fits the fetch service's 64 lines of 8192 bytes each,
+including its own fields and framing.
 
 `new Response` accepts a body up to 4 MiB of the same kinds as
 an upload, a status from 200 to 599 and status text. Status 204,
 205 and 304 forbid a body. No transport capability is involved.
-An author body preserves its type for blob(), while network replies
-expose neither a type nor status text.
+Network replies have an empty status text. A received Content-Type
+supplies the media type for blob().
 
 An upload can be a UTF-8 string, a fixed buffer source, a Blob,
 a File or URLSearchParams. The queue copies the bytes before
@@ -852,24 +862,26 @@ error and cancellation emits abort. Each ends with loadend unless
 a handler resets or reopens the object. The object exposes status,
 responseURL, responseText and text, JSON, arraybuffer or Blob
 responses. Invalid JSON returns null. There are no synchronous
-requests, custom headers, progress, timeouts, upload listeners,
-cross-origin credentials or document responses.
+requests, progress, timeouts, upload listeners, cross-origin
+credentials or document responses. setRequestHeader appends to
+the request list between open and send. getResponseHeader and
+getAllResponseHeaders read the filtered response list from
+HEADERS_RECEIVED. A new open clears both lists.
 
 The host supplies the final URL (at most 2048 bytes), HTTP status,
-redirect flag and body bytes after transport decoding. No raw
-headers cross the boundary. A reply and the request's retained
+redirect flag, filtered header lines and body bytes after transport
+decoding. No raw headers cross the boundary. A reply and the request's retained
 upload together have at most 4 MiB. The host enforces the wire
 and decoded size limits before delivery. An HTTP error status
 resolves normally. Network errors reject with TypeError.
 
-A Response exposes url, status, ok, redirected, clone, bodyUsed and
+A Response exposes url, status, ok, redirected, headers, clone, bodyUsed and
 one-shot body reads. Clones share private bytes. A read releases
 that response's reference even on invalid JSON. HEAD and null-body
 statuses give repeatable empty reads. text() and json() decode as
 UTF-8 with replacement and strip one leading BOM. arrayBuffer() and
 bytes() give fresh mutable copies. blob() shares the private snapshot
-with a Blob whose type is empty because the host passes no response
-headers.
+with a Blob, using the Content-Type header when available.
 
 Response.body exposes a ReadableStream. HEAD and null-body
 responses expose null.

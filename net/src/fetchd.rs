@@ -1487,6 +1487,7 @@ fn send_origin(
                 | "access-control-allow-origin"
                 | "access-control-allow-methods"
                 | "access-control-allow-headers"
+                | "access-control-expose-headers"
         ) && response
             .header_values(name)
             .any(|value| std::str::from_utf8(value).is_err())
@@ -3798,6 +3799,7 @@ mod tests {
             "Access-Control-Allow-Origin",
             "Access-Control-Allow-Methods",
             "Access-Control-Allow-Headers",
+            "Access-Control-Expose-Headers",
             "Location",
         ] {
             let mut answer=format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n{name}: *\r\n{name}: ").into_bytes();

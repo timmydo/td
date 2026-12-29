@@ -3228,18 +3228,28 @@ without a body or media type. A 303 also converts PUT, PATCH, DELETE
 and OPTIONS. Other redirects preserve the method, body and type.
 
 Same-origin mode and any enforced CSP require the document's exact
-origin at every hop. Cross-origin GET, HEAD and POST are simple with
-no media type or a label of text/plain or application/x-www-form-urlencoded.
-Either label can end in `;charset=UTF-8`. Compare ignoring ASCII case.
+origin at every hop. Validate script fields again before use. Drop
+forbidden request fields and user-agent in the binding and reject
+a list that still contains them. The service accepts lower-case ASCII
+letters, digits and hyphens in request names. Count the host's fields
+against the same 64-line limit and the framing against the same
+8192-byte line limit. Strip Authorization on a change of origin and
+body fields when a redirect changes the method to GET.
+Cross-origin GET, HEAD and POST are simple only with simple fields.
+Use the [Fetch safelist](https://fetch.spec.whatwg.org/#cors-safelisted-request-header)
+for Accept, Accept-Language and Content-Language, a single bytes
+range with a start and Content-Type of text/plain or
+application/x-www-form-urlencoded, optionally with `;charset=UTF-8`
+(ASCII case insensitive). Keep the 128-byte value limit.
 For each other cross-origin hop, first send an OPTIONS preflight
 without cookies or upload. Keep the same slot and deadline and cap
 its body at 64 KiB. Refuse redirects and non-2xx statuses. Require
 the requested non-simple method in Access-Control-Allow-Methods
-and permission for Content-Type in Access-Control-Allow-Headers if
-the media type was non-simple. A wildcard grants either. Compare
-methods exactly and header names ignoring ASCII case. In lists
-accept nonempty comma-separated tokens of ASCII letters, digits,
-hyphen, underscore, period and asterisk. Cache no grants.
+and permission for every non-simple field in Access-Control-Allow-Headers.
+Send just their names in sorted order. Wildcards never grant
+Authorization. Compare methods exactly and header names ignoring
+ASCII case. Require valid HTTP tokens throughout each list.
+Cache no grants.
 Every cross-origin response, including a preflight or redirect,
 must have one Access-Control-Allow-Origin field matching the sent
 origin exactly or a wildcard. After a cross-origin hop the remaining
@@ -3250,8 +3260,12 @@ hop, even on another port, or any hop thereafter.
 The host follows at most five redirects and rejects a redirect with
 multiple locations. In error mode it rejects any redirect status,
 even without a Location (Fetch §4.4). It sends no referrer.
-No headers reach script. The host delivers the bounded body bytes
-unchanged. Text and JSON reads decode UTF-8, replacing malformed
+Only the final response's headers can reach script. Always withhold
+Set-Cookie and Set-Cookie2. After any cross-origin hop, allow only
+Cache-Control, Content-Language, Content-Length, Content-Type,
+Expires, Last-Modified, Pragma and fields Access-Control-Expose-Headers
+grants. A wildcard there grants all except the cookie fields. A
+malformed list grants nothing. Deliver the bounded body unchanged. Text and JSON reads decode UTF-8, replacing malformed
 sequences and stripping one leading BOM. Binary and Blob reads keep
 every byte. HTTP error statuses resolve normally. Denied,
 late or malformed responses reject with a network error. See

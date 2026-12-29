@@ -422,6 +422,7 @@ fn combined_grant_is_checked_again_on_fetch_delivery() {
             &mut h,
             &request.ticket,
             FetchReply::Response {
+                headers: "",
                 url: "https://a.example/x",
                 status: 200,
                 body: b"",
