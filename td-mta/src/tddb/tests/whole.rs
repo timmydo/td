@@ -995,7 +995,9 @@ fn a_message_comes_in_and_its_answer_goes_out() {
         let sent = place.told("status", b"").1;
         assert!(sent.get("oldest_unsent_minutes").is_none(), "{sent}");
         let events = place.done("logs 5", b"");
-        assert_eq!(events["events"].as_array().unwrap().len(), 5);
+        let events = events["events"].as_array().unwrap();
+        assert_eq!(events.len(), 5);
+        assert!(events.iter().all(|own| own["event"].as_object().is_some()));
         // A server in use is never replaced by a backup.
         let (well, line) = place.told("restore", &backup);
         assert_eq!((well, &line["error"]), (false, &json!("in-use")));
@@ -1134,6 +1136,10 @@ fn a_restore_leaves_a_server_alone_that_got_an_account_meanwhile() {
     mark.set_modified(std::time::SystemTime::now() + day)
         .unwrap();
     assert!(found("backup"));
+
+    // Each command answers one line.
+    let (_, logs) = place.operator("logs", b"");
+    assert_eq!(logs.iter().filter(|byte| **byte == b'\n').count(), 1);
 
     let mut restore = place.begin("restore");
     let mut input = restore.stdin.take().unwrap();

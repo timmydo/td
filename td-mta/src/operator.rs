@@ -2,6 +2,7 @@
 //! commands").
 use super::{adapter, json_text, Failure};
 use std::{
+    borrow::Cow,
     ffi::OsString,
     fs::File,
     io::{self, Read, Write},
@@ -609,15 +610,28 @@ impl<'a> Context<'a> {
             if index > 0 {
                 fields.push(',');
             }
+            let (quote, event) = event(&logged.event);
             fields.push_str(&format!(
-                "{{\"at\":\"{}\",\"service\":\"{}\",\"event\":{}}}",
+                "{{\"at\":\"{}\",\"service\":\"{}\",\"event\":{quote}{event}{quote}}}",
                 date(logged.at),
-                json_text(&logged.service),
-                logged.event
+                json_text(&logged.service)
             ));
         }
         fields.push(']');
         Ok(fields.into())
+    }
+}
+
+/// A record of the log for the line of a command, and its quotes. What is
+/// not one JSON value in plain characters is shown as text: a service that
+/// was broken into may have written anything.
+fn event(text: &str) -> (&'static str, Cow<'_, str>) {
+    let text = text.strip_suffix('\n').unwrap_or(text);
+    let plain = text.bytes().all(|byte| (b' '..=b'~').contains(&byte));
+    if plain && td_json::parse(text).is_ok() {
+        ("", Cow::Borrowed(text))
+    } else {
+        ("\"", Cow::Owned(json_text(text)))
     }
 }
 
@@ -658,6 +672,29 @@ mod tests {
             given.map(|options| (options.run, options.words.first().cloned())),
             Some((PathBuf::from("/run/td-mta"), Some("--run".to_string())))
         );
+    }
+
+    #[test]
+    fn whatever_a_service_logged_stays_one_value_of_the_answer() {
+        let show = |text: &str| {
+            let (quote, event) = event(text);
+            format!("{quote}{event}{quote}")
+        };
+        let whole = r#"{"kind":"started","fields":[1,"a\"b"]}"#;
+        assert_eq!(show(&format!("{whole}\n")), whole);
+        for (text, shown) in [
+            // Two records, and one that is none.
+            ("{}\n{}\n", r#""{}\u000a{}""#),
+            ("{\n}\n", r#""{\u000a}""#),
+            (r#"{}},{"at":"#, r#""{}},{\"at\":""#),
+            ("", r#""""#),
+            // A terminal obeys both of these.
+            ("\"\u{1b}[2J\"", r#""\"\u001b[2J\"""#),
+            ("\"\u{9b}2J\"", r#""\"\u009b2J\"""#),
+        ] {
+            assert_eq!(show(text), shown);
+            assert!(td_json::parse(shown).is_ok());
+        }
     }
 
     #[test]

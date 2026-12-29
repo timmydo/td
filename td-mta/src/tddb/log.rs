@@ -25,14 +25,13 @@ use td_mta_schema::{
 const SLOTS: u64 = 65_536;
 
 impl Store<'_> {
-    /// Add `events` of the service called `name`, or remove what is too old
-    /// if there are none. A change whose answer was lost is not made again:
-    /// no mail depends on the log.
+    /// Add `events` of the service with this role, which the store names, or
+    /// remove what is too old if there are none. A change whose answer was
+    /// lost is not made again: no mail depends on the log.
     pub(super) fn log(
         &self,
         role: Role,
         epoch: StoreEpoch,
-        name: &str,
         events: &[Event],
         end: Instant,
     ) -> Result<(), Error> {
@@ -57,12 +56,7 @@ impl Store<'_> {
             let next = next.ok_or(Error::Corrupt)?;
             let mut rows = Vec::new();
             for (id, text) in (next..).zip(&texts) {
-                let row = [
-                    Value::Uint(id),
-                    Value::Uint(id % SLOTS),
-                    Value::Text(name),
-                    Value::Text(text),
-                ];
+                let row = [Value::Uint(id), Value::Uint(id % SLOTS), Value::Text(text)];
                 push_in(self.budget, &mut rows, row.map(Arg::Value))
                     .map_err(|_| Error::Capacity)?;
             }

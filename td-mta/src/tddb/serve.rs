@@ -189,7 +189,7 @@ impl Process<'_> {
             listener,
             answer: b"421 4.3.2 Not ready yet, try again later\r\n",
         });
-        self.each(Role::Receive, "receive", door, |under| {
+        self.each(Role::Receive, door, |under| {
             let resolved = under.configuration.resolved();
             let policies = under.configuration.policies();
             let candidate = resolved.candidate();
@@ -264,7 +264,7 @@ impl Process<'_> {
             listener,
             answer: b"",
         });
-        self.each(Role::Frontend, "web", door, |under| {
+        self.each(Role::Frontend, door, |under| {
             self.pages(listener, &mut root, under)
         })
     }
@@ -370,7 +370,7 @@ impl Process<'_> {
         let mut boot = [0; 16];
         SystemEntropy::try_new()?.fill(&mut boot)?;
         let unrecorded = Unrecorded::default();
-        self.each(Role::Relay, "relay", None, |under| {
+        self.each(Role::Relay, None, |under| {
             let configuration = under.configuration;
             let handshakes = HandshakePool::new(1)?;
             let mut host = Host::new(
@@ -579,7 +579,6 @@ impl Process<'_> {
     fn each(
         &self,
         role: Role,
-        name: &str,
         door: Option<Door<'_>>,
         mut work: impl FnMut(&Under<'_>) -> Result<(), Error>,
     ) -> Result<(), Error> {
@@ -608,7 +607,7 @@ impl Process<'_> {
                             return Err(Error::Busy);
                         }
                         let end = Instant::now() + LOG;
-                        self.store.log(role, service.epoch, name, events, end)
+                        self.store.log(role, service.epoch, events, end)
                     });
                 });
                 scope.spawn(|| self.watch(role, &under));

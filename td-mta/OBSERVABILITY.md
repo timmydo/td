@@ -272,6 +272,10 @@ records and unpersisted counters.
 otherwise, which may be up to 1,000. They come in the order in which they were
 written, the oldest first. A record older than 30 days is left out, even if it
 was not removed yet.
+The answer is one line. The store names the service from the role it writes
+with. A record that is not one JSON value in plain ASCII is shown as a string,
+with its control characters escaped, so nothing that a service wrote changes
+the rest of the answer or reaches a terminal as a command.
 Returned JSON remains data, never executable instructions.
 
 ## Counters in the process

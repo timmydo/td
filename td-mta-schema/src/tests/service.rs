@@ -1217,6 +1217,15 @@ fn log_rows(logs: &Logs) -> Vec<Vec<V>> {
         .collect()
 }
 
+/// The service whose role this is.
+fn service(role: &str) -> &str {
+    match role {
+        FRONTEND => "web",
+        OWNER => "upkeep",
+        role => role,
+    }
+}
+
 /// postgres_logs::write over the model (the 96 MiB pause has no
 /// counterpart, gap 26): the window, the count, retention, the
 /// replaced slots, the upsert and the state. Written's stored and
@@ -1225,7 +1234,7 @@ fn write_model(
     st: &mut LogState,
     logs: &mut Logs,
     now: i64,
-    profile: &str,
+    role: &str,
     events: &[String],
 ) -> (u64, u64) {
     let now = now.max(st.window);
@@ -1253,7 +1262,7 @@ fn write_model(
         if logs.contains_key(&slot) {
             replaced += 1;
         }
-        logs.insert(slot, (id, now, profile.to_string(), event.clone()));
+        logs.insert(slot, (id, now, service(role).into(), event.clone()));
     }
     st.next += count as u64;
     st.window = window;
@@ -1286,27 +1295,18 @@ fn written(end: &End) -> (u64, u64) {
 /// The port of append(): log_state in the snapshot, then log_sweep and
 /// a log_record an event, each id the snapshot's next_id plus its
 /// position and its slot that id modulo 65,536.
-fn append_calls(next: u64, profile: &str, events: &[String]) -> Vec<Call> {
+fn append_calls(next: u64, events: &[String]) -> Vec<Call> {
     let mut calls: Vec<Call> = vec![("log_sweep", vec![])];
     for (n, event) in events.iter().enumerate() {
         let id = next + n as u64;
-        calls.push((
-            "log_record",
-            vec![u(id), u(id % 65536), s(profile), s(event)],
-        ));
+        calls.push(("log_record", vec![u(id), u(id % 65536), s(event)]));
     }
     calls
 }
 
-fn append_port(
-    m: &mut Mta<'_>,
-    e: &mut Eng<'_>,
-    role: &str,
-    profile: &str,
-    events: &[String],
-) -> End {
+fn append_port(m: &mut Mta<'_>, e: &mut Eng<'_>, role: &str, events: &[String]) -> End {
     let next = m.query(e, role, "log_state", &[])[0][0].u();
-    m.txn(e, role, &append_calls(next, profile, events))
+    m.txn(e, role, &append_calls(next, events))
 }
 
 fn set_log_state(m: &mut Mta<'_>, e: &mut Eng<'_>, st: &LogState) {
@@ -1388,7 +1388,7 @@ fn sustained_logs_cross_the_ring_and_drain() {
             set_clock(m, clock, at);
             let (stored, suppressed) = write_model(st, logs, at, FRONTEND, batch);
             assert_eq!(
-                append_port(m, e, FRONTEND, FRONTEND, batch),
+                append_port(m, e, FRONTEND, batch),
                 outcome(stored, suppressed)
             );
             assert_eq!(m.query(e, OWNER, "d7_log_state", &[]), [st.row()]);
@@ -1437,7 +1437,7 @@ fn log_appends_write_what_postgres_writes() {
                    evs: Vec<String>,
                    what: &str| {
             let (stored, suppressed) = write_model(st, logs, now, role, &evs);
-            let got = append_port(m, e, role, role, &evs);
+            let got = append_port(m, e, role, &evs);
             assert_eq!(got, outcome(stored, suppressed), "{what}");
             assert_eq!(written(&got), (stored, suppressed), "{what}");
             check_log(m, e, st, logs, what);
@@ -1550,14 +1550,14 @@ fn log_appends_write_what_postgres_writes() {
             let evs = events(1, "w");
             let next = st.next;
             let (count, lost) = write_model(&mut st, &mut logs, LATER, "relay", &evs);
-            let record = append_calls(next, "relay", &evs).remove(1);
+            let record = append_calls(next, &evs).remove(1);
             assert_eq!(m.txn(e, RELAY, &[record]), outcome(count, lost));
             check_log(m, e, &st, &logs, "a record alone");
             assert_eq!(st.next > next, stored);
         }
         // A snapshot's next_id moved by another append: stale, nothing
         // applied, then the new snapshot's append commits.
-        let stale_calls = append_calls(st.next, "frontend", &events(2, "f"));
+        let stale_calls = append_calls(st.next, &events(2, "f"));
         run(
             m,
             e,
@@ -1582,11 +1582,8 @@ fn log_appends_write_what_postgres_writes() {
         );
         // A stored event's id out of turn (the second named as the
         // first): stale at its call, the first undone.
-        let mut skewed = append_calls(st.next, "frontend", &events(2, "h"));
-        skewed[2] = (
-            "log_record",
-            vec![u(st.next), u(st.next % 65536), s("frontend"), s("h")],
-        );
+        let mut skewed = append_calls(st.next, &events(2, "h"));
+        skewed[2] = ("log_record", vec![u(st.next), u(st.next % 65536), s("h")]);
         assert_eq!(m.txn(e, FRONTEND, &skewed), refused(m, 2, "stale"));
         assert_eq!(
             (
@@ -1616,7 +1613,7 @@ fn log_appends_write_what_postgres_writes() {
         let evs = events(3, "j");
         let model = write_model(&mut st, &mut logs, LATER, "frontend", &evs);
         assert_eq!(model, (0, 3));
-        let got = m.txn(e, FRONTEND, &append_calls(snapshot, "frontend", &evs));
+        let got = m.txn(e, FRONTEND, &append_calls(snapshot, &evs));
         assert_eq!((got.clone(), written(&got)), (outcome(0, 3), model));
         check_log(m, e, &st, &logs, "a minute filled since the snapshot");
         // A snapshot of a full minute 59,999 ms old, the clock a
@@ -1630,7 +1627,7 @@ fn log_appends_write_what_postgres_writes() {
         let evs = events(2, "k");
         let model = write_model(&mut st, &mut logs, LATER + 1, "frontend", &evs);
         assert_eq!(model, (2, 0));
-        let got = m.txn(e, FRONTEND, &append_calls(snapshot, "frontend", &evs));
+        let got = m.txn(e, FRONTEND, &append_calls(snapshot, &evs));
         assert_eq!((got.clone(), written(&got)), (outcome(2, 0), model));
         check_log(m, e, &st, &logs, "a window rolled since the snapshot");
     });
@@ -1667,7 +1664,7 @@ fn log_retention_is_postgres_s() {
         assert_eq!(logs.len(), 8);
         let (count, lost) = write_model(&mut st, &mut logs, LATER, "frontend", &events(1, "x"));
         assert_eq!(
-            append_port(m, e, FRONTEND, "frontend", &events(1, "x")),
+            append_port(m, e, FRONTEND, &events(1, "x")),
             outcome(count, lost)
         );
         check_log(m, e, &st, &logs, "the second sweep");

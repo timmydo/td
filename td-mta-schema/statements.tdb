@@ -4843,8 +4843,11 @@ command log_sweep()
 -- snapshot (another append filled the minute, or the window rolled
 -- over), and within one Txn the stored events are the batch's first,
 -- so td-mta's Written takes `stored` as the calls that returned true
--- and `suppressed` as the rest.
-command log_record(id u64, slot u16, profile text(64), event text(1024))
+-- and `suppressed` as the rest. The role names the service, as in
+-- service_seen, so none writes under another's name. All services share
+-- the slots: one that adds more than the others drives out their oldest
+-- events.
+command log_record(id u64, slot u16, event text(1024))
         for frontend, receive, relay, acme, owner {
     let st = select case when now() > window_ms then now() else window_ms end
             as at,
@@ -4866,9 +4869,18 @@ command log_record(id u64, slot u16, profile text(64), event text(1024))
                 and exists(select id from application_logs as l
                     where l.slot = $slot);
         insert application_logs (slot, id, recorded_ms, profile, event)
-            values ($slot, $id, st.at, $profile, $event)
+            values ($slot, $id, st.at,
+                case when caller() = 'frontend' then 'web'
+                    when caller() = 'receive' then 'receive'
+                    when caller() = 'relay' then 'relay'
+                    when caller() = 'acme' then 'acme'
+                    else 'upkeep' end, $event)
             on conflict update set id = $id, recorded_ms = st.at,
-                profile = $profile, event = $event;
+                profile = case when caller() = 'frontend' then 'web'
+                    when caller() = 'receive' then 'receive'
+                    when caller() = 'relay' then 'relay'
+                    when caller() = 'acme' then 'acme'
+                    else 'upkeep' end, event = $event;
         update application_log_state
             set next_id = next_id + 1, window_ms = st.window,
                 used = st.used + 1

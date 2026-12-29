@@ -221,7 +221,7 @@ impl<'a> Issuance<'a> {
             submission: None,
         };
         let event = Event { context, kind };
-        self.store.log(Role::Acme, epoch, "acme", &[event], end)
+        self.store.log(Role::Acme, epoch, &[event], end)
     }
 
     /// Take one step towards a certificate, or a new one, if one is due.
