@@ -106,7 +106,7 @@ fn another_sites_scripts_are_counted_and_their_hosts_named() {
     assert!(page_text(&app).contains("shown"));
     let status = app.status_text().to_string();
     assert!(
-        status.contains("4 scripts from other sites not run (Ctrl+I)"),
+        status.contains("4 scripts from other sites not run (Ctrl+I) · F10 for Open in Firefox"),
         "{status}"
     );
     let text = panel(&mut app);

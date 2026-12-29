@@ -179,6 +179,29 @@ impl Web {
         String::from_utf8(bytes).unwrap()
     }
 
+    fn click_menu_item(&self, compositor: &mut Compositor, label: &str) {
+        let p = self.placement(compositor);
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            let text = self.text();
+            for (row, line) in text.lines().enumerate() {
+                if let Some((before, _)) = line.split_once(label) {
+                    // Readback rounds the glyph origin down to a cell. The
+                    // cell's bottom edge still lies inside the menu row.
+                    let x = p.x + (before.chars().count() + 1) * td_ui::CELL_WIDTH;
+                    let y = p.y + (row + 1) * td_ui::CELL_HEIGHT;
+                    compositor.click(x, y);
+                    return;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "missing menu item {label:?} in {text}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     /// Waits for the window to exit and says whether it exited well.
     fn finish(mut self) -> bool {
         let deadline = Instant::now() + TIMEOUT;
@@ -1219,15 +1242,15 @@ fn link_menu_opens_a_tab_and_the_toolbar_restores_it() {
     let (x, y) = (p.x + 20, p.y + td_ui::chrome::ROW + 10);
     compositor.pointer(x, y, 2);
     compositor.pointer(x, y, 0);
-    compositor.click(x + 40, y + 10);
+    web.click_menu_item(&mut compositor, "Open link in new tab");
     web.until(&article);
     assert_eq!(service.asked(), [HOME, NEXT]);
     let menu = p.x + p.width - 32;
     compositor.click(menu, p.y + 10);
-    compositor.click(menu - 80, p.y + 10 * td_ui::chrome::ROW + 10);
+    web.click_menu_item(&mut compositor, "Close tab");
     web.until(&home);
     compositor.click(menu, p.y + 10);
-    compositor.click(menu - 80, p.y + 2 * td_ui::chrome::ROW + 10);
+    web.click_menu_item(&mut compositor, "Reopen closed tab");
     web.until(&article);
     web.request(&["action", "close"]);
     assert!(web.finish());
@@ -1263,7 +1286,7 @@ fn download_streams_past_the_page_limit_and_cancel_discards_the_partial_file() {
         let (x, y) = (p.x + 20, p.y + td_ui::chrome::ROW + 10);
         compositor.pointer(x, y, 2);
         compositor.pointer(x, y, 0);
-        compositor.click(x + 40, y + 3 * td_ui::chrome::ROW + 10);
+        web.click_menu_item(&mut compositor, "Save link");
         if url == LARGE {
             web.until(&[
                 ("saving", "0"),

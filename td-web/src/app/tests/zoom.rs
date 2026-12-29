@@ -72,7 +72,7 @@ fn control_wheel_and_menu_zoom_are_bounded_and_independent_of_screen_scale() {
     relaid(&mut app);
     assert_eq!(app.pane().density(), 2.0);
     key(&mut app, "F10");
-    app.click_at((1420, 11 * ROW as i64 * 2 + 12), 400);
+    app.click_at((1420, 12 * ROW as i64 * 2 + 12), 400);
     relaid(&mut app);
     assert_eq!(app.pane().density(), 2.2);
     for _ in 0..12 {

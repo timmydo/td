@@ -99,7 +99,7 @@ impl App {
         let Some(menu) = self
             .menu
             .as_mut()
-            .filter(|m| matches!(m.details, Some(Details::Downloads)))
+            .filter(|m| matches!(m.target, MenuFor::Details(Details::Downloads)))
         else {
             return;
         };

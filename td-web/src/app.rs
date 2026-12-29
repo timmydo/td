@@ -7354,6 +7354,7 @@ impl App {
         self.storage.change_mode(self.private, &self.renderer);
         self.script_sites.change_mode(self.private);
         self.firefox.confirmed = false;
+        self.firefox.until = None;
         let _ = self.query.clear();
         self.tabs_counted(before);
         self.let_suggestions_go();

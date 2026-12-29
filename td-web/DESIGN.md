@@ -659,8 +659,8 @@ is text or binary"), text:
   skips page decoding, scripts and resource loads even if another
   disposition header said `inline`. Saving still needs a user action.
 - Anything else is not shown: the page names the type and size and
-  says that Firefox opens it, and, when the server answered `2xx`, that
-  `Ctrl+S` saves it, its body kept for that (below, "Saving"). A reply
+  points to Open in Firefox in the `F10` menu (§8). For a `2xx` reply,
+  it also offers `Ctrl+S` and keeps the body for saving (below). A reply
   that begins `%PDF-`, served with no type or as
   `application/octet-stream`, is one of these, not text, as the WHATWG
   sniffing rules know it. One that is a PDF by td-ui's rule
@@ -1790,8 +1790,10 @@ backticks are percent-encoded, preserving existing escapes. The portal's
 body, files or referring address are passed. A POST result says that
 the form will not be sent again. Private mode requires confirmation
 before its first handoff and warns that Firefox keeps the address in
-history. Changing modes forgets that confirmation. No script action
-or control socket input may activate a handoff or its confirmation.
+history. Changing modes forgets that confirmation and hides late
+replies. A pending request still occupies its slot until it ends.
+No script action or control socket input may activate a handoff or
+its confirmation.
 
 **Links to a terminal session.** `td-mux://HOST/SESSION`, or
 `td-mux://HOST` for a login, is no page: td-web hands it to the portal's
@@ -1971,7 +1973,10 @@ all widths.
 
 The browser menu offers tab actions, bookmarks and history, find,
 reader view, source, save and zoom through the same commands as the keys.
-Close tab is disabled on the last tab. The shared td-ui controller
+It offers Open in Firefox after Save page for the same HTTP and HTTPS
+pages as the page menu. The address held when the menu opened goes
+through the same checks and private confirmation (§7). Close tab is
+disabled on the last tab. The shared td-ui controller
 places and scrolls the menu. Shortcuts give way to labels in a narrow
 window. The window reserves 4 KiB for the controller and its rows
 while open. Use the arrows or Tab and Shift+Tab, then Enter, or press
@@ -3080,7 +3085,8 @@ The status row gives the count, and how many are other sites', after
 the blocked requests. When memory exhaustion stops startup or a later
 task, it says `script stopped: out of memory`. A rejected import can
 leave the session running. The row leaves out those the page's policy forbids,
-which are no loss. The site information (`Ctrl+I`) gives a line for
+which are no loss. A script failure in the status row points to Open
+in Firefox in the `F10` menu. Site information (`Ctrl+I`) gives a line for
 each reason and names up to three of the other sites' hosts, which is
 what its 13 rows hold. The counts live in the page's `Tally`.
 

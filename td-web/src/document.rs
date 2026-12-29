@@ -515,7 +515,8 @@ impl Document {
                 };
                 let said = format!(
                     "{summary} {named}, {size} bytes.\n\n{offer}td-web shows HTML, text, PNG, \
-                     JPEG, GIF, WebP and AVIF; Firefox opens the rest."
+                     JPEG, GIF, WebP and AVIF. To try this address in a running Firefox, \
+                     press F10 and choose Open in Firefox."
                 );
                 let held = match held {
                     Some(body) => {
@@ -2323,7 +2324,10 @@ pub(crate) mod tests {
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines[0], "This is application/pdf, 10 bytes.");
         assert_eq!(lines[1], "Ctrl+S saves it in Downloads.");
-        assert!(lines[2].contains("Firefox opens the rest"), "{lines:?}");
+        assert!(
+            lines[2].contains("F10") && text.contains("Open in Firefox"),
+            "{lines:?}"
+        );
         assert_eq!(doc.page().unwrap().tree.source(), Source::Own);
         assert_eq!(
             doc.held().as_deref().map(|body| body.as_slice()),
@@ -2347,7 +2351,10 @@ pub(crate) mod tests {
         let doc = reply(404, Some("application/pdf"), &[1; 10]);
         let text = text_of(&doc);
         let lines: Vec<&str> = text.lines().collect();
-        assert!(lines[1].contains("Firefox opens the rest"), "{lines:?}");
+        assert!(
+            lines[1].contains("F10") && text.contains("Open in Firefox"),
+            "{lines:?}"
+        );
         assert!(doc.held().is_none());
         let doc = reply(200, Some("text/plain"), b"x");
         assert!(doc.held().is_none());

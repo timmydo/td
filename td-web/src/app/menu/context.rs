@@ -33,7 +33,42 @@ struct Link {
     _charge: td_alloc::Charge,
 }
 
+/// Omit unavailable actions altogether, without leaving a blank row.
+pub(super) fn page_rows<'a, const N: usize>(
+    items: &'a mut [Node<'static, Command>; N],
+    first: usize,
+    firefox: bool,
+) -> &'a mut [Node<'static, Command>] {
+    let mut count = 0;
+    for item in (*items).into_iter().skip(first) {
+        if !firefox
+            && matches!(
+                item.item,
+                Item::Action(Command::Page(
+                    PageAction::FirefoxLink | PageAction::FirefoxPage
+                ))
+            )
+        {
+            continue;
+        }
+        if let Some(slot) = items.get_mut(count) {
+            *slot = item;
+            count += 1;
+        }
+    }
+    items.get_mut(..count).unwrap_or_default()
+}
+
 impl App {
+    pub(super) fn browser_page(&self) -> Option<PageMenu> {
+        Some(PageMenu {
+            link: None,
+            selection: None,
+            firefox: Some(self.firefox_page()?),
+            driven: self.driven,
+        })
+    }
+
     fn hit_link(&mut self, x: i64, y: i64) -> Option<(NodeId, Reference)> {
         let index = self.link_at(x, y)?;
         if self.current.doc.script.is_some() && !self.link_on_path(index, x, y) {
@@ -157,37 +192,17 @@ impl App {
             ),
         ];
         let first = if link.is_some() { 0 } else { 5 };
-        let mut count = 0;
-        for item in items.into_iter().skip(first) {
-            if firefox.is_none()
-                && matches!(
-                    item.item,
-                    Item::Action(Command::Page(
-                        PageAction::FirefoxLink | PageAction::FirefoxPage
-                    ))
-                )
-            {
-                continue;
-            }
-            if let Some(slot) = items.get_mut(count) {
-                *slot = item;
-                count += 1;
-            }
-        }
-        if let Some(shown) = items.get_mut(..count) {
-            let selection = self.current.view.selection;
-            self.show_menu(
-                shown,
-                x,
-                y,
-                Some(PageMenu {
-                    link,
-                    selection,
-                    firefox,
-                    driven: self.driven,
-                }),
-            );
-        }
+        self.show_menu(
+            page_rows(&mut items, first, firefox.is_some()),
+            x,
+            y,
+            MenuFor::Context(PageMenu {
+                link,
+                selection: self.current.view.selection,
+                firefox,
+                driven: self.driven,
+            }),
+        );
     }
 
     fn firefox_page(&self) -> Option<Result<firefox::Target, &'static str>> {
@@ -251,7 +266,7 @@ impl App {
                 &mut rows,
                 0,
                 0,
-                Some(PageMenu {
+                MenuFor::Context(PageMenu {
                     link: None,
                     selection: None,
                     firefox: Some(Ok(target)),

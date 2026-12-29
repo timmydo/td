@@ -5,6 +5,108 @@ fn context(a: &mut App, (x, y): (i64, i64)) {
 }
 
 #[test]
+fn firefox_browser_menu_keeps_the_address_and_requires_a_person() {
+    for scheme in ["http", "https"] {
+        let url = format!("{scheme}://example.org/");
+        let mut a = app(Table::default().page(&url, "text/html", "<p>page"));
+        typed(&mut a, &format!("{url}#before"));
+        let (send, seen) = mpsc::channel();
+        a.firefox.test_open = Some(Arc::new(move |url| {
+            send.send(url.to_owned()).unwrap();
+            firefox::Answer::Opened
+        }));
+        let at = (a.surface.width as i64 - 80, 10 * ROW as i64 + 12);
+        for (open, press) in [(true, false), (false, true)] {
+            a.driven = open;
+            key(&mut a, "F10");
+            assert!(a.browser_menu_open());
+            let menu = framed_text(&mut a);
+            assert!(menu.contains("Open in Firefox"), "{menu}");
+            assert!(!menu.contains("Open link in Firefox"));
+            a.driven = press;
+            a.click_at(at, 100);
+            a.driven = false;
+            assert!(a.status_text().contains("only you can open"));
+            assert!(a.firefox.pending.is_none() && seen.try_recv().is_err());
+        }
+        a.private = true;
+        key(&mut a, "F10");
+        a.current.fragment = Some("after".into());
+        a.click_at(at, 200);
+        assert!(framed_text(&mut a).contains("Firefox keeps URLs in history"));
+        assert!(seen.try_recv().is_err());
+        choose(&mut a, 1);
+        wait(&mut a, |a| a.firefox.pending.is_none());
+        assert_eq!(seen.recv_timeout(WAIT).unwrap(), format!("{url}#before"));
+    }
+}
+
+#[test]
+fn firefox_leaving_private_mode_hides_the_outcome_but_keeps_the_slot() {
+    let mut a = app(site());
+    a.toggle_private();
+    assert!(a.private);
+    let (complete, reply) = mpsc::channel();
+    a.firefox.pending = Some(reply);
+    a.firefox.until = Some(Instant::now() + WAIT);
+    a.toggle_private();
+    assert!(!a.private && a.firefox.pending.is_some());
+    let before = a.status_text().to_string();
+    complete.send(firefox::Answer::Opened).unwrap();
+    a.settle_firefox();
+    assert!(a.firefox.pending.is_none());
+    assert_eq!(a.status_text(), before);
+}
+
+#[test]
+fn firefox_browser_menu_omits_local_and_alternate_views() {
+    let dir = td_fs::TempDir::new("td-web-firefox-views").unwrap();
+    let mut a = app_with_profile(Arc::new(story()), &dir);
+    let absent = |a: &mut App| {
+        key(a, "F10");
+        assert!(a.browser_menu_open());
+        assert!(!framed_text(a).contains("Open in Firefox"));
+        key(a, "Escape");
+    };
+    absent(&mut a);
+    typed(&mut a, "example.org/story");
+    key(&mut a, "C-M-r");
+    settle(&mut a);
+    assert!(a.reading.is_some());
+    absent(&mut a);
+    key(&mut a, "C-M-r");
+    key(&mut a, "C-u");
+    settle(&mut a);
+    assert!(a.current.doc.source);
+    absent(&mut a);
+    a.show_history();
+    settle(&mut a);
+    assert!(a.current.doc.own_list);
+    absent(&mut a);
+}
+
+#[test]
+fn firefox_browser_menu_is_available_from_the_file_notice() {
+    let mut a = app(Table::default().page("https://example.org/file", "application/zip", "data"));
+    typed(&mut a, "example.org/file");
+    let text = framed_text(&mut a);
+    assert!(
+        text.contains("F10") && text.contains("Open in Firefox"),
+        "{text}"
+    );
+    assert!(text.contains("Ctrl+S saves it"));
+    let (send, seen) = mpsc::channel();
+    a.firefox.test_open = Some(Arc::new(move |url| {
+        send.send(url.to_owned()).unwrap();
+        firefox::Answer::Opened
+    }));
+    key(&mut a, "F10");
+    a.click_at((a.surface.width as i64 - 80, 10 * ROW as i64 + 12), 200);
+    wait(&mut a, |a| a.firefox.pending.is_none());
+    assert_eq!(seen.recv_timeout(WAIT).unwrap(), "https://example.org/file");
+}
+
+#[test]
 fn firefox_menu_offers_the_web_page_and_its_http_link() {
     for scheme in ["http", "https"] {
         let url = format!("{scheme}://example.org/");

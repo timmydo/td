@@ -191,7 +191,7 @@ impl Scripts {
         let all = told(&shares).saturating_sub(share(&shares, Reason::Policy));
         let memory = self.out_of_memory();
         (memory || rules || all > 0).then(|| {
-            fmt::from_fn(move |f| {
+            let reason = fmt::from_fn(move |f| {
                 if memory {
                     return f.write_str(if all > 0 {
                         "script stopped: out of memory (Ctrl+I)"
@@ -213,7 +213,8 @@ impl Scripts {
                         "{all} {scripts} not run, {site} from other sites (Ctrl+I)"
                     ),
                 }
-            })
+            });
+            fmt::from_fn(move |f| write!(f, "{reason} · F10 for Open in Firefox"))
         })
     }
 
@@ -337,7 +338,10 @@ mod tests {
                 "no script runs, for a rule of the page's policy (Ctrl+I)",
             ),
         ] {
-            assert_eq!(status(all).as_deref(), Some(want));
+            assert_eq!(
+                status(all).unwrap(),
+                format!("{want} · F10 for Open in Firefox")
+            );
         }
     }
 

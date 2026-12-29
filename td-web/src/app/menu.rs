@@ -63,9 +63,14 @@ enum Command {
     Restore,
 }
 
+enum MenuFor {
+    Browser(Option<context::PageMenu>),
+    Context(context::PageMenu),
+    Details(Details),
+}
+
 pub(super) struct Menu {
-    page: Option<context::PageMenu>,
-    details: Option<Details>,
+    target: MenuFor,
     panel: Controller<'static, Command, ()>,
     _charge: td_alloc::Charge,
 }
@@ -99,6 +104,7 @@ impl App {
         let page = self.current.doc.page().is_some();
         let url = self.current.visible_url().is_some() && self.loading.is_none();
         let id = self.bookmark_id();
+        let firefox = self.browser_page();
         let mut items = [
             row("New tab", "Ctrl+T", self.tabs.room(), Command::New),
             row(
@@ -137,6 +143,12 @@ impl App {
                 Command::Source,
             ),
             row("Save page", "Ctrl+S", url, Command::Save),
+            row(
+                "Open in Firefox",
+                "",
+                self.firefox.pending.is_none(),
+                Command::Page(context::PageAction::FirefoxPage),
+            ),
             row("Close tab", "Ctrl+W", self.tabs.len() > 1, Command::Close),
             row(
                 "Zoom in",
@@ -206,10 +218,10 @@ impl App {
             ),
         ];
         self.show_menu(
-            &mut items,
+            context::page_rows(&mut items, 0, firefox.is_some()),
             self.surface.width as i64,
             i64::from(self.address_rect().height),
-            None,
+            MenuFor::Browser(firefox),
         );
     }
 
@@ -254,16 +266,10 @@ impl App {
     pub(super) fn browser_menu_open(&self) -> bool {
         self.menu
             .as_ref()
-            .is_some_and(|m| m.page.is_none() && m.details.is_none())
+            .is_some_and(|m| matches!(m.target, MenuFor::Browser(_)))
     }
 
-    fn show_menu(
-        &mut self,
-        items: &mut [Node<'static, Command>],
-        x: i64,
-        y: i64,
-        page: Option<context::PageMenu>,
-    ) {
+    fn show_menu(&mut self, items: &mut [Node<'static, Command>], x: i64, y: i64, target: MenuFor) {
         self.let_suggestions_go();
         self.gesture.cancel();
         self.pressed = None;
@@ -287,9 +293,8 @@ impl App {
             let mut panel = Controller::new_in(model, self.surface, Fit::Adaptive, budget)?;
             panel.open_context(x, y)?;
             Ok::<_, Error>(Menu {
-                page,
+                target,
                 panel,
-                details: None,
                 _charge: charge,
             })
         };
@@ -314,10 +319,12 @@ impl App {
             self.message = Some(Cow::Borrowed("enlarge the window to show details"));
             return;
         }
-        self.show_menu(items, self.surface.width as i64, height, None);
-        if let Some(menu) = self.menu.as_mut() {
-            menu.details = Some(details);
-        }
+        self.show_menu(
+            items,
+            self.surface.width as i64,
+            height,
+            MenuFor::Details(details),
+        );
     }
 
     /// The cells a line of the details panel holds: its width less a cell
@@ -366,7 +373,7 @@ impl App {
         if let Some(menu) = &self.menu {
             menu.panel
                 .emit(self.surface.bounds(), &mut |draw| canvas.draw(draw));
-            if let (Some(details), Some(header)) = (&menu.details, menu.panel.panel(0)) {
+            if let (MenuFor::Details(details), Some(header)) = (&menu.target, menu.panel.panel(0)) {
                 match details {
                     Details::Settings => self.paint_details(
                         canvas,
@@ -468,8 +475,11 @@ impl App {
         let Some(menu) = self.menu.take() else {
             return true;
         };
-        let page = menu.page;
-        let details = menu.details;
+        let (page, details) = match menu.target {
+            MenuFor::Browser(page) => (page, None),
+            MenuFor::Context(page) => (Some(page), None),
+            MenuFor::Details(details) => (None, Some(details)),
+        };
         drop(menu.panel);
         drop(menu._charge);
         self.refresh_hover();
