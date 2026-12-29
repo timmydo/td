@@ -67,10 +67,8 @@ const PLACES: usize = MAX_COOKIES + 1;
 /// The furthest a cookie's expiry reaches, in seconds: 400 days
 /// (6265bis §5.6.1, §5.6.2).
 pub const MAX_AGE: u64 = 400 * 24 * 60 * 60;
-/// The most bytes of a `cookie` header's value: the fetch service's
-/// 8 KiB head line less `header cookie: ` and its newline. A cookie that
-/// would go past it is left out.
-pub const MAX_HEADER: usize = 8 * 1024 - "header cookie: ".len() - 1;
+/// The browser service admits one extended Cookie value.
+pub const MAX_HEADER: usize = td_fetch_client::MAX_BROWSER_COOKIE;
 
 /// Months as a cookie date names them, by their first three letters.
 const MONTHS: &[&str] = &[
@@ -2022,27 +2020,24 @@ mod tests {
         assert_eq!(sent(&mut jar, at), "deep=1; first=2; second=1");
 
         let mut jar = self::jar();
-        let big = |name: &str| format!("{name}={}", "v".repeat(3000));
-        set(&mut jar, at, &big("a"));
-        set(&mut jar, at, &big("b"));
-        set(&mut jar, at, &big("c"));
-        set(&mut jar, at, "d=1");
-        let header = sent(&mut jar, at);
-        assert_eq!(header, format!("{}; {}; d=1", big("a"), big("b")));
-        assert!(header.len() <= MAX_HEADER);
-        // One just within it is sent whole.
-        let mut jar = self::jar();
-        set(
-            &mut jar,
-            at,
-            &format!("a={}", "v".repeat(MAX_NAME_VALUE - 1)),
-        );
-        set(
-            &mut jar,
-            at,
-            &format!("b={}", "v".repeat(MAX_HEADER - MAX_NAME_VALUE - 5)),
-        );
-        assert_eq!(sent(&mut jar, at).len(), MAX_HEADER);
+        let mut expected = String::new();
+        // Leave room only for "; tail=1". The next large cookie must
+        // be skipped whole, and the short one must still be sent.
+        for i in 0..12 {
+            let name = format!("pair{i}=");
+            let extra = if i == 11 { "; tail=1".len() } else { 0 };
+            let delimiter = if i == 0 { "" } else { "; " };
+            let value = "v".repeat(MAX_HEADER / 12 - name.len() - delimiter.len() - extra);
+            let pair = format!("{name}{value}");
+            assert_eq!(set(&mut jar, at, &pair), Set::Kept);
+            expected.push_str(delimiter);
+            expected.push_str(&pair);
+        }
+        assert_eq!(set(&mut jar, at, "over=12"), Set::Kept);
+        assert_eq!(set(&mut jar, at, "tail=1"), Set::Kept);
+        expected.push_str("; tail=1");
+        assert_eq!(expected.len(), MAX_HEADER);
+        assert_eq!(sent(&mut jar, at), expected);
         assert_eq!(
             set(&mut jar, at, &format!("c={}", "v".repeat(MAX_NAME_VALUE))),
             Set::Ignored

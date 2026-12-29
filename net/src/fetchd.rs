@@ -93,8 +93,9 @@ use td_alloc::{Budget, BudgetShared};
 
 pub(crate) use td_fetch_protocol::protocol::PROTOCOL;
 use td_fetch_protocol::protocol::{
-    bulk_scope, Method, MAX_BROWSER_HEADERS, MAX_DEADLINE, MAX_HEADERS, MAX_LINE, MAX_REDIRECTS,
-    MAX_REQUEST_BODY, MAX_RESPONSE_BODY, MAX_TLS_CA, MIN_DEADLINE, OVER_LIMIT,
+    bulk_scope, Method, MAX_BROWSER_COOKIE, MAX_BROWSER_HEADERS, MAX_DEADLINE, MAX_HEADERS,
+    MAX_LINE, MAX_REDIRECTS, MAX_REQUEST_BODY, MAX_RESPONSE_BODY, MAX_TLS_CA, MIN_DEADLINE,
+    OVER_LIMIT,
 };
 use td_fetch_protocol::reply::{ReplyLimits, MAX_CHUNK};
 
@@ -788,15 +789,21 @@ fn handle(
 
 fn read_line(reader: &mut impl BufRead) -> Result<Option<String>, Fault> {
     let admission = td_alloc::Alloc::UNLIMITED;
-    head_line(reader, &admission, None, None)
+    head_line(reader, &admission, LineLimits::Ordinary)
+}
+
+#[derive(Clone, Copy)]
+enum LineLimits<'a> {
+    Ordinary,
+    BrowserRequest { url: bool, cookie: bool },
+    Reply(&'a ReplyLimits),
 }
 
 /// Only extend a line after its exact framing prefix has arrived.
 fn head_line(
     reader: &mut impl BufRead,
     admission: &dyn td_alloc::Reservations,
-    address: Option<&[u8]>,
-    reply: Option<&ReplyLimits>,
+    limits: LineLimits<'_>,
 ) -> Result<Option<String>, Fault> {
     // Both read_until calls have their entire allowance reserved.
     let no_room = |_| Fault::Refused(String::new());
@@ -811,11 +818,19 @@ fn head_line(
     }
     let mut bound = MAX_LINE;
     if read == MAX_LINE && raw.last() != Some(&b'\n') {
-        if let Some(prefix) = address.filter(|p| raw.starts_with(p)) {
-            bound = td_url::BROWSER.max_bytes().saturating_add(prefix.len() + 1);
-        } else if let Some(bytes) = reply.and_then(|limits| limits.long_line(&raw)) {
-            bound = bytes;
-        }
+        bound = match limits {
+            LineLimits::BrowserRequest { url: true, .. } if raw.starts_with(b"url ") => {
+                td_url::BROWSER.max_bytes() + b"url \n".len()
+            }
+            // The origin worker's handover omits the optional space after the colon.
+            LineLimits::BrowserRequest { cookie: true, .. }
+                if raw.starts_with(b"header cookie:") =>
+            {
+                MAX_BROWSER_COOKIE + b"header cookie: \n".len()
+            }
+            LineLimits::Reply(reply) => reply.long_line(&raw).unwrap_or(MAX_LINE),
+            _ => MAX_LINE,
+        };
         if bound > read {
             let remaining = bound.saturating_sub(read);
             td_alloc::reserve_vec_exact(admission, &mut raw, remaining).map_err(no_room)?;
@@ -857,6 +872,8 @@ fn http_request(
     }
     let mut method = None;
     let mut url = None;
+    let mut seen_cookie = false;
+    let mut extended_cookie = false;
     let mut headers = Vec::new();
     let mut limit = None;
     let mut redirects = None;
@@ -870,13 +887,16 @@ fn http_request(
     let mut seen = std::collections::BTreeSet::new();
     let admission = td_alloc::Alloc::UNLIMITED;
     loop {
-        let mut line = head_line(
-            reader,
-            &admission,
-            (browser && url.is_none()).then_some(b"url "),
-            None,
-        )?
-        .ok_or_else(|| Fault::Malformed("head ended without a blank line".into()))?;
+        let limits = if browser {
+            LineLimits::BrowserRequest {
+                url: url.is_none(),
+                cookie: !seen_cookie,
+            }
+        } else {
+            LineLimits::Ordinary
+        };
+        let mut line = head_line(reader, &admission, limits)?
+            .ok_or_else(|| Fault::Malformed("head ended without a blank line".into()))?;
         if line.is_empty() {
             break;
         }
@@ -902,7 +922,18 @@ fn http_request(
                 if headers.len() >= MAX_HEADERS {
                     return Err(Fault::Malformed(format!("more than {MAX_HEADERS} headers")));
                 }
-                headers.push(parse_header(value)?);
+                let (name, value) = parse_header(value)?;
+                if name == "cookie" {
+                    if extended_cookie || value.len() > MAX_BROWSER_COOKIE {
+                        return Err(Fault::Malformed("invalid extended cookie header".into()));
+                    }
+                    seen_cookie = true;
+                    extended_cookie = line.len() >= MAX_LINE;
+                }
+                let refused = |_| Fault::Refused(String::new());
+                let name = td_alloc::string_in(&admission, name).map_err(refused)?;
+                let value = td_alloc::string_in(&admission, value).map_err(refused)?;
+                td_alloc::push_in(&admission, &mut headers, (name, value)).map_err(refused)?;
             }
             "limit" => {
                 let asked = value
@@ -979,6 +1010,11 @@ fn http_request(
         && unix_socket.is_none()
         && tls_ca_len.is_none()
         && method != Method::Transcribe;
+    if !browser && extended_cookie {
+        return Err(Fault::Malformed(
+            "cookie past the ordinary line bound".into(),
+        ));
+    }
     if !browser && url.len() > MAX_LINE - "url \n".len() {
         return Err(Fault::Malformed("URL past the ordinary line bound".into()));
     }
@@ -1085,7 +1121,7 @@ fn http_request(
 /// the framing are the service's to set, so a client naming one is malformed
 /// rather than silently overridden. `user-agent` is the client's to set,
 /// over the service's default.
-fn parse_header(text: &str) -> Result<(String, String), Fault> {
+fn parse_header(text: &str) -> Result<(&str, &str), Fault> {
     let (name, value) = text
         .split_once(':')
         .ok_or_else(|| Fault::Malformed(format!("header {text:?} has no colon")))?;
@@ -1106,7 +1142,7 @@ fn parse_header(text: &str) -> Result<(String, String), Fault> {
             "header {name:?} is the service's"
         )));
     }
-    Ok((name.to_string(), value.to_string()))
+    Ok((name, value))
 }
 
 /// The address policy, as the transport's resolver (`transport::Resolve`):
@@ -1934,23 +1970,42 @@ fn hand_over(
         body,
         rest,
     } = request;
-    let mut head = format!("{PROTOCOL}\nmethod {}\nurl {url}\n", method.as_str());
-    for (name, value) in &headers {
-        // The one space `parse_header` strips is written only where the
-        // value begins with one, so no line grows past what was read.
-        let space = if value.starts_with(' ') { " " } else { "" };
-        head.push_str(&format!("header {name}:{space}{value}\n"));
-    }
-    head.push_str(&format!("limit {limit}\n"));
-    if let Some(redirects) = redirects {
-        head.push_str(&format!("redirects {redirects}\n"));
-    }
-    if public {
-        head.push_str("public\n");
-    }
-    let bulk = if bulk { "bulk\n" } else { "" };
+    let admission = td_alloc::Alloc::UNLIMITED;
     let length = rest.saturating_add(body.len() as u64);
-    head.push_str(&format!("stream\n{bulk}body {length}\n\n"));
+    let build = || -> Result<_, td_alloc::FormatError> {
+        let mut head = td_alloc::format_in(
+            &admission,
+            format_args!("{PROTOCOL}\nmethod {}\nurl {url}\n", method.as_str()),
+        )?;
+        // Omit the optional space: the parser stripped surrounding
+        // whitespace and an ordinary line may already be at its limit.
+        for (name, value) in &headers {
+            td_alloc::write_fmt_in(
+                &admission,
+                &mut head,
+                format_args!("header {name}:{value}\n"),
+            )?;
+        }
+        td_alloc::write_fmt_in(&admission, &mut head, format_args!("limit {limit}\n"))?;
+        if let Some(redirects) = redirects {
+            td_alloc::write_fmt_in(
+                &admission,
+                &mut head,
+                format_args!("redirects {redirects}\n"),
+            )?;
+        }
+        let public = if public { "public\n" } else { "" };
+        let bulk = if bulk { "bulk\n" } else { "" };
+        td_alloc::write_fmt_in(
+            &admission,
+            &mut head,
+            format_args!("{public}stream\n{bulk}body {length}\n\n"),
+        )?;
+        Ok(head)
+    };
+    let Ok(head) = build() else {
+        return false;
+    };
     // A process that died before taking it says so by its stdout ending,
     // which the relay hears.
     let handed = input
@@ -2066,7 +2121,7 @@ fn read_origin_head(output: &mut impl BufRead, browser: bool) -> Result<String, 
         0
     });
     loop {
-        let line = head_line(output, &admission, None, Some(&limits))
+        let line = head_line(output, &admission, LineLimits::Reply(&limits))
             .map_err(|fault| match fault {
                 Fault::Refused(_) => None,
                 _ => broken(),
@@ -3183,6 +3238,137 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn browser_cookie_limit_holds_across_http_versions() {
+        use crate::transport::h2::tests::{Server, Spoken, ONLY_H2};
+        let value = (0..12)
+            .map(|i| {
+                let name = format!("c{i}=");
+                let len = MAX_BROWSER_COOKIE / 12 - name.len() - if i == 0 { 0 } else { 2 };
+                format!("{name}{}", "x".repeat(len))
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        assert_eq!(value.len(), MAX_BROWSER_COOKIE);
+        let wire = |url: &str| {
+            request_bytes(
+                &format!("method GET\nurl {url}\nheader cookie: {value}\nredirects 0\n"),
+                b"",
+            )
+        };
+
+        let (port, server) = origin(1, vec![("/", response("200 OK", "", ""))]).unwrap();
+        let req = browser_request(&wire(&format!("http://127.0.0.1:{port}/"))).unwrap();
+        assert_eq!(
+            perform(req, LENIENT, Duration::from_secs(5))
+                .unwrap()
+                .status,
+            200
+        );
+        let seen = server.join().unwrap();
+        let request = std::str::from_utf8(&seen[0]).unwrap();
+        assert_eq!(
+            request
+                .lines()
+                .find_map(|line| line.strip_prefix("cookie: ")),
+            Some(value.as_str())
+        );
+
+        let expected = value.clone();
+        let server = Server::start(ONLY_H2, 1, move |_, spoken| {
+            let Spoken::H2(mut peer) = spoken else {
+                panic!("expected h2");
+            };
+            let request = peer.request().unwrap();
+            assert_eq!(request.field("cookie"), Some(expected.as_str()));
+            peer.head(request.stream, 200, &[], true);
+            peer.echo();
+        });
+        TEST_ROOTS.with(|roots| *roots.borrow_mut() = Some(transport::h2::tests::roots()));
+        let req = browser_request(&wire(&format!("https://localhost:{}/", server.port))).unwrap();
+        assert_eq!(
+            perform(req, LENIENT, Duration::from_secs(5))
+                .unwrap()
+                .status,
+            200
+        );
+
+        server.join();
+    }
+
+    #[test]
+    fn browser_cookie_storage_and_framing_are_checked_before_dispatch() {
+        let value = "x".repeat(MAX_BROWSER_COOKIE);
+        let line = format!("header cookie: {value}\n");
+        let scope = LineLimits::BrowserRequest {
+            url: false,
+            cookie: true,
+        };
+        for attempts in 0..2 {
+            let mut bytes = line.as_bytes();
+            let admission = td_alloc::Alloc::new(attempts);
+            assert!(matches!(
+                head_line(&mut bytes, &admission, scope),
+                Err(Fault::Refused(_))
+            ));
+            assert_eq!(bytes.len(), line.len() - attempts * MAX_LINE);
+        }
+        let admission = td_alloc::Alloc::new(2);
+        assert_eq!(
+            head_line(&mut line.as_bytes(), &admission, scope)
+                .unwrap()
+                .unwrap(),
+            line.trim_end()
+        );
+        for headers in [
+            format!("header cookie: {value}x\n"),
+            format!("header cookie:{value}x\n"),
+            format!("header cookie: first\n{line}"),
+            format!("header cookie: x\r{value}\n"),
+        ] {
+            let wire = request_bytes(
+                &format!("method GET\nurl https://h/\n{headers}redirects 0\n"),
+                b"",
+            );
+            assert!(browser_request(&wire).is_err());
+        }
+    }
+
+    #[test]
+    fn browser_cookie_is_limited_to_a_single_hop_and_one_field() {
+        let value = "x".repeat(MAX_LINE + 4);
+        let wire = |field: &str, tail: &str| {
+            request_bytes(
+                &format!("method GET\nurl https://h/\nheader {field}: {value}\n{tail}"),
+                b"",
+            )
+        };
+        let good = wire("cookie", "redirects 0\n");
+        assert!(parse(&good).is_err());
+        let req = browser_request(&good).unwrap();
+        assert_eq!(req.headers, [("cookie".to_owned(), value.clone())]);
+        for tail in [
+            "",
+            "redirects 1\n",
+            "redirects 0\nheader cookie: again\n",
+            "redirects 0\nunix-socket /tmp/test\n",
+            "redirects 0\ntls-ca 1\n",
+        ] {
+            assert!(browser_request(&wire("cookie", tail)).is_err());
+        }
+        for name in ["cookie2", "x-cookie", "Cookie", "authorization"] {
+            assert!(browser_request(&wire(name, "redirects 0\n")).is_err());
+        }
+        let stream = wire("cookie", "redirects 0\nstream\n");
+        let mut handed = Vec::new();
+        assert!(hand_over(
+            &mut handed,
+            browser_request(&stream).unwrap(),
+            |_| Ok(0)
+        ));
+        assert_eq!(browser_request(&handed).unwrap().headers, req.headers);
     }
 
     #[test]
@@ -5361,13 +5547,13 @@ mod tests {
         for attempts in [0, 1] {
             let admission = td_alloc::Alloc::new(attempts);
             let mut input = wire.as_bytes();
-            let result = head_line(&mut input, &admission, None, Some(&limits));
+            let result = head_line(&mut input, &admission, LineLimits::Reply(&limits));
             assert!(matches!(result, Err(Fault::Refused(reason)) if reason.is_empty()));
             assert_eq!(input.len(), wire.len() - attempts * MAX_LINE);
         }
         let admission = td_alloc::Alloc::new(2);
         assert_eq!(
-            head_line(&mut wire.as_bytes(), &admission, None, Some(&limits)).unwrap(),
+            head_line(&mut wire.as_bytes(), &admission, LineLimits::Reply(&limits)).unwrap(),
             Some(line)
         );
     }

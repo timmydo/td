@@ -1178,17 +1178,19 @@ including the separate private jar when private. Its final scheme,
 host and request path fix the scope, independently of the HTML base.
 The `document.cookie` getter uses the same-site header algorithm
 below, skipping `HttpOnly` before applying the size limit. The setter
-takes one UTF-8 line up to `MAX_HEADER` bytes, ignoring longer lines,
+takes one UTF-8 line up to 8,176 bytes (`MAX_WRITE`), ignores longer lines,
 and applies the same parser and bounds via 6265bis's non-HTTP path.
 An `HttpOnly` attribute disallows the write. An existing, unexpired
 `HttpOnly` cookie of the same name, domain and path cannot be replaced
 or expired by script. See td-js/DESIGN.md, "Cookies".
 
 A `cookie` header lists the cookies a request matches,
-longer paths first, then the earlier created; a cookie that
-would take it past the fetch service's 8 KiB head line is left out,
-and a shorter one after it is still sent; which requests send `Strict`
-ones is below. Its bounds: 180 cookies a site (a
+longer paths first, then the earlier created. Its value and the
+`document.cookie` getter each fit 48 KiB (`MAX_HEADER`), enough
+for eleven maximum-size cookies or 180 pairs of 270 bytes each
+with their separators. Both skip a pair that would exceed the
+limit and still include a later one that fits. Which requests send
+`Strict` cookies is below. The jar allows 180 cookies a site (a
 site being its host until a public suffix list), as many as other browsers
 let a site have, 6,000 in all, twice what they do, and a
 6 MiB term the window gives it, of which the jar keeps one cookie's
@@ -3417,8 +3419,9 @@ origin at every hop. Validate script fields again before use. Drop
 forbidden request fields and user-agent in the binding and reject
 a list that still contains them. The service accepts lower-case ASCII
 letters, digits and hyphens in request names. Count the host's fields
-against the same 64-line limit and the framing against the same
-8192-byte line limit. Strip Authorization on a change of origin and
+against the same 64-line limit. Each line fits 8192 bytes including
+framing, except the host's single Cookie field whose value may reach
+48 KiB (§6, "Cookies"). Strip Authorization on a change of origin and
 body fields when a redirect changes the method to GET.
 Cross-origin GET, HEAD and POST are simple only with simple fields.
 Use the [Fetch safelist](https://fetch.spec.whatwg.org/#cors-safelisted-request-header)
@@ -4158,9 +4161,9 @@ relayout does not fit beside it and lets the old layout go first.
   capped at `SCRIPT_SLOTS` including
   late helpers. Allow four 256 KiB stacks and 64 KiB per helper
   for transport setup, 1,280 KiB in all;
-- the cookie jars, 12.8 MB: each its 6 MiB `TERM` and its headers' 128 KiB
-  `HEADERS` (§6, "Cookies"), two while the window is private, its own
-  kept aside beside the private one (§6, "Private windows"); every
+- the cookie jars, 14.2 MB. Each has a 6 MiB `TERM` and 768 KiB for
+  sixteen headers (`HEADERS`, §6, "Cookies"). A private window holds
+  two jars, its own and the private one (§6, "Private windows"). Every
   private jar of the window is made from one pair of those terms, so a
   private jar a fetch still holds after the window left private shares
   them with the next, never a third;
@@ -4191,9 +4194,9 @@ relayout does not fit beside it and lets the old layout go first.
   GitHub's sheets.
 
 With the root's `PAGES` (not td-ui's `prose::PAGES`) that is 145 +
-13.5 + 67.1 + 2.6 + 46.1 + 2.62 + 12.8 + 27.5 + 36.0 + 20.9 + 6.8 + 67.1 +
+13.5 + 67.1 + 2.6 + 46.1 + 2.62 + 14.2 + 27.5 + 36.0 + 20.9 + 6.8 + 67.1 +
 335.5 ≈
-783.6 MB,
+785.1 MB,
 over 20 MB below 768 MiB. The jail also allows four site processes
 of 160 MiB each, 64 MiB for transport and 32 MiB for mixed text scratch.
 Each of the three GPU slots holds one code page and input and output

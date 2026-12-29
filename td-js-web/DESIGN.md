@@ -908,8 +908,9 @@ names](https://fetch.spec.whatwg.org/#forbidden-request-header)
 and user-agent. Neither cookie-setting field is visible. Network
 reply lists are immutable. The host receives untrusted name:value
 lines and validates even the fields the binding would refuse.
-One head fits the fetch service's 64 lines of 8192 bytes each,
-including its own fields and framing.
+A request has at most 64 fields including the host's. Each line
+fits 8192 bytes with framing. Only the host's single Cookie can
+exceed that bound, with a value up to 48 KiB (td-web/DESIGN.md §6).
 
 `new Response` accepts a body up to 4 MiB of the same kinds as
 an upload, a status from 200 to 599 and status text. Status 204,

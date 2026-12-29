@@ -8,6 +8,9 @@ use std::sync::{MutexGuard, TryLockError};
 use std::time::Duration;
 use td_js::{Binding, BindingError, Reply, Termination};
 
+// A script sets one cookie. Only the getter needs a whole list.
+const MAX_WRITE: usize = td_fetch_client::MAX_LINE - "header cookie: \n".len();
+
 pub struct Document {
     site: Site,
     path: BudgetString,
@@ -87,7 +90,7 @@ impl Access<'_> {
             return Err(BindingError::Type("Invalid cookie operation"));
         }
         let line = call.text(2)?;
-        if line.len() > MAX_HEADER {
+        if line.len() > MAX_WRITE {
             return Ok(Reply::Undefined);
         }
         for c in char::decode_utf16(line.units()) {
@@ -95,7 +98,9 @@ impl Access<'_> {
             let text = c
                 .unwrap_or(char::REPLACEMENT_CHARACTER)
                 .encode_utf8(&mut bytes);
-            if self.buffer.push_str_within_capacity(text).is_err() {
+            if self.buffer.len().saturating_add(text.len()) > MAX_WRITE
+                || self.buffer.push_str_within_capacity(text).is_err()
+            {
                 return Ok(Reply::Undefined);
             }
         }

@@ -4,10 +4,10 @@ use core::{fmt, time::Duration};
 /// The first line of every head, both ways. A client speaking anything else
 /// gets `error malformed` and nothing more.
 pub const PROTOCOL: &str = "td-fetch 1";
-/// An ordinary head line including its newline. Browser URLs and
-/// browser response fields have separate bounds.
+/// An ordinary head line including its newline. Browser URLs, Cookie
+/// and browser response fields have separate bounds.
 pub const MAX_LINE: usize = 8 * 1024;
-/// Local framing beside a response field's name and value.
+/// Local framing beside a header field's name and value.
 pub const HEADER_FRAMING: usize = "header : \n".len();
 /// Bytes of PEM roots carried by one counted request.
 pub const MAX_TLS_CA: usize = 64 * 1024;
@@ -17,6 +17,9 @@ pub const MAX_HEADERS: usize = 64;
 pub const MAX_BROWSER_HEAD: usize = 256 * 1024;
 /// Bound per-field storage and repeated scans independently of byte size.
 pub const MAX_BROWSER_HEADERS: usize = 256;
+/// One browser Cookie value per single-hop request. Six ordinary lines'
+/// worth fits the browser's budget for both jars at full concurrency.
+pub const MAX_BROWSER_COOKIE: usize = 48 * 1024;
 /// The most a client may send as a body the service holds whole: a mail
 /// with attachments. A `bulk` request's body passes through in pieces and
 /// has no such bound.
@@ -234,11 +237,29 @@ pub fn check_head<'a>(url: &str, headers: &[(&'a str, &str)]) -> Result<(), Inva
     check_head_within(url, headers, MAX_LINE - "url \n".len())
 }
 
+/// Only the browser can send one Cookie beyond the normal line bound.
+pub fn check_browser_head<'a>(
+    url: &str,
+    headers: &[(&'a str, &str)],
+    max: usize,
+) -> Result<(), Invalid<'a>> {
+    check_lines(url, headers, max, true)
+}
+
 /// Change only the URL bound. Each header line keeps the service's limit.
 pub fn check_head_within<'a>(
     url: &str,
     headers: &[(&'a str, &str)],
     max: usize,
+) -> Result<(), Invalid<'a>> {
+    check_lines(url, headers, max, false)
+}
+
+fn check_lines<'a>(
+    url: &str,
+    headers: &[(&'a str, &str)],
+    max: usize,
+    browser: bool,
 ) -> Result<(), Invalid<'a>> {
     if url.len() > max || headers.len() > MAX_HEADERS {
         return Err(Invalid::Bound);
@@ -247,7 +268,16 @@ pub fn check_head_within<'a>(
         return Err(Invalid::Url);
     }
     for &(name, value) in headers {
-        if name.len().saturating_add(value.len()) > MAX_LINE - "header : \n".len() {
+        if name.len().saturating_add(value.len()) > MAX_LINE - HEADER_FRAMING
+            && !(browser
+                && name == "cookie"
+                && value.len() <= MAX_BROWSER_COOKIE
+                && headers
+                    .iter()
+                    .filter(|(key, _)| key.eq_ignore_ascii_case("cookie"))
+                    .count()
+                    == 1)
+        {
             return Err(Invalid::Bound);
         }
         if name
@@ -358,6 +388,33 @@ mod tests {
             Err(Invalid::Bound)
         );
         assert_eq!(check_head_within("x\n", &[], text.len()), Err(Invalid::Url));
+    }
+
+    #[test]
+    fn only_a_single_browser_cookie_gets_the_extra_bytes() {
+        let url = "https://example.org/";
+        let at = "c".repeat(MAX_BROWSER_COOKIE);
+        let past = format!("{at}c");
+        let cookie = ("cookie", at.as_str());
+        assert_eq!(check_head(url, &[cookie]), Err(Invalid::Bound));
+        assert_eq!(
+            check_head_within(url, &[cookie], 65536),
+            Err(Invalid::Bound)
+        );
+        assert_eq!(check_browser_head(url, &[cookie], 65536), Ok(()));
+        for fields in [
+            vec![("cookie", past.as_str())],
+            vec![("authorization", at.as_str())],
+            vec![cookie, ("cookie", "again")],
+            vec![("cookie", "first"), cookie],
+        ] {
+            assert_eq!(check_browser_head(url, &fields, 65536), Err(Invalid::Bound));
+        }
+        let broken = format!("{}\nheader x: 1", "x".repeat(MAX_LINE));
+        assert_eq!(
+            check_browser_head(url, &[("cookie", &broken)], 65536),
+            Err(Invalid::Value("cookie"))
+        );
     }
 
     #[test]

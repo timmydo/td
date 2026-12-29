@@ -33,10 +33,10 @@ net/src/fetch.rs	allocating-conversion	9
 net/src/fetch.rs	allocation-macro	16
 net/src/fetch.rs	unchecked-growth-or-clone	2
 net/src/fetchd.rs	allocating-constructor	2
-net/src/fetchd.rs	allocating-conversion	23
-net/src/fetchd.rs	allocation-macro	84
+net/src/fetchd.rs	allocating-conversion	21
+net/src/fetchd.rs	allocation-macro	79
 net/src/fetchd.rs	heap-owner	4
-net/src/fetchd.rs	unchecked-growth-or-clone	22
+net/src/fetchd.rs	unchecked-growth-or-clone	16
 net/src/fetchd/fetch_pool.rs	unchecked-growth-or-clone	2
 net/src/flathub.rs	allocating-conversion	3
 net/src/flathub.rs	allocation-macro	5

@@ -13,6 +13,39 @@ fn visit(app: &mut App, url: &str, want: &str) {
 }
 
 #[test]
+fn cookie_list_outgrows_one_ordinary_line_on_the_page_and_the_next_request() {
+    let table = Arc::new(
+        site()
+            .reply(
+                DOC,
+                200,
+                &[
+                    ("content-type", "text/html"),
+                    ("set-cookie", "hidden=1; HttpOnly; Path=/news; Secure"),
+                ],
+                br#"<p id=x>before</p><script>
+            const value='v'.repeat(4095);
+            document.cookie='a='+value;
+            document.cookie='b='+value;
+            document.cookie='end=ok';
+            document.getElementById('x').textContent=
+                document.cookie==='a='+value+'; b='+value+'; end=ok'?'complete':'missing';
+        </script>"#,
+            )
+            .page(NEXT, "text/plain", "done"),
+    );
+    let mut app = app_over(table.clone());
+    app.script = true;
+    visit(&mut app, DOC, "complete");
+    visit(&mut app, NEXT, "done");
+    let value = "v".repeat(4095);
+    assert_eq!(
+        table.sent().last().unwrap().1,
+        format!("hidden=1; a={value}; b={value}; end=ok")
+    );
+}
+
+#[test]
 fn final_url_and_hidden_writes() {
     let table = Arc::new(
         site()
@@ -184,6 +217,7 @@ fn secure_paths_prefixes_and_receivers() {
         document.cookie='__Host-ok=v; Secure; Path=/';
         document.cookie='z='+('x'.repeat(4096));
         document.cookie='long=x;'+('x'.repeat(9000));
+        document.cookie='long=x;'+('é'.repeat(4090));
         document.getElementById('x').textContent=bad+':'+document.cookie;
         </script>"#,
             )

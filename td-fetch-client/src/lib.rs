@@ -31,8 +31,8 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 pub use protocol::{
-    over_limit, LocationLength, HEADER_FRAMING, MAX_BROWSER_HEAD, MAX_BROWSER_HEADERS, MAX_HEADERS,
-    MAX_LINE, MAX_REQUEST_BODY, MAX_TLS_CA,
+    over_limit, LocationLength, HEADER_FRAMING, MAX_BROWSER_COOKIE, MAX_BROWSER_HEAD,
+    MAX_BROWSER_HEADERS, MAX_HEADERS, MAX_LINE, MAX_REQUEST_BODY, MAX_TLS_CA,
 };
 use protocol::{script_https, MAX_RESPONSE_BODY as DEFAULT_LIMIT, PROTOCOL};
 use reply::MAX_CHUNK;
@@ -334,7 +334,8 @@ pub fn post_public_within(
 /// header or the exact body size by returning None. Discard partial
 /// writes on any error, including an early EOF after the last header.
 pub trait ReplySink {
-    /// Optional address bound for a browser request with no redirects.
+    /// A nonzero address bound opts in to browser requests without
+    /// redirects, including one Cookie value up to MAX_BROWSER_COOKIE.
     fn address_limit(&self) -> usize {
         0
     }
@@ -1283,7 +1284,7 @@ fn check_head(url: &str, headers: &[(&str, &str)], address_limit: usize) -> Resu
     let checked = if address_limit == 0 {
         protocol::check_head(url, headers)
     } else {
-        protocol::check_head_within(url, headers, address_limit)
+        protocol::check_browser_head(url, headers, address_limit)
     };
     checked.map_err(|e| {
         Error::Malformed(match e {
@@ -1907,6 +1908,11 @@ mod tests {
             navigation_into(&format!("{url}x"), &[], None, 100, true, &mut sink),
             Err(Error::Malformed(_))
         ));
+        let cookie = format!("a={}; b={}", "x".repeat(4095), "y".repeat(4095));
+        let headers = [("cookie", cookie.as_str())];
+        assert!(check_head("https://h/", &headers, 0).is_err());
+        assert!(check_head("https://h/", &headers, sink.address_limit()).is_ok());
+        let sent = cookie.clone();
         let target = url.clone();
         let service = std::thread::spawn(move || {
             for framing in ["body 0\n\n", "stream\n\nend\n"] {
@@ -1915,12 +1921,13 @@ mod tests {
                     format!("{PROTOCOL}\nstatus 302\nheader location: {target}\n{framing}");
                 let (head, _) = drained(&stream, answer.as_bytes());
                 assert!(head.contains(&format!("\nurl {target}\n")));
+                assert!(head.contains(&format!("\nheader cookie: {sent}\n")));
                 assert!(head.contains("\nredirects 0\n"));
                 assert!(head.contains("\npublic\n"));
             }
         });
         assert_eq!(
-            navigation_into(&url, &[], None, 100, true, &mut sink).unwrap(),
+            navigation_into(&url, &headers, None, 100, true, &mut sink).unwrap(),
             302
         );
         assert_eq!(sink.0, url.len());
@@ -1928,7 +1935,7 @@ mod tests {
         let (status, _) = stream_within(
             StreamRequest::Script { limit: 100 },
             &url,
-            &[],
+            &headers,
             Instant::now() + Duration::from_secs(3),
             &mut sink,
             &|| false,

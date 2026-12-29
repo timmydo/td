@@ -2075,8 +2075,9 @@ as the page's own does, and its requests to its own site send and keep
 none ("Fetch").
 
 The td-web host grants this binding on admitted scripted documents.
-Script writes use the same line budget as the cookie
-header and take effect in the live jar. The host batches profile
+Script writes take one line of up to 8,176 UTF-8 bytes and
+take effect in the live jar. Reads allow up to 48 KiB of complete
+cookie pairs. The host batches profile
 changes per script queue or task (td-web/DESIGN.md §6).
 
 ### Storage

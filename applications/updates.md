@@ -585,6 +585,8 @@ td-inflate for content decoding. So:
    Any further Location must fit the ordinary limits and stays visible
    for redirect checks. The origin worker gets the same allowance for
    a stream with those same restrictions. The browser judges each hop.
+   Under these conditions one `cookie` request field may carry a value
+   up to 48 KiB. Repeated Cookie lines must all fit the ordinary limit.
 
    These browser replies take up to 256 KiB of HTTP/1 head bytes or
    HTTP/2 decoded list bytes, including Location, with at most 256
@@ -928,8 +930,9 @@ td-inflate for content decoding. So:
    buffers, about 96 KiB read ahead, 32 KiB of
    plaintext and its driver's output buffer (one pass over the board,
    its control output beside it small: heads opened
-   while it is below 256 KiB, so that and one head more, about 0.5 MiB
-   for 64 lines of 8 KiB plus up to 64 KiB of browser address,
+   while it is below 256 KiB, so that and one head more, about 0.6 MiB
+   for 63 lines of 8 KiB, one Cookie value up to 48 KiB and a browser
+   address up to 64 KiB,
    and 64 KiB of each of sixteen bodies, about 2 MiB at most, let go
    after a pass that grew it past 128 KiB), and
    per request on it at most 64 KiB of its body ahead of the windows

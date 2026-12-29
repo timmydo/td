@@ -138,8 +138,9 @@ plaintext; the driver's output buffer, which holds one pass over the
 board (what it writes as it takes input in, acknowledgements and
 updates, stays small): request
 heads, opened while the pass's output is below 256 KiB, so at most that
-and one head more (a td-fetchd head is at most 64 lines of 8 KiB plus
-an address of up to 64 KiB for the browser), the rest waiting for the
+and one head more (at most 64 lines of 8 KiB with a browser allowance
+for one of them to carry a Cookie value of up to 48 KiB and for an
+address of up to 64 KiB), the rest waiting for the
 pass straight after, and 64 KiB of
 each request's body with its frames, 1 MiB for sixteen: about 2 MiB
 at most, let go after its pass when it grew past 128 KiB; and per
