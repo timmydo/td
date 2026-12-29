@@ -309,7 +309,8 @@ searching either view walk the same complete text.
 
 `Laid::scroll_box` moves a range in CSS pixels, rounded to whole device
 pixels. The content moves within its padding edge. Its own background,
-border and overlay scroll bars move only with its ancestors. Descendants
+border and overlay scroll bars move with its ancestors and its own
+sticky displacement. Descendants
 follow the same chain of clipping boxes for painting, pointing, text
 selection, client rectangles and form controls. The view excludes
 points on the drawn thumbs. A run of 64 entries follows their nearest
@@ -322,6 +323,23 @@ Each overlay thumb is indexed in its box's inner layer and drawn
 after that layer's content. Omit glyph centres under a thumb from the
 visible prose report. Charge each span and thumb visited.
 
+Call `Laid::scroll_viewport` with the page's scroll in CSS pixels
+before painting or pointing when the viewport moves. A sticky box
+uses td-layout's inset and travel limits. Its displacement applies
+to its own border and to its subtree before any internal scroll.
+Resolve it against the nearest scrolling ancestor or the viewport.
+A stationary overflow container (`hidden` or `auto` without travel)
+keeps sticky descendants inside it. A cell, row or row group can
+travel to the edge of its table. Nested sticky table parts share
+that limit. Use each sticky ancestor's travel
+when bounding a chunk containing several separately moving boxes.
+Viewport motion updates only subtrees rooted at a sticky box outside
+any scrolling box. An anchor records the line's ordinary flow position
+with the inner offsets, so a stuck heading retains the page offset
+across a resize. Prefer a line still in flow when choosing the top
+for Find or saving a place. A displaced footer cannot count towards
+reading progress. No sticky displacement is stored in history.
+
 `scroll_from` starts with the focused node or the box under a point,
 then tries each enclosing port until one moves. The caller scrolls the
 page if none moves. Supply CSS pixels. Page travel excludes descendants
@@ -332,7 +350,8 @@ layout of the same document. Restore by node with its generation and
 pseudo-element, clamping to the new range. For a search hit or other
 text place, call `reveal_in_boxes` before moving the view to the place.
 It adjusts the innermost box first. For a fragment jump,
-`reveal_fragment` aligns the line to its top margin in each port.
+`reveal_fragment` aligns the line in flow to its top margin in each
+port. Focusing a control follows its border where it is drawn.
 These operations run no scripts and require no new layout.
 
 A caller with a live scripting-enabled HTML document can give

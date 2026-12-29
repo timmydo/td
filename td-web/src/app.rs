@@ -2816,8 +2816,7 @@ impl App {
                     // A fixed box's line is shown however the page is
                     // scrolled: the page is not scrolled to it.
                     if let Some(line) = laid.lines().get(at).filter(|l| !text::pinned(laid, l)) {
-                        current.view.y =
-                            ((laid.line_y(line) - margin) * pane.density()).floor() as i64;
+                        current.view.y = ((line.y - margin) * pane.density()).floor() as i64;
                     }
                     current.view.clamp(laid, &pane);
                 }
@@ -2828,6 +2827,7 @@ impl App {
                 false
             }
         };
+        self.position_sticky_boxes();
         if restyle {
             self.relayout();
         }
@@ -3416,6 +3416,7 @@ impl App {
                 self.show_fragment();
             }
         }
+        self.position_sticky_boxes();
         self.start_pictures();
         self.relayout();
         self.show_address();
@@ -4752,6 +4753,7 @@ impl App {
                 if page.laid.is_none() {
                     page.laid = again.old;
                     self.current.inner.update(page, &self.window_budget);
+                    self.position_sticky_boxes();
                 }
             }
             self.current.again = true;
@@ -4785,6 +4787,7 @@ impl App {
                         if page.laid.is_none() {
                             page.laid = again.old;
                             self.current.inner.update(page, &self.window_budget);
+                            self.position_sticky_boxes();
                         }
                     }
                 }
@@ -4934,6 +4937,7 @@ impl App {
                 if self.current.doc.script.is_some() && !self.current.fonts_asked {
                     self.fonts();
                 }
+                self.position_sticky_boxes();
                 if same && self.current.view.hits.is_some() && !self.current.find_refused {
                     self.remark();
                 }
@@ -5268,6 +5272,7 @@ impl App {
         };
         let dx = columns.saturating_mul(pane.inset);
         view.scroll(laid, &pane, 0, dx);
+        self.refresh_hover();
     }
 
     fn interaction_changed(&mut self) {
@@ -5369,7 +5374,15 @@ impl App {
         }
     }
 
+    fn position_sticky_boxes(&mut self) {
+        let scroll = self.current.view.frame(&self.pane()).scroll();
+        if let Some(laid) = self.current.inner.shown.as_mut() {
+            laid.scroll_viewport(scroll);
+        }
+    }
+
     fn refresh_hover(&mut self) {
+        self.position_sticky_boxes();
         // A control shows nothing hovered: only a link is held, so the
         // focused link keeps its mark and a control's motion redraws
         // nothing.
@@ -6122,6 +6135,7 @@ impl App {
         let before = (view.x, view.y);
         view.focus_entry(&laid, measure, &pane, at);
         self.current.inner.focus(view, measure, &pane, before);
+        self.refresh_hover();
         self.track_field();
         self.redraw = true;
     }
@@ -8653,6 +8667,7 @@ impl App {
             fill(bounds, CHROME, bounds, &mut |d| canvas.draw(d));
             return false;
         }
+        self.position_sticky_boxes();
         let mut description_cut = false;
         if surface != self.surface {
             self.menu = None;

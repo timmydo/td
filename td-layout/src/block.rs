@@ -45,7 +45,7 @@ mod relay_tests;
 mod scroll;
 mod table;
 
-pub use scroll::ScrollRange;
+pub use scroll::{ScrollRange, Sticky};
 
 pub const MAX_VIEWPORT: f64 = td_css::values::MAX_ABSOLUTE_VALUE;
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -3957,6 +3957,40 @@ mod tests {
             geometry(node, None)
         };
         out.scroll_ranges(styled, geometry, parent, memory, cancel)
+    }
+
+    #[test]
+    fn sticky_insets_and_declared_margin_limit_travel() {
+        let html = "<div id=x></div>";
+        let doc = td_html::document::parse(html).unwrap();
+        for (style, offset, want) in [
+            ("left:20px;right:20px", 0.0, 20.0),
+            ("right:30px", 0.0, -10.0),
+            ("left:0;margin-right:10px", 500., 210.0),
+            ("left:0;margin-right:auto", 500., 220.0),
+        ] {
+            let css = sheets(&format!(
+                "body{{margin:0}}#x{{position:sticky;width:80px;height:20px;{style}}}"
+            ));
+            let styled = StyledDocument::new(&doc, &css, html.len(), Limits::default()).unwrap();
+            let out = layout(&styled, &mut Metrics, &Request::new(300., 300.)).unwrap();
+            let g = find(&doc, &out, "x");
+            let bounds = Rect {
+                x: -40.,
+                width: 340.,
+                height: 300.,
+                ..Rect::default()
+            };
+            let port = Rect {
+                width: 100.,
+                height: 100.,
+                ..Rect::default()
+            };
+            let limits = Sticky::new(styled.style(g.style).unwrap(), g, bounds, port, (0., 0.));
+            assert_eq!(limits.shift((offset, 0.), (0., 0.)).0, want, "{style}");
+            // A rounded parent displacement must leave the free axis alone.
+            assert_eq!(limits.shift((offset, 0.), (0., 280.5)).1, 0.);
+        }
     }
 
     #[test]

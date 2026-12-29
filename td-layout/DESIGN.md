@@ -1434,10 +1434,18 @@ references are CSS 2.2 [§9.6][abs], §10.3.7, §10.3.8, §10.6.4 and
 [pos]: https://www.w3.org/TR/css-position-3/
 
 A relatively positioned box is laid in flow and moved by its offsets
-(above). A `sticky` box is laid where a static one would be, moved by
-nothing, as it stands until its scrollport scrolls it to its inset,
-which td-layout, laying a page once whatever is scrolled, does not
-know: it is positioned only as a containing block (below).
+(above). A `sticky` box keeps its static position in flow and is a
+containing block (below). After layout, `block::Sticky` resolves its
+insets against the nearest scrollport, independently along both axes.
+Supply the padding box of the port and the containing block's content
+bounds. Supply the extra travel separately when the containing block
+is the port. Percentage margins use the original content width.
+`Sticky::shift` gives the displacement of the border and its contents
+at the supplied scroll offset. Keep the box within its containing
+block. Use declared margins except on table cells, rows and row
+groups, which take none. The start inset wins if the
+two leave less room than the box takes. An axis with no inset stays
+in flow. td-page applies the displacement to its scrolling view.
 
 **Out of flow.** An absolutely positioned box takes no room: in its
 line it is no piece and no wrap opportunity, between blocks it divides
@@ -3503,7 +3511,7 @@ distinct maps (td-css/DESIGN.md, "Computed-style sharing").
 
 Advanced text needs a design of its own; painting and td-web's integration
 are td-web/DESIGN.md §10's. §5's "Flex" and "Grid" each list their
-departures. Scrolling a `sticky` box is open.
+departures.
 
 A windowed layout holds the lines above its window in the row being laid
 and in rows a rowspan holds open (§5, "Tables", "Windows"). A window past

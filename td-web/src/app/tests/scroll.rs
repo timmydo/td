@@ -21,6 +21,113 @@ fn wheel(app: &mut App, rows: isize, columns: isize) {
 }
 
 #[test]
+fn a_sticky_flex_item_stays_painted_and_clickable_until_its_row_ends() {
+    let mut app=example("<body style=margin:0><div style='display:flex;height:240px'>\
+        <div style='position:sticky;top:0;height:30px;background:white'><a href=/one>heading</a></div>\
+        <div style='height:240px'>content</div></div><div style='height:1600px'></div>");
+    hover(&mut app);
+    assert_eq!(app.hover, Some(0));
+    let layout = &laid(&app).layout as *const _;
+    wheel(&mut app, 5, 0);
+    assert!(app.current.view.y > 30);
+    assert_eq!(app.hover, Some(0));
+    assert!(framed_text(&mut app).contains("heading"));
+    assert!(app.current.relayout.is_none());
+    assert_eq!(&laid(&app).layout as *const _, layout);
+    wheel(&mut app, 15, 0);
+    assert_eq!(app.hover, None);
+    assert!(!framed_text(&mut app).contains("heading"));
+    key(&mut app, "C-Home");
+    hover(&mut app);
+    assert_eq!(app.hover, Some(0));
+}
+
+#[test]
+fn a_sticky_navigation_row_scrolls_with_the_page_on_the_other_axis() {
+    let mut app = example(
+        "<body style='margin:0;width:2200px;height:2600px'>\
+        <div style='display:flex;position:sticky;top:0;height:26px;background:white'>\
+        <a href=/a>first</a><a href=/b>second</a></div></body>",
+    );
+    hover(&mut app);
+    wheel(&mut app, 8, 0);
+    assert_eq!(app.hover, Some(0));
+    assert!(framed_text(&mut app).contains("second"));
+    wheel(&mut app, 0, 15);
+    assert!(app.current.view.x > 0);
+    assert_eq!(app.hover, None);
+    assert!(!framed_text(&mut app).contains("first"));
+}
+
+#[test]
+fn a_sticky_header_does_not_reset_the_page_on_resize() {
+    let mut app = example(
+        "<body style=margin:0><div style='height:24px;position:sticky;top:0'>heading</div>\
+        <div style='height:300px'></div><div style='height:1400px'>text</div>",
+    );
+    hover(&mut app);
+    wheel(&mut app, 5, 0);
+    let y = app.current.view.y;
+    assert!(y > 30 && framed_text(&mut app).contains("heading"));
+    resize(&mut app, 640);
+    assert_eq!(app.current.view.y, y);
+}
+
+#[test]
+fn a_sticky_header_uses_the_viewport_when_body_overflow_is_propagated() {
+    let mut app=example("<body style='margin:0;overflow:auto'><div style='height:24px;position:sticky;top:0'>heading</div>\
+        <div style='height:1500px'></div>");
+    hover(&mut app);
+    wheel(&mut app, 5, 0);
+    assert!(app.current.view.y > 30);
+    assert!(framed_text(&mut app).contains("heading"));
+}
+
+#[test]
+fn a_fragment_to_a_stuck_heading_jumps_back_to_its_flow_position() {
+    let mut app = example(
+        "<body style=margin:0><div style='height:56px'></div>\
+        <div id=target style='position:sticky;top:0;height:30px'>header</div>\
+        <div style='height:1400px'></div>",
+    );
+    hover(&mut app);
+    wheel(&mut app, 14, 0);
+    assert!(app.current.view.y > 56);
+    app.go("https://example.org/inner#target");
+    assert_eq!(app.current.view.y, 56);
+}
+
+#[test]
+fn a_fragment_updates_sticky_links_before_the_next_paint() {
+    let mut app = example(
+        "<body style=margin:0><div style='position:sticky;top:0;height:32px;background:white'>\
+        <a href=/one>header</a></div><div style='height:400px'></div>\
+        <div id=target style='height:1000px'>below</div>",
+    );
+    hover(&mut app);
+    app.go("https://example.org/inner#target");
+    assert!(app.current.view.y > 400);
+    let (x, y) = app.pointer.unwrap();
+    assert_eq!(app.link_at(x, y), Some(0));
+}
+
+#[test]
+fn find_starts_at_visible_content_after_a_sticky_header() {
+    let mut app = example(
+        "<body style=margin:0><div style='height:24px;position:sticky;top:0'>heading</div>\
+        <div style='height:400px'>needle one</div><div style='height:1400px'>needle two</div>",
+    );
+    hover(&mut app);
+    wheel(&mut app, 20, 0);
+    let y = app.current.view.y;
+    assert!(y > 150 && y < 400);
+    key(&mut app, "C-f");
+    app.input(Input::Paste("needle"), &mut Board::default());
+    assert_eq!(app.current.view.at, 1);
+    assert_eq!(app.current.view.y, y);
+}
+
+#[test]
 fn extending_starts_at_the_visible_line() {
     let mut app = example(BOX);
     hover(&mut app);

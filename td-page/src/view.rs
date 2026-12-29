@@ -234,35 +234,33 @@ impl View {
             })
     }
 
-    /// The top's place: the first line reaching below the pane's top.
+    /// Prefer visible text in flow. A stuck line anchors only a pane
+    /// with no other text, using its original position across rebuilds.
     pub fn anchor(&self, laid: &Laid, pane: &Pane) -> Option<Anchor> {
         let (top, _) = pane.visible_y(self.y);
-        let lines = laid.lines();
-        let at = self
-            .lines_shown(laid, pane)
-            .filter(|&at| {
-                lines
-                    .get(at)
-                    .is_some_and(|l| text::bounds(laid, l).is_some())
+        self.lines_shown(laid, pane)
+            .filter_map(|at| {
+                let line = laid.lines().get(at)?;
+                let (place, _) = text::bounds(laid, line)?;
+                let (y, flow) = laid.line_positions(line);
+                Some((
+                    y != flow,
+                    y,
+                    Anchor {
+                        place,
+                        dy: top - flow,
+                    },
+                ))
             })
-            .min_by(|&a, &b| {
-                let ya = lines.get(a).map_or(0.0, |l| laid.line_y(l));
-                let yb = lines.get(b).map_or(0.0, |l| laid.line_y(l));
-                ya.total_cmp(&yb).then(a.cmp(&b))
-            })?;
-        let line = lines.get(at)?;
-        let (place, _) = text::bounds(laid, line)?;
-        Some(Anchor {
-            place,
-            dy: top - laid.line_y(line),
-        })
+            .min_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)))
+            .map(|(_, _, anchor)| anchor)
     }
 
     /// Shows `anchor`'s line at its offset again.
     pub fn restore(&mut self, laid: &Laid, pane: &Pane, anchor: Anchor) {
         let at = text::line_of(laid, anchor.place);
         if let Some(line) = laid.lines().get(at) {
-            self.y = math::round((laid.line_y(line) + anchor.dy) * pane.density()) as i64;
+            self.y = math::round((laid.line_positions(line).1 + anchor.dy) * pane.density()) as i64;
         }
         self.clamp(laid, pane);
     }
@@ -275,8 +273,8 @@ impl View {
             .lines_shown(laid, pane)
             .filter(|&at| {
                 laid.lines().get(at).is_some_and(|l| {
-                    let y = laid.line_y(l);
-                    y >= top - 0.5 && y + l.height <= bottom + 0.5
+                    let (y, flow) = laid.line_positions(l);
+                    y == flow && y >= top - 0.5 && y + l.height <= bottom + 0.5
                 })
             })
             .max();

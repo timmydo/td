@@ -2812,7 +2812,7 @@ pub fn paint_described(
                 // A box's shadows reach past it at most as far as its
                 // chunk's.
                 let g = laid.geometry(at).filter(|_| !laid.faded(at));
-                let shifted = laid.moved_frame(laid.clip_parent(at), frame);
+                let shifted = laid.border_frame(at, frame);
                 let dy = frame.y.saturating_sub(shifted.y) as f64 / scale;
                 let frame = &shifted;
                 let meets = g.is_some_and(|g| {
@@ -2932,12 +2932,10 @@ pub fn paint_described(
                 };
                 let (box_top, box_bottom) = marker_box(marker);
                 let item = laid.geometry_of(marker.item);
-                let owner = if marker.inside {
-                    item
-                } else {
-                    item.and_then(|at| laid.clip_parent(at))
+                let shifted = match item {
+                    Some(at) if !marker.inside => laid.border_frame(at, frame),
+                    _ => laid.moved_frame(item, frame),
                 };
-                let shifted = laid.moved_frame(owner, frame);
                 let dy = frame.y.saturating_sub(shifted.y) as f64 / scale;
                 let frame = &shifted;
                 let meets = span.reaches(box_top, box_bottom, top + dy, bottom + dy);
@@ -2953,7 +2951,13 @@ pub fn paint_described(
                 if hidden(style) || item.is_some_and(|at| laid.faded(at)) {
                     continue;
                 }
-                let clip = owner.map_or(Some(frame.pane), |at| frame.clip(laid.clip(at)));
+                let clip = item.map_or(Some(frame.pane), |at| {
+                    frame.clip(if marker.inside {
+                        laid.clip(at)
+                    } else {
+                        laid.outer_clip(at)
+                    })
+                });
                 let Some(clip) = clip else {
                     continue;
                 };

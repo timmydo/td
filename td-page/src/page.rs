@@ -2352,7 +2352,7 @@ impl Laid {
     /// A point on the page, `scroll` (CSS px) scrolled, where geometry
     /// `at` would meet it: a fixed box's unscrolled.
     pub fn point_for(&self, at: u32, (x, y): (f64, f64), scroll: (f64, f64)) -> (f64, f64) {
-        let pos = self.motion(self.clip_parent(at));
+        let pos = self.border_motion(at);
         let (x, y) = (x + pos.0, y + pos.1);
         if self.pinned(at) {
             (x - scroll.0, y - scroll.1)
@@ -2624,6 +2624,9 @@ impl Laid {
     /// content, but an absolutely or fixed positioned one's, its
     /// containing block's (none for a fixed one).
     pub fn outer_clip(&self, at: u32) -> Clip {
+        if let Some(scroll) = &self.scroll {
+            return scroll.border(self, at).clip;
+        }
         self.clip_parent(at)
             .map_or(Clip::NONE, |parent| self.clip(parent))
     }
@@ -2663,7 +2666,7 @@ impl Laid {
                     .as_ref()
                     .is_some_and(|s| s.own(parent).is_some())
             {
-                let (dx, dy) = self.motion(self.clip_parent(parent));
+                let (dx, dy) = self.border_motion(parent);
                 let w = g.border_widths;
                 l = l.max(g.border.x + w.left - dx);
                 t = t.max(g.border.y + w.top - dy);
@@ -2751,7 +2754,7 @@ impl Laid {
         if let Some(at) = self.geometry_of(node) {
             if let Some(g) = self.geometry(at) {
                 let mut border = g.border;
-                let (dx, dy) = self.motion(self.clip_parent(at));
+                let (dx, dy) = self.border_motion(at);
                 border.x -= dx;
                 border.y -= dy;
                 if !self.pinned(at) {
@@ -2822,7 +2825,7 @@ impl Laid {
                 continue;
             }
             let mut rect = g.border;
-            let (dx, dy) = self.motion(self.clip_parent(at));
+            let (dx, dy) = self.border_motion(at);
             rect.x -= dx;
             rect.y -= dy;
             if !self.pinned(at) {
@@ -2905,7 +2908,7 @@ impl Laid {
     pub fn control_box(&self, node: NodeId) -> Option<Rect> {
         let at = self.geometry_of(node)?;
         let g = self.geometry(at)?;
-        let (dx, dy) = self.motion(self.clip_parent(at));
+        let (dx, dy) = self.border_motion(at);
         boxed_control(self.tree(), g).then_some(Rect {
             x: g.border.x - dx,
             y: g.border.y - dy,

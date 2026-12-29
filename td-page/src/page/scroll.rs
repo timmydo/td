@@ -1,6 +1,6 @@
 //! A window's independent positions over a shared immutable layout.
 use super::*;
-use td_layout::block::ScrollRange;
+use td_layout::block::{ScrollRange, Sticky};
 use td_layout::viewport::Frame;
 
 /// A saved offset for an element in this document. A NodeId includes
@@ -15,20 +15,138 @@ pub struct BoxPosition {
 
 #[derive(Clone, Copy)]
 struct Space {
-    // Nearest scroll port, and clips inside it.
+    // Nearest moving ancestor and clips inside it.
     port: u32,
+    hidden: bool,
     clip: Clip,
 }
 
 impl Space {
     const PAGE: Self = Self {
         port: NONE,
+        hidden: false,
         clip: Clip::NONE,
     };
 }
 
+#[derive(Clone, Copy)]
+enum Movement {
+    Scroll(ScrollRange),
+    Stick {
+        at: u32,
+        limits: Sticky,
+        container: u32,
+        fixed: bool,
+    },
+}
+
+impl Port {
+    fn range(&self) -> Option<ScrollRange> {
+        match self.movement {
+            Movement::Scroll(r) => Some(r),
+            Movement::Stick { .. } => None,
+        }
+    }
+
+    fn insert(
+        ports: &mut BudgetVec<Port>,
+        first: &mut u32,
+        outer: Space,
+        movement: Movement,
+    ) -> Result<Space, Error> {
+        let index = u32::try_from(ports.len()).map_err(|_| Error::Invalid)?;
+        let parent = ports.get_mut(outer.port as usize);
+        let sticky = matches!(movement, Movement::Stick { .. });
+        let scroller = if sticky {
+            parent.as_ref().map_or(NONE, |p| p.scroller)
+        } else {
+            index
+        };
+        let next = match parent {
+            Some(p) => core::mem::replace(&mut p.child, index),
+            None if sticky => core::mem::replace(first, index),
+            None => NONE,
+        };
+        ports.try_push(Port {
+            movement,
+            scroller,
+            outer,
+            total: Projected::PAGE,
+            child: NONE,
+            next,
+            x: 0.0,
+            y: 0.0,
+        })?;
+        Ok(Space {
+            port: index,
+            hidden: sticky && outer.hidden,
+            clip: Clip::NONE,
+        })
+    }
+}
+
+fn sticky(style: &ComputedStyle) -> bool {
+    keyword(style, Property::Position) == "sticky"
+        && [
+            Property::Left,
+            Property::Right,
+            Property::Top,
+            Property::Bottom,
+        ]
+        .iter()
+        .any(|&property| {
+            !matches!(
+                style.get(property),
+                None | Some(ComputedValue::Keyword("auto"))
+            )
+        })
+}
+
+fn constraints(
+    laid: &Laid,
+    at: u32,
+    g: &BoxGeometry,
+    style: &ComputedStyle,
+    range: Option<ScrollRange>,
+) -> (Sticky, Option<u32>) {
+    let port = range.map_or(
+        Rect {
+            x: 0.0,
+            y: 0.0,
+            width: laid.want.width,
+            height: laid.want.height,
+        },
+        |r| r.port,
+    );
+    let mut parent = laid.parent(at);
+    // A cell, row or row group sticks within the table, not just one row.
+    if matches!(
+        TableRole::of(keyword(style, Property::Display)),
+        Some(TableRole::Cell | TableRole::Row | TableRole::RowGroup)
+    ) {
+        while let Some(ancestor) = parent {
+            let role = laid
+                .geometry(ancestor)
+                .and_then(|g| laid.styled.style(g.style))
+                .and_then(|s| TableRole::of(keyword(s, Property::Display)));
+            if !matches!(role, Some(TableRole::Row | TableRole::RowGroup)) {
+                break;
+            }
+            parent = laid.parent(ancestor);
+        }
+    }
+    let bounds = parent
+        .and_then(|up| laid.geometry(up))
+        .map_or(g.border, |p| p.content);
+    let travel = range
+        .filter(|r| Some(r.geometry) == parent)
+        .map_or((0., 0.), |r| (r.x.unwrap_or(0.), r.y.unwrap_or(0.)));
+    (Sticky::new(style, g, bounds, port, travel), parent)
+}
+
 struct Port {
-    range: ScrollRange,
+    movement: Movement,
+    scroller: u32,
     outer: Space,
     total: Projected,
     child: u32,
@@ -40,6 +158,9 @@ struct Port {
 pub(super) struct Scrolls {
     pub(super) extent: Rect,
     revision: u64,
+    first: u32,
+    page: (f64, f64),
+    density: f64,
     ports: BudgetVec<Port>,
     spaces: BudgetVec<Space>,
     thumbs: BudgetVec<u32>,
@@ -55,6 +176,7 @@ pub(super) struct Scrolls {
 pub(super) struct Projected {
     x: f64,
     y: f64,
+    flow_y: f64,
     pub(super) clip: Clip,
 }
 
@@ -62,6 +184,7 @@ impl Projected {
     const PAGE: Self = Self {
         x: 0.0,
         y: 0.0,
+        flow_y: 0.0,
         clip: Clip::NONE,
     };
 }
@@ -94,11 +217,40 @@ impl Scrolls {
         self.spaces.get(at as usize).copied().unwrap_or(Space::PAGE)
     }
 
+    fn scroller(&self, space: Space) -> u32 {
+        self.ports
+            .get(space.port as usize)
+            .map_or(NONE, |p| p.scroller)
+    }
+
+    // A sticky box's border moves with the content, excluding its
+    // own clip and scroll offset.
+    fn outside(&self, laid: &Laid, at: u32) -> Space {
+        let space = self.space(at);
+        if let Some(port) = self.ports.get(space.port as usize) {
+            match port.movement {
+                Movement::Scroll(range) if range.geometry == at => return port.outer,
+                Movement::Stick { at: owner, .. } if owner == at => {
+                    return Space {
+                        clip: Clip::NONE,
+                        ..space
+                    }
+                }
+                _ => {}
+            }
+        }
+        laid.clip_parent(at).map_or(Space::PAGE, |p| self.space(p))
+    }
+
+    pub(super) fn border(&self, laid: &Laid, at: u32) -> Projected {
+        self.position(self.outside(laid, at))
+    }
+
     pub(super) fn own(&self, at: u32) -> Option<usize> {
         let index = self.space(at).port as usize;
         self.ports
             .get(index)
-            .filter(|p| p.range.geometry == at)
+            .filter(|p| p.range().is_some_and(|r| r.geometry == at))
             .map(|_| index)
     }
 
@@ -121,11 +273,35 @@ impl Scrolls {
             return;
         };
         let outer = self.position(port.outer);
+        let (x, y, clip) = match port.movement {
+            Movement::Scroll(range) => (port.x, port.y, outer.clip.meet(edges(range.port))),
+            Movement::Stick {
+                limits,
+                fixed,
+                container,
+                ..
+            } => {
+                let (sx, sy) = match self.ports.get(port.scroller as usize) {
+                    Some(p) => (p.x - p.total.x, p.y - p.total.y),
+                    None if fixed => (0., 0.),
+                    None => self.page,
+                };
+                let base = self
+                    .ports
+                    .get(container as usize)
+                    .map_or(Projected::PAGE, |p| p.total);
+                let inherited = (base.x - outer.x, base.y - outer.y);
+                let (dx, dy) = limits.shift((sx + outer.x, sy + outer.y), inherited);
+                let snap = |d: f64| -math::round(d * self.density) / self.density;
+                (snap(dx), snap(dy), outer.clip)
+            }
+        };
         if let Some(port) = self.ports.get_mut(index) {
             port.total = Projected {
-                x: outer.x + port.x,
-                y: outer.y + port.y,
-                clip: shifted(outer.clip.meet(edges(port.range.port)), port.x, port.y),
+                x: outer.x + x,
+                y: outer.y + y,
+                flow_y: outer.flow_y + port.y,
+                clip: shifted(clip, x, y),
             };
         }
     }
@@ -201,8 +377,11 @@ impl Scrolls {
             math::round(next * density).clamp(0.0, max) / density
         };
         let before = (p.x, p.y);
-        p.x = step(p.x, dx, p.range.x);
-        p.y = step(p.y, dy, p.range.y);
+        let Some(range) = p.range() else {
+            return false;
+        };
+        p.x = step(p.x, dx, range.x);
+        p.y = step(p.y, dy, range.y);
         let changed = before != (p.x, p.y);
         if changed {
             self.revision = self.revision.wrapping_add(1);
@@ -224,27 +403,27 @@ impl Scrolls {
             cancel,
         )?;
         if ranges.is_empty() {
-            return Ok(None);
+            let mut any = false;
+            for (i, g) in laid.layout.boxes.iter().enumerate() {
+                if i.is_multiple_of(4096) && cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
+                    return Err(Error::Cancelled);
+                }
+                if laid.styled.style(g.style).is_some_and(sticky) {
+                    any = true;
+                    break;
+                }
+            }
+            if !any {
+                return Ok(None);
+            }
         }
-        let mut ports = td_alloc::BudgetVec::with_capacity(memory, ranges.len())?;
+        let mut ports: BudgetVec<Port> = td_alloc::BudgetVec::with_capacity(memory, ranges.len())?;
         let mut spaces = BudgetVec::filled(memory, laid.layout.boxes.len(), Space::PAGE)?;
-        for &range in ranges.iter() {
-            let slot = spaces
-                .get_mut(range.geometry as usize)
-                .ok_or(Error::Invalid)?;
-            slot.port = u32::try_from(ports.len()).map_err(|_| Error::Invalid)?;
-            ports.try_push(Port {
-                range,
-                outer: Space::PAGE,
-                total: Projected::PAGE,
-                child: NONE,
-                next: NONE,
-                x: 0.0,
-                y: 0.0,
-            })?;
-        }
-        drop(ranges);
-        // The reverse of layout's postorder reaches a port's parent first.
+        let mut first = NONE;
+        let thumb_count = ranges.len();
+        let mut ranges = ranges;
+        // Parent before child. A sticky border moves outside its own
+        // scrollport. Both participate in the same projection tree.
         for (index, g) in laid.layout.boxes.iter().enumerate().rev() {
             if index.is_multiple_of(4096) && cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
                 return Err(Error::Cancelled);
@@ -255,19 +434,34 @@ impl Scrolls {
                 .and_then(|up| spaces.get(up as usize))
                 .copied()
                 .unwrap_or(Space::PAGE);
-            let slot = spaces.get_mut(index).ok_or(Error::Invalid)?;
-            if slot.port != NONE {
-                if outer.port <= slot.port {
-                    return Err(Error::Invalid);
-                }
-                let next = ports.get_mut(outer.port as usize).map_or(NONE, |parent| {
-                    core::mem::replace(&mut parent.child, slot.port)
-                });
-                let port = ports.get_mut(slot.port as usize).ok_or(Error::Invalid)?;
-                port.outer = outer;
-                port.next = next;
+            let style = laid.styled.style(g.style).ok_or(Error::Invalid)?;
+            if sticky(style) && !outer.hidden {
+                let range = ports
+                    .get(outer.port as usize)
+                    .and_then(|p| ports.get(p.scroller as usize))
+                    .and_then(Port::range);
+                let (limits, parent) = constraints(laid, at, g, style, range);
+                let container = parent
+                    .and_then(|at| spaces.get(at as usize))
+                    .map_or(NONE, |s| s.port);
+                outer = Port::insert(
+                    &mut ports,
+                    &mut first,
+                    outer,
+                    Movement::Stick {
+                        at,
+                        limits,
+                        container,
+                        fixed: laid.pinned(at),
+                    },
+                )?;
+            }
+            if ranges.last().is_some_and(|r| r.geometry == at) {
+                let r = ranges.pop().ok_or(Error::Invalid)?;
+                outer = Port::insert(&mut ports, &mut first, outer, Movement::Scroll(r))?;
             } else {
-                if laid.styled.style(g.style).is_some_and(overflow_clips) {
+                outer.hidden |= g.establishes_scrollport(laid.styled.styled(), style);
+                if overflow_clips(style) {
                     let b = g.border;
                     let w = g.border_widths;
                     outer.clip = outer.clip.meet(Clip {
@@ -277,13 +471,20 @@ impl Scrolls {
                         bottom: (b.y + b.height - w.bottom) as f32,
                     });
                 }
-                *slot = outer;
             }
+            *spaces.get_mut(index).ok_or(Error::Invalid)? = outer;
+        }
+        drop(ranges);
+        if ports.is_empty() {
+            return Ok(None);
         }
         let mut result = Self {
             extent: Rect::default(),
             revision: 0,
-            thumbs: td_alloc::BudgetVec::with_capacity(memory, ports.len())?,
+            page: (0., 0.),
+            first,
+            density: laid.want.density(),
+            thumbs: td_alloc::BudgetVec::with_capacity(memory, thumb_count)?,
             thumb_spans: BudgetVec::new(memory)?,
             thumb_bands: BudgetVec::new(memory)?,
             ports,
@@ -306,7 +507,7 @@ impl Scrolls {
                 result.set(index, pos.x, pos.y, laid.want.density(), false);
             }
         }
-        for index in (0..result.ports.len()).rev() {
+        for index in 0..result.ports.len() {
             result.update(index);
         }
         Ok(Some(result))
@@ -357,7 +558,7 @@ impl Laid {
                 if p.x == 0.0 && p.y == 0.0 {
                     continue;
                 }
-                if let Some(g) = self.geometry(p.range.geometry) {
+                if let Some(g) = p.range().and_then(|r| self.geometry(r.geometry)) {
                     saved.try_push(BoxPosition {
                         node: g.node,
                         pseudo: g.pseudo,
@@ -397,10 +598,12 @@ impl Laid {
         let (Some(s), Some(at)) = (self.scroll.as_mut(), at) else {
             return false;
         };
-        let mut slot = s.space(at).port;
+        let mut slot = s.scroller(s.space(at));
         while let Some(p) = s.ports.get(slot as usize) {
-            let parent = p.outer.port;
-            let port = p.range.geometry;
+            let parent = s.scroller(p.outer);
+            let Some(port) = p.range().map(|r| r.geometry) else {
+                return false;
+            };
             if s.adjust(port, dx, dy, density) {
                 return true;
             }
@@ -414,11 +617,8 @@ impl Laid {
         let Some(at) = self.geometry_of(node) else {
             return;
         };
-        let Some(parent) = self.clip_parent(at) else {
-            return;
-        };
-        if let Some(g) = self.geometry(at) {
-            self.reveal_rect(parent, g.border, None);
+        if let (Some(s), Some(g)) = (self.scroll.as_ref(), self.geometry(at)) {
+            self.reveal_rect(s.outside(self, at).port, g.border, None);
         }
     }
 
@@ -430,6 +630,35 @@ impl Laid {
     pub fn box_scrolling(&self) -> bool {
         self.scroll.is_some()
     }
+    /// Supply the viewport origin in page CSS pixels when it moves.
+    /// Only trees rooted at a viewport-dependent sticky box need work.
+    pub fn scroll_viewport(&mut self, scroll: (f64, f64)) {
+        let Some(s) = self.scroll.as_mut() else {
+            return;
+        };
+        if s.page == scroll || !scroll.0.is_finite() || !scroll.1.is_finite() {
+            return;
+        }
+        s.page = scroll;
+        let mut root = s.first;
+        while let Some(port) = s.ports.get(root as usize) {
+            let next = port.next;
+            s.update_subtree(root as usize);
+            root = next;
+        }
+    }
+
+    pub(super) fn border_motion(&self, at: u32) -> (f64, f64) {
+        self.scroll.as_ref().map_or((0., 0.), |s| {
+            let p = s.border(self, at);
+            (p.x, p.y)
+        })
+    }
+
+    pub(crate) fn border_frame(&self, at: u32, frame: &Frame) -> Frame {
+        Self::shift_frame(self.border_motion(at), frame)
+    }
+
     pub(crate) fn motion(&self, at: Option<u32>) -> (f64, f64) {
         match (&self.scroll, at) {
             (Some(s), Some(at)) => {
@@ -441,7 +670,10 @@ impl Laid {
     }
 
     pub(crate) fn moved_frame(&self, at: Option<u32>, frame: &Frame) -> Frame {
-        let (x, y) = self.motion(at);
+        Self::shift_frame(self.motion(at), frame)
+    }
+
+    fn shift_frame((x, y): (f64, f64), frame: &Frame) -> Frame {
         Frame {
             x: frame
                 .x
@@ -454,8 +686,8 @@ impl Laid {
     }
 }
 
-// The nearest common port of a chunk. Its contents can move
-// independently inside the child ports, never beyond their edges.
+// A chunk follows its nearest common moving ancestor. A child port
+// contributes its clip, a sticky child its whole possible travel.
 #[derive(Clone, Copy)]
 pub(super) struct Band {
     port: u32,
@@ -466,18 +698,25 @@ pub(super) struct Band {
 impl Band {
     fn ascend(&mut self, ports: &[Port]) -> Result<(), Error> {
         let p = ports.get(self.port as usize).ok_or(Error::Invalid)?;
-        let rect = p.range.port;
-        self.top = rect.y;
-        self.bottom = rect.y + rect.height;
+        match p.movement {
+            Movement::Scroll(r) => {
+                self.top = r.port.y;
+                self.bottom = r.port.y + r.port.height;
+            }
+            Movement::Stick { limits, .. } => {
+                let (min, max) = limits.vertical_limits();
+                self.top += min - 1.0;
+                self.bottom += max + 1.0;
+            }
+        }
         self.port = p.outer.port;
         Ok(())
     }
 
     fn include(&mut self, mut next: Band, ports: &[Port]) -> Result<(), Error> {
-        // Port indices follow postorder. The earlier index is never
-        // an ancestor of the later one, and NONE is above them all.
+        // Parents precede children. The page is above them all.
         while self.port != next.port {
-            if self.port < next.port {
+            if next.port == NONE || (self.port != NONE && self.port > next.port) {
                 self.ascend(ports)?;
             } else {
                 next.ascend(ports)?;
@@ -495,7 +734,7 @@ impl Scrolls {
         memory: &Budget,
         spans: &[Span],
         count: usize,
-        owner: impl Fn(usize) -> Option<u32>,
+        owner: impl Fn(&Self, usize) -> Option<u32>,
         cancel: Option<&AtomicBool>,
     ) -> Result<BudgetVec<Band>, Error> {
         let mut bands = td_alloc::BudgetVec::with_capacity(memory, spans.len())?;
@@ -505,7 +744,7 @@ impl Scrolls {
             }
             let from = chunk * CHUNK;
             let band = |i| Band {
-                port: owner(i).map_or(NONE, |at| self.space(at).port),
+                port: owner(self, i).unwrap_or(NONE),
                 top: span.top,
                 bottom: span.bottom,
             };
@@ -534,7 +773,8 @@ impl Scrolls {
                 Ok(())
             }
         };
-        let moving = |owner: Option<u32>| owner.is_some_and(|at| self.space(at).port != NONE);
+        let moving =
+            |owner: Option<u32>| owner.is_some_and(|at| self.scroller(self.space(at)) != NONE);
         let mut include = |x: f64, y: f64| {
             area.width = area.width.max(x);
             area.height = area.height.max(y);
@@ -579,18 +819,25 @@ impl Scrolls {
         memory: &Budget,
         cancel: Option<&AtomicBool>,
     ) -> Result<(), Error> {
-        let line = |i: usize| laid.lines().get(i).and_then(|l| laid.line_geometry(l));
-        let marker = |i: usize| {
+        let line = |ports: &Self, i: usize| {
+            laid.lines()
+                .get(i)
+                .and_then(|l| laid.line_geometry(l))
+                .map(|at| ports.space(at).port)
+        };
+        let marker = |ports: &Self, i: usize| {
             let m = laid.layout.markers.get(i)?;
             let at = laid.geometry_of(m.item)?;
             if m.inside {
-                Some(at)
+                Some(ports.space(at).port)
             } else {
-                laid.clip_parent(at)
+                Some(ports.outside(laid, at).port)
             }
         };
         for p in &self.ports {
-            self.thumbs.try_push(p.range.geometry)?;
+            if let Some(range) = p.range() {
+                self.thumbs.try_push(range.geometry)?;
+            }
         }
         self.thumbs
             .sort_unstable_by_key(|&at| (laid.inner_layer(at), at));
@@ -602,14 +849,14 @@ impl Scrolls {
             memory,
             &self.thumb_spans,
             self.thumbs.len(),
-            |i| laid.clip_parent(*self.thumbs.get(i)?),
+            |ports, i| Some(ports.outside(laid, *self.thumbs.get(i)?).port),
             cancel,
         )?;
         self.boxes = self.index(
             memory,
             &laid.box_spans,
             laid.painted.len(),
-            |i| laid.clip_parent(*laid.painted.get(i)?),
+            |ports, i| Some(ports.outside(laid, *laid.painted.get(i)?).port),
             cancel,
         )?;
         self.lines = self.index(memory, &laid.line_spans, laid.lines().len(), line, cancel)?;
@@ -618,14 +865,14 @@ impl Scrolls {
                 memory,
                 &s.line_spans,
                 s.lines.len(),
-                |i| line(*s.lines.get(i)? as usize),
+                |ports, i| line(ports, *s.lines.get(i)? as usize),
                 cancel,
             )?;
             self.markers = self.index(
                 memory,
                 &s.marker_spans,
                 s.markers.len(),
-                |i| marker(*s.markers.get(i)? as usize),
+                |ports, i| marker(ports, *s.markers.get(i)? as usize),
                 cancel,
             )?;
         } else {
@@ -649,7 +896,7 @@ impl Scrolls {
         if port != NONE {
             let p = self.position(Space {
                 port,
-                clip: Clip::NONE,
+                ..Space::PAGE
             });
             span.top = top.max(f64::from(p.clip.top)) - p.y;
             span.bottom = bottom.min(f64::from(p.clip.bottom)) - p.y;
@@ -690,9 +937,9 @@ impl Laid {
         place: crate::text::Place,
         margin: Option<f64>,
     ) {
-        if self.scroll.is_none() {
+        let Some(s) = self.scroll.as_ref() else {
             return;
-        }
+        };
         let Some((i, x)) = crate::text::locate(self, measure, place) else {
             return;
         };
@@ -703,7 +950,7 @@ impl Laid {
             return;
         };
         self.reveal_rect(
-            block,
+            s.space(block).port,
             Rect {
                 x,
                 y: line.y,
@@ -714,7 +961,7 @@ impl Laid {
         );
     }
 
-    fn reveal_rect(&mut self, block: u32, rect: Rect, margin: Option<f64>) {
+    fn reveal_rect(&mut self, mut slot: u32, rect: Rect, margin: Option<f64>) {
         let Rect {
             mut x,
             mut y,
@@ -725,10 +972,19 @@ impl Laid {
         let Some(s) = self.scroll.as_mut() else {
             return;
         };
-        let mut slot = s.space(block).port;
         let mut changed = None;
         while let Some(port) = s.ports.get(slot as usize) {
-            let range = port.range;
+            let Some(range) = port.range() else {
+                // A fragment wants the original place. Focus follows
+                // the border or line where it is currently displayed.
+                if margin.is_none() {
+                    let outer = s.position(port.outer);
+                    x += outer.x - port.total.x;
+                    y += outer.y - port.total.y;
+                }
+                slot = port.outer.port;
+                continue;
+            };
             let r = range.port;
             let dx = reveal(x - port.x, width, r.x, r.width);
             let dy = match margin {
@@ -761,8 +1017,20 @@ impl Laid {
     pub fn inner_line(&self, line: &Line) -> bool {
         self.scroll.as_ref().is_some_and(|s| {
             self.line_geometry(line)
-                .is_some_and(|at| s.space(at).port != NONE)
+                .is_some_and(|at| s.scroller(s.space(at)) != NONE)
         })
+    }
+
+    // A stuck heading may be visible on many screens. Keep its drawn
+    // and normal positions together for anchors and reading progress.
+    pub(crate) fn line_positions(&self, line: &Line) -> (f64, f64) {
+        let Some(s) = self.scroll.as_ref() else {
+            return (line.y, line.y);
+        };
+        let p = self
+            .line_geometry(line)
+            .map_or(Projected::PAGE, |at| s.project(at));
+        (line.y - p.y, line.y - p.flow_y)
     }
 
     pub fn line_y(&self, line: &Line) -> f64 {
@@ -784,11 +1052,14 @@ impl Laid {
         {
             return empty;
         }
-        let frame = self.moved_frame(self.clip_parent(at), frame);
+        let frame = self.border_frame(at, frame);
         let Some(clip) = frame.clip(self.outer_clip(at)) else {
             return empty;
         };
-        let r = port.range.port;
+        let Some(range) = port.range() else {
+            return empty;
+        };
+        let r = range.port;
         let Some(rect) = frame.rect(r.x, r.y, r.width, r.height) else {
             return empty;
         };
@@ -797,8 +1068,7 @@ impl Laid {
             .saturating_mul(4)
             .min(rect.width / 3)
             .min(rect.height / 3);
-        let horizontal = port
-            .range
+        let horizontal = range
             .x
             .map(|max| {
                 let (offset, width) = thumb(rect.width, r.width, thickness, port.x, max);
@@ -810,8 +1080,7 @@ impl Laid {
                 }
             })
             .and_then(|r| r.intersection(clip));
-        let vertical = port
-            .range
+        let vertical = range
             .y
             .map(|max| {
                 let (offset, height) = thumb(rect.height, r.height, thickness, port.y, max);

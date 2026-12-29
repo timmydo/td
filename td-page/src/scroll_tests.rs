@@ -72,6 +72,183 @@ mod cases {
         <div style='height:30px'><a href=/two>two</a></div></div>";
 
     #[test]
+    fn a_sticky_table_header_tracks_its_port_and_stops_at_the_table_end() {
+        for part in ["th", "thead tr", "thead", "thead,th", "thead,thead tr,th"] {
+            let mut page=page(&format!("<style>body{{margin:0}} table{{border-spacing:0}} th,td{{padding:0;text-align:left;height:32px;width:110px}} {part}{{position:sticky;top:0;background:white}}</style>\
+                <div id=port style='height:88px;overflow:auto'><table><thead><tr><th><a href=/head>title</a></th></tr></thead>\
+                <tbody>{}</tbody></table><div style='height:500px'></div></div>", "<tr><td><a href=/body>row</a></td></tr>".repeat(12)));
+            let hit = |p: &Laid| view().link_at(p, &mut measure(WANT), &pane(), 4, 8);
+            assert_eq!(hit(&page), Some(0), "{part} before");
+            move_box(&mut page, "port", 0.0, 128.0);
+            assert!(ink(&page).contains("title"), "{part}");
+            assert_eq!(hit(&page), Some(0), "{part} after");
+            move_box(&mut page, "port", 0.0, 450.0);
+            assert!(!ink(&page).contains("title"), "{part} end");
+            assert_eq!(hit(&page), None, "{part} end");
+        }
+    }
+
+    #[test]
+    fn a_sticky_cell_ignores_table_margins_and_stays_level_with_its_row() {
+        for inset in ["left:0", "left:0;top:0"] {
+            let mut page=page(&format!("<style>body{{margin:0}} table{{border-spacing:0}} th,td{{padding:0;text-align:left;height:32px;width:110px}} thead{{position:sticky;top:0}} th{{position:sticky;{inset};margin-bottom:90px}}</style>\
+                <div id=port style='height:88px;overflow:auto'><table><thead id=row><tr><th id=cell>title</th></tr></thead>\
+                <tbody>{}</tbody></table><div style='height:500px'></div></div>", "<tr><td>row</td></tr>".repeat(12)));
+            move_box(&mut page, "port", 0., 365.);
+            let offset = |id: &str| {
+                page.motion(page.geometry_of(page.tree().target(id).unwrap()))
+                    .1
+            };
+            assert_eq!(offset("row"), 0.0);
+            assert_eq!(offset("cell"), offset("row"), "{inset}");
+        }
+    }
+
+    #[test]
+    fn table_overflow_does_not_intercept_sticky_headers() {
+        let mut page=page(&format!("<style>body{{margin:0}} table{{overflow:hidden;border-spacing:0}} tr{{overflow:auto}} th,td{{padding:0;text-align:left;height:32px;width:110px}} th{{position:sticky;top:0}}</style>\
+            <div id=port style='height:88px;overflow:auto'><table><thead><tr><th>title</th></tr></thead>\
+            <tbody>{}</tbody></table></div>", "<tr><td>row</td></tr>".repeat(12)));
+        move_box(&mut page, "port", 0., 128.);
+        assert!(ink(&page).contains("title"));
+    }
+
+    #[test]
+    fn a_sticky_footer_does_not_report_the_end_of_the_page() {
+        let page = page(
+            "<body style=margin:0><div style='height:600px'>top</div>\
+            <div style='position:sticky;bottom:0;height:32px'>footer</div>",
+        );
+        assert!(ink(&page).contains("footer"));
+        assert_eq!(view().bottom(&page, &pane()), (1, 2));
+    }
+
+    #[test]
+    fn sticky_insets_are_measured_from_the_inner_port_on_both_axes() {
+        let mut page=page("<body style=margin:0><div id=port style='height:84px;width:150px;overflow:auto'>\
+            <div style='height:450px;width:680px'><div style='height:26px;width:80px;position:sticky;top:10%;left:20px;background:white'>\
+            <a href=/sticky>sticky</a></div></div></div>");
+        move_box(&mut page, "port", 300.0, 180.0);
+        assert_eq!(ink(&page), "sticky");
+        for (x, y, link) in [(24, 16, Some(0)), (4, 16, None), (24, 1, None)] {
+            assert_eq!(
+                view().link_at(&page, &mut measure(WANT), &pane(), x, y),
+                link
+            );
+        }
+        let saved = page.box_positions(&Budget::new(8192).unwrap()).unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!((saved[0].x, saved[0].y), (300.0, 180.0));
+    }
+
+    #[test]
+    fn sticky_bottom_is_visible_before_the_port_scrolls() {
+        let page = page(
+            "<body style=margin:0><div style='height:84px;overflow:scroll'>\
+            <div style='height:300px'></div><div style='height:30px;position:sticky;bottom:4px'>\
+            <a href=/f>footer</a></div></div>",
+        );
+        assert_eq!(ink(&page), "footer");
+        assert_eq!(
+            view().link_at(&page, &mut measure(WANT), &pane(), 4, 58),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn a_sticky_box_with_its_own_scrollbar_moves_its_border_and_children_together() {
+        let mut page=page("<body style=margin:0><div id=outer style='height:84px;overflow:auto'>\
+            <div id=inner style='height:30px;width:120px;position:sticky;top:0;overflow:auto;background:white'>\
+            <div style='height:40px'>first</div><div style='height:30px'><a href=/b>second</a></div></div>\
+            <div style='height:400px'></div></div>");
+        move_box(&mut page, "inner", 0.0, 40.0);
+        move_box(&mut page, "outer", 0.0, 200.0);
+        assert_eq!(ink(&page), "second");
+        assert_eq!(
+            view().link_at(&page, &mut measure(WANT), &pane(), 4, 8),
+            Some(0)
+        );
+        assert!(page.thumb_at(&view().frame(&pane()), 119, 26));
+    }
+
+    #[test]
+    fn revealing_a_visible_sticky_link_does_not_scroll_the_port_to_its_start() {
+        let mut page = page(
+            "<body style=margin:0><div id=port style='height:80px;overflow:auto'>\
+            <div style='height:24px;position:sticky;top:0'><a href=/one>header</a></div>\
+            <div style='height:450px'></div></div>",
+        );
+        let budget = Budget::new(1 << 20).unwrap();
+        move_box(&mut page, "port", 0.0, 128.0);
+        let place = crate::search::find(&page, "header", &budget).unwrap()[0].start;
+        page.reveal_in_boxes(&mut measure(WANT), place);
+        let saved = page.box_positions(&budget).unwrap();
+        assert_eq!(saved.first().map(|s| s.y), Some(128.0));
+    }
+
+    #[test]
+    fn revealing_a_sticky_control_keeps_its_position() {
+        let mut page = page(
+            "<body style=margin:0><div id=port style='height:84px;overflow:auto'>\
+            <input id=q style='display:block;position:sticky;top:0;height:24px;width:100px'>\
+            <div style='height:450px'></div></div>",
+        );
+        let node = page.tree().target("q").unwrap();
+        move_box(&mut page, "port", 0., 150.);
+        page.reveal_element(node);
+        let offsets = page.box_positions(&Budget::new(8192).unwrap()).unwrap();
+        assert_eq!(offsets.first().map(|p| p.y), Some(150.));
+        assert_eq!(
+            view()
+                .control_at(&page, &mut measure(WANT), &pane(), 4, 8)
+                .map(|h| h.node),
+            Some(node)
+        );
+    }
+
+    #[test]
+    fn a_fragment_scrolls_to_the_sticky_lines_original_place() {
+        let mut page=page("<body style=margin:0><div id=port style='height:84px;overflow:auto'>\
+            <div style='height:40px'></div><div style='position:sticky;top:0;height:24px;'>jump</div>\
+            <div style='height:450px'></div></div>");
+        let budget = Budget::new(1 << 20).unwrap();
+        let place = crate::search::find(&page, "jump", &budget).unwrap()[0].start;
+        move_box(&mut page, "port", 0., 150.);
+        page.reveal_fragment(&mut measure(WANT), place, 10.);
+        let offsets = page.box_positions(&budget).unwrap();
+        assert_eq!(offsets.first().map(|p| p.y), Some(30.));
+    }
+
+    #[test]
+    fn sticky_percentage_margins_use_the_width_before_overflow() {
+        let mut page=page("<body style=margin:0><div id=port style='width:100px;height:80px;overflow:auto'>\
+            <div id=a style='position:sticky;left:0;width:60px;height:24px;margin-right:10%'>head</div>\
+            <div style='width:900px;height:32px'></div></div>");
+        let at = page.geometry_of(page.tree().target("a").unwrap()).unwrap();
+        move_box(&mut page, "port", 800., 0.);
+        assert_eq!(page.motion(Some(at)).0, 0.);
+    }
+
+    #[test]
+    fn sticky_descendants_of_stationary_ports_clips_and_fixed_boxes() {
+        for (style, expected) in [
+            ("overflow:hidden", 0.),
+            ("overflow:auto", 0.),
+            ("overflow:clip", -96.),
+            ("position:fixed", 0.),
+        ] {
+            let mut page = page(&format!(
+                "<body style=margin:0><div style='height:400px;{style}'>\
+                <div id=a style='position:sticky;top:0;height:24px'>heading</div></div>\
+                <div style='height:1000px'></div>"
+            ));
+            let at = page.geometry_of(page.tree().target("a").unwrap()).unwrap();
+            page.scroll_viewport((0., 96.));
+            assert_eq!(page.motion(Some(at)).1, expected, "{style}");
+        }
+    }
+
+    #[test]
     fn dragging_past_a_clip_stays_near_its_visible_text() {
         for overflow in ["hidden", "clip", "auto"] {
             let page=page(&format!("<body style=margin:0><div style='height:60px'>heading</div>\

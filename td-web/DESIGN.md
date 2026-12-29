@@ -5563,7 +5563,9 @@ bars did not fit.
 
 **The top's place.** What the reader sees is kept as an anchor: the
 place where the first line reaching below the pane's top begins, and
-the CSS pixels from that line's top to the pane's. A relayout, `F8` or
+the CSS pixels from that line's top to the pane's. Prefer a line in
+flow to a sticky header or footer displaced vertically. When only a
+stuck line is visible, measure the offset from its normal position. A relayout, `F8` or
 a resize shows that line at that offset again. Each history entry
 keeps its anchor; a reload or a history step parses the page anew, so
 the anchor is used only when its node is a text node holding its
@@ -5814,6 +5816,14 @@ group (below), over the ground its ancestors lay, not over what a lower
 layer paints beneath it, as a higher layer's translucent colours and
 shadows are ("Out").
 
+**Sticky boxes.** A box with `position:sticky` moves when a specified
+inset reaches the corresponding edge of its scrolling box or the
+viewport. It stops at the edge of the containing block
+(td-layout/DESIGN.md §5, "Positioning"). The window updates td-page's
+private scrolling view before painting or testing hits. A header's
+background, links and controls move together. Its original place is
+kept in flow. Without the private view the box stays there.
+
 **Fixed boxes.** td-layout lays a fixed box against the viewport at the
 page's top (td-layout/DESIGN.md §5, "Positioning"); td-page draws its
 layers, the fixed box's and those of what it holds (`Laid::layer_pinned`;
@@ -5834,8 +5844,9 @@ showing it, focusing what it holds or a URL fragment naming it scrolls
 nothing (`View::show_line`, `View::focus_entry`, td-web's
 `show_fragment`), and it neither anchors the
 top nor starts a step from the screen (the lines shown are the
-page's). The page's extent still holds the fixed box where it was
-laid, at the top. td-mail stacks a message's parts in one pane, no
+page's). The base layout counts the fixed box at its original place
+in the page extent. A private scrolling view omits fixed boxes from
+page travel. td-mail stacks a message's parts in one pane, no
 part a viewport of its own: it paints a part's fixed boxes in its
 scrolled frame and points at them through a view whose fixed boxes
 scroll with the page (`View::fixed_scrolls`), so there a fixed box
@@ -6697,8 +6708,7 @@ Not shown, each a later amendment: script beyond "Page scripts"
 focusing, checking, choosing, typing and submission (§10,
 "Form controls": a `pattern` checked, and a date or time input
 checked); of positioning
-(td-layout/DESIGN.md §5, "Positioning"), `sticky` sticking as its
-scrollport scrolls (it is laid where a static box would be), a fixed
+(td-layout/DESIGN.md §5, "Positioning"), a fixed
 box staying put in a message td-mail shows (td-mail gives td-page no
 unscrolled origin of its own, "Fixed boxes"), a positioned inline's own
 containing block (its block's is taken) and layer, `z-index` on a
@@ -6882,7 +6892,7 @@ by its SHA-256 in `script-src`. A file's page does without it too.
 | Page or interaction | Needs | td-web |
 | --- | --- | --- |
 | Sign-in and pairing (`/`) | POST forms, `Origin`, the session cookie, a 401 body | works: pairs over SSH, keeps and sends the cookie, signs out |
-| Queue, PR (`?pr=`), commits (`&commit=`) and files (`&step=&file=`) | GET links, fragment jumps, flex, grid, custom properties, `<details>`, `position:sticky`, a negative `text-indent` in `ch`, and on a file's page `[` and `]` by `element.click()` | shown, including native disclosures (§8); the bar of links scrolls with the page, a wrapped line goes on at the edge, and the keys do nothing, since no script leads to another page |
+| Queue, PR (`?pr=`), commits (`&commit=`) and files (`&step=&file=`) | GET links, fragment jumps, flex, grid, custom properties, `<details>`, `position:sticky`, a negative `text-indent` in `ch`, and on a file's page `[` and `]` by `element.click()` | shown, including native disclosures (§8); the bar of links can stick, a wrapped line goes on at the edge, and the keys do nothing, since no script leads to another page |
 | Decisions (approve and land, land, defer, changes, reject) | named submit buttons in POST forms | qualified for each decision, including land after CLI approval |
 | Line comments | hidden input, `select`, `type=number` and `required` text, POST | works: filled, validated and sent |
 | Builders (`?builders`), keys (`?keys`), reports, history, mirrors | GET pages | shown |

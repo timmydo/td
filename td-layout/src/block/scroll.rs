@@ -20,6 +20,143 @@ pub struct ScrollRange {
     pub y: Option<f64>,
 }
 
+/// Per-axis translation limits in the box's normal flow coordinates.
+/// Resolve percentages against the scrollport once, before scrolling.
+#[derive(Clone, Copy)]
+pub struct Sticky {
+    horizontal: Axis,
+    vertical: Axis,
+}
+
+#[derive(Clone, Copy)]
+struct Axis {
+    start: f64,
+    end: f64,
+    min: f64,
+    max: f64,
+}
+
+impl Axis {
+    fn shift(self, scroll: f64, inherited: f64) -> f64 {
+        // If both insets leave too little room the start edge wins.
+        let wanted = (self.end + scroll).min(0.0).max(self.start + scroll);
+        // Rounding an ancestor to pixels can take it just past the
+        // limit. Never move a child merely to undo that rounding.
+        wanted
+            .max((self.min - inherited).min(0.0))
+            .min((self.max - inherited).max(0.0))
+    }
+}
+
+impl Sticky {
+    /// Supply the containing block's content box and the nearest
+    /// port's padding box. Pass extra travel separately so percentage
+    /// margins still resolve against the original content width.
+    pub fn new(
+        style: &ComputedStyle,
+        g: &BoxGeometry,
+        bounds: Rect,
+        port: Rect,
+        travel: (f64, f64),
+    ) -> Self {
+        let axis = |before,
+                    after,
+                    (lo, length): (f64, f64),
+                    (at, size): (f64, f64),
+                    (first, last): (f64, f64),
+                    (p, room): (f64, f64)| {
+            let start =
+                super::length(style, before, Some(room)).map_or(f64::NEG_INFINITY, |v| p + v - at);
+            let end = super::length(style, after, Some(room))
+                .map_or(f64::INFINITY, |v| p + room - v - size - at);
+            Axis {
+                start,
+                end,
+                min: (lo + first - at).min(0.0),
+                max: (lo + length - last - at - size).max(0.0),
+            }
+        };
+        let b = g.border;
+        // The used end margin may include all spare row width.
+        // Only the declared margins constrain sticky movement.
+        let internal = matches!(
+            TableRole::of(keyword(style, Property::Display)),
+            Some(TableRole::Cell | TableRole::Row | TableRole::RowGroup)
+        );
+        let margin = |p| {
+            if internal {
+                0.
+            } else {
+                super::length(style, p, Some(bounds.width)).unwrap_or(0.0)
+            }
+        };
+        Self {
+            horizontal: axis(
+                Property::Left,
+                Property::Right,
+                (bounds.x, bounds.width + travel.0),
+                (b.x, b.width),
+                (margin(Property::MarginLeft), margin(Property::MarginRight)),
+                (port.x, port.width),
+            ),
+            vertical: axis(
+                Property::Top,
+                Property::Bottom,
+                (bounds.y, bounds.height + travel.1),
+                (b.y, b.height),
+                (margin(Property::MarginTop), margin(Property::MarginBottom)),
+                (port.y, port.height),
+            ),
+        }
+    }
+
+    /// Extra displacement in CSS pixels. Sticky parts of one table
+    /// share a limit, including the movement inherited from each other.
+    pub fn shift(&self, scroll: (f64, f64), inherited: (f64, f64)) -> (f64, f64) {
+        (
+            self.horizontal.shift(scroll.0, inherited.0),
+            self.vertical.shift(scroll.1, inherited.1),
+        )
+    }
+
+    pub fn vertical_limits(&self) -> (f64, f64) {
+        (self.vertical.min, self.vertical.max)
+    }
+}
+
+impl BoxGeometry {
+    /// Whether this box establishes an inner scrollport, even if
+    /// there is no positive range or overflow is hidden.
+    pub fn establishes_scrollport(
+        &self,
+        styled: &StyledDocument<'_>,
+        style: &ComputedStyle,
+    ) -> bool {
+        axes(self, style, self.viewport_overflow(styled))
+            .into_iter()
+            .any(|axis| matches!(axis, "auto" | "scroll" | "hidden"))
+    }
+
+    fn viewport_overflow(&self, styled: &StyledDocument<'_>) -> bool {
+        let root = styled.first_box().and_then(|id| styled.box_node(id));
+        let Some(root) = root.filter(|_| self.pseudo.is_none()) else {
+            return false;
+        };
+        if root.node == self.node {
+            return true;
+        }
+        let Some(node) = styled.document().node(self.node) else {
+            return false;
+        };
+        node.parent() == Some(root.node)
+            && node.element().is_some_and(|e| e.name == "body")
+            && styled.style(root.style).is_some_and(|s| {
+                keyword(s, Property::OverflowX) == "visible"
+                    && keyword(s, Property::OverflowY) == "visible"
+            })
+    }
+}
+
 impl Layout {
     /// Scroll ranges in geometry order for a non-windowed layout.
     /// Supply the same two lookups
@@ -39,24 +176,7 @@ impl Layout {
         let mut counters = Counters::new(styled, cancel);
         counters.step(0)?;
         let mut ranges = BudgetVec::new(memory)?;
-        let root = styled.first_box().and_then(|id| styled.box_node(id));
-        let viewport = |g: &BoxGeometry| {
-            let Some(root) = root.filter(|_| g.pseudo.is_none()) else {
-                return false;
-            };
-            if root.node == g.node {
-                return true;
-            }
-            let Some(node) = styled.document().node(g.node) else {
-                return false;
-            };
-            node.parent() == Some(root.node)
-                && node.element().is_some_and(|e| e.name == "body")
-                && styled.style(root.style).is_some_and(|s| {
-                    keyword(s, Property::OverflowX) == "visible"
-                        && keyword(s, Property::OverflowY) == "visible"
-                })
-        };
+        let viewport = |g: &BoxGeometry| g.viewport_overflow(styled);
         let mut needed = false;
         for g in &self.boxes {
             counters.step(1)?;
