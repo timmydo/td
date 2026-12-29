@@ -1022,6 +1022,7 @@ impl Session {
                 options,
                 host,
                 super::Grants {
+                    strings,
                     site,
                     storage,
                     sockets,
@@ -1036,7 +1037,6 @@ impl Session {
             importing: None,
             exceptions: 0,
         };
-        session.page.dom.strings = strings;
         if let Some(queue) = &mut session.page.dom.fetch {
             queue.same_origin_only = page.has_policy;
             queue.upgrades = upgrades;

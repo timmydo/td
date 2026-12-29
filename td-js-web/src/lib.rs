@@ -96,6 +96,7 @@ pub enum TaskPhase {
 
 #[derive(Default)]
 struct Grants<'a> {
+    strings: bool,
     site: Option<isolate::Link>,
     storage: bool,
     workers: Option<workers::Pool>,
@@ -262,7 +263,17 @@ impl Page {
         options: EngineOptions,
         host: &mut dyn PageHost,
     ) -> Result<Self, Termination> {
-        Self::new_inner(doc, limits, options, host, Grants::default())
+        // A standalone page has no document policy beyond the host.
+        Self::new_inner(
+            doc,
+            limits,
+            options,
+            host,
+            Grants {
+                strings: true,
+                ..Grants::default()
+            },
+        )
     }
 
     fn new_inner(
@@ -275,7 +286,7 @@ impl Page {
         dom::check(host)?;
         let seed = options.hash_key;
         let mut engine = Engine::new(doc.budget(), options, grants.site.map(|l| (l, 0)))?;
-        let mut dom = Dom::new(doc, limits, seed)?;
+        let mut dom = Dom::new(doc, limits, seed, grants.strings)?;
         if host.has_canvas() {
             dom.canvases = Some(dom::canvas::Bitmaps::new(dom.tree.budget())?);
         }

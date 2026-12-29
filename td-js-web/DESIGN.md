@@ -37,9 +37,10 @@ Only a page command may override that default. Each command has
 one realm index, operation, dynamic-import flag, string compilation
 flag and 64-bit fuel count. Each flag takes one byte, zero or one.
 The renderer intersects the host grant with the document's policy
-before setting the string flag. The child checks the current flag
-and its own host's grant. Neither permission carries to the next
-command. Both are denied in worker slots and absent a host.
+before setting the string flag, including on the built-in setup
+commands. The child checks the current flag and its own host's grant.
+Neither permission carries to the next command. Both are denied in
+worker slots and absent a host.
 
 The parent supplies admitted module graphs with
 their resolved edges. A realm retains a module table in a 32 MiB

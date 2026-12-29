@@ -67,7 +67,7 @@ pub(super) struct Dom {
     pub pending_scripts: BudgetVec<NodeId>,
     pub added_scripts: Option<crate::session::modules::AddedScripts>,
     pub current_script: Option<NodeId>,
-    pub strings: bool,
+    strings: bool,
     pub dynamic_import: bool,
     pub document_cookie: bool,
     pub history: Option<super::history::History>,
@@ -211,7 +211,12 @@ fn css_error(error: td_css::Error) -> BindingError {
 }
 
 impl Dom {
-    pub fn new(doc: Document, limits: ParseLimits, seed: [u64; 2]) -> Result<Self, Termination> {
+    pub fn new(
+        doc: Document,
+        limits: ParseLimits,
+        seed: [u64; 2],
+        strings: bool,
+    ) -> Result<Self, Termination> {
         let mut ids = BudgetVec::filled(doc.budget(), doc.len(), None)?;
         let mut controls = Controls::new(doc.budget())?;
         let mut bases = BudgetVec::new(doc.budget())?;
@@ -266,7 +271,7 @@ impl Dom {
             pending_scripts,
             added_scripts: None,
             current_script: None,
-            strings: true,
+            strings,
             dynamic_import: false,
             fetch: None,
             sockets: None,

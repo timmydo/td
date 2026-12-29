@@ -4,12 +4,13 @@ use std::cell::RefCell;
 use td_alloc::{BudgetVec, Buffer};
 
 struct Window<'a> {
+    strings: bool,
     buf: BudgetVec<u8>,
     callback: &'a mut Service<'a>,
 }
 impl Host for Window<'_> {
     fn allow_compile_strings(&self) -> bool {
-        true
+        self.strings
     }
     fn print(&mut self, _: StrView<'_>) {}
     fn now(&mut self) -> u64 {
@@ -51,6 +52,7 @@ pub(super) fn empty_site_bytes() -> usize {
 pub(super) fn relay(key: u64, req: &[u8], service: &mut Service<'_>) -> Option<Buffer<u8>> {
     let b = Budget::new(32 << 20).ok()?;
     let mut peer = Window {
+        strings: true,
         buf: BudgetVec::new(&b).ok()?,
         callback: service,
     };
@@ -58,6 +60,88 @@ pub(super) fn relay(key: u64, req: &[u8], service: &mut Service<'_>) -> Option<B
     SITE.with(|site| site.borrow_mut().handle(key, req, &mut peer, &mut answer))
         .ok()?;
     Some(answer.freeze())
+}
+
+#[test]
+fn string_permission_reaches_setup_before_page_code() {
+    let b = Budget::new(32 << 20).unwrap();
+    let mut host = Clock {
+        strings: true,
+        ..Clock::default()
+    };
+    let mut policy = crate::script::Policy::new(&b).unwrap();
+    assert!(policy.header("script-src 'nonce-ok'"));
+    let mut prepared = Session::prepare_with_policy(
+        "<script nonce=ok>document.title='ran'</script>",
+        &b,
+        &mut host,
+        false,
+        "https://app.test/",
+        Some(&policy),
+        |_, _| false,
+    )
+    .unwrap()
+    .unwrap();
+    const KEY: u64 = 0xC590;
+    prepared.isolate(Link {
+        key: KEY,
+        call: |key, msg, service| {
+            assert_eq!(msg.get(3), Some(&0), "operation {:?}", msg.get(1));
+            relay(key, msg, service)
+        },
+    });
+    let session = prepared.start(options(), &mut host).unwrap();
+    assert_eq!(session.errors(), 0);
+    release(KEY);
+}
+
+/// Send the CREATE and SCRIPT packets directly, bypassing the renderer.
+fn child_eval(slot: u8, peer_grant: bool, flag: u8) -> BudgetVec<u8> {
+    use crate::isolate::{put, string, word};
+    let b = Budget::new(64 << 20).unwrap();
+    let mut peer = Window {
+        strings: peer_grant,
+        buf: BudgetVec::new(&b).unwrap(),
+        callback: &mut |_, _| None,
+    };
+    let mut child = Child::new(&b).unwrap();
+    let mut packet = BudgetVec::new(&b).unwrap();
+    let mut reply = BudgetVec::new(&b).unwrap();
+    put(&mut packet, &[slot, 0, 0, 0]).unwrap();
+    put(&mut packet, &0_u64.to_le_bytes()).unwrap();
+    child.handle(1, &packet, &mut peer, &mut reply).unwrap();
+    assert_eq!(reply.as_slice(), &[0; 4]);
+
+    packet.clear();
+    put(&mut packet, &[slot, 1, 0, flag]).unwrap();
+    put(&mut packet, &100_000_u64.to_le_bytes()).unwrap();
+    word(&mut packet, 0).unwrap(); // No module ID.
+    string(
+        &mut packet,
+        b"try { eval('true') } catch(e) { if (!(e instanceof EvalError)) throw e; false }",
+    )
+    .unwrap();
+    child.handle(1, &packet, &mut peer, &mut reply).unwrap();
+    reply
+}
+
+#[test]
+fn string_permission_needs_the_peer_and_current_command() {
+    assert!(matches!(child_eval(0, true, 1).as_slice(), [1, _, 1, _]));
+    assert!(matches!(child_eval(0, true, 0).as_slice(), [1, _, 0, _]));
+    assert!(matches!(child_eval(0, false, 1).as_slice(), [1, _, 0, _]));
+}
+
+#[test]
+fn string_permission_cannot_be_forged_for_a_worker() {
+    for slot in 1..=4 {
+        assert!(matches!(child_eval(slot, true, 1).as_slice(), [1, _, 0, _]));
+    }
+}
+
+#[test]
+fn string_permission_requires_a_boolean_flag() {
+    assert_eq!(child_eval(0, true, 2).as_slice(), &[7]);
 }
 
 #[test]
