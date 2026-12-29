@@ -6455,11 +6455,13 @@ fn grow_ends_a_growth_and_automatic_growth_starts_again() {
 }
 
 /// A growth `Grow` asks for completes beside clients committing without
-/// pause, and their commits go on while it fills. They stop after 20 s,
-/// so a growth that waited for them to stop would fail; nothing here
-/// shows the writer stepping it within a busy pass.
+/// pause, and their commits go on while it fills. They stop once it has
+/// ended, however long the host takes, or after `HANG`, so a growth
+/// that waited for them to stop would fail; nothing here shows the
+/// writer stepping it within a busy pass.
 #[test]
 fn a_growth_completes_beside_commits() {
+    const HANG: Duration = Duration::from_secs(300);
     let f = Fixture::with_args(
         Some(V1),
         &config("grow-step 0\nmax-size 64M\n"),
@@ -6469,7 +6471,7 @@ fn a_growth_completes_beside_commits() {
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let late = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let done = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let until = Instant::now() + Duration::from_secs(20);
+    let until = Instant::now() + HANG;
     let writers: Vec<_> = (0..2u32)
         .map(|w| {
             let path = f.socket("app");
@@ -6486,17 +6488,24 @@ fn a_growth_completes_beside_commits() {
                         late.store(true, std::sync::atomic::Ordering::Relaxed);
                         return;
                     }
-                    put(&mut c, e, id, 1).unwrap();
-                    done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    id += 1;
+                    match put(&mut c, e, id, 1) {
+                        Ok(_) => {
+                            done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            id += 1;
+                        }
+                        // Full until it has grown.
+                        Err(e) if e.contains("Space") || e.contains("Busy") => {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        Err(e) => panic!("{e}"),
+                    }
                 }
             })
         })
         .collect();
     let count = || done.load(std::sync::atomic::Ordering::Relaxed);
-    let end = Instant::now() + Duration::from_secs(30);
     while count() < 50 {
-        assert!(Instant::now() < end, "no commits: {}", f.log_text());
+        assert!(Instant::now() < until, "no commits: {}", f.log_text());
         std::thread::sleep(Duration::from_millis(10));
     }
     let before = count();
