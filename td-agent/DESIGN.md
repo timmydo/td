@@ -1253,8 +1253,11 @@ destination, including over SSH. `list` shows the index. `show`, `ack`, `pause`,
 characters. Removing an inactive task retains its conversation. The
 private desktop-tasks index holds up to 32 IDs, phases, log cursors
 and goals of up to 180 printable ASCII characters. A leading `+` on
-the decimal cursor marks a new completion or request for input.
-Older readers still parse the cursor. Serialize updates
+the decimal cursor marks a new completion or request for input. A
+leading `0` before the number marks a goal the person gave, in the
+panel or on the command line; one the desktop model wrote has none, and
+so has one whose writer is not known. Older readers still parse the
+cursor. Serialize updates
 under desktop-tasks.lock and replace the index atomically. An update
 releases the lock with `LOCK_UN` before closing it, as a review slot's
 lease does, so a child another thread forked meanwhile keeps no later
@@ -1467,6 +1470,11 @@ whole, the answers between those requests, and the task's calls by tool,
 so that a page or a window read before it shows. The text of those
 reads is left out, as a conversation's is. Allowed by both stages, the
 command runs with nobody asked.
+
+A background goal the person gave is their request. One the desktop
+model wrote is not, since a page could have asked for it: the classifier
+is not asked about its commands, and in a later request's history the
+goal is among the answers, not in `human`.
 
 A request spoken as direct audio is put in words first, once in a task
 and only when it proposes a command the classifier is to judge. The

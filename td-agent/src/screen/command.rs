@@ -199,14 +199,29 @@ impl Asked<'_> {
             .is_some_and(|room| cost <= room.min(left).saturating_sub(self.spent.get()))
     }
 
-    /// The person's messages, a spoken request by its words.
+    /// The person's messages, a spoken request by its words, and what they
+    /// were answered. A goal a model wrote is not one of them.
     fn said(
         &self,
         (admission, instructions): (&Alloc, &Instructions),
         left: u64,
         active: &impl Fn() -> bool,
-    ) -> Result<Vec<String>, &'static str> {
-        let mut human = self.human.clone();
+    ) -> Result<(Vec<String>, String), &'static str> {
+        let mut answers = self.answers.clone();
+        let mut human = Vec::new();
+        for text in &self.human {
+            let written = crate::tasks::by_model(self.root, text)
+                .map_err(|_| "the desktop tasks could not be read")?;
+            if written {
+                answers.push_str(text);
+                answers.push('\n');
+            } else {
+                human.push(text.clone());
+            }
+        }
+        if human.last() != self.human.last() {
+            return Err("td-agent wrote this goal itself, so it is not your request");
+        }
         if let Some(last) = human.last_mut().filter(|text| *text == VOICE) {
             let clip = self
                 .clip
@@ -222,7 +237,7 @@ impl Asked<'_> {
                 words
             })?;
         }
-        Ok(human)
+        Ok((human, answers))
     }
 
     fn mode_is_ask(&self) -> bool {
@@ -250,8 +265,8 @@ impl Asked<'_> {
             (Err(why), None) => return refused(why.clone()),
         };
         let spoken = self.human.last().is_some_and(|text| text == VOICE);
-        let human = match self.said(at, left, active) {
-            Ok(human) => human,
+        let (human, answers) = match self.said(at, left, active) {
+            Ok(said) => said,
             Err(why) => return refused(why.into()),
         };
         let prompts = match crate::prompts::Prompts::load(self.root) {
@@ -274,8 +289,8 @@ impl Asked<'_> {
             model: self.model.into(),
         };
         let mut pending = classifier::unconfined_call(&call, source, None);
-        if !self.answers.is_empty() {
-            pending.untrusted.push(("answers", self.answers.clone()));
+        if !answers.is_empty() {
+            pending.untrusted.push(("answers", answers));
         }
         if let Some(why) = classifier::unjudgeable(&pending) {
             return refused(why);
@@ -681,6 +696,28 @@ mod tests {
         }
     }
 
+    /// One command of a person who refuses what they are asked.
+    fn plain(root: &Path) -> Case<'_> {
+        Case {
+            root,
+            verdict: Some(Verdict::Refused),
+            mode: Mode::Auto,
+            room: Some(u64::MAX),
+            human: &["do it"],
+            times: 1,
+            clip: false,
+        }
+    }
+
+    /// A provider both of whose stages allow `times` commands.
+    fn allowing(root: &Path, times: usize) -> MockFetch {
+        let provider = MockFetch::start(root, Vec::new());
+        let allow = || Reply::ok("classifier-allow.json");
+        provider.route("gpt-oss-safeguard", (0..times).map(|_| allow()).collect());
+        provider.route("typesafe/jev", vec![Reply::ok("jev-matches.json"); times]);
+        provider
+    }
+
     #[test]
     fn the_classifier_decides_a_command_and_the_person_what_it_does_not_allow() {
         const NAME: &str =
@@ -873,6 +910,51 @@ mod tests {
         };
         assert!(poor.run("echo ran").1[0].1.contains("limit"));
         assert_eq!(provider.requests().len(), before);
+    }
+
+    #[test]
+    fn a_goal_a_model_wrote_is_not_the_persons_request() {
+        const NAME: &str =
+            "screen::command::tests::a_goal_a_model_wrote_is_not_the_persons_request";
+        let Some(root) = std::env::var_os("TD_TEST_COMMAND_CHILD") else {
+            return child(NAME);
+        };
+        let root = Path::new(&root);
+        let state = crate::store::StateDir::at(root.into());
+        state.ensure().unwrap();
+        crate::tasks::from_prompt(root, "start take x").unwrap();
+        crate::tasks::command(&state, "start keep y").unwrap();
+        let goal = |goal: &str| {
+            format!("Inspect first. Avoid repeats. If blocked reply NEED INPUT. Goal: {goal}")
+        };
+        let (models, persons) = (goal("take x"), goal("keep y"));
+        let provider = allowing(root, 2);
+        let (told, shown, spent) = Case {
+            human: &[&models],
+            ..plain(root)
+        }
+        .run("echo ran");
+        assert!(told.unwrap().contains("the person refused it"));
+        assert!(shown[0].1.contains("wrote this goal itself"), "{shown:?}");
+        assert_eq!(spent, 0);
+        assert!(provider.requests().is_empty());
+
+        // Before the person's words it is text a model wrote.
+        for human in [&[persons.as_str()][..], &[&models, "yes"]] {
+            let (told, ..) = Case {
+                human,
+                ..plain(root)
+            }
+            .run("echo ran");
+            assert!(told.unwrap().contains("Allowed by the classifier"));
+        }
+        let requests: Vec<String> = provider.requests().iter().map(|r| r.text()).collect();
+        let last = requests
+            .iter()
+            .rfind(|text| text.contains("typesafe/jev"))
+            .unwrap();
+        assert!(last.contains(r#""human":["yes"]"#), "{last}");
+        assert!(last.contains("take x"), "{last}");
     }
 
     #[test]

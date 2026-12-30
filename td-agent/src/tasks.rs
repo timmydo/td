@@ -65,6 +65,8 @@ struct Task {
     id: Id,
     phase: Phase,
     unread: bool,
+    /// Whether the person gave the goal, not a model.
+    typed: bool,
     cursor: u64,
     watch: Option<Watch>,
     goal: String,
@@ -97,6 +99,11 @@ fn load(root: &Path) -> Result<Vec<Task>, String> {
         };
         // A leading plus remains a valid cursor for older readers.
         let unread = seq.starts_with('+');
+        // So does a leading zero, and a goal without one is a model's.
+        let typed = seq
+            .trim_start_matches('+')
+            .strip_prefix('0')
+            .is_some_and(|rest| !rest.is_empty());
         let cursor = seq.parse().map_err(|_| invalid())?;
         let id = Id::parse_in(&A, name)
             .map_err(|_| invalid())?
@@ -117,6 +124,7 @@ fn load(root: &Path) -> Result<Vec<Task>, String> {
                 id,
                 phase,
                 unread,
+                typed,
                 cursor,
                 watch,
                 goal: copy(goal)?,
@@ -136,7 +144,9 @@ fn listing(tasks: &[Task], disk: bool) -> Result<String, String> {
                 .map_err(|_| String::new())?;
         }
         if disk {
-            write_fmt_in(&A, &mut text, format_args!("{}", t.cursor)).map_err(|_| String::new())?;
+            let typed = if t.typed { "0" } else { "" };
+            write_fmt_in(&A, &mut text, format_args!("{typed}{}", t.cursor))
+                .map_err(|_| String::new())?;
             if let Some(w) = &t.watch {
                 write_fmt_in(&A, &mut text, format_args!("/{}/{}/", w.name(), w.wakes))
                     .map_err(|_| String::new())?;
@@ -192,6 +202,7 @@ pub(crate) fn typed(text: &str) -> Option<&str> {
         .map(str::trim)
 }
 
+/// `command` for the desktop model, whose goals are not the person's words.
 pub(crate) fn from_prompt(root: &Path, line: &str) -> Result<String, String> {
     let line = line.trim();
     if !matches!(
@@ -201,7 +212,19 @@ pub(crate) fn from_prompt(root: &Path, line: &str) -> Result<String, String> {
         return Err(err(HELP));
     }
     let path = copy(root.to_str().ok_or_else(|| err("Invalid state root."))?)?;
-    command(&StateDir::at(path.into()), line)
+    change(&StateDir::at(path.into()), line, false)
+}
+
+/// Whether `question` is a goal's and no goal the person gave asks it: a
+/// model wrote it, or it is not known who did. A removed goal is not.
+pub(crate) fn by_model(root: &Path, question: &str) -> Result<bool, String> {
+    let watch = question.starts_with("Inspect ") && question.contains(WATCH);
+    if !watch && !question.starts_with(GOAL) {
+        return Ok(false);
+    }
+    Ok(!load(root)?
+        .iter()
+        .any(|t| t.typed && t.question() == question))
 }
 
 pub(crate) fn managed(state: &StateDir) -> Result<impl Fn(&Id) -> bool, String> {
@@ -254,7 +277,12 @@ pub(crate) fn panel(state: &StateDir, line: &str) -> Result<Vec<(String, String)
     Ok(rows)
 }
 
+/// What the person asked of their tasks.
 pub(crate) fn command(state: &StateDir, line: &str) -> Result<String, String> {
+    change(state, line, true)
+}
+
+fn change(state: &StateDir, line: &str, typed: bool) -> Result<String, String> {
     let root = state.root();
     if let Some(spec) = line.strip_prefix("profile ") {
         if let Some(name) = spec.strip_prefix("restore ") {
@@ -318,6 +346,7 @@ pub(crate) fn command(state: &StateDir, line: &str) -> Result<String, String> {
                 phase,
                 watch,
                 unread: false,
+                typed,
                 cursor: 0,
                 goal: copy(arg)?,
             },
@@ -560,25 +589,15 @@ fn unavailable(state: &StateDir, t: &Task) -> Option<Phase> {
         Err(_) => Some(Phase::Input),
     }
 }
+/// How a goal's question begins, and what follows a watch's application.
+const GOAL: &str = "Inspect first. Avoid repeats. If blocked reply NEED INPUT. Goal: ";
+const WATCH: &str = ". Avoid repeats. Reply WAIT for change or NEED INPUT. ";
 impl Task {
     fn question(&self) -> String {
         if let Some(w) = &self.watch {
-            return error_in(
-                &A,
-                format_args!(
-                    "Inspect {}. Avoid repeats. Reply WAIT for change or NEED INPUT. {}",
-                    w.name(),
-                    self.goal
-                ),
-            );
+            return error_in(&A, format_args!("Inspect {}{WATCH}{}", w.name(), self.goal));
         }
-        error_in(
-            &A,
-            format_args!(
-                "Inspect first. Avoid repeats. If blocked reply NEED INPUT. Goal: {}",
-                self.goal
-            ),
-        )
+        error_in(&A, format_args!("{GOAL}{}", self.goal))
     }
 }
 fn outcome(cursor: u64, events: &[store::Event], question: &str) -> Option<Phase> {
@@ -839,6 +858,35 @@ mod tests {
         child.kill().unwrap();
         child.wait().unwrap();
         assert_eq!(next.unwrap(), "No desktop tasks.");
+    }
+    #[test]
+    fn a_goal_keeps_whether_the_person_gave_it() {
+        let root = td_fs::TempDir::new("desktop-goal-writer").unwrap();
+        let state = StateDir::at(root.path().into());
+        state.ensure().unwrap();
+        from_prompt(root.path(), "start one").unwrap();
+        command(&state, "start two").unwrap();
+        let mut tasks = load(root.path()).unwrap();
+        for (task, cursor) in tasks.iter_mut().zip([0, 7]) {
+            task.settle(Phase::Done);
+            task.cursor = cursor;
+        }
+        save(root.path(), &tasks).unwrap();
+        let text = std::fs::read_to_string(root.path().join(INDEX)).unwrap();
+        // An older reader parses both cursors.
+        assert!(
+            text.contains(" +0 one\n") && text.contains(" +07 two\n"),
+            "{text}"
+        );
+        let tasks = load(root.path()).unwrap();
+        let (one, two) = (tasks.first().unwrap(), tasks.last().unwrap());
+        assert_eq!(
+            (one.typed, one.cursor, two.typed, two.cursor),
+            (false, 0, true, 7)
+        );
+        assert_eq!(by_model(root.path(), &one.question()), Ok(true));
+        assert_eq!(by_model(root.path(), &two.question()), Ok(false));
+        assert_eq!(by_model(root.path(), "two"), Ok(false));
     }
     #[test]
     fn desktop_tasks_reopen_pause_resume_and_finish() {
