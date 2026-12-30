@@ -180,6 +180,10 @@ const MODULES: &[(&str, &str)] = &[
         "quit_target",
         include_str!("../../../td-compositor/src/quit_target.rs"),
     ),
+    (
+        "entry_names",
+        include_str!("../../../td-term/src/entry_names.rs"),
+    ),
     ("link", include_str!("../../../td-mux-core/src/link.rs")),
     (
         "reportable",

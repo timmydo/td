@@ -1,6 +1,7 @@
+use crate::entry_names::{Listing, WHOLE_FILE};
 use crate::text::{Text, CELL_HEIGHT, CELL_WIDTH};
 use crate::ui::{border, fill, intersect};
-use crate::{filter, socket};
+use crate::{allocation, filter, socket};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
@@ -69,6 +70,8 @@ pub enum LaunchRequest {
     Application(usize),
     /// Open td-software at that application, which is not installed.
     Install(usize),
+    /// The entry of the person's own that `Launcher::take_own_choice` names.
+    Own,
 }
 
 impl LaunchRequest {
@@ -100,7 +103,8 @@ impl LaunchRequest {
             | Self::Terminal
             | Self::Notebook
             | Self::Application(_)
-            | Self::Install(_) => None,
+            | Self::Install(_)
+            | Self::Own => None,
         }
     }
 }
@@ -242,6 +246,73 @@ struct Application {
     installed: Option<bool>,
 }
 
+/// What the card shows of the person's own launcher file (td-term/DESIGN.md,
+/// "Own launcher entries").
+#[derive(Clone, Default)]
+struct OwnEntries {
+    rows: Vec<OwnEntry>,
+    wrong: u32,
+    fault: String,
+}
+
+#[derive(Clone)]
+struct OwnEntry {
+    label: String,
+    search: String,
+}
+
+/// Every row of the person's own says so: none passes for a program of td's
+/// or for an installed application.
+const OWN: &str = "YOURS: ";
+const OWN_FAULT_SEARCH: &str = "yours own entries launcher file line wrong error";
+
+impl OwnEntry {
+    fn name(&self) -> &str {
+        self.label.strip_prefix(OWN).unwrap_or_default()
+    }
+}
+
+impl OwnEntries {
+    /// `None` when the file could not be listed: the names it had stay, since
+    /// each is looked up again when it is chosen.
+    fn read(
+        &self,
+        admission: &impl allocation::Reservations,
+        listing: Option<&Listing<'_>>,
+    ) -> Result<Self, allocation::Error> {
+        let listing = listing.filter(|listing| listing.wrong != WHOLE_FILE);
+        let format = |text: std::fmt::Arguments<'_>| {
+            allocation::format_in(admission, text).map_err(|_| allocation::Error)
+        };
+        let mut rows = Vec::new();
+        let known = self.rows.iter().map(OwnEntry::name);
+        let kept = known.take(listing.map_or(usize::MAX, |_| 0));
+        for name in kept.chain(listing.into_iter().flat_map(Listing::names)) {
+            let label = format(format_args!("{OWN}{name}"))?;
+            let mut search = allocation::string_in(admission, &label)?;
+            search.make_ascii_lowercase();
+            allocation::push_in(admission, &mut rows, OwnEntry { label, search })?;
+        }
+        let wrong = listing.map_or(WHOLE_FILE, |listing| listing.wrong);
+        let fault = match wrong {
+            0 => String::new(),
+            WHOLE_FILE => format(format_args!("{OWN}THE FILE CANNOT BE READ"))?,
+            line => format(format_args!("{OWN}LINE {line} IS WRONG"))?,
+        };
+        Ok(Self { rows, wrong, fault })
+    }
+
+    fn says(&self, listing: Option<&Listing<'_>>) -> bool {
+        match listing {
+            Some(listing) if listing.wrong != WHOLE_FILE => {
+                listing.wrong == self.wrong
+                    && listing.names().eq(self.rows.iter().map(OwnEntry::name))
+            }
+            _ => self.wrong == WHOLE_FILE,
+        }
+    }
+}
+
 /// A row the filter left: a fixed entry, a table application, or the one
 /// Install row.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -250,6 +321,15 @@ enum Item {
     Fixed(usize),
     Application(usize),
     Install(usize),
+    /// An entry of the person's own, and what is wrong in their file.
+    Own(usize),
+    OwnFault,
+}
+
+/// One row more, of a list whose length is the person's. Without the memory
+/// for it the card is a row short.
+fn show(matches: &mut Vec<Item>, item: Item) {
+    let _ = allocation::push_in(&allocation::Alloc::UNLIMITED, matches, item);
 }
 
 /// The card, centred and shrunk to fit an output smaller than it.
@@ -316,6 +396,10 @@ pub struct Launcher {
     sandbox_matches: [u64; SANDBOX_WORDS],
     /// The launcher table's applications, by display name.
     applications: Vec<Application>,
+    own: OwnEntries,
+    /// The name the last `LaunchRequest::Own` meant, empty for the file. A
+    /// position would name another entry once a new listing arrived.
+    own_choice: String,
     sandbox_listing: Option<crate::authority::SandboxListing>,
     listing_seen: bool,
     remote: bool,
@@ -399,6 +483,14 @@ impl LaunchBackend {
         }
     }
 
+    /// An entry of the person's own, or with no name what their file says.
+    pub(crate) fn launch_own(&self, name: String) -> Result<Vec<String>, String> {
+        match self {
+            Self::Authority(authority) => authority.launch_own(name).map(|()| Vec::new()),
+            Self::Direct(_) => Err("an own entry requires the paired authority".into()),
+        }
+    }
+
     pub fn launch(&mut self, request: LaunchRequest) -> Result<Vec<String>, String> {
         match self {
             Self::Direct(processes) => processes.launch(request),
@@ -457,6 +549,8 @@ impl Launcher {
             matches,
             sandbox_matches: [0; SANDBOX_WORDS],
             applications: Vec::new(),
+            own: OwnEntries::default(),
+            own_choice: String::new(),
             sandbox_listing: None,
             listing_seen: false,
             remote: false,
@@ -533,10 +627,41 @@ impl Launcher {
             application.installed = installed(&application.name);
         }
         let selected = self.matches_from(self.selected).next();
+        self.refresh_keeping(selected);
+    }
+
+    /// The person's own file as root's `37` listed it. Whether that changed
+    /// the card.
+    pub(crate) fn set_own(
+        &mut self,
+        admission: &impl allocation::Reservations,
+        listing: Option<&Listing<'_>>,
+    ) -> Result<bool, allocation::Error> {
+        if self.own.says(listing) {
+            return Ok(false);
+        }
+        let own = self.own.read(admission, listing)?;
+        let mut selected = self.matches_from(self.selected).next();
+        if let Some(Item::Own(index)) = selected {
+            let name = self.own.rows.get(index).map(OwnEntry::name);
+            let mut rows = own.rows.iter();
+            selected = rows.position(|row| Some(row.name()) == name).map(Item::Own);
+        }
+        self.own = own;
+        self.refresh_keeping(selected);
+        Ok(true)
+    }
+
+    /// Takes the name a `LaunchRequest::Own` meant; none is the file itself.
+    pub(crate) fn take_own_choice(&mut self) -> String {
+        std::mem::take(&mut self.own_choice)
+    }
+
+    /// Rows that arrive while the card is up keep the selection and, as far
+    /// as the list allows, the window.
+    fn refresh_keeping(&mut self, selected: Option<Item>) {
         let scroll = self.scroll;
         self.refresh_matches();
-        // A set that arrives while the card is up keeps the selection and,
-        // as far as the shorter list allows, the window.
         if let Some(at) = selected.and_then(|item| self.matches_from(0).position(|m| m == item)) {
             self.selected = at;
             self.scroll = scroll.min(self.match_count().saturating_sub(CARD_ROWS));
@@ -640,12 +765,15 @@ impl Launcher {
                 }
             }
             LauncherAction::Activate if self.visible => {
-                let request = self
-                    .matches_from(self.selected)
-                    .next()
-                    .and_then(|item| self.entry(item))
-                    .map(|entry| entry.request);
-                let request = request?;
+                let item = self.matches_from(self.selected).next()?;
+                let request = self.entry(item)?.request;
+                if let Item::Own(index) = item {
+                    let name = self.own.rows.get(index).map_or("", OwnEntry::name);
+                    let name = allocation::string_in(&allocation::Alloc::UNLIMITED, name);
+                    self.own_choice = name.ok()?;
+                } else {
+                    self.own_choice.clear();
+                }
                 if request == Some(LaunchRequest::Sandbox) {
                     self.sandbox_listing = Some(Default::default());
                     self.listing_seen = false;
@@ -690,6 +818,16 @@ impl Launcher {
                 search: &a.search,
                 request: Some(LaunchRequest::Application(index)),
             }),
+            Item::Own(index) => self.own.rows.get(index).map(|own| Entry {
+                label: &own.label,
+                search: &own.search,
+                request: Some(LaunchRequest::Own),
+            }),
+            Item::OwnFault => Some(Entry {
+                label: &self.own.fault,
+                search: OWN_FAULT_SEARCH,
+                request: Some(LaunchRequest::Own),
+            }),
             Item::Install(index) => self.applications.get(index).map(|a| Entry {
                 label: &a.install_label,
                 search: &a.install_search,
@@ -698,10 +836,11 @@ impl Launcher {
         }
     }
 
-    /// The fixed entries, then each installed application, that the query
-    /// matches. A query matching nothing else but an application root says
-    /// is not installed shows one row, the first such: install it in
-    /// td-software. An application updates only from td-software.
+    /// The fixed entries, the person's own behind the terminal, then each
+    /// installed application, that the query matches. A query matching
+    /// nothing else but an application root says is not installed shows one
+    /// row, the first such: install it in td-software. An application updates
+    /// only from td-software.
     fn refresh_matches(&mut self) {
         self.matches.clear();
         self.sandbox_matches.fill(0);
@@ -722,6 +861,7 @@ impl Launcher {
             }
             return;
         }
+        let own = self.authority && !self.remote;
         for index in 0..fixed_count(self.authority) {
             if fixed_entry(self.authority, index).is_some_and(|entry| {
                 (!self.remote
@@ -733,6 +873,16 @@ impl Launcher {
                     && filter::matches(entry.search, query)
             }) {
                 self.matches.push(Item::Fixed(index));
+            }
+            if index == 0 && own {
+                for (index, entry) in self.own.rows.iter().enumerate() {
+                    if filter::matches(&entry.search, query) {
+                        show(&mut self.matches, Item::Own(index));
+                    }
+                }
+                if self.own.wrong != 0 && filter::matches(OWN_FAULT_SEARCH, query) {
+                    show(&mut self.matches, Item::OwnFault);
+                }
             }
         }
         if self.authority {
@@ -752,6 +902,10 @@ impl Launcher {
                     self.matches.push(Item::Install(index));
                 }
             }
+        }
+        // Whoever types the name on a wrong line learns why it is not here.
+        if own && self.matches.is_empty() && self.own.wrong != 0 {
+            show(&mut self.matches, Item::OwnFault);
         }
         self.selected = 0;
         self.scroll = 0;
@@ -1095,7 +1249,7 @@ pub(crate) fn launch_command(
         | LaunchRequest::Mixer => {
             return Err("desktop programs are not configured for this development launcher".into());
         }
-        LaunchRequest::Application(_) | LaunchRequest::Install(_) => {
+        LaunchRequest::Application(_) | LaunchRequest::Install(_) | LaunchRequest::Own => {
             return Err("applications require the paired authority".into());
         }
         LaunchRequest::Notebook => {
@@ -2118,6 +2272,164 @@ mod authority_entry_tests {
         assert!(launcher.matched_labels().is_empty());
     }
 
+    fn own_listing(wrong: u32, names: &[&str]) -> Vec<u8> {
+        let mut storage = [0; crate::entry_names::LISTING_BYTES];
+        let names = names.iter().copied();
+        crate::entry_names::write(&mut storage, wrong, names)
+            .unwrap()
+            .to_vec()
+    }
+
+    fn set_own(launcher: &mut Launcher, wrong: u32, names: &[&str]) -> bool {
+        let bytes = own_listing(wrong, names);
+        let listing = Listing::parse(&bytes).unwrap();
+        launcher
+            .set_own(&crate::allocation::Alloc::UNLIMITED, Some(&listing))
+            .unwrap()
+    }
+
+    fn filtered<'a>(launcher: &'a mut Launcher, query: &str) -> Vec<&'a str> {
+        launcher.apply(LauncherAction::Open);
+        for character in query.chars() {
+            launcher.apply(LauncherAction::Insert(character));
+        }
+        launcher.matched_labels()
+    }
+
+    /// The person's own follow the terminal, each marked as theirs whatever
+    /// it is called, and are found by any part of their names.
+    #[test]
+    fn own_entries_are_on_the_card_by_name_and_marked_as_the_persons() {
+        let mut launcher = authority_card(&["mail"]);
+        launcher.apply(LauncherAction::Open);
+        let before: Vec<_> = launcher
+            .matched_labels()
+            .into_iter()
+            .map(String::from)
+            .collect();
+        // No file is the ordinary case and shows nothing.
+        assert!(!set_own(&mut launcher, 0, &[]));
+        assert_eq!(launcher.matched_labels(), before);
+        let longest = "x".repeat(crate::entry_names::NAME_BYTES);
+        let names = ["Box 2 Codex", "PASSWORD NOTEBOOK", "a; $(b) | c", &longest];
+        assert!(set_own(&mut launcher, 0, &names));
+        assert!(!set_own(&mut launcher, 0, &names));
+        let labels = launcher.matched_labels();
+        assert_eq!(labels[0], "NEW TERMINAL");
+        assert_eq!(labels[1], "YOURS: Box 2 Codex");
+        assert_eq!(labels[2], "YOURS: PASSWORD NOTEBOOK");
+        assert_eq!(labels[5..], before[1..]);
+        assert_eq!(filtered(&mut launcher, "codex b"), ["YOURS: Box 2 Codex"]);
+        assert_eq!(filtered(&mut launcher, "yours").len(), names.len());
+        for name in names {
+            let labels = filtered(&mut launcher, name);
+            assert!(labels[0].ends_with(name), "{name}: {labels:?}");
+            assert_eq!(
+                launcher.apply(LauncherAction::Activate),
+                Some(LaunchRequest::Own)
+            );
+            assert_eq!(launcher.take_own_choice(), name);
+        }
+        // Not without the authority, and not on the desktop viewer's card.
+        launcher.set_authority(false);
+        assert!(!filtered(&mut launcher, "")
+            .iter()
+            .any(|l| l.starts_with(OWN)));
+        let mut remote = Launcher::remote(&crate::allocation::Alloc::UNLIMITED).unwrap();
+        set_own(&mut remote, 3, &names);
+        assert!(!filtered(&mut remote, "").iter().any(|l| l.starts_with(OWN)));
+        assert!(filtered(&mut remote, "codex").is_empty());
+    }
+
+    /// A listing can arrive at any moment: the row under the selection stays
+    /// under it, and what was chosen stays what was chosen.
+    #[test]
+    fn a_new_listing_never_changes_which_entry_is_meant() {
+        let mut launcher = authority_card(&[]);
+        set_own(&mut launcher, 0, &["One", "Two"]);
+        launcher.apply(LauncherAction::Open);
+        launcher.apply(LauncherAction::Next);
+        launcher.apply(LauncherAction::Next);
+        set_own(&mut launcher, 0, &["Zero", "Two", "One"]);
+        assert_eq!(
+            launcher.apply(LauncherAction::Activate),
+            Some(LaunchRequest::Own)
+        );
+        set_own(&mut launcher, 0, &["Two of another", "One"]);
+        assert_eq!(launcher.take_own_choice(), "Two");
+        // A row of td's stays selected as well.
+        launcher.apply(LauncherAction::Open);
+        launcher.apply(LauncherAction::Previous);
+        launcher.apply(LauncherAction::Previous);
+        let selected = launcher.matched_labels()[launcher.selected()].to_string();
+        set_own(&mut launcher, 0, &[]);
+        assert_eq!(launcher.matched_labels()[launcher.selected()], selected);
+        // The entry itself gone, the choice falls to the terminal.
+        set_own(&mut launcher, 0, &["One"]);
+        launcher.apply(LauncherAction::Open);
+        launcher.apply(LauncherAction::Next);
+        set_own(&mut launcher, 0, &["Two"]);
+        assert_eq!(launcher.selected(), 0);
+    }
+
+    /// A wrong line costs no good one, says its number, and is what a search
+    /// for the missing name finds. Choosing it asks what the file says.
+    #[test]
+    fn a_wrong_line_is_on_the_card_behind_the_good_ones() {
+        let mut launcher = authority_card(&[]);
+        assert!(set_own(&mut launcher, 3, &["One"]));
+        let fault = "YOURS: LINE 3 IS WRONG";
+        assert_eq!(
+            filtered(&mut launcher, "")[..3],
+            ["NEW TERMINAL", "YOURS: One", fault]
+        );
+        assert_eq!(filtered(&mut launcher, "missing"), [fault]);
+        assert_eq!(filtered(&mut launcher, "fire"), ["INSTALL FIREFOX"]);
+        filtered(&mut launcher, "missing");
+        assert_eq!(
+            launcher.apply(LauncherAction::Activate),
+            Some(LaunchRequest::Own)
+        );
+        assert_eq!(launcher.take_own_choice(), "");
+        // A file that cannot be read keeps the names it had: each is looked
+        // up again when it is chosen.
+        let unread = [
+            "NEW TERMINAL",
+            "YOURS: One",
+            "YOURS: THE FILE CANNOT BE READ",
+        ];
+        let none = crate::allocation::Alloc::UNLIMITED;
+        assert!(launcher.set_own(&none, None).unwrap());
+        assert!(!launcher.set_own(&none, None).unwrap());
+        assert_eq!(filtered(&mut launcher, "")[..3], unread);
+        assert!(!set_own(&mut launcher, WHOLE_FILE, &[]));
+        assert!(set_own(&mut launcher, 0, &["One"]));
+        assert!(filtered(&mut launcher, "missing").is_empty());
+        // A refused allocation leaves the card as it was.
+        let bytes = own_listing(0, &["Two"]);
+        let listing = Listing::parse(&bytes).unwrap();
+        let refused = crate::allocation::Alloc::new(1);
+        assert!(launcher.set_own(&refused, Some(&listing)).is_err());
+        assert_eq!(filtered(&mut launcher, "")[1], "YOURS: One");
+    }
+
+    /// Every row stays reachable with as many entries as a listing holds.
+    #[test]
+    fn a_full_listing_scrolls() {
+        let mut launcher = authority_card(&[]);
+        let names: Vec<_> = (0..500).map(|n| format!("entry {n:03}")).collect();
+        let names: Vec<_> = names.iter().map(String::as_str).take(400).collect();
+        set_own(&mut launcher, 0, &names);
+        launcher.apply(LauncherAction::Open);
+        assert_eq!(launcher.matched_labels().len(), FIXED.len() + 400);
+        for name in &names {
+            launcher.apply(LauncherAction::Next);
+            let shown = launcher.first_shown(card(800, 600));
+            assert!((shown..shown + CARD_ROWS).contains(&launcher.selected()));
+            assert!(launcher.matched_labels()[launcher.selected()].ends_with(name));
+        }
+    }
+
     /// The card's start and the install row each queue one request for
     /// the worker.
     #[test]
@@ -2137,6 +2449,12 @@ mod authority_entry_tests {
         }
         assert!(backend.launch(LaunchRequest::Notebook).unwrap().is_empty());
         assert!(queued.notebook());
+        assert!(backend.launch_own("Box 2".into()).unwrap().is_empty());
+        assert_eq!(queued.own().as_deref(), Some("Box 2"));
+        assert!(backend.launch_own(String::new()).is_ok());
+        assert_eq!(queued.own().as_deref(), Some(""));
+        assert!(backend.launch_own("-x".into()).is_err());
+        assert!(backend.launch(LaunchRequest::Own).is_err());
     }
 
     /// The authority program a desktop entry's request names is that
@@ -2398,6 +2716,7 @@ mod authority_entry_tests {
             LaunchRequest::Mixer,
             LaunchRequest::Recorder,
             LaunchRequest::Notebook,
+            LaunchRequest::Own,
         ] {
             assert!(launch_command(&options, request, 1).is_err(), "{request:?}");
         }

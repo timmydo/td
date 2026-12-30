@@ -34,6 +34,7 @@ mod hostname;
 )]
 mod primary_account;
 
+use crate::entry_names::Listing;
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{Read, Write};
@@ -46,6 +47,11 @@ const VERSION: &[u8] = b"TDLA003\n";
 const CAPACITY: usize = 16;
 const QUEUE_CAPACITY: usize = 1;
 const TICK: Duration = Duration::from_millis(250);
+/// How soon the worker asks again for a listing the human's program is still
+/// reading: a person has just opened the card.
+const OWN_POLL: Duration = Duration::from_millis(20);
+/// td-term tells what an entry's program did; this is td-term's own failure.
+const OWN_FAILED: &str = "AN ENTRY OF YOURS ENDED WITH AN ERROR";
 /// How often `1a` is asked again while the state could not be read or a
 /// revocation is pending.
 const LOGIN_POLL: Duration = Duration::from_millis(250);
@@ -58,6 +64,8 @@ enum Work {
     SoftwareAt(String),
     /// `36` and a link: a terminal at that session on another machine.
     SessionAt(String),
+    /// `38`: an entry of the human's own by name, or what their file says.
+    Own(String),
     /// `28`: root opens the password notebook's window.
     Notebook,
     Supervised(Supervised),
@@ -689,6 +697,9 @@ struct InstalledShared {
     /// The last answer, and whether root could not read its registry since.
     set: Option<InstalledSet>,
     retry: bool,
+    /// The human's own entries: a listing is wanted, and one is being read.
+    own_due: bool,
+    own_pending: bool,
     /// Bumped when the set changes, so the runtime redraws only then.
     changes: u64,
 }
@@ -745,12 +756,54 @@ impl Installed {
         let mut shared = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         shared.table = Some(names);
         shared.due = true;
+        shared.own_due = true;
     }
 
     /// Asks again on the worker's next turn: the launcher opened, or an
     /// operation started.
     pub(crate) fn ask(&self) {
         self.0.lock().unwrap_or_else(PoisonError::into_inner).due = true;
+    }
+
+    /// Has the human's own entries listed again: the launcher opened.
+    pub(crate) fn ask_own(&self) {
+        self.shared().own_due = true;
+    }
+
+    fn own_pending(&self) -> bool {
+        self.shared().own_pending
+    }
+
+    fn shared(&self) -> std::sync::MutexGuard<'_, InstalledShared> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Asks `37` once for each opening, and again while the human's program
+    /// is still reading their file, then hands the listing on, or `None` when
+    /// it could not be read.
+    fn follow_own(
+        &self,
+        wire: &mut impl Exchange,
+        show: impl FnOnce(Option<&Listing<'_>>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        {
+            let mut shared = self.shared();
+            if !shared.own_pending && !std::mem::take(&mut shared.own_due) {
+                return Ok(());
+            }
+        }
+        let answer = wire.exchange(&[0x37])?;
+        let pending = answer == [0xb7, 0];
+        self.shared().own_pending = pending;
+        match answer.as_slice() {
+            _ if pending => Ok(()),
+            [0xff, 2] => show(None),
+            [0xb7, 1, listing @ ..] => match Listing::parse(listing) {
+                Some(listing) => show(Some(&listing)),
+                None => Err("invalid own entries listing".into()),
+            },
+            _ => Err("invalid own entries answer".into()),
+        }
     }
 
     /// The last answer and how many changes came before it.
@@ -1045,6 +1098,22 @@ impl Login {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .runtime = Arc::downgrade(runtime);
+    }
+
+    fn runtime(&self) -> Option<Arc<Mutex<crate::runtime::Runtime>>> {
+        let shared = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        shared.runtime.upgrade()
+    }
+
+    /// Tells the person on the bar, unless the session is locked.
+    fn tell(&self, text: &str) -> Result<(), String> {
+        match self.runtime() {
+            Some(runtime) => runtime
+                .lock()
+                .map_err(|_| "runtime lock poisoned")?
+                .input_notice(text),
+            None => Ok(()),
+        }
     }
 
     pub(crate) fn lock_notebook(&self) {
@@ -1501,6 +1570,19 @@ impl Launcher {
         }
     }
 
+    /// Queues an entry of the human's own, or with no name what their file
+    /// says.
+    pub(crate) fn launch_own(&self, name: String) -> Result<(), String> {
+        if !name.is_empty() && !crate::entry_names::valid(&name) {
+            return Err("invalid entry name".into());
+        }
+        match self.send.try_send(Work::Own(name)) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(_)) => Err("program launch is already pending".into()),
+            Err(TrySendError::Disconnected(_)) => Err("program authority is unavailable".into()),
+        }
+    }
+
     /// Queues td-software, opened at `name`, already in the registry's
     /// grammar.
     pub(crate) fn launch_software_at(&self, name: &str) -> Result<(), String> {
@@ -1564,6 +1646,14 @@ impl Queued {
     pub(crate) fn session_at(&self) -> Option<String> {
         match self.0.try_recv() {
             Ok(Work::SessionAt(link)) => Some(link),
+            _ => None,
+        }
+    }
+
+    /// The own entry the queue holds, if that is what it holds.
+    pub(crate) fn own(&self) -> Option<String> {
+        match self.0.try_recv() {
+            Ok(Work::Own(name)) => Some(name),
             _ => None,
         }
     }
@@ -1748,7 +1838,8 @@ fn open_session(wire: &mut impl Exchange, login: &Login) -> Result<(LoginPoll, A
 }
 
 struct Processes {
-    handles: VecDeque<u64>,
+    /// Each with whether it is an entry of the human's own.
+    handles: VecDeque<(u64, bool)>,
     latest: u64,
 }
 
@@ -1799,6 +1890,23 @@ impl Processes {
         self.request(wire, request.as_bytes())
     }
 
+    /// An entry of the human's own: `38` and its name, or bare for what their
+    /// file says.
+    fn start_own(
+        &mut self,
+        wire: &mut impl Exchange,
+        name: &str,
+    ) -> Result<Option<&'static str>, String> {
+        let mut request = [0; "\x38".len() + crate::entry_names::NAME_BYTES];
+        let request = crate::allocation::format_into(&mut request, format_args!("\x38{name}"))
+            .map_err(|_| "entry name is too long")?;
+        let refused = self.request(wire, request.as_bytes())?;
+        if let (None, Some((_, own))) = (refused, self.handles.back_mut()) {
+            *own = true;
+        }
+        Ok(refused)
+    }
+
     /// td-software, opened at `name`: `22` and the name.
     fn start_software_at(
         &mut self,
@@ -1825,7 +1933,7 @@ impl Processes {
                     return Err("program authority reused a process handle".into());
                 }
                 self.latest = handle;
-                self.handles.push_back(handle);
+                self.handles.push_back((handle, false));
                 Ok(None)
             }
             _ => Err("invalid program authority start response".into()),
@@ -1833,7 +1941,7 @@ impl Processes {
     }
 
     fn poll(&mut self, wire: &mut impl Exchange) -> Result<Option<&'static str>, String> {
-        let Some(handle) = self.handles.pop_front() else {
+        let Some((handle, own)) = self.handles.pop_front() else {
             // The unconditional menu query also advances launch state.
             return Ok(None);
         };
@@ -1847,10 +1955,11 @@ impl Processes {
             .copy_from_slice(&handle.to_be_bytes());
         match wire.exchange(&request)?.as_slice() {
             [0x82, 0] => {
-                self.handles.push_back(handle);
+                self.handles.push_back((handle, own));
                 Ok(None)
             }
             [0x82, 1] => Ok(None),
+            [0x82, 2] if own => Ok(Some(OWN_FAILED)),
             [0x82, 2] => Ok(Some("launched program failed")),
             _ => Err("invalid program authority process status".into()),
         }
@@ -2100,7 +2209,12 @@ fn worker(
     let mut processes = Processes::new();
     let mut secrets = crate::secret_client::Client::default();
     loop {
-        let work = receive.recv_timeout(login.wait());
+        let wait = if installed.own_pending() {
+            login.wait().min(OWN_POLL)
+        } else {
+            login.wait()
+        };
+        let work = receive.recv_timeout(wait);
         let revoked = login.login.revoke_notebook(&mut wire)?;
         secrets.set_revocation(login.revocation());
         match work {
@@ -2112,20 +2226,9 @@ fn worker(
                     None => false,
                 };
                 if !stopped {
-                    let runtime = login
+                    login
                         .login
-                        .0
-                        .lock()
-                        .map_err(|_| "login lock poisoned")?
-                        .runtime
-                        .upgrade();
-                    if let Some(runtime) = runtime {
-                        let mut runtime = runtime.lock().map_err(|_| "runtime lock poisoned")?;
-                        if !runtime.session_locked() {
-                            runtime
-                                .input_notice("Force quit refused or application already closed")?;
-                        }
-                    }
+                        .tell("Force quit refused or application already closed")?;
                 }
             }
             Ok(Work::Supervised(request)) => {
@@ -2146,6 +2249,17 @@ fn worker(
             Ok(Work::SessionAt(link)) => {
                 if let Some(error) = processes.start_session_at(&mut wire, &link)? {
                     let _ = writeln!(std::io::stderr().lock(), "td-compositor: {error}");
+                }
+            }
+            Ok(Work::Own(name)) => {
+                let full = processes.handles.len() >= CAPACITY;
+                if let Some(error) = processes.start_own(&mut wire, &name)? {
+                    let _ = writeln!(std::io::stderr().lock(), "td-compositor: {error}");
+                    login.login.tell(if full {
+                        crate::launcher::TOO_MANY_PROGRAMS
+                    } else {
+                        crate::launcher::launch_notice(error)
+                    })?;
                 }
             }
             Ok(Work::Notebook) => {
@@ -2175,6 +2289,9 @@ fn worker(
         }
         if let Some(error) = processes.poll(&mut wire)? {
             let _ = writeln!(std::io::stderr().lock(), "td-compositor: {error}");
+            if error == OWN_FAILED {
+                login.login.tell(error)?;
+            }
         }
         secrets.tick(&mut wire)?;
         login.follow(&mut wire, &mut secrets)?;
@@ -2182,6 +2299,16 @@ fn worker(
         application.follow(&mut wire)?;
         installed.follow(&mut wire, Instant::now())?;
         installed.follow_sandboxes(&admission, &mut wire)?;
+        // Not before there is a card to show them.
+        if let Some(runtime) = login.login.runtime() {
+            installed.follow_own(&mut wire, |listing| {
+                runtime
+                    .lock()
+                    .map_err(|_| "runtime lock poisoned")?
+                    .set_own_entries(listing);
+                Ok(())
+            })?;
+        }
     }
 }
 
@@ -2727,6 +2854,136 @@ mod tests {
         for descriptors in [vec![0, 1, 2], vec![0, 1, 2, 4], vec![0, 1, 2, 3, 4]] {
             assert!(audit_descriptors(|fd| Ok((1, fd as u64)), || Ok(descriptors)).is_err());
         }
+    }
+
+    /// `38` and the name alone; a failure of what it started is the person's
+    /// to know, another program's only the log's.
+    #[test]
+    fn an_own_entry_is_started_by_name_and_its_failure_is_told() {
+        let mut p = Processes::new();
+        let mut w = wire(vec![
+            handle(1),
+            handle(2),
+            handle(3),
+            vec![0x82, 0],
+            vec![0x82, 2],
+            vec![0x82, 2],
+            vec![0x82, 2],
+            vec![0xff, 2],
+        ]);
+        assert_eq!(p.start_own(&mut w, "Box 2").unwrap(), None);
+        assert_eq!(p.start(&mut w, Program::Home).unwrap(), None);
+        assert_eq!(p.start_own(&mut w, "").unwrap(), None);
+        assert_eq!(w.requests, [b"\x38Box 2".to_vec(), vec![1], vec![0x38]]);
+        assert_eq!(p.poll(&mut w).unwrap(), None);
+        assert_eq!(p.poll(&mut w).unwrap(), Some("launched program failed"));
+        assert_eq!(p.poll(&mut w).unwrap(), Some(OWN_FAILED));
+        assert_eq!(p.poll(&mut w).unwrap(), Some(OWN_FAILED));
+        // A refusal marks no other program as the person's own.
+        p.handles.push_back((9, false));
+        assert!(p.start_own(&mut w, "Box 2").unwrap().is_some());
+        assert_eq!(p.handles, [(9, false)]);
+        let longest = "x".repeat(crate::entry_names::NAME_BYTES);
+        let mut w = wire(vec![handle(10)]);
+        assert_eq!(p.start_own(&mut w, &longest).unwrap(), None);
+        assert_eq!(w.requests[0].len(), 1 + longest.len());
+    }
+
+    /// One reading for each opening, asked again only while it runs, and
+    /// only exact answers are taken.
+    #[test]
+    fn own_entries_are_listed_when_the_card_opens() {
+        let installed = Installed::default();
+        let mut shown = Vec::new();
+        let mut follow = |answers: Vec<Vec<u8>>| {
+            let mut wire = wire(answers);
+            let result = installed.follow_own(&mut wire, |listing| {
+                shown.push(listing.map(|l| (l.wrong, l.names().map(String::from).collect())));
+                Ok(())
+            });
+            assert!(wire.requests.iter().all(|request| request == &[0x37]));
+            (result, wire.requests.len(), std::mem::take(&mut shown))
+        };
+        let quiet: Vec<Option<(u32, Vec<String>)>> = Vec::new();
+        assert_eq!(follow(vec![]), (Ok(()), 0, quiet.clone()));
+        installed.ask_own();
+        assert_eq!(follow(vec![vec![0xb7, 0]]), (Ok(()), 1, quiet.clone()));
+        assert!(installed.own_pending());
+        // An opening meanwhile is one more reading after this one.
+        installed.ask_own();
+        let read = b"\xb7\x01\0\0\0\x02\x01a\x03b c".to_vec();
+        let listed = vec![Some((2, vec!["a".into(), "b c".into()]))];
+        assert_eq!(follow(vec![read]), (Ok(()), 1, listed));
+        assert!(!installed.own_pending());
+        assert_eq!(follow(vec![vec![0xff, 2]]), (Ok(()), 1, vec![None]));
+        assert_eq!(follow(vec![]), (Ok(()), 0, quiet));
+        for bad in [
+            &b""[..],
+            b"\xb7",
+            b"\xb7\x01",
+            b"\xb7\x00\x00",
+            b"\xb7\x01\0\0\0\0\x02a",
+            b"\xb7\x01\0\0\0\0\x02-a",
+            b"\xb7\x02\0\0\0\0",
+            b"\xff\x01",
+        ] {
+            installed.ask_own();
+            let (result, asked, shown) = follow(vec![bad.to_vec()]);
+            assert!(result.is_err() && asked == 1 && shown.is_empty(), "{bad:?}");
+        }
+    }
+
+    /// The worker puts a listing on the card itself, and says on the bar that
+    /// an entry was not started.
+    #[test]
+    fn the_worker_shows_own_entries_and_tells_of_a_refused_one() {
+        let dir = crate::temp_dir::TempDir::new("td-authority-own").unwrap();
+        let framebuffer =
+            crate::framebuffer::Framebuffer::test_file(&dir.path().join("fb"), 640, 480, 640 * 4)
+                .unwrap();
+        let runtime = Arc::new(Mutex::new(crate::runtime::Runtime::new(framebuffer)));
+        runtime.lock().unwrap().set_launcher_authority(true);
+        let login = Login::default();
+        login.watch_runtime(&runtime);
+        let installed = Installed::default();
+        installed.ask_own();
+        let (send, receive) = mpsc::sync_channel(QUEUE_CAPACITY);
+        assert!(send.try_send(Work::Own("Box 2".into())).is_ok());
+        let mut script = wire(vec![
+            vec![0xff, 2],
+            vec![0x9f, 0, 0, 0xaf, 0],
+            vec![0xb7, 0],
+            vec![0x9f, 0, 0, 0xaf, 0],
+            b"\xb7\x01\0\0\0\0\x05Box 2".to_vec(),
+        ]);
+        let shared = (Hostnames::default(), Application::default(), installed);
+        // The script's end ends it.
+        assert!(worker(&mut script, receive, idle(), LoginPoll::new(login), shared).is_err());
+        assert_eq!(script.requests[0], b"\x38Box 2");
+        assert_eq!(
+            script.requests.iter().filter(|r| *r == &[0x37]).count(),
+            2,
+            "{:?}",
+            script.requests
+        );
+        let mut runtime = runtime.lock().unwrap();
+        assert_eq!(
+            runtime.take_notice().as_deref(),
+            Some("PROGRAM NOT STARTED")
+        );
+        runtime
+            .launcher(crate::launcher::LauncherAction::Open)
+            .unwrap();
+        runtime
+            .launcher(crate::launcher::LauncherAction::Next)
+            .unwrap();
+        assert_eq!(
+            runtime
+                .launcher(crate::launcher::LauncherAction::Activate)
+                .unwrap(),
+            Some(crate::launcher::LaunchRequest::Own)
+        );
+        assert_eq!(runtime.take_launcher_own_choice(), "Box 2");
     }
 
     #[test]

@@ -3289,7 +3289,17 @@ impl LiveInputTarget {
             }
             return Ok(());
         }
-        match self.launches.launch(request) {
+        let launched = if request == LaunchRequest::Own {
+            let name = self
+                .runtime
+                .lock()
+                .map_err(|_| "runtime lock poisoned")?
+                .take_launcher_own_choice();
+            self.launches.launch_own(name)
+        } else {
+            self.launches.launch(request)
+        };
+        match launched {
             Ok(failures) => {
                 for failure in failures {
                     eprintln!("td-compositor: {failure}");
@@ -10388,6 +10398,7 @@ mod tests {
                 Bound::Launch(LaunchRequest::Notebook) => "PASSWORD NOTEBOOK",
                 Bound::Launch(LaunchRequest::Application(_)) => "APPLICATION",
                 Bound::Launch(LaunchRequest::Install(_)) => "INSTALL",
+                Bound::Launch(LaunchRequest::Own) => "YOURS",
                 Bound::Launcher(_) | Bound::Pointer(_, Pointing::Launcher) => "OPEN LAUNCHER",
                 Bound::Help(_) => "THIS HELP",
                 Bound::Screenshot(ScreenshotAction::Ask) => "ASK TD-AGENT BY VOICE OR TEXT",
@@ -12395,6 +12406,41 @@ mod tests {
         assert!(runtime.lock().unwrap().launcher_visible());
         assert!(runtime.lock().unwrap().paint_pending());
         assert!(bindings.lock().unwrap().launcher_open);
+    }
+
+    /// The keyboard finds an entry of the person's own, and its name is what
+    /// goes to root.
+    #[test]
+    fn an_own_entry_chosen_by_key_is_asked_for_by_name() {
+        let dir = crate::temp_dir::TempDir::new("td-input-own").unwrap();
+        let framebuffer =
+            crate::framebuffer::Framebuffer::test_file(&dir.path().join("fb"), 640, 480, 640 * 4)
+                .unwrap();
+        let mut runtime = Runtime::new(framebuffer);
+        runtime.set_launcher_authority(true);
+        let listing = crate::entry_names::Listing::parse(b"\0\0\0\0\x03One\x03Two");
+        runtime.set_own_entries(listing.as_ref());
+        let (authority, queued) = crate::authority::Queued::launcher();
+        let mut target = LiveInputTarget {
+            runtime: Arc::new(Mutex::new(runtime)),
+            launches: LaunchBackend::Authority(authority),
+            secret_attempt: None,
+            seat: Seat::default(),
+        };
+        target.launcher(LauncherAction::Open).unwrap();
+        for character in "two".chars() {
+            target.launcher(LauncherAction::Insert(character)).unwrap();
+        }
+        target.launcher(LauncherAction::Activate).unwrap();
+        assert_eq!(queued.own().as_deref(), Some("Two"));
+        // The queue is one deep: the second is refused, and said to be.
+        for _ in 0..2 {
+            target.spawn(LaunchRequest::Own).unwrap();
+        }
+        assert_eq!(
+            target.runtime.lock().unwrap().take_notice().as_deref(),
+            Some("PROGRAM NOT STARTED")
+        );
     }
 
     /// The live adapter collects the runtime's answer for a press on the

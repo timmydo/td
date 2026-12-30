@@ -167,6 +167,13 @@ mod positioner;
 )]
 mod proc_status;
 mod quit_target;
+// The names of the person's own entries, one copy with td-term.
+#[cfg_attr(
+    not(feature = "target-recipe"),
+    path = "../../td-term/src/entry_names.rs"
+)]
+#[allow(dead_code)] // The card reads a listing; td-term writes one.
+mod entry_names;
 // The one grammar of a td-mux:// link and the links it is tested with.
 #[cfg_attr(not(feature = "target-recipe"), path = "../../td-mux-core/src/link.rs")]
 mod link;
@@ -1497,7 +1504,7 @@ mod confinement {
     const SYS: &str = include_str!("sys.rs");
     const SCM: &str = include_str!("../../td-secret/src/scm.rs");
     const DRM: &str = include_str!("drm.rs");
-    const AUTHORITY_FINGERPRINT: u64 = 0x0a92e79d70c37239;
+    const AUTHORITY_FINGERPRINT: u64 = 0xb86645d77100afa9;
     const AUTH_SYS_FINGERPRINT: u64 = 0x586a2f9a37d9bcee;
     const AUTH_CHANNEL_FINGERPRINT: u64 = 0xdf20e4130b2d96e2;
     const AUTHORITY: &str = include_str!("authority.rs");
@@ -1522,6 +1529,7 @@ mod confinement {
         "filter.rs",
         "font.rs",
         "font_data.rs",
+        "entry_names.rs",
         "link.rs",
         "link_table.rs",
         "reportable.rs",
@@ -1625,6 +1633,10 @@ mod confinement {
         (
             "proc_status.rs",
             include_str!("../../td-ui/src/proc_status.rs"),
+        ),
+        (
+            "entry_names.rs",
+            include_str!("../../td-term/src/entry_names.rs"),
         ),
         ("link.rs", include_str!("../../td-mux-core/src/link.rs")),
         (

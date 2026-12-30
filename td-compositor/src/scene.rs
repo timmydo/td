@@ -1199,6 +1199,18 @@ impl Scene {
         self.launcher.set_installed(installed);
     }
 
+    pub(crate) fn set_own_entries(
+        &mut self,
+        admission: &impl crate::allocation::Reservations,
+        listing: Option<&crate::entry_names::Listing<'_>>,
+    ) -> Result<bool, crate::allocation::Error> {
+        self.launcher.set_own(admission, listing)
+    }
+
+    pub(crate) fn take_launcher_own_choice(&mut self) -> String {
+        self.launcher.take_own_choice()
+    }
+
     /// The launcher table application a card request names.
     pub(crate) fn launcher_application(&self, index: usize) -> Option<&str> {
         self.launcher.application(index)

@@ -3227,6 +3227,28 @@ impl Runtime {
         self.installed = Some((installed, None));
     }
 
+    /// The person's own launcher file as root last had it listed, or `None`
+    /// if it could not be; the open card shows it at once.
+    pub(crate) fn set_own_entries(&mut self, listing: Option<&crate::entry_names::Listing<'_>>) {
+        match self.scene.set_own_entries(&self.admission, listing) {
+            Ok(changed) => {
+                if changed && self.scene.launcher_visible() {
+                    self.repaint();
+                }
+            }
+            Err(error) => {
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "td-compositor: the launcher's own entries: {error}"
+                );
+            }
+        }
+    }
+
+    pub(crate) fn take_launcher_own_choice(&mut self) -> String {
+        self.scene.take_launcher_own_choice()
+    }
+
     /// Whether root's last installed set lets a launch start `name`:
     /// `None` before its first answer or while its row settles uninstalled,
     /// `Some(None)` on a live boot, which runs no application.
@@ -6432,6 +6454,7 @@ impl Runtime {
         if action == LauncherAction::Open {
             if let Some((installed, _)) = &self.installed {
                 installed.ask();
+                installed.ask_own();
             }
         }
         let checkpoint = self.scene.launcher_checkpoint();

@@ -4471,6 +4471,20 @@ socket may remain until logout clears the runtime-directory tmpfs. Names
 carry the compositor pid, so that residual path cannot block a later
 compositor.
 
+Between the terminal and the other fixed entries are the person's own, from
+`~/.config/td-launcher` (`td-term/DESIGN.md`, "Own launcher entries"), in
+that file's order. Each row reads `YOURS:` and its name, whatever the name is,
+so none passes for a program of td's or for an installed application, and
+`yours` finds them all. If a line of the file is wrong, one more row,
+`YOURS: LINE N IS WRONG`, names the first; it also stands alone when a
+filter matches nothing else, since the name typed may be the one on that
+line. For a file that cannot be read the row says so, and the names known
+before stay. Choosing it opens a terminal that lists every wrong line and
+why. Without a file the card has no such row. A choice is kept as the name,
+not as a position, so a listing that arrives in between cannot change which
+entry is meant. The desktop viewer's card and the direct development card show
+none of these rows, and a locked session opens no card.
+
 The application-window observer is an oracle's readiness check, apart from the
 card: it is optional in either mode, and configured by the paired
 `--application-ready-socket`, `--application-app-id`, and
@@ -8121,6 +8135,18 @@ resolves their names from the ledger. Choosing a row sends `27` and its
 two-byte big-endian offset. Root starts the human terminal running
 `/bin/td-sandbox shell NAME` through the normal readiness and handle path.
 Direct host mode omits the sandbox card.
+
+The person's own entries are listed with `37` when the card's runtime starts
+and once for each opening of the card. The card opens at once with the names it
+had. Root answers `b7 00` while the person's program still reads the file, and
+the worker asks again every 20 ms until the listing or `ff 02` comes, serving
+everything else in between; it then puts the rows on the open card itself,
+without waiting for the status tick, and the selected row stays selected. An
+entry is started with `38` and its name, and the row of a wrong line with a
+bare `38`; both leave a handle like any other program. td-term tells the person
+in a window what became of an entry's program. What it cannot tell is on the
+bar: an entry that was not started, and a poll's `82 02` for one, which is
+td-term's own failure.
 
 Before opening the framebuffer or starting any worker, the client verifies one
 thread, identical service uid/gid columns in 1..=999, and only inherited fd
