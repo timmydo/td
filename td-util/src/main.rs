@@ -193,6 +193,7 @@ const APPLETS: &[(&str, Applet)] = &[
     ("tar", Applet::Native(tar::run)),
     ("tee", Applet::Bytes(text::tee)),
     ("test", Applet::Text(test::run)),
+    ("tr", Applet::Bytes(filters::tr)),
     ("true", Applet::Bytes(truth::run)),
     ("uname", Applet::Text(uname::run)),
     ("uniq", Applet::Bytes(filters::uniq)),

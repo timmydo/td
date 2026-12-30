@@ -4,7 +4,7 @@ use crate::allocation::{self, Alloc};
 use crate::text::{self, Error::Usage, Status, Work};
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::Write;
+use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
 
 fn option<'a>(args: &mut &'a [OsString]) -> Option<&'a [u8]> {
@@ -379,5 +379,285 @@ pub fn cut(a: &Alloc, mut args: &[OsString]) -> Status {
                 Ok(true)
             })
         })
+    })
+}
+
+fn class(name: &[u8]) -> Work<fn(&u8) -> bool> {
+    Ok(match name {
+        b"alnum" => u8::is_ascii_alphanumeric,
+        b"alpha" => u8::is_ascii_alphabetic,
+        b"digit" => u8::is_ascii_digit,
+        b"blank" => |c| matches!(c, b' ' | b'\t'),
+        b"cntrl" => u8::is_ascii_control,
+        b"graph" => u8::is_ascii_graphic,
+        b"lower" => u8::is_ascii_lowercase,
+        b"upper" => u8::is_ascii_uppercase,
+        b"xdigit" => u8::is_ascii_hexdigit,
+        b"print" => |c| matches!(c, 32..=126),
+        b"punct" => u8::is_ascii_punctuation,
+        b"space" => |c| matches!(c, 9..=13 | b' '),
+        _ => return Err(Usage("unknown character class")),
+    })
+}
+fn symbol(bytes: &mut &[u8]) -> Work<u8> {
+    let (&first, rest) = bytes.split_first().ok_or(Usage("empty set"))?;
+    *bytes = rest;
+    Ok(if first == b'\\' {
+        text::escape(bytes).unwrap_or(b'\\')
+    } else {
+        first
+    })
+}
+
+// Store the last position of each run so a numeric repeat never allocates
+// or loops in proportion to the count in the argument.
+struct ByteSet {
+    runs: Vec<(u8, usize)>,
+    len: usize,
+    present: [bool; 256],
+}
+
+impl ByteSet {
+    fn new() -> Self {
+        Self {
+            runs: Vec::new(),
+            len: 0,
+            present: [false; 256],
+        }
+    }
+
+    fn add(&mut self, a: &Alloc, byte: u8, count: usize) -> Work {
+        self.len = self.len.checked_add(count).ok_or(Usage("set too long"))?;
+        allocation::push_in(a, &mut self.runs, (byte, self.len))?;
+        if count != 0 {
+            *self
+                .present
+                .get_mut(usize::from(byte))
+                .ok_or(Usage("bad byte"))? = true;
+        }
+        Ok(())
+    }
+
+    fn complement(&self, a: &Alloc) -> Work<Self> {
+        let mut inverse = Self::new();
+        for byte in 0..=255u8 {
+            if self.present.get(usize::from(byte)) == Some(&false) {
+                inverse.add(a, byte, 1)?;
+            }
+        }
+        Ok(inverse)
+    }
+
+    fn at(&self, position: usize) -> Option<u8> {
+        let i = self.runs.partition_point(|&(_, end)| end < position);
+        self.runs.get(i).map(|&(byte, _)| byte)
+    }
+}
+
+// The parser only moves forward. After a miss, repeated literal openers
+// cannot match that closing delimiter anywhere in the remaining bytes.
+fn delimited<'a>(rest: &'a [u8], end: &[u8], possible: &mut bool) -> Option<(&'a [u8], &'a [u8])> {
+    if !*possible {
+        return None;
+    }
+    let Some(n) = rest.windows(end.len()).position(|s| s == end) else {
+        *possible = false;
+        return None;
+    };
+    Some((rest.get(..n)?, rest.get(n + end.len()..)?))
+}
+
+fn repetition<'a>(set: &'a [u8], possible: &mut bool) -> Work<Option<(u8, usize, &'a [u8])>> {
+    let Some(mut rest) = set.strip_prefix(b"[").filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let byte = symbol(&mut rest)?;
+    let Some(rest) = rest.strip_prefix(b"*") else {
+        return Ok(None);
+    };
+    let Some((digits, after)) = delimited(rest, b"]", possible) else {
+        return Ok(None);
+    };
+    let radix = if digits.starts_with(b"0") { 8 } else { 10 };
+    let mut count = 0usize;
+    for &digit in digits {
+        let n = char::from(digit)
+            .to_digit(radix)
+            .ok_or(Usage("invalid repeat count"))?;
+        count = count
+            .checked_mul(radix as usize)
+            .and_then(|x| x.checked_add(n as usize))
+            .ok_or(Usage("repeat count too large"))?;
+    }
+    Ok(Some((byte, count, after)))
+}
+
+fn expand(a: &Alloc, mut set: &[u8], replacement_for: Option<usize>) -> Work<ByteSet> {
+    let mut result = ByteSet::new();
+    let mut fill = None;
+    let (mut classes, mut equivalents, mut repeats) = (true, true, true);
+    while !set.is_empty() {
+        if let Some((name, after)) = set
+            .strip_prefix(b"[:")
+            .and_then(|s| delimited(s, b":]", &mut classes))
+        {
+            for b in (0..=255).filter(class(name)?) {
+                result.add(a, b, 1)?;
+            }
+            set = after;
+            continue;
+        }
+        if let Some((mut operand, after)) = set
+            .strip_prefix(b"[=")
+            .and_then(|s| delimited(s, b"=]", &mut equivalents))
+        {
+            let b = symbol(&mut operand)?;
+            if !operand.is_empty() || replacement_for.is_some() {
+                return Err(Usage("invalid equivalence class"));
+            }
+            result.add(a, b, 1)?;
+            set = after;
+            continue;
+        }
+        if let Some((byte, count, rest)) = repetition(set, &mut repeats)? {
+            if count == 0 {
+                let len = replacement_for.ok_or(Usage("fill requires a replacement set"))?;
+                if fill.is_some() {
+                    return Err(Usage("more than one fill"));
+                }
+                fill = Some((result.runs.len(), byte, len));
+            }
+            result.add(a, byte, count)?;
+            set = rest;
+            continue;
+        }
+        let first = symbol(&mut set)?;
+        let last = if set.starts_with(b"-") && set.len() > 1 {
+            set = set.get(1..).unwrap_or_default();
+            symbol(&mut set)?
+        } else {
+            first
+        };
+        if first > last {
+            return Err(Usage("descending byte range"));
+        }
+        for b in first..=last {
+            result.add(a, b, 1)?;
+        }
+    }
+    if let Some((i, byte, len)) = fill {
+        let count = len.saturating_sub(result.len);
+        if count > 0 {
+            for (_, end) in result.runs.iter_mut().skip(i) {
+                *end += count;
+            }
+            result.len = len;
+            *result
+                .present
+                .get_mut(usize::from(byte))
+                .ok_or(Usage("bad byte"))? = true;
+        }
+    }
+    Ok(result)
+}
+
+#[test]
+fn tr_reservation_refusals_leave_later_expansions_usable() -> Work {
+    let set = b"[:digit:][x*]a-z";
+    let mut attempts = 0;
+    loop {
+        match expand(&Alloc::new(attempts), set, Some(100)) {
+            Err(text::Error::Memory) => attempts += 1,
+            Ok(s) => {
+                assert!(attempts > 0);
+                assert_eq!(s.len, 100);
+                assert_eq!(s.at(10), Some(b'9'));
+                assert_eq!(s.at(74), Some(b'x'));
+                assert_eq!(s.at(75), Some(b'a'));
+                break;
+            }
+            Err(error) => return Err(error),
+        }
+        assert!(attempts <= 37);
+    }
+    let unlimited = Alloc::UNLIMITED;
+    assert_eq!(expand(&unlimited, set, Some(100))?.len, 100);
+    Ok(())
+}
+
+pub fn tr(a: &Alloc, mut args: &[OsString]) -> Status {
+    if let Some(info) = text::info(args, "tr", "[-cdst] SET1 [SET2]") {
+        return info;
+    }
+    text::run("tr", |out| {
+        let (mut delete, mut squeeze, mut complement, mut truncate) = (false, false, false, false);
+        while let Some(flags) = option(&mut args) {
+            for flag in flags {
+                match flag {
+                    b'd' => delete = true,
+                    b's' => squeeze = true,
+                    b'c' | b'C' => complement = true,
+                    b't' => truncate = true,
+                    _ => return Err(Usage("usage: tr [-cdst] SET1 [SET2]")),
+                }
+            }
+        }
+        let (s, t) = match args {
+            [s] if delete != squeeze => (s, None),
+            [s, t] if !delete || squeeze => (s, Some(t)),
+            _ => return Err(Usage("wrong number of sets")),
+        };
+        let mut src = expand(a, s.as_bytes(), None)?;
+        if complement {
+            src = src.complement(a)?;
+        }
+        let dst = if let Some(t) = t {
+            let dst = expand(a, t.as_bytes(), (!delete).then_some(src.len))?;
+            if !delete && !truncate && dst.len == 0 && src.len != 0 {
+                return Err(Usage("empty replacement set"));
+            }
+            dst
+        } else {
+            ByteSet::new()
+        };
+        let mut map: [Option<u8>; 256] = std::array::from_fn(|i| Some(i as u8));
+        for &(b, end) in &src.runs {
+            let slot = map.get_mut(usize::from(b)).ok_or(Usage("bad byte"))?;
+            if delete {
+                *slot = None;
+            } else if dst.len != 0 {
+                *slot = dst.at(end.min(dst.len));
+                if truncate && end >= dst.len {
+                    break;
+                }
+            }
+        }
+        let squeezed = if t.is_some() {
+            &dst.present
+        } else {
+            &src.present
+        };
+        let mut last = None;
+        let mut bytes = [0; 8192];
+        text::chunks(&mut io::stdin().lock(), |chunk| {
+            let mut n = 0;
+            for &b in chunk {
+                if let Some(c) = map.get(usize::from(b)).copied().flatten() {
+                    if squeeze && last == Some(c) && squeezed.get(usize::from(c)) == Some(&true) {
+                        continue;
+                    }
+                    last = Some(c);
+                    if n == bytes.len() {
+                        out.write_all(&bytes)?;
+                        n = 0;
+                    }
+                    *bytes.get_mut(n).ok_or(Usage("output overflow"))? = c;
+                    n += 1;
+                }
+            }
+            out.write_all(bytes.get(..n).unwrap_or_default())?;
+            Ok(true)
+        })?;
+        Ok(0)
     })
 }

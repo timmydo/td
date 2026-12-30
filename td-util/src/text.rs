@@ -343,3 +343,31 @@ fn tee_stream(
         Ok(status)
     })
 }
+
+/// Decode a tr escape, consuming the longest octal prefix that fits a byte.
+pub fn escape(bytes: &mut &[u8]) -> Option<u8> {
+    let (&first, rest) = bytes.split_first()?;
+    *bytes = rest;
+    let mut value = match first {
+        b'0'..=b'7' => first - b'0',
+        b'a' => return Some(7),
+        b'b' => return Some(8),
+        b'f' => return Some(12),
+        b'n' => return Some(b'\n'),
+        b'r' => return Some(b'\r'),
+        b't' => return Some(b'\t'),
+        b'v' => return Some(11),
+        c => return Some(c),
+    };
+    for _ in 0..2 {
+        let Some((&digit @ b'0'..=b'7', rest)) = bytes.split_first() else {
+            break;
+        };
+        let Some(shifted) = value.checked_mul(8) else {
+            break;
+        };
+        value = shifted + (digit - b'0');
+        *bytes = rest;
+    }
+    Some(value)
+}
