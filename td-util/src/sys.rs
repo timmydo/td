@@ -16,8 +16,10 @@ const SYS_FCNTL: usize = 72;
 const SYS_FLOCK: usize = 73;
 const SYS_IOCTL: usize = 16;
 const SYS_FSTATFS: usize = 138;
+const SYS_MKNOD: usize = 133;
 const SYS_SYNC: usize = 162;
 const SYS_SYNCFS: usize = 306;
+const SYS_UMASK: usize = 95;
 
 /// `struct termios` as the x86_64 kernel lays it out: four `u32` flag words, a
 /// `c_line` byte, then `NCCS` = 19 control characters.
@@ -151,6 +153,31 @@ pub fn sync_all() -> io::Result<()> {
 
 pub fn sync_mount(file: &std::fs::File) -> io::Result<()> {
     check(syscall3(SYS_SYNCFS, file.as_raw_fd() as usize, 0, 0))
+}
+
+// Only the single-threaded applet uses this process-wide setting.
+// The call is one raw node creation, with no fallible work before restore.
+fn with_node_mode(mode: Option<u32>, call: impl FnOnce(u32) -> isize) -> io::Result<()> {
+    let Some(mode) = mode else {
+        return check(call(0o666));
+    };
+    let old = syscall3(SYS_UMASK, 0, 0, 0);
+    check(old)?;
+    let result = call(mode);
+    check(syscall3(SYS_UMASK, old as usize & 0o777, 0, 0))?;
+    check(result)
+}
+
+pub fn make_fifo(path: &std::ffi::CStr, mode: Option<u32>) -> io::Result<()> {
+    const S_IFIFO: usize = 0o010000;
+    with_node_mode(mode, |mode| {
+        syscall3(
+            SYS_MKNOD,
+            path.as_ptr() as usize,
+            S_IFIFO | (mode as usize & 0o777),
+            0,
+        )
+    })
 }
 
 #[cfg(test)]

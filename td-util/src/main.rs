@@ -190,6 +190,7 @@ const APPLETS: &[(&str, Applet)] = &[
     ("ln", Applet::Bytes(fileops::ln)),
     ("ls", Applet::Bytes(filelist::ls)),
     ("mkdir", Applet::Bytes(fileops::mkdir)),
+    ("mkfifo", Applet::Bytes(system::mkfifo)),
     ("mktemp", Applet::Bytes(fileops::mktemp)),
     ("mv", Applet::Bytes(fileops::mv)),
     ("od", Applet::Text(od::run)),
@@ -498,8 +499,10 @@ mod confinement {
         ("SYS_FLOCK", "73"),
         ("SYS_FSTATFS", "138"),
         ("SYS_IOCTL", "16"),
+        ("SYS_MKNOD", "133"),
         ("SYS_SYNC", "162"),
         ("SYS_SYNCFS", "306"),
+        ("SYS_UMASK", "95"),
     ];
 
     const CALL: &str = concat!("sys", "call3");
@@ -512,7 +515,10 @@ mod confinement {
         ("FICLONE", "0x4004_9409"),
     ];
 
-    /// The typed wrappers, one per request, and `syscall3`'s only callers.
+    // The private node helper saves and restores the creation mask.
+    const MASK_SITES: usize = 2;
+
+    /// The typed wrappers reachable from the applets.
     const WRAPPERS: &[&str] = &[
         "termios_get",
         "termios_set",
@@ -523,6 +529,7 @@ mod confinement {
         "filesystem",
         "sync_all",
         "sync_mount",
+        "make_fifo",
     ];
 
     /// Neighbours of the three that are deliberately NOT in the surface, each
@@ -935,7 +942,7 @@ mod confinement {
         // named-constant check all green.
         assert_eq!(
             sys.matches(concat!("SYS", "_")).count(),
-            AMENDED.len() + WRAPPERS.len(),
+            AMENDED.len() + WRAPPERS.len() + MASK_SITES,
             "sys.rs names a syscall constant somewhere that is neither its one \
              declaration nor one of its call sites; it may be shadowed there"
         );
@@ -1032,8 +1039,8 @@ mod confinement {
         }
         assert_eq!(
             sites,
-            WRAPPERS.len(),
-            "expected exactly one call site per typed wrapper"
+            WRAPPERS.len() + MASK_SITES,
+            "one call per typed wrapper plus the creation mask pair"
         );
         selected.sort();
         assert_eq!(
@@ -1046,8 +1053,11 @@ mod confinement {
                 "SYS_IOCTL",
                 "SYS_IOCTL",
                 "SYS_IOCTL",
+                "SYS_MKNOD",
                 "SYS_SYNC",
-                "SYS_SYNCFS"
+                "SYS_SYNCFS",
+                "SYS_UMASK",
+                "SYS_UMASK"
             ]
         );
         // ...and the definition, and NOTHING else. The loop skips any mention
@@ -1099,6 +1109,30 @@ mod confinement {
         );
     }
 
+    #[test]
+    fn fifo_creation_has_a_fixed_kind_and_zero_device() {
+        let sys = squeeze(&source("sys.rs"));
+        assert_eq!(sys.matches("constS_IFIFO:usize=0o010000;").count(), 1);
+        assert_eq!(sys.matches("S_IFIFO").count(), 2);
+        let args = "(SYS_MKNOD,path.as_ptr()asusize,S_IFIFO|(modeasusize&0o777),0,)";
+        let fifo = format!("with_node_mode(mode,|mode|{{{CALL}{args}}})");
+        assert_eq!(sys.matches(&fifo).count(), 1);
+    }
+
+    #[test]
+    fn only_node_creation_can_run_with_the_mask_cleared() {
+        let sys = squeeze(&source("sys.rs"));
+        assert_eq!(sys.matches("with_node_mode").count(), 2);
+        let body = format!(
+            "fnwith_node_mode(mode:Option<u32>,call:implFnOnce(u32)->isize)->io::Result<()>{{\
+             letSome(mode)=modeelse{{returncheck(call(0o666));}};\
+             letold={CALL}(SYS_UMASK,0,0,0);check(old)?;letresult=call(mode);\
+             check({CALL}(SYS_UMASK,oldasusize&0o777,0,0))?;check(result)}}"
+        );
+        assert_eq!(sys.matches(&body).count(), 1);
+        assert_eq!(sys.matches("}fnwith_node_mode(").count(), 1);
+    }
+
     /// The call sites, pinned WHOLE — every register, not just the selector.
     ///
     /// The roster pins WHICH syscall and the requests pin their values; this
@@ -1112,13 +1146,16 @@ mod confinement {
             "(SYS_FLOCK,fdasusize,flags,0)",
             "(SYS_FSTATFS,file.as_raw_fd()asusize,words.as_mut_ptr()asusize,0,)",
             "(SYS_IOCTL,dst.as_raw_fd()asusize,FICLONE,src.as_raw_fd()asusize,)",
+            "(SYS_MKNOD,path.as_ptr()asusize,S_IFIFO|(modeasusize&0o777),0,)",
+            "(SYS_UMASK,0,0,0)",
+            "(SYS_UMASK,oldasusize&0o777,0,0)",
             "(SYS_SYNC,0,0,0)",
             "(SYS_SYNCFS,file.as_raw_fd()asusize,0,0)",
             "(SYS_IOCTL,fdasusize,TCGETS,out.as_mut_ptr()asusize,)",
             "(SYS_IOCTL,fdasusize,TCSETS,termios.as_ptr()asusize,)",
             "(SYS_IOCTL,fdasusize,TIOCGWINSZ,out.as_mut_ptr()asusize,)",
         ];
-        assert_eq!(ARGUMENTS.len(), WRAPPERS.len(), "one pin per typed wrapper");
+        assert_eq!(ARGUMENTS.len(), WRAPPERS.len() + MASK_SITES);
         let sys = squeeze(&source("sys.rs"));
         for pin in [
             "constF_SETFD:usize=2;",
@@ -1135,11 +1172,11 @@ mod confinement {
                 "the {CALL} call site is not the pinned one: {arguments}"
             );
         }
-        // One call per wrapper in sys.rs, plus the definition.
+        // One call per pin in sys.rs, plus the definition.
         assert_eq!(
             squeezed().matches(&format!("{CALL}(")).count(),
             ARGUMENTS.len() + 1,
-            "the raw entry point must be defined once and called once per wrapper"
+            "the raw entry point must be defined once and called once per pin"
         );
     }
 
@@ -1238,7 +1275,7 @@ mod confinement {
                 "termios_get" | "termios_set" | "window_size" => &["term.rs"],
                 "reflink" => &["fileops.rs"],
                 "filesystem" => &["system.rs", "filelist.rs"],
-                "sync_all" | "sync_mount" => &["system.rs"],
+                "sync_all" | "sync_mount" | "make_fifo" => &["system.rs"],
                 _ => &[],
             };
             assert!(!callers.is_empty(), "unregistered wrapper {wrapper}");

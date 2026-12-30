@@ -137,3 +137,18 @@ available-space queries need only the filesystem call.
 
 The filelist module also uses the same pinned fstatfs wrapper for
 filesystem statistics.
+
+The mkfifo applet in system.rs passes a borrowed NUL-terminated path
+to the FIFO wrapper. It pins mknod (133) to S_IFIFO (0o010000), nine
+permission bits and device number zero. The default mode is 0666 under
+the inherited mask.
+
+Explicit permissions must survive a restrictive creation mask. Changing
+permissions via the name after creation could affect a substituted
+file. The single-threaded applet instead saves and clears the process
+mask with umask (95) just for the creation syscall. A private helper
+restores the returned mask before checking the creation result, even
+on failure. No other thread or child may run in that interval. Tests
+exercise explicit creation only through separate processes. The
+confinement tests pin the mask pair, the helper body and its sole
+caller around the fixed FIFO request.

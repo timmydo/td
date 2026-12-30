@@ -1,9 +1,9 @@
 //! System commands.
 use crate::allocation::Alloc;
-use crate::fileops::Status;
+use crate::fileops::{each, invalid, options, Status};
 use crate::sys;
 use crate::text;
-use std::ffi::{OsStr, OsString};
+use std::ffi::{CStr, OsStr, OsString};
 use std::fs::{File, OpenOptions};
 use std::io::{self, IsTerminal, Write};
 use std::os::fd::AsRawFd;
@@ -710,5 +710,78 @@ mod df_tests {
                 .is_ok());
         }
         assert_eq!(df(&HEAP, &["-h".into(), dir.into()]), Ok(0));
+    }
+}
+
+#[cfg(test)]
+mod mkfifo_tests {
+    use super::*;
+
+    #[test]
+    fn mkfifo_stops_on_operand_refusal_without_returning_an_empty_diagnostic() -> io::Result<()> {
+        let dir = td_fs::TempDir::new("mkfifo-refusal")?;
+        let path = dir.join("fifo");
+        assert_eq!(
+            mkfifo(&Alloc::new(0), &[path.clone().into_os_string()]),
+            Ok(1)
+        );
+        assert!(!path.exists());
+        Ok(())
+    }
+}
+
+fn node_path<'a>(path: &Path, raw: &'a mut [u8; 4096]) -> io::Result<&'a CStr> {
+    let bytes = path.as_os_str().as_bytes();
+    let buf = raw
+        .get_mut(..=bytes.len())
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    let (last, name) = buf.split_last_mut().ok_or(io::ErrorKind::InvalidInput)?;
+    name.copy_from_slice(bytes);
+    *last = 0;
+    CStr::from_bytes_with_nul(buf).map_err(|_| io::ErrorKind::InvalidInput.into())
+}
+
+fn mode(a: &Alloc, spec: Option<&OsStr>) -> Result<Option<u32>, String> {
+    let Some(spec) = spec else {
+        return Ok(None);
+    };
+    let invalid_mode = || invalid(a, "expected file permission bits");
+    let spec = spec.to_str().ok_or_else(invalid_mode)?;
+    let bits = match crate::fileattr::parse_mode(spec) {
+        Ok(bits) => bits,
+        Err(()) => {
+            let mask = if spec
+                .split(',')
+                .any(|part| part.starts_with(['+', '-', '=']))
+            {
+                crate::tar::process_umask().map_err(|e| invalid(a, e))?
+            } else {
+                0
+            };
+            crate::fileattr::symbolic(spec, 0o666, false, mask).ok_or_else(invalid_mode)?
+        }
+    };
+    if bits > 0o777 {
+        return Err(invalid_mode());
+    }
+    Ok(Some(bits))
+}
+
+pub fn mkfifo(a: &Alloc, args: &[OsString]) -> Status {
+    if let Some(info) = crate::text::info(args, "mkfifo", "[-m MODE] PATH...") {
+        return info;
+    }
+    let operands = options(a, args, "m", b'm').and_then(|opt| {
+        if opt.paths.is_empty() {
+            return Err(invalid(a, "usage: mkfifo [-m MODE] PATH..."));
+        }
+        Ok((opt.paths, mode(a, opt.value)?))
+    });
+    match operands {
+        Err(msg) if msg.is_empty() => Ok(1),
+        Err(msg) => Err(msg),
+        Ok((paths, permissions)) => each(&paths, "mkfifo", |path| {
+            sys::make_fifo(node_path(path, &mut [0; 4096])?, permissions)
+        }),
     }
 }

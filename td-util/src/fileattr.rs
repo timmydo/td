@@ -18,7 +18,7 @@ pub(super) fn parse_mode(spec: &str) -> Result<u32, ()> {
         .ok_or(())
 }
 
-fn symbolic(spec: &str, mut mode: u32, dir: bool, mask: u32) -> Option<u32> {
+pub(super) fn symbolic(spec: &str, mut mode: u32, dir: bool, mask: u32) -> Option<u32> {
     for clause in spec.split(',') {
         let mut bytes = clause.bytes().peekable();
         let mut who = 0;
