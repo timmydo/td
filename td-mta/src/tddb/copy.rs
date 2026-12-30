@@ -73,10 +73,43 @@ pub struct Copy<'a> {
     /// The number that the store gave this run of the copy when it was
     /// opened. It writes nothing any more once there is another one.
     pub run: u64,
-    /// By how many bytes the store may grow.
-    pub room: u64,
+    pub space: Space,
     /// Wait for so long. False says that the program is to end.
     pub wait: &'a dyn Fn(Duration) -> bool,
+}
+
+/// The room for what the store grows by.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Space {
+    /// By how many bytes it may grow.
+    pub store: u64,
+    /// How many the disk has left, and how many of these a backup takes now,
+    /// which is as long as the store.
+    pub free: u64,
+    pub backup: u64,
+}
+
+impl Space {
+    #[cfg(test)]
+    pub(crate) const ANY: Self = Self {
+        store: u64::MAX,
+        free: u64::MAX,
+        backup: 0,
+    };
+
+    /// Why there is none for `need` more, if so.
+    fn refuses(self, need: u64) -> Option<Halt> {
+        if need == 0 {
+            return None;
+        }
+        if need > self.store {
+            return Some(Halt::Full);
+        }
+        // The backup grows by as much.
+        let takes = self.backup.saturating_add(need.saturating_mul(2));
+        let short = takes.saturating_sub(self.free);
+        (short > 0).then_some(Halt::Room(short))
+    }
 }
 
 /// What one pass over the list there found, and the comparison behind it.
@@ -122,9 +155,11 @@ pub enum Halt {
     Ending,
     /// It was ended by the operator, or never opened.
     Closed,
-    /// The store has too little room for what is not here yet, by so many
-    /// bytes. Nothing was copied.
+    /// The disk is too small by so many bytes for what is not here yet and a
+    /// backup of it. Nothing was copied.
     Room(u64),
+    /// The store may not get as long as it would. Nothing was copied.
+    Full,
     There(copying::Error),
     Store(Error),
 }
@@ -158,6 +193,7 @@ impl Halt {
                 let text = td_alloc::format_into(text, format_args!("no room: {short} MiB more"));
                 text.unwrap_or(const { fits("no room") })
             }
+            Self::Full => const { fits("more than the store may hold") },
             Self::There(There::SignIn) => const { fits("sign-in refused") },
             Self::There(There::Gone) => const { fits("address not found") },
             Self::There(There::Answer("calls")) => const { fits("takes one call at a time") },
@@ -676,20 +712,21 @@ impl Run<'_> {
                 let size = message.size.unwrap_or(0).min(copying::MESSAGE) as u64;
                 all.there += 1;
                 bytes = bytes.saturating_add(size);
-                if noted.is_none() {
-                    need = need.saturating_add(ROWS + size + size / 4);
+                match noted {
+                    Some(_) => all.here += 1,
+                    None => need = need.saturating_add(ROWS + size + size / 4),
                 }
             }
             self.moves.set((COUNTING, all, bytes));
             self.moving()
         })?;
         self.moves.set((COPYING, all, bytes));
-        match need.checked_sub(self.copy.room) {
-            None | Some(0) => Ok(()),
-            Some(short) => {
+        match self.copy.space.refuses(need) {
+            None => Ok(()),
+            Some(halt) => {
                 self.count.set(all);
                 self.bytes.set(bytes);
-                Err(Halt::Room(short))
+                Err(halt)
             }
         }
     }

@@ -485,7 +485,7 @@ fn a_service_that_is_killed_while_mail_comes_stores_nothing_twice() {
                 account: ALICE,
                 epoch: StoreEpoch::from_bytes(site.epoch),
                 run: store_run(&site),
-                room: u64::MAX,
+                space: crate::tddb::Space::ANY,
                 session: &session,
                 login: "me",
                 password: "pass wörd",

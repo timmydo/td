@@ -58,7 +58,7 @@ fn a_message_that_is_here_needs_no_memory() {
         epoch: StoreEpoch::from_bytes([1; 16]),
         account: AccountId::from_bytes([2; 16]),
         run: 1,
-        room: u64::MAX,
+        space: Space::ANY,
         wait: &|_| false,
     });
     let run = run.unwrap();

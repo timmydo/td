@@ -193,12 +193,14 @@ impl Context<'_> {
             report.attend(has && days < 14, "certificate-renewal");
         }
 
-        // The desk is asked first: what it copies then has its row.
+        // Nobody else hands in an account during the visit, so what the desk
+        // says and the rows are of one time.
         let desk = Visit::new(&self.options.desk, DESK);
-        self.services(&mut owner, now, desk.is_ok(), &mut report)?;
-        let busy = desk.ok().and_then(|visit| visit.busy());
+        let rows = owner.copies()?;
+        let (answers, busy) = (desk.is_ok(), desk.ok().and_then(|visit| visit.busy()));
+        self.services(&mut owner, now, answers, &mut report)?;
         let (mut copies, mut ill) = (String::new(), false);
-        for row in &owner.copies()? {
+        for row in &rows {
             let mut address = String::new();
             edits::addresses(&selected.text, |own, account| {
                 if address.is_empty() && account == row.account {

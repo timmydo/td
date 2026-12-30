@@ -10,7 +10,7 @@ use std::{
 };
 use td_mta::{
     account_configuration as edits,
-    tddb::{Owner, Store},
+    tddb::{Owner, Space as Growth, Store},
 };
 
 /// How long a store server may take to start.
@@ -94,11 +94,13 @@ impl Space {
     pub fn fits_backup(&self) -> bool {
         self.free >= self.used.saturating_add(SPARE)
     }
-    /// By how many bytes the store may grow so that a backup still has room:
-    /// both take them.
-    pub fn room(&self) -> u64 {
-        let both = self.free.saturating_sub(self.used.saturating_add(SPARE)) / 2;
-        self.most.saturating_sub(self.used).min(both)
+    /// The room for an account that is copied here.
+    pub fn grows(&self) -> Growth {
+        Growth {
+            store: self.most.saturating_sub(self.used),
+            free: self.free,
+            backup: self.used.saturating_add(SPARE),
+        }
     }
 }
 

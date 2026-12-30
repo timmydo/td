@@ -47,7 +47,7 @@ impl Context<'_> {
                  user may be empty or have a control character, nor the user a colon",
             ));
         }
-        let room = super::backup::space(self.options)?.room();
+        let space = super::backup::space(self.options)?.grows();
         // Until this visit is over nobody else hands in an account.
         let visit = Visit::new(&self.options.desk, PATIENCE).map_err(unreachable)?;
         let (_lock, mut owner) = self.changing()?;
@@ -81,7 +81,7 @@ impl Context<'_> {
             account,
             epoch: owner.epoch,
             run,
-            room,
+            space,
             session,
             login,
             password,

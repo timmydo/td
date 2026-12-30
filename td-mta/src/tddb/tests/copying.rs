@@ -1,6 +1,6 @@
 //! Copying an account from a made-up server.
 use super::{
-    super::{Copy, Count, Halt},
+    super::{Copy, Count, Halt, Space},
     blobs::{download, usage},
     changes::{ask, emails, folder, set},
     *,
@@ -53,7 +53,7 @@ fn copy_by(site: &Site, run: &Path, fake: impl Remote, waits: usize) -> Result<C
         epoch: StoreEpoch::from_bytes(site.epoch),
         account: ALICE,
         run: store_run(site),
-        room: u64::MAX,
+        space: Space::ANY,
         wait: &wait,
     };
     copy.run(Ok(fake), SESSION)
@@ -856,7 +856,7 @@ fn a_server_that_says_that_it_is_away_is_asked_less_and_less() {
             epoch: StoreEpoch::from_bytes(site.epoch),
             account: ALICE,
             run: store_run(&site),
-            room: u64::MAX,
+            space: Space::ANY,
             wait: &wait,
         };
         assert_eq!(copy.run(Ok(&fake), SESSION).unwrap().here, 4);
@@ -888,7 +888,7 @@ fn what_the_store_says_of_a_copy_does_not_fall_back() {
         epoch: StoreEpoch::from_bytes(site.epoch),
         account: ALICE,
         run: store_run(&site),
-        room: u64::MAX,
+        space: Space::ANY,
         wait: &wait,
     };
 
@@ -966,7 +966,7 @@ fn copy_tightly<'t>(
         epoch: StoreEpoch::from_bytes(site.epoch),
         account: ALICE,
         run: store_run(site),
-        room: u64::MAX,
+        space: Space::ANY,
         wait: &|_| false,
     };
     let remote = Tight {
@@ -1050,7 +1050,7 @@ fn a_message_waits_for_a_folder_that_had_no_memory() {
             epoch: StoreEpoch::from_bytes(site.epoch),
             account: ALICE,
             run: store_run(&site),
-            room: u64::MAX,
+            space: Space::ANY,
             wait: &|_| {
                 assert_eq!(fake.borrow().lists, 1);
                 let free = budget.limit() - budget.used();
@@ -1412,28 +1412,54 @@ fn nothing_is_copied_into_a_server_that_has_no_room_for_all_of_it() {
     let fake = RefCell::new(account());
     let need = |one: &Mail| 8192 + one.bytes.len() as u64 * 5 / 4;
     let need: u64 = fake.borrow().mail.iter().map(need).sum();
-    let run = |room| {
+    let run = |space| {
         let copy = Copy {
             store: site.service().store,
             epoch: StoreEpoch::from_bytes(site.epoch),
             account: ALICE,
             run: store_run(&site),
-            room,
+            space,
             wait: &|_| false,
         };
         copy.run(Ok(&fake), SESSION)
     };
     let before = folders(&site);
-    assert_eq!(run(need - 1), Err(Halt::Room(1)));
+    // What comes takes its room twice, as the backup gets longer too.
+    let mut space = Space {
+        store: need,
+        free: 3 << 20,
+        backup: 3 << 20,
+    };
+    assert_eq!(run(space), Err(Halt::Room(2 * need)));
     let ended = "no room: 1 MiB more";
+    assert_eq!(state(&site), (ended.into(), 4, 0, false));
+    space.free += 2 * need;
+    let small = Space {
+        store: need - 1,
+        ..space
+    };
+    open(&site);
+    assert_eq!(run(small), Err(Halt::Full));
+    let ended = "more than the store may hold";
     assert_eq!(state(&site), (ended.into(), 4, 0, false));
     assert_eq!(folders(&site), before);
     assert!(emails(&site).is_empty());
+    // With so much more there is enough.
     open(&site);
-    assert_eq!(run(need).unwrap().here, 4);
-    // What is here needs none.
+    assert_eq!(run(space).unwrap().here, 4);
+    // What is here needs none, and is counted also where the rest has none.
+    let none = Space {
+        store: 0,
+        free: 0,
+        backup: 0,
+    };
     open(&site);
-    assert_eq!(run(0).unwrap().here, 4);
+    assert_eq!(run(none).unwrap().here, 4);
+    fake.borrow_mut().mail.push(mail("more", 9_000));
+    open(&site);
+    assert_eq!(run(none), Err(Halt::Full));
+    let ended = "more than the store may hold";
+    assert_eq!(state(&site), (ended.into(), 5, 4, false));
 }
 
 /// It was deleted there, and another one has its name or role since.
@@ -1882,7 +1908,7 @@ fn a_run_ends_when_the_copy_is_opened_again() {
         epoch: StoreEpoch::from_bytes(site.epoch),
         account: ALICE,
         run: old,
-        room: u64::MAX,
+        space: Space::ANY,
         wait: &wait,
     };
     assert_eq!(copy.run(Ok(&fake), SESSION), Err(Halt::Closed));

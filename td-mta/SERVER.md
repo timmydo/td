@@ -655,7 +655,8 @@ the new mail has to be copied back first.
 The command returns as soon as the copy has begun. One account is copied at a
 time, and always from the same place. A copy first adds up the messages that
 are not here yet, and refuses to begin if the store and a backup beside it have
-no room for them. The state in `status` then says how many MiB are missing.
+no room for them. The state in `status` then says by how much the disk is too
+small for both.
 
 While the other server or the store is away, a copy waits and asks again after
 one second to five minutes, however long that takes. `status` says
@@ -677,7 +678,8 @@ while the copy runs begins it anew with the password given last.
 | `sign-in refused`, `address not found`, `answer not understood` | what the other server said: correct the command and repeat it |
 | `has more folders than it lists` | the other server does not list more than so many folders at once, and has no way to ask for the rest: it cannot be copied from until there are fewer. The version of this server that used PostgreSQL lists 256 |
 | `takes one call at a time` | the other server wants each question in a request of its own, and a copy asks two at once: it cannot be copied from |
-| `no room: N MiB more` | the disk has to be bigger first |
+| `no room: N MiB more` | the disk has to be bigger by so much first |
+| `more than the store may hold` | the store ends at 256 GiB: something has to be deleted there or here first |
 | `another account than before` | the user there has another account than the one that was copied |
 | `failed` | the store did not take it: look into `/var/log/svc/mta-copy.log` |
 | `stopped` | by `account-copy-stop` |

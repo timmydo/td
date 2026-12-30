@@ -12,7 +12,7 @@ use super::{
     super::{
         serve::{Ending, Process, Said, WAIT},
         settings::{Secret, Unready},
-        Copy, Halt,
+        Copy, Halt, Space,
     },
     remote::{Basic, Https},
 };
@@ -50,8 +50,7 @@ pub struct Handed<'a> {
     pub epoch: StoreEpoch,
     /// The number that the store gave the run.
     pub run: u64,
-    /// By how many bytes the store may grow.
-    pub room: u64,
+    pub space: Space,
     /// The address of the session there, and who signs in.
     pub session: &'a str,
     pub login: &'a str,
@@ -108,13 +107,19 @@ impl Visit {
             account,
             epoch,
             run,
-            room,
+            space:
+                Space {
+                    store,
+                    free,
+                    backup,
+                },
             session,
             login,
             password,
         } = *handed;
         let fields = format_args!(
-            "copy\0{account}\0{epoch}\0{run}\0{room}\0{session}\0{login}\0{password}\0"
+            "copy\0{account}\0{epoch}\0{run}\0{store}\0{free}\0{backup}\0\
+             {session}\0{login}\0{password}\0"
         );
         self.say(fields)
     }
@@ -156,13 +161,13 @@ struct Job {
     account: AccountId,
     epoch: StoreEpoch,
     run: u64,
-    room: u64,
+    space: Space,
     basic: Basic,
 }
 
 impl Job {
     fn session(&self) -> &str {
-        fields(&self.text).nth(5).unwrap_or_default()
+        fields(&self.text).nth(7).unwrap_or_default()
     }
 }
 
@@ -177,7 +182,7 @@ enum Asked {
     Copy {
         account: AccountId,
         epoch: StoreEpoch,
-        numbers: [u64; 2],
+        numbers: [u64; 4],
         basic: Basic,
     },
 }
@@ -194,7 +199,7 @@ impl Asked {
             _ => return Err(Error::Invalid),
         }
         let epoch = StoreEpoch::parse(next()?).map_err(|_| Error::Invalid)?;
-        let mut numbers = [0; 2];
+        let mut numbers = [0; 4];
         for number in &mut numbers {
             *number = next()?.parse().map_err(|_| Error::Invalid)?;
         }
@@ -302,7 +307,7 @@ impl Process<'_> {
             Asked::Copy {
                 account,
                 epoch,
-                numbers: [run, room],
+                numbers: [run, store, free, backup],
                 basic,
             } if busy.is_none_or(|busy| busy == account) => {
                 let job = Job {
@@ -310,7 +315,11 @@ impl Process<'_> {
                     account,
                     epoch,
                     run,
-                    room,
+                    space: Space {
+                        store,
+                        free,
+                        backup,
+                    },
                     basic,
                 };
                 slot.lock().map_err(|_| Error::Busy)?.next = Some(job);
@@ -357,7 +366,7 @@ impl Process<'_> {
                 epoch: job.epoch,
                 account: job.account,
                 run: job.run,
-                room: job.room,
+                space: job.space,
                 wait: &wait,
             };
             // What became of it is in the store, for the operator.
