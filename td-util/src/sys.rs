@@ -15,6 +15,7 @@ compile_error!("td-util's terminal layer is x86_64-linux only (raw syscall ABI)"
 const SYS_FCNTL: usize = 72;
 const SYS_FLOCK: usize = 73;
 const SYS_IOCTL: usize = 16;
+const SYS_FSTATFS: usize = 138;
 const SYS_SYNC: usize = 162;
 const SYS_SYNCFS: usize = 306;
 
@@ -130,6 +131,18 @@ pub fn reflink(dst: &std::fs::File, src: &std::fs::File) -> io::Result<()> {
         FICLONE,
         src.as_raw_fd() as usize,
     ))
+}
+
+/// Linux x86-64 struct statfs, including four spare words.
+pub fn filesystem(file: &std::fs::File) -> io::Result<[u64; 15]> {
+    let mut words = [0u64; 15];
+    check(syscall3(
+        SYS_FSTATFS,
+        file.as_raw_fd() as usize,
+        words.as_mut_ptr() as usize,
+        0,
+    ))?;
+    Ok(words)
 }
 
 pub fn sync_all() -> io::Result<()> {

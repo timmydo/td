@@ -2,9 +2,14 @@
 use crate::allocation::Alloc;
 use crate::fileops::Status;
 use crate::sys;
-use std::ffi::OsString;
+use crate::text;
+use std::ffi::{OsStr, OsString};
+use std::fs::{File, OpenOptions};
 use std::io::{self, IsTerminal, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
 
 fn same_tty(input: &std::fs::File, path: &std::path::Path) -> io::Result<bool> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
@@ -221,5 +226,489 @@ mod sync_tests {
         }
         assert_eq!(sync(&no_growth, &[arg]), Ok(0));
         Ok(())
+    }
+}
+
+// /proc/self/mountinfo quotes whitespace and backslashes as octal escapes.
+fn unquote<'a>(mut input: &[u8], out: &'a mut [u8]) -> io::Result<&'a [u8]> {
+    let mut n = 0;
+    while let Some((&first, rest)) = input.split_first() {
+        let byte = if first == b'\\' {
+            let Some((code, tail)) = rest.split_at_checked(3) else {
+                return Err(io::ErrorKind::InvalidData.into());
+            };
+            input = tail;
+            std::str::from_utf8(code)
+                .ok()
+                .and_then(|s| u8::from_str_radix(s, 8).ok())
+                .ok_or(io::ErrorKind::InvalidData)?
+        } else {
+            input = rest;
+            first
+        };
+        *out.get_mut(n).ok_or(io::ErrorKind::InvalidData)? = byte;
+        n += 1;
+    }
+    out.get(..n).ok_or(io::ErrorKind::InvalidData.into())
+}
+
+struct Mount<'a> {
+    id: &'a [u8],
+    point: &'a [u8],
+    kind: &'a [u8],
+    source: &'a [u8],
+}
+
+fn mount(line: &[u8]) -> Option<Mount<'_>> {
+    let mut fields = line.split(|b| *b == b' ');
+    let id = fields.next()?;
+    let point = fields.nth(3)?;
+    fields.find(|value| *value == b"-")?;
+    Some(Mount {
+        id,
+        point,
+        kind: fields.next()?,
+        source: fields.next()?,
+    })
+}
+
+fn mounts(table: &[u8]) -> impl Iterator<Item = Mount<'_>> {
+    table.split(|b| *b == b'\n').filter_map(mount)
+}
+
+impl<'a> Mount<'a> {
+    fn decode(self, point: &'a mut [u8], source: &'a mut [u8]) -> io::Result<Self> {
+        Ok(Mount {
+            point: unquote(self.point, point)?,
+            source: unquote(self.source, source)?,
+            ..self
+        })
+    }
+}
+
+struct Units {
+    human: bool,
+    divisor: u64,
+    inodes: bool,
+    show_type: bool,
+    all: bool,
+    available_only: bool,
+}
+
+impl Units {
+    fn amount(&self, out: &mut dyn Write, value: u128) -> io::Result<()> {
+        if !self.human {
+            return write!(out, "{}", value.div_ceil(u128::from(self.divisor)));
+        }
+        let mut scale = 1;
+        let mut suffix = "";
+        for unit in ["K", "M", "G", "T", "P", "E", "Z", "Y"] {
+            if value < scale * 1024 {
+                break;
+            }
+            scale *= 1024;
+            suffix = unit;
+        }
+        if scale > 1 && value < 10 * scale {
+            let tenths = (value * 10).div_ceil(scale);
+            write!(out, "{}.{}{suffix}", tenths / 10, tenths % 10)
+        } else {
+            write!(out, "{}{suffix}", value.div_ceil(scale))
+        }
+    }
+
+    fn display(
+        &self,
+        out: &mut dyn Write,
+        m: Option<Mount<'_>>,
+        stats: [u64; 15],
+    ) -> io::Result<()> {
+        let [_, size, blocks, free, available, files, ffree, _, _, fragment, ..] = stats;
+        let (total, free, available, scale) = if self.inodes {
+            (files, ffree, ffree, 1)
+        } else {
+            // The kernel can report negative f_bavail beyond the reserve.
+            let available = if (available as i64) < 0 { 0 } else { available };
+            (
+                blocks,
+                free,
+                available,
+                if fragment == 0 { size } else { fragment },
+            )
+        };
+        if self.available_only {
+            self.amount(out, u128::from(available) * u128::from(scale))?;
+            return writeln!(out);
+        }
+        let m = m.ok_or(io::ErrorKind::InvalidData)?;
+        let used = total.saturating_sub(free);
+        out.write_all(m.source)?;
+        if self.show_type {
+            out.write_all(b" ")?;
+            out.write_all(m.kind)?;
+        }
+        for count in [total, used, available] {
+            out.write_all(b" ")?;
+            self.amount(out, u128::from(count) * u128::from(scale))?;
+        }
+        let capacity = u128::from(used) + u128::from(available);
+        if capacity == 0 {
+            out.write_all(b" - ")?;
+        } else {
+            write!(out, " {}% ", (u128::from(used) * 100).div_ceil(capacity))?;
+        }
+        out.write_all(m.point)?;
+        writeln!(out)
+    }
+
+    fn named(
+        &self,
+        a: &Alloc,
+        out: &mut dyn Write,
+        paths: &[&Path],
+        table: &[u8],
+    ) -> text::Work<u8> {
+        let mut fields = Vec::new();
+        let mut point = [0; 4096];
+        let mut source = [0; 4096];
+        let mut status = 0;
+        for path in paths {
+            let mut inspect = || -> text::Work<_> {
+                let file = open_path(path)?;
+                let stats = sys::filesystem(&file)?;
+                let m = if self.available_only {
+                    None
+                } else {
+                    Some(named_mount(a, &file, table, &mut fields)?)
+                };
+                Ok((m, stats))
+            };
+            let row = inspect().and_then(|(m, stats)| {
+                let m = m.map(|m| m.decode(&mut point, &mut source)).transpose()?;
+                Ok((m, stats))
+            });
+            match row {
+                Ok((m, stats)) => self.display(out, m, stats)?,
+                Err(e @ text::Error::Memory) => return Err(e),
+                Err(e) => {
+                    let _ = writeln!(io::stderr().lock(), "df: {}: {e}", path.display());
+                    status = 1;
+                }
+            }
+        }
+        Ok(status)
+    }
+
+    fn list(
+        &self,
+        out: &mut dyn Write,
+        table: &[u8],
+        query: impl Fn(&Path) -> io::Result<[u64; 15]>,
+    ) -> io::Result<()> {
+        let mut point = [0; 4096];
+        let mut source = [0; 4096];
+        for m in mounts(table) {
+            // A private or vanished mount must not hide subsequent entries.
+            let Ok(m) = m.decode(&mut point, &mut source) else {
+                continue;
+            };
+            let path = Path::new(OsStr::from_bytes(m.point));
+            let Ok(stats) = query(path) else {
+                continue;
+            };
+            let [_, _, blocks, ..] = stats;
+            if self.all || blocks != 0 {
+                self.display(out, Some(m), stats)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+// O_PATH reports the filesystem of a file the caller cannot read, without
+// triggering device I/O or blocking on a FIFO.
+fn open_path(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(0o10000000)
+        .open(path)
+}
+
+fn space_options<'a>(a: &Alloc, args: &'a [OsString]) -> text::Work<(Units, Vec<&'a Path>)> {
+    let mut units = Units {
+        human: false,
+        divisor: 1024,
+        inodes: false,
+        show_type: false,
+        all: false,
+        available_only: false,
+    };
+    let mut paths = Vec::new();
+    let mut end = false;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if end || !arg.as_bytes().starts_with(b"-") || arg == "-" {
+            crate::allocation::push_in(a, &mut paths, Path::new(arg))?;
+            continue;
+        }
+        let name = text::plain(arg)?;
+        let block = match name {
+            "--" => {
+                end = true;
+                continue;
+            }
+            "--output=avail" => {
+                units.available_only = true;
+                continue;
+            }
+            "-B" | "--block-size" => iter.next().and_then(|s| s.to_str()),
+            flag if flag.starts_with("--block-size=") => flag.strip_prefix("--block-size="),
+            flag if flag.starts_with("-B") => flag.strip_prefix("-B"),
+            _ => {
+                for flag in name.chars().skip(1) {
+                    match flag {
+                        'a' => units.all = true,
+                        'P' => {}
+                        'h' => units.human = true,
+                        'T' => units.show_type = true,
+                        'i' => units.inodes = true,
+                        'm' | 'k' => {
+                            units.human = false;
+                            units.divisor = if flag == 'k' { 1024 } else { 1 << 20 };
+                        }
+                        _ => return Err(text::Error::Usage("unsupported df option")),
+                    }
+                }
+                continue;
+            }
+        };
+        units.divisor = block
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|n| *n > 0)
+            .ok_or(text::Error::Usage("invalid block size"))?;
+        units.human = false;
+    }
+    if units.inodes {
+        if units.available_only {
+            return Err(text::Error::Usage("incompatible -i and --output=avail"));
+        }
+        units.divisor = 1;
+    }
+    Ok((units, paths))
+}
+
+fn proc_bytes(a: &Alloc, path: &Path, limit: usize, bytes: &mut Vec<u8>) -> text::Work {
+    bytes.clear();
+    text::chunks(&mut File::open(path)?, |part| {
+        if part.len() > limit.saturating_sub(bytes.len()) {
+            return Err(io::Error::from(io::ErrorKind::InvalidData).into());
+        }
+        crate::allocation::extend_from_slice_in(a, bytes, part)?;
+        Ok(true)
+    })
+}
+
+fn named_mount<'a>(
+    a: &Alloc,
+    file: &File,
+    table: &'a [u8],
+    fields: &mut Vec<u8>,
+) -> text::Work<Mount<'a>> {
+    let mut buffer = [0; 32];
+    let mut tail = &mut buffer[..];
+    write!(tail, "/proc/self/fdinfo/{}", file.as_raw_fd())?;
+    let spare = tail.len();
+    let info = buffer
+        .get(..buffer.len() - spare)
+        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
+    proc_bytes(a, Path::new(OsStr::from_bytes(info)), 65536, fields)?;
+    let id = fields
+        .split(|b| *b == b'\n')
+        .find_map(|line| line.strip_prefix(b"mnt_id:"))
+        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?
+        .trim_ascii();
+    Ok(mounts(table)
+        .find(|m| m.id == id)
+        .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?)
+}
+
+pub fn df(a: &Alloc, args: &[OsString]) -> Status {
+    if let Some(info) = text::info(
+        args,
+        "df",
+        "[-ahiPkmT] [-B N | --block-size=N] [--output=avail] [FILE...]",
+    ) {
+        return info;
+    }
+    text::run("df", |out| {
+        let (units, paths) = space_options(a, args)?;
+        let mut table = Vec::new();
+        // An installer's named availability query must work before procfs.
+        if !units.available_only || paths.is_empty() {
+            proc_bytes(a, Path::new("/proc/self/mountinfo"), 16 << 20, &mut table)?;
+        }
+        if units.available_only {
+            writeln!(out, "Avail")?;
+        } else {
+            let size = match (units.inodes, units.human, units.divisor) {
+                (true, _, _) => "Inodes IUsed IFree IUse%",
+                (_, true, _) => "Size Used Avail Use%",
+                (_, _, 1024) => "1K-blocks Used Available Use%",
+                (_, _, 1) => "1B-blocks Used Available Use%",
+                (_, _, 1048576) => "1M-blocks Used Available Use%",
+                _ => "Blocks Used Available Use%",
+            };
+            writeln!(
+                out,
+                "Filesystem {}{size} Mounted on",
+                if units.show_type { "Type " } else { "" }
+            )?;
+        }
+        if paths.is_empty() {
+            units.list(out, &table, |path| sys::filesystem(&open_path(path)?))?;
+            return Ok(0);
+        }
+        units.named(a, out, &paths, &table)
+    })
+}
+
+#[cfg(test)]
+mod df_tests {
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+    use super::*;
+    static HEAP: Alloc = Alloc::UNLIMITED;
+
+    #[test]
+    fn no_operands_skip_vanished_and_malformed_entries_between_live_mounts() {
+        let args = ["-aT".into()];
+        let (units, paths) = space_options(&HEAP, &args).unwrap();
+        let table = b"1 0 0:1 / / rw - type before rw\n\
+                      2 0 0:1 / /dev/null/vanished rw - type gone rw\n\
+                      6 0 0:1 / /private rw - type restricted rw\n\
+                      3 0 0:1 / /bad\\xxx rw - type malformed rw\n\
+                      4 0 0:1 / / rw - type bad\\xxx rw\n\
+                      5 0 0:1 / / rw - type after rw\n";
+        let mut output = Vec::new();
+        assert_eq!(paths.len(), 0);
+        units
+            .list(&mut output, table, |path| {
+                if path == Path::new("/private") {
+                    return Err(io::ErrorKind::PermissionDenied.into());
+                }
+                sys::filesystem(&open_path(path)?)
+            })
+            .unwrap();
+        let rows = std::str::from_utf8(&output)
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>();
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].starts_with("before type "));
+        assert!(rows[1].starts_with("after type "));
+    }
+
+    #[test]
+    fn reserved_blocks_do_not_wrap_available_or_reduce_usage() {
+        let stats = [0, 4096, 16, 1, u64::MAX, 5, 2, 0, 0, 1024, 0, 0, 0, 0, 0];
+        for (flags, expected) in [
+            ("-k", "disk 16 15 0 100% /\n"),
+            ("-h", "disk 16K 15K 0 100% /\n"),
+            ("-i", "disk 5 3 2 60% /\n"),
+        ] {
+            let (units, _) = space_options(&HEAP, &[flags.into()]).unwrap();
+            let mut output = Vec::new();
+            let m = mount(b"1 0 0:1 / / rw - ext4 disk rw").unwrap();
+            units.display(&mut output, Some(m), stats).unwrap();
+            assert_eq!(output, expected.as_bytes());
+        }
+    }
+
+    #[test]
+    fn named_queries_propagate_fdinfo_refusal_before_the_next_operand() {
+        let args = ["/".into(), "/".into()];
+        let (units, paths) = space_options(&HEAP, &args).unwrap();
+        let mut table = Vec::new();
+        proc_bytes(
+            &HEAP,
+            Path::new("/proc/self/mountinfo"),
+            16 << 20,
+            &mut table,
+        )
+        .unwrap();
+        let mut output = Vec::new();
+        let result = units.named(&Alloc::new(0), &mut output, &paths, &table);
+        assert!(matches!(result, Err(text::Error::Memory)), "{result:?}");
+        assert!(output.is_empty());
+        assert!(matches!(
+            units.named(&HEAP, &mut output, &paths, &table),
+            Ok(0)
+        ));
+        assert_eq!(output.iter().filter(|&&b| b == b'\n').count(), 2);
+    }
+
+    #[test]
+    fn operands_and_proc_reads_respect_the_allowance_and_limit() {
+        let args = [".".into()];
+        assert!(matches!(
+            space_options(&Alloc::new(0), &args),
+            Err(text::Error::Memory)
+        ));
+        assert!(space_options(&Alloc::new(1), &args).is_ok());
+        let dir = td_fs::TempDir::new("df-limit").unwrap();
+        let path = dir.join("mounts");
+        std::fs::write(&path, b"abcd").unwrap();
+        let mut bytes = Vec::new();
+        assert!(matches!(
+            proc_bytes(&Alloc::new(0), &path, 4, &mut bytes),
+            Err(text::Error::Memory)
+        ));
+        assert!(
+            matches!(proc_bytes(&HEAP, &path, 3, &mut bytes), Err(text::Error::Io(e)) if e.kind() == io::ErrorKind::InvalidData)
+        );
+        proc_bytes(&Alloc::new(1), &path, 4, &mut bytes).unwrap();
+        assert_eq!(bytes, b"abcd");
+        proc_bytes(&Alloc::new(0), &path, 4, &mut bytes).unwrap();
+        assert_eq!(bytes, b"abcd");
+    }
+
+    #[test]
+    fn filesystem_words_and_mount_table_match_real_files() {
+        let root = td_fs::TempDir::new("td-util-df").unwrap();
+        let dir = root.path();
+        let [_, size, blocks, free, _, ..] = sys::filesystem(&open_path(dir).unwrap()).unwrap();
+        assert!(size > 0 && blocks >= free);
+        let mut out = [0; 20];
+        assert_eq!(unquote(br"one\040two\134", &mut out).unwrap(), b"one two\\");
+        let m = mount(b"42 1 0:1 / /tmp rw shared:12 - tmpfs tmpfs rw").unwrap();
+        assert_eq!(
+            (m.id, m.point, m.kind),
+            (b"42".as_slice(), b"/tmp".as_slice(), b"tmpfs".as_slice())
+        );
+        for (units, scale) in [("--block-size=1", 1), ("-k", 1024)] {
+            let args = [
+                units.into(),
+                "--output=avail".into(),
+                "--".into(),
+                dir.into(),
+            ];
+            let (parsed, paths) = space_options(&HEAP, &args).unwrap();
+            assert!(parsed.available_only);
+            assert_eq!(parsed.divisor, scale);
+            assert_eq!(paths, [dir]);
+            let mut line = Vec::new();
+            parsed
+                .display(
+                    &mut line,
+                    None,
+                    sys::filesystem(&open_path(dir).unwrap()).unwrap(),
+                )
+                .unwrap();
+            assert!(std::str::from_utf8(&line)
+                .unwrap()
+                .trim()
+                .parse::<u64>()
+                .is_ok());
+        }
+        assert_eq!(df(&HEAP, &["-h".into(), dir.into()]), Ok(0));
     }
 }

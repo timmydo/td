@@ -127,3 +127,10 @@ and filesystem support. No descriptor is adopted.
 
 The system module calls sync (162) with no arguments and syncfs
 (306) on one live file descriptor to flush its filesystem.
+
+The system module calls fstatfs (138). Linux writes its x86-64
+statfs structure through a pointer into 15 aligned u64 words. The
+test pins that size. The file stays owned by the caller.
+The system module reads at most 16 MiB of mount information and
+64 KiB of descriptor information into checked buffers. Named
+available-space queries need only the filesystem call.

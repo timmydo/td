@@ -166,6 +166,7 @@ const APPLETS: &[(&str, Applet)] = &[
     ("cpio", Applet::Text(cpio::run)),
     ("cut", Applet::Bytes(filters::cut)),
     ("dd", Applet::Bytes(numbers::dd)),
+    ("df", Applet::Bytes(system::df)),
     ("diff", Applet::Text(diff::run)),
     ("dirname", Applet::Bytes(pathnames::dirname)),
     ("dmesg", Applet::Text(dmesg::run)),
@@ -494,6 +495,7 @@ mod confinement {
     const AMENDED: &[(&str, &str)] = &[
         ("SYS_FCNTL", "72"),
         ("SYS_FLOCK", "73"),
+        ("SYS_FSTATFS", "138"),
         ("SYS_IOCTL", "16"),
         ("SYS_SYNC", "162"),
         ("SYS_SYNCFS", "306"),
@@ -517,6 +519,7 @@ mod confinement {
         "inherit_lock",
         "lock_descriptor",
         "reflink",
+        "filesystem",
         "sync_all",
         "sync_mount",
     ];
@@ -1029,6 +1032,7 @@ mod confinement {
             [
                 "SYS_FCNTL",
                 "SYS_FLOCK",
+                "SYS_FSTATFS",
                 "SYS_IOCTL",
                 "SYS_IOCTL",
                 "SYS_IOCTL",
@@ -1097,6 +1101,7 @@ mod confinement {
         const ARGUMENTS: &[&str] = &[
             "(SYS_FCNTL,file.as_raw_fd()asusize,F_SETFD,0)",
             "(SYS_FLOCK,fdasusize,flags,0)",
+            "(SYS_FSTATFS,file.as_raw_fd()asusize,words.as_mut_ptr()asusize,0,)",
             "(SYS_IOCTL,dst.as_raw_fd()asusize,FICLONE,src.as_raw_fd()asusize,)",
             "(SYS_SYNC,0,0,0)",
             "(SYS_SYNCFS,file.as_raw_fd()asusize,0,0)",
@@ -1108,6 +1113,7 @@ mod confinement {
         let sys = squeeze(&source("sys.rs"));
         for pin in [
             "constF_SETFD:usize=2;",
+            "letmutwords=[0u64;15];",
             "enumLockMode{Shared=1,Exclusive=2,Unlock=8,}",
             "letflags=modeasusize|ifnonblocking{4}else{0};",
         ] {
@@ -1222,6 +1228,7 @@ mod confinement {
                 "inherit_lock" | "lock_descriptor" => &["flock.rs"],
                 "termios_get" | "termios_set" | "window_size" => &["term.rs"],
                 "reflink" => &["fileops.rs"],
+                "filesystem" => &["system.rs"],
                 "sync_all" | "sync_mount" => &["system.rs"],
                 _ => &[],
             };
