@@ -545,3 +545,51 @@ fn a_server_that_forgets_its_folders_moves_nothing() {
     assert_eq!(copy(&site, &fake).unwrap().less, 0);
     assert_eq!(here(&site), before);
 }
+
+/// It would stand at the top for ever, and what the owner deleted would never
+/// be wanted for it.
+#[test]
+fn a_new_folder_in_one_that_was_deleted_here_waits_for_a_message() {
+    // Whether a message is in it at first sight, and whether it is an old one.
+    for (is_late, is_old) in [(false, true), (true, false), (true, true)] {
+        let site = Site::new();
+        let mut fake = account();
+        fake.folders.push(there("Outer", "Outer", None, None));
+        let fake = RefCell::new(fake);
+        open(&site);
+        copy(&site, &fake).unwrap();
+        delete(&site, "Outer");
+        let moves = |fake: &mut Fake| {
+            if is_old {
+                let mut all = fake.mail.iter_mut();
+                all.find(|one| one.id == "m3").unwrap().folders = vec!["lower".into()];
+            } else {
+                fake.mail.push(Mail {
+                    folders: vec!["lower".into()],
+                    ..mail("m6", 2_000)
+                });
+            }
+        };
+        let lower = there("lower", "Lower", Some("Outer"), None);
+        fake.borrow_mut().folders.push(lower);
+        if is_late {
+            open(&site);
+            let count = copy(&site, &fake).unwrap();
+            let text = report(&site);
+            assert_eq!((count.here, count.less), (4, 0), "{text}");
+            let folders = tree(&site);
+            assert!(!folders.iter().any(|one| one.0 == "Lower"), "{folders:?}");
+            let line = "the folder \"Lower\" is not made: it lies in one that was deleted here";
+            assert!(text.contains(line), "{text}");
+        }
+        moves(&mut fake.borrow_mut());
+        open(&site);
+        let count = copy(&site, &fake).unwrap();
+        let text = report(&site);
+        assert_eq!(count.less, 0, "{text}");
+        let below = ("Lower".to_owned(), Some("Outer".to_owned()));
+        assert!(tree(&site).contains(&below), "{:?}", tree(&site));
+        let id = if is_old { "m3" } else { "m6" };
+        assert_eq!(here(&site)[id].0, ["Lower"], "{text}");
+    }
+}

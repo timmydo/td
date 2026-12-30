@@ -194,6 +194,20 @@ impl<'a> Tree<'a> {
             .filter(|_| self.needed.get(at) != Some(&true))
     }
 
+    /// Whether the one at this place in the list is new, and lies in one that
+    /// is not made again. It would only stand at the top.
+    fn is_below(&self, at: usize) -> bool {
+        if self.home(at).is_some() || self.needed.get(at) == Some(&true) {
+            return false;
+        }
+        let around = |at: &usize| {
+            let parent = self.list.get(*at)?.parent?;
+            self.ids.get(parent).copied()
+        };
+        // None lies in itself.
+        std::iter::successors(around(&at), around).any(|at| self.away(at).is_some())
+    }
+
     /// Whether the account can have no other folder.
     fn is_full(&self) -> bool {
         self.here.len() >= self.most
@@ -213,7 +227,7 @@ impl<'a> Tree<'a> {
         let above = self.above(at);
         let own = self.home(at).or_else(|| self.vacant(folder, above));
         match own {
-            None if self.is_full() => return Ok(None),
+            None if self.is_full() || self.is_below(at) => return Ok(None),
             Some(own) if own.edited => {
                 let Of::Gone(_, noted) = own.of else {
                     return Ok(None);
@@ -377,6 +391,13 @@ impl<'a> Tree<'a> {
             report.line(format_args!(
                 "the folder {name:?} was deleted here, and stays away: \
                  no message that is still to come belongs in it"
+            ));
+            return false;
+        }
+        if self.is_below(at) {
+            report.line(format_args!(
+                "the folder {name:?} is not made: it lies in one that was deleted here, and no \
+                 message that is still to come belongs in it"
             ));
             return false;
         }
@@ -682,6 +703,7 @@ impl Run<'_> {
                     Home::Here(home.id, tree.text(&home.name)?)
                 }
                 (None, Some(was)) => Home::Away(was),
+                (None, None) if tree.is_below(at) => Home::Below,
                 (None, None) if tree.is_full() => Home::None,
                 (None, None) => Home::Later,
             };

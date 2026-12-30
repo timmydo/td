@@ -260,6 +260,9 @@ enum Home {
     /// Nothing, as it was deleted here, where it had this id, and nothing to
     /// come belongs in it.
     Away(Id),
+    /// Nothing, as it is new there and lies in one that was deleted here, and
+    /// nothing to come belongs in it.
+    Below,
     /// Nothing yet, for want of memory. The next run may make it.
     Later,
 }
@@ -272,7 +275,7 @@ type Homes = BudgetMap<BudgetString, Home>;
 fn home<'h>(homes: &'h Homes, id: &str) -> Option<(&'h Id, &'h str)> {
     match homes.get(id)? {
         Home::Here(id, name) => Some((id, name)),
-        Home::None | Home::Away(_) | Home::Later => None,
+        Home::None | Home::Away(_) | Home::Below | Home::Later => None,
     }
 }
 
@@ -578,7 +581,7 @@ impl Run<'_> {
         let known = message.folders().filter_map(|id| match homes.get(id)? {
             Home::Here(id, _) => Some(id),
             Home::Away(id) => once.then_some(id),
-            Home::None | Home::Later => None,
+            Home::None | Home::Below | Home::Later => None,
         });
         for id in known.take(most) {
             folders.try_push(*id).map_err(|_| Error::Capacity)?;
@@ -621,7 +624,9 @@ impl Run<'_> {
         if self.is_away(message)? {
             match self.wished(message, true) {
                 // Nothing changed there. It was taken out of that one here.
-                Ok((_, wished)) if wished == noted.state => return Ok(Here::As),
+                Ok((_, wished)) if wished == noted.state && !self.is_below(message)? => {
+                    return Ok(Here::As);
+                }
                 Ok(_) => {}
                 Err(Error::Capacity) => return Ok(Here::Unsure),
                 Err(error) => return Err(error.into()),
@@ -1030,15 +1035,23 @@ impl Run<'_> {
         Ok(folders.any(|id| !homes.contains_key(id)))
     }
 
-    /// Whether a message is in a folder that was deleted here.
+    /// Whether a message is in a folder that is not here because of what was
+    /// deleted here.
     fn is_away(&self, message: &Message<'_>) -> Result<bool, Error> {
         let homes = self.homes.try_borrow().map_err(|_| Error::Busy)?;
         let mut folders = message.folders();
-        Ok(folders.any(|id| matches!(homes.get(id), Some(Home::Away(_)))))
+        Ok(folders.any(|id| matches!(homes.get(id), Some(Home::Away(_) | Home::Below))))
+    }
+
+    /// Whether a message is in one that was never here.
+    fn is_below(&self, message: &Message<'_>) -> Result<bool, Error> {
+        let homes = self.homes.try_borrow().map_err(|_| Error::Busy)?;
+        let mut folders = message.folders();
+        Ok(folders.any(|id| matches!(homes.get(id), Some(Home::Below))))
     }
 
     /// Remember which folders a message belongs in that is still to come.
-    /// Says whether one of them was deleted here, and may be made again.
+    /// Says whether one of them is away, and may be made for it.
     fn want(&self, message: &Message<'_>) -> Result<bool, Error> {
         let homes = self.homes.try_borrow().map_err(|_| Error::Busy)?;
         let mut wanted = self.wanted.try_borrow_mut().map_err(|_| Error::Busy)?;
@@ -1047,7 +1060,7 @@ impl Run<'_> {
             let Some(home) = homes.get(id) else {
                 continue;
             };
-            is_away |= matches!(home, Home::Away(_));
+            is_away |= matches!(home, Home::Away(_) | Home::Below);
             if !wanted.contains_key(id) {
                 let id = BudgetString::copy(self.copy.store.budget, id);
                 let id = id.map_err(|_| Error::Capacity)?;

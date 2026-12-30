@@ -782,7 +782,8 @@ its name.
 
 A folder that was deleted here stays away. It is made again only when a
 message that is still to come belongs in it or in a folder below it, or when a
-message that nobody changed here was put into one of these there. The report
+message that nobody changed here was put into one of these there. A new folder
+there that lies in one that stays away is not made either until then. The report
 names each folder that stays away, and each that was made again.
 
 A run that does not come to its end leaves the report of the last one that
