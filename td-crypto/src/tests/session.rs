@@ -1,21 +1,20 @@
 #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 //! Sessions over td-tls with each other. What needs another peer, TLS 1.2 and
 //! client certificates among it, is in `session_peer`.
-use super::super::{ServerIdentity, TlsSession, TrustStore};
 use super::*;
 use crate::{
     certificate_fixtures as f, certificate_fixtures::TestKey, pem::tests::pem, IdentitySelection,
-    UtcClock, VerificationFailure as V,
+    TrustStore, UtcClock, VerificationFailure as V,
 };
 use std::{
     collections::VecDeque,
     sync::atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 
+#[path = "session_contention.rs"]
+mod contention;
 #[path = "session_peer.rs"]
 mod peers;
-#[path = "session_rustls.rs"]
-mod rustls_peers;
 #[path = "signatures.rs"]
 mod signatures;
 
@@ -70,7 +69,7 @@ fn key() -> (Vec<u8>, TestKey) {
     (document, key)
 }
 
-/// A CA, and what it certifies, in PEM for either facade.
+/// A CA, and what it certifies, in PEM.
 struct Authority {
     key: TestKey,
     root: Vec<u8>,
@@ -149,56 +148,50 @@ trait End {
     fn close(&mut self);
 }
 
-macro_rules! end {
-    ($session:ty) => {
-        impl End for $session {
-            fn drain(&mut self, output: &mut [u8]) -> Result<usize, TlsError> {
-                self.drain_ciphertext(output)
-            }
+impl End for TlsSession {
+    fn drain(&mut self, output: &mut [u8]) -> Result<usize, TlsError> {
+        self.drain_ciphertext(output)
+    }
 
-            fn give(&mut self, record: &[u8], tail: bool) -> Result<bool, TlsError> {
-                match self.receive_record(record, tail)? {
-                    TlsProgress::Bytes(count) => {
-                        assert_eq!(count, record.len());
-                        Ok(true)
-                    }
-                    TlsProgress::Blocked(_) => Ok(false),
-                    TlsProgress::Eof => panic!("record intake returned EOF"),
-                }
+    fn give(&mut self, record: &[u8], tail: bool) -> Result<bool, TlsError> {
+        match self.receive_record(record, tail)? {
+            TlsProgress::Bytes(count) => {
+                assert_eq!(count, record.len());
+                Ok(true)
             }
-
-            fn open(&self) -> Option<TlsVersion> {
-                let status = self.status();
-                let done = status.handshake.filter(|_| status.ciphertext_pending == 0);
-                done.map(|info| info.version)
-            }
-
-            fn write(&mut self, data: &[u8]) -> bool {
-                match self.queue_plaintext(data).unwrap() {
-                    TlsProgress::Bytes(count) => {
-                        assert_eq!(count, data.len());
-                        true
-                    }
-                    _ => false,
-                }
-            }
-
-            fn read(&mut self, output: &mut [u8]) -> Option<usize> {
-                match self.read_plaintext(output).unwrap() {
-                    TlsProgress::Bytes(count) => Some(count),
-                    TlsProgress::Blocked(_) => Some(0),
-                    TlsProgress::Eof => None,
-                }
-            }
-
-            fn close(&mut self) {
-                <$session>::close(self).unwrap();
-            }
+            TlsProgress::Blocked(_) => Ok(false),
+            TlsProgress::Eof => panic!("record intake returned EOF"),
         }
-    };
+    }
+
+    fn open(&self) -> Option<TlsVersion> {
+        let status = self.status();
+        let done = status.handshake.filter(|_| status.ciphertext_pending == 0);
+        done.map(|info| info.version)
+    }
+
+    fn write(&mut self, data: &[u8]) -> bool {
+        match self.queue_plaintext(data).unwrap() {
+            TlsProgress::Bytes(count) => {
+                assert_eq!(count, data.len());
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn read(&mut self, output: &mut [u8]) -> Option<usize> {
+        match self.read_plaintext(output).unwrap() {
+            TlsProgress::Bytes(count) => Some(count),
+            TlsProgress::Blocked(_) => Some(0),
+            TlsProgress::Eof => None,
+        }
+    }
+
+    fn close(&mut self) {
+        TlsSession::close(self).unwrap();
+    }
 }
-use end;
-end!(TlsSession);
 
 /// One way between two ends: a caller's tail of 37 bytes, a pipe of seven, and
 /// reads of one.
@@ -744,6 +737,60 @@ fn records_that_are_not_one_whole_good_one_fail_and_say_nothing() {
     let result = pair.client.receive_record(&wire, false);
     assert_eq!(result, Err(TlsError::Protocol));
     assert_failed(&mut pair.client, TlsError::Protocol);
+}
+
+#[test]
+fn a_client_says_what_a_server_of_tls12_lacks() {
+    for (extension, error) in [
+        (&[0xff, 1, 0, 1, 0][..], TlsError::Unbound),
+        (&[0, 0x17, 0, 0], TlsError::Renegotiation),
+    ] {
+        // A ServerHello of TLS 1.2: its random, no session, suite 0xc02f.
+        let mut hello = vec![3, 3];
+        hello.extend([7; 32]);
+        hello.extend([0, 0xc0, 0x2f, 0, 0, extension.len() as u8]);
+        hello.extend(extension);
+        let length = hello.len() as u8;
+        let mut wire = vec![22, 3, 3, 0, length + 4, 2, 0, 0, length];
+        wire.extend(hello);
+        let mut pair = Pair::new();
+        assert!(!records(&mut pair.client).is_empty());
+        assert_eq!(pair.client.receive_record(&wire, false), Err(error));
+        assert_failed(&mut pair.client, error);
+        assert!(error.to_string().starts_with("TLS 1.2 without "));
+    }
+}
+
+/// So that a log counts the peers too old to be served.
+#[test]
+fn a_server_says_what_a_client_has_not_in_common() {
+    // The extended master secret, secure renegotiation, P-256 and ECDSA.
+    let extensions = [
+        &[0, 0x17, 0, 0, 0xff, 1, 0, 1, 0, 0, 10, 0, 4, 0, 2, 0, 23][..],
+        &[0, 13, 0, 4, 0, 2, 4, 3],
+    ]
+    .concat();
+    for (version, suite, error) in [
+        (1, [0xc0, 0x2b], Some(TlsError::Version)),
+        (3, [0, 0x2f], Some(TlsError::Negotiation)),
+        (3, [0xc0, 0x2b], None),
+    ] {
+        let mut hello = vec![3, version];
+        hello.extend([7; 32]);
+        hello.extend([0, 0, 2, suite[0], suite[1], 1, 0]);
+        hello.extend([0, extensions.len() as u8]);
+        hello.extend(&extensions);
+        let length = hello.len() as u8;
+        let mut wire = vec![22, 3, 1, 0, length + 4, 1, 0, 0, length];
+        wire.extend(hello);
+        let mut pair = Pair::new();
+        let result = pair.server.receive_record(&wire, false);
+        assert_eq!(result.err(), error);
+        if let Some(error) = error {
+            assert_failed(&mut pair.server, error);
+            assert!(error.to_string().ends_with(" in common"));
+        }
+    }
 }
 
 #[test]

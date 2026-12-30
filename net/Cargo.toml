@@ -21,37 +21,20 @@ name = "td-net"
 path = "src/main.rs"
 
 [dependencies]
-# td-net speaks HTTP/1.1 and HTTP/2 itself (src/transport over td-h1, td-h2
-# and td-url); rustls carries its TLS. td-primitives is td-net's TLS and
-# signature cryptography and handles file hashing.
-# td-tls-provider puts td-primitives behind rustls,
-# td-release signs with it and td-test-https mints with it. rustls names no
-# crypto backend: `custom-provider` is what stops it ever falling back on a
-# built-in one. ring stays listed in Cargo.lock because rustls-webpki names it
-# through a weak `ring?/alloc`, and Cargo locks such an entry though nothing
-# selects it; td-net's recipe declares no C objects, so its build fails if ring
-# ever does compile.
-# webpki-roots is the trust store the transport's public roots are; the exact
-# pin is the reviewed store.
-rustls = { version = "0.23.49", default-features = false, features = ["custom-provider", "std", "tls12"] }
-webpki-roots = "=1.0.12"
+# HTTPS uses td's own TLS, certificate validation and primitive operations.
 td-alloc = { path = "../td-alloc" }
 td-inflate = { path = "../td-inflate" }
 td-engine = { path = "../engine" }
 td-fs = { path = "../td-fs" }
 td-primitives = { path = "../td-primitives" }
-td-tls-provider = { path = "../td-tls-provider" }
+td-tls = { path = "../td-tls" }
+td-x509 = { path = "../td-x509" }
 td-fetch-protocol = { path = "../td-fetch-protocol" }
 td-h1 = { path = "../td-h1" }
 td-h2 = { path = "../td-h2" }
 td-url = { path = "../td-url" }
 
-# Rust coding rules (AGENTS.md → "Rust code"). This is a NETWORK tool — the only
-# tier allowed dependencies (the vendored-through-the-cargo-proxy FSDG set above);
-# adding a NEW dep is a reviewed decision. The panic/indexing rules still apply;
-# the merged applets carry a crate-level `#![allow(...)]` grandfather header in
-# src/main.rs. (The cargo-test gate's clippy leg lints only the dependency-free
-# engine crates offline; these fire under a local `cargo clippy`.)
+# The merged applets carry their grandfathered allowances in src/main.rs.
 [lints.rust]
 unsafe_code = "forbid"     # no unsafe in the network tools
 

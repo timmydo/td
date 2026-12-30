@@ -16,7 +16,7 @@ use super::mint::{self, Cert};
 use super::mutate::Mutator;
 use super::server::CCS;
 use super::sign::{Hash, How, Key};
-use super::{chain, deliver, extension, message, open, records, root, rounds, run, seal};
+use super::{chain, deliver, extension, message, open, records, root, run, seal};
 use super::{chain_of, MISUSED, NOW, SESSION, SIGNATURES, SUITE};
 use td_x509::{Anchor, Anchors, ServerName};
 
@@ -1499,7 +1499,7 @@ fn fixed_and_kernel_entropy() {
 /// the one whose certificate it is.
 #[test]
 fn damaged_flights_are_survived() {
-    const ROUNDS: usize = rounds(1_000);
+    const ROUNDS: usize = 1_000;
     let request = [run(1, &[]), run(2, &extension(13, &run(2, &[4, 3])))].concat();
     let mut steps = flight();
     steps.insert(1, Step::Request(request));
@@ -1542,7 +1542,7 @@ fn damaged_data_is_survived() {
     ];
     let mut mutator = Mutator::new(0x7d52_0001);
     let mut heard = 0;
-    const ROUNDS: usize = rounds(200);
+    const ROUNDS: usize = 200;
     for _ in 0..ROUNDS {
         let (mut connection, mut sealer, _) = connected();
         for _ in 0..40 {

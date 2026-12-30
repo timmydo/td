@@ -10,10 +10,8 @@ use std::os::unix::net::UnixStream;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use rustls::pki_types::ServerName;
-use rustls::{ClientConfig, ClientConnection, StreamOwned};
-
 use super::Error;
+use crate::tls::{ClientConfig, Protocol, Roots, Session, Stream};
 
 /// The most addresses of one name tried.
 const MAX_ADDRESSES: usize = 16;
@@ -470,79 +468,25 @@ impl Io for Noted {
     }
 }
 
-/// TLS over the layer below it.
-struct Tls<S: Read + Write = Box<dyn Io>>(StreamOwned<ClientConnection, S>);
-
-#[cfg(test)]
-pub(super) fn tls_over(stream: StreamOwned<ClientConnection, impl Read + Write>) -> impl Read {
-    Tls(stream)
-}
-
-impl<S: Read + Write> Read for Tls<S> {
-    /// rustls sends what waits before it reads. A peer that takes no
-    /// more, or has closed, is read past that, or what it said in place of
-    /// taking it would not be heard.
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let read = self.0.read(buf);
-        // What it read and TLS refuses is the end, not a reason to read on.
-        let broken = matches!(&read, Err(error) if error.kind() == io::ErrorKind::InvalidData);
-        if read.is_ok() || broken || !self.0.conn.wants_write() {
-            return read;
-        }
-        loop {
-            match self.0.conn.reader().read(buf) {
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-                said => return said,
-            }
-            if self.0.conn.read_tls(&mut self.0.sock)? == 0 {
-                return Err(io::ErrorKind::UnexpectedEof.into());
-            }
-            self.0
-                .conn
-                .process_new_packets()
-                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-        }
-    }
-}
-
-impl Write for Tls {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0.write(buf)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.0.flush()
-    }
-}
-
-impl Io for Tls {
-    /// Complete records already taken from the layer below are processed
-    /// first: a `close_notify` or application data among them is not idle.
-    /// The octets of a record not yet complete in rustls's buffer are not
-    /// seen: rustls says nothing of them, and the socket's look finds only
-    /// what came after.
+impl Io for Stream<Box<dyn Io>> {
+    /// Records already taken from the layer below are opened first: a
+    /// `close_notify`, application data or part of a record among them is
+    /// not idle.
     fn idle(&mut self) -> bool {
-        let quiet =
-            self.0.conn.process_new_packets().is_ok_and(|state| {
-                state.plaintext_bytes_to_read() == 0 && !state.peer_has_closed()
-            });
-        quiet && self.0.sock.idle()
+        self.session.is_idle() && self.socket.idle()
     }
 
     fn wrote(&self) -> Option<Instant> {
-        self.0.sock.wrote()
+        self.socket.wrote()
     }
 }
-
-/// The ALPN identifier of HTTP/2 over TLS (RFC 9113, "Starting HTTP/2").
-pub(super) const H2: &[u8] = b"h2";
 
 /// What a TLS connection that offered ALPN became.
 pub(super) enum Negotiated {
     /// The server chose HTTP/1.1, or nothing: the connection as ever.
     Http1(Conn),
     /// The server chose h2: its TLS session and TCP socket.
-    H2(Box<ClientConnection>, TcpStream),
+    H2(Box<Session>, TcpStream),
 }
 
 /// The TLS handshake with `host` (a name, or an address literal in its
@@ -552,33 +496,29 @@ fn handshake(
     io: Box<dyn Io>,
     config: Arc<ClientConfig>,
     host: &str,
-) -> Result<StreamOwned<ClientConnection, Box<dyn Io>>, Error> {
-    let bare = host
-        .strip_prefix('[')
-        .and_then(|inner| inner.strip_suffix(']'))
-        .unwrap_or(host);
-    let name = ServerName::try_from(bare.to_string())
-        .map_err(|_| Error::Tls(format!("{host} is not a name TLS can verify")))?;
-    let connection =
-        ClientConnection::new(config, name).map_err(|error| Error::Tls(error.to_string()))?;
-    let mut stream = StreamOwned::new(connection, io);
-    while stream.conn.is_handshaking() {
-        stream
-            .conn
-            .complete_io(&mut stream.sock)
-            .map_err(|error| match error.kind() {
-                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => {
-                    Error::Timeout("the TLS handshake")
-                }
-                io::ErrorKind::InvalidData => Error::Tls(error.to_string()),
-                _ => Error::Io(error),
-            })?;
-    }
+) -> Result<Stream<Box<dyn Io>>, Error> {
+    let session = Session::client(config, bare(host)).map_err(|error| match error {
+        td_tls::Error::Certificate(_) => Error::Tls(format!("{host} is not a name TLS can verify")),
+        error => Error::Tls(error.to_string()),
+    })?;
+    let mut stream = Stream::new(session, io);
+    stream.handshake().map_err(|error| match error.kind() {
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => Error::Timeout("the TLS handshake"),
+        io::ErrorKind::InvalidData => Error::Tls(error.to_string()),
+        _ => Error::Io(error),
+    })?;
     Ok(stream)
 }
 
 fn unavailable() -> Error {
     Error::Io(io::Error::other("the connection's bounds are unavailable"))
+}
+
+/// A host without the brackets of an address literal.
+fn bare(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(host)
 }
 
 /// One connection, in layers over one armed socket, whose every raw read
@@ -608,30 +548,15 @@ impl Conn {
         self,
         config: Arc<ClientConfig>,
         host: &str,
-        roots: &rustls::RootCertStore,
+        roots: &Roots,
         remaining: Duration,
     ) -> Option<bool> {
-        let algorithms = config
-            .crypto_provider()
-            .signature_verification_algorithms
-            .all;
-        let stream = handshake(self.io, config, host).ok()?;
-        let (leaf, chain) = stream.conn.peer_certificates()?.split_first()?;
-        let parsed = rustls::server::ParsedCertificate::try_from(leaf).ok()?;
+        let peer = handshake(self.io, config, host).ok()?.session.take_peer()?;
         let until = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .ok()?
             .checked_add(remaining)?;
-        Some(
-            rustls::client::verify_server_cert_signed_by_trust_anchor(
-                &parsed,
-                roots,
-                chain,
-                rustls::pki_types::UnixTime::since_unix_epoch(until),
-                algorithms,
-            )
-            .is_ok(),
-        )
+        peer.proves(roots, bare(host), until.as_secs())
     }
 
     /// TLS to `host` (a name, or an address literal in its brackets) over
@@ -639,9 +564,11 @@ impl Conn {
     /// as they stand.
     pub(super) fn tls(self, config: Arc<ClientConfig>, host: &str) -> Result<Conn, Error> {
         let bounds = self.bounds;
-        let stream = handshake(self.io, config, host)?;
+        let mut stream = handshake(self.io, config, host)?;
+        // Judged, and not asked for again.
+        drop(stream.session.take_peer());
         Ok(Conn {
-            io: Box::new(Tls(stream)),
+            io: Box::new(stream),
             bounds,
         })
     }
@@ -656,18 +583,18 @@ impl Conn {
         host: &str,
     ) -> Result<Negotiated, Error> {
         let bounds = self.bounds;
-        let stream = handshake(self.io, config, host)?;
-        if stream.conn.alpn_protocol() != Some(H2) {
+        let mut stream = handshake(self.io, config, host)?;
+        drop(stream.session.take_peer());
+        if stream.session.protocol() != Some(Protocol::Http2) {
             return Ok(Negotiated::Http1(Conn {
-                io: Box::new(Tls(stream)),
+                io: Box::new(stream),
                 bounds,
             }));
         }
-        let (tls, io) = stream.into_parts();
-        let socket = io.into_tcp().ok_or_else(|| {
+        let socket = stream.socket.into_tcp().ok_or_else(|| {
             Error::Tls("h2 was negotiated over a connection that is not plain TCP".into())
         })?;
-        Ok(Negotiated::H2(Box::new(tls), socket))
+        Ok(Negotiated::H2(Box::new(stream.session), socket))
     }
 
     /// What every raw operation is held to now.

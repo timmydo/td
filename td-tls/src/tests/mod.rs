@@ -156,19 +156,6 @@ fn root() -> &'static [u8] {
     ROOT.get_or_init(|| Cert::authority("root", 9, "root", 9).der())
 }
 
-/// Not where td-tls-provider mounts these sources, which it builds without
-/// optimisation.
-const HERE: bool = env!("CARGO_PKG_NAME").len() == "td-tls".len();
-
-/// How often a test with random damage goes round.
-const fn rounds(here: usize) -> usize {
-    if HERE {
-        here
-    } else {
-        here / 50
-    }
-}
-
 /// Let a message by, or damage it if it is the one.
 fn damage(plan: &mut Option<(usize, Mutator)>, message: &mut Vec<u8>) {
     match plan.take() {

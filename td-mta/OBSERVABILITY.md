@@ -87,9 +87,12 @@ Protocol values are `smtp`, `jmap`, `relay`; listener-ready records accept only
 listener policy. Both implicit TLS and STARTTLS emit `tls_established` after
 a successful handshake; handshake failure emits `tls_failed`, with the same
 connection ID. Its `reason` is what the peer did or lacked, as this side judged
-it, and no text of the peer's: `protocol`, `capacity`, `crypto`, `clock`,
-`invalid`, `key_mismatch`, or `certificate` alone or with `_missing`,
-`_untrusted`, `_expired`, `_not_yet_valid`, `_name`, `_usage` or `_signature`.
+it, and no text of the peer's: `no_version`, `no_algorithms`,
+`no_extended_master_secret` and `no_secure_renegotiation` (the last two of a
+TLS 1.2 peer) for what is not in common, `certificate` alone or with `_missing`,
+`_untrusted`, `_expired`, `_not_yet_valid`, `_name`, `_usage` or `_signature`,
+`protocol` for any other fault, and `capacity`, `crypto`, `clock`, `invalid` or
+`key_mismatch`.
 A handshake that a socket error, a deadline or a peer that left ended has no
 reason and no event. Runtime counters
 are independent of these lossy events: classify a closed session as TLS if it

@@ -247,7 +247,8 @@ clock/TCP cases from td-transport's library test executable under isolated musl.
 Each must report one passing test; missing or renamed cases refuse artifact
 publication. This adds target behavioral coverage, not resource admission.
 Shared td-crypto fixtures qualify TLS 1.2 as well. The gateway process
-fixtures below cover both versions through the admitted mail transport;
+fixtures below cover TLS 1.3, the one version a gateway takes, through the
+admitted mail transport;
 complete SMTP/STARTTLS and service/resource acceptance remain M07d3/M07e.
 
 ### 1.4 Handshake capacity reservations
@@ -532,7 +533,7 @@ plus the configured current/next leaf pin and CIDR match on this actual peer.
 Any role/evidence mismatch refuses. Gateway matching never trusts a presented
 unverified digest. Local process fixtures now cover positive gateway mTLS
 for current/next pins and refusal of a verified leaf with a wrong pin or actual
-socket peer, under both TLS 1.2 and TLS 1.3. The remote client lives only in
+socket peer, under TLS 1.3. The remote client lives only in
 td-crypto's private test binary; mail tests use the production public facade.
 The fixture exchanges EHLO/reply bytes after TLS, without claiming a complete
 SMTP parser or STARTTLS state machine.
@@ -645,7 +646,7 @@ SMTP parser, EHLO/extension, authentication and transaction-state reset after
 successful TLS remains M10/M13 integration. The outbound boundary follows.
 Tests cover short writes/flush backpressure, clock/deadline/refusal cleanup,
 real direct SMTP handoff and private gateway client-certificate peers under
-TLS 1.2/1.3. These fixtures start at the STARTTLS command boundary; they do not
+TLS 1.3. These fixtures start at the STARTTLS command boundary; they do not
 implement the initial SMTP greeting/EHLO or the complete mail protocol.
 Existing session/wire reservations are retained; no worker, allocation or
 resource allowance is added. M07e records component observations; M23

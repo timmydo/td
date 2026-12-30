@@ -6,7 +6,6 @@
 //! It panics at what a right peer does not send. Whose certificate it is given
 //! it does not ask, only whether that one's P-256 key signed the handshake.
 #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
-use crate::certificate_fixtures::TestKey;
 use std::collections::VecDeque;
 use td_primitives::{
     aes_gcm::AesGcm,
@@ -118,11 +117,11 @@ pub(crate) struct Presented {
 }
 
 impl Presented {
-    pub(crate) fn new(chain: Vec<Vec<u8>>, key: TestKey) -> Self {
+    pub(crate) fn new(chain: Vec<Vec<u8>>, sign: impl Fn(&[u8]) -> Vec<u8> + 'static) -> Self {
         Self {
             chain,
             scheme: u16::from_be_bytes(ECDSA),
-            sign: Box::new(move |message| key.sign(message).unwrap()),
+            sign: Box::new(sign),
         }
     }
 

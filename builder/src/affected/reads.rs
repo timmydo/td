@@ -1291,18 +1291,13 @@ fn manifest_reads(scan: &mut Scan<'_>, manifest: &str) -> Result<(), String> {
 }
 
 /// What td-builder reads of the tree itself to run a crate's legs: a crypto
-/// leg is held to the pins of every crate it is built from, takes its vendor
-/// from td-crypto's lock, and td-mta's tests run td-crypto's test program.
+/// leg is held to the pins of its local crates. The mail tests also run
+/// td-crypto's test program.
 fn runner_reads(scan: &mut Scan<'_>, krate: &GateCrate) -> Result<(), String> {
     if !crate::crypto_policy::admitted(&krate.name) {
         return Ok(());
     }
-    let Ok(engine) = crate::crypto_policy::engine(scan.root) else {
-        // A tree on neither engine fails wherever td-builder asks.
-        scan.part.any = true;
-        return Ok(());
-    };
-    for name in crate::crypto_policy::sources(engine, &krate.name).chain(["td-crypto"]) {
+    for name in crate::crypto_policy::sources(&krate.name) {
         for file in ["Cargo.toml", "Cargo.lock", "build.rs"] {
             let path = allocation::format_in(scan.admission, format_args!("{name}/{file}"))
                 .map_err(refused)?;

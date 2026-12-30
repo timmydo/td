@@ -1,7 +1,7 @@
 //! Which crates and crate sources the tree may hold: the roster of `td-*`
 //! crates, what a manifest may depend on, what a lock may list and what
 //! Cargo's configuration may not redirect. Nothing else admits a crate;
-//! `crypto_policy` names the only ones from outside. The tests hold the
+//! `crypto_policy` also pins the exact local TLS graph. The tests hold the
 //! committed tree to it, whoever else asks.
 
 use std::path::Path;
@@ -9,7 +9,7 @@ use std::path::Path;
 /// What a guarded lock must list. The workspace root carries one `[[package]]`
 /// per member. A standalone `td-*` crate carries exactly its own package plus
 /// the roster crates its manifest depends on by path, transitively: never a
-/// registry or git crate except the named Crypto policy. No path points
+/// registry or git crate. No path points
 /// outside the roster, so the engine
 /// workspace's members still reach a target crate only as shared source.
 /// Names here are roster DIRECTORY names, for `own` and `allowed` alike. A
@@ -18,14 +18,8 @@ use std::path::Path;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum LockMembers {
     Count(usize),
-    Roster {
-        own: String,
-        allowed: Vec<String>,
-    },
-    Crypto {
-        own: String,
-        engine: crate::crypto_policy::Engine,
-    },
+    Roster { own: String, allowed: Vec<String> },
+    Crypto { own: String },
 }
 
 /// The shared lock guard. Count/Roster require the exact local package set
@@ -45,8 +39,8 @@ pub(crate) fn assert_dependency_free(
 /// The check itself, over the lock's TEXT — no filesystem, so its cases are
 /// literals in the test rather than a fixture tree.
 fn dependency_free(lock: &str, text: &str, expected: &LockMembers) -> Result<(), String> {
-    if let LockMembers::Crypto { own, engine } = expected {
-        return crate::crypto_policy::lock_pin(*engine, own, text);
+    if let LockMembers::Crypto { own } = expected {
+        return crate::crypto_policy::lock_pin(own, text);
     }
     let names = lock_package_names(lock, text)?;
     match expected {
@@ -197,8 +191,7 @@ pub(crate) fn toml_string(value: &str) -> Option<&str> {
 ///
 /// The prefix is the whole of the discovery rule because it already describes
 /// exactly the gated set: the three workspace members are compiled by
-/// `--workspace`, `net` is the external-dependency tier whose lock is
-/// deliberately NOT dependency-free, and none of them wears it. A crate that
+/// `--workspace`, and `net` has its own preflight. None wears it. A crate that
 /// wants the gate and cannot wear the prefix is an amendment here, which is the
 /// same reviewed act that adding a row used to be.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -489,11 +482,8 @@ fn manifest_path_dependencies(
             }
             continue;
         };
-        if !is_dev
-            && ((name == "td-crypto" && crate::crypto_policy::DEPENDENCIES.contains(&line))
-                || (name == "td-tls-provider"
-                    && crate::crypto_policy::TLS_PROVIDER_DEPENDENCIES.contains(&line)))
-        {
+        if name == "net" && !is_dev && line == "td-engine = { path = \"../engine\" }" {
+            deps.push("td-engine".to_string());
             continue;
         }
         let admitted = line
@@ -508,7 +498,7 @@ fn manifest_path_dependencies(
                  spelling; anything else is a reviewed decision (AGENTS.md 'Rust code')"
             ));
         };
-        if dep == name {
+        if dep == name || (name == "net" && dep == "td-engine") {
             return Err(format!("{name}: depends on itself"));
         }
         if deps.iter().chain(dev.iter()).any(|seen| seen == dep) {
@@ -562,8 +552,12 @@ fn refuse_cargo_config_overrides(root: &Path, roster: &[GateCrate]) -> Result<()
             crate::crypto_policy::no_build_script(root, name)?;
         }
     }
-    for krate in roster {
-        let local = root.join(&krate.name).join(".cargo");
+    for name in roster
+        .iter()
+        .map(|krate| krate.name.as_str())
+        .chain(["net"])
+    {
+        let local = root.join(name).join(".cargo");
         match std::fs::symlink_metadata(&local) {
             Ok(_) => {
                 return Err(format!(
@@ -1044,6 +1038,32 @@ fn walk_manifests(
     Ok(())
 }
 
+/// The network multicall is standalone. Only its engine path differs
+/// from a roster manifest. A builder-only source tree has no net/.
+fn validate_net(root: &Path, roster: &mut Vec<GateCrate>) -> Result<(), String> {
+    if roster.iter().any(|krate| {
+        matches!(
+            krate.name.as_str(),
+            "td-net" | "td-tls-provider" | "td-engine"
+        )
+    }) {
+        return Err("reserved or retired crate directory".into());
+    }
+    if !root
+        .join("net")
+        .try_exists()
+        .map_err(|e| format!("inspect net: {e}"))?
+    {
+        return Ok(());
+    }
+    let manifest = std::fs::read_to_string(root.join("net/Cargo.toml"))
+        .map_err(|e| format!("read net/Cargo.toml: {e}"))?;
+    let mut net = parse_gate_crate("net", &manifest)?;
+    net.name = "td-net".to_string();
+    roster.push(net);
+    Ok(())
+}
+
 /// Every lock this preflight answers for, and what it must carry: one
 /// `[[package]]` per member for the workspace root; for a standalone crate,
 /// exactly its own package plus the closure of roster crates its manifest
@@ -1053,7 +1073,7 @@ fn walk_manifests(
 /// where a path dependency points, the lock guard holds each lock to them, and
 /// `--frozen` holds cargo to the lock.
 ///
-/// Crypto uses exact reviewed pins, or on td-tls its exact local graph;
+/// Crypto uses its exact local graph;
 /// every other roster closure stays std-only. `--frozen` does not stand in: it
 /// demands that the committed lock RESOLVE, not that it be empty.
 pub(crate) fn dependency_free_locks(root: &Path) -> Result<Vec<(String, LockMembers)>, String> {
@@ -1061,16 +1081,20 @@ pub(crate) fn dependency_free_locks(root: &Path) -> Result<Vec<(String, LockMemb
         "Cargo.lock".to_string(),
         LockMembers::Count(workspace_member_count(root)?),
     )];
-    let roster = discover_gate_crates(root)?;
+    let mut roster = discover_gate_crates(root)?;
     refuse_cargo_config_overrides(root, &roster)?;
     refuse_stray_manifests(root, &roster)?;
+    validate_net(root, &mut roster)?;
     for krate in &roster {
         for dep in krate
             .path_dependencies
             .iter()
             .chain(krate.path_dev_dependencies.iter())
         {
-            if !roster.iter().any(|other| other.name == *dep) {
+            if krate.name == "td-net" && dep == "td-engine" {
+                continue;
+            }
+            if dep == "td-net" || !roster.iter().any(|other| other.name == *dep) {
                 return Err(format!(
                     "{}/Cargo.toml depends on `{dep}`, which is not a `td-*` roster crate — \
                      a roster crate may depend only on a sibling roster crate by path \
@@ -1086,25 +1110,24 @@ pub(crate) fn dependency_free_locks(root: &Path) -> Result<Vec<(String, LockMemb
         let members = if crate::crypto_policy::admitted(&krate.name) {
             LockMembers::Crypto {
                 own: krate.name.clone(),
-                engine: crate::crypto_policy::engine(root)?,
             }
         } else {
-            if closure
-                .iter()
-                .any(|name| crate::crypto_policy::admitted(name))
-                && crate::crypto_policy::engine(root)? == crate::crypto_policy::Engine::Rustls
-            {
-                return Err(format!(
-                    "{} may not inherit the external crypto closure",
-                    krate.name
-                ));
-            }
             LockMembers::Roster {
                 own: krate.name.clone(),
                 allowed: closure,
             }
         };
-        out.push((format!("{}/Cargo.lock", krate.name), members));
+        let directory = if krate.name == "td-net" {
+            "net"
+        } else {
+            &krate.name
+        };
+        if directory == "net" {
+            // net-test drives this crate separately from the roster.
+            assert_dependency_free(root, "net/Cargo.lock", &members)?;
+        } else {
+            out.push((format!("{directory}/Cargo.lock"), members));
+        }
     }
     Ok(out)
 }
@@ -1427,8 +1450,11 @@ mod tests {
             ("Cargo.toml", "[workspace]\nmembers = [\"builder\"]\n"),
             ("Cargo.lock", ""),
             ("builder/Cargo.toml", ""),
-            ("net/Cargo.toml", ""),
-            ("net/Cargo.lock", ""),
+            ("net/Cargo.toml", "[package]\nname = \"td-net\"\n"),
+            (
+                "net/Cargo.lock",
+                "version = 4\n[[package]]\nname = \"td-net\"\nversion = \"0.1.0\"\n",
+            ),
             ("recipes/locks/fd/Cargo.lock", ""),
             ("td-a/Cargo.toml", "[package]\nname = \"td-a\"\n"),
             ("td-a/Cargo.lock", ""),
@@ -1532,61 +1558,6 @@ mod tests {
         let got = workspace_member_count(&bad);
         std::fs::remove_dir_all(&bad).ok();
         assert!(got.is_err(), "a manifest with no members must red: {got:?}");
-    }
-
-    #[test]
-    fn other_roster_consumers_cannot_inherit_crypto() {
-        let source = repo_root();
-        if !source.join("td-crypto/Cargo.toml").exists() {
-            return;
-        }
-        let _temp_cleanup = crate::test_temp::TempDir::new("td-crypto-consumers").unwrap();
-        let temp = _temp_cleanup.join("fixture");
-        std::fs::create_dir(&temp).unwrap();
-        std::fs::create_dir(temp.join(".cargo")).unwrap();
-        std::fs::copy(
-            source.join(".cargo/config.toml"),
-            temp.join(".cargo/config.toml"),
-        )
-        .unwrap();
-        std::fs::write(
-            temp.join("Cargo.toml"),
-            "[workspace]\nmembers = [\"builder\"]\n",
-        )
-        .unwrap();
-        // The admitted sources and every sibling their manifests name, dev
-        // ones included (td-primitives' td-source-scan), which the roster
-        // check requires to exist though no admitted crate's selected graph
-        // contains them.
-        let mut pending: Vec<String> = crate::crypto_policy::LOCAL_SOURCES
-            .iter()
-            .map(|name| name.to_string())
-            .collect();
-        let mut copied: Vec<String> = Vec::new();
-        while let Some(name) = pending.pop() {
-            if copied.contains(&name) {
-                continue;
-            }
-            let manifest = std::fs::read_to_string(source.join(&name).join("Cargo.toml")).unwrap();
-            let (deps, dev) = manifest_path_dependencies(&name, &manifest).unwrap();
-            pending.extend(deps.into_iter().chain(dev));
-            std::fs::create_dir(temp.join(&name)).unwrap();
-            std::fs::write(temp.join(&name).join("Cargo.toml"), manifest).unwrap();
-            copied.push(name);
-        }
-        assert!(copied.iter().any(|name| name == "td-source-scan"));
-        assert!(dependency_free_locks(&temp).is_ok());
-        for (name, dep) in crate::crypto_policy::ADMITTED
-            .iter()
-            .map(|dep| ("td-reader", *dep))
-            .chain([("td-indirect", "td-reader")])
-        {
-            std::fs::create_dir_all(temp.join(name)).unwrap();
-            std::fs::write(temp.join(name).join("Cargo.toml"), format!(
-                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n[dependencies]\n{dep} = {{ path = \"../{dep}\" }}\n"
-            )).unwrap();
-            assert!(dependency_free_locks(&temp).is_err_and(|e| e.contains("crypto")));
-        }
     }
 
     #[test]
@@ -1801,7 +1772,7 @@ mod tests {
         }
         for line in [
             "tokio = { version = \"=1.52.0\", default-features = false }",
-            crate::crypto_policy::DEPENDENCIES[0],
+            "rustls = \"0.23\"",
         ] {
             let manifest =
                 admitted.replace("[dependencies]\n", &format!("[dependencies]\n{line}\n"));
@@ -1810,37 +1781,31 @@ mod tests {
         }
     }
 
-    /// td-crypto's backend is td-primitives behind td-tls-provider, both
-    /// normal edges; it names no test-only sibling.
     #[test]
     fn crypto_names_its_backend_as_normal_dependencies() {
         let admitted = include_str!("../../td-crypto/Cargo.toml");
         let (paths, dev_paths) = manifest_path_dependencies("td-crypto", admitted).unwrap();
-        assert_eq!(paths, ["td-primitives", "td-tls-provider"]);
+        assert_eq!(paths, ["td-primitives", "td-tls", "td-x509"]);
         assert!(dev_paths.is_empty(), "{dev_paths:?}");
     }
 
     #[test]
-    fn tls_provider_rustls_is_its_own_private_production_pin() {
-        let admitted = include_str!("../../td-tls-provider/Cargo.toml");
-        let (paths, dev_paths) = manifest_path_dependencies("td-tls-provider", admitted).unwrap();
-        assert_eq!(paths, ["td-primitives"]);
-        assert!(dev_paths.is_empty());
-        for line in crate::crypto_policy::TLS_PROVIDER_DEPENDENCIES {
-            assert!(admitted.lines().any(|candidate| candidate == *line));
-            // Only this case reaches the grammar: the line is no sibling path
-            // for any other crate. The two below change td-tls-provider's
-            // manifest, which its hash pin refuses before any line is read.
-            let manifest = format!("[package]\nname = \"td-aa\"\n[dependencies]\n{line}\n");
-            assert!(manifest_path_dependencies("td-aa", &manifest).is_err());
-            let dev = format!(
-                "{}\n[dev-dependencies]\n{line}\n",
-                admitted.replace(line, "")
-            );
-            assert!(manifest_path_dependencies("td-tls-provider", &dev).is_err());
-            let changed = admitted.replace(line, &line.replace("\"custom-provider\", ", ""));
-            assert!(manifest_path_dependencies("td-tls-provider", &changed).is_err());
+    fn network_manifest_cannot_restore_external_dependencies() {
+        let engine = "td-engine = { path = \"../engine\" }";
+        for name in ["rustls", "webpki-roots", "sha2", "unrelated"] {
+            for table in ["dependencies", "dev-dependencies", "build-dependencies"] {
+                let bad = format!("[{table}]\n{name} = \"1\"\n");
+                assert!(manifest_path_dependencies("net", &bad).is_err());
+            }
         }
+        for bad in [
+            engine.replace("../engine", "../td-engine"),
+            engine.replace("../engine", "../outside"),
+        ] {
+            assert!(manifest_path_dependencies("net", &format!("[dependencies]\n{bad}")).is_err());
+        }
+        assert!(manifest_path_dependencies("net", &format!("[dependencies]\n{engine}")).is_ok());
+        assert!(manifest_path_dependencies("td-a", &format!("[dependencies]\n{engine}")).is_err());
     }
 
     /// The manifest grammar admits exactly one spelling of a sibling path

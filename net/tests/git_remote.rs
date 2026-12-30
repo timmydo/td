@@ -411,7 +411,7 @@ fn trust_comes_from_the_bundle_and_the_name_must_match() {
         .args(["ls-remote", &url])
         .output()
         .unwrap();
-    expect_failure(&output, "invalid peer certificate");
+    expect_failure(&output, "the peer's certificate");
 
     // A file with no certificate in it fails closed.
     let empty = site.path("empty.pem");
@@ -439,7 +439,7 @@ fn trust_comes_from_the_bundle_and_the_name_must_match() {
         .args(["ls-remote", &wrong])
         .output()
         .unwrap();
-    expect_failure(&output, "invalid peer certificate");
+    expect_failure(&output, "the peer's certificate");
     let output = site.trusting().args(["ls-remote", &url]).output().unwrap();
     assert!(output.status.success(), "{}", said(&output));
 }

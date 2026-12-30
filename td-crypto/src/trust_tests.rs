@@ -136,7 +136,7 @@ fn private_trust_anchor_policy_and_ignored_self_signature() {
     let leaf = fixture::certificate(&leaf_key, &root_key, false).unwrap();
     // Anchor public-key parsing covers every admitted key family. Their
     // issuing certificate signature is deliberately a separate P-256 key.
-    // P-384 from td-primitives; P-521, Ed25519 and RSA keys from td-tls-provider's
+    // P-384 from td-primitives; P-521, Ed25519 and RSA keys from td-x509's
     // big-integer signature rows.
     let p384 = td_primitives::ec::p384::SecretKey::generate().unwrap();
     let public_keys = vec![

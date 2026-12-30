@@ -16,12 +16,8 @@ A client given a pool (`Client::with_h2`) offers `h2` and then
 origin, for an exchange held to a whole deadline with no bound of its own
 on each read and write. An exchange without a deadline, or with such
 bounds, stays on HTTP/1.1: over HTTP/2 every wait and every shared write
-is bounded by deadlines alone. Its TLS configuration is otherwise the one it
-was given: the same rustls over td-tls-provider, TLS 1.2 and 1.3, the
-same roots, with only `alpn_protocols` set on a copy. ALPN is part of
-rustls's core, so the crypto admission (`builder/src/crypto_policy.rs`:
-rustls's `custom-provider`, `std` and `tls12` features, td-tls-provider's
-closure) is unchanged and no dependency is added. td-tls-provider's
+is bounded by deadlines alone. Its TLS is otherwise the one it
+was given: TLS 1.2 and 1.3 and the same roots. td-tls's
 suites are all AEAD over an ephemeral key exchange, which RFC 9113, "Use
 of TLS Features", asks of HTTP/2 over TLS 1.2.
 

@@ -306,8 +306,7 @@ const CFG_GUARD: &[&str] = &[
     "-Funexpected_cfgs",
 ];
 /// td-crypto's every extern, none of which its public API may expose.
-const PRIVATE_DEPENDENCIES: &[&str] =
-    &["rustls", "td_primitives", "td_tls_provider", "webpki_roots"];
+const PRIVATE_DEPENDENCIES: &[&str] = &["td_primitives", "td_tls", "td_x509"];
 
 fn diagnostic(
     name: &str,
@@ -854,9 +853,9 @@ mod tests {
             r#"{"function":{"sig":{"inputs":[["key",{"resolved_path":{"id":2}}]]}}}"#,
             r#"{"assoc_type":{"type":{"resolved_path":{"id":2}}}}"#,
         ] {
-            assert!(inspect(&graph(export, "rustls"))
+            assert!(inspect(&graph(export, "td_tls"))
                 .unwrap_err()
-                .contains("exposes external crate rustls"));
+                .contains("exposes external crate td_tls"));
             assert!(inspect(&graph(export, "std")).is_ok());
         }
         for export in [
@@ -899,7 +898,7 @@ mod tests {
 
     #[test]
     fn cargo_cannot_merge_away_cfg_guard_through_manifest_overrides() {
-        let admitted = crate::crypto_policy::DEPENDENCIES
+        let admitted = crate::crypto_policy::CRYPTO_DEPENDENCIES
             .iter()
             .map(|line| {
                 line.split_once(' ')
@@ -907,7 +906,6 @@ mod tests {
                     .0
                     .replace('-', "_")
             })
-            .chain(["td_primitives".to_owned(), "td_tls_provider".to_owned()])
             .collect::<BTreeSet<_>>();
         assert_eq!(
             admitted,

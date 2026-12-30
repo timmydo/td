@@ -1,4 +1,4 @@
-// git-remote-http, git-remote-https — Git's smart-HTTP transport on the rustls
+// git-remote-http, git-remote-https — Git's smart-HTTP transport on the td-tls
 // this crate already links, in place of libcurl and a C TLS library.
 //
 // Git runs this as a remote helper (gitremote-helpers(7)) with the remote and
@@ -21,8 +21,9 @@
 // carrying on without it would be a different request than the one asked for.
 // `HARMLESS_CONFIG` lists the only settings it may ignore.
 //
-// Trust is the CA bundle the image pins, or the one `GIT_SSL_CAINFO` or
-// `http.sslCAInfo` names. td-net's compiled-in roots play no part in it.
+// Trust is td-net's public roots, or the CA bundle that `GIT_SSL_CAINFO` or
+// `http.sslCAInfo` names. The image's bundle in the environment selects
+// td's public roots with their constraints, as for td-curl.
 // Credentials are held for one origin: a redirect elsewhere drops them, a
 // redirect from https to http is refused, a password goes only to a server that
 // offers Basic, and no message names one. Requests other than the first
@@ -44,8 +45,8 @@ use std::time::{Duration, Instant};
 use crate::transport;
 
 use crate::client::{
-    self, load_tls, printable, select_proxy, usable_proxy, CONNECT_TIMEOUT, DEFAULT_CA_BUNDLE,
-    RESOLVE_TIMEOUT, STALL_TIMEOUT,
+    self, load_tls, printable, select_proxy, usable_proxy, CONNECT_TIMEOUT, RESOLVE_TIMEOUT,
+    STALL_TIMEOUT,
 };
 
 /// A repository with millions of refs advertises hundreds of megabytes.
@@ -395,7 +396,7 @@ fn remote_proxy_config(remote: &str) -> Result<Vec<u8>, String> {
 
 #[derive(Debug, PartialEq)]
 struct Settings {
-    ca_bundle: String,
+    ca_bundle: Option<String>,
     /// False only for a remote set never to follow one.
     follow_redirects: bool,
     /// `remote.*.proxy` or `http.proxy`, which a redirect does not change.
@@ -478,7 +479,7 @@ impl Settings {
             }
         }
         if let Some(value) = lookup("GIT_SSL_CAINFO").filter(|value| !value.is_empty()) {
-            ca_bundle = Some(value);
+            ca_bundle = (value != client::SYSTEM_CA_BUNDLE).then_some(value);
         }
         // Empty leaves the setting as it was, as in Git.
         if let Some(value) = lookup("GIT_HTTP_LOW_SPEED_LIMIT").filter(|v| !v.is_empty()) {
@@ -502,7 +503,7 @@ impl Settings {
             time: Duration::from_secs(low_speed_time),
         });
         Ok(Self {
-            ca_bundle: ca_bundle.unwrap_or_else(|| DEFAULT_CA_BUNDLE.to_string()),
+            ca_bundle,
             follow_redirects,
             proxy: select_proxy(target.https, &target.host, configured_proxy.clone(), lookup),
             configured_proxy,
@@ -1248,7 +1249,7 @@ impl Client {
             .map(usable_proxy)
             .transpose()?;
         let tls = load_tls(
-            &self.settings.ca_bundle,
+            self.settings.ca_bundle.as_deref(),
             self.target.https || proxy.as_ref().is_some_and(|proxy| proxy.https),
         )?;
         let agent = transport::Client::new(tls, CONNECT_TIMEOUT)
@@ -1897,7 +1898,7 @@ mod tests {
         let target = Target::parse("http://a.test/r.git").unwrap();
         let unreadable = || {
             let mut settings = Settings::new(&target, &[], &[], &no_env).unwrap();
-            settings.ca_bundle = "/no/such".to_string();
+            settings.ca_bundle = Some("/no/such".to_string());
             settings
         };
         assert!(Client::new(target.clone(), unreadable()).agent().is_ok());
@@ -1933,7 +1934,7 @@ mod tests {
 
     #[test]
     fn settings_prefer_the_environment_for_trust_and_read_the_low_speed() {
-        assert_eq!(settings(&[]).unwrap().ca_bundle, DEFAULT_CA_BUNDLE);
+        assert_eq!(settings(&[]).unwrap().ca_bundle, None);
         assert_eq!(settings(&[]).unwrap().low_speed, None);
         assert_eq!(settings(&[]).unwrap().post_buffer, POST_BUFFER);
         let got = settings(&[
@@ -1942,7 +1943,7 @@ mod tests {
             ("http.lowspeedtime", Some("30")),
         ])
         .unwrap();
-        assert_eq!(got.ca_bundle, "/x");
+        assert_eq!(got.ca_bundle.as_deref(), Some("/x"));
         assert_eq!(
             got.low_speed,
             Some(LowSpeed {
@@ -1977,9 +1978,27 @@ mod tests {
         assert_eq!(
             Settings::new(&target, &config, &[], &env)
                 .unwrap()
-                .ca_bundle,
-            "/y"
+                .ca_bundle
+                .as_deref(),
+            Some("/y")
         );
+    }
+
+    #[test]
+    fn system_ca_environment_keeps_public_root_constraints() {
+        let target = Target::parse("https://a.test/r.git").unwrap();
+        let config = [("http.sslcainfo".to_string(), Some("/custom".to_string()))];
+        let system = |name: &str| {
+            (name == "GIT_SSL_CAINFO").then(|| "/etc/ssl/certs/ca-certificates.crt".to_string())
+        };
+        for settings in [&config[..], &[]] {
+            assert_eq!(
+                Settings::new(&target, settings, &[], &system)
+                    .unwrap()
+                    .ca_bundle,
+                None
+            );
+        }
     }
 
     #[test]
@@ -2005,7 +2024,7 @@ mod tests {
         assert!(!got.follow_redirects);
         assert_eq!(
             settings(&[("http.sslcainfo", Some(""))]).unwrap().ca_bundle,
-            DEFAULT_CA_BUNDLE
+            None
         );
         assert!(settings(&[("http.useragent", Some("a\nb"))]).is_err());
         // A bare key is a boolean's true: it asks.

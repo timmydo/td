@@ -127,8 +127,8 @@ actual HTTP GET attempts, not inferred chunk counts.
 HTTP redirects, ambient proxies, credentials in URLs, query strings and
 fragments are refused. Plain HTTP is limited to numeric loopback addresses.
 Each GET goes through td-net's own HTTP/1.1 client (`net/src/transport`:
-td-url reads the URL, td-h1 frames the exchange, rustls over
-`td-tls-provider` with webpki-roots' public roots carries HTTPS) with
+td-url reads the URL, td-h1 frames the exchange, td-tls with td-x509's
+public roots carries HTTPS) with
 `user-agent: td-net/1`; requests are sequential and share one kept
 connection: a response read to the end td-h1 framed, which td-h1 says may
 be reused, leaves its connection for the next GET, used again only if it

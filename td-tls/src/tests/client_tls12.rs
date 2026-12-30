@@ -17,7 +17,7 @@ use super::super::Error;
 use super::mutate::Mutator;
 use super::server::longest;
 use super::sign::{Hash, How, Key};
-use super::{chain, chain_of, deliver, extension, message, open, records, root, rounds, run, seal};
+use super::{chain, chain_of, deliver, extension, message, open, records, root, run, seal};
 use super::{NOW, SESSION, SIGNATURES};
 use td_x509::{Anchor, Anchors, ServerName};
 
@@ -1203,7 +1203,7 @@ fn a_worn_key_only_says_goodbye() {
 
 #[test]
 fn damaged_flights_are_survived() {
-    let (mut answered, total) = (0, rounds(1_000));
+    let (mut answered, total) = (0, 1_000);
     for round in 0..total {
         let mut script = Script {
             damage: Some((round % 4, Mutator::new(round as u64 + 1))),

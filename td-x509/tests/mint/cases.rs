@@ -1,6 +1,4 @@
-//! Paths and what td says of each. td-tls-provider's tests hold the same
-//! table to rustls-webpki, but for the cases marked `strict`: td refuses
-//! those and rustls-webpki takes them.
+//! Paths and what td says of each.
 use super::mint::*;
 use td_x509::X509Error as Error;
 
@@ -16,7 +14,6 @@ pub struct Case {
     pub now: u64,
     pub client: bool,
     pub expected: Result<(), Error>,
-    pub strict: bool,
 }
 
 fn case(about: &'static str, chain: &[&Cert], expected: Result<(), Error>) -> Case {
@@ -28,7 +25,6 @@ fn case(about: &'static str, chain: &[&Cert], expected: Result<(), Error>) -> Ca
         now: NOW,
         client: false,
         expected,
-        strict: false,
     }
 }
 
@@ -50,11 +46,6 @@ impl Case {
 
     fn client(mut self) -> Self {
         self.client = true;
-        self
-    }
-
-    fn strict(mut self) -> Self {
-        self.strict = true;
         self
     }
 }
@@ -278,8 +269,7 @@ fn usages(all: &mut Vec<Case>) {
                 &middle_with(&[authority(None), key_usage(&[1, 2])]),
             ],
             Err(Error::Usage),
-        )
-        .strict(),
+        ),
         case(
             "the CA states no key usage",
             &[&leaf(), &middle_with(&[authority(None)])],
@@ -312,20 +302,17 @@ fn usages(all: &mut Vec<Case>) {
             "an RSA key too short",
             &[&keyed(rsa(255)), &middle()],
             Err(Error::Unsupported),
-        )
-        .strict(),
+        ),
         case(
             "a key that is no point",
             &[&keyed(p256(&[4; 65])), &middle()],
             Err(Error::Unsupported),
-        )
-        .strict(),
+        ),
         case(
             "the leaf may not sign",
             &[&leaf().with(key_usage(&[5, 0x20])), &middle()],
             Err(Error::Usage),
-        )
-        .strict(),
+        ),
         case(
             "the leaf may sign",
             &[&leaf().with(key_usage(&[7, 0x80])), &middle()],
@@ -378,15 +365,13 @@ fn usages(all: &mut Vec<Case>) {
             Err(Error::Usage),
         )
         .anchors(&[&for_servers])
-        .client()
-        .strict(),
+        .client(),
         case(
             "a server under a root for clients",
             &[&leaf(), &middle()],
             Err(Error::Usage),
         )
-        .anchors(&[&for_clients])
-        .strict(),
+        .anchors(&[&for_clients]),
         case("path length 1", &[&bottom, &inner, &one], Ok(())),
         case(
             "path length 0",
@@ -412,8 +397,7 @@ fn usages(all: &mut Vec<Case>) {
         .anchors(&[&Cert {
             extensions: vec![authority(Some(0))],
             ..root()
-        }])
-        .strict(),
+        }]),
     ]);
 }
 

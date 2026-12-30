@@ -46,7 +46,7 @@ cite, not the whole text.
     image integration: `td-profiler/DESIGN.md`.
 - Topics whose crate's name does not say so: the FIDO2 client, and the
   SHA-256, HMAC and HKDF the boot and login crates share (`td-fido`);
-  the rustls provider over td's primitives (`td-tls-provider`); the Rust
+  X.509 paths and the public roots of trust (`td-x509`); the Rust
   link driver (`td-link`); the transport to a td program on another
   machine over ssh (`td-remote`); `mkfs.btrfs` (`td-btrfs`); extra data
   volumes and removable media (`td-disks`); LUKS2 (`td-luks`); mail
@@ -263,9 +263,8 @@ line that names only checks that ran (`DEVELOPMENT.md`, "Commit messages").
   cannot express.
 - `builder`, `recipes`, and `engine` are one zero-external-dependency
   workspace. Every other crate is a standalone `td-*` roster crate whose
-  lock lists only itself and the `td-*` siblings it declares by path. The
-  only external closures are td-net's vendored one and those
-  `builder/src/crypto_policy.rs` pins. `DEVELOPMENT.md`, "Crate manifests
+  lock lists only itself and the td-owned crates it uses by path. This
+  also holds for td-net. `DEVELOPMENT.md`, "Crate manifests
   and locks", carries the manifest, lock and gate-discovery rules.
 - Libraries are `no_std` outside tests where possible, taking heap types
   from `td-std` (`td-std/DESIGN.md`).

@@ -17,8 +17,7 @@
 //                                       the fetched bytes' sha256 equals SHA256-HEX —
 //                                       so a wrong hash (or a perturbed FILE) reds it.
 //
-// Pure-Rust TLS (td-net's own transport, rustls/td-primitives), no node/curl/openssl. The loopback server uses
-// only std::net, so it adds no crate to the vendored closure.
+// TLS uses td-tls. The loopback server uses std::net.
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};

@@ -16,8 +16,9 @@ pub fn recipe() -> Recipe {
             "td-json",
             "td-primitives",
             "td-std",
-            "td-tls-provider",
+            "td-tls",
             "td-transport",
+            "td-x509",
         ])
         .build_root()
         .native_inputs(&["rust-toolchain", "td-link", "glibc-x86-64"])

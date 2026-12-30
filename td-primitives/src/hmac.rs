@@ -1,6 +1,6 @@
 //! HMAC (RFC 2104) over any `Digest`. HKDF and TLS 1.2's PRF are not here:
-//! rustls derives both from this through its own `HkdfUsingHmac` and
-//! `PrfUsingHmac`. SHA-1 is no `Digest`, and `hmac_sha1` is the only HMAC over it.
+//! td-tls derives both from this. SHA-1 is no `Digest`, and `hmac_sha1` is the
+//! only HMAC over it.
 
 use crate::ct;
 use crate::sha::{sha1, sha1_of_parts, Digest};

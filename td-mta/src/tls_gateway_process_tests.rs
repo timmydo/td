@@ -64,7 +64,7 @@ fn material() -> (Material, Vec<u8>, Vec<u8>, [u8; 32]) {
     )
 }
 
-fn exercise(version: &str, next: bool, bad_pin: bool, bad_peer: bool, starttls: bool) {
+fn exercise(next: bool, bad_pin: bool, bad_peer: bool, starttls: bool) {
     let _serial = serial();
     let (material, client_chain, client_key, pin) = material();
     let hex: String = pin.iter().map(|byte| format!("{byte:02x}")).collect();
@@ -114,7 +114,6 @@ fn exercise(version: &str, next: bool, bad_pin: bool, bad_peer: bool, starttls: 
                 listener.local_addr().unwrap().to_string(),
             )
             .env("TD_MTA_TEST_PEER_MATERIAL", &directory)
-            .env("TD_MTA_TEST_PEER_VERSION", version)
             .env(
                 "TD_MTA_TEST_PEER_TRANSPORT",
                 if starttls { "starttls" } else { "implicit" },
@@ -204,14 +203,7 @@ fn exercise(version: &str, next: bool, bad_pin: bool, bad_peer: bool, starttls: 
         let info = connection.info().unwrap();
         assert_eq!(handshake, Ok(Handshake::Complete(info)));
         assert_eq!(info.peer, PeerVerification::Gateway(pin));
-        assert_eq!(
-            info.version,
-            if version == "1.2" {
-                crate::ports::TlsVersion::V12
-            } else {
-                crate::ports::TlsVersion::V13
-            }
-        );
+        assert_eq!(info.version, crate::ports::TlsVersion::V13);
         let mut received = Vec::new();
         while received.len() < 14 {
             assert!(start.elapsed() < Duration::from_secs(5));
@@ -251,23 +243,17 @@ fn exercise(version: &str, next: bool, bad_pin: bool, bad_peer: bool, starttls: 
 
 #[test]
 pub(super) fn gateway_mutual_tls_accepts_current_and_next_verified_leaf_pins() {
-    for version in ["1.2", "1.3"] {
-        exercise(version, false, false, false, false);
-        exercise(version, true, false, false, false);
-    }
+    exercise(false, false, false, false);
+    exercise(true, false, false, false);
 }
 #[test]
 pub(super) fn gateway_mutual_tls_refuses_verified_leaf_with_wrong_pin_or_actual_peer() {
-    for version in ["1.2", "1.3"] {
-        exercise(version, false, true, false, false);
-        exercise(version, false, false, true, false);
-    }
+    exercise(false, true, false, false);
+    exercise(false, false, true, false);
 }
 
 #[test]
 pub(super) fn gateway_starttls_process_requires_verified_pin_after_plaintext_reply() {
-    for version in ["1.2", "1.3"] {
-        exercise(version, false, false, false, true);
-        exercise(version, false, true, false, true);
-    }
+    exercise(false, false, false, true);
+    exercise(false, true, false, true);
 }

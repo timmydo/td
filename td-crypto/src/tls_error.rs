@@ -17,6 +17,14 @@ pub enum TlsError {
     Invalid,
     KeyMismatch,
     Verification(VerificationFailure),
+    /// A peer of TLS 1.2 without the extended master secret.
+    Unbound,
+    /// A peer of TLS 1.2 without secure renegotiation.
+    Renegotiation,
+    /// A peer that has no version in common.
+    Version,
+    /// A peer that has no suite, group or signature in common.
+    Negotiation,
     Protocol,
     Clock,
     Crypto,
@@ -38,6 +46,10 @@ impl std::fmt::Display for TlsError {
                 VerificationFailure::Signature => "TLS certificate signature wrong",
                 VerificationFailure::Other => "TLS certificate verification failed",
             },
+            Self::Unbound => "TLS 1.2 without the extended master secret",
+            Self::Renegotiation => "TLS 1.2 without secure renegotiation",
+            Self::Version => "no TLS version in common",
+            Self::Negotiation => "no TLS algorithms in common",
             Self::Protocol => "TLS protocol failed",
             Self::Clock => "TLS time unavailable",
             Self::Crypto => "TLS cryptographic operation failed",
@@ -57,25 +69,18 @@ pub(super) fn material_error(error: crate::Error) -> TlsError {
     }
 }
 
-pub(super) fn certificate_error(error: rustls::Error) -> TlsError {
-    use rustls::CertificateError as C;
+/// A certificate's refusal, a peer's or a program's own.
+pub(super) fn certificate_error(error: td_x509::X509Error) -> TlsError {
+    use td_x509::X509Error;
     use VerificationFailure as V;
-    match error {
-        rustls::Error::InvalidCertificate(error) => match error {
-            C::BadEncoding
-            | C::UnhandledCriticalExtension
-            | C::UnsupportedSignatureAlgorithmContext { .. }
-            | C::UnsupportedSignatureAlgorithmForPublicKeyContext { .. } => TlsError::Invalid,
-            C::Expired | C::ExpiredContext { .. } => TlsError::Verification(V::Expired),
-            C::NotValidYet | C::NotValidYetContext { .. } => TlsError::Verification(V::NotYetValid),
-            C::UnknownIssuer => TlsError::Verification(V::Untrusted),
-            C::BadSignature => TlsError::Verification(V::Signature),
-            C::NotValidForName | C::NotValidForNameContext { .. } => {
-                TlsError::Verification(V::Name)
-            }
-            C::InvalidPurpose | C::InvalidPurposeContext { .. } => TlsError::Verification(V::Usage),
-            _ => TlsError::Verification(V::Other),
-        },
-        _ => TlsError::Crypto,
-    }
+    TlsError::Verification(match error {
+        X509Error::Limit => return TlsError::Capacity,
+        X509Error::Untrusted => V::Untrusted,
+        X509Error::Expired => V::Expired,
+        X509Error::NotYetValid => V::NotYetValid,
+        X509Error::Name => V::Name,
+        X509Error::Usage => V::Usage,
+        X509Error::Signature => V::Signature,
+        X509Error::Constraint | X509Error::Encoding | X509Error::Unsupported => V::Other,
+    })
 }

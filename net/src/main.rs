@@ -38,6 +38,7 @@ mod infra;
 mod launch;
 mod openpgp;
 mod ostree;
+mod pem;
 mod release;
 #[cfg(test)]
 #[allow(dead_code)]
@@ -54,6 +55,7 @@ mod test_https;
 #[cfg(test)]
 #[path = "../../td-fs/src/temp_dir.rs"]
 mod test_temp;
+mod tls;
 mod transport;
 
 // The rule for reading a file that must be a real, bounded regular file:
@@ -65,13 +67,13 @@ mod td_fs;
 // their files through.
 #[path = "../../td-fs/src/replace.rs"]
 mod td_fs_replace;
+// Its TLS 1.2 server, which says what no td-tls does.
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../../td-crypto/src/tests/scripted_peer.rs"]
+mod scripted_peer;
 
 fn main() {
-    // td-net links no built-in crypto provider. Every TLS configuration it
-    // builds names td-tls-provider; this makes td's the process default too,
-    // before any applet runs, so a configuration that named none would run
-    // on td-primitives rather than panic.
-    let _ = td_tls_provider::provider().install_default();
     let Ok(args) = std::env::args_os()
         .map(std::ffi::OsString::into_string)
         .collect::<Result<Vec<String>, _>>()

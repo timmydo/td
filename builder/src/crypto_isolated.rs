@@ -135,7 +135,6 @@ pub(crate) fn rust_flags_architecture(architecture: Architecture) -> String {
         "-C",
         "debuginfo=1",
         "--remap-path-prefix=/source=/td-build",
-        "--remap-path-prefix=/vendor=/td-cargo/vendor",
         "--remap-path-prefix=/output=/td-build-root",
     ];
     if architecture == Architecture::Aarch64 {
@@ -192,12 +191,6 @@ pub(crate) fn cargo_manifest_architecture(
             "--manifest-path",
         ])
         .arg(manifest)
-        .args([
-            "--config",
-            "source.crates-io.replace-with=\"td-crypto-vendor\"",
-            "--config",
-            "source.td-crypto-vendor.directory=\"/vendor\"",
-        ])
         .env("HOME", "/tmp/home")
         .env("CARGO_HOME", "/tmp/home")
         .env("CARGO_TARGET_DIR", "/output/target")
@@ -217,11 +210,8 @@ pub(crate) fn cargo_manifest_architecture(
             "CARGO_ENCODED_RUSTFLAGS",
             rust_flags_architecture(architecture),
         )
-        .env("CMAKE", "/td-crypto-decoy")
-        .env("PKG_CONFIG", "/td-crypto-decoy")
-        .env("OPENSSL_DIR", "/undeclared-openssl")
         .stdin(Stdio::null());
-    // No admitted package compiles C: a build script reaching for a C
+    // No admitted package has a build script: one reaching for a C
     // compiler or archiver, for either target, runs the decoy and fails.
     for suffix in [
         String::new(),
@@ -303,7 +293,7 @@ pub(crate) fn decoy_applet() -> std::process::ExitCode {
     crate::applet_exit("td-crypto-decoy", decoy().map(|()| 0))
 }
 
-/// Build scripts and proc macros link with the root's GCC against the
+/// What Cargo builds for the host links with the root's GCC against the
 /// root's own glibc, whose loader the namespace mounts at its usual path.
 pub(crate) fn host_linker(args: &[String]) -> Result<()> {
     require_namespace(&[HOST_CC, "/usr/bin/ld", "/lib64/ld-linux-x86-64.so.2"])?;
@@ -875,7 +865,6 @@ pub(crate) fn build_inner() -> Result<()> {
     require_namespace(&[
         "/output",
         "/source/td-mta/Cargo.toml",
-        "/vendor",
         "/rust/bin/cargo",
         HOST_CC,
         "/usr/bin/nm",
@@ -1059,7 +1048,6 @@ pub(crate) fn cross_build_inner() -> Result<()> {
     require_namespace(&[
         "/output",
         "/source/td-mta/Cargo.toml",
-        "/vendor",
         "/rust/bin/cargo",
         HOST_CC,
         "/usr/bin/aarch64-linux-gnu-nm",
@@ -1496,27 +1484,6 @@ fn tls_fragment_evidence(output: &str) -> Result<()> {
     )
 }
 
-fn tls_certificate_list_evidence(output: &str) -> Result<()> {
-    tls_phase_evidence(
-        output,
-        "-certificate-list",
-        "certificate-list",
-        &[
-            "baseline",
-            "policy",
-            "storage",
-            "large_constructed",
-            "large_pending",
-            "large_refused",
-            "small_constructed",
-            "small_pending",
-            "small_refused",
-            "repeated",
-            "dropped",
-        ],
-    )
-}
-
 fn entropy_worker_evidence(output: &str) -> Result<()> {
     tls_phase_evidence(
         output,
@@ -1641,19 +1608,6 @@ fn rss_evidence(output: &str, scenario: &str) -> Result<()> {
             "small_pending",
             "small_refused",
             "over_limit",
-            "repeated",
-            "dropped",
-        ],
-        "certificate-list" => &[
-            "baseline",
-            "policy",
-            "storage",
-            "large_constructed",
-            "large_pending",
-            "large_refused",
-            "small_constructed",
-            "small_pending",
-            "small_refused",
             "repeated",
             "dropped",
         ],
@@ -1862,14 +1816,12 @@ fn bind(source: &Path, destination: &str, readonly: bool) -> Result<crate::sandb
 /// alone.
 fn compile_binds(
     source: &Path,
-    vendor: &Path,
     inputs: &crate::crypto_portable::Inputs,
     helper: &Path,
     output: &Path,
 ) -> Result<Vec<crate::sandbox::Bind>> {
     let mut binds = vec![
         bind(source, "/source", true)?,
-        bind(vendor, "/vendor", true)?,
         bind(&inputs.rust, "/rust", true)?,
         bind(helper, "/td-builder", true)?,
         bind(helper, "/td-crypto-host-linker", true)?,
@@ -1922,81 +1874,16 @@ fn source_tree(source: &Path, destination: &Path, depth: usize) -> Result<()> {
     Ok(())
 }
 
-/// Sources that only tests compile, mounted by path: the oracles, and td-tls and
-/// td-x509, over which td-crypto has its next TLS facade.
+/// Sources that only tests compile, mounted by path.
 const MOUNTED_SOURCES: &[(&str, &str, &[&str])] = &[
     ("engine", "src", &["sha256.rs"]),
     ("td-fido", "src", &["fido_p256.rs"]),
     ("td-fido", "tests", &["p256_vectors.txt"]),
-    (
-        "td-tls",
-        "src",
-        &[
-            "client.rs",
-            "client_tls12.rs",
-            "codec.rs",
-            "connection.rs",
-            "entropy.rs",
-            "error.rs",
-            "exchange.rs",
-            "joiner.rs",
-            "lib.rs",
-            "message.rs",
-            "message_tls12.rs",
-            "peer.rs",
-            "prf.rs",
-            "proof.rs",
-            "record.rs",
-            "schedule.rs",
-            "server.rs",
-            "server_tls12.rs",
-            "signature.rs",
-            "suite.rs",
-            "wire.rs",
-        ],
-    ),
-    (
-        "td-tls",
-        "src/tests",
-        &[
-            "client.rs",
-            "client_tls12.rs",
-            "forms.rs",
-            "mod.rs",
-            "mutation.rs",
-            "room.rs",
-            "server.rs",
-            "server_tls12.rs",
-            "trace.rs",
-        ],
-    ),
-    ("td-tls", "tests", &["rfc8448.txt"]),
-    (
-        "td-x509",
-        "src",
-        &[
-            "certificate.rs",
-            "constraints.rs",
-            "der.rs",
-            "error.rs",
-            "key.rs",
-            "lib.rs",
-            "name.rs",
-            "path.rs",
-            "roots.rs",
-        ],
-    ),
-    (
-        "td-x509",
-        "tests/mint",
-        &["cases.rs", "mod.rs", "mutate.rs", "sign.rs"],
-    ),
 ];
 
 fn stage_sources(root: &Path, destination: &Path) -> Result<()> {
-    let engine = crate::crypto_policy::engine(root)?;
     fs::create_dir(destination).map_err(|e| format!("create portable source root: {e}"))?;
-    for package in crate::crypto_policy::sources(engine, "td-mta") {
+    for package in crate::crypto_policy::sources("td-mta") {
         let source = root.join(package);
         if !fs::symlink_metadata(&source).is_ok_and(|m| m.is_dir()) {
             return Err("portable crate roots must be directories, not links".into());
@@ -2004,7 +1891,7 @@ fn stage_sources(root: &Path, destination: &Path) -> Result<()> {
         let staged = destination.join(package);
         fs::create_dir(&staged).map_err(|e| format!("create portable crate directory: {e}"))?;
         let schema: &[&str] = if package == "td-mta-schema" {
-            &["mail.tdb", "statements.tdb"]
+            &["mail.tdb", "statements.tdb", "earlier.rs"]
         } else {
             &[]
         };
@@ -2025,10 +1912,6 @@ fn stage_sources(root: &Path, destination: &Path) -> Result<()> {
         }
     }
     for (package, directory, names) in MOUNTED_SOURCES {
-        // Over td-tls these are crates of the build, staged whole above.
-        if crate::crypto_policy::sources(engine, "td-mta").any(|local| local == *package) {
-            continue;
-        }
         // Every directory from the crate's own down.
         let depth = directory.split('/').count() + 1;
         for ancestor in root.join(package).join(directory).ancestors().take(depth) {
@@ -2126,8 +2009,6 @@ fn cli_evidence(output: &str) -> Result<()> {
 const CRYPTO_SMOKE_CASES: &[&str] = &[
     "backend_tests::keys_aws_lc_wrote_load_and_sign_here",
     "backend_tests::keys_written_here_have_the_shape_aws_lc_loaded",
-    "backend_tests::policy_verifiers_take_exactly_their_own_signatures",
-    "backend_tests::committed_certificate_paths_verify_under_the_policy",
     "backend_tests::the_loader_checks_scalar_range_and_embedded_point",
     "sha256::tests::known_answers_and_fragmented_updates",
     "sha256::tests::differential_padding_blocks_and_every_split",
@@ -2140,7 +2021,6 @@ const CRYPTO_SMOKE_CASES: &[&str] = &[
     "entropy::tests::construction_requires_nonempty_successful_initialization",
     "entropy::tests::synthetic_partial_error_clears_the_entire_caller_slice",
     "pem::tests::canonical_base64_and_transactional_output",
-    "pem::tests::certificate_decoding_matches_independent_pem_reader",
     "pem::tests::certificate_envelopes_and_retry",
     "pem::tests::certificate_limits_and_der_envelopes",
     "pem::tests::p256_pem_loading_and_refusals",
@@ -2149,7 +2029,6 @@ const CRYPTO_SMOKE_CASES: &[&str] = &[
     "pem::tests::branch_free_base64_matches_the_reference_on_random_input",
     "der::tests::certificate_der_lengths_bit_strings_and_oids",
     "der::tests::certificate_calendar_boundaries",
-    "certificate_algorithms::tests::certificate_algorithm_inventory_fails_closed",
     "certificate_algorithms::tests::certificate_key_admission_known_answers",
     "identity::tests::local_identity_owns_material_and_checks_validity",
     "identity::tests::narrowed_identity_shares_material_and_cannot_expand_or_revive_bindings",
@@ -2184,81 +2063,41 @@ const CRYPTO_SMOKE_CASES: &[&str] = &[
     "p256_oracle::tests::scalar_and_coordinate_admission_never_reduce_untrusted_values",
     "p256_oracle::tests::exceptional_point_cases_and_projective_representations",
     "p256_oracle::tests::signature_scalar_ranges_and_infinity_result_are_refused",
-    "tests::explicit_provider_and_roots_construct_without_global_default",
     "provider::tests::signature_transform_failure_retires_before_key_restore",
-    "tls_signer::tests::canonical_tls_signature_encoding_boundaries",
-    "tls_signer::tests::tls_signer_uses_owned_key_and_hashes_once",
-    "tls_signer::tests::shared_tls_signers_observe_transform_retirement",
-    "identity::tests::retained_tls_identity_completes_handshakes_and_survives_remote_refusal",
-    "identity::tests::retained_tls_identity_shares_key_lifecycle",
     "tls_clock::tests::injected_clock_missing_time_and_shared_retirement",
     "tls_clock::tests::injected_clock_serializes_and_drops_panicking_source",
-    "tls_client::tests::client_configuration_pins_policy_and_redacts_state",
-    "tls_client::tests::client_configuration_verifies_trust_name_alpn_and_full_handshakes",
-    "tls_client::tests::client_configuration_clock_errors_reach_handshake_and_open_tickets",
-    "tls_client::tests::client_verifier_checks_chain_bounds_before_path_work",
-    "tls_client::tests::tls12_session_save_can_ignore_transient_clock_failure",
-    "tls_server::tests::server_configuration_bounds_bindings_roles_and_private_trust",
-    "tls_server::tests::server_configuration_routes_names_and_refuses_resumption",
-    "tls_server::tests::server_configuration_pins_disabled_backend_features",
-    "tls_server::tests::server_configuration_requires_private_client_certificates",
-    "tls_server::tests::server_configuration_checks_cold_material_and_supplied_verifier_time",
-    "tls_server::tests::backend_acceptor_discards_ip_literal_sni_before_routing",
-    "tls_server::tests::server_configuration_selects_distinct_owned_identities",
-    "tls_server::tests::server_configuration_omits_oversized_ca_hint_lists",
-    "tls_server::tests::server_configuration_refuses_offered_resumption",
-    "tls_session::tests::client_session_fragmented_handshake_and_simultaneous_writes",
-    "tls_session::tests::client_session_retires_handshake_output_reserve_and_refuses_backend_growth",
-    "tls_session::tests::client_session_retains_ignored_tls12_clock_failure",
-    "tls_session::tests::client_session_checks_time_without_native_time_requests",
-    "tls_session::tests::client_session_close_halves_and_transport_eof",
-    "tls_session::tests::client_session_tls12_alert_refuses_pending_ciphertext_and_socket_tail",
-    "tls_session::tests::client_session_never_emits_after_close_or_reuses_failed_state",
-    "tls_session::tests::client_session_unwind_consumes_state_and_shared_clock_failure_fences_reuse",
-    "tls_session::tests::client_session_unread_plaintext_blocks_without_consuming_next_record",
-    "tls_session::tests::client_session_name_verification_maps_and_retires_without_output",
-    "tls_session::tests::client_session_key_update_response_advances_without_application_write",
-    "tls_session::tests::client_session_handshake_reassembly_counts_retained_record_headers",
-    "tls_session::tests::client_session_errors_are_fixed_and_do_not_export_backend_diagnostics",
-    "tls_session::tests::client_session_ticket_clock_failure_after_finished_is_terminal",
-    "tls_session::tests::client_session_ticket_flight_capacity_is_terminal_after_finished",
-    "tls_session::tests::client_session_unfinished_cancellation_eof_and_alert_refuse_evidence",
-    "session_clock::tests::observers_isolate_transient_errors_and_share_retirement",
-    "tls_record::tests::record_bounds_track_protection_not_finished",
-    "tls_record::tests::record_requires_one_complete_exact_frame",
-    "tls_session::tests::client_session_tls12_hello_request_never_adds_post_close_output",
-    "tls_session::tests::client_session_tls12_simultaneous_close_pins_pending_output_refusal",
-    "tls_hello::tests::raw_hello_fragmentation_names_and_retry",
-    "tls_hello::tests::raw_hello_refuses_malformed_sni_before_completion",
-    "tls_hello::tests::raw_hello_fixed_state_skips_large_extensions_and_bounds_messages",
-    "tls_session::tests::server::server_session_public_round_trip_and_evidence",
-    "tls_session::tests::server::server_session_refuses_raw_ip_sni_across_record_fragments",
-    "tls_session::tests::server::server_session_mandatory_client_proof_and_typed_refusals",
-    "tls_session::tests::server::server_session_valid_retry_and_fragmented_raw_retry_sni_refusal",
-    "tls_session::tests::server::server_session_public_pair_tiny_pipes_simultaneous_writes_and_close",
-    "tls_session::tests::server::server_session_selected_validity_and_shared_key_retirement",
-    "tls_session::tests::server::server_session_clock_failures_and_acceptor_unwind_retire_owned_state",
-    "tls_policy::tests::exact_tls_algorithm_inventory",
-    "tls_policy::tests::handshake_mapping_drift_is_refused",
-    "tls_policy::tests::excluded_certificate_signature_is_refused",
-    "tls_smoke::explicit_policy_negotiates_classical_groups_and_suites",
-    "tls_smoke::explicit_policy_refuses_excluded_peer_algorithms",
-    "tls_smoke::tls12_local_round_trip",
-    "tls_smoke::tls13_local_round_trip",
-    "tls_smoke::rejects_wrong_server_name",
-    "tls_smoke::rejects_untrusted_chain",
-    "tls_smoke::rejects_expired_certificate",
-    "tls_smoke::rejects_malformed_record",
-    "tls_smoke::rejects_bad_certificate_signature",
-    "tls_smoke::rejects_tampered_ciphertext",
-    "tls_smoke::tls12_mutual_authentication",
-    "tls_smoke::tls13_mutual_authentication",
-    "tls_smoke::mutual_authentication_requires_certificate",
-    "tls_smoke::mutual_authentication_refuses_unknown_issuer",
-    "tls_smoke::mutual_authentication_refuses_expired_certificate",
-    "tls_smoke::mutual_authentication_refuses_server_only_usage",
-    "tls_smoke::mutual_authentication_refuses_bad_signature",
-    "tls_smoke::mutual_authentication_refuses_mismatched_key_before_connect",
+    "independent_signers::independent_signers_reproduce_known_answers",
+    "tls_session::tests::a_clock_retired_during_a_call_fails_that_call",
+    "tls_session::tests::a_cut_stream_and_a_misplaced_close_fail",
+    "tls_session::tests::a_handshake_waits_for_its_output",
+    "tls_session::tests::a_name_is_checked_before_the_clock_and_against_the_leaf",
+    "tls_session::tests::a_name_is_matched_as_the_policy_says",
+    "tls_session::tests::a_name_selects_its_identity_which_must_still_be_valid",
+    "tls_session::tests::a_pair_exchanges_over_narrow_pipes_and_closes",
+    "tls_session::tests::a_required_client_certificate_is_missed",
+    "tls_session::tests::a_server_configuration_has_bounds_and_one_role",
+    "tls_session::tests::a_server_is_believed_under_its_ca_and_in_its_time",
+    "tls_session::tests::a_worn_key_closes",
+    "tls_session::tests::an_address_asked_for_as_a_name_is_refused",
+    "tls_session::tests::an_only_identity_that_expired_starts_no_session",
+    "tls_session::tests::an_open_session_keeps_a_record_each_way_and_no_handshake",
+    "tls_session::tests::an_unwind_or_a_broken_clock_ends_what_it_should",
+    "tls_session::tests::halves_close_apart_and_later_records_are_dropped",
+    "tls_session::tests::peers::a_chain_of_nearly_64_kib_is_read",
+    "tls_session::tests::peers::a_client_certificate_is_judged_and_its_leaf_reported",
+    "tls_session::tests::peers::a_client_follows_a_retry",
+    "tls_session::tests::peers::a_key_update_is_answered_with_the_next_data",
+    "tls_session::tests::peers::a_ticket_that_nobody_asked_for_is_read_past",
+    "tls_session::tests::peers::each_suite_is_spoken_in_either_role",
+    "tls_session::tests::peers::tls12_answers_a_close_at_once_or_fails",
+    "tls_session::tests::records_that_are_not_one_whole_good_one_fail_and_say_nothing",
+    "tls_session::tests::sessions_and_configurations_go_between_threads",
+    "tls_session::tests::signatures::a_spoiled_signature_is_refused",
+    "tls_session::tests::signatures::each_scheme_is_verified_of_a_client",
+    "tls_session::tests::signatures::each_scheme_is_verified_of_a_server",
+    "tls_session::tests::signatures::tls12_binds_the_hash_and_not_the_curve",
+    "tls_session::tests::signatures::tls13_binds_curve_hash_and_scheme",
+    "tls_session::tests::unread_plaintext_holds_the_next_record_back",
 ];
 
 /// `td-mta-format-smoke`'s named functional cases, each run in its own process.
@@ -2494,11 +2333,6 @@ pub(crate) fn runtime_inner() -> Result<()> {
         ("handshake", "--tls-handshake", tls_handshake_evidence),
         ("entropy", "--entropy-workers", entropy_worker_evidence),
         ("fragment", "--tls-fragments", tls_fragment_evidence),
-        (
-            "certificate-list",
-            "--tls-certificate-list",
-            tls_certificate_list_evidence,
-        ),
         ("large-chain", "--tls-large-chain", tls_large_chain_evidence),
         ("generation", "--tls-generations", |output| {
             tls_generation_evidence(output, "generation")
@@ -2528,7 +2362,6 @@ pub(crate) fn runtime_inner() -> Result<()> {
         ("handshake", Some("--tls-handshake")),
         ("entropy", Some("--entropy-workers")),
         ("fragment", Some("--tls-fragments")),
-        ("certificate-list", Some("--tls-certificate-list")),
         ("large-chain", Some("--tls-large-chain")),
         ("generation", Some("--tls-generations")),
         ("generation-routing", Some("--tls-generation-routing")),
@@ -2723,15 +2556,12 @@ fn build_architecture(
     }
     crate::crypto_build::validate(root, "td-mta")?;
     let inputs = crate::crypto_portable::inputs_architecture(root, archives, architecture)?;
-    let vendor = crate::host_bin::prepare_crypto_vendor(root)?;
     let scratch = Scratch::new(root)?;
     let source = scratch.0.join("source");
     stage_sources(root, &source)?;
     crate::crypto_build::validate_sources(&source, "td-mta")?;
     let source_digest =
         crate::sandbox::nar_hash_of(&source).map_err(|e| format!("hash portable source: {e}"))?;
-    let vendor_digest =
-        crate::sandbox::nar_hash_of(&vendor).map_err(|e| format!("hash portable vendor: {e}"))?;
     let kit_digest = crate::sandbox::nar_hash_of(&inputs.rust)
         .map_err(|e| format!("hash portable Rust: {e}"))?;
     let expected_kit = match architecture {
@@ -2748,14 +2578,14 @@ fn build_architecture(
     let helper = portable_helper(root)?;
     let output = scratch.0.join("output");
     fs::create_dir(&output).map_err(|e| format!("create portable output: {e}"))?;
-    let binds = compile_binds(&source, &vendor, &inputs, &helper, &output)?;
+    let binds = compile_binds(&source, &inputs, &helper, &output)?;
     let musl_digest = crate::sandbox::nar_hash_of(&inputs.musl)
         .map_err(|e| format!("hash portable musl notice: {e}"))?;
     let helper_digest =
         crate::sandbox::nar_hash_of(&helper).map_err(|e| format!("hash portable helper: {e}"))?;
     let target = architecture.triple();
     let mut receipt = format!(
-        "portable-build 1\nsource {source_digest}\nvendor {vendor_digest}\nrust-kit {kit_digest}\nmusl-notice {musl_digest}\nhelper {helper_digest}\ntarget {target}\n"
+        "portable-build 1\nsource {source_digest}\nrust-kit {kit_digest}\nmusl-notice {musl_digest}\nhelper {helper_digest}\ntarget {target}\n"
     );
     receipt.push_str(&inputs.build_root.record);
     enter(
@@ -2791,13 +2621,9 @@ fn build_architecture(
             true,
         )?;
     }
-    vendor_notices(
-        &vendor,
-        &artifacts.join("notices/vendor"),
-        &crate::crypto_policy::active_vendor_dirs(),
-    )?;
     retain_notices(&inputs.rust, &artifacts.join("notices/rust"), 0)?;
     retain_notices(&inputs.musl, &artifacts.join("notices/musl"), 0)?;
+    retain_own_notices(root, &artifacts.join("notices/td"))?;
     write_new(&artifacts.join("BUILD-INPUTS"), receipt.as_bytes())?;
     let digest = crate::sandbox::nar_hash_of(&artifacts)
         .map_err(|e| format!("hash portable artifact: {e}"))?;
@@ -2812,29 +2638,11 @@ fn build_architecture(
     )
 }
 
-// Every package the artifact compiles must carry a notice. A locked-only
-// package (a macOS or wasm backend) is vendored but compiled into nothing, so
-// its notices are kept when it ships them and not required when it does not.
-fn vendor_notices(
-    vendor: &Path,
-    destination: &Path,
-    active: &std::collections::BTreeSet<String>,
-) -> Result<()> {
-    for package in fs::read_dir(vendor).map_err(|e| format!("read vendor notices: {e}"))? {
-        let package = package.map_err(|e| format!("vendor notice entry: {e}"))?;
-        let name = package.file_name();
-        let required = name.to_str().is_some_and(|name| active.contains(name));
-        if !package
-            .file_type()
-            .map_err(|e| format!("vendor notice type: {e}"))?
-            .is_dir()
-            || (retain_notices(&package.path(), &destination.join(&name), 0)? == 0 && required)
-        {
-            return Err(format!(
-                "vendor package lacks notices: {}",
-                package.path().display()
-            ));
-        }
+/// td's own terms, and those of what its sources took from others.
+fn retain_own_notices(root: &Path, destination: &Path) -> Result<()> {
+    fs::create_dir_all(destination).map_err(|e| format!("create notices: {e}"))?;
+    for name in ["LICENSE", "LICENSES", "THIRD-PARTY.md"] {
+        source_tree(&root.join(name), &destination.join(name), 0)?;
     }
     Ok(())
 }
@@ -3176,76 +2984,6 @@ Disassembly of section .text:\n\n\
             format!("{output}extra\n"),
         ] {
             assert!(tls_fragment_evidence(&bad).is_err());
-        }
-    }
-
-    #[test]
-    fn certificate_list_records_require_pending_refusal_and_repetition() {
-        let domain = "rust";
-        let values = "1 2 3 4 5 6 7";
-        let mut output = String::new();
-        for phase in [
-            "baseline",
-            "policy",
-            "storage",
-            "large_constructed",
-            "large_pending",
-            "large_refused",
-            "small_constructed",
-            "small_pending",
-            "small_refused",
-            "repeated",
-            "dropped",
-        ] {
-            output.push_str(&format!("tls-{domain}-certificate-list {phase} {values}\n"));
-        }
-        output.push_str(&format!(
-            "tls-certificate-list-allocation-v1: {domain} passed\n"
-        ));
-        assert!(tls_certificate_list_evidence(&output).is_ok());
-        let mut rss = String::new();
-        for phase in [
-            "baseline",
-            "policy",
-            "storage",
-            "large_constructed",
-            "large_pending",
-            "large_refused",
-            "small_constructed",
-            "small_pending",
-            "small_refused",
-            "repeated",
-            "dropped",
-        ] {
-            rss.push_str(&format!("rss certificate-list {phase} 100\n"));
-        }
-        rss.push_str("rss-observation-v2: certificate-list passed\n");
-        assert!(rss_evidence(&rss, "certificate-list").is_ok());
-        assert!(rss_evidence(&rss, "fragment").is_err());
-        for bad in [
-            rss.replace("certificate-list", "fragment"),
-            rss.replace("large_pending", "large_refused"),
-            rss.replace("-v2:", "-v1:"),
-            rss.trim_end().to_owned(),
-        ] {
-            assert!(rss_evidence(&bad, "certificate-list").is_err());
-        }
-        assert!(tls_handshake_evidence(&output).is_err());
-        assert!(tls_fragment_evidence(&output).is_err());
-        assert!(
-            tls_certificate_list_evidence(&output.replace("certificate-list", "fragment")).is_err()
-        );
-        assert!(entropy_worker_evidence(&output).is_err());
-        for bad in [
-            output.replace("large_pending", "large_refused"),
-            output.replace(" 1 2", " 1"),
-            output.replace(" 1 2", " x 2"),
-            output.replace("passed", "failed"),
-            output.replace("-v1:", "-v2:"),
-            output.trim_end().to_owned(),
-            format!("{output}extra\n"),
-        ] {
-            assert!(tls_certificate_list_evidence(&bad).is_err());
         }
     }
 
@@ -3922,7 +3660,10 @@ Disassembly of section .text:\n\n\
                     .iter()
                     .map(move |name| format!("{package}/{directory}/{name}"))
             })
-            .chain(["mail.tdb", "statements.tdb"].map(|name| format!("td-mta-schema/{name}")))
+            .chain(
+                ["mail.tdb", "statements.tdb", "earlier.rs"]
+                    .map(|name| format!("td-mta-schema/{name}")),
+            )
             .collect();
         for relative in &mounted {
             let input = root.join(relative);
@@ -3983,10 +3724,6 @@ Disassembly of section .text:\n\n\
             "td-fido",
             "td-fido/src",
             "td-fido/tests",
-            "td-tls/src",
-            "td-tls/src/tests",
-            "td-x509/tests",
-            "td-x509/tests/mint",
         ]
         .iter()
         .enumerate()
@@ -4008,8 +3745,7 @@ Disassembly of section .text:\n\n\
         }
         assert!(!destination.join("td-https").exists());
         assert!(destination.join("td-transport").exists());
-        let engine = crate::crypto_policy::engine(&root).unwrap();
-        for package in crate::crypto_policy::sources(engine, "td-mta") {
+        for package in crate::crypto_policy::sources("td-mta") {
             assert_eq!(
                 fs::read(destination.join(package).join("src/lib.rs")).unwrap(),
                 b"source"
@@ -4031,63 +3767,21 @@ Disassembly of section .text:\n\n\
         assert!(stage_sources(&root, &scratch.join("missing")).is_err());
     }
 
-    /// Over td-tls what is mounted before is a dependency, staged once.
     #[test]
-    fn a_tree_on_td_tls_is_staged() {
-        let scratch = crate::test_temp::TempDir::new("td-crypto-staged").unwrap();
-        let root = scratch.join("checkout");
-        let packages = || {
-            crate::crypto_policy::sources(crate::crypto_policy::Engine::Td, "td-mta")
-                .filter(|package| *package != "td-crypto")
-        };
-        for package in packages().chain(["td-crypto"]) {
-            fs::create_dir_all(root.join(package).join("src")).unwrap();
-            for name in ["Cargo.toml", "Cargo.lock", "src/lib.rs"] {
-                fs::write(root.join(package).join(name), "source").unwrap();
-            }
-        }
-        for name in ["mail.tdb", "statements.tdb"] {
-            fs::write(root.join("td-mta-schema").join(name), "source").unwrap();
-        }
-        let manifest = include_str!("../../td-crypto/Cargo.toml");
-        let manifest = crate::crypto_policy::tests::moved(manifest);
-        fs::write(root.join("td-crypto/Cargo.toml"), manifest).unwrap();
-        for (package, directory, names) in MOUNTED_SOURCES {
-            let directory = root.join(package).join(directory);
-            fs::create_dir_all(&directory).unwrap();
-            for name in *names {
-                fs::write(directory.join(name), "source").unwrap();
-            }
-        }
-        let staged = scratch.join("staged");
-        stage_sources(&root, &staged).unwrap();
-        for package in packages() {
-            assert!(staged.join(package).join("Cargo.lock").is_file());
-        }
-        for (package, directory, names) in MOUNTED_SOURCES {
-            for name in *names {
-                assert!(staged.join(package).join(directory).join(name).is_file());
-            }
-        }
-    }
-
-    #[test]
-    fn the_crates_mounted_whole_are_staged_whole() {
+    fn portable_mail_stages_the_complete_tls_source_and_test_trees() {
         let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-        for (package, directory, names) in MOUNTED_SOURCES {
-            if !matches!((*package, *directory), ("td-tls", "src" | "src/tests"))
-                && !matches!((*package, *directory), ("td-x509", _))
-            {
-                continue;
+        let scratch = crate::test_temp::TempDir::new("td-crypto-staging").unwrap();
+        let staged = scratch.join("source");
+        stage_sources(checkout, &staged).unwrap();
+        for package in ["td-tls", "td-x509"] {
+            for directory in ["src", "tests"] {
+                let tree = Path::new(package).join(directory);
+                assert_eq!(
+                    crate::sandbox::nar_hash_of(&staged.join(&tree)).unwrap(),
+                    crate::sandbox::nar_hash_of(&checkout.join(&tree)).unwrap(),
+                    "{package}/{directory}"
+                );
             }
-            let mut present: Vec<_> = fs::read_dir(checkout.join(package).join(directory))
-                .unwrap()
-                .map(|entry| entry.unwrap())
-                .filter(|entry| entry.file_type().unwrap().is_file())
-                .map(|entry| entry.file_name().into_string().unwrap())
-                .collect();
-            present.sort();
-            assert_eq!(present, *names, "{package}/{directory}");
         }
     }
 
@@ -4103,6 +3797,25 @@ Disassembly of section .text:\n\n\
         assert!(crate::crypto_build::validate(&staged, "td-mta").is_err());
         fs::write(staged.join("td-mta/Cargo.toml"), "changed").unwrap();
         assert!(crate::crypto_build::validate_sources(&staged, "td-mta").is_err());
+    }
+
+    #[test]
+    fn the_root_tables_terms_travel_with_the_artifact() {
+        let scratch = Scratch::create(&std::env::temp_dir(), "td-crypto-test").unwrap();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let notices = scratch.0.join("notices/td");
+        retain_own_notices(root, &notices).unwrap();
+        let text = fs::read_to_string(notices.join("THIRD-PARTY.md")).unwrap();
+        let row = text
+            .lines()
+            .find(|line| line.contains("td-x509/src/roots.rs"));
+        let row = row.unwrap();
+        for part in ["MPL-2.0", "https://mozilla.org/MPL/2.0/", "/timmydo/td"] {
+            assert!(row.contains(part), "{part}");
+        }
+        assert!(notices.join("LICENSES/MIT-BearSSL.txt").is_file());
+        assert!(notices.join("LICENSE").is_file());
+        assert!(retain_own_notices(&notices.join("LICENSES"), &scratch.0.join("none")).is_err());
     }
 
     #[test]
@@ -4122,26 +3835,6 @@ Disassembly of section .text:\n\n\
         assert!(!target.join("third_party/fiat/implementation.c").exists());
         symlink("LICENSE", source.join("NOTICE")).unwrap();
         assert!(retain_notices(&source, &scratch.0.join("bad"), 0).is_err());
-    }
-
-    #[test]
-    fn vendor_notices_are_required_only_of_compiled_packages() {
-        let scratch = crate::test_temp::TempDir::new("td-crypto-vendor-notices").unwrap();
-        let vendor = scratch.join("vendor");
-        fs::create_dir_all(vendor.join("active-1.0.0")).unwrap();
-        fs::create_dir_all(vendor.join("locked-only-1.0.0/src")).unwrap();
-        fs::create_dir_all(vendor.join("noticed-1.0.0")).unwrap();
-        fs::write(vendor.join("noticed-1.0.0/LICENSE-MIT"), "mit").unwrap();
-        let active: std::collections::BTreeSet<String> =
-            ["active-1.0.0".to_string()].into_iter().collect();
-        assert!(vendor_notices(&vendor, &scratch.join("a"), &active).is_err());
-        fs::write(vendor.join("active-1.0.0/LICENSE"), "text").unwrap();
-        vendor_notices(&vendor, &scratch.join("b"), &active).unwrap();
-        assert!(scratch.join("b/active-1.0.0/LICENSE").is_file());
-        assert!(scratch.join("b/noticed-1.0.0/LICENSE-MIT").is_file());
-        assert!(!scratch.join("b/locked-only-1.0.0").exists());
-        fs::write(vendor.join("stray"), "").unwrap();
-        assert!(vendor_notices(&vendor, &scratch.join("c"), &active).is_err());
     }
 
     #[test]
@@ -4197,13 +3890,11 @@ Disassembly of section .text:\n\n\
             "AR_x86_64_unknown_linux_musl",
             "HOST_CC",
             "TARGET_CC",
-            "CMAKE",
-            "PKG_CONFIG",
         ] {
             assert_eq!(env.get(key).unwrap(), "/td-crypto-decoy", "{key}");
         }
         assert!(!env.keys().any(|key| key.starts_with("CFLAGS")));
-        // The root's /usr/bin holds a real cmake and pkg-config.
+        // The root's /usr/bin holds real compilers.
         assert_eq!(env.get("PATH").unwrap(), "/rust/bin");
         assert!(!env.contains_key("LD_LIBRARY_PATH"));
         assert!(env
@@ -4257,7 +3948,6 @@ Disassembly of section .text:\n\n\
         let input = |name: &str| scratch.join(name);
         let binds = compile_binds(
             &input("source"),
-            &input("vendor"),
             &inputs,
             &input("helper"),
             &input("output"),
@@ -4298,7 +3988,6 @@ Disassembly of section .text:\n\n\
                 "/td-crypto-decoy",
                 "/td-crypto-host-linker",
                 "/usr",
-                "/vendor",
             ]
         );
         assert!(!mounted.get("/output").unwrap().1);
@@ -4307,7 +3996,6 @@ Disassembly of section .text:\n\n\
         symlink("lib", root.join("usr/lib64")).unwrap();
         let refused = compile_binds(
             &input("source"),
-            &input("vendor"),
             &inputs,
             &input("helper"),
             &input("output"),

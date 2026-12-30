@@ -17,7 +17,7 @@ use super::server::{
     fresh, key, named, protocols, serve_from, Hello, ALPN, CCS, GROUPS, NAME, SCHEMES, SHARES,
     VERSIONS,
 };
-use super::{chain, deliver, extension, message, open, records, root, rounds, run, seal, NOW};
+use super::{chain, deliver, extension, message, open, records, root, run, seal, NOW};
 use td_x509::{Anchor, Anchors, ServerName};
 
 const POINTS: u16 = 11;
@@ -625,7 +625,7 @@ fn td_speaks_to_itself() {
 #[test]
 fn damaged_clients_are_survived() {
     let mut served = 0;
-    let total = rounds(4_000);
+    let total = 4_000;
     for round in 0..total {
         let mut mutator = Mutator::new(round as u64);
         let mut greeting = message(1, &hello().body());

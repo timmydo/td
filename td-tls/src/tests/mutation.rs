@@ -5,11 +5,11 @@ use super::super::message_tls12;
 use super::super::record;
 use super::super::suite::Version;
 use super::mutate::Mutator;
-use super::{chain, extension, message, rounds, run};
+use super::{chain, extension, message, run};
 use td_x509::DnsName;
 
 /// Some seconds in all, with overflow checks on.
-const MESSAGES: usize = rounds(2_000_000);
+const MESSAGES: usize = 2_000_000;
 
 const SESSION: [u8; 32] = [6; 32];
 

@@ -1,10 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-//! HTTPS through the real binary. td-net links no built-in crypto provider, so
-//! every TLS configuration it builds must name td's (td-tls-provider), and main
-//! installs td's as rustls's process default besides: a configuration that took
-//! no provider would otherwise panic at the first connection, which no
-//! plain-HTTP test or in-process unit test can see.
+//! HTTPS through the real binary: td-fetch trusts the public authorities and no
+//! other, and the test origin and its probe each hold the other to its word.
 
 #[path = "../../td-fs/src/temp_dir.rs"]
 mod temp_dir;
@@ -67,7 +64,7 @@ fn origin(dir: &std::path::Path) -> (Origin, u16) {
 }
 
 #[test]
-fn a_public_roots_fetch_reaches_a_certificate_check_rather_than_a_panic() {
+fn a_fetch_trusts_only_the_public_authorities() {
     let dir = temp_dir::TempDir::new("td-tls-default").unwrap();
     let (_origin, port) = origin(dir.path());
     let out = Command::new(TD_NET)
@@ -82,7 +79,7 @@ fn a_public_roots_fetch_reaches_a_certificate_check_rather_than_a_panic() {
     assert_eq!(out.status.code(), Some(1), "{said}");
     assert!(!said.contains("panicked"), "{said}");
     // The minted authority is in no public root store: td-fetch must say so.
-    assert!(said.contains("UnknownIssuer"), "{said}");
+    assert!(said.contains("no path to a trusted authority"), "{said}");
 }
 
 #[test]

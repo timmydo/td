@@ -5,10 +5,6 @@ Both do arithmetic only through `td-primitives`, whose design states what
 that code promises about time and memory. This document is normative for
 both crates.
 
-Until the cutover ("Adoption") no td program uses them. Every connection
-runs on Rustls with `td-tls-provider`, and `td-crypto/TLS.md` and
-`td-tls-provider/DESIGN.md` describe what ships.
-
 ## What it is for
 
 The features are those td's programs use, and no more:
@@ -117,16 +113,15 @@ SSL 3.0's or older, which is refused (D.5).
 - Compression, exporters, encrypted client hello, QUIC, raw public keys,
   record size limits, post-handshake authentication, finite-field groups,
   CBC and static-RSA suites.
-- Revocation: CRLs, OCSP and stapling. No consumer checks it with Rustls.
+- Revocation: CRLs, OCSP and stapling. No consumer checks it.
 - Client certificates in TLS 1.2, and a client that has one in any version.
-  td-crypto admits a mandatory one in TLS 1.2, for td-mta's gateway listener.
-  `serve` refuses that listener, and a gateway is the operator's own, so it
-  can speak TLS 1.3. No other program asks a client for a certificate, and
+  td-mta's gateway listener requires a client certificate through
+  td-crypto and therefore accepts TLS 1.3 alone.
+  No other program asks a client for a certificate, and
   none has one to give. TLS 1.2 would send it in the clear, and would need
   one more signed message and its own proof of the client.
 - Hybrid post-quantum key exchange. `td-primitives` has ML-KEM-768, and
-  X25519MLKEM768 would be one more group: an addition after the cutover, not
-  part of it.
+  X25519MLKEM768 would be one more group.
 
 ## Crates
 
@@ -498,8 +493,7 @@ chain, and a chain with less behind it may take the rest. In TLS 1.3 it asks
 before,
 and storage of 16 KiB is enough for a short chain too. A server that
 lends less than its identity's chain needs fails that handshake with
-`internal_error`. A peer may have limits of its own: Rustls takes no
-certificates of more than 64 KiB with their framing.
+`internal_error`. A peer may have limits of its own.
 
 ### What a session takes
 
@@ -528,7 +522,7 @@ that adds one says which were seen to fail.
 
 - **Published answers.** RFC 8448's traces for the key schedule, transcript,
   records and message parsing. They use SHA-256 only, so the SHA-384 schedule
-  rests on handshakes with Rustls. Their server key is 1024-bit
+  rests on handshakes with OpenSSL. Their server key is 1024-bit
   RSA, which td refuses, so its authentication is not replayed. Signature
   and cipher vectors stay with `td-primitives`. TLS 1.2's key derivation is
   held to NIST's answers, the first of each hash with a 1024-bit key block.
@@ -565,11 +559,16 @@ that adds one says which were seen to fail.
   should be. It must return, and what it accepts must satisfy its
   invariants. The seeds and counts are fixed, so a run is the same every
   time and takes seconds. This finds what small changes to valid input
-  reach; no fuzzer led by coverage has run.
-- **Against Rustls.** While Rustls is in the tree, `td-tls-provider`'s tests
-  mount these sources and hold the two to the same answers: handshakes both
-  ways in every suite and group, and paths and names against
-  `rustls-webpki`. Where td is stricter on purpose the test names the case.
+  reach.
+- **Fuzzing led by coverage.** A fuzzer written for these crates searched every
+  parser, names, paths, signatures and both state machines, and held each
+  outcome to a model written apart from them: two hours on one core, after
+  some five on earlier code. That found one fault, a sealed TLS 1.2 record that
+  was too long refused under another error's name, and it is fixed; nothing
+  was taken that must be refused. The state machines, at half an hour each,
+  still reached new code when the search ended. It did not cover arithmetic,
+  nor what is newer than it: the answer to a HelloRequest, roots read as named
+  ones, and a certificate request over 16 KiB. No gate repeats it.
 - **Against OpenSSL.** The `td-tls-test` recipe runs `td-tls-peers`: Debian's
   `openssl` (`TRUST.md`, "Debian test peers") as the server of td's client
   and the client of td's server, a connection for each row. Every version,
@@ -595,225 +594,43 @@ that adds one says which were seen to fail.
   must fail by td's alert: `src/suite.rs` names it. Resumption, tickets among it, a
   certificate of td's client and an RSA or Ed25519 key of its server are the
   large parts that td does not have, so the suite says nothing on them.
-- **Chains of public sites.** `td-tls-provider/tests/site_chains.rs` has two
-  tests that no gate runs. `collect` makes one plain handshake with each
-  server it is given a name of, by Rustls and trusting nothing, and writes down
-  the chain. `judge` has td-x509 and `rustls-webpki` judge each, with the same
-  roots, by the name and at the time it was asked for, and then altered in
-  eight ways: another name or time, a part missing or damaged, another order.
-  It connects to nobody. The chains are not in the repository. Of 398 names on
-  2026-12-25, chosen for the variety of who issues and who runs them, 388
-  showed a chain, from issuers of 47 names in 22 countries, and name 62 of the
-  112 roots. Both take all 388, and agree on each altered one. 359 spoke TLS
-  1.3. Of the 29 that spoke TLS 1.2, seven have no extended master secret, so
-  td would refuse those, 1.8% of the 388: three certificate authorities' own
-  sites, three universities' and a research council's. One more server ended
-  the handshake with handshake_failure, and nine did not answer. This says
-  nothing of servers that are not public websites, mail's among them.
-- **Against others.** Before the cutover, the two runs of "Before the cutover
-  lands". They are not part of a build, which is offline.
+- **Public sites.** Not part of a build, which is offline; what they sent is
+  not in the repository. Of 398 names on 2026-12-25, chosen for the variety of
+  who issues and who runs them, 388 showed a chain, from issuers of 47 names in
+  22 countries, and name 62 of the 112 roots. td-x509 and `rustls-webpki`
+  0.103.17 took all 388, and agreed on each when altered in eight ways: another
+  name or time, a part missing or damaged, another order. td refuses encodings
+  that others bear, a default written out or one malformed alternative name
+  beside the right one; none of these servers has one.
 
-## Adoption
+  td-net's client asked those 388 and six hosts of downloads for a page on
+  2026-12-26. With both versions offered, 381 answered whole. Seven, 1.8% of
+  the 388, have TLS 1.2 alone and no extended master secret, so td refuses
+  them: three certificate authorities' own sites, three universities' and a
+  research council's. Six failed otherwise, and did the same to Rustls. With
+  TLS 1.2 alone, which td never offers, 18 more have no extended master secret;
+  what else failed did so to Rustls too, but for one server that could not be
+  reached. This says nothing of servers that are not public websites, mail's
+  among them.
+- **td-https over loopback.** Not part of a build either. On 2026-12-26 a
+  `td-https` answered 13,200 connections in half an hour, from OpenSSL's client
+  in both versions, each suite and group, with key updates, uploads and a
+  renegotiation, which it refused, from a `td-curl` on Rustls, and from clients
+  that sent garbage, fell silent or were cut off. Each ended as it should. Its
+  memory stayed at 16.4 MiB from the third minute on, and its descriptors
+  between 24 and 28.
 
-The crates land in parts, each complete and tested, with no consumer moved.
-One landing then moves every consumer and deletes Rustls, `rustls-webpki`,
-`rustls-pki-types`, `webpki-roots`, their closure, `td-tls-provider`, their
-pins and vendoring, and the documents about them. The two stacks are never in
-use together.
+## Admission and use
 
-`td-crypto` keeps its facade, so its consumers keep their code: the sessions,
-identities and trust stores over td-tls, in `td-crypto/src/over_td_tls`, take
-the place of those over Rustls. td-net's transport moves onto td-tls itself.
+`td-net` uses td-tls itself. Mail, `td-https` and `td-acme` use it behind
+`td-crypto`'s facade, whose contract is `td-crypto/TLS.md`.
+`builder/src/crypto_policy.rs` holds td-crypto and the crates over it to local
+sources, and the manifests and locks of td-tls, td-x509 and td-primitives to
+their digests: a change of one is a change there too. Other crates of the
+roster may depend on them as on any sibling.
 
-It comes before td-mta moves its mail to td-db, so that the new server
-starts on td-tls. What a consumer can see of it: td-net requires the extended
-master secret of a TLS 1.2 server, td-net no longer resumes sessions, the
-public roots come from the pinned bundle in place of `webpki-roots`, and a
-server follows the client's order of suites, not its own.
+What to know when a peer is refused:
 
-### The policy
-
-`builder/src/crypto_policy.rs` admits `td-crypto` and its fellows, and the
-`td-builder` that checks a landing is main's. So it knows both sides of the
-cutover before the cutover comes. `td-crypto/Cargo.toml` says which side a
-tree is on, and the whole tree is judged by that:
-
-- **On Rustls**, every manifest and lock has its reviewed digest, and the
-  active graph is the reviewed one.
-- **On td-tls**, `td-crypto`'s manifest differs from the reviewed one in
-  comments and in its dependencies alone, which are exactly `td-primitives`,
-  `td-tls` and `td-x509`, by path. The lock of each admitted crate names its
-  reviewed local crates, those two in place of `td-tls-provider`, and no
-  other package, table or `source`; the active graph is the same set. All
-  other manifests, and the locks of the std-only siblings, keep their
-  digests. Cargo gets an empty vendor directory. `td-tls-provider` must be
-  gone. Another roster crate may then depend on these, as nothing external
-  comes with them.
-
-A consumer's lock is held by names, not by a digest, since a consumer may
-gain a local crate before the cutover: then the policy's one list of local
-crates changes, and serves both sides. The cutover deletes the side of
-Rustls.
-
-### Behind td-crypto's facade
-
-td-mta and td-transport name nothing of Rustls, so mail moves with
-`td-crypto` alone. What they rely on, and where it comes from:
-
-| Need | From |
-| --- | --- |
-| no socket, one record at a time | td-tls's shape |
-| partial reads and writes, output drained before more input | the session's own buffers: td-tls takes and gives whole records |
-| 1 to 16 identities, 512 exact names, a name required (HTTPS) or not (SMTP) | the routing the facade has, inside `Service::identity` |
-| a changed name after a retry refused | td-tls |
-| an address asked for, or a name with a trailing dot, refused | `Asked`, the name as it was sent, which `Service::identity` refuses |
-| an identity of eight certificates and 64 KiB, and as much from a peer | `MAX_CHAIN`, with `room_for` or `room_to_read` it lent |
-| a live change of certificate | a session keeps its `ServerConfig` and makes a `Service` of it for each record |
-| STARTTLS | a new handshake on the same stream; what was buffered before it is the caller's to refuse |
-| a clean close told from a cut | `Connection::is_peer_closed`, which `transport_eof` asks |
-| public roots, or private ones in their place | a list of `public_roots` made once, or `Anchors::Certificates` |
-| the clock, and one that fails | the facade reads it for each call, and `Trust::now` takes it |
-| version and peer, for a Received header | `Connection::version`, `Peer::certificates` |
-| no failed session used again | handshakes are taken by value; a `Connection` refuses |
-
-That facade is written: `td-crypto/src/over_td_tls`, with the names and
-signatures of the one in use. No program has it. It mounts the sources of
-both crates by path, under `cfg(test)`, since a dependency would change the
-manifest and lock that `crypto_policy.rs` pins. What belongs to no backend is
-shared by the two: the PEM and PKCS#8 readers, the certificates admitted, the
-clock, the errors, and `tls_types.rs`. One set of tests runs over both for
-identities and for trust. The new one's sessions also go over pipes of seven
-bytes with each other, with the old facade, with Rustls and with a scripted
-peer. The cutover switches the names `td-crypto` exports, and deletes the old
-files and every test that needs Rustls.
-
-The scripted peer (`td-crypto/src/tests/scripted_peer.rs`) stands in Rustls's place
-afterwards. It speaks both versions in both roles with every suite, presents a
-client's certificate, and sends what td-tls does not: a retry, a ticket
-nobody asked for, a request for new keys. It is written from the RFCs apart
-from td-tls and shares no code with it, is held to Rustls while there is one,
-and signs with arithmetic that is not td-primitives' where a test says so
-(`independent_signers.rs`). td-mta's process tests have it at their other end.
-Its limits: td wrote both readings of the RFCs, and its key exchange, AEAD and
-hashes are td-primitives'. What nobody here wrote is in OpenSSL's rows of
-`td-tls-test` and in BoringSSL's suite, which do not go through the facade.
-
-Neither facade sends an alert but `close_notify` and the refusal of a
-HelloRequest: a session that fails is dropped with what td-tls sealed for
-it, and the peer sees a closed socket. So
-the alerts of "Shape" reach a peer only from a program on td-tls itself, and
-why a peer of td-mta's was refused is in td's own log alone.
-
-`td-crypto/TLS.md` is the contract of both. Where they still differ, td-tls's
-way is meant:
-
-- A peer's KeyUpdate is answered with the next data sent, not by itself, so a
-  side that only reads never answers.
-- A TLS 1.2 session whose key is worn out by a write closes with that write's
-  record: `write_closed`, and the next write fails.
-- A server takes the suite its client put first, and the share it sent.
-- A signature scheme that does not fit the certificate's key is `Protocol`,
-  not `Verification(Other)`.
-- A server that asks for certificates speaks TLS 1.3 alone. Rustls does it
-  over TLS 1.2 too, with the client's certificate in the clear.
-- From a peer, a certificate may have 32 KiB, not 16, and those after the
-  eighth are not read, where Rustls's facade refuses the chain as `Capacity`.
-  From a server all may have what the client's storage holds, 82 KiB, not 64.
-- A private anchor whose Ed25519 key is on no point is refused, where Rustls's
-  facade takes it and it verifies nothing.
-- A signing key has no retirement. It never changes once made and td-primitives
-  keeps no state of it, so a signature that fails, or unwinds, ends only its
-  own session.
-
-What it asks of td-mta was measured in a rehearsal, not by a check that runs:
-a copy of the tree with `td-crypto` switched to that facade, and the same tree
-unchanged beside it. The facade was an earlier one, whose client had no room
-for a request behind a server's chain. Both were built for release, for x86-64
-with glibc, not musl as shipped. Peaks are of a whole probe process, from
-td-mta's allocation probe (requested bytes) and its RSS probe (KiB):
-
-| Probe | Rustls, bytes | td-tls, bytes | Rustls, KiB | td-tls, KiB |
-| --- | --- | --- | --- | --- |
-| `--tls-clients` | 888,012 | 1,002,796 | 4,808 | 4,164 |
-| `--tls-handshake` | 922,999 | 925,186 | 5,064 | 4,012 |
-| `--tls-large-chain` | 1,163,242 | 1,195,161 | 5,176 | 4,304 |
-| `--tls-generations` | 2,537,509 | 2,559,265 | 6,632 | 5,796 |
-| `--tls-generation-routing` | 4,022,445 | 4,021,750 | 7,780 | 7,080 |
-| `--tls-generation-trust` | 3,629,503 | 5,371,409 | 7,892 | 8,616 |
-| `remote12` | 959,312 | 954,197 | 5,020 | 4,188 |
-| `remote13` | 1,036,592 | 954,193 | 5,160 | 4,276 |
-
-- A client's session takes 84 KiB when made, where one on Rustls takes 3 and
-  grows. The rehearsal's took 68, without that room.
-- A generation with private roots takes 2.0 MiB, not 1.2, under td-mta's bound
-  of 8.
-- The TLS policy test passes on its stack of 240 KiB. How much less would do
-  was not measured.
-- The Rustls peer of `remote13` had to be told to expect no ticket: td-tls's
-  client offers no resumption, so Rustls sends none.
-- `--tls-fragments`, `--tls-certificate-list` and `remote13large` gave no
-  number. They wait for what Rustls does: to gather 64 KiB of a first message
-  before refusing it, and to send a large ticket. td-tls refuses that message
-  at its first record.
-
-### Conditions
-
-TLS 1.3 and 1.2, both roles, and the root table are there, and:
-
-- **Findings answered.** Every finding of a review of these crates is fixed,
-  with a test that fails without the fix, or its refusal is a decision stated
-  in this document.
-- **Other peers.** Whole handshakes, td as the client and as the server, with
-  OpenSSL, which `td-tls-test` holds, and with Go's TLS as BoringSSL's suite
-  changed it, which `td-tls-suite` holds: every version, suite, group and kind
-  of signature. Each peer brings its own cryptography. The Rustls of td's tests
-  does not: it runs on `td-primitives`, through `td-tls-provider`, so a fault
-  there could be on both sides and cancel out.
-- **A public conformance suite.** BoringSSL's, against both roles, with a
-  reason beside every case skipped, which `td-tls-suite` holds.
-- **Outside answers.** x509-limbo and BetterTLS for paths and names, which
-  `td-x509-test` holds, and Wycheproof for signatures, key exchange and AEAD.
-- **Real chains.** A corpus of chains that servers present, judged by td-x509
-  and by `rustls-webpki`, every difference explained: there is none ("Chains
-  of public sites"). td refuses encodings that others bear, a default written
-  out or one malformed alternative name beside the right one, and as none of
-  these servers has one, it stays so strict.
-- **Fuzzing led by coverage** of every parser and of both state machines, for
-  a stated time without a finding.
-- **The limits of TLS 1.2** as "Versions" has them, each with a test:
-  ECDHE and AEAD only, the extended master secret required, no
-  renegotiation, and the downgrade mark set by the server and refused by the
-  client.
-- **A review of its own** for the server, for TLS 1.2, and for what the time
-  of a server's private-key operations shows, beside one of both crates
-  whole.
-- **td-mta's own probes** of allocation, RSS and stack, run again in the
-  cutover's landing, on the target it ships for and within its limits. The
-  rehearsal above does not stand for them.
-- **The runs below**, made with the cutover's own code.
-
-### Before the cutover lands
-
-Two runs, on the branch of the cutover and from a developer's machine. No
-gate repeats them, and what they write down is not in the repository.
-
-- **Public servers.** td-net's client on td-tls fetches the start page of each
-  site whose chain was judged ("Chains of public sites"), and one small path of
-  each host that td-net downloads from: once with both versions offered, and
-  once with TLS 1.2 alone, by a build changed for that, as td's client always
-  offers both. A second try is made only where no connection came about. Rustls
-  then makes each fetch that failed once more, which says whether it is the
-  site. The client says nothing of td, bodies are read to a bound and dropped,
-  and what is kept is the status, version, suite, group, sizes and error. Every
-  site that td-tls fails and Rustls does not has its cause written down, and
-  none is a fault of td-tls or td-x509. A server without the extended master
-  secret is refused on purpose.
-- **td-https over loopback.** For at most three hours in all, `td-https` on
-  td-tls answers OpenSSL's client in both versions and a `td-curl` on Rustls,
-  with connections that finish, fall silent and are cut short; it takes one
-  request on each. No refusal is without its cause, and the process's memory
-  and descriptors do not grow with the number of connections.
-
-They look for what differs between servers and between implementations. A
-failure that takes days to show, or a server that nobody thought to ask, is
-found only in use: then the fix is a landing, or the revert of one.
+- A TLS 1.2 server without the extended master secret is refused on purpose.
+- td-net resumes no session.
+- A server follows the client's order of suites, not its own.

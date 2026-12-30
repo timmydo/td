@@ -647,10 +647,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
     use super::*;
     use crate::fetchd::{self, custom_tls, handle, LIMITS};
-    use rustls::{
-        pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer},
-        ServerConfig, ServerConnection, StreamOwned,
-    };
+    use crate::tls::{fixtures, Stream};
     use std::io::BufRead;
     use std::net::{SocketAddr, TcpListener, TcpStream};
     use std::sync::{Arc, Condvar, Mutex};
@@ -946,7 +943,7 @@ mod tests {
         (header[0] & 15, data)
     }
 
-    type Tls = StreamOwned<ServerConnection, TcpStream>;
+    type Tls = Stream<TcpStream>;
     struct Fixture(SocketAddr);
 
     impl transport::Resolve for Fixture {
@@ -960,24 +957,10 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let at = listener.local_addr().unwrap();
         let handle = thread::spawn(move || {
-            let cert = CertificateDer::from_pem_slice(include_bytes!(
-                "../../../td-tls-provider/tests/fixtures/account-ca/server.pem"
-            ))
-            .unwrap();
-            let key = PrivateKeyDer::from_pem_slice(include_bytes!(
-                "../../../td-tls-provider/tests/fixtures/account-ca/server.key"
-            ))
-            .unwrap();
-            let config = ServerConfig::builder_with_provider(td_tls_provider::shared())
-                .with_safe_default_protocol_versions()
-                .unwrap()
-                .with_no_client_auth()
-                .with_single_cert(vec![cert], key)
-                .unwrap();
             let (tcp, _) = listener.accept().unwrap();
             tcp.set_read_timeout(Some(WAIT)).unwrap();
             tcp.set_write_timeout(Some(WAIT)).unwrap();
-            let mut tls = Tls::new(ServerConnection::new(Arc::new(config)).unwrap(), tcp);
+            let mut tls = Stream::accept(fixtures::server(), tcp);
             let mut reader = BufReader::new(&mut tls);
             let mut head = String::new();
             while !head.ends_with("\r\n\r\n") {
@@ -1016,10 +999,8 @@ mod tests {
                 ACTIVE,
                 Mode::Browser,
                 |url, until| {
-                    let tls = custom_tls(include_bytes!(
-                        "../../../td-tls-provider/tests/fixtures/account-ca/ca.pem"
-                    ))
-                    .unwrap();
+                    let tls = custom_tls(include_bytes!("../../tests/fixtures/account-ca/ca.pem"))
+                        .unwrap();
                     transport::direct_tls(url, &resolver, tls, until)
                         .map_err(|e| io::Error::other(e.to_string()))
                 },

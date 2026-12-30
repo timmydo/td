@@ -440,8 +440,8 @@ should be Rust built with that toolchain.
 
 The static `td-https` and `td-mta` recipes each stage their own source and
 the local crates in their standalone lock. Their server, HTTP, ACME and
-transport code uses the Rustls closure admitted for `td-crypto`. Only
-td-crypto and td-tls-provider declare registry dependencies in those graphs.
+transport code uses td-crypto over td-tls. All td-owned crates, including
+td-net, have only local Cargo dependencies.
 The gateway target has no mail service or database client input.
 `td-crypto/DESIGN.md` specifies the host and portable checks.
 

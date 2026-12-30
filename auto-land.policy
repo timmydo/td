@@ -58,7 +58,6 @@ keep td-sandbox/
 keep td-seatd/
 keep td-secret/
 keep td-ssh/
-keep td-tls-provider/
 keep td-tls/
 keep td-tpm/
 keep td-x509/

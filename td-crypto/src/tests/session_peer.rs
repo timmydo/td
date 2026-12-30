@@ -48,7 +48,7 @@ pub(super) fn version(suite: Suite) -> TlsVersion {
 pub(super) fn presented(authority: &Authority) -> Presented {
     let (_, signing) = key();
     let leaf = f::make(&signing, &authority.key, &f::Parameters::new(false)).unwrap();
-    Presented::new(vec![leaf, authority.root.clone()], signing)
+    Presented::new(vec![leaf, authority.root.clone()], signing.signer())
 }
 
 fn td_client(authority: &Authority) -> TlsSession {
@@ -109,7 +109,7 @@ fn a_chain_of_nearly_64_kib_is_read() {
             key: key().1,
             root: chain[3].clone(),
         };
-        let presented = Presented::new(chain, keys.remove(0));
+        let presented = Presented::new(chain, keys.remove(0).signer());
         let mut server = Peer::server(suite, presented);
         let mut client = td_client(&authority);
         assert_eq!(exchange(&mut client, &mut server), version(suite));
@@ -284,7 +284,7 @@ fn a_client_certificate_is_judged_and_its_leaf_reported() {
             parameters.issuer = b"foreign-root".to_vec();
         }
         if kind == "oversized" {
-            let value = vec![0; super::super::super::x509::MAX_CERTIFICATE];
+            let value = vec![0; td_x509::MAX_CERTIFICATE];
             parameters.extensions.push(f::extension(120, false, value));
         }
         let mut leaf = f::make(&signing, &authority.key, &parameters).unwrap();
@@ -301,7 +301,7 @@ fn a_client_certificate_is_judged_and_its_leaf_reported() {
         if kind == "too-many" {
             chain.extend((0..7).map(|_| authority.root.clone()));
         }
-        let presented = (kind != "missing").then(|| Presented::new(chain, signing));
+        let presented = (kind != "missing").then(|| Presented::new(chain, signing.signer()));
         let suite = match kind {
             "tls12" => Suite::TLS12,
             _ => Suite::TLS13,
@@ -331,7 +331,7 @@ fn a_client_certificate_is_judged_and_its_leaf_reported() {
             "wrong-usage" => TlsError::Verification(V::Usage),
             "bad-signature" | "another-key" => TlsError::Verification(V::Signature),
             "oversized" => TlsError::Capacity,
-            _ => TlsError::Protocol,
+            _ => TlsError::Version,
         };
         assert_eq!(result, Err(error), "{kind}");
         assert_failed(&mut server, error);

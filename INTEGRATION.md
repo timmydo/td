@@ -423,7 +423,6 @@ Prefix relative paths from either command with `$PWD/`.
 
 ```sh
 cargo test --locked --offline --manifest-path td-web/Cargo.toml --bin td-web --no-run
-td-feed warm crate-local td-crypto td-crypto
 target/release/td-builder gate-crates crypto-cargo test --manifest-path td-https/Cargo.toml
 TD_TEST_FORGE="$PWD/td-forge/target/release/td-forge" \
 TD_TEST_DB_SERVER="$PWD/td-db-server/target/release/td-db-server" \

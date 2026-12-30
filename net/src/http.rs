@@ -1094,6 +1094,8 @@ mod tests {
             "{error}"
         );
         assert!(started.elapsed() < Duration::from_secs(2));
+        // One whose deadline passed before it connected has left the server waiting.
+        drop(std::net::TcpStream::connect(("127.0.0.1", port)));
         let _ = server.join();
     }
 

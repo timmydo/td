@@ -602,7 +602,7 @@ fn check_certificate(host: &str, days: &str) -> Result<()> {
     let url = Url::parse_within(text, 256).map_err(|_| REFUSED)?;
     let valid = transport::certificate_valid_for(
         &url,
-        transport::public_roots(),
+        transport::public_roots().map_err(|_| "TLS initialization failed")?,
         Duration::from_secs(u64::from(days) * 86400),
     )
     .ok_or("TLS handshake failed")?;

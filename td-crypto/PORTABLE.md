@@ -149,8 +149,8 @@ read-only, each at its path in the root, and nothing else of it:
 No target C compiler, archiver or assembler is used: no admitted package
 compiles C. Every `CC` and `AR` spelling Cargo's build scripts consult (plain,
 both spellings of the target triple and of `x86_64-unknown-linux-gnu`, and
-`HOST_CC`, `HOST_AR`, `TARGET_CC`, `TARGET_AR`) names the failing decoy, as
-`CMAKE` and `PKG_CONFIG` do. td glibc is mounted nowhere, so nothing the
+`HOST_CC`, `HOST_AR`, `TARGET_CC`, `TARGET_AR`) names the failing decoy. td
+glibc is mounted nowhere, so nothing the
 root's GCC links can resolve td's loader. The root's `/usr/bin` stays off
 `PATH` (`/rust/bin` alone), since it also holds gcc, cmake and pkg-config:
 every tool is named by absolute path. That guarantee is about lookup, not
@@ -237,9 +237,9 @@ distribution's architecture and provenance claims are unchanged.
 td-builder gate-crates crypto-portable-build --archives /path/to/archives
 ```
 
-This explicit qualification command first performs the same input preparation
-and provisions the locked registry archives through td-feed. Preparation can
-fetch declared fixed-output sources. Compilation runs without network access.
+This explicit qualification command first performs the same input preparation,
+which can fetch declared fixed-output sources. Compilation runs without network
+access.
 The ordinary Cargo preflight still qualifies the host build; it does not
 silently claim to have run this separately provisioned portable command.
 
@@ -247,10 +247,10 @@ The driver stages manifests, locks, `src/` and optional `tests/` for
 the pinned mail closure, including td-transport, td-http, td-acme
 and td-source-scan. It also stages the regular files
 `td-mta-schema/mail.tdb` and `td-mta-schema/statements.tdb` included by
-the mail schema library and the three test-only oracle files listed
-below. The gateway crate stays outside this build. The driver
+the mail schema library, `td-mta-schema/earlier.rs` for the previous-schema
+test and the three test-only oracle files listed below. The gateway crate stays outside this build. The driver
 refuses symlinks and special files. It
-rechecks staged manifest/lock pins, reconstructs the verified vendor tree,
+rechecks staged manifest/lock pins
 and mounts these inputs read-only. It uses the existing
 source-fingerprinted static td-builder helper for namespace entry, host
 linking and failing fallback decoys. This helper is host control plane,
@@ -266,11 +266,10 @@ minimal `/dev`, private `/proc` and no host `/usr` or `/bin`, no td glibc, no
 OpenSSL headers and no Cargo configuration. Cargo's
 environment is cleared and reconstructed. The inner helper records each actual
 Cargo command's arguments, working directory and explicit environment in
-`BUILD-INPUTS`; these include frozen/offline source replacement, two jobs, epoch 0,
+`BUILD-INPUTS`; these include frozen and offline, two jobs, epoch 0,
 explicit Rust and host-linker paths and the C fallback decoys.
-Every C compiler and archiver spelling, CMake and pkg-config point to a failing
-td-builder applet which writes a marker; OpenSSL points to a nonexistent
-directory. The positive build refuses any marker. A missing tool, archive or
+The C compiler and archiver variables point to a failing td-builder
+applet which writes a marker. The positive build refuses any marker. A missing tool, archive or
 library is an error, with no ambient substitute. There is no Zig dependency.
 
 Rust links the target through its bundled rust-lld, static musl target std and
@@ -278,7 +277,7 @@ Rust links the target through its bundled rust-lld, static musl target std and
 Compiled Rust requests frame pointers and level-1 debug information;
 release/bench profile stripping is explicitly disabled, and the artifact check
 requires an ordinary symbol table in every executable but the split receiver.
-Source/vendor/output paths map to `/td-build`, `/td-cargo/vendor` and
+Source and output paths map to `/td-build` and
 `/td-build-root`. Upstream prebuilt std/libc remain profiling boundaries. This host portable artifact is not the target
 image's whole-closure profiling qualification.
 
@@ -354,13 +353,13 @@ Success prints `.td-build-cache/crypto-artifact-<NAR-sha256>`, containing:
   its arguments and does not qualify serving.
 - `td-mta.debug`: the matching symbols, without line tables, mode 0644.
   Retain it with the executable; it is not a separate download.
-- `td-mta-cli-smoke`: the three-test help and argument process suite above,
+- `td-mta-cli-smoke`: the four-test help and argument process suite above,
   selecting this exact `td-mta` under the separate fixture described above.
   It is a test controller, never a service dependency.
 - `td-crypto-smoke`: separate qualification test executable, not a service
-  dependency. It exercises the facade over td-primitives and td-tls-provider,
+  dependency. It exercises the facade over td-primitives, td-tls and td-x509,
   compiled from their staged trees, including the known-answer tests over
-  the committed AWS-LC fixtures (DESIGN.md); the clean runtime runs its 135
+  the committed AWS-LC fixtures (DESIGN.md); the clean runtime runs its 91
   named cases.
 - `td-primitives-smoke`, `td-primitives-vectors` and
   `td-primitives-ssh-vectors`: td-primitives' unit tests (`--lib`) and its
@@ -410,7 +409,7 @@ Success prints `.td-build-cache/crypto-artifact-<NAR-sha256>`, containing:
   requirement. Six inbound STARTTLS cases cover reserved-session ownership,
   framed bare commands and tails, short writes/complete flush, deadlines and
   refusal cleanup, direct TCP/TLS handoff and private gateway STARTTLS with
-  TLS 1.2/1.3 pin acceptance/refusal. The private peer waits for the exact
+  TLS 1.3 pin acceptance/refusal. The private peer waits for the exact
   plaintext 220 before starting TLS. These start at the STARTTLS command
   boundary; complete greeting/EHLO/transaction/reset semantics remain pending.
   One ignored release-only stack case reruns twenty-five policy/transport
@@ -443,7 +442,7 @@ Success prints `.td-build-cache/crypto-artifact-<NAR-sha256>`, containing:
   exact buffer recovery, fixed/tightened deadlines, encrypted
   delivery/close, generation and handshake capacity, clock failure and
   changed-policy abort. Two gateway process cases use the private td-crypto
-  test peer for TLS 1.2/1.3 current/next pin acceptance and verified-leaf
+  test peer for TLS 1.3 current/next pin acceptance and verified-leaf
   wrong-pin/actual-peer refusal. Runtime sets the peer executable to
   /artifacts/td-crypto-smoke; the mail test accepts only its own ephemeral
   loopback connection, and the child verifies the server certificate/name.
@@ -467,18 +466,15 @@ Success prints `.td-build-cache/crypto-artifact-<NAR-sha256>`, containing:
   deployment server is contacted. This qualifies those adapter behaviors on
   musl, not full service admission, allocation/stack/RSS, or
   complete SMTP/STARTTLS protocol integration.
-- `BUILD-INPUTS`: staged source, vendor, reconstructed Rust kit, musl notice
+- `BUILD-INPUTS`: staged source, reconstructed Rust kit, musl notice
   (`musl-notice`) and helper NAR hashes, the build root's store path and pinned NAR hash
   (`build-root PATH sha256:...`), target and actual inner
   Cargo argument/environment records.
-- `notices/`: upstream LICENSE/COPYING/COPYRIGHT/NOTICE/AUTHORS files, including nested
-  provider attribution, Rust's bundled library notices and musl's COPYRIGHT
-  (`notices/musl`) for the linked libc. Every package of
-  the pinned active graph (`crypto_policy.rs`'s ACTIVE and TLS_PROVIDER_ACTIVE),
-  build-only packages included, must contribute at least one notice. A
-  locked-only package compiles into nothing here: its notices are retained
-  when it ships them and not required when it does not. Their presence does
-  not claim that all packages are linked.
+- `notices/`: upstream LICENSE/COPYING/COPYRIGHT/NOTICE/AUTHORS files: Rust's
+  bundled library notices and musl's COPYRIGHT
+  (`notices/musl`) for the linked libc. `notices/td` has td's `LICENSE`, and
+  `THIRD-PARTY.md` with `LICENSES/` for what td's sources took from others,
+  Mozilla's table of public roots under the MPL-2.0 among it.
 
 The artifact hash covers binaries, receipts and notices. Each invocation rebuilds
 from a fresh target directory; an identical result reuses an existing verified
@@ -637,29 +633,21 @@ source digest. Missing files, symlinks and non-directory ancestors refuse the
 build. No other engine/td-fido file is staged and no Cargo dependency is
 added. Neither oracle is compiled into the installed td-mta executable.
 
-td-tls and td-x509, which the crate's tests mount for the facade that is to
-replace Rustls (DESIGN.md), are staged the same way: their sources, the
-certificates td-x509's tests mint and td-tls's RFC 8448 traces. The smoke
-executable compiles them, and its named cases run none of them.
-
 The runtime separately runs the oracle's four SHA-256 known-answer cases and
 all seven P-256 arithmetic, point, range and signature-vector cases, requiring
 one exact passing result for each. Functional comparison results do not prove
 constant-time lowering. Key/signing returned-error and unwind injection do not
-induce random-device failure; allocation, blocking, stack/RSS and timing
-qualification remain M07 obligations. DESIGN.md owns the accepted key formats,
+induce random-device failure, and qualify no allocation, blocking, stack/RSS
+or timing. DESIGN.md owns the accepted key formats,
 secret lifecycle, output/retirement contract and failure limits.
 
-Five `backend_tests` cases are fixed known answers from the committed
+Three `backend_tests` cases are fixed known answers from the committed
 fixtures AWS-LC wrote while it was the backend: its four generated P-256
 keys load here in all four accepted PKCS#8 shapes to its public points, and
 its signatures verify under the independent oracle; four keys in this
 backend's generated shape, which AWS-LC loaded and whose signatures it
-verified when written, load to the same points; AWS-LC's signatures and
-td-tls-provider's big-integer rows are taken by exactly their own policy
-verifiers; AWS-LC's twenty certificate paths verify under the policy and a
-changed signature does not; and the loader refuses out-of-range scalars and
-mismatched embedded points.
+verified when written, load to the same points; and the loader refuses
+out-of-range scalars and mismatched embedded points.
 
 ## Mail-format digest qualification
 
@@ -677,73 +665,23 @@ trust, publication, recovery, allocation bounds or service operation.
 
 ## Local TLS smoke
 
-The test-only backend module generates an ephemeral P-256 root and localhost
-leaf with td-primitives' P-256 signing. A small fixture DER encoder builds
-certificates normally valid from 2025-01-01 to 2035-01-01; the client-expiry
-case ends its leaf's validity at 2026-01-01. No external certificate,
-private key, server, OpenSSL command or new dependency is needed. Both peers
-receive an explicit provider and fixed clock. The client trusts only this
-fixture's CA, no roots for the untrusted-chain case, or a same-named CA
-with a different key for the bad-signature case. The process-global
-provider stays unset.
+The `tls_session::tests` cases of the crypto smoke run each in the clean
+runtime. They need no external certificate, private key, server, OpenSSL
+command or dependency: a small DER encoder writes a CA and what it certifies,
+with td-primitives' signatures or the independent signers', under a fixed
+clock. DESIGN.md, "TLS over td-tls", says what the two kinds of peer are:
 
-Sixteen baseline cases run separately in the clean runtime; two additional
-algorithm-policy cases are specified below:
+- Two sessions of the facade over pipes of seven bytes, with short reads and
+  tails: names, identities and dates, private roots, clocks that fail or
+  unwind, closes of each half, truncation, bounds, damaged records and
+  configurations shared between threads.
+- The scripted peer in either role and version: every suite, every handshake
+  signature scheme of either side, spoiled signatures, a retry, a ticket, a
+  key update, a chain near 64 KiB, client certificates and TLS 1.2's closes.
 
-- TLS 1.2 and TLS 1.3 each negotiate the requested version, exchange binary
-  plaintext in both directions and observe orderly closure on both peers.
-- TLS 1.3 rejects a wrong DNS name, an untrusted chain and an expired leaf,
-  checking the specific backend certificate error in each case.
-- A server rejects an invalid TLS content type as a malformed record.
-- TLS 1.3 rejects the wrong CA key with a certificate-signature error and
-  rejects a flipped authentication-tag byte with a decryption error.
-- TLS 1.2 and TLS 1.3 each require a trusted client certificate, complete
-  a full handshake, expose the exact verified client leaf and transfer data.
-  Two connections reuse each of three configuration pairs: both sides disable
-  resumption, only the remote client enables it, and only the remote server
-  enables it. Every connection must perform a full handshake, independently
-  qualifying the tested server and client settings. Early data stays off.
-  The mutual setup also refuses a wrong server name in each version.
-- Five cases run both versions and require specific errors for a missing
-  client certificate, unknown issuer, expired client leaf, server-only usage
-  and bad issuer signature. Client expiry alone changes in that case; the
-  server certificate and verification clock remain valid. The error pins
-  the verification and expiry timestamps. Refused clients leave no peer chain.
-- One case runs both versions and refuses a client certificate/private-key
-  mismatch during configuration, before creating connections.
-
-The mutual-authentication fixtures generate distinct client and server keys
-and use unique leaf serials under their generated CA. No client-chain result
-is gateway authorization; the mail adapter must apply its peer policy after
-handshake completion. These are private backend tests, not service adapters.
-
-The baseline round trips assert P-384 key exchange and AES-256-GCM/SHA-384 suites
-for both versions. The fixture certificate and handshake signatures use
-ECDSA P-256/SHA-256. The algorithm-policy cases below cover the additional
-classical groups and suites. Handshakes signed with RSA, P-384, P-521 and
-Ed25519 keys run in the crypto-cargo leg's `handshake_peer_tests`
-(DESIGN.md), not in this portable smoke; alternative CPU paths are not
-exercised.
-This check covers the CPU paths selected on the test host.
-
-Each drive uses a 32 KiB caller buffer and permits at most 256 KiB wire
-traffic and 64 bidirectional turns. Each round-trip case calls drive five
-times; each mutual-authentication positive case uses six successful
-connections with two drives each, plus one wrong-name handshake refusal.
-The five client-certificate refusal cases attempt
-one handshake per version; the key-mismatch case creates no connection.
-Each connection's Rustls application-data send-buffer limit is
-32 KiB; this does not constrain queued handshake or alert messages.
-Zero progress and exhausted budgets fail the test;
-each case also has the supervisor's 30-second process deadline. A failed
-runtime case prints its captured stdout when it fits the 64 KiB log limit;
-negative tests include the actual backend error in assertion diagnostics.
-Fixture/key
-construction may allocate. These work limits do not bound provider memory,
-CPU time inside a call or stack, and are not the production transport API.
-M07 still owns production TLS policy, adapters, secret handling, allocation
-and fatal-failure qualification. This smoke proves local interoperability
-within the pinned backend, not independent cryptographic conformance.
+A client's certificate is no gateway authorization; the mail adapter must apply
+its peer policy after the handshake. These cases cover the CPU paths of the
+test host, and no whole-memory, CPU-time or stack bound.
 
 ## Public API qualification
 
@@ -763,8 +701,8 @@ declarations that could merge additional allowed conditions into this guard.
 Those are forbidden in future pin updates too; changing this rule requires
 requalifying the guard. Mutation tests exercise the pin refusals.
 
-A second compiler pass marks all four direct dependencies (rustls,
-td-primitives, td-tls-provider and webpki-roots) private
+A second compiler pass marks all three direct dependencies (td-primitives,
+td-tls and td-x509) private
 using `--extern priv:NAME` and forbids `exported_private_dependencies`. This
 also catches transitive foreign types and methods/associated types involving
 `dyn` local traits that pinned Rust 1.101.0 rustdoc omits from its JSON. The
@@ -826,8 +764,7 @@ The crypto smoke artifact also runs the bounded PEM fixtures: canonical
 base64 and unchanged error output, independent certificate decoding,
 complete-envelope validation and short-buffer retry, exact byte/count/DER
 limits, and generated P-256 PEM loading/refusals. These operate on in-memory
-fixtures and use the already admitted PEM reader as an independent decoding
-oracle. No certificate trust, identity publication or service resource
+fixtures. No certificate trust, identity publication or service resource
 qualification is implied.
 
 ## Local identity qualification
@@ -836,7 +773,7 @@ The same crypto artifact runs local identity admission, canonical metadata
 and certificate algorithm inventory fixtures. Generated local chains cover
 P-256 and RSA issuers, names/time/key mismatch, usage, issuer/path/name
 constraints, exact name/extension/depth limits, malformed DER and metadata,
-and synthetic Rust construction unwinds. Existing TLS fixtures share their
+and synthetic Rust construction unwinds. The TLS cases share their
 certificate generator with these tests. Every case remains in-memory and
 contacts no CA or deployment. This does not qualify trust-store selection,
 TLS sessions or allocation/stack/RSS admission.
@@ -851,167 +788,6 @@ unwind. Anchor dates and self-signatures deliberately are not peer identity
 checks. The fixtures qualify material admission and backend path use; they
 do not qualify configuration-role enforcement, TLS Finished, gateway
 permission or the service's resource budget. No test contacts a public server.
-
-## Explicit algorithm policy qualification
-
-The portable artifact runs the exact suite/group/signature inventory and
-mapping-drift fixtures, plus the committed ML-DSA-44 path AWS-LC wrote (and
-verified with its defaults when it was the backend), which the selected
-certificate policy refuses. Backend TLS fixtures use the selected provider.
-Additional bounded local handshakes cover each classical group under TLS
-1.2/1.3 and the six TLS 1.3/ECDSA TLS 1.2 suites. A peer offering only a test
-group named X25519MLKEM768 fails in either direction (`NoKxGroupsInCommon`),
-and a policy client refuses a server whose only key signs ML-DSA-44
-(`NoSignatureSchemesInCommon`). td-primitives implements neither algorithm,
-so no positive hybrid or ML-DSA baseline runs. RSA suites and P-384/P-521/Ed25519
-signing schemes receive inventory coverage only. These checks qualify the algorithm component; they do not
-claim public configurations, session limits or service admission.
-
-## Owned TLS signing qualification
-
-The portable artifact runs signature DER boundary and hash-once verification,
-shared-key transform-error/unwind retirement, retained-identity lifecycle and
-local TLS 1.2/1.3 handshakes through the owned signer. Both configurations
-refuse after shared-key retirement; preceding peer name/protocol refusals
-leave it usable. Resumption is disabled in this fixture. Private state faults
-are synthetic Rust failures, not random-device/OOM/abort simulation. TLS roles,
-sessions and resource qualification remain separate.
-
-## Outbound TLS configuration qualification
-
-The portable runner exercises the owned ClientConfig and ClockHandle through
-local backend connections. Configuration inventory checks cover the fixed
-protocol selector and disabled resumption, compression/cache, key logging,
-secret extraction, early data and ticket requests; the provider remains
-explicit and the process-global default unset. Both TLS versions complete
-repeated full handshakes against a resumption-enabled peer, including absent
-ALPN and HTTP/1.1 selection. Disjoint trust, wrong names and incompatible
-ALPN fail (the non-overlap refusal occurs at the server; the client's check
-of an unoffered selection has inventory coverage). A 16384-byte application
-chunk emits exactly one TLS record. The client provider's groups, certificate
-algorithms and complete handshake mappings are compared with the owned policy.
-
-Clock fixtures cover ordinary missing time, recovery for another operation,
-serialized shared callback panic/retirement and poisoned-handle refusal.
-Backend verification fails with no supplied time in both versions. A TLS 1.3
-peer completes Finished and then sends tickets after time becomes unavailable;
-the client refuses despite its no-op resumption store. These configuration cases alone do not
-qualify session error mapping or operations that do not request time; the
-public session cases below exercise those additional boundaries.
-
-A separate TLS 1.2 fixture returns transient None or panics exactly when the
-backend saves session state after server Finished. The backend ignores the
-time failure and completes the handshake; a later successful clock poll can
-miss it. This pins a hazard, not an allowed public session success: M07c
-retains each callback failure per connection and checks it and shared retirement
-after backend work before publishing results. Normal TLS 1.2 session saving
-also copies secret and certificate state before the no-op store drops it.
-
-Verifier fixtures check certificate count, per-certificate and aggregate
-ceilings before path work. Backend parsing occurs earlier and may allocate;
-these are not whole-session memory bounds. Constructors, root copies, clocks,
-verifiers and backend connections remain subject to M07e allocation/stack/RSS
-qualification. No listener or live network service is used.
-
-## Inbound TLS configuration qualification
-
-The portable runner constructs ServerConfig through admitted owned identities,
-private trust and the shared clock. Fixtures pin accepted protocol/selection
-combinations, identity/name limits (including 16 identities and 512 names),
-global duplicate refusal, public-root refusal for client authentication and
-fixed disabled backend features. Local TLS 1.2/1.3 peers prove distinct
-certificate selection, required/default/match-present name policy, HTTP ALPN
-absence/selection and full repeated handshakes against a resumption-enabled
-client. A resumption-enabled server first seeds real client state and proves
-a resumed baseline; a captured nonempty TLS 1.2 session ID or TLS 1.3 PSK
-extension then reaches the td configuration and yields a fresh full handshake.
-HTTP rejects an h2-only offer; SMTP selects no ALPN even when offered protocols.
-No backend key reload or external network endpoint is used.
-
-Mandatory client authentication accepts a valid private client and refuses
-missing/foreign/expired/wrong-purpose/bad-signature certificates and excessive
-certificate count/size. Supplied time controls cold local material and peer
-verification. A configured CA bundle with more than 65535 bytes of encoded
-subject hints still sends an empty hint list under both versions and still
-requires a client certificate; omitted hints do not omit trust verification.
-
-A raw ClientHello mutation pins the backend's conversion of an IP-literal SNI
-into absence before resolver lookup. This is a known integration hazard, not
-an accepted facade input: M07c validates raw SNI before that loss, checks
-selected material and shared clock/key state before signing and after Finished,
-and enforces the per-connection time-failure observation specified in TLS.md.
-The configuration fixtures do not supply public session progress, gateway
-leaf-pin/address policy, listener activation or complete resource bounds.
-
-## Socket-free client session qualification
-
-The runner uses the public client facade against local peers under TLS 1.2
-and TLS 1.3. Two seven-byte pipes, one-byte reads and a 37-byte output tail
-exercise fragmented handshakes, simultaneous 16384-byte writes and plaintext
-backpressure. Fixtures cover exact complete-record and handshake-reassembly
-limits, fixed redacted errors, no pre-Finished application/evidence, terminal
-unwind consumption and healthy configuration reuse. The clock observer catches
-an ignored TLS 1.2 post-Finished save failure and a TLS 1.3 ticket failure after
-Finished, even when the source immediately recovers. Shared clock panic retires
-other existing and new sessions; ordinary missing time remains per connection.
-
-Close cases cover each version's independent halves, TLS 1.2 pending-output
-alert refusal, caller-owned write tails, local-close bad MACs, peer-close
-discard, truncated transport and writes after close. A requested TLS 1.3
-KeyUpdate produces its response without application activity, preserving
-previously queued ciphertext and subsequent key ordering. Both roles retire
-the larger handshake output allowance only after Finished
-and local flight drain. TLS 1.2/1.3 fixtures exercise the transition and a
-synthetic backend-growth refusal using real encrypted records; healthy
-configuration reuse must remain possible. Established ciphertext is capped
-at 36874 bytes. This is a post-operation queue check, not an allocation bound.
-The backend's deframer
-retains record headers: a 65511-byte malformed handshake payload fits with
-16384-byte fragments, while one extra byte exhausts capacity; 4096-byte
-fragments lower that boundary to 65451. These fixtures qualify progress and
-refusal semantics, not preallocation, server admission or service memory/RSS.
-
-A TLS 1.3 ticket-flight case reaches authenticated Open state before consuming
-opaque synthetic tickets with resumption disabled. Two 16000-byte or two
-32000-byte tickets and single 48000-byte or 65000-byte tickets complete;
-subsequent application bytes still decrypt at the peer. Two 48000-byte tickets
-in the same backend flight exhaust retained intake capacity and permanently
-retire the session, its clock owner, evidence and output. A healthy shared
-configuration remains constructible. The backend retains completed-message
-prefixes while the flight has an incomplete handshake message. These fixed
-cases qualify progress/refusal, not an exact size boundary or memory peak.
-
-An independently encrypted TLS 1.2 HelloRequest has a valid open-connection
-warning-response baseline. After local close, with close ciphertext pending,
-partially drained or fully drained, the same request instead retires the
-session without drainable output. Test-only extraction is enabled on that
-remote peer, through a test wrapper around td-tls-provider's TLS 1.2
-AES-256-GCM, which itself refuses extraction; facade configurations still
-disable extraction. Separate cases
-pin the conservative simultaneous-close refusal when TLS 1.2 output remains
-inside the facade or in the caller's socket-write tail.
-
-## Socket-free server session qualification
-
-The public server constructor begins with private bounded ClientHello admission.
-The portable runner checks raw SNI before backend conversion, including every
-fragment split, absent names, malformed/IP names, duplicate SNI and vector
-lengths, large skipped extensions and retry consistency. Parser state is at
-most 1024 bytes without an additional handshake copy. A valid forced HRR
-baseline completes before mutated retry names are refused without evidence.
-A separate absent-SNI first hello and IP-literal retry distinguishes facade
-validation from the backend, which treats both names as absent. Mixed-case
-initial names also reach every admitted server selection mode after folding.
-
-Local public session pairs use seven-byte pipes, one-byte reads, short output
-tails, simultaneous full-size writes and version-specific closure under both
-TLS versions. Mandatory private-client cases verify the exact leaf fingerprint
-against an independent digest and refuse missing/untrusted/expired/wrong-use/
-bad-signature/count/size inputs. A future expiry case proves supplied time
-reaches peer verification. Reusing healthy material after remote refusals is
-required. Selected versus unrelated expiry/retirement, mid-handshake expiry,
-established-date behavior, shared clock panic and consuming Acceptor unwind
-are separate cases. No gateway authorization or whole-memory bound is claimed.
 
 ## Mail Rust allocation qualification artifact
 
@@ -1066,7 +842,7 @@ bytes/blocks can remain after all workers exit. These diagnostics do not
 measure worker stack mappings or RSS and do not change service admission.
 
 Fresh `--tls-fragments` processes additionally exercise the socket-free facade's
-existing malformed-handshake reassembly boundaries with 16384-byte and 4096-byte
+bound on a malformed handshake message with 16384-byte and 4096-byte
 fragments. Twelve ordered rows distinguish setup, retained incomplete input,
 decoding/capacity refusals, repeated cycles and teardown. The pending snapshot
 precedes the final record and does not isolate a transient peak. All rows and
@@ -1104,10 +880,10 @@ Rust probe sentinels there. The exact artifact inventory,
 static ELF validation and fresh runtime namespace include it explicitly.
 
 The default process checks the bounded rollup parser and observes a positive
-resident increase after touching a 16 MiB allocation. Nine independent
+resident increase after touching a 16 MiB allocation. Eight independent
 fresh processes run the client, local handshake, entropy worker, fragmented
-handshake, large-chain, sixteen-profile generation, large generation-routing,
-gateway-trust generation and decoded certificate-list refusal scenarios. The
+handshake, large-chain, sixteen-profile generation, large generation-routing
+and gateway-trust generation scenarios. The
 runtime requires exact ordered rows, positive decimal KiB values and the
 scenario completion record before
 logging. Every mode has its own bounded log and 30-second deadline. Missing
@@ -1172,23 +948,3 @@ records cannot satisfy this evidence. Stable old-generation release and
 repeated replacement remain allocation oracles. No executable, unsafe surface
 or link flag is added. td-mta/RESOURCES.md defines the allocation guards,
 their attribution limits and pending aggregate admission work.
-
-## Certificate-list refusal observations
-
-Fresh `--tls-certificate-list` modes in the existing Rust allocation and RSS
-artifacts send an unexpected plaintext Certificate message in the TLS 1.2
-format before ServerHello. Its 21800 empty DER entries fit in a bounded
-65403-byte body, delivered as either 16 KiB or 4 KiB record fragments. The
-pinned backend decodes the list before refusing the unexpected message. No
-certificate or peer is authenticated.
-
-Eleven exact `certificate-list` phase records and allocation v1/RSS v2
-completions distinguish these observations from malformed ServerHello tests.
-The allocation probe requires the first final-record step to exercise at least
-512 KiB of additional requested-byte peak above its pending peak snapshot;
-this qualifies the current pinned decoder path and is not a desired minimum
-for a future implementation. It relies on the pin's vector growth and spare
-capacity. Repeated refusals must retain no extra requested bytes. Terminal
-failure must discard output and refuse further operations.
-No executable, unsafe surface or link flag is introduced. RESOURCES.md
-defines the attribution limits and remaining admission work.

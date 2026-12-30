@@ -5,6 +5,7 @@
     clippy::indexing_slicing
 )]
 use super::*;
+use crate::tls::{fixtures, Stream};
 use std::net::{TcpListener, TcpStream};
 use std::sync::mpsc;
 use std::thread::JoinHandle;
@@ -294,23 +295,7 @@ fn a_bad_url_or_a_closed_port_fails_plainly() {
 /// reaches its localhost server, and the public roots refuse it.
 #[test]
 fn tls_is_verified_against_the_clients_roots() {
-    use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
-    let cert = CertificateDer::from_pem_slice(include_bytes!(
-        "../../../td-tls-provider/tests/fixtures/account-ca/server.pem"
-    ))
-    .unwrap();
-    let key = PrivateKeyDer::from_pem_slice(include_bytes!(
-        "../../../td-tls-provider/tests/fixtures/account-ca/server.key"
-    ))
-    .unwrap();
-    let config = Arc::new(
-        rustls::ServerConfig::builder_with_provider(td_tls_provider::shared())
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(vec![cert], key)
-            .unwrap(),
-    );
+    let config = fixtures::server();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = std::thread::spawn(move || {
@@ -319,26 +304,16 @@ fn tls_is_verified_against_the_clients_roots() {
             socket
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
-            let connection = rustls::ServerConnection::new(Arc::clone(&config)).unwrap();
-            let mut stream = rustls::StreamOwned::new(connection, socket);
+            let mut stream = Stream::accept(Arc::clone(&config), socket);
             if read_head(&mut stream).is_empty() {
                 continue;
             }
             let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nsecret");
-            stream.conn.send_close_notify();
-            let _ = stream.flush();
+            let _ = stream.close();
         }
     });
-    let mut roots = rustls::RootCertStore::empty();
-    roots
-        .add(
-            CertificateDer::from_pem_slice(include_bytes!(
-                "../../../td-tls-provider/tests/fixtures/account-ca/ca.pem"
-            ))
-            .unwrap(),
-        )
-        .unwrap();
-    let roots: Arc<rustls::RootCertStore> = roots.into();
+    let roots = fixtures::roots();
+    let roots = Arc::new(roots);
     let url = format!("https://localhost:{port}/");
     let probe = td_url::Url::parse_within(&url, 128).unwrap();
     assert_eq!(
@@ -353,7 +328,7 @@ fn tls_is_verified_against_the_clients_roots() {
         ),
         Some(false)
     );
-    let private = Client::new(with_roots(roots).unwrap(), Duration::from_secs(5));
+    let private = Client::new(with_roots(roots), Duration::from_secs(5));
     let response = private.get(&url, soon()).unwrap();
     assert_eq!(body_of(response).unwrap(), b"secret");
     match plain().get(&url, soon()) {
@@ -371,27 +346,52 @@ fn tls_is_verified_against_the_clients_roots() {
     server.join().unwrap();
 }
 
+/// The words reach td-curl's message and, by td-fetchd's fault, td-web's page.
+#[test]
+fn a_server_of_tls12_is_refused_with_what_it_lacks() {
+    for (extension, lacks) in [
+        (
+            &[0xff, 1, 0, 1, 0][..],
+            "TLS 1.2 without the extended master secret",
+        ),
+        (&[0, 0x17, 0, 0], "TLS 1.2 without secure renegotiation"),
+    ] {
+        let n = extension.len() as u8;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut head = [0; 5];
+                socket.read_exact(&mut head).unwrap();
+                let mut client = vec![0; usize::from(u16::from_be_bytes([head[3], head[4]]))];
+                socket.read_exact(&mut client).unwrap();
+                // A ServerHello of TLS 1.2: its random, no session, suite 0xc02f.
+                let start = [22, 3, 3, 0, 44 + n, 2, 0, 0, 40 + n, 3, 3];
+                for part in [&start[..], &[7; 32], &[0, 0xc0, 0x2f, 0, 0, n], extension] {
+                    socket.write_all(part).unwrap();
+                }
+                let mut alert = [0; 7];
+                socket.read_exact(&mut alert).unwrap();
+                assert_eq!(alert, [21, 3, 3, 0, 2, 2, 40]);
+            });
+            match plain().get(&format!("https://localhost:{port}/"), soon()) {
+                Err(Error::Tls(why)) => assert_eq!(why, lacks),
+                Err(other) => panic!("{other}"),
+                Ok(_) => panic!("{lacks}: taken"),
+            }
+        });
+    }
+}
+
 /// A TLS peer that drips one record a byte at a time cannot hold a read
 /// past the deadline: every raw read inside the record is armed again.
 #[test]
 fn a_dripping_tls_peer_is_held_to_the_deadline() {
-    use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
-    let cert = CertificateDer::from_pem_slice(include_bytes!(
-        "../../../td-tls-provider/tests/fixtures/account-ca/server.pem"
-    ))
-    .unwrap();
-    let key = PrivateKeyDer::from_pem_slice(include_bytes!(
-        "../../../td-tls-provider/tests/fixtures/account-ca/server.key"
-    ))
-    .unwrap();
-    let config = Arc::new(
-        rustls::ServerConfig::builder_with_provider(td_tls_provider::shared())
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(vec![cert], key)
-            .unwrap(),
-    );
+    let config = fixtures::server();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = std::thread::spawn(move || {
@@ -399,36 +399,24 @@ fn a_dripping_tls_peer_is_held_to_the_deadline() {
         socket
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
-        let connection = rustls::ServerConnection::new(config).unwrap();
-        let mut stream = rustls::StreamOwned::new(connection, socket);
+        let mut stream = Stream::accept(config, socket);
         if read_head(&mut stream).is_empty() {
             return;
         }
         let mut answer = b"HTTP/1.1 200 OK\r\nContent-Length: 64\r\n\r\n".to_vec();
         answer.extend_from_slice(&[b'x'; 64]);
-        stream.conn.writer().write_all(&answer).unwrap();
-        let mut records = Vec::new();
-        while stream.conn.wants_write() {
-            stream.conn.write_tls(&mut records).unwrap();
-        }
+        assert_eq!(stream.session.write(&answer).unwrap(), answer.len());
+        let records = stream.session.pending().to_vec();
         // A byte every 100 ms: the record takes seconds to arrive whole.
         for byte in records {
-            if stream.sock.write_all(&[byte]).is_err() {
+            if stream.socket.write_all(&[byte]).is_err() {
                 return;
             }
             std::thread::sleep(Duration::from_millis(100));
         }
     });
-    let mut roots = rustls::RootCertStore::empty();
-    roots
-        .add(
-            CertificateDer::from_pem_slice(include_bytes!(
-                "../../../td-tls-provider/tests/fixtures/account-ca/ca.pem"
-            ))
-            .unwrap(),
-        )
-        .unwrap();
-    let client = Client::new(with_roots(roots).unwrap(), Duration::from_secs(5));
+    let roots = fixtures::roots();
+    let client = Client::new(with_roots(roots), Duration::from_secs(5));
     let started = Instant::now();
     let deadline = Some(Instant::now() + Duration::from_millis(1500));
     let result = client
@@ -910,24 +898,8 @@ fn redirects_that_are_not_followed() {
 /// asked of the plain origin.
 #[test]
 fn a_redirect_may_not_leave_https() {
-    use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
     let (plain_port, plain_origin) = routes(1, |_| answer(200, None, "in the clear"));
-    let cert = CertificateDer::from_pem_slice(include_bytes!(
-        "../../../td-tls-provider/tests/fixtures/account-ca/server.pem"
-    ))
-    .unwrap();
-    let key = PrivateKeyDer::from_pem_slice(include_bytes!(
-        "../../../td-tls-provider/tests/fixtures/account-ca/server.key"
-    ))
-    .unwrap();
-    let config = Arc::new(
-        rustls::ServerConfig::builder_with_provider(td_tls_provider::shared())
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(vec![cert], key)
-            .unwrap(),
-    );
+    let config = fixtures::server();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = std::thread::spawn(move || {
@@ -935,24 +907,14 @@ fn a_redirect_may_not_leave_https() {
         socket
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
-        let connection = rustls::ServerConnection::new(config).unwrap();
-        let mut stream = rustls::StreamOwned::new(connection, socket);
+        let mut stream = Stream::accept(config, socket);
         read_head(&mut stream);
         let moved = answer(302, Some(&format!("http://127.0.0.1:{plain_port}/")), "");
         let _ = stream.write_all(moved.as_bytes());
-        stream.conn.send_close_notify();
-        let _ = stream.flush();
+        let _ = stream.close();
     });
-    let mut roots = rustls::RootCertStore::empty();
-    roots
-        .add(
-            CertificateDer::from_pem_slice(include_bytes!(
-                "../../../td-tls-provider/tests/fixtures/account-ca/ca.pem"
-            ))
-            .unwrap(),
-        )
-        .unwrap();
-    let client = Client::new(with_roots(roots).unwrap(), Duration::from_secs(5));
+    let roots = fixtures::roots();
+    let client = Client::new(with_roots(roots), Duration::from_secs(5));
     let target = td_url::Url::parse(&format!("https://localhost:{port}/")).unwrap();
     let result = client.send_following(
         Request {
@@ -1139,27 +1101,11 @@ fn agents_families_chunked_bodies_and_delimiting() {
 /// roots, and the CONNECT goes inside it.
 #[test]
 fn an_https_proxy_is_reached_over_tls() {
-    use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
     let origin = Origin::start(
         b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\ninside".to_vec(),
         Duration::ZERO,
     );
-    let cert = CertificateDer::from_pem_slice(include_bytes!(
-        "../../../td-tls-provider/tests/fixtures/account-ca/server.pem"
-    ))
-    .unwrap();
-    let key = PrivateKeyDer::from_pem_slice(include_bytes!(
-        "../../../td-tls-provider/tests/fixtures/account-ca/server.key"
-    ))
-    .unwrap();
-    let config = Arc::new(
-        rustls::ServerConfig::builder_with_provider(td_tls_provider::shared())
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(vec![cert], key)
-            .unwrap(),
-    );
+    let config = fixtures::server();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     // Over TLS: the CONNECT, then the one request relayed to the origin and
@@ -1169,8 +1115,7 @@ fn an_https_proxy_is_reached_over_tls() {
         socket
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
-        let connection = rustls::ServerConnection::new(config).unwrap();
-        let mut client = rustls::StreamOwned::new(connection, socket);
+        let mut client = Stream::accept(config, socket);
         let connect = String::from_utf8(read_head(&mut client)).unwrap();
         let target = connect.split_whitespace().nth(1).unwrap().to_string();
         client
@@ -1182,21 +1127,12 @@ fn an_https_proxy_is_reached_over_tls() {
         let mut answer = Vec::new();
         origin.read_to_end(&mut answer).unwrap();
         client.write_all(&answer).unwrap();
-        client.conn.send_close_notify();
-        let _ = client.flush();
+        let _ = client.close();
         connect
     });
-    let mut roots = rustls::RootCertStore::empty();
-    roots
-        .add(
-            CertificateDer::from_pem_slice(include_bytes!(
-                "../../../td-tls-provider/tests/fixtures/account-ca/ca.pem"
-            ))
-            .unwrap(),
-        )
-        .unwrap();
+    let roots = fixtures::roots();
     let through = td_url::Proxy::parse(&format!("https://localhost:{port}")).unwrap();
-    let client = Client::new(with_roots(roots).unwrap(), Duration::from_secs(5))
+    let client = Client::new(with_roots(roots), Duration::from_secs(5))
         .with_proxy(Some(through))
         .with_family(Family::Ipv4Only);
     let response = client.get(&origin.url("/in"), soon()).unwrap();
@@ -1445,10 +1381,9 @@ fn a_proxys_name_is_looked_up_within_the_bound_and_family() {
 /// An absolute name reaches the lookup with its dot, never as the
 /// relative name a search suffix could complete, and the head names the
 /// host as written; TLS verifies a certificate for `localhost` as
-/// `localhost.`, which rustls and webpki take as the same name.
+/// `localhost.`, which td-x509 takes as the same name.
 #[test]
 fn an_absolute_name_is_looked_up_and_sent_as_written() {
-    use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
     static ASKED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
     fn loopback(netloc: &str) -> io::Result<Vec<std::net::SocketAddr>> {
         ASKED.lock().unwrap().push(netloc.to_string());
@@ -1473,22 +1408,7 @@ fn an_absolute_name_is_looked_up_and_sent_as_written() {
         "{head}"
     );
 
-    let cert = CertificateDer::from_pem_slice(include_bytes!(
-        "../../../td-tls-provider/tests/fixtures/account-ca/server.pem"
-    ))
-    .unwrap();
-    let key = PrivateKeyDer::from_pem_slice(include_bytes!(
-        "../../../td-tls-provider/tests/fixtures/account-ca/server.key"
-    ))
-    .unwrap();
-    let config = Arc::new(
-        rustls::ServerConfig::builder_with_provider(td_tls_provider::shared())
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(vec![cert], key)
-            .unwrap(),
-    );
+    let config = fixtures::server();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = std::thread::spawn(move || {
@@ -1496,25 +1416,15 @@ fn an_absolute_name_is_looked_up_and_sent_as_written() {
         socket
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
-        let connection = rustls::ServerConnection::new(config).unwrap();
-        let mut stream = rustls::StreamOwned::new(connection, socket);
+        let mut stream = Stream::accept(config, socket);
         let head = String::from_utf8_lossy(&read_head(&mut stream)).into_owned();
-        let sni = stream.conn.server_name().map(str::to_string);
+        let sni = stream.session.asked().map(str::to_string);
         let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nsecret");
-        stream.conn.send_close_notify();
-        let _ = stream.flush();
+        let _ = stream.close();
         (sni, head)
     });
-    let mut roots = rustls::RootCertStore::empty();
-    roots
-        .add(
-            CertificateDer::from_pem_slice(include_bytes!(
-                "../../../td-tls-provider/tests/fixtures/account-ca/ca.pem"
-            ))
-            .unwrap(),
-        )
-        .unwrap();
-    let private = Client::new(with_roots(roots).unwrap(), Duration::from_secs(5));
+    let roots = fixtures::roots();
+    let private = Client::new(with_roots(roots), Duration::from_secs(5));
     let response = private
         .with_lookup(loopback)
         .get(&format!("https://localhost.:{port}/"), soon())
@@ -1539,51 +1449,29 @@ fn an_absolute_name_is_looked_up_and_sent_as_written() {
 /// against the client's roots, the proxy relaying the inner TLS as bytes.
 #[test]
 fn tls_to_the_origin_runs_inside_tls_to_the_proxy() {
-    use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
-    let server_config = || {
-        let cert = CertificateDer::from_pem_slice(include_bytes!(
-            "../../../td-tls-provider/tests/fixtures/account-ca/server.pem"
-        ))
-        .unwrap();
-        let key = PrivateKeyDer::from_pem_slice(include_bytes!(
-            "../../../td-tls-provider/tests/fixtures/account-ca/server.key"
-        ))
-        .unwrap();
-        Arc::new(
-            rustls::ServerConfig::builder_with_provider(td_tls_provider::shared())
-                .with_safe_default_protocol_versions()
-                .unwrap()
-                .with_no_client_auth()
-                .with_single_cert(vec![cert], key)
-                .unwrap(),
-        )
-    };
     let origin_listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let origin_port = origin_listener.local_addr().unwrap().port();
-    let origin_config = server_config();
+    let origin_config = fixtures::server();
     let origin = std::thread::spawn(move || {
         let (socket, _) = origin_listener.accept().unwrap();
         socket
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
-        let connection = rustls::ServerConnection::new(origin_config).unwrap();
-        let mut stream = rustls::StreamOwned::new(connection, socket);
+        let mut stream = Stream::accept(origin_config, socket);
         let head = String::from_utf8(read_head(&mut stream)).unwrap();
         let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nnested");
-        stream.conn.send_close_notify();
-        let _ = stream.flush();
+        let _ = stream.close();
         head
     });
     let proxy_listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let proxy_port = proxy_listener.local_addr().unwrap().port();
-    let proxy_config = server_config();
+    let proxy_config = fixtures::server();
     let proxy = std::thread::spawn(move || {
         let (socket, _) = proxy_listener.accept().unwrap();
         socket
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
-        let connection = rustls::ServerConnection::new(proxy_config).unwrap();
-        let mut client = rustls::StreamOwned::new(connection, socket);
+        let mut client = Stream::accept(proxy_config, socket);
         let connect = String::from_utf8(read_head(&mut client)).unwrap();
         let mut origin = TcpStream::connect(("127.0.0.1", origin_port)).unwrap();
         client
@@ -1592,7 +1480,7 @@ fn tls_to_the_origin_runs_inside_tls_to_the_proxy() {
         client.flush().unwrap();
         // Both ways, a short wait on each side in turn, until both end.
         let slice = Some(Duration::from_millis(20));
-        client.sock.set_read_timeout(slice).unwrap();
+        client.socket.set_read_timeout(slice).unwrap();
         origin.set_read_timeout(slice).unwrap();
         let waiting = |error: &io::Error| {
             matches!(
@@ -1616,8 +1504,7 @@ fn tls_to_the_origin_runs_inside_tls_to_the_proxy() {
                 match origin.read(&mut buf) {
                     Ok(0) => {
                         origin_open = false;
-                        client.conn.send_close_notify();
-                        let _ = client.flush();
+                        let _ = client.close();
                     }
                     Ok(n) => {
                         client.write_all(&buf[..n]).unwrap();
@@ -1630,17 +1517,9 @@ fn tls_to_the_origin_runs_inside_tls_to_the_proxy() {
         }
         connect
     });
-    let mut roots = rustls::RootCertStore::empty();
-    roots
-        .add(
-            CertificateDer::from_pem_slice(include_bytes!(
-                "../../../td-tls-provider/tests/fixtures/account-ca/ca.pem"
-            ))
-            .unwrap(),
-        )
-        .unwrap();
+    let roots = fixtures::roots();
     let through = td_url::Proxy::parse(&format!("https://localhost:{proxy_port}")).unwrap();
-    let client = Client::new(with_roots(roots).unwrap(), Duration::from_secs(5))
+    let client = Client::new(with_roots(roots), Duration::from_secs(5))
         .with_proxy(Some(through))
         .with_family(Family::Ipv4Only);
     let response = client
@@ -2135,30 +2014,7 @@ fn an_expecting_bodys_wait_keeps_its_bounds() {
 /// Plain and over TLS.
 #[test]
 fn an_answer_in_place_of_the_body_is_heard() {
-    use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
-    let pem = |bytes: &[u8]| CertificateDer::from_pem_slice(bytes).unwrap();
-    let config = || {
-        let key = PrivateKeyDer::from_pem_slice(include_bytes!(
-            "../../../td-tls-provider/tests/fixtures/account-ca/server.key"
-        ))
-        .unwrap();
-        let cert = pem(include_bytes!(
-            "../../../td-tls-provider/tests/fixtures/account-ca/server.pem"
-        ));
-        rustls::ServerConfig::builder_with_provider(td_tls_provider::shared())
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert([cert].into(), key)
-            .unwrap()
-    };
-    let mut roots = rustls::RootCertStore::empty();
-    roots
-        .add(pem(include_bytes!(
-            "../../../td-tls-provider/tests/fixtures/account-ca/ca.pem"
-        )))
-        .unwrap();
-    let client = Client::new(with_roots(roots).unwrap(), Duration::from_secs(5));
+    let client = Client::new(with_roots(fixtures::roots()), Duration::from_secs(5));
     // Far past what the sockets' buffers take unread.
     let large: u64 = 64 << 20;
     const ANSWER: usize = 300_000;
@@ -2166,15 +2022,14 @@ fn an_answer_in_place_of_the_body_is_heard() {
     for (tls, holds) in [(false, true), (false, false), (true, true), (true, false)] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let config = config().into();
+        let config = fixtures::server();
         let (done, held) = std::sync::mpsc::channel::<()>();
         let (end, ended) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let (mut socket, _) = listener.accept().unwrap();
             let mut sealed;
             let mut stream: &mut dyn ReadWrite = if tls {
-                let connection = rustls::ServerConnection::new(config).unwrap();
-                sealed = rustls::StreamOwned::new(connection, socket);
+                sealed = Stream::accept(config, socket);
                 &mut sealed
             } else {
                 &mut socket
@@ -2434,23 +2289,7 @@ fn a_unix_client_reaches_its_private_socket_alone() {
 /// the next request; a connection of its own is.
 #[test]
 fn a_tls_close_read_with_the_answer_is_not_kept() {
-    use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
-    let cert = CertificateDer::from_pem_slice(include_bytes!(
-        "../../../td-tls-provider/tests/fixtures/account-ca/server.pem"
-    ))
-    .unwrap();
-    let key = PrivateKeyDer::from_pem_slice(include_bytes!(
-        "../../../td-tls-provider/tests/fixtures/account-ca/server.key"
-    ))
-    .unwrap();
-    let config = Arc::new(
-        rustls::ServerConfig::builder_with_provider(td_tls_provider::shared())
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(vec![cert], key)
-            .unwrap(),
-    );
+    let config = fixtures::server();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = std::thread::spawn(move || {
@@ -2460,33 +2299,18 @@ fn a_tls_close_read_with_the_answer_is_not_kept() {
             socket
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
-            let connection = rustls::ServerConnection::new(Arc::clone(&config)).unwrap();
-            let mut stream = rustls::StreamOwned::new(connection, socket);
+            let mut stream = Stream::accept(Arc::clone(&config), socket);
             read_head(&mut stream);
             // The answer and the close in one write, the socket kept open.
-            stream
-                .conn
-                .writer()
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
-                .unwrap();
-            stream.conn.send_close_notify();
-            while stream.conn.wants_write() {
-                stream.conn.write_tls(&mut stream.sock).unwrap();
-            }
+            let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+            assert_eq!(stream.session.write(answer).unwrap(), answer.len());
+            let _ = stream.close();
             held.push(stream);
         }
         held.len()
     });
-    let mut roots = rustls::RootCertStore::empty();
-    roots
-        .add(
-            CertificateDer::from_pem_slice(include_bytes!(
-                "../../../td-tls-provider/tests/fixtures/account-ca/ca.pem"
-            ))
-            .unwrap(),
-        )
-        .unwrap();
-    let client = Client::new(with_roots(roots).unwrap(), Duration::from_secs(5)).with_pool();
+    let roots = fixtures::roots();
+    let client = Client::new(with_roots(roots), Duration::from_secs(5)).with_pool();
     let target = format!("https://localhost:{port}/");
     for _ in 0..2 {
         let deadline = Some(Instant::now() + Duration::from_secs(3));
@@ -2578,10 +2402,9 @@ fn a_broken_record_is_said_though_the_peer_takes_nothing() {
         takes: true,
         said: b"HTTP/1.1 400 Bad Request\r\n\r\n",
     };
-    let config = with_roots(rustls::RootCertStore::empty()).unwrap();
-    let name = "example.org".try_into().unwrap();
-    let connection = rustls::ClientConnection::new(config, name).unwrap();
-    let mut tls = conn::tls_over(rustls::StreamOwned::new(connection, peer));
+    let config = with_roots(fixtures::roots());
+    let session = crate::tls::Session::client(config, "example.org").unwrap();
+    let mut tls = Stream::new(session, peer);
     let error = tls.read(&mut [0; 16]).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
 }

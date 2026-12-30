@@ -13,9 +13,8 @@
 # Each standalone crate states its own reason for being outside the workspace in
 # its own manifest, which is where a reader adding one will be. One that is not
 # obvious from a crate name:
-#   net/       — the network tools (td-net) use Rustls and webpki-roots.
-#                Their vendored closure stays outside the engine lock.
-#                builder/src/crate_policy.rs discovers the td-* roster separately.
+#   net/       — td-net uses td-engine and local siblings. Its own net-test
+#                preflight runs separately from the roster's Cargo tests.
 
 [workspace]
 resolver = "2"

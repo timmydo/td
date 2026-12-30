@@ -4,7 +4,7 @@ use std::{
     panic::{catch_unwind, AssertUnwindSafe},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        Mutex,
     },
 };
 
@@ -67,20 +67,6 @@ impl ClockHandle {
 impl std::fmt::Debug for ClockHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("ClockHandle(<redacted>)")
-    }
-}
-
-pub(super) struct BackendClock(pub(super) Arc<ClockHandle>);
-impl std::fmt::Debug for BackendClock {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("TlsClock(<redacted>)")
-    }
-}
-impl rustls::time_provider::TimeProvider for BackendClock {
-    fn current_time(&self) -> Option<rustls::pki_types::UnixTime> {
-        self.0.now().ok().map(|seconds| {
-            rustls::pki_types::UnixTime::since_unix_epoch(std::time::Duration::from_secs(seconds))
-        })
     }
 }
 

@@ -28,7 +28,7 @@ use std::net::{Shutdown, TcpStream};
 use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use rustls::ClientConnection;
+use crate::tls::Session;
 use td_fetch_protocol::protocol::MAX_BROWSER_HEADERS;
 use td_h2::client::{self, Ended, OpenError, SendError};
 
@@ -187,7 +187,7 @@ impl Pool {
     pub(super) fn start(
         &self,
         key: Key,
-        tls: Box<ClientConnection>,
+        tls: Box<Session>,
         socket: TcpStream,
     ) -> Result<Arc<Link>, Error> {
         let (wake, events) = mpsc::sync_channel(READ_QUEUE);
@@ -890,7 +890,7 @@ impl client::Handler for Deliver<'_> {
 struct Driver {
     browser: bool,
     link: Arc<Link>,
-    tls: Box<ClientConnection>,
+    tls: Box<Session>,
     socket: TcpStream,
     events: mpsc::Receiver<Event>,
     idle: Duration,
@@ -1042,25 +1042,10 @@ impl Driver {
     /// Feed `bytes` to the TLS session and what it decrypts to td-h2,
     /// writing what that owes as it goes.
     fn take_input(&mut self, client: &mut H2, bytes: &[u8]) -> Result<(), String> {
-        let mut rest = bytes;
-        loop {
-            if !rest.is_empty() {
-                let n = self
-                    .tls
-                    .read_tls(&mut rest)
-                    .map_err(|error| format!("TLS: {error}"))?;
-                if n == 0 {
-                    return Err("the server closed the TLS session".into());
-                }
-            }
-            self.tls
-                .process_new_packets()
-                .map_err(|error| format!("TLS: {error}"))?;
-            self.drain(client)?;
-            if rest.is_empty() {
-                return Ok(());
-            }
-        }
+        self.tls
+            .feed(bytes)
+            .map_err(|error| format!("TLS: {error}"))?;
+        self.drain(client)
     }
 
     /// Hand td-h2 the plaintext the TLS session holds, a frame or two at a
@@ -1071,25 +1056,16 @@ impl Driver {
             let mut progressed = false;
             let start = self.plain.len();
             if start < PLAIN && !closed {
+                self.tls
+                    .advance()
+                    .map_err(|error| format!("TLS: {error}"))?;
                 self.plain.resize(PLAIN, 0);
-                let room = self.plain.get_mut(start..).unwrap_or_default();
-                match self.tls.reader().read(room) {
-                    Ok(0) => {
-                        self.plain.truncate(start);
-                        closed = true;
-                    }
-                    Ok(n) => {
-                        self.plain.truncate(start.saturating_add(n));
-                        progressed = true;
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                        self.plain.truncate(start);
-                    }
-                    Err(error) => {
-                        self.plain.truncate(start);
-                        return Err(format!("TLS: {error}"));
-                    }
-                }
+                let n = self
+                    .tls
+                    .read(self.plain.get_mut(start..).unwrap_or_default());
+                self.plain.truncate(start.saturating_add(n));
+                progressed = n > 0;
+                closed = n == 0 && self.tls.is_peer_closed();
             }
             let mut out = std::mem::take(&mut self.out);
             out.clear();
@@ -1145,7 +1121,7 @@ impl Driver {
     /// raw write armed with what is left until `write_until`; the board
     /// says a write is under way meanwhile.
     fn write(&mut self, plain: &[u8]) -> Result<(), String> {
-        if plain.is_empty() && !self.tls.wants_write() {
+        if plain.is_empty() && self.tls.pending().is_empty() {
             return Ok(());
         }
         let until = self.write_until()?;
@@ -1160,26 +1136,20 @@ impl Driver {
     fn write_whole(&mut self, plain: &[u8], until: Option<Instant>) -> Result<(), String> {
         let mut rest = plain;
         loop {
-            while self.tls.wants_write() {
-                let mut timed = Timed {
-                    socket: &self.socket,
-                    until,
-                };
-                self.tls
-                    .write_tls(&mut timed)
-                    .map_err(|error| format!("writing: {error}"))?;
-            }
+            let mut timed = Timed {
+                socket: &self.socket,
+                until,
+            };
+            self.tls
+                .send_all(&mut timed)
+                .map_err(|error| format!("writing: {error}"))?;
             if rest.is_empty() {
                 return Ok(());
             }
             let n = self
                 .tls
-                .writer()
                 .write(rest)
                 .map_err(|error| format!("TLS: {error}"))?;
-            if n == 0 && !self.tls.wants_write() {
-                return Err("TLS took nothing to write".into());
-            }
             rest = rest.get(n..).unwrap_or_default();
         }
     }
@@ -1197,7 +1167,8 @@ impl Driver {
         control(client, &mut out);
         // The GOAWAY before TLS's close, after which nothing is read.
         let _ = self.write(&out);
-        self.tls.send_close_notify();
+        // After an error of TLS, the alert that was left for it.
+        self.tls.close();
         let _ = self.write(&[]);
         let _ = self.socket.shutdown(Shutdown::Both);
         let Ok(mut board) = self.link.lock() else {

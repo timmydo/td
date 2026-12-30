@@ -809,7 +809,7 @@ has equal solid panels of exact RGB `#ff00ff` on the left and `#00ff00`
 on the right. A trusted root one-shot mints an ephemeral CA and
 localhost server identity, writes the exact certificate-install policy
 and document under `/run`, and td-net's `td-test-https` applet serves
-the document over rustls. The uid-1000 one-shot writes only the fresh
+the document over HTTPS. The uid-1000 one-shot writes only the fresh
 automation profile into the application's private volatile runtime
 directory. td-jail binds that directory at `/run/user/1000/td-app`,
 admits the complete root-owned CA/policy pair into Firefox's synthetic

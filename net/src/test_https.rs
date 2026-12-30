@@ -1,5 +1,5 @@
 // td-test-https — a test HTTPS origin and its verifying client, on the
-// rustls and td-primitives this crate already links.
+// td-tls and td-primitives this crate already links.
 // The system image's autotest-only Firefox proof uses it in place of
 // `openssl req`/`x509`/`s_server`/`s_client`
 // (applications/packages.md#the-sandboxed-application-marker item 6):
@@ -61,10 +61,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer, ServerName};
-use rustls::{
-    ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection, StreamOwned,
-};
+use crate::tls::{ClientConfig, Roots, ServerConfig, Session, Stream};
 use td_primitives::ec::p256;
 use td_primitives::random;
 use td_primitives::sha::{Digest, Sha256};
@@ -171,7 +168,13 @@ impl Key {
         let public = secret
             .public_key()
             .map_err(|_| "derive a P-256 public key".to_string())?;
-        let pkcs8 = td_tls_provider::p256_to_pkcs8(&bytes, &public);
+        // RFC 5958's PrivateKeyInfo around RFC 5915's ECPrivateKey.
+        let key = seq(&[
+            &der(0x02, &[1]),
+            &der(0x04, &bytes),
+            &der(0xa1, &bit_string(&public)),
+        ]);
+        let pkcs8 = seq(&[&der(0x02, &[0]), &p256_algorithm(), &der(0x04, &key)]);
         td_primitives::ct::zero(&mut bytes);
         Ok(Self {
             pkcs8,
@@ -187,9 +190,12 @@ impl Key {
     }
 
     fn spki(&self) -> Vec<u8> {
-        let algorithm = seq(&[&der(0x06, OID_EC_PUBLIC_KEY), &der(0x06, OID_P256)]);
-        seq(&[&algorithm, &bit_string(&self.public)])
+        seq(&[&p256_algorithm(), &bit_string(&self.public)])
     }
+}
+
+fn p256_algorithm() -> Vec<u8> {
+    seq(&[&der(0x06, OID_EC_PUBLIC_KEY), &der(0x06, OID_P256)])
 }
 
 /// The authority's certificate and the server's certificate and key, DER.
@@ -509,19 +515,8 @@ fn parse_serve(args: &[String]) -> Result<Serve, String> {
     let listen = listen
         .parse()
         .map_err(|e| format!("--listen {listen:?}: {e}"))?;
-    let chain = CertificateDer::pem_slice_iter(&read_pem(cert)?)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| format!("{cert}: {e}"))?;
-    if chain.is_empty() {
-        return Err(format!("{cert} holds no certificate"));
-    }
-    let key = PrivateKeyDer::from_pem_slice(&read_pem(key)?).map_err(|e| format!("{key}: {e}"))?;
-    let config = ServerConfig::builder_with_provider(td_tls_provider::shared())
-        .with_safe_default_protocol_versions()
-        .map_err(|e| format!("server versions: {e}"))?
-        .with_no_client_auth()
-        .with_single_cert(chain, key)
-        .map_err(|e| format!("server identity: {e}"))?;
+    let config = ServerConfig::from_pem(&read_pem(cert)?, &read_pem(key)?)
+        .map_err(|e| format!("server identity in {cert} and {key}: {e}"))?;
     Ok(Serve {
         listen,
         config: Arc::new(config),
@@ -566,8 +561,8 @@ impl Serve {
 }
 
 fn respond(config: Arc<ServerConfig>, root: &Path, socket: Deadline) -> Result<(), String> {
-    let connection = ServerConnection::new(config).map_err(|e| e.to_string())?;
-    let mut stream = StreamOwned::new(connection, socket);
+    let session = Session::server(config).map_err(|e| e.to_string())?;
+    let mut stream = Stream::new(session, socket);
     let head = read_head(&mut stream)?;
     let response = match request_path(&head).and_then(|name| file(root, name)) {
         Some((body, kind)) => {
@@ -585,8 +580,7 @@ fn respond(config: Arc<ServerConfig>, root: &Path, socket: Deadline) -> Result<(
         }
     };
     stream.write_all(&response).map_err(|e| e.to_string())?;
-    stream.conn.send_close_notify();
-    stream.flush().map_err(|e| e.to_string())
+    stream.close().map_err(|e| e.to_string())
 }
 
 fn read_head(stream: &mut impl Read) -> Result<Vec<u8>, String> {
@@ -873,8 +867,8 @@ impl GitResponse {
 }
 
 fn respond_git(config: Arc<ServerConfig>, site: &GitSite, socket: Deadline) -> Result<(), String> {
-    let connection = ServerConnection::new(config).map_err(|e| e.to_string())?;
-    let mut stream = StreamOwned::new(connection, socket);
+    let session = Session::server(config).map_err(|e| e.to_string())?;
+    let mut stream = Stream::new(session, socket);
     let head = read_head(&mut stream)?;
     let mut request = GitRequest::parse(head)?;
     let body = request.body(&mut stream)?;
@@ -930,8 +924,7 @@ fn respond_git(config: Arc<ServerConfig>, site: &GitSite, socket: Deadline) -> R
             std::thread::sleep(Duration::from_millis(100));
         },
     }
-    stream.conn.send_close_notify();
-    stream.flush().map_err(|e| e.to_string())
+    stream.close().map_err(|e| e.to_string())
 }
 
 impl GitSite {
@@ -1128,7 +1121,7 @@ impl GitSite {
 
 struct Probe {
     connect: SocketAddr,
-    server_name: ServerName<'static>,
+    server_name: String,
     config: Arc<ClientConfig>,
     path: String,
     expect: String,
@@ -1142,28 +1135,20 @@ fn parse_probe(args: &[String]) -> Result<Probe, String> {
     let connect = connect
         .parse()
         .map_err(|e| format!("--connect {connect:?}: {e}"))?;
-    let server_name = ServerName::try_from(server_name.to_string())
+    td_x509::ServerName::parse(server_name)
         .map_err(|e| format!("--server-name {server_name:?}: {e}"))?;
     if !path.starts_with('/') || path.bytes().any(|b| b.is_ascii_whitespace()) {
         return Err(format!("--path {path:?} is not an absolute request path"));
     }
-    let mut roots = RootCertStore::empty();
-    for cert in CertificateDer::pem_slice_iter(&read_pem(ca)?) {
-        let cert = cert.map_err(|e| format!("{ca}: {e}"))?;
-        roots.add(cert).map_err(|e| format!("{ca}: {e}"))?;
-    }
+    let roots = Roots::bundle(&read_pem(ca)?, |_, e| Err(e.to_string()))
+        .map_err(|e| format!("{ca}: {e}"))?;
     if roots.is_empty() {
         return Err(format!("{ca} holds no certificate"));
     }
-    let config = ClientConfig::builder_with_provider(td_tls_provider::shared())
-        .with_safe_default_protocol_versions()
-        .map_err(|e| format!("client versions: {e}"))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
     Ok(Probe {
         connect,
-        server_name,
-        config: Arc::new(config),
+        server_name: server_name.to_string(),
+        config: crate::transport::with_roots(roots),
         path: path.to_string(),
         expect: expect.to_string(),
     })
@@ -1194,10 +1179,10 @@ impl Probe {
         let socket = TcpStream::connect_timeout(&self.connect, CONNECTION_BUDGET)
             .map_err(|e| format!("connect {}: {e}", self.connect))?;
         let socket = Deadline::new(socket, start, CONNECTION_BUDGET);
-        let connection = ClientConnection::new(self.config.clone(), self.server_name.clone())
-            .map_err(|e| e.to_string())?;
-        let mut stream = StreamOwned::new(connection, socket);
-        let host = self.server_name.to_str();
+        let session =
+            Session::client(self.config.clone(), &self.server_name).map_err(|e| e.to_string())?;
+        let mut stream = Stream::new(session, socket);
+        let host = &self.server_name;
         let request = format!("GET {} HTTP/1.0\r\nHost: {host}\r\n\r\n", self.path);
         stream
             .write_all(request.as_bytes())
@@ -1312,10 +1297,10 @@ mod tests {
         )
         .unwrap_err();
         // Same authority name, other key: the signature cannot verify.
-        assert!(foreign.contains("BadSignature"), "{foreign}");
+        assert!(foreign.contains("bad certificate signature"), "{foreign}");
         let ca = origin.dir.path().join("ca.pem");
         let name = probe(&origin, &ca, "example.com", "/content.html", "SENTINEL").unwrap_err();
-        assert!(name.contains("not valid for name"), "{name}");
+        assert!(name.contains("not for this server name"), "{name}");
         // The server's own certificate is no authority.
         let leaf = probe(
             &origin,

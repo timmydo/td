@@ -3,26 +3,18 @@
 use crate::{
     certificate_fixtures::TestKey,
     scripted_peer::{Peer, Presented, Suite},
-    ClockHandle, PemCertificates, TrustStore, UtcClock, CERTIFICATE_DER_CAPACITY,
+    PemCertificates, CERTIFICATE_DER_CAPACITY,
 };
 use std::{
     io::{Read, Write},
     net::{SocketAddr, TcpStream},
     path::PathBuf,
-    sync::Arc,
     time::Duration,
 };
 
 /// When the other process is taken to hang: long, for a machine with much
 /// other work.
 const PATIENCE: Duration = Duration::from_secs(60);
-
-struct FixtureClock;
-impl UtcClock for FixtureClock {
-    fn now(&self) -> Option<u64> {
-        Some(1_800_000_000)
-    }
-}
 
 /// The scripted peer over a socket.
 struct Stream {
@@ -110,7 +102,6 @@ fn gateway_client_process() {
         chain.push(scratch[..count].to_vec());
     }
     let key = crate::pem::private_key(&read("client-key.pem"), |der| Ok(der.to_vec())).unwrap();
-    let version = std::env::var("TD_MTA_TEST_PEER_VERSION").unwrap();
     let mut socket = TcpStream::connect_timeout(&address, PATIENCE).unwrap();
     socket.set_read_timeout(Some(PATIENCE)).unwrap();
     socket.set_write_timeout(Some(PATIENCE)).unwrap();
@@ -128,54 +119,14 @@ fn gateway_client_process() {
         }
         _ => panic!("invalid fixture transport"),
     }
+    let presented = Presented::new(chain, TestKey::from_pkcs8(&key).unwrap().signer());
+    let peer = Peer::client(Suite::TLS13, "localhost", Some(presented));
+    let mut stream = Stream::open(peer, socket);
+    stream.write(b"EHLO gateway\r\n");
     let mut reply = [0; 8];
-    match version.as_str() {
-        "1.3" => {
-            let presented = Presented::new(chain, TestKey::from_pkcs8(&key).unwrap());
-            let peer = Peer::client(Suite::TLS13, "localhost", Some(presented));
-            let mut stream = Stream::open(peer, socket);
-            stream.write(b"EHLO gateway\r\n");
-            stream.read_exact(&mut reply);
-            assert_eq!(&reply, b"250 OK\r\n");
-            stream.close();
-        }
-        "1.2" => {
-            let trust = TrustStore::from_pem(&read("root.pem")).unwrap();
-            let mut stream = rustls_client(&trust, chain, key, socket);
-            stream.write_all(b"EHLO gateway\r\n").unwrap();
-            stream.flush().unwrap();
-            stream.read_exact(&mut reply).unwrap();
-            assert_eq!(&reply, b"250 OK\r\n");
-            stream.conn.send_close_notify();
-            stream.flush().unwrap();
-        }
-        _ => panic!("invalid fixture TLS version"),
-    }
-}
-
-/// td-tls asks for no certificate over TLS 1.2, so this goes with Rustls.
-fn rustls_client(
-    trust: &TrustStore,
-    chain: Vec<Vec<u8>>,
-    key: Vec<u8>,
-    socket: TcpStream,
-) -> rustls::StreamOwned<rustls::ClientConnection, TcpStream> {
-    let clock = Arc::new(ClockHandle::new(FixtureClock));
-    let config = rustls::ClientConfig::builder_with_details(
-        Arc::new(crate::tls_policy::provider().unwrap()),
-        Arc::new(crate::tls_clock::BackendClock(clock)),
-    )
-    .with_protocol_versions(&[&rustls::version::TLS12])
-    .unwrap()
-    .with_root_certificates(trust.roots.clone())
-    .with_client_auth_cert(
-        chain.into_iter().map(Into::into).collect(),
-        rustls::pki_types::PrivatePkcs8KeyDer::from(key).into(),
-    )
-    .unwrap();
-    let name = "localhost".try_into().unwrap();
-    let connection = rustls::ClientConnection::new(Arc::new(config), name).unwrap();
-    rustls::StreamOwned::new(connection, socket)
+    stream.read_exact(&mut reply);
+    assert_eq!(&reply, b"250 OK\r\n");
+    stream.close();
 }
 
 #[test]
@@ -203,7 +154,7 @@ fn large_chain_server_process() {
     }
     assert!(total > 63 * 1024 && total <= 65_000);
     let key = TestKey::from_pkcs8(&read("server-key.der", 4096)).unwrap();
-    let presented = Presented::new(chain, key);
+    let presented = Presented::new(chain, key.signer());
     let version = std::env::var("TD_MTA_TEST_PEER_VERSION").unwrap();
     let large = std::env::var("TD_MTA_TEST_PEER_LARGE_TICKET").unwrap();
     // The tickets are sent whether the client would resume or not.

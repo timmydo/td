@@ -834,7 +834,6 @@ mod tests {
                 "td-time",
                 "td-tls",
                 "td-tls-peers",
-                "td-tls-provider",
                 "td-toml",
                 "td-tpm",
                 "td-transport",

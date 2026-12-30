@@ -409,7 +409,7 @@ td-crypto's session contention run is on demand, never in a gate or `ready`:
 td-builder gate-crates crypto-cargo perf --manifest-path td-crypto/Cargo.toml
 ```
 
-It runs the one ignored `tls_session::tests::session_contention` case in
+It runs the one ignored `tls_session::tests::contention::session_contention` case in
 release, through the same bounded output and passing-summary check, in
 about half a minute. It needs no database and no network, and six free
 hardware threads: run it on an otherwise idle host. Its `td-crypto-perf`

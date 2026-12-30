@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 
 use crate::transport;
 
-use crate::client;
+use crate::client::{self, SYSTEM_CA_BUNDLE};
 
 /// What every message starts with.
 pub(crate) const NAME: &str = "td-curl (not curl)";
@@ -66,13 +66,15 @@ usage: td-curl [options] URL
       --connect-timeout S   seconds to connect, TLS included, shared by a host's
                             addresses, for each redirect (default 60)
   -m, --max-time S          seconds for the whole operation (default none)
-      --cacert FILE         trust this bundle, not the system's
+      --cacert FILE         trust this bundle, not the public authorities
   -V, --version             say what this is
   -h, --help                this text
 
-Trust is --cacert, then CURL_CA_BUNDLE, then SSL_CERT_FILE, then
-/etc/ssl/certs/ca-certificates.crt. With none of the first three named, a set
-SSL_CERT_DIR is refused, since a directory is not read.
+Trust is --cacert, then CURL_CA_BUNDLE, then SSL_CERT_FILE, then td's own table
+of the public authorities, which either variable set to the image's own bundle,
+/etc/ssl/certs/ca-certificates.crt, means too.
+With none of the first three named, a set SSL_CERT_DIR is refused, since a
+directory is not read.
 
 A proxy comes from https_proxy, HTTPS_PROXY, http_proxy, all_proxy, ALL_PROXY,
 no_proxy and NO_PROXY, and is always tunneled with CONNECT; SOCKS is refused.
@@ -125,7 +127,7 @@ fn print_exit(text: &str) -> i32 {
 
 fn version() -> String {
     format!(
-        "td-curl {} (td-net, rustls): not curl; `td-curl --help` lists what it does\n",
+        "td-curl {} (td-net): not curl; `td-curl --help` lists what it does\n",
         env!("CARGO_PKG_VERSION")
     )
 }
@@ -435,7 +437,7 @@ fn named_bundle(options: &Options, lookup: &dyn Fn(&str) -> Option<String>) -> O
 fn client_for(
     options: &Options,
     url: &Url,
-    bundle: &str,
+    bundle: Option<&str>,
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Result<transport::Client, Failure> {
     let proxy = client::select_proxy(url.https, &url.host, None, lookup)
@@ -461,6 +463,14 @@ fn client_for(
         .with_user_agent(user_agent))
 }
 
+/// Whether to read the bundle found by `named_bundle`. A workspace tells every
+/// program in it of the image's, which is for those that are not td's: to
+/// td-curl that says nothing, as td's table of the public roots has their
+/// limits, which PEM cannot say. One given by `--cacert` is read whatever it is.
+fn is_read(options: &Options, bundle: &str) -> bool {
+    options.cacert.is_some() || bundle != SYSTEM_CA_BUNDLE
+}
+
 fn fetch(options: &Options, lookup: &dyn Fn(&str) -> Option<String>) -> Result<(), Failure> {
     let named = named_bundle(options, lookup);
     if named.is_none() && lookup("SSL_CERT_DIR").is_some_and(|value| !value.is_empty()) {
@@ -469,6 +479,7 @@ fn fetch(options: &Options, lookup: &dyn Fn(&str) -> Option<String>) -> Result<(
              name a file with --cacert",
         ));
     }
+    let bundle = named.as_deref().filter(|bundle| is_read(options, bundle));
     let first = Url::parse(&options.url).map_err(failed)?;
     // A redirect can only stay on https from here: https to http is refused.
     if options.https_only && !first.https {
@@ -483,7 +494,6 @@ fn fetch(options: &Options, lookup: &dyn Fn(&str) -> Option<String>) -> Result<(
     } else {
         options.output.clone()
     };
-    let bundle = named.unwrap_or_else(|| client::DEFAULT_CA_BUNDLE.to_string());
     let started = Instant::now();
     let home = first.origin_key();
     let mut url = first;
@@ -501,7 +511,7 @@ fn fetch(options: &Options, lookup: &dyn Fn(&str) -> Option<String>) -> Result<(
                 }
             },
         };
-        let client = client_for(options, &url, &bundle, lookup)?;
+        let client = client_for(options, &url, bundle, lookup)?;
         let fields: Vec<(&str, &str)> = if url.origin_key() == home {
             options
                 .headers
@@ -919,8 +929,11 @@ mod tests {
         assert_eq!(named_bundle(&options, &none), None);
         assert_eq!(named_bundle(&options, &cert).unwrap(), "/ssl");
         assert_eq!(named_bundle(&options, &both).unwrap(), "/curl");
+        assert!(is_read(&options, "/curl"));
+        assert!(!is_read(&options, SYSTEM_CA_BUNDLE));
         options.cacert = Some("/flag".to_string());
         assert_eq!(named_bundle(&options, &both).unwrap(), "/flag");
+        assert!(is_read(&options, SYSTEM_CA_BUNDLE));
 
         let options = fetching(&["https://a.test/"]).unwrap();
         let dir = |name: &str| (name == "SSL_CERT_DIR").then(|| "/d".to_string());
@@ -940,10 +953,10 @@ mod tests {
         // reached on the way, which does.
         let options = fetching(&["http://a.test/"]).unwrap();
         let url = Url::parse("http://a.test/").unwrap();
-        assert!(client_for(&options, &url, "/no/such", &none).is_ok());
+        assert!(client_for(&options, &url, Some("/no/such"), &none).is_ok());
         let proxied =
             |name: &str| (name == "http_proxy").then(|| "https://p.test:3128".to_string());
-        let error = client_for(&options, &url, "/no/such", &proxied)
+        let error = client_for(&options, &url, Some("/no/such"), &proxied)
             .err()
             .unwrap();
         assert!(error.message.contains("/no/such"), "{error:?}");

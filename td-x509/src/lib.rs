@@ -2,9 +2,6 @@
 //! trust anchor, and server name checks. td-tls/DESIGN.md, "Certificates", is
 //! normative. Everything here reads public bytes the caller lends and
 //! allocates nothing itself; the clock is an argument.
-//!
-//! The modules name each other through `super`, as td-tls-provider's tests
-//! mount this file as a module of their own.
 
 mod certificate;
 mod constraints;

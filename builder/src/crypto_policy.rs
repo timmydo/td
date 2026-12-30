@@ -1,4 +1,4 @@
-//! Named dependency admission for td-crypto, its TLS engine and consumers.
+//! What td-crypto, its TLS and its consumers are built from.
 
 use std::collections::BTreeSet;
 use std::io::Read;
@@ -10,7 +10,6 @@ pub(crate) const ADMITTED: &[&str] = &[
     "td-http",
     "td-https",
     "td-mta",
-    "td-tls-provider",
     "td-transport",
 ];
 
@@ -38,37 +37,26 @@ pub(crate) const LOCAL_SOURCES: &[&str] = &[
     "td-source-scan",
     "td-std",
     "td-tls",
-    "td-tls-provider",
     "td-transport",
     "td-unicode",
     "td-x509",
 ];
 
-/// The TLS engine under td-crypto. Its manifest names one of the two, and
-/// every admitted crate of that tree is judged by that one.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Engine {
-    /// Rustls through td-tls-provider, each manifest and lock at its digest.
-    Rustls,
-    /// td-tls and td-x509: nothing from outside the repository.
-    Td,
-}
-
-/// td-crypto's dependency lines on td-tls, all of them, as Cargo sorts them.
-const TD_DEPENDENCIES: &[&str] = &[
+/// td-crypto's dependency lines, all of them, as Cargo sorts them.
+pub(crate) const CRYPTO_DEPENDENCIES: &[&str] = &[
     "td-primitives = { path = \"../td-primitives\" }",
     "td-tls = { path = \"../td-tls\" }",
     "td-x509 = { path = \"../td-x509\" }",
 ];
 
 /// SHA-256 of td-crypto's manifest without its blank and comment lines and
-/// those under `[dependencies]`. The same for both engines, so neither changes
-/// a lint, profile, feature or script.
+/// those under `[dependencies]`: its lints and profiles, and that it has no
+/// feature or script.
 const CRYPTO_FRAME: &str = "9082c3dcdedcc5d441011fab6754d00df15ff809b127aff59895c9e0bd8f1dbc";
 
-fn on_td_tls(manifest: &str) -> bool {
+fn crypto_manifest(manifest: &str) -> bool {
     let mut frame = crate::sha256::Sha256::new();
-    let mut dependencies = TD_DEPENDENCIES.iter().copied();
+    let mut dependencies = CRYPTO_DEPENDENCIES.iter().copied();
     let mut inside = false;
     for line in manifest.lines() {
         if line.is_empty() || line.starts_with('#') {
@@ -88,44 +76,14 @@ fn on_td_tls(manifest: &str) -> bool {
     dependencies.next().is_none() && crate::sha256::to_base16(&frame.finalize()) == CRYPTO_FRAME
 }
 
-fn manifest_engine(text: &str) -> Result<Engine, String> {
-    if on_td_tls(text) {
-        return Ok(Engine::Td);
-    }
-    check_pin("td-crypto", "Cargo.toml", text, CRYPTO_MANIFEST).map(|()| Engine::Rustls)
-}
-
-/// The engine of a tree. The change from one to the other is whole: a tree on
-/// td-tls has no td-tls-provider left.
-pub(crate) fn engine(root: &Path) -> Result<Engine, String> {
-    let [manifest, provider] =
-        ["td-crypto/Cargo.toml", "td-tls-provider"].map(|path| root.join(path));
-    let text =
-        std::fs::read_to_string(manifest).map_err(|e| format!("read td-crypto/Cargo.toml: {e}"))?;
-    let engine = manifest_engine(&text)?;
-    match std::fs::symlink_metadata(provider).map_err(|e| e.kind()) {
-        Err(std::io::ErrorKind::NotFound) => Ok(engine),
-        _ if engine == Engine::Rustls => Ok(engine),
-        _ => Err("td-crypto is on td-tls, but td-tls-provider remains".into()),
-    }
-}
-
-/// td-crypto's external lines: td-tls-provider's rustls line exactly, so the
-/// two share one engine with no built-in backend, and Mozilla's roots.
-pub(crate) const DEPENDENCIES: &[&str] = &[
-    "rustls = { version = \"=0.23.49\", default-features = false, features = [\"custom-provider\", \"std\", \"tls12\"] }",
-    "webpki-roots = \"=1.0.12\"",
-];
-
 pub(crate) fn admitted(name: &str) -> bool {
     ADMITTED.contains(&name)
 }
 
-const CRYPTO_MANIFEST: &str = "01b37aefb57370515abaa10ac5626ab02b14833f37b78451a985e604e536a54a";
-
 pub(crate) fn manifest_pin(name: &str, text: &str) -> Result<(), String> {
     let expected = match name {
-        "td-crypto" => return manifest_engine(text).map(drop),
+        "td-crypto" if crypto_manifest(text) => return Ok(()),
+        "td-crypto" => return Err(changed(name, "Cargo.toml")),
         "td-acme" => "d94b1d6fa63add84ac840448337383a905c26edee34cc7903da1237493e107f4",
         "td-alloc" => "c648e55769cba00f7ca1fb07dad9151bdbedb442c926c5746005b8303aef0655",
         "td-calendar" => "8cf37d19085214d0c2d1203ed037db144b301fed5aa81a5d474613db9036736b",
@@ -148,7 +106,6 @@ pub(crate) fn manifest_pin(name: &str, text: &str) -> Result<(), String> {
         "td-source-scan" => "a380afb246633ec088b69078cd005c4d86fbccc442fac738bce8aa2519abd3c1",
         "td-std" => "5ef0e6428f3d5e6a27cef75a95509a0ec190bec1aae97758e5e3fdc6bf3d4c01",
         "td-tls" => "03b4c39b4c4fc63eef875ca16e63b30ff438c0188a7bd54462db768b93add2d6",
-        "td-tls-provider" => "69033785243106884cc969350619d0446113f4b8fe16a702160026764152ba29",
         "td-transport" => "20674c7d7b515becb89146ba3d4b1655eebbc570fedba721d5a11612535141c5",
         "td-unicode" => "35c8e540aaed88a68ee67bb2a9a602955a4099e40dcafd0f67b2864dc76e4dcd",
         "td-x509" => "3fd95002213ccf482e7981c505e0d5c217714cbe474d1122aed017da5fecc610",
@@ -161,19 +118,14 @@ pub(crate) fn manifest_pin(name: &str, text: &str) -> Result<(), String> {
     check_pin(name, "Cargo.toml", text, expected)
 }
 
-/// Rustls's locks are held to their digests. An admitted crate's on td-tls is
-/// held to its exact local graph, no package with a source; its siblings'
-/// keep their digests.
-pub(crate) fn lock_pin(engine: Engine, name: &str, text: &str) -> Result<(), String> {
-    if engine == Engine::Td && admitted(name) {
-        return local_lock(name, text);
-    }
+/// An admitted crate's lock is held to its exact local graph, no package with
+/// a source; its siblings' to their digests.
+pub(crate) fn lock_pin(name: &str, text: &str) -> Result<(), String> {
     let expected = match name {
-        "td-acme" => "128971672175cff9c51cf1b2e8f612cf3f6b6ab87d5be5829e261ad6bae64eba",
+        _ if admitted(name) => return local_lock(name, text),
         "td-alloc" => "57ca82966628b4967d2feda6313331020e1e33a3ec0726ba7d5f16277bf2320d",
         "td-calendar" => "2ff3499968dbcd6f344b770b95966f79ed4e049ec312fe3285bcc72365f85293",
         "td-civil" => "ec02ec2070400317abe5992803e9497f5cefe3e8337ccd566b04ad4fb6a6fae4",
-        "td-crypto" => "6be57fd720ca49ac5b19c82f4cc919b62484499f72c4ffe3f5b71a3f71292654",
         "td-db-client" => "b5a4890eca6daf61c72bc7844e8f8b4853ddc0213a366faaf789f4d713f2398e",
         "td-db-types" => "c1ca2ca0842862124825fe233c47c99370f9fd383bb3684b79030d96ef7f729b",
         "td-encoding" => "ff47e0242e7ae8412bec4945e512f34af71dae371b5e2a75925f9aaa6f05e9cb",
@@ -181,19 +133,14 @@ pub(crate) fn lock_pin(engine: Engine, name: &str, text: &str) -> Result<(), Str
         "td-h1" => "9be647d645d38a4637d7243832409656b420bd7308e365e24461d905249d4473",
         "td-header" => "2862fd9186d5cdef3d645af0b43dee9f77ba51beee5d98219e5aae30db11eabc",
         "td-html" => "6b7524012354ff41ee5c6df66a33f0ac359dc93ec87b29cfe75c3658cc36a081",
-        "td-http" => "e74038d37094eb76f5ca2a8bd00dba8b1b527ebaab0aff23ae077e633f8638bd",
-        "td-https" => "c2b3d599ea6dc86f5bbaa946ca1ab00329e4ec8e1963ee22f07efebf775be7aa",
         "td-json" => "6ac5a50e09d493979e6b7c43a4553489537e428e001be5b44e99942425a0a9d2",
         "td-mime" => "959581604be8f7342e98c1356b80e32bc43527173c5f0fd3e5b9365f6421c614",
-        "td-mta" => "8f2737191a2c5b124aa1a38d769ee2aa75cb777a0877ee847fb1a5a8517acd65",
         "td-mta-schema" => "46926dac0b8db67b1c92ae58206bae933023f9ea696b6dd1301138fef8e534a5",
         "td-nfc" => "6b447fb42d5b4e2aa2a02da0817647db6f178d445f8dc3861c7c9a011cce4695",
         "td-primitives" => "388616b0ea8bc440730c90424f57a66dd8921b6c6b08ab2518d51d6da561fd13",
         "td-source-scan" => "1b14eed16717e72e43ad4e8bbc33976a11fc3039bff763852ca1cb1a23010542",
         "td-std" => "dcbb42c1e823d334a50812344127347b8cd6e4aef4aee86fc61347a497c984e7",
         "td-tls" => "88ef79d1cfafdb8f26d6fe8e86ce902b6f0b7f29e3732558f57f0ac886d5c40b",
-        "td-tls-provider" => "c262a972677fabd882179883e41b22f1da2745f42e2d48681fbb0372fb8a171b",
-        "td-transport" => "d28cd81ceb5882def88311ef73ca94cef2963b47b50fb19252eea7af7b4cc773",
         "td-unicode" => "9aebff351c846be240eada06183b3efd5d2b7d501c22f707e21d050b02c32b1b",
         "td-x509" => "905ab7f7f236cac8c943f191109cabc6ba3eb06e97030ab2f157b984a2b9b287",
         _ => {
@@ -208,11 +155,11 @@ pub(crate) fn lock_pin(engine: Engine, name: &str, text: &str) -> Result<(), Str
 fn local_lock(name: &str, text: &str) -> Result<(), String> {
     // No name is twice in either list.
     let names = crate::crate_policy::lock_package_names(name, text)?;
-    if names.len() != active_local(Engine::Td, name).count()
-        || !active_local(Engine::Td, name).all(|local| names.iter().any(|found| found == local))
+    if names.len() != active_local(name).count()
+        || !active_local(name).all(|local| names.iter().any(|found| found == local))
     {
         return Err(format!(
-            "{name}/Cargo.lock is not the reviewed local graph on td-tls: {names:?}"
+            "{name}/Cargo.lock is not the reviewed local graph: {names:?}"
         ));
     }
     Ok(())
@@ -221,11 +168,13 @@ fn local_lock(name: &str, text: &str) -> Result<(), String> {
 fn check_pin(name: &str, file: &str, text: &str, expected: &str) -> Result<(), String> {
     let actual = crate::sha256::hex_digest(text.as_bytes());
     if actual != expected {
-        return Err(format!(
-            "{name}/{file} differs from the reviewed crypto source pin; review the manifest, lock and feature closure before updating this policy"
-        ));
+        return Err(changed(name, file));
     }
     Ok(())
+}
+
+fn changed(name: &str, file: &str) -> String {
+    format!("{name}/{file} differs from the reviewed crypto source pin; review the manifest, lock and feature closure before updating this policy")
 }
 
 /// Cargo can inject environment controls and replace a native `links` build
@@ -292,46 +241,10 @@ pub(crate) fn no_build_script(root: &Path, name: &str) -> Result<(), String> {
     }
 }
 
-// Cargo metadata can include inactive optional edges. Cargo tree's selected
-// normal/build graph is checked separately from the complete locked sources.
-// td-crypto's graph is td-tls-provider's and Mozilla's roots: no package in it
-// has a build script that compiles C. Consumers add only local crates.
-const ACTIVE: &str = "webpki-roots v1.0.12|
-";
-
-/// td-tls-provider's selected graph: rustls with no built-in backend, its
-/// cryptography all td-primitives, which is std only.
-const TLS_PROVIDER_ACTIVE: &str = "once_cell v1.21.4|alloc,race,std
-rustls v0.23.49|custom-provider,std,tls12
-rustls-pki-types v1.16.0|alloc,default,std
-rustls-webpki v0.103.17|alloc,std
-subtle v2.6.1|
-untrusted v0.9.0|
-zeroize v1.9.2|alloc,default
-";
-
-/// Vendored directory names (`name-version`) of the packages the admitted
-/// graphs compile. Locked-only packages contribute no code to an artifact.
-pub(crate) fn active_vendor_dirs() -> BTreeSet<String> {
-    ACTIVE
-        .lines()
-        .chain(TLS_PROVIDER_ACTIVE.lines())
-        .filter_map(|line| {
-            let (name, rest) = line.split_once(" v")?;
-            let version = rest.split(['|', ' ']).next()?;
-            Some(format!("{name}-{version}"))
-        })
-        .collect()
-}
-
-/// Each admitted consumer has its own exact local graph. The layers are
+/// Each admitted crate has its own exact local graph. The layers are
 /// cumulative until the split between the gateway and mail.
-fn active_local(engine: Engine, name: &str) -> impl Iterator<Item = &'static str> + '_ {
-    let tls: &[&str] = match engine {
-        Engine::Rustls => &["td-primitives", "td-tls-provider"],
-        Engine::Td => &["td-primitives", "td-tls", "td-x509"],
-    };
-    const CRYPTO: &[&str] = &["td-crypto"];
+fn active_local(name: &str) -> impl Iterator<Item = &'static str> + '_ {
+    const CRYPTO: &[&str] = &["td-crypto", "td-primitives", "td-tls", "td-x509"];
     const TRANSPORT: &[&str] = &["td-calendar", "td-transport"];
     const HTTP: &[&str] = &["td-alloc", "td-h1", "td-http", "td-std"];
     const ACME: &[&str] = &["td-acme", "td-civil", "td-json"];
@@ -350,7 +263,6 @@ fn active_local(engine: Engine, name: &str) -> impl Iterator<Item = &'static str
         "td-unicode",
     ];
     let layers: Option<&[&[&str]]> = match name {
-        "td-tls-provider" if engine == Engine::Rustls => Some(&[]),
         "td-crypto" => Some(&[CRYPTO]),
         "td-transport" => Some(&[CRYPTO, TRANSPORT]),
         "td-http" => Some(&[CRYPTO, TRANSPORT, HTTP]),
@@ -359,52 +271,27 @@ fn active_local(engine: Engine, name: &str) -> impl Iterator<Item = &'static str
         "td-mta" => Some(&[CRYPTO, TRANSPORT, HTTP, ACME, MAIL]),
         _ => None,
     };
-    layers.into_iter().flat_map(move |layers| {
-        std::iter::once(tls)
-            .chain(layers.iter().copied())
-            .flat_map(|layer| layer.iter().copied())
-    })
+    layers
+        .into_iter()
+        .flatten()
+        .flat_map(|layer| layer.iter().copied())
 }
 
-/// The host always extracts the shared vendor from td-crypto's lock.
 /// Portable mail also builds td-primitives' tests with td-source-scan.
-pub(crate) fn sources(engine: Engine, name: &str) -> impl Iterator<Item = &'static str> + '_ {
-    active_local(engine, name)
-        .chain((name == "td-tls-provider").then_some("td-crypto"))
-        .chain((name == "td-mta").then_some("td-source-scan"))
+pub(crate) fn sources(name: &str) -> impl Iterator<Item = &'static str> + '_ {
+    active_local(name).chain((name == "td-mta").then_some("td-source-scan"))
 }
 
-/// Refuses a crate that a tree on this engine has no graph for.
-pub(crate) fn on(engine: Engine, name: &str) -> Result<(), String> {
-    match active_local(engine, name).next() {
-        Some(_) => Ok(()),
-        None => Err(format!(
-            "{name} has no external crypto dependency admission"
-        )),
-    }
-}
-
+/// Cargo tree's selected normal and build graph, held to the same names.
 pub(crate) fn active_graph(root: &Path, name: &str, output: &str) -> Result<(), String> {
-    active_graph_in(engine(root)?, root, name, output)
-}
-
-/// `active_graph` where Cargo ran in `view`, for a tree on `engine`.
-pub(crate) fn active_graph_in(
-    engine: Engine,
-    view: &Path,
-    name: &str,
-    output: &str,
-) -> Result<(), String> {
-    on(engine, name)?;
-    let (provider, crypto) = match engine {
-        Engine::Rustls if name == "td-tls-provider" => (TLS_PROVIDER_ACTIVE, ""),
-        Engine::Rustls => (TLS_PROVIDER_ACTIVE, ACTIVE),
-        Engine::Td => ("", ""),
-    };
+    if !admitted(name) {
+        return Err(format!(
+            "{name} has no external crypto dependency admission"
+        ));
+    }
     let mut expected = BTreeSet::new();
-    expected.extend(provider.lines().chain(crypto.lines()).map(str::to_owned));
-    for package in active_local(engine, name) {
-        let path = view
+    for package in active_local(name) {
+        let path = root
             .join(package)
             .canonicalize()
             .map_err(|e| format!("resolve {package} source: {e}"))?;
@@ -422,14 +309,8 @@ pub(crate) fn active_graph_in(
     Ok(())
 }
 
-/// td-tls-provider's one external line: rustls's engine and nothing else, its
-/// built-in backends off.
-pub(crate) const TLS_PROVIDER_DEPENDENCIES: &[&str] = &[
-    "rustls = { version = \"=0.23.49\", default-features = false, features = [\"custom-provider\", \"std\", \"tls12\"] }",
-];
-
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
     fn root() -> std::path::PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -555,10 +436,8 @@ pub(crate) mod tests {
             )
             .is_err());
             let foreign = format!("{lock}\n[[package]]\nname = \"foreign\"\nversion = \"1.0.0\"\n");
-            for engine in [Engine::Rustls, Engine::Td] {
-                assert!(lock_pin(engine, name, &lock).is_ok());
-                assert!(lock_pin(engine, name, &foreign).is_err());
-            }
+            assert!(lock_pin(name, &lock).is_ok());
+            assert!(lock_pin(name, &foreign).is_err());
             assert!(!admitted(name));
         }
     }
@@ -574,8 +453,7 @@ pub(crate) mod tests {
             let manifest = std::fs::read_to_string(root.join(name).join("Cargo.toml")).unwrap();
             let lock = std::fs::read_to_string(root.join(name).join("Cargo.lock")).unwrap();
             assert!(manifest_pin(name, &manifest).is_ok());
-            assert!(lock_pin(Engine::Rustls, name, &lock).is_ok());
-            assert!(lock_pin(Engine::Td, name, &lock).is_err());
+            assert!(lock_pin(name, &lock).is_ok());
             for bad in [
                 format!("{manifest}\n[build-dependencies]\ncc = \"1\"\n"),
                 manifest.replace("[dependencies]", "[target.'cfg(unix)'.dependencies]"),
@@ -583,399 +461,82 @@ pub(crate) mod tests {
             ] {
                 assert!(manifest_pin(name, &bad).is_err());
             }
-            for bad in [
-                lock.replace("version = \"0.23.49\"", "version = \"0.23.45\""),
-                lock.replace("checksum = \"", "checksum = \"0"),
-                format!("{lock}\n[[package]]\nname = \"unapproved\"\nversion = \"1.0.0\"\n"),
-            ] {
-                assert!(lock_pin(Engine::Rustls, name, &bad).is_err());
-            }
-            assert!(manifest_pin("td-other", &manifest).is_err());
-            assert!(lock_pin(Engine::Rustls, "td-other", &lock).is_err());
-        }
-        let manifest = std::fs::read_to_string(root.join("td-tls-provider/Cargo.toml")).unwrap();
-        let lock = std::fs::read_to_string(root.join("td-tls-provider/Cargo.lock")).unwrap();
-        assert!(manifest_pin("td-tls-provider", &manifest).is_ok());
-        assert!(lock_pin(Engine::Rustls, "td-tls-provider", &lock).is_ok());
-        for line in TLS_PROVIDER_DEPENDENCIES {
-            assert!(manifest.lines().any(|candidate| candidate == *line));
-        }
-        // The hash pins are what refuse these: any byte changed reds, a
-        // backend feature or extra dependency among them.
-        for bad in [
-            format!("{manifest}\n[build-dependencies]\ncc = \"1\"\n"),
-            manifest.replace("\"custom-provider\", ", ""),
-            manifest.replace("\"tls12\"]", "\"tls12\", \"ring\"]"),
-            manifest.replace("[dependencies]", "[dependencies]\nlog = \"0.4\""),
-        ] {
-            assert!(manifest_pin("td-tls-provider", &bad).is_err());
-        }
-        for bad in [
-            lock.replace("version = \"0.23.49\"", "version = \"0.23.45\""),
-            lock.replace("checksum = \"", "checksum = \"0"),
-            format!("{lock}\n[[package]]\nname = \"unapproved\"\nversion = \"1.0.0\"\n"),
-        ] {
-            assert!(lock_pin(Engine::Rustls, "td-tls-provider", &bad).is_err());
-        }
-    }
-
-    fn lock_of<'a>(names: impl IntoIterator<Item = &'a str>) -> String {
-        names
-            .into_iter()
-            .fold(String::from("version = 4\n"), |lock, name| {
-                format!("{lock}\n[[package]]\nname = \"{name}\"\nversion = \"0.1.0\"\n")
-            })
-    }
-
-    /// td-crypto's manifest and an admitted lock as the change to td-tls
-    /// leaves them, made from the ones on Rustls.
-    pub(crate) fn moved(manifest: &str) -> String {
-        let (before, rest) = manifest.split_once("[dependencies]\n").unwrap();
-        let (_, after) = rest.split_once("\n\n").unwrap();
-        format!(
-            "{before}[dependencies]\n{}\n\n{after}",
-            TD_DEPENDENCIES.join("\n")
-        )
-    }
-
-    fn locals_on_td_tls(lock: &str) -> Vec<&str> {
-        lock.lines()
-            .filter_map(|line| line.strip_prefix("name = \"")?.strip_suffix('"'))
-            .filter(|name| name.starts_with("td-") && *name != "td-tls-provider")
-            .chain(["td-tls", "td-x509"])
-            .collect()
-    }
-
-    #[test]
-    fn the_manifest_on_td_tls_changes_nothing_but_its_dependencies() {
-        let Ok(manifest) = std::fs::read_to_string(root().join("td-crypto/Cargo.toml")) else {
-            return;
-        };
-        assert_eq!(manifest_engine(&manifest), Ok(Engine::Rustls));
-        let next = moved(&manifest);
-        assert_eq!(manifest_engine(&next), Ok(Engine::Td));
-        assert_eq!(
-            manifest_engine(&format!("# another word\n{next}")),
-            Ok(Engine::Td)
-        );
-        let first = TD_DEPENDENCIES[0];
-        for bad in [
-            format!("{next}\n[build-dependencies]\ncc = \"1\"\n"),
-            format!("{next}\n[dev-dependencies]\nrustls = \"0.23\"\n"),
-            format!("{next}\n[features]\ndefault = []\n"),
-            format!("{next}\n[profile.release]\ndebug-assertions = true\n"),
-            format!("{next}\n[patch.crates-io]\n"),
-            format!("{next}\n[dependencies.ring]\nversion = \"0.17\"\n"),
-            next.replace("[workspace]", "[workspace]\ndependencies = {}"),
-            next.replace("[package]", "[package]\nbuild = \"custom-build.rs\""),
-            next.replace("[package]", "[package]\n links = \"crypto\""),
-            next.replace("unwrap_used = \"deny\"", "unwrap_used = \"allow\""),
-            next.replace(first, &format!("{first}\n{}", DEPENDENCIES[1])),
-            next.replace(first, DEPENDENCIES[0]),
-            next.replace(first, "td-primitives = { path = \"../elsewhere\" }"),
-            next.replace(&format!("{first}\n"), ""),
-            next.replace(
-                first,
-                &format!("{first}\ntd-tls-provider = {{ path = \"../td-tls-provider\" }}"),
-            ),
-            // The right line, spelled otherwise.
-            next.replace(first, &format!("{first} # ring = \"0.17\"")),
-            next.replace(first, &format!(" {first}")),
-        ] {
-            assert!(manifest_engine(&bad).is_err(), "{bad}");
-        }
-    }
-
-    #[test]
-    fn a_tree_on_td_tls_is_judged_whole_and_by_names() {
-        let source = root();
-        if !source.join("td-crypto/Cargo.toml").exists() {
-            return;
-        }
-        let _cleanup = crate::test_temp::TempDir::new("td-crypto-on-td-tls").unwrap();
-        let tree = _cleanup.join("fixture");
-        std::fs::create_dir_all(tree.join(".cargo")).unwrap();
-        std::fs::copy(
-            source.join(".cargo/config.toml"),
-            tree.join(".cargo/config.toml"),
-        )
-        .unwrap();
-        std::fs::write(
-            tree.join("Cargo.toml"),
-            "[workspace]\nmembers = [\"builder\"]\n",
-        )
-        .unwrap();
-        // Dev siblings too: the roster wants every name it reads.
-        let mut pending: Vec<String> = LOCAL_SOURCES.iter().map(|name| (*name).into()).collect();
-        while let Some(name) = pending.pop() {
-            let to = tree.join(&name);
-            if to.exists() {
-                continue;
-            }
-            std::fs::create_dir(&to).unwrap();
-            for file in ["Cargo.toml", "Cargo.lock"] {
-                std::fs::copy(source.join(&name).join(file), to.join(file)).unwrap();
-            }
-            let manifest = std::fs::read_to_string(to.join("Cargo.toml")).unwrap();
-            pending.extend(manifest.lines().filter_map(|line| {
-                let (name, _) = line.split_once(" = { path = \"../td-")?;
-                (!name.starts_with('#')).then(|| name.to_string())
-            }));
-        }
-        let judge = || -> Result<(), String> {
-            for (lock, members) in crate::crate_policy::dependency_free_locks(&tree)? {
-                if lock != "Cargo.lock" {
-                    crate::crate_policy::assert_dependency_free(&tree, &lock, &members)?;
-                }
-            }
-            for name in ADMITTED.iter().filter(|name| tree.join(name).exists()) {
-                crate::crypto_build::validate(&tree, name)?;
-            }
-            Ok(())
-        };
-        judge().unwrap();
-        assert_eq!(engine(&tree), Ok(Engine::Rustls));
-        let reader = tree.join("td-reader");
-        let add_reader = || {
-            std::fs::create_dir(&reader).unwrap();
-            std::fs::write(
-                reader.join("Cargo.toml"),
-                "[package]\nname = \"td-reader\"\nversion = \"0.1.0\"\n[dependencies]\ntd-crypto = { path = \"../td-crypto\" }\n",
-            )
-            .unwrap();
-        };
-        add_reader();
-        assert!(judge().unwrap_err().contains("may not inherit"));
-        std::fs::remove_dir_all(&reader).unwrap();
-
-        let manifest = tree.join("td-crypto/Cargo.toml");
-        let rustls = std::fs::read_to_string(&manifest).unwrap();
-        std::fs::write(&manifest, moved(&rustls)).unwrap();
-        assert!(judge().unwrap_err().contains("td-tls-provider remains"));
-        std::fs::remove_dir_all(tree.join("td-tls-provider")).unwrap();
-        assert!(judge().unwrap_err().contains("external `source = `"));
-        let consumers: Vec<&str> = ADMITTED
-            .iter()
-            .copied()
-            .filter(|name| *name != "td-tls-provider")
-            .collect();
-        for name in &consumers {
-            let lock = tree.join(name).join("Cargo.lock");
-            let old = std::fs::read_to_string(&lock).unwrap();
-            assert!(judge().is_err(), "{name} is still on Rustls");
-            std::fs::write(&lock, lock_of(locals_on_td_tls(&old))).unwrap();
-        }
-        assert_eq!(engine(&tree), Ok(Engine::Td));
-        judge().unwrap();
-        for judged in [
-            active_graph(&tree, "td-tls-provider", ""),
-            crate::crypto_build::validate_sources(&tree, "td-tls-provider"),
-        ] {
-            assert!(judged.unwrap_err().contains("no external crypto"));
-        }
-        // Nothing external is left to inherit: any crate may read these.
-        add_reader();
-        let four = ["td-crypto", "td-primitives", "td-tls", "td-x509"];
-        let lock = lock_of(four.into_iter().chain(["td-reader"]));
-        std::fs::write(reader.join("Cargo.lock"), &lock).unwrap();
-        judge().unwrap();
-        let ring = "\n[[package]]\nname = \"ring\"\nversion = \"0.17.14\"\n";
-        std::fs::write(reader.join("Cargo.lock"), format!("{lock}{ring}")).unwrap();
-        assert!(judge().unwrap_err().contains("`ring`"));
-        std::fs::remove_dir_all(&reader).unwrap();
-
-        for name in &consumers {
-            let path = tree.join(name).join("Cargo.lock");
-            let good = std::fs::read_to_string(&path).unwrap();
             let entry = "name = \"td-x509\"\nversion = \"0.1.0\"\n";
             for bad in [
-                format!("{good}\n[[package]]\nname = \"ring\"\nversion = \"0.17.14\"\n"),
-                good.replace(
+                format!("{lock}\n[[package]]\nname = \"ring\"\nversion = \"0.17.14\"\n"),
+                lock.replace(
                     entry,
                     &format!("{entry}source = \"registry+https://example.org\"\n"),
                 ),
-                good.replace("name = \"td-x509\"", "name = \"td-tls-provider\""),
-                good.replace(&format!("\n[[package]]\n{entry}"), ""),
-                format!("{good}\n[[package]]\nname = \"td-ssh\"\nversion = \"0.1.0\"\n"),
-                format!("{good}\n[metadata]\n"),
+                lock.replace("name = \"td-x509\"", "name = \"rustls\""),
+                format!("{lock}\n[[package]]\nname = \"td-ssh\"\nversion = \"0.1.0\"\n"),
+                format!("{lock}\n[metadata]\n"),
                 "version = 4\n".into(),
             ] {
-                assert_ne!(bad, good);
-                assert!(lock_pin(Engine::Td, name, &bad).is_err(), "{name}: {bad}");
+                assert_ne!(bad, lock);
+                assert!(lock_pin(name, &bad).is_err(), "{name}: {bad}");
             }
-        }
-
-        let row = |package: &str| {
-            let path = tree.join(package).canonicalize().unwrap();
-            format!("{package} v0.1.0 ({})|\n", path.display())
-        };
-        for name in consumers {
-            let lock = std::fs::read_to_string(tree.join(name).join("Cargo.lock")).unwrap();
-            let names = crate::crate_policy::lock_package_names(name, &lock).unwrap();
-            let graph: String = names.iter().map(|package| row(package)).collect();
-            active_graph(&tree, name, &graph).unwrap();
-            for bad in [
-                format!("{graph}rustls v0.23.49|custom-provider,std,tls12\n"),
-                format!("{graph}{ACTIVE}"),
-                graph.replace(&row("td-tls"), ""),
-                graph.replace(&row("td-x509"), &row("td-x509").replace("|", "|oracle")),
-            ] {
-                assert!(active_graph(&tree, name, &bad).is_err(), "{name}");
-            }
+            assert!(manifest_pin("td-other", &manifest).is_err());
+            assert!(lock_pin("td-other", &lock).is_err());
         }
     }
 
     #[test]
-    fn active_vendor_dirs_name_every_active_package_and_no_locked_only_one() {
-        let dirs = active_vendor_dirs();
-        // The graphs share packages: td-tls-provider's rustls closure is the
-        // crypto graph's under other features.
-        let packages: BTreeSet<&str> = ACTIVE
-            .lines()
-            .chain(TLS_PROVIDER_ACTIVE.lines())
-            .filter_map(|line| line.split_once('|').map(|(package, _)| package))
-            .collect();
-        assert_eq!(dirs.len(), packages.len());
-        assert!(dirs.contains("webpki-roots-1.0.12"));
-        assert!(!dirs.contains("aws-lc-rs-1.19.0"));
-        assert!(!dirs.contains("cc-1.15.0"));
-        assert!(dirs.contains("rustls-0.23.49"));
-        // The mail graph compiles no runtime.
-        assert!(!dirs.iter().any(|dir| dir.starts_with("tokio")));
-        assert!(!dirs.contains("ring-0.17.14"));
-        // A name or version that drifted from the lock would match no vendored
-        // directory, and its notice would silently stop being required.
-        let lock = std::fs::read_to_string(root().join("td-crypto/Cargo.lock")).unwrap();
-        let mut locked = BTreeSet::new();
-        let mut name = None;
-        for line in lock.lines() {
-            if let Some(value) = line.strip_prefix("name = ") {
-                name = Some(value.trim_matches('"').to_string());
-            } else if let (Some(value), Some(name)) = (line.strip_prefix("version = "), &name) {
-                locked.insert(format!("{name}-{}", value.trim_matches('"')));
-            }
-        }
-        let missing: Vec<_> = dirs.difference(&locked).collect();
-        assert!(
-            missing.is_empty(),
-            "not in td-crypto/Cargo.lock: {missing:?}"
-        );
-    }
-
-    /// Every registry package (name, version, checksum) of a lock.
-    fn registry_packages(lock: &str) -> BTreeSet<(String, String, String)> {
-        lock.split("[[package]]")
-            .filter_map(|entry| {
-                let field = |key: &str| {
-                    entry.lines().find_map(|line| {
-                        line.strip_prefix(key)
-                            .map(|value| value.trim_matches('"').to_string())
-                    })
-                };
-                Some((
-                    field("name = ")?,
-                    field("version = ")?,
-                    field("checksum = ")?,
-                ))
-            })
-            .collect()
-    }
-
-    #[test]
-    fn every_admitted_lock_is_served_by_the_crypto_vendor() {
-        let root = root();
-        let Ok(lock) = std::fs::read_to_string(root.join("td-crypto/Cargo.lock")) else {
-            eprintln!("SKIP: builder-only source tree has no td-crypto lock");
+    fn the_crypto_manifest_is_its_frame_and_its_dependency_lines() {
+        let Ok(manifest) = std::fs::read_to_string(root().join("td-crypto/Cargo.toml")) else {
             return;
         };
-        let vendor = registry_packages(&lock);
-        assert!(vendor.iter().any(|(name, ..)| name == "rustls"));
-        for name in ADMITTED {
-            let lock = std::fs::read_to_string(root.join(name).join("Cargo.lock")).unwrap();
-            let packages = registry_packages(&lock);
-            if *name == "td-tls-provider" {
-                assert!(packages.is_subset(&vendor));
-            } else {
-                assert_eq!(packages, vendor, "{name}");
-            }
-            let mut drifted = packages;
-            let (pkg, version, checksum) = drifted.pop_first().unwrap();
-            drifted.insert((pkg, version, format!("0{checksum}")));
-            assert!(!drifted.is_subset(&vendor));
+        assert!(crypto_manifest(&manifest));
+        assert!(crypto_manifest(&format!("# another word\n{manifest}")));
+        let first = CRYPTO_DEPENDENCIES[0];
+        for bad in [
+            format!("{manifest}\n[dev-dependencies]\nrustls = \"0.23\"\n"),
+            format!("{manifest}\n[features]\ndefault = []\n"),
+            format!("{manifest}\n[profile.release]\ndebug-assertions = true\n"),
+            format!("{manifest}\n[patch.crates-io]\n"),
+            format!("{manifest}\n[dependencies.ring]\nversion = \"0.17\"\n"),
+            manifest.replace("[workspace]", "[workspace]\ndependencies = {}"),
+            manifest.replace("[package]", "[package]\nbuild = \"custom-build.rs\""),
+            manifest.replace("[package]", "[package]\n links = \"crypto\""),
+            manifest.replace("unwrap_used = \"deny\"", "unwrap_used = \"allow\""),
+            manifest.replace(first, "rustls = \"=0.23.49\""),
+            manifest.replace(first, "td-primitives = { path = \"../elsewhere\" }"),
+            manifest.replace(&format!("{first}\n"), ""),
+            // The right line, spelled otherwise.
+            manifest.replace(first, &format!("{first} # ring = \"0.17\"")),
+            manifest.replace(first, &format!(" {first}")),
+        ] {
+            assert_ne!(bad, manifest);
+            assert!(!crypto_manifest(&bad), "{bad}");
         }
     }
 
     #[test]
-    fn active_graph_rejects_inactive_backend_and_feature_drift() {
+    fn active_graph_is_the_exact_local_one() {
         let root = root();
         if !root.join("td-crypto").is_dir() {
             return;
         }
-        let crypto = root.join("td-crypto").canonicalize().unwrap();
-        let provider = root.join("td-tls-provider").canonicalize().unwrap();
-        let primitives = root.join("td-primitives").canonicalize().unwrap();
-        let tls = format!(
-            "{TLS_PROVIDER_ACTIVE}td-tls-provider v0.1.0 ({})|\ntd-primitives v0.1.0 ({})|\n",
-            provider.display(),
-            primitives.display()
-        );
-        let graph = format!("{tls}{ACTIVE}td-crypto v0.1.0 ({})|\n", crypto.display());
-        assert!(active_graph(&root, "td-crypto", &graph).is_ok());
-        for bad in [
-            // A built-in backend, or a C build, back in the selected graph.
-            format!("{graph}ring v0.17.14|alloc\n"),
-            format!("{graph}aws-lc-rs v1.19.0|alloc,aws-lc-sys,non-fips,prebuilt-nasm\n"),
-            format!("{graph}cc v1.15.0|parallel\n"),
-            graph.replace(
-                "rustls v0.23.49|custom-provider,std,tls12",
-                "rustls v0.23.49|aws-lc-rs,aws_lc_rs,custom-provider,std,tls12",
-            ),
-            graph.replace(
-                "rustls-webpki v0.103.17|alloc,std",
-                "rustls-webpki v0.103.17|alloc,ring,std",
-            ),
-            graph.replace("webpki-roots v1.0.12|\n", ""),
-            graph.replace(&crypto.display().to_string(), "/wrong/source"),
-            graph.replace(
-                &format!("td-tls-provider v0.1.0 ({})|\n", provider.display()),
-                "",
-            ),
-            graph.replace(
-                &format!("td-primitives v0.1.0 ({})|\n", primitives.display()),
-                "",
-            ),
-        ] {
-            assert!(active_graph(&root, "td-crypto", &bad).is_err());
-        }
-        // The local names come from the independently pinned locks.
+        let row = |package: &str| {
+            let path = root.join(package).canonicalize().unwrap();
+            format!("{package} v0.1.0 ({})|\n", path.display())
+        };
+        // The local names come from the locks.
         // The only dev edges of admitted roots also occur as normal edges.
         let mut staged = BTreeSet::new();
         for &name in ADMITTED {
-            for engine in [Engine::Rustls, Engine::Td] {
-                staged.extend(sources(engine, name));
-            }
-            if matches!(name, "td-crypto" | "td-tls-provider") {
-                continue;
-            }
+            staged.extend(sources(name));
             let lock = std::fs::read_to_string(root.join(name).join("Cargo.lock")).unwrap();
-            let mut consumer = format!("{TLS_PROVIDER_ACTIVE}{ACTIVE}");
-            let mut locals = Vec::new();
-            for package in lock.lines().filter_map(|line| {
-                line.strip_prefix("name = \"")?
-                    .strip_suffix('"')
-                    .filter(|pkg| pkg.starts_with("td-"))
-            }) {
-                let path = root.join(package).canonicalize().unwrap();
-                let row = format!("{package} v0.1.0 ({})|\n", path.display());
-                consumer.push_str(&row);
-                locals.push(row);
-            }
-            active_graph(&root, name, &consumer).unwrap();
-            for row in locals {
+            let names = crate::crate_policy::lock_package_names(name, &lock).unwrap();
+            let graph: String = names.iter().map(|package| row(package)).collect();
+            active_graph(&root, name, &graph).unwrap();
+            for package in &names {
+                let row = row(package);
                 for changed in [
-                    consumer.replace(&row, ""),
-                    consumer.replace(&row, &row.replace("v0.1.0", "v0.2.0")),
-                    consumer.replace(&row, &row.replace(" (", " (/wrong")),
+                    graph.replace(&row, ""),
+                    graph.replace(&row, &row.replace("v0.1.0", "v0.2.0")),
+                    graph.replace(&row, &row.replace(" (", " (/wrong")),
+                    graph.replace(&row, &row.replace('|', "|oracle")),
                 ] {
                     assert!(
                         active_graph(&root, name, &changed).is_err(),
@@ -984,45 +545,21 @@ pub(crate) mod tests {
                 }
             }
             for bad in [
-                format!("{consumer}tokio v1.52.0|default\n"),
-                format!("{consumer}ring v0.17.14|alloc\n"),
-                consumer.replace("tls12", "tls12,ring"),
+                format!("{graph}sha2 v0.11.3|default\n"),
+                format!("{graph}webpki-roots v1.0.12|\n"),
+                format!("{graph}cc v1.15.0|parallel\n"),
+                format!("{graph}ring v0.17.14|alloc\n"),
+                format!("{graph}rustls v0.23.49|custom-provider,std,tls12\n"),
+                format!("{graph}{}", row("td-ssh")),
             ] {
-                assert!(active_graph(&root, name, &bad).is_err());
+                assert!(active_graph(&root, name, &bad).is_err(), "{name}");
             }
-            assert!(active_graph(&root, "td-other", &consumer).is_err());
-            assert!(active_graph(&root, name, &graph).is_err());
+            assert!(active_graph(&root, "td-other", &graph).is_err());
         }
         assert_eq!(staged, LOCAL_SOURCES.iter().copied().collect());
-        for engine in [Engine::Rustls, Engine::Td] {
-            for name in ["td-db-client", "td-db-types", "td-mta-schema"] {
-                assert!(sources(engine, "td-mta").any(|source| source == name));
-                assert!(!sources(engine, "td-https").any(|source| source == name));
-            }
-        }
-        assert!(active_graph(&root, "td-tls-provider", &tls).is_ok());
-        assert!(active_graph(&root, "td-crypto", &tls).is_err());
-        assert!(active_graph(&root, "td-tls-provider", &graph).is_err());
-        for bad in [
-            format!("{tls}ring v0.17.14|alloc\n"),
-            format!("{tls}aws-lc-rs v1.19.0|alloc,aws-lc-sys,non-fips,prebuilt-nasm\n"),
-            format!("{tls}log v0.4.35|\n"),
-            tls.replace(
-                "rustls v0.23.49|custom-provider,std,tls12",
-                "rustls v0.23.49|custom-provider,logging,std,tls12",
-            ),
-            tls.replace(
-                "rustls-webpki v0.103.17|alloc,std",
-                "rustls-webpki v0.103.17|alloc,ring,std",
-            ),
-            tls.replace(
-                &format!("td-primitives v0.1.0 ({})|\n", primitives.display()),
-                "",
-            ),
-            tls.replace(&primitives.display().to_string(), "/wrong/primitives"),
-            format!("{tls}td-crypto v0.1.0 ({})|\n", crypto.display()),
-        ] {
-            assert!(active_graph(&root, "td-tls-provider", &bad).is_err());
+        for name in ["td-db-client", "td-db-types", "td-mta-schema"] {
+            assert!(sources("td-mta").any(|source| source == name));
+            assert!(!sources("td-https").any(|source| source == name));
         }
     }
 }

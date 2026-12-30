@@ -565,7 +565,7 @@ fn rsa_corpus(text: &str, verify: impl Fn(&rsa::PublicKey, &str, &[u8], &[u8]) -
     signature_corpus(text, |key, message, signature| {
         let mut slot = current.borrow_mut();
         if slot.as_ref().is_none_or(|(modulus, _)| modulus != key[1]) {
-            // Through the DER a certificate carries, the way rustls reaches RSA.
+            // Through the DER a certificate carries, as td-x509 reaches RSA.
             let public = rsa::PublicKey::from_der(&rsa_public_der(key[1], key[2])).unwrap();
             *slot = Some((key[1].to_string(), public));
         }

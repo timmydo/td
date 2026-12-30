@@ -1,5 +1,0 @@
-# Production allocation debt: path, operation, count. See td-alloc/DESIGN.md.
-td-tls-provider/src/lib.rs	allocating-constructor	4
-td-tls-provider/src/lib.rs	allocation-macro	2
-td-tls-provider/src/lib.rs	heap-owner	15
-td-tls-provider/src/lib.rs	unchecked-growth-or-clone	12

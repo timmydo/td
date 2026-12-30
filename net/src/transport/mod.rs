@@ -1,6 +1,6 @@
 // transport — td-net's own HTTP client: td-url reads the URL, td-h1
-// writes the request head and frames the response, and rustls over
-// td-tls-provider carries TLS. An exchange is held to a whole-exchange
+// writes the request head and frames the response, and td-tls carries TLS
+// (`crate::tls`). An exchange is held to a whole-exchange
 // deadline from the call to the body's end: every raw read and write on
 // the socket, the TLS handshake's and those inside one TLS record
 // included, is armed again from what is left. Each exchange has a
@@ -24,7 +24,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use rustls::ClientConfig;
+use crate::tls::{Alpn, ClientConfig, Roots};
 use td_fetch_protocol::protocol::{MAX_BROWSER_HEAD, MAX_BROWSER_HEADERS};
 use td_h1::response::{Asked, Framing, Parsed};
 
@@ -163,22 +163,18 @@ fn io_error(error: io::Error, during: &'static str) -> Error {
     }
 }
 
-/// rustls over td-tls-provider, TLS 1.2 and 1.3, trusting the
-/// `webpki_roots::TLS_SERVER_ROOTS` td-net pins. A client builds it once,
-/// so session resumption is scoped to that client.
+/// TLS 1.2 and 1.3, trusting td-x509's table of public roots.
 pub(crate) fn public_tls() -> Result<Arc<ClientConfig>, Error> {
-    with_roots(public_roots())
+    public_roots().map(with_roots)
 }
 
-pub(crate) fn public_roots() -> rustls::RootCertStore {
-    rustls::RootCertStore {
-        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-    }
+pub(crate) fn public_roots() -> Result<Roots, Error> {
+    Roots::public().map_err(Error::Tls)
 }
 
 pub(crate) fn certificate_valid_for(
     url: &td_url::Url,
-    roots: impl Into<Arc<rustls::RootCertStore>>,
+    roots: impl Into<Arc<Roots>>,
     remaining: Duration,
 ) -> Option<bool> {
     if !url.https {
@@ -186,7 +182,7 @@ pub(crate) fn certificate_valid_for(
     }
     // Share the same owner that with_root_certificates takes via Into.
     let roots = roots.into();
-    let config = with_roots(Arc::clone(&roots)).ok()?;
+    let config = with_roots(Arc::clone(&roots));
     let timeout = Duration::from_secs(20);
     let deadline = Deadline(Some(Instant::now().checked_add(timeout)?));
     let conn = Client::new(Arc::clone(&config), timeout)
@@ -195,16 +191,12 @@ pub(crate) fn certificate_valid_for(
     conn.certificate_valid_for(config, &url.destination.host, &roots, remaining)
 }
 
-/// rustls over td-tls-provider, TLS 1.2 and 1.3, trusting `roots` alone.
-pub(crate) fn with_roots(
-    roots: impl Into<Arc<rustls::RootCertStore>>,
-) -> Result<Arc<ClientConfig>, Error> {
-    let config = ClientConfig::builder_with_provider(td_tls_provider::shared())
-        .with_protocol_versions(rustls::ALL_VERSIONS)
-        .map_err(|error| Error::Tls(error.to_string()))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    Ok(Arc::new(config))
+/// TLS 1.2 and 1.3, trusting `roots` alone and offering no ALPN.
+pub(crate) fn with_roots(roots: impl Into<Arc<Roots>>) -> Arc<ClientConfig> {
+    Arc::new(ClientConfig {
+        roots: roots.into(),
+        alpn: Alpn::None,
+    })
 }
 
 /// The addresses a client connects to for a host and port, in place of
@@ -249,9 +241,8 @@ struct Back {
     reach: Reach,
 }
 
-/// What every exchange of one client shares; a clone shares its TLS
-/// configuration, so session resumption spans the clones, and its kept
-/// connection.
+/// Clones share the TLS configuration and the kept connection.
+/// Each new connection performs its own handshake.
 #[derive(Clone)]
 pub(crate) struct Client {
     tls: Arc<ClientConfig>,
@@ -321,8 +312,10 @@ impl Client {
     /// everything else a connection was judged by: the roots it was
     /// verified against and the address policy its addresses passed.
     pub(crate) fn with_h2(self, pool: Arc<h2::Pool>, share: &[u8]) -> Client {
-        let mut tls = (*self.tls).clone();
-        tls.alpn_protocols = vec![conn::H2.to_vec(), b"http/1.1".to_vec()];
+        let tls = ClientConfig {
+            roots: Arc::clone(&self.tls.roots),
+            alpn: Alpn::Http2OrHttp1,
+        };
         Client {
             h2: Some(H2Use {
                 pool,

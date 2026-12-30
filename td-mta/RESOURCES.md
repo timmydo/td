@@ -2975,19 +2975,33 @@ integrated service memory. The portable build refuses any `__wrap_` symbol
 and any AWS-LC, OpenSSL-family or ring C symbol in every retained
 executable (td-crypto/PORTABLE.md).
 
-These are the only recorded results of the portable run; td-crypto's
-PORTABLE.md refers here rather than repeating them. Current run (pinned
-Rust 1.99.1, x86_64-unknown-linux-musl): every step passed, and no
-retained executable carries a refused symbol. Configuration stack
-mappings: 167936, 249856 and 258048 bytes. Rust requested bytes
-(live/peak): `--tls-clients` 770402 after generation, peak 889480, 0
-after drop; `--tls-handshake` peak 922309, warm records leaving live
-bytes at 905903; `--entropy-workers` peak 4096, warm fills adding no
-allocation (40 allocations from spawn through repeat), 544 bytes left at
-drop; `remote13large` peak 1084964. RSS (KiB): control baseline 860;
-handshake peak 3464; large chain peak 3636; at the candidate phase,
-generation 4808, routing 6060 and trust 6008; `remote13large` peak
-3480, 2536 after drop.
+The portable run described in `td-crypto/PORTABLE.md` passed every step
+with pinned Rust 1.101.0 for `x86_64-unknown-linux-musl`. No retained
+executable carries a refused symbol. Stack mappings were 167936 bytes
+for the configuration loader, 249856 for the materialized configuration
+and 249856 for TLS policy and transport.
+
+| Probe | Peak Rust requested bytes | Highest sampled RSS (KiB) |
+| --- | ---: | ---: |
+| `--tls-clients` | 1043104 | 2572 |
+| `--tls-handshake` | 940797 | 2560 |
+| `--entropy-workers` | 4096 | 1112 |
+| `--tls-fragments` | 130198 | 1520 |
+| `--tls-large-chain` | 1210769 | 2656 |
+| `--tls-generations` | 2558350 | 4204 |
+| `--tls-generation-routing` | 4020799 | 5348 |
+| `--tls-generation-trust` | 5370249 | 6972 |
+| `remote12` | 953653 | 2540 |
+| `remote13` | 953657 | 2468 |
+| `remote13large` | 953657 | 2536 |
+
+The client probe had 774042 live requested bytes after generation and
+zero after drop. The handshake probe held 899359 through repeated warm
+records. The entropy workers added no allocations on warm fills. The
+allocation count stayed at 40 from spawn through repeat and 544 bytes
+remained live after drop. The RSS control started at 884 KiB. All three
+generation probes reached their highest sampled RSS at the candidate
+phase. The `remote13large` probe ended at 1628 KiB after drop.
 
 ## Outbound lifecycle allocation observations
 
@@ -3094,11 +3108,11 @@ changes.
 The fresh-process `--tls-fragments` modes drive the socket-free crypto facade
 with deliberately malformed ServerHello payloads. A reusable 16389-byte wire
 buffer generates records directly, without retaining a second handshake copy.
-With 16384-byte fragments, a 65511-byte payload reaches decoding and fails
-Protocol; with 4096-byte fragments the corresponding payload is 65451 bytes.
-Retained record headers consume the rest of the backend's 65535-byte limit.
-For each shape, one extra payload byte must fail Capacity instead. These are
-the existing reassembly boundary cases, observed through public APIs.
+A payload of 16384 bytes, the longest td-tls gathers for a ServerHello, reaches
+decoding and fails Protocol, in fragments of 16384 and of 4096 bytes. For each
+shape, one extra payload byte must fail Capacity at the first record instead,
+where the header says the length. A session has its handshake storage from its
+construction, so no fragment adds to it.
 
 Twelve snapshots cover baseline, a public-root outbound policy, wire storage,
 construction/pending input/refusal for each shape, both over-limit refusals,
@@ -3156,8 +3170,7 @@ The large margin is a positive observation control, not an exact page-count
 claim. Those controls run separately so they do not warm scenario processes.
 
 The existing phase names are retained. Rows have `rss SCENARIO PHASE KIB`,
-where SCENARIO is client, handshake, entropy, fragment, certificate-list,
-large-chain, generation,
+where SCENARIO is client, handshake, entropy, fragment, large-chain, generation,
 generation-routing, generation-trust, remote12, remote13 or remote13large.
 The completion record is `rss-observation-v2: SCENARIO passed`. Samples use
 fixed arrays and are
@@ -3282,7 +3295,7 @@ generation cases. RSS is sampled in its own process. Exact
 with allocation completion `tls-generation-trust-allocation-v1: rust passed`
 and RSS completion `rss-observation-v2: generation-trust passed`. Other
 scenario output cannot supply its evidence. The first-to-candidate retained
-delta was about 1.2 MiB under the earlier AWS-LC backend, compared with the
+delta was about 2.0 MiB on x86-64 with glibc, compared with the
 generation estimate. Its single HTTPS listener has no views to share across listeners.
 Integrated memory measurements remain M23 work; this fixture alone supplies
 no service memory claim.
@@ -3344,51 +3357,9 @@ isolated. These are guards on the measured cases, not worst-case accounting
 over all peer inputs. Retained bytes, lifetime high-water observations and
 sampled RSS remain distinct. This fixture is not maximum simultaneous queued
 traffic, maximum tickets, mTLS or complete service qualification. The
-large-ticket case covers one near-ceiling fragmented ticket. Socket-free
-crypto fixtures also qualify selected accepted flights and terminal refusal
-of two 48000-byte tickets in one flight; they do not establish an exact
-threshold or refusal-memory peak. Session/counter allowances remain planning
+large-ticket case covers one near-ceiling fragmented ticket. td-tls drops a
+ticket as it arrives and gathers none. Session/counter allowances remain planning
 estimates; configured queue limits are not a whole-memory bound.
-
-## Decoded certificate-list refusal observations
-
-The existing diagnostic artifacts accept `--tls-certificate-list` in
-separate fresh Rust/RSS processes. This untrusted outbound-client
-case sends an unexpected plaintext Certificate message in the TLS 1.2 format
-before ServerHello, carrying 21800 empty DER entries. Its three-byte list
-length plus entries form a 65403-byte body; records fragment it at 16 KiB
-and 4 KiB. All wire storage is allocated before driving the sessions. The
-pinned backend constructs its entry vector before protocol-state validation
-refuses the message. This measures rejection of malformed traffic, never
-peer authentication.
-
-Eleven phases cover baseline, retained client policy, wire storage, each
-fragmentation case's constructed/pending/refused states, 32 repetitions of
-both cases and final teardown. Rows use `tls-rust-certificate-list` with
-completion `tls-certificate-list-allocation-v1: rust passed`, or the
-independent RSS schema. The allocation probe requires at least 512 KiB of
-additional lifetime requested-byte peak above the first pending peak
-snapshot, proving this pin exercises decoded-entry allocation. This is a
-qualification control, not a required allocation floor for future backends:
-it relies on this pin's vector growth, including spare capacity. After the
-second refusal, all repetitions must leave retained requested bytes
-unchanged. Refusal consumes
-the session, discards queued output and refuses later reads, writes and
-records.
-
-The final repeated-refusal lifetime peak minus retained client policy must
-also fit the session plus handshake entries. This covers both fragmentations
-and all repetitions, conservatively including wire storage and prior peaks;
-it does not qualify post-Finished decoding against the separate established-
-processing entry.
-
-The input is bounded but decoded storage can be much larger than its wire
-body. Counter peaks do not include allocator metadata or every realloc
-transient. RSS samples occur between calls and
-can miss allocations already freed by a refused call. This single TLS 1.2
-pre-ServerHello case does not bound encrypted TLS 1.3 certificate lists,
-post-handshake messages, concurrent sessions or total service memory. M07e
-retains the aggregate admission requirement.
 
 ## HTTPS authentication runtime
 

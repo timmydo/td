@@ -1,6 +1,6 @@
 // td-feed — td's OWN local HTTP mirror of the artifacts this repo downloads over the
 // network. A sibling of fetch/ (td-fetch) reusing the same pure-Rust HTTP(S)+sha256 stack
-// (td-net's own transport + rustls/td-primitives); the mirror server uses only std::net (no extra crate).
+// (td-net’s transport over td-tls and td-primitives). Its server uses std::net.
 //
 // It is run as a SHARED, persistent host daemon (`td-feed ensure-serve`) serving a shared
 // store across worktrees, so a td-native download happens ONCE. Two verification layers:
@@ -3704,12 +3704,9 @@ pub(crate) mod tests {
     use std::path::PathBuf;
 
     #[test]
-    fn network_lock_excludes_external_sha2() {
+    fn network_lock_has_no_external_packages() {
         let lock = parse_locked_cargo_sources(include_str!("../Cargo.lock")).unwrap();
-        assert!(
-            lock.registry.iter().all(|package| package.name != "sha2"),
-            "td-net uses td-primitives for SHA-256"
-        );
+        assert!(lock.registry.is_empty(), "td-net uses only td crates");
     }
 
     #[test]

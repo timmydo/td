@@ -3416,7 +3416,7 @@ fn build_desktop_td_svc_conf() -> String {
          requires=setup\n\
          timeout={application_place}\n\
          \n\
-         # The HTTPS origin is td-net's rustls applet, td-test-https. Setup mints\n\
+         # The HTTPS origin is td-net's TLS applet, td-test-https. Setup mints\n\
          # an ephemeral CA plus localhost identity under /run; the root-owned CA\n\
          # and exact policy are the only two extra files td-jail will admit into\n\
          # Firefox's synthetic /etc. Ordinary boots create neither file.\n\
@@ -13201,7 +13201,7 @@ td_login() {
                 "/bin/{name} names a C tool the image no longer ships"
             );
         }
-        // TLS is td-net's rustls; no `openssl` command ships.
+        // TLS is td-net's td-tls; no `openssl` command ships.
         assert!(
             !steps.iter().any(|step| matches!(
                 step,

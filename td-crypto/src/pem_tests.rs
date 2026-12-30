@@ -1,7 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 use super::*;
 use crate::{Crypto, Provider, P256_PKCS8_CAPACITY};
-use rustls::pki_types::{pem::PemObject, CertificateDer, PrivatePkcs8KeyDer};
 
 fn encode(bytes: &[u8]) -> Vec<u8> {
     const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -105,7 +104,7 @@ fn canonical_base64_and_transactional_output() {
 }
 
 #[test]
-fn certificate_decoding_matches_independent_pem_reader() {
+fn certificates_of_every_length_decode() {
     for length in (1..260).chain([1024, 4096, CERTIFICATE_DER_CAPACITY - 4]) {
         let content: Vec<_> = (0..length).map(|i| i as u8).collect();
         let der = sequence(&content);
@@ -117,12 +116,10 @@ fn certificate_decoding_matches_independent_pem_reader() {
                 .replace('\n', "\r\n")
                 .into_bytes(),
         ] {
-            let independent = CertificateDer::from_pem_slice(&input).unwrap();
             let mut reader = PemCertificates::chain(&input).unwrap();
             let mut out = vec![0xa5; der.len() + 7];
             assert_eq!(reader.remaining(), 1);
             let count = reader.decode_next(&mut out).unwrap().unwrap();
-            assert_eq!(&out[..count], independent.as_ref());
             assert_eq!(&out[..count], der);
             assert_eq!(&out[count..], &[0xa5; 7]);
             assert_eq!(reader.remaining(), 0);
@@ -291,8 +288,11 @@ fn p256_pem_loading_and_refusals() {
     let mut bytes = [0; P256_PKCS8_CAPACITY];
     let length = Provider.generate_p256(&mut bytes).unwrap();
     let input = pem("PRIVATE KEY", &bytes[..length]);
-    let oracle = PrivatePkcs8KeyDer::from_pem_slice(&input).unwrap();
-    assert_eq!(oracle.secret_pkcs8_der(), &bytes[..length]);
+    private_key(&input, |der| {
+        assert_eq!(der, &bytes[..length]);
+        Ok(())
+    })
+    .unwrap();
     let expected = Provider.load_p256(&bytes[..length]).unwrap();
     let mut expected_public = [0; 65];
     Provider
@@ -358,12 +358,6 @@ fn p256_pem_loading_and_refusals() {
     let exact = sequence(&[tlv(0x02, &[0]), algorithm, tlv(0x04, &inner)].concat());
     assert_eq!(exact.len(), P256_PKCS8_CAPACITY);
     let exact_pem = pem("PRIVATE KEY", &exact);
-    assert_eq!(
-        PrivatePkcs8KeyDer::from_pem_slice(&exact_pem)
-            .unwrap()
-            .secret_pkcs8_der(),
-        exact
-    );
     let key = Provider.load_p256_pem(&exact_pem).unwrap();
     let mut public = [0; 65];
     Provider.p256_public(&key, &mut public).unwrap();

@@ -10,14 +10,11 @@ description = "td-owned cryptography and TLS boundary"
 [package.metadata.td-gate]
 clippy-all-targets = true
 
-# rustls is the TLS engine; td-tls-provider supplies every primitive it asks
-# for, from td-primitives, and `custom-provider` keeps rustls from choosing a
-# built-in backend of its own.
+# td-tls is the TLS engine
 [dependencies]
-rustls = { version = "=0.23.49", default-features = false, features = ["custom-provider", "std", "tls12"] }
 td-primitives = { path = "../td-primitives" }
-td-tls-provider = { path = "../td-tls-provider" }
-webpki-roots = "=1.0.12"
+td-tls = { path = "../td-tls" }
+td-x509 = { path = "../td-x509" }
 
 [lints.clippy]
 unwrap_used = "deny"

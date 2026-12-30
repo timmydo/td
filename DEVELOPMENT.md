@@ -600,8 +600,8 @@ keep none there.
 `builder`, `recipes`, and `engine` are one zero-external-dependency
 workspace. Target crates and the host tool `td-vm` have standalone locks
 that list their own package and, at most, other `td-*` roster crates they
-depend on by path (except the named crypto admission below): no registry
-or git crate, and no path outside the roster, so engine sources reach a
+depend on by path. No registry or git crate and no path outside the roster
+is admitted, so engine sources reach a
 target crate only as shared source. A sibling is declared only as
 `NAME = { path = "../NAME" }` on its own line under a bare
 `[dependencies]` or `[dev-dependencies]` header (`cargo add` also writes a
@@ -614,23 +614,21 @@ carries no `.cargo` directory of its own, the repository's `.cargo` config
 carries no `paths`, `[patch]`, `[source]` or `include` key, and a declared
 `test-args` or `gate-test-args` carries no `--config` or `-Z`.
 
-`td-net` has its reviewed vendored closure. The other exception is
-`td-crypto`'s private Rustls closure, with `td-tls-provider` and the crates
-that reach it: exact manifests, locks, root Cargo configuration and active
-features are pinned in `builder/src/crypto_policy.rs`, and no roster crate
-outside `crypto_policy::ADMITTED` may depend on a crate in that list,
-directly or transitively. The policy knows a second form of that closure,
-over td-tls, and holds a tree wholly to the one its `td-crypto/Cargo.toml`
-names. That form has nothing external, so there any crate may depend on
-td-crypto. `td-crypto/DESIGN.md`, "Status and ownership",
+`td-net` uses the same path-only grammar. Its td-engine entry names
+`../engine`. The guard reads its lock alongside the roster and net-test
+runs the network suite.
+`td-crypto` and the crates that reach it have nothing external, and are held
+to more than a roster crate is: their manifests, root Cargo configuration and
+selected graph are pinned in `builder/src/crypto_policy.rs`.
+`td-crypto/DESIGN.md`, "Status and ownership",
 says which crates those are and what each may use. Any new external
 dependency needs principle-2 sign-off (`AGENTS.md`).
 
 A new standalone crate joins the gate by EXISTING: `builder/src/crate_policy.rs`
 discovers every `td-*/Cargo.toml` at the repo root and derives the
 dependency-free lock roster from it, and `builder/src/affected.rs` the cargo
-test/clippy commands. The first holds the whole rule for dependencies inside
-the repository, as `crypto_policy.rs` does for those outside.
+test/clippy commands. The manifest guard permits only local dependencies.
+`crypto_policy.rs` also checks the precise TLS graph.
 Commit the crate's `Cargo.lock` or the gate reds. Besides a
 crate's own directory only the root, the workspace members, `net` and, for a
 recipe's lock, `recipes/locks/NAME/` may hold a `Cargo.toml` or `Cargo.lock`,

@@ -481,11 +481,6 @@ pub(crate) fn prepare_native_vendor(root: &Path) -> Result<PathBuf, String> {
     prepare_vendor(root, extract_native_vendor(root)?)
 }
 
-/// Whether a host test finds each crate `lock` names, or what it lacks.
-pub(crate) fn crates_at_hand(root: &Path, dest: &str, lock: &str) -> Result<(), String> {
-    extract_vendor(root, dest, lock).map(drop)
-}
-
 /// The vendored set by itself: a snapshot carries it to a worker, and none of
 /// this host's own copies.
 pub(crate) fn verify_vendored_set(root: &Path, dest: &str, lock: &str) -> Result<(), String> {
@@ -532,13 +527,6 @@ fn configure_sources(
         &config,
     ]);
     Ok(())
-}
-
-pub(crate) fn prepare_crypto_vendor(root: &Path) -> Result<PathBuf, String> {
-    prepare_vendor(
-        root,
-        extract_vendor(root, "td-crypto", "td-crypto/Cargo.lock")?,
-    )
 }
 
 fn prepare_vendor(root: &Path, prepared: NativeVendor) -> Result<PathBuf, String> {
@@ -1066,89 +1054,6 @@ mod native_vendor_tests {
         assert!(extract_locked(&fixture, "td-net", "net/Cargo.lock", from).is_ok());
     }
 
-    /// The way of `net-test`, the crypto legs and `cargo-test`.
-    #[test]
-    fn no_crate_at_hand_is_fetched_for_a_host_test() {
-        const CHILD: &str = "TD_TEST_HOST_CRATES";
-        if let Some(root) = std::env::var_os(CHILD) {
-            return host_crates_served(Path::new(&root));
-        }
-        let fixture = fixture("host crates");
-        let set = |name| vendored_set(&fixture, name);
-        fs::create_dir_all(set("td-crypto")).unwrap();
-        fs::create_dir(fixture.join("td-crypto")).unwrap();
-        for file in [".warm-complete", "tinydep-0.1.0.crate"] {
-            fs::copy(set("td-net").join(file), set("td-crypto").join(file)).unwrap();
-        }
-        fs::copy(
-            fixture.join("net/Cargo.lock"),
-            fixture.join("td-crypto/Cargo.lock"),
-        )
-        .unwrap();
-        // The host's copies are its home's, so the rest runs with another.
-        let output = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "host_bin::native_vendor_tests::no_crate_at_hand_is_fetched_for_a_host_test",
-            ])
-            .env(CHILD, &*fixture)
-            .env("HOME", fixture.join("home"))
-            .output()
-            .unwrap();
-        let log = String::from_utf8_lossy(&output.stdout);
-        assert!(output.status.success() && log.contains("1 passed"), "{log}");
-    }
-
-    fn host_crates_served(root: &Path) {
-        type Prepare = fn(&Path) -> Result<PathBuf, String>;
-        let crates: [(&str, &str, Prepare); 2] = [
-            ("td-net", "net/Cargo.lock", prepare_native_vendor),
-            ("td-crypto", "td-crypto/Cargo.lock", prepare_crypto_vendor),
-        ];
-        let warmed = std::cell::Cell::new(0);
-        let ready = |dest, lock| {
-            crate::check_loop::host_crates(root, dest, lock, |_| {
-                warmed.set(warmed.get() + 1);
-                Err("warmed".into())
-            })
-        };
-        // Each lock moves by a path crate after its set was prepared.
-        for (dest, lock, prepare) in crates {
-            let path = root.join(lock);
-            let text = fs::read_to_string(&path).unwrap();
-            let local = "\n[[package]]\nname = \"sibling\"\nversion = \"0.1.0\"\n";
-            fs::write(&path, text + local).unwrap();
-            assert!(!vendor_is_complete(root, dest, Some(lock)));
-            ready(dest, lock).unwrap();
-            assert!(prepare(root).unwrap().join("tinydep-0.1.0").is_dir());
-        }
-        // Then nothing is prepared, and only the host has a copy.
-        let shared = root.join("home/.td/crates");
-        let cache = root.join(".td-build-cache");
-        fs::create_dir_all(shared.parent().unwrap()).unwrap();
-        fs::rename(vendored_set(root, "td-net"), &shared).unwrap();
-        for (dest, lock, prepare) in crates {
-            fs::remove_dir_all(&cache).unwrap();
-            ready(dest, lock).unwrap();
-            fs::remove_dir_all(&cache).unwrap();
-            assert!(prepare(root).unwrap().join("tinydep-0.1.0").is_dir());
-        }
-        assert_eq!(warmed.get(), 0);
-        // The pins of the crypto crates are judged before any crate is.
-        let refused = crate::check_loop::host_crypto_crates(root).unwrap_err();
-        assert_eq!(
-            refused,
-            crate::crypto_build::validate(root, "td-crypto").unwrap_err()
-        );
-        // A crate that is truly missing is fetched, and a refusal is told.
-        fs::remove_dir_all(&shared).unwrap();
-        for (dest, lock, prepare) in crates {
-            assert_eq!(ready(dest, lock).unwrap_err(), "warmed");
-            assert!(prepare(root).is_err());
-        }
-        assert_eq!(warmed.get(), 2);
-    }
-
     /// What `warm-native` vouches for is copied without the host's copies.
     #[test]
     fn a_snapshots_set_stands_on_its_own() {
@@ -1173,31 +1078,22 @@ mod native_vendor_tests {
     }
 
     #[test]
-    fn native_crypto_vendor_uses_its_own_lock_and_rejects_tampering() {
-        let fixture = fixture("crypto");
-        assert!(prepare_crypto_vendor(&fixture).is_err());
-        fs::rename(fixture.join("net"), fixture.join("td-crypto")).unwrap();
-        fs::rename(
-            fixture.join(".td-build-cache/crate-vendor/td-net"),
-            fixture.join(".td-build-cache/crate-vendor/td-crypto"),
-        )
-        .unwrap();
-        let prepared = prepare_crypto_vendor(&fixture).unwrap();
-        assert!(prepared.join("tinydep-0.1.0/src/lib.rs").is_file());
-        assert!(prepare_native_vendor(&fixture).is_err());
+    fn native_source_tree_rejects_tampering() {
+        let fixture = fixture("tampering");
+        let prepared = prepare_native_vendor(&fixture).unwrap();
         fs::write(prepared.join("tinydep-0.1.0/src/lib.rs"), "changed").unwrap();
-        assert!(prepare_crypto_vendor(&fixture).is_err());
-        fs::remove_dir_all(prepared).unwrap();
-        let archive =
-            fixture.join(".td-build-cache/crate-vendor/td-crypto/vendor/tinydep-0.1.0.crate");
-        fs::write(&archive, "corrupt").unwrap();
-        assert!(prepare_crypto_vendor(&fixture).is_err());
-        fs::remove_file(archive).unwrap();
-        assert!(prepare_crypto_vendor(&fixture).is_err());
+        assert!(prepare_native_vendor(&fixture).is_err());
+    }
+
+    #[test]
+    fn local_tls_locks_need_no_archives_and_must_name_their_own_crate() {
+        let fixture = crate::test_temp::TempDir::new("local-tls").unwrap();
+        fs::create_dir(fixture.join("td-crypto")).unwrap();
+        let verify_crypto = || verify_vendored_set(&fixture, "td-crypto", "td-crypto/Cargo.lock");
         let local = "version = 4\n\n[[package]]\nname = \"td-crypto\"\nversion = \"0.1.0\"\n";
         let lock = fixture.join("td-crypto/Cargo.lock");
         fs::write(&lock, local).unwrap();
-        let refused = prepare_crypto_vendor(&fixture).unwrap_err();
+        let refused = verify_crypto().unwrap_err();
         assert!(refused.contains("nothing from outside"), "{refused}");
         let local = format!("{local}\n[[package]]\nname = \"td-tls\"\nversion = \"0.1.0\"\n");
         fs::write(&lock, &local).unwrap();
@@ -1207,11 +1103,16 @@ mod native_vendor_tests {
         let local_net = local.replace("td-crypto", "td-net");
         fs::write(fixture.join("net/Cargo.lock"), local_net).unwrap();
         let native = prepare_native_vendor(&fixture).unwrap();
-        assert_eq!(fs::read_dir(native).unwrap().count(), 0);
-        let prepared = prepare_crypto_vendor(&fixture).unwrap();
-        assert_eq!(fs::read_dir(&prepared).unwrap().count(), 0);
-        fs::write(prepared.join("smuggled"), "").unwrap();
-        assert!(prepare_crypto_vendor(&fixture).is_err());
+        assert_eq!(fs::read_dir(&native).unwrap().count(), 0);
+        verify_crypto().unwrap();
+        let refused = crate::check_loop::warm_native(&fixture).unwrap_err();
+        assert_eq!(
+            refused,
+            crate::crypto_build::validate(&fixture, "td-crypto").unwrap_err()
+        );
+        assert!(!fixture.join(".td-build-cache/crate-vendor").exists());
+        fs::write(native.join("smuggled"), "").unwrap();
+        assert!(prepare_native_vendor(&fixture).is_err());
     }
 
     #[test]

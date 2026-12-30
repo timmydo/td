@@ -849,25 +849,20 @@ record pump composes the sessions, and td-mta's listeners and relay serve
 through it; `td-crypto/TLS.md`, "Open qualification", lists what of their
 qualification remains.
 
-td-crypto holds the approved Rustls closure and its td-owned cryptography,
-`td-primitives` through `td-tls-provider`; no other crate in td-mta's closure
-depends on them directly. No Rustls, td-tls-provider or td-primitives public
-types, re-exports or configuration escape hatches cross its facade, and mail
+td-crypto holds td's TLS, `td-tls` and `td-x509`, over `td-primitives`. No
+public types of theirs, re-exports or configuration escape hatches cross its
+facade, and mail
 and storage code do not see them. Mail transport adapters consume opaque
-td-crypto configurations and session state. Retaining Rustls means td-crypto
-still has an external TLS implementation, and the service's transitive lock
-and executable include the backend dependencies; neither is described as
-dependency-free. TLS framing and cryptographic verification belong to
+td-crypto configurations and session state. The service's lock and executable
+have nothing external. TLS framing and cryptographic verification belong to
 td-crypto; mail STARTTLS transitions, deadline/lease accounting and gateway
 allowlist authorization belong to td-mta. API section 1.1 owns that
 integration.
 
 The backend admission and gate contract lives in td-crypto/DESIGN.md. The
 packages admitted to the shared TLS closure by
-`builder/src/crypto_policy.rs` stay in the test roster. The user
-approved Rustls as the TLS engine; td-crypto/DEPENDENCIES.md records exact
-transitive pins, features, licenses, roots and rationale, and
-td-crypto/PORTABLE.md the portable inputs and the static musl linking and
+`builder/src/crypto_policy.rs` stay in the test roster.
+td-crypto/PORTABLE.md has the portable inputs and the static musl linking and
 bounded TLS qualification. The store's client is td's own `td-db-client`.
 No external async
 runtime, database driver, web framework, mail parser, serialization or

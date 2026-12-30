@@ -2,36 +2,16 @@
 
 ## Status and ownership
 
-This crate owns td's provider-independent cryptographic API. The compiling
-M03a surface contains `Error`, `Entropy`, `Digest` and `Crypto`, extracted
-from td-mta's existing ports. M03b1 admits the private Rustls dependencies
-and checks their offline host build. M07a1 implements opaque
-streaming SHA-256; its direct operation uses the owned fixed-state
-primitive. M07a3 adds the opaque worker-local entropy handle. M07a4
-implements the Crypto factory, fixed-size comparison and opaque P-256 key
-generation/loading/signing. M07b1 adds bounded certificate PEM syntax and a
-P-256 PEM key loader. M07b2a adds cold admission of an owned local server
-identity. M07b2b adds explicit private CA bundles and the pinned public
-server root set. M07b3a supplies the explicit private TLS algorithm
-provider. M07b3b retains owned keys for TLS signing; M07b3c1 adds the
-shared clock and outbound ClientConfig. M07b3c2 adds ServerConfig and
-immutable identity routing. M07c1 adds socket-free client sessions; M07c2
-adds server admission and verified-client evidence.
-Test-only backend qualification covers explicit provider construction,
-SHA-256, local TLS 1.2/1.3 data exchange, certificate verification and
-malformed/tampered-record refusals in the isolated static executable. The
-backend is td-primitives, for TLS through td-tls-provider; fixed known
-answers from AWS-LC, the backend it replaced, pin compatibility
-("td-primitives backend qualification" below). Mocks and interface tests are
-not cryptographic conformance evidence. In this document "native" names the
-backend's own objects and calls (Rustls, td-tls-provider and td-primitives),
-as distinct from the facade's.
-
-`src/over_td_tls` is the same facade over td's own TLS, td-tls, which is to
-take the place of the one over Rustls (td-tls/DESIGN.md, "Behind
-td-crypto's facade"). It exists in tests alone, which mount td-tls's and
-td-x509's sources by path: no program contains it and no manifest names
-those crates. TLS.md is the contract of both.
+This crate owns td's cryptographic API for its services: `Error`, `Entropy`,
+`Digest` and `Crypto`, opaque SHA-256 and P-256 keys, DKIM verification,
+bounded PEM readers, local server identities, trust stores, a shared clock,
+and TLS configurations and socket-free sessions in both roles. Its
+cryptography is td-primitives', its TLS td-tls and its certificates td-x509,
+all crates of this repository; fixed known answers from AWS-LC pin
+compatibility with keys and signatures made under it ("td-primitives backend
+qualification" below). Mocks and interface tests are not cryptographic
+conformance evidence. In this document "native" and "backend" name what is
+td-tls's, td-x509's and td-primitives', as distinct from the facade's.
 
 The two services share the crypto boundary and the network libraries.
 Their network dependency graph is shown below. Each consumer may call
@@ -42,53 +22,41 @@ td-mta and td-https -> td-acme, td-http, td-transport, td-crypto
 td-acme             -> td-http, td-transport, td-crypto
 td-http             -> td-h1, td-transport, td-crypto
 td-transport        -> td-crypto
-td-crypto           -> rustls (no built-in backend), reviewed root data,
-                       td-tls-provider and td-primitives
-td-tls-provider     -> rustls and td-primitives
+td-crypto           -> td-tls, td-x509 and td-primitives
+td-tls              -> td-x509 and td-primitives
+td-x509             -> td-primitives
 ```
 
-The gate admits only these seven roster crates to the external closure.
-The engine workspace and all other roster crates must stay outside it,
-including through indirect dependencies. The static td-https target
+These six crates are the admitted ones: td-crypto and the five over it. The
+static td-https target
 stages its own lock and local sources. td-mta/DESIGN.md section 3 owns
 the direct mail dependency rule.
 
-The shared host vendor checks each archive against td-crypto's lock.
-Crypto and all its consumers select the same eight registry packages,
-td-tls-provider's seven and webpki-roots. They differ only in local
-crates. Exact manifests, locks and active features are pinned in the
-shared policy, which also admits these crates over td-tls
-(td-tls/DESIGN.md, "The policy"). td-mta-schema owns the statements and
-their limits;
+td-mta-schema owns the statements and their limits.
 STORAGE.md owns local runtime and response scratch.
 
 `td-crypto` does not depend on td-mta, its identifiers, configuration grammar,
 mail protocols, storage, logging, workers or service administration. Its own
-code uses std and follows the panic/indexing and unsafe contracts. Its
-backend is the approved Rustls engine over td-tls-provider and td-primitives.
-DEVELOPMENT.md ("Crate manifests and locks") and the shared
-host/sandbox gate admit only the exact named manifests, locks, root Cargo
-configuration and selected normal/build features in
-`builder/src/crypto_policy.rs`. Other roster closures remain std-only.
-Changing any pinned input requires an explicit policy update. The
+code uses std and follows the panic/indexing and unsafe contracts. Nothing in
+its closure is from outside the repository.
+`builder/src/crypto_policy.rs`, which DEVELOPMENT.md ("Crate manifests and
+locks") names, holds more than the roster's rule for the admitted crates: the
+exact manifests, for td-crypto its frame and its three dependency lines; each
+lock's exact set of local crates, with no `source`; the root Cargo
+configuration; and the selected normal and build graph. Changing any of them
+is an explicit policy update. The
 checkout's root `.cargo/config.toml` is required. Ancestor
 `.cargo/config.toml` files are accepted only when each matches that same
 compiled pin, allowing nested worktrees to use their own runner. Legacy
 `.cargo/config` files remain refused at every level. Automatic build.rs
 files are refused for all pinned local source packages in
-`crypto_policy::LOCAL_SOURCES`. Besides the seven admitted roots,
-td-alloc, td-calendar, td-civil, td-db-client, td-db-types,
-td-encoding, td-fs, td-h1, td-header, td-html, td-json, td-mime,
-td-mta-schema, td-nfc, td-primitives, td-source-scan, td-std, td-tls,
-td-unicode and td-x509 are pinned and use only td and toolchain crates.
+`crypto_policy::LOCAL_SOURCES`: the six, and what they use, whose locks are
+pinned by digest.
 td-source-scan is td-primitives' dev-dependency. It is pinned
 because the portable builds compile td-primitives' test executables
 (PORTABLE.md), for which Cargo compiles it, and it is in no admitted
 crate's selected graph and linked into no published executable.
-td-crypto depends on td-tls-provider and td-primitives by path. Every
-admitted graph contains both. td-tls-provider (its DESIGN.md) is
-admitted with its own pinned Rustls line, which td-crypto's matches, and
-active graph, which select no backend. The Cargo config pin contains only target runner settings, for
+The Cargo config pin contains only target runner settings, for
 which Cargo selects the deepest definition. Any future pin change must
 recheck ancestor merging and relative path behavior; identical files with
 other settings need not have identical effective behavior. A nested
@@ -96,22 +64,11 @@ worktree that changes the pin therefore requires matching ancestor configs
 too; an older worktree must rebase after an ancestor pin changes. Config
 reads require regular files of at most 4096 bytes and are bounded even if
 a file grows. These are trusted host checkout inputs, not a defense
-against concurrent hostile path replacement. `DEPENDENCIES.md` records the
-complete locked inventory and active subset.
+against concurrent hostile path replacement.
 
-The host preflight prepares checksum-pinned crate archives through td-feed
-before compiling. The loop attempts preparation after provisioning its userland and before
-entering its networkless sandbox, respecting disabled gates. Preparation there
-is best-effort: a provisioned Cargo gate enforces presence, while a missing
-toolchain retains the existing Unprovisioned result. The host preflight fails
-if its required source preparation cannot complete. Both command lists use
-`td-builder gate-crates crypto-cargo` for all admitted crates. For direct
-test, clippy or build calls, first warm the shared archives with
-`td-feed warm crate-local td-crypto td-crypto`.
-The wrapper verifies private archive copies, reconstructs
-and rehashes extracted sources before cache reuse, uses a fresh Cargo home,
-forces offline/frozen source replacement, and checks Cargo's selected graph.
-A missing, stale or tampered vendor fails; Cargo never fetches a substitute.
+Host tests, lints and builds of the admitted crates go through
+`td-builder gate-crates crypto-cargo`, which uses a fresh Cargo home, runs
+frozen and offline, and checks Cargo's selected graph first.
 The native td-mta test leg builds td-db-server and td-mail from the same
 checkout, so that tests can run a real store and a real mail client. These
 host-only helpers follow their existing roster policy, not the private crypto
@@ -124,19 +81,16 @@ provisioned `cc` (td-link on a td host) as its linker driver only: no
 admitted crate compiles C, and the wrapper sets no C compiler or archiver
 for build scripts. Host invocations
 share `.td-build-cache/crypto-target` unless CARGO_TARGET_DIR is supplied.
-Every build into it uses td-crypto's locked vendor directory. The same registry
-crate from another vendor directory has the same artifact name and would be
-rebuilt in place under a concurrent leg reading it.
-persisted digest alone cannot authenticate changed source bytes. Its build is
-not the portable artifact: M03b2 separately pins all portable inputs and
-proves the clean musl build (PORTABLE.md).
+Its build is not the portable artifact, whose inputs PORTABLE.md pins and
+whose clean musl build it proves.
 
 ## Public API and failure rules
 
 Public functions, traits, errors and opaque handles use only std types and
-types defined by td-crypto. Never re-export upstream modules, type aliases,
-provider configuration types or error chains; a public function returning a
-Rustls type would breach the boundary even without a direct consumer dependency.
+types defined by td-crypto. Never re-export a backend's modules, type aliases,
+configuration types or error chains; a public function returning a td-tls or
+td-x509 type would breach the boundary even without a direct consumer
+dependency.
 Concrete backend state lives in private fields/modules. There is one selected
 implementation per operation in source, with no feature, environment or runtime
 backend selector. The allocation-free `Sha256` and worker-oriented `BulkSha256`
@@ -169,10 +123,9 @@ source failure and Crypto for other recoverable provider operation failures.
 They expose no provider diagnostics, nested provider error, secret bytes or
 input-dependent formatted message. td-mta re-exports the shared traits and
 maps these errors into its own port error enum. The shared crate never imports
-that enum. The future TLS configuration, progress, error and authentication
-contract is
-[TLS.md](TLS.md). M07 implements its concrete interfaces before consumers;
-they follow the same ownership and redaction rules.
+that enum. The TLS configuration, progress, error and authentication contract
+is [TLS.md](TLS.md); its interfaces follow the same ownership and redaction
+rules.
 
 ## Backend and TLS implementation
 
@@ -321,14 +274,12 @@ from it once at load, behind a private mutex. Public-point extraction and
 signing serialize on that handle. Each operation borrows the key where it
 lies, inside the same narrow unwind boundary, so a signature moves no copy
 of the scalar. A returned
-operation error or Rust unwind sets a retirement flag under the mutex,
-then drops the key; the TLS health check reads that flag and the mutex's
-poison state without taking it. Later operations fail Crypto; a poisoned
-mutex also refuses access, and retires the handle when an operation finds
-it. No clone,
+operation error or Rust unwind drops the key under the mutex. Later operations
+fail Crypto; a poisoned mutex also refuses access, and the operation that finds
+it drops the key. No clone,
 private-scalar export or backend handle is exposed. The mutex can block;
-these operations have no timeout/cancellation mechanism. M07 must fit actual
-usage into the control-worker lifecycle before enabling service.
+these operations have no timeout/cancellation mechanism. A TLS identity keeps
+its key apart from this handle ("Local server identity admission").
 
 Key input is one complete unencrypted PKCS#8 v1 DER PrivateKeyInfo (version
 integer zero), capped at `P256_PKCS8_CAPACITY = 150` bytes. The outer algorithm
@@ -424,7 +375,8 @@ The parser is a cold-path syntax interface, not verified identity evidence.
 TLS.md owns the byte/count limits. A constructor refuses empty input, wrong
 or mixed labels, headers, unknown text, invalid padding, and a malformed,
 nonminimal or incomplete outer DER SEQUENCE. Inner certificate fields,
-duplicate certificates, dates, names, signatures and trust remain M07b2.
+duplicate certificates, dates, names, signatures and trust are for the two
+admissions below.
 The constructor publishes no partial reader when a later block is invalid.
 The text cap is checked before scanning; fixed counters and a four-byte DER
 prefix replace input-sized temporary storage. The complete borrowed input
@@ -450,11 +402,12 @@ clearing. That supplies ordinary hygiene only: decoded quantum temporaries,
 registers, caller input and compiler copies may remain, and abort/kill can
 bypass cleanup. Key construction retains the failure limits above.
 
-Tests compare certificate decoding with Rustls pki-types' PEM reader over padding, byte-value and DER-length boundaries; local generated
+Tests decode certificates of every length to a few hundred octets, encoded by
+the test, and compare the base64 with a second, branching decoder; local generated
 keys compare decoded PKCS#8 and public points. Exact input/count/DER limits,
 truncations, malformed envelopes/padding, retry and output preservation run
 in host tests and the isolated portable artifact. Syntax acceptance does
-not validate X.509 or complete the TLS allocation/stack/RSS qualification.
+not validate X.509.
 
 ### Local server identity admission
 
@@ -465,26 +418,26 @@ caller borrow and performs no filesystem, socket, DNS, trust-download or
 system-clock operation. Names follow the mail configuration's ASCII hostname
 shape, are folded to lowercase, and reject wildcards, IP literals, trailing
 dots, underscore labels and duplicate folded bindings. SAN matching uses
-the backend verifier, including ordinary certificate wildcard semantics.
+td-x509's, including ordinary certificate wildcard semantics.
 
-The identity retains its certificate bytes, names, opaque P256Key and the
-inclusive validity intersection of every supplied certificate. Inspection
+The identity retains its certificate bytes, names, its td-primitives P-256 key
+and the inclusive validity intersection of every supplied certificate. The key
+is immutable and needs no lock: sessions sign with it at once. Inspection
 methods return only public certificate/name data and counts; Debug shows
 counts only. Out-of-range inspection returns None. `check_validity` checks
-supplied time and key health again. Configurations must still recheck at the
-selection/completion points specified in TLS.md. This handle has no TLS
-session or mail-authorization operation, and is not a remote trust grant.
+supplied time again, and sessions do so at the points TLS.md names. This handle
+has no TLS session or mail-authorization operation, and is not a remote trust
+grant.
 
 `restrict_names` cold-constructs an identity with a nonempty subset of already
 admitted exact bindings. It applies the same canonicalization/duplicate limits,
 refuses widening even to another name present in the certificate SAN, and
-shares the existing key/certificate-chain owners. It preserves validity bounds
-and checks key health; retirement remains shared. It performs no new key import,
-certificate parsing, trust operation or time extension. The new name vector and
-small identity/shared-owner headers belong to the caller's existing generation
-budget. TLS configuration/session time and health fences still apply.
+shares the existing key and chain. It preserves validity bounds and performs no
+new key import, certificate parsing, trust operation or time extension. The new
+name vector and small headers belong to the caller's existing generation
+budget.
 
-The owned metadata reader precedes backend parsing. It uses checked slice
+The owned metadata reader precedes td-x509's parsing. It uses checked slice
 access, minimal definite lengths, fixed depth, a four-digit calendar and at
 most 64 extensions per certificate. Duplicate extension OIDs, malformed OID
 encodings, noncanonical known BOOLEAN/named-bit encodings and incomplete
@@ -493,53 +446,42 @@ entries after a matching DNS name; IA5 forms must be nonempty ASCII, IP forms
 must have four or sixteen octets, and registered IDs must be canonical OIDs.
 Structured non-DNS GeneralName contents remain opaque; this is not full
 semantic validation of every X.509 name form.
-X.509 v3 is required, matching the backend parser;
-issuer/subject names and serial compatibility otherwise follow its supported
-X.509 parsing. Dates use whole-second Zulu UTCTime or GeneralizedTime,
+X.509 v3 is required, as by td-x509; issuer/subject names and serials otherwise
+follow its parsing. Dates use whole-second Zulu UTCTime or GeneralizedTime,
 1970 through 9999, with ordinary Gregorian leap years and no leap seconds
-or fractions. Pre-1970 dates are unsupported by the pinned backend. Every
-supplied certificate, including a supplied root, must be current.
+or fractions. Every supplied certificate, including a supplied root, must be
+current.
 
 Require a non-CA P-256 leaf with the exact uncompressed public point of the
 loaded key. Issuers must be CAs. Present KeyUsage must permit digitalSignature
 for the leaf or keyCertSign for an issuer; a non-CA leaf cannot claim
 keyCertSign. Present EKU must include serverAuth; anyExtendedKeyUsage alone
-does not satisfy the pinned backend. Absent usage extensions are allowed.
-RSA issuer modulus size is 2048 through 8192 bits; the provider validates
-actual key/signature mathematics. Remaining supported issuer algorithms
-follow TLS.md's classical certificate inventory.
-
-The certificate algorithm table is td-crypto's own private static: nineteen
-td-tls-provider verifiers in the order of the exact public-key and signature
-AlgorithmIdentifier pairs it pins, including parameters. The selector checks
-the count and every pair before returning the slice; drift refuses with
-Crypto. It names no ML-DSA algorithm, and no global provider is consulted.
-The same private provider also validates handshake mappings.
+does not satisfy it. Absent usage extensions are allowed.
+RSA issuer modulus size is 2048 through 8192 bits; td-primitives validates
+actual key/signature mathematics. The issuer algorithms are those of TLS.md's
+certificate inventory, which td-x509's `Algorithm` holds, ML-DSA not among
+them.
 
 Reject duplicate or misordered certificates, and repeated issuer
 subject/key pairs even when their certificate bytes differ. The key
 comparison uses validated, reserialized SubjectPublicKeyInfo, so
 compressed/uncompressed EC point aliases compare equal. Original
-certificate bytes remain unchanged. This prevents backend path building
+certificate bytes remain unchanged. This prevents a peer's path search
 from bypassing an issuer and its constraints through an equivalent anchor
 or intermediate. Check every supplied adjacent issuer name and signature,
-and the last certificate's self-signature when self-issued. Enforce issuer
-path-length limits, excluding self-issued intermediates in the owned
-check. The backend additionally counts self-issued intermediates against
-non-anchor path-length limits, so some rollover paths that pass the owned
-check are refused. Its stricter refusal can report Other or Signature
-rather than Usage. For a chain with supplied issuers, also run backend
-path/name constraint verification using the last supplied issuer as a
-temporary consistency anchor. Its dates, CA/usage and path length are
-still checked locally; using it for consistency does not trust it on any
-network peer.
+and the last certificate's self-signature when self-issued. For a chain with
+supplied issuers, also validate the path below the last of them, as td-x509
+would for a peer that trusts that one: path lengths, name constraints and
+usages. Self-issued intermediates count against a path length there. The last
+issuer's own dates and usage are checked here; using it for consistency does
+not trust it on any network peer.
 
 An omitted issuer is allowed at a non-self-issued chain tail. Its absent
 key means the tail's issuer signature cannot be verified locally; that
 includes a lone CA-issued leaf. A self-issued tail must also be self-signed
 in this subset: a rollover certificate signed by a different same-name
-issuer must include that issuer. Issuer/subject equality uses the backend's
-exact encoded-name comparison. A provided self-signed leaf must verify its
+issuer must include that issuer. Issuer and subject are compared as encoded.
+A provided self-signed leaf must verify its
 own signature.
 These checks establish local key/chain/name consistency, not a complete
 public or private trust path. Peer verification and explicit/public trust
@@ -550,84 +492,28 @@ published on refusal.
 Construction catches Rust unwinds, drops unpublished state and returns
 Crypto. Input/format errors return Invalid; a mismatched valid local key
 returns KeyMismatch. Missing time returns Clock. Time, name, usage and
-signature failures carry the matching fixed verification reason; remaining
-backend path constraints use Other. No provider error or input becomes an
+signature failures carry the matching fixed verification reason; name
+constraints and path lengths use Other. No backend error or input becomes an
 error source. Abort/OOM and panic hooks retain the limits above. No secret
 erasure, timing or whole-service resource guarantee follows from a returned
 Result or a synthetic unwind fixture.
 
-Owned vectors reserve checked bounded capacities; webpki path verification
-and the key still allocate. M07e must charge inputs, decode scratch,
-certificate/name copies, canonical public-key copies, path state, retained
-keys and overlapping generations before the service can use this handle.
-No listener or outbound adapter is enabled by M07b2a.
-
-### Owned-key TLS signing bridge
-
-Local identity admission retains its chain in one private shared CertifiedKey
-and its existing opaque P256Key behind an Arc. The private TLS adapter retains
-that same key, with no private-key export, reload or independent failure state.
-Certificate byte vectors move into the retained chain without copying their
-contents. Public inspection still returns the same certificate bytes and
-counts. A cached 91-byte P-256 SPKI contains only public key material;
-key/leaf matching checks it before publication. No backend handle crosses the
-public API, and no reference cycle retains an identity.
-ServerIdentity retains Send, Sync, UnwindSafe and RefUnwindSafe. The erased
-backend signing trait does not express the last two; the owned identity
-implements them because its sole adapter has immutable public state and the
-existing mutex-fenced, retiring key. Tests pin the concrete adapter's inferred
-unwind traits. This is not a promise that aborts or panic hooks recover.
-
-The adapter advertises only ecdsa_secp256r1_sha256 and passes the unhashed
-handshake message into the existing SHA-256 ECDSA operation. It converts the
-64-byte r || s result into canonical positive DER INTEGERs and a SEQUENCE of
-at most 72 bytes. Leading zero octets are removed, sign padding is inserted
-when needed, and a zero scalar is refused as an internal failure. The
-signer supplies valid scalars; this private encoder is not a separate public
-signature-validation interface.
-
-Signature construction and its fallible Vec reserve run inside the same
-locked operation/unwind boundary that owns the key. A transform error
-or unwind drops the key before restoration; all adapters/configurations
-sharing it refuse later signing. The raw ES256 API uses that same boundary
-with an identity transform, preserving its fixed output and error semantics.
-A completed operation cannot retract signature bytes already returned; future
-sessions must still recheck shared-key health at the TLS.md admission and
-handshake-evidence publication points. Cached public bytes and certificate
-inspection are not proof of live key state. Ordinary remote protocol/name
-refusals do not retire the shared key.
-
-Only fixed td-owned TlsError tags travel through the private Rustls error
-channel. Public errors never include backend diagnostics, certificates,
-signatures, names or secrets. Debug for the adapter/signer is fixed redacted
-text. Rustls selector boxing, td-primitives' DER signature and the returned
-signature Vec are TLS allocations; chain/header vectors, SPKI and Arc
-ownership are cold generation costs. M07e still must measure them with
-signing costs. Abort/OOM, panic hooks, blocking and secret-erasure limits
-remain unchanged.
-
-Tests cover canonical DER integer boundaries, verification under td-fido's
-independent P-256 verifier and hash-once behavior, wrong scheme refusal, synthetic post-sign transform errors
-and unwinds, shared retired-key refusal and unchanged raw ES256 outputs. Local
-TLS 1.2/1.3 fixtures complete full handshakes with the owned signer, retain key
-health after remote name/protocol failures, including receipt of the refusing
-client's fatal alert after server signing, and refuse both configurations after
-shared-key retirement. Resumption is disabled in those fixtures so it cannot
-bypass the signing operation. These tests do not implement public TLS
-configuration roles, clocks, sessions or gateway authorization.
+Owned vectors reserve checked bounded capacities. td-mta/RESOURCES.md charges
+them to a generation.
 
 ### Trust-store admission
 
 `TrustStore::from_pem` constructs an owned explicit private CA store;
-`public_roots` selects only the already pinned webpki-roots server roots.
+`public_roots` selects only td-x509's table of public server roots.
 There is no append, merge, OS-store read, network fetch or fallback operation.
 An explicit bundle replaces public trust completely. The immutable handle
-retains its source marker and exposes only its count and whether the source
-is public; Debug prints those two fields. It retains no caller input.
+retains its source and exposes only its count and whether the source is
+public; Debug prints those two fields. A private store keeps its certificates
+in DER end to end, and no caller input.
 
 Explicit input uses the bounded trust PEM reader: nonempty, at most 128 KiB,
 128 certificates and 16 KiB DER per certificate. Every certificate passes the
-owned metadata parser and strict backend certificate parser; no best-effort
+owned metadata parser and td-x509's reader of an anchor; no best-effort
 loader silently skips entries. A malformed later entry, duplicate subject/key
 anchor or construction error refuses the whole store. Duplicate detection
 uses the same canonical key representation as local identity admission. The local v3/date
@@ -640,13 +526,10 @@ identity or proof that its issuer signed it.
 The initial explicit private bundle is CA-only, with keyCertSign required
 when KeyUsage is present. It does not implement leaf-certificate pinning.
 Reject any anchor with an EKU, path-length or name-constraints extension in
-this initial subset. Root conversion discards EKU/path length, while name
-constraints need their own admission validation; none may silently become
-broader trust. Such constraints can still occur on peer intermediates and
-are handled by peer path verification. Supporting constrained private anchors
-requires a separate admission/enforcement increment. Unknown critical
-extensions are refused; other noncritical extensions retain the backend's
-ordinary ignore semantics. A local self-signed server leaf remains a valid
+this initial subset, though td-x509 would hold a path to them. They can still
+occur on peer intermediates and are handled by peer path verification. Unknown
+critical extensions are refused; other noncritical ones are ignored. A local
+self-signed server leaf remains a valid
 ServerIdentity, independently of the remote endpoint's trust configuration.
 
 Private anchor keys follow the classical public-key inventory: P-256,
@@ -654,16 +537,17 @@ P-384, P-521, Ed25519 or RSA 2048..8192. After exact raw-format checks,
 construction validates the key with td-primitives. EC keys require
 SEC1 points: uncompressed 04 with 65/97/133 bytes, or compressed 02/03 with
 33/49/67 bytes for P-256/P-384/P-521, which td-primitives' `uncompressed`
-checks are on the curve and stores uncompressed; the hybrid form and the
+checks are on the curve; the hybrid form and the
 point at infinity are refused. Ed25519 takes 32 bytes, compared and not
 decoded here, except a small-order point in any of its fourteen spellings
 (td-primitives' `ed25519::is_small_order`): verification is cofactorless,
 so such an anchor or issuer would verify a forgery anyone can make. A
 mixed-order key is taken, as nobody without its prime-order discrete log
-forges for it, and a key on no point is taken and verifies nothing. A
-peer's leaf or intermediate key does not pass through this admission; the
-policy's Ed25519 verifier, td-tls-provider's, refuses a small-order one
-wherever it would check a signature, so a certificate a CA issued to such
+forges for it. A key on no point verifies nothing: as an anchor it is
+refused, and what a local issuer signed with it fails as `Signature`. A
+peer's leaf or intermediate key does not pass through this admission; td-x509
+refuses a small-order one wherever it would check a signature, so a
+certificate a CA issued to such
 a key verifies nothing. RSA uses the minimal PKCS#1 public encoding
 already checked above, which td-primitives' RSA public-key parser must
 accept: an odd modulus of 2048 through 8192 bits and an odd exponent of at least 3 and at most 33
@@ -672,477 +556,161 @@ trailing bytes and incompatible encodings are Invalid. Local identity
 issuers share these checks; the local P-256 leaf remains uncompressed only.
 Key validation is not a peer signature proof. The certificate's unused
 self/issuer signature need not use an admitted path-signature algorithm.
-Peer verification still uses the separate pinned path/handshake inventories.
 
-Public construction copies the vector of the compiled upstream anchors;
-its subject/key/name-constraint bytes remain borrowed static data. The
-reviewed set currently contains 112 anchors. Existing checksum/lock admission
-pins the data; a test checks the complete retained list and count. It uses
-upstream anchor constraints, without reparsing public roots through the
-narrow private-CA certificate subset. Public trust is allowed only for
-outbound server verification. M07b3's mandatory client-auth factory must
-refuse a handle marked public; this constructor alone authenticates no peer.
+Public construction lists td-x509's anchors once; what they name is borrowed
+from the program's own data. Their constraints and dates of distrust hold,
+and they do not pass through the narrow private-CA subset
+(td-tls/DESIGN.md, "Roots"). Public trust is allowed only for
+outbound server verification: `ServerConfig::new` refuses a handle marked
+public. This constructor alone authenticates no peer.
 
 Configured-bundle syntax, constraint, duplicate, key and CA/usage refusals
 all return Invalid. Allocation-reserve failures return Capacity;
 reserialization failures and caught Rust unwinds return Crypto. No peer
 Verification result is produced by trust construction.
 
-Cold construction catches Rust unwinds and drops unpublished state. Checked
-vector reserves, decode scratch, public-key validation and owned anchor
-copies remain part of the future M07e generation allocation qualification.
+Cold construction catches Rust unwinds and drops unpublished state.
 Abort/OOM/blocking and unwind-hook limits remain unchanged. Tests use
 disjoint generated CAs to prove complete replacement, ownership after input
-reuse, atomic refusal, caps, supported key families, constraints and fixed
-public inventory. A private client-auth verifier fixture proves certificate
-path usage only, not TLS Finished or gateway authorization. All cases also
-run in the portable artifact; no listener is enabled by this increment.
+reuse, atomic refusal, caps, supported key families, constraints and the
+public list. All cases also run in the portable artifact.
 
-### Explicit TLS algorithm provider
+### TLS over td-tls
 
-One private constructor supplies TLS.md's exact nine cipher suites, three
-classical key-exchange groups, nineteen certificate algorithms and ten
-handshake signature mappings. It starts from td-tls-provider's `provider()`
-and selects its TLS 1.3 and ECDHE-RSA suites and its three groups by name, in
-TLS.md's order, and that crate's `tls12_ecdsa` suites; a missing suite or
-group refuses with Crypto. The provider's entropy and key provider come with
-it. The certificate algorithms and scheme mappings are td-crypto's own
-private table over td-tls-provider's `verifiers`, never re-exported. The
-handshake selector checks the ten mappings, each scheme and every mapped
-algorithm identifier pair in order. This pins the first ECDSA verifier used by
-TLS 1.3 as well as the alternatives available in TLS 1.2. These checks pin
-identifiers and ordering, not verifier behavior such as RSA modulus bounds;
-the reviewed source/lock pins and the known-answer tests below retain that
-behavior. Any signature identifier inventory drift returns Crypto; no global
-provider is installed or consulted. The provider offers no ML-DSA verifier and
-no hybrid group, so none can be inherited.
+td-tls has the handshakes, the records and the policy of versions, suites,
+groups and signatures; td-x509 the paths; `td-tls/DESIGN.md` describes both.
+This crate keeps what a service needs around them, and TLS.md is its contract:
 
-Local certificate admission uses this shared provider's certificate list.
-The local backend TLS fixtures use it for both endpoints. Inventory fixtures
-test truncated, expanded, reordered and substituted certificate tables and
-mappings. An ML-DSA-44 root and the P-256 leaf it signed, written by AWS-LC
-(whose verifiers accepted the path) when it was the backend, fail the
-policy's certificate verification. Local handshakes exercise all three
-classical groups under TLS 1.2 and 1.3, each TLS 1.3/ECDSA TLS 1.2 cipher,
-refusal in both directions of a peer offering only a group named
-X25519MLKEM768, and refusal by a policy client of a server whose only key
-signs ML-DSA-44. Those peers are test fakes: no implementation of either
-algorithm runs in these tests. The ECDHE-RSA suites and the RSA, P-384,
-P-521 and Ed25519 handshake schemes are exercised against an independent
-signing peer ("td-primitives backend qualification" below).
+| Need | From |
+| --- | --- |
+| no socket, one record at a time | td-tls's shape |
+| partial reads and writes, output drained before more input | the session's own buffers: td-tls takes and gives whole records |
+| 1 to 16 identities, 512 exact names, a name required (HTTPS) or not (SMTP) | the routing here, inside `Service::identity` |
+| a changed name after a retry refused | td-tls |
+| an address asked for, or a name with a trailing dot, refused | `Asked`, the name as it was sent, which the routing refuses |
+| an identity of eight certificates and 64 KiB, and as much from a peer | `MAX_CHAIN`, with `room_for` it lent, or `room_to_read` on a client |
+| a live change of certificate | a session keeps its `ServerConfig` and makes a `Service` of it for each record |
+| STARTTLS | a new handshake on the same stream; what was buffered before it is the caller's to refuse |
+| a clean close told from a cut | `Connection::is_peer_closed`, which `transport_eof` asks |
+| public roots, or private ones in their place | a list of `public_roots` made once, or `Anchors::Certificates` |
+| the clock, and one that fails | read here for each call, and `Trust::now` takes it |
+| version and peer, for a Received header | `Connection::version`, `Peer::certificates` |
+| no failed session used again | handshakes are taken by value; a `Connection` refuses |
 
-Construction catches Rust unwinds and publishes no partial provider. Cold
-suite and group vectors allocate; the entropy, key, abort/OOM and hook limits
-are unchanged. This is an algorithm policy component, not a configuration
-handle, key-signing bridge or session API. Version selection, role policy,
-SNI, ALPN, clock and resumption followed in later increments; resource
-qualification, also set before service use, remains open
-(TLS.md, "Open qualification"). td-tls-provider's key provider is
-not restricted by these algorithm lists; it loads only one P-256 PKCS#8
-shape. Production configurations use the owned P-256 signing bridge and
-never load keys through with_single_cert or equivalent APIs.
+**Configurations.** `ClientConfig::new` takes one TrustStore, a shared
+ClockHandle and a TlsProtocol, Http1 or Smtp. An explicit private store
+replaces the public roots completely. There is no client identity, OS trust
+read, system-clock read or network operation. `ServerConfig::new` takes up to
+sixteen identities, and shares them and their keys: no key is exported or
+parsed again. Http1 goes with RequiredName, and Smtp, with one identity, with
+DefaultIdentity or MatchPresentName. It refuses every other combination, empty
+and over-long identity lists, names two identities have, and public roots as
+the clients' authority. Each constructor asks the clock once, so none is made
+without time, and a server's checks every identity by it: one invalid identity
+refuses the configuration.
+Lookup scans at most 512 names, ASCII case folded, and allocates nothing.
+CertificateRequest has no list of authorities, so a large private bundle does
+not make a large message.
 
-### Outbound configuration and shared clock
+**Sessions.** `TlsSession` holds one of a client's handshake, a server's or an
+open connection, one record's input and the records to send. Every operation
+first asks the clock, then runs under `catch_unwind` on state it has taken out
+and puts back only on success. An error or an unwind therefore drops the
+state, the output and the evidence, and is the session's fixed answer from
+then on. The failed operation's caller buffers may have been touched and are
+to be discarded with the caller's unsent tail. Abort, allocation failure and
+panic hooks are outside this.
 
-`ClientConfig::new` constructs one immutable outbound configuration from an
-admitted TrustStore, shared ClockHandle and TlsProtocol (Http1 or Smtp).
-Its public API contains no backend types. Construction checks time once, copies
-exactly the supplied anchors into the private verifier, and publishes no
-configuration on failure. An explicit private store completely replaces the
-public roots. There is no client identity, OS trust read, system-clock read,
-network operation or provider default. Client configuration construction
-alone authenticates no peer and exposes no session operations.
+Between the choice of an identity and the end of the handshake each operation
+checks that identity's dates again; an open connection is not ended by a
+certificate's expiry. `handshake` in the status appears only once td-tls has
+returned a `Connection`, which it does after the peer's Finished:
+VerifiedServerName for a client, Unauthenticated for a server that asks for
+nothing, and otherwise the SHA-256 of the client's leaf.
 
-The configuration uses the explicit algorithm provider, TLS 1.3 followed by
-1.2, mandatory TLS 1.2 EMS, outbound SNI and selected-ALPN checking. Http1
-supplies only http/1.1; Smtp supplies no ALPN. Client resumption, early data,
-key logging, secret extraction, ticket requests and both certificate
-compression lists/cache are explicitly disabled. The non-ECH builder path
-is used. The pinned fragmenter subtracts five header bytes from its explicit
-size setting: 16389 admits one 16384-byte plaintext fragment. A local fixture
-checks that one full application chunk emits one record in both versions.
-These configuration choices do not bound every retained/temporary allocation.
+Buffers are bounded by what td-tls says it needs. A client's flight has
+`MAX_FLIGHT` and its handshake storage `room_to_read(MAX_CHAIN)`; a server's has
+its longest chain's room, its storage that, `MAX_HELLO` or, if it asks for a
+certificate, `room_for(MAX_CHAIN)`, whichever is more. All of it goes when the
+handshake is done, and an open session keeps at most one record of input and
+one of output beyond its data. `queue_plaintext` takes at most 16,384 bytes and
+waits until the last are drained; one unread record holds back the next.
+Clocks aside, sessions of one configuration share nothing that locks.
 
-ClockHandle owns one boxed UtcClock source behind a mutex. Its public now
-method and the private backend time adapter use the same serialized callback.
-The source must perform bounded, nonblocking work and must not reenter its
-handle. No backend trait is implemented on a public td type. The handle's
-Debug and the backend adapter's Debug reveal no source state or time. Native
-UnixTime represents every u64 second value accepted by this interface.
+What a consumer may meet:
 
-Each call removes the owned source from its slot, invokes it inside a narrow
-unwind boundary, and restores it only after a normal return. A None return
-maps to Clock and keeps the source usable for another operation. A caught
-callback unwind drops the source before releasing the mutex and permanently
-retires this handle for every configuration sharing it; later callbacks are
-refused with Crypto. Poisoned mutex access also permanently refuses. The
-AssertUnwindSafe applies only to the consumed source, whose state is never
-reused after unwind, not to a retained backend session. This cannot revoke
-external aliases independently kept by a source implementation. Source
-and panic-payload destructor failures, panic-hook failures, native abort/OOM
-and blocking remain outside recovery. Constructor allocation and mutex
-contention belong in qualification.
+- The facade sends `close_notify` on shutdown. After the handshake a
+  TLS 1.2 client with its write side open also queues a
+  `no_renegotiation` warning for the first `HelloRequest` in a record
+  of its own. A failed session drops any alert td-tls sealed for it.
+  The peer sees a closed socket. Only td's log records the cause.
+- A peer's KeyUpdate is answered with the next data sent, not by itself, so a
+  side that only reads never answers.
+- A TLS 1.2 session whose key is worn out by a write closes with that write's
+  record: `write_closed`, and the next write fails.
+- A server takes the suite its client put first, and the share it sent.
+- A signature scheme that does not fit the certificate's key is `Protocol`,
+  not `Verification`.
+- A server that asks for certificates speaks TLS 1.3 alone, where they are
+  encrypted.
+- From a peer, a certificate may have 32 KiB, and those after the eighth are
+  not read. From a server all may have what the client's storage holds, 82 KiB.
+- A signing key has no retirement. It never changes once made and
+  td-primitives keeps no state of it, so a signature that fails, or unwinds,
+  ends only its own session.
 
-The backend time trait can express only missing time, so its private adapter
-returns None for either ordinary unavailability or a retired source. The
-session facade retains a private per-connection observation of
-every callback failure and inspects it after every backend call, even a
-successful call. It must also check shared retirement without another
-callback before publishing results, and check time on operations for which
-the backend requests none. Re-polling alone misses a transient None followed
-by success. Failed sessions never revive when their clock recovers.
+**The clock.** ClockHandle owns one boxed UtcClock behind a mutex. The source
+must do bounded, nonblocking work and must not reenter its handle. Each call
+takes the source out of its slot, invokes it inside a narrow unwind boundary
+and restores it only after a normal return. None maps to Clock, ends the
+session that asked, and leaves the source for others. An unwind drops the
+source and permanently retires the handle for every configuration that shares
+it; later calls fail Crypto, as they do on a poisoned mutex. A session reads
+the retirement flag again before it publishes, without waiting for a callback
+in progress. The handle's Debug shows no source state or time.
 
-TLS 1.2 backend session saving requests time after server Finished when the
-peer issued a session ID, even with client resumption disabled. It ignores
-None and can report successful handshake completion after a clock failure
-or caught callback panic. The new fixture pins both cases and demonstrates
-why a later successful clock poll is insufficient. On normal time, that path
-copies the master secret and peer chain before its no-op store drops them;
-M07e must charge those temporary allocations and secret lifetimes. Other
-fixtures cover missing time before construction, during TLS 1.2/1.3
-verification and after TLS 1.3 Finished when a remote server sends tickets.
-These backend observations are not public session success or failure evidence.
+**Tests.** `src/tests/session.rs` has two sessions of this crate at the ends
+of pipes of seven bytes: names, dates, clocks, unwinds, closes, bounds and
+damaged records. `session_peer.rs` and `signatures.rs` have a scripted peer at
+the other end (`scripted_peer.rs`). It speaks both versions in both roles with
+every suite, presents a client's certificate, and sends what td-tls does not:
+a retry, a ticket nobody asked for, a request for new keys. It is written from
+the RFCs apart from td-tls and shares no code with it, and signs with
+arithmetic that is not td-primitives' where a test says so
+(`independent_signers.rs`). td-mta's process tests and one of td-net's have it at
+their other end. Its limits: td wrote both readings of the RFCs, and its key
+exchange, AEAD and hashes are td-primitives'. What nobody here wrote is in
+OpenSSL's rows of `td-tls-test` and in BoringSSL's suite (td-tls/DESIGN.md,
+"Proof"), which do not go through this crate.
 
-The private verifier checks at most eight presented certificates, at most
-16 KiB DER each and 64 KiB aggregate before path/signature verification.
-Refusal uses a fixed private Capacity tag. Every successful verification and
-handshake-signature check delegates to the explicit classical WebPKI verifier;
-there is no permissive result or skipped name/date/usage check. This callback
-runs after backend message parsing. It does not prevent certificate-vector
-allocation during parsing; M07c must enforce record/deframer intake ceilings,
-and M07e must measure many small certificate entries and all parser overhead.
+A client's session takes 84 KiB when made, and a generation with private roots
+2.0 MiB, under td-mta's bound of 8. td-mta/RESOURCES.md owns the budgets, and
+has what td-mta's probes measured over this facade.
 
-Tests pin configuration flags and local full handshakes, shared time-source
-failure, disjoint trust replacement, wrong names, absent/known ALPN, server
-refusal of non-overlapping ALPN and certificate-boundary enforcement. The
-client's unoffered-ALPN check has inventory coverage only. Repeated connections
-to a resumption-enabled remote server remain full handshakes in both versions.
-These outbound configuration fixtures alone supply no server routing,
-mandatory client authentication, public session, mail adapter or listener.
-Those layers
-must enforce their remaining TLS.md contracts before service admission.
+### Build and backend confinement
 
-### Inbound configuration and identity routing
-
-ServerConfig constructs one immutable backend policy shared by up to sixteen
-admitted ServerIdentity handles. It retains those same identities and their
-owned signing keys; no private key is exported or reparsed. The native
-certificate resolver and the td configuration share one immutable routing
-object. It never references its parent configuration, so there is no cycle.
-One policy avoids duplicating cipher/trust/verifier state for each identity.
-
-TlsProtocol and IdentitySelection admit three combinations: Http1 with
-RequiredName, Smtp with DefaultIdentity, and Smtp with MatchPresentName.
-HTTP requires matching SNI. Both SMTP policies require exactly one identity;
-DefaultIdentity accepts absent or unknown well-formed SNI, whereas
-MatchPresentName accepts absent SNI but refuses present unknown names. These
-are TLS selection policies, not mail roles or authorization. The constructor
-refuses every other combination, empty/over-limit identity lists and duplicate
-bindings across identities. At most 512 exact names are retained in the already
-admitted identities; the routing table copies only their Arc handles. Pure
-lookup scans at most 512 names with ASCII-insensitive comparison and allocates
-nothing. The constructor rechecks all identities' time and key health once.
-A cold candidate containing any invalid material is refused atomically. TLS.md
-distinguishes that publication rule from continuing to serve other valid
-identities in an already admitted configuration.
-
-The resolver repeats the same pure lookup used by the session facade's
-typed preselection. It does not call the clock or grant ongoing validity.
-M07c inspects the initial ClientHello, selects an identity, checks that
-identity's dates/key against the shared clock before backend signing, retains
-that selection and rechecks it before publishing Finished evidence. An unrelated
-expired identity does not prevent a valid identity from serving. The native
-configuration alone does not enforce those session boundaries.
-
-The pinned backend intentionally treats an IP literal in raw SNI as absent.
-Acceptor::client_hello therefore loses information needed by the facade's
-malformed-SNI refusal policy. A fixture replaces the native client's DNS bytes
-with an equal-length IP literal and proves that loss. This is a backend hazard,
-not admissible facade behavior. The same accepted hello selects the default
-identity in both SMTP configurations and is refused by the HTTP configuration.
-It does not complete a handshake: the mutation changes the transcript. M07c
-performs bounded raw ClientHello/SNI validation before that information is
-discarded, including fragmented and retry hellos. The pure routing helper rejects malformed names it receives,
-but cannot reject a raw name already converted to absence. No public session
-or listener bypasses this requirement in the configuration increment.
-
-Client authentication is disabled with None or mandatory with Some private
-TrustStore. Public-root-marked stores are refused. The verifier uses exactly
-the admitted anchors and the explicit classical provider, enforces the same
-eight-certificate/16 KiB each/64 KiB aggregate limits before path work, and
-checks client-auth usage, time and handshake signatures. It has no optional
-or permissive verification mode. As for the outbound verifier, native message
-parsing precedes that callback and must be included in session memory bounds.
-
-CertificateRequest carries no CA-subject hints. Clear the backend hint list
-explicitly: a maximum-size configured bundle can otherwise yield an oversized
-16-bit hint vector. An empty list permits the peer to choose a certificate;
-mandatory path verification still applies every configured trust restriction.
-This avoids transmitting a list too large for the handshake length field.
-The initial bounded builder copy still belongs in M07e accounting. No gateway
-leaf pin or socket-address authorization is performed by this crate.
-
-Set the explicit TLS versions/provider, server cipher-order preference, TLS
-1.2 EMS and 16384-byte plaintext fragment limit. Disable session storage,
-stateless tickets, initial and requested TLS 1.3 tickets, early and half-RTT
-data, key logging, secret extraction, certificate compression lists/cache.
-Http1 selects only http/1.1, accepting absence; Smtp selects no ALPN. Native
-configuration/verifier/ticket/routing types remain private and their Debug
-output discloses no keys, certificate bytes, names or callback state.
-
-Tests cover cold roles/counts/duplicate bindings, 512-name routing, selection
-between distinct owned keys, missing/unknown SNI, HTTP ALPN absence/selection,
-full repeated TLS 1.2/1.3 handshakes against a resumption-enabled client,
-mandatory-client proof and typed certificate/count/size refusals, supplied
-verification time and the raw-IP SNI hazard. Backend connections in these
-fixtures do not substitute for public session enforcement. Constructors and
-provider work allocate within the still-unqualified TLS allowance. td-mta
-enabled service before M07e completed its remaining contracts, which stay
-open (TLS.md, "Open qualification").
-
-### Socket-free client sessions
-
-`TlsSession::client` retains one ClientConfig and one owned, checked DNS name
-inside a private backend connection. M07c1 supplies the client role; M07c2
-adds the server role described below. No socket, DNS,
-mail policy or listener is created. The caller assembles one complete TLS
-record in its bounded wire buffer, retains socket-write tails, and aborts its
-transport on every session error.
-
-Public progress uses fixed td-owned TlsVersion, TlsPhase, TlsStatus,
-HandshakeInfo, PeerEvidence, BlockedOn and TlsProgress values. Status is the
-cached result of the last completed operation, with phase, separate read/write
-closure, drainable byte counts, input/write readiness, optional handshake and
-fixed failure. Inspecting it runs no backend work or clock callback; it is not
-a fresh authorization or clock-health query. A shared-clock fault is observed
-by the next operational call. Handshake evidence is published only after full
-backend Finished success, fixed ALPN checks and the operation's clock fences.
-Only VerifiedServerName is currently exposed, bound to the constructor's DNS
-name and configuration. Copies never become independent authorization tokens.
-
-Each connection gets a private native configuration clone with one fresh
-SessionClock observer. Provider/verifier/trust state remains shared; account
-for configuration vectors/headers, retained name and observer allocations in
-M07e. Ordinary missing time is sticky only for that connection, even if a later
-query succeeds. Shared source retirement overrides that local failure with
-Crypto. No mutable transient error cell lives on the reusable configuration.
-The observer checks ClockHandle health without invoking its callback, so it
-cannot lose a transient failure by re-polling. Health reads a retirement flag,
-which a callback unwind or a poisoned lock sets under the source lock, and
-the lock's poison state, so it does not wait for an in-flight callback: one
-still running that has not yet retired the source is ordered after the
-check, and its unwind is seen by every later check. Sampling time still
-takes the lock and runs the serialized callback.
-
-Every operational call samples supplied time even when the backend does not
-request it. Every mutable backend call checks the observer afterward, including
-successful calls; publication checks again. The TLS 1.2 ignored session-save
-failure is therefore terminal before exposing Finished. A consuming unwind
-boundary temporarily removes the whole live connection and restores it only
-after successful work and fences. Error/unwind drops that state, invalidates
-cached evidence, discards all pending output and fixes the error permanently.
-Caller output buffers can have been touched: discard them and retained socket
-write tails on error. Native abort/OOM, hooks, destructor failures and blocking
-retain the earlier limits. Dropping native buffers is not a secret-erasure
-claim, and the backend is never operated again after an unwind to attempt
-cleanup.
-
-Record framing checks the complete header/body, exact length and protection
-state before backend intake. TLS 1.2 protection begins only after an accepted
-ChangeCipherSpec; TLS 1.3 encrypted outer application-data records have their
-separate limit. Visible pre-Finished alerts are refused. Partial native reads
-loop over the one caller record with positive progress and an observer check
-at each step. Unread plaintext blocks another record without consumption;
-handshake output must drain first. Established sessions accept input while
-output is pending, so simultaneous writers can make progress.
-
-At most 16384 plaintext bytes may be queued per call, with one outstanding
-application record. Incoming plaintext is bounded to the same size. The native
-application buffer setting is 32 KiB. Drainable ciphertext initially permits
-65536 protocol bytes plus the 18437-byte application wire reservation. After
-successful Finished and complete facade drain of the final local handshake
-flight, both roles permanently reduce the ciphertext ceiling to 36874 bytes,
-one application and one protocol wire reservation. A later pending record
-cannot restore the handshake allowance. A caller socket tail belongs to its
-separate pump buffer. These are queue refusals, not a preallocation or
-total-memory guarantee. Handshake, certificate and native allocations remain
-separate qualification work. The
-65535-byte deframer limit includes retained record headers: with 16384-byte
-plaintext fragments, a deliberately malformed 65511-byte handshake payload
-reaches decoding while one extra byte exhausts capacity. With 4096-byte
-fragments that payload boundary is 65451. No 65535-byte payload promise follows
-from the deframer size.
-
-While the local write half remains open after Finished, an internal empty
-native write flushes a deferred TLS 1.3 KeyUpdate response without accepting
-application bytes; its output then enters the same accounting and clock
-checks. This avoids waiting for application activity to send the response.
-After local close, suppress that flush: no new control record may follow
-close_notify. After appending the locally requested close, the remaining
-output count becomes a decreasing baseline. Refuse any subsequent native
-output growth, including successful TLS 1.2 HelloRequest processing that
-would append a no_renegotiation warning. A backend-held deferred update in
-that state still belongs in
-M07e allocation accounting and is dropped when the connection retires.
-
-Read/write operations before Finished return Blocked with no consumption.
-Empty buffers otherwise return zero progress, except a fully drained closed
-read reports Eof. Read and write closure are independent for TLS 1.3; TLS 1.2
-receiving an alert with pending ciphertext or a caller write tail is terminal
-Protocol, including simultaneous close when local writes are already closed.
-Otherwise close_notify closes writes and queues its response.
-Local close appends after pending output and is idempotent. Closing before
-Finished is terminal Invalid; abort cancels handshakes. Writing after local
-close is terminal Invalid and discards even a queued close. Transport EOF
-without received close_notify fails Protocol. Framed input after peer close
-is explicitly discarded; malformed framing still retires the session. Closed
-means both halves closed and facade output drained; the caller must still
-flush its own retained tail before completing transport close.
-
-Tests use the public client session against local backend peers, including
-seven-byte pipes, one-byte reads, short output tails, simultaneous full-size
-writes, unread-plaintext backpressure, exact record/reassembly bounds, clock
-failures, fixed redacted errors, key updates and version-specific closure.
-Synthetic session unwinds prove state consumption and independent reuse of a
-healthy configuration. Post-local-close malformed/bad-MAC cases qualify both
-host and portable behavior without emitting a later alert. M07d/M07e must
-still qualify mail adapters, resource leases and complete service bounds.
-
-### Socket-free server admission
-
-`TlsSession::server` retains one ServerConfig and the common per-session clock
-observer. It begins in a private Acceptor with no authentication evidence.
-Single-identity construction checks that identity; multiple-identity sessions
-check material only after name selection. A native connection replaces the
-Acceptor only after complete ClientHello validation and selected-key/date
-checks, inside the same consuming unwind boundary as client progress.
-Acceptor errors discard their native alert; failed sessions expose no output.
-
-Before native intake, a streaming raw ClientHello checker validates plaintext
-handshake fragments. Its state is at most 1024 bytes on qualified targets,
-including fixed 253-byte name buffers; it allocates no memory and retains no
-caller slice. It carries the four-byte handshake header, checked remaining
-lengths and a field state across records. Check session-ID/cipher/compression
-vector boundaries, exact extension lengths and one nonempty host_name entry
-within a unique SNI extension. Unknown extension payloads are bounded skips;
-native parsing still validates their semantics and protocol order. Refuse
-IP literals and malformed DNS with the existing name policy before native
-conversion can lose them. Accept absent SNI as absence, subject to routing.
-
-Validate complete and fragmented initial/retry hellos. At most two ClientHellos
-are admitted, with identical folded name or absence on retry. The checker runs
-only after backpressure checks, so a Blocked record can be retried without
-advancing it. Validate the entire incoming record before passing any of it to
-the backend; an invalid final SNI fragment cannot trigger signing. TLS 1.2
-ciphertext after accepted ChangeCipherSpec and TLS 1.3 outer application-data
-records bypass this plaintext scanner. Existing record/deframer bounds remain
-independent; no extra 64 KiB handshake pool is introduced.
-
-At initial acceptance, require the raw checked name to equal the backend's
-name, then select through the configuration's immutable routing table. Check
-only the selected identity before converting Acceptor state into a signing
-connection, before later handshake operations (including HRR) and again before
-publishing Finished. A candidate configuration still cold-checks all material;
-expired or retired unrelated identities within an existing configuration do
-not block its healthy selected identity. Completed connections check selected
-key health on every operation, without re-expiring their established peer
-authentication when the certificate's date passes. Shared key retirement is
-checked after native calls and before publication; ordinary peer errors retire
-only the session. A private health helper reads the key's retirement flag
-and its mutex's poison state, dropping a poisoned key's scalar when the lock
-is free, without adding a signing or secret-export path or waiting for
-another session's signature.
-
-Server configuration clones install their own sticky clock observer before
-configuration-dependent native work. Sample supplied time before operations
-and again after server work, including completion; backend callback failures
-and shared source retirement remain terminal. Local key and clock fences are
-independent. Unwinds consume Acceptor or connected state and cannot restore it.
-
-Full Finished success produces Unauthenticated for ordinary inbound TLS. With
-mandatory private-client authentication, require the verified native leaf and
-hash its exact DER using owned SHA-256 into VerifiedClientLeaf. Native peer
-certificate presence alone is insufficient. No certificate bytes, backend
-object, gateway authorization or socket address crosses this session API.
-The server uses the same progress, fixed errors, close behavior and output
-growth refusal as the client. Mail authorization and transport still await
-M07d; total generation/session/native memory qualification remains M07e.
-
-Local fixtures exercise TLS 1.2/1.3 public sessions, tiny bounded pipes,
-simultaneous full-size writes, clean close, private mutual authentication,
-typed certificate refusals and independently checked leaf digests. A forced
-allowed-group HRR first proves a complete valid handshake, then verifies raw
-IP/changed-name refusal across fragmented retry records. Lifecycle fixtures
-separate cold candidate refusal, selected/unrelated expiry, expiry during
-handshake, established-date policy, shared-key retirement and clock/unwind
-retirement. No live service or external network endpoint is used.
-
-### Mutual TLS backend qualification
-
-M07a5 extends the local backend fixture with mandatory client-certificate
-verification under both TLS 1.2 and TLS 1.3. Each server verifier receives
-an explicit provider and one generated local trust anchor. The client still
-verifies the server's chain, time and localhost name. Valid clients complete
-the handshake and send application data; the server's completed connection
-reports the exact client leaf DER supplied by the fixture.
-The check requires `!is_handshaking()` before using that leaf. Rustls can
-expose peer certificates before checking Finished; presence alone is not
-completed-handshake evidence. Refused client credentials leave no peer chain.
-The mutual setup also refuses a wrong server name, and its client-expiry
-assertion identifies both the verification time and the expired leaf's date.
-
-For each protocol, refuse an absent client certificate, an unknown issuer,
-an expired leaf, server-only extended key usage and a bad issuer signature.
-A mismatched client certificate/private key is refused during configuration,
-before connecting. Negative cases require the expected typed TLS error, not
-an arbitrary fixture failure. The process-global provider remains unset.
-
-The tested configurations disable client resumption, server session storage,
-TLS 1.3 tickets and early data. For each version, three configuration pairs
-cover both disabled, a resumption-enabled remote client, and a
-resumption-enabled remote server. Two connections reuse each pair and require
-full authenticated handshakes, qualifying each side's refusal independently.
-This qualifies this explicit fixture
-configuration; it does not configure a production session or prove an absence
-of temporary constructor allocations. Work retains the portable harness's
-existing wire, iteration, output and process-time bounds.
-
-These tests establish backend client-certificate behavior only. They do not
-supply an opaque TLS session API, filesystem/key admission, gateway peer/IP
-allowlist authorization, STARTTLS transitions, certificate rotation or
-resource qualification. A verified client chain or matching leaf hash is not
-mail authorization; td-mta's adapter must combine completed-handshake evidence
-with its current gateway policy. Generated certificates and in-memory peers
-contact no external service and add no fixture dependency.
-
-### Build, provider confinement and TLS policy
-
-M03b1 pins versions, features, licenses and roots; M03b2 pins the portable
-build inputs: the pinned host Rust kit and its musl target libraries, the
-authenticated Debian build root, whose binutils inspect and split the
-artifacts, and the checksum-pinned musl source archive, whose notice the
-linked libc carries. Nothing in the closure compiles C. M03b2c implements the
-isolated static musl build, packaging binary and clean-runtime smoke specified
-in PORTABLE.md. M03b2d1 adds compiler-resolved API confinement;
-M03b2d2 adds the bounded local TLS smoke specified in PORTABLE.md.
+The portable build's inputs are pinned: the host Rust kit and its musl target
+libraries, the authenticated Debian build root, whose binutils inspect and
+split the artifacts, and the checksum-pinned musl source archive, whose notice
+the linked libc carries. Nothing in the closure compiles C. PORTABLE.md
+specifies the isolated static musl build, its packaging binary, the
+clean-runtime smoke with its local TLS cases, and the compiler-resolved API
+confinement.
 The aarch64 cross-build uses the separately pinned target library and the
 build root's Debian aarch64 cross binutils described there. It checks
 static ELF architecture and API confinement and runs no ARM code; it is
 neither aarch64 nor x86-64 runtime or resource qualification.
-Reuse compatible reviewed pins without inheriting td-net's dependency set.
-Rustls is a direct dependency of td-crypto and of td-tls-provider, with the
-same pinned line and no built-in backend. td-primitives supplies bulk digests,
-entropy, comparison, P-256 keys and signing and certificate key validation,
-directly and, for TLS, through td-tls-provider. The owned SHA-256
-implementation serves allocation-free streaming digests. Disable unused
-features.
+td-primitives supplies bulk digests, entropy, comparison, P-256 keys and
+signing and certificate key validation, directly and, for TLS, through td-tls
+and td-x509. The owned SHA-256 implementation serves allocation-free streaming
+digests.
 The portable musl artifact follows td-mta/DESIGN.md section 3; it does not
 inherit the provenance of td's separate target image graph.
 
 No selected package compiles C or links a system library; the exact
-active-graph check refuses one that would. The portable build still plants
-decoy compiler, OPENSSL_DIR, pkg-config and CMake inputs, so a build script
-that reached for one fails. Missing declared inputs fail.
+active-graph check refuses one that would. The portable build still names a
+decoy as every C compiler and archiver, so a build script that reached for one
+fails. Missing declared inputs fail.
 
 The portable build combines rustc's private-dependency check with a resolved
 public API graph, including
@@ -1153,16 +721,10 @@ are refused. Conditional compilation using `doc` or `debug_assertions` is
 forbidden in the qualified configuration, including macro-generated conditions,
 so rustdoc cannot hide a release API. The compiler pass separately covers dyn
 trait implementations absent from the graph. PORTABLE.md owns the pinned compiler,
-configuration, limits and mutation fixtures. The M03a root-export doctests
+configuration, limits and mutation fixtures. The root-export doctests
 remain small consumer checks; they do not establish the whole boundary.
 
-All Rustls provider construction, TLS configurations, verifiers and key loading
-stay private here. Supply the provider explicitly to every configuration and
-verifier; never install or rely on the process-global default. M07 confines
-those calls and uses a fresh-process test to verify the default remains unset.
-The test may inspect that default; public and production APIs may not expose it.
-
-M07 supplies opaque TLS configurations and bounded session progress through
+This crate supplies opaque TLS configurations and bounded session progress through
 td-owned types and caller buffers. No mail-specific authorization is delegated
 to this crate. td-mta owns sockets, scheduling, deadlines, resource leases,
 STARTTLS framing/reset, account/gateway policy and durable state. Its transport
@@ -1173,10 +735,9 @@ before reporting gateway authorization. There is no ignore-verification escape.
 
 TLS.md records the accepted sets and preference orders for TLS versions,
 cipher suites, key-exchange groups, certificate and handshake signatures, and
-local/peer key formats. M07 must implement and test those explicit lists;
-provider defaults cannot silently expand the baseline. Dependency or backend
-changes compare against it. Persist standard keys/certificates/digests, never
-provider contexts or backend IDs. Retain non-secret golden key fixtures,
+local/peer key formats. Those lists are td-tls's and td-x509's constants, and
+a change to them amends it. Persist standard keys/certificates/digests, never
+backend state. Retain non-secret golden key fixtures,
 including generated,
 accepted and rejected PKCS#8 variants and inconsistent embedded public keys.
 Replacement reconstructs contexts after restart and tests key interchange and
@@ -1184,10 +745,10 @@ rollback in both directions; "td-primitives backend qualification" below holds
 those fixtures. Algorithm, trust or format changes need their own explicit
 compatibility handling.
 
-## Qualification and later owned primitives
+## Qualification
 
-M07 implements the provider conformance suite here, plus mail integration
-fixtures in td-mta. Test SHA-256 chunk boundaries/known answers, fixed-length
+The conformance suite is here, and mail integration
+fixtures are in td-mta. Test SHA-256 chunk boundaries/known answers, fixed-length
 constant-time comparison's functional results, public-point known answers,
 key generate/load round-trips, malformed-key rejection, capacity/error mapping
 and fault-injected entropy failures. Verify generated ES256 signatures as raw
@@ -1214,17 +775,8 @@ after process death. Test returned-error
 handling separately from process-death recovery and report which fatal paths
 were audited/exercised. Do not claim arbitrary provider panic/OOM survival.
 
-td-owned primitives implement the private backend behind this same facade;
-they live in `td-primitives` (AGENTS.md principle 2), and they introduce no
-public mail dependency. The Rustls provider bridge is the shared
-`td-tls-provider` crate, td-net's provider and admitted by the same policy,
-since code two crates need lives in one crate (principle 2). This crate
-assembles its and TLS.md's policy from it inside private fields and never
-re-exports it, so the bridge stays private to the facade. Retaining the Rustls
-TLS engine means the crate is not std-only. Reuse of the existing engine
-SHA/Ed25519 and td-fido P-256 implementations confers no unproven
-side-channel claim and does not migrate those consumers into this
-external-dependency crate. Cross-component primitive consolidation has its
+The primitives live in `td-primitives` (AGENTS.md principle 2). Cross-component
+primitive consolidation has its
 design in `td-primitives/DESIGN.md`. Each primitive needs independent
 cryptographic and exact-artifact side-channel review, repeated whenever the
 reviewed code, compiler, flags or target change, including nonce
@@ -1252,7 +804,7 @@ its positive controls did; aarch64 timing, power, electromagnetic and
 microarchitectural leakage remain unmeasured. It assumes data-independent
 timing of AESENC, PCLMULQDQ, MUL and UMULH and the conditional moves and
 selects, which on aarch64 holds without PSTATE.DIT only by core
-implementation. It does not cover rustls's internals, and it holds for that
+implementation. It does not cover td-tls or td-x509, and it holds for that
 toolchain, those flags and those targets only. The portable builds of both
 targets assert part of it (PORTABLE.md, "Compiled constant-time form"):
 the out-of-line bodies of P-256's and P-384's point addition, the bitsliced
@@ -1288,7 +840,7 @@ disagreement or a blocking defect. The repository user accepted these
 two model-run reviews as F04's independent cryptographic review; no human
 has reviewed this cryptography. Their findings are answered: a
 small-order Ed25519 key is refused as an anchor or local issuer, and
-later by td-tls-provider's verifier wherever it signs (above);
+later by td-x509 wherever it signs (above);
 td-primitives reports which hardware backends a test run reached and can
 require all of them; ECDSA signing's nonce retries, and `bignum` at 4, 6
 and 9 limbs, have known answers from Python; and td-primitives/DESIGN.md
@@ -1298,7 +850,7 @@ AAD, and a device-type check on `/dev/random`. The changes those answers
 made to reviewed paths, `canonical_key` and the signing loop, were covered
 by two code reviews of their own (Opus and Fable), which reran the
 generators and found signing byte for byte unchanged over 5,000 keys.
-Not reviewed: rustls's internals and webpki's path building; this crate's
+Not reviewed: td-tls and td-x509; this crate's
 session and record layer, and X.509 parsing beyond the public key and key
 usage; this crate's own `Sha256` (`sha256.rs`), `BulkSha256`
 (`bulk_sha256.rs`) and `der.rs`; whether the TLS identity key signs
@@ -1310,37 +862,16 @@ x86-64 host build. The reviewers ran no mutation testing of their own.
 The review holds for the code it read; a change to a reviewed path needs
 it again.
 
-### Health and clock contention
+### Clock contention
 
-Selected-key health and shared-clock health read a retirement flag and
-their mutex's poison state without taking the key's or the clock's mutex. A
-server session checks key health before work, after backend calls and at
-publication, and every backend call checks clock health; while those checks
-took the mutexes, established record work waited behind any other session's
-signature, and on each check behind any clock callback. Measured on the
-16-thread x86-64 development host in an optimized test build of td-crypto's
-own types: with two threads signing continuously on one key, at 0.4 to
-1.3 ms a signature, the mutex-backed key check waited p50 310 µs, p99 4.1 ms
-and at most 149 ms; with four threads calling a system-time clock
-continuously, the mutex-backed clock check waited p50 38 µs, p99 1.4 ms and
-at most 20 ms. Reading the flags, both checks measured p99 2.0 µs, timer
-overhead included, and at most 44 µs and 648 µs, beside the busy threads.
-Each flag is set under its lock before the failing call returns, so the
-session whose operation failed sees retirement at its next check, and a check overlapping another caller's
-operation is ordered before it unless that operation has already retired the
-handle.
+Sessions share one thing that locks: the clock's source, which the handle
+calls for one of them at a time. Every operation asks it, so record work waits
+behind other sessions' callbacks. Whether the handle is retired is a flag, read
+without that lock; it is set under the lock before the failing call returns. A
+key needs no lock, and handshakes on one identity sign at once.
 
-Established sessions no longer take the key's mutex. They still take the
-clock's: every operational call samples time through the shared
-serialized callback, and a server operation samples it again afterwards, so
-record work still waits behind other sessions' clock callbacks, as the clock
-figures above show under that load. Signing serializes too: concurrent
-handshakes on one identity take turns at its key, which bounds one key at
-roughly 770 to 2500 signatures a second on that host. These are component
-measurements on one machine, not a latency bound.
-
-The session contention run (`tls_session::tests::session_contention`,
-on demand; TESTING.md says how to run it) measures those locks through
+The session contention run (`tls_session::tests::contention::session_contention`,
+on demand; TESTING.md says how to run it) measures that through
 complete sessions. Four established server sessions time each 16 KiB
 record's `receive_record` and `read_plaintext` while two threads complete
 TLS 1.3 handshakes, each a signature and several clock callbacks, for four
@@ -1349,33 +880,21 @@ configuration and clock whose callback reads system and monotonic time, as
 td-mta's workers share theirs; in a private phase each thread has its own,
 so the difference is what sharing costs.
 
-On the development host above, in release, two runs on a quiet host agreed
-and a third, beside other load, showed the same pattern with longer tails.
-With no handshakes, shared records took p50 84 to 85 µs and p99 182 to 186
-µs, at 89,000 to 92,000 records a phase, before and after the handshake
-phases; private records took p50 23 to 24 µs and p99 28 µs, at 320,000 to
-326,000, about 3.5 times as many. Unpaced handshakes, about 1400 a second
-shared and up to 1870 private, moved shared records to p50 94 µs and p99
-215 µs with 11% fewer records, and private ones by at most a few
-microseconds. At twenty a second each, shared records matched their idle
-phases. One scratch run with `ClockHandle::now`'s mutex bypassed, its
-callback still reading both clocks, made every shared phase match the
-private ones, p50 24 µs, and raised the shared handshake rate to about 1840
-a second. So the shared clock's serialized callback is the whole of what
-sharing costs record work and handshakes alike; with the health flags, the
-shared key and configuration add nothing measurable at two handshake
-threads. On b5c76b298, the tree before the health flags, with this test
-applied, unpaced shared handshakes moved records to p50 144 µs and p99 671
-µs, at 52,553 records against its idle 84,768, and the private phases were
-unchanged.
+The figures on record are of the facade over Rustls, on a 16-thread x86-64
+development host in release; over td-tls the run has not been made. With no
+handshakes, shared records took p50 84 to 85 µs and p99 182 to 186 µs, and
+private ones p50 23 to 24 µs and p99 28 µs, about 3.5 times as many a phase.
+With `ClockHandle::now`'s mutex bypassed every shared phase matched the
+private ones, so the serialized callback was the whole of what sharing cost,
+and the callback and its mutex are the same over td-tls.
 
-Like the component figures, these are not a latency bound. Each established
+These are not a latency bound. Each established
 thread also does its client's work, untimed and through the same shared
 clock, so the loop is closed: a stall shows as one long sample and fewer
 records, not as queued arrivals, and the percentiles pool four threads. The
 run needs six free hardware threads. Its shared records stream about 375
-MB/s, far above td-mta's ordinary load, so the clock's cost at a service's
-rate, with its sockets, workers and other processes, is M23's to measure.
+MB/s, far above td-mta's ordinary load; the clock's cost at a service's
+rate, with its sockets, workers and other processes, is not measured.
 Removing the cost needs callbacks that run concurrently, a change to
 `UtcClock`'s contract, which serializes them so an unwinding callback
 leaves no state another caller could see.
@@ -1397,47 +916,40 @@ needs no AWS-LC at test time:
   td-primitives scalars, with td-primitives' DER signatures. When they were
   written AWS-LC loaded each to the same public point and verified each
   signature, so a key generated here loads under the backend it replaced;
-  the test holds that a freshly generated document has that same layout,
-  and that td-tls-provider's key provider loads it.
+  the test holds that a freshly generated document has that same layout.
 - `aws_lc_signatures.txt`: AWS-LC's signatures under each certificate
-  algorithm it signs. With td-tls-provider's big-integer rows
-  (`td-tls-provider/tests/signature_answers.txt`), each must be taken by
-  exactly its own algorithm's policy verifiers (PKCS#1 also under the
+  algorithm it signs. With td-x509's big-integer rows
+  (`td-x509/tests/signature_answers.txt`), td-x509's tests have each taken
+  under exactly its own algorithm (PKCS#1 also under the
   identifier without NULL parameters), with an EC key uncompressed or
   compressed but never in another form, refused after a changed message or
-  signature byte, and no refused row may be taken by any verifier: the
+  signature byte, and no refused row taken under any: the
   answers AWS-LC gave for the same inputs, but for the signature under the
-  small-order Ed25519 identity key, which AWS-LC took and td-tls-provider's
-  verifier refuses.
+  small-order Ed25519 identity key, which AWS-LC took and td-x509 refuses.
 - `certificate_paths.txt`: twenty AWS-LC-signed paths, a P-256 leaf under a
   root for each algorithm it signs with and each EC root's key in both point
-  forms, which verify under the policy's certificate algorithms, and fail
-  with a changed leaf signature; and `ml_dsa_path.txt`, an ML-DSA-44 path
-  AWS-LC accepted, which the policy refuses.
+  forms, which td-x509's tests and this crate's trust stores verify, and which
+  fail with a changed leaf signature; and `ml_dsa_path.txt`, an ML-DSA-44 path
+  AWS-LC accepted, which td-x509 refuses.
 
 The loader test holds the scalar and embedded-point checks pkcs8 parsing
 leaves to it: scalars 0, n, n + 1 and all ones are Invalid in every shape, 1
 and n - 1 load, and another key's embedded point is Invalid, as AWS-LC
-refused them. Policy assembly tests pin every suite, group, algorithm
-identifier pair and mapping, each TLS 1.2 suite's signature schemes and each
-suite's confidentiality limit. Local handshakes in both roles cover the TLS
-1.3 and ECDHE-ECDSA suites, every group and the ECDSA P-256 scheme, the only
-key this crate signs with.
+refused them.
 
-`handshake_peer_tests.rs` runs this crate's own sessions, as a client and
-as a server requiring client certificates, against a rustls peer whose
+`tests/signatures.rs` runs this crate's own sessions, as a client in either
+version and as a server requiring client certificates in TLS 1.3, against the
+scripted peer ("TLS over td-tls"), whose
 handshake signatures come from arithmetic (`independent_signers.rs`) sharing no
 code with td-primitives: RSA PKCS#1 v1.5 and PSS, ECDSA on each admitted curve,
 Ed25519, SHA-384 and SHA-512. Its keys are `src/fixtures/handshake_keys.txt`,
 written by `handshake_keys.py`. As client, this crate completes every
 admitted scheme under each version and suite kind that allows it; as
-server, its P-256 identity fixes one suite per version, under which it
-takes every admitted client-proof scheme. Both roles refuse a corrupted
-signature, a scheme the key does not fit, the wrong hash, padding or PSS
-salt length, and a scheme not offered, pinning this crate's error and
-plain rustls's for the same handshake. TLS 1.2's curve rule is TLS.md's
+server, it takes every admitted client-proof scheme. Both roles refuse a
+corrupted signature, a scheme the key does not fit, and the wrong hash, padding
+or PSS salt length. TLS 1.2's curve rule is TLS.md's
 and is pinned as stated. Only the signing is independent: key exchange,
-AEAD and transcript hash are td-tls-provider's, rustls runs both ends, and
+AEAD and transcript hash are td-primitives', and
 the certificates are td-primitives' P-256 signatures. The hashes and
 Ed25519 have known answers there; the ECDSA and RSA encoders have none of
 their own, so their correctness rests on td-primitives' verifiers, which

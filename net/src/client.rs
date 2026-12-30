@@ -9,12 +9,15 @@
     clippy::unimplemented,
     clippy::indexing_slicing
 )]
+use crate::tls::{ClientConfig, Roots};
 use std::io::Read;
+use std::sync::Arc;
 use std::time::Duration;
 
-use rustls::pki_types::{pem::PemObject, CertificateDer};
+/// The image exports this to clients that cannot use td's public root
+/// table. PEM alone loses Mozilla's constraints and distrust dates.
+pub(crate) const SYSTEM_CA_BUNDLE: &str = "/etc/ssl/certs/ca-certificates.crt";
 
-pub(crate) const DEFAULT_CA_BUNDLE: &str = "/etc/ssl/certs/ca-certificates.crt";
 const MAX_CA_BUNDLE: u64 = 16 * 1024 * 1024;
 pub(crate) const RESOLVE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Shared geometrically among a host's addresses, TLS handshake included.
@@ -167,33 +170,31 @@ pub(crate) fn usable_proxy(value: &str) -> Result<td_url::Proxy, String> {
     })
 }
 
-pub(crate) fn load_tls(
-    bundle: &str,
-    required: bool,
-) -> Result<std::sync::Arc<rustls::ClientConfig>, String> {
+/// Trust in the authorities of `bundle` alone, or in the public ones.
+pub(crate) fn load_tls(bundle: Option<&str>, required: bool) -> Result<Arc<ClientConfig>, String> {
+    let Some(bundle) = bundle else {
+        return crate::transport::public_tls().map_err(|e| e.to_string());
+    };
     let bytes = match read_bundle(bundle) {
         Ok(bytes) => bytes,
         // A plain http remote reached straight or through a plain proxy has
         // no use for the store; an https proxy needs it, so its callers ask
         // for it as required. A redirect to https is another origin, so it
         // comes back here as required.
-        Err(_) if !required => {
-            return crate::transport::with_roots(rustls::RootCertStore::empty())
-                .map_err(|e| e.to_string())
-        }
+        Err(_) if !required => return Ok(crate::transport::with_roots(Roots::none())),
         Err(error) => return Err(error),
     };
-    let mut roots = rustls::RootCertStore::empty();
-    for cert in CertificateDer::pem_slice_iter(&bytes) {
-        let cert = cert.map_err(|e| format!("CA bundle {bundle}: {e}"))?;
-        // One root rustls cannot parse is one root not trusted; the rest of a
-        // pinned store stands, and an all-unusable one fails below.
-        let _ = roots.add(cert);
-    }
+    // One root that cannot be used is one root not trusted; the rest of a
+    // store stands, and an all-unusable one fails below.
+    let roots = Roots::bundle(&bytes, |number, why| {
+        eprintln!("CA bundle {bundle}: certificate {number} is left out: {why}");
+        Ok(())
+    })
+    .map_err(|e| format!("CA bundle {bundle}: {e}"))?;
     if roots.is_empty() {
         return Err(format!("CA bundle {bundle} holds no usable certificate"));
     }
-    crate::transport::with_roots(roots).map_err(|e| e.to_string())
+    Ok(crate::transport::with_roots(roots))
 }
 
 fn read_bundle(path: &str) -> Result<Vec<u8>, String> {
@@ -256,6 +257,15 @@ mod tests {
         assert_ne!(key("http://a.test", false), key("https://a.test", true));
         assert_eq!(key("https://[::1]:443", true), "https://[::1]");
         assert_eq!(key("https://[::443]", true), "https://[::443]");
+    }
+
+    #[test]
+    fn a_bundle_is_read_if_one_is_named() {
+        let tls = load_tls(None, true).unwrap();
+        assert!(matches!(*tls.roots, Roots::Public(_)));
+        assert!(load_tls(Some("/no/such/ca-certificates.crt"), true).is_err());
+        let tls = load_tls(Some("/no/such/ca-certificates.crt"), false).unwrap();
+        assert!(tls.roots.is_empty());
     }
 
     #[test]

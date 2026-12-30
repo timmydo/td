@@ -509,14 +509,12 @@ where td-mail's rules take user-written expressions, so that
 configuration contract does not narrow. Base64 by hand; `tempfile`
 replaced by a unique name under the std temporary directory.
 
-**The fetch service.** The one thing std cannot do is TLS. AGENTS.md
-principle 2 lets td write the primitives under it (`td-primitives`); the
-protocol engine stays rustls's for now, as a choice rather than a rule.
+**The fetch service.** The one thing std cannot do is TLS, which is
+`td-tls` over `td-primitives` (`td-tls/DESIGN.md`).
 td-net is one of the control-plane programs td rebuilds as target
-recipes (`TRUST.md`, "Control plane"), and the td-net tier is
-the one tier with an external closure; it already carries a bounded
+recipes (`TRUST.md`, "Control plane"). Its local crates provide a bounded
 HTTPS client, `net/src/http.rs` over td-net's own transport (td-h1,
-td-h2, td-url, rustls over `td-primitives`, webpki-roots), plus
+td-h2, td-url, td-tls), plus
 td-inflate for content decoding. So:
 
 1. `td-fetchd`, an applet of the td-net multicall, built as a target
@@ -628,7 +626,7 @@ td-inflate for content decoding. So:
    transport (`net/src/transport`): td-url reads the URL, up to the
    line bound, and every redirect target, td-h1 writes each request
    head and frames each response over HTTP/1.1, td-h2 frames HTTP/2,
-   and rustls carries TLS. A counted `https` request offers `h2` and
+   and td-tls carries TLS. A counted `https` request offers `h2` and
    `http/1.1` by ALPN, with the same TLS configuration, versions and
    roots otherwise, and goes over HTTP/2 where the origin chooses `h2`
    and over HTTP/1.1 on the same connection where it does not; plain
@@ -790,16 +788,12 @@ td-inflate for content decoding. So:
    is sent again otherwise. `net/HTTP2.md` gives the threads, the bounds
    and what one connection holds.
 
-   Public roots are webpki-roots' store, from the package td-net pins
-   exactly, over rustls with td's own provider, `td-tls-provider`, and
-   TLS 1.2/1.3; each agent builds its rustls configuration once, so
-   session resumption is scoped to one agent, and offers `h2` through a
-   copy of it differing only in ALPN, which rustls's core carries, so
-   the crypto admission (`builder/src/crypto_policy.rs`) is unchanged.
-   Custom roots replace
-   public roots, each first held to rustls's trust-anchor parse, so a
-   bundle with a root rustls cannot parse is refused whole. Streaming
-   retains its separate process and idle-deadline policy below.
+   Public roots are td-x509's table (`td-tls/DESIGN.md`, "Roots"), over
+   TLS 1.2/1.3. Each agent loads its roots once, and no session is
+   resumed. Custom roots replace public roots. The fetch service logs
+   and skips certificates with unsupported keys. It rejects the whole
+   bundle if td-x509 cannot parse an anchor or no usable roots remain.
+   Streaming retains its separate process and idle-deadline policy below.
    Blocking DNS remains the recorded gap: the address-policy resolver
    looks a name up through a blocking call outside every deadline, and
    once it returns the exchange is held to what is left of its deadline.

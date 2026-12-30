@@ -1085,7 +1085,12 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
     }
 
     if pattern_matches("net/*|net/src/*|net/Cargo.toml|net/Cargo.lock", p) {
-        if p == "net/src/infra/syntax.rs" {
+        if p == "net/src/infra/syntax.rs"
+            || p == "net/.cargo"
+            || p.starts_with("net/.cargo/")
+            || p.ends_with("/Cargo.toml")
+            || p.ends_with("/Cargo.lock")
+        {
             sel.add_preflight("cargo-test");
         }
         // td-net. It holds the host-PREP warm that feeds the
@@ -1277,10 +1282,10 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
         return;
     }
 
-    // td-net's rustls provider over td-primitives, and the fixtures td-net's
-    // fetch and OpenPGP tests share with it: as for td-primitives, td-net's
-    // own suite and the chain targets that build it.
-    if p.starts_with("td-tls-provider/") && !p.contains("..") {
+    if p == "td-crypto/src/tests/scripted_peer.rs" {
+        sel.add_preflight("net-test");
+    }
+    if (p.starts_with("td-tls/") || p.starts_with("td-x509/")) && !p.contains("..") {
         sel.add_preflight("cargo-test");
         sel.add_preflight("net-test");
         sel.add_target("check");
@@ -1291,7 +1296,7 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
 
     // td-net's HTTP and local fetch codecs: their own suites cannot see a
     // transport a codec breaks, so td-net's suite runs too, and as for
-    // td-tls-provider the chain targets that build td-net.
+    // td-tls the chain targets that build td-net.
     if (p.starts_with("td-h1/") || p.starts_with("td-h2/") || p.starts_with("td-fetch-protocol/"))
         && !p.contains("..")
     {
@@ -2122,7 +2127,6 @@ pub(crate) fn net_test_cargo(
         "env.TD_TEST_TRUSTED_ROOT.force=true",
     ]);
     if native_td {
-        crate::check_loop::host_net_crates(root)?;
         crate::host_bin::configure_net_vendor(admission, root, &mut cargo)?;
     }
     Ok(cargo)
@@ -3072,9 +3076,7 @@ fn run_self_test(admission: &allocation::Alloc, root: &Path) -> Vec<String> {
     assert_target!("builder/Cargo.lock", "recipe-rs");
     assert_target!("recipes/Cargo.lock", "check-engine");
     assert_target!("recipes/Cargo.lock", "recipe-rs");
-    // The merged td-net gets the union of the former fetch/feed rules plus its
-    // host unit-test preflight. No target gate builds the external-dependency
-    // crate; main.rs still holds the warm-sources consumer smoked by the chain.
+    // The lock guard also rejects nested manifests and local Cargo overrides.
     assert_target!("net/Cargo.lock", "recipe-checks");
     assert_target!("net/src/main.rs", "recipe-checks");
     assert_target!("net/src/fetch.rs", "check");
@@ -3083,6 +3085,10 @@ fn run_self_test(admission: &allocation::Alloc, root: &Path) -> Vec<String> {
     assert_preflight!("net/src/infra/syntax.rs", "cargo-test");
     assert_preflight!("net/src/http.rs", "net-test");
     assert_preflight!("net/Cargo.toml", "net-test");
+    assert_preflight!("net/.cargo", "cargo-test");
+    assert_preflight!("net/.cargo/config.toml", "cargo-test");
+    assert_preflight!("net/src/extra/Cargo.toml", "cargo-test");
+    assert_preflight!("net/tests/extra/Cargo.lock", "cargo-test");
     assert_no_preflight!("net/src/fetchd.rs", "local-source-roster");
     assert_no_preflight!("net/Cargo.lock", "local-source-roster");
     assert_contains!(
@@ -3549,14 +3555,13 @@ fn run_self_test(admission: &allocation::Alloc, root: &Path) -> Vec<String> {
     assert_preflight!("td-primitives/src/ec.rs", "net-test");
     assert_preflight!("td-primitives/src/ec.rs", "cargo-test");
     assert_target!("td-primitives/src/ec.rs", "recipe-checks");
-    assert_preflight!("td-tls-provider/src/lib.rs", "net-test");
-    assert_preflight!("td-tls-provider/src/lib.rs", "cargo-test");
-    assert_target!("td-tls-provider/src/lib.rs", "recipe-checks");
-    assert_preflight!(
-        "td-tls-provider/tests/fixtures/account-ca/server.pem",
-        "net-test"
-    );
-    assert_no_preflight!("td-tls-provider/src/lib.rs", "local-source-roster");
+    assert_preflight!("td-tls/src/lib.rs", "net-test");
+    assert_preflight!("td-tls/src/lib.rs", "cargo-test");
+    assert_target!("td-tls/src/lib.rs", "recipe-checks");
+    assert_preflight!("td-x509/tests/signature_answers.txt", "net-test");
+    assert_no_preflight!("td-tls/src/lib.rs", "local-source-roster");
+    assert_preflight!("td-crypto/src/tests/scripted_peer.rs", "net-test");
+    assert_preflight!("td-x509/src/lib.rs", "net-test");
     // td-net's HTTP/1.1 codec and its URL parser reach td-net's own suite.
     assert_preflight!("td-fetch-protocol/src/protocol.rs", "net-test");
     assert_preflight!("td-fetch-protocol/src/protocol.rs", "cargo-test");
@@ -6076,7 +6081,7 @@ impl Vouchers {
 /// engine-keyed digest takes it, so a change to that code re-keys every
 /// engine-keyed pass as an engine change does.
 pub(crate) const PREFLIGHT_RECORDER_DIGEST: &str =
-    "eb8bf516844e8d5303a5b11fd983d7b8f8576e05aca428b99d5edbb0bad58d64";
+    "19e6ff2f93b1a5bb907c2ae31a52f6361a1834f2dbd83a45fbedae778827e670";
 
 /// The host digests a preflight verdict is held under: `full`
 /// binds both builders' loaded bytes, `engine` only their engine
@@ -13884,10 +13889,7 @@ mod tests {
         ] {
             let output = path_output(&root, path);
             let commands = cargo_test_cmds(&root, &[path.to_string()]).unwrap();
-            for &krate in crate::crypto_policy::ADMITTED
-                .iter()
-                .filter(|name| **name != "td-tls-provider")
-            {
+            for &krate in crate::crypto_policy::ADMITTED {
                 assert!(
                     output.contains(&format!("--manifest-path {krate}/Cargo.toml")),
                     "{path} selects no preflight over {krate}: {output}"
@@ -13914,7 +13916,7 @@ mod tests {
         }
     }
 
-    /// A td-tls-provider change, and a change to the td-primitives it reads,
+    /// A td-tls change, and a change to the td-primitives it reads,
     /// selects all the `crypto-cargo` legs,
     /// td-net's suite and the target gates that build td-net; its design
     /// document selects nothing.
@@ -13925,14 +13927,14 @@ mod tests {
             eprintln!("SKIP: no roster crates (builder-only sandbox)");
             return;
         };
-        if !roster.iter().any(|c| c.name == "td-tls-provider") {
-            eprintln!("SKIP: td-tls-provider is not in the gate roster");
+        if !roster.iter().any(|c| c.name == "td-tls") {
+            eprintln!("SKIP: td-tls is not in the gate roster");
             return;
         }
         for path in [
-            "td-tls-provider/src/lib.rs",
-            "td-tls-provider/Cargo.toml",
-            "td-tls-provider/Cargo.lock",
+            "td-tls/src/lib.rs",
+            "td-tls/Cargo.toml",
+            "td-tls/Cargo.lock",
             "td-primitives/src/ec.rs",
         ] {
             let commands = cargo_test_cmds(&root, &[path.to_string()]).unwrap();
@@ -13947,7 +13949,7 @@ mod tests {
             let output = path_output(&root, path);
             assert!(output.contains("td-builder check"), "{path}: {output}");
         }
-        let docs = path_output(&root, "td-tls-provider/DESIGN.md");
+        let docs = path_output(&root, "td-tls/DESIGN.md");
         assert!(docs.contains("Selected checks: none"), "{docs}");
     }
 
@@ -14532,14 +14534,13 @@ mod tests {
         let _root_cleanup = crate::test_temp::TempDir::new("td-mail-graph").unwrap();
         let root = _root_cleanup.join("fixture");
         std::fs::remove_dir_all(&root).ok();
-        let engine = crate::crypto_policy::engine(&repo_root()).unwrap();
         let mut names: Vec<&str> = MAIL_EDGES.iter().copied().collect();
         names.extend(["td-mta", "td-authd"]);
         for at in 0.. {
             let Some(name) = names.get(at).copied() else {
                 break;
             };
-            let more: Vec<&str> = crate::crypto_policy::sources(engine, name)
+            let more: Vec<&str> = crate::crypto_policy::sources(name)
                 .filter(|n| !names.contains(n))
                 .collect();
             names.extend(more);

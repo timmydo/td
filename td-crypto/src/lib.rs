@@ -1,13 +1,13 @@
-//! Opaque cryptography APIs over td-primitives, with Rustls behind td-tls-provider.
+//! Opaque cryptography APIs over td-primitives, td-tls and td-x509.
 //! TLS configurations and socket-free client/server sessions are implemented.
 //!
 //! These checks reject the named root exports; backend integration must
 //! also check nested exports, aliases and public signatures.
 //! ```compile_fail,E0432
-//! use td_crypto::rustls;
+//! use td_crypto::td_tls;
 //! ```
 //! ```compile_fail,E0432
-//! use td_crypto::td_tls_provider;
+//! use td_crypto::td_x509;
 //! ```
 //! ```compile_fail,E0432
 //! use td_crypto::td_primitives;
@@ -34,8 +34,6 @@ mod certificate;
 mod certificate_algorithms;
 mod der;
 mod tls_error;
-mod tls_policy;
-mod tls_signer;
 pub use tls_error::{TlsError, VerificationFailure};
 mod identity;
 pub use identity::ServerIdentity;
@@ -47,8 +45,6 @@ mod tls_client;
 pub use tls_client::ClientConfig;
 mod tls_server;
 pub use tls_server::ServerConfig;
-mod session_clock;
-mod tls_record;
 mod tls_session;
 pub use tls_session::TlsSession;
 mod tls_types;
@@ -56,12 +52,6 @@ pub use tls_types::{
     BlockedOn, HandshakeInfo, IdentitySelection, PeerEvidence, TlsPhase, TlsProgress, TlsProtocol,
     TlsStatus, TlsVersion,
 };
-#[cfg(test)]
-mod over_td_tls;
-#[cfg(test)]
-extern crate self as td_x509;
-#[cfg(test)]
-pub use over_td_tls::x509::*;
 
 /// Fixed failures carry neither backend diagnostics nor secret input.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -126,8 +116,6 @@ mod backend_tests;
 #[cfg(test)]
 mod certificate_fixtures;
 #[cfg(test)]
-mod handshake_peer_tests;
-#[cfg(test)]
 #[path = "tests/independent_signers.rs"]
 mod independent_signers;
 #[cfg(test)]
@@ -136,28 +124,6 @@ mod scripted_peer;
 #[cfg(test)]
 #[path = "tests/tls_peer_tests.rs"]
 mod tls_peer_tests;
-#[cfg(test)]
-mod tls_smoke;
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn explicit_provider_and_roots_construct_without_global_default() -> Result<(), rustls::Error> {
-        assert!(rustls::crypto::CryptoProvider::get_default().is_none());
-        let provider = std::sync::Arc::new(
-            crate::tls_policy::provider().map_err(|_| rustls::Error::General("policy".into()))?,
-        );
-        let roots =
-            rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        assert!(!roots.is_empty());
-        let _config = rustls::ClientConfig::builder_with_provider(provider)
-            .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        assert!(rustls::crypto::CryptoProvider::get_default().is_none());
-        Ok(())
-    }
-}
 
 #[cfg(test)]
 #[allow(
@@ -179,5 +145,3 @@ mod sha256_oracle;
 #[cfg(test)]
 #[path = "../../td-primitives/src/leakage.rs"]
 mod leakage;
-
-mod tls_hello;

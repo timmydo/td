@@ -38,12 +38,16 @@ impl TestKey {
     pub fn sign(&self, body: &[u8]) -> Result<Vec<u8>> {
         Ok(self.secret.sign_sha256(body)?)
     }
+
+    pub fn signer(self) -> impl Fn(&[u8]) -> Vec<u8> {
+        move |body| self.sign(body).unwrap()
+    }
 }
 
-/// td-tls-provider's big-integer signature rows: name, public key, message and
+/// td-x509's big-integer signature rows: name, public key, message and
 /// signature, each hex.
 pub(super) const SIGNATURE_ANSWERS: &str =
-    include_str!("../../td-tls-provider/tests/signature_answers.txt");
+    include_str!("../../td-x509/tests/signature_answers.txt");
 
 pub(super) fn unhex(text: &str) -> Vec<u8> {
     text.as_bytes()
@@ -275,25 +279,4 @@ pub(super) fn make(key: &TestKey, signer: &TestKey, parameters: &Parameters) -> 
 
 pub(super) fn certificate(key: &TestKey, signer: &TestKey, ca: bool) -> Result<Vec<u8>> {
     make(key, signer, &Parameters::new(ca))
-}
-
-pub(super) fn certificate_with(
-    key: &TestKey,
-    signer: &TestKey,
-    ca: bool,
-    usage: u8,
-    issuer: &[u8],
-    expires: &[u8],
-    serial: u8,
-) -> Result<Vec<u8>> {
-    let mut parameters = Parameters::new(ca);
-    parameters.issuer = issuer.to_vec();
-    parameters.not_after = expires.to_vec();
-    parameters.serial = serial;
-    if !ca {
-        if let Some(eku) = parameters.extensions.last_mut() {
-            *eku = extension(0x25, false, seq(&[oid(&[0x2b, 6, 1, 5, 5, 7, 3, usage])]));
-        }
-    }
-    make(key, signer, &parameters)
 }

@@ -144,7 +144,7 @@ fn each_scheme_is_verified_of_a_client() {
     }
     // It asks for no certificate that would pass in the clear.
     let result = to_client(TLS12_ECDSA[0], EC[0], No);
-    assert_eq!(result, (Err(TlsError::Protocol), false));
+    assert_eq!(result, (Err(TlsError::Version), false));
 }
 
 #[test]

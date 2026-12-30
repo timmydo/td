@@ -37,7 +37,7 @@
 // multicast address, because td's own loopback listeners live inside the
 // shared stack and the grant must not reach them. It speaks HTTP through
 // td-net's own transport (net/src/transport: td-url reads every URL, td-h1
-// frames HTTP/1.1, td-h2 HTTP/2, rustls over td-tls-provider carries TLS):
+// frames HTTP/1.1, td-h2 HTTP/2, td-tls carries TLS):
 // a counted HTTPS request offers h2 by ALPN and goes over HTTP/2 where the
 // origin chooses it, on a connection shared with the counted requests to
 // the same origin judged alike (net/HTTP2.md), and over HTTP/1.1
@@ -89,6 +89,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::tls::{ClientConfig, Roots};
 use crate::transport;
 use td_alloc::{Budget, BudgetShared};
 
@@ -99,6 +100,7 @@ use td_fetch_protocol::protocol::{
     OVER_LIMIT,
 };
 use td_fetch_protocol::reply::{ReplyLimits, MAX_CHUNK};
+use td_x509::X509Error;
 
 /// Requests read and counted requests served at once; the rest wait in the
 /// listen queue. The request body is dropped before reading the response.
@@ -1373,25 +1375,25 @@ fn tls_fault(error: transport::Error) -> Fault {
     Fault::Transport(format!("TLS configuration: {error}"))
 }
 
-/// rustls over td-primitives, TLS 1.2 and 1.3, trusting only the roots
-/// of `pem`. Each is first held to rustls's own trust-anchor parse, so a
-/// bundle with an unusable root is refused whole rather than trusted in
-/// part.
-fn custom_tls(pem: &[u8]) -> Result<Arc<rustls::ClientConfig>, Fault> {
-    use rustls::pki_types::{pem::PemObject, CertificateDer};
-    let mut roots = rustls::RootCertStore::empty();
-    for cert in CertificateDer::pem_slice_iter(pem) {
-        let cert = cert.map_err(|e| Fault::Malformed(format!("invalid TLS CA PEM: {e}")))?;
-        roots
-            .add(cert)
-            .map_err(|e| Fault::Malformed(format!("invalid TLS CA certificate: {e}")))?;
-    }
+/// TLS 1.2 and 1.3, trusting only the roots of `pem`. A bundle with a root that
+/// cannot be read is refused whole rather than trusted in part. One whose key
+/// td takes no signature from could prove nothing, so it is only said.
+fn custom_tls(pem: &[u8]) -> Result<Arc<ClientConfig>, Fault> {
+    let roots = Roots::bundle(pem, |number, error| {
+        let why = format!("certificate {number}: {error}");
+        if error != X509Error::Unsupported {
+            return Err(why);
+        }
+        eprintln!("td-fetchd: TLS CA bundle, left out: {why}");
+        Ok(())
+    })
+    .map_err(|error| Fault::Malformed(format!("invalid TLS CA bundle: {error}")))?;
     if roots.is_empty() {
         return Err(Fault::Malformed(
-            "TLS CA bundle contains no certificates".into(),
+            "TLS CA bundle holds no usable certificate".into(),
         ));
     }
-    transport::with_roots(roots).map_err(tls_fault)
+    Ok(transport::with_roots(roots))
 }
 
 /// Preserve absolute DNS names for the resolver, and account for
@@ -2792,6 +2794,7 @@ pub(crate) fn probe_within(socket: &Path, budget: Duration) -> Result<(), String
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tls::{ServerConfig, Stream};
 
     #[test]
     fn an_expired_origin_leaves_the_next_frame_unstarted() {
@@ -2857,8 +2860,7 @@ mod tests {
         assert!(fetch_pool::can_reuse(&reusable));
     }
 
-    const ACCOUNT_CA: &[u8] =
-        include_bytes!("../../td-tls-provider/tests/fixtures/account-ca/ca.pem");
+    const ACCOUNT_CA: &[u8] = include_bytes!("../tests/fixtures/account-ca/ca.pem");
 
     #[test]
     fn account_ca_framing_is_bounded_and_unambiguous() {
@@ -2896,6 +2898,15 @@ mod tests {
         ] {
             assert!(custom_tls(pem).is_err());
         }
+        // One of a key that td takes no signature from is left out.
+        let ca = include_bytes!("../tests/fixtures/account-ca/ca.pem").as_slice();
+        let unsupported = crate::tls::fixtures::on_another_curve(ca);
+        assert!(custom_tls(&[&unsupported, ca].concat()).is_ok());
+        let alone = custom_tls(&unsupported).err().unwrap();
+        assert!(format!("{alone:?}").contains("no usable certificate"));
+        let unread = b"-----BEGIN CERTIFICATE-----\nMAA=\n-----END CERTIFICATE-----\n";
+        let refused = custom_tls(&[ca, unread].concat()).err().unwrap();
+        assert!(format!("{refused:?}").contains("certificate 2"));
     }
 
     fn account_tls_exchange(
@@ -2904,28 +2915,13 @@ mod tests {
         expired: bool,
         pool: &fetch_pool::Pool,
     ) -> bool {
-        use rustls::{
-            pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer},
-            ServerConfig, ServerConnection, StreamOwned,
-        };
         let cert = if expired {
-            include_bytes!("../../td-tls-provider/tests/fixtures/account-ca/expired.pem").as_slice()
+            include_bytes!("../tests/fixtures/account-ca/expired.pem").as_slice()
         } else {
-            include_bytes!("../../td-tls-provider/tests/fixtures/account-ca/server.pem").as_slice()
+            include_bytes!("../tests/fixtures/account-ca/server.pem").as_slice()
         };
-        let cert = CertificateDer::from_pem_slice(cert).unwrap();
-        let key = PrivateKeyDer::from_pem_slice(include_bytes!(
-            "../../td-tls-provider/tests/fixtures/account-ca/server.key"
-        ))
-        .unwrap();
-        let config = Arc::new(
-            ServerConfig::builder_with_provider(td_tls_provider::shared())
-                .with_safe_default_protocol_versions()
-                .unwrap()
-                .with_no_client_auth()
-                .with_single_cert(vec![cert], key)
-                .unwrap(),
-        );
+        let key = include_bytes!("../tests/fixtures/account-ca/server.key");
+        let config = Arc::new(ServerConfig::from_pem(cert, key).unwrap());
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = std::thread::spawn(move || {
@@ -2936,7 +2932,7 @@ mod tests {
             socket
                 .set_write_timeout(Some(Duration::from_secs(60)))
                 .unwrap();
-            let mut stream = StreamOwned::new(ServerConnection::new(config).unwrap(), socket);
+            let mut stream = Stream::accept(config, socket);
             // One accepted socket must carry both successful requests.
             for _ in 0..2 {
                 let mut reader = BufReader::new(&mut stream);
@@ -3109,19 +3105,16 @@ mod tests {
         parse(&request_bytes(head, body))
     }
 
-    pub(super) static MAIL_TLS: std::sync::OnceLock<Arc<rustls::ClientConfig>> =
-        std::sync::OnceLock::new();
+    pub(super) static MAIL_TLS: std::sync::OnceLock<Arc<ClientConfig>> = std::sync::OnceLock::new();
 
     /// Runs only as an isolated child of td-mta's real-client oracle.
     #[test]
     #[ignore = "td-mta qualification supplies a private root and socket"]
     fn mail_read_fixture() {
         let root = std::fs::read(std::env::var_os("TD_TEST_FETCH_ROOT").unwrap()).unwrap();
-        let mut roots = rustls::RootCertStore::empty();
-        roots
-            .add(rustls::pki_types::CertificateDer::from(root))
-            .unwrap();
-        MAIL_TLS.set(transport::with_roots(roots).unwrap()).unwrap();
+        MAIL_TLS
+            .set(transport::with_roots(Roots::Own(root)))
+            .unwrap_or_else(|_| panic!("set twice"));
         let socket = std::env::var_os("TD_TEST_FETCH_SOCKET").unwrap();
         serve(
             Path::new(&socket),
@@ -3263,8 +3256,8 @@ mod tests {
     }
 
     fn repeated_h2_location(len: usize) -> transport::h2::tests::Server {
-        use crate::transport::h2::tests::{Server, Spoken, ONLY_H2};
-        Server::start(ONLY_H2, 1, move |_, spoken| {
+        use crate::transport::h2::tests::{Server, Spoken, H2_FIRST};
+        Server::start(H2_FIRST, 1, move |_, spoken| {
             let Spoken::H2(mut peer) = spoken else {
                 panic!("expected h2");
             };
@@ -3356,7 +3349,7 @@ mod tests {
 
     #[test]
     fn browser_cookie_limit_holds_across_http_versions() {
-        use crate::transport::h2::tests::{Server, Spoken, ONLY_H2};
+        use crate::transport::h2::tests::{Server, Spoken, H2_FIRST};
         let value = (0..12)
             .map(|i| {
                 let name = format!("c{i}=");
@@ -3391,7 +3384,7 @@ mod tests {
         );
 
         let expected = value.clone();
-        let server = Server::start(ONLY_H2, 1, move |_, spoken| {
+        let server = Server::start(H2_FIRST, 1, move |_, spoken| {
             let Spoken::H2(mut peer) = spoken else {
                 panic!("expected h2");
             };
@@ -3597,11 +3590,11 @@ mod tests {
 
     #[test]
     fn browser_address_refusals_name_the_h2_decoded_length() {
-        use crate::transport::h2::tests::{Server, Spoken, ONLY_H2};
+        use crate::transport::h2::tests::{Server, Spoken, H2_FIRST};
         let limit = td_url::BROWSER.max_bytes();
         let bytes = limit + 37;
         let target = format!("/?secret={}", "a".repeat(bytes - "/?secret=".len()));
-        let server = Server::start(ONLY_H2, 1, move |_, spoken| {
+        let server = Server::start(H2_FIRST, 1, move |_, spoken| {
             let Spoken::H2(mut peer) = spoken else {
                 panic!("expected h2");
             };
@@ -5621,13 +5614,13 @@ mod tests {
     }
 
     thread_local! {
-        /// Public roots for this thread's requests in place of webpki-roots',
+        /// Public roots for this thread's requests in place of the table's,
         /// so a loopback server's test certificate passes as public.
-        static TEST_ROOTS: std::cell::RefCell<Option<Arc<rustls::ClientConfig>>> =
+        static TEST_ROOTS: std::cell::RefCell<Option<Arc<ClientConfig>>> =
             const { std::cell::RefCell::new(None) };
     }
 
-    pub(super) fn test_roots() -> Option<Arc<rustls::ClientConfig>> {
+    pub(super) fn test_roots() -> Option<Arc<ClientConfig>> {
         TEST_ROOTS.with(|roots| roots.borrow().clone())
     }
 
@@ -5642,8 +5635,8 @@ mod tests {
     const POLICY: &str = "content-security-policy";
 
     fn h2_policy(browser: bool, name: &'static str, values: Vec<Vec<u8>>) -> Result<Reply, Fault> {
-        use crate::transport::h2::tests::{Server, Spoken, ONLY_H2};
-        let server = Server::start(ONLY_H2, 1, move |_, spoken| {
+        use crate::transport::h2::tests::{Server, Spoken, H2_FIRST};
+        let server = Server::start(H2_FIRST, 1, move |_, spoken| {
             let Spoken::H2(mut peer) = spoken else {
                 panic!("expected h2");
             };
@@ -5799,8 +5792,8 @@ mod tests {
 
     #[test]
     fn browser_response_keeps_multiple_ordinary_fields_above_64_kib() {
-        use crate::transport::h2::tests::{Server, Spoken, ONLY_H2};
-        let server = Server::start(ONLY_H2, 1, |_, spoken| {
+        use crate::transport::h2::tests::{Server, Spoken, H2_FIRST};
+        let server = Server::start(H2_FIRST, 1, |_, spoken| {
             let Spoken::H2(mut peer) = spoken else {
                 panic!("expected h2");
             };
@@ -5829,12 +5822,12 @@ mod tests {
 
     #[test]
     fn browser_address_keeps_https_on_h2_for_a_full_size_location() {
-        use crate::transport::h2::tests::{Server, Spoken, ONLY_H2};
+        use crate::transport::h2::tests::{Server, Spoken, H2_FIRST};
         let limit = td_url::BROWSER.max_bytes();
         let target = format!("/{}", "X".repeat(limit - 1));
         let response = target.clone();
         let (sent, heard) = std::sync::mpsc::channel();
-        let server = Server::start(ONLY_H2, 1, move |_, spoken| {
+        let server = Server::start(H2_FIRST, 1, move |_, spoken| {
             let Spoken::H2(mut peer) = spoken else {
                 panic!("expected h2");
             };
@@ -5871,9 +5864,9 @@ mod tests {
     /// request's value sent without the whitespace around it).
     #[test]
     fn counted_https_requests_go_over_h2_under_the_services_rules() {
-        use crate::transport::h2::tests::{Server, Spoken, ONLY_H2};
+        use crate::transport::h2::tests::{Server, Spoken, H2_FIRST};
         let (seen, heard) = std::sync::mpsc::channel();
-        let server = Server::start(ONLY_H2, 1, move |_, spoken| {
+        let server = Server::start(H2_FIRST, 1, move |_, spoken| {
             let Spoken::H2(mut peer) = spoken else {
                 panic!("fetchd did not offer h2");
             };
@@ -5919,8 +5912,8 @@ mod tests {
     /// roots only with requests naming the same roots.
     #[test]
     fn public_and_account_requests_never_share_a_connection() {
-        use crate::transport::h2::tests::{Server, Spoken, ONLY_H2};
-        let server = Server::start(ONLY_H2, 3, |_, spoken| {
+        use crate::transport::h2::tests::{Server, Spoken, H2_FIRST};
+        let server = Server::start(H2_FIRST, 3, |_, spoken| {
             let Spoken::H2(mut peer) = spoken else {
                 panic!("fetchd did not offer h2");
             };

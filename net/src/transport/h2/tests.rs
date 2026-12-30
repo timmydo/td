@@ -10,46 +10,19 @@ use std::net::TcpListener;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 
-use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
-use rustls::{ServerConfig, ServerConnection, StreamOwned};
+use crate::tls::{fixtures, Alpn, ClientConfig, Protocol, Stream};
 use td_h2::frame::{self, Frame};
 use td_h2::hpack::{Decoder, Encoder, Field, Limits};
 use td_h2::ErrorCode;
 
-const CA: &[u8] = include_bytes!("../../../../td-tls-provider/tests/fixtures/account-ca/ca.pem");
-const CERT: &[u8] =
-    include_bytes!("../../../../td-tls-provider/tests/fixtures/account-ca/server.pem");
-const KEY: &[u8] =
-    include_bytes!("../../../../td-tls-provider/tests/fixtures/account-ca/server.key");
-
-pub(crate) const H2_FIRST: &[&[u8]] = &[b"h2", b"http/1.1"];
-pub(crate) const ONLY_H2: &[&[u8]] = &[b"h2"];
-const HTTP1: &[&[u8]] = &[b"http/1.1"];
-const NONE: &[&[u8]] = &[];
+pub(crate) const H2_FIRST: Alpn = Alpn::Http2OrHttp1;
 
 /// The roots the test server's certificate (for `localhost`) chains to.
-pub(crate) fn roots() -> Arc<rustls::ClientConfig> {
-    let mut roots = rustls::RootCertStore::empty();
-    roots
-        .add(CertificateDer::from_pem_slice(CA).unwrap())
-        .unwrap();
-    super::super::with_roots(roots).unwrap()
+pub(crate) fn roots() -> Arc<ClientConfig> {
+    super::super::with_roots(fixtures::roots())
 }
 
-fn server_tls(alpn: &[&[u8]]) -> Arc<ServerConfig> {
-    let cert = CertificateDer::from_pem_slice(CERT).unwrap();
-    let key = PrivateKeyDer::from_pem_slice(KEY).unwrap();
-    let mut config = ServerConfig::builder_with_provider(td_tls_provider::shared())
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(vec![cert], key)
-        .unwrap();
-    config.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
-    Arc::new(config)
-}
-
-pub(crate) type Tls = StreamOwned<ServerConnection, TcpStream>;
+pub(crate) type Tls = Stream<TcpStream>;
 /// A stream whose head came: its fields, its body so far, whether it ended.
 type Opened = (u32, Vec<(String, String)>, Vec<u8>, bool);
 
@@ -71,7 +44,7 @@ pub(crate) struct Server {
 
 impl Server {
     pub(crate) fn start(
-        alpn: &[&[u8]],
+        alpn: Alpn,
         most: usize,
         serve: impl Fn(usize, Spoken) + Send + Sync + 'static,
     ) -> Server {
@@ -80,12 +53,12 @@ impl Server {
 
     /// As `start`, the server's SETTINGS frame carrying `settings`.
     pub(crate) fn start_settings(
-        alpn: &[&[u8]],
+        alpn: Alpn,
         settings: &'static [(u16, u32)],
         most: usize,
         serve: impl Fn(usize, Spoken) + Send + Sync + 'static,
     ) -> Server {
-        let config = server_tls(alpn);
+        let config = fixtures::server_with(alpn);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         listener.set_nonblocking(true).unwrap();
@@ -110,14 +83,11 @@ impl Server {
                         socket
                             .set_read_timeout(Some(Duration::from_secs(10)))
                             .unwrap();
-                        let mut tls =
-                            StreamOwned::new(ServerConnection::new(config).unwrap(), socket);
-                        while tls.conn.is_handshaking() {
-                            if tls.conn.complete_io(&mut tls.sock).is_err() {
-                                return;
-                            }
+                        let mut tls = Stream::accept(config, socket);
+                        if tls.handshake().is_err() {
+                            return;
                         }
-                        let h2 = tls.conn.alpn_protocol() == Some(b"h2".as_slice());
+                        let h2 = tls.session.protocol() == Some(Protocol::Http2);
                         serve(
                             index,
                             if h2 {
@@ -705,7 +675,7 @@ fn h2_chosen_by_alpn_carries_the_exchange() {
 /// does not offer h2 never gets it.
 #[test]
 fn http1_is_spoken_where_the_server_does_not_choose_h2() {
-    for alpn in [HTTP1, NONE] {
+    for alpn in [Alpn::Http1, Alpn::None] {
         let (seen, heard) = mpsc::channel();
         let server = Server::start(alpn, 1, move |_, spoken| {
             let Spoken::Http1(tls) = spoken else {
@@ -769,7 +739,7 @@ fn http1_is_spoken_where_the_server_does_not_choose_h2() {
 /// order. (Requests that find none kept each make one.)
 #[test]
 fn requests_at_once_share_one_connection() {
-    let server = Server::start(ONLY_H2, 1, |_, spoken| {
+    let server = Server::start(H2_FIRST, 1, |_, spoken| {
         let Spoken::H2(mut peer) = spoken else {
             panic!("h2");
         };
@@ -817,7 +787,7 @@ fn a_request_the_connection_has_no_room_for_makes_its_own() {
     let hold = Mutex::new(hold);
     let (opened, first_open) = mpsc::channel::<()>();
     let server = Server::start_settings(
-        ONLY_H2,
+        H2_FIRST,
         &[(frame::SETTINGS_MAX_CONCURRENT_STREAMS, 1)],
         2,
         move |index, spoken| {
@@ -861,7 +831,7 @@ fn a_request_the_connection_has_no_room_for_makes_its_own() {
 fn a_response_ending_before_its_body_frees_its_stream() {
     let (seen, heard) = mpsc::channel();
     let server = Server::start_settings(
-        ONLY_H2,
+        H2_FIRST,
         &[(frame::SETTINGS_MAX_CONCURRENT_STREAMS, 1)],
         1,
         move |_, spoken| {
@@ -921,7 +891,7 @@ fn an_unread_response_holds_back_its_own_stream_alone() {
     let expected = big.clone();
     let (sent, first_sent) = mpsc::channel();
     let (arrived, first_arrived) = mpsc::channel();
-    let server = Server::start(ONLY_H2, 1, move |_, spoken| {
+    let server = Server::start(H2_FIRST, 1, move |_, spoken| {
         let Spoken::H2(mut peer) = spoken else {
             panic!("h2");
         };
@@ -972,7 +942,7 @@ fn an_unread_response_holds_back_its_own_stream_alone() {
 fn a_request_the_server_did_not_process_is_sent_again_once() {
     for refusal in ["goaway", "refused"] {
         let (seen, heard) = mpsc::channel();
-        let server = Server::start(ONLY_H2, 2, move |index, spoken| {
+        let server = Server::start(H2_FIRST, 2, move |index, spoken| {
             let Spoken::H2(mut peer) = spoken else {
                 panic!("h2");
             };
@@ -1016,7 +986,7 @@ fn a_request_the_server_did_not_process_is_sent_again_once() {
 #[test]
 fn a_request_the_server_may_have_processed_is_not_sent_again() {
     for case in ["reset", "processed", "reader"] {
-        let server = Server::start(ONLY_H2, 2, move |_, spoken| {
+        let server = Server::start(H2_FIRST, 2, move |_, spoken| {
             let Spoken::H2(mut peer) = spoken else {
                 panic!("h2");
             };
@@ -1060,7 +1030,7 @@ fn a_request_the_server_may_have_processed_is_not_sent_again() {
 /// another key to the same origin get a connection of their own.
 #[test]
 fn a_connection_is_shared_under_its_share_key_alone() {
-    let server = Server::start(ONLY_H2, 2, |_, spoken| {
+    let server = Server::start(H2_FIRST, 2, |_, spoken| {
         let Spoken::H2(mut peer) = spoken else {
             panic!("h2");
         };
@@ -1088,7 +1058,7 @@ fn a_connection_is_shared_under_its_share_key_alone() {
 #[test]
 fn a_request_past_its_deadline_is_reset_and_the_connection_goes_on() {
     let (seen, heard) = mpsc::channel();
-    let server = Server::start(ONLY_H2, 1, move |_, spoken| {
+    let server = Server::start(H2_FIRST, 1, move |_, spoken| {
         let Spoken::H2(mut peer) = spoken else {
             panic!("h2");
         };
@@ -1141,7 +1111,7 @@ fn a_request_past_its_deadline_is_reset_and_the_connection_goes_on() {
 #[test]
 fn redirects_over_h2_keep_the_transports_rules() {
     let (seen, heard) = mpsc::channel();
-    let server = Server::start(ONLY_H2, 1, move |_, spoken| {
+    let server = Server::start(H2_FIRST, 1, move |_, spoken| {
         let Spoken::H2(mut peer) = spoken else {
             panic!("h2");
         };
@@ -1208,7 +1178,7 @@ fn redirects_over_h2_keep_the_transports_rules() {
 /// out until then and not after.
 #[test]
 fn a_connection_takes_no_new_stream_once_old() {
-    let server = Server::start(ONLY_H2, 1, |_, spoken| {
+    let server = Server::start(H2_FIRST, 1, |_, spoken| {
         let Spoken::H2(mut peer) = spoken else {
             panic!("h2");
         };
@@ -1243,7 +1213,7 @@ fn a_connection_takes_no_new_stream_once_old() {
 #[test]
 fn the_pool_is_bounded_and_an_idle_connection_closes() {
     let (seen, heard) = mpsc::channel();
-    let server = Server::start(ONLY_H2, 4, move |index, spoken| {
+    let server = Server::start(H2_FIRST, 4, move |index, spoken| {
         let Spoken::H2(mut peer) = spoken else {
             panic!("h2");
         };
@@ -1287,7 +1257,7 @@ fn the_pool_is_bounded_and_an_idle_connection_closes() {
 /// it is not sent a third time.
 #[test]
 fn a_request_refused_again_is_not_sent_a_third_time() {
-    let server = Server::start(ONLY_H2, 3, |_, spoken| {
+    let server = Server::start(H2_FIRST, 3, |_, spoken| {
         let Spoken::H2(mut peer) = spoken else {
             panic!("h2");
         };
@@ -1340,7 +1310,7 @@ fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
 fn a_silent_connection_takes_no_new_request() {
     let (release, silence) = mpsc::channel::<()>();
     let silence = Mutex::new(silence);
-    let server = Server::start(ONLY_H2, 2, move |index, spoken| {
+    let server = Server::start(H2_FIRST, 2, move |index, spoken| {
         let Spoken::H2(mut peer) = spoken else {
             panic!("h2");
         };
@@ -1385,7 +1355,7 @@ fn a_silent_connection_takes_no_new_request() {
 fn requests_gone_unanswered_stall_a_silent_connection() {
     let (release, silence) = mpsc::channel::<()>();
     let silence = Mutex::new(silence);
-    let server = Server::start(ONLY_H2, 2, move |index, spoken| {
+    let server = Server::start(H2_FIRST, 2, move |index, spoken| {
         let Spoken::H2(mut peer) = spoken else {
             panic!("h2");
         };
@@ -1486,7 +1456,7 @@ fn a_connection_the_server_stopped_reading_takes_no_new_request() {
     let (release, deaf) = mpsc::channel::<()>();
     let deaf = Mutex::new(deaf);
     let server = Server::start_settings(
-        ONLY_H2,
+        H2_FIRST,
         &[(frame::SETTINGS_INITIAL_WINDOW_SIZE, 0x7fff_ffff)],
         2,
         move |index, spoken| {

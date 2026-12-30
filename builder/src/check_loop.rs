@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
-use crate::host_bin::{arm_check_child, host_cargo_bin, vendor_is_complete, wait_with_deadline};
+use crate::host_bin::{arm_check_child, host_cargo_bin, vendor_is_complete};
 
 fn fatal(msg: &str) -> String {
     format!("td-builder check: FATAL: {msg}")
@@ -481,129 +481,19 @@ fn host_net_applet(root: &Path, applet: &str, deadline: Option<Instant>) -> Opti
     Some(link)
 }
 
-/// Ready the crates the host's own tests build with. None is fetched while
-/// the vendored set and the host's copies have each one `lock` names, also if
-/// that set was prepared for another lock.
-pub(crate) fn host_crates(
-    root: &Path,
-    dest: &str,
-    lock: &str,
-    warm: impl FnOnce(&Path) -> Result<(), String>,
-) -> Result<(), String> {
-    let Err(missing) = crate::host_bin::crates_at_hand(root, dest, lock) else {
-        return Ok(());
-    };
-    eprintln!("td-builder: {missing}");
-    warm(root)
-}
-
-pub(crate) fn host_net_crates(root: &Path) -> Result<(), String> {
-    host_crates(root, "td-net", "net/Cargo.lock", |root| {
-        warm_td_crate_closure(root);
-        Ok(())
-    })
-}
-
 pub(crate) fn host_crypto_crates(root: &Path) -> Result<(), String> {
     crate::crypto_build::validate(root, "td-crypto")?;
-    let lock = "td-crypto/Cargo.lock";
-    host_crates(root, "td-crypto", lock, warm_crypto_sources)
+    crate::host_bin::verify_vendored_set(root, "td-crypto", "td-crypto/Cargo.lock")
 }
 
-/// Prepare both vendored sets of a worker's snapshot. Each must stand on its
-/// own there, so its archive bytes are verified even when its completion mark
-/// was already current.
+/// The worker needs only the local sources. Verify both locks without
+/// resolving a network tool, even on a cold host.
 pub(crate) fn warm_native(root: &Path) -> Result<(), String> {
-    use crate::host_bin::verify_vendored_set;
-    // Bootstrapping td-feed can itself need the td-net archives.
-    warm_td_crate_closure(root);
-    verify_vendored_set(root, "td-net", "net/Cargo.lock")?;
-    warm_crypto_sources(root)?;
-    verify_vendored_set(root, "td-crypto", "td-crypto/Cargo.lock")
-}
-
-/// Prepare the admitted crypto closure before offline host Cargo.
-fn warm_crypto_sources(root: &Path) -> Result<(), String> {
-    crate::crypto_build::validate(root, "td-crypto")?;
-    // On td-tls nothing is fetched.
-    if crate::crypto_policy::engine(root)? == crate::crypto_policy::Engine::Td
-        || vendor_is_complete(root, "td-crypto", Some("td-crypto/Cargo.lock"))
-    {
-        return Ok(());
-    }
-    let deadline = warm_timeout_secs().map(|n| Instant::now() + Duration::from_secs(n));
-    let feed = newstore_bin(root, ".td-build-cache/td-feed/sd/newstore", "td-feed")
-        .or_else(|| host_net_applet(root, "td-feed", deadline))
-        .ok_or("cannot prepare native crypto sources: td-feed unavailable")?;
-    let mut command = Command::new(feed);
-    command
-        .args(["warm", "crate-local", "td-crypto", "td-crypto"])
-        .stdin(Stdio::null())
-        .current_dir(root);
-    arm_check_child(&mut command);
-    let mut child = command
-        .spawn()
-        .map_err(|e| format!("prepare native crypto sources: {e}"))?;
-    if !wait_with_deadline(&mut child, deadline)
-        || !vendor_is_complete(root, "td-crypto", Some("td-crypto/Cargo.lock"))
-    {
-        return Err("native crypto source preparation incomplete".into());
-    }
-    Ok(())
-}
-
-/// Prepare the target td-net recipe's canonical vendor set before the gates
-/// run. Use the same td-feed operation and recipe lock as the later warm
-/// prelude; an already prepared VM cache needs no registry access.
-/// On td, the deployed feed bootstraps a cold vendor even when a C compiler
-/// is present: building the host applet there already needs this vendor.
-/// Other hosts build the applet and warm within one best-effort budget.
-fn warm_td_crate_closure(root: &Path) {
-    warm_td_crate_closure_resolving(root, |deadline| {
-        if crate::stage0::HostFacts::read().native_td {
-            Some(PathBuf::from("/bin/td-feed"))
-        } else {
-            host_net_applet(root, "td-feed", deadline)
-        }
-    });
-}
-
-fn warm_td_crate_closure_resolving(
-    root: &Path,
-    resolve: impl FnOnce(Option<Instant>) -> Option<PathBuf>,
-) {
-    // Match td-feed's warm fast path before resolving a tool: resolution itself
-    // can run host Cargo. The recipe stager still verifies the archive bytes.
-    if vendor_is_complete(root, "td-net", Some("net/Cargo.lock")) {
-        return;
-    }
-    let deadline = warm_timeout_secs().map(|n| Instant::now() + Duration::from_secs(n));
-    let Some(feed) = resolve(deadline) else {
-        eprintln!(
-            "td-builder check: warm td-net crates: no td-feed binary — skipping (PREP best-effort)"
-        );
-        return;
-    };
-    let mut command = Command::new(feed);
-    command
-        .args(["warm", "crate-local", "net", "td-net"])
-        .env_remove("TD_ROOT")
-        .stdin(Stdio::null())
-        .current_dir(root);
-    arm_check_child(&mut command);
-    let complete = match command.spawn() {
-        Ok(mut child) => wait_with_deadline(&mut child, deadline),
-        Err(_) => false,
-    };
-    if !complete || !vendor_is_complete(root, "td-net", Some("net/Cargo.lock")) {
-        eprintln!("td-builder check: warm td-net crates: preparation incomplete; the recipe gate enforces presence");
-    }
+    crate::host_bin::verify_vendored_set(root, "td-net", "net/Cargo.lock")?;
+    host_crypto_crates(root)
 }
 
 fn heavy_warms(root: &Path, eval: Option<&str>) {
-    // The td-net crate closure (td-feed) is warmed earlier
-    // (warm_td_crate_closure) — not here.
-
     // Resolve ONE host td-feed binary: the gate's td-built one, else a host
     // cargo build of feed/.
     let newstore = newstore_bin(root, ".td-build-cache/td-feed/sd/newstore", "td-feed");
@@ -1071,9 +961,6 @@ fn run(admission: &td_engine::allocation::Alloc, args: &[String]) -> Result<i32,
     }
     let warm = start(Phase::Warm);
     let warm_started = std::time::Instant::now();
-    if plan.warm {
-        warm_td_crate_closure(&root);
-    }
     // A directory that does not exist, as the derivation jail sets: host-sandbox
     // forwards this PATH, an unset one would forward the host's, and an empty
     // one is searched as the current directory, which here is the worktree.
@@ -1468,49 +1355,6 @@ mod vendor_prelude_tests {
             "td-net",
             Some("net/Cargo.lock")
         ));
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    use super::*;
-
-    #[test]
-    fn consumed_cache_is_checked_before_any_network_capable_tool_resolution() {
-        let _root_cleanup = crate::test_temp::TempDir::new("td-vendor-prelude").unwrap();
-        let root = _root_cleanup.join("fixture");
-        let _ = std::fs::remove_dir_all(&root);
-        let cache = root.join(".td-build-cache/crate-vendor/td-net/vendor");
-        std::fs::create_dir_all(&cache).unwrap();
-        std::fs::create_dir_all(root.join("net")).unwrap();
-        let lock = root.join("net/Cargo.lock");
-        std::fs::write(&lock, "[[package]]\nname = \"fixture\"\n").unwrap();
-        let digest = crate::sha256::sha256_file(&lock).unwrap();
-        let marker = cache.join(".warm-complete");
-        for (contents, should_resolve) in [
-            (None, true),
-            (Some("stale"), true),
-            (Some(digest.as_str()), false),
-        ] {
-            let _ = std::fs::remove_file(&marker);
-            if let Some(contents) = contents {
-                std::fs::write(&marker, format!("{contents}\n0\n")).unwrap();
-            }
-            let called = std::cell::Cell::new(false);
-            warm_td_crate_closure_resolving(&root, |_| {
-                called.set(true);
-                None
-            });
-            assert_eq!(called.get(), should_resolve);
-        }
-        // Exercise the actual production entry too: this empty checkout has
-        // no Cargo manifest, host tool cache or fetched registry packages.
-        warm_td_crate_closure(&root);
-        std::fs::write(&lock, "changed lock").unwrap();
-        let called = std::cell::Cell::new(false);
-        warm_td_crate_closure_resolving(&root, |_| {
-            called.set(true);
-            None
-        });
-        assert!(called.get());
         std::fs::remove_dir_all(root).unwrap();
     }
 }

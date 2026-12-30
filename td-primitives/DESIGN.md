@@ -47,7 +47,7 @@ instructions a runtime check found.
 |---|---|---|
 | `sha` | SHA-256, SHA-384, SHA-512 (FIPS 180-4) | TLS transcripts and signatures. TLS forks its transcript. td-forge also uses SHA-256 for Git packs and object IDs |
 | `sha` | SHA-1, as one function and as `Sha1` for data sent while it is read, neither a `Digest` | OpenPGP v4 fingerprints, SSH's hashed `known_hosts`, td-forge's offline checks of SHA-1 Git packs and object IDs and the trailers of packs it sends, and td-fetchd's WebSocket opening challenge (RFC 6455). No signature can be built on it, and no HMAC but the one below |
-| `hmac` | HMAC (RFC 2104) | TLS key schedules. HKDF and the TLS 1.2 PRF are not here: rustls derives both from it |
+| `hmac` | HMAC (RFC 2104) | TLS key schedules. HKDF and the TLS 1.2 PRF are not here: td-tls derives both from it |
 | `hmac` | `hmac_sha1`, one function | td-ssh's reading of hashed `known_hosts` entries, whose format defines it. SHA-1 still is no `Digest` |
 | `keccak` | SHA3-256, SHA3-512, SHAKE128, SHAKE256 (FIPS 202) | ML-KEM, which is built from them |
 | `chacha20_poly1305` | ChaCha20-Poly1305 (RFC 8439) | TLS records. Poly1305 is reachable only through this AEAD and the next |
@@ -72,14 +72,13 @@ AES-192, other GCM nonce and tag sizes, a standalone Poly1305, a standalone
 AES block API, a standalone Blowfish, other ML-KEM sizes, RSA signing and decryption,
 compressed points anywhere but `uncompressed`, P-521 signing and
 exchange, and any other curve are absent on purpose. Private `bignum` and `der`
-serve the modules above and are not an API. td-net is the consumer the TLS
-algorithms exist for, in place of `ring`:
-`td-tls-provider` puts them behind rustls's `CryptoProvider`, whose suites are
+serve the modules above and are not an API. The TLS
+algorithms are here for td-tls and td-x509, whose suites are
 ChaCha20-Poly1305 and AES-GCM in TLS 1.3 and with ECDHE in TLS 1.2, over X25519, P-256
 and P-384. td-ssh, the SSH client and server, adds the consumer rows above, and takes
 SHA-2, HMAC, X25519, Ed25519 and `ct` as they stand. Key-file formats belong to their
-consumers: td-net's Ed25519 PKCS#8 for releases, td-tls-provider's P-256 PKCS#8, which td-net's
-td-test-https writes through it, and td-ssh's `openssh-key-v1`.
+consumers: td-net's Ed25519 PKCS#8 for releases, the P-256 PKCS#8 of td-crypto and of td-net's
+td-test-https, and td-ssh's `openssh-key-v1`.
 
 `random` is the one place the crate reads a file. What td-ssh needs random bytes for
 takes them as arguments, as the two KEMs do, because its worker runs in a
@@ -317,8 +316,8 @@ What this measures and what it does not: timing differences a coarse,
 local, single-core measurement can see on this x86-64 core at this sample
 count, between these two classes, in these libtest executables, which the
 pinned toolchain built with the portable flags but which are not the
-`td-mta` binary: inlining and layout there may differ, and rustls's and
-td-tls-provider's calls into these paths are not exercised. The controls
+`td-mta` binary: inlining and layout there may differ, and td-tls's calls into
+these paths are not exercised. The controls
 show a leak of their size is seen; they bound nothing smaller.
 The tag-check path, which times a whole `open` around a 16-byte
 comparison, did not detect `ct::eq` made to return at the first
@@ -360,8 +359,8 @@ a change to any of these reds:
   eight torsion points and the six spellings of them `verify` refuses anyway.
   DKIM calls `verify_untrusted`, which applies that check and decodes the
   public point before verifying the signature. td-crypto checks small order
-  for trust anchors and local issuers; td-tls-provider's
-  Ed25519 verifier does, for every certificate and handshake signature it
+  for trust anchors and local issuers; td-x509
+  does, for every certificate and handshake signature it
   checks; td-ssh does wherever it takes key material. It says nothing of
   mixed-order keys, and need not: without the discrete log of the prime-order
   part nobody forges for one, and cofactorless verification only fails some of
@@ -579,15 +578,14 @@ that run is a record in the landing commit, not a test to repeat.
 
 ## Relation to other crates
 
-- `td-tls-provider` is the rustls `CryptoProvider` over this crate, td-net's
-  and td-crypto's. It is crypto-admitted for its rustls dependency; this crate stays std
-  only, and its manifest and lock are pinned with that admission.
-- `td-crypto`, the private Rustls closure for mail serving, takes all its
+- `td-x509` and `td-tls` take all their cryptography from this crate
+  (td-tls/DESIGN.md). `crypto_policy.rs` pins its manifest and lock with
+  theirs.
+- `td-crypto`, the facade for mail serving, takes its
   cryptography from this crate, directly for entropy, comparison, P-256 keys
   and signing, SHA-256 and certificate key checks, and through
-  `td-tls-provider` for TLS, kept private behind its facade
-  (td-crypto/DESIGN.md). P-521 and `uncompressed` are here for its
-  certificate and handshake policy.
+  `td-tls` and `td-x509` for TLS (td-crypto/DESIGN.md). P-521 and
+  `uncompressed` are here for certificates and handshake signatures.
 - `td-fido` keeps its own AES, P-256, HMAC-SHA256 and PBKDF2 for the disk and
   login path, `td-netd` its SHA-1, and the engine its SHA-256. Moving them here is
   possible now that this crate exists, and is a separate change because each

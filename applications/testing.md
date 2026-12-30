@@ -240,8 +240,8 @@ and image commits — showing:
    automated support snapshot together with item 4's sandbox evidence;
 6. one HTTPS page loading and rendering — served by a **declared
    in-guest TLS origin**, not from the public internet: a fixture server
-   on the guest is td-net's `td-test-https` applet, the rustls and
-   `td-primitives` the crate already links. A trusted
+   on the guest is td-net's `td-test-https` applet, over the td-tls
+   the crate already links. A trusted
    autotest-only boot service runs its `mint`, which generates a one-day
    ECDSA P-256 CA and localhost server identity under `/run`; the CA's
    private key exists only inside that process, and neither the server's

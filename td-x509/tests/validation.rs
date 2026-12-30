@@ -119,7 +119,7 @@ fn certificates_are_counted() {
     assert_eq!(judge(&[vec![0]]), Err(Error::Encoding));
 }
 
-/// 256, whose last octet is 0. rustls-webpki reads no such length.
+/// 256, whose last octet is 0.
 #[test]
 fn a_path_length_of_two_octets() {
     let long = tlv(0x30, &[b"\x01\x01\xff\x02\x02\x01\0"]);
@@ -214,7 +214,7 @@ fn an_anchor_from_parts_is_the_same_anchor() {
             expected
         );
     }
-    // webpki-roots' form: [0] { { "test" } }
+    // [0] { { "test" } }
     let test = tlv(0xa0, &[&tlv(0x30, &[&dns(".test")])]);
     assert_eq!(judge(parts(Some(&test)).unwrap()), Err(Error::Constraint));
     let example = tlv(0xa0, &[&tlv(0x30, &[&dns(".example")])]);

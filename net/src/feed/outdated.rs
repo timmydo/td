@@ -1056,7 +1056,7 @@ name = "td-net"
 version = "0.1.0"
 dependencies = [
  "ring",
- "webpki-roots 1.0.8",
+ "example-package 1.0.8",
 ]
 
 [[package]]
@@ -1067,13 +1067,13 @@ checksum = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 dependencies = ["cc", "untrusted"]
 
 [[package]]
-name = "webpki-roots"
+name = "example-package"
 version = "0.26.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 
 [[package]]
-name = "webpki-roots"
+name = "example-package"
 version = "1.0.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
@@ -1081,9 +1081,9 @@ checksum = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
         let lock = super::super::parse_locked_cargo_sources(text).unwrap();
         assert_eq!(lock.registry.len(), 3);
         assert!(is_direct(&lock, "ring", "0.17.14"));
-        assert!(is_direct(&lock, "webpki-roots", "1.0.8"));
+        assert!(is_direct(&lock, "example-package", "1.0.8"));
         assert!(
-            !is_direct(&lock, "webpki-roots", "0.26.11"),
+            !is_direct(&lock, "example-package", "0.26.11"),
             "the other one"
         );
         assert!(

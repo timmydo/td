@@ -1,4 +1,4 @@
-//! Offline host/sandbox qualification of the named private crypto closure.
+//! Offline host qualification of td-crypto and the crates over it.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -11,9 +11,7 @@ pub(crate) fn validate(root: &Path, name: &str) -> Result<()> {
 }
 
 pub(crate) fn validate_sources(root: &Path, name: &str) -> Result<()> {
-    let engine = crate::crypto_policy::engine(root)?;
-    crate::crypto_policy::on(engine, name)?;
-    for name in crate::crypto_policy::sources(engine, name) {
+    for name in crate::crypto_policy::sources(name) {
         crate::crypto_policy::no_build_script(root, name)?;
         for file in ["Cargo.toml", "Cargo.lock"] {
             let text = std::fs::read_to_string(root.join(name).join(file))
@@ -21,7 +19,7 @@ pub(crate) fn validate_sources(root: &Path, name: &str) -> Result<()> {
             if file == "Cargo.toml" {
                 crate::crypto_policy::manifest_pin(name, &text)?;
             } else {
-                crate::crypto_policy::lock_pin(engine, name, &text)?;
+                crate::crypto_policy::lock_pin(name, &text)?;
             }
         }
     }
@@ -102,14 +100,6 @@ pub(crate) fn run(root: &Path, view: &Path, action: &str, manifest: &str) -> Res
         "{rustpath}:{ccpath}:{}",
         std::env::var("PATH").unwrap_or_default()
     );
-    let vendor = crate::host_bin::prepare_crypto_vendor(root)?;
-    let vendor = vendor
-        .canonicalize()
-        .map_err(|e| format!("crypto vendor path: {e}"))?;
-    let vendor = vendor.to_str().ok_or("crypto vendor path must be UTF-8")?;
-    let quoted = td_engine::json::Json::Str(vendor.into()).to_json_string();
-    // Concurrent legs share this directory, so every build into it uses the
-    // crypto vendor directory.
     let target_dir = std::env::var_os("CARGO_TARGET_DIR").unwrap_or_else(|| match view == root {
         true => root.join(".td-build-cache/crypto-target").into_os_string(),
         // Beside the views, for those of one run.
@@ -129,14 +119,6 @@ pub(crate) fn run(root: &Path, view: &Path, action: &str, manifest: &str) -> Res
                 manifest,
                 "--target",
                 &host,
-            ])
-            .args([
-                "--config",
-                "source.crates-io.replace-with=\"td-crypto-vendor\"",
-            ])
-            .args([
-                "--config",
-                &format!("source.td-crypto-vendor.directory={quoted}"),
             ])
             .env("CARGO_HOME", &home.0)
             .env("CARGO_TARGET_DIR", &target_dir)
@@ -175,8 +157,7 @@ pub(crate) fn run(root: &Path, view: &Path, action: &str, manifest: &str) -> Res
     }
     let graph =
         std::str::from_utf8(&output.stdout).map_err(|e| format!("crypto graph UTF-8: {e}"))?;
-    let engine = crate::crypto_policy::engine(root)?;
-    crate::crypto_policy::active_graph_in(engine, view, name, graph)?;
+    crate::crypto_policy::active_graph(view, name, graph)?;
     if action == "perf" {
         // On demand only: the session contention run, in release.
         let mut cmd = command("test", manifest);
@@ -185,7 +166,7 @@ pub(crate) fn run(root: &Path, view: &Path, action: &str, manifest: &str) -> Res
             "--lib",
             "--",
             "--exact",
-            "tls_session::tests::session_contention",
+            "tls_session::tests::contention::session_contention",
             "--ignored",
             "--nocapture",
         ])
@@ -319,9 +300,7 @@ mod tests {
         // td-crypto passes the perf gate and fails only at validation.
         let perf = "crypto-cargo perf measures only td-crypto";
         assert_ne!(refusal("perf", "td-crypto/Cargo.toml"), perf);
-        for manifest in ["td-mta/Cargo.toml", "td-tls-provider/Cargo.toml"] {
-            assert_eq!(refusal("perf", manifest), perf);
-        }
+        assert_eq!(refusal("perf", "td-mta/Cargo.toml"), perf);
         assert_eq!(
             refusal("test", "td-primitives/Cargo.toml"),
             "manifest has no crypto admission"

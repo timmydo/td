@@ -1,13 +1,12 @@
-"""Signatures td-tls-provider's and td-net's tests check against, made here by
+"""Signatures td-x509's and td-net's tests check against, made here by
 textbook big-integer arithmetic, so that their tables meet answers they did not
 compute.
 
     python3 -I signature_answers.py > signature_answers.txt
 
-One row for each distinct check in td-tls-provider/src/lib.rs, as `VERIFIER public-key
-message signature` in hex, the key as a TLS peer presents it: an EC point, a raw
-Ed25519 key or a DER RSAPublicKey. td-crypto's differential tests read the ECDSA, Ed25519
-and RSA rows too: four of the curve and hash pairs are ones AWS-LC will not sign with.
+One row for each distinct check of td-x509's keys, as `VERIFIER public-key message
+signature` in hex, the key as a certificate holds it: an EC point, a raw Ed25519 key or a
+DER RSAPublicKey. Four of the curve and hash pairs are ones AWS-LC will not sign with.
 
 `REFUSED_` rows are signatures no verifier may take: ECDSA r or s of 0 or n or more, or
 not strict DER; RSA moduli outside 2048 to 8192 bits and exponents that are 1, even or

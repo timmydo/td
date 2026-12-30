@@ -4,7 +4,6 @@ use crate::TlsError;
 #[derive(Clone, Copy)]
 pub(super) struct Element<'a> {
     pub tag: u8,
-    pub encoded: &'a [u8],
     pub value: &'a [u8],
 }
 
@@ -18,7 +17,6 @@ impl<'a> Der<'a> {
     }
 
     pub fn next(&mut self) -> Result<Element<'a>, TlsError> {
-        let start = self.0;
         let tag = self.byte()?;
         // Certificate fields used here have only single-octet tags.
         if tag & 31 == 31 {
@@ -46,15 +44,7 @@ impl<'a> Der<'a> {
         };
         let value = self.0.get(..length).ok_or(TlsError::Invalid)?;
         self.0 = self.0.get(length..).ok_or(TlsError::Invalid)?;
-        let used = start
-            .len()
-            .checked_sub(self.0.len())
-            .ok_or(TlsError::Invalid)?;
-        Ok(Element {
-            tag,
-            encoded: start.get(..used).ok_or(TlsError::Invalid)?,
-            value,
-        })
+        Ok(Element { tag, value })
     }
 
     pub fn take(&mut self, tag: u8) -> Result<Element<'a>, TlsError> {
@@ -194,7 +184,6 @@ mod tests {
         }
         let mut reader = Der(&encoded);
         let element = reader.take(0x30).unwrap();
-        assert_eq!(element.encoded, encoded);
         assert_eq!(element.value, &[0xa5; 256]);
         assert!(reader.end().is_ok());
         for value in [&b""[..], &[8, 0], &[1, 1], &[0]] {
@@ -219,14 +208,7 @@ mod tests {
             (0x18, b"20500101000000Z", 2524608000),
             (0x18, b"99991231235959Z", 253402300799),
         ] {
-            assert_eq!(
-                utc(Element {
-                    tag,
-                    encoded: &[],
-                    value
-                }),
-                Ok(seconds)
-            );
+            assert_eq!(utc(Element { tag, value }), Ok(seconds));
         }
         for (tag, value) in [
             (0x17, &b"500101000000Z"[..]),
@@ -244,14 +226,7 @@ mod tests {
             (0x18, b"19691231235959Z"),
             (0x16, b"250101000000Z"),
         ] {
-            assert_eq!(
-                utc(Element {
-                    tag,
-                    encoded: &[],
-                    value
-                }),
-                Err(TlsError::Invalid)
-            );
+            assert_eq!(utc(Element { tag, value }), Err(TlsError::Invalid));
         }
     }
 }

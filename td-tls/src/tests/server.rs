@@ -15,7 +15,7 @@ use super::super::Error;
 use super::mint::{self, Cert};
 use super::mutate::Mutator;
 use super::sign::{Hash, How, Key};
-use super::{chain, deliver, extension, message, open, records, root, rounds, run, seal};
+use super::{chain, deliver, extension, message, open, records, root, run, seal};
 use super::{chain_of, MISUSED, NOW, SESSION, SIGNATURES, SUITE};
 use td_x509::{Anchor, Anchors, ServerName};
 
@@ -1528,7 +1528,7 @@ fn td_speaks_to_itself() {
 /// only with the certificate that is its own.
 #[test]
 fn damaged_flights_are_survived() {
-    const ROUNDS: usize = rounds(1_000);
+    const ROUNDS: usize = 1_000;
     let (mut taken, mut refused) = (0, 0);
     for seed in 0..ROUNDS as u64 {
         let mut mutator = Mutator::new(0x7d50_0000 + 2 * seed);

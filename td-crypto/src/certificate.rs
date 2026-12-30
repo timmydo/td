@@ -9,9 +9,7 @@ const CLIENT_AUTH: &[u8] = &[0x2b, 6, 1, 5, 5, 7, 3, 2];
 const MAX_EXTENSIONS: usize = 64;
 
 pub(super) struct Certificate<'a> {
-    pub tbs: &'a [u8],
     pub signature_algorithm: &'a [u8],
-    pub signature: &'a [u8],
     pub issuer: &'a [u8],
     pub subject: &'a [u8],
     pub key_algorithm: &'a [u8],
@@ -55,9 +53,7 @@ impl<'a> Certificate<'a> {
     #[cfg(test)]
     pub fn for_key(key_algorithm: &'a [u8], public_key: &'a [u8]) -> Self {
         Self {
-            tbs: &[],
             signature_algorithm: &[],
-            signature: &[],
             issuer: &[],
             subject: &[],
             key_algorithm,
@@ -109,14 +105,14 @@ impl<'a> Certificate<'a> {
             return Err(TlsError::Invalid);
         }
         let mut document = whole_sequence(bytes)?;
-        let tbs = document.take(0x30)?;
+        let tbs = document.take(0x30)?.value;
         let signature_algorithm = document.take(0x30)?.value;
-        let (signature, unused) = bit_string(document.take(0x03)?.value)?;
+        let (_, unused) = bit_string(document.take(0x03)?.value)?;
         if unused != 0 {
             return Err(TlsError::Invalid);
         }
         document.end()?;
-        let mut body = Der(tbs.value);
+        let mut body = Der(tbs);
         let mut version = Der(body.take(0xa0)?.value);
         if version.take(0x02)?.value != [2] {
             return Err(TlsError::Invalid);
@@ -144,9 +140,7 @@ impl<'a> Certificate<'a> {
         }
         spki.end()?;
         let mut certificate = Self {
-            tbs: tbs.encoded,
             signature_algorithm,
-            signature,
             issuer,
             subject,
             key_algorithm,

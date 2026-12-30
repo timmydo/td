@@ -1,9 +1,6 @@
 //! TLS as td's programs use it (td-tls/DESIGN.md): a protocol state machine
 //! that does no I/O, allocates nothing, and lends every buffer from its
 //! caller.
-//!
-//! The modules name each other through `super`, as td-tls-provider's tests
-//! mount this file as a module of their own.
 
 mod client;
 mod client_tls12;

@@ -236,6 +236,10 @@ fn tls_reason(reason: td_crypto::TlsError) -> &'static str {
         E::Invalid => "invalid",
         E::KeyMismatch => "key_mismatch",
         E::Protocol => "protocol",
+        E::Unbound => "no_extended_master_secret",
+        E::Renegotiation => "no_secure_renegotiation",
+        E::Version => "no_version",
+        E::Negotiation => "no_algorithms",
         E::Clock => "clock",
         E::Crypto => "crypto",
         E::Verification(failure) => match failure {

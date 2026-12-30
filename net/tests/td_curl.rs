@@ -295,7 +295,7 @@ fn trust_is_the_named_bundle_and_never_optional() {
     assert_eq!(stdout(&output), "");
     let said = stderr(&output);
     assert!(
-        said.contains("invalid peer certificate") || said.contains("CA bundle"),
+        said.contains("the peer's certificate") || said.contains("CA bundle"),
         "{said}"
     );
 
@@ -321,12 +321,25 @@ fn trust_is_the_named_bundle_and_never_optional() {
         site.untrusting().arg("--cacert").arg(other.join("ca.pem")),
         &[&url],
     );
-    expect(&output, 1, "invalid peer certificate");
+    expect(&output, 1, "the peer's certificate");
+
+    // One certificate of a bundle that cannot be read is said, and left out.
+    let mixed = site.path("mixed.pem");
+    let mut bundle = b"-----BEGIN CERTIFICATE-----\nMAA=\n-----END CERTIFICATE-----\n".to_vec();
+    bundle.extend(std::fs::read(&ca).unwrap());
+    std::fs::write(&mixed, bundle).unwrap();
+    let output = run(site.untrusting().arg("--cacert").arg(&mixed), &[&url]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let said = stderr(&output);
+    assert!(
+        said.contains("mixed.pem: certificate 1 is left out: "),
+        "{said}"
+    );
 
     // The right authority, the wrong name.
     let wrong = format!("https://127.0.0.2:{}/dumb/x", origin.port);
     let output = run(&mut site.curl(), &[&wrong]);
-    expect(&output, 1, "invalid peer certificate");
+    expect(&output, 1, "the peer's certificate");
 
     let output = run(
         site.untrusting().env("SSL_CERT_DIR", "/etc/ssl/certs"),

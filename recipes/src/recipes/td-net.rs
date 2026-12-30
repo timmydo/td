@@ -9,12 +9,11 @@ use crate::types::Recipe;
 /// dependency. The engine also shares td-calendar date conversion and
 /// td-fs helpers, td-inflate decodes gzip and zlib (its heap types through
 /// td-std), td-primitives is its TLS and signature cryptography, and
-/// td-tls-provider puts that behind rustls, td-h1 and td-h2 are its HTTP/1.1
+/// td-tls and td-x509 handle TLS and trust, td-h1 and td-h2 are its HTTP/1.1
 /// and HTTP/2 codecs, td-fetch-protocol describes the local wire, and
 /// td-url reads its URLs; all are staged beside it and the
 /// crate's manifest names the main tree. The lock
-/// is the crate's own committed one,
-/// and the closure is the tier's reviewed vendored set; nothing else enters.
+/// names only local crates.
 /// Static, as every td-owned program on the image, so the system tree's
 /// `/bin/td-fetchd` link needs no loader.
 pub fn recipe() -> Recipe {
@@ -28,7 +27,8 @@ pub fn recipe() -> Recipe {
             "td-fs",
             "td-calendar",
             "td-primitives",
-            "td-tls-provider",
+            "td-tls",
+            "td-x509",
             "td-fetch-protocol",
             "td-h1",
             "td-h2",
@@ -61,7 +61,8 @@ mod tests {
                 "td-fs".to_string(),
                 "td-calendar".to_string(),
                 "td-primitives".to_string(),
-                "td-tls-provider".to_string(),
+                "td-tls".to_string(),
+                "td-x509".to_string(),
                 "td-fetch-protocol".to_string(),
                 "td-h1".to_string(),
                 "td-h2".to_string(),
@@ -72,8 +73,6 @@ mod tests {
         assert_eq!(recipe.cargo_lock.as_deref(), Some("net/Cargo.lock"));
         assert_eq!(recipe.bins, Some(vec!["td-net".to_string()]));
         assert_eq!(recipe.static_link, Some(true));
-        // No C at all: ring's lock entry is inert, and any object it or anything
-        // else compiled would fail the build against this declaration.
         assert_eq!(recipe.c_objects, None);
         // No fetch pin: the bytes are the committed trees, pinned by the
         // compiled seed-digest table.

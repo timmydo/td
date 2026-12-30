@@ -4,7 +4,7 @@ use super::super::client::ClientHandshake;
 use super::super::connection::Connection;
 use super::super::peer::Progress;
 use super::super::server::ServerHandshake;
-use super::{client, client_tls12, server, server_tls12, HERE};
+use super::{client, client_tls12, server, server_tls12};
 use std::os::unix::fs::FileExt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -40,9 +40,6 @@ fn depth(work: fn()) -> usize {
 
 #[test]
 fn a_handshake_is_shallow() {
-    if !HERE {
-        return;
-    }
     assert!(depth(|| {}) < 4 * PAGE);
     let deep = || {
         std::hint::black_box([1u8; 128 << 10]);
