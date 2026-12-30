@@ -544,3 +544,181 @@ pub fn ls(a: &Alloc, args: &[OsString]) -> Status {
     let status = execute(a, args, &mut io::stdout().lock())?;
     Ok(status)
 }
+
+fn du_error(status: &mut u8, path: &Path, e: io::Error) -> io::Result<()> {
+    if e.kind() == ErrorKind::OutOfMemory {
+        return Err(e);
+    }
+    let _ = writeln!(io::stderr().lock(), "du: {}: {e}", path.display());
+    *status = 1;
+    Ok(())
+}
+
+fn disk_usage(
+    a: &Alloc,
+    w: &mut impl Write,
+    opt: &Options<'_>,
+    max_depth: usize,
+) -> io::Result<u8> {
+    enum Job {
+        Visit(PathBuf, usize),
+        Finish(PathBuf, usize, u64),
+    }
+    let mut seen = std::collections::HashMap::new();
+    let mut total = 0u64;
+    let mut status = 0;
+    let mut jobs = Vec::new();
+    let push =
+        |v: &mut Vec<Job>, job| allocation::push_in(a, v, job).map_err(|_| ErrorKind::OutOfMemory);
+    for root in &opt.paths {
+        let mut device = None;
+        push(
+            &mut jobs,
+            Job::Visit(child(a, Path::new(""), root.as_os_str())?, 0),
+        )?;
+        while let Some(job) = jobs.pop() {
+            let (path, depth, count) = match job {
+                Job::Visit(path, depth) => {
+                    let meta = match path.symlink_metadata() {
+                        Ok(meta) => meta,
+                        Err(e) => {
+                            du_error(&mut status, &path, e)?;
+                            continue;
+                        }
+                    };
+                    if opt.has(b'x') && *device.get_or_insert(meta.dev()) != meta.dev() {
+                        continue;
+                    }
+                    // Include directories and single-link files for overlapping roots
+                    // and for trees reachable again through a bind mount.
+                    let pair = (meta.dev(), meta.ino());
+                    if seen.contains_key(&pair) {
+                        continue;
+                    }
+                    crate::hash_map::insert(a, &mut seen, pair, ())
+                        .map_err(|_| ErrorKind::OutOfMemory)?;
+                    let before = total;
+                    let bytes = if opt.has(b'b') {
+                        meta.len()
+                    } else {
+                        meta.blocks().saturating_mul(512)
+                    };
+                    total = total.checked_add(bytes).ok_or(ErrorKind::InvalidData)?;
+                    if meta.is_dir() {
+                        let start = jobs.len();
+                        match fs::read_dir(&path) {
+                            Ok(entries) => {
+                                for entry in entries {
+                                    match entry {
+                                        Ok(entry) => {
+                                            let next = child(a, &path, &entry.file_name())?;
+                                            push(&mut jobs, Job::Visit(next, depth + 1))?;
+                                        }
+                                        Err(e) => du_error(&mut status, &path, e)?,
+                                    }
+                                }
+                            }
+                            Err(e) => du_error(&mut status, &path, e)?,
+                        }
+                        // Put the rollup below its children without copying the parent path.
+                        push(&mut jobs, Job::Finish(path, depth, before))?;
+                        jobs.get_mut(start..)
+                            .ok_or(ErrorKind::InvalidData)?
+                            .rotate_right(1);
+                        continue;
+                    }
+                    if depth != 0 && !opt.has(b'a') {
+                        continue;
+                    }
+                    (path, depth, bytes)
+                }
+                Job::Finish(path, depth, before) => (path, depth, total.saturating_sub(before)),
+            };
+            if depth <= max_depth {
+                usage_line(w, opt, count, path.as_os_str().as_bytes())?;
+            }
+        }
+    }
+    if opt.has(b'c') {
+        usage_line(w, opt, total, b"total")?;
+    }
+    Ok(status)
+}
+
+fn usage_line(w: &mut impl Write, opt: &Options<'_>, bytes: u64, name: &[u8]) -> io::Result<()> {
+    let divider = if opt.has(b'h') {
+        1
+    } else if opt.has(b'm') {
+        1 << 20
+    } else if opt.has(b'b') && !opt.has(b'k') {
+        1
+    } else {
+        1024
+    };
+    size(w, bytes.div_ceil(divider), opt.has(b'h'))?;
+    w.write_all(b"\t")?;
+    w.write_all(name)?;
+    writeln!(w)
+}
+
+pub fn du(a: &Alloc, args: &[OsString]) -> Status {
+    if let Some(info) = crate::text::info(args, "du", "[-abchkmsx] [-d DEPTH] [FILE...]") {
+        return info;
+    }
+    let mut opt = match options(a, args, "abcdhkmsx", b'd') {
+        Err(e) if e.is_empty() => return Ok(1),
+        other => other?,
+    };
+    crate::text::run("du", |mut out| {
+        use crate::text::Error::Usage;
+        if opt.has(b'a') && opt.has(b's') {
+            return Err(Usage("-a and -s are mutually exclusive"));
+        }
+        let max_depth = match opt.value {
+            Some(v) => v
+                .to_str()
+                .and_then(|s| s.parse().ok())
+                .ok_or(Usage("invalid maximum depth"))?,
+            None if opt.has(b's') => 0,
+            None => usize::MAX,
+        };
+        if opt.has(b's') && max_depth != 0 {
+            return Err(Usage("-s conflicts with nonzero maximum depth"));
+        }
+        if opt.paths.is_empty() {
+            allocation::push_in(a, &mut opt.paths, Path::new("."))?;
+        }
+        Ok(disk_usage(a, &mut out, &opt, max_depth)?)
+    })
+}
+
+#[cfg(test)]
+mod du_tests {
+    use super::*;
+
+    #[test]
+    fn each_refusal_stops_before_a_partial_total_is_printed(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let d = td_fs::TempDir::new("du-admission")?;
+        for n in 0..20 {
+            fs::write(d.join(n.to_string()), b"x")?;
+        }
+        let args = [OsString::from("-bsc"), d.as_os_str().to_owned()];
+        let opt = options(&Alloc::new(2), &args, "abcdhkmsx", b'd')?;
+        for n in 0..256 {
+            let mut out = Vec::new();
+            match disk_usage(&Alloc::new(n), &mut out, &opt, 0) {
+                Err(e) => {
+                    assert_eq!(e.kind(), ErrorKind::OutOfMemory);
+                    assert!(out.is_empty());
+                }
+                Ok(status) => {
+                    assert_eq!(status, 0);
+                    assert!(n > 20 && out.ends_with(b"\ttotal\n"));
+                    return Ok(());
+                }
+            }
+        }
+        Err("all reservations should have succeeded".into())
+    }
+}

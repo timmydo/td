@@ -125,7 +125,7 @@ const MODULES: &[(&str, &str)] = &[
 
 // The files main.rs reaches by `#[path]` (td-util-model's, td-alloc's, td-inflate's and the
 // engine's): its CRC, inflater, DEFLATE encoder, gzip file read and SHA-256, the ones
-// source preparation trusts, the tar reader and writer, and td-alloc. Staged at the
+// source preparation trusts, the tar reader and writer, td-alloc and td-alloc-std. Staged at the
 // checkout's own layout so the relative path resolves.
 // Each with its staged path spelled out: builder/src/affected.rs reads this
 // text for the destination of every `#[path]` include it routes here.
@@ -194,6 +194,11 @@ const ENGINE: &[(&str, &str, &str)] = &[
         "allocation",
         "{src}/td-alloc/src/lib.rs",
         include_str!("../../../td-alloc/src/lib.rs"),
+    ),
+    (
+        "hash_map",
+        "{src}/td-alloc-std/src/hash_map.rs",
+        include_str!("../../../td-alloc-std/src/hash_map.rs"),
     ),
     (
         "deflate",
@@ -654,6 +659,8 @@ mod tests {
         for (name, path, source) in ENGINE {
             let tree = if name.starts_with("model_") {
                 "td-util-model"
+            } else if *name == "hash_map" {
+                "td-alloc-std"
             } else if *name == "regex" {
                 "td-regex"
             } else if *name == "stat_fields" {

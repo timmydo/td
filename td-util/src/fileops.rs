@@ -105,6 +105,7 @@ pub(super) fn options<'a>(
             }
         }
         if let Some(v) = match value {
+            b'd' => bytes.strip_prefix(b"--max-depth="),
             b'c' => bytes.strip_prefix(b"--format="),
             b'm' => bytes.strip_prefix(b"--mode="),
             _ => None,
@@ -114,6 +115,8 @@ pub(super) fn options<'a>(
             continue;
         }
         let flags = match bytes {
+            b"--one-file-system" if value == b'd' => b"x".as_slice(),
+            b"--max-depth" if value == b'd' => b"d",
             b"--archive" if allowed == COPY_FLAGS => b"a".as_slice(),
             b"--no-dereference" if allowed == COPY_FLAGS => b"P",
             b"--preserve" if allowed == COPY_FLAGS => b"p",
@@ -133,6 +136,10 @@ pub(super) fn options<'a>(
         for (i, &flag) in flags.iter().enumerate() {
             if !flag.is_ascii() || !allowed.as_bytes().contains(&flag) {
                 return Err(invalid(a, format_args!("unknown option {}", arg.display())));
+            }
+            // du -b selects apparent sizes as well as a display unit.
+            if value == b'd' && b"bhkm".contains(&flag) {
+                opt.flags &= !((1u128 << b'h') | (1u128 << b'k') | (1u128 << b'm'));
             }
             opt.flags |= 1 << flag;
             if flag == value {

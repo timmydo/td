@@ -71,6 +71,8 @@ mod allocation;
     )
 )]
 mod crc32;
+#[path = "../../td-alloc-std/src/hash_map.rs"]
+mod hash_map;
 // td-inflate's DEFLATE encoder, for `gzip`.
 #[path = "../../td-inflate/src/deflate.rs"]
 #[allow(dead_code, reason = "gzip writes a member a part at a time")]
@@ -166,6 +168,7 @@ const APPLETS: &[(&str, Applet)] = &[
     ("diff", Applet::Text(diff::run)),
     ("dirname", Applet::Bytes(pathnames::dirname)),
     ("dmesg", Applet::Text(dmesg::run)),
+    ("du", Applet::Bytes(filelist::du)),
     ("env", Applet::Bytes(environment::env)),
     ("expr", Applet::Bytes(numbers::expr)),
     ("false", Applet::Bytes(truth::failure)),
@@ -565,6 +568,10 @@ mod confinement {
             concat!("#[", "path=\"../../td-alloc/src/lib.rs\"]"),
         ),
         (
+            "hash_map.rs",
+            concat!("#[", "path=\"../../td-alloc-std/src/hash_map.rs\"]"),
+        ),
+        (
             "tar_extract.rs",
             concat!("#[", "path=\"../../engine/src/tar_extract.rs\"]"),
         ),
@@ -635,6 +642,7 @@ mod confinement {
             let (tree, source_file) = match *file {
                 "regex.rs" => ("td-regex", *file),
                 "stat_fields.rs" => ("td-svc-model", *file),
+                "hash_map.rs" => ("td-alloc-std", *file),
                 "allocation.rs" => ("td-alloc", "lib.rs"),
                 "gzip.rs" | "deflate.rs" => ("td-inflate", *file),
                 name if name.starts_with("model_") => ("td-util-model", *file),
