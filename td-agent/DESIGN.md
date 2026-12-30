@@ -1455,9 +1455,12 @@ For work a command line program does, the model calls `run_command` with
 one command line. It is the one tool for all of them, so td's forge or
 any other program needs none of its own: the model finds how one is
 called in its help or, for td's, in the source and documentation. It
-runs `sh -c` as the person, in their home, outside any jail, with a
-command's environment and what locates their session and SSH agent
-(`git::kept_env`), `TD_AGENT_TOOL`, no input and no terminal. It is stopped after 120
+runs `sh -c` as the person, in their home, outside any jail, with the
+broker's whole environment as an unconfined workspace's commands have the
+conversation's (§8), so `TERM=dumb` and `TD_AGENT_TOOL` are set, no input
+and no terminal. td-agent keeps no secret of its own there: the key is
+read from its file. It is
+stopped after 120
 seconds, as a conversation's command is (`shell::DEFAULT_TIMEOUT`), or
 after the `timeout_seconds` the call gives, which can be all the time
 the task has left but 30 seconds, or a quarter of less than two minutes,

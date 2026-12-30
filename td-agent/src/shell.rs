@@ -444,6 +444,18 @@ pub fn shell(command: &str, workdir: &Path, proxy: bool) -> Command {
     sh
 }
 
+/// `sh -c command` as the person would run it in `home`, with the whole of
+/// this process's environment.
+pub fn unconfined_shell(command: &str, home: &Path) -> Command {
+    let mut sh = Command::new("sh");
+    sh.arg("-c")
+        .arg(command)
+        .current_dir(home)
+        .env_clear()
+        .envs(whole_environment(std::env::vars_os()));
+    sh
+}
+
 /// A `serve` call's program: `program` with `args` in `workdir`, no
 /// shell between, with a command's environment and the proxy's when
 /// `proxy` says this instance serves one (DESIGN.md §12, MCP servers).

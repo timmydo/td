@@ -573,17 +573,14 @@ impl Asked<'_> {
 const LOOK: Duration = Duration::from_millis(500);
 const GONE: u8 = 3;
 
-/// Runs `command` with the person's session, until its task has ended.
+/// Runs `command` with the person's environment, until its task has ended.
 fn run(
     command: &str,
     home: &Path,
     timeout: Duration,
     active: &impl Fn() -> bool,
 ) -> Result<crate::shell::Exit, String> {
-    let mut sh = crate::shell::shell(command, home, false);
-    sh.envs(crate::git::kept_env());
-    sh.env(crate::shell::TOOL, "1");
-    sh.env_remove("SSL_CERT_FILE").env_remove("SSL_CERT_DIR");
+    let sh = crate::shell::unconfined_shell(command, home);
     let stop = AtomicBool::new(false);
     std::thread::scope(|scope| {
         let running = std::thread::Builder::new()
@@ -695,6 +692,9 @@ mod tests {
             .env("XDG_RUNTIME_DIR", root.path())
             .env("HOME", root.path())
             .env("TD_TEST_COMMAND_CHILD", root.path())
+            .env("LOGNAME", "someone")
+            .env("XDG_DATA_HOME", "/elsewhere")
+            .env("TERM", "xterm")
             .status()
             .unwrap();
         assert!(status.success());
@@ -1210,10 +1210,11 @@ mod tests {
                 left,
                 ..plain(root)
             }
-            .run("echo tool=$TD_AGENT_TOOL");
+            .run("echo env=$LOGNAME,$XDG_DATA_HOME,$TERM,$TD_AGENT_TOOL");
             let told = told.unwrap();
             assert!(told.contains("Allowed by the classifier"));
-            assert!(told.contains("tool=1"), "{told}");
+            // The whole environment, marked as a command a model runs.
+            assert!(told.contains("env=someone,/elsewhere,dumb,1"), "{told}");
         }
         let (told, ..) = Case {
             seconds: Some(1),
