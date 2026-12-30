@@ -764,10 +764,17 @@ thread, once
 
 What such a checkpoint waits for is written once: a page changed since is
 another page. The thread starts by itself when a quarter of the cache is
-dirty. `Stats` counts the parts (`checkpoint_parts`). A backup's, an
-export's or a verify's checkpoint is preceded by
-the same on its connection's thread. A stop's, an admin's `Checkpoint`,
-an activation's and every offline one write their pages at once.
+dirty. `Stats` counts the parts (`checkpoint_parts`). A backup, an export
+and a verify have the pages of their checkpoint written the same way
+before they are queued. A stop's checkpoint, those of an admin's
+`Checkpoint` and `SetBarrier`, and every offline one write their pages at
+once.
+
+Who waits and the thread meet in `early.rs`: a checkpoint is asked for,
+a pass over the cache begins, and it ends. Only a pass that began after
+the request lets the checkpoint go on. Any other checkpoint meanwhile,
+which the superblock's sequence shows, wrote the pages too and ends the
+request. So does a generation's end, which stops a pass.
 
 The engine writes every dirty
 frame left and checkpoints on the writer's thread between groups, which is
@@ -3692,30 +3699,30 @@ changes, and a commit's own sync has it too.
 
 - A growth, and one resumed after a wait, begins at a 64th of the largest
   slice, 128 KiB of 8 MiB, which keeps the bound with nothing measured at
-  256 KiB/s or more. Each slice is at most four times the last, so on a
-  fast disk the fourth is the largest. On a filesystem nearly full, each
+  256 KiB/s or more. Each slice is at most twice the last, so on a
+  fast disk the seventh is the largest. On a filesystem nearly full, each
   resumed growth so fills some of what is left, down to a least slice.
 - The next slice is sized to take 0.5 s, half the bound, by the last
   one's time: a disk that turns twice as slow from one slice to the next
   still keeps it, and one ten times as slow the 5 s.
-- What two slices, one at least twice the other's size, both took is
-  latency, not the bytes', so the size is at least what their difference
-  allows (that of two alike is chance), and a
-  least slice that has none to compare with is followed by one of twice
-  its size. A disk whose every sync takes seconds is thus not taken for
-  one that writes slowly, which would leave the growth to crawl, and one
+- All that the last slice took counts as its bytes' time, a sync's
+  latency and a stall too. They took no more, so on a disk of a steady
+  speed no slice's bytes take over 0.5 s, whatever its syncs do. A
   stalled sync costs its own time, a pause of 1 s and a few small slices.
+- A fast disk comes to its largest slices while a sync takes up to 0.4 s,
+  the later the longer it takes. One whose every sync takes 0.5 s or more
+  keeps the least slice: it grows by 128 KiB a sync, 1 GiB in 8,192 of
+  them. Latency is not told from the bytes' time by comparing slices,
+  since a stall in one of them makes the other's bytes look free, and a
+  slice many times too large follows.
 - Before a slice, under the same gate, the engine syncs what others wrote
   and did not sync, an upload's bytes mostly, which the slice's sync
   would else write and its time count.
-- Two slices of which the smaller took as long say only that one of them
-  stalled: the next is at most twice the last.
 
-The bound does not cover a disk under 256 KiB/s, a stalled sync, nor the
-two slices after it: a stall can pass for latency, and a slice then take
-four times what it is sized for, 2 s. An upload's syncs and those before
-a checkpoint are bounded the same way (section 7, "Written in parts"),
-each by itself: a commit beside all three may wait for one of each.
+The bound does not cover a disk under 256 KiB/s, nor a stalled sync
+itself. An upload's syncs and those before a checkpoint are bounded the
+same way (section 7, "Written in parts"), each by itself: a commit beside
+all three may wait for one of each.
 
 **Held for room.** A client need not send a request again because it
 met a growth: a transaction or an upload that the engine refuses `Space`
@@ -4876,10 +4883,11 @@ whether the hold is still valid and the server running, as the stream
 does before each blob's piece and each blob's index entry, and ends
 refused when not; while nothing is sent, an empty `Stream` frame every
 10 seconds tells the reader it goes on, so that the command line's
-read timeout bounds a silence, not the export. While the writer
-checkpoints for the hold, its slot locked, the connection's thread
-holds the connection's stream out of the slot, taken before the
-request is queued (given back if the queue refuses it), and is its
+read timeout bounds a silence, not the export. While the checkpoint
+thread writes the pages first (section 6, "Written first"), and while the
+writer checkpoints for the hold, its slot locked, the connection's thread
+holds the connection's stream out of the slot, taken before that
+(given back if the queue refuses the request), and is its
 only writer until the answer is posted: its keepalives need no lock
 the writer holds and never interleave with the answer, and one that
 fails, whole or after a part, shuts the stream down and closes the

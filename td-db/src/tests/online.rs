@@ -591,8 +591,8 @@ fn scattered_uploads_grow_a_store_by_little_more_than_they_store() {
     }
 }
 
-/// An upload of more than 64 slices less a block each may find no 64 runs
-/// that hold it however far the store grows, while others come between all
+/// An upload of more than 64 slices may find no 64 runs that hold it
+/// however far the store grows, while others come between all
 /// steps: it is stored once they pause, and the store keeps its maximum.
 #[test]
 fn an_upload_of_more_than_64_slices_waits_for_a_pause() {
@@ -602,7 +602,7 @@ fn an_upload_of_more_than_64_slices_waits_for_a_pause() {
         step: 8,
         ..WIDE
     };
-    let blocks = 64 * 7 + 1;
+    let blocks = 64 * 8 + 1;
     let s = SimStorage::new(0, (g.max + 64) * BLOCK64, 1).unwrap();
     let clock = SimClock::new(1_000);
     let d = gdb(&s, &clock, g, None);
@@ -994,7 +994,7 @@ fn slices_are_paced_and_refusals_back_off() {
     let target = BLOCKS + 8 * SLICE;
     assert!(matches!(e.grow_to(target), Ok(Grow::Started { .. })));
     let mut filled = BLOCKS;
-    for slice in [1, 4, 16, SLICE, SLICE] {
+    for slice in [1, 2, 4, 8, 16, 32, SLICE] {
         let t0 = clock.monotonic_ns();
         assert_eq!(e.grow_step(), Ok(Grow::Slice));
         let end = clock.monotonic_ns();

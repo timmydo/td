@@ -7,6 +7,7 @@
 
 use super::admin::{self as adm, Body};
 use super::answer;
+use super::early::Early;
 use super::growlog::unpack;
 use super::room::{short, UPLOAD_HOLD};
 use super::{
@@ -124,11 +125,7 @@ pub(crate) fn run<'d>(
                 // Taken before the request is queued, so that two cannot
                 // both have the writer checkpoint and hold.
                 let next = match super::hold::audit_free(gen) {
-                    Some(a) => {
-                        // The writer's checkpoint says what went wrong here.
-                        let _ = hub.write_first();
-                        writer(hub, i, slot, Some(a))
-                    }
+                    Some(a) => writer(hub, i, slot, Some(a)),
                     None => {
                         let mut g = lock(slot);
                         g.conn.have = 0;
@@ -451,8 +448,16 @@ fn writer(
         return Next::Close;
     };
     let stopping = || hub.stopping() || !hub.running();
-    let mut take = || audit.is_some().then(|| Own::take(&mut lock(slot).conn.st));
     let gone = || hub.ending() || !hub.running();
+    let mut take = || {
+        audit.is_some().then(|| {
+            let mut own = Own::take(&mut lock(slot).conn.st);
+            if hub.db.behind() {
+                await_pages(&hub.audit_early, &mut own, super::hold::KEEPALIVE, &gone);
+            }
+            own
+        })
+    };
     let (own, posted, mut g) = loop {
         let turns = hub.room.turns();
         let waited = queue_wait(
@@ -520,6 +525,19 @@ fn writer(
     // No hold: an audit the writer refused gives the `Audit` up first.
     drop(audit);
     write_out(&mut g.conn.st)
+}
+
+/// Have the pages of an audit's checkpoint written first, and wait for it,
+/// `gone` saying that nobody will: the checkpoint thread writes them, so
+/// that no sync, however long, keeps this one from the keepalives that
+/// follow each `every` of silence.
+fn await_pages(early: &Early, own: &mut Own, every: Duration, gone: &dyn Fn() -> bool) {
+    early.ask();
+    while !early.written() && !own.broken && !gone() {
+        std::thread::sleep(TICK.min(every));
+        own.keepalive(every);
+    }
+    early.clear();
 }
 
 /// Queue a writer's request with `enqueue` and wait on `mail` for its
@@ -1635,6 +1653,43 @@ mod tests {
         let mut b = [0u8; 32];
         let n = encode(&mut b, &Answer::Stream(&[]));
         b[..n].to_vec()
+    }
+
+    /// Whoever writes the pages first may be in one sync for long: the
+    /// reader hears of it all the same.
+    #[test]
+    fn keepalives_go_on_while_the_pages_are_written_first() {
+        let (a, peer) = UnixStream::pair().unwrap();
+        let every = Duration::from_millis(20);
+        peer.set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut own = Own {
+            stream: Some(a),
+            last: Instant::now(),
+            limit: Duration::from_secs(1),
+            broken: false,
+        };
+        let early = Early::default();
+        std::thread::scope(|sc| {
+            sc.spawn(|| {
+                while !early.asked() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                early.begins();
+                // Its one sync lasts until two of them have come.
+                let mut two = vec![0; 2 * keepalive_frame().len()];
+                (&peer).read_exact(&mut two).unwrap();
+                assert_eq!(two, keepalive_frame().repeat(2));
+                early.ends();
+            });
+            await_pages(&early, &mut own, every, &|| false);
+        });
+        assert!(!own.broken && !early.written());
+        // Nobody writes them any more, or nobody reads.
+        await_pages(&early, &mut own, every, &|| true);
+        drop(peer);
+        await_pages(&early, &mut own, every, &|| false);
+        assert!(own.broken && !early.asked());
     }
 
     #[test]

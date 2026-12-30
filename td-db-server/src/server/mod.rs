@@ -17,6 +17,7 @@ pub mod answer;
 mod archiver;
 mod clock;
 mod conn;
+mod early;
 mod growlog;
 mod hold;
 mod log;
@@ -109,12 +110,6 @@ pub(crate) enum End {
 const RUN: u8 = 0;
 const STOP: u8 = 1;
 const FAILED: u8 = 2;
-
-/// [`Hub::early`]: no checkpoint waits for its pages to be written first;
-/// one does; they are, as far as is worth it.
-const NONE: u8 = 0;
-const ASKED: u8 = 1;
-const WRITTEN: u8 = 2;
 
 /// The writer's queue: slots whose request waits, in order. Each slot
 /// has at most one, so it never holds more than the slots.
@@ -485,8 +480,10 @@ pub(crate) struct Hub<'d> {
     state: AtomicU8,
     ending: AtomicBool,
     /// How far the checkpoint thread is with the pages of a checkpoint
-    /// that is due (DESIGN.md §6, "Written first").
-    early: AtomicU8,
+    /// that is due, and with those of a backup's, an export's or a
+    /// verify's (DESIGN.md §6, "Written first").
+    pub early: early::Early,
+    pub audit_early: early::Early,
     pub queue: Queue,
     pub mail: Vec<Mail>,
     pub wake: Wake,
@@ -549,45 +546,31 @@ impl Hub<'_> {
         self.room.wake();
     }
 
-    /// Whether a checkpoint waits for its pages to be written.
-    pub(crate) fn checkpoint_waits(&self) -> bool {
-        self.early.load(Ordering::SeqCst) != NONE
-    }
-
-    /// Have the pages of a checkpoint that is due written first: whether it
-    /// may go on, since they are.
-    pub(crate) fn ask_written(&self) -> bool {
-        self.early
-            .compare_exchange(NONE, ASKED, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err_and(|now| now == WRITTEN)
-    }
-
-    /// The pages of the checkpoint asked for, if any, are written.
-    pub(crate) fn pages_written(&self) {
-        let _ = self
-            .early
-            .compare_exchange(ASKED, WRITTEN, Ordering::SeqCst, Ordering::SeqCst);
-    }
-
-    /// The checkpoint is done.
-    pub(crate) fn checkpointed(&self) {
-        self.early.store(NONE, Ordering::SeqCst);
-    }
-
-    /// Write the dirty pages in parts, commits between them, on a thread
-    /// other than the writer's.
+    /// Write the dirty pages in parts, commits between them, on the
+    /// checkpoint thread, for whoever waits for that.
     pub(crate) fn write_first(&self) -> Result<(), td_db::error::Error> {
+        self.early.begins();
+        self.audit_early.begins();
         let mut sweep = Sweep::default();
-        while self.running() && !self.ending() {
-            match self.db.write_part(&mut sweep)? {
-                Some(pause) => {
-                    self.engine.parts.fetch_add(1, Ordering::Relaxed);
-                    std::thread::sleep(Duration::from_nanos(pause));
-                }
-                None => break,
+        let r = loop {
+            if !self.running() || self.ending() {
+                // Its pages are not written: the next generation's writer
+                // finds out anew what is due.
+                return Ok(());
             }
-        }
-        Ok(())
+            let before = sweep.parts();
+            let more = self.db.write_part(&mut sweep);
+            let parts = sweep.parts().saturating_sub(before);
+            self.engine.parts.fetch_add(parts, Ordering::Relaxed);
+            match more {
+                Ok(Some(pause)) => std::thread::sleep(Duration::from_nanos(pause)),
+                Ok(None) => break Ok(()),
+                Err(e) => break Err(e),
+            }
+        };
+        self.early.ends();
+        self.audit_early.ends();
+        r
     }
 
     /// Whether this server's archive is the one a test watches: its
@@ -606,6 +589,8 @@ impl Hub<'_> {
 
     fn begin_generation(&self) {
         self.writer_done.store(false, Ordering::SeqCst);
+        self.early.clear();
+        self.audit_early.clear();
         self.ending.store(false, Ordering::SeqCst);
         self.queue.set_open(true);
     }

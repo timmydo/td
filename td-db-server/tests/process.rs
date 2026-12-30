@@ -2240,6 +2240,35 @@ fn a_due_checkpoint_has_its_pages_written_first() {
     assert!(f.stop(child).success());
 }
 
+/// A backup's pages are written first too, and it takes one checkpoint.
+#[test]
+fn a_backup_has_its_pages_written_first() {
+    let g = gid();
+    let f = Fixture::new(Some(WIDE), &format!("connections 4\nrole app group {g}\n"));
+    let child = f.start();
+    let b = budget();
+    let s = Schema::parse(WIDE.as_bytes(), &b).unwrap();
+    let mut c = connect(&f, "app", &s, &b);
+    let e = c.hello(&digest(WIDE.as_bytes()), "c").unwrap().store_epoch;
+    // More than one part, and too little for a checkpoint to be due.
+    put_wide(&mut c, e, 200);
+    let before = stat(&f, "checkpoints");
+    assert_eq!(stat(&f, "checkpoint_parts"), 0);
+    let out = f.store.with_file_name("backup");
+    let (st, said) = run(&[
+        os("backup"),
+        os("--run"),
+        f.run.as_os_str(),
+        os("--out"),
+        out.as_os_str(),
+    ]);
+    assert!(st.success(), "{said}{}", f.log_text());
+    assert_eq!(stat(&f, "checkpoints"), before + 1);
+    assert!(stat(&f, "checkpoint_parts") > 0);
+    drop(c);
+    assert!(f.stop(child).success());
+}
+
 /// `checkpoint` has the writer checkpoint now and says at which commit.
 #[test]
 fn checkpoint_forces_one_and_names_its_commit() {

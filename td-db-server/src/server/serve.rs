@@ -525,11 +525,9 @@ fn checkpointer(hub: &Hub<'_>) {
     let cache = hub.db.cache();
     while !hub.ending() && hub.running() {
         std::thread::sleep(TICK);
-        if hub.checkpoint_waits() || cache.dirty().saturating_mul(4) >= cache.frames() {
-            let r = hub.write_first();
-            // Written or not, the writer's checkpoint waits no longer.
-            hub.pages_written();
-            if let Err(e) = r {
+        let asked = hub.early.asked() || hub.audit_early.asked();
+        if asked || cache.dirty().saturating_mul(4) >= cache.frames() {
+            if let Err(e) = hub.write_first() {
                 hub.log.line(format_args!("early write-out: {e}"));
                 if hub.db.failed() {
                     hub.fail();
@@ -682,7 +680,8 @@ fn serve_recovered<'d>(
         barrier: AtomicBool::new(sb.flags & FLAG_BARRIER != 0),
         state: AtomicU8::new(super::RUN),
         ending: AtomicBool::new(false),
-        early: AtomicU8::new(super::NONE),
+        early: super::early::Early::default(),
+        audit_early: super::early::Early::default(),
         queue: Queue::new(&budget, cfg.slots()).map_err(|_| MEMORY)?,
         mail,
         wake: Wake::new().ok_or(Fail::Msg("no random source"))?,

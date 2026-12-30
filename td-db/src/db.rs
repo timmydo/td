@@ -28,7 +28,7 @@ use crate::error::{Error, BUSY_HOLDS};
 use crate::freeset::{FreeSet, Layout, Space};
 use crate::io::{Clock, Storage};
 use crate::layout::{Header, Kind, BLOCK, BLOCK64};
-use crate::pace::{Parts, NEEDED_PAUSE};
+use crate::pace::{Parts, GROW_WAIT_NS, NEEDED_PAUSE};
 use crate::receipt::{self, Head, RECEIPTS};
 use crate::superblock::{LogPos, Superblock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -244,6 +244,14 @@ pub struct Sweep {
     at: usize,
     /// The dirty frames there were when this pass began.
     dirty: usize,
+    parts: u64,
+}
+
+impl Sweep {
+    /// How many parts were synced.
+    pub fn parts(&self) -> u64 {
+        self.parts
+    }
 }
 
 /// A slot's word is its generation, shifted, and its state.
@@ -748,17 +756,18 @@ impl<S: Storage, C: Clock> Db<S, C> {
     }
 
     /// Sync what was written unless that and `more` bytes are at most one
-    /// part (DESIGN.md §7, "Written in parts"): what it took, in ns.
-    pub(crate) fn sync_part(&self, more: u64) -> Result<u64, Error> {
+    /// part (DESIGN.md §7, "Written in parts"): what it took, in ns, if it
+    /// did.
+    pub(crate) fn sync_part(&self, more: u64) -> Result<Option<u64>, Error> {
         let small = |part: u64| self.cache.unsynced().saturating_add(more) <= part;
         if small(self.part()?) {
-            return Ok(0);
+            return Ok(None);
         }
         self.synced(|| {
             // Another's sync may have covered it while this waited.
             let bytes = self.cache.unsynced();
             if bytes == 0 || small(self.part()?) {
-                return Ok(0);
+                return Ok(None);
             }
             let began = self.clock.monotonic_ns();
             self.sync_written()?;
@@ -766,7 +775,7 @@ impl<S: Storage, C: Clock> Db<S, C> {
             let took = now.saturating_sub(began);
             let mut parts = self.parts.lock().map_err(|_| Error::Poisoned)?;
             parts.synced(bytes.div_ceil(BLOCK64), took, now);
-            Ok(took)
+            Ok(Some(took))
         })
     }
 
@@ -793,13 +802,14 @@ impl<S: Storage, C: Clock> Db<S, C> {
         (sweep.at, _) = self.cache.flush_some(sweep.at, most)?;
         // As soon as one more page would not fit.
         let took = self.sync_part(BLOCK64)?;
+        sweep.parts = sweep.parts.saturating_add(u64::from(took.is_some()));
         if sweep.at >= self.cache.frames() {
             sweep.at = 0;
             if !self.behind() || self.cache.dirty() > sweep.dirty / 2 {
                 return Ok(None);
             }
         }
-        Ok(Some(took / NEEDED_PAUSE))
+        Ok(Some(took.unwrap_or(0).min(GROW_WAIT_NS) / NEEDED_PAUSE))
     }
 
     /// Run `f` on the free set under the sync gate, both taken here,

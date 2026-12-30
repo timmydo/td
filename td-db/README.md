@@ -1279,6 +1279,7 @@ log_used 0
 log_capacity 8388608
 clock_gap_ms 0
 checkpoints 0
+checkpoint_parts 0
 groups 0
 maintenance 0
 migration none
@@ -1319,7 +1320,9 @@ slot 33 role 2 requests 1 snapshot_age_ms 0
 `log_used` against `log_capacity` is the commit log ring's fill;
 `clock_gap_ms` is how far the wall clock is behind the store clock;
 `checkpoints`, `groups` (writer commit groups) and `maintenance` count
-since start; `migration` is `none`, `prepared`, `begun`, `ready` or
+since start; `checkpoint_parts` counts the syncs in which pages were
+written ahead of a checkpoint, commits between them;
+`migration` is `none`, `prepared`, `begun`, `ready` or
 `failed`; `holds` counts backups, exports and verifies holding a
 checkpoint; `barrier` is 1 while new connections are kept out. The
 `archive` lines appear only with an archive. Each occupied connection

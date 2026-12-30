@@ -1547,9 +1547,10 @@ impl<'a, 'c, 'd, 's> Writer<'a, 'c, 'd, 's> {
     /// checkpoint with many pages to write waits until the checkpoint
     /// thread has written them, and the step goes on meanwhile.
     fn maintain(&mut self, pend: Option<&mut Pend<'_>>, idle: bool) -> Result<(), Error> {
-        let due = self.engine.needs_checkpoint() || self.hub.checkpoint_waits();
-        if due && (!self.engine.may_write_first() || self.hub.ask_written()) {
-            self.hub.checkpointed();
+        let due = self.engine.needs_checkpoint();
+        let sequence = self.engine.superblock().sequence;
+        let may_wait = self.engine.may_write_first();
+        if self.hub.early.go_on(sequence, due, may_wait) {
             self.engine.checkpoint()?;
             self.hub.engine.checkpoints.fetch_add(1, Ordering::Relaxed);
             if self.engine.reclaimed() > 0 {
