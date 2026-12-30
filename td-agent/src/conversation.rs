@@ -3457,10 +3457,7 @@ impl Session {
                         }
                         Some(outcome) => {
                             jev = outcome.probabilities.clone();
-                            Some(Some(format!(
-                                "the classifier did not allow it: {}",
-                                outcome.reason
-                            )))
+                            Some(Some(outcome.why()))
                         }
                         None => Some(None),
                     }
@@ -5249,8 +5246,8 @@ impl Session {
                 self.brake()?;
             }
             if let Some(card) = self.link_cards.get_mut(&id) {
+                card.why = outcome.why();
                 card.jev = outcome.probabilities;
-                card.why = format!("the classifier did not allow it: {}", outcome.reason);
             }
             self.show_link_card(id);
         }
@@ -6295,11 +6292,9 @@ impl Session {
                             })?;
                             self.brake()?;
                         }
+                        let why = outcome.why();
                         jev = outcome.probabilities;
-                        Some(Some(format!(
-                            "the classifier did not allow it: {}",
-                            outcome.reason
-                        )))
+                        Some(Some(why))
                     }
                 }
                 Ruling::Card(asked) => Some(asked),

@@ -1484,8 +1484,9 @@ whole command and why they are asked, and the compositor takes their key
 (td-compositor/DESIGN.md, "Desktop questions"). So is a command the
 classifier was not asked about: in `ask` mode, for a recording that
 could not be put in words, and without its models, a price or room
-under a limit. One refused goes back to the model as refused. One too
-long to show whole, or not in plain ASCII, is not run. A background goal
+under a limit. The card says which it is (§11, "Outcome"). One refused
+goes back to the model as refused. One too long to show whole, or not in
+plain ASCII, is not run. A background goal
 has nobody at the prompt, so there only the classifier can allow one.
 As in an unconfined workspace no breaker counts refusals: the prompt
 stays in `auto`. Asking is reserved beside the round and charged to it.
@@ -7003,7 +7004,11 @@ reasoning stage decide alone, and the status row says so. `jev_threshold`
 is shipped as calibrated on the fixture set of §17, and the commit that
 changes it records the counts.
 
-**Outcome.** A refusal by the human reaches the acting model as the tool's
+**Outcome.** The card of an action the classifier did not allow says, in
+plain words first, that auto mode runs what its classifier allows and
+leaves the rest to the person, then what the stages said; one of an
+action it was not asked about says that and why. A refusal by the human
+reaches the acting model as the tool's
 result with an instruction not to work around it. The circuit breaker, outside
 an unconfined workspace, counts only actions the table gives the classifier: after three
 consecutive such actions it did not allow, or twenty in a workspace (as

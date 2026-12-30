@@ -683,6 +683,19 @@ pub struct Outcome {
     pub reason: String,
 }
 
+impl Outcome {
+    /// Why an action that is not allowed is the person's to settle, after
+    /// "Asked because" on their card.
+    pub fn why(&self) -> String {
+        let said = if self.asked {
+            "auto mode runs what its classifier allows and leaves the rest to you, and it did not allow this"
+        } else {
+            "the classifier was not asked"
+        };
+        format!("{said}: {}", self.reason)
+    }
+}
+
 /// The two stages together (DESIGN.md §11): the action runs when Jev
 /// allows at `threshold` and the reasoning stage answers `allow`; with
 /// Jev unavailable and not `required`, on the reasoning stage alone.

@@ -390,13 +390,10 @@ impl Asked<'_> {
                     active,
                 );
                 instructions.charged(serial, self.spent.get());
-                match (outcome.allow, outcome.asked) {
-                    (true, _) => Ok(outcome.reason),
-                    (false, true) => Err(format!(
-                        "the classifier did not allow it: {}",
-                        outcome.reason
-                    )),
-                    (false, false) => Err(outcome.reason),
+                if outcome.allow {
+                    Ok(())
+                } else {
+                    Err(outcome.why())
                 }
             }
         };
@@ -404,7 +401,7 @@ impl Asked<'_> {
             return None;
         }
         let allowed = match outcome {
-            Ok(_) => "the classifier",
+            Ok(()) => "the classifier",
             Err(why) => {
                 let why = format!("Asked because {}", crate::tools::visible(&why));
                 instructions.lengthen(serial, Duration::from_secs(APPROVAL_SECONDS + 120));
@@ -754,7 +751,7 @@ mod tests {
         assert!(
             shown[0]
                 .1
-                .starts_with("Asked because the classifier did not allow it: "),
+                .starts_with("Asked because auto mode runs what its classifier allows and leaves the rest to you"),
             "{shown:?}"
         );
         let (told, ..) = case(Some(Verdict::Run)).run(command);

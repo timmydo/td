@@ -6649,7 +6649,7 @@ fn the_classifier_decides_a_crossing_in_auto_mode() {
     let (call, _, details) = h.until_ask();
     assert_eq!(
         details[0],
-        format!("Asked because the classifier did not allow it: Jev does not allow at 0.775; {because}.")
+        format!("Asked because auto mode runs what its classifier allows and leaves the rest to you, and it did not allow this: Jev does not allow at 0.775; {because}.")
     );
     assert_eq!(
         details[1],
@@ -6680,7 +6680,7 @@ fn the_classifier_decides_a_crossing_in_auto_mode() {
     let (call, _, details) = h.until_ask();
     assert_eq!(
         details[0],
-        "Asked because the classifier did not allow it: Jev allows; the reasoning stage gave no answer: the reasoning stage did not answer with JSON."
+        "Asked because auto mode runs what its classifier allows and leaves the rest to you, and it did not allow this: Jev allows; the reasoning stage gave no answer: the reasoning stage did not answer with JSON."
     );
     h.down(&Down::Decision {
         call,
@@ -6701,7 +6701,7 @@ fn the_classifier_decides_a_crossing_in_auto_mode() {
     let (call, _, details) = h.until_ask();
     assert!(
         details[0]
-            .starts_with("Asked because the classifier did not allow it: Jev gave no answer: "),
+            .starts_with("Asked because auto mode runs what its classifier allows and leaves the rest to you, and it did not allow this: Jev gave no answer: "),
         "{details:?}"
     );
     h.down(&Down::Decision {
@@ -7177,7 +7177,7 @@ fn three_crossings_the_classifier_does_not_allow_trip_its_breaker() {
         h.say(&format!("Read it, {n}."));
         let (call, _, details) = h.until_ask();
         assert!(
-            details[0].starts_with("Asked because the classifier did not allow it: "),
+            details[0].starts_with("Asked because auto mode runs what its classifier allows and leaves the rest to you, and it did not allow this: "),
             "{details:?}"
         );
         h.down(&Down::Decision {
@@ -7299,7 +7299,7 @@ fn without_jev_the_classifier_allows_only_when_jev_is_not_required() {
     let (call, _, details) = h.until_ask();
     assert!(
         details[0].starts_with(
-            "Asked because the classifier did not allow it: Jev is unavailable, and `jev_required`: "
+            "Asked because the classifier was not asked: Jev is unavailable, and `jev_required`: "
         ) && details[0].contains("output"),
         "{details:?}"
     );
@@ -9455,7 +9455,7 @@ fn a_clean_push_in_auto_mode_is_the_classifiers() {
     h.down(&staged(call, Some(base.clone())));
     let (card, _, details) = h.until_ask();
     assert!(
-        details[0].starts_with("Asked because the classifier did not allow it: "),
+        details[0].starts_with("Asked because auto mode runs what its classifier allows and leaves the rest to you, and it did not allow this: "),
         "{details:?}"
     );
     assert!(
@@ -10971,7 +10971,7 @@ fn the_breaker_leaves_an_unconfined_workspace_in_auto() {
         h.say(&format!("Run it, {n}."));
         let (call, _, details) = h.until_ask();
         assert!(
-            details[0].starts_with("Asked because the classifier did not allow it"),
+            details[0].starts_with("Asked because auto mode runs what its classifier allows"),
             "{details:?}"
         );
         h.down(&Down::Decision {
@@ -11261,7 +11261,7 @@ fn unconfined_commands_in_auto_mode_are_the_classifiers() {
     assert!(
         details
             .iter()
-            .any(|line| line.contains("classifier did not allow")),
+            .any(|line| line.contains("it did not allow this")),
         "{details:?}"
     );
     assert!(
