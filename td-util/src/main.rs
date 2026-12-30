@@ -121,6 +121,7 @@ mod tar_extract;
 mod tar_write;
 mod term;
 mod test;
+mod truth;
 mod uname;
 mod which;
 mod xargs;
@@ -175,6 +176,7 @@ const APPLETS: &[(&str, Applet)] = &[
     ("sleep", Applet::Text(sleep::run)),
     ("tar", Applet::Native(tar::run)),
     ("test", Applet::Text(test::run)),
+    ("true", Applet::Bytes(truth::run)),
     ("uname", Applet::Text(uname::run)),
     ("which", Applet::Text(which::run)),
     ("xargs", Applet::Text(xargs::run)),
@@ -565,8 +567,8 @@ mod confinement {
         }
         assert_eq!(
             declared.len(),
-            28,
-            "expected twenty-eight modules in src/ beside the crate root"
+            files.len().saturating_sub(1),
+            "each file beside main.rs must have a module declaration"
         );
         // ...and nothing scanned is orphaned: a file present but declared by no
         // `mod` line is either dead or reached a way this scan does not model.
@@ -621,6 +623,7 @@ mod confinement {
                 "tar.rs",
                 "term.rs",
                 "test.rs",
+                "truth.rs",
                 "uname.rs",
                 "which.rs",
                 "xargs.rs",

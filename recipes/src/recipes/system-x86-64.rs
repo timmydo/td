@@ -1409,7 +1409,7 @@ fn td_init_probe(applet: &str, probe: &Probe) -> String {
 }
 
 /// The diagnostics userland, served by the static td-util multicall — the busybox names
-/// plus uname and both SHA-2 applets, omitted from our uutils build.
+/// plus the static core tools and both SHA-2 applets, omitted from our uutils build.
 /// Like busybox and uutils it dispatches on argv[0]'s basename, so
 /// a `/bin/<applet>` -> td-util symlink runs that applet. Unlike uutils it is an ET_EXEC
 /// with an EMPTY runtime closure, so these entries keep working when no dynamic loader
@@ -1432,6 +1432,7 @@ const TD_UTIL_APPLETS: &[&str] = &[
     "sha256sum",
     "sha512sum",
     "uname",
+    "true",
 ];
 
 /// The core file/text userland, served by the uutils `coreutils` multicall (#547). Every
@@ -1445,8 +1446,8 @@ const UUTILS_APPLETS: &[&str] = &[
     "ls", "cat", "echo", "printf", "pwd", "cp", "mv", "rm", "mkdir", "rmdir", "ln", "id", "env",
     "df", "du", "chmod", "chown", "sleep", "sync", "wc", "head", "tail", "sort", "date", "whoami",
     "tty", "dd", "mktemp", "seq", "touch", "mknod", "kill", "readlink", "basename", "dirname",
-    "true", "false", "printenv", "link", "unlink", "cut", "tr", "expr", "tee", "uniq", "install",
-    "mkfifo", "timeout", "yes", "fold", "stat",
+    "false", "printenv", "link", "unlink", "cut", "tr", "expr", "tee", "uniq", "install", "mkfifo",
+    "timeout", "yes", "fold", "stat",
 ];
 
 enum UutilsProbe {
@@ -1455,7 +1456,6 @@ enum UutilsProbe {
         args: &'static str,
         expected: &'static str,
     },
-    Succeeds(&'static str),
     Fails(&'static str),
     Cut,
     Tr,
@@ -1480,7 +1480,6 @@ const UUTILS_BEHAVIOR_PROBES: &[UutilsProbe] = &[
         args: "/tmp/td-uutils-probe/source",
         expected: "/tmp/td-uutils-probe",
     },
-    UutilsProbe::Succeeds("true"),
     UutilsProbe::Fails("false"),
     UutilsProbe::Cut,
     UutilsProbe::Tr,
@@ -1497,7 +1496,7 @@ const UUTILS_BEHAVIOR_PROBES: &[UutilsProbe] = &[
 impl UutilsProbe {
     fn applet(&self) -> &'static str {
         match self {
-            Self::Output { applet, .. } | Self::Succeeds(applet) | Self::Fails(applet) => applet,
+            Self::Output { applet, .. } | Self::Fails(applet) => applet,
             Self::Cut => "cut",
             Self::Tr => "tr",
             Self::Expr => "expr",
@@ -1522,10 +1521,6 @@ fn uutils_behavior_probe(probe: &UutilsProbe) -> String {
              [ \"$o\" = \"{expected}\" ] || \
              {{ echo \"uutils: /bin/{applet} returned unexpected output: $o\"; u=0; }}; \
              else echo \"uutils: /bin/{applet} failed: $o\"; u=0; fi; "
-        ),
-        UutilsProbe::Succeeds(_) => format!(
-            "/bin/{applet} || \
-             {{ echo \"uutils: /bin/{applet} did not exit zero\"; u=0; }}; "
         ),
         UutilsProbe::Fails(_) => format!(
             "o=$(/bin/{applet} 2>&1); s=$?; \
@@ -15905,7 +15900,6 @@ td_login() {
                 "if o=$(/bin/dirname /tmp/td-uutils-probe/source 2>&1); then \
                  [ \"$o\" = \"/tmp/td-uutils-probe\" ]",
             ),
-            ("true zero status", "/bin/true ||"),
             ("false captured status", "o=$(/bin/false 2>&1); s=$?;"),
             (
                 "false exact status and output",

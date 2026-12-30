@@ -35,7 +35,7 @@ use crate::types::{Recipe, Step};
 // confinement tests.
 //
 // system-x86-64 packs td-util into the real root AND both initramfs cpios, routes
-// /bin/{clear,diff,flock,which,free,ps,dmesg,hwcheck,less,reset,tar,sha256sum,sha512sum,uname} here, and calls the others as
+// the /bin names in TD_UTIL_APPLETS here, including true, and calls the others as
 // `td-util <applet>` where it used to call `busybox <applet>`. The greeter runs each
 // by its /bin path and emits TD_UTIL_RUNTIME_MARKER only if all of them exit 0, so
 // `td-recipe-eval native-boot-system` re-proves the whole
@@ -72,6 +72,7 @@ const MAIN_RS: &str = include_str!("../../../td-util/src/main.rs");
 
 // (module basename, source text). rustc resolves `mod NAME;` to `{src}/NAME.rs`.
 const MODULES: &[(&str, &str)] = &[
+    ("truth", include_str!("../../../td-util/src/truth.rs")),
     ("cat", include_str!("../../../td-util/src/cat.rs")),
     ("cmp", include_str!("../../../td-util/src/cmp.rs")),
     ("cpio", include_str!("../../../td-util/src/cpio.rs")),
