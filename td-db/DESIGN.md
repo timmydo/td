@@ -4906,13 +4906,13 @@ checks application references outside the inventory.
    entry put with its unique probe, its trigram documents and blob
    references made. Each blob a batch's rows name is found by the
    index's binary search and uploaded from the export as a client's
-   upload is, its SHA-256 checked at its end; a batch holds at most 16
+   upload is, its SHA-256 checked at its end; a batch holds at most 24
    uploads and 1,024 blob references. A blob rows of two batches name is
    uploaded for each, the store keeping one and giving back the other's
    extents. Into a table with a trigram index on a blob column, each
    blob's trigram set is extracted from the bytes as they are uploaded,
    by the code a connection extracts an upload's with (section 14), in
-   one of 16 buffers of 352 KiB the import's budget holds, one for each
+   one of 24 buffers of 352 KiB the import's budget holds, one for each
    upload a batch holds, and goes with its upload to the insert path. A
    set is a function of the blob's bytes alone, so an import gives each
    row the set a client's upload of the same bytes gives, however the

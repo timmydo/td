@@ -609,6 +609,7 @@ which updates, reboots and changed settings do not explain.
 | `configuration-refused` | a service cannot use the configuration: its file in `/var/log/svc` says why, and the operator command that set it can set it again |
 | `store-nearly-full` | four fifths of the store are used, or the disk has less room than a backup needs |
 | `backup` | the last backup is older than a day and a half, or there is none |
+| `account-copy` | the copy of an account needs a person, or nothing of it has moved for an hour: `copies` has its state, and [Running a copy](#running-a-copy) says what each means |
 
 After an update that brings [a new version of the store](#a-new-version-of-the-store)
 `status` leaves out what only an open store knows. It says `store_version`,
