@@ -454,13 +454,13 @@ fn pinned_cdn_classics_need_a_public_anonymous_cors_response_and_a_matching_pin(
                 .page(MAIN, JS, "document.getElementById('x').textContent+='!'"),
         );
         assert_eq!(page_text(&app).trim(), "ready!");
+        let mut sent = table.sent();
+        assert_eq!(sent.remove(0), (DOC.into(), "".into()));
+        // The two classic scripts can reach the server in either order.
+        sent.sort_unstable();
         assert_eq!(
-            table.sent(),
-            [
-                (DOC.into(), "".into()),
-                (CDN.into(), "".into()),
-                (MAIN.into(), "page=yes".into())
-            ]
+            sent,
+            [(MAIN.into(), "page=yes".into()), (CDN.into(), "".into())]
         );
         assert_eq!(
             table.origins.lock().unwrap().as_slice(),
