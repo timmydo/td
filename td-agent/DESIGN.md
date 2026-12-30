@@ -1078,7 +1078,11 @@ The broker subscribes to the compositor's final result on wake.
 The compositor keeps a single conversation ID across submissions and
 tool rounds until the session ends. On the first result the broker
 creates a desktop log and lists it without switching the active window.
-Closing or discarding before the result drops the subscription.
+Closing or discarding before the result drops the subscription, and
+the turn is not kept unless something was decided of a command in it
+(below). A turn is saved once no worker of it runs, since one can still
+be deciding a command when the seat lets the turn go. Turns are saved in
+the order they ended.
 The subscription binds the first serial and conversation ID. A single
 N byte from the seat queues the next provider turn in this broker. A
 terminal record or disconnect cancels pending collection. Every
@@ -1091,7 +1095,9 @@ tool returned and, as what the log alone keeps, the window list that
 followed. Give every model request a notice with its step and step
 limit, model, finish reason or failure, body size, duration, token
 counts and cost, and the turn a closing one with its totals. Keep the
-reply's text and reasoning. Each event has the time it happened,
+reply's text and reasoning. The requests that decide a command have no
+notice: their cost is in that of the reply that asked for it, and what
+they said in its approval. Each event has the time it happened,
 although the turn is saved when it ends. Replace every form of the
 provider key (Wire records, §6) in what a provider sent. These events
 describe the completed turn after the fact. They never cause execution
@@ -1535,6 +1541,23 @@ In `ask` mode nothing is reserved. Under a spending limit a request
 larger than was reserved is not sent, and the card says that; without
 one its size does not matter.
 
+Every decision about a command is in the desktop log as an `approval`
+event between the call and its result, with the fields a conversation's
+has (§11, "The classifier", "Rules" and "Repetition"): a deny rule's, the
+classifier's `allow` or `ask` with Jev's probabilities and both stages'
+words, and the person's `allow` or `deny` with why they were asked. A
+command nobody answered, the seat could not show or a task did not live
+to run is `withdrawn` by `td-agent` with why. The classifier's reason
+ends with what a spoken request was heard as, since that is what it
+judged. A decision that cannot be kept runs nothing. A turn cut off, as
+by a lock, a closed prompt or a canceled task, a background goal's
+included, is logged with these once one was made, ending in a status
+that says it was cut off, with what a command that was stopped had
+written. What differs from a conversation's is when and how much: the
+events are written when the turn ends, not before the command runs, so a
+broker that is killed takes those of its turn with it, and the
+classifier's requests are not logged whole.
+
 Each round is a fresh Chat Completions request. Offer `run_command`, `ssh_aliases`, `skill`, `search_td_source`,
 `read_td_source`, `list_windows`, `read_window`, `search_history`, `get_window`,
 `app_navigate`, `app_search`, `mail_draft`,
@@ -1952,7 +1975,7 @@ nothing but the socketpairs.
 ## 3. Conversations
 
 Desktop conversations (§2) are text records of compositor sessions. The
-broker alone appends completed turns under the conversation lock. Their
+broker alone appends ended turns under the conversation lock. Their
 `desktop` role excludes them from the post office and scheduled work.
 They have no conversation process. The window supports list, replay,
 archive, delete and typed follow-ups. Enter on an empty desktop composer

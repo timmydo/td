@@ -13,12 +13,29 @@ use td_agent_prompt::{History, RECORD};
 pub(super) const REQUESTED: &str = "Requested. No separate result received.";
 pub(super) const COMPLETED: &str = "Completed.";
 pub(super) const REPEATED: &str = "Not run again. You already have this result.";
+/// Of a result with no later round to give it to the model.
+const UNSENT: &str = "The turn ended before the model was given this.";
+/// The answer logged for a turn the seat gave no record of.
+const CUT_OFF: &str = "Cut off: the prompt closed, the screen locked, or the task was stopped.";
+
+/// One decision about a step's command: what, by whom and why, as a
+/// conversation logs it (DESIGN.md §11).
+pub(super) struct Decision {
+    pub time: u64,
+    pub outcome: &'static str,
+    pub by: &'static str,
+    /// Jev's, when it answered.
+    pub probabilities: Option<String>,
+    pub reason: String,
+}
 
 /// One tool call and what came of it.
 pub(super) struct Step {
     /// The reply that made it, by its place in the turn's.
     pub reply: Option<usize>,
     pub call: store::Call,
+    /// What was decided of it, in order.
+    pub decisions: Vec<Decision>,
     pub result: &'static str,
     /// What the tool returned to the model.
     pub output: String,
@@ -58,34 +75,93 @@ struct Turn {
     replies: Vec<Reply>,
     steps: Vec<Step>,
     answer: Option<String>,
+    /// The person's words, once a command of the turn was decided.
+    question: String,
 }
 
 impl super::Instructions {
     fn take_activity(&self, first: u64) -> Turn {
-        self.current
-            .lock()
-            .ok()
-            .and_then(|mut slot| {
-                slot.as_mut().filter(|s| s.first == first).map(|s| Turn {
-                    model: std::mem::take(&mut s.model),
-                    limit: s.progress.limit.unwrap_or_default(),
-                    replies: std::mem::take(&mut s.progress.replies),
-                    steps: std::mem::take(&mut s.progress.activity),
-                    answer: s.progress.answer.take(),
-                })
-            })
-            .unwrap_or_default()
+        let take = |s: &mut super::Snapshot| Turn {
+            model: std::mem::take(&mut s.model),
+            limit: s.progress.limit.unwrap_or_default(),
+            replies: std::mem::take(&mut s.progress.replies),
+            steps: std::mem::take(&mut s.progress.activity),
+            answer: s.progress.answer.take(),
+            question: std::mem::take(&mut s.question),
+        };
+        let Ok(mut current) = self.current.lock() else {
+            return Turn::default();
+        };
+        if let Some(s) = current.as_mut().filter(|s| s.first == first) {
+            return take(s);
+        }
+        let Ok(mut past) = self.past.lock() else {
+            return Turn::default();
+        };
+        let turn = past.iter_mut().find(|s| s.first == first).map(take);
+        // Turns are saved in order, so an earlier one is not asked for.
+        past.retain(|s| s.first > first);
+        turn.unwrap_or_default()
     }
 }
 
 pub(crate) struct Receipt {
     first: u64,
     session: [u8; 32],
+    proposed: bool,
     shown: usize,
     socket: UnixStream,
     bytes: [u8; RECORD],
     used: usize,
     until: Instant,
+}
+
+/// A turn that has ended, saved once no worker of it can still decide a
+/// command.
+pub(crate) struct Ended {
+    first: u64,
+    session: [u8; 32],
+    /// Whether the seat took the ID this broker proposed, so that the turn
+    /// is its conversation's first.
+    proposed: bool,
+    /// The seat's, none of a turn cut off.
+    record: Option<[u8; RECORD]>,
+    /// The subscription failed rather than closed.
+    broken: bool,
+}
+
+impl Ended {
+    /// Saves the first of `ended`, none for one that leaves nothing to keep.
+    fn save(
+        ended: &mut Vec<Self>,
+        state: &StateDir,
+        instructions: Option<&super::Instructions>,
+    ) -> Option<Result<Row, String>> {
+        if ended.is_empty() {
+            return None;
+        }
+        let one = ended.remove(0);
+        let turn = instructions
+            .map(|i| i.take_activity(one.first))
+            .unwrap_or_default();
+        if let Some(record) = &one.record {
+            if record.get(1..33) == Some(one.session.as_slice()) {
+                return Some(save(state, record, turn));
+            }
+        }
+        // What was decided of a command is kept however its turn ended.
+        if turn.steps.iter().any(|step| !step.decisions.is_empty()) {
+            return Some(save_cut(state, &one, turn));
+        }
+        (one.broken || one.record.is_some()).then(|| Err(String::new()))
+    }
+}
+
+/// How a subscription ended.
+enum End {
+    Record,
+    Cut,
+    Broken,
 }
 
 pub(crate) enum Wake {
@@ -129,6 +205,7 @@ impl Receipt {
         *slot = Some(Self {
             first: u64::from_be_bytes(first),
             session,
+            proposed: session == proposed.as_str().as_bytes(),
             shown: 0,
             socket,
             bytes: [0; RECORD],
@@ -158,60 +235,87 @@ impl Receipt {
         td_alloc::format_in(&admission, format_args!("Desktop step {count} · {name}")).ok()
     }
 
-    /// EOF without a record means cancellation, a caption or a lost seat.
+    /// Saves a turn that has ended, once no worker of it is `busy`: one can
+    /// still be deciding a command when the seat lets the turn go.
     pub(crate) fn poll(
         slot: &mut Option<Self>,
+        ended: &mut Vec<Ended>,
         state: &StateDir,
         instructions: Option<&super::Instructions>,
+        busy: impl Fn(u64) -> bool,
         on_round: impl FnOnce(u64),
     ) -> Option<Result<Row, String>> {
-        let receipt = slot.as_mut()?;
+        if let Some(end) = slot.as_mut().and_then(|receipt| receipt.read(on_round)) {
+            if Self::end(slot, ended, end).is_none() {
+                return Some(Err(String::new()));
+            }
+        }
+        if busy(ended.first()?.first) {
+            return None;
+        }
+        Ended::save(ended, state, instructions)
+    }
+
+    /// Saves what is known of every turn as the broker stops.
+    pub(crate) fn stop(
+        slot: &mut Option<Self>,
+        ended: &mut Vec<Ended>,
+        state: &StateDir,
+        instructions: Option<&super::Instructions>,
+    ) {
+        let _ = Self::end(slot, ended, End::Cut);
+        while !ended.is_empty() {
+            if let Some(Err(error)) = Ended::save(ended, state, instructions) {
+                logged!("td-agent: saving desktop history: {error}");
+            }
+        }
+    }
+
+    /// Closes the subscription and leaves its turn to be saved.
+    fn end(slot: &mut Option<Self>, ended: &mut Vec<Ended>, end: End) -> Option<()> {
+        let receipt = slot.take()?;
+        let one = Ended {
+            first: receipt.first,
+            session: receipt.session,
+            proposed: receipt.proposed,
+            record: matches!(end, End::Record).then_some(receipt.bytes),
+            broken: matches!(end, End::Broken),
+        };
+        let unlimited = td_alloc::Alloc::UNLIMITED;
+        td_alloc::push_in(&unlimited, ended, one).ok()
+    }
+
+    /// How the turn has ended, if it has. EOF without a record means
+    /// cancellation, a caption or a lost seat.
+    fn read(&mut self, on_round: impl FnOnce(u64)) -> Option<End> {
         let mut ready = false;
-        while let Some(rest) = receipt
-            .bytes
-            .get_mut(receipt.used..)
-            .filter(|b| !b.is_empty())
-        {
+        while let Some(rest) = self.bytes.get_mut(self.used..).filter(|b| !b.is_empty()) {
             // A round marker is only valid before the final flags byte.
-            let rest = if receipt.used == 0 {
+            let rest = if self.used == 0 {
                 rest.get_mut(..1)?
             } else {
                 rest
             };
-            match receipt.socket.read(rest) {
-                Ok(1) if receipt.used == 0 && rest.first() == Some(&b'N') => {
+            match self.socket.read(rest) {
+                Ok(1) if self.used == 0 && rest.first() == Some(&b'N') => {
                     if ready {
-                        *slot = None;
-                        return Some(Err(String::new()));
+                        return Some(End::Broken);
                     }
                     ready = true;
                 }
-                Ok(0) => {
-                    *slot = None;
-                    return None;
-                }
-                Ok(n) => receipt.used += n,
+                Ok(0) => return Some(End::Cut),
+                Ok(n) => self.used += n,
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(e) if e.kind() == ErrorKind::WouldBlock && Instant::now() < receipt.until => {
-                    if ready && receipt.used == 0 {
-                        on_round(receipt.first);
+                Err(e) if e.kind() == ErrorKind::WouldBlock && Instant::now() < self.until => {
+                    if ready && self.used == 0 {
+                        on_round(self.first);
                     }
                     return None;
                 }
-                Err(_) => {
-                    *slot = None;
-                    return Some(Err(String::new()));
-                }
+                Err(_) => return Some(End::Broken),
             }
         }
-        let record = slot.take()?;
-        if record.bytes.get(1..33) != Some(record.session.as_slice()) {
-            return Some(Err(String::new()));
-        }
-        let turn = instructions
-            .map(|i| i.take_activity(record.first))
-            .unwrap_or_default();
-        Some(save(state, &record.bytes, turn))
+        Some(End::Record)
     }
 }
 
@@ -257,21 +361,41 @@ fn describe(admission: &td_alloc::Alloc, turn: &Turn, reply: &Reply) -> Option<S
     Some(text)
 }
 
-fn save(state: &StateDir, bytes: &[u8; RECORD], mut turn: Turn) -> Result<Row, String> {
-    let admission = td_alloc::Alloc::UNLIMITED;
+fn save(state: &StateDir, bytes: &[u8; RECORD], turn: Turn) -> Result<Row, String> {
     let ([flags], rest) = bytes.split_first_chunk::<1>().ok_or_else(String::new)?;
     let (name, rest) = rest.split_first_chunk::<32>().ok_or_else(String::new)?;
     let (question, answer) = rest
         .split_first_chunk::<{ td_agent_prompt::QUESTION }>()
         .ok_or_else(String::new)?;
-    let id = Id::parse_in(&admission, field(name)?)
-        .map_err(|_| String::new())?
-        .ok_or_else(String::new)?;
     let question = field(question)?;
     let answer = field(answer)?;
     let create = flags & 1 != 0;
     let success = flags & 2 != 0;
-    if *flags > 3 || (!create && !state.desktop(&id)?) {
+    if *flags > 3 {
+        return Err(String::new());
+    }
+    write(state, name, (question, answer), (create, success), turn)
+}
+
+/// Saves a turn cut off, by what the broker itself knows of it.
+fn save_cut(state: &StateDir, ended: &Ended, mut turn: Turn) -> Result<Row, String> {
+    let question = std::mem::take(&mut turn.question);
+    let said = (question.as_str(), CUT_OFF);
+    write(state, &ended.session, said, (ended.proposed, false), turn)
+}
+
+fn write(
+    state: &StateDir,
+    name: &[u8; 32],
+    (question, answer): (&str, &str),
+    (create, success): (bool, bool),
+    mut turn: Turn,
+) -> Result<Row, String> {
+    let admission = td_alloc::Alloc::UNLIMITED;
+    let id = Id::parse_in(&admission, field(name)?)
+        .map_err(|_| String::new())?
+        .ok_or_else(String::new)?;
+    if !create && !state.desktop(&id)? {
         return Err(String::new());
     }
     let (mut log, _) =
@@ -364,11 +488,27 @@ fn save(state: &StateDir, bytes: &[u8; RECORD], mut turn: Turn) -> Result<Row, S
                     },
                 )?
                 .seq;
+            let mut time = step.time;
+            for decision in step.decisions {
+                time = time.max(decision.time);
+                log.append_at(
+                    decision.time,
+                    Kind::Approval {
+                        call,
+                        outcome: copy(decision.outcome)?,
+                        by: copy(decision.by)?,
+                        probabilities: decision.probabilities,
+                        reason: Some(decision.reason),
+                    },
+                )?;
+            }
+            let unsent = step.result == REQUESTED && !step.output.is_empty();
+            let result = if unsent { UNSENT } else { step.result };
             let content =
-                td_alloc::format_in(&admission, format_args!("{}\n{}", step.result, step.output))
+                td_alloc::format_in(&admission, format_args!("{result}\n{}", step.output))
                     .map_err(|_| String::new())?;
             log.append_at(
-                step.time,
+                time,
                 Kind::ToolResult {
                     reply: asked,
                     id,
@@ -820,6 +960,7 @@ mod tests {
         let mut receipt = Receipt {
             first: 17,
             session: [b'a'; 32],
+            proposed: true,
             shown: 0,
             socket,
             bytes: [0; RECORD],
@@ -857,9 +998,14 @@ mod tests {
         sender.write_all(b"N").unwrap();
         sender.write_all(&bytes).unwrap();
         let mut extra = false;
-        let row = Receipt::poll(&mut Some(receipt), &state, Some(&instructions), |_| {
-            extra = true
-        })
+        let row = Receipt::poll(
+            &mut Some(receipt),
+            &mut Vec::new(),
+            &state,
+            Some(&instructions),
+            |_| false,
+            |_| extra = true,
+        )
         .unwrap()
         .unwrap();
         assert!(!extra);
@@ -905,6 +1051,7 @@ mod tests {
         let mut slot = Some(Receipt {
             first: 1,
             session: [b'a'; 32],
+            proposed: true,
             shown: 0,
             socket,
             bytes: [0; RECORD],
@@ -913,17 +1060,152 @@ mod tests {
         });
         let mut next = None;
         sender.write_all(b"N").unwrap();
-        assert!(Receipt::poll(&mut slot, &state, None, |first| next = Some(first)).is_none());
+        assert!(Receipt::poll(
+            &mut slot,
+            &mut Vec::new(),
+            &state,
+            None,
+            |_| false,
+            |first| next = Some(first)
+        )
+        .is_none());
         assert_eq!(next, Some(1));
         sender.write_all(&[3]).unwrap();
-        assert!(Receipt::poll(&mut slot, &state, None, |_| next = None).is_none());
+        assert!(Receipt::poll(
+            &mut slot,
+            &mut Vec::new(),
+            &state,
+            None,
+            |_| false,
+            |_| next = None
+        )
+        .is_none());
         assert_eq!(next, Some(1));
         assert_eq!(slot.as_ref().unwrap().used, 1);
         // A concurrent Git child can briefly inherit the sender before exec.
         sender.shutdown(std::net::Shutdown::Write).unwrap();
-        assert!(Receipt::poll(&mut slot, &state, None, |_| next = None).is_none());
+        assert!(Receipt::poll(
+            &mut slot,
+            &mut Vec::new(),
+            &state,
+            None,
+            |_| false,
+            |_| next = None
+        )
+        .is_none());
         assert_eq!(next, Some(1));
         assert!(slot.is_none());
         assert!(state.list().0.is_empty());
+    }
+
+    /// The receipt of a turn whose first round is `first`, and the seat's
+    /// end of it.
+    fn subscribed(first: u64, proposed: bool) -> (Option<Receipt>, UnixStream) {
+        let (socket, sender) = UnixStream::pair().unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let receipt = Receipt {
+            first,
+            session: [b'a'; 32],
+            proposed,
+            shown: 0,
+            socket,
+            bytes: [0; RECORD],
+            used: 0,
+            until: Instant::now() + Duration::from_secs(60),
+        };
+        (Some(receipt), sender)
+    }
+
+    #[test]
+    fn a_turn_cut_off_keeps_what_was_decided_of_its_commands() {
+        let tmp = td_fs::TempDir::new("desktop-cut").unwrap();
+        let state = StateDir::at(tmp.path().to_path_buf());
+        state.ensure().unwrap();
+        let instructions = super::super::Instructions::default();
+        let a = td_alloc::Alloc::UNLIMITED;
+        let round = |serial| {
+            let mut context = "Navigation choices\nRound 1/3\nResult ok 0\n".to_owned();
+            instructions
+                .system(&a, state.root(), serial, 1, &mut context)
+                .unwrap();
+            let asked = Reply {
+                outcome: "tool_calls".into(),
+                ..Default::default()
+            };
+            instructions.replied(&a, serial, "m", asked).unwrap();
+            instructions
+                .admit_tool(&a, serial, "run_command", "MORE CONTINUE", Instant::now())
+                .unwrap();
+        };
+        let decide = |serial, outcome, probabilities: Option<&str>| {
+            let decision = Decision {
+                time: store::now(),
+                outcome,
+                by: "classifier",
+                probabilities: probabilities.map(Into::into),
+                reason: "both allow".into(),
+            };
+            instructions.decided(&a, serial, "Do it", decision)
+        };
+        let mut ended = Vec::new();
+        let mut poll = |slot: &mut Option<Receipt>, busy: bool| {
+            Receipt::poll(
+                slot,
+                &mut ended,
+                &state,
+                Some(&instructions),
+                |_| busy,
+                |_| {},
+            )
+        };
+
+        // The screen locks while the classifier is asked, and another
+        // question comes before it answers.
+        round(17);
+        let (mut slot, seat) = subscribed(17, true);
+        seat.shutdown(std::net::Shutdown::Both).unwrap();
+        assert!(poll(&mut slot, true).is_none());
+        assert!(slot.is_none() && state.list().0.is_empty());
+        round(30);
+        decide(17, "allow", Some("matches 0.97")).unwrap();
+        instructions.unsent(&a, 17, "half of it\n");
+        assert!(poll(&mut slot, true).is_none());
+        let row = poll(&mut slot, false).unwrap().unwrap();
+        assert!(row.title.contains("Do it"));
+        let events = store::read_log(&state, &row.id).unwrap();
+        assert!(matches!(&events[0].kind, Kind::User { text, .. } if text == "Do it"));
+        let at = events
+            .iter()
+            .position(|e| matches!(&e.kind, Kind::ToolCall { .. }))
+            .unwrap();
+        assert!(
+            matches!(&events[at + 1].kind, Kind::Approval { call, outcome, by, probabilities, reason } if *call == events[at].seq && outcome == "allow" && by == "classifier" && probabilities.as_deref() == Some("matches 0.97") && reason.as_deref() == Some("both allow"))
+        );
+        assert!(
+            matches!(&events[at + 2].kind, Kind::ToolResult { content, .. } if content.starts_with(UNSENT) && content.ends_with("half of it\n"))
+        );
+        assert!(events.iter().any(|e| {
+            matches!(&e.kind, Kind::Assistant { content, finish, .. } if content.as_deref() == Some(CUT_OFF) && finish == "status")
+        }));
+        assert_eq!(history(&events), [[0; td_agent_prompt::TURN]; 3]);
+
+        // One with nothing decided leaves nothing, as before.
+        let (mut slot, seat) = subscribed(30, false);
+        seat.shutdown(std::net::Shutdown::Both).unwrap();
+        assert!(poll(&mut slot, false).is_none());
+        assert_eq!(store::read_log(&state, &row.id).unwrap(), events);
+
+        // The broker stops while a command of a background goal waits.
+        round(40);
+        decide(40, "ask", None).unwrap();
+        let (mut slot, _seat) = subscribed(40, false);
+        // A child forked by another test can keep the writer's lock.
+        let held = store::lock_conversation(&state.conversation(&row.id), store::LOCK_WAIT);
+        drop(held.unwrap());
+        Receipt::stop(&mut slot, &mut ended, &state, Some(&instructions));
+        let events = store::read_log(&state, &row.id).unwrap();
+        let asked = |e: &&Event| matches!(&e.kind, Kind::Approval { .. });
+        assert_eq!(events.iter().filter(asked).count(), 2);
+        assert!(slot.is_none() && ended.is_empty());
     }
 }

@@ -489,6 +489,8 @@ enum Mode {
 #[derive(Default)]
 pub(crate) struct Instructions {
     current: std::sync::Mutex<Option<Snapshot>>,
+    /// Turns another question replaced before their commands were logged.
+    past: std::sync::Mutex<Vec<Snapshot>>,
     skill_dir: Option<std::path::PathBuf>,
 }
 
@@ -499,6 +501,8 @@ struct Snapshot {
     first: u64,
     last: u64,
     waiting: Option<Instant>,
+    /// The person's words, once a command of the turn was decided.
+    question: String,
     /// The words of the task's clip, once a command needed them.
     heard: Option<String>,
     model: String,
@@ -817,20 +821,62 @@ impl Instructions {
         serial: u64,
         hear: impl FnOnce() -> Result<String, E>,
     ) -> Result<String, E> {
-        let kept = self.current.lock().ok().and_then(|current| {
-            let s = current.as_ref().filter(|s| s.last == serial)?;
-            td_alloc::string_in(admission, s.heard.as_deref()?).ok()
-        });
-        if let Some(words) = kept {
+        if let Some(words) = self.words(admission, serial) {
             return Ok(words);
         }
         let words = hear()?;
-        if let Ok(mut current) = self.current.lock() {
-            if let Some(s) = current.as_mut().filter(|s| s.last == serial) {
-                s.heard = td_alloc::string_in(admission, &words).ok();
-            }
-        }
+        self.turn(serial, |s| {
+            s.heard = td_alloc::string_in(admission, &words).ok();
+            Some(())
+        });
         Ok(words)
+    }
+
+    /// The turn whose latest round is `serial`, also once another question
+    /// has replaced it: a command can still be decided then.
+    fn turn<T>(&self, serial: u64, f: impl FnOnce(&mut Snapshot) -> Option<T>) -> Option<T> {
+        let mut current = self.current.lock().ok()?;
+        if let Some(s) = current.as_mut().filter(|s| s.last == serial) {
+            return f(s);
+        }
+        let mut past = self.past.lock().ok()?;
+        f(past.iter_mut().find(|s| s.last == serial)?)
+    }
+
+    /// Keeps a decision about the command that `question` led to, for the
+    /// log. None is one that was not kept, after which nothing may run.
+    fn decided(
+        &self,
+        admission: &td_alloc::Alloc,
+        serial: u64,
+        question: &str,
+        decision: log::Decision,
+    ) -> Option<()> {
+        self.turn(serial, |s| {
+            if s.question.is_empty() {
+                s.question = td_alloc::string_in(admission, question).ok()?;
+            }
+            let step = s.progress.activity.get_mut(s.progress.running?)?;
+            td_alloc::push_in(admission, &mut step.decisions, decision).ok()
+        })
+    }
+
+    /// The words `heard` kept of the turn's clip.
+    fn words(&self, admission: &td_alloc::Alloc, serial: u64) -> Option<String> {
+        self.turn(serial, |s| {
+            td_alloc::string_in(admission, s.heard.as_deref()?).ok()
+        })
+    }
+
+    /// Keeps for the log what came of a command the model is not told of,
+    /// its turn having ended.
+    fn unsent(&self, admission: &td_alloc::Alloc, serial: u64, result: &str) {
+        self.turn(serial, |s| {
+            let step = s.progress.activity.get_mut(s.progress.running?)?;
+            step.time = store::now();
+            step.error |= result.starts_with(command::NOT_RUN);
+            td_alloc::push_str_in(admission, &mut step.output, result).ok()
+        });
     }
 
     /// What the task may still spend under `limit`.
@@ -846,14 +892,12 @@ impl Instructions {
 
     /// Counts what deciding a command cost with the reply that asked it.
     fn charged(&self, serial: u64, cost: u64) {
-        if let Ok(mut current) = self.current.lock() {
-            if let Some(s) = current.as_mut().filter(|s| s.last == serial) {
-                s.spent = s.spent.saturating_add(cost);
-                if let Some(reply) = s.progress.replies.last_mut() {
-                    reply.cost = reply.cost.saturating_add(cost);
-                }
-            }
-        }
+        self.turn(serial, |s| {
+            s.spent = s.spent.saturating_add(cost);
+            let reply = s.progress.replies.last_mut()?;
+            reply.cost = reply.cost.saturating_add(cost);
+            Some(())
+        });
     }
 
     fn follow_up(&self, serial: u64, socket: Option<UnixStream>) {
@@ -948,7 +992,14 @@ impl Instructions {
             if current.as_ref().is_some_and(|s| s.last >= serial) {
                 return Err(stale);
             }
-            *current = None;
+            let commanded = |s: &Snapshot| {
+                let mut steps = s.progress.activity.iter();
+                steps.any(|step| step.call.name == "run_command")
+            };
+            if let Some(old) = current.take().filter(commanded) {
+                let mut past = self.past.lock().map_err(|_| stale)?;
+                td_alloc::push_in(admission, &mut past, old).map_err(|_| stale)?;
+            }
             *current = Some(Snapshot {
                 source: None,
                 progress,
@@ -956,6 +1007,7 @@ impl Instructions {
                 first,
                 last: serial,
                 waiting: None,
+                question: String::new(),
                 heard: None,
                 model: String::new(),
                 spent: 0,
@@ -2263,13 +2315,20 @@ fn tool_command(
                 "Desktop file worker unavailable. Check workspace intake and the shared folders.",
             )
         };
-        if !active() {
+        let live = active();
+        let command = shell.and(result.as_deref());
+        if let Some(result) = command.filter(|_| !live) {
+            instructions.unsent(admission, serial, result);
+        }
+        if !live {
             return Err(interrupted);
         }
         let result = result.ok_or(explanation)?;
-        instructions
-            .layout_result(admission, serial, &result)
-            .ok_or(interrupted)?;
+        let told = instructions.layout_result(admission, serial, &result);
+        if told.is_none() && shell.is_some() {
+            instructions.unsent(admission, serial, &result);
+        }
+        told.ok_or(interrupted)?;
     } else if Instructions::local_command(&command) {
         let task = command.strip_prefix("TASKS ");
         let mut ok = [0];

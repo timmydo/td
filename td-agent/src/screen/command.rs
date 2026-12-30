@@ -38,6 +38,8 @@ const REPEATED: &str = "it is the third same command in a row";
 const REFUSED_BEFORE: &str = "you refused a command of this task";
 const REFUSED: &str =
     "the person refused it. Do not try it again or another way. Ask them what they want instead.";
+/// Why the log withdraws a command whose task ended before it ran.
+const ENDED: &str = "the task ended before it ran";
 
 /// What a command may take of the `left` seconds of its task.
 fn usable(left: u64) -> u64 {
@@ -451,8 +453,32 @@ impl Asked<'_> {
         None
     }
 
+    /// Keeps a decision for the log. None is one that was not kept, after
+    /// which nothing may run.
+    fn decided(
+        &self,
+        (admission, instructions): (&Alloc, &Instructions),
+        (outcome, by): (&'static str, &'static str),
+        probabilities: Option<&str>,
+        reason: std::fmt::Arguments<'_>,
+    ) -> Option<()> {
+        let probabilities = match probabilities {
+            Some(shown) => Some(td_alloc::string_in(admission, shown).ok()?),
+            None => None,
+        };
+        let decision = super::log::Decision {
+            time: crate::store::now(),
+            outcome,
+            by,
+            probabilities,
+            reason: td_alloc::format_in(admission, reason).ok()?,
+        };
+        let question = self.human.last().map_or("", String::as_str);
+        instructions.decided(admission, u64::from_be_bytes(self.id), question, decision)
+    }
+
     /// Decides the command and runs it when allowed. None is a task that
-    /// ended meanwhile.
+    /// ended meanwhile. Each decision is kept for the log as it is made.
     pub(super) fn request(
         &self,
         admission: &Alloc,
@@ -478,8 +504,15 @@ impl Asked<'_> {
             ));
         }
         let calls = instructions.calls(admission, serial)?;
+        let at = (admission, instructions);
+        let denied = |why: &str| {
+            self.decided(at, ("deny", "rule"), None, format_args!("{why}"))?;
+            not_run(&why)
+        };
+        let withdrawn =
+            |why: std::fmt::Arguments<'_>| self.decided(at, ("withdrawn", "td-agent"), None, why);
         let outcome = match (self.ruling(command), self.settled(instructions)) {
-            (Ruling::Deny(why), _) => return not_run(&why),
+            (Ruling::Deny(why), _) => return denied(&why),
             (Ruling::Ask(why), _) => Err(why),
             (_, Some(why)) => Err(why.into()),
             (Ruling::Allow(_) | Ruling::Table, None) => {
@@ -493,6 +526,27 @@ impl Asked<'_> {
                     active,
                 );
                 instructions.charged(serial, self.spent.get());
+                // One that was not asked gives no verdict.
+                if outcome.asked {
+                    let said = if outcome.allow { "allow" } else { "ask" };
+                    let jev = outcome.probabilities.as_deref();
+                    let words = self
+                        .human
+                        .last()
+                        .filter(|text| *text == VOICE)
+                        .and_then(|_| instructions.words(admission, serial));
+                    let by = (said, "classifier");
+                    let reason = &outcome.reason;
+                    match words {
+                        Some(words) => self.decided(
+                            at,
+                            by,
+                            jev,
+                            format_args!("{reason}; the request was heard as: {words}"),
+                        ),
+                        None => self.decided(at, by, jev, format_args!("{reason}")),
+                    }?;
+                }
                 if outcome.allow {
                     Ok(())
                 } else {
@@ -501,40 +555,60 @@ impl Asked<'_> {
             }
         };
         if !active() {
+            withdrawn(format_args!("{ENDED}"));
             return None;
         }
         let allowed = match outcome {
             Ok(()) => "the classifier",
             Err(why) => {
                 instructions.lengthen(serial, Duration::from_secs(APPROVAL_SECONDS + 120));
+                // As a conversation logs a repeated call.
+                let asked = if why == REPEATED { "repeated" } else { &why };
                 let why = format!("Asked because {}", crate::tools::visible(&why));
+                let unanswered = |end: &str, told: Option<&str>| {
+                    withdrawn(format_args!("{end}; asked because {asked}"))?;
+                    not_run(&told?)
+                };
                 match self.card(command, &why, active) {
-                    Some(Verdict::Run) => "the person",
-                    Some(Verdict::Refused) => return not_run(&REFUSED),
+                    Some(Verdict::Run) => {
+                        self.decided(at, ("allow", "human"), None, format_args!("{asked}"))?;
+                    }
+                    Some(Verdict::Refused) => {
+                        self.decided(at, ("deny", "human"), None, format_args!("{asked}"))?;
+                        return not_run(&REFUSED);
+                    }
                     Some(Verdict::Unanswered) => {
-                        return not_run(&"the person did not answer in time. Give them the command and say that it waits for their approval.")
+                        return unanswered("nobody answered in time", Some("the person did not answer in time. Give them the command and say that it waits for their approval."))
                     }
                     Some(Verdict::Hidden) => {
-                        return not_run(&"the person must approve it, and it cannot be shown whole. Use fewer lines and plain ASCII without tabs, or first write long text to a file in several commands.")
+                        return unanswered("it could not be shown whole", Some("the person must approve it, and it cannot be shown whole. Use fewer lines and plain ASCII without tabs, or first write long text to a file in several commands."))
                     }
                     Some(Verdict::Unattended) => {
-                        return not_run(&"the person must approve it, and nobody is at the prompt during a background goal. Report the command and why it is needed.")
+                        return unanswered("nobody is at the prompt of a background goal", Some("the person must approve it, and nobody is at the prompt during a background goal. Report the command and why it is needed."))
                     }
-                    None => return None,
+                    None => return unanswered(ENDED, None),
                 }
+                "the person"
             }
         };
         // The rules can have changed while either was asked.
         if let Ruling::Deny(why) = self.ruling(command) {
-            return not_run(&why);
+            return denied(&why);
         }
         // Asking took some of it.
         let doing = format!("Running: {command}");
-        let left = usable(self.during(instructions, &doing, REPORT)?);
-        let seconds = seconds
-            .unwrap_or(crate::shell::DEFAULT_TIMEOUT.as_secs())
-            .min(left);
-        self.during(instructions, &doing, seconds.saturating_add(REPORT))?;
+        let timed = self.during(instructions, &doing, REPORT).and_then(|left| {
+            let left = usable(left);
+            let seconds = seconds
+                .unwrap_or(crate::shell::DEFAULT_TIMEOUT.as_secs())
+                .min(left);
+            self.during(instructions, &doing, seconds.saturating_add(REPORT))?;
+            Some((left, seconds))
+        });
+        let Some((left, seconds)) = timed else {
+            withdrawn(format_args!("{ENDED}"));
+            return None;
+        };
         let exit = match run(command, &home, Duration::from_secs(seconds), active) {
             Ok(exit) => exit,
             Err(why) => return not_run(&crate::tools::visible(&why)),
@@ -643,6 +717,14 @@ mod tests {
     /// What the seat was asked: the command and why.
     type Shown = std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>;
 
+    std::thread_local! {
+        /// What the log keeps of the last case's command: each decision, and
+        /// what came of it.
+        static KEPT: std::cell::RefCell<(Vec<String>, String)> = const {
+            std::cell::RefCell::new((Vec::new(), String::new()))
+        };
+    }
+
     /// A stand-in for the compositor. The task lives until `verdict` is
     /// none, when the card's stream closes with the task.
     fn seat(socket: &Path, verdict: Option<Verdict>, left: u32) -> Shown {
@@ -717,6 +799,8 @@ mod tests {
         /// and what came of each.
         before: &'a [(&'a str, &'a str)],
         clip: bool,
+        /// The file at whose appearance the task ends.
+        ends: Option<&'a Path>,
     }
 
     impl Case<'_> {
@@ -831,15 +915,31 @@ mod tests {
                     &a,
                     &answer,
                     super::super::Mode::Prompt,
-                    || true,
+                    || !self.ends.is_some_and(Path::exists),
                 )
             };
             for _ in 1..self.times {
+                {
+                    let mut current = instructions.current.lock().unwrap();
+                    let progress = &mut current.as_mut().unwrap().progress;
+                    progress.called(&a, &call(command)).unwrap();
+                    progress.running = Some(progress.activity.len() - 1);
+                }
                 asked
                     .request(&a, &instructions, (command, self.seconds), &|| true)
                     .unwrap();
             }
             let command = propose();
+            let kept = instructions.current.lock().unwrap();
+            let step = kept.as_ref().unwrap().progress.activity.last();
+            let decisions = step.iter().flat_map(|step| &step.decisions).map(|one| {
+                let jev = one.probabilities.as_deref().unwrap_or_default();
+                format!("{} by {}: {} {jev}", one.outcome, one.by, one.reason)
+            });
+            let decisions = decisions.collect();
+            let output = step.map_or_else(String::new, |step| step.output.clone());
+            KEPT.set((decisions, output));
+            drop(kept);
             let next = "Navigation choices\nRound 2/8\nResult ok 0\n";
             let told = command
                 .map(|command| {
@@ -866,6 +966,7 @@ mod tests {
             seconds: None,
             before: &[],
             clip: false,
+            ends: None,
         }
     }
 
@@ -909,13 +1010,25 @@ mod tests {
             seconds: None,
             before: &[],
             clip: false,
+            ends: None,
         };
         let ran = root.join("ran");
         let command = "echo said; echo wrong >&2; touch ran; exit 3";
+        // What the log keeps: each decision by its start, in order.
+        let kept = |starts: &[&str]| {
+            let (decisions, _) = KEPT.take();
+            assert_eq!(decisions.len(), starts.len(), "{decisions:?}");
+            for (decision, start) in decisions.iter().zip(starts) {
+                assert!(decision.starts_with(start), "{start}: {decisions:?}");
+            }
+            decisions.concat()
+        };
 
         // Allowed by both stages: it runs in the home with nobody asked.
         let (told, shown, spent) = case(None).run(command);
         let told = told.unwrap();
+        let verdict = kept(&["allow by classifier: Jev allows; the reasoning stage answers allow"]);
+        assert!(verdict.contains("matches"), "{verdict}");
         assert!(shown.is_empty(), "{shown:?}");
         assert!(ran.exists() && spent > 0);
         for text in [
@@ -947,17 +1060,28 @@ mod tests {
         let (told, shown, _) = case(Some(Verdict::Refused)).run(command);
         assert!(told.unwrap().contains("the person refused it"));
         assert!(!ran.exists());
+        let asked = "ask by classifier: Jev allows; the reasoning stage gave no answer";
+        let refused = kept(&[
+            asked,
+            "deny by human: auto mode runs what its classifier allows",
+        ]);
+        assert!(refused.contains("matches"), "{refused}");
         assert_eq!(shown.len(), 1);
         assert_eq!(shown[0].0, command);
         assert!(shown[0].1.starts_with("Asked because auto mode runs what its classifier allows and leaves the rest to you"), "{shown:?}");
         let (told, ..) = case(Some(Verdict::Run)).run(command);
         assert!(told.unwrap().contains("Allowed by the person"));
+        kept(&[asked, "allow by human: auto mode runs"]);
         assert!(ran.exists());
         std::fs::remove_file(&ran).unwrap();
         // The task ended under the card.
         let (told, ..) = case(None).run(command);
         assert_eq!(told, Err(super::super::INTERRUPTED_TASK.into()));
         assert!(!ran.exists());
+        kept(&[
+            asked,
+            "withdrawn by td-agent: the task ended before it ran; asked because auto mode",
+        ]);
 
         // The person's without asking the classifier, which costs nothing.
         let asked = provider.requests().len();
@@ -975,7 +1099,19 @@ mod tests {
             let (told, shown, spent) = case.run(command);
             assert!(told.unwrap().contains("the person refused it"));
             assert!(shown[0].1.contains(why), "{shown:?}");
+            assert!(kept(&["deny by human: "]).contains(why));
             assert_eq!(spent, 0);
+        }
+        // Nobody's answer is logged as nobody's.
+        for (verdict, why) in [
+            (Verdict::Unanswered, "nobody answered"),
+            (Verdict::Hidden, "it could not be shown whole"),
+            (Verdict::Unattended, "nobody is at the prompt"),
+        ] {
+            let mut unasked = case(Some(verdict));
+            unasked.mode = Mode::Ask;
+            assert!(unasked.run(command).0.unwrap().contains("Not run"));
+            assert!(kept(&["withdrawn by td-agent: "]).contains(why));
         }
 
         // The person's own rules come first, and an allow grants nothing.
@@ -983,9 +1119,11 @@ mod tests {
         rules("[everywhere]\ndeny shell touch\n");
         let (told, shown, _) = case(Some(Verdict::Run)).run(command);
         assert!(told.unwrap().contains("denies it") && shown.is_empty());
+        assert!(kept(&["deny by rule: "]).contains("denies it"));
         rules("[everywhere]\nask shell touch\n");
         let (_, shown, _) = case(Some(Verdict::Refused)).run(command);
         assert!(shown[0].1.contains("asks"), "{shown:?}");
+        assert!(kept(&["deny by human: "]).contains("asks"));
         rules("not rules");
         let (_, shown, _) = case(Some(Verdict::Refused)).run(command);
         assert!(shown[0].1.contains("could not be read"), "{shown:?}");
@@ -1031,10 +1169,16 @@ mod tests {
             seconds: None,
             before: &[],
             clip: true,
+            ends: None,
         };
         // Judged twice, heard once, and nobody asked.
         let (told, shown, spent) = case.run("echo ran");
         assert!(told.unwrap().contains("Allowed by the classifier"));
+        let (decisions, _) = KEPT.take();
+        assert!(
+            decisions[0].contains("; the request was heard as: File it for me, it\u{2019}s"),
+            "{decisions:?}"
+        );
         assert!(spent > 0);
         assert!(shown.is_empty(), "{shown:?}");
         let sent: Vec<String> = provider.requests().iter().map(|r| r.text()).collect();
@@ -1164,6 +1308,16 @@ mod tests {
             .run("echo ran");
             assert!(told.unwrap().contains("the person refused it"));
             assert!(shown[0].1.contains(why), "{shown:?}");
+            let (decisions, _) = KEPT.take();
+            let reason = if why.contains("third") {
+                "repeated"
+            } else {
+                why
+            };
+            assert!(
+                decisions[0].starts_with(&format!("deny by human: {reason}")),
+                "{decisions:?}"
+            );
             assert_eq!(spent, 0);
         }
         assert!(provider.requests().is_empty());
@@ -1300,6 +1454,30 @@ mod tests {
         let most = |mode| Judge::new(&Client::default(), mode, &models).most(5);
         assert_eq!(most(Mode::Ask), None);
         assert!(most(Mode::Auto).unwrap() > 5);
+    }
+
+    #[test]
+    fn a_command_cut_off_as_it_runs_is_kept_with_what_it_did() {
+        const NAME: &str =
+            "screen::command::tests::a_command_cut_off_as_it_runs_is_kept_with_what_it_did";
+        let Some(root) = std::env::var_os("TD_TEST_COMMAND_CHILD") else {
+            return child(NAME);
+        };
+        let root = Path::new(&root);
+        let _provider = allowing(root, 1);
+        let started = root.join("started");
+        let (told, ..) = Case {
+            ends: Some(&started),
+            ..plain(root)
+        }
+        .run("echo half; touch started; exec sleep 50");
+        assert_eq!(told, Err(super::super::INTERRUPTED_TASK.into()));
+        let (decisions, output) = KEPT.take();
+        assert!(decisions.len() == 1 && decisions[0].starts_with("allow by classifier"));
+        assert!(
+            output.contains("Allowed by the classifier") && output.contains("\nhalf\n"),
+            "{output}"
+        );
     }
 
     #[test]

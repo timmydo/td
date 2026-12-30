@@ -421,6 +421,7 @@ impl Progress {
                 name: copy(&call.name)?,
                 arguments: copy(&call.arguments)?,
             },
+            decisions: Vec::new(),
             result: super::log::REQUESTED,
             output: String::new(),
             seen: String::new(),

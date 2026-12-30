@@ -3075,6 +3075,7 @@ impl Session {
         use crate::screen::Pickup;
         let mut screen_requested = None;
         let mut receipt = None;
+        let mut ended = Vec::new();
         // Allow a replacement question while a canceled POST finishes.
         let mut workers = [None, None];
         let mut instructions: Option<td_alloc::BudgetShared<crate::screen::Instructions>> = None;
@@ -3100,8 +3101,15 @@ impl Session {
             let mut next_round = None;
             if let Some(result) = crate::screen::log::Receipt::poll(
                 &mut receipt,
+                &mut ended,
                 &self.state,
                 instructions.as_deref(),
+                |first| {
+                    workers
+                        .iter()
+                        .flatten()
+                        .any(|worker| worker.blocks(Pickup::Round(first)))
+                },
                 |first| next_round = Some(Pickup::Round(first)),
             ) {
                 match result {
@@ -3197,6 +3205,12 @@ impl Session {
             }
             if stop.listener.accept().is_ok() {
                 logged!("td-agent: asked to stop");
+                crate::screen::log::Receipt::stop(
+                    &mut receipt,
+                    &mut ended,
+                    &self.state,
+                    instructions.as_deref(),
+                );
                 if let Some(window) = window.take() {
                     self.view.detach();
                     goodbye(window.peer, "td-agent serve was stopped");
@@ -3281,6 +3295,7 @@ impl Session {
             let desktop_active = workers.iter().any(Option::is_some)
                 || following
                 || receipt.is_some()
+                || !ended.is_empty()
                 || instructions
                     .as_ref()
                     .is_some_and(|i| i.waiting(Instant::now()))
