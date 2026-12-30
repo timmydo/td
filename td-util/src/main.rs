@@ -51,6 +51,7 @@ mod pathnames;
 #[allow(dead_code)]
 mod regex;
 mod sections;
+mod system;
 mod text;
 // The engine's CRC, td-inflate's inflater and encoder and the rest of ENGINE
 // below, the ones source preparation trusts, rather than a second copy. The
@@ -217,6 +218,7 @@ const APPLETS: &[(&str, Applet)] = &[
     ("touch", Applet::Bytes(fileops::touch)),
     ("tr", Applet::Bytes(filters::tr)),
     ("true", Applet::Bytes(truth::run)),
+    ("tty", Applet::Bytes(system::tty)),
     ("uname", Applet::Text(uname::run)),
     ("uniq", Applet::Bytes(filters::uniq)),
     ("unlink", Applet::Bytes(links::unlink)),
@@ -744,6 +746,7 @@ mod confinement {
                 "shasum.rs",
                 "sleep.rs",
                 "sys.rs",
+                "system.rs",
                 "tar.rs",
                 "term.rs",
                 "test.rs",
