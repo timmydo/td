@@ -117,12 +117,29 @@ fn main() -> ExitCode {
         return handoff(&arguments).unwrap_or(ExitCode::FAILURE);
     }
     match run(arguments) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(Outcome::Opened) => ExitCode::SUCCESS,
+        Ok(Outcome::NotRunning(browser)) => {
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "td-open: {browser} is not running"
+            );
+            failure_status(&Failure::NoBrowser)
+        }
         Err(why) => {
             let _ = writeln!(std::io::stderr().lock(), "td-open: {why}");
             ExitCode::FAILURE
         }
     }
+}
+
+/// How a request ended that the portal answered as it should.
+#[derive(Debug, PartialEq)]
+enum Outcome {
+    Opened,
+    /// The portal found the browser asked for nowhere, and says so only to a
+    /// caller outside every jail. A status of its own lets one that has just
+    /// started that browser ask again.
+    NotRunning(&'static str),
 }
 
 /// What the one argument names: a link the portal hands on as it is, or a
@@ -227,7 +244,7 @@ fn arguments(arguments: &[OsString]) -> Result<(Option<&'static str>, &OsString)
     }
 }
 
-fn run(arguments: Vec<OsString>) -> Result<(), String> {
+fn run(arguments: Vec<OsString>) -> Result<Outcome, String> {
     let (handler, argument) = self::arguments(&arguments)?;
     let target = target(argument)?;
     if matches!(target, Target::File(_)) && handler == Some("web") {
@@ -268,7 +285,7 @@ fn open(
     target: &Target,
     handler: Option<&str>,
     deadline: Instant,
-) -> Result<(), String> {
+) -> Result<Outcome, String> {
     let request = portal_open::Request {
         bus,
         uid,
@@ -295,15 +312,22 @@ fn open(
             &mut refusal,
         ),
     };
-    opened.map_err(|failure| match failure {
-        Failure::NoBrowser => "Firefox is not running".into(),
-        Failure::TimedOut => "the portal did not answer in time".into(),
-        Failure::Local(why) => why.into(),
-        Failure::Refused(used) => {
+    Err(match opened {
+        Ok(()) => return Ok(Outcome::Opened),
+        Err(Failure::NoBrowser) => {
+            let browser = match handler {
+                Some("web") => "td-web",
+                _ => "Firefox",
+            };
+            return Ok(Outcome::NotRunning(browser));
+        }
+        Err(Failure::TimedOut) => "the portal did not answer in time".into(),
+        Err(Failure::Local(why)) => why.into(),
+        Err(Failure::Refused(used)) => {
             String::from_utf8_lossy(refusal.get(..used).unwrap_or_default()).into_owned()
         }
-        Failure::Response(1) => "the request was cancelled".into(),
-        Failure::Response(_) => "the portal could not open it".into(),
+        Err(Failure::Response(1)) => "the request was cancelled".into(),
+        Err(Failure::Response(_)) => "the portal could not open it".into(),
     })
 }
 
@@ -627,8 +651,14 @@ mod tests {
             for (index, (sender, code)) in responses.into_iter().enumerate() {
                 let signal = message::Builder::signal(Endian::Little, HANDLE, REQUEST, "Response");
                 let bytes = frame(signal, sender, 10 + index as u32, "ua{sv}", |w| {
-                    w.uint32(code);
-                    w.array("{sv}", |_| Ok(()))
+                    w.uint32(code & 0xff);
+                    w.array("{sv}", |w| match code {
+                        ABSENT => w.dict_entry(|w| {
+                            w.string("td.failure")?;
+                            w.variant("s", |w| w.string("no-browser"))
+                        }),
+                        _ => Ok(()),
+                    })
                 });
                 if stream.write_all(&bytes).is_err() {
                     return open_call;
@@ -641,6 +671,9 @@ mod tests {
         });
         (socket, worker)
     }
+
+    /// A `Response` of 2 that says why.
+    const ABSENT: u32 = 0x102;
 
     fn request(responses: Vec<(&'static str, u32)>, signals_first: bool) -> Answer {
         Answer::Request {
@@ -714,6 +747,21 @@ mod tests {
             )
             .unwrap_err();
             assert!(error.contains(text), "{error}");
+            finish(&socket, worker);
+        }
+    }
+
+    #[test]
+    fn a_browser_that_is_not_running_is_named_and_is_no_other_failure() {
+        for (handler, browser) in [
+            (None, "Firefox"),
+            (Some("firefox"), "Firefox"),
+            (Some("web"), "td-web"),
+        ] {
+            let (socket, worker) = broker("absent", request(vec![(":1.2", ABSENT)], false));
+            let target = link("https://example.org/");
+            let outcome = open(&socket, 1000, &target, handler, deadline());
+            assert_eq!(outcome, Ok(Outcome::NotRunning(browser)));
             finish(&socket, worker);
         }
     }

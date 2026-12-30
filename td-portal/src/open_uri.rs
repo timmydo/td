@@ -150,6 +150,8 @@ pub(super) struct Pending {
     scheme: &'static str,
     handler: Handler,
     app: Option<String>,
+    /// The caller is known to be none: a program of the person's own.
+    unconfined: bool,
     stage: Stage,
     /// Names still to try, the next last.
     candidates: Vec<String>,
@@ -765,6 +767,7 @@ fn start(
             scheme,
             handler,
             app: None,
+            unconfined: false,
             stage: Stage::Caller,
             candidates: Vec::new(),
             impostor: false,
@@ -1134,13 +1137,10 @@ pub(super) fn reply(
     let failed = reply.kind == MessageType::Error;
     let (next, call) = match std::mem::replace(&mut pending.stage, Stage::Caller) {
         Stage::Caller => {
-            pending.app = if failed {
-                None
-            } else {
-                credentials_app_id(reply, state.application_policy.as_ref())
-                    .ok()
-                    .flatten()
-            };
+            // An error reply is no answer either way.
+            let caller = credentials_app_id(reply, state.application_policy.as_ref());
+            pending.unconfined = matches!(caller, Ok(None));
+            pending.app = caller.ok().flatten();
             // The request bound, per application now that it is known, so
             // one application's many bus connections share one allowance.
             if per_application_full(state, pending.app.as_deref()) {
@@ -1491,15 +1491,25 @@ fn finish(
             &pending.path,
             &pending.owner,
             response,
-            (response == FAILED
-                && pending.app.as_deref() == Some("web")
-                && pending.handler == Handler::Firefox
-                && matches!(pending.scheme, "http" | "https")
-                && matches!(outcome, "no-browser" | "timed-out"))
-            .then_some(outcome),
+            (response == FAILED && tells(&pending, outcome)).then_some(outcome),
         )?)?;
     }
     Ok(true)
+}
+
+/// Whether the caller learns why its link did not open. An application learns
+/// nothing of which others run, but td-web of Firefox. A program of the
+/// person's own can list the names on the bus itself, and with this can wait
+/// for the browser it has just started.
+fn tells(pending: &Pending, outcome: &str) -> bool {
+    matches!(pending.scheme, "http" | "https")
+        && match pending.app.as_deref() {
+            Some("web") => {
+                pending.handler == Handler::Firefox && matches!(outcome, "no-browser" | "timed-out")
+            }
+            Some(_) => false,
+            None => pending.unconfined && outcome == "no-browser",
+        }
 }
 
 fn record(pending: &Pending, response: u32, outcome: &str) -> String {
@@ -2205,6 +2215,52 @@ mod tests {
         }
     }
 
+    /// A caller the broker could not name is not taken for one without an
+    /// application, and no other failure is told apart.
+    #[test]
+    fn a_program_of_the_person_s_own_learns_that_a_browser_is_not_running() {
+        let absent = |handler: &str, credentials: Option<(u32, Option<&str>)>| {
+            let mut broker = Broker::new();
+            let frame = open_for("https://e.example/a", handler);
+            let (call, _) = message::decode(&frame, 0).unwrap();
+            begin(&mut broker.connection, &mut broker.state, &call).unwrap();
+            broker.next();
+            let query = broker.next();
+            match credentials {
+                Some((uid, app)) => broker.answer(
+                    &query,
+                    BUS_NAME,
+                    false,
+                    "a{sv}",
+                    self::credentials(uid, app),
+                ),
+                None => broker.answer(&query, BUS_NAME, true, "", |_| Ok(())),
+            }
+            let list = broker.next();
+            broker.answer(&list, BUS_NAME, false, "as", |w| w.array("s", |_| Ok(())));
+            let frame = broker.next();
+            assert_eq!(response(&frame), FAILED);
+            let has = |s: &str| frame.windows(s.len()).any(|b| b == s.as_bytes());
+            assert_eq!(has("td.failure"), has("no-browser"));
+            has("no-browser")
+        };
+        for handler in ["firefox", "web"] {
+            assert!(absent(handler, Some((1000, None))), "{handler}");
+            assert!(!absent(handler, Some((65538, Some("news")))), "{handler}");
+            // Not the uid of the application it names.
+            assert!(!absent(handler, Some((1000, Some("news")))), "{handler}");
+            assert!(!absent(handler, None), "{handler}");
+        }
+        let mut own = pending_of(None);
+        (own.scheme, own.unconfined) = ("https", true);
+        assert!(tells(&own, "no-browser"));
+        for other in ["timed-out", "browser-refused", "unauthenticated-browser"] {
+            assert!(!tells(&own, other), "{other}");
+        }
+        own.scheme = "file";
+        assert!(!tells(&own, "no-browser"));
+    }
+
     #[test]
     fn failure_details_are_only_for_web_handing_a_link_to_firefox() {
         for (handler, outcome, reported) in [
@@ -2721,6 +2777,7 @@ mod tests {
             scheme: "https",
             handler: Handler::Firefox,
             app: Some("news".into()),
+            unconfined: false,
             stage: Stage::Open {
                 unique: ":1.9".into(),
             },
@@ -3278,6 +3335,7 @@ mod tests {
             scheme: "file",
             handler: Handler::Firefox,
             app: app.map(Into::into),
+            unconfined: false,
             stage: Stage::Choosing,
             candidates: Vec::new(),
             impostor: false,

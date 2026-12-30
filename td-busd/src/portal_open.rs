@@ -99,9 +99,11 @@ pub enum Failure {
 }
 
 /// The private protocol between the web package's two executables.
-/// Other callers use the regular td-open command and exit status.
+/// Other callers use the regular td-open command.
 pub const WEB_HANDOFF: &str = "TD_WEB_FIREFOX_HANDOFF";
+/// td-open's status, for every caller, when the browser is not running.
 pub const ABSENT: u8 = 3;
+/// Its status for `WEB_HANDOFF` alone when the portal was silent.
 pub const LATE_REPLY: u8 = 4;
 
 /// A worker or its owning process bounds a stalled connect. A connect

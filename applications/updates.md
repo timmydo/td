@@ -423,9 +423,10 @@ file whose handler the person picks on the open-with card
 response 0. The web package's two executables share a private mode.
 With `TD_WEB_FIREFOX_HANDOFF` set, the helper accepts only an explicit
 `--with firefox` and one HTTP or HTTPS link. It runs the same 35-second
-portal request as the host browser. Only this paired invocation uses
-distinct nonzero statuses for a closed Firefox and a timeout. Ordinary
-invocations keep their one failure status.
+portal request as the host browser. Only this paired invocation uses a
+distinct nonzero status for a timeout. For a browser that is not running
+every invocation has one, 3, but the portal says so only to a caller
+outside every jail and, of Firefox, to td-web. Every other failure is 1.
 `td-open --with firefox|web|pdf` also sets the request's
 `td.handler` option, so a caller may ask for td-web link by link
 (`applications/portals.md`, OpenURI); `--with web` with a file is
