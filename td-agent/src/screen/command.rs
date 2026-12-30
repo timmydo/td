@@ -30,6 +30,8 @@ const JUDGING: u64 = 120;
 const REPORT: u64 = 30;
 const NO_ROOM: &str = "a spending limit leaves no room to ask the classifier";
 const BACKGROUND: &str = "Or start it as sh -c '...' > FILE 2>&1 & so that it goes on after the task, and read FILE later.";
+const REPEATED: &str = "it is the third same command in a row";
+const REFUSED_BEFORE: &str = "you refused a command of this task";
 const REFUSED: &str =
     "the person refused it. Do not try it again or another way. Ask them what they want instead.";
 
@@ -275,6 +277,27 @@ impl Asked<'_> {
         Some(u64::from(u32::from_be_bytes(left))).filter(|left| *left > 0)
     }
 
+    /// What the task's own calls say against asking the classifier.
+    fn settled(&self, instructions: &Instructions) -> Option<&'static str> {
+        let current = instructions.current.lock().ok()?;
+        let steps = &current.as_ref()?.progress.activity;
+        let refused = |step: &super::log::Step| {
+            step.output
+                .strip_prefix(NOT_RUN)
+                .is_some_and(|why| why.starts_with(REFUSED))
+        };
+        if steps.iter().any(refused) {
+            return Some(REFUSED_BEFORE);
+        }
+        let mut last = steps.iter().rev();
+        let call = &last.next()?.call;
+        let same = last
+            .take(2)
+            .filter(|step| step.call.name == call.name && step.call.arguments == call.arguments)
+            .count();
+        (same == 2).then_some(REPEATED)
+    }
+
     fn classify(
         &self,
         at: (&Alloc, &Instructions),
@@ -435,10 +458,11 @@ impl Asked<'_> {
             ));
         }
         let calls = instructions.calls(admission, serial)?;
-        let outcome = match self.ruling(command) {
-            Ruling::Deny(why) => return not_run(&why),
-            Ruling::Ask(why) => Err(why),
-            Ruling::Allow(_) | Ruling::Table => {
+        let outcome = match (self.ruling(command), self.settled(instructions)) {
+            (Ruling::Deny(why), _) => return not_run(&why),
+            (Ruling::Ask(why), _) => Err(why),
+            (_, Some(why)) => Err(why.into()),
+            (Ruling::Allow(_) | Ruling::Table, None) => {
                 let left = instructions.left(serial, self.limit);
                 let outcome = self.classify(
                     (admission, instructions),
@@ -672,6 +696,8 @@ mod tests {
         /// The seconds the task has left, and those a call asks for.
         left: u32,
         seconds: Option<u64>,
+        /// The commands of the task before this one, and what came of each.
+        before: &'a [(&'a str, &'a str)],
         clip: bool,
     }
 
@@ -748,6 +774,12 @@ mod tests {
                     arguments: Json::Obj(args).to_string(),
                 }
             };
+            for (command, output) in self.before {
+                let mut current = instructions.current.lock().unwrap();
+                let progress = &mut current.as_mut().unwrap().progress;
+                let step = progress.called(&a, &call(command)).unwrap();
+                step.output = output.to_string();
+            }
             let answer = crate::client::Completion {
                 finish: "tool_calls".into(),
                 calls: vec![call(command)],
@@ -797,6 +829,7 @@ mod tests {
             times: 1,
             left: 1200,
             seconds: None,
+            before: &[],
             clip: false,
         }
     }
@@ -838,6 +871,7 @@ mod tests {
             times: 1,
             left: 1200,
             seconds: None,
+            before: &[],
             clip: false,
         };
         let ran = root.join("ran");
@@ -958,6 +992,7 @@ mod tests {
             times: 2,
             left: 1200,
             seconds: None,
+            before: &[],
             clip: true,
         };
         // Judged twice, heard once, and nobody asked.
@@ -1046,6 +1081,39 @@ mod tests {
             .unwrap();
         assert!(last.contains(r#""human":["yes"]"#), "{last}");
         assert!(last.contains("take x"), "{last}");
+    }
+
+    #[test]
+    fn a_command_after_a_refusal_or_a_third_same_one_is_the_persons() {
+        const NAME: &str =
+            "screen::command::tests::a_command_after_a_refusal_or_a_third_same_one_is_the_persons";
+        let Some(root) = std::env::var_os("TD_TEST_COMMAND_CHILD") else {
+            return child(NAME);
+        };
+        let root = Path::new(&root);
+        let provider = allowing(root, 1);
+        let refused = format!("{NOT_RUN}{REFUSED}\n");
+        let same = [("echo ran", "said"), ("echo ran", "said")];
+        for (before, why) in [
+            (&[("echo x", refused.as_str())][..], "you refused a command"),
+            (&same, "third same command"),
+        ] {
+            let (told, shown, spent) = Case {
+                before,
+                ..plain(root)
+            }
+            .run("echo ran");
+            assert!(told.unwrap().contains("the person refused it"));
+            assert!(shown[0].1.contains(why), "{shown:?}");
+            assert_eq!(spent, 0);
+        }
+        assert!(provider.requests().is_empty());
+        let (told, ..) = Case {
+            before: &same[1..],
+            ..plain(root)
+        }
+        .run("echo ran");
+        assert!(told.unwrap().contains("Allowed by the classifier"));
     }
 
     #[test]

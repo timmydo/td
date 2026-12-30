@@ -1490,7 +1490,9 @@ command runs with nobody asked.
 A background goal the person gave is their request. One the desktop
 model wrote is not, since a page could have asked for it: the classifier
 is not asked about its commands, and in a later request's history the
-goal is among the answers, not in `human`.
+goal is among the answers, not in `human`. A command is also the
+person's, with the classifier not asked, once they refused one in the
+task, and when it is the third same call in a row.
 
 A request spoken as direct audio is put in words first, once in a task
 and only when it proposes a command the classifier is to judge. The
