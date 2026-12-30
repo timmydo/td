@@ -18,13 +18,18 @@ const PASSWORD: u64 = 3 << 10;
 /// Give out `text`, and nothing in it that a terminal would obey: whoever took
 /// the service over could have put that there.
 fn write_plain(out: &mut dyn Write, text: &[u8]) -> io::Result<()> {
+    const ODD: &[u8] = "\u{fffd}".as_bytes();
     for part in text.utf8_chunks() {
-        for one in part.valid().chars() {
-            let is_plain = one == '\n' || !one.is_control();
-            write!(out, "{}", if is_plain { one } else { '\u{fffd}' })?;
+        let plain = part.valid();
+        let plain = plain.split(|one: char| one != '\n' && one.is_control());
+        for (at, plain) in plain.enumerate() {
+            if at > 0 {
+                out.write_all(ODD)?;
+            }
+            out.write_all(plain.as_bytes())?;
         }
         if !part.invalid().is_empty() {
-            write!(out, "\u{fffd}")?;
+            out.write_all(ODD)?;
         }
     }
     Ok(())
@@ -132,10 +137,11 @@ impl Context<'_> {
         }
         // From here on it writes nothing, whether or not it hears of it.
         owner.close_copy(account)?;
+        // One that came to its end before stays as it is. This is read before
+        // the visit, which may take longer than the store is there for.
+        let row = owner.copied(account)?.ok_or_else(never)?;
         let told =
             Visit::new(&self.options.desk, PATIENCE).is_ok_and(|visit| visit.stop(account).is_ok());
-        // One that came to its end before stays as it is.
-        let row = owner.copied(account)?.ok_or_else(never)?;
         Ok(format!(
             ",\"account\":\"{account}\",\"copy\":\"{}\",\"service_told\":{}",
             json_text(&row.state),

@@ -303,10 +303,7 @@ impl Process<'_> {
         let (mut said, mut looked) = (None, Instant::now());
         while !self.stop.stop_requested() {
             if said.is_none() || looked.elapsed() >= CLOCK {
-                let now = match network_time::usable(self.time) {
-                    true => Said::Ready,
-                    false => Said::Waiting(Unready::Clock),
-                };
+                let now = self.now();
                 if said != Some(now) {
                     (self.say)(now);
                     said = Some(now);
@@ -320,6 +317,14 @@ impl Process<'_> {
             }
         }
         Ok(())
+    }
+
+    /// What the service waits for.
+    fn now(&self) -> Said {
+        match network_time::usable(self.time) {
+            true => Said::Ready,
+            false => Said::Waiting(Unready::Clock),
+        }
     }
 
     /// See to one visitor.
@@ -449,7 +454,7 @@ impl Process<'_> {
             // What became of it is in the store, for the operator.
             if let Err(Halt::Store(error)) = done {
                 (self.say)(Said::Waiting(Unready::Store(error)));
-                (self.say)(Said::Ready);
+                (self.say)(self.now());
             }
         }
         Ok(())

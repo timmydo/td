@@ -345,6 +345,9 @@ for that in each statement, and has one copy open at most. Whoever took it over
 could until then add folders and messages there until the store is full, rename
 and move its folders so that td-mail cannot show them, give its messages more
 flags and folders, and say false things of the copy.
+One of these outlasts the copy: a false id of the account at the other server.
+Once something was copied, every later copy of the true one ends with `another
+account than before`, and only the backup from before helps.
 They could read the names of its folders, the ids of its messages and what was
 noted of the copy.
 In no account could they read or delete a message, take one out of a folder or
