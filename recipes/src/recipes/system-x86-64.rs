@@ -1450,6 +1450,7 @@ const TD_UTIL_APPLETS: &[&str] = &[
     "tr",
     "sort",
     "fold",
+    "seq",
 ];
 
 /// The core file/text userland, served by the uutils `coreutils` multicall (#547). Every
@@ -1461,8 +1462,8 @@ const TD_UTIL_APPLETS: &[&str] = &[
 /// reachable runtime store closure onto the erofs root.
 const UUTILS_APPLETS: &[&str] = &[
     "ls", "cat", "echo", "printf", "cp", "mv", "rm", "mkdir", "rmdir", "ln", "id", "df", "du",
-    "chmod", "chown", "sleep", "sync", "date", "whoami", "tty", "dd", "mktemp", "seq", "touch",
-    "mknod", "kill", "readlink", "expr", "install", "mkfifo", "timeout", "stat",
+    "chmod", "chown", "sleep", "sync", "date", "whoami", "tty", "dd", "mktemp", "touch", "mknod",
+    "kill", "readlink", "expr", "install", "mkfifo", "timeout", "stat",
 ];
 
 enum CoreProbe {
@@ -4953,6 +4954,7 @@ fn td_util_probe_args(applet: &str) -> &'static str {
 
 fn td_util_probe_command(applet: &str) -> String {
     let whole = match applet {
+        "seq" => Some("/bin/seq 1"),
         "fold" => Some("/bin/fold -b -w 2 </dev/null"),
         "sort" => Some("/bin/sort /etc/os-release"),
         "tr" => Some("/bin/tr a b </dev/null"),
@@ -14821,12 +14823,12 @@ td_login() {
     fn static_core_commands_have_one_provider() {
         const STATIC_CORE: &[&str] = &[
             "uname", "true", "false", "link", "unlink", "basename", "dirname", "pwd", "printenv",
-            "env", "yes", "head", "tail", "wc", "tee", "uniq", "cut", "tr", "sort", "fold",
+            "env", "yes", "head", "tail", "wc", "tee", "uniq", "cut", "tr", "sort", "fold", "seq",
         ];
         let Step::ToolFarm { links } = post_rust_tool_farm() else {
             panic!("missing build tools");
         };
-        const IMAGE_ONLY: &[&str] = &["link", "unlink", "printenv", "yes", "fold"];
+        const IMAGE_ONLY: &[&str] = &["link", "unlink", "printenv", "yes", "fold", "seq"];
         for name in STATIC_CORE {
             assert!(
                 TD_UTIL_APPLETS.contains(name),

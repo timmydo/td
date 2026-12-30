@@ -371,3 +371,10 @@ pub fn escape(bytes: &mut &[u8]) -> Option<u8> {
     }
     Some(value)
 }
+
+pub fn no_options(args: &[OsString]) -> &[OsString] {
+    match args {
+        [sep, rest @ ..] if sep == "--" => rest,
+        _ => args,
+    }
+}

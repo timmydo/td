@@ -42,6 +42,7 @@ mod cpio;
 mod environment;
 mod filters;
 mod links;
+mod numbers;
 mod pathnames;
 mod sections;
 mod text;
@@ -181,6 +182,7 @@ const APPLETS: &[(&str, Applet)] = &[
     ("readlink", Applet::Text(fileops::readlink)),
     ("reset", Applet::Native(reset::run)),
     ("rm", Applet::Text(fileops::rm)),
+    ("seq", Applet::Bytes(numbers::seq)),
     (
         "sha256sum",
         Applet::Text(shasum::run::<td_primitives::sha::Sha256>),
@@ -642,6 +644,7 @@ mod confinement {
                 "less.rs",
                 "links.rs",
                 "main.rs",
+                "numbers.rs",
                 "od.rs",
                 "pathnames.rs",
                 "printf.rs",
