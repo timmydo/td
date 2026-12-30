@@ -561,8 +561,9 @@ fn a_store_serves_its_roles_over_their_sockets() {
     );
 
     // A connection lost right after its `Txn` was sent: `Resolve`
-    // finds what became of it. One dropped past its deadline is absent:
-    // another is sent.
+    // finds what became of it. One dropped past its deadline, or not yet
+    // begun, is absent, and never commits later: `Resolve` fenced its id.
+    // So another is sent, under a new id.
     let until = Instant::now() + HANG;
     loop {
         let id = op_id(7);
@@ -5391,6 +5392,7 @@ fn a_transaction_past_half_the_cache_is_aborted_footprint() {
         .collect();
     let args = [Arg::Array(&ids), Arg::Value(Value::Uint(1))];
     let mut ends = vec![];
+    let mut late = false;
     let until = Instant::now() + HANG;
     while ends.len() < 4 {
         let h = TxnHead {
@@ -5405,11 +5407,15 @@ fn a_transaction_past_half_the_cache_is_aborted_footprint() {
             }],
         );
         let end = match o {
-            // Dropped unrun, as its one call had not begun.
+            // Dropped unrun, or stopped in its one call: the answers are
+            // the same, and what it read until then stays cached.
             Outcome::Aborted {
                 reason: wire::AbortReason::Deadline,
                 call: 0,
-            } if Instant::now() < until => continue,
+            } if Instant::now() < until => {
+                late = true;
+                continue;
+            }
             Outcome::Aborted { reason, call } => (reason, call),
             o => panic!("{o:?}"),
         };
@@ -5417,7 +5423,9 @@ fn a_transaction_past_half_the_cache_is_aborted_footprint() {
     }
     let footprint = (wire::AbortReason::Footprint, 0);
     let first = ends.iter().position(|e| *e == footprint).unwrap();
-    assert_eq!(first, 1, "{ends:?}");
+    // The second send that ends, or the first after ones that read some
+    // of the pages before their deadline.
+    assert!(first == 1 || late && first == 0, "late {late}: {ends:?}");
     assert!(
         ends[..first]
             .iter()
