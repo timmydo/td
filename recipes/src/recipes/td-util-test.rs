@@ -219,6 +219,7 @@ pub fn recipe() -> Recipe {
                      mkdir td-rm && '{bin}' rm -d td-rm && test ! -d td-rm || exit 1; \
                      '{bin}' touch td-touch && test -f td-touch || exit 1; \
                      made=$('{bin}' mktemp -d td-dir.XXXXXX) && test -d \"$made\" || exit 1; \
+                     ln -s raw-target td-readlink && test \"$('{bin}' readlink td-readlink)\" = raw-target || exit 1; \
                      '{bin}' test -d / || {{ echo 'test -d / must exit 0 (true)' >&2; exit 1; }}; \
                      '{bin}' test -d /no-such-dir-xyz; \
                      [ $? -eq 1 ] || {{ echo 'test must exit 1 for false, not 2 — a boot script reads that as an error' >&2; exit 1; }}; \

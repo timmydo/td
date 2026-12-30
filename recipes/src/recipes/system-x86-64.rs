@@ -1461,6 +1461,7 @@ const TD_UTIL_APPLETS: &[&str] = &[
     "rm",
     "touch",
     "mktemp",
+    "readlink",
 ];
 
 /// The core file/text userland, served by the uutils `coreutils` multicall (#547). Every
@@ -1472,7 +1473,7 @@ const TD_UTIL_APPLETS: &[&str] = &[
 /// reachable runtime store closure onto the erofs root.
 const UUTILS_APPLETS: &[&str] = &[
     "ls", "echo", "cp", "mv", "ln", "id", "df", "du", "chmod", "chown", "sync", "date", "whoami",
-    "tty", "mknod", "kill", "readlink", "install", "mkfifo", "timeout", "stat",
+    "tty", "mknod", "kill", "install", "mkfifo", "timeout", "stat",
 ];
 
 enum CoreProbe {
@@ -4963,6 +4964,7 @@ fn td_util_probe_args(applet: &str) -> &'static str {
 
 fn td_util_probe_command(applet: &str) -> String {
     let whole = match applet {
+        "readlink" => Some("/bin/readlink -f /"),
         "mktemp" => Some("/bin/mktemp --help"),
         "touch" => Some("/bin/touch --help"),
         "rm" => Some("/bin/rm --help"),
@@ -14844,6 +14846,7 @@ td_login() {
             "uname", "true", "false", "link", "unlink", "basename", "dirname", "pwd", "printenv",
             "env", "yes", "head", "tail", "wc", "tee", "uniq", "cut", "tr", "sort", "fold", "seq",
             "dd", "expr", "sleep", "cat", "printf", "mkdir", "rmdir", "rm", "touch", "mktemp",
+            "readlink",
         ];
         let Step::ToolFarm { links } = post_rust_tool_farm() else {
             panic!("missing build tools");

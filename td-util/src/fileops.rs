@@ -236,49 +236,6 @@ pub fn mkdir(a: &Alloc, args: &[OsString]) -> Status {
     each(&opt.paths, "mkdir", |p| make_dir(p, opt.has(b'p'), mode))
 }
 
-pub fn readlink(args: &[String]) -> Result<u8, String> {
-    let usage = "usage: readlink PATH";
-    let mut paths: Vec<&str> = Vec::new();
-    for a in args {
-        if a.starts_with('-') && a.len() > 1 {
-            return Err(format!("unrecognised option '{a}'\n{usage}"));
-        }
-        paths.push(a.as_str());
-    }
-    let (Some(path), 1) = (paths.first(), paths.len()) else {
-        return Err(usage.to_string());
-    };
-    let stdout = std::io::stdout();
-    let mut out = stdout.lock();
-    let status = link_target(path, &mut out)?;
-    out.flush().map_err(|e| e.to_string())?;
-    Ok(status)
-}
-
-/// Write the link target, or write NOTHING and fail.
-///
-/// Split out so a test can prove the empty half. The scripts compare this output
-/// against an expected target (`[ "$(readlink /home)" = /var/home ]`), so printing
-/// the path itself — what `readlink -f` would do — makes a plain directory compare
-/// equal to a link that was never created.
-fn link_target(path: &str, out: &mut impl Write) -> Result<u8, String> {
-    use std::os::unix::ffi::OsStrExt;
-    let Ok(t) = std::fs::read_link(path) else {
-        return Ok(1);
-    };
-    // RAW BYTES, not `Path::display()`: a target may hold any byte but `/` and
-    // NUL, and a lossy decode would print U+FFFD where the link really points —
-    // a value the caller then compares or follows.
-    match out
-        .write_all(t.as_os_str().as_bytes())
-        .and_then(|()| out.write_all(b"\n"))
-    {
-        Ok(()) => Ok(0),
-        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(0),
-        Err(e) => Err(format!("{path}: {e}")),
-    }
-}
-
 /// `mv SRC DST` as one `rename(2)`: into DST when DST is a directory, as
 /// POSIX has it. A cross-device move is refused rather than emulated by copy
 /// and delete, which would make a refused rename look like a success.
@@ -591,6 +548,172 @@ pub fn mktemp(a: &Alloc, args: &[OsString]) -> Status {
     }
 }
 
+// uutils gives -e precedence over -m and -f regardless of flag order.
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+enum LinkMode {
+    Stored,
+    Canonical,
+    Missing,
+    Existing,
+}
+
+// Resolve one component at a time. A missing parent can be cancelled by
+// ".." in -m mode, after which later symlinks must be followed again.
+fn canonical(a: &Alloc, path: &Path, mode: LinkMode) -> io::Result<PathBuf> {
+    use std::path::Component;
+
+    let missing = mode == LinkMode::Missing;
+    // Components normalizes these suffixes away before the metadata check.
+    let requires_directory = |p: &Path| {
+        let raw = p.as_os_str().as_bytes();
+        raw.ends_with(b"/") || raw.ends_with(b"/.")
+    };
+    let mut must_be_dir = requires_directory(path);
+    if path.as_os_str().is_empty() {
+        return Err(ErrorKind::NotFound.into());
+    }
+    let mut current = if path.is_absolute() {
+        PathBuf::new()
+    } else {
+        std::env::current_dir()?
+    };
+    let mut pending = child(a, Path::new(""), path.as_os_str())?;
+    'resolve: for _ in 0..=40 {
+        let mut parts = pending.components();
+        while let Some(part) = parts.next() {
+            let name = match part {
+                Component::CurDir => continue,
+                Component::ParentDir => {
+                    current.pop();
+                    continue;
+                }
+                Component::RootDir => {
+                    current = child(a, Path::new(""), part.as_os_str())?;
+                    continue;
+                }
+                Component::Normal(name) => name,
+                Component::Prefix(_) => return Err(ErrorKind::InvalidInput.into()),
+            };
+            let next = child(a, &current, name)?;
+            let rest = parts.as_path().as_os_str();
+            match fs::symlink_metadata(&next) {
+                Ok(meta) if meta.is_symlink() => {
+                    let target = fs::read_link(&next)?;
+                    pending = if rest.is_empty() {
+                        must_be_dir |= requires_directory(&target);
+                        target
+                    } else {
+                        child(a, &target, rest)?
+                    };
+                    continue 'resolve;
+                }
+                Ok(meta) => {
+                    if !missing && !meta.is_dir() && (!rest.is_empty() || must_be_dir) {
+                        return Err(ErrorKind::NotADirectory.into());
+                    }
+                }
+                Err(e)
+                    if e.kind() == ErrorKind::NotFound
+                        && (missing || mode == LinkMode::Canonical && rest.is_empty()) => {}
+                Err(e) if missing && e.kind() == ErrorKind::NotADirectory => {}
+                Err(e) => return Err(e),
+            }
+            current = next;
+        }
+        return Ok(current);
+    }
+    Err(io::Error::from_raw_os_error(40)) // Linux ELOOP
+}
+
+pub fn readlink(a: &Alloc, args: &[OsString]) -> Status {
+    if let Some(info) = crate::text::info(args, "readlink", "[-efmnqsvz] PATH...") {
+        return info;
+    }
+    let mut paths = Vec::new();
+    let mut mode = LinkMode::Stored;
+    let mut verbose = false;
+    let (mut no_newline, mut zero, mut end) = (false, false, false);
+    for arg in args {
+        let bytes = arg.as_bytes();
+        if end || !bytes.starts_with(b"-") || bytes == b"-" {
+            if allocation::push_in(a, &mut paths, Path::new(arg)).is_err() {
+                crate::emit_err("readlink: out of memory\n");
+                return Ok(1);
+            }
+            continue;
+        }
+        let flags = match bytes {
+            b"--" => {
+                end = true;
+                continue;
+            }
+            b"--canonicalize" => b"f".as_slice(),
+            b"--canonicalize-existing" => b"e",
+            b"--canonicalize-missing" => b"m",
+            b"--no-newline" => b"n",
+            b"--zero" => b"z",
+            b"--quiet" | b"--silent" => b"q",
+            b"--verbose" => b"v",
+            _ => bytes.get(1..).unwrap_or_default(),
+        };
+        for flag in flags {
+            match flag {
+                b'e' => mode = LinkMode::Existing,
+                b'f' => mode = mode.max(LinkMode::Canonical),
+                b'm' => mode = mode.max(LinkMode::Missing),
+                b'q' | b's' => verbose = false,
+                b'v' => verbose = true,
+                b'n' => no_newline = true,
+                b'z' => zero = true,
+                _ => {
+                    let _ = writeln!(
+                        io::stderr().lock(),
+                        "readlink: unknown option {}",
+                        arg.display()
+                    );
+                    return Ok(1);
+                }
+            }
+        }
+    }
+    if paths.is_empty() {
+        crate::emit_err("usage: readlink [-efmnqsvz] PATH...\n");
+        return Ok(1);
+    }
+    if no_newline && paths.len() > 1 {
+        crate::emit_err("readlink: ignoring --no-newline with multiple arguments\n");
+        no_newline = false;
+    }
+    let term: &[u8] = if no_newline {
+        b""
+    } else if zero {
+        b"\0"
+    } else {
+        b"\n"
+    };
+    crate::text::run("readlink", |mut out| {
+        let mut status = 0;
+        for p in paths {
+            let result = if mode == LinkMode::Stored {
+                fs::read_link(p)
+            } else {
+                canonical(a, p, mode)
+            };
+            match result {
+                Ok(path) => write_path(&mut out, &path, term)?,
+                Err(e) if e.kind() == ErrorKind::OutOfMemory => return Err(e.into()),
+                Err(e) => {
+                    if verbose {
+                        let _ = writeln!(io::stderr().lock(), "readlink: {}: {e}", p.display());
+                    }
+                    status = 1;
+                }
+            }
+        }
+        Ok(status)
+    })
+}
+
 #[cfg(test)]
 mod legacy_tests {
     #![allow(clippy::unwrap_used)]
@@ -622,34 +745,6 @@ mod legacy_tests {
             ln(&args(&["-s", "/run"])).is_err(),
             "one operand is a usage error"
         );
-        let _ = std::fs::remove_dir_all(&d);
-    }
-
-    /// A non-symlink prints NOTHING and fails.
-    ///
-    /// Asserting the status alone left the no-output half — the half the docstring
-    /// and the boot scripts rely on — unchecked: `[ "$(readlink /home)" = /var/home ]`
-    /// would compare EQUAL for a plain directory if this echoed the path back.
-    #[test]
-    fn readlink_prints_nothing_at_all_on_a_non_symlink() {
-        let d = scratch("readlink");
-        let f = d.join("f");
-        std::fs::write(&f, b"x").unwrap();
-        let mut out: Vec<u8> = Vec::new();
-        assert_eq!(link_target(&f.to_string_lossy(), &mut out), Ok(1));
-        assert!(out.is_empty(), "a non-symlink produced output: {out:?}");
-
-        let mut missing: Vec<u8> = Vec::new();
-        assert_eq!(link_target("/nonexistent/td-util", &mut missing), Ok(1));
-        assert!(missing.is_empty(), "a missing path produced output");
-
-        let l = d.join("l");
-        std::os::unix::fs::symlink("/run", &l).unwrap();
-        let mut good: Vec<u8> = Vec::new();
-        assert_eq!(link_target(&l.to_string_lossy(), &mut good), Ok(0));
-        assert_eq!(good, b"/run\n", "the target was not written verbatim");
-
-        assert!(readlink(&args(&[])).is_err());
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -744,6 +839,40 @@ mod tests {
 
     fn args(list: &[&str]) -> Vec<OsString> {
         list.iter().map(|a| OsString::from(*a)).collect()
+    }
+
+    #[test]
+    fn readlink_reports_each_denied_path_reservation() {
+        let dir = scratch("readlink-alloc");
+        let link = dir.join("link");
+        std::os::unix::fs::symlink("missing/leaf", &link).unwrap();
+        let expected = dir.canonicalize().unwrap().join("missing/leaf");
+        let resolve = |alloc: &Alloc| canonical(alloc, &link, LinkMode::Missing);
+        for limit in 0.. {
+            match resolve(&Alloc::new(limit)) {
+                Err(e) => assert_eq!(e.kind(), ErrorKind::OutOfMemory),
+                Ok(path) => {
+                    assert!(limit > 0);
+                    assert_eq!(path, expected);
+                    break;
+                }
+            }
+        }
+        let unlimited = Alloc::UNLIMITED;
+        assert_eq!(resolve(&unlimited).unwrap(), expected);
+
+        assert_eq!(readlink(&Alloc::new(0), &[]), Ok(1));
+        assert_eq!(readlink(&Alloc::new(0), &args(&["-Q"])), Ok(1));
+        let operands = ["-m".into(), link.into_os_string()];
+        for limit in 0.. {
+            let result = readlink(&Alloc::new(limit), &operands);
+            if result == Ok(0) {
+                assert!(limit > 0);
+                break;
+            }
+            assert_eq!(result, Ok(1));
+        }
+        assert_eq!(readlink(&unlimited, &operands), Ok(0));
     }
 
     fn scratch(tag: &str) -> td_fs::TempDir {
