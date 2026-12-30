@@ -39,6 +39,7 @@
 mod cat;
 mod cmp;
 mod cpio;
+mod links;
 // The engine's CRC, td-inflate's inflater and encoder and the rest of ENGINE
 // below, the ones source preparation trusts, rather than a second copy. The
 // confinement tests below pin each attribute and scan each file.
@@ -157,6 +158,7 @@ const APPLETS: &[(&str, Applet)] = &[
     ("gzip", Applet::Text(gz::gzip)),
     ("hwcheck", Applet::Text(hwcheck::run)),
     ("less", Applet::Text(less::run)),
+    ("link", Applet::Bytes(links::link)),
     ("ln", Applet::Text(fileops::ln)),
     ("mkdir", Applet::Text(fileops::mkdir)),
     ("mv", Applet::Text(fileops::mv)),
@@ -615,6 +617,7 @@ mod confinement {
                 "gz.rs",
                 "hwcheck.rs",
                 "less.rs",
+                "links.rs",
                 "main.rs",
                 "od.rs",
                 "printf.rs",

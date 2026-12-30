@@ -80,8 +80,8 @@ const EROFS_PROBE_CONTENT: &str = td_recipe::shared::EROFS_PROBE_CONTENT;
 /// line and the oracle key can never desync.
 const GREETER_MARKER: &str = td_recipe::shared::GREETER_MARKER;
 
-/// Printed after unprivileged uutils behavior probes pass; shape checks cover only static closure.
-const UUTILS_RUNTIME_MARKER: &str = td_recipe::shared::UUTILS_RUNTIME_MARKER;
+/// Printed after unprivileged core tool behavior probes pass; shape checks cover only static closure.
+const CORE_TOOLS_RUNTIME_MARKER: &str = td_recipe::shared::CORE_TOOLS_RUNTIME_MARKER;
 
 /// Printed after unprivileged ripgrep and fd searches return exact expected results.
 const RIPGREP_FD_RUNTIME_MARKER: &str = td_recipe::shared::RIPGREP_FD_RUNTIME_MARKER;
@@ -622,7 +622,7 @@ struct ConsoleEvidence {
     os_release_build: Option<String>,
     state_writable: bool,
     state_owner: bool,
-    uutils_runtime: bool,
+    core_tools_runtime: bool,
     ripgrep_fd_runtime: bool,
     git_runtime: bool,
     sshd: bool,
@@ -1643,8 +1643,8 @@ pub(crate) fn run_system(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), S
          symlinks still reached that writable state ({SYSTEM_ETC_MUTABLE_MARKER}), left \
          the login directory valid ({SYSTEM_LOGIN_DIRECTORY_MARKER}), mounted \
          target-owned writable @var \
-         ({SYSTEM_STATE_WRITABLE_MARKER}, {SYSTEM_STATE_OWNER_MARKER}), ran uutils \
-         ({UUTILS_RUNTIME_MARKER}), ripgrep+fd ({RIPGREP_FD_RUNTIME_MARKER}), Git plus its \
+         ({SYSTEM_STATE_WRITABLE_MARKER}, {SYSTEM_STATE_OWNER_MARKER}), ran core tools \
+         ({CORE_TOOLS_RUNTIME_MARKER}), ripgrep+fd ({RIPGREP_FD_RUNTIME_MARKER}), Git plus its \
          installed CA bundle ({GIT_RUNTIME_MARKER}), td-ssh through the restricted tester \
          path ({SSHD_MARKER}) while root's field read `!`, the daemon refused the \
          preseeded root key ({ROOT_SSH_REFUSED_MARKER}) and a live pre-auth worker read \
@@ -1927,7 +1927,7 @@ fn boot_failed_target_once(
 fn validate_failed_target_boot(result: &BootResult, ordinal: &str) -> Result<(), String> {
     if !result.evidence.shutdown
         || result.evidence.greeter
-        || result.evidence.uutils_runtime
+        || result.evidence.core_tools_runtime
         || result.evidence.ripgrep_fd_runtime
         || result.evidence.git_runtime
         || result.evidence.sshd
@@ -2437,21 +2437,21 @@ fn validate_system_boot(
     // Health runs the refusal leg before its probe loop and fails there, so a
     // refusal that did not hold leaves every loop marker absent too.
     require_root_refusal(result, ordinal)?;
-    if !result.evidence.uutils_runtime {
+    if !result.evidence.core_tools_runtime {
         return Err(format!(
-            "the greeter was reached and root checks passed, but the uutils runtime marker \
-             ({UUTILS_RUNTIME_MARKER:?}) was absent — a named unprivileged uutils probe failed \
+            "the greeter was reached and root checks passed, but the core tools runtime marker \
+             ({CORE_TOOLS_RUNTIME_MARKER:?}) was absent — a named unprivileged core tool probe failed \
              its exact output, exit-status, environment, or hard-link mutation contract, or the \
              dynamically-linked coreutils runtime closure (ELF interp, glibc, libgcc_s) does not \
              resolve on the erofs root. Static shape checks cannot see that runtime DT_NEEDED \
              failure. The guest console names the failed applet. Each health leg emits its own \
-             marker, so this absence localizes to uutils. Last serial output:\n{}",
+             marker, so this absence localizes to the core tools. Last serial output:\n{}",
             tail(&result.console, 80)
         ));
     }
     if !result.evidence.ripgrep_fd_runtime {
         return Err(format!(
-            "the greeter was reached and uutils ran, but the ripgrep/fd runtime marker \
+            "the greeter was reached and core tools ran, but the ripgrep/fd runtime marker \
              ({RIPGREP_FD_RUNTIME_MARKER:?}) was absent — the unprivileged health leg did not \
              get the exact configured hostname match from `/bin/rg` and the exact \
              `/etc/hostname` path from `/bin/fd`. The console names the command and unexpected \
@@ -2559,7 +2559,7 @@ fn validate_system_boot(
              already checked above, and it runs at all only through \
              `bootsuccess requires=terminal`, `terminal requires=wayland`, \
              `wayland requires=seat`; a seat that failed would have stopped the chain and \
-             this validation would have ended at the uutils marker long before here. \
+             this validation would have ended at the core tools marker long before here. \
              So this is the broker: `run-session` refused a missing, redirected or wrongly \
              owned/mode runtime directory; `bind` refused the path (a stale socket with a live \
              listener, or a non-socket sitting on it), the process crashed and `restart=` \
@@ -6782,7 +6782,7 @@ fn evidence_marker_max_len(target: &[u8]) -> usize {
         OS_RELEASE_BUILD_PREFIX.len() + HOST_KEY_MAX,
         SYSTEM_STATE_WRITABLE_MARKER.len(),
         SYSTEM_STATE_OWNER_MARKER.len(),
-        UUTILS_RUNTIME_MARKER.len(),
+        CORE_TOOLS_RUNTIME_MARKER.len(),
         RIPGREP_FD_RUNTIME_MARKER.len(),
         GIT_RUNTIME_MARKER.len(),
         SSHD_MARKER.len(),
@@ -7071,9 +7071,9 @@ fn latch_console_evidence_from(
         SYSTEM_STATE_OWNER_MARKER.as_bytes(),
     );
     latch_marker(
-        &mut evidence.uutils_runtime,
+        &mut evidence.core_tools_runtime,
         buf,
-        UUTILS_RUNTIME_MARKER.as_bytes(),
+        CORE_TOOLS_RUNTIME_MARKER.as_bytes(),
     );
     latch_marker(
         &mut evidence.ripgrep_fd_runtime,
@@ -11847,7 +11847,7 @@ mod tests {
             SYSTEM_DEPLOY_INSTALL_MARKER,
             SYSTEM_DEPLOY_ROLLBACK_MARKER,
             SYSTEM_SHUTDOWN_MARKER,
-            UUTILS_RUNTIME_MARKER,
+            CORE_TOOLS_RUNTIME_MARKER,
             RIPGREP_FD_RUNTIME_MARKER,
             GIT_RUNTIME_MARKER,
             SYSTEM_NET_UP_MARKER,
@@ -12297,7 +12297,7 @@ mod tests {
         evidence.td_util_runtime = true;
         evidence.initramfs_freed = true;
         evidence.td_wayland_runtime = true;
-        evidence.uutils_runtime = true;
+        evidence.core_tools_runtime = true;
         evidence
     }
 
@@ -14132,7 +14132,7 @@ mod tests {
             host_key_line.as_str(),
             SYSTEM_STATE_WRITABLE_MARKER,
             SYSTEM_STATE_OWNER_MARKER,
-            UUTILS_RUNTIME_MARKER,
+            CORE_TOOLS_RUNTIME_MARKER,
             RIPGREP_FD_RUNTIME_MARKER,
             GIT_RUNTIME_MARKER,
             SSHD_MARKER,
@@ -14204,7 +14204,7 @@ mod tests {
         assert_eq!(evidence.host_key.as_deref(), Some("SHA256:aGVsbG8gd29ybGQ"));
         assert!(evidence.state_writable);
         assert!(evidence.state_owner);
-        assert!(evidence.uutils_runtime);
+        assert!(evidence.core_tools_runtime);
         assert!(evidence.ripgrep_fd_runtime);
         assert!(evidence.git_runtime);
         assert!(evidence.sshd);

@@ -11,25 +11,25 @@ use ssh_policy::SSHD_AUTHORIZED_KEYS;
 
 use crate::shared::{
     entry_program, post_rust_inputs, post_rust_tool_farm, AUTOTEST_CMDLINE_TOKEN,
-    BOOT_FAIL_TARGET_CMDLINE_TOKEN, BOOT_SUCCESS_WAIT_CMDLINE_PREFIX, DEPLOY_INSTALL_CMDLINE_TOKEN,
-    DMABUF_PROBE_PATH, FIREFOX_AUDIT_BACKLOG_CMDLINE_TOKEN, FIREFOX_AUDIT_CMDLINE_TOKEN,
-    FIREFOX_AUDIT_LOG_BUFFER_CMDLINE_TOKEN, FIREFOX_INPUT_CMDLINE_TOKEN,
-    FIREFOX_NETWORK_RUNTIME_MARKER, GIT_HTTPS_RUNTIME_MARKER, GIT_HTTPS_TEST_URL,
-    GIT_RUNTIME_MARKER, GREETER_MARKER, KERNEL_AUDIT_CMDLINE_TOKEN, NETTEST_CMDLINE_TOKEN,
-    NETTEST_DEFAULT_HOST, NETTEST_DEFAULT_PORT, PDF_OPEN_CMDLINE_TOKEN, PERSIST_READ_CMDLINE_TOKEN,
-    PERSIST_WRITE_CMDLINE_TOKEN, POST_RUST_SH, RIPGREP_FD_RUNTIME_MARKER,
-    ROOT_SSH_REFUSAL_KEY_FINGERPRINT, ROOT_SSH_REFUSED_MARKER, SERVER_HEALTH_REBOOT_MARKER,
-    SERVER_HEALTH_STEADY_MARKER, SETUP_INPUT_CMDLINE_TOKEN, SSHD_JAIL_MARKER, SSHD_MARKER,
-    SU_ABSENT_MARKER, SYSTEM_BOOT_SUCCESS_MARKER, SYSTEM_DEPLOY_INSTALL_MARKER,
-    SYSTEM_DEPLOY_ROLLBACK_MARKER, SYSTEM_ETC_MUTABLE_MARKER, SYSTEM_ETC_RO_MARKER,
-    SYSTEM_LOGIN_DIRECTORY_MARKER, SYSTEM_NET_REACH_MARKER, SYSTEM_NET_RESOLVE_MARKER,
-    SYSTEM_NET_UP_MARKER, SYSTEM_PERSIST_READ_MARKER, SYSTEM_PERSIST_WRITE_MARKER,
-    SYSTEM_ROOT_RO_MARKER, SYSTEM_SHUTDOWN_MARKER, SYSTEM_STATE_OWNER_MARKER,
-    SYSTEM_STATE_WRITABLE_MARKER, TD_APPLICATIONS_PLACED_MARKER, TD_BUSD_RUNTIME_MARKER,
-    TD_FETCH_BOOT_MARKER, TD_FIREFOX_BOOT_MARKER, TD_FIREFOX_CONTENT_MARKER,
-    TD_FIREFOX_INPUT_FAILED_MARKER, TD_FIREFOX_SECCOMP_AUDIT_MARKER, TD_FIREFOX_SOAK_MARKER,
-    TD_FIREFOX_SUPPORT_MARKER, TD_GRANT_REQUEST_MARKER, TD_INIT_RUNTIME_MARKER,
-    TD_JAIL_APPLICATION_FILTER_PROBE_MARKER, TD_JAIL_KILL_REAPS_MARKER,
+    BOOT_FAIL_TARGET_CMDLINE_TOKEN, BOOT_SUCCESS_WAIT_CMDLINE_PREFIX, CORE_TOOLS_RUNTIME_MARKER,
+    DEPLOY_INSTALL_CMDLINE_TOKEN, DMABUF_PROBE_PATH, FIREFOX_AUDIT_BACKLOG_CMDLINE_TOKEN,
+    FIREFOX_AUDIT_CMDLINE_TOKEN, FIREFOX_AUDIT_LOG_BUFFER_CMDLINE_TOKEN,
+    FIREFOX_INPUT_CMDLINE_TOKEN, FIREFOX_NETWORK_RUNTIME_MARKER, GIT_HTTPS_RUNTIME_MARKER,
+    GIT_HTTPS_TEST_URL, GIT_RUNTIME_MARKER, GREETER_MARKER, KERNEL_AUDIT_CMDLINE_TOKEN,
+    NETTEST_CMDLINE_TOKEN, NETTEST_DEFAULT_HOST, NETTEST_DEFAULT_PORT, PDF_OPEN_CMDLINE_TOKEN,
+    PERSIST_READ_CMDLINE_TOKEN, PERSIST_WRITE_CMDLINE_TOKEN, POST_RUST_SH,
+    RIPGREP_FD_RUNTIME_MARKER, ROOT_SSH_REFUSAL_KEY_FINGERPRINT, ROOT_SSH_REFUSED_MARKER,
+    SERVER_HEALTH_REBOOT_MARKER, SERVER_HEALTH_STEADY_MARKER, SETUP_INPUT_CMDLINE_TOKEN,
+    SSHD_JAIL_MARKER, SSHD_MARKER, SU_ABSENT_MARKER, SYSTEM_BOOT_SUCCESS_MARKER,
+    SYSTEM_DEPLOY_INSTALL_MARKER, SYSTEM_DEPLOY_ROLLBACK_MARKER, SYSTEM_ETC_MUTABLE_MARKER,
+    SYSTEM_ETC_RO_MARKER, SYSTEM_LOGIN_DIRECTORY_MARKER, SYSTEM_NET_REACH_MARKER,
+    SYSTEM_NET_RESOLVE_MARKER, SYSTEM_NET_UP_MARKER, SYSTEM_PERSIST_READ_MARKER,
+    SYSTEM_PERSIST_WRITE_MARKER, SYSTEM_ROOT_RO_MARKER, SYSTEM_SHUTDOWN_MARKER,
+    SYSTEM_STATE_OWNER_MARKER, SYSTEM_STATE_WRITABLE_MARKER, TD_APPLICATIONS_PLACED_MARKER,
+    TD_BUSD_RUNTIME_MARKER, TD_FETCH_BOOT_MARKER, TD_FIREFOX_BOOT_MARKER,
+    TD_FIREFOX_CONTENT_MARKER, TD_FIREFOX_INPUT_FAILED_MARKER, TD_FIREFOX_SECCOMP_AUDIT_MARKER,
+    TD_FIREFOX_SOAK_MARKER, TD_FIREFOX_SUPPORT_MARKER, TD_GRANT_REQUEST_MARKER,
+    TD_INIT_RUNTIME_MARKER, TD_JAIL_APPLICATION_FILTER_PROBE_MARKER, TD_JAIL_KILL_REAPS_MARKER,
     TD_JAIL_SECCOMP_PROBE_MARKER, TD_JAIL_TRANSITION_MARKER, TD_LOGIN_RUNTIME_MARKER,
     TD_MAIL_BOOT_MARKER, TD_MAIL_ENTRY, TD_MAIL_NAME, TD_NEWS_BOOT_MARKER, TD_NEWS_ENTRY,
     TD_NEWS_NAME, TD_PDF_BOOT_MARKER, TD_PDF_CARD_READY_MARKER, TD_PDF_ENTRY, TD_PDF_NAME,
@@ -37,8 +37,7 @@ use crate::shared::{
     TD_PORTAL_UNAVAILABLE_RUNTIME_MARKER, TD_SANDBOX_ACCOUNT_MARKER, TD_SANDBOX_KERNEL_MARKER,
     TD_SESSION_CARD_READY_MARKER, TD_SESSION_OPENED_MARKER, TD_SETUP_LIVE_MARKER,
     TD_SOFTWARE_INSTALL_MARKER, TD_TXT_RUNTIME_MARKER, TD_UTIL_RUNTIME_MARKER, TD_WEB_BOOT_MARKER,
-    TD_WEB_ENTRY, TD_WEB_LINK_MARKER, TD_WEB_LINK_TARGET, TD_WEB_NAME, UUTILS_RUNTIME_MARKER,
-    VGEM_DMABUF_CMDLINE_TOKEN,
+    TD_WEB_ENTRY, TD_WEB_LINK_MARKER, TD_WEB_LINK_TARGET, TD_WEB_NAME, VGEM_DMABUF_CMDLINE_TOKEN,
 };
 use crate::types::{Recipe, Step};
 use td_engine::allocation;
@@ -1434,6 +1433,7 @@ const TD_UTIL_APPLETS: &[&str] = &[
     "uname",
     "true",
     "false",
+    "link",
 ];
 
 /// The core file/text userland, served by the uutils `coreutils` multicall (#547). Every
@@ -1447,11 +1447,11 @@ const UUTILS_APPLETS: &[&str] = &[
     "ls", "cat", "echo", "printf", "pwd", "cp", "mv", "rm", "mkdir", "rmdir", "ln", "id", "env",
     "df", "du", "chmod", "chown", "sleep", "sync", "wc", "head", "tail", "sort", "date", "whoami",
     "tty", "dd", "mktemp", "seq", "touch", "mknod", "kill", "readlink", "basename", "dirname",
-    "printenv", "link", "unlink", "cut", "tr", "expr", "tee", "uniq", "install", "mkfifo",
-    "timeout", "yes", "fold", "stat",
+    "printenv", "unlink", "cut", "tr", "expr", "tee", "uniq", "install", "mkfifo", "timeout",
+    "yes", "fold", "stat",
 ];
 
-enum UutilsProbe {
+enum CoreProbe {
     Output {
         applet: &'static str,
         args: &'static str,
@@ -1469,30 +1469,30 @@ enum UutilsProbe {
     Mkfifo,
 }
 
-const UUTILS_BEHAVIOR_PROBES: &[UutilsProbe] = &[
-    UutilsProbe::Output {
+const CORE_BEHAVIOR_PROBES: &[CoreProbe] = &[
+    CoreProbe::Output {
         applet: "basename",
-        args: "/tmp/td-uutils-probe/source",
+        args: "/tmp/td-core-probe/source",
         expected: "source",
     },
-    UutilsProbe::Output {
+    CoreProbe::Output {
         applet: "dirname",
-        args: "/tmp/td-uutils-probe/source",
-        expected: "/tmp/td-uutils-probe",
+        args: "/tmp/td-core-probe/source",
+        expected: "/tmp/td-core-probe",
     },
-    UutilsProbe::Cut,
-    UutilsProbe::Tr,
-    UutilsProbe::Expr,
-    UutilsProbe::Printenv,
-    UutilsProbe::Link,
-    UutilsProbe::Unlink,
-    UutilsProbe::Tee,
-    UutilsProbe::Uniq,
-    UutilsProbe::Install,
-    UutilsProbe::Mkfifo,
+    CoreProbe::Cut,
+    CoreProbe::Tr,
+    CoreProbe::Expr,
+    CoreProbe::Printenv,
+    CoreProbe::Link,
+    CoreProbe::Unlink,
+    CoreProbe::Tee,
+    CoreProbe::Uniq,
+    CoreProbe::Install,
+    CoreProbe::Mkfifo,
 ];
 
-impl UutilsProbe {
+impl CoreProbe {
     fn applet(&self) -> &'static str {
         match self {
             Self::Output { applet, .. } => applet,
@@ -1512,100 +1512,100 @@ impl UutilsProbe {
 
 /// Render one unprivileged `/bin` behavior check. The result is embedded in a
 /// single-quoted `/bin/sh -c` script, so it must contain no single quotes.
-fn uutils_behavior_probe(probe: &UutilsProbe) -> String {
+fn core_behavior_probe(probe: &CoreProbe) -> String {
     let applet = probe.applet();
     match probe {
-        UutilsProbe::Output { args, expected, .. } => format!(
+        CoreProbe::Output { args, expected, .. } => format!(
             "if o=$(/bin/{applet} {args} 2>&1); then \
              [ \"$o\" = \"{expected}\" ] || \
-             {{ echo \"uutils: /bin/{applet} returned unexpected output: $o\"; u=0; }}; \
-             else echo \"uutils: /bin/{applet} failed: $o\"; u=0; fi; "
+             {{ echo \"core tools: /bin/{applet} returned unexpected output: $o\"; u=0; }}; \
+             else echo \"core tools: /bin/{applet} failed: $o\"; u=0; fi; "
         ),
-        UutilsProbe::Cut => format!(
+        CoreProbe::Cut => format!(
             "if o=$(/bin/printf \"%s\\n\" left:right | /bin/{applet} -d: -f2 2>&1); then \
              [ \"$o\" = right ] || \
-             {{ echo \"uutils: /bin/{applet} returned unexpected output: $o\"; u=0; }}; \
-             else echo \"uutils: /bin/{applet} failed: $o\"; u=0; fi; "
+             {{ echo \"core tools: /bin/{applet} returned unexpected output: $o\"; u=0; }}; \
+             else echo \"core tools: /bin/{applet} failed: $o\"; u=0; fi; "
         ),
-        UutilsProbe::Tr => format!(
+        CoreProbe::Tr => format!(
             "if o=$(/bin/printf \"%s\\n\" TD | /bin/{applet} A-Z a-z 2>&1); then \
              [ \"$o\" = td ] || \
-             {{ echo \"uutils: /bin/{applet} returned unexpected output: $o\"; u=0; }}; \
-             else echo \"uutils: /bin/{applet} failed: $o\"; u=0; fi; "
+             {{ echo \"core tools: /bin/{applet} returned unexpected output: $o\"; u=0; }}; \
+             else echo \"core tools: /bin/{applet} failed: $o\"; u=0; fi; "
         ),
-        UutilsProbe::Expr => format!(
+        CoreProbe::Expr => format!(
             "if o=$(/bin/{applet} abc : \"a.*\" 2>&1); then \
              [ \"$o\" = 3 ] || \
-             {{ echo \"uutils: /bin/{applet} returned unexpected output: $o\"; u=0; }}; \
-             else echo \"uutils: /bin/{applet} failed: $o\"; u=0; fi; "
+             {{ echo \"core tools: /bin/{applet} returned unexpected output: $o\"; u=0; }}; \
+             else echo \"core tools: /bin/{applet} failed: $o\"; u=0; fi; "
         ),
-        UutilsProbe::Printenv => format!(
-            "TD_UUTILS_PROBE=td-uutils-v1; export TD_UUTILS_PROBE; \
-             if o=$(/bin/{applet} TD_UUTILS_PROBE 2>&1); then \
-             [ \"$o\" = td-uutils-v1 ] || \
-             {{ echo \"uutils: /bin/{applet} returned unexpected output: $o\"; u=0; }}; \
-             else echo \"uutils: /bin/{applet} failed: $o\"; u=0; fi; "
+        CoreProbe::Printenv => format!(
+            "TD_CORE_PROBE=td-core-v1; export TD_CORE_PROBE; \
+             if o=$(/bin/{applet} TD_CORE_PROBE 2>&1); then \
+             [ \"$o\" = td-core-v1 ] || \
+             {{ echo \"core tools: /bin/{applet} returned unexpected output: $o\"; u=0; }}; \
+             else echo \"core tools: /bin/{applet} failed: $o\"; u=0; fi; "
         ),
-        UutilsProbe::Link => format!(
-            "if /bin/printf \"%s\\n\" td-uutils-before > /tmp/td-uutils-probe/source; then \
-             if /bin/{applet} /tmp/td-uutils-probe/source /tmp/td-uutils-probe/hard; then \
-             if [ -h /tmp/td-uutils-probe/hard ]; then \
-             echo \"uutils: /bin/{applet} created a symbolic link\"; u=0; \
-             elif /bin/printf \"%s\\n\" td-uutils-after > /tmp/td-uutils-probe/source; then \
-             if o=$(/bin/cat /tmp/td-uutils-probe/hard 2>&1); then \
-             if [ \"$o\" = td-uutils-after ]; then h=1; \
-             else echo \"uutils: /bin/{applet} hard-link contents mismatch: $o\"; u=0; fi; \
-             else echo \"uutils: /bin/cat could not read hard link: $o\"; u=0; fi; \
-             else echo \"uutils: /bin/printf could not rewrite hard-link source\"; u=0; fi; \
-             else echo \"uutils: /bin/{applet} failed\"; u=0; fi; \
-             else echo \"uutils: /bin/printf could not seed hard-link source\"; u=0; fi; "
+        CoreProbe::Link => format!(
+            "if /bin/printf \"%s\\n\" td-core-before > /tmp/td-core-probe/source; then \
+             if /bin/{applet} /tmp/td-core-probe/source /tmp/td-core-probe/hard; then \
+             if [ -h /tmp/td-core-probe/hard ]; then \
+             echo \"core tools: /bin/{applet} created a symbolic link\"; u=0; \
+             elif /bin/printf \"%s\\n\" td-core-after > /tmp/td-core-probe/source; then \
+             if o=$(/bin/cat /tmp/td-core-probe/hard 2>&1); then \
+             if [ \"$o\" = td-core-after ]; then h=1; \
+             else echo \"core tools: /bin/{applet} hard-link contents mismatch: $o\"; u=0; fi; \
+             else echo \"core tools: /bin/cat could not read hard link: $o\"; u=0; fi; \
+             else echo \"core tools: /bin/printf could not rewrite hard-link source\"; u=0; fi; \
+             else echo \"core tools: /bin/{applet} failed\"; u=0; fi; \
+             else echo \"core tools: /bin/printf could not seed hard-link source\"; u=0; fi; "
         ),
-        UutilsProbe::Unlink => format!(
+        CoreProbe::Unlink => format!(
             "if [ \"$h\" = 1 ]; then \
-             if /bin/{applet} /tmp/td-uutils-probe/hard; then \
-             if [ -e /tmp/td-uutils-probe/hard ] || \
-             [ -h /tmp/td-uutils-probe/hard ]; then \
-             echo \"uutils: /bin/{applet} left the directory entry present\"; u=0; fi; \
-             if o=$(/bin/cat /tmp/td-uutils-probe/source 2>&1); then \
-             [ \"$o\" = td-uutils-after ] || \
-             {{ echo \"uutils: /bin/{applet} source contents mismatch: $o\"; u=0; }}; \
-             else echo \"uutils: /bin/cat could not read source after unlink: $o\"; u=0; fi; \
-             else echo \"uutils: /bin/{applet} failed\"; u=0; fi; fi; "
+             if /bin/{applet} /tmp/td-core-probe/hard; then \
+             if [ -e /tmp/td-core-probe/hard ] || \
+             [ -h /tmp/td-core-probe/hard ]; then \
+             echo \"core tools: /bin/{applet} left the directory entry present\"; u=0; fi; \
+             if o=$(/bin/cat /tmp/td-core-probe/source 2>&1); then \
+             [ \"$o\" = td-core-after ] || \
+             {{ echo \"core tools: /bin/{applet} source contents mismatch: $o\"; u=0; }}; \
+             else echo \"core tools: /bin/cat could not read source after unlink: $o\"; u=0; fi; \
+             else echo \"core tools: /bin/{applet} failed\"; u=0; fi; fi; "
         ),
-        UutilsProbe::Tee => format!(
-            "if /bin/printf \"%s\\n\" td | /bin/{applet} /tmp/td-uutils-probe/tee > /dev/null && \
-             /bin/printf \"%s\\n\" more | /bin/{applet} -a /tmp/td-uutils-probe/tee > /dev/null; then \
-             if o=$(/bin/tr -d \"\\n\" < /tmp/td-uutils-probe/tee 2>&1); then \
+        CoreProbe::Tee => format!(
+            "if /bin/printf \"%s\\n\" td | /bin/{applet} /tmp/td-core-probe/tee > /dev/null && \
+             /bin/printf \"%s\\n\" more | /bin/{applet} -a /tmp/td-core-probe/tee > /dev/null; then \
+             if o=$(/bin/tr -d \"\\n\" < /tmp/td-core-probe/tee 2>&1); then \
              [ \"$o\" = tdmore ] || \
-             {{ echo \"uutils: /bin/{applet} wrote unexpected contents: $o\"; u=0; }}; \
-             else echo \"uutils: /bin/tr could not read the tee output: $o\"; u=0; fi; \
-             else echo \"uutils: /bin/{applet} failed\"; u=0; fi; "
+             {{ echo \"core tools: /bin/{applet} wrote unexpected contents: $o\"; u=0; }}; \
+             else echo \"core tools: /bin/tr could not read the tee output: $o\"; u=0; fi; \
+             else echo \"core tools: /bin/{applet} failed\"; u=0; fi; "
         ),
-        UutilsProbe::Uniq => format!(
+        CoreProbe::Uniq => format!(
             "if o=$(/bin/printf \"%s\\n\" a a b | /bin/{applet} | /bin/tr -d \"\\n\" 2>&1); then \
              [ \"$o\" = ab ] || \
-             {{ echo \"uutils: /bin/{applet} returned unexpected output: $o\"; u=0; }}; \
-             else echo \"uutils: /bin/{applet} failed: $o\"; u=0; fi; "
+             {{ echo \"core tools: /bin/{applet} returned unexpected output: $o\"; u=0; }}; \
+             else echo \"core tools: /bin/{applet} failed: $o\"; u=0; fi; "
         ),
-        UutilsProbe::Install => format!(
-            "if /bin/printf \"%s\\n\" td-install > /tmp/td-uutils-probe/install-src && \
-             /bin/{applet} -m 640 /tmp/td-uutils-probe/install-src /tmp/td-uutils-probe/install-dst; then \
-             o=$(/bin/cat /tmp/td-uutils-probe/install-dst 2>&1); \
+        CoreProbe::Install => format!(
+            "if /bin/printf \"%s\\n\" td-install > /tmp/td-core-probe/install-src && \
+             /bin/{applet} -m 640 /tmp/td-core-probe/install-src /tmp/td-core-probe/install-dst; then \
+             o=$(/bin/cat /tmp/td-core-probe/install-dst 2>&1); \
              [ \"$o\" = td-install ] || \
-             {{ echo \"uutils: /bin/{applet} installed unexpected contents: $o\"; u=0; }}; \
-             m=$(/bin/ls -l /tmp/td-uutils-probe/install-dst | /bin/cut -c1-10); \
+             {{ echo \"core tools: /bin/{applet} installed unexpected contents: $o\"; u=0; }}; \
+             m=$(/bin/ls -l /tmp/td-core-probe/install-dst | /bin/cut -c1-10); \
              [ \"$m\" = -rw-r----- ] || \
-             {{ echo \"uutils: /bin/{applet} -m 640 left mode $m\"; u=0; }}; \
-             else echo \"uutils: /bin/{applet} failed\"; u=0; fi; "
+             {{ echo \"core tools: /bin/{applet} -m 640 left mode $m\"; u=0; }}; \
+             else echo \"core tools: /bin/{applet} failed\"; u=0; fi; "
         ),
-        UutilsProbe::Mkfifo => format!(
-            "if /bin/{applet} -m 600 /tmp/td-uutils-probe/fifo; then \
-             [ -p /tmp/td-uutils-probe/fifo ] || \
-             {{ echo \"uutils: /bin/{applet} did not make a fifo\"; u=0; }}; \
-             m=$(/bin/ls -l /tmp/td-uutils-probe/fifo | /bin/cut -c1-10); \
+        CoreProbe::Mkfifo => format!(
+            "if /bin/{applet} -m 600 /tmp/td-core-probe/fifo; then \
+             [ -p /tmp/td-core-probe/fifo ] || \
+             {{ echo \"core tools: /bin/{applet} did not make a fifo\"; u=0; }}; \
+             m=$(/bin/ls -l /tmp/td-core-probe/fifo | /bin/cut -c1-10); \
              [ \"$m\" = prw------- ] || \
-             {{ echo \"uutils: /bin/{applet} -m 600 left mode $m\"; u=0; }}; \
-             else echo \"uutils: /bin/{applet} failed\"; u=0; fi; "
+             {{ echo \"core tools: /bin/{applet} -m 600 left mode $m\"; u=0; }}; \
+             else echo \"core tools: /bin/{applet} failed\"; u=0; fi; "
         ),
     }
 }
@@ -4930,7 +4930,7 @@ fn td_util_probe_args(applet: &str) -> &'static str {
         "diff" => " /etc/os-release /etc/os-release",
         "flock" => " -n -s /etc/os-release /bin/true",
         // A health probe has no terminal to reset.
-        "reset" | "tar" => " --help",
+        "reset" | "tar" | "link" => " --help",
         "which" => " sh",
         "less" => " /etc/os-release",
         _ => "",
@@ -4976,9 +4976,9 @@ fn build_bootsuccess(sys: &SystemDef) -> String {
     } else {
         BOOT_SUCCESS_RETRY_MAX_SECS
     };
-    let mut uutils_behavior_probes = String::new();
-    for probe in UUTILS_BEHAVIOR_PROBES {
-        uutils_behavior_probes.push_str(&uutils_behavior_probe(probe));
+    let mut core_behavior_probes = String::new();
+    for probe in CORE_BEHAVIOR_PROBES {
+        core_behavior_probes.push_str(&core_behavior_probe(probe));
     }
     // These run through `exec-primary` as the unprivileged user, so the dmesg leg needs an unprivileged
     // /dev/kmsg read — which linux-x86-64 guarantees by pinning CONFIG_SECURITY_DMESG_RESTRICT
@@ -5223,14 +5223,14 @@ fn build_bootsuccess(sys: &SystemDef) -> String {
          healthy=1; \
          if {PRIMARY_PROBE_LAUNCHER} /bin/sh -c \
          'u=1; h=0; o=; m=; /bin/cat /etc/os-release >/dev/null 2>&1 || \
-         {{ echo \"uutils: /bin/cat failed\"; u=0; }}; \
-         /bin/rm -rf /tmp/td-uutils-probe; \
-         /bin/mkdir /tmp/td-uutils-probe || \
-         {{ echo \"uutils: /bin/mkdir could not create probe directory\"; u=0; }}; \
-         {uutils_behavior_probes}/bin/rm -rf /tmp/td-uutils-probe || \
-         {{ echo \"uutils: /bin/rm could not remove probe directory\"; u=0; }}; \
+         {{ echo \"core tools: /bin/cat failed\"; u=0; }}; \
+         /bin/rm -rf /tmp/td-core-probe; \
+         /bin/mkdir /tmp/td-core-probe || \
+         {{ echo \"core tools: /bin/mkdir could not create probe directory\"; u=0; }}; \
+         {core_behavior_probes}/bin/rm -rf /tmp/td-core-probe || \
+         {{ echo \"core tools: /bin/rm could not remove probe directory\"; u=0; }}; \
          [ \"$u\" = 1 ]'; then \
-         [ \"$mu\" = 1 ] || {{ echo {UUTILS_RUNTIME_MARKER}; mu=1; }}; else healthy=0; fi; \
+         [ \"$mu\" = 1 ] || {{ echo {CORE_TOOLS_RUNTIME_MARKER}; mu=1; }}; else healthy=0; fi; \
          if {PRIMARY_PROBE_LAUNCHER} /bin/sh -c \
          'n=$(/bin/hostname) && [ -n \"$n\" ] || exit 1; \
          r=$(/bin/rg --color never --no-filename --fixed-strings --line-regexp -- \
@@ -15847,25 +15847,25 @@ td_login() {
     }
 
     #[test]
-    fn uutils_expansion_is_shipped_and_behavior_probed() {
+    fn core_tools_are_shipped_and_behavior_probed() {
         let mut probed = std::collections::BTreeSet::new();
-        for probe in UUTILS_BEHAVIOR_PROBES {
+        for probe in CORE_BEHAVIOR_PROBES {
             let applet = probe.applet();
             assert!(
-                UUTILS_APPLETS.contains(&applet),
-                "probed applet '{applet}' is not shipped in the uutils /bin farm"
+                UUTILS_APPLETS.contains(&applet) != TD_UTIL_APPLETS.contains(&applet),
+                "probed applet '{applet}' is missing from /bin"
             );
             assert!(
                 probed.insert(applet),
-                "uutils applet '{applet}' has duplicate behavior probes"
+                "core applet '{applet}' has duplicate behavior probes"
             );
         }
 
         let bootsuccess = build_bootsuccess(&SYSTEM);
         let mut rendered_probes = String::new();
-        for probe in UUTILS_BEHAVIOR_PROBES {
+        for probe in CORE_BEHAVIOR_PROBES {
             let applet = probe.applet();
-            let segment = uutils_behavior_probe(probe);
+            let segment = core_behavior_probe(probe);
             rendered_probes.push_str(&segment);
             assert!(
                 !segment.contains('\''),
@@ -15875,7 +15875,7 @@ td_login() {
                 bootsuccess.contains(&segment),
                 "the health target does not carry the generated /bin/{applet} probe"
             );
-            if let UutilsProbe::Output { args, expected, .. } = probe {
+            if let CoreProbe::Output { args, expected, .. } = probe {
                 for (label, value) in [("argument", *args), ("expected output", *expected)] {
                     assert!(
                         value.bytes().all(|byte| {
@@ -15890,51 +15890,51 @@ td_login() {
         for (contract, expected) in [
             (
                 "basename exact output",
-                "if o=$(/bin/basename /tmp/td-uutils-probe/source 2>&1); then \
+                "if o=$(/bin/basename /tmp/td-core-probe/source 2>&1); then \
                  [ \"$o\" = \"source\" ]",
             ),
             (
                 "dirname exact output",
-                "if o=$(/bin/dirname /tmp/td-uutils-probe/source 2>&1); then \
-                 [ \"$o\" = \"/tmp/td-uutils-probe\" ]",
+                "if o=$(/bin/dirname /tmp/td-core-probe/source 2>&1); then \
+                 [ \"$o\" = \"/tmp/td-core-probe\" ]",
             ),
-            ("printenv exact lookup", "/bin/printenv TD_UUTILS_PROBE"),
+            ("printenv exact lookup", "/bin/printenv TD_CORE_PROBE"),
             (
                 "hard-link creation",
-                "/bin/link /tmp/td-uutils-probe/source /tmp/td-uutils-probe/hard",
+                "/bin/link /tmp/td-core-probe/source /tmp/td-core-probe/hard",
             ),
             (
                 "hard link is not a symlink",
-                "if [ -h /tmp/td-uutils-probe/hard ]; then",
+                "if [ -h /tmp/td-core-probe/hard ]; then",
             ),
             (
                 "hard-link identity",
-                "if o=$(/bin/cat /tmp/td-uutils-probe/hard 2>&1); then \
-                 if [ \"$o\" = td-uutils-after ]; then h=1",
+                "if o=$(/bin/cat /tmp/td-core-probe/hard 2>&1); then \
+                 if [ \"$o\" = td-core-after ]; then h=1",
             ),
-            ("unlink removal", "/bin/unlink /tmp/td-uutils-probe/hard"),
+            ("unlink removal", "/bin/unlink /tmp/td-core-probe/hard"),
             (
                 "unlink entry absence",
-                "if [ -e /tmp/td-uutils-probe/hard ] || \
-                 [ -h /tmp/td-uutils-probe/hard ]; then",
+                "if [ -e /tmp/td-core-probe/hard ] || \
+                 [ -h /tmp/td-core-probe/hard ]; then",
             ),
             (
                 "unlink source preservation",
-                "if o=$(/bin/cat /tmp/td-uutils-probe/source 2>&1); then \
-                 [ \"$o\" = td-uutils-after ]",
+                "if o=$(/bin/cat /tmp/td-core-probe/source 2>&1); then \
+                 [ \"$o\" = td-core-after ]",
             ),
         ] {
             assert!(
                 bootsuccess.contains(expected),
-                "the uutils probe does not enforce {contract}"
+                "the core probe does not enforce {contract}"
             );
         }
-        let link = UUTILS_BEHAVIOR_PROBES
+        let link = CORE_BEHAVIOR_PROBES
             .iter()
-            .position(|probe| matches!(probe, UutilsProbe::Link));
-        let unlink = UUTILS_BEHAVIOR_PROBES
+            .position(|probe| matches!(probe, CoreProbe::Link));
+        let unlink = CORE_BEHAVIOR_PROBES
             .iter()
-            .position(|probe| matches!(probe, UutilsProbe::Unlink));
+            .position(|probe| matches!(probe, CoreProbe::Unlink));
         assert!(
             matches!((link, unlink), (Some(link), Some(unlink)) if link < unlink),
             "the link probe must create the hard link before unlink consumes it"
@@ -15942,19 +15942,19 @@ td_login() {
         let gated_probes = format!(
             "if {PRIMARY_PROBE_LAUNCHER} /bin/sh -c \
              'u=1; h=0; o=; m=; /bin/cat /etc/os-release >/dev/null 2>&1 || \
-             {{ echo \"uutils: /bin/cat failed\"; u=0; }}; \
-             /bin/rm -rf /tmp/td-uutils-probe; \
-             /bin/mkdir /tmp/td-uutils-probe || \
-             {{ echo \"uutils: /bin/mkdir could not create probe directory\"; u=0; }}; \
-             {rendered_probes}/bin/rm -rf /tmp/td-uutils-probe || \
-             {{ echo \"uutils: /bin/rm could not remove probe directory\"; u=0; }}; \
+             {{ echo \"core tools: /bin/cat failed\"; u=0; }}; \
+             /bin/rm -rf /tmp/td-core-probe; \
+             /bin/mkdir /tmp/td-core-probe || \
+             {{ echo \"core tools: /bin/mkdir could not create probe directory\"; u=0; }}; \
+             {rendered_probes}/bin/rm -rf /tmp/td-core-probe || \
+             {{ echo \"core tools: /bin/rm could not remove probe directory\"; u=0; }}; \
              [ \"$u\" = 1 ]'; then \
-             [ \"$mu\" = 1 ] || {{ echo {UUTILS_RUNTIME_MARKER}; mu=1; }}; \
+             [ \"$mu\" = 1 ] || {{ echo {CORE_TOOLS_RUNTIME_MARKER}; mu=1; }}; \
              else healthy=0; fi;"
         );
         assert!(
             bootsuccess.contains(&gated_probes),
-            "the complete unprivileged behavior probe must gate the uutils marker"
+            "the complete unprivileged behavior probe must gate the core tools marker"
         );
     }
 
@@ -17948,19 +17948,19 @@ different deployment'; healthy=0; else echo {marker}; fi; fi;",
                 && profile.contains("exit"),
             "profile must exit on the autotest cmdline token so the headless boot powers off"
         );
-        // The root-owned target must prove uutils runs as the unprivileged user before
+        // The root-owned target must prove the core tools run as the unprivileged user before
         // it emits the marker, so a broken runtime closure reds the oracle.
         assert!(
-            bootsuccess.contains(UUTILS_RUNTIME_MARKER),
-            "the root-owned target must emit the uutils runtime marker"
+            bootsuccess.contains(CORE_TOOLS_RUNTIME_MARKER),
+            "the root-owned target must emit the core tools runtime marker"
         );
         assert!(
             bootsuccess.contains("/bin/cat /etc/os-release")
                 && bootsuccess.find("/bin/cat /etc/os-release").unwrap()
                     < bootsuccess
-                        .find(&format!("echo {UUTILS_RUNTIME_MARKER}"))
+                        .find(&format!("echo {CORE_TOOLS_RUNTIME_MARKER}"))
                         .unwrap(),
-            "the uutils marker must follow a successful unprivileged absolute-path invocation"
+            "the core tools marker must follow a successful unprivileged absolute-path invocation"
         );
         assert!(
             bootsuccess.contains("finish td-boot-failure-v1")

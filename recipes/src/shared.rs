@@ -1231,9 +1231,9 @@ pub const SYSTEM_SHUTDOWN_MARKER: &str = "TD-SHUTDOWN-OK";
 /// greeter" success line.
 pub const GREETER_MARKER: &str = "TD-GREETER-OK";
 
-/// Printed after unprivileged uutils behavior probes pass by absolute `/bin` path.
+/// Printed after unprivileged core tool behavior probes pass by absolute `/bin` path.
 /// Shape checks prove only static closure; the greeter can otherwise false-pass (#547).
-pub const UUTILS_RUNTIME_MARKER: &str = "TD-UUTILS-RUN-OK";
+pub const CORE_TOOLS_RUNTIME_MARKER: &str = "TD-CORE-TOOLS-RUN-OK";
 
 /// Printed by the root-owned health target only after unprivileged `/bin/rg` finds
 /// the exact hostname line and `/bin/fd` finds the exact hostname path on the EROFS
