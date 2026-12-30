@@ -47,8 +47,11 @@ struct Answers {
     shut: bool,
     /// None is after the next transaction.
     last: bool,
-    /// A snapshot is not begun.
-    cut: bool,
+    /// How many more snapshots are begun, and other reads made, if not all.
+    begins: Option<usize>,
+    queries: Option<usize>,
+    /// Another store than the gate's own, for new connections.
+    store: Option<std::path::PathBuf>,
     /// The transactions that were refused.
     refused: BTreeSet<Vec<u8>>,
 }
@@ -58,7 +61,8 @@ impl Answers {
         match kind {
             Kind::Hello if self.shut => Some(Says::Full),
             Kind::Hello => self.greets.pop_front(),
-            Kind::Begin if self.cut => Some(Says::Cut),
+            Kind::Begin if spent(&mut self.begins) => Some(Says::Cut),
+            Kind::Query if spent(&mut self.queries) => Some(Says::Cut),
             Kind::Query => self.reads.pop_front(),
             Kind::Txn if self.first > 0 => {
                 self.first -= 1;
@@ -77,6 +81,13 @@ impl Answers {
     fn shuts(&mut self, kind: Kind) {
         self.shut |= self.last && kind == Kind::Txn;
     }
+}
+
+/// Whether none of these is left.
+fn spent(left: &mut Option<usize>) -> bool {
+    let spent = *left == Some(0);
+    *left = left.map(|n| n.saturating_sub(1));
+    spent
 }
 
 /// Stands between the forge and its store.
@@ -101,7 +112,8 @@ impl Gate {
         let shared = answers.clone();
         std::thread::spawn(move || {
             for client in listener.incoming() {
-                let (store, answers) = (store.clone(), shared.clone());
+                let other = shared.lock().unwrap().store.clone();
+                let (store, answers) = (other.unwrap_or(store.clone()), shared.clone());
                 std::thread::spawn(move || pass(client.ok()?, &store, &answers));
             }
         });
@@ -126,9 +138,10 @@ impl Gate {
         });
     }
 
-    fn cut_snapshots(&self) {
+    /// Cut the connection at each snapshot after `first`.
+    fn cut_snapshots(&self, first: usize) {
         self.set(Answers {
-            cut: true,
+            begins: Some(first),
             ..Answers::default()
         });
     }
@@ -539,7 +552,7 @@ fn a_refused_form_says_why_though_the_store_fails() {
     let (_service, site) = issues::site_over(&f, gate.run.path());
     site.post("new=issue&area=other&title=One&text=Two", 303);
     let revision = pin(&f).split_once(':').unwrap().0.to_owned();
-    gate.cut_snapshots();
+    gate.cut_snapshots(0);
     for (form, status, why, typed) in [
         (
             format!("say={revision}&text="),
@@ -557,6 +570,57 @@ fn a_refused_form_says_why_though_the_store_fails() {
         let html = site.post(&form, status);
         assert!(html.contains(why) && html.contains(typed), "{html}");
         assert!(!html.contains("not certain"), "{html}");
+    }
+}
+
+/// An action without a text says why it was refused, too, and one that
+/// accepts another state than there is now is not offered again.
+#[test]
+#[ignore = "requires host Git"]
+fn a_refused_action_says_why_though_the_store_fails() {
+    let (f, _, p) = unreviewed("branch");
+    opinion::review(&f, "wait", "Fix it.");
+    let gate = Gate::new(&f);
+    let (_service, site) = issues::site_over(&f, gate.run.path());
+    site.post("new=issue&area=other&title=One&text=Two", 303);
+    let accept = form(&site.get(&format!("pr={}", p.ticket), 200), "accept");
+    opinion::review(&f, "wait", "Also this.");
+    gate.cut_snapshots(0);
+    for form in ["priority=1001.9&to=now", "reopen=1001.1", "release=1001"] {
+        let html = site.post(form, 409);
+        assert!(html.contains("Not saved: "), "{form}: {html}");
+        assert!(html.contains(r#"href="/?issue=1001""#), "{form}: {html}");
+        assert!(!html.contains("not certain"), "{form}: {html}");
+    }
+    // The one that finds the new review.
+    gate.cut_snapshots(1);
+    let html = site.post(&format!("{accept}&text=My+%3Cwords"), 409);
+    assert!(html.contains("its reviews changed since"), "{html}");
+    assert!(html.contains("My &lt;words"), "{html}");
+    assert!(!html.contains(r#"name="accept""#), "{html}");
+}
+
+/// A command that names several branches is as any other if it names one.
+#[test]
+#[ignore = "requires host Git"]
+fn a_command_for_one_branch_may_be_tried_again_later() {
+    let (f, gate, _) = start();
+    gate.push(&f, &[&format!("HEAD:{TOPIC}")]);
+    ready(&f);
+    for args in [
+        &["land-now", "repo", TOPIC, "--", "Good."][..],
+        &["accept-review", "repo", TOPIC, "--", "Good."],
+        &["unaccept-review", "repo", TOPIC],
+    ] {
+        if args.first() == Some(&"land-now") {
+            gate.always(Says::Room);
+        } else {
+            gate.shut();
+        }
+        let out = gate.output(&f, args);
+        let why = said(&out);
+        assert_eq!(out.status.code(), Some(75), "{args:?}: {why}");
+        assert!(why.contains("nothing was changed by this"), "{why}");
     }
 }
 
@@ -616,17 +680,24 @@ fn an_acceptance_of_several_waits_for_the_first_alone() {
 }
 
 /// The result of a check waits at the forge for the store, and its worker
-/// for the receipt; one whose attempt ended meanwhile waits no longer.
+/// for the receipt; one whose attempt ended meanwhile waits no longer, nor
+/// does one of another store.
 #[test]
 #[ignore = "requires host Git"]
 fn a_checks_result_waits_for_the_store() {
-    for ends in [false, true] {
+    for end in ["recorded", "ended", "another store"] {
         let (f, gate, tip) = start();
         gate.push(&f, &[&format!("HEAD:{TOPIC}")]);
         ready(&f);
         let bin = schedule::bridge(f.scratch.path());
         let file = |name: &str| fs::File::create(f.scratch.join(name)).unwrap();
-        let mut check = schedule::worker(&f, &bin, SUITE, "wait", "once");
+        // A worker does not keep what the endpoint says.
+        let endpoint = f.scratch.join("endpoint.log");
+        let plain = schedule::worker(&f, &bin, SUITE, "wait", "once");
+        let mut args: Vec<_> = plain.get_args().map(|a| a.to_str().unwrap()).collect();
+        let at = args.iter().position(|a| *a == "--connect").unwrap() + 1;
+        args.splice(at..at, [bin.as_str(), "stderr", endpoint.to_str().unwrap()]);
+        let mut check = f.command(&args);
         check
             .env("TD_FORGE_RUN", gate.run.path())
             .stdout(file("out"))
@@ -642,36 +713,65 @@ fn a_checks_result_waits_for_the_store() {
             job.split(' ').next().unwrap()
         );
         wait_for(|| gate.status(&f).contains(&waits));
-        assert!(gate.refused() > 0);
+        let tried = gate.refused();
+        assert!(tried > 0);
         assert!(check.0.try_wait().unwrap().is_none(), "{}", log());
-        if ends {
-            f.git(&["commit", "--amend", "-m", "two"]);
-            let to = format!("--force-with-lease={TOPIC}:{tip}");
-            let out = channel(f.scratch.path(), f.db.run(), &f.scratch.join("repo"))
-                .env("TD_TEST_AGENT", "beta")
-                .args(["push", &to, "host:td.git", &format!("HEAD:{TOPIC}")])
-                .output()
-                .unwrap();
-            assert!(out.status.success(), "{}", said(&out));
-        } else {
-            let out = gate.output(&f, &["set-builder", "repo", "other", "0", "1", "1"]);
-            assert_eq!(out.status.code(), Some(75), "{}", said(&out));
-            gate.next(&[]);
+        let mut other = None;
+        match end {
+            "recorded" => {
+                let out = gate.output(&f, &["set-builder", "repo", "other", "0", "1", "1"]);
+                assert_eq!(out.status.code(), Some(75), "{}", said(&out));
+                gate.next(&[]);
+            }
+            "ended" => {
+                f.git(&["commit", "--amend", "-m", "two"]);
+                let to = format!("--force-with-lease={TOPIC}:{tip}");
+                let out = channel(f.scratch.path(), f.db.run(), &f.scratch.join("repo"))
+                    .env("TD_TEST_AGENT", "beta")
+                    .args(["push", &to, "host:td.git", &format!("HEAD:{TOPIC}")])
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "{}", said(&out));
+                // Told once that it ended, it asks the store no more.
+                gate.set(Answers {
+                    always: Some(Says::Room),
+                    queries: Some(1),
+                    ..Answers::default()
+                });
+            }
+            _ => {
+                let (f, ..) = other.insert(start());
+                // While it waits for the first store, so that it finds the
+                // other when it asks how the job stands.
+                wait_for(|| gate.refused() > tried);
+                gate.set(Answers {
+                    always: Some(Says::Room),
+                    store: Some(f.db.run().join("forge/socket")),
+                    ..Answers::default()
+                });
+            }
         }
         let mut status = None;
         wait_for(|| {
             status = check.0.try_wait().unwrap();
             status.is_some()
         });
+        gate.next(&[]);
         let out = fs::read_to_string(f.scratch.join("out")).unwrap();
         assert!(!gate.status(&f).contains(&waits));
-        assert!(status.unwrap().success(), "{}", log());
-        if ends {
-            assert!(!out.contains(" pass "), "{out}");
-        } else {
-            assert!(out.contains(" pass "), "{out}");
-            let log = f.run(&["candidate-log", "repo", TOPIC, &pin(&f)]);
-            assert!(!log.is_empty());
+        let done = status.unwrap().success();
+        assert_eq!(done, end != "another store", "{end}: {}", log());
+        assert_eq!(out.contains(" pass "), end == "recorded", "{end}: {out}");
+        match end {
+            "recorded" => {
+                let log = f.run(&["candidate-log", "repo", TOPIC, &pin(&f)]);
+                assert!(!log.is_empty());
+            }
+            "ended" => {}
+            _ => {
+                let said = fs::read_to_string(&endpoint).unwrap();
+                assert!(said.contains("check queue store changed"), "{said}");
+            }
         }
     }
 }

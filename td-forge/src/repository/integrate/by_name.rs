@@ -571,9 +571,13 @@ pub(super) fn land_now(
         writeln!(out, "{}: {how}, {}", short(w.name.as_str()), Brief(w.tip))?;
     }
     out.flush()?;
+    let one = list.len() == 1;
     let mut left = list.iter_mut().filter(|w| !w.landed);
     while let Some(w) = left.next() {
         if let Err(e) = bring(admission, path, w, reason, &mut out)? {
+            if one && e.passing().is_some() {
+                return Err(e);
+            }
             write!(out, "{}: stopped: ", short(w.name.as_str()))?;
             crate::report(&e, &mut out)?;
             for w in left {
@@ -815,6 +819,8 @@ pub(super) fn accept(
                 "{shown}: no longer accepted, {}: its review asks for a fix",
                 Brief(tip)
             )?,
+            // One alone is as any other command.
+            Err(e) if specs.len() == 1 && e.passing().is_some() => return Err(e),
             Err(e) => {
                 failed = true;
                 waited = e.passing();

@@ -530,8 +530,8 @@ fn apply(
             return Err(failure);
         }
         log(Some("comment form"), started, &failure);
-        let told = refused.or_else(|| for_now(&failure, true));
-        let (status, why) = told.unwrap_or((
+        let answer = refused.or_else(|| for_now(&failure, true));
+        let (status, why) = answer.unwrap_or((
             "500 Internal Server Error",
             "It is not certain that this was saved. Look at the push before you send it again.",
         ));
@@ -539,7 +539,8 @@ fn apply(
             topic,
             revision,
             now: Some(revision),
-            told: false,
+            // Such an acceptance is not offered again.
+            told: status == PASSED,
             text,
             hold,
             accept: accept.as_ref(),

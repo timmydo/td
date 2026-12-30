@@ -440,12 +440,12 @@ pub(super) fn offer(
             )
         })
     };
-    let result = match retained {
-        Retained::Dropped => None,
-        Retained::Bridge => Some(record(None, None)),
-        Retained::Kept(size) => Some(record(Some(size), again)),
+    let end = match retained {
+        Retained::Dropped => Ok(End::Ended),
+        Retained::Bridge => record(None, None),
+        Retained::Kept(size) => record(Some(size), again),
     };
-    if let (Some(Ok(())), "pass", Some(first)) = (&result, report.verdict, &job.first) {
+    if let (Ok(End::Recorded), "pass", Some(first)) = (&end, report.verdict, &job.first) {
         match job.group {
             Some(group) => second::file(admission, first, || {
                 group.branches().map(|(_, topic)| topic)
@@ -453,29 +453,30 @@ pub(super) fn offer(
             None => second::file(admission, first, || std::iter::once(job.item.name.as_str())),
         }
     }
-    // The attempt ended while the worker ran: take the report, keep no
-    // verdict, and say so, so the worker clears its slot.
-    let discard = |out| {
-        note(&job, "its attempt had ended; the report is discarded");
-        report
-            .discard(id, out)
-            .map_err(|e| Failure::CheckDelivered(id, e))
-    };
-    match result {
-        Some(Ok(())) => report
+    match end {
+        Ok(End::Recorded) => report
             .send(id, out)
             .map_err(|e| Failure::CheckDelivered(id, e)),
-        None => discard(out),
-        Some(Err(Failure::Refs(refs::Error::Stale)))
-            if matches!(state(path, &job), Ok(Some(false))) =>
-        {
-            discard(out)
+        // Take the report, keep no verdict, and say so, so the worker
+        // clears its slot.
+        Ok(End::Ended) => {
+            note(&job, "its attempt had ended; the report is discarded");
+            report
+                .discard(id, out)
+                .map_err(|e| Failure::CheckDelivered(id, e))
         }
-        Some(Err(e)) => {
+        Err(e) => {
             note(&job, "could not confirm the job, inspect job-log");
             Err(e)
         }
     }
+}
+
+/// What became of a job whose report is here.
+enum End {
+    Recorded,
+    /// Its attempt ended while the worker ran.
+    Ended,
 }
 
 /// `record` the job's result, again for as long as the store has no room or
@@ -484,31 +485,35 @@ fn in_the_end(
     path: &Path,
     job: &Job<'_>,
     record: impl Fn() -> Result<(), Failure>,
-) -> Result<(), Failure> {
-    let mut result = record();
-    if result.as_ref().err().and_then(Failure::passing).is_none() {
-        return result;
-    }
+) -> Result<End, Failure> {
     let mut hex = [0; 64];
     let name =
         format_into(&mut hex, format_args!("{}", Id::Sha256(job.id))).map_err(|_| invalid())?;
     let mut stalled = stalled::Service::new(stalled::RESULT, Some(name));
-    while let Some(why) = result.as_ref().err().and_then(Failure::passing) {
-        match state(path, job) {
-            // To be discarded.
-            Ok(Some(false)) => {
-                result = Err(refs::Error::Stale.into());
-                break;
-            }
-            Ok(None) => break,
+    let end = loop {
+        let Err(e) = record() else {
+            break Ok(End::Recorded);
+        };
+        let refused = e.passing();
+        if refused.is_none() && !matches!(e, Failure::Refs(refs::Error::Stale)) {
+            break Err(e);
+        }
+        let now = state(path, job);
+        let asked = now.as_ref().err().and_then(Failure::passing);
+        match now {
+            Ok(Some(false)) => break Ok(End::Ended),
+            Ok(None) => break Err(io::Error::other("check queue store changed").into()),
             Ok(Some(true)) | Err(_) => {}
         }
+        // Stale, and the store did not say why: only then is it asked again.
+        let Some(why) = refused.or(asked) else {
+            break Err(e);
+        };
         stalled.tell(Some(why));
         std::thread::sleep(CANCEL_POLL);
-        result = record();
-    }
+    };
     stalled.tell(None);
-    result
+    end
 }
 
 /// Where a report's bytes went before recording.

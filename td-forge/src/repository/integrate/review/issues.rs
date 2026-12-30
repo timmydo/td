@@ -659,6 +659,7 @@ fn kept(
             edit(page, &areas, at, (area, Some(area)), title, text)?
         }
         (Typed::Reason(reason), Some(at)) => close(page, at, reason)?,
+        (Typed::Nothing, Some(_)) => {}
         _ => return Err(invalid().into()),
     }
     page.text("</main></body></html>")?;
@@ -875,7 +876,7 @@ fn apply(
         _ => return Err(Failure::Usage),
     };
     let keep = |page: &mut Page<'_, _>, failure: Failure, refused: Option<Refused>| {
-        if matches!(typed, Typed::Nothing)
+        if (matches!(typed, Typed::Nothing) && refused.is_none())
             || matches!(
                 failure,
                 Failure::Usage | Failure::Issue(_) | Failure::IssueFiled(_)
