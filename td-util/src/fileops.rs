@@ -41,6 +41,10 @@ fn report_out_of_memory() -> String {
     String::new()
 }
 
+// A mode operand may start with '-'. No option takes that byte as
+// its argument flag.
+pub(super) const CHMOD_MODE: u8 = b'-';
+
 pub(super) fn options<'a>(
     a: &Alloc,
     args: &'a [OsString],
@@ -58,7 +62,19 @@ pub(super) fn options<'a>(
     let mut end = false;
     while let Some(arg) = args.next() {
         let bytes = arg.as_bytes();
-        if end || !bytes.starts_with(b"-") || bytes == b"-" {
+        // In chmod's mode position, -x and -w,... are operands.
+        let minus_mode = value == CHMOD_MODE
+            && opt.paths.is_empty()
+            && matches!(
+                bytes,
+                [
+                    b'-',
+                    b'r' | b'w' | b'x' | b'X' | b's' | b't' | b'u' | b'g' | b'o' | b'0'
+                        ..=b'7' | b'+' | b'=' | b',',
+                    ..
+                ]
+            );
+        if end || minus_mode || !bytes.starts_with(b"-") || bytes == b"-" {
             allocation::push_in(a, &mut opt.paths, Path::new(arg))
                 .map_err(|_| report_out_of_memory())?;
             continue;

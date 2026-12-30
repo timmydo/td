@@ -152,7 +152,7 @@ enum Applet {
 const APPLETS: &[(&str, Applet)] = &[
     ("basename", Applet::Bytes(pathnames::basename)),
     ("cat", Applet::Bytes(cat::run)),
-    ("chmod", Applet::Text(fileattr::chmod)),
+    ("chmod", Applet::Bytes(fileattr::chmod)),
     ("chown", Applet::Text(fileattr::chown)),
     ("clear", Applet::Text(clear)),
     ("cmp", Applet::Text(cmp::run)),
