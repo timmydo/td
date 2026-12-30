@@ -6,6 +6,7 @@ use std::fs::Metadata;
 use std::fs::{FileTimes, OpenOptions};
 use std::io::{self, ErrorKind, Write};
 use std::os::unix::ffi::OsStringExt;
+use std::os::unix::fs::symlink;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
@@ -73,6 +74,7 @@ pub(super) fn options<'a>(
             b"--symbolic" if allowed == "sfnT" => b"s",
             b"--mode" if value == b'm' => b"m",
             b"--format" if value == b'c' => b"c",
+            b"--no-dereference" if allowed == "sfnT" => b"n",
             _ => bytes.get(1..).unwrap_or_default(),
         };
         for (i, &flag) in flags.iter().enumerate() {
@@ -115,31 +117,6 @@ use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::Path;
-pub fn ln(args: &[String]) -> Result<u8, String> {
-    let usage = "usage: ln -s TARGET LINK";
-    let mut symbolic = false;
-    let mut rest: Vec<&str> = Vec::new();
-    for a in args {
-        match a.as_str() {
-            "-s" => symbolic = true,
-            // A HARD link is refused rather than made: `ln` without `-s` is a
-            // different object with the same bytes, and every td caller means
-            // the symlink. Silently making the other one is not a near miss.
-            other if other.starts_with('-') && other.len() > 1 => {
-                return Err(format!("unrecognised option '{other}'\n{usage}"))
-            }
-            other => rest.push(other),
-        }
-    }
-    let (Some(target), Some(link)) = (rest.first(), rest.get(1)) else {
-        return Err(usage.to_string());
-    };
-    if !symbolic || rest.len() != 2 {
-        return Err(usage.to_string());
-    }
-    std::os::unix::fs::symlink(target, link).map_err(|e| format!("{link}: {e}"))?;
-    Ok(0)
-}
 
 fn mode(a: &Alloc, opt: &Options<'_>) -> Result<Option<u32>, String> {
     opt.value
@@ -688,7 +665,7 @@ fn targets(
     let Some((&dest, sources)) = opt.paths.split_last() else {
         return Err(invalid(a, "missing source and destination"));
     };
-    let into = !opt.has(b'T') && dest.is_dir();
+    let into = !opt.has(b'T') && !(opt.has(b'n') && dest.is_symlink()) && dest.is_dir();
     if sources.is_empty() || (!into && sources.len() != 1) {
         return Err(invalid(a, "expected SOURCE DEST or SOURCE... DIRECTORY"));
     }
@@ -758,38 +735,108 @@ pub fn mv(a: &Alloc, args: &[OsString]) -> Status {
     }
 }
 
-#[cfg(test)]
-mod legacy_tests {
-    #![allow(clippy::unwrap_used)]
-    use super::*;
+fn temporary(
+    a: &Alloc,
+    dest: &Path,
+    mut make: impl FnMut(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    let parent = dest.parent().ok_or(ErrorKind::InvalidInput)?;
+    for _ in 0..1024 {
+        let mut token = [0u8; 8];
+        td_primitives::random::fill(&mut token).map_err(|_| ErrorKind::Other)?;
+        let mut buf = [0; 32];
+        let name = allocation::format_into(
+            &mut buf,
+            format_args!(".td-util-{:016x}", u64::from_ne_bytes(token)),
+        )
+        .map_err(|_| ErrorKind::InvalidInput)?;
+        let tmp = child(a, parent, OsStr::new(name))?;
+        match make(&tmp) {
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+            Ok(()) => {
+                if let Err(e) = fs::rename(&tmp, dest) {
+                    let _ = fs::remove_file(tmp);
+                    return Err(e);
+                }
+                return Ok(());
+            }
+        }
+    }
+    Err(ErrorKind::AlreadyExists.into())
+}
 
-    fn args(list: &[&str]) -> Vec<String> {
-        list.iter().map(|a| (*a).to_string()).collect()
+fn replaces_source(a: &Alloc, src: &Path, dst: &Path, symbolic: bool) -> io::Result<bool> {
+    let old = fs::symlink_metadata(dst)?;
+    if !symbolic {
+        // Renaming a hard link onto its own inode would leave the temporary name.
+        return Ok(same(&fs::symlink_metadata(src)?, &old));
+    }
+    if old.is_symlink() {
+        return Ok(false);
     }
 
-    fn scratch(tag: &str) -> std::path::PathBuf {
-        let d = std::env::temp_dir().join(format!("td-util-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        d
+    // The kernel interprets a relative symlink from the new link's directory.
+    let relative;
+    let target = if src.is_absolute() {
+        src
+    } else {
+        let dir = dst.parent().ok_or(ErrorKind::InvalidInput)?;
+        relative = child(a, dir, src.as_os_str())?;
+        relative.as_path()
+    };
+    let source = match fs::metadata(target) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::OutOfMemory => return Err(e),
+        // A symbolic link need not resolve or even have a searchable target.
+        Err(_) => return Ok(false),
+    };
+    if !same(&source, &old) {
+        return Ok(false);
     }
+    if old.nlink() == 1 {
+        return Ok(true);
+    }
+    // A distinct hard link keeps the file alive, even in the same directory.
+    let parent = |p: &Path| {
+        let dir = p.parent().filter(|d| !d.as_os_str().is_empty());
+        fs::metadata(dir.unwrap_or(Path::new(".")))
+    };
+    Ok(target.file_name() == dst.file_name() && same(&parent(target)?, &parent(dst)?))
+}
 
-    /// `ln` makes a SYMLINK or refuses. A hard link is a different object.
-    #[test]
-    fn ln_requires_the_symbolic_form() {
-        let d = scratch("ln");
-        let link = d.join("l");
-        assert_eq!(ln(&args(&["-s", "/run", &link.to_string_lossy()])), Ok(0));
-        assert_eq!(std::fs::read_link(&link).unwrap(), Path::new("/run"));
-        assert!(
-            ln(&args(&["/run", &d.join("h").to_string_lossy()])).is_err(),
-            "ln without -s must refuse rather than hard-link"
-        );
-        assert!(
-            ln(&args(&["-s", "/run"])).is_err(),
-            "one operand is a usage error"
-        );
-        let _ = std::fs::remove_dir_all(&d);
+pub fn ln(a: &Alloc, args: &[OsString]) -> Status {
+    if let Some(info) = crate::text::info(args, "ln", "[-sfnT] TARGET... LINK") {
+        return info;
+    }
+    let result = options(a, args, "sfnT", 0).and_then(|opt| {
+        targets(a, &opt, |src, dst| {
+            let make = |p: &Path| {
+                if opt.has(b's') {
+                    symlink(src, p)
+                } else {
+                    fs::hard_link(src, p)
+                }
+            };
+            match make(dst) {
+                Err(e) if e.kind() == ErrorKind::AlreadyExists && opt.has(b'f') => {
+                    if replaces_source(a, src, dst, opt.has(b's'))? {
+                        return Err(ErrorKind::InvalidInput.into());
+                    }
+                    temporary(a, dst, make)
+                }
+                other => other,
+            }
+        })
+    });
+    match result {
+        Err(msg) => {
+            if !msg.is_empty() {
+                let _ = writeln!(io::stderr().lock(), "ln: {msg}");
+            }
+            Ok(1)
+        }
+        code => code,
     }
 }
 
@@ -1195,5 +1242,102 @@ mod tests {
         assert_eq!(fs::read(src.join("keep")).unwrap(), b"x");
         assert_eq!(fs::read_dir(&d).unwrap().count(), 1);
         assert_eq!(left, (true, false), "a refused cross-device mv moved data");
+    }
+
+    #[test]
+    fn ln_reservation_refusal_preserves_the_destination() {
+        let d = scratch("ln-reserve");
+        let source = d.join("source");
+        let dir = d.join("dir");
+        let dest = dir.join("source");
+        fs::create_dir(&dir).unwrap();
+        fs::write(&source, b"new").unwrap();
+        fs::write(&dest, b"old").unwrap();
+        let args = ["-f".into(), source.into_os_string(), dir.as_os_str().into()];
+        let mut limit = 0;
+        loop {
+            let result = ln(&Alloc::new(limit), &args);
+            if result == Ok(0) {
+                break;
+            }
+            assert_eq!(result, Ok(1));
+            assert_eq!(fs::read(&dest).unwrap(), b"old");
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+            limit += 1;
+            assert!(limit <= 16);
+        }
+        assert!(limit > 0);
+        assert_eq!(fs::read(&dest).unwrap(), b"new");
+        fs::remove_file(&dest).unwrap();
+        let unlimited = Alloc::UNLIMITED;
+        assert_eq!(ln(&unlimited, &args), Ok(0));
+        assert_eq!(fs::read(&dest).unwrap(), b"new");
+    }
+
+    #[test]
+    fn symbolic_target_check_is_fallible_before_replacement() {
+        let d = scratch("ln-symbolic");
+        let dest = d.join("dest");
+        fs::write(&dest, b"old").unwrap();
+        let args = ["-sf".into(), "missing".into(), dest.as_os_str().into()];
+        let mut limit = 0;
+        loop {
+            let code = ln(&Alloc::new(limit), &args);
+            if code == Ok(0) {
+                break;
+            }
+            assert_eq!(code, Ok(1));
+            assert_eq!(fs::read(&dest).unwrap(), b"old");
+            assert_eq!(fs::read_dir(&d).unwrap().count(), 1);
+            limit += 1;
+            assert!(limit <= 16);
+        }
+        assert!(limit > 0);
+        assert_eq!(fs::read_link(&dest).unwrap(), Path::new("missing"));
+    }
+
+    #[test]
+    fn repeated_temporary_name_collisions_leave_the_destination_alone() {
+        let d = scratch("ln-collisions");
+        let dest = d.join("dest");
+        fs::write(&dest, b"keep").unwrap();
+        let mut attempts = 0;
+        let unlimited = Alloc::UNLIMITED;
+        let result = temporary(&unlimited, &dest, |_| {
+            attempts += 1;
+            assert!(attempts <= 1024);
+            Err(ErrorKind::AlreadyExists.into())
+        });
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&dest).unwrap(), b"keep");
+    }
+
+    /// A hard link to a directory is refused.
+    #[test]
+    fn ln_can_make_a_symbolic_link_to_a_directory() {
+        let admission = Alloc::UNLIMITED;
+        let d = scratch("ln");
+        let dir = d.join("directory");
+        fs::create_dir(&dir).unwrap();
+        let link = d.join("l");
+        let source = dir.into_os_string();
+        assert_eq!(
+            ln(
+                &admission,
+                &["-s".into(), source.clone(), link.as_os_str().into()]
+            ),
+            Ok(0)
+        );
+        assert_eq!(std::fs::read_link(&link).unwrap(), Path::new(&source));
+        assert_eq!(
+            ln(&admission, &[source.clone(), d.join("h").into_os_string()]),
+            Ok(1),
+            "ln without -s must refuse to hard-link a directory"
+        );
+        assert_eq!(
+            ln(&admission, &["-s".into(), source]),
+            Ok(1),
+            "one operand is a usage error"
+        );
     }
 }

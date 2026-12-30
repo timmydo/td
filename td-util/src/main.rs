@@ -177,7 +177,7 @@ const APPLETS: &[(&str, Applet)] = &[
     ("hwcheck", Applet::Text(hwcheck::run)),
     ("less", Applet::Text(less::run)),
     ("link", Applet::Bytes(links::link)),
-    ("ln", Applet::Text(fileops::ln)),
+    ("ln", Applet::Bytes(fileops::ln)),
     ("mkdir", Applet::Bytes(fileops::mkdir)),
     ("mktemp", Applet::Bytes(fileops::mktemp)),
     ("mv", Applet::Bytes(fileops::mv)),
