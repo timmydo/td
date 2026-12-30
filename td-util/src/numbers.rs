@@ -1,7 +1,9 @@
-use crate::allocation::Alloc;
+use crate::allocation::{self, Alloc};
+use crate::text::size;
 use crate::text::{self, Error::Usage, Status, Work};
-use std::ffi::OsString;
-use std::io::Write;
+use std::ffi::{OsStr, OsString};
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::OsStrExt;
 fn integer(s: &str) -> Work<i128> {
     s.parse().map_err(|_| Usage("expected an integer"))
@@ -136,10 +138,356 @@ pub fn seq(_: &Alloc, args: &[OsString]) -> Status {
     })
 }
 
+#[derive(Clone, Copy)]
+enum Quantity {
+    Bytes(usize),
+    Blocks(usize),
+}
+
+impl Default for Quantity {
+    fn default() -> Self {
+        Self::Blocks(usize::MAX)
+    }
+}
+
+impl Quantity {
+    fn parse(value: &str) -> Work<Self> {
+        let n = size(value)?;
+        // A trailing B also applies to scaled suffixes such as kB and MiB.
+        Ok(if value.ends_with('B') {
+            Self::Bytes(n)
+        } else {
+            Self::Blocks(n)
+        })
+    }
+
+    fn offset(self, block: usize) -> Work<u64> {
+        match self {
+            Self::Bytes(n) => Some(n),
+            Self::Blocks(n) => n.checked_mul(block),
+        }
+        .filter(|&n| n <= i64::MAX as usize)
+        .map(|n| n as u64)
+        .ok_or(Usage("offset overflow"))
+    }
+
+    fn limit(self, block: usize) -> usize {
+        match self {
+            Self::Bytes(n) => n.min(block),
+            Self::Blocks(0) => 0,
+            Self::Blocks(_) => block,
+        }
+    }
+}
+
+enum SyncMode {
+    Data,
+    All,
+}
+
+#[derive(Default)]
+struct Copy<'a> {
+    source: Option<&'a OsStr>,
+    target: Option<&'a OsStr>,
+    block: usize,
+    count: Quantity,
+    skip: u64,
+    seek: u64,
+    notrunc: bool,
+    sync: Option<SyncMode>,
+    full: bool,
+    quiet: bool,
+}
+
+impl<'a> Copy<'a> {
+    fn parse(args: &'a [OsString]) -> Work<Self> {
+        let mut c = Self {
+            block: 512,
+            ..Self::default()
+        };
+        let (mut skip, mut seek) = (Quantity::Bytes(0), Quantity::Bytes(0));
+        for arg in args {
+            let bytes = arg.as_bytes();
+            if let Some(name) = bytes.strip_prefix(b"if=") {
+                c.source = Some(OsStr::from_bytes(name));
+                continue;
+            }
+            if let Some(name) = bytes.strip_prefix(b"of=") {
+                c.target = Some(OsStr::from_bytes(name));
+                continue;
+            }
+            let (key, val) = text::plain(arg)?
+                .split_once('=')
+                .ok_or(Usage("expected NAME=VALUE"))?;
+            match key {
+                "bs" => c.block = size(val)?,
+                "count" => c.count = Quantity::parse(val)?,
+                "skip" => skip = Quantity::parse(val)?,
+                "seek" => seek = Quantity::parse(val)?,
+                "status" if val == "none" => c.quiet = true,
+                "iflag" if val == "fullblock" => c.full = true,
+                "conv" => {
+                    for v in val.split(',') {
+                        match v {
+                            "notrunc" => c.notrunc = true,
+                            "fsync" => c.sync = Some(SyncMode::All),
+                            "fdatasync" => {
+                                c.sync.get_or_insert(SyncMode::Data);
+                            }
+                            _ => return Err(Usage("unsupported conversion")),
+                        }
+                    }
+                }
+                _ => return Err(Usage("unsupported operand")),
+            }
+        }
+        if c.block == 0 {
+            return Err(Usage("block size is zero"));
+        }
+        c.skip = skip.offset(c.block)?;
+        c.seek = seek.offset(c.block)?;
+        Ok(c)
+    }
+    fn copy(
+        &self,
+        input: &mut dyn Read,
+        out: &mut dyn Write,
+        block: &mut [u8],
+    ) -> Work<(u64, u64)> {
+        let (mut full, mut partial) = (0, 0);
+        let mut left = self.count;
+        loop {
+            let limit = left.limit(block.len());
+            let buffer = block
+                .get_mut(..limit)
+                .ok_or(Usage("invalid block length"))?;
+            let mut n = 0;
+            while let Some(tail) = buffer.get_mut(n..).filter(|s| !s.is_empty()) {
+                match input.read(tail) {
+                    Ok(0) => break,
+                    Ok(got) => {
+                        n += got;
+                        if !self.full {
+                            break;
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            if n == 0 {
+                break;
+            }
+            out.write_all(buffer.get(..n).ok_or(Usage("invalid block length"))?)?;
+            if n == self.block {
+                full += 1;
+            } else {
+                partial += 1;
+            }
+            left = match left {
+                Quantity::Bytes(bytes) => Quantity::Bytes(bytes - n),
+                Quantity::Blocks(blocks) => Quantity::Blocks(blocks - 1),
+            };
+        }
+        out.flush()?;
+        Ok((full, partial))
+    }
+}
+
+fn advance(start: u64, count: u64) -> Work<u64> {
+    start
+        .checked_add(count)
+        .filter(|&pos| pos <= i64::MAX as u64)
+        .ok_or(Usage("offset overflow"))
+}
+
+fn skip_input(input: &mut (impl Read + Seek), count: u64) -> Work {
+    if count == 0 {
+        return Ok(());
+    }
+    match input.stream_position() {
+        Ok(start) => {
+            let end = advance(start, count)?;
+            // Some streams accept a seek without advancing at all.
+            match input.seek(SeekFrom::Start(end)) {
+                Ok(pos) if pos == end => return Ok(()),
+                Ok(pos) if pos == start => {}
+                Ok(_) => return Err(Usage("incomplete input seek")),
+                Err(e) if e.kind() == io::ErrorKind::NotSeekable => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotSeekable => {}
+        Err(e) => return Err(e.into()),
+    }
+    let mut remaining = input.take(count);
+    let mut scratch = [0; 8192];
+    loop {
+        match remaining.read(&mut scratch) {
+            Ok(0) => return Ok(()),
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+pub fn dd(a: &Alloc, args: &[OsString]) -> Status {
+    use std::os::fd::AsFd;
+    const USAGE: &str = "[if=FILE] [of=FILE] [bs=N] [count=N] [skip=N] [seek=N] \
+        [conv=FLAGS] [iflag=fullblock] [status=none]";
+    if let Some(info) = text::info(args, "dd", USAGE) {
+        return info;
+    }
+    text::run("dd", |_| {
+        let options = Copy::parse(args)?;
+        let length = options.count.limit(options.block);
+        let mut block = allocation::filled_vec(a, length, 0u8)?;
+        let mut input = match options.source {
+            Some(path) => File::open(path)?,
+            None => File::from(io::stdin().as_fd().try_clone_to_owned()?),
+        };
+        if input.metadata()?.is_dir() {
+            return Err(Usage("input is a directory"));
+        }
+        skip_input(&mut input, options.skip)?;
+        // Stdout's line buffer can hold a binary block while we wait for input.
+        let mut target = match options.target {
+            Some(path) => OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(!options.notrunc && options.seek == 0)
+                .open(path)?,
+            None => File::from(io::stdout().as_fd().try_clone_to_owned()?),
+        };
+        if options.seek != 0 {
+            let end = advance(target.stream_position()?, options.seek)?;
+            if target.seek(SeekFrom::Start(end))? != end {
+                return Err(Usage("incomplete output seek"));
+            }
+            if options.target.is_some() && !options.notrunc && target.metadata()?.is_file() {
+                target.set_len(end)?;
+            }
+        }
+        let (full, partial) = match options.copy(&mut input, &mut target, &mut block) {
+            Err(text::Error::Io(e))
+                if options.target.is_some() && e.kind() == io::ErrorKind::BrokenPipe =>
+            {
+                return Err(Usage("output pipe closed"))
+            }
+            result => result?,
+        };
+        if let Some(mode) = options.sync {
+            match mode {
+                SyncMode::All => target.sync_all()?,
+                SyncMode::Data => target.sync_data()?,
+            }
+        }
+        if !options.quiet {
+            let _ = writeln!(
+                io::stderr().lock(),
+                "{full}+{partial} records in\n{full}+{partial} records out"
+            );
+        }
+        Ok(0)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    #[test]
+    fn block_count_and_partial_final_read() {
+        let args = ["bs=4".into(), "count=2".into()];
+        let copy = Copy::parse(&args).unwrap();
+        let mut out = Vec::new();
+        assert_eq!(
+            copy.copy(&mut &b"abcde"[..], &mut out, &mut [0; 4])
+                .unwrap(),
+            (1, 1)
+        );
+        assert_eq!(out, b"abcde");
+        assert!(Copy::parse(&["bs=0".into()]).is_err());
+    }
+
+    struct Stream<'a> {
+        bytes: &'a [u8],
+        interrupt: bool,
+    }
+    impl Read for Stream<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if std::mem::take(&mut self.interrupt) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            (&mut self.bytes).take(1).read(buf)
+        }
+    }
+    impl Seek for Stream<'_> {
+        fn seek(&mut self, _: SeekFrom) -> io::Result<u64> {
+            Ok(0)
+        }
+    }
+
+    #[test]
+    fn skipping_seeks_or_retries_an_interrupted_discard() {
+        let mut file = io::Cursor::new(b"abc");
+        file.set_position(1);
+        skip_input(&mut file, 4).unwrap();
+        assert_eq!(file.position(), 5);
+        assert!(skip_input(&mut file, i64::MAX as u64).is_err());
+        assert_eq!(file.position(), 5);
+        let mut stream = Stream {
+            bytes: b"abcd",
+            interrupt: true,
+        };
+        skip_input(&mut stream, 2).unwrap();
+        assert_eq!(stream.bytes, b"cd");
+    }
+
+    #[test]
+    fn full_blocks_accumulate_short_reads_and_byte_counts_limit_reads() {
+        for (flags, expected) in [
+            ("count=1", b"a".as_slice()),
+            ("iflag=fullblock", b"abc"),
+            ("count=2B", b"ab"),
+        ] {
+            let args = ["bs=3".into(), "count=1".into(), flags.into()];
+            let copy = Copy::parse(&args).unwrap();
+            let mut out = Vec::new();
+            let mut input = Stream {
+                bytes: b"abcd",
+                interrupt: false,
+            };
+            copy.copy(&mut input, &mut out, &mut [0; 3]).unwrap();
+            assert_eq!(out, expected);
+        }
+    }
+
+    #[test]
+    fn reservations_precede_truncation_and_zero_count_needs_none() {
+        let dir = td_fs::TempDir::new("td-util-dd-reserve").unwrap();
+        let input = dir.join("input");
+        let output = dir.join("output");
+        std::fs::write(&input, b"copy").unwrap();
+        std::fs::write(&output, b"keep").unwrap();
+        let mut source = OsString::from("if=");
+        source.push(&input);
+        let mut target = OsString::from("of=");
+        target.push(&output);
+        let mut args = [source, target, "status=none".into(), "count=1".into()];
+        assert_eq!(dd(&Alloc::new(0), &args), Ok(1));
+        assert_eq!(std::fs::read(&output).unwrap(), b"keep");
+        assert_eq!(dd(&Alloc::new(1), &args), Ok(0));
+        assert_eq!(std::fs::read(&output).unwrap(), b"copy");
+        let unlimited = Alloc::UNLIMITED;
+        assert_eq!(dd(&unlimited, &args), Ok(0));
+        assert_eq!(std::fs::read(&output).unwrap(), b"copy");
+        *args.last_mut().unwrap() = "count=0".into();
+        assert_eq!(dd(&Alloc::new(0), &args), Ok(0));
+        assert!(std::fs::read(&output).unwrap().is_empty());
+    }
+
     #[test]
     fn fractional_steps_do_not_drift() {
         let mut out = Vec::new();

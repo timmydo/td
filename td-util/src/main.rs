@@ -155,6 +155,7 @@ const APPLETS: &[(&str, Applet)] = &[
     ("cmp", Applet::Text(cmp::run)),
     ("cpio", Applet::Text(cpio::run)),
     ("cut", Applet::Bytes(filters::cut)),
+    ("dd", Applet::Bytes(numbers::dd)),
     ("diff", Applet::Text(diff::run)),
     ("dirname", Applet::Bytes(pathnames::dirname)),
     ("dmesg", Applet::Text(dmesg::run)),
