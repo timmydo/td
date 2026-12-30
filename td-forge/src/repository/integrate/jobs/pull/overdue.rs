@@ -114,6 +114,7 @@ pub(super) fn turn(
 mod tests {
     use super::*;
     use std::cell::Cell;
+    use std::sync::atomic::AtomicU32;
 
     const TICK: Duration = Duration::from_millis(1);
 
@@ -154,16 +155,22 @@ mod tests {
 
     #[test]
     fn it_says_again_that_it_runs() {
-        let said = Cell::new(0);
+        let said = AtomicU32::new(0);
         let stop = AtomicBool::new(false);
         let long = (TICK, Duration::from_secs(60));
+        // It runs until it was said twice, however slow the machine is.
         let check = || {
-            std::thread::sleep(TICK * TOLD * 4);
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while said.load(Ordering::Acquire) < 2 && Instant::now() < deadline {
+                std::thread::sleep(TICK);
+            }
             Ok(())
         };
-        let say = || said.set(said.get() + 1);
+        let say = || {
+            said.fetch_add(1, Ordering::AcqRel);
+        };
         assert!(run((|| true, || true), say, long, &stop, check).is_some());
-        assert!(said.get() >= 2);
+        assert!(said.load(Ordering::Acquire) >= 2);
     }
 
     #[test]
