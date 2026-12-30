@@ -8,7 +8,7 @@ fn invalid(a: &Alloc, msg: impl std::fmt::Display) -> String {
     allocation::format_in(a, format_args!("{msg}")).unwrap_or_default()
 }
 
-fn strip_slashes(raw: &[u8]) -> &[u8] {
+pub(super) fn strip_slashes(raw: &[u8]) -> &[u8] {
     if let Some(last) = raw.iter().rposition(|b| *b != b'/') {
         raw.get(..=last).unwrap_or(raw)
     } else if raw.is_empty() {

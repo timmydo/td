@@ -1,5 +1,6 @@
 //! File commands share native path parsing and retain raw Unix path bytes.
 use crate::allocation::{self, Alloc};
+use crate::pathnames::strip_slashes;
 use std::ffi::{OsStr, OsString};
 use std::fs::Metadata;
 use std::fs::{FileTimes, OpenOptions};
@@ -234,41 +235,6 @@ pub fn mkdir(a: &Alloc, args: &[OsString]) -> Status {
         return Ok(1);
     }
     each(&opt.paths, "mkdir", |p| make_dir(p, opt.has(b'p'), mode))
-}
-
-/// `mv SRC DST` as one `rename(2)`: into DST when DST is a directory, as
-/// POSIX has it. A cross-device move is refused rather than emulated by copy
-/// and delete, which would make a refused rename look like a success.
-pub fn mv(args: &[String]) -> Result<u8, String> {
-    let usage = "usage: mv SRC DST";
-    let mut rest: Vec<&str> = Vec::new();
-    for a in args {
-        if a.starts_with('-') && a.len() > 1 {
-            return Err(format!("unrecognised option '{a}'\n{usage}"));
-        }
-        rest.push(a.as_str());
-    }
-    let (Some(source), Some(dst), 2) = (rest.first(), rest.get(1), rest.len()) else {
-        return Err(usage.to_string());
-    };
-    let src_path = Path::new(source);
-    let dst_path = Path::new(dst);
-    let target = if dst_path.is_dir() {
-        let Some(name) = src_path.file_name() else {
-            return Err(format!("{source}: no final component to move into {dst}"));
-        };
-        dst_path.join(name)
-    } else {
-        dst_path.to_path_buf()
-    };
-    match std::fs::rename(src_path, &target) {
-        Ok(()) => Ok(0),
-        Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => Err(format!(
-            "{source} -> {}: crosses devices; this mv only renames",
-            target.display()
-        )),
-        Err(e) => Err(format!("{source} -> {}: {e}", target.display())),
-    }
 }
 
 pub fn rmdir(a: &Alloc, args: &[OsString]) -> Status {
@@ -714,6 +680,84 @@ pub fn readlink(a: &Alloc, args: &[OsString]) -> Status {
     })
 }
 
+fn targets(
+    a: &Alloc,
+    opt: &Options<'_>,
+    mut action: impl FnMut(&Path, &Path) -> io::Result<()>,
+) -> Status {
+    let Some((&dest, sources)) = opt.paths.split_last() else {
+        return Err(invalid(a, "missing source and destination"));
+    };
+    let into = !opt.has(b'T') && dest.is_dir();
+    if sources.is_empty() || (!into && sources.len() != 1) {
+        return Err(invalid(a, "expected SOURCE DEST or SOURCE... DIRECTORY"));
+    }
+    let mut planned = Vec::new();
+    if into {
+        for &source in sources {
+            let Some(name) = source.file_name() else {
+                return Err(invalid(a, "missing final component"));
+            };
+            let target = match child(a, dest, name) {
+                Ok(path) => path,
+                Err(_) => {
+                    crate::emit_err("td-util: out of memory\n");
+                    return Ok(1);
+                }
+            };
+            if allocation::push_in(a, &mut planned, target).is_err() {
+                crate::emit_err("td-util: out of memory\n");
+                return Ok(1);
+            }
+        }
+    }
+    let mut status = 0;
+    for (index, &source) in sources.iter().enumerate() {
+        let target = planned.get(index).map_or(dest, PathBuf::as_path);
+        if let Err(e) = action(source, target) {
+            if e.kind() == ErrorKind::OutOfMemory {
+                crate::emit_err("td-util: out of memory\n");
+                return Ok(1);
+            }
+            let _ = writeln!(
+                io::stderr().lock(),
+                "{} -> {}: {e}",
+                source.display(),
+                target.display()
+            );
+            status = 1;
+        }
+    }
+    Ok(status)
+}
+
+pub fn mv(a: &Alloc, args: &[OsString]) -> Status {
+    if let Some(info) = crate::text::info(args, "mv", "[-fT] SOURCE... DEST") {
+        return info;
+    }
+    let result = options(a, args, "fT", 0).and_then(|opt| {
+        targets(a, &opt, |s, d| {
+            let raw = strip_slashes(s.as_os_str().as_bytes());
+            if raw == b"." || raw.ends_with(b"/.") || s.file_name().is_none() {
+                return Err(ErrorKind::InvalidInput.into());
+            }
+            match fs::rename(s, d) {
+                Err(e) if e.kind() == ErrorKind::CrossesDevices => crate::moves::across(a, s, d),
+                other => other,
+            }
+        })
+    });
+    match result {
+        Err(msg) => {
+            if !msg.is_empty() {
+                let _ = writeln!(io::stderr().lock(), "mv: {msg}");
+            }
+            Ok(1)
+        }
+        code => code,
+    }
+}
+
 #[cfg(test)]
 mod legacy_tests {
     #![allow(clippy::unwrap_used)]
@@ -746,89 +790,6 @@ mod legacy_tests {
             "one operand is a usage error"
         );
         let _ = std::fs::remove_dir_all(&d);
-    }
-
-    fn ino(path: &Path) -> u64 {
-        use std::os::unix::fs::MetadataExt;
-        std::fs::symlink_metadata(path).unwrap().ino()
-    }
-
-    /// `mv` renames (the inode survives, so nothing was copied), moves into an
-    /// existing directory, and refuses what it does not implement rather than
-    /// guessing.
-    #[test]
-    fn mv_renames_or_moves_into_a_directory() {
-        let d = scratch("mv");
-        let a = d.join("a");
-        let b = d.join("b");
-        let into = d.join("into");
-        std::fs::create_dir_all(a.join("inner")).unwrap();
-        std::fs::create_dir_all(&into).unwrap();
-        let before = ino(&a);
-        let s = |p: &Path| p.to_string_lossy().into_owned();
-        assert_eq!(mv(&args(&[&s(&a), &s(&b)])), Ok(0));
-        assert!(
-            !a.exists() && b.join("inner").is_dir(),
-            "rename did not happen"
-        );
-        assert_eq!(ino(&b), before, "the rename copied");
-        assert_eq!(mv(&args(&[&s(&b), &s(&into)])), Ok(0));
-        let moved = into.join("b");
-        assert!(
-            !b.exists() && moved.join("inner").is_dir(),
-            "did not move into"
-        );
-        assert_eq!(ino(&moved), before, "the move into a directory copied");
-        assert!(
-            mv(&args(&[&s(&b), &s(&a)])).is_err(),
-            "a missing source must fail"
-        );
-        // Every operand exists and the last is a directory, so a multi-source
-        // mv would succeed here rather than fail for a missing destination.
-        let (s1, s2) = (d.join("s1"), d.join("s2"));
-        std::fs::create_dir_all(&s1).unwrap();
-        std::fs::create_dir_all(&s2).unwrap();
-        for argv in [
-            vec!["-f".to_string(), s(&moved), s(&a)],
-            vec![s(&moved)],
-            vec![s(&s1), s(&s2), s(&into)],
-        ] {
-            let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
-            assert!(mv(&args(&argv)).is_err(), "{argv:?} must be refused");
-        }
-        assert!(
-            moved.is_dir() && !a.exists(),
-            "a refused mv moved something"
-        );
-        assert!(s1.is_dir() && s2.is_dir() && !into.join("s1").exists());
-        let _ = std::fs::remove_dir_all(&d);
-    }
-
-    /// Across filesystems mv refuses instead of copying and deleting. Needs a
-    /// second writable filesystem; where /dev/shm is not one, it proves nothing.
-    #[test]
-    fn mv_refuses_to_cross_devices() {
-        use std::os::unix::fs::MetadataExt;
-        let d = scratch("mv-xdev");
-        let shm = Path::new("/dev/shm");
-        let other = shm.join(format!("td-util-mv-xdev-{}", std::process::id()));
-        let dev = |p: &Path| std::fs::metadata(p).map(|m| m.dev()).ok();
-        if dev(shm).is_none() || dev(shm) == dev(&d) || std::fs::create_dir(&other).is_err() {
-            let _ = std::fs::remove_dir_all(&d);
-            return;
-        }
-        let src = d.join("f");
-        std::fs::write(&src, b"x").unwrap();
-        let dst = other.join("f");
-        let r = mv(&args(&[&src.to_string_lossy(), &dst.to_string_lossy()]));
-        let left = (src.exists(), dst.exists());
-        let _ = std::fs::remove_dir_all(&other);
-        let _ = std::fs::remove_dir_all(&d);
-        assert!(
-            r.as_ref().is_err_and(|e| e.contains("crosses devices")),
-            "{r:?}"
-        );
-        assert_eq!(left, (true, false), "a refused cross-device mv moved data");
     }
 }
 
@@ -1102,5 +1063,137 @@ mod tests {
             Ok(0)
         );
         assert!(!sub.exists());
+    }
+    fn ino(path: &Path) -> u64 {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::symlink_metadata(path).unwrap().ino()
+    }
+
+    #[test]
+    fn mv_unwinds_partial_copies_at_every_reservation() {
+        let d = scratch("mv-cross-budget");
+        let src = d.join("source");
+        let dst = d.join("dest");
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("tool"), b"tool").unwrap();
+        std::os::unix::fs::symlink("tool", src.join("link")).unwrap();
+        let unlimited = Alloc::UNLIMITED;
+        assert!(crate::moves::across(&unlimited, &src, &d.join("absent/out")).is_err());
+        assert!(crate::moves::across(&unlimited, &src, &src.join("nested")).is_err());
+        assert_eq!(fs::read_dir(&src).unwrap().count(), 2);
+        let mut limit = 0;
+        while let Err(e) = crate::moves::across(&Alloc::new(limit), &src, &dst) {
+            assert_eq!(e.kind(), ErrorKind::OutOfMemory, "{e:?}");
+            assert_eq!(fs::read_dir(&d).unwrap().count(), 1);
+            assert_eq!(fs::read(src.join("link")).unwrap(), b"tool");
+            assert!(!dst.exists());
+            limit += 1;
+            assert!(limit <= 128);
+        }
+        assert!(limit > 0);
+        assert!(!src.exists());
+        assert_eq!(fs::read(dst.join("link")).unwrap(), b"tool");
+        assert_eq!(fs::read_dir(&d).unwrap().count(), 1);
+        crate::moves::across(&unlimited, &dst, &src).unwrap();
+        assert!(src.join("link").is_symlink());
+    }
+
+    #[test]
+    fn mv_reserves_destinations_before_renaming_any_source() {
+        let d = scratch("mv-budget");
+        let paths = ["first", "second", "into"].map(|s| d.join(s).into_os_string());
+        fs::create_dir(d.join("into")).unwrap();
+        for name in ["first", "second"] {
+            fs::write(d.join(name), b"ok").unwrap();
+        }
+        let mut limit = 0;
+        loop {
+            let status = mv(&Alloc::new(limit), &paths);
+            if status == Ok(0) {
+                break;
+            }
+            assert_eq!(status, Ok(1));
+            assert!(d.join("first").is_file() && d.join("second").is_file());
+            assert!(fs::read_dir(d.join("into")).unwrap().next().is_none());
+            limit += 1;
+            assert!(limit <= 16);
+        }
+        assert!(limit > 0);
+        let again = [
+            d.join("into/first").into_os_string(),
+            d.join("back").into_os_string(),
+        ];
+        let unlimited = Alloc::UNLIMITED;
+        assert_eq!(mv(&unlimited, &again), Ok(0));
+        assert!(d.join("back").is_file());
+    }
+
+    /// `mv` renames (the inode survives, so nothing was copied), moves into an
+    /// existing directory, and refuses what it does not implement rather than
+    /// guessing.
+    #[test]
+    fn mv_renames_or_moves_into_a_directory() {
+        let admission = Alloc::UNLIMITED;
+        let d = scratch("mv");
+        let a = d.join("a");
+        let b = d.join("b");
+        let into = d.join("into");
+        std::fs::create_dir_all(a.join("inner")).unwrap();
+        std::fs::create_dir_all(&into).unwrap();
+        let before = ino(&a);
+        let s = |p: &Path| p.to_string_lossy().into_owned();
+        assert_eq!(mv(&admission, &args(&[&s(&a), &s(&b)])), Ok(0));
+        assert!(
+            !a.exists() && b.join("inner").is_dir(),
+            "rename did not happen"
+        );
+        assert_eq!(ino(&b), before, "the rename copied");
+        assert_eq!(mv(&admission, &args(&[&s(&b), &s(&into)])), Ok(0));
+        let moved = into.join("b");
+        assert!(
+            !b.exists() && moved.join("inner").is_dir(),
+            "did not move into"
+        );
+        assert_eq!(ino(&moved), before, "the move into a directory copied");
+        assert!(
+            mv(&admission, &args(&[&s(&b), &s(&a)])) == Ok(1),
+            "a missing source must fail"
+        );
+        let (s1, s2) = (d.join("s1"), d.join("s2"));
+        std::fs::create_dir_all(&s1).unwrap();
+        std::fs::create_dir_all(&s2).unwrap();
+        for argv in [
+            vec!["--unsupported".to_string(), s(&moved), s(&a)],
+            vec![s(&moved)],
+            vec![s(&s1), s(&s2), s(&a)],
+        ] {
+            let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+            assert!(
+                mv(&admission, &args(&argv)) == Ok(1),
+                "{argv:?} must be refused"
+            );
+        }
+        assert!(
+            moved.is_dir() && !a.exists(),
+            "a refused mv moved something"
+        );
+        assert!(s1.is_dir() && s2.is_dir() && !into.join("s1").exists());
+    }
+
+    #[test]
+    fn failed_cross_device_copy_leaves_the_source_and_destination_alone() {
+        let d = scratch("mv-xdev");
+        let src = d.join("from");
+        let dst = d.join("to");
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("keep"), b"x").unwrap();
+        let _socket = std::os::unix::net::UnixListener::bind(src.join("socket")).unwrap();
+        let unlimited = Alloc::UNLIMITED;
+        let r = crate::moves::across(&unlimited, &src, &dst);
+        let left = (src.exists(), dst.exists());
+        assert!(r.is_err());
+        assert_eq!(fs::read(src.join("keep")).unwrap(), b"x");
+        assert_eq!(fs::read_dir(&d).unwrap().count(), 1);
+        assert_eq!(left, (true, false), "a refused cross-device mv moved data");
     }
 }

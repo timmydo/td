@@ -42,6 +42,7 @@ mod cpio;
 mod environment;
 mod filters;
 mod links;
+mod moves;
 mod numbers;
 mod pathnames;
 #[path = "../../td-regex/src/regex.rs"]
@@ -179,7 +180,7 @@ const APPLETS: &[(&str, Applet)] = &[
     ("ln", Applet::Text(fileops::ln)),
     ("mkdir", Applet::Bytes(fileops::mkdir)),
     ("mktemp", Applet::Bytes(fileops::mktemp)),
-    ("mv", Applet::Text(fileops::mv)),
+    ("mv", Applet::Bytes(fileops::mv)),
     ("od", Applet::Text(od::run)),
     ("printenv", Applet::Bytes(environment::printenv)),
     ("printf", Applet::Bytes(printf::run)),
@@ -717,6 +718,7 @@ mod confinement {
                 "less.rs",
                 "links.rs",
                 "main.rs",
+                "moves.rs",
                 "numbers.rs",
                 "od.rs",
                 "pathnames.rs",

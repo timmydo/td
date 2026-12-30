@@ -84,6 +84,7 @@ const MODULES: &[(&str, &str)] = &[
         "pathnames",
         include_str!("../../../td-util/src/pathnames.rs"),
     ),
+    ("moves", include_str!("../../../td-util/src/moves.rs")),
     ("links", include_str!("../../../td-util/src/links.rs")),
     ("truth", include_str!("../../../td-util/src/truth.rs")),
     ("cat", include_str!("../../../td-util/src/cat.rs")),

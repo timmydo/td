@@ -220,6 +220,7 @@ pub fn recipe() -> Recipe {
                      '{bin}' touch td-touch && test -f td-touch || exit 1; \
                      made=$('{bin}' mktemp -d td-dir.XXXXXX) && test -d \"$made\" || exit 1; \
                      ln -s raw-target td-readlink && test \"$('{bin}' readlink td-readlink)\" = raw-target || exit 1; \
+                     mkdir td-mv && touch td-src && '{bin}' mv -f td-src td-mv && test -f td-mv/td-src || exit 1; \
                      '{bin}' test -d / || {{ echo 'test -d / must exit 0 (true)' >&2; exit 1; }}; \
                      '{bin}' test -d /no-such-dir-xyz; \
                      [ $? -eq 1 ] || {{ echo 'test must exit 1 for false, not 2 — a boot script reads that as an error' >&2; exit 1; }}; \
@@ -258,8 +259,8 @@ pub fn recipe() -> Recipe {
                      '{bin}' mv \"$m/b\" \"$m/into\" || {{ echo 'td-util mv could not move into a directory' >&2; exit 1; }}; \
                      [ -d \"$m/into/b/inner\" ] && [ ! -e \"$m/b\" ] || {{ echo 'td-util mv did not move into the existing directory' >&2; exit 1; }}; \
                      set -- $(ls -di \"$m/into/b\"); [ \"$1\" = \"$i\" ] || {{ echo 'td-util mv copied into the directory rather than renaming' >&2; exit 1; }}; \
-                     '{bin}' mv -f \"$m/into/b\" \"$m/c\" >/dev/null 2>&1 && {{ echo 'td-util mv accepted an option it does not implement' >&2; exit 1; }}; \
-                     '{bin}' mv \"$m/s1\" \"$m/s2\" \"$m/into\" >/dev/null 2>&1 && {{ echo 'td-util mv accepted three operands' >&2; exit 1; }}; \
+                     '{bin}' mv --unsupported \"$m/into/b\" \"$m/c\" >/dev/null 2>&1 && {{ echo 'td-util mv accepted an option it does not implement' >&2; exit 1; }}; \
+                     '{bin}' mv \"$m/s1\" \"$m/s2\" \"$m/c\" >/dev/null 2>&1 && {{ echo 'td-util mv accepted multiple sources without a directory' >&2; exit 1; }}; \
                      '{bin}' mv \"$m/missing\" \"$m/c\" >/dev/null 2>&1 && {{ echo 'td-util mv succeeded on a missing source' >&2; exit 1; }}; \
                      [ -d \"$m/into/b\" ] && [ ! -e \"$m/c\" ] && [ -d \"$m/s1\" ] && [ -d \"$m/s2\" ] && [ ! -e \"$m/into/s1\" ] || {{ echo 'a refused td-util mv moved something' >&2; exit 1; }}"
                 ),

@@ -26,7 +26,7 @@ pub fn recipe() -> Recipe {
         .no_default_features()
         // Keep this list in sync with UUTILS_APPLETS in system-x86-64.rs.
         .features(&[
-            "ls", "echo", "cp", "mv", "ln", "id", "df", "du", "chmod", "chown", "sync", "date",
-            "whoami", "tty", "mknod", "kill", "install", "mkfifo", "timeout", "stat",
+            "ls", "echo", "cp", "ln", "id", "df", "du", "chmod", "chown", "sync", "date", "whoami",
+            "tty", "mknod", "kill", "install", "mkfifo", "timeout", "stat",
         ])
 }
