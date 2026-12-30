@@ -320,7 +320,7 @@ fn the_operator_copies_an_account_from_another_server() {
             "else\0",
             &format!("else\0{account}\0"),
             &format!("copy\0{account}\0"),
-            &format!("copy\0{account}\0{account}\0one\0two\0{session}\0me\0secret\0"),
+            &format!("copy\0{account}\0{account}\0one\0two\0three\0{session}\0me\0secret\0"),
             &long,
         ] {
             let mut visitor = UnixStream::connect(place.file("desk")).unwrap();
@@ -441,6 +441,52 @@ fn the_operator_copies_an_account_from_another_server() {
         let line = "22 messages were deleted there, and went to the Trash here\n";
         assert!(text.contains(line), "{text}");
         assert!(!calls_a_person(&place));
+
+        // The account moves here for good, but not behind a copy that has
+        // not come to its end, nor silently without some of its mail.
+        let moved = format!("{copy} --only-new");
+        place.done(&copy, b"another\n");
+        stands(&place, "sign-in refused");
+        refused(&moved, PASSWORD, "not-ended");
+        let lost = Mail {
+            breaks: Some(crate::copying::Error::Gone),
+            ..mail("lost", 6_000)
+        };
+        old.fake.lock().unwrap().mail.push(lost);
+        place.done(&copy, PASSWORD);
+        let done = stands(&place, "not complete, see the report");
+        assert_eq!(done["only_new"], json!(false), "{done}");
+        for words in ["", " --without 0", " --without 2"] {
+            let (well, line) = place.told(&format!("{moved}{words}"), PASSWORD);
+            assert_eq!((well, &line["error"]), (false, &json!("not-complete")));
+            let help = line["help"].as_str().unwrap();
+            assert!(help.contains("--without 1"), "{help}");
+        }
+        place.done(&format!("{moved} --without 1"), PASSWORD);
+        let done = stands(&place, "not complete, see the report");
+        assert_eq!(done["only_new"], json!(true), "{done}");
+        old.fake.lock().unwrap().mail = vec![mail("m4", 4_000)];
+        for _ in 0..2 {
+            place.done(&moved, PASSWORD);
+            let done = stands(&place, "complete");
+            assert_eq!(done["messages_here"], json!(1), "{done}");
+            refused(&copy, PASSWORD, "switched");
+            refused(&format!("{copy} --trash 1"), PASSWORD, "switched");
+        }
+        // One that was cut off goes on all the same.
+        place.done(&moved, b"another\n");
+        stands(&place, "sign-in refused");
+        place.done(&moved, PASSWORD);
+        stands(&place, "complete");
+        // What was deleted there counts again only when all is copied again.
+        let text = String::from_utf8(place.operator(report, b"").1).unwrap();
+        assert!(!text.contains("deleted there"), "{text}");
+        place.done(&format!("{copy} --back-to-copying"), PASSWORD);
+        let done = stands(&place, "complete");
+        assert_eq!(done["only_new"], json!(false), "{done}");
+        let text = String::from_utf8(place.operator(report, b"").1).unwrap();
+        let line = "3 messages were deleted there, and went to the Trash here\n";
+        assert!(text.contains(line), "{text}");
         control.stop();
         service.join().unwrap().unwrap();
     });
@@ -536,6 +582,7 @@ fn a_service_that_is_killed_while_mail_comes_stores_nothing_twice() {
                 epoch: StoreEpoch::from_bytes(site.epoch),
                 run: store_run(&site),
                 space: crate::tddb::Space::ANY,
+                only_new: false,
                 session: &session,
                 login: "me",
                 password: "pass wörd",
@@ -625,6 +672,7 @@ fn a_copy_waits_while_the_clock_is_wrong() {
             epoch: StoreEpoch::from_bytes(site.epoch),
             run: store_run(&site),
             space: crate::tddb::Space::ANY,
+            only_new: false,
             session: &session,
             login: "me",
             password: "pass wörd",

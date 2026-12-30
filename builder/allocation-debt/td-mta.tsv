@@ -272,7 +272,7 @@ td-mta/src/operator.rs	allocation-macro	11
 td-mta/src/operator.rs	unchecked-growth-or-clone	14
 td-mta/src/operator/backup.rs	allocating-conversion	2
 td-mta/src/operator/backup.rs	allocation-macro	2
-td-mta/src/operator/copying.rs	allocation-macro	5
+td-mta/src/operator/copying.rs	allocation-macro	6
 td-mta/src/operator/status.rs	allocating-conversion	1
 td-mta/src/operator/status.rs	allocation-macro	5
 td-mta/src/operator/status.rs	heap-owner	3

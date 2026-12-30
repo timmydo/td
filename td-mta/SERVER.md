@@ -512,6 +512,8 @@ use them.
 | `account-list` | every address and its account |
 | `device-create ADDRESS LABEL`, `device-list ADDRESS`, `device-revoke ADDRESS ID` | td-mail passwords |
 | `account-copy ADDRESS URL USER [--new-address] [--trash NUMBER]` | copy the account of USER at another server into that of ADDRESS. `--new-address`: it is the same server as before at another URL. `--trash`: so many messages that were deleted there may go to the Trash here |
+| `account-copy ADDRESS URL USER --only-new [--without NUMBER]` | the account has moved here: from now on, add only messages that are new there. `--without`: although so many were not copied |
+| `account-copy ADDRESS URL USER --back-to-copying` | take that back, and copy as before |
 | `account-copy-stop ADDRESS` | end that copy, or be done with one that failed; what is here stays |
 | `account-copy-report ADDRESS` | what the last copy that came to its end found, as text |
 | `route-repair` | try the smart host again after it refused a password or showed a wrong certificate |
@@ -658,11 +660,12 @@ running and is never written to.
    td-mail uses for it on standard input. The server copies folders and
    messages in the background. `status` shows how far it is.
 3. Check the account in td-mail beside the old one.
-4. Lower the DNS lifetime a day ahead, run `account-copy` again, then point
-   the domain's MX at this server and td-mail at the new account.
-5. Repeat `account-copy` until it copies nothing and the old records'
-   lifetime has passed. The old server accepts mail until then, so nothing
-   is refused on either side.
+4. Lower the DNS lifetime a day ahead and run `account-copy` again. When that
+   has come to its end, run it with [`--only-new`](#the-switch), and point the
+   domain's MX at this server and td-mail at the new account.
+5. Repeat `account-copy` with `--only-new` until it copies nothing and the old
+   records' lifetime has passed. The old server accepts mail until then, so
+   nothing is refused on either side.
 
 Going back is a DNS change as long as no mail has arrived here. After that,
 the new mail has to be copied back first.
@@ -716,6 +719,27 @@ better than it is.
 | `another account than before` | the user there has another account than the one that was copied |
 | `failed` | the store did not take it: look into `/var/log/svc/mta-copy.log` |
 | `stopped` | by `account-copy-stop`, or by a restore in the middle of it: `account-copy` goes on with it |
+
+### The switch
+
+With `--only-new` the account has moved here, and the old server no longer
+counts for what is here. Each run adds the messages and folders there that
+never came here, by the same rules as [below](#what-a-copy-does). Nothing else
+that was changed or deleted there is taken over, and what was changed or deleted
+here stays so. `status` shows `only_new` for such an account.
+
+The store keeps that from the moment the command is taken, whatever comes of
+the run. A later `account-copy` without `--only-new` is refused as `switched`,
+so an old command that is repeated undoes nothing. Only `--back-to-copying`
+takes it back: then the old server counts again for all that nobody changed
+here, as described below, and mail that arrived here stays.
+
+The first `--only-new` is refused as `not-ended` if the last copy has not come
+to its end, and as `not-complete` if messages there are not here, or if nobody
+knows whether there are any. The answer names their number, and `--without`
+with that number goes on all the same. Each later run tries them again. If the
+last copy ended with something to read in the report, the answer says so under
+`know`, as the switch leaves that as it is.
 
 ### What a copy does
 

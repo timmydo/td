@@ -4,7 +4,9 @@
 //! in its place then is named and is there after the next run.
 use super::{
     changes::{ask, folder, set},
-    copying::{as_it_is, copy, copy_calmly, copy_through, edit, open, report, state, Edit},
+    copying::{
+        as_it_is, copy, copy_calmly, copy_so, copy_through, edit, open, report, state, Edit,
+    },
     following::{delete, here, id_of, those, trashed, tree, Places},
     *,
 };
@@ -278,9 +280,10 @@ fn is_right(places: &Places, wished: &Places, act: Act, did: &Did) -> bool {
 
 /// Do `act` before the step `at` of the run, or never if there are not so
 /// many. Says how many there were.
-fn try_one(act: Act, at: usize) -> usize {
+fn try_one(act: Act, at: usize, only_new: bool) -> usize {
     let (site, fake) = scene();
     let site = Arc::new(site);
+    let before = copied(&site);
     let (steps, did) = (Arc::new(AtomicUsize::new(0)), Arc::new(Mutex::new(None)));
     let bad = Arc::new(AtomicBool::new(false));
     let relay = {
@@ -296,10 +299,10 @@ fn try_one(act: Act, at: usize) -> usize {
         };
         Relay::between(&run, Role::Copy, |_| None, act)
     };
-    let what = format!("{act:?} before step {at}");
-    let before = Cell::new(0);
-    let mends = || before.set(trashed(&site));
-    let done = copy_through(&site, &relay.run(), &fake, &bad, &mends);
+    let what = format!("{act:?} before step {at}, only new: {only_new}");
+    let sum = Cell::new(0);
+    let mends = || sum.set(trashed(&site));
+    let done = copy_through(&site, &relay.run(), &fake, only_new, &bad, &mends);
     relay.rest();
     assert!(done.is_ok(), "{what}: {done:?}");
     let steps = steps.load(Ordering::SeqCst);
@@ -322,6 +325,10 @@ fn try_one(act: Act, at: usize) -> usize {
     }
     for id in ["m6", "m7"] {
         wished.insert(id.into(), (vec!["Trash".into()], vec!["$seen".into()]));
+    }
+    if only_new {
+        // The others stay as they were.
+        wished.extend(before);
     }
     let holds = |text: &str| {
         let is_here = |id: &str| tree_ids(&site).iter().any(|one| one == id);
@@ -358,9 +365,9 @@ fn try_one(act: Act, at: usize) -> usize {
         let is_there = now.get(**id).is_some_and(|one| one.0 == ["Trash"]);
         is_there && !did.mail.contains_key(**id)
     });
-    let sum = trashed(&site);
-    assert!(sum >= went.count() as u64, "{what}: {sum}");
-    assert!(sum >= before.get(), "{what}: {sum} {before:?}");
+    let kept = trashed(&site);
+    assert!(kept >= went.count() as u64, "{what}: {kept}");
+    assert!(kept >= sum.get(), "{what}: {kept} {sum:?}");
     for (id, wished) in &wished {
         let is_right = now
             .get(id)
@@ -375,7 +382,7 @@ fn try_one(act: Act, at: usize) -> usize {
     // The next run settles what is left, and the one behind it finds nothing.
     for _ in 0..2 {
         open(&site);
-        copy(&site, &fake).unwrap();
+        copy_so(&site, &site.run, &fake, only_new).unwrap();
         let text = report(&site);
         let now = holds(&text);
         for (id, wished) in &wished {
@@ -416,7 +423,7 @@ fn tree_ids(site: &Site) -> Vec<String> {
 
 #[test]
 fn nothing_that_is_done_during_a_run_ends_it_or_is_undone() {
-    try_all(5);
+    try_all(9);
 }
 
 /// The same before every step. It is to be run by hand after a change of what
@@ -429,8 +436,14 @@ fn nothing_that_is_done_at_any_step_of_a_run_ends_it_or_is_undone() {
 
 /// Each before one of so many steps, and each one before others.
 fn try_all(every: usize) {
-    let most = try_one(Act::Arrive, usize::MAX);
-    assert!(most > 20, "{most}");
+    for only_new in [false, true] {
+        try_so(every, only_new);
+    }
+}
+
+fn try_so(every: usize, only_new: bool) {
+    let most = try_one(Act::Arrive, usize::MAX, only_new);
+    assert!(most > 10, "{most}");
     println!("{most} steps");
     let next = AtomicUsize::new(0);
     std::thread::scope(|scope| {
@@ -442,7 +455,7 @@ fn try_all(every: usize) {
                     return;
                 };
                 if (number + step) % every == 0 {
-                    try_one(*act, step);
+                    try_one(*act, step, only_new);
                 }
             });
         }

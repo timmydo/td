@@ -207,12 +207,41 @@ impl World<'_> {
             budget: self.budget,
         };
         let mut owner = Owner::open(store, soon(), true).unwrap();
+        // An account that has moved here stays so.
+        let row = owner.copied(account).unwrap();
         let terms = Terms {
             is_moved: true,
-            agreed: 0,
+            only_new: row.is_some_and(|row| row.only_new),
+            ..Terms::default()
         };
         let opened = owner.open_copy(account, SESSION, "me", terms).unwrap();
         (owner.epoch, opened.unwrap())
+    }
+
+    /// The account has moved here, and the run of the switch was stopped.
+    fn moves(&self, account: AccountId) {
+        let run = self.place.server.run();
+        let store = Store {
+            schema: self.schema,
+            run: &run,
+            budget: self.budget,
+        };
+        let mut owner = Owner::open(store, soon(), true).unwrap();
+        let terms = Terms {
+            is_moved: true,
+            only_new: true,
+            ..Terms::default()
+        };
+        let opened = owner.open_copy(account, SESSION, "me", terms);
+        assert!(opened.unwrap().is_some());
+        owner.close_copy(account).unwrap();
+    }
+
+    /// Whether `status` says that the account has moved here.
+    fn has_moved(&self, address: &str) -> Option<bool> {
+        let line = self.place.told("status", b"").1;
+        let mut copies = line["copies"].as_array().unwrap().iter();
+        copies.find(|one| one["address"] == json!(address))?["only_new"].as_bool()
     }
 
     /// Copy four messages, so that ids from there are known.
@@ -229,6 +258,7 @@ impl World<'_> {
             account,
             run: number,
             space: Space::ANY,
+            only_new: false,
             usable: &|| true,
             wait: &patient(0),
         };
@@ -516,6 +546,8 @@ fn a_copy_has_a_way_on_from_wherever_it_stands() {
             let command = format!("{command} never@example.test");
             assert_eq!(world.refused(&command, b"").0, "missing");
         }
+        let moves = format!("account-copy never@example.test {SESSION} me --only-new");
+        assert_eq!(world.refused(&moves, PASSWORD).0, "never");
         copy("never@example.test", SESSION, "me");
         stop("never@example.test");
 
@@ -604,8 +636,51 @@ fn a_copy_has_a_way_on_from_wherever_it_stands() {
             assert_eq!(world.stands(address), is(way.restarted, ill), "{name}");
             copy(address, SESSION, "me");
             ends("stopped");
-        }
 
+            // The switch goes behind a copy that came to its end, and never
+            // silently behind one without some messages.
+            let moves = format!("account-copy {address} {SESSION} me --only-new");
+            let without = format!("{moves} --without 0");
+            let error = match way.shown {
+                "complete" | "complete, see the report" | "asks before moving to the Trash" => None,
+                "not complete, see the report" => Some("not-complete"),
+                _ => Some("not-ended"),
+            };
+            stand();
+            if let Some(error) = error {
+                assert_eq!(world.refused(&moves, PASSWORD).0, error, "{name}");
+                assert_eq!(world.stands(address), is(way.shown, way.ill), "{name}");
+            }
+            if error == Some("not-ended") {
+                assert_eq!(world.refused(&without, PASSWORD).0, "not-ended", "{name}");
+                ends(way.stopped);
+                // As if it had moved before.
+                world.moves(own);
+            } else {
+                let command = if error.is_none() { &moves } else { &without };
+                let line = place.done(command, PASSWORD);
+                let has_more = error.is_none() && way.shown != "complete";
+                assert_eq!(!line["know"].is_null(), has_more, "{line}");
+            }
+            // From wherever it stands then, it goes on so, and back only by
+            // the one word.
+            stand();
+            assert_eq!(world.has_moved(address), Some(true), "{name}");
+            let plain = moves.replace(" --only-new", "");
+            assert_eq!(world.refused(&plain, PASSWORD).0, "switched", "{name}");
+            assert_eq!(world.stands(address), is(way.shown, way.ill), "{name}");
+            place.done(&moves, PASSWORD);
+            assert_eq!(world.stands(address), is("starting", false), "{name}");
+            ends("stopped");
+            stand();
+            ends(way.stopped);
+            assert_eq!(world.has_moved(address), Some(true), "{name}");
+            stand();
+            let back = moves.replace("--only-new", "--back-to-copying");
+            place.done(&back, PASSWORD);
+            assert_eq!(world.has_moved(address), Some(false), "{name}");
+            ends("stopped");
+        }
         // A server that is restored from a backup in the middle of a copy.
         let mut held = Vec::new();
         for state in [

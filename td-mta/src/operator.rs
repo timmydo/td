@@ -392,6 +392,8 @@ impl From<io::Error> for Refusal {
 const USAGE: &str = "accept-terms | smart-host-set HOST PORT USER < PASSWORD [AND CERTIFICATES] | \
 account-create ADDRESS [NAME] | account-list | \
 account-copy ADDRESS URL USER [--new-address] [--trash NUMBER] < PASSWORD | \
+account-copy ADDRESS URL USER --only-new [--new-address] [--without NUMBER] < PASSWORD | \
+account-copy ADDRESS URL USER --back-to-copying [--new-address] [--trash NUMBER] < PASSWORD | \
 account-copy-stop ADDRESS | \
 account-copy-report ADDRESS | device-create ADDRESS LABEL | device-list ADDRESS | device-revoke ADDRESS ID | route-repair | dns | status | logs [COUNT] | \
 backup-key-set < PUBLIC-KEY | backup | restore < BACKUP";
@@ -458,10 +460,9 @@ fn execute(options: &Options) -> Result<Option<Answer>, Refusal> {
         }
         (["account-list", "", ..], _) => context.accounts()?,
         (["account-copy", address, session, login], rest) if !login.is_empty() => {
-            let terms = copying::terms(rest);
-            let terms =
-                terms.ok_or_else(|| Refusal::new("arguments", "invalid-arguments", USAGE))?;
-            context.copy(address, session, login, terms)?
+            let way = copying::Way::read(rest);
+            let way = way.ok_or_else(|| Refusal::new("arguments", "invalid-arguments", USAGE))?;
+            context.copy(address, session, login, way)?
         }
         (["account-copy-stop", address, "", _], _) if !address.is_empty() => {
             context.stop_copy(address)?

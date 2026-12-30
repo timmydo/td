@@ -112,6 +112,11 @@ and the report says how to agree. It also has to be repeated when
 [What a copy does](SERVER.md#what-a-copy-does) says what becomes of what
 changed on either side since.
 
+When the domain's mail is to come here, let a copy come to its end once more.
+Then give the command with `--only-new` behind the user, and use only that
+from then on. It adds the mail that still arrives at the other server and
+changes nothing else here. [The switch](SERVER.md#the-switch) says more.
+
 ## Pull a backup every day
 
 The machine that keeps the backups needs `td-db-server`, which checks them. In

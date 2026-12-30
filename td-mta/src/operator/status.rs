@@ -221,13 +221,14 @@ impl Context<'_> {
             let _ = write!(
                 copies,
                 "{comma}{{\"address\":\"{address}\",\"state\":\"{}\",\"messages_there\":{},\
-                 \"messages_here\":{},\"not_copied\":{},\"started\":\"{}\",\"moved\":\"{}\"}}",
+                 \"messages_here\":{},\"not_copied\":{},\"started\":\"{}\",\"moved\":\"{}\",\"only_new\":{}}}",
                 json_text(state),
                 row.there,
                 row.here,
                 row.failed,
                 date(row.started_at),
-                date(row.moved_at)
+                date(row.moved_at),
+                row.only_new
             );
         }
         if !copies.is_empty() {

@@ -4,8 +4,8 @@ use super::{
     super::{Count, Halt, Owner},
     changes::{ask, emails, folder, set},
     copying::{
-        account, copy, copy_by, copy_calmly, copy_through, edit, folders, open, open_agreed,
-        report, seen, state, store_run, Edit,
+        account, copy, copy_by, copy_calmly, copy_so, copy_through, edit, folders, open,
+        open_agreed, report, seen, state, store_run, Edit,
     },
     meanwhile::folder_id,
     settings::soon,
@@ -963,7 +963,7 @@ fn one_pause(left: [usize; 2], agreed: u64, pause: Pause, at: usize) -> usize {
     open_agreed(&site, SESSION, agreed);
     let done = match pause {
         Pause::Ends(_) => copy_by(&site, &relay.run(), &fake, 0),
-        _ => copy_through(&site, &relay.run(), &fake, &bad, &more),
+        _ => copy_through(&site, &relay.run(), &fake, false, &bad, &more),
     };
     relay.rest();
     let steps = steps.load(Ordering::SeqCst);
@@ -1343,4 +1343,142 @@ fn a_run_that_is_cut_off_on_the_way_to_the_trash_goes_on() {
         at = at.wrapping_add(1);
     }
     assert!(most > 5);
+}
+
+/// Copy only what is new there.
+fn copy_new(site: &Site, run: &Path, fake: &RefCell<Fake>) -> Result<Count, Halt> {
+    open(site);
+    copy_so(site, run, fake, true)
+}
+
+/// Whoever uses the account here does not get back what they changed, and
+/// nothing goes because it went there.
+#[test]
+fn behind_the_switch_only_new_messages_come() {
+    let site = Site::new();
+    let mut fake = account();
+    fake.folders.push(trash());
+    fake.folders.push(there("note", "Note", None, None));
+    let fake = RefCell::new(fake);
+    open(&site);
+    copy(&site, &fake).unwrap();
+    delete(&site, "Note");
+    let mut before = here(&site);
+    let mut folders = tree(&site);
+    {
+        let mut fake = fake.borrow_mut();
+        fake.mail[1].keywords.push("late".into());
+        fake.mail[1].folders = vec!["in".into(), "unused".into()];
+        fake.mail.remove(2);
+        fake.folders[1] = there("work", "Renamed", None, None);
+        fake.folders.retain(|one| one["id"] != json!("deep"));
+        for (id, name, outer, role) in [
+            ("late", "Late", Some("outer"), None),
+            ("outer", "Outer", None, None),
+            // The role is that of another folder here, which keeps it.
+            ("junk", "Junk", None, Some("junk")),
+            ("unused", "Unused", None, None),
+        ] {
+            fake.folders.push(there(id, name, outer, role));
+        }
+        let mut spam = fake.folders.iter_mut();
+        let spam = spam.find(|one| one["id"] == json!("spam"));
+        *spam.unwrap() = there("spam", "Spam", None, None);
+        for (id, folder) in [
+            ("m6", "late"),
+            ("m7", "in"),
+            ("m8", "note"),
+            ("m9", "work"),
+            ("n1", "junk"),
+        ] {
+            fake.mail.push(Mail {
+                folders: vec![folder.into()],
+                ..mail(id, 2_000)
+            });
+        }
+    }
+    for (id, folder) in [
+        ("m6", "Late"),
+        ("m7", "Eingang"),
+        // Its folder was deleted here.
+        ("m8", "Eingang"),
+        ("m9", "Work"),
+        ("n1", "Junk"),
+    ] {
+        before.insert(id.into(), (vec![folder.into()], vec!["$seen".into()]));
+    }
+    folders.push(("Junk".into(), None));
+    folders.push(("Late".into(), Some("Outer".into())));
+    folders.push(("Outer".into(), None));
+    folders.push(("Unused".into(), None));
+    folders.sort_unstable();
+    for _ in 0..2 {
+        let count = copy_new(&site, &site.run, &fake).unwrap();
+        assert_eq!((count.there, count.here, count.less), (8, 8, 0));
+        assert_eq!(state(&site), ("complete".into(), 8, 8, false));
+        assert_eq!(here(&site), before);
+        assert_eq!(tree(&site), folders);
+        let text = report(&site);
+        assert!(text.contains("\nthe account has moved here: "), "{text}");
+        for word in ["message \"", "deleted there", "Trash", "Unused"] {
+            assert!(!text.contains(word), "{text}");
+        }
+        assert!(text.contains("the folder \"Note\" was deleted here"));
+    }
+    // The owner deletes one of the new ones, and it does not come back.
+    let gone = json!({"destroy": [id_of(&site, "m7")]});
+    set(&site, &site.password, gone);
+    before.remove("m7");
+    let count = copy_new(&site, &site.run, &fake).unwrap();
+    assert_eq!((count.here, count.deleted), (7, 1));
+    assert_eq!(here(&site), before);
+    // An old server that is emptied then is nobody's loss.
+    fake.borrow_mut().mail.clear();
+    fake.borrow_mut().folders.truncate(3);
+    copy_new(&site, &site.run, &fake).unwrap();
+    assert_eq!(state(&site).0, "complete");
+    assert_eq!(here(&site), before);
+    assert_eq!(tree(&site), folders);
+}
+
+/// All that a person can do with a message here, against all that can happen
+/// to it there: behind the switch, only the one side counts.
+#[test]
+fn behind_the_switch_no_change_there_reaches_what_is_here() {
+    let site = Site::new();
+    let fake = RefCell::new(full(6));
+    fake.borrow_mut().folders.push(there("b", "B", None, None));
+    open(&site);
+    copy(&site, &fake).unwrap();
+    for id in ["m003", "m004", "m005"] {
+        change(&site, id, json!({"keywords/$flagged": true}));
+    }
+    let before = here(&site);
+    for at in [0, 3] {
+        let fake = &mut fake.borrow_mut().mail;
+        fake[at].folders = vec!["b".into()];
+        fake[at + 1].keywords = vec!["x".into()];
+    }
+    fake.borrow_mut()
+        .mail
+        .retain(|one| !["m002", "m005"].contains(&&*one.id));
+    // Also where every second answer of the store is lost.
+    let relay = Relay::with(&site.run, Role::Copy, |before| {
+        (before % 2 == 1).then_some(Cut::After)
+    });
+    for run in [&relay.run(), &site.run] {
+        for _ in 0..2 {
+            let _ = copy_new(&site, run, &fake);
+            assert_eq!(here(&site), before);
+        }
+    }
+    // Going back makes the other server count again for what nobody changed.
+    again(&site, &site.run, &fake, 0).unwrap();
+    let now = here(&site);
+    assert_eq!(now["m000"].0, ["B"]);
+    assert_eq!(now["m001"].1, ["x"]);
+    assert_eq!(now["m002"].0, ["Trash"]);
+    for id in ["m003", "m004", "m005"] {
+        assert_eq!(now[id], before[id], "{id}");
+    }
 }

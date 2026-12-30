@@ -41,7 +41,7 @@ mod rows;
 pub(super) mod tests;
 use amend::Here;
 use report::{Known, Place, Report, Why};
-pub use rows::{Row, Terms};
+pub use rows::{Row, Terms, Whole};
 
 /// The kinds of `copied`, which are those of changes.
 const FOLDER: u64 = 1;
@@ -78,6 +78,9 @@ pub struct Copy<'a> {
     /// opened. It writes nothing any more once there is another one.
     pub run: u64,
     pub space: Space,
+    /// The other server no longer counts for what is here already: only
+    /// what never came here is added, and nothing else is done.
+    pub only_new: bool,
     /// Wait for so long. False says that the run is to end.
     pub wait: &'a dyn Fn(Duration) -> bool,
     /// Whether the clock may be written into the store. While it may not the
@@ -476,7 +479,7 @@ impl Run<'_> {
                 break;
             }
         }
-        if let Some(said) = self.said.take() {
+        if let Some(said) = self.said.take().filter(|_| !self.copy.only_new) {
             match self.follow_gone(&mut source, &mut room, said) {
                 Err(Halt::There(There::Answer(_) | There::Capacity))
                 | Err(Halt::Store(Error::Capacity)) => {
@@ -636,7 +639,15 @@ impl Run<'_> {
              {unseen} more are there, and not in the list that the other server gives\n\
              {less} messages and folders are not the same here\n"
         );
-        report::write(&mut text, format_args!("{head}{gone}{folders}{messages}"))?;
+        let moved = if self.copy.only_new {
+            "the account has moved here: what is here already was not compared with what is there\n"
+        } else {
+            ""
+        };
+        report::write(
+            &mut text,
+            format_args!("{head}{moved}{gone}{folders}{messages}"),
+        )?;
         let content = Content::of(text.as_bytes())?;
         let mut entropy = SystemEntropy::try_new()?;
         let job = self.job();
@@ -790,9 +801,14 @@ impl Run<'_> {
             report.line(format_args!("message {id:?}{place} {what}"));
         };
         match is {
-            Here::As => {
-                // Of those that were deleted here one line says all.
-                let has = |id: &str| homes.get(id).is_some_and(|one| matches!(one.is, Is::At(_)));
+            Here::As | Here::Settled => {
+                let has = |id: &str| match homes.get(id).map(|home| &home.is) {
+                    // Of those that were deleted here one line says all.
+                    Some(Is::At(_)) => true,
+                    // Nobody asks any more where it is there.
+                    Some(Is::Later) => is == Here::Settled,
+                    Some(Is::None) | None => false,
+                };
                 for less in message.less(has) {
                     say(format_args!("is here without {less}"));
                 }
@@ -878,6 +894,9 @@ impl Run<'_> {
                 let unseen = count.there - known - count.failed;
                 count.unseen = Some(unseen);
                 self.count.set(count);
+                if self.copy.only_new {
+                    return Ok(unseen == 0);
+                }
                 let unsaid = said.all.saturating_sub(said.there + said.gone);
                 let mut report = self.messages.try_borrow_mut().map_err(|_| Error::Busy)?;
                 if unsaid > 0 {
@@ -1009,6 +1028,7 @@ impl Run<'_> {
             for (message, (noted, is_here)) in page.iter().zip(&known) {
                 let size = message.size.unwrap_or(0) as u64;
                 self.bytes.set(self.bytes.get().saturating_add(size));
+                let is_old = noted.is_some() && self.copy.only_new;
                 let noted = match noted {
                     Some(_) if !is_here => {
                         self.copied(message, Here::Deleted)?;
@@ -1019,6 +1039,7 @@ impl Run<'_> {
                     None => self.message(source, message, looked)?,
                 };
                 match noted {
+                    Ok(_) if is_old => self.copied(message, Here::Settled)?,
                     Ok(noted) => self.copied(message, self.follow(message, noted, looked)?)?,
                     Err(why) => self.failed(message.id, Some(message), why)?,
                 }

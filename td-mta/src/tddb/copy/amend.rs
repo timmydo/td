@@ -39,6 +39,8 @@ pub(super) enum Here {
     Unsure,
     /// Nothing: it was deleted here.
     Deleted,
+    /// It was here before, and the other server no longer counts for it.
+    Settled,
 }
 
 /// The folders and flags of a message, in order.

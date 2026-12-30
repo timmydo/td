@@ -59,7 +59,7 @@ pub(super) fn copy_by(
         left.set(left.get().saturating_sub(1));
         go_on
     };
-    copy_as(site, run, fake, &wait)
+    copy_as(site, run, fake, false, &wait)
 }
 
 /// The same, but the store may have no time, as it may for the service: only
@@ -70,13 +70,25 @@ pub(super) fn copy_calmly(
     fake: impl Remote,
     waits: usize,
 ) -> Result<Count, Halt> {
-    copy_as(site, run, fake, &patient(waits))
+    copy_as(site, run, fake, false, &patient(waits))
+}
+
+/// The same without a wait for the other server, and whether only new
+/// messages come.
+pub(super) fn copy_so(
+    site: &Site,
+    run: &Path,
+    fake: impl Remote,
+    only_new: bool,
+) -> Result<Count, Halt> {
+    copy_as(site, run, fake, only_new, &patient(0))
 }
 
 fn copy_as(
     site: &Site,
     run: &Path,
     fake: impl Remote,
+    only_new: bool,
     wait: &dyn Fn(Duration) -> bool,
 ) -> Result<Count, Halt> {
     let copy = Copy {
@@ -88,18 +100,20 @@ fn copy_as(
         account: ALICE,
         run: store_run(site),
         space: Space::ANY,
+        only_new,
         usable: &|| true,
         wait,
     };
     copy.run(Ok(fake), SESSION)
 }
 
-/// The same as `copy_calmly`: while `bad` the clock is wrong, and when
+/// The same as `copy_so`: while `bad` the clock is wrong, and when
 /// `mends` made it right again, the same run goes on, as in the service.
 pub(super) fn copy_through(
     site: &Site,
     run: &Path,
     fake: &RefCell<Fake>,
+    only_new: bool,
     bad: &AtomicBool,
     mends: &dyn Fn(),
 ) -> Result<Count, Halt> {
@@ -115,6 +129,7 @@ pub(super) fn copy_through(
         account: ALICE,
         run: store_run(site),
         space: Space::ANY,
+        only_new,
         usable: &is_well,
         wait: &wait,
     };
@@ -942,6 +957,7 @@ fn a_server_that_says_that_it_is_away_is_asked_less_and_less() {
             account: ALICE,
             run: store_run(&site),
             space: Space::ANY,
+            only_new: false,
             usable: &|| true,
             wait: &wait,
         };
@@ -975,6 +991,7 @@ fn what_the_store_says_of_a_copy_does_not_fall_back() {
         account: ALICE,
         run: store_run(&site),
         space: Space::ANY,
+        only_new: false,
         usable: &|| true,
         wait: &wait,
     };
@@ -1056,6 +1073,7 @@ fn copy_tightly<'t>(
         account: ALICE,
         run: store_run(site),
         space: Space::ANY,
+        only_new: false,
         usable: &|| true,
         wait: &patient(0),
     };
@@ -1141,6 +1159,7 @@ fn a_message_waits_for_a_folder_that_had_no_memory() {
             account: ALICE,
             run: store_run(&site),
             space: Space::ANY,
+            only_new: false,
             usable: &|| true,
             wait: &|_| {
                 assert_eq!(fake.borrow().lists, 1);
@@ -1554,6 +1573,7 @@ fn nothing_is_copied_into_a_server_that_has_no_room_for_all_of_it() {
             account: ALICE,
             run: store_run(&site),
             space,
+            only_new: false,
             usable: &|| true,
             wait: &patient(0),
         };
@@ -2111,6 +2131,7 @@ fn a_run_ends_when_the_copy_is_opened_again() {
         account: ALICE,
         run: old,
         space: Space::ANY,
+        only_new: false,
         usable: &|| true,
         wait: &patient(0),
     };
@@ -2142,6 +2163,7 @@ fn a_run_writes_nothing_while_the_clock_is_wrong() {
                 account: ALICE,
                 run: store_run(&site),
                 space: Space::ANY,
+                only_new: false,
                 usable,
                 wait: &|_| false,
             };
@@ -2209,6 +2231,7 @@ fn a_run_moves_also_where_no_number_shows_it() {
         account: ALICE,
         run: store_run(&site),
         space: Space::ANY,
+        only_new: false,
         usable: &looks,
         wait: &patient(0),
     };

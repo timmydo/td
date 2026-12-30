@@ -7,7 +7,7 @@ use std::{
 };
 use td_mta::tddb::{
     desk::{possible, Away, Handed, Visit},
-    Owner, Terms,
+    CopyRow, Owner, Terms, Whole,
 };
 
 /// How long the service may take to see to whoever comes to its desk.
@@ -41,18 +41,79 @@ fn unreachable(_: Away) -> Refusal {
     Refusal::new("copy", "unreachable", help)
 }
 
-/// What `words` behind the sign-in say of the run.
-pub(super) fn terms(words: &str) -> Option<Terms> {
-    let mut terms = Terms::default();
-    let mut words = words.split_ascii_whitespace();
-    while let Some(word) = words.next() {
-        match word {
-            "--new-address" => terms.is_moved = true,
-            "--trash" => terms.agreed = words.next()?.parse().ok()?,
-            _ => return None,
+/// How an account is to be copied.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) struct Way {
+    terms: Terms,
+    /// Only what is new comes from now on, although so many messages were not
+    /// copied.
+    without: Option<u64>,
+}
+
+impl Way {
+    /// What `words` behind the sign-in say.
+    pub(super) fn read(words: &str) -> Option<Self> {
+        let mut terms = Terms::default();
+        let mut without = None;
+        let mut words = words.split_ascii_whitespace();
+        while let Some(word) = words.next() {
+            match word {
+                "--new-address" => terms.is_moved = true,
+                "--trash" => terms.agreed = words.next()?.parse().ok()?,
+                "--only-new" => terms.only_new = true,
+                "--without" => without = Some(words.next()?.parse().ok()?),
+                "--back-to-copying" => terms.back = true,
+                _ => return None,
+            }
+        }
+        let fits = match terms.only_new {
+            true => !terms.back && terms.agreed == 0,
+            false => without.is_none(),
+        };
+        fits.then_some(Self { terms, without })
+    }
+
+    /// Whether an account whose copy stands as `row` says may go this way,
+    /// and what the owner has to know of it.
+    fn allowed(self, row: Option<&CopyRow>) -> Result<Option<&'static str>, Refusal> {
+        let refused = |code, help: String| Err(Refusal::new("copy", code, help));
+        let switched = row.is_some_and(|row| row.only_new);
+        let Terms { only_new, back, .. } = self.terms;
+        if switched && !only_new && !back {
+            return refused(
+                "switched",
+                "the account has moved here, and only what is new there comes with --only-new. A \
+                 copy would take over what was changed and deleted there since. If that is \
+                 meant, repeat this with --back-to-copying"
+                    .into(),
+            );
+        }
+        if !only_new || switched {
+            return Ok(None);
+        }
+        match row.map(CopyRow::whole) {
+            None => refused("never", "copy the account first, without --only-new".into()),
+            Some(Whole::Unknown) => refused(
+                "not-ended",
+                "the last copy has not come to its end, and status says why: let one do so \
+                 first, without --only-new"
+                    .into(),
+            ),
+            Some(Whole::Yes) => Ok(None),
+            Some(Whole::Named) => Ok(Some(
+                "account-copy-report names what is not the same here as there: it stays as it is",
+            )),
+            Some(Whole::Not(failed)) if self.without == Some(failed) => Ok(None),
+            Some(Whole::Not(failed)) => refused(
+                "not-complete",
+                format!(
+                    "{failed} messages there are known not to be here, and account-copy-report \
+                     says which, and what else is not known. Later runs try them again. To go \
+                     on all the same, repeat this with --without {failed}"
+                ),
+            ),
         }
     }
-    Some(terms)
 }
 
 impl Context<'_> {
@@ -63,7 +124,7 @@ impl Context<'_> {
         address: &str,
         session: &str,
         login: &str,
-        terms: Terms,
+        way: Way,
     ) -> Result<Answer, Refusal> {
         let input = input(PASSWORD)?;
         let password = std::str::from_utf8(&input).unwrap_or_default();
@@ -111,14 +172,8 @@ impl Context<'_> {
             return Err(Refusal::new("copy", "busy", help));
         }
         let row = rows.iter().find(|row| row.account == account);
-        if row.is_some_and(|row| row.only_new) {
-            return Err(Refusal::new(
-                "copy",
-                "switched",
-                "the account has moved here, and a copy would undo what was done here since",
-            ));
-        }
-        let Some(run) = owner.open_copy(account, session, login, terms)? else {
+        let known = way.allowed(row)?;
+        let Some(run) = owner.open_copy(account, session, login, way.terms)? else {
             let help = format!(
                 "mail was copied from {} before, and that of another server would come beside \
                  it. If it is the same server at a new address, add --new-address",
@@ -131,6 +186,7 @@ impl Context<'_> {
             epoch: owner.epoch,
             run,
             space,
+            only_new: way.terms.only_new,
             session,
             login,
             password,
@@ -139,7 +195,8 @@ impl Context<'_> {
             let help = "the service that copies did not take it: repeat this command";
             Refusal::new("copy", "not-started", help)
         })?;
-        Ok(format!(",\"account\":\"{account}\",\"copy\":\"started\"").into())
+        let (field, known, end) = known.map_or(("", "", ""), |known| (",\"know\":\"", known, "\""));
+        Ok(format!(",\"account\":\"{account}\",\"copy\":\"started\"{field}{known}{end}").into())
     }
 
     /// End the copy of an account. What is here stays.
@@ -198,7 +255,32 @@ mod tests {
 
     #[test]
     fn the_words_of_a_copy_are_read_whole_or_not_at_all() {
-        let way = |is_moved, agreed| Some(Terms { is_moved, agreed });
+        let plain = Terms::default();
+        let so = |terms, without| Some(Way { terms, without });
+        let way = |is_moved, agreed| {
+            let terms = Terms {
+                is_moved,
+                agreed,
+                ..plain
+            };
+            so(terms, None)
+        };
+        let moved = |is_moved, without| {
+            let terms = Terms {
+                is_moved,
+                only_new: true,
+                ..plain
+            };
+            so(terms, without)
+        };
+        let back = |agreed| {
+            let terms = Terms {
+                agreed,
+                back: true,
+                ..plain
+            };
+            so(terms, None)
+        };
         for (words, read) in [
             ("", way(false, 0)),
             (" --new-address", way(true, 0)),
@@ -210,10 +292,23 @@ mod tests {
             (" --trash -1", None),
             (" --trash 1 2", None),
             (" --trash --new-address", None),
+            (" --only-new", moved(false, None)),
+            (" --only-new --without 0", moved(false, Some(0))),
+            (
+                " --without 7 --new-address --only-new",
+                moved(true, Some(7)),
+            ),
+            (" --back-to-copying", back(0)),
+            (" --back-to-copying --trash 4", back(4)),
+            (" --without 7", None),
+            (" --only-new --without", None),
+            (" --only-new --trash 4", None),
+            (" --only-new --back-to-copying", None),
+            (" --back-to-copying --without 1", None),
             (" 40", None),
             (" --delete 40", None),
         ] {
-            assert_eq!(terms(words), read, "{words}");
+            assert_eq!(Way::read(words), read, "{words}");
         }
     }
 }

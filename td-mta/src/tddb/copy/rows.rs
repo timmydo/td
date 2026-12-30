@@ -6,6 +6,7 @@ use super::{
         view::successor,
     },
     report::WHOLE,
+    ASKS, COMPLETE, LESS, PART,
 };
 use crate::{ids::AccountId, ports::Error};
 use td_alloc::{BudgetString, BudgetVec};
@@ -41,8 +42,37 @@ pub struct Row {
 pub struct Terms {
     /// The source is the one of before at another address.
     pub is_moved: bool,
+    /// The other server no longer counts for what is here already. The store
+    /// opens no other run after that, unless it is to go `back`.
+    pub only_new: bool,
+    pub back: bool,
     /// So many messages may go to the Trash here, as they were deleted there.
     pub agreed: u64,
+}
+
+/// What the last run says of whether all messages there are here.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Whole {
+    /// They are, and are as they are there or were changed here.
+    Yes,
+    /// They are, and the report names what is another way there.
+    Named,
+    /// So many are known not to be, and more may not be.
+    Not(u64),
+    /// It has not come to its end.
+    Unknown,
+}
+
+impl Row {
+    pub fn whole(&self) -> Whole {
+        match &*self.state {
+            _ if self.running => Whole::Unknown,
+            COMPLETE if self.failed == 0 => Whole::Yes,
+            LESS | ASKS if self.failed == 0 => Whole::Named,
+            COMPLETE | LESS | ASKS | PART => Whole::Not(self.failed),
+            _ => Whole::Unknown,
+        }
+    }
 }
 
 impl Owner<'_> {
@@ -105,9 +135,9 @@ impl Owner<'_> {
         }))
     }
 
-    /// Open a run of the copy of `account`, and end the one before it. The
-    /// answer is its number, or none if something was copied from another
-    /// source, and the terms do not say that this is the same one.
+    /// Open a run of the copy of `account` on these terms, and end the one
+    /// before it. The answer is its number, or none if something was copied
+    /// from another source, and the terms do not say that this is the same one.
     pub fn open_copy(
         &mut self,
         account: AccountId,
@@ -115,15 +145,20 @@ impl Owner<'_> {
         login: &str,
         terms: Terms,
     ) -> Result<Option<u64>, Failure> {
-        let Terms { is_moved, agreed } = terms;
+        let Terms {
+            is_moved,
+            only_new,
+            back,
+            agreed,
+        } = terms;
         let epoch = self.epoch;
         let args = [
             Value::Bytes(account.as_bytes()),
             Value::Text(source),
             Value::Text(login),
             Value::Bool(is_moved),
-            Value::Bool(false),
-            Value::Bool(false),
+            Value::Bool(only_new),
+            Value::Bool(back),
             Value::Uint(agreed),
             Value::Bytes(epoch.as_bytes()),
         ]

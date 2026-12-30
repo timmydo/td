@@ -104,6 +104,9 @@ struct Tree<'a> {
     homes: BudgetVec<Option<usize>>,
     /// What was noted of each in the list when it was copied.
     was: BudgetVec<Option<Noted>>,
+    /// Only what is new there comes here, and the folders that are here stay
+    /// as they are.
+    only_new: bool,
     /// The most folders an account may have.
     most: usize,
 }
@@ -135,6 +138,7 @@ impl<'a> Tree<'a> {
             by: BudgetMap::new(budget).map_err(full)?,
             homes: BudgetVec::filled(budget, list.len(), None).map_err(full)?,
             was: BudgetVec::new(budget).map_err(full)?,
+            only_new: false,
             most,
         })
     }
@@ -208,6 +212,12 @@ impl<'a> Tree<'a> {
         self.home(at).is_none() && matches!(self.was.get(at), Some(Some(_)))
     }
 
+    /// Whether the one at this place in the list is here and no longer
+    /// counts there.
+    fn is_settled(&self, at: usize) -> bool {
+        self.only_new && self.home(at).is_some()
+    }
+
     /// The folders here that were deleted there.
     fn gone(&self) -> impl Iterator<Item = &Here> {
         let is_gone = |one: &&Here| matches!(one.of, Of::Gone(..));
@@ -227,16 +237,18 @@ impl<'a> Tree<'a> {
     /// if it is as it can be now, or if there is no room for another one.
     fn change(&self, at: usize) -> Result<Option<Change>, Error> {
         let folder = self.list.get(at).ok_or(Error::Corrupt)?;
-        if self.is_deleted(at) {
+        if self.is_deleted(at) || self.is_settled(at) {
             return Ok(None);
         }
         let above = self.above(at);
         let own = self.home(at).or_else(|| self.vacant(folder, above));
         match own {
             None if self.is_full() => return Ok(None),
-            Some(own) if own.edited => {
-                let Of::Gone(_, noted) = own.of else {
-                    return Ok(None);
+            Some(own) if own.edited || self.only_new => {
+                let noted = match own.of {
+                    Of::Gone(_, noted) => noted,
+                    Of::Own if self.only_new => own.state()?,
+                    _ => return Ok(None),
                 };
                 let mut is = self.copy(own)?;
                 is.of = Of::There(at, noted);
@@ -245,7 +257,10 @@ impl<'a> Tree<'a> {
             }
             _ => {}
         }
-        let (role, loser) = self.role(folder.role, own);
+        let (role, loser) = match self.role(folder.role, own) {
+            (_, Some(_)) if self.only_new => (None, None),
+            role => role,
+        };
         // Until that is another one, it would lie in itself.
         let above = above.filter(|above| !own.is_some_and(|own| self.is_in(*above, own.id)));
         let role = role.map(|role| self.text(role)).transpose()?;
@@ -355,11 +370,14 @@ impl<'a> Tree<'a> {
         };
         let wishes = || {
             let all = self.list.iter().enumerate();
-            // One that was changed here has the name it has, and one that was
-            // deleted here gets none.
-            let gets = |at| !self.is_deleted(at) && !self.home(at).is_some_and(|one| one.edited);
+            // One that was changed here or no longer counts has the name it
+            // has, and one that was deleted here gets none.
+            let stays = |at| {
+                let is_edited = self.home(at).is_some_and(|one| one.edited);
+                is_edited || self.is_settled(at) || self.is_deleted(at)
+            };
             all.filter(move |(other, _)| {
-                *other != at && self.above(*other) == above && gets(*other)
+                *other != at && self.above(*other) == above && !stays(*other)
             })
             .map(|(_, one)| one.name)
         };
@@ -393,6 +411,9 @@ impl<'a> Tree<'a> {
     /// `there`, and whether anything was.
     fn compare(&self, at: usize, there: &Folder<'_>, report: &mut Report) -> bool {
         let name = there.name;
+        if self.is_settled(at) {
+            return false;
+        }
         if self.is_deleted(at) {
             // The owner wanted that. What came of it is said when all
             // messages were seen.
@@ -714,7 +735,7 @@ impl Run<'_> {
         self.saw(present)?;
         *old = homes;
         let count = tree.gone().count();
-        if count > 0 {
+        if count > 0 && !tree.only_new {
             report.line(format_args!(
                 "{count} folders were deleted there, and stay here: {}",
                 Gone(&tree)
@@ -903,6 +924,7 @@ impl Run<'_> {
             tree.put(None, one).map_err(corrupt)?;
         }
         tree.was = copied;
+        tree.only_new = self.copy.only_new;
         Ok(tree)
     }
 }

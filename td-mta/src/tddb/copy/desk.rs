@@ -53,6 +53,8 @@ pub struct Handed<'a> {
     /// The number that the store gave the run.
     pub run: u64,
     pub space: Space,
+    /// Whether only what is new there is still to come.
+    pub only_new: bool,
     /// The address of the session there, and who signs in.
     pub session: &'a str,
     pub login: &'a str,
@@ -146,13 +148,15 @@ impl Visit {
                     free,
                     backup,
                 },
+            only_new,
             session,
             login,
             password,
         } = *handed;
+        let only_new = u64::from(only_new);
         let fields = format_args!(
             "copy\0{account}\0{epoch}\0{run}\0{store}\0{free}\0{backup}\0\
-             {session}\0{login}\0{password}\0"
+             {only_new}\0{session}\0{login}\0{password}\0"
         );
         self.say(fields)
     }
@@ -210,12 +214,13 @@ struct Job {
     epoch: StoreEpoch,
     run: u64,
     space: Space,
+    only_new: bool,
     basic: Basic,
 }
 
 impl Job {
     fn session(&self) -> &str {
-        fields(&self.text).nth(7).unwrap_or_default()
+        fields(&self.text).nth(8).unwrap_or_default()
     }
 }
 
@@ -230,7 +235,7 @@ enum Asked {
     Copy {
         account: AccountId,
         epoch: StoreEpoch,
-        numbers: [u64; 4],
+        numbers: [u64; 5],
         basic: Basic,
     },
 }
@@ -247,7 +252,7 @@ impl Asked {
             _ => return Err(Error::Invalid),
         }
         let epoch = StoreEpoch::parse(next()?).map_err(|_| Error::Invalid)?;
-        let mut numbers = [0; 4];
+        let mut numbers = [0; 5];
         for number in &mut numbers {
             *number = next()?.parse().map_err(|_| Error::Invalid)?;
         }
@@ -364,7 +369,7 @@ impl Process<'_> {
             Asked::Copy {
                 account,
                 epoch,
-                numbers: [run, store, free, backup],
+                numbers: [run, store, free, backup, only_new],
                 basic,
             } if busy.is_none_or(|busy| busy == account) => {
                 let job = Job {
@@ -377,6 +382,7 @@ impl Process<'_> {
                         free,
                         backup,
                     },
+                    only_new: only_new != 0,
                     basic,
                 };
                 slot.lock().map_err(|_| Error::Busy)?.next = Some(job);
@@ -432,6 +438,7 @@ impl Process<'_> {
                 account: job.account,
                 run: job.run,
                 space: job.space,
+                only_new: job.only_new,
                 wait: &wait,
                 usable: &usable,
             };
