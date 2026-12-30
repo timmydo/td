@@ -106,7 +106,7 @@ pub fn plain(a: &OsStr) -> Work<&str> {
     a.to_str().ok_or(Error::Usage("invalid option or number"))
 }
 
-pub fn files(
+fn open_files(
     applet: &str,
     paths: &[OsString],
     mut use_input: impl FnMut(&OsStr, &mut dyn Read) -> Work,
@@ -129,6 +129,23 @@ pub fn files(
         }
     }
     Ok(status)
+}
+
+pub fn files(
+    applet: &str,
+    paths: &[OsString],
+    mut use_input: impl FnMut(&OsStr, &mut dyn Read) -> Work,
+) -> Work<u8> {
+    let mut read_failed = false;
+    let status = open_files(applet, paths, |path, input| match use_input(path, input) {
+        Err(Error::Input(error)) => {
+            let _ = writeln!(io::stderr().lock(), "{applet}: {}: {error}", path.display());
+            read_failed = true;
+            Ok(())
+        }
+        other => other,
+    })?;
+    Ok(if read_failed { 1 } else { status })
 }
 
 pub fn chunks(input: &mut dyn Read, mut accept: impl FnMut(&[u8]) -> Work<bool>) -> Work {

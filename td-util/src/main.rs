@@ -193,6 +193,7 @@ const APPLETS: &[(&str, Applet)] = &[
     ("true", Applet::Bytes(truth::run)),
     ("uname", Applet::Text(uname::run)),
     ("unlink", Applet::Bytes(links::unlink)),
+    ("wc", Applet::Bytes(sections::wc)),
     ("which", Applet::Text(which::run)),
     ("xargs", Applet::Text(xargs::run)),
     ("yes", Applet::Bytes(text::yes)),

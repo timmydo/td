@@ -2,7 +2,7 @@
 use crate::allocation::{self, Alloc};
 use crate::text::{self, Error::Usage, Status, Work};
 use std::collections::VecDeque;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
 
@@ -322,4 +322,121 @@ pub fn head(a: &Alloc, args: &[OsString]) -> Status {
 
 pub fn tail(a: &Alloc, args: &[OsString]) -> Status {
     section(a, args, false)
+}
+
+#[derive(Default)]
+struct Counts {
+    lines: u64,
+    words: u64,
+    chars: u64,
+    bytes: u64,
+    width: u64,
+}
+
+fn count(input: &mut dyn Read) -> Work<Counts> {
+    let mut c = Counts::default();
+    let mut word = false;
+    let mut col = 0;
+    text::chunks(input, |block| {
+        c.bytes += block.len() as u64;
+        for &b in block {
+            let space = matches!(b, b' ' | 9..=13);
+            c.words += u64::from(!space && !word);
+            word = !space;
+            let start = b & 0xc0 != 0x80;
+            c.chars += u64::from(start);
+            if b == b'\n' {
+                c.lines += 1;
+            }
+            match b {
+                b'\t' => col += 8 - col % 8,
+                b'\n' | b'\r' | 12 => col = 0,
+                0..=31 | 127 => (),
+                _ if start => col += 1,
+                _ => (),
+            }
+            c.width = c.width.max(col);
+        }
+        Ok(true)
+    })?;
+    Ok(c)
+}
+
+pub fn wc(_: &Alloc, mut args: &[OsString]) -> Status {
+    if let Some(info) = text::info(args, "wc", "[-clLmw] [FILE...]") {
+        return info;
+    }
+    text::run("wc", |out| {
+        let mut flags = 0u8;
+        while let Some((arg, rest)) = args.split_first() {
+            if arg == "--" {
+                args = rest;
+                break;
+            }
+            if arg == "-" || !arg.as_bytes().starts_with(b"-") {
+                break;
+            }
+            let opts = match text::plain(arg)? {
+                "--lines" => "l",
+                "--words" => "w",
+                "--bytes" => "c",
+                "--chars" => "m",
+                "--max-line-length" => "L",
+                s => s.strip_prefix('-').unwrap_or_default(),
+            };
+            for c in opts.chars() {
+                flags |= match c {
+                    'l' => 1,
+                    'w' => 2,
+                    'm' => 4,
+                    'c' => 8,
+                    'L' => 16,
+                    _ => return Err(Usage("usage: wc [-clLmw] [FILE...]")),
+                };
+            }
+            args = rest;
+        }
+        if flags == 0 {
+            flags = 1 | 2 | 8;
+        }
+        let mut show = |c: &Counts, name: &OsStr| -> Work {
+            let mut first = true;
+            for (f, n) in [
+                (1, c.lines),
+                (2, c.words),
+                (4, c.chars),
+                (8, c.bytes),
+                (16, c.width),
+            ] {
+                if flags & f == 0 {
+                    continue;
+                }
+                if !first {
+                    out.write_all(b" ")?;
+                }
+                write!(out, "{n}")?;
+                first = false;
+            }
+            if !args.is_empty() {
+                out.write_all(b" ")?;
+                out.write_all(name.as_bytes())?;
+            }
+            out.write_all(b"\n")?;
+            Ok(())
+        };
+        let mut total = Counts::default();
+        let status = text::files("wc", args, |name, input| {
+            let c = count(input)?;
+            total.lines += c.lines;
+            total.bytes += c.bytes;
+            total.words += c.words;
+            total.chars += c.chars;
+            total.width = total.width.max(c.width);
+            show(&c, name)
+        })?;
+        if args.len() > 1 {
+            show(&total, OsStr::new("total"))?;
+        }
+        Ok(status)
+    })
 }
