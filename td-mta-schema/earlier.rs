@@ -16,7 +16,7 @@ const LINES: &[&str] = &[
 ];
 /// What holds the new role to an account with an open copy, in each statement
 /// that it shares with others.
-const GUARD: [&str; 2] = [
+const GUARD: &[&str] = &[
     "            and (caller() != 'copy' or exists(select c.account",
     "                from copies as c where c.account = $account and c.running))",
 ];

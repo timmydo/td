@@ -569,7 +569,7 @@ fn a_role_goes_from_one_folder_to_another_in_one_change() {
 }
 
 /// What the role may run that tells nothing of any account.
-const OF_THE_STORE: [&str; 2] = ["store_epoch", "runtime_admission"];
+const OF_THE_STORE: &[&str] = &["store_epoch", "runtime_admission"];
 
 /// Each statement that the role may run on an account, asked as somebody
 /// would who took its connection over: with everything right, the account's

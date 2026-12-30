@@ -1482,7 +1482,7 @@ Write path, entirely on the connection thread, through the shared `Db`
 (`begin_upload`, `Upload::write`, `Upload::end`):
 
 1. `BlobBegin(length, sha256, timeout)`: reserve extents (contiguous
-   when possible, section 6) under the free-set mutex, into one of 16
+   when possible, section 6) under the free-set mutex, into one of 24
    slots allocated at open, 2 GiB reserved in total (`Busy`; short of
    room, `Busy` while the open group's claim, reservations, the
    caller's own included, or releases hold it and `Space` when nothing

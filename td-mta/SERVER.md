@@ -14,10 +14,11 @@ the image carries it and how an account moves in from another server. The
 
 ## Status
 
-`td-mta serve` runs the five services of this server. It receives mail over
+`td-mta serve` runs the six services of this server. It receives mail over
 SMTP, serves td-mail, hands outgoing mail to the smart host and reports what
-was not delivered, fills the search index, and gets and renews the
-certificate. The operator commands set it up, back it up and restore it.
+was not delivered, fills the search index, gets and renews the certificate,
+and copies accounts from other servers. The operator commands set it up, back
+it up and restore it.
 
 A server that still runs the release before this one keeps its mail in
 PostgreSQL. No release updates it or converts it in place: its accounts are
