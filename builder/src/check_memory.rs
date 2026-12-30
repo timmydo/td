@@ -1469,6 +1469,24 @@ mod tests {
         assert_eq!(plan_spare_tokens(3, 1, 3, 32), None);
     }
 
+    /// A loan of `want` bytes, asked for until it is that large. A sibling
+    /// test's forked child can hold copies of a pool's locks until it execs
+    /// or exits, and so shrink or refuse a loan that is asked for once. It
+    /// never makes one larger, so that fails at once.
+    fn lent<T>(want: u64, bytes: impl Fn(&T) -> u64, ask: impl Fn() -> Option<T>) -> T {
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            let loan = ask();
+            let got = loan.as_ref().map_or(0, &bytes);
+            assert!(got <= want, "{got} of {want} bytes were lent");
+            match loan {
+                Some(loan) if got == want => return loan,
+                _ => assert!(std::time::Instant::now() < deadline, "only {got} of {want}"),
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     /// A tool's compile takes a guest's idle memory while the request holds
     /// its base alone, and beside anything else only what a peer's grants
     /// leave.
@@ -1509,7 +1527,7 @@ mod tests {
         let pool = TokenPool::create(&temp, &wide).unwrap();
         let _lane = pool.acquire(1, 0, &late).unwrap();
         assert!(pool.compile_loan(2, 2, 8, true).is_none());
-        assert!(pool.admit(2, 2, 0, &late).unwrap().is_some());
+        assert_eq!(pool.acquire(2, 0, &late).unwrap().bytes(), 2 * TOKEN_BYTES);
     }
 
     #[test]
@@ -1522,11 +1540,9 @@ mod tests {
         let _request = base_permit(&pool, &budget, &late).unwrap();
         let _gate = pool.acquire(8, 0, &late).unwrap();
         // Each worker has four tokens of the gate already.
-        let loan = pool.extra_jobs(4, 10, 1).unwrap();
-        assert_eq!(loan.bytes(), 6 * GIB);
+        let loan = lent(6 * GIB, MemoryPermit::bytes, || pool.extra_jobs(4, 10, 1));
         assert!(pool.extra_jobs(4, 10, 12).is_none());
-        let other = pool.extra_jobs(4, 32, 1).unwrap();
-        assert_eq!(other.bytes(), 10 * GIB);
+        let other = lent(10 * GIB, MemoryPermit::bytes, || pool.extra_jobs(4, 32, 1));
         let _probe = pool.acquire(1, 0, &late).unwrap();
         assert!(pool.extra_jobs(4, 10, 1).is_none());
         drop((loan, other));
@@ -1582,15 +1598,17 @@ mod tests {
         let deadline = std::time::Instant::now() + Duration::from_secs(60);
         let late = || std::time::Instant::now() > deadline;
         let _base = base_permit(&pool, &budget, &late).unwrap();
-        let plan = pool.plan_grant(base, reserve, 8, &late).unwrap();
-        assert_eq!(plan.bytes(), 8 * BUILD_JOB_TOKEN_BYTES);
+        let _plan = lent(8 * BUILD_JOB_TOKEN_BYTES, PlanGrant::bytes, || {
+            Some(pool.plan_grant(base, reserve, 8, &late).unwrap())
+        });
         assert!(pool.admit(3, 3, 0, &late).unwrap().is_none());
 
         let mut limited = TokenPool::create(&temp.join("limited"), &budget).unwrap();
         limited.lendable = |_| 11 * GIB;
         let _base = base_permit(&limited, &budget, &late).unwrap();
-        let plan = limited.plan_grant(base, reserve, 8, &late).unwrap();
-        assert_eq!(plan.bytes(), 5 * BUILD_JOB_TOKEN_BYTES);
+        let _plan = lent(5 * BUILD_JOB_TOKEN_BYTES, PlanGrant::bytes, || {
+            Some(limited.plan_grant(base, reserve, 8, &late).unwrap())
+        });
     }
 
     #[test]

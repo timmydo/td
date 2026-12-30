@@ -4314,7 +4314,11 @@ mod tests {
         use crate::check_memory::{HostBudget, TokenPool, GIB};
         let host = HostBudget::from_observed(40 * GIB, &[]).unwrap();
         let pool = TokenPool::create(&dir.join("tokens"), &host).unwrap();
-        let claim = |n| pool.acquire(n, 0, &|| true).unwrap();
+        // A sibling test's forked child can hold copies of the locks until it
+        // execs or exits.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let late = || std::time::Instant::now() > deadline;
+        let claim = |n| pool.acquire(n, 0, &late).unwrap();
         let worker = Borrowed::publish(&ledger, claim(4)).unwrap();
         let jobs = Borrowed::publish(&ledger, claim(6)).unwrap();
         let published = || {
