@@ -56,6 +56,10 @@ mod inspection;
 #[allow(dead_code, reason = "shared codec; the service sends the other half")]
 #[path = "../../td-install-consent/src/installation_consent.rs"]
 mod installation_consent;
+// Requests 37 and 38: names, one copy with td-term, which reads the file.
+#[allow(dead_code)] // Root checks a listing; td-term writes one.
+#[path = "../../td-term/src/entry_names.rs"]
+mod entry_names;
 mod launch;
 // Request 36's grammar, one copy with td-mux, which gets the link.
 #[path = "../../td-mux-core/src/link.rs"]

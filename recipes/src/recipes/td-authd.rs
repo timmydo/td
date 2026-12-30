@@ -306,6 +306,7 @@ pub fn recipe() -> Recipe {
     for directory in [
         "{src}/td-svc-model/src",
         "{src}/td-mux-core/src",
+        "{src}/td-term/src",
         "{src}/td-firstboot/src",
         "{src}/engine/src",
         "{src}/td-install-consent/src",
@@ -320,6 +321,10 @@ pub fn recipe() -> Recipe {
         });
     }
     for (path, source) in [
+        (
+            "{src}/td-term/src/entry_names.rs",
+            include_str!("../../../td-term/src/entry_names.rs"),
+        ),
         (
             "{src}/td-mux-core/src/link.rs",
             include_str!("../../../td-mux-core/src/link.rs"),

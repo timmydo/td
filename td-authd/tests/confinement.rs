@@ -433,7 +433,7 @@ fn the_production_source_and_raw_boundary_are_closed() {
                 .next()
                 .unwrap()
         ),
-        0x2a8b5829839fc1f4,
+        0x0a48128bc8e9e603,
         "read-only store controller changed"
     );
     let inspection = include_str!("../src/inspection.rs")
@@ -1518,7 +1518,7 @@ fn the_production_source_and_raw_boundary_are_closed() {
     assert_eq!(launch.matches(".spawn(").count(), 1);
     assert_eq!(launch.matches(".exec()").count(), 2);
     assert_eq!(launch.matches(".process_group(0)").count(), 1);
-    assert_eq!(launch.matches("Command::new(").count(), 10);
+    assert_eq!(launch.matches("Command::new(").count(), 11);
     assert!(launch.contains("self.registered(name) != Some(true)"));
     assert!(launch.contains("command.args([\"stop-instance\", name, pid, inode]);"));
     // The root commands a peer can cause beside the credential helper:
@@ -1548,7 +1548,7 @@ fn the_production_source_and_raw_boundary_are_closed() {
     ] {
         assert_eq!(launch.matches(bound).count(), 1, "{bound}");
     }
-    assert_eq!(launch.matches("Inspection::printing(").count(), 3);
+    assert_eq!(launch.matches("Inspection::printing(").count(), 4);
     // `0d` starts only the unit a registry name names; the retired update
     // unit, `0e`'s, is named nowhere.
     assert!(launch.contains("let Self::Start(name) = self;\n        name"));
@@ -1573,8 +1573,17 @@ fn the_production_source_and_raw_boundary_are_closed() {
     // Root passes the selection through the credential helper as one word.
     assert_eq!(launch.matches("command.arg(name);").count(), 1);
     assert!(launch
-        .contains("if let Launch::SoftwareAt(name) | Launch::SandboxAt(name) | Launch::SessionAt(name) = launch\n        {\n            command.arg(name);"));
+        .contains("if let Launch::SoftwareAt(name)\n        | Launch::SandboxAt(name)\n        | Launch::SessionAt(name)\n        | Launch::EntryAt(name) = launch\n        {\n            command.arg(name);"));
     assert!(launch.contains("Self::Session => crate::link::Target::parse(name).is_some(),"));
+    // An entry of the human's crosses root as a name, and only td-term, as
+    // the human, reads the file it is in.
+    assert!(launch.contains("Self::Entry => crate::entry_names::valid(name),"));
+    assert!(launch.contains("command.args([\"--entry\", name]);"));
+    assert!(launch.contains(
+        "command.args([\"exec-as\", &self.user, \"--\"]);\n        command.args([\"/bin/td-term\", \"entries\", \"--names\"]);"
+    ));
+    assert!(!launch.contains("td-launcher"));
+    assert!(launch.contains("entry_listing: Config::entry_listing,"));
     assert!(launch.contains("command.args([\"--command\", \"/bin/cttyhack\", \"--stdin\"]);"));
     assert!(launch.contains("command.args([\"/bin/td-mux\", \"connect\", \"--hold\", link]);"));
     assert!(launch.contains("Self::SoftwareAt(_) => Program::Software,"));
@@ -1618,6 +1627,13 @@ fn the_production_source_and_raw_boundary_are_closed() {
     // Its one mounted file is its test's.
     assert_eq!(link.matches("#[path").count(), 1);
     assert!(link.contains("#[cfg(test)]\n#[path = \"link_table.rs\"]\nmod table;\n"));
+    // Nor does the grammar of an entry's name.
+    let names = include_str!("../../td-term/src/entry_names.rs");
+    for forbidden in [
+        "unsafe", "std::", "include", "extern ", "print!", "println!", "#[path",
+    ] {
+        assert!(!names.contains(forbidden), "entry_names.rs: {forbidden}");
+    }
     assert_eq!(main.matches("mod channel;").count(), 1);
     assert_eq!(main.matches("mod sys;").count(), 1);
     let raw = include_str!("../src/sys.rs");
@@ -2056,8 +2072,8 @@ const SHARED_HOSTNAME_FINGERPRINT: u64 = 0x49026f28c1db76ec;
 
 const CACHE_FINGERPRINT: u64 = 0xab9e82495e043a85;
 const SOFTWARE_FINGERPRINT: u64 = 0x99dc37bb8358a0c3;
-const LAUNCH_FINGERPRINT: u64 = 0xc9e4f374dd43760a;
-const MAIN_FINGERPRINT: u64 = 0x20083448e98ddae8;
+const LAUNCH_FINGERPRINT: u64 = 0xf84088334fd105bd;
+const MAIN_FINGERPRINT: u64 = 0x58de0ce5dce7b0f8;
 const STDERR_TAIL_FINGERPRINT: u64 = 0xbdb65e9deb0791c8;
 const SESSION_FINGERPRINT: u64 = 0x8f74dabd5278612c;
 

@@ -46,6 +46,9 @@ const SUPERVISED_LIMIT: usize = 16;
 const STATE_INTERVAL: Duration = Duration::from_secs(1);
 const STATE_TIME: Duration = Duration::from_secs(5);
 const STATE_REPLY: usize = 256;
+/// `37`'s reader: a disk that was asleep answers well within it, and only the
+/// rows of the person's own wait.
+const ENTRIES_TIME: Duration = Duration::from_secs(10);
 
 pub(crate) struct Config {
     user: String,
@@ -127,6 +130,15 @@ impl Config {
         Inspection::printing(command, STATE_REPLY, STATE_TIME)
     }
 
+    /// `37`'s reader: root never opens the human's file.
+    fn entry_listing(&self) -> Result<Inspection, String> {
+        let mut command = Command::new("/bin/td-login");
+        command.args(["exec-as", &self.user, "--"]);
+        command.args(["/bin/td-term", "entries", "--names"]);
+        let bound = crate::entry_names::LISTING_BYTES;
+        Inspection::printing(command, bound, ENTRIES_TIME)
+    }
+
     /// The credential helper's command for a human program, or for
     /// td-software opened at an application or a session's terminal at its
     /// link, either of which terminal-exec checks again.
@@ -145,7 +157,10 @@ impl Config {
         if let Some(selection) = launch.program().selection() {
             command.arg(selection);
         }
-        if let Launch::SoftwareAt(name) | Launch::SandboxAt(name) | Launch::SessionAt(name) = launch
+        if let Launch::SoftwareAt(name)
+        | Launch::SandboxAt(name)
+        | Launch::SessionAt(name)
+        | Launch::EntryAt(name) = launch
         {
             command.arg(name);
         }
@@ -358,6 +373,15 @@ fn terminal_command(
             command.args(["--command", "/bin/cttyhack", "--stdin"]);
             command.args(["/bin/td-mux", "connect", "--hold", link]);
         }
+        // Root knows the name alone; td-term, as the human, reads the rest.
+        Program::Entry => match select {
+            Some(name) => {
+                command.args(["--entry", name]);
+            }
+            None => {
+                command.args(["--command", "/bin/td-term", "entries", "--wait"]);
+            }
+        },
         Program::Home | Program::Task => {}
         // Desktop programs returned above; listed so a new kind is a decision.
         Program::TaskManager
@@ -443,7 +467,7 @@ fn terminal_arguments(
     arguments: &[String],
 ) -> Result<(u32, &str, u64, Program, Option<&str>), String> {
     const USAGE: &str = "terminal-exec requires UID GENERATION HANDLE \
-                         [task|taskmgr|editor|photo|review|settings|dua|agent|mixer|recorder|software [APP]|sandbox [NAME]|session LINK]";
+                         [task|taskmgr|editor|photo|review|settings|dua|agent|mixer|recorder|software [APP]|sandbox [NAME]|session LINK|entry [NAME]]";
     let (uid, generation, handle, terminal, select) = match arguments {
         [uid, generation, handle] => (uid, generation, handle, Some(Program::Home), None),
         [uid, generation, handle, literal] => (
@@ -576,6 +600,10 @@ enum Request {
     SandboxAt(u16),
     /// `36` and a link: a terminal at that session on another machine.
     SessionAt(String),
+    /// `37`: the names in the human's own launcher file.
+    Entries,
+    /// `38` and a name: what that entry of theirs starts.
+    EntryAt(String),
     /// `22` and a name: td-software, opened at that application.
     SoftwareAt(String),
     /// `2c`: a grant request on an application account's directories.
@@ -590,6 +618,7 @@ enum Launch<'a> {
     Fixed(Program),
     SandboxAt(&'a str),
     SessionAt(&'a str),
+    EntryAt(&'a str),
     SoftwareAt(&'a str),
 }
 
@@ -600,6 +629,7 @@ impl Launch<'_> {
             Self::SoftwareAt(_) => Program::Software,
             Self::SandboxAt(_) => Program::Sandbox,
             Self::SessionAt(_) => Program::Session,
+            Self::EntryAt(_) => Program::Entry,
         }
     }
 }
@@ -821,6 +851,9 @@ enum Program {
     Sandbox,
     /// td-mux connect at the link that is its operand.
     Session,
+    /// td-term at the entry of the human's own that is its operand, or at
+    /// what their file says.
+    Entry,
     Task,
     TaskManager,
     Editor,
@@ -840,6 +873,7 @@ impl Program {
             Self::Software => valid_selection(name),
             Self::Sandbox => crate::workload_accounts::valid_name(name),
             Self::Session => crate::link::Target::parse(name).is_some(),
+            Self::Entry => crate::entry_names::valid(name),
             _ => false,
         }
     }
@@ -849,6 +883,7 @@ impl Program {
             Self::Home => None,
             Self::Sandbox => Some("sandbox"),
             Self::Session => Some("session"),
+            Self::Entry => Some("entry"),
             Self::Task => Some("task"),
             Self::TaskManager => Some("taskmgr"),
             Self::Editor => Some("editor"),
@@ -869,6 +904,7 @@ impl Program {
         Some(match literal {
             "sandbox" => Self::Sandbox,
             "session" => Self::Session,
+            "entry" => Self::Entry,
             "task" => Self::Task,
             "taskmgr" => Self::TaskManager,
             "editor" => Self::Editor,
@@ -897,7 +933,7 @@ impl Program {
             Self::Agent => Some("/bin/td-agent"),
             Self::Software => Some("/bin/td-software"),
             Self::Mixer | Self::Recorder => Some("/bin/td-mixer"),
-            Self::Home | Self::Task | Self::Sandbox | Self::Session => None,
+            Self::Home | Self::Task | Self::Sandbox | Self::Session | Self::Entry => None,
         }
     }
 
@@ -910,6 +946,7 @@ impl Program {
             | Self::Settings
             | Self::Sandbox
             | Self::Session
+            | Self::Entry
             | Self::Task
             | Self::TaskManager
             | Self::Editor
@@ -940,6 +977,7 @@ impl Program {
             Self::Home
             | Self::Sandbox
             | Self::Session
+            | Self::Entry
             | Self::Task
             | Self::TaskManager
             | Self::Editor
@@ -968,6 +1006,7 @@ impl Program {
             Self::Home
             | Self::Sandbox
             | Self::Session
+            | Self::Entry
             | Self::Task
             | Self::TaskManager
             | Self::Software
@@ -991,6 +1030,17 @@ fn request(bytes: &[u8]) -> Result<Request, String> {
             crate::allocation::string_in(&crate::allocation::Alloc::UNLIMITED, link)
                 .map(Request::SessionAt)
                 .map_err(|_| "no memory for a session link".into())
+        }
+        [0x37] => Ok(Request::Entries),
+        [0x38] => Ok(Request::Start(Program::Entry)),
+        [0x38, name @ ..] => {
+            let name = std::str::from_utf8(name)
+                .ok()
+                .filter(|name| crate::entry_names::valid(name))
+                .ok_or("invalid entry name")?;
+            crate::allocation::string_in(&crate::allocation::Alloc::UNLIMITED, name)
+                .map(Request::EntryAt)
+                .map_err(|_| "no memory for an entry name".into())
         }
         // 5 started the retired Codex agent and 6 the retired Claude Code;
         // both stay unassigned.
@@ -1066,6 +1116,9 @@ fn request(bytes: &[u8]) -> Result<Request, String> {
 
 struct Launches {
     sandbox_reader: Option<Inspection>,
+    /// `37`'s: kept until its answer is asked for.
+    entry_reader: Option<Inspection>,
+    entry_listing: fn(&Config) -> Result<Inspection, String>,
     children: BTreeMap<u64, Child>,
     stopping: Option<(Inspection, File)>,
     next: u64,
@@ -1135,6 +1188,8 @@ impl Launches {
             children: BTreeMap::new(),
             stopping: None,
             sandbox_reader: None,
+            entry_reader: None,
+            entry_listing: Config::entry_listing,
             next: 1,
             generation,
             supervised: BTreeMap::new(),
@@ -1227,6 +1282,10 @@ impl Launches {
         // zombie, and a finished application request.
         if self.sandbox_reader.as_mut().is_some_and(Inspection::reaped) {
             self.sandbox_reader = None;
+        }
+        let stuck = |reader: &mut Inspection| reader.missed() && reader.reaped();
+        if self.entry_reader.as_mut().is_some_and(stuck) {
+            self.entry_reader = None;
         }
         self.unit.advance();
         self.software.advance();
@@ -1376,6 +1435,8 @@ impl Launches {
             Request::Start(terminal) => self.start(config, &Launch::Fixed(terminal), frame),
             Request::SoftwareAt(name) => self.start(config, &Launch::SoftwareAt(&name), frame),
             Request::SessionAt(link) => self.start(config, &Launch::SessionAt(&link), frame),
+            Request::Entries => Ok(Cow::Borrowed(self.entries(config, frame))),
+            Request::EntryAt(name) => self.start(config, &Launch::EntryAt(&name), frame),
             Request::Poll(handle) => {
                 let child = self
                     .children
@@ -1401,6 +1462,40 @@ impl Launches {
 }
 
 impl Launches {
+    /// `37`'s answer, never waited for: a home can be slow. The first ask
+    /// starts the reader as the human and a later one takes what it wrote:
+    /// `b7 00` until then, `b7 01` and the listing, or `ff 02`.
+    fn entries<'a>(&mut self, config: &Config, frame: &'a mut ReplyFrame) -> &'a [u8] {
+        const FAILED: &[u8] = &[0xff, 2];
+        if self.entry_reader.is_none() {
+            self.entry_reader = (self.entry_listing)(config).ok();
+        }
+        let Some(reader) = &mut self.entry_reader else {
+            return FAILED;
+        };
+        let bytes = match reader.finished() {
+            // One the kernel does not collect is not waited for either.
+            Ok(None) if reader.missed() => return FAILED,
+            Ok(None) => return &[0xb7, 0],
+            Ok(Some(bytes)) => bytes,
+            Err(_) => None,
+        };
+        let said = reader.said();
+        self.entry_reader = None;
+        let listing = |bytes: &Vec<u8>| crate::entry_names::Listing::parse(bytes).is_some();
+        let Some(bytes) = bytes.filter(listing) else {
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "td-authd: list the launcher's own entries failed{said}"
+            );
+            return FAILED;
+        };
+        encode_reply(frame, |out| {
+            out.write_all(&[0xb7, 1])?;
+            out.write_all(&bytes)
+        })
+    }
+
     /// A human program, td-software perhaps opened at an application:
     /// `81` and its new handle, `ff 01` with the table full, `ff 02` if
     /// it could not be spawned.

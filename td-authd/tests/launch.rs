@@ -1716,3 +1716,126 @@ fn a_session_link_is_the_one_operand_of_a_fixed_terminal_command() {
     );
     assert!(start(&["session"]).is_err());
 }
+
+/// Request `38` carries a name and nothing else. What runs is td-term, which
+/// looks the name up as the human; bare, it says what the file holds.
+#[test]
+fn an_entry_of_the_human_s_own_crosses_root_as_its_name_alone() {
+    const GENERATION: &str = "0123456789abcdef0123456789abcdef";
+    const NAME: &str = "Box 2 $(id) --command";
+    let frame = |name: &str| [&[0x38][..], name.as_bytes()].concat();
+    assert_eq!(request(&[0x37]).unwrap(), Request::Entries);
+    assert_eq!(request(&frame("")).unwrap(), Request::Start(Program::Entry));
+    let longest = "x".repeat(crate::entry_names::NAME_BYTES);
+    for name in [NAME, &longest] {
+        assert_eq!(
+            request(&frame(name)).unwrap(),
+            Request::EntryAt(name.into())
+        );
+    }
+    for bad in ["-x", "--command", " a", "a ", "a\0", "a\nb", "B\u{fc}ro"] {
+        assert!(request(&frame(bad)).is_err(), "{bad:?}");
+    }
+    assert!(request(&frame(&(longest + "x"))).is_err());
+    assert!(request(b"\x38a\xff").is_err());
+    assert!(request(&[0x37, 0]).is_err());
+
+    let wrapped = |launch: &Launch<'_>| {
+        let wrapper = config().terminal(GENERATION, 17, launch);
+        let args = wrapper.get_args().map(|a| a.to_str().unwrap().to_string());
+        args.skip(8).collect::<Vec<_>>()
+    };
+    assert_eq!(wrapped(&Launch::EntryAt(NAME)), ["entry", NAME]);
+    assert_eq!(wrapped(&Launch::Fixed(Program::Entry)), ["entry"]);
+
+    let started = |tail: &[&str]| {
+        let arguments: Vec<_> = ["1000", GENERATION, "7"]
+            .iter()
+            .chain(tail)
+            .map(|word| word.to_string())
+            .collect();
+        let (uid, generation, handle, program, select) = terminal_arguments(&arguments)?;
+        let command = terminal_command(uid, generation, handle, program, select, || {
+            Err(std::io::Error::other("no account read"))
+        });
+        let command = command.map_err(|error| error.to_string())?;
+        assert_eq!(command.get_program(), "/bin/td-term");
+        let args = command.get_args().map(|a| a.to_str().unwrap().to_string());
+        Ok::<_, String>(args.skip(5).collect::<Vec<_>>())
+    };
+    assert_eq!(started(&["entry", NAME]).unwrap(), ["--entry", NAME]);
+    assert_eq!(
+        started(&["entry"]).unwrap(),
+        ["--command", "/bin/td-term", "entries", "--wait"]
+    );
+    for bad in [
+        &["entry", "-x"][..],
+        &["entry", NAME, "more"],
+        &["entry", ""],
+    ] {
+        assert!(started(bad).is_err(), "{bad:?}");
+    }
+}
+
+/// The reader prints at once, and is never waited for within a request.
+#[test]
+fn a_listing_is_answered_when_it_is_whole_and_only_if_it_is_one() {
+    fn reader(bytes: &[u8], code: u8) -> Result<Inspection, String> {
+        crate::inspection::tests::printed(bytes, code, false, 100, Duration::from_secs(5))
+    }
+    let asked = |read: fn(&Config) -> Result<Inspection, String>| {
+        let mut launches = Launches::new(crate::allocation::Alloc::UNLIMITED, String::new());
+        launches.entry_listing = read;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let answer = launches.answer(&config(), Request::Entries).unwrap();
+            if answer != [0xb7, 0] {
+                assert!(launches.entry_reader.is_none());
+                return answer;
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+    };
+    assert_eq!(asked(|_| reader(b"\0\0\0\0", 0)), b"\xb7\x01\0\0\0\0");
+    assert_eq!(
+        asked(|_| reader(b"\0\0\0\x02\x01a\x02b c", 0)),
+        [0xff, 2],
+        "a length that is not the name's"
+    );
+    assert_eq!(
+        asked(|_| reader(b"\0\0\0\x02\x01a\x03b c", 0)),
+        b"\xb7\x01\0\0\0\x02\x01a\x03b c"
+    );
+    assert_eq!(asked(|_| reader(b"\0\0\0\0\x02-a", 0)), [0xff, 2]);
+    assert_eq!(asked(|_| reader(b"\0\0\0\0", 1)), [0xff, 2]);
+    assert_eq!(asked(|_| reader(b"", 0)), [0xff, 2]);
+    assert_eq!(asked(|_| Err("no reader".into())), [0xff, 2]);
+}
+
+/// A home that never answers costs the card the rows of the person's own and
+/// nothing else, and the next opening asks again.
+#[test]
+fn a_reader_that_hangs_is_given_up_and_replaced() {
+    let mut launches = Launches::new(crate::allocation::Alloc::UNLIMITED, String::new());
+    launches.entry_listing =
+        |_| crate::inspection::tests::printed(b"", 0, true, 100, Duration::from_millis(200));
+    let ask = |launches: &mut Launches| {
+        let began = Instant::now();
+        let answer = launches.answer(&config(), Request::Entries).unwrap();
+        assert!(began.elapsed() < Duration::from_millis(150));
+        answer
+    };
+    assert_eq!(ask(&mut launches), [0xb7, 0]);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while ask(&mut launches) != [0xff, 2] {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(5));
+    }
+    launches.entry_listing =
+        |_| crate::inspection::tests::printed(b"\0\0\0\0", 0, false, 100, Duration::from_secs(5));
+    while ask(&mut launches) != b"\xb7\x01\0\0\0\0" {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(5));
+    }
+}

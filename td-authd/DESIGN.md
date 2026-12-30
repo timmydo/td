@@ -1380,8 +1380,8 @@ The validator has a two-second observed completion deadline, measured before
 spawn and shorter than the channel frame deadline. Failure kills and reaps
 the trusted validator and closes the channel. There is no caller-provided
 executable, environment, directory path, account, uid or argument vector,
-beyond `22`'s application name, checked in the registry grammar, and `36`'s
-link, checked in td-mux's. A
+beyond `22`'s application name, checked in the registry grammar, `36`'s
+link, checked in td-mux's, and `38`'s entry name, checked in td-term's. A
 typed program kind selects a fixed executable and, for terminals, either
 the account home or td's fixed task worktree; the editor, photo tool,
 review window, disk usage analyzer and coding agent start in the account
@@ -1429,6 +1429,8 @@ Subsequent payloads are exact byte records:
 | `34` | `81` plus a process handle for Settings |
 | `35` | `81` plus a process handle for Sound Recorder |
 | `36` plus a link `td-mux://HOST[/SESSION]` | `81` plus a process handle for the human's terminal at that session, or login, on another machine |
+| `37` | `b7 00` while the human's program reads their launcher file, then `b7 01` plus its listing, or `ff 02` |
+| `38`, optionally with an entry's name | `81` plus a process handle for what that entry of the human's own starts, or without a name for a terminal that shows what their launcher file holds |
 
 `0d` and `0f` name an application: the rest of the frame, one to 64
 bytes in the registry grammar (anything else is malformed and ends the
@@ -1519,11 +1521,12 @@ receive deadline.
 
 The authority runs `/bin/td-login exec-as USER -- /bin/td-authd
 terminal-exec UID GENERATION HANDLE
-[task|sandbox [NAME]|session LINK|taskmgr|editor|photo|review|settings|dua|agent|mixer|recorder|software [APP]]`
+[task|sandbox [NAME]|session LINK|taskmgr|editor|photo|review|settings|dua|agent|mixer|recorder|software [APP]|entry [NAME]]`
 in a new process group. The optional literal selects requests `04`, `07`
-through `0c`, `22`, `27`, `30` and `34` to `36`; it is not a pathname. `APP`
+through `0c`, `22`, `27`, `30`, `34` to `36` and `38`; it is not a pathname. `APP`
 follows `software` for a `22` that names one, and `NAME` follows `sandbox`
-for a `27` that carries an offset. `LINK` always follows `session`.
+for a `27` that carries an offset. `LINK` always follows `session`. `NAME`
+follows `entry` for a `38` that carries one.
 td-login checks
 the human account policy and drops and verifies credentials. For this
 UID/GID 1000 wrapper it includes supplementary GID 983 alongside the
@@ -1672,7 +1675,7 @@ prompt and releases an approved clip to that window
 (td-compositor/DESIGN.md, “Sound Recorder”).
 
 An authority older than one of requests `07` through `0f`, `22`
-through `24`, `30` or `34` to `36`, or than `22`'s name form or the named `0d` and `0f`,
+through `24`, `30` or `34` to `38`, or than `22`'s name form or the named `0d` and `0f`,
 closes the entire launch channel on it, as an authority newer than the
 compositor closes it on a bare `0d` or `0f`; its paired compositor then
 restarts. The image ships both peers atomically. Requests `07` through
@@ -1697,6 +1700,29 @@ person's ssh configuration and does not know the machine: `connect` runs as
 the person and refuses a HOST their own configuration does not name
 (`td-mux/DESIGN.md`, "A link to a session"). A program of the person's can
 run the same command itself, so the request adds a way to start and no reach.
+
+Requests `37` and `38` carry the human's own launcher entries, the lines of a
+file of theirs that td-term owns (`td-term/DESIGN.md`, "Own launcher
+entries"). Root never reads that file and never sees a command from it. `37`
+runs `/bin/td-login exec-as USER -- /bin/td-term entries --names`, one at a
+time, and does not wait for it, since a home can be slow: the ask that starts
+the reader and each one until it has ended get `b7 00`, and the next takes the
+listing. The reader has ten seconds, because nobody waits on it; after that,
+after a failure, or for bytes that are not exactly a listing of at most 4094
+bytes, the answer is `ff 02`, and a later ask starts a new reader. The listing
+is names and the number of a wrong line, in the form
+`td-term/src/entry_names.rs` owns, which root compiles by path.
+
+`38` and a name of that file's grammar runs `td-term run` with the literal
+arguments `--entry NAME` after the sockets. td-term, as the human, reads the
+file again and starts what the line of that name says at that moment, or says
+in a terminal that the name is gone. Any other name is malformed and ends the
+generation. Without a name the arguments are `--command /bin/td-term entries
+--wait`, which shows the person each line that is wrong. A program of the
+person's can run any command of the file itself, so these requests add a way
+to start and no reach. The process a `38` starts is td-term in either case, so
+its end is a terminal's, or that of the program without one that it waited
+for; td-term itself tells the person of that program's failure.
 
 Request `31` lists sandbox profiles through `td-login exec-as HUMAN --
 /bin/td-sandbox launcher-ids`. The helper reads the human's profile records
@@ -3676,7 +3702,7 @@ says what `deploy-rollback`, `set-hostname` and `deploy-publish` are
 and why; `td-compositor/DESIGN.md`, "Elevation consent", says which
 presses confirm. At `10` and above the private channel routes requests
 `10` to `21`, `25`, `26`, `28` to `2b`, `2d` and `2e` to the secret
-session, and `22` to `24`, `27`, `2c`, `30`, `31` and `33` to `36` to their own handlers,
+session, and `22` to `24`, `27`, `2c`, `30`, `31` and `33` to `38` to their own handlers,
 and refuses the rest; `20` is the storage operations' ("Login keys and
 session lock", amendment 10).
 
