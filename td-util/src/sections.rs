@@ -319,3 +319,7 @@ mod head_tests {
 pub fn head(a: &Alloc, args: &[OsString]) -> Status {
     section(a, args, true)
 }
+
+pub fn tail(a: &Alloc, args: &[OsString]) -> Status {
+    section(a, args, false)
+}

@@ -187,6 +187,7 @@ const APPLETS: &[(&str, Applet)] = &[
         Applet::Text(shasum::run::<td_primitives::sha::Sha512>),
     ),
     ("sleep", Applet::Text(sleep::run)),
+    ("tail", Applet::Bytes(sections::tail)),
     ("tar", Applet::Native(tar::run)),
     ("test", Applet::Text(test::run)),
     ("true", Applet::Bytes(truth::run)),
