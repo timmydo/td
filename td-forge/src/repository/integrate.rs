@@ -332,7 +332,6 @@ pub(crate) fn run(
         "serve-ready"
             | "check-report"
             | "serve-builder"
-            | "serve-check"
             | "check-queue"
             | "run-check"
             | "retry-check"

@@ -12,7 +12,8 @@ mod poll;
 pub(in crate::repository::integrate) use inquiry::Inquiry;
 use poll::CANCEL_POLL;
 
-pub(super) const MAGIC: &[u8] = b"td-forge check 1\n";
+// What every answer begins with.
+const MAGIC: &[u8] = b"td-forge check 1\n";
 pub(super) const READY: &[u8] = b"td-forge check 4\n";
 pub(super) const LIVE: &[u8] = b"td-forge check 2\n";
 // A ready worker asking where a job its slot marks stands.
@@ -340,7 +341,7 @@ pub(super) fn ping(out: impl Write) -> Result<(), Failure> {
     Ok(())
 }
 
-pub(super) fn idle(mut out: impl Write) -> io::Result<()> {
+fn idle(mut out: impl Write) -> io::Result<()> {
     out.write_all(MAGIC)?;
     out.write_all(&0u16.to_be_bytes())?;
     out.flush()
@@ -676,7 +677,6 @@ enum Runner {
 #[derive(Default)]
 struct Connection {
     mode: managed::Mode,
-    live: bool,
     daemon: bool,
     backoff: u64,
     assigned: bool,
@@ -702,7 +702,7 @@ impl Connection {
 }
 
 /// Answers the forge's heartbeats until it has a job, whose header has the
-/// length returned, or 0 where a connection without heartbeats has none.
+/// length returned.
 fn heartbeats<R: Fn() -> Result<(), Failure> + Sync>(
     runner: &Runner,
     connection: &mut Connection,
@@ -721,9 +721,6 @@ fn heartbeats<R: Fn() -> Result<(), Failure> + Sync>(
             connection.assigned = true;
             connection.mode.started()?;
             return Ok(n);
-        }
-        if !connection.live {
-            return Ok(0);
         }
         connection.backoff = 1;
         if !connection.mode.enabled()? {
@@ -769,12 +766,11 @@ fn exchange(
     connection: &mut Connection,
     mut input: impl Read,
     mut output: impl Write + Send,
-) -> Result<Option<Delivered>, Failure> {
+) -> Result<Delivered, Failure> {
     output.write_all(match runner {
         Runner::Ready(_) if connection.mode.light() => LIGHT,
         Runner::Ready(_) => COMPARE,
-        Runner::Program(_) if connection.live => LIVE,
-        _ => MAGIC,
+        Runner::Program(_) => LIVE,
     })?;
     output.write_all(suite)?;
     output.flush()?;
@@ -797,11 +793,6 @@ fn exchange(
         let mut idle = idle::Idle::new(scope, &stop, &clean);
         heartbeats(runner, connection, &mut idle, &mut input, &mut output)
     })?;
-    if n == 0 {
-        drop(output);
-        crate::require_eof(input)?;
-        return Ok(None);
-    }
     let mut buf = [0; HEADER];
     let line = buf.get_mut(..n).ok_or_else(invalid)?;
     let size = usize::try_from(u64::from_be_bytes(receive(&mut input)?))
@@ -873,11 +864,11 @@ fn exchange(
         _ => return Err(Failure::CheckTransport(id)),
     };
     connection.mode.event(Event::Contact);
-    Ok(Some(Delivered {
+    Ok(Delivered {
         id,
         report,
         recorded,
-    }))
+    })
 }
 
 /// A report the forge acknowledged: recorded, or discarded because the
@@ -930,93 +921,33 @@ fn poll(
         let _ = child.kill();
     }
     let status = child.wait();
-    let response = result?;
-    if let Err(e) = status.and_then(|s| {
-        if s.success() {
-            Ok(())
-        } else {
-            Err(io::Error::other("worker transport exited unsuccessfully"))
-        }
-    }) {
-        return Err(match response {
-            Some(delivered) => Failure::CheckDelivered(delivered.id, e),
-            None => Failure::Io(e),
-        });
+    let Delivered {
+        id,
+        report,
+        recorded,
+    } = result?;
+    status
+        .and_then(|s| {
+            if s.success() {
+                Ok(())
+            } else {
+                Err(io::Error::other("worker transport exited unsuccessfully"))
+            }
+        })
+        .map_err(|e| Failure::CheckDelivered(id, e))?;
+    if recorded {
+        connection.mode.confirmed(report.verdict == "fail")?;
+        return report
+            .send(id, out)
+            .map_err(|e| Failure::CheckDelivered(id, e));
     }
-    match response {
-        Some(Delivered {
-            id,
-            report,
-            recorded: true,
-        }) => {
-            connection.mode.confirmed(report.verdict == "fail")?;
-            report
-                .send(id, out)
-                .map_err(|e| Failure::CheckDelivered(id, e))?;
-        }
-        // No verdict to print: the forge kept none.
-        Some(Delivered { id, .. }) => {
-            connection.mode.settled()?;
-            let _ = writeln!(
-                io::stderr().lock(),
-                "td-forge: check {id} discarded: its attempt ended on the forge"
-            );
-        }
-        None => (),
-    }
+    // No verdict to print: the forge kept none.
+    connection.mode.settled()?;
+    let _ = writeln!(
+        io::stderr().lock(),
+        "td-forge: check {id} discarded: its attempt ended on the forge"
+    );
     Ok(())
-}
-
-#[derive(Default)]
-struct Availability {
-    pause: Option<OsString>,
-    probe: Option<OsString>,
-}
-
-impl Availability {
-    fn parse<I: Iterator<Item = OsString>>(
-        args: &mut std::iter::Peekable<I>,
-    ) -> Result<Self, Failure> {
-        let mut gate = Self::default();
-        loop {
-            let field = match args.peek().and_then(|s| s.to_str()) {
-                Some("--pause-file") => &mut gate.pause,
-                Some("--when") => &mut gate.probe,
-                _ => return Ok(gate),
-            };
-            let _ = args.next();
-            let path = args.next().ok_or(Failure::Usage)?;
-            if field.is_some() || path.len() > 1024 || !Path::new(&path).is_absolute() {
-                return Err(Failure::Usage);
-            }
-            *field = Some(path);
-        }
-    }
-
-    fn available(&self) -> io::Result<bool> {
-        if let Some(path) = &self.pause {
-            match std::fs::symlink_metadata(path) {
-                Ok(_) => return Ok(false),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-                Err(e) => return Err(e),
-            }
-        }
-        let Some(probe) = &self.probe else {
-            return Ok(true);
-        };
-        let status = Command::new(probe)
-            .env_clear()
-            .current_dir("/")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()?;
-        match status.code() {
-            Some(0) => Ok(true),
-            Some(1) => Ok(false),
-            _ => Err(io::Error::other("availability check failed")),
-        }
-    }
 }
 
 pub(crate) fn worker(
@@ -1031,20 +962,8 @@ pub(crate) fn worker(
     let suite = checks::digest(arg(suite)?)?;
     let mode = args.next().ok_or(Failure::Usage)?;
     let daemon = ready && mode == "daemon";
-    let live = mode == "live" || daemon;
-    let delay = if ready {
-        if !live && mode != "one" {
-            return Err(Failure::Usage);
-        }
-        None
-    } else if live {
-        None
-    } else {
-        interval(arg(&mode)?)?
-    };
-    let mut args = args.peekable();
-    let gate = Availability::parse(&mut args)?;
-    if (live || ready) && (gate.pause.is_some() || gate.probe.is_some()) {
+    let one = ready && mode == "one";
+    if !daemon && !one && mode != "live" {
         return Err(Failure::Usage);
     }
     let spec = args.by_ref().take_while(|a| a != "--connect");
@@ -1074,7 +993,6 @@ pub(crate) fn worker(
     let longest = if control.light() { 900 } else { 60 };
     let mut connection = Connection {
         mode: control,
-        live: live || ready,
         daemon,
         backoff: 1,
         assigned: false,
@@ -1157,99 +1075,80 @@ pub(crate) fn worker(
                 continue;
             }
         }
-        if gate.available()? {
-            let result = poll(
-                admission,
-                &suite,
-                &runner,
-                &transport,
-                &mut connection,
-                &mut out,
-            );
-            if !connection.assigned && !control.enabled()? {
-                return Ok(());
-            }
-            match result {
-                Err(Failure::Io(e)) if connection.reconnect(&e) => {
-                    control.event(Event::Retry);
-                    let backoff = connection.backoff;
-                    writeln!(
-                        io::stderr().lock(),
-                        "td-forge: idle transport failed ({e}), reconnecting in {backoff}s"
-                    )?;
-                    for _ in 0..backoff {
-                        if !control.enabled()? {
-                            return Ok(());
-                        }
-                        std::thread::sleep(std::time::Duration::from_secs(1));
+        let result = poll(
+            admission,
+            &suite,
+            &runner,
+            &transport,
+            &mut connection,
+            &mut out,
+        );
+        if !connection.assigned && !control.enabled()? {
+            return Ok(());
+        }
+        match result {
+            Err(Failure::Io(e)) if connection.reconnect(&e) => {
+                control.event(Event::Retry);
+                let backoff = connection.backoff;
+                writeln!(
+                    io::stderr().lock(),
+                    "td-forge: idle transport failed ({e}), reconnecting in {backoff}s"
+                )?;
+                for _ in 0..backoff {
+                    if !control.enabled()? {
+                        return Ok(());
                     }
-                    connection.backoff = (backoff * 2).min(longest);
-                    continue;
+                    std::thread::sleep(std::time::Duration::from_secs(1));
                 }
-                // A transport that broke after the job was named leaves the
-                // job to the forge, which settles it: reconcile, at most
-                // twice in a row. A local fault stops the slot.
-                Err(Failure::Io(e))
-                    if connection.assigned
-                        && lost(&e)
-                        && connection.failures < ASSIGNMENT_RETRIES
-                        && control.marked()?.is_some() =>
-                {
-                    control.event(Event::Blocked("assignment"));
-                    let _ = writeln!(
-                        io::stderr().lock(),
-                        "td-forge: assignment transport failed ({e}), reconciling"
-                    );
-                    connection.assigned = false;
-                    connection.failures += 1;
-                    continue;
-                }
-                // The guest is gone, and the forge wants no report.
-                Err(Failure::CheckEnded(id)) => {
-                    control.reclaimed(id)?;
-                    let _ = writeln!(
-                        io::stderr().lock(),
-                        "td-forge: check {id} stopped: its attempt ended on the forge"
-                    );
-                    connection.backoff = 1;
-                    connection.failures = 0;
-                    connection.assigned = false;
-                    continue;
-                }
-                Err(e) => return Err(e),
-                Ok(()) => {
-                    connection.backoff = 1;
-                    connection.failures = 0;
-                    connection.assigned = false;
-                }
-            }
-            if live {
+                connection.backoff = (backoff * 2).min(longest);
                 continue;
             }
+            // A transport that broke after the job was named leaves the
+            // job to the forge, which settles it: reconcile, at most
+            // twice in a row. A local fault stops the slot.
+            Err(Failure::Io(e))
+                if connection.assigned
+                    && lost(&e)
+                    && connection.failures < ASSIGNMENT_RETRIES
+                    && control.marked()?.is_some() =>
+            {
+                control.event(Event::Blocked("assignment"));
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "td-forge: assignment transport failed ({e}), reconciling"
+                );
+                connection.assigned = false;
+                connection.failures += 1;
+                continue;
+            }
+            // The guest is gone, and the forge wants no report.
+            Err(Failure::CheckEnded(id)) => {
+                control.reclaimed(id)?;
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "td-forge: check {id} stopped: its attempt ended on the forge"
+                );
+                connection.backoff = 1;
+                connection.failures = 0;
+                connection.assigned = false;
+                continue;
+            }
+            Err(e) => return Err(e),
+            Ok(()) => {
+                connection.backoff = 1;
+                connection.failures = 0;
+                connection.assigned = false;
+            }
         }
-        let Some(delay) = delay else { return Ok(()) };
-        std::thread::sleep(delay);
+        if one {
+            return Ok(());
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn availability_arguments() {
-        let valid = |args: &[&str]| {
-            Availability::parse(&mut args.iter().map(OsString::from).peekable()).is_ok()
-        };
-        assert!(valid(&["--pause-file", "/pause"]));
-        assert!(valid(&["--when", "/a", "--pause-file", "/b"]));
-        for flag in ["--pause-file", "--when"] {
-            assert!(!valid(&[flag]));
-            assert!(!valid(&[flag, "/a", flag, "/b"]));
-            assert!(valid(&[flag, &format!("/{}", "a".repeat(1023))]));
-            assert!(!valid(&[flag, &format!("/{}", "a".repeat(1024))]));
-        }
-    }
-
     /// A forge that names the line, one from before that, and transports
     /// that end badly.
     #[test]
@@ -1286,7 +1185,6 @@ mod tests {
     fn reconnect_only_before_assignment() {
         let mut connection = Connection {
             mode: managed::Mode::Manual,
-            live: true,
             daemon: true,
             backoff: 60,
             assigned: false,
@@ -1336,9 +1234,8 @@ mod tests {
         };
         let mut frame = MAGIC.to_vec();
         assert!(request(&frame).is_err());
-        frame.extend_from_slice(&[0, 0]);
-        assert!(matches!(request(&frame), Ok(None)));
-        frame.push(b'x');
+        // A heartbeat, and then none of the answers there are.
+        frame.extend_from_slice(&[0, 0, b'x']);
         assert!(request(&frame).is_err());
         for (n, size) in [(1, 0), (2049, 1), (1, u64::MAX), (1, MAX_BUNDLE as u64 + 1)] {
             let mut frame = MAGIC.to_vec();

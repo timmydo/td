@@ -268,19 +268,6 @@ fn live_limits_and_unassigned_jobs() {
     use std::io::Write;
     use std::process::Stdio;
     let (f, _) = start("sha1", "branch");
-    for flag in ["--when", "--pause-file"] {
-        f.reject(&[
-            "work-checks",
-            SUITE,
-            "live",
-            flag,
-            "/",
-            "--",
-            SERVER,
-            "--connect",
-            SERVER,
-        ]);
-    }
     assert_eq!(f.run(&["job-builder", "repo", SUITE]), "");
     let pin = format!("3:{}", f.submit("standalone"));
     f.run(PREPARE);

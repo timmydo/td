@@ -1013,123 +1013,16 @@ fn browser_distinguishes_reused_check_inputs_from_the_current_result() {
     }
 }
 
-pub(super) fn worker(f: &Fixture, bin: &str, suite: &str, mode: &str, interval: &str) -> Command {
-    let dir = f.scratch.path().to_str().unwrap();
-    f.command(&[
-        "work-checks",
-        suite,
-        interval,
-        "--",
-        bin,
-        dir,
-        mode,
-        EVIDENCE,
-        "--connect",
-        SERVER,
-        "serve-check",
-        "repo",
-        IDENTITY,
-        SUITE,
-    ])
-}
-
 #[test]
 #[ignore = "requires host Git"]
-fn outbound_worker_checks_one_ticket_without_approval() {
-    for format in ["sha1", "sha256"] {
-        let (f, _) = start(format, "split");
-        let bin = bridge(f.scratch.path());
-        let run = || {
-            let output = worker(&f, &bin, SUITE, "pass", "once").output().unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            String::from_utf8(output.stdout).unwrap()
-        };
-        assert!(run().is_empty());
-        let tip = f.submit("one");
-        let pin = format!("3:{tip}");
-        assert!(!worker(&f, &bin, EVIDENCE, "pass", "once")
-            .status()
-            .unwrap()
-            .success());
-        assert!(f.run(&["candidate-log", "repo", TOPIC, &pin]).is_empty());
-        for stage in ["full", "record"] {
-            let receipt = run();
-            let job = fs::read_to_string(f.scratch.join("bridge.job")).unwrap();
-            assert!(job.contains(&format!(" {stage} ")));
-            assert_eq!(
-                receipt,
-                format!(
-                    "{} pass {EVIDENCE}\n",
-                    job.split_whitespace().next().unwrap()
-                )
-            );
-            f.git(&["bundle", "verify", "bridge.bundle"]);
-        }
-        assert!(run().is_empty());
-        let p = latest(&f, &pin);
-        assert!(p.status(&f).starts_with("pass "));
-        f.reject(&p.land());
-    }
-}
-
-#[test]
-#[ignore = "requires host Git"]
-fn competing_outbound_workers_and_runner_loss() {
-    use std::process::Stdio;
-    let (f, base) = start("sha1", "branch");
-    let bin = bridge(f.scratch.path());
-    let first = f.submit("first");
-    also_submit(&f, &base);
-    f.run(PREPARE);
-    let spawn = || {
-        worker(&f, &bin, SUITE, "pass", "once")
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap()
-    };
-    let [a, b] = [spawn(), spawn()].map(|p| {
-        let r = p.wait_with_output().unwrap();
-        assert!(r.status.success() && !r.stdout.is_empty());
-        r.stdout
-    });
-    assert_ne!(a, b);
-    assert_eq!(f.run(&["queue", "repo"]).matches(" pass ").count(), 2);
-    let next = f.submit("second");
-    assert_ne!(first, next);
-    let r = worker(&f, &bin, SUITE, "exit", "once").output().unwrap();
-    assert!(!r.status.success() && r.stdout.is_empty());
-    assert!(f.run(&["queue", "repo"]).contains(" running "));
-    assert_eq!(f.claim(), "");
-}
-
-#[test]
-#[ignore = "requires host Git"]
-fn worker_reports_job_on_partial_delivery_or_lost_confirmation() {
-    let (f, base) = start("sha1", "candidate");
+fn a_worker_names_the_job_whose_exchange_broke() {
+    let f = Fixture::new("sha1");
     let bin = bridge(f.scratch.path());
     let dir = f.scratch.path().to_str().unwrap();
     for mode in ["bad", "short", "mismatch", "extra", "exit", "idle-exit"] {
-        let r = f
-            .command(&[
-                "work-checks",
-                SUITE,
-                "once",
-                "--",
-                &bin,
-                dir,
-                "pass",
-                EVIDENCE,
-                "--connect",
-                &bin,
-                "peer",
-                mode,
-            ])
-            .output()
-            .unwrap();
+        let run = ["work-checks", SUITE, "live", "--", &bin, dir, "pass"];
+        let peer = [EVIDENCE, "--connect", &bin, "peer", mode];
+        let r = f.command(&[&run[..], &peer].concat()).output().unwrap();
         assert!(!r.status.success() && r.stdout.is_empty(), "{mode}");
         let err = String::from_utf8_lossy(&r.stderr);
         if mode != "idle-exit" {
@@ -1142,202 +1035,28 @@ fn worker_reports_job_on_partial_delivery_or_lost_confirmation() {
             assert!(!f.scratch.join("bridge.job").exists());
         }
     }
-    f.submit("one");
-    let failed = worker(&f, &bin, SUITE, "fail", "once").output().unwrap();
-    assert!(failed.status.success() && String::from_utf8_lossy(&failed.stdout).contains(" fail "));
-    assert!(f.run(&["queue", "repo"]).contains(" fail "));
-    f.run(&["protect-main", "repo", &base, "1", "candidate", EVIDENCE]);
-    assert!(!worker(&f, &bin, SUITE, "pass", "once")
-        .output()
-        .unwrap()
-        .status
-        .success());
 }
 
 #[test]
 #[ignore = "requires host Git"]
-fn worker_rejects_invalid_configuration_before_dispatch() {
-    let (f, _) = start("sha1", "candidate");
-    f.submit("first");
+fn a_worker_refuses_arguments_that_it_does_not_know() {
+    let f = Fixture::new("sha1");
     for args in [
-        &[
-            "work-checks",
-            SUITE,
-            "once",
-            "--",
-            "relative",
-            "--connect",
-            SERVER,
-        ][..],
-        &[
-            "work-checks",
-            SUITE,
-            "once",
-            "--",
-            SERVER,
-            "--connect",
-            "relative",
-        ],
-        &["work-checks", SUITE, "once", "--", SERVER],
-        &["work-checks", SUITE, "0", "--", SERVER, "--connect", SERVER],
-        &["serve-check", "repo", IDENTITY, SUITE, "extra"],
-        &["serve-check", "repo", IDENTITY, SUITE],
+        &["live", "--", "relative", "--connect", SERVER][..],
+        &["live", "--", SERVER, "--connect", "relative"],
+        &["live", "--", SERVER],
+        &["once", "--", SERVER, "--connect", SERVER],
+        &["30", "--", SERVER, "--connect", SERVER],
+        &["live", "--when", "/", "--", SERVER, "--connect", SERVER],
     ] {
-        f.reject(args);
+        let args = [&["work-checks", SUITE], args].concat();
+        let r = f.command(&args).output().unwrap();
+        assert!(!r.status.success());
+        assert!(
+            String::from_utf8_lossy(&r.stderr).contains("usage:"),
+            "{args:?}"
+        );
     }
-    assert!(f.run(&["queue", "repo"]).contains(" unprepared "));
-    let bad = f
-        .command(&["serve-check", "repo", "invalid", SUITE])
-        .output()
-        .unwrap();
-    assert!(String::from_utf8_lossy(&bad.stderr).contains("usage:"));
-}
-
-#[test]
-#[ignore = "requires host Git"]
-fn local_pause_and_availability_control_the_live_daemon() {
-    let (f, base) = start("sha1", "candidate");
-    let bin = bridge(f.scratch.path());
-    let dir = f.scratch.path().to_str().unwrap();
-    let flag = f.scratch.join("paused");
-    let pause = flag.to_str().unwrap();
-    let busy = f.scratch.join("busy");
-    let seen = f.scratch.join("availability");
-    let tip = f.submit("work");
-    let pin = format!("3:{tip}");
-    let command = |mode: &str| {
-        f.command(&[
-            "work-checks",
-            SUITE,
-            mode,
-            "--pause-file",
-            pause,
-            "--when",
-            &bin,
-            "--",
-            &bin,
-            dir,
-            "pass",
-            EVIDENCE,
-            "--connect",
-            SERVER,
-            "serve-check",
-            "repo",
-            IDENTITY,
-            SUITE,
-        ])
-    };
-    for args in [
-        &[
-            "work-checks",
-            SUITE,
-            "once",
-            "--when",
-            "relative",
-            "--",
-            &bin,
-            "--connect",
-            SERVER,
-        ][..],
-        &[
-            "work-checks",
-            SUITE,
-            "once",
-            "--pause-file",
-            "relative",
-            "--",
-            &bin,
-            "--connect",
-            SERVER,
-        ],
-        &[
-            "work-checks",
-            SUITE,
-            "once",
-            "--pause-file",
-            pause,
-            "--pause-file",
-            pause,
-            "--",
-            &bin,
-            "--connect",
-            SERVER,
-        ],
-    ] {
-        f.reject(args);
-    }
-    fs::write(&flag, "").unwrap();
-    let skip = || {
-        let r = command("once").output().unwrap();
-        assert!(r.status.success() && r.stdout.is_empty() && r.stderr.is_empty());
-    };
-    for (runner, transport) in [("relative", SERVER), (SERVER, "relative")] {
-        f.reject(&[
-            "work-checks",
-            SUITE,
-            "once",
-            "--pause-file",
-            pause,
-            "--",
-            runner,
-            "--connect",
-            transport,
-        ]);
-    }
-    let broken = flag.join("invalid");
-    f.reject(&[
-        "work-checks",
-        SUITE,
-        "once",
-        "--pause-file",
-        broken.to_str().unwrap(),
-        "--",
-        &bin,
-        "--connect",
-        SERVER,
-    ]);
-    skip();
-    assert!(!seen.exists());
-    fs::remove_file(&flag).unwrap();
-    f.reject(&[
-        "work-checks",
-        SUITE,
-        "once",
-        "--when",
-        pause,
-        "--",
-        &bin,
-        "--connect",
-        SERVER,
-    ]);
-    let error = f.scratch.join("error");
-    fs::write(&error, "").unwrap();
-    assert!(!command("once").output().unwrap().status.success());
-    fs::remove_file(error).unwrap();
-    fs::write(&busy, "").unwrap();
-    skip();
-    assert!(seen.exists());
-    assert_eq!(f.run(&["candidate-log", "repo", TOPIC, &pin]), "");
-    fs::remove_file(&seen).unwrap();
-    let mut daemon = Service(
-        command("1")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
-    wait_for(|| {
-        assert!(daemon.0.try_wait().unwrap().is_none());
-        seen.exists()
-    });
-    fs::remove_file(&busy).unwrap();
-    wait_for(|| {
-        assert!(daemon.0.try_wait().unwrap().is_none());
-        f.run(&["queue", "repo"]).contains(" pass ")
-    });
-    f.run(&["protect-main", "repo", &base, "1", "candidate", EVIDENCE]);
-    wait_for(|| daemon.0.try_wait().unwrap().is_some());
-    assert!(!daemon.0.wait().unwrap().success());
 }
 
 #[path = "pool.rs"]

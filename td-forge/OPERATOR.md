@@ -1432,23 +1432,6 @@ ssh agent machines td.git
 ssh agent landing-log td.git
 ```
 
-### Standalone polling
-
-Use this separate mode for standalone checks. Standalone endpoints
-and `check-queue` bypass pool limits. Keep them off the automatic
-dispatch path when using priorities. Configure the transport to run
-`"$forge" serve-check "$repo" "$identity" "$suite"` on the forge.
-
-```sh
-"$forge" work-checks "$suite" 30 --pause-file "$pause" --when "$available" \
-    -- "$runner" --connect /usr/bin/ssh -T -oBatchMode=yes forge-standalone
-```
-
-Use `once` in place of the polling interval for a single trial.
-Both flags are optional and take absolute local paths. An existing
-pause file skips a poll. Otherwise the probe runs without arguments
-in an empty environment. Exit zero to accept work or one to skip.
-
 ### Recover a check
 
 Set `branch` and `pin` from the queue or submission log. Use the

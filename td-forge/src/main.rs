@@ -476,7 +476,6 @@ fn run() -> Result<(), Failure> {
         | "machines"
         | "builder-log"
         | "set-builder"
-        | "serve-check"
         | "check-queue"
         | "run-check"
         | "retry-check"

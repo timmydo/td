@@ -1682,8 +1682,8 @@ td-update/ADMIN.md and a commit or `-`. Anything else is `unknown`.
 
 ### Lost jobs
 
-Only the endpoint that offered a job (`serve-builder`, `serve-ready`
-or `serve-check`) can record its report, so a job whose endpoint is
+Only the endpoint that offered a job (`serve-builder` or `serve-ready`)
+can record its report, so a job whose endpoint is
 gone can never complete. The forge cancels such a job's attempt
 without a verdict and records it in `lost_attempts`:
 
@@ -2610,7 +2610,7 @@ for stalled connections. Wait for the lock to clear before re-enrolling.
 
 Persist a slot marker on a nonempty offer, initially `unknown`, then
 the exact job ID before executing it. Clear it only after a matching
-receipt, recorded or discarded ("Outbound check workers"), and
+receipt, recorded or discarded ("Connected pool"), and
 successful transport exit. If the first marker write fails, attempt
 to withdraw enrollment. A fatal error stops that slot until disable
 or service restart, even when storage refuses all writes. Retry only
@@ -3122,22 +3122,44 @@ filesystem supporting advisory file locks.
 
 ### Connected pool
 
-Use a fixed `serve-builder REPO NAME IDENTITY SUITE` command at the
+Every check goes to an enrolled builder that is connected. Use a fixed
+`serve-builder REPO NAME IDENTITY SUITE` command at the
 authenticated endpoint on the forge. The transport supplies no policy
-arguments. Trust this identity with the same private data and check
-authority as a single outbound worker below. Use only these endpoints
-for automatic dispatch when enforcing pool limits. The standalone
-`serve-check` and operator check commands bypass the pool.
+arguments. Only enroll builders trusted to see this repository's private
+submissions and attest checks for the configured suite. A contributor or
+an untrusted checkout cannot hold this authority. The builder cannot retry
+or choose a job, approve, publish or change policy.
 
 One `work-checks SUITE live -- RUNNER [ARG ...] --connect TRANSPORT [ARG ...]`
-process offers one slot until stopped. There are no availability probes
-in live mode. The request uses `td-forge check 2` and LF followed by
-the same raw suite. Responses retain the version 1 framing below.
-A zero length now requests a single ASCII `+` in reply, keeping the
-stream open. Poll at one second intervals when idle. Challenge again
-after preparing a bundle, before claiming anything. Return one verdict,
-close and verify one receipt as below. Reconnect immediately on success.
-Stop on error and supervise restarts as for other workers.
+process offers one slot until stopped, without accepting inbound
+connections. It sends ASCII `td-forge check 2` and LF followed by the 32
+raw suite bytes, and the endpoint requires that suite before it prepares
+anything. Each answer starts with `td-forge check 1`, LF and a big-endian
+u16 job line length. A zero length requests a single ASCII `+` in reply,
+keeping the stream open. Poll at one second intervals when idle. Challenge
+again after preparing a bundle, before claiming anything. Any other length
+is that of a job:
+
+1. The endpoint sends a big-endian u64 bundle size, the exact job line
+   including LF (at most 2048 bytes) and the bundle (pack limit plus at most
+   512 bytes). The worker checks framing, job ID and suite before it starts
+   the runner under the [check transport](#check-transport).
+2. The worker sends the runner's validated result line and closes the
+   request. The endpoint requires EOF before recording.
+3. The endpoint echoes the recorded result. When the job's attempt has
+   already ended (an override, a retry, or the end of its submission), it
+   keeps no verdict and answers `JOB void EVIDENCE`, a line of the same
+   length naming the report's digest. The worker requires a matching
+   receipt, EOF and a successful transport exit before it prints the result
+   locally. A matching discard prints nothing and clears the slot like a
+   recorded result.
+
+Reconnect immediately on success. Stop on errors and use a supervisor for
+restart, deadlines and process group cleanup. The reserved word `--connect`
+ends the runner arguments. The transport inherits the local service
+environment and directory. Use it to connect to the fixed endpoint, for
+example over SSH. No checkout, runner or transport is selected by the
+submitted branch. The client needs no forge storage or database role.
 
 Each local endpoint reserves one of 16 slots per name on a single
 Linux forge host. Serialize enrollment, selection and dispatch on
@@ -3196,63 +3218,6 @@ all others.
 
 A forge from before this request refuses it. The worker then tries again
 after ever longer pauses, up to 15 minutes, and its other slots go on.
-
-### Outbound check workers
-
-A trusted builder can volunteer one slot without accepting inbound
-connections. The forge operator binds an authenticated transport
-session to `serve-check REPO IDENTITY SUITE`. Fix these arguments
-on the forge. Only enroll builders trusted to see this repository's
-private submissions and attest checks for the configured suite. The
-session authorizes one claim and a verdict for that job only. A
-contributor or an untrusted checkout cannot hold this authority.
-
-Run the following on the builder.
-
-```text
-work-checks SUITE once|SECONDS [--pause-file PATH] [--when PROBE] -- RUNNER [ARG ...] --connect TRANSPORT [ARG ...]
-```
-
-Check availability before each connection. An existing pause path
-skips the poll, including the probe. Otherwise a configured local
-probe exits zero for available or one to skip. Other errors stop
-the service. Both paths must be absolute, at most 1024 bytes. Run
-the probe without arguments, environment or inherited streams in
-`/`. It can enforce local power and activity policy. A skipped poll
-succeeds without output. Pausing leaves an active check alone.
-
-Each program follows the check transport argument bounds. The reserved word `--connect`
-ends the runner arguments. The transport inherits the local service
-environment and directory. Use it to connect to the fixed endpoint,
-for example over SSH. The runner gets the same empty environment,
-working directory and private job stream as the trusted bridge.
-Require the same isolation and independent report retention. No
-checkout, runner or transport is selected by the submitted branch.
-The client needs no forge storage or database role.
-
-The client sends ASCII `td-forge check 1` and LF followed by the
-32 raw suite bytes. Require that suite before automatic preparation.
-Claim at most one eligible job using the same rules as `run-check`.
-The response starts with the same magic line and a big-endian u16
-job line length. Zero means idle and EOF. Otherwise send a big-endian
-u64 bundle size, the exact job line including LF (at most 2048 bytes)
-and the bundle (pack limit plus at most 512 bytes). Check framing,
-job ID and suite before invoking the runner. The runner must validate
-all pinned inputs and verify the report. Send its validated result
-line and close the request. The forge requires EOF before recording
-and echoes the recorded result. When the job's attempt has already
-ended (an override, a retry, or the end of its submission), it keeps
-no verdict and answers `JOB void EVIDENCE`, a line of the same
-length naming the report's digest. Require a matching receipt, EOF and
-successful transport exit before printing the result locally. A
-matching discard prints nothing and clears the slot like a recorded
-result.
-
-A continuous worker sleeps 1 to 3600 seconds between polls. Stop on
-errors and use a supervisor for restart, deadlines and process group
-cleanup. A disconnect can strand a running claim or lose the receipt.
-Inspect both logs before replacing any attempt. The builder cannot
-retry or choose a job, approve, publish or change policy.
 
 ### Approval
 
@@ -3320,8 +3285,8 @@ current checks pass (both under split policy) it is refused with
 "checks already pass; approve normally", and the review offers the
 ordinary approval.
 
-Every endpoint holding a job for a worker (`serve-builder`,
-`serve-ready` and `serve-check`) reads the job's state every 12
+Every endpoint holding a job for a worker (`serve-builder` or
+`serve-ready`) reads the job's state every 12
 seconds while it waits for the report, each time over a short-lived
 database connection. A connection held for the hours a job runs would
 pin one of the store's 16 connections, starving pushes, review and
@@ -3337,7 +3302,7 @@ retried; a changed store identity or epoch ends the watch. The endpoint
 keeps the worker's stream. A worker whose guest still runs asks about
 its job and stops the guest ("Desktop worker"). Any other worker runs on
 until it reports: the endpoint takes the report, records nothing, and
-answers with the discard receipt ("Outbound check workers"). Either way
+answers with the discard receipt ("Connected pool"). Either way
 the worker clears its slot and takes new work. `complete-check` refuses
 an ended attempt. A local
 `run-check` or `check-queue` program runs on to its end, and its
@@ -4364,7 +4329,7 @@ that the commit messages give.
 #### The reviewer
 
 `reviewer serve DIR` runs on any Linux machine where an agent's CLI is
-signed in, beside or without the [check worker](#outbound-check-workers),
+signed in, beside or without the [check worker](#connected-pool),
 under that person's account. It asks for work whenever it runs fewer
 reviews than `parallel` says, and gives each in a checkout and a sandbox
 of its own. It asks only once the thread for the review is there, since the

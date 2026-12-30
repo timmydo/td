@@ -217,7 +217,6 @@ struct Peer {
 
 enum Dispatch<'a> {
     Print,
-    Offer,
     Pool(&'a pool::Slot<'a>, Peer),
     One(&'a [OsString]),
     AllFull(&'a [OsString]),
@@ -286,10 +285,7 @@ fn claim(
     // `claim-check` prints a job whose commits the operator then fetches by
     // ticket, which does not give a group's.
     let light = matches!(dispatch, Dispatch::Pool(slot, _) if slot.light());
-    let grouping = matches!(
-        dispatch,
-        Dispatch::Pool(..) | Dispatch::Offer | Dispatch::One(_)
-    );
+    let grouping = matches!(dispatch, Dispatch::Pool(..) | Dispatch::One(_));
     // Only an endpoint asks again, and so can tell when it is enough. A small
     // slot keeps the line back no longer than what that waits for.
     let settling = match dispatch {
@@ -397,7 +393,7 @@ fn claim(
             continue;
         }
         let program = match dispatch {
-            Dispatch::Print | Dispatch::Offer | Dispatch::Pool(..) => None,
+            Dispatch::Print | Dispatch::Pool(..) => None,
             Dispatch::One(argv) => Some(argv),
             Dispatch::AllFull(argv) if step.kind == Kind::Full => Some(argv),
             Dispatch::AllRecords(argv) if step.kind == Kind::Record => Some(argv),
@@ -505,11 +501,9 @@ fn claim(
     }
     match (dispatch, unable) {
         // The operator asked for one.
-        (Dispatch::One(_), Some(e)) => return Err(e),
-        (Dispatch::Offer, _) => pull::idle(out)?,
-        _ => {}
+        (Dispatch::One(_), Some(e)) => Err(e),
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 fn stale(failure: &Failure) -> bool {
@@ -850,33 +844,6 @@ pub(super) fn run(
             std::thread::sleep(std::time::Duration::from_secs(1));
             pull::ping(&mut out)?;
         }
-    }
-    if command == "serve-check" {
-        let (Some(suite), None) = (args.next(), args.next()) else {
-            return Err(Failure::Usage);
-        };
-        let suite = checks::digest(arg(&suite)?)?;
-        schedule::committer(arg(&first)?, &mut [0; 1024])?;
-        let pull::Request::Work { .. } = pull::accept(&suite, pull::MAGIC)? else {
-            return Err(invalid().into());
-        };
-        schedule::prepare(
-            admission,
-            path,
-            arg(&first)?,
-            schedule::Mode::Automatic(&suite),
-            &mut None,
-            io::sink(),
-        )?;
-        return claim(
-            admission,
-            path,
-            &suite,
-            None,
-            Dispatch::Offer,
-            &mut Seen::default(),
-            out,
-        );
     }
     if command == "check-queue" {
         return watch(admission, path, arg(&first)?, args, out);
