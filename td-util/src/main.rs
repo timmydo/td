@@ -42,6 +42,7 @@ mod cpio;
 mod environment;
 mod links;
 mod pathnames;
+mod sections;
 mod text;
 // The engine's CRC, td-inflate's inflater and encoder and the rest of ENGINE
 // below, the ones source preparation trusts, rather than a second copy. The
@@ -162,6 +163,7 @@ const APPLETS: &[(&str, Applet)] = &[
     ("gen_init_cpio", Applet::Text(gen_init_cpio::run)),
     ("gunzip", Applet::Text(gz::gunzip)),
     ("gzip", Applet::Text(gz::gzip)),
+    ("head", Applet::Bytes(sections::head)),
     ("hwcheck", Applet::Text(hwcheck::run)),
     ("less", Applet::Text(less::run)),
     ("link", Applet::Bytes(links::link)),
@@ -636,6 +638,7 @@ mod confinement {
                 "procfs.rs",
                 "ps.rs",
                 "reset.rs",
+                "sections.rs",
                 "shasum.rs",
                 "sleep.rs",
                 "sys.rs",

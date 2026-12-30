@@ -1441,6 +1441,7 @@ const TD_UTIL_APPLETS: &[&str] = &[
     "printenv",
     "env",
     "yes",
+    "head",
 ];
 
 /// The core file/text userland, served by the uutils `coreutils` multicall (#547). Every
@@ -1452,7 +1453,7 @@ const TD_UTIL_APPLETS: &[&str] = &[
 /// reachable runtime store closure onto the erofs root.
 const UUTILS_APPLETS: &[&str] = &[
     "ls", "cat", "echo", "printf", "cp", "mv", "rm", "mkdir", "rmdir", "ln", "id", "df", "du",
-    "chmod", "chown", "sleep", "sync", "wc", "head", "tail", "sort", "date", "whoami", "tty", "dd",
+    "chmod", "chown", "sleep", "sync", "wc", "tail", "sort", "date", "whoami", "tty", "dd",
     "mktemp", "seq", "touch", "mknod", "kill", "readlink", "cut", "tr", "expr", "tee", "uniq",
     "install", "mkfifo", "timeout", "fold", "stat",
 ];
@@ -4945,6 +4946,7 @@ fn td_util_probe_args(applet: &str) -> &'static str {
 
 fn td_util_probe_command(applet: &str) -> String {
     let whole = match applet {
+        "head" => Some("/bin/head -n 1 /etc/os-release"),
         "yes" => Some("/bin/yes --help"),
         "env" => Some("/bin/env -i /bin/true"),
         "printenv" => Some("/bin/printenv --help"),
@@ -14804,7 +14806,7 @@ td_login() {
     fn static_core_commands_have_one_provider() {
         const STATIC_CORE: &[&str] = &[
             "uname", "true", "false", "link", "unlink", "basename", "dirname", "pwd", "printenv",
-            "env", "yes",
+            "env", "yes", "head",
         ];
         let Step::ToolFarm { links } = post_rust_tool_farm() else {
             panic!("missing build tools");
