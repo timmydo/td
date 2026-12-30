@@ -2,8 +2,7 @@
 //! own (td-forge/DESIGN.md, "The reviewer as a service"). The review's inner
 //! sandbox runs there, a second one inside td-jail's. The forge is a script
 //! behind the guest's own sshd, and the agent's CLI a foreign-shaped glibc
-//! `stat`, whose reply says how long a file of the branch is, so it was made
-//! on the checkout, in the inner sandbox.
+//! `rg`. Its reply includes text read from the branch in the inner sandbox.
 use super::*;
 use native_server::devbox::foreign_program;
 
@@ -32,12 +31,8 @@ impl Staged {
         fs::copy(runner.control_builder_path(), &builder)
             .and_then(|_| fs::set_permissions(&builder, fs::Permissions::from_mode(0o755)))
             .map_err(|e| format!("copy td-builder: {e}"))?;
-        let uutils = native_server::output(runner, "uutils")?;
-        foreign_program(
-            runner.admission,
-            &uutils.join("bin/coreutils"),
-            &place("cli"),
-        )?;
+        let ripgrep = native_server::output(runner, "ripgrep")?;
+        foreign_program(runner.admission, &ripgrep.join("bin/rg"), &place("cli"))?;
         for (name, text) in [("forge", FORGE), ("guest", GUEST)] {
             let path = place(name);
             fs::write(&path, text)
@@ -87,7 +82,7 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
             "0 configuration: ok|sandbox: ok|forge: ok|\
              Not tried: the command itself, which would use the model.|",
         ),
-        step("once", "ONCE", "0 approve Saw 6 bytes of topic.txt.|"),
+        step("once", "ONCE", "0 approve Saw topic in topic.txt.|"),
         step(
             "service",
             "SERVICE",

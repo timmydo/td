@@ -50,22 +50,21 @@ const FOREIGN_INTERP: &str = "/lib64/ld-linux-x86-64.so.2";
 /// finds its libraries by the loader's default search, as a foreign
 /// program does.
 const FOREIGN_RUNPATH: &str = "/nonexistent";
-/// The probe, uutils' multicall: it runs as itself only by this name, which
-/// no /bin entry has, so `PATH` can find it only in `~/.local/bin`.
-const PROBE: &str = "coreutils";
+/// A copy of ripgrep under a name found only in ~/.local/bin.
+const PROBE: &str = "td-glibc-probe";
 /// The upload's shell: the probe arrives on standard input.
 const INSTALL: &str = "set -e; bin=\"$HOME/.local/bin\"; mkdir -p \"$bin\"; \
-     cat > \"$bin/coreutils.part\"; chmod 0755 \"$bin/coreutils.part\"; \
-     mv \"$bin/coreutils.part\" \"$bin/coreutils\"; ";
+     cat > \"$bin/td-glibc-probe.part\"; chmod 0755 \"$bin/td-glibc-probe.part\"; \
+     mv \"$bin/td-glibc-probe.part\" \"$bin/td-glibc-probe\"; ";
 /// What the CLIs' installers and the CLIs themselves need of the account's
 /// environment: the probe runs by its own path and by name from a login
 /// shell's `PATH`, `bash` names td-sh with its `BASH_REMATCH`, the tools the
 /// installers call are on `PATH`, the trust store is there and `/tmp` takes
 /// a file. Each step prints its line or ends the session.
 const RUNTIME: &str = "set -e; \
-     if [ -e /bin/coreutils ]; then echo TD-DEVBOX-PROBE-SHADOWED; exit 1; fi; \
-     \"$HOME/.local/bin/coreutils\" echo TD-DEVBOX-GLIBC-DIRECT; \
-     sh -l -c 'coreutils echo TD-DEVBOX-GLIBC-LOGIN'; \
+     if [ -e /bin/td-glibc-probe ]; then echo TD-DEVBOX-PROBE-SHADOWED; exit 1; fi; \
+     echo TD-DEVBOX-GLIBC-DIRECT | \"$HOME/.local/bin/td-glibc-probe\" --color never -Fx TD-DEVBOX-GLIBC-DIRECT -; \
+     sh -l -c 'echo TD-DEVBOX-GLIBC-LOGIN | td-glibc-probe --color never -Fx TD-DEVBOX-GLIBC-LOGIN -'; \
      bash -c '[[ devbox =~ ^dev(box)$ ]] && echo TD-DEVBOX-BASH-${BASH_REMATCH[1]}'; \
      for tool in bash sh curl tar mktemp uname sha256sum sha512sum grep sed awk cut tr \
      head chmod mkdir mv cp rm ln readlink id; do \
@@ -121,7 +120,7 @@ const SET_UP: &str = "mkdir -p \"$d/tools/bin\" \"$d/sources\"; \
      \"$d/tools\" \"$d/scratch\" \"$d/reports\" --connect /bin/sh \"$d/connect\" unit; \
      mkdir -p \"$HOME/.config\"; mkdir -m 700 \"$HOME/.config/td-reviewer\"; \
      printf '%s\\n' 'forge none@127.0.0.1' 'project td.git' \"key $HOME/.ssh/id_ed25519\" \
-     'builder /bin/sh' 'command coreutils {prompt}' 'model none' 'effort high' \
+     'builder /bin/sh' 'command td-glibc-probe {prompt}' 'model none' 'effort high' \
      > \"$HOME/.config/td-reviewer/reviewer.conf\"; td-svc activate forge-reviewer; ";
 /// Both serve in this boot, and what the unit's child has is what a login
 /// has: identity, groups, umask, limits and `/dev/kvm`. The log outlives a
@@ -711,7 +710,7 @@ pub(in super::super) fn foreign_program(
     let interp = td_engine::elf::read_interp(to)?;
     let runpath = td_engine::elf::read_rpath(to)?;
     let needed = td_engine::elf::read_needed(to)?;
-    // Versioned library names, as a foreign build has (uutils names no path).
+    // Versioned library names, as a foreign build has (ripgrep names no path).
     let soname = |name: &String| td_engine::flathub_app::versioned_shared_object(name);
     if interp.as_deref() != Some(FOREIGN_INTERP)
         || runpath.as_deref() != Some(FOREIGN_RUNPATH)
@@ -723,16 +722,12 @@ pub(in super::super) fn foreign_program(
     Ok(())
 }
 
-/// The image's own uutils in that shape.
+/// The image's own ripgrep in that shape.
 fn foreign_probe(runner: &RecipeCheckRunner, root: &Path) -> Result<std::path::PathBuf, String> {
     let admission = runner.admission;
-    let uutils = output(runner, "uutils")?;
+    let ripgrep = output(runner, "ripgrep")?;
     let probe = child(admission, root, PROBE)?;
-    foreign_program(
-        admission,
-        &child(admission, &uutils, "bin/coreutils")?,
-        &probe,
-    )?;
+    foreign_program(admission, &child(admission, &ripgrep, "bin/rg")?, &probe)?;
     Ok(probe)
 }
 

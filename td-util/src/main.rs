@@ -175,6 +175,7 @@ const APPLETS: &[(&str, Applet)] = &[
     ("dirname", Applet::Bytes(pathnames::dirname)),
     ("dmesg", Applet::Text(dmesg::run)),
     ("du", Applet::Bytes(filelist::du)),
+    ("echo", Applet::Bytes(text::echo)),
     ("env", Applet::Bytes(environment::env)),
     ("expr", Applet::Bytes(numbers::expr)),
     ("false", Applet::Bytes(truth::failure)),

@@ -955,7 +955,7 @@ pub fn native_boot_cli(
                 &[
                     crate::checks::native_boot::server::STEM,
                     "td-ssh",
-                    "uutils",
+                    "ripgrep",
                     "td-btrfs",
                 ],
                 crate::checks::native_boot::native_server::run_devbox,
@@ -1009,7 +1009,7 @@ pub fn native_boot_cli(
                     "system-x86-64",
                     "td-btrfs",
                     "td-jail-seccomp-probe",
-                    "uutils",
+                    "ripgrep",
                 ],
                 crate::checks::native_boot::reviewer::run,
             ),

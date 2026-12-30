@@ -183,12 +183,12 @@ volume's own provisioned key differs from the seed's. The first boot
 must report the seed's key kept and applied, a new host key and both
 `TD-DEVBOX-HOST-KEY` and `TD-DEVBOX-PUSH-KEY`. With that host key
 pinned, td-ssh must log in as the primary account through the forward
-with the seed's key. A second session then installs a foreign-shaped
-glibc probe in the account's `~/.local/bin`: the image's uutils
-multicall with `/lib64/ld-linux-x86-64.so.2` as its interpreter and a
-run path that names nothing, so only the devbox's glibc layout loads it
-(td-forge/DEVBOXES.md, "Foreign glibc programs"). It must run by its
-path and by name from a login shell's `PATH`, `bash` must set
+with the seed's key. A second session installs a copy of the image's
+ripgrep as `~/.local/bin/td-glibc-probe`. Its interpreter is
+`/lib64/ld-linux-x86-64.so.2` and its run path names nothing, so only
+the devbox's glibc layout loads it (td-forge/DEVBOXES.md, "Foreign glibc
+programs"). The probe must match a whole line with `-Fx` both by path
+and by name from a login shell's `PATH`. `bash` must set
 `BASH_REMATCH`, the installers' tools and the trust store must be there
 and `/tmp` must take a file. That session also reads `/dev/kvm`'s type,
 device number, owner, group and mode with `stat` and opens it for
@@ -329,9 +329,9 @@ with `td-recipe-eval native-boot-dmabuf /absolute/path/to/td-vmm`.
 The `native-boot-reviewer` step boots the persistent system once, without
 a network, and sets a reviewer up in a td-sandbox as a person does
 (`td-forge/OPERATOR.md`, "Serve reviews from a desktop"). The forge is a
-script behind the guest's own sshd and the agent's CLI a `stat` with a
-foreign glibc shape, whose reply names a file of the branch and its size: no
-account, key or model outside the guest is used. It requires `check`, one
+script behind the guest's own sshd. The agent's CLI is a copy of ripgrep
+with a foreign glibc shape. Its reply must include the contents of a file
+on the candidate branch. No account, key or model outside the guest is used. It requires `check`, one
 review by hand, and one through `forge-reviewer` between `enable` and
 `disable`. Run it with
 `td-recipe-eval native-boot-reviewer /absolute/path/to/td-vmm`.

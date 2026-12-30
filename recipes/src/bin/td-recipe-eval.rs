@@ -669,12 +669,7 @@ mod tests {
         // (`unix`/`feat_Tier1`/the `feat_require_unix_*` groups) pull the checksum,
         // factor, pager, and stdbuf crate subtrees we never ship. (The exact
         // feature<->/bin farm equality is asserted in system-x86-64.rs.)
-        for expected in ["echo"] {
-            assert!(
-                features.iter().any(|feature| feature == expected),
-                "missing shipped applet feature '{expected}'"
-            );
-        }
+        assert!(features.is_empty());
         for banned in [
             "unix",
             "stdbuf",

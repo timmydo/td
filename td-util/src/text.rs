@@ -410,3 +410,50 @@ pub fn no_options(args: &[OsString]) -> &[OsString] {
         _ => args,
     }
 }
+
+pub fn echo(_: &Alloc, mut args: &[OsString]) -> Status {
+    run("echo", |out| {
+        let (mut newline, mut escapes) = (true, false);
+        while let Some((arg, rest)) = args.split_first() {
+            let Some(flags) = arg.as_bytes().strip_prefix(b"-") else {
+                break;
+            };
+            if flags.is_empty() || !flags.iter().all(|b| b"neE".contains(b)) {
+                break;
+            }
+            for flag in flags {
+                match flag {
+                    b'n' => newline = false,
+                    b'e' => escapes = true,
+                    _ => escapes = false,
+                }
+            }
+            args = rest;
+        }
+        for (i, arg) in args.iter().enumerate() {
+            if i > 0 {
+                out.write_all(b" ")?
+            }
+            let mut bytes = arg.as_bytes();
+            while let Some((&b, rest)) = bytes.split_first() {
+                bytes = rest;
+                if escapes && b == b'\\' {
+                    match crate::model_printf::escape(&mut bytes, true) {
+                        Ok(None) => return Ok(0),
+                        Ok(Some(c)) => out.write_all(&[c])?,
+                        Err(crate::model_printf::Error::Unsupported(c)) => {
+                            out.write_all(&[b'\\', c])?
+                        }
+                        Err(_) => out.write_all(br"\x")?,
+                    }
+                    continue;
+                }
+                out.write_all(&[b])?;
+            }
+        }
+        if newline {
+            out.write_all(b"\n")?;
+        }
+        Ok(0)
+    })
+}
