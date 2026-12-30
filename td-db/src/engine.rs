@@ -3552,7 +3552,7 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         // A transaction's need is an estimate, which fewer blocks may do
         // for, and any may join a scattered upload's pieces.
         let gave = self.reclaimed > 0 || self.store.superblock().block_count != before;
-        self.turned |= late > 0 || (gave && self.owes_turn());
+        self.turned |= late > 0 || (gave && self.holds_need());
         if ripe && self.store.superblock().block_count == before {
             self.withheld = self.withheld.saturating_add(1);
         }
@@ -3765,9 +3765,10 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
     }
 
     /// Whether a refused request waits for blocks: a growth that fills
-    /// pauses less for it, and publishes as soon as that may serve it.
+    /// pauses less for it, publishes as soon as that may serve it, and
+    /// tells it then.
     pub fn holds_need(&self) -> bool {
-        self.wanted.is_some() || self.least.is_some() || self.pieces.is_some()
+        self.least.is_some() || self.pieces.is_some()
     }
 
     /// Whether the requests refused for want of blocks should ask again,
@@ -3781,26 +3782,25 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         Ok(std::mem::take(&mut self.turned))
     }
 
-    /// Whether requests refused are owed a turn.
-    pub(crate) fn owes_turn(&self) -> bool {
-        self.least.is_some() || self.pieces.is_some()
-    }
-
     /// Drop what refused requests wait for once it came, or once nothing
-    /// brings it, and say so.
+    /// brings it, and say so. With no growth that may give room none of
+    /// them waits: each has its refusal.
     fn settle(&mut self) -> Result<(), Error> {
-        if self.least.is_none() && self.pieces.is_none() {
+        if !self.holds_need() {
+            return Ok(());
+        }
+        if !self.gives_room() {
+            self.least = None;
+            self.pieces = None;
             return Ok(());
         }
         let available = self.db.free_set()?.available();
         let published = self.store.superblock().block_count;
-        // No growth runs, awaits its publish or is asked for. One that
-        // may not start answers the requests by itself.
+        // No growth runs, awaits its publish or is asked for.
         let nothing = self.grow == GrowState::Idle
             && self.filled()? < published.saturating_add(self.least_growth);
         if self.least.is_some_and(|n| {
-            available >= n.blocks(self.reserve)
-                || (nothing && self.can_grow() && self.wanted.is_none())
+            available >= n.blocks(self.reserve) || (nothing && self.wanted.is_none())
         }) {
             self.least = None;
             self.turned = true;
@@ -3842,9 +3842,13 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
     pub fn grow_step(&mut self) -> Result<Grow, Error> {
         self.live()?;
         self.take_needs()?;
-        self.settle()?;
-        let scattered = self.db.take_scattered();
         let now = self.db.clock().monotonic_ns();
+        // A need noted since the last step waits for the growth that a wait
+        // which is over now resumes.
+        if !matches!(self.grow, GrowState::Waiting { until_ns, .. } if now >= until_ns) {
+            self.settle()?;
+        }
+        let scattered = self.db.take_scattered();
         let g = match self.grow {
             GrowState::Waiting { until_ns, .. } if now < until_ns => Grow::Idle,
             GrowState::Waiting {
@@ -4208,10 +4212,7 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
             self.grow_step
         }
         .max(self.least_growth);
-        self.wanted.is_some()
-            || self.least.is_some()
-            || self.pieces.is_some_and(|p| count >= p)
-            || unpublished >= step
+        self.least.is_some() || self.pieces.is_some_and(|p| count >= p) || unpublished >= step
     }
 
     /// The count a checkpoint may publish now: what is filled, but

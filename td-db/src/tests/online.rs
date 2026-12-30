@@ -1343,8 +1343,9 @@ fn growth_keeps_up_with_a_fast_client_on_a_slow_disk() {
 
 /// Two uploads refused for space, one much larger, held as the server
 /// holds them: they ask again only when a checkpoint gave blocks, though
-/// the writer passes far more often, and none asks while the growth waits
-/// for its filesystem. In the end nothing is held for them.
+/// the writer passes far more often. While the growth waits for its
+/// filesystem each has its refusal, and its client sends it anew after a
+/// second. In the end nothing is held for them.
 #[test]
 fn refused_uploads_ask_again_only_when_one_may_go_on() {
     let s = SimStorage::new(0, 64 << 20, 1).unwrap();
@@ -1354,8 +1355,10 @@ fn refused_uploads_ask_again_only_when_one_may_go_on() {
     s.set_capacity(SIZE + SLICE * BLOCK64).unwrap();
     let mut waiting = vec![blob(300, 4), blob(900, 5)];
     let (mut turn, mut turns, mut passes, mut publishes) = (true, 0, 0, 0);
+    let mut anew = None;
     while !waiting.is_empty() {
-        if turn {
+        if turn || anew == Some(passes) {
+            anew = None;
             waiting.retain(|data| match upload(&d, data) {
                 Ok(t) => {
                     link(&mut e, t);
@@ -1377,6 +1380,10 @@ fn refused_uploads_ask_again_only_when_one_may_go_on() {
         turns += u32::from(turn);
         // Told once, and not again while nothing changes.
         assert_eq!(e.take_turn(), Ok(false));
+        if !e.gives_room() {
+            assert!(!e.holds_need());
+            anew = anew.or(Some(passes + 50));
+        }
         passes += 1;
         if passes == 50 {
             assert_eq!((turns, publishes), (0, 0));
@@ -1390,6 +1397,42 @@ fn refused_uploads_ask_again_only_when_one_may_go_on() {
     drive(&mut e);
     e.take_turn().unwrap();
     assert!(!e.holds_need());
+}
+
+/// A growth that goes on after its filesystem refused it, or the admin's
+/// on a store with no step, is paced for nobody: whoever was refused for
+/// room before has had that answer.
+#[test]
+fn a_growth_that_goes_on_is_paced_for_nobody() {
+    for step in [SLICE, 0] {
+        let s = SimStorage::new(0, 64 << 20, 1).unwrap();
+        s.set_extend_cost(MS);
+        let clock = s.clock();
+        let d = gdb(&s, clock, Growth { step, ..GROWS }, None);
+        let mut e = Engine::create(&d, &opts()).unwrap();
+        s.set_capacity(SIZE).unwrap();
+        let refused = upload(&d, &blob(500, 9)).err();
+        assert_eq!(refused, Some(Error::Space));
+        let mut steps = 0;
+        while e.gives_room() {
+            e.grow_step().unwrap();
+            steps += 1;
+            assert!(steps < 10);
+        }
+        e.grow_step().unwrap();
+        assert_eq!(
+            (e.take_turn(), e.holds_need()),
+            (Ok(false), false),
+            "{step}"
+        );
+        s.set_capacity(64 << 20).unwrap();
+        e.grow_to(BLOCKS + 8 * SLICE).unwrap();
+        let t0 = clock.monotonic_ns().max(e.grow_due_ns().unwrap());
+        clock.advance_ns(t0 - clock.monotonic_ns());
+        assert_eq!(e.grow_step(), Ok(Grow::Slice));
+        let end = clock.monotonic_ns();
+        assert_eq!(e.grow_due_ns(), Some(end + (end - t0)), "{step}");
+    }
 }
 
 /// Of two uploads of one blob, one is refused as a checkpoint gives room

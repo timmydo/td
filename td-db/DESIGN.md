@@ -3667,8 +3667,11 @@ changes, and a commit's own sync has it too.
   and did not sync, an upload's bytes mostly, which the slice's sync
   would else write and its time count.
 
+- Two slices of which the smaller took as long say only that one of them
+  stalled: the next is at most twice the last.
+
 The bound does not cover a disk under 256 KiB/s, a stalled sync, nor the
-slice after it: a stall can pass for latency, and that slice then take
+two slices after it: a stall can pass for latency, and a slice then take
 four times what it is sized for, 2 s. Nor does it cover the syncs of
 others, which hold the gate for all they wrote: a large upload's, and a
 checkpoint's.
@@ -3703,7 +3706,9 @@ It is tried again only when the engine says so (`take_turn`, once a pass
 of the writer), since each try is a transaction's work and the same
 refusal while nothing changed. The engine keeps, until then, the
 smallest need refused and, for uploads found scattered, the count that
-publishes blocks enough for one. All held requests ask again
+publishes blocks enough for one, and drops both where no growth may give
+room, since each request then has its refusal. All held requests ask
+again
 
 - after a checkpoint that gave blocks, its own releases' or a growth's:
   a transaction's need is an estimate, which fewer may do for, and a
@@ -3715,7 +3720,7 @@ publishes blocks enough for one. All held requests ask again
   publish or is asked for. A growth is for the needs there were when it
   began, and others may take its room.
 
-What is kept is never dropped but by telling them, so none waits for
+Else what is kept is never dropped but by telling them, so none waits for
 nothing; one refused again is noted anew. While it is kept, a growth
 that fills publishes each `MIN_GROW`, for a scattered upload once its
 count is filled. What becomes of a held request, by what happens to it:

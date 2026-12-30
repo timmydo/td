@@ -61,8 +61,13 @@ impl Pace {
     pub fn filled(&mut self, blocks: u64, took: u64) {
         let least = Self::new(self.most).next;
         let by_the_other = match self.other {
-            Some((b, t)) if b <= blocks / 2 => fit(blocks - b, took.saturating_sub(t)),
-            Some((b, t)) if b / 2 >= blocks => fit(b - blocks, t.saturating_sub(took)),
+            // The smaller took as long: one of them stalled, and which of
+            // the two is unknown.
+            Some((b, t)) if (b <= blocks / 2 && took <= t) || (b / 2 >= blocks && t <= took) => {
+                blocks.saturating_mul(2)
+            }
+            Some((b, t)) if b <= blocks / 2 => fit(blocks - b, took - t),
+            Some((b, t)) if b / 2 >= blocks => fit(b - blocks, t - took),
             // Nothing to compare with, nor a smaller slice to try.
             _ if blocks <= least => blocks.saturating_mul(2),
             _ => 0,
@@ -181,6 +186,29 @@ mod tests {
             assert!(p.slice() < before, "{kb}");
             run(&mut p, 4, kb, MS);
             assert!(p.slice() * 10 >= before * 9, "{kb}: {before} {}", p.slice());
+        }
+    }
+
+    /// A sync that stalls, the first or a later one, makes no later slice
+    /// take more than twice the wait, at any speed the bound covers.
+    #[test]
+    fn a_stall_is_not_taken_for_a_syncs_latency() {
+        for kb in (270..600).step_by(10) {
+            for at in 0..8 {
+                for stall in [1_000, 2_000, 5_000, 16_000] {
+                    let mut p = Pace::new(MOST);
+                    for n in 0..20 {
+                        let slice = p.slice();
+                        let bytes = slice * block_ns(kb);
+                        assert!(
+                            bytes <= 2 * GROW_WAIT_NS,
+                            "{kb} KB/s, {stall} at {at}: slice {n} takes {bytes}"
+                        );
+                        let stalled = if n == at { stall } else { 1 };
+                        p.filled(slice, stalled * MS + bytes);
+                    }
+                }
+            }
         }
     }
 

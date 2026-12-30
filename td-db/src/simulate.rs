@@ -2327,10 +2327,11 @@ impl<'b> Sim<'b> {
                 }
             }
         }
-        if e.take_turn().map_err(|err| self.harness(err))? {
+        // With no growth to wait for, the server gives the refusals out.
+        if e.take_turn().map_err(|err| self.harness(err))? || !e.gives_room() {
             self.refused = false;
         }
-        if self.refused && e.gives_room() && !e.owes_turn() {
+        if self.refused && !e.holds_need() {
             return Err(self.fail(Oracle::Engine, "a refused request waits for nothing"));
         }
         Ok(true)

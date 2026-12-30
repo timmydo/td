@@ -59,6 +59,13 @@ impl Room {
         }
     }
 
+    /// Every request held asks anew whether it is `gone`.
+    pub(crate) fn wake(&self) {
+        // Locked, so that none misses it between its look and its wait.
+        drop(lock(&self.state));
+        self.moved.notify_all();
+    }
+
     /// Hold a request refused for want of blocks, tried since `turns` was
     /// read: true to try it again, false to answer the refusal, as no
     /// growth gives it room, `until` has passed or `gone` says so.
@@ -94,6 +101,7 @@ impl Room {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 
     const LONG: Duration = Duration::from_secs(60);
 
@@ -126,6 +134,34 @@ mod tests {
             assert!(matches!(h.join(), Ok(true)));
         });
         assert_eq!(lock(&r.state).waiting, 0);
+    }
+
+    /// One held as its generation ends is woken for it.
+    #[test]
+    fn a_held_request_is_woken_as_its_generation_ends() {
+        let r = Room::default();
+        r.passed(false, true);
+        let (looks, ended) = (AtomicUsize::new(0), AtomicBool::new(false));
+        let gone = || {
+            looks.fetch_add(1, SeqCst);
+            ended.load(SeqCst)
+        };
+        std::thread::scope(|s| {
+            let h = s.spawn(|| r.wait(r.turns(), Instant::now() + LONG, &gone));
+            while looks.load(SeqCst) == 0 {
+                std::thread::yield_now();
+            }
+            // Right after a tick, so that the next is a whole one away.
+            let seen = looks.load(SeqCst);
+            while looks.load(SeqCst) == seen {
+                std::thread::yield_now();
+            }
+            ended.store(true, SeqCst);
+            let woken = Instant::now();
+            r.wake();
+            assert!(matches!(h.join(), Ok(false)));
+            assert!(woken.elapsed() < TICK / 2, "{:?}", woken.elapsed());
+        });
     }
 
     /// With no growth to give it room, or its connection's generation at

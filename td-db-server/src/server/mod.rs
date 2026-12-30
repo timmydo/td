@@ -535,6 +535,7 @@ impl Hub<'_> {
         self.roles_in.wake();
         self.admin_in.wake();
         self.wake.poke();
+        self.room.wake();
     }
 
     /// Whether this server's archive is the one a test watches: its
