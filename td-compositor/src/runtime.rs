@@ -13963,8 +13963,11 @@ mod tests {
         };
         let peer = ask(&mut rt, id, b"ls -l");
         assert_eq!(heard(&peer), None);
-        // A second request cannot replace what is on the display.
-        assert_eq!(heard(&ask(&mut rt, id, b"rm -r x")), Some(None));
+        // A second request cannot replace what is on the display, whatever
+        // it asks.
+        for second in [b"rm -r x".as_slice(), b"echo \x1b[2K", b""] {
+            assert_eq!(heard(&ask(&mut rt, id, second)), Some(None));
+        }
         // Neither a key already on its way, nor any other, runs it.
         rt.screenshot(Type(b'y')).unwrap();
         arm(&mut rt);

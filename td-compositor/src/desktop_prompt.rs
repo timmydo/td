@@ -642,6 +642,9 @@ impl Runtime {
     ) {
         use std::io::Write;
         use td_agent_prompt::{Approval, Verdict, APPROVAL_SECONDS};
+        if self.prompt_mut().is_some_and(|p| p.command.is_some()) {
+            return;
+        }
         if self.agent_live(id) && self.prompt_mut().is_some_and(|p| p.lease.is_some()) {
             let _ = stream.write_all(&[Verdict::Unattended.byte()]);
             return;
@@ -659,7 +662,7 @@ impl Runtime {
             return;
         };
         let now = Instant::now();
-        if let Some(p) = self.prompt_mut().filter(|p| p.command.is_none()) {
+        if let Some(p) = self.prompt_mut() {
             let until = now + Duration::from_secs(APPROVAL_SECONDS);
             p.lengthen(until + Duration::from_secs(10));
             p.command = Some(crate::screenshot::CommandRequest {

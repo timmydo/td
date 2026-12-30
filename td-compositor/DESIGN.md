@@ -1225,7 +1225,8 @@ wrote part of. Only `Y` on the seat that holds the prompt runs it, and
 only once the card has been up for 700 ms. `N` refuses it. Enter and
 other text do nothing, and the keys that cancel the task drop the
 command with it. Recheck the task, the seat and the display's size at
-the key. One command waits at a time, and a second request is closed.
+the key. One command waits at a time: a second request is closed before
+anything else about it is looked at.
 While the card waits the round gets the time that takes,
 never past its task. The compositor runs nothing: any process that can
 open this socket already has the person's authority, so the card keeps
