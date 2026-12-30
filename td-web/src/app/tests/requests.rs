@@ -587,11 +587,7 @@ fn escape_navigation_parking_and_abort_while_a_get_is_out() {
         }
         assert_eq!(app.slots.out(), 1);
         go.send(()).unwrap();
-        let deadline = Instant::now() + WAIT;
-        while app.slots.out() > 0 {
-            assert!(Instant::now() < deadline);
-            std::thread::sleep(Duration::from_millis(2));
-        }
+        slots_free(&app);
         drop(held);
         if stop == "private" {
             key(&mut app, "C-S-p");

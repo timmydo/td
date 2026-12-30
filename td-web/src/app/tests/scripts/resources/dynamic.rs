@@ -231,7 +231,7 @@ fn the_picture_slots_refill_after_sixty_four_requests() {
     assert_eq!(table.urls().len(), 67);
     assert_eq!(page_text(&app).trim(), "66");
     assert_eq!(fits(&app).len(), 1);
-    assert_eq!(app.slots.out(), 0);
+    slots_free(&app);
 }
 
 #[test]

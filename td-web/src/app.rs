@@ -18643,7 +18643,10 @@ mod tests {
         app.status_text().into_owned()
     }
 
-    /// Waits for every subresource fetch to end.
+    /// Waits for every subresource fetch to end. A picture, a font and a
+    /// streamed body reach the page before their thread gives the slot back
+    /// (DESIGN.md §10, "Slots"), so a test that has seen them come cannot
+    /// look at once.
     fn slots_free(app: &App) {
         let deadline = std::time::Instant::now() + WAIT;
         while std::time::Instant::now() < deadline {
