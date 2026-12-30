@@ -401,11 +401,13 @@ mod account_ledger_reader {
         assert!(!Ledger::parse(short).unwrap().extends(&holding));
         // The warning starts past three quarters of the numbers.
         use crate::workload_accounts::few_left;
-        assert_eq!(few_left(98304 + 24575), None);
-        assert!(few_left(98304 + 24576)
+        assert_eq!(few_left(98304 + 49151), None);
+        assert!(few_left(98304 + 49152)
             .unwrap()
-            .contains("24577 of this computer's 32768"));
-        assert!(few_left(131071).is_some() && few_left(65536).is_none());
+            .contains("49153 of this computer's 65536"));
+        assert!(few_left(131071).is_none());
+        assert!(few_left(163839).is_some());
+        assert!(few_left(163840).is_none() && few_left(65536).is_none());
     }
 
     /// A republished ledger has another stamp, an untouched one the same;

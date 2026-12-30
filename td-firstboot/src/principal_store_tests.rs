@@ -1309,7 +1309,7 @@ fn allocate_sandbox(
     )
 }
 
-/// A sandbox's account takes the lowest free uid of 98304 through 131071,
+/// A sandbox's account takes the lowest free uid of 98304 through 163839,
 /// never an application's, and is published at the ledger's public mode;
 /// a second allocation returns the same row, publishes nothing and
 /// prepares again, not as new. A failed preparation keeps the row.
@@ -2016,20 +2016,36 @@ fn sandboxes_past_the_bound_give_way_one_for_one() {
 #[test]
 fn spent_numbers_refuse_a_new_sandbox_only() {
     let (temp, directory) = full_of_sandboxes(1);
-    let all: BTreeSet<u32> = workload_accounts::WORKLOAD_UIDS.collect();
-    let mut last = all.clone();
-    last.remove(&131071);
+    let name = Kind::Sandbox.homes();
+    DirBuilder::new()
+        .mode(0o755)
+        .create(directory.path(name))
+        .unwrap();
+    let homes = directory.child(name).unwrap();
+    let mut path = homes.path("163839");
+    let mut home = DirBuilder::new();
+    home.mode(0o700);
+    for uid in 98304..163839 {
+        path.set_file_name(uid.to_string());
+        home.create(&path).unwrap();
+    }
     let mut none = Vec::new();
     assert_eq!(
-        allocate_sandbox(&directory, "last", last, &mut none),
-        Ok(131071)
+        allocate_sandbox(&directory, "last", BTreeSet::new(), &mut none),
+        Ok(163839)
     );
-    let refused = allocate_sandbox(&directory, "more", all.clone(), &mut none).unwrap_err();
-    assert!(refused.contains("all 32768 sandbox account numbers are used"));
+    path.set_file_name("163839");
+    home.create(&path).unwrap();
+    let refused = allocate_sandbox(&directory, "more", BTreeSet::new(), &mut none).unwrap_err();
+    assert!(refused.contains("all 65536 sandbox account numbers are used"));
     assert_eq!(
-        allocate_sandbox(&directory, "s00000", all, &mut none),
+        allocate_sandbox(&directory, "s00000", BTreeSet::new(), &mut none),
         Ok(98304)
     );
+    path.set_file_name("extra");
+    home.create(&path).unwrap();
+    let why = directory.homes().unwrap_err();
+    assert!(why.contains("holds more than 65536 entries"), "{why}");
     temp.cleanup().unwrap();
 }
 

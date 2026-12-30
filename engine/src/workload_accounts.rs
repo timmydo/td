@@ -64,11 +64,8 @@ pub const APPLICATION_UIDS: RangeInclusive<u32> = 65536..=98303;
 pub const CARRIED_UIDS: RangeInclusive<u32> = 65536..=66559;
 /// The application uids an install allocates: the rest of the range.
 pub const ALLOCATED_UIDS: RangeInclusive<u32> = 66560..=98303;
-/// Readers admit the entire u16 offset carried by the launcher.
+/// The entire u16 offset carried by the launcher.
 pub const WORKLOAD_UIDS: RangeInclusive<u32> = 98304..=163839;
-/// Keep new rows readable by the previous deployment until every
-/// rollback target understands the larger range.
-const ISSUED_WORKLOAD_UIDS: RangeInclusive<u32> = 98304..=131071;
 /// Every uid the ledger may hold. No passwd or group entry may hold one.
 pub const LEDGER_UIDS: RangeInclusive<u32> = 65536..=163839;
 /// td-render is a launch-only group. No account table assigns it.
@@ -369,7 +366,7 @@ impl Kind {
     fn allocated(self) -> RangeInclusive<u32> {
         match self {
             Self::Application => ALLOCATED_UIDS,
-            Self::Sandbox | Self::Workspace => ISSUED_WORKLOAD_UIDS,
+            Self::Sandbox | Self::Workspace => self.uids(),
         }
     }
 }
@@ -864,7 +861,7 @@ mod tests {
     }
 
     #[test]
-    fn rollback_reads_the_full_sandbox_offset_but_only_issues_legacy_numbers() {
+    fn the_full_sandbox_offset_can_be_read_and_issued() {
         let upper = *WORKLOAD_UIDS.start() + u32::from(u16::MAX);
         let text = format!("{SEEDED}sandbox\tlarge\t131072\nworkspace\tagent-1\t{upper}\n");
         let ledger = Ledger::parse(&text).unwrap();
@@ -872,7 +869,10 @@ mod tests {
         let spent = (98304..=131071).collect();
         for (kind, name) in [(Kind::Sandbox, "large"), (Kind::Workspace, "agent-1")] {
             assert!(!ledger.allocate(kind, name, &spent).unwrap().2);
-            assert!(ledger.allocate(kind, "new", &spent).is_err());
+            let (next, uid, added) = ledger.allocate(kind, "agent-2", &spent).unwrap();
+            assert_eq!((uid, added), (131073, true));
+            assert_eq!(next.uid_of(kind, "agent-2"), Some(uid));
+            assert_eq!(Ledger::parse(&next.encode()).unwrap(), next);
         }
         assert!(Ledger::parse(&format!("{SEEDED}sandbox\tx\t{}\n", upper + 1)).is_err());
     }

@@ -759,12 +759,11 @@ The emptied home stays, with its mark, so allocation, this deployment's
 and an earlier one's, never gives that uid again: a number is given once.
 The launcher encodes a sandbox as a two-byte offset from 98304.
 Readers accept the entire interval, including rows created after an
-upgrade and retained on rollback. New assignments stay at or below
-131071 until the oldest possible previous deployment reads through
-163839. Empty homes must still reserve their numbers across rollback.
-The issuing range holds 32,768 creations of a sandbox that took a new
-number, deleted ones included. `td-sandbox create` says so once three
-quarters are used, and past the last a new sandbox is refused, while
+upgrade and retained on rollback. Allocation uses the full range, so
+every rollback target must accept uids through 163839. Empty homes
+still reserve their numbers across rollback. Sandboxes and workspaces
+share 65,536 numbers, deleted ones included. `td-sandbox create` warns
+past three quarters, and past the last a new sandbox is refused, while
 those that exist, and names whose row still stands, keep working.
 
 Every check that a uid is an application's uses the ledger's application
@@ -961,7 +960,7 @@ intake asks for a workspace's account through these two verbs alone
 ("Workspace instances"). No caller supplies a uid. Under
 `.principals.lock` it reads the published ledger (an absent one
 refuses) and returns an existing row of the kind and name unchanged, or
-adds the lowest uid of 98304 through 131071 that no row of any kind
+adds the lowest uid of 98304 through 163839 that no row of any kind
 holds and that the taken set above does not name, while the two kinds
 hold fewer than `WORKLOAD_ROWS` rows and the kind fewer than
 `WORKLOAD_KIND_ROWS`, or else, in the place of a deleted sandbox, one

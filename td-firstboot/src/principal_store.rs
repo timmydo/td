@@ -1212,7 +1212,7 @@ fn workload_allocatable(
 /// (td-authd/DESIGN.md, "Workload account ledger"): with the deployment
 /// enrolled and its accounts verified, the ledger row of the session
 /// `owner`'s `kind` workload `name`, added when absent from 98304 through
-/// 131071 while the sandbox and workspace rows number fewer than
+/// 163839 while the sandbox and workspace rows number fewer than
 /// `WORKLOAD_ROWS` and the kind's fewer than `WORKLOAD_KIND_ROWS` (a
 /// workspace's name being one of td-agent's slots), and
 /// `prepare` run with its uid and whether the row is new, under the
