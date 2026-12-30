@@ -11,6 +11,8 @@ pub mod fields;
 pub mod lexer;
 pub mod line_draw;
 pub mod line_edit;
+#[path = "../../td-util-model/src/model_printf.rs"]
+mod model_printf;
 pub mod parser;
 pub mod pathname;
 pub mod pattern;

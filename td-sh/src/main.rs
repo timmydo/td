@@ -59,6 +59,8 @@ mod line;
 mod line_draw;
 #[path = "../../td-sh-syntax/src/line_edit.rs"]
 mod line_edit;
+#[path = "../../td-util-model/src/model_printf.rs"]
+mod model_printf;
 #[path = "../../td-sh-syntax/src/parser.rs"]
 mod parser;
 #[path = "../../td-sh-syntax/src/pathname.rs"]
@@ -903,6 +905,10 @@ mod confinement {
         (
             "line_edit.rs",
             include_str!("../../td-sh-syntax/src/line_edit.rs"),
+        ),
+        (
+            "model_printf.rs",
+            include_str!("../../td-util-model/src/model_printf.rs"),
         ),
         (
             "parser.rs",

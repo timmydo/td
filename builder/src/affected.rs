@@ -9186,7 +9186,10 @@ mod tests {
         // td-mux edits a long line through its redraw.
         assert_eq!(readers_of("td-sh-syntax"), ["td-mux-core", "td-sh"]);
         assert_eq!(readers_of("td-txt-model"), ["td-txt"]);
-        assert_eq!(readers_of("td-util-model"), ["td-util"]);
+        assert_eq!(
+            readers_of("td-util-model"),
+            ["td-sh", "td-sh-syntax", "td-util"]
+        );
         assert!(readers_of("td-sh").is_empty(), "{readers:?}");
         for (read, its_readers) in &readers {
             assert!(!its_readers.contains(read), "{read} reads itself");

@@ -213,6 +213,7 @@ pub fn recipe() -> Recipe {
                      test \"$('{bin}' expr abc : 'a.*')\" = 3 || exit 1; \
                      '{bin}' sleep -- 0s 0m || exit 1; \
                      test \"$(printf ab | '{bin}' cat -)\" = ab || exit 1; \
+                     test \"$('{bin}' printf '%04d' 7)\" = 0007 || exit 1; \
                      '{bin}' test -d / || {{ echo 'test -d / must exit 0 (true)' >&2; exit 1; }}; \
                      '{bin}' test -d /no-such-dir-xyz; \
                      [ $? -eq 1 ] || {{ echo 'test must exit 1 for false, not 2 — a boot script reads that as an error' >&2; exit 1; }}; \

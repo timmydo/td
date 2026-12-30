@@ -56,6 +56,10 @@ const MODULES: &[(&str, &str)] = &[
         "arithmetic",
         include_str!("../../../td-sh-syntax/src/arithmetic.rs"),
     ),
+    (
+        "model_printf",
+        include_str!("../../../td-util-model/src/model_printf.rs"),
+    ),
     ("ast", include_str!("../../../td-sh-syntax/src/ast.rs")),
     ("builtin", include_str!("../../../td-sh/src/builtin.rs")),
     ("complete", include_str!("../../../td-sh/src/complete.rs")),
@@ -114,6 +118,7 @@ fn module_path(name: &str) -> String {
     match name {
         "allocation" => "{src}/td-alloc/src/lib.rs".into(),
         "hash_map" => "{src}/td-alloc-std/src/hash_map.rs".into(),
+        "model_printf" => "{src}/td-util-model/src/model_printf.rs".into(),
         "arithmetic" => "{src}/td-sh-syntax/src/arithmetic.rs".into(),
         "line_draw" => "{src}/td-sh-syntax/src/line_draw.rs".into(),
         "line_edit" => "{src}/td-sh-syntax/src/line_edit.rs".into(),
