@@ -43,12 +43,12 @@ stops the terminal being closed — or closed and RECYCLED — before the
 restore reaches it. `ISIG` is deliberately left ON, so Ctrl-C still ends
 a pager stuck on a huge file. Any additional syscall, request or scoped
 allowance amends this section; `td-util/src/main.rs`'s confinement tests
-assert the roster and its value-pinned numbers, the three request values
+assert the roster and its value-pinned numbers, each request value
 and that each is named exactly twice, the whole `asm!` block including
 which register each argument lands in (and that `options(nomem)` stays
-absent, since two of the three requests have the kernel write through a
+absent, since two of the three terminal requests have the kernel write through a
 pointer), that the crate names the unsafe lint exactly twice, that
-`term.rs` is the ioctl wrappers' only caller, and that no module names
+`term.rs` is the terminal wrappers' only caller, and that no module names
 the syscall module any way but plain `use crate::sys;` — an alias would
 give the audited calls a name none of those scans looks for. Two of
 those assertions are about an ARGUMENT rather than a call, which is
@@ -82,8 +82,8 @@ The tar and gzip publishers reach td-fs wrappers from td-editor's surface
 (`unsafe/td-editor.md`). tar checks
 the previous and staged regular file with the size-only attribute query.
 Both publish a new name with descriptor-bound no-replace rename.
-The confinement test pins those call sites. The other build-tool
-applets walk, read, write and spawn through safe standard-library APIs.
+The confinement test pins those call sites. Other file operations use safe
+standard-library APIs and the typed wrappers recorded below.
 
 The checksum applets link td-primitives as a library. Its public
 digest interface keeps SHA-256's CPU dispatch within the existing
@@ -120,3 +120,7 @@ The command form clears close-on-exec with F_SETFD (2) and argument
 zero on its own live lock File, keeps it through the child wait, and
 lets descendants inherit the same open file description. Tests pin both
 call sites, their selectors and flags, and flock.rs as their only caller.
+
+Only fileops.rs calls the FICLONE ioctl (0x4004_9409). The source
+and destination are live file descriptors. The kernel checks access
+and filesystem support. No descriptor is adopted.

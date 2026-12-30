@@ -32,8 +32,7 @@
 //! parser and creates them with its ustar writer; its `--help` states the
 //! supported flags and resource limits.
 //!
-//! Terminal ioctls for the pager and reset, and descriptor operations for flock, live in
-//! sys.rs. The confinement tests pin the instructions, operations and callers
+//! Terminal and file operations outside safe std live in sys.rs. The confinement tests pin the instructions, operations and callers
 //! recorded in UNSAFE.md, td-util.
 
 mod cat;
@@ -157,6 +156,7 @@ const APPLETS: &[(&str, Applet)] = &[
     ("chown", Applet::Text(fileattr::chown)),
     ("clear", Applet::Text(clear)),
     ("cmp", Applet::Text(cmp::run)),
+    ("cp", Applet::Bytes(fileops::cp)),
     ("cpio", Applet::Text(cpio::run)),
     ("cut", Applet::Bytes(filters::cut)),
     ("dd", Applet::Bytes(numbers::dd)),
@@ -472,9 +472,7 @@ mod confinement {
     /// file is one of the sources it reads.
     const DECL: &str = concat!("const", "SYS_");
 
-    /// The syscall UNSAFE.md records for this crate, with the x86_64 number it
-    /// must carry. A SECOND is a reviewed amendment; this is what makes that
-    /// more than an aspiration.
+    /// The syscall roster and x86-64 numbers.
     ///
     /// The NUMBER is pinned, not just the name: renumbering `SYS_IOCTL` to a
     /// neighbour would otherwise change which kernel call this crate makes
@@ -488,15 +486,12 @@ mod confinement {
 
     const CALL: &str = concat!("sys", "call3");
 
-    /// The THREE permitted `ioctl` requests, value-pinned. `ioctl(2)` is one
-    /// syscall onto an unbounded space of operations, so the number in `rax` is
-    /// not the surface — the request in `rsi` is, and it is what a fourth entry
-    /// here would widen. Every one of these is about the shape or the read mode
-    /// of a terminal this process already holds open.
+    /// Each ioctl request is a separate operation, value-pinned.
     const REQUESTS: &[(&str, &str)] = &[
         ("TCGETS", "0x5401"),
         ("TCSETS", "0x5402"),
         ("TIOCGWINSZ", "0x5413"),
+        ("FICLONE", "0x4004_9409"),
     ];
 
     /// The typed wrappers, one per request, and `syscall3`'s only callers.
@@ -506,12 +501,13 @@ mod confinement {
         "window_size",
         "inherit_lock",
         "lock_descriptor",
+        "reflink",
     ];
 
     /// Neighbours of the three that are deliberately NOT in the surface, each
     /// one request-number digit away from something admitted. Checked against
     /// `sys.rs` alone: it is the only file whose text can reach the kernel, since
-    /// the three call sites below are pinned whole and all three live there.
+    /// the call sites below are pinned whole and all live there.
     const REFUSED: &[&str] = &["TCSETSW", "TCSETSF", "TIOCSWINSZ", "TIOCSTI", "TIOCSCTTY"];
 
     /// The sibling files this crate compiles by `#[path]`, and the squeezed
@@ -842,7 +838,7 @@ mod confinement {
         }
     }
 
-    /// The roster is exactly one syscall, declared in one place, value-pinned.
+    /// Every syscall is declared in one place and value-pinned.
     ///
     /// Read off the WHITESPACE-SQUEEZED source, because a line is not a unit
     /// Rust cares about: two `const SYS_…` items sharing one line are two items
@@ -903,18 +899,18 @@ mod confinement {
             sys.matches(concat!("SYS", "_")).count(),
             AMENDED.len() + WRAPPERS.len(),
             "sys.rs names a syscall constant somewhere that is neither its one \
-             declaration nor one of its three call sites; it may be shadowed there"
+             declaration nor one of its call sites; it may be shadowed there"
         );
     }
 
-    /// The three requests are declared once each, value-pinned, in `sys.rs`.
+    /// The requests are declared once each, value-pinned, in sys.rs.
     ///
     /// `ioctl(2)`'s number says nothing about what it DOES; the request does.
     /// `TCSETS` mistyped as `TCSETSF` still compiles, still passes every scan
     /// that reads the syscall number, and discards whatever the reader had
     /// already typed at the terminal.
     #[test]
-    fn the_ioctl_requests_are_exactly_three_and_value_pinned() {
+    fn the_ioctl_requests_are_value_pinned() {
         let sys = squeeze(&source("sys.rs"));
         for (name, value) in REQUESTS {
             assert_eq!(
@@ -984,7 +980,7 @@ mod confinement {
                 .collect();
             assert!(
                 AMENDED.iter().any(|(name, _)| *name == selector),
-                "called with '{selector}', which is not the one amended syscall"
+                "unreviewed syscall selector {selector}"
             );
             // The constant must BE the argument, not the start of an expression:
             // `SYS_IOCTL + 1` selects a different call while spelling an audited
@@ -1009,7 +1005,8 @@ mod confinement {
                 "SYS_FLOCK",
                 "SYS_IOCTL",
                 "SYS_IOCTL",
-                "SYS_IOCTL"
+                "SYS_IOCTL",
+                "SYS_IOCTL",
             ]
         );
         // ...and the definition, and NOTHING else. The loop skips any mention
@@ -1072,6 +1069,7 @@ mod confinement {
         const ARGUMENTS: &[&str] = &[
             "(SYS_FCNTL,file.as_raw_fd()asusize,F_SETFD,0)",
             "(SYS_FLOCK,fdasusize,flags,0)",
+            "(SYS_IOCTL,dst.as_raw_fd()asusize,FICLONE,src.as_raw_fd()asusize,)",
             "(SYS_IOCTL,fdasusize,TCGETS,out.as_mut_ptr()asusize,)",
             "(SYS_IOCTL,fdasusize,TCSETS,termios.as_ptr()asusize,)",
             "(SYS_IOCTL,fdasusize,TIOCGWINSZ,out.as_mut_ptr()asusize,)",
@@ -1092,7 +1090,7 @@ mod confinement {
                 "the {CALL} call site is not the pinned one: {arguments}"
             );
         }
-        // Three call sites in the crate, all in sys.rs, plus the definition.
+        // One call per wrapper in sys.rs, plus the definition.
         assert_eq!(
             squeezed().matches(&format!("{CALL}(")).count(),
             ARGUMENTS.len() + 1,
@@ -1137,7 +1135,7 @@ mod confinement {
         }
     }
 
-    /// Only the terminal layer reaches the three wrappers.
+    /// Only the named applets reach the typed wrappers.
     ///
     /// The wrappers are `pub`, so module privacy cannot hold them — this does.
     /// `term.rs` is where the termios layout lives and where raw mode is read
@@ -1190,11 +1188,13 @@ mod confinement {
             }
         }
         for wrapper in WRAPPERS {
-            let caller = if matches!(*wrapper, "inherit_lock" | "lock_descriptor") {
-                "flock.rs"
-            } else {
-                "term.rs"
+            let callers: &[&str] = match *wrapper {
+                "inherit_lock" | "lock_descriptor" => &["flock.rs"],
+                "termios_get" | "termios_set" | "window_size" => &["term.rs"],
+                "reflink" => &["fileops.rs"],
+                _ => &[],
             };
+            assert!(!callers.is_empty(), "unregistered wrapper {wrapper}");
             let mention = format!("{prefix}{wrapper}");
             let call = format!("{mention}(");
             for (name, text) in sources() {
@@ -1209,8 +1209,10 @@ mod confinement {
                     "{name} names {wrapper} somewhere that is not a call; it would be \
                      reachable under another name"
                 );
-                if name != caller {
-                    assert_eq!(calls, 0, "{name} calls {wrapper}; only {caller} may");
+                if callers.contains(&name.as_str()) {
+                    assert!(calls > 0, "{name} never calls {wrapper}");
+                } else {
+                    assert_eq!(calls, 0, "{name} may not call {wrapper}");
                 }
             }
             // Inside sys.rs the wrappers are reachable UNQUALIFIED, which no
@@ -1225,23 +1227,7 @@ mod confinement {
             assert_eq!(
                 production.matches(&format!("{wrapper}(")).count(),
                 1,
-                "sys.rs calls its own {wrapper} outside its tests; term.rs is the only \
-                 caller the confinement admits"
-            );
-        }
-        // ...and term.rs really does call all three, or one wrapper is dead code
-        // and the assertions above are vacuous for it.
-        for wrapper in WRAPPERS {
-            let term = squeeze(&source(
-                if matches!(*wrapper, "inherit_lock" | "lock_descriptor") {
-                    "flock.rs"
-                } else {
-                    "term.rs"
-                },
-            ));
-            assert!(
-                term.contains(&format!("{prefix}{wrapper}(")),
-                "term.rs never calls {wrapper}; the confinement above says nothing"
+                "sys.rs calls its own {wrapper} outside its tests"
             );
         }
     }

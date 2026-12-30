@@ -1,4 +1,4 @@
-//! x86-64 Linux descriptor operations used by the pager, reset and flock.
+//! The x86-64 Linux operations outside safe std.
 //! UNSAFE.md, td-util and the confinement tests own the syscall contract.
 //!
 //! The termios and winsize buffers are OPAQUE BYTES here. This module never
@@ -118,6 +118,16 @@ pub fn lock_descriptor(fd: RawFd, mode: LockMode, nonblocking: bool) -> io::Resu
 pub fn inherit_lock(file: &std::fs::File) -> io::Result<()> {
     const F_SETFD: usize = 2;
     check(syscall3(SYS_FCNTL, file.as_raw_fd() as usize, F_SETFD, 0))
+}
+
+pub fn reflink(dst: &std::fs::File, src: &std::fs::File) -> io::Result<()> {
+    const FICLONE: usize = 0x4004_9409;
+    check(syscall3(
+        SYS_IOCTL,
+        dst.as_raw_fd() as usize,
+        FICLONE,
+        src.as_raw_fd() as usize,
+    ))
 }
 
 #[cfg(test)]

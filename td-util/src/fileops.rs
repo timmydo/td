@@ -1,7 +1,9 @@
 //! File commands share native path parsing and retain raw Unix path bytes.
 use crate::allocation::{self, Alloc};
 use crate::pathnames::strip_slashes;
+use crate::sys;
 use std::ffi::{OsStr, OsString};
+use std::fs::File;
 use std::fs::Metadata;
 use std::fs::{FileTimes, OpenOptions};
 use std::io::{self, ErrorKind, Write};
@@ -14,11 +16,17 @@ pub(super) type Status = Result<u8, String>;
 
 pub(super) struct Options<'a> {
     flags: u128,
+    reflink: Reflink,
+    remove: bool,
     pub value: Option<&'a OsStr>,
     pub paths: Vec<&'a Path>,
 }
 
 impl Options<'_> {
+    fn recursive_copy(&self) -> bool {
+        self.has(b'a') || self.has(b'r') || self.has(b'R')
+    }
+
     pub fn has(&self, flag: u8) -> bool {
         self.flags & (1 << flag) != 0
     }
@@ -41,6 +49,8 @@ pub(super) fn options<'a>(
 ) -> Result<Options<'a>, String> {
     let mut opt = Options {
         flags: 0,
+        reflink: Reflink::Auto,
+        remove: false,
         value: None,
         paths: Vec::new(),
     };
@@ -57,6 +67,27 @@ pub(super) fn options<'a>(
             end = true;
             continue;
         }
+        if allowed == COPY_FLAGS {
+            match bytes {
+                b"--reflink=always" | b"--reflink" => {
+                    opt.reflink = Reflink::Always;
+                    continue;
+                }
+                b"--reflink=auto" => {
+                    opt.reflink = Reflink::Auto;
+                    continue;
+                }
+                b"--reflink=never" => {
+                    opt.reflink = Reflink::Never;
+                    continue;
+                }
+                b"--remove-destination" => {
+                    opt.remove = true;
+                    continue;
+                }
+                _ => {}
+            }
+        }
         if let Some(v) = match value {
             b'c' => bytes.strip_prefix(b"--format="),
             b'm' => bytes.strip_prefix(b"--mode="),
@@ -67,9 +98,14 @@ pub(super) fn options<'a>(
             continue;
         }
         let flags = match bytes {
+            b"--archive" if allowed == COPY_FLAGS => b"a".as_slice(),
+            b"--no-dereference" if allowed == COPY_FLAGS => b"P",
+            b"--preserve" if allowed == COPY_FLAGS => b"p",
             b"--recursive" if allowed.contains('R') => b"R".as_slice(),
-            b"--parents" if allowed.contains('p') && value != b'p' => b"p".as_slice(),
-            b"--force" if matches!(allowed, "frRd" | "fT" | "sfnT") => b"f",
+            b"--parents" if allowed != COPY_FLAGS && allowed.contains('p') && value != b'p' => {
+                b"p".as_slice()
+            }
+            b"--force" if matches!(allowed, "frRd" | "fT" | "sfnT" | COPY_FLAGS) => b"f",
             b"--no-target-directory" if allowed.contains('T') => b"T",
             b"--symbolic" if allowed == "sfnT" => b"s",
             b"--mode" if value == b'm' => b"m",
@@ -672,14 +708,20 @@ fn targets(
     let mut planned = Vec::new();
     if into {
         for &source in sources {
-            let Some(name) = source.file_name() else {
-                return Err(invalid(a, "missing final component"));
-            };
-            let target = match child(a, dest, name) {
-                Ok(path) => path,
-                Err(_) => {
-                    crate::emit_err("td-util: out of memory\n");
-                    return Ok(1);
+            // A trailing dot copies contents for this operand alone.
+            let raw = strip_slashes(source.as_os_str().as_bytes());
+            let target = if opt.recursive_copy() && (raw == b"." || raw.ends_with(b"/.")) {
+                None
+            } else {
+                let Some(name) = source.file_name() else {
+                    return Err(invalid(a, "missing final component"));
+                };
+                match child(a, dest, name) {
+                    Ok(path) => Some(path),
+                    Err(_) => {
+                        crate::emit_err("td-util: out of memory\n");
+                        return Ok(1);
+                    }
                 }
             };
             if allocation::push_in(a, &mut planned, target).is_err() {
@@ -690,7 +732,10 @@ fn targets(
     }
     let mut status = 0;
     for (index, &source) in sources.iter().enumerate() {
-        let target = planned.get(index).map_or(dest, PathBuf::as_path);
+        let target = planned
+            .get(index)
+            .and_then(Option::as_deref)
+            .unwrap_or(dest);
         if let Err(e) = action(source, target) {
             if e.kind() == ErrorKind::OutOfMemory {
                 crate::emit_err("td-util: out of memory\n");
@@ -833,6 +878,316 @@ pub fn ln(a: &Alloc, args: &[OsString]) -> Status {
         Err(msg) => {
             if !msg.is_empty() {
                 let _ = writeln!(io::stderr().lock(), "ln: {msg}");
+            }
+            Ok(1)
+        }
+        code => code,
+    }
+}
+
+const COPY_FLAGS: &str = "arRpfTP";
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Reflink {
+    Auto,
+    Always,
+    Never,
+}
+
+struct RegularCopy {
+    input: File,
+    meta: Metadata,
+    preserve: bool,
+    reflink: Reflink,
+}
+
+impl RegularCopy {
+    const NONBLOCK_NOCTTY: i32 = 0o4000 | 0o400;
+    const OUTPUT_FLAGS: i32 = 0o400000 | Self::NONBLOCK_NOCTTY; // O_NOFOLLOW
+
+    fn open(src: &Path, preserve: bool, reflink: Reflink) -> io::Result<Self> {
+        let input = OpenOptions::new()
+            .read(true)
+            .custom_flags(Self::NONBLOCK_NOCTTY)
+            .open(src)?;
+        let meta = input.metadata()?;
+        if !meta.is_file() {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        Ok(Self {
+            input,
+            meta,
+            preserve,
+            reflink,
+        })
+    }
+
+    fn destination(&self, dst: &Path, exclusive: bool) -> io::Result<File> {
+        // Refuse to redirect a write through a destination link, even in a tree.
+        OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .create_new(exclusive)
+            .mode(if exclusive {
+                0o600
+            } else {
+                self.meta.mode() & 0o777
+            })
+            .custom_flags(Self::OUTPUT_FLAGS)
+            .open(dst)
+    }
+
+    fn transfer(&mut self, mut out: File, mode: Option<u32>) -> io::Result<()> {
+        // Never truncate before comparing opened descriptors, even for hard links.
+        let target = out.metadata()?;
+        if !target.is_file() || same(&target, &self.meta) {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        out.set_len(0)?;
+        let copied = match self.reflink {
+            Reflink::Never => false,
+            strategy => match sys::reflink(&out, &self.input) {
+                Ok(()) => true,
+                Err(e) if strategy == Reflink::Always => return Err(e),
+                Err(_) => false,
+            },
+        };
+        if !copied {
+            io::copy(&mut self.input, &mut out)?;
+        }
+        if self.preserve {
+            out.set_times(
+                FileTimes::new()
+                    .set_accessed(self.meta.accessed()?)
+                    .set_modified(self.meta.modified()?),
+            )?;
+        }
+        if let Some(bits) = mode.or_else(|| self.preserve.then_some(self.meta.mode() & 0o777)) {
+            out.set_permissions(fs::Permissions::from_mode(bits))?;
+        }
+        Ok(())
+    }
+
+    fn write(&mut self, dst: &Path, mode: Option<u32>, exclusive: bool) -> io::Result<()> {
+        let out = self.destination(dst, exclusive)?;
+        let result = self.transfer(out, mode);
+        if exclusive && result.is_err() {
+            let _ = fs::remove_file(dst);
+        }
+        result
+    }
+}
+
+fn regular(
+    src: &Path,
+    dst: &Path,
+    mode: Option<u32>,
+    preserve: bool,
+    exclusive: bool,
+    reflink: Reflink,
+) -> io::Result<()> {
+    RegularCopy::open(src, preserve, reflink)?.write(dst, mode, exclusive)
+}
+
+fn copy_entry(
+    a: &Alloc,
+    src: &Path,
+    dst: &Path,
+    meta: &Metadata,
+    opt: &Options<'_>,
+    mask: u32,
+) -> io::Result<()> {
+    let preserve = opt.has(b'a') || opt.has(b'p');
+    let symbolic = meta.is_symlink() && (opt.recursive_copy() || opt.has(b'P'));
+    let existing = match dst.symlink_metadata() {
+        Ok(m) => Some(m),
+        Err(e) if e.kind() == ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    if let Some(existing) = &existing {
+        if same(existing, meta) {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        if existing.is_dir() {
+            return Err(ErrorKind::IsADirectory.into());
+        }
+    }
+    if symbolic {
+        let value = fs::read_link(src)?;
+        if opt.remove || opt.has(b'f') {
+            return temporary(a, dst, |tmp| symlink(&value, tmp));
+        }
+        return symlink(value, dst);
+    }
+    let replace = opt.remove || opt.reflink == Reflink::Always;
+    if !replace && !opt.has(b'f') {
+        return regular(src, dst, None, preserve, false, opt.reflink);
+    }
+    let mut copy = RegularCopy::open(src, preserve, opt.reflink)?;
+    if existing.as_ref().is_some_and(|m| same(m, &copy.meta)) {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    if !replace {
+        // Force only retries a failed open. Never retry a partial transfer.
+        match copy.destination(dst, false) {
+            Ok(out) => return copy.transfer(out, None),
+            Err(e)
+                if existing.as_ref().is_some_and(|m| {
+                    m.is_symlink() || (m.is_file() && e.kind() == ErrorKind::PermissionDenied)
+                }) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let mut bits = copy.meta.mode() & 0o777 & !mask;
+    if opt.reflink == Reflink::Always && !opt.remove {
+        if let Some(target) = existing {
+            // Staging cannot preserve a hard link. Verify writability without
+            // creating or truncating the original before attempting FICLONE.
+            if target.is_file() && target.nlink() == 1 {
+                match OpenOptions::new()
+                    .write(true)
+                    .custom_flags(RegularCopy::OUTPUT_FLAGS)
+                    .open(dst)
+                {
+                    Ok(file) => {
+                        let opened = file.metadata()?;
+                        if !same(&target, &opened) || opened.nlink() != 1 {
+                            return Err(ErrorKind::InvalidInput.into());
+                        }
+                        if !preserve {
+                            bits = opened.mode() & 0o777;
+                        }
+                    }
+                    Err(e) if opt.has(b'f') && e.kind() == ErrorKind::PermissionDenied => {}
+                    Err(e) => return Err(e),
+                }
+            } else if !target.is_symlink() || !opt.has(b'f') {
+                return Err(ErrorKind::InvalidInput.into());
+            }
+        }
+    }
+    temporary(a, dst, |tmp| copy.write(tmp, Some(bits), true))
+}
+
+fn copy_tree(a: &Alloc, src: &Path, dst: &Path, opt: &Options<'_>) -> io::Result<()> {
+    let preserve = opt.has(b'p') || opt.has(b'a');
+    let mask = if preserve {
+        0
+    } else {
+        crate::tar::process_umask()?
+    };
+    let root = src.canonicalize()?;
+    // Resolve an existing ".." before considering the lexical parent.
+    let resolved = match dst.canonicalize() {
+        Ok(path) if path.starts_with(&root) => return Err(ErrorKind::InvalidInput.into()),
+        Ok(path) => Some(path),
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            let parent = dst
+                .parent()
+                .filter(|s| !s.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            if parent.canonicalize()?.starts_with(&root) {
+                return Err(ErrorKind::InvalidInput.into());
+            }
+            None
+        }
+        Err(e) => return Err(e),
+    };
+    // Only the caller's directory operand may be a link. A computed
+    // destination like OUT/basename and all deeper entries stay no-follow.
+    let dst = if opt.paths.last() == Some(&dst) {
+        resolved.as_deref().unwrap_or(dst)
+    } else {
+        dst
+    };
+    let root_meta = fs::metadata(&root)?;
+    // Post-order permissions keep new read-only directories writable during copy.
+    enum Job {
+        Enter(PathBuf, PathBuf),
+        Finish(PathBuf, Metadata),
+    }
+    let owned = |p: &Path| child(a, Path::new(""), p.as_os_str());
+    let mut jobs = Vec::new();
+    allocation::push_in(a, &mut jobs, Job::Enter(owned(src)?, owned(dst)?)).map_err(oom)?;
+    while let Some(job) = jobs.pop() {
+        let (from, to) = match job {
+            Job::Finish(dir, m) => {
+                if preserve {
+                    File::open(&dir)?.set_times(
+                        FileTimes::new()
+                            .set_accessed(m.accessed()?)
+                            .set_modified(m.modified()?),
+                    )?;
+                }
+                fs::set_permissions(dir, fs::Permissions::from_mode(m.mode() & 0o777 & !mask))?;
+                continue;
+            }
+            Job::Enter(s, d) => (s, d),
+        };
+        let m = fs::symlink_metadata(&from)?;
+        if m.is_dir() {
+            let created = match fs::DirBuilder::new().mode(0o700).create(&to) {
+                Ok(()) => true,
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                    let target = fs::symlink_metadata(&to)?;
+                    if !target.is_dir() {
+                        return Err(e);
+                    }
+                    // A copy to an ancestor can meet the source again deeper down.
+                    if same(&target, &root_meta) {
+                        return Err(ErrorKind::InvalidInput.into());
+                    }
+                    false
+                }
+                Err(e) => return Err(e),
+            };
+            if created || preserve {
+                allocation::push_in(a, &mut jobs, Job::Finish(owned(&to)?, m)).map_err(oom)?;
+            }
+            for entry in fs::read_dir(from)? {
+                let entry = entry?;
+                let target = child(a, &to, &entry.file_name())?;
+                allocation::push_in(a, &mut jobs, Job::Enter(entry.path(), target)).map_err(oom)?;
+            }
+        } else {
+            copy_entry(a, &from, &to, &m, opt, mask)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn cp(a: &Alloc, args: &[OsString]) -> Status {
+    if let Some(info) = crate::text::info(
+        args,
+        "cp",
+        "[-arRpfTP] [--reflink=WHEN] [--remove-destination] SOURCE... DEST",
+    ) {
+        return info;
+    }
+    let result = options(a, args, COPY_FLAGS, 0).and_then(|opt| {
+        targets(a, &opt, |src, dst| {
+            let m = fs::symlink_metadata(src)?;
+            if m.is_dir() {
+                if !opt.recursive_copy() {
+                    return Err(ErrorKind::IsADirectory.into());
+                }
+                return copy_tree(a, src, dst, &opt);
+            }
+            let mask = if !opt.has(b'p')
+                && !opt.has(b'a')
+                && (opt.remove || opt.has(b'f') || opt.reflink == Reflink::Always)
+            {
+                crate::tar::process_umask()?
+            } else {
+                0
+            };
+            copy_entry(a, src, dst, &m, &opt, mask)
+        })
+    });
+    match result {
+        Err(msg) => {
+            if !msg.is_empty() {
+                let _ = writeln!(io::stderr().lock(), "cp: {msg}");
             }
             Ok(1)
         }
@@ -1225,6 +1580,126 @@ mod tests {
             "a refused mv moved something"
         );
         assert!(s1.is_dir() && s2.is_dir() && !into.join("s1").exists());
+    }
+
+    #[test]
+    fn cp_reserves_all_destination_names_before_overwriting() {
+        let d = scratch("cp-reserve");
+        let out = d.join("out");
+        fs::create_dir(&out).unwrap();
+        for name in ["first", "second"] {
+            fs::write(d.join(name), b"new").unwrap();
+            fs::write(out.join(name), b"old").unwrap();
+        }
+        let args = [
+            d.join("first").into_os_string(),
+            d.join("second").into_os_string(),
+            out.as_os_str().into(),
+        ];
+        let mut limit = 0;
+        loop {
+            let result = cp(&Alloc::new(limit), &args);
+            if result == Ok(0) {
+                break;
+            }
+            assert_eq!(result, Ok(1));
+            for name in ["first", "second"] {
+                assert_eq!(fs::read(d.join(name)).unwrap(), b"new");
+                assert_eq!(fs::read(out.join(name)).unwrap(), b"old");
+            }
+            limit += 1;
+            assert!(limit <= 32);
+        }
+        assert!(limit > 0);
+        for name in ["first", "second"] {
+            assert_eq!(fs::read(out.join(name)).unwrap(), b"new");
+        }
+        assert_eq!(cp(&Alloc::new(0), &["--unknown".into()]), Ok(1));
+    }
+
+    #[test]
+    fn cp_refuses_protected_clones_before_reserving_a_staging_name() {
+        let d = scratch("cp-preflight");
+        let src = d.join("src");
+        let dst = d.join("dst");
+        fs::write(&src, b"new").unwrap();
+        fs::write(&dst, b"old").unwrap();
+        symlink("dst", d.join("link")).unwrap();
+        fs::hard_link(&dst, d.join("hard")).unwrap();
+        let _socket = std::os::unix::net::UnixListener::bind(d.join("socket")).unwrap();
+        let metadata = fs::metadata(&src).unwrap();
+        let unlimited = Alloc::UNLIMITED;
+        let argv = args(&["--reflink=always"]);
+        let opt = options(&unlimited, &argv, COPY_FLAGS, 0).unwrap();
+        for path in ["link", "hard", "socket"] {
+            let err =
+                copy_entry(&Alloc::new(0), &src, &d.join(path), &metadata, &opt, 0).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput, "{path}");
+        }
+    }
+
+    #[test]
+    fn cp_force_refusal_preserves_the_link_and_its_referent() {
+        let d = scratch("cp-force-oom");
+        let src = d.join("src");
+        let dst = d.join("dst");
+        fs::write(&src, b"new").unwrap();
+        fs::write(d.join("keep"), b"old").unwrap();
+        symlink("keep", &dst).unwrap();
+        let args = ["-f".into(), src.as_os_str().into(), dst.as_os_str().into()];
+        let mut limit = 0;
+        loop {
+            let result = cp(&Alloc::new(limit), &args);
+            assert_eq!(fs::read(&src).unwrap(), b"new");
+            assert_eq!(fs::read(d.join("keep")).unwrap(), b"old");
+            assert_eq!(fs::read_dir(&d).unwrap().count(), 3);
+            if result == Ok(0) {
+                break;
+            }
+            assert_eq!(result, Ok(1));
+            assert_eq!(fs::read_link(&dst).unwrap(), Path::new("keep"));
+            limit += 1;
+            assert!(limit <= 16);
+        }
+        assert!(limit > 0);
+        assert!(!dst.is_symlink());
+        assert_eq!(fs::read(&dst).unwrap(), b"new");
+    }
+
+    #[test]
+    fn cp_recursive_refusal_keeps_the_original_and_cleans_up_staging() {
+        let d = scratch("cp-tree");
+        let src = d.join("src");
+        let out = d.join("out");
+        fs::create_dir(&src).unwrap();
+        fs::create_dir(&out).unwrap();
+        fs::write(src.join("file"), b"new").unwrap();
+        fs::write(out.join("file"), b"old").unwrap();
+        let args = [
+            "-R".into(),
+            "-P".into(),
+            "--remove-destination".into(),
+            "--".into(),
+            src.join(".").into_os_string(),
+            out.as_os_str().into(),
+        ];
+        let mut limit = 0;
+        loop {
+            let result = cp(&Alloc::new(limit), &args);
+            if result == Ok(0) {
+                break;
+            }
+            assert_eq!(result, Ok(1));
+            assert_eq!(fs::read(src.join("file")).unwrap(), b"new");
+            assert_eq!(fs::read(out.join("file")).unwrap(), b"old");
+            assert_eq!(fs::read_dir(&out).unwrap().count(), 1);
+            limit += 1;
+            assert!(limit <= 32);
+        }
+        assert!(limit > 0);
+        assert_eq!(fs::read(out.join("file")).unwrap(), b"new");
+        let unlimited = Alloc::UNLIMITED;
+        assert_eq!(cp(&unlimited, &args), Ok(0));
     }
 
     #[test]

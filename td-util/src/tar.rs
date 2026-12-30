@@ -126,7 +126,13 @@ fn extract(
             dest.display()
         ));
     }
-    let mask = process_umask()?;
+    let mask = match process_umask() {
+        Ok(mask) => mask,
+        Err(e) => {
+            let _ = writeln!(io::stderr().lock(), "tar: read process umask: {e}");
+            return Ok(2);
+        }
+    };
     let admission = crate::allocation::Alloc::UNLIMITED;
     let Ok(mut found) = crate::allocation::filled_vec(&admission, members.len(), false) else {
         crate::emit_err("tar: out of memory\n");
@@ -538,13 +544,55 @@ fn header<W: Write>(
     tar_write::write_header(out, &header).map_err(|e| format!("write archive: {e}"))
 }
 
-fn process_umask() -> Result<u32, String> {
-    let status = std::fs::read_to_string("/proc/self/status")
-        .map_err(|e| format!("read process umask: {e}"))?;
-    use crate::model_archive::{process_mask, MaskError};
-    process_mask(&status).map_err(|err| match err {
-        MaskError::Missing => "process status has no Umask field".to_string(),
-        MaskError::Invalid(e) => format!("invalid process umask: {e}"),
-        MaskError::Range => "process umask exceeds 0777".to_string(),
-    })
+pub(super) fn process_umask() -> io::Result<u32> {
+    read_umask(File::open("/proc/self/status")?)
+}
+
+fn read_umask(mut status: impl Read) -> io::Result<u32> {
+    use io::ErrorKind::InvalidData;
+    // Only the kernel's short Umask line is text we need. In particular,
+    // a process name can contain non-UTF-8 bytes.
+    let mut buf = [0; 512];
+    let mut line = [0; 32];
+    let mut used = 0;
+    loop {
+        let count = status.read(&mut buf)?;
+        if count == 0 {
+            return Err(InvalidData.into());
+        }
+        for &byte in buf.get(..count).ok_or(InvalidData)? {
+            if byte == b'\n' {
+                if let Some(field) = line.get(..used).filter(|s| s.starts_with(b"Umask:")) {
+                    let text = std::str::from_utf8(field).map_err(|_| InvalidData)?;
+                    return crate::model_archive::process_mask(text)
+                        .map_err(|_| InvalidData.into());
+                }
+                used = 0;
+            } else if let Some(slot) = line.get_mut(used) {
+                *slot = byte;
+                used += 1;
+            } else {
+                used = line.len() + 1;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mask_is_read_only_from_a_complete_status_field() {
+        let status = b"Name:\t\xff\nUma".chain(&b"sk:\t0027\n"[..]);
+        assert_eq!(read_umask(status).ok(), Some(0o027));
+        for status in [
+            &b"Name: Umask:\t0000\n"[..],
+            b"Umask:\t000",
+            b"Umask:\t1000\n",
+            b"Umask:\t0080\n",
+        ] {
+            assert!(matches!(read_umask(status), Err(e) if e.kind() == io::ErrorKind::InvalidData));
+        }
+    }
 }
