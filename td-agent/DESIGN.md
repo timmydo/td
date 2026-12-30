@@ -1460,8 +1460,9 @@ command's environment and what locates their session and SSH agent
 (`git::kept_env`), `TD_AGENT_TOOL`, no input and no terminal. It is stopped after 120
 seconds, as a conversation's command is (`shell::DEFAULT_TIMEOUT`), or
 after the `timeout_seconds` the call gives, which can be all the time
-the task has left but 30 seconds, kept for the model to say what came of
-it. A call that asks for more is refused with the time there is, before
+the task has left but 30 seconds, or a quarter of less than two minutes,
+kept for the model to say what came of it. A call that asks for more is
+refused with the time there is, before
 anyone is asked. The task's own time is `desktop_timeout`.
 The model gets the exit status and 3,500 bytes of each end of the
 output, untrusted and with the provider's key taken out. While a command

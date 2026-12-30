@@ -26,7 +26,8 @@ const SHOWN: usize = 3500;
 /// How long hearing a request, or judging a command, may take: as long as
 /// the broker waits for any tool.
 const JUDGING: u64 = 120;
-/// What a command leaves of its task, for the model to say what came of it.
+/// The most a command leaves of its task, for the model to say what came
+/// of it. It is a quarter of a shorter time.
 const REPORT: u64 = 30;
 const NO_ROOM: &str = "a spending limit leaves no room to ask the classifier";
 const BACKGROUND: &str = "Or start it as sh -c '...' > FILE 2>&1 & so that it goes on after the task, and read FILE later.";
@@ -34,6 +35,11 @@ const REPEATED: &str = "it is the third same command in a row";
 const REFUSED_BEFORE: &str = "you refused a command of this task";
 const REFUSED: &str =
     "the person refused it. Do not try it again or another way. Ask them what they want instead.";
+
+/// What a command may take of the `left` seconds of its task.
+fn usable(left: u64) -> u64 {
+    left.saturating_sub(REPORT.min(left / 4))
+}
 
 /// The command of a call's arguments, and the seconds it asks for.
 pub(super) fn parse(args: &Json) -> Option<(&str, Option<u64>)> {
@@ -450,12 +456,7 @@ impl Asked<'_> {
         };
         let serial = u64::from_be_bytes(self.id);
         // Before anyone is asked: how long it can run at most.
-        let left = self
-            .during(instructions, "Checking a command...", JUDGING)?
-            .saturating_sub(REPORT);
-        if left == 0 {
-            return not_run(&"this task has no time left for a command. Say what is still to do.");
-        }
+        let left = usable(self.during(instructions, "Checking a command...", JUDGING)?);
         if let Some(seconds) = seconds.filter(|seconds| *seconds > left) {
             return not_run(&format_args!(
                 "timeout_seconds is {seconds}, and this task has {left} left for a command. `desktop_timeout` in td-agent's configuration sets a task's time. {BACKGROUND}"
@@ -514,15 +515,10 @@ impl Asked<'_> {
         }
         // Asking took some of it.
         let doing = format!("Running: {command}");
-        let left = self
-            .during(instructions, &doing, REPORT)?
-            .saturating_sub(REPORT);
+        let left = usable(self.during(instructions, &doing, REPORT)?);
         let seconds = seconds
             .unwrap_or(crate::shell::DEFAULT_TIMEOUT.as_secs())
             .min(left);
-        if seconds == 0 {
-            return not_run(&"this task has no time left for a command. Say what is still to do.");
-        }
         self.during(instructions, &doing, seconds.saturating_add(REPORT))?;
         let exit = match run(command, &home, Duration::from_secs(seconds), active) {
             Ok(exit) => exit,
@@ -1152,7 +1148,7 @@ mod tests {
             return child(NAME);
         };
         let root = Path::new(&root);
-        let provider = allowing(root, 1);
+        let provider = allowing(root, 3);
         // More than the task has is refused before anyone is asked.
         for (left, seconds, why) in [
             (
@@ -1160,7 +1156,7 @@ mod tests {
                 Some(1171),
                 "timeout_seconds is 1171, and this task has 1170 left",
             ),
-            (30, None, "no time left"),
+            (30, Some(24), "has 23 left"),
         ] {
             let (told, shown, _) = Case {
                 left,
@@ -1173,6 +1169,17 @@ mod tests {
             assert!(shown.is_empty());
         }
         assert!(provider.requests().is_empty());
+        // The shortest task there is, and its last seconds, bear one.
+        for left in [30, 3] {
+            let (told, ..) = Case {
+                left,
+                ..plain(root)
+            }
+            .run("echo tool=$TD_AGENT_TOOL");
+            let told = told.unwrap();
+            assert!(told.contains("Allowed by the classifier"));
+            assert!(told.contains("tool=1"), "{told}");
+        }
         let (told, ..) = Case {
             seconds: Some(1),
             ..plain(root)
