@@ -1,134 +1,153 @@
-//! `cat` — concatenate files to stdout.
-//!
-//! uutils serves `/bin/cat`, but it is dynamically linked. Every caller here
-//! runs where that is not safe to assume: the pre-pivot initramfs, which has no
-//! loader at all, and the boot self-check, whose job is to report a broken
-//! runtime closure rather than die of one.
-
+//! Concatenate byte streams. Keep diagnostics off stdout, which boot scripts
+//! capture as a deployment identifier.
+use crate::allocation::Alloc;
+use crate::text::{self, Error, Status, Work};
+use std::ffi::OsString;
 use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
 
-pub fn run(args: &[String]) -> Result<u8, String> {
-    let files = parse(args)?;
-    let stdout = std::io::stdout();
-    let mut out = stdout.lock();
-    let (status, problems) = concat(&files, &mut out)?;
-    out.flush().map_err(|e| e.to_string())?;
-    for p in problems {
-        crate::emit_err(&format!("{p}\n"));
-    }
-    Ok(status)
+#[derive(Default)]
+struct Style {
+    number: bool,
+    nonblank: bool,
+    squeeze: bool,
+    ends: bool,
+    tabs: bool,
+    visible: bool,
+    column: bool,
+    blank: bool,
+    line: u64,
 }
 
-fn parse(args: &[String]) -> Result<Vec<&str>, String> {
-    let mut files: Vec<&str> = Vec::new();
-    for a in args {
-        match a.as_str() {
-            // `-` is stdin to most cats; td never uses it, and silently reading
-            // stdin for an operand a caller meant as a path would hang a boot.
-            other if other.starts_with('-') && other.len() > 1 => {
-                return Err(format!("unrecognised option '{other}'\nusage: cat FILE..."))
-            }
-            other => files.push(other),
+impl Style {
+    fn copy(&mut self, bytes: &[u8], out: &mut dyn Write) -> Work {
+        if !(self.number || self.squeeze || self.ends || self.tabs || self.visible) {
+            out.write_all(bytes)?;
+            return Ok(());
         }
-    }
-    if files.is_empty() {
-        return Err("usage: cat FILE...".to_string());
-    }
-    Ok(files)
-}
-
-/// Concatenate into OUT, returning the status and the diagnostics.
-///
-/// The diagnostics are RETURNED rather than written here, so a test can prove they
-/// never reach the output stream. That is not fussiness: `/etc/bootsuccess` reads
-/// `deployment=$(td-util cat /run/td-deployment 2>/dev/null)` and then tests it
-/// non-empty, so a diagnostic on stdout would make a MISSING file look like a
-/// deployment id and carry that string into `td-boot success`.
-fn concat(files: &[&str], out: &mut impl Write) -> Result<(u8, Vec<String>), String> {
-    let mut status = 0u8;
-    let mut problems = Vec::new();
-    for f in files {
-        match std::fs::read(f) {
-            // Bytes, not a String: a file this reads may hold any byte, and a
-            // lossy decode would put U+FFFD into a boot marker's contents.
-            Ok(bytes) => {
-                if let Err(e) = out.write_all(&bytes) {
-                    // A broken pipe is the reader leaving (`cat x | head`), not a
-                    // failure of this program; `main`'s own writer tolerates it for
-                    // the same reason, since `panic = "abort"` makes the alternative
-                    // a SIGABRT.
-                    if e.kind() == std::io::ErrorKind::BrokenPipe {
-                        return Ok((status, problems));
+        for &b in bytes {
+            let blank = !self.column && b == b'\n';
+            if blank && self.blank && self.squeeze {
+                continue;
+            }
+            if !self.column && self.number && !(self.nonblank && blank) {
+                self.line += 1;
+                write!(out, "{:6}\t", self.line)?;
+            }
+            self.blank = blank;
+            self.column = b != b'\n';
+            match b {
+                b'\n' if self.ends => out.write_all(b"$\n")?,
+                b'\t' if self.tabs => out.write_all(b"^I")?,
+                b'\n' | b'\t' => out.write_all(&[b])?,
+                _ if self.visible => {
+                    if b >= 128 {
+                        out.write_all(b"M-")?
                     }
-                    return Err(format!("{f}: {e}"));
+                    match b & 127 {
+                        c @ 0..=31 => out.write_all(&[b'^', c + 64])?,
+                        127 => out.write_all(b"^?")?,
+                        c => out.write_all(&[c])?,
+                    }
                 }
-            }
-            Err(e) => {
-                problems.push(format!("cat: {f}: {e}"));
-                status = 1;
+                _ => out.write_all(&[b])?,
             }
         }
+        Ok(())
     }
-    Ok((status, problems))
+}
+
+fn concat(mut args: &[OsString], out: &mut dyn Write) -> Work<u8> {
+    let mut style = Style::default();
+    while let Some((arg, rest)) = args.split_first() {
+        if arg == "--" {
+            args = rest;
+            break;
+        }
+        if arg == "-" || !arg.as_bytes().starts_with(b"-") {
+            break;
+        }
+        let opts = match text::plain(arg)? {
+            "--number" => "n",
+            "--number-nonblank" => "b",
+            "--squeeze-blank" => "s",
+            "--show-all" => "A",
+            "--show-ends" => "E",
+            "--show-tabs" => "T",
+            "--show-nonprinting" => "v",
+            s => s.strip_prefix('-').unwrap_or_default(),
+        };
+        for c in opts.chars() {
+            match c {
+                'u' => (),
+                'n' => style.number = true,
+                'b' => {
+                    style.number = true;
+                    style.nonblank = true;
+                }
+                's' => style.squeeze = true,
+                'T' | 't' | 'E' | 'e' | 'v' | 'A' => {
+                    style.tabs |= matches!(c, 't' | 'T' | 'A');
+                    style.ends |= matches!(c, 'e' | 'E' | 'A');
+                    style.visible |= matches!(c, 't' | 'e' | 'v' | 'A');
+                }
+                _ => return Err(Error::Usage("usage: cat [-AbeEnstTuv] [FILE...]")),
+            }
+        }
+        args = rest;
+    }
+    text::files("cat", args, |_, input| {
+        text::chunks(input, |block| {
+            style.copy(block, out)?;
+            out.flush()?;
+            Ok(true)
+        })
+    })
+}
+
+pub fn run(_: &Alloc, args: &[OsString]) -> Status {
+    if let Some(info) = text::info(args, "cat", "[-AbeEnstTuv] [FILE...]") {
+        return info;
+    }
+    text::run("cat", |out| concat(args, out))
 }
 
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
-
-    fn args(list: &[&str]) -> Vec<String> {
-        list.iter().map(|a| (*a).to_string()).collect()
-    }
-
-    #[test]
-    fn an_operand_is_required_and_options_are_refused() {
-        assert!(parse(&args(&[])).is_err());
-        assert!(parse(&args(&["-n"])).is_err());
-        assert_eq!(parse(&args(&["/a", "/b"])), Ok(vec!["/a", "/b"]));
-    }
-
-    /// A missing file sets the STATUS, keeps going, and its diagnostic stays OFF
-    /// the output stream.
-    ///
-    /// All three halves matter and none was covered before: `/etc/bootsuccess`
-    /// captures this applet's stdout into `$deployment` and tests it non-empty, so
-    /// a diagnostic written there turns "the marker is missing" into a deployment
-    /// id made of an error message — and the boot proceeds on it.
     #[test]
     fn a_missing_file_sets_the_status_without_stopping_or_polluting_stdout() {
-        let d = std::env::temp_dir().join(format!("td-util-cat-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        let good = d.join("good");
-        std::fs::write(&good, b"payload").unwrap();
-        let missing = d.join("nope");
-        let mut out: Vec<u8> = Vec::new();
-        let (status, problems) = concat(
-            &[&missing.to_string_lossy(), &good.to_string_lossy()],
-            &mut out,
-        )
-        .unwrap();
-        assert_eq!(status, 1, "a missing operand must set status 1");
+        let d = td_fs::TempDir::new("td-util-cat").unwrap();
+        let file = d.path().join("good");
+        std::fs::write(&file, b"payload\xff").unwrap();
+        let mut out = Vec::new();
         assert_eq!(
-            out, b"payload",
-            "the later file was not emitted (the loop stopped), or a diagnostic \
-             reached stdout, which /etc/bootsuccess would read as a deployment id"
+            concat(&[d.path().join("missing").into(), file.into()], &mut out).unwrap(),
+            1
         );
-        assert_eq!(
-            problems.len(),
-            1,
-            "the missing file was not reported at all"
-        );
-        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(out, b"payload\xff");
     }
-
-    /// /proc files report st_size 0; reading must not short-circuit on that.
     #[test]
     fn a_zero_length_stat_still_yields_contents() {
-        let mut out: Vec<u8> = Vec::new();
-        let (status, problems) = concat(&["/proc/self/cmdline"], &mut out).unwrap();
-        assert_eq!((status, problems.len()), (0, 0));
-        assert!(!out.is_empty(), "/proc/self/cmdline came back empty");
+        let mut out = Vec::new();
+        assert_eq!(concat(&["/proc/self/cmdline".into()], &mut out).unwrap(), 0);
+        assert!(!out.is_empty());
+    }
+    #[test]
+    fn style_survives_fragmentation() {
+        let mut style = Style {
+            number: true,
+            nonblank: true,
+            squeeze: true,
+            ends: true,
+            tabs: true,
+            visible: true,
+            ..Style::default()
+        };
+        let mut out = Vec::new();
+        style.copy(b"ab\n\n", &mut out).unwrap();
+        style.copy(b"\n\t\xff\n", &mut out).unwrap();
+        assert_eq!(out, b"     1\tab$\n$\n     2\t^IM-^?$\n");
     }
 }

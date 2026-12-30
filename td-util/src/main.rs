@@ -151,7 +151,7 @@ enum Applet {
 /// `--list`, argv[0] dispatch, and the shipped /bin symlink farm all read it.
 const APPLETS: &[(&str, Applet)] = &[
     ("basename", Applet::Bytes(pathnames::basename)),
-    ("cat", Applet::Text(cat::run)),
+    ("cat", Applet::Bytes(cat::run)),
     ("chmod", Applet::Text(fileattr::chmod)),
     ("chown", Applet::Text(fileattr::chown)),
     ("clear", Applet::Text(clear)),

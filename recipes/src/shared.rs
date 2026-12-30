@@ -687,16 +687,16 @@ const POST_RUST_TOOLS: &[(&str, &str, &[&str])] = &[
         "td-util",
         "{in:td-util}/bin/td-util",
         &[
-            "basename", "cmp", "cut", "diff", "dirname", "env", "expr", "false", "find", "gunzip",
-            "gzip", "head", "od", "pwd", "sleep", "sort", "tail", "tee", "test", "tr", "true",
-            "uname", "uniq", "wc", "which", "xargs", "zcat",
+            "basename", "cat", "cmp", "cut", "diff", "dirname", "env", "expr", "false", "find",
+            "gunzip", "gzip", "head", "od", "pwd", "sleep", "sort", "tail", "tee", "test", "tr",
+            "true", "uname", "uniq", "wc", "which", "xargs", "zcat",
         ],
     ),
     (
         "uutils",
         "{in:uutils}/bin/coreutils",
         &[
-            "cat", "chmod", "cp", "date", "echo", "install", "kill", "ln", "ls", "mkdir", "mkfifo",
+            "chmod", "cp", "date", "echo", "install", "kill", "ln", "ls", "mkdir", "mkfifo",
             "mktemp", "mv", "printf", "readlink", "rm", "rmdir", "touch",
         ],
     ),

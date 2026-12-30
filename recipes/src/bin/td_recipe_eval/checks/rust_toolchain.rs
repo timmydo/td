@@ -149,7 +149,7 @@ fn prove_userland(
          case \"$fd_out\" in */known-needle.txt) ;; *) exit 92 ;; esac\n\
          uu_out=$(\"$uutils\" printf '%s:%s\\n' TD UUTILS)\n\
          test \"$uu_out\" = TD:UUTILS || exit 95\n\
-         test \"$(\"$uutils\" cat /tmp/td-userland/sub/known-needle.txt)\" = TD-414-NEEDLE || exit 96\n\
+         test \"$(\"$util\" cat /tmp/td-userland/sub/known-needle.txt)\" = TD-414-NEEDLE || exit 96\n\
          test \"$(\"$util\" uname -s)\" = Linux || exit 97\n\
          rc=0; \"$uutils\" timeout 0.1 \"$util\" sleep 5 || rc=$?\n\
          test \"$rc\" = 124 || exit 98\n\

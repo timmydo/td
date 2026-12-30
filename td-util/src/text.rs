@@ -120,15 +120,42 @@ fn open_files(
     paths: &[OsString],
     mut use_input: impl FnMut(&OsStr, &mut dyn Read) -> Work,
 ) -> Work<u8> {
-    if paths.is_empty() {
-        use_input(OsStr::new("-"), &mut io::stdin().lock())?;
-    }
+    // A regular output can also be an input by hard link or redirection.
+    // Use the open descriptors even when /proc is unavailable.
+    use std::os::fd::{AsFd, BorrowedFd};
+    use std::os::unix::fs::MetadataExt;
+    let metadata =
+        |fd: BorrowedFd<'_>| -> io::Result<_> { File::from(fd.try_clone_to_owned()?).metadata() };
+    let output = if applet == "cat" {
+        let m = metadata(io::stdout().as_fd())?;
+        m.is_file().then_some((m.dev(), m.ino()))
+    } else {
+        None
+    };
+    let same = |m: std::fs::Metadata| output == Some((m.dev(), m.ino()));
+    let implicit = paths.is_empty().then_some(OsStr::new("-"));
     let mut status = 0;
-    for path in paths {
+    for path in paths.iter().map(OsString::as_os_str).chain(implicit) {
         if path == "-" {
-            use_input(path, &mut io::stdin().lock())?;
+            if output.is_some() && same(metadata(io::stdin().as_fd())?) {
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "{applet}: standard input is output file"
+                );
+                status = 1;
+            } else {
+                use_input(path, &mut io::stdin().lock())?;
+            }
         } else {
             match File::open(path) {
+                Ok(file) if output.is_some() && same(file.metadata()?) => {
+                    let _ = writeln!(
+                        io::stderr().lock(),
+                        "{applet}: {}: input is output file",
+                        path.display()
+                    );
+                    status = 1;
+                }
                 Ok(mut file) => use_input(path, &mut file)?,
                 Err(e) => {
                     let _ = writeln!(io::stderr().lock(), "{applet}: {}: {e}", path.display());

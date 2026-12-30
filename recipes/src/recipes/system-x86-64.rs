@@ -1454,6 +1454,7 @@ const TD_UTIL_APPLETS: &[&str] = &[
     "dd",
     "expr",
     "sleep",
+    "cat",
 ];
 
 /// The core file/text userland, served by the uutils `coreutils` multicall (#547). Every
@@ -1464,9 +1465,9 @@ const TD_UTIL_APPLETS: &[&str] = &[
 /// declared and stages it at its canonical path. uutils is dynamically linked, so — unlike static busybox — it pulls its
 /// reachable runtime store closure onto the erofs root.
 const UUTILS_APPLETS: &[&str] = &[
-    "ls", "cat", "echo", "printf", "cp", "mv", "rm", "mkdir", "rmdir", "ln", "id", "df", "du",
-    "chmod", "chown", "sync", "date", "whoami", "tty", "mktemp", "touch", "mknod", "kill",
-    "readlink", "install", "mkfifo", "timeout", "stat",
+    "ls", "echo", "printf", "cp", "mv", "rm", "mkdir", "rmdir", "ln", "id", "df", "du", "chmod",
+    "chown", "sync", "date", "whoami", "tty", "mktemp", "touch", "mknod", "kill", "readlink",
+    "install", "mkfifo", "timeout", "stat",
 ];
 
 enum CoreProbe {
@@ -4957,6 +4958,7 @@ fn td_util_probe_args(applet: &str) -> &'static str {
 
 fn td_util_probe_command(applet: &str) -> String {
     let whole = match applet {
+        "cat" => Some("/bin/cat /etc/os-release"),
         "sleep" => Some("/bin/sleep 0"),
         "expr" => Some("/bin/expr 1 + 1"),
         "dd" => Some("/bin/dd if=/dev/null count=0 status=none"),
@@ -14830,7 +14832,7 @@ td_login() {
         const STATIC_CORE: &[&str] = &[
             "uname", "true", "false", "link", "unlink", "basename", "dirname", "pwd", "printenv",
             "env", "yes", "head", "tail", "wc", "tee", "uniq", "cut", "tr", "sort", "fold", "seq",
-            "dd", "expr", "sleep",
+            "dd", "expr", "sleep", "cat",
         ];
         let Step::ToolFarm { links } = post_rust_tool_farm() else {
             panic!("missing build tools");
