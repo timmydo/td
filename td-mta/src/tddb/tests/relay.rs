@@ -8,6 +8,7 @@ use std::{
         fs::{DirBuilderExt, PermissionsExt},
         net::{UnixListener, UnixStream},
     },
+    panic::{catch_unwind, AssertUnwindSafe},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -58,6 +59,7 @@ pub struct Relay {
     pub last: Arc<AtomicUsize>,
     /// How many snapshots were begun.
     pub snapshots: Arc<AtomicUsize>,
+    steps: Arc<Steps>,
 }
 
 /// Without this each test would leave a thread behind, with its stack and heap.
@@ -66,6 +68,32 @@ impl Drop for Relay {
         self.over.store(true, Ordering::SeqCst);
         // Wakes the thread that waits for a client.
         let _ = UnixStream::connect(&self.socket);
+        if !std::thread::panicking() {
+            self.rest();
+        }
+    }
+}
+
+/// The snapshots and transactions so far, and what comes before each.
+struct Steps {
+    count: Mutex<usize>,
+    act: Box<Act>,
+    failed: AtomicBool,
+}
+
+impl Steps {
+    /// Do what comes before the next one, and say whether that went well.
+    /// Another connection waits here meanwhile: whoever did not wait for the
+    /// answer and asks again does not get past it.
+    fn step(&self) -> bool {
+        let mut count = self.count.lock().unwrap();
+        let now = *count;
+        *count += 1;
+        let done = catch_unwind(AssertUnwindSafe(|| (self.act)(now))).is_ok();
+        if !done {
+            self.failed.store(true, Ordering::SeqCst);
+        }
+        done
     }
 }
 
@@ -100,7 +128,8 @@ impl Relay {
     }
 
     /// The same, and `act` comes before each time that the store is looked at
-    /// or written, so between any two steps of whoever is at it.
+    /// or written, so between any two steps of whoever is at it. It may take
+    /// longer than they wait. It must not go through this relay itself.
     pub fn between(
         run: &Path,
         role: Role,
@@ -119,6 +148,11 @@ impl Relay {
             instead: Arc::default(),
             last: Arc::new(AtomicUsize::new(usize::MAX)),
             snapshots: Arc::default(),
+            steps: Arc::new(Steps {
+                count: Mutex::default(),
+                act: Box::new(act),
+                failed: AtomicBool::default(),
+            }),
         };
         let name = Path::new(role.name());
         let own = relay.run().join(name);
@@ -127,10 +161,9 @@ impl Relay {
         let listener = UnixListener::bind(&socket).unwrap();
         fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
         let store = run.join(name).join("socket");
-        let count = || AtomicUsize::new(0);
         let fate = Arc::new(Fates {
-            fate: (count(), Box::new(fate)),
-            act: (count(), Box::new(act)),
+            fate: (AtomicUsize::new(0), Box::new(fate)),
+            steps: relay.steps.clone(),
         });
         let over = relay.over.clone();
         let counts = [
@@ -160,11 +193,19 @@ impl Relay {
     pub fn run(&self) -> PathBuf {
         self.dir.path().to_path_buf()
     }
+
+    /// Wait for what still happens before a step that nobody waits for any
+    /// more, such as the last thing that a run tells the store.
+    pub fn rest(&self) {
+        drop(self.steps.count.lock().unwrap());
+        let failed = self.steps.failed.load(Ordering::SeqCst);
+        assert!(!failed, "what came between two steps failed");
+    }
 }
 
 struct Fates {
     fate: (AtomicUsize, Box<Fate>),
-    act: (AtomicUsize, Box<Act>),
+    steps: Arc<Steps>,
 }
 
 fn serve(
@@ -172,7 +213,7 @@ fn serve(
     store: UnixStream,
     Fates {
         fate: (count, fate),
-        act: (steps, act),
+        steps,
     }: &Fates,
     instead: &Instead,
     [pages, uploads, snapshots, broken, last, left]: &[Arc<AtomicUsize>; 6],
@@ -204,8 +245,8 @@ fn serve(
             Kind::Begin => snapshots.fetch_add(1, Ordering::SeqCst),
             _ => 0,
         };
-        if matches!(kind, Kind::Begin | Kind::Txn) {
-            act(steps.fetch_add(1, Ordering::SeqCst));
+        if matches!(kind, Kind::Begin | Kind::Txn) && !steps.step() {
+            break;
         }
         if kind == Kind::Query {
             let mut instead = instead.lock().unwrap();

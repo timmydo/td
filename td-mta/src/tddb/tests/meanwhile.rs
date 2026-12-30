@@ -300,6 +300,7 @@ fn try_one(act: Act, at: usize) -> usize {
     let before = Cell::new(0);
     let mends = || before.set(trashed(&site));
     let done = copy_through(&site, &relay.run(), &fake, &bad, &mends);
+    relay.rest();
     assert!(done.is_ok(), "{what}: {done:?}");
     let steps = steps.load(Ordering::SeqCst);
     let did = did.lock().unwrap().take().unwrap_or_default();
@@ -448,6 +449,36 @@ fn try_all(every: usize) {
     });
 }
 
+/// A run that did not wait for an answer asks again on another connection.
+#[test]
+fn a_step_waits_for_what_is_done_before_the_one_ahead_of_it() {
+    let site = Site::new();
+    let (begun, is_begun) = std::sync::mpsc::channel();
+    let done = Arc::new(AtomicBool::new(false));
+    let relay = {
+        let done = done.clone();
+        let act = move |step| {
+            if step == 0 {
+                begun.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(200));
+                done.store(true, Ordering::SeqCst);
+            }
+        };
+        Relay::between(&site.run, Role::Copy, |_| None, act)
+    };
+    let begin = || {
+        let mut db = connect(&site.mail, &relay.run(), Role::Copy, &site.budget);
+        db.begin(5000).unwrap();
+        done.load(Ordering::SeqCst)
+    };
+    std::thread::scope(|scope| {
+        let ahead = scope.spawn(begin);
+        is_begun.recv().unwrap();
+        assert!(begin());
+        assert!(ahead.join().unwrap());
+    });
+}
+
 /// It is half done then, which nobody else did.
 #[test]
 fn a_folder_is_deleted_while_a_message_goes_into_more_than_one_change_takes() {
@@ -481,6 +512,7 @@ fn a_folder_is_deleted_while_a_message_goes_into_more_than_one_change_takes() {
         Relay::between(&run, Role::Copy, |_| None, act)
     };
     let count = copy_calmly(&site, &relay.run(), &fake, 0).unwrap();
+    relay.rest();
     let text = report(&site);
     assert!(gone.lock().unwrap().is_some(), "{text}");
     assert_eq!((count.here, count.less), (1, 0), "{text}");

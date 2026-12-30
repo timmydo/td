@@ -962,6 +962,7 @@ fn one_pause(left: [usize; 2], agreed: u64, pause: Pause, at: usize) -> usize {
         Pause::Ends(_) => copy_by(&site, &relay.run(), &fake, 0),
         _ => copy_through(&site, &relay.run(), &fake, &bad, &more),
     };
+    relay.rest();
     let steps = steps.load(Ordering::SeqCst);
     let may_end = match pause {
         Pause::Again | Pause::Stop => done == Err(Halt::Closed),
@@ -1045,6 +1046,7 @@ fn the_report_names_the_folders_of_what_went_to_the_trash() {
             Relay::between(&site.run, Role::Copy, |_| None, act)
         };
         again(&site, &relay.run(), &fake, 0).unwrap();
+        relay.rest();
         steps = steps.max(count.load(Ordering::SeqCst));
         let text = report(&site);
         // Those that were in the Trash by then only got a flag there.
