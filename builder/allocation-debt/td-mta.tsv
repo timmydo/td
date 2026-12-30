@@ -346,7 +346,7 @@ td-mta/src/sync/query_tests.rs	allocation-macro	4
 td-mta/src/tddb/blobs.rs	allocating-constructor	1
 td-mta/src/tddb/blobs.rs	unchecked-growth-or-clone	1
 td-mta/src/tddb/change.rs	unchecked-growth-or-clone	2
-td-mta/src/tddb/copy/desk.rs	allocating-conversion	1
+td-mta/src/tddb/copy/desk.rs	allocating-conversion	2
 td-mta/src/tddb/destroy.rs	unchecked-growth-or-clone	3
 td-mta/src/tddb/drafts.rs	allocating-constructor	1
 td-mta/src/tddb/drafts.rs	unchecked-growth-or-clone	3

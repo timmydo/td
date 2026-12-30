@@ -14,7 +14,10 @@ use td_crypto::{ClientConfig, ClockHandle, TlsProtocol, TlsSession, TrustStore};
 use td_mta::{
     clock::{RuntimeClock, TlsClockSource},
     ids::AccountId,
-    tddb::{desk::Visit, records, CopyRow, Mx, Owner, Sign},
+    tddb::{
+        desk::{Away, Visit},
+        records, CopyRow, Mx, Owner, Sign,
+    },
 };
 
 const HOUR_MS: i64 = 3_600_000;
@@ -100,17 +103,26 @@ fn doing(sign: Option<&Sign>, now: i64) -> (&str, bool) {
     (&sign.state, ill)
 }
 
-/// How the copy in `row` stands `now`, while the service copies `busy`, and
-/// whether a person has to do something.
-fn copying(row: &CopyRow, busy: Option<AccountId>, now: i64) -> (&str, bool) {
-    if row.running && busy != Some(row.account) {
+/// How the copy in `row` stands `now`, and whether a person has to do
+/// something. `busy` is the account that the service copies, if it said.
+fn copying(row: &CopyRow, busy: Result<Option<AccountId>, Away>, now: i64) -> (&str, bool) {
+    let is_at_it = match busy {
+        Ok(busy) => busy == Some(row.account),
+        Err(Away::Nobody) => false,
+        // Then its own row says since when nothing moved.
+        Err(Away::Silent) => true,
+    };
+    if row.running && !is_at_it {
         // The sign-in is kept nowhere, so it cannot go on by itself.
         return ("interrupted, repeat account-copy", true);
     }
     let ill = if row.running {
         now.saturating_sub(row.moved_at) > STILL_MS
     } else {
-        !(row.state.starts_with("complete") || &*row.state == "stopped")
+        !matches!(
+            &*row.state,
+            "complete" | "complete, see the report" | "stopped"
+        )
     };
     (&row.state, ill)
 }
@@ -197,8 +209,8 @@ impl Context<'_> {
         // says and the rows are of one time.
         let desk = Visit::new(&self.options.desk, DESK);
         let rows = owner.copies()?;
-        let (answers, busy) = (desk.is_ok(), desk.ok().and_then(|visit| visit.busy()));
-        self.services(&mut owner, now, answers, &mut report)?;
+        let busy = desk.map(|visit| visit.busy());
+        self.services(&mut owner, now, busy.err(), &mut report)?;
         let (mut copies, mut ill) = (String::new(), false);
         for row in &rows {
             let address =
@@ -298,7 +310,7 @@ impl Context<'_> {
         &self,
         owner: &mut Owner<'_>,
         now: i64,
-        copies: bool,
+        desk: Option<Away>,
         report: &mut Report,
     ) -> Result<(), Refusal> {
         let signs = owner.signs()?;
@@ -320,9 +332,13 @@ impl Context<'_> {
             let comma = if fields.is_empty() { "" } else { "," };
             let _ = write!(fields, "{comma}\"{name}\":\"{}\"", json_text(state));
         }
-        let copy = if copies { "ready" } else { "unreachable" };
+        let copy = match desk {
+            None => "ready",
+            Some(Away::Nobody) => "unreachable",
+            Some(Away::Silent) => "no-answer",
+        };
         report.field("services", format_args!("{{{fields},\"copy\":\"{copy}\"}}"));
-        report.attend(ill || !copies, "services");
+        report.attend(ill || desk == Some(Away::Nobody), "services");
         report.attend(refused, "configuration-refused");
         Ok(())
     }
@@ -452,11 +468,15 @@ mod tests {
         };
         let lost = ("interrupted, repeat account-copy", true);
         for (busy, minutes, expected) in [
-            (Some(account), 0, ("copying", false)),
-            (Some(account), 60, ("copying", false)),
-            (Some(account), 61, ("copying", true)),
-            (Some(other), 0, lost),
-            (None, 0, lost),
+            (Ok(Some(account)), 0, ("copying", false)),
+            (Ok(Some(account)), 60, ("copying", false)),
+            (Ok(Some(account)), 61, ("copying", true)),
+            (Ok(Some(other)), 0, lost),
+            (Ok(None), 0, lost),
+            (Err(Away::Nobody), 0, lost),
+            // Another command may be at the desk.
+            (Err(Away::Silent), 0, ("copying", false)),
+            (Err(Away::Silent), 61, ("copying", true)),
         ] {
             let row = row("copying", true);
             assert_eq!(copying(&row, busy, minutes * MINUTE), expected);
@@ -467,8 +487,11 @@ mod tests {
             ("stopped", false),
             ("not complete, see the report", true),
             ("sign-in refused", true),
+            // It never says that.
+            ("completed", true),
         ] {
-            assert_eq!(copying(&row(state, false), None, 90 * MINUTE), (state, ill));
+            let row = row(state, false);
+            assert_eq!(copying(&row, Ok(None), 90 * MINUTE), (state, ill));
         }
     }
 

@@ -1,9 +1,12 @@
 //! The commands that copy an account from another server (SERVER.md,
 //! "Moving an account in").
-use super::{first_address, input, json_text, ports, Answer, Context, Refusal};
-use std::{io::Write, time::Duration};
+use super::{first_address, input, json_text, Answer, Context, Refusal};
+use std::{
+    io::{self, Write},
+    time::Duration,
+};
 use td_mta::tddb::{
-    desk::{possible, Handed, Visit},
+    desk::{possible, Away, Handed, Visit},
     Owner,
 };
 
@@ -12,7 +15,22 @@ const PATIENCE: Duration = Duration::from_secs(20);
 /// The longest password. The sign-in there limits it further.
 const PASSWORD: u64 = 3 << 10;
 
-fn unreachable(_: ports::Error) -> Refusal {
+/// Give out `text`, and nothing in it that a terminal would obey: whoever took
+/// the service over could have put that there.
+fn write_plain(out: &mut dyn Write, text: &[u8]) -> io::Result<()> {
+    for part in text.utf8_chunks() {
+        for one in part.valid().chars() {
+            let is_plain = one == '\n' || !one.is_control();
+            write!(out, "{}", if is_plain { one } else { '\u{fffd}' })?;
+        }
+        if !part.invalid().is_empty() {
+            write!(out, "\u{fffd}")?;
+        }
+    }
+    Ok(())
+}
+
+fn unreachable(_: Away) -> Refusal {
     let help = "the service that copies does not answer, and nothing was changed: try again in \
                 a minute, and look into /var/log/svc/mta-copy.log if it stays so";
     Refusal::new("copy", "unreachable", help)
@@ -70,7 +88,7 @@ impl Context<'_> {
         }
         if visit.busy().is_some_and(|other| other != account) {
             let help = "the copy of another account was stopped and is about to end: try again \
-                        in a minute";
+                        in a minute, and restart the machine if it stays so";
             return Err(Refusal::new("copy", "busy", help));
         }
         let row = rows.iter().find(|row| row.account == account);
@@ -114,13 +132,14 @@ impl Context<'_> {
         }
         // From here on it writes nothing, whether or not it hears of it.
         owner.close_copy(account)?;
-        let heard = Visit::new(&self.options.desk, PATIENCE).and_then(|visit| visit.stop(account));
+        let told =
+            Visit::new(&self.options.desk, PATIENCE).is_ok_and(|visit| visit.stop(account).is_ok());
         // One that came to its end before stays as it is.
         let row = owner.copied(account)?.ok_or_else(never)?;
         Ok(format!(
             ",\"account\":\"{account}\",\"copy\":\"{}\",\"service_told\":{}",
             json_text(&row.state),
-            heard.is_ok()
+            told
         )
         .into())
     }
@@ -139,10 +158,11 @@ impl Context<'_> {
         if report.split(|byte| *byte == b'\n').next() != Some(state.as_bytes()) {
             writeln!(
                 out,
-                "The copy is at this now: {state}. The last run that came to its end said:\n"
+                "The copy is at this now: {}. The last run that came to its end said:\n",
+                json_text(state)
             )?;
         }
-        out.write_all(&report)?;
+        write_plain(out, &report)?;
         out.flush()?;
         Ok(())
     }

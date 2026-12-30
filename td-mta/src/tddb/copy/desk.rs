@@ -25,11 +25,11 @@ use crate::{
 };
 use std::{
     cell::Cell,
-    io::{Read, Write},
+    io::{ErrorKind, Read, Write},
     net::Shutdown,
     os::unix::net::{UnixListener, UnixStream},
     path::Path,
-    sync::Mutex,
+    sync::{mpsc::sync_channel, Mutex},
     thread,
     time::{Duration, Instant},
 };
@@ -75,26 +75,57 @@ pub fn possible(
     Ok((is_one, signs_in))
 }
 
+/// Why a visitor hears nothing at the desk.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Away {
+    /// Nobody who copies is there.
+    Nobody,
+    /// Somebody is there, who sees to another visitor or is stuck.
+    Silent,
+}
+
+impl From<Error> for Away {
+    fn from(error: Error) -> Self {
+        match error {
+            Error::Deadline => Self::Silent,
+            _ => Self::Nobody,
+        }
+    }
+}
+
 /// The command's end of the desk.
 pub struct Visit {
     socket: UnixStream,
     busy: Option<AccountId>,
+    patience: Duration,
 }
 
 impl Visit {
-    /// Come to the desk at `path` within `patience`.
-    pub fn new(path: &Path, patience: Duration) -> Result<Self, Error> {
-        let mut socket = UnixStream::connect(path)?;
-        socket.set_read_timeout(Some(patience))?;
-        socket.set_write_timeout(Some(patience))?;
+    /// Come to the desk at `path` and hear what is done there, all within
+    /// `patience`, whatever the service does.
+    pub fn new(path: &Path, patience: Duration) -> Result<Self, Away> {
+        let end = Instant::now() + patience;
+        let (say, come) = sync_channel(1);
+        let path = path.to_path_buf();
+        // Where too many wait to be seen to, the next one waits for a place,
+        // for which there is no limit.
+        let coming = move || drop(say.send(UnixStream::connect(path)));
+        let coming = thread::Builder::new().spawn(coming);
+        coming.map_err(|_| Away::Silent)?;
+        let came = come.recv_timeout(patience).map_err(|_| Away::Silent)?;
+        let mut socket = came.map_err(|_| Away::Nobody)?;
         let mut line = [0; 64];
-        let line = read_line(&mut socket, &mut line)?;
+        let line = read_line(&mut socket, &mut line, end)?;
         let busy = match line.strip_prefix("busy ") {
-            Some(account) => Some(AccountId::parse(account).map_err(|_| Error::Invalid)?),
+            Some(account) => Some(AccountId::parse(account).map_err(|_| Away::Nobody)?),
             None if line == "free" => None,
-            None => return Err(Error::Invalid),
+            None => return Err(Away::Nobody),
         };
-        Ok(Self { socket, busy })
+        Ok(Self {
+            socket,
+            busy,
+            patience,
+        })
     }
 
     /// The account that is being copied.
@@ -131,22 +162,37 @@ impl Visit {
     }
 
     fn say(mut self, fields: std::fmt::Arguments<'_>) -> Result<(), Error> {
+        let end = Instant::now() + self.patience;
+        // The kernel has room for all of them.
+        self.socket.set_write_timeout(Some(self.patience))?;
         self.socket.write_fmt(fields)?;
         self.socket.shutdown(Shutdown::Write)?;
         let mut line = [0; 64];
-        match read_line(&mut self.socket, &mut line)? {
+        match read_line(&mut self.socket, &mut line, end)? {
             "ok" => Ok(()),
             _ => Err(Error::Invalid),
         }
     }
 }
 
-/// One line without its end.
-fn read_line<'l>(from: &mut UnixStream, line: &'l mut [u8; 64]) -> Result<&'l str, Error> {
+/// One line without its end, all of it before `end`.
+fn read_line<'l>(
+    from: &mut UnixStream,
+    line: &'l mut [u8; 64],
+    end: Instant,
+) -> Result<&'l str, Error> {
     let mut length = 0;
     loop {
         let one = line.get_mut(length..=length).ok_or(Error::Invalid)?;
-        from.read_exact(one)?;
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(Error::Deadline);
+        }
+        from.set_read_timeout(Some(left))?;
+        from.read_exact(one).map_err(|error| match error.kind() {
+            ErrorKind::WouldBlock | ErrorKind::TimedOut => Error::Deadline,
+            _ => error.into(),
+        })?;
         if one == b"\n" {
             break;
         }
@@ -414,4 +460,82 @@ impl Process<'_> {
 fn goes_on(stop: &Control, slot: &Mutex<Slot>) -> bool {
     let wanted = |slot: &Slot| slot.next.is_none() && !slot.over;
     !stop.stop_requested() && slot.lock().is_ok_and(|slot| wanted(&slot))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use td_fs::TempDir;
+
+    const PATIENCE: Duration = Duration::from_millis(300);
+
+    fn away(path: &Path) -> Away {
+        let begun = Instant::now();
+        let away = Visit::new(path, PATIENCE).err().unwrap();
+        assert!(begun.elapsed() < 10 * PATIENCE, "{:?}", begun.elapsed());
+        away
+    }
+
+    #[test]
+    fn a_visit_ends_in_time_whatever_the_service_does() {
+        let place = TempDir::new("td-mta-desk").unwrap();
+        let path = place.path().join("desk");
+        assert_eq!(away(&path), Away::Nobody);
+        let desk = UnixListener::bind(&path).unwrap();
+        thread::scope(|scope| {
+            let desk = &desk;
+            let next = |line: &'static [u8], pause: Duration| {
+                scope.spawn(move || {
+                    let mut visitor = desk.accept().unwrap().0;
+                    for one in line {
+                        if visitor.write_all(&[*one]).is_err() {
+                            break;
+                        }
+                        thread::sleep(pause);
+                    }
+                    visitor
+                })
+            };
+            for line in [&b""[..], b"hello\n", b"busy me\n", &[b'x'; 64], b"\xff\n"] {
+                let visitor = next(line, Duration::ZERO);
+                // It hangs up behind that.
+                let hangs_up = scope.spawn(move || drop(visitor.join()));
+                assert_eq!(away(&path), Away::Nobody, "{line:?}");
+                hangs_up.join().unwrap();
+            }
+            // Each part comes in time, and all of them do not.
+            let visitor = next(&[b'x'; 40], PATIENCE / 3);
+            assert_eq!(away(&path), Away::Silent);
+            visitor.join().unwrap();
+            // Nor does it say in time that it heard.
+            let visitor = next(b"free\n", Duration::ZERO);
+            let visit = Visit::new(&path, PATIENCE).unwrap();
+            let visitor = visitor.join().unwrap();
+            let told = visit.stop(AccountId::from_bytes([1; 16]));
+            assert_eq!(told, Err(Error::Deadline));
+            drop(visitor);
+        });
+
+        // It sees to nobody, until no more can even wait.
+        let come = AtomicU64::new(0);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                while UnixStream::connect(&path).is_ok() {
+                    come.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+            loop {
+                let before = come.load(Ordering::Relaxed);
+                thread::sleep(PATIENCE);
+                if before > 0 && come.load(Ordering::Relaxed) == before {
+                    break;
+                }
+            }
+            assert_eq!(away(&path), Away::Silent);
+            drop(desk);
+        });
+        assert_eq!(away(&path), Away::Nobody);
+    }
 }

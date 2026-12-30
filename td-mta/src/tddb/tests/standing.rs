@@ -2,7 +2,10 @@
 //! operator can do and all that can happen to it: what is said, how it stands
 //! then, and that there is always a way on and an end to what calls a person.
 use super::{
-    super::{Copy, Owner, Space},
+    super::{
+        publish::{upload, Content},
+        Copy, Owner, Space,
+    },
     copying::account,
     settings::soon,
     whole::Place,
@@ -168,10 +171,10 @@ impl Desk {
     }
 }
 
-struct Over<'d>(&'d Desk);
+struct Over<'d>(&'d AtomicBool);
 impl Drop for Over<'_> {
     fn drop(&mut self) {
-        self.0.over.store(true, Ordering::Release);
+        self.0.store(true, Ordering::Release);
     }
 }
 
@@ -282,8 +285,186 @@ impl World<'_> {
     }
 }
 
+/// What a service does with its visitors that somebody took over.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Bad {
+    /// Sees to nobody.
+    Silent,
+    /// Hangs up on everybody.
+    HangsUp,
+    /// Says that it copies an account that nobody knows.
+    Busy,
+    /// Says that nothing is copied, and that it did what it was told.
+    Lies,
+}
+
+/// See to the visitors of a service in that way, until its desk is gone.
+fn attend_badly(listener: &UnixListener, bad: Bad, over: &AtomicBool) {
+    listener.set_nonblocking(true).unwrap();
+    while !over.load(Ordering::Acquire) {
+        let visitor = (bad != Bad::Silent).then(|| listener.accept());
+        let Some(Ok((mut visitor, _))) = visitor else {
+            thread::sleep(Duration::from_millis(2));
+            continue;
+        };
+        visitor.set_nonblocking(false).unwrap();
+        let line = match bad {
+            Bad::Busy => format!("busy {}\n", AccountId::from_bytes([0xee; 16])),
+            Bad::Lies => "free\n".into(),
+            Bad::Silent | Bad::HangsUp => continue,
+        };
+        let mut said = Vec::new();
+        let _ = visitor.write_all(line.as_bytes());
+        let _ = visitor.read_to_end(&mut said);
+        let _ = visitor.write_all(b"ok\n");
+    }
+}
+
 fn is(state: &str, ill: bool) -> (Option<String>, bool) {
     (Some(state.to_owned()), ill)
+}
+
+/// Whoever took the service over says the worst of the copy that is open, and
+/// does the worst with those who come to its desk.
+#[test]
+fn the_operator_is_done_with_a_copy_whatever_the_service_says_and_does() {
+    let budget = budget();
+    let schema = MailSchema::load(&budget).unwrap();
+    let nowhere = (Ipv4Addr::LOCALHOST, 53).into();
+    let place = Place::with(td_mta_schema::SCHEMA, nowhere);
+    place.hear(0);
+    let world = World {
+        place: &place,
+        desk: &Desk::default(),
+        schema: &schema,
+        budget: &budget,
+    };
+    let address = "taken@example.test";
+    let own = world.new_account(address);
+    world.new_account("other@example.test");
+    let run_dir = place.server.run();
+    let bad_state = "\u{1b}[2J\"\\\n";
+    // Longer than any report, and all of it such as no terminal should see.
+    let long = b"\x1b[2J\xff\xc2\x9b\r".repeat(3 << 20);
+
+    for (bad, shown, desk_is) in [
+        (Bad::Silent, "copying", "no-answer"),
+        (Bad::HangsUp, INTERRUPTED, "unreachable"),
+        (Bad::Busy, INTERRUPTED, "ready"),
+        (Bad::Lies, INTERRUPTED, "ready"),
+    ] {
+        let _ = std::fs::remove_file(place.file("desk"));
+        let listener = UnixListener::bind(place.file("desk")).unwrap();
+        let over = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let _over = Over(&over);
+            scope.spawn(|| attend_badly(&listener, bad, &over));
+            let told = |state: &str, running: bool| {
+                let (epoch, run) = world.opens(own);
+                let mut db = connect(&schema, &run_dir, Role::Copy, &budget);
+                if bad == Bad::Lies {
+                    let job = soon();
+                    let long = Content::of(&long).unwrap();
+                    let sent = upload(&mut db, (long.bytes, &long.digest), job, |_| Ok(()));
+                    let sent = sent.unwrap();
+                    let args = [
+                        Value::Bytes(own.as_bytes()),
+                        Value::Uint(run),
+                        Value::Blob(&sent),
+                        Value::Bytes(epoch.as_bytes()),
+                    ];
+                    call(&mut db, "copy_report_put", &args).unwrap();
+                }
+                let most = Value::Uint(u64::MAX);
+                let args = [
+                    Value::Bytes(own.as_bytes()),
+                    Value::Uint(run),
+                    Value::Text("\u{1b}[2J"),
+                    Value::Text(state),
+                    most,
+                    most,
+                    most,
+                    most,
+                    most,
+                    Value::Bool(true),
+                    Value::Bool(running),
+                    Value::Bytes(epoch.as_bytes()),
+                ];
+                call(&mut db, "copy_seen", &args).unwrap();
+            };
+            let stop = |address: &str| {
+                let line = place.done(&format!("account-copy-stop {address}"), b"");
+                assert_eq!(line["copy"], json!("stopped"), "{bad:?}");
+                let told = matches!(bad, Bad::Busy | Bad::Lies);
+                assert_eq!(line["service_told"], json!(told), "{bad:?}");
+            };
+
+            // One that is open and lies about itself.
+            told("copying", true);
+            let ill = shown == INTERRUPTED;
+            assert_eq!(world.stands(address), is(shown, ill), "{bad:?}");
+            let line = place.told("status", b"").1;
+            assert_eq!(line["services"]["copy"], json!(desk_is));
+            assert_eq!(
+                line["copies"][0]["messages_there"].to_string(),
+                u64::MAX.to_string()
+            );
+            let other = format!("account-copy other@example.test {SESSION} me");
+            // Without the service nobody is copied, and else this one is open.
+            let answers = matches!(bad, Bad::Busy | Bad::Lies);
+            let why = if answers { "busy" } else { "unreachable" };
+            assert_eq!(world.refused(&other, PASSWORD).0, why, "{bad:?}");
+            stop(address);
+            assert_eq!(world.stands(address), is("stopped", false), "{bad:?}");
+            let report = format!("account-copy-report {address}");
+            if bad == Bad::Lies {
+                let (well, text) = place.operator(&report, b"");
+                let text = String::from_utf8(text).unwrap();
+                assert!(well && text.starts_with("The copy is at this now: stopped."));
+                assert!(text.contains("[2J"));
+                assert!(!text.chars().any(|one| one != '\n' && one.is_control()));
+                place.done(&other, PASSWORD);
+                stop("other@example.test");
+            } else {
+                assert_eq!(world.refused(&report, b"").0, "no-report");
+            }
+            if bad == Bad::Busy {
+                assert_eq!(world.refused(&other, PASSWORD).0, "busy");
+            }
+
+            // Each visit to it takes as long as a command waits.
+            if bad == Bad::Silent {
+                return;
+            }
+            // One that says of its end what no terminal should see.
+            told(bad_state, false);
+            assert_eq!(world.stands(address), is(bad_state, true), "{bad:?}");
+            if bad == Bad::Lies {
+                let text = place.operator(&report, b"").1;
+                assert!(!text
+                    .iter()
+                    .any(|one| *one != b'\n' && one.is_ascii_control()));
+            } else {
+                let help = world.refused(&report, b"").1;
+                assert!(help.contains(bad_state), "{help:?}");
+            }
+            stop(address);
+            assert_eq!(world.stands(address), is("stopped", false), "{bad:?}");
+        });
+    }
+
+    // Another process of the service, and it is a copy like any other.
+    let _ = std::fs::remove_file(place.file("desk"));
+    let listener = UnixListener::bind(place.file("desk")).unwrap();
+    thread::scope(|scope| {
+        let _over = Over(&world.desk.over);
+        scope.spawn(|| world.desk.serve(&listener));
+        for address in [address, "other@example.test"] {
+            place.done(&format!("account-copy {address} {SESSION} me"), PASSWORD);
+            assert_eq!(world.stands(address), is("starting", false));
+            place.done(&format!("account-copy-stop {address}"), b"");
+        }
+    });
 }
 
 #[test]
@@ -303,7 +484,7 @@ fn a_copy_has_a_way_on_from_wherever_it_stands() {
     };
     let fake = RefCell::new(account());
     thread::scope(|scope| {
-        let _over = Over(&desk);
+        let _over = Over(&desk.over);
         scope.spawn(|| desk.serve(&listener));
         world.new_account("other@example.test");
         let copy = |address: &str, from: &str, user: &str| {

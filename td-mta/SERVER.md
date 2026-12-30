@@ -342,13 +342,18 @@ afresh.
 `mta-copy` reads what another server says. The store lets its role reach an
 account only while the operator has the copy of that very account open, asks
 for that in each statement, and has one copy open at most. Whoever took it over
-could until then add folders and messages there, rename and move its folders,
-give its messages more flags and folders, and say false things of the copy.
+could until then add folders and messages there until the store is full, rename
+and move its folders so that td-mail cannot show them, give its messages more
+flags and folders, and say false things of the copy.
 They could read the names of its folders, the ids of its messages and what was
 noted of the copy.
 In no account could they read or delete a message, take one out of a folder or
-a flag from it, and they would reach no password of this server, key,
-configuration, queue or log, and could open no copy.
+a flag from it, or take the inbox away. They would reach no password of this
+server, key, configuration, queue or log, and could open no copy.
+`account-copy-stop` ends their reach at once, whatever they said of the copy
+and whether or not the service answers, and then the copy of another account
+can be opened. The account that they reached is not to be trusted after that:
+restore a backup from before on a new server.
 
 The commands reach `mta-copy` at `/run/td-mta-copy/desk`, a socket that only
 root and the operator's account can open, and that a fixed launcher makes as
@@ -588,7 +593,11 @@ Its role in the store gives it its name there, so none can speak for another.
 `status` calls one `silent` that has written nothing for five minutes. It also
 connects to ports 25 and 443 itself, and calls the service there `unreachable`
 if it does not greet or answer TLS although it says that it is ready. `copy`
-writes no state: it is `ready` if it answers the command, else `unreachable`.
+writes no state: it is `ready` if it answers the command, and `unreachable` if
+nobody is there. It sees to one command after the other, so it is `no-answer`
+if it says nothing for five seconds. Then `copies` has what the store knows,
+and nobody is called: ask again in a minute. If it stays so, the service is
+stuck, and a restart of the machine helps.
 
 A start takes seconds, and is cut off within two minutes when the store or the
 certificate authority is slow. So `starting` needs a person once it has lasted

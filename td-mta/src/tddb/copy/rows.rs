@@ -1,8 +1,11 @@
 //! What the operator sees and says of copies in the store.
-use super::super::{
-    owner::{Failure, Owner},
-    service::{id, uint},
-    view::successor,
+use super::{
+    super::{
+        owner::{Failure, Owner},
+        service::{id, uint},
+        view::successor,
+    },
+    report::WHOLE,
 };
 use crate::{ids::AccountId, ports::Error};
 use td_alloc::{BudgetString, BudgetVec};
@@ -129,7 +132,8 @@ impl Owner<'_> {
         self.change(&[("copy_close", &args)])
     }
 
-    /// The report of the last run that came to its end.
+    /// The report of the last run that came to its end, as far as one ever
+    /// goes.
     pub fn copy_report(&mut self, account: AccountId) -> Result<Option<BudgetVec<u8>>, Error> {
         let budget = self.store.budget;
         let full = |_| super::CAPACITY;
@@ -148,7 +152,7 @@ impl Owner<'_> {
             loop {
                 let read = db.blob_read(&handle, text.len() as u64, &mut part);
                 let read = read.map_err(snapshot::Error::Client)?;
-                let Some(part @ [_, ..]) = part.get(..read) else {
+                let Some(part @ [_, ..]) = part.get(..read).filter(|_| text.len() < WHOLE) else {
                     return Ok(Some(text));
                 };
                 text.try_extend_from_slice(part).map_err(full)?;

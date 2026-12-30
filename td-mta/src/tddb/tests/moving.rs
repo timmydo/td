@@ -340,9 +340,17 @@ fn the_operator_copies_an_account_from_another_server() {
         refused(report, b"", "no-report");
         refused(&copy.replace("alice@", "bob@"), PASSWORD, "busy");
         service.end();
+        // Somebody may be at the desk, for all that anybody knows.
+        stands(&place, "waiting for the other server");
+        assert!(!calls_a_person(&place));
+        let line = place.told("status", b"").1;
+        assert_eq!(line["services"]["copy"], json!("no-answer"));
+        drop(desk);
         stands(&place, "interrupted, repeat account-copy");
         assert!(calls_a_person(&place));
         // It is still open, so nobody else's is.
+        std::fs::remove_file(place.file("desk")).unwrap();
+        let desk = UnixListener::bind(place.file("desk")).unwrap();
         let service = place.serve_at("copy", Some(desk.try_clone().unwrap().into()));
         service.says("ready");
         let (well, line) = place.told(&copy.replace("alice@", "bob@"), PASSWORD);
@@ -354,7 +362,8 @@ fn the_operator_copies_an_account_from_another_server() {
         );
         service.end();
 
-        let service = scope.spawn(|| process.copy(&desk, &place.program, &trust));
+        let (process, program, trust) = (&process, &place.program, &trust);
+        let service = scope.spawn(move || process.copy(&desk, program, trust));
         place.done(&copy, b"another\n");
         stands(&place, "sign-in refused");
         assert!(calls_a_person(&place));

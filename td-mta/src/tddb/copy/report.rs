@@ -11,6 +11,9 @@ use td_alloc::{Budget, BudgetError, BudgetString};
 /// while the run goes on, which takes no more for it than this, however long
 /// a name there is. The numbers in it always count everything.
 const MOST: usize = 8 << 20;
+/// More than a whole report has: what it says of folders and of messages, and
+/// the numbers around that.
+pub(super) const WHOLE: usize = 2 * MOST + (64 << 10);
 
 /// Why a message or a folder is not as it is there.
 #[derive(Clone, Copy)]
