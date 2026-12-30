@@ -1040,7 +1040,7 @@ fn walk_manifests(
 
 /// The network multicall is standalone. Only its engine path differs
 /// from a roster manifest. A builder-only source tree has no net/.
-fn validate_net(root: &Path, roster: &mut Vec<GateCrate>) -> Result<(), String> {
+fn validate_net(root: &Path, roster: &[GateCrate]) -> Result<Option<GateCrate>, String> {
     if roster.iter().any(|krate| {
         matches!(
             krate.name.as_str(),
@@ -1049,19 +1049,17 @@ fn validate_net(root: &Path, roster: &mut Vec<GateCrate>) -> Result<(), String> 
     }) {
         return Err("reserved or retired crate directory".into());
     }
-    if !root
-        .join("net")
-        .try_exists()
-        .map_err(|e| format!("inspect net: {e}"))?
-    {
-        return Ok(());
+    match std::fs::symlink_metadata(root.join("net")) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return Err("net must be a real directory".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("inspect net: {e}")),
     }
     let manifest = std::fs::read_to_string(root.join("net/Cargo.toml"))
         .map_err(|e| format!("read net/Cargo.toml: {e}"))?;
     let mut net = parse_gate_crate("net", &manifest)?;
     net.name = "td-net".to_string();
-    roster.push(net);
-    Ok(())
+    Ok(Some(net))
 }
 
 /// Every lock this preflight answers for, and what it must carry: one
@@ -1082,9 +1080,12 @@ pub(crate) fn dependency_free_locks(root: &Path) -> Result<Vec<(String, LockMemb
         LockMembers::Count(workspace_member_count(root)?),
     )];
     let mut roster = discover_gate_crates(root)?;
+    let net = validate_net(root, &roster)?;
     refuse_cargo_config_overrides(root, &roster)?;
     refuse_stray_manifests(root, &roster)?;
-    validate_net(root, &mut roster)?;
+    if let Some(net) = net {
+        roster.push(net);
+    }
     for krate in &roster {
         for dep in krate
             .path_dependencies
@@ -1361,8 +1362,7 @@ mod tests {
             "[package]\n[package.metadata.td-gate]\nclippy-all-targets = true\n",
         )
         .unwrap();
-        // A `td-*` directory that is NOT a crate, and a crate that is not `td-*`
-        // — `net` is the external-dependency tier and must never be gated here.
+        // Discovery skips non-crates and leaves net to its own preflight.
         std::fs::create_dir_all(root.join("td-notacrate")).unwrap();
         std::fs::create_dir_all(root.join("net")).unwrap();
         std::fs::write(
@@ -1467,6 +1467,32 @@ mod tests {
         let path = root.join(file);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn a_missing_net_is_allowed_but_a_link_is_never_a_crate_root() {
+        let temp = crate::test_temp::TempDir::new("td-net-root").unwrap();
+        let root = temp.join("checkout");
+        tree_of_manifests(&root);
+        dependency_free_locks(&root).unwrap();
+
+        let net = root.join("net");
+        let outside = temp.join("outside");
+        std::fs::rename(&net, &outside).unwrap();
+        dependency_free_locks(&root).unwrap();
+
+        std::os::unix::fs::symlink(&outside, &net).unwrap();
+        let rejected = || {
+            assert_eq!(
+                dependency_free_locks(&root).unwrap_err(),
+                "net must be a real directory"
+            )
+        };
+        rejected();
+        std::fs::create_dir(outside.join(".cargo")).unwrap();
+        rejected();
+        std::fs::rename(&outside, temp.join("moved")).unwrap();
+        rejected();
     }
 
     #[test]

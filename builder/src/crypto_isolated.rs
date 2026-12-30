@@ -3801,9 +3801,9 @@ Disassembly of section .text:\n\n\
 
     #[test]
     fn the_root_tables_terms_travel_with_the_artifact() {
-        let scratch = Scratch::create(&std::env::temp_dir(), "td-crypto-test").unwrap();
+        let scratch = crate::test_temp::TempDir::new("td-root-notices").unwrap();
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-        let notices = scratch.0.join("notices/td");
+        let notices = scratch.join("notices/td");
         retain_own_notices(root, &notices).unwrap();
         let text = fs::read_to_string(notices.join("THIRD-PARTY.md")).unwrap();
         let row = text
@@ -3815,7 +3815,7 @@ Disassembly of section .text:\n\n\
         }
         assert!(notices.join("LICENSES/MIT-BearSSL.txt").is_file());
         assert!(notices.join("LICENSE").is_file());
-        assert!(retain_own_notices(&notices.join("LICENSES"), &scratch.0.join("none")).is_err());
+        assert!(retain_own_notices(&notices.join("LICENSES"), &scratch.join("none")).is_err());
     }
 
     #[test]
