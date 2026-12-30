@@ -140,7 +140,8 @@ impl Fixture {
         Self::with_args(schema, config, &[])
     }
 
-    /// A fixture whose store `create` makes with `args` besides.
+    /// A fixture whose store `create` makes with `args` besides, of 16 MiB
+    /// unless they say, which grows only if `config` does ([`stated`]).
     fn with_args(schema: Option<&str>, config: &str, args: &[&str]) -> Self {
         let dir = TempDir::new_in(Path::new(env!("CARGO_TARGET_TMPDIR")), "p").unwrap();
         let run_dir = TempDir::new_in(&short_root(), "tddb").unwrap();
@@ -157,12 +158,7 @@ impl Fixture {
             _run_dir: run_dir,
         };
         std::fs::create_dir(&f.run).unwrap();
-        let size = args
-            .iter()
-            .position(|&a| a == "--size")
-            .and_then(|i| args.get(i + 1))
-            .map_or(16 * MIB, |s| megabytes(s));
-        std::fs::write(&f.config, stated(config, size)).unwrap();
+        std::fs::write(&f.config, stated(config)).unwrap();
         let mut c = Command::new(bin());
         c.args(["create", "--store"]).arg(&f.store);
         if !args.contains(&"--size") {
@@ -492,24 +488,19 @@ fn all(c: &mut Client<'_, Sock>) -> Vec<(u64, u64)> {
     out
 }
 
-/// A configuration that states its store's maximum, unless it names
-/// one: twice the store's `size`, so that the store has room to grow,
-/// as a served store does by default. A test that needs `Space` from a
-/// fixed store names `max-size 0`, and says why.
-fn stated(config: &str, size: u64) -> String {
+/// `config`, and `max-size 0` unless it names a `max-size`: a store grows
+/// only in a test that says so. A growth writes, syncs and checkpoints in
+/// the background of what a test counts and times. A test that needs its
+/// store fixed names `max-size 0` itself, and says why.
+fn stated(config: &str) -> String {
     if config
         .lines()
         .any(|l| l.split_whitespace().next() == Some("max-size"))
     {
         config.to_owned()
     } else {
-        format!("{config}\nmax-size {}\n", 2 * size)
+        format!("{config}\nmax-size 0\n")
     }
-}
-
-/// `create --size`'s argument, in whole MiB, as bytes.
-fn megabytes(s: &str) -> u64 {
-    s.strip_suffix('M').unwrap().parse::<u64>().unwrap() * MIB
 }
 
 fn config(extra: &str) -> String {
@@ -1860,14 +1851,14 @@ fn the_stats_space_lines_add_up_under_uploads_and_commits() {
     let g = gid();
     let f = Fixture::with_args(
         Some(ROOM),
-        &format!("connections 4\nrole app group {g}\n"),
+        &format!("connections 4\nmax-size 16M\nrole app group {g}\n"),
         &["--size", "8M"],
     );
     let child = f.start();
     let dg = digest(ROOM.as_bytes());
     let first = space(&f);
     assert_eq!(first["size_bytes"], 8 << 20);
-    // The fixture's store has room to grow: twice its size.
+    // The store may grow, to twice its size, and has no need to.
     assert_eq!(
         (
             GROW_STATES[first["grow_state"] as usize],
@@ -3260,10 +3251,11 @@ fn an_offline_verify_writes_nothing() {
 #[test]
 fn a_stalled_backup_reader_fails_past_backup_max_and_releases_its_hold() {
     let g = gid();
+    // The write's time does not end the stream before the backup's does.
     let f = Fixture::new(
         Some(V1),
         &format!(
-            "connections 4\nbackup-max-ms 300\nwrite-timeout-ms 30000\n\
+            "connections 4\nbackup-max-ms 300\nwrite-timeout-ms 600000\n\
              role app group {g}\nrole ro group {g}\n"
         ),
     );
@@ -3830,10 +3822,11 @@ fn checkpoints(a: &mut UnixStream) -> u64 {
 #[test]
 fn a_second_backup_export_or_verify_is_refused_before_the_writer_holds() {
     let g = gid();
+    // The backup streams until the test ends it.
     let f = Fixture::new(
         Some(V1),
         &format!(
-            "connections 4\nwrite-timeout-ms 30000\n\
+            "connections 4\nwrite-timeout-ms 600000\n\
              role app group {g}\nrole ro group {g}\n"
         ),
     );
@@ -3931,8 +3924,7 @@ fn enable(f: &Fixture, parent: &Path) -> PathBuf {
 
 /// `f`'s configuration, with `extra`.
 fn configure(f: &Fixture, extra: &str) {
-    let size = std::fs::metadata(&f.store).unwrap().len();
-    std::fs::write(&f.config, stated(&config(extra), size)).unwrap();
+    std::fs::write(&f.config, stated(&config(extra))).unwrap();
 }
 
 fn stats(f: &Fixture) -> String {
@@ -5362,7 +5354,8 @@ fn rows_txn(
 fn a_transaction_past_half_the_cache_is_aborted_footprint() {
     let g = gid();
     let cfg = format!("connections 8\ncache-frames 1024\nrole app group {g} quota 6\n");
-    let f = Fixture::new(Some(VL), &cfg);
+    // The rows below take some 16 MiB.
+    let f = Fixture::with_args(Some(VL), &cfg, &["--size", "32M"]);
     let child = f.start();
     let b = budget();
     let s = Schema::parse(VL.as_bytes(), &b).unwrap();
@@ -5398,7 +5391,8 @@ fn a_transaction_past_half_the_cache_is_aborted_footprint() {
         .collect();
     let args = [Arg::Array(&ids), Arg::Value(Value::Uint(1))];
     let mut ends = vec![];
-    for _ in 0..4 {
+    let until = Instant::now() + HANG;
+    while ends.len() < 4 {
         let h = TxnHead {
             deadline_ms: 10_000,
             ..head(&mut app, e, op_id(2))
@@ -5411,6 +5405,11 @@ fn a_transaction_past_half_the_cache_is_aborted_footprint() {
             }],
         );
         let end = match o {
+            // Dropped unrun, as its one call had not begun.
+            Outcome::Aborted {
+                reason: wire::AbortReason::Deadline,
+                call: 0,
+            } if Instant::now() < until => continue,
             Outcome::Aborted { reason, call } => (reason, call),
             o => panic!("{o:?}"),
         };
@@ -5442,10 +5441,7 @@ fn recovery_replays_a_group_from_a_primary_with_a_far_larger_cache() {
     let archive = enable(&f, parent.path());
     std::fs::write(
         &f.config,
-        stated(
-            &format!("{cfg}archive {}\n", parent.path().display()),
-            512 * MIB,
-        ),
+        stated(&format!("{cfg}archive {}\n", parent.path().display())),
     )
     .unwrap();
     let child = f.start();
