@@ -686,9 +686,11 @@ impl Together {
 fn left(db: &mut Db<'_>, marks: &[Mark], member: &Member) -> Result<bool, Failure> {
     let mut same = marks.iter().filter(|m| m.consent.id == member.consent);
     if let Some(mark) = same.find(|m| m.consent.revision == member.revision) {
-        // One that main left behind is about to be prepared again.
+        // One that main left behind is about to be prepared again, unless it
+        // was sent back too: it may conflict, and then waits for a push.
         let soon = matches!(mark.state, "stale" | "unprepared");
-        return Ok(mark.consent.held || !soon && mark.out().is_some());
+        let back = mark.gate.asks_fix() || mark.gate.awaits.holds();
+        return Ok(mark.consent.held || back || !soon && mark.out().is_some());
     }
     // Else a later push of it landed.
     let Some((tip, true)) = by_name::ended(db, &member.topic, member.revision)? else {

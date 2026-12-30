@@ -507,6 +507,26 @@ fn no_early_check_goes_between_a_group_that_failed_and_its_halves() {
     }
 }
 
+/// A small slot takes no second run, so it does not wait for one either.
+#[test]
+#[ignore = "requires host Git"]
+fn a_small_slot_goes_past_a_group_that_waits_for_its_second_run() {
+    const C: &str = "refs/heads/work/c";
+    let line = line(&[A]);
+    for topic in [B, C] {
+        let file = topic.replace("refs/heads/work/", "unsafe/") + ".md";
+        group::push_on(&line.f, &line.base, topic, &file, "new\n");
+    }
+    line.f.run(PREPARE);
+    line.approve(B);
+    line.f.run(LAND);
+    let job = Job::take(&line.f, NEW);
+    assert_eq!(job.field(BRANCH), B, "both together");
+    job.say(&[(TESTS_Z, "fail")], LOG);
+    let small = Job::within(&line.f, 8, 4);
+    assert_eq!(small.as_ref().map(|j| j.field(BRANCH)), Some(C));
+}
+
 /// None is given out for a branch that the line has no place for, also before
 /// a landing pass has ended the group.
 #[test]

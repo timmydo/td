@@ -343,7 +343,9 @@ fn claim(
                 // If it is not claimed, another caller was first or the
                 // line changed: a check of one's own is no substitute.
                 wait = next.wait || formed.is_some();
-                if plan.moved(next.wait) {
+                // One that puts no group together waits for an open one, not
+                // for a change.
+                if grouping && plan.moved(next.wait) {
                     settling |= look_again(patience);
                 }
             }

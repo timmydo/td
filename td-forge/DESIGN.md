@@ -1602,7 +1602,7 @@ line back for the length of one:
 - while the open group is about to end, having failed, been lost twice or lost
   one of its branches before its second run, for the same reason: the next
   landing pass ends it, and only then its halves are due;
-- where the line changed while its next check was put together, which the next
+- where the line changed while its next group was put together, which the next
   look, a second later, sees;
 - while all that the next group waits for are checks that end in seconds, be
   it a result check or the full check of a branch that changes documents only

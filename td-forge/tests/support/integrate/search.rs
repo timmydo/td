@@ -415,6 +415,28 @@ fn two_failed_groups_side_by_side_stay_apart() {
     }
 }
 
+/// So has one that was sent back and then conflicts with a moved main: no
+/// preparation makes it current again.
+#[test]
+#[ignore = "requires host Git"]
+fn one_that_was_sent_back_has_left_also_where_main_moved() {
+    let mut search = Search::new(6, &[4]);
+    search.step();
+    let f = &search.line.f;
+    opinion::review_on(f, &topic(4), "wait", "No.");
+    push_on(f, &main_id(f), OTHER, "a/t4.rs", "other\n");
+    f.run(PREPARE);
+    let p = search.line.plan(OTHER);
+    f.run(&["override-checks", "repo", &p.ticket, &p.tip, "why"]);
+    f.run(&["approve", "repo", &p.ticket, &p.tip, "0", "-"]);
+    f.run(&p.land());
+    f.run(PREPARE);
+    f.run(LAND);
+    assert!(search.step());
+    assert_eq!(search.sizes(), [6, 5], "{:?}", search.checks);
+    assert_eq!(search.landed, [0, 1, 2, 3, 5].map(topic));
+}
+
 /// Two that are pushed again in turn, once before each check, do not keep the
 /// good ones back for a bad one that stays.
 #[test]
