@@ -6,6 +6,10 @@ use td_git::object::Committer;
 /// The most branches in one group, as `group_members` reads.
 pub(super) const MOST: usize = 8;
 
+/// What `searched` says of the branches of a failed group that some have left,
+/// for which no group's key stands: they are not halved yet.
+const REST: [u8; 32] = [0; 32];
+
 /// A branch as its group checks it, with the tree main then has.
 pub(super) struct Member {
     ticket: [u8; 32],
@@ -177,10 +181,15 @@ pub(super) fn settling(items: &[queue::Item], line: &[Mark]) -> bool {
         .any(|m| m.group.as_ref().is_some_and(ends) || !m.consent.held && (lands(m) || prepares(m)))
 }
 
+/// Whether it is one of those that a check of half of them is due for.
+fn halved(mark: &Mark) -> bool {
+    mark.consent.searched.is_some_and(|key| key != REST)
+}
+
 /// How many of the next `run` branches one check covers. Those of a group that
 /// failed are halved, as one of them is bad.
-fn share(run: usize, searched: bool) -> usize {
-    match searched {
+fn share(run: usize, halved: bool) -> usize {
+    match halved {
         true => (run / 2).max(1),
         false => run.min(MOST),
     }
@@ -216,7 +225,7 @@ pub(super) fn checks(admission: &impl Reservations, line: &[Mark]) -> Result<Vec
             let run = rest.next().map_or(1, |(_, run)| run);
             if left == 0 {
                 check += 1;
-                left = share(run, mark.consent.searched.is_some());
+                left = share(run, halved(mark));
             }
             left -= 1;
             check
@@ -264,7 +273,7 @@ pub(super) fn next(
     let Some((first, run)) = runs(|| lined(line)).next() else {
         return Ok(Next::ALONE);
     };
-    let mut most = share(run, first.consent.searched.is_some());
+    let mut most = share(run, halved(first));
     while most > 1 {
         let due = lined(line).take(run);
         let chain = match chain(admission, path, queue, due, most)? {
@@ -661,12 +670,67 @@ impl Together {
     }
 }
 
-/// Tell the marked branches that wait on the open group so.
+/// Whether a branch that was in the group since left it without landing: it
+/// was pushed again, held or sent back, or its approval ended.
+fn left(db: &mut Db<'_>, marks: &[Mark], member: &Member) -> Result<bool, Failure> {
+    let mut same = marks.iter().filter(|m| m.consent.id == member.consent);
+    if let Some(mark) = same.find(|m| m.consent.revision == member.revision) {
+        // One that main left behind is about to be prepared again.
+        let soon = matches!(mark.state, "stale" | "unprepared");
+        return Ok(mark.consent.held || !soon && mark.out().is_some());
+    }
+    let mut landed = false;
+    let args = [
+        Arg::Value(Text(&member.topic)),
+        Arg::Value(Uint(member.revision)),
+    ];
+    db.query("branch_end", &args, |r| {
+        landed = r.get(0) == Some(Value::Bool(true));
+        Ok(())
+    })?;
+    Ok(!landed)
+}
+
+/// The bad branch may be one that left the failed group, so the others are
+/// checked together again. They alone are: if that fails, theirs is a smaller
+/// failed group, so whatever leaves and comes back, the search comes to an end.
+fn regroup(
+    admission: &impl Reservations,
+    db: &mut Db<'_>,
+    marks: &mut [Mark],
+) -> Result<(), Failure> {
+    let mut last = None;
+    for at in 0..marks.len() {
+        let Some(key) = marks.get(at).and_then(|m| m.consent.searched) else {
+            continue;
+        };
+        if key == REST || last == Some(key) {
+            continue;
+        }
+        last = Some(key);
+        let mut any = false;
+        for member in members(admission, db, &key)? {
+            any = any || left(db, marks, &member)?;
+        }
+        if any {
+            let its = marks.iter_mut().filter(|m| m.consent.searched == Some(key));
+            its.for_each(|m| m.consent.searched = Some(REST));
+        }
+    }
+    Ok(())
+}
+
+/// Tell the marked branches what their failed group came to, and those that
+/// wait on the open one so.
 pub(super) fn tell(
     admission: &impl Reservations,
     db: &mut Db<'_>,
     marks: &mut [Mark],
 ) -> Result<Option<Open>, Failure> {
+    // One by itself says nothing of the others, and is checked alone anyway.
+    if marks.len() > 1 {
+        regroup(admission, db, marks)?;
+    }
     let Some(open) = open(db)? else {
         return Ok(None);
     };

@@ -228,8 +228,8 @@ fn the_search_goes_on_whatever_happens_between_two_checks() {
     search.finish(8);
     assert_eq!(search.sizes(), [6, 3, 1, 1, 3], "{:?}", search.checks);
 
-    // One that is pushed again, or on hold, leaves it, and the others do not
-    // start over.
+    // One that is pushed again, or on hold, leaves it, and the others go
+    // together again before they are halved.
     for hold in [false, true] {
         let mut search = Search::new(6, &[4]);
         search.step();
@@ -249,7 +249,10 @@ fn the_search_goes_on_whatever_happens_between_two_checks() {
             "pass",
             EVIDENCE,
         ]);
-        // Half of the five that are left.
+        let rest = [0, 2, 3, 4, 5].map(topic);
+        let job = search.begin().unwrap();
+        assert_eq!(search.checks.last().unwrap(), &rest);
+        search.end(&job);
         let job = search.begin().unwrap();
         assert_eq!(search.checks.last().unwrap(), &[topic(0), topic(2)]);
         search.end(&job);
@@ -275,6 +278,58 @@ fn the_search_goes_on_whatever_happens_between_two_checks() {
     opinion::review_on(&search.line.f, &topic(3), "approve", "");
     search.finish(4);
     assert_eq!(search.sizes(), [4, 2, 1, 1], "{:?}", search.checks);
+}
+
+/// Once the bad one has left, all others land by the next check.
+#[test]
+#[ignore = "requires host Git"]
+fn those_that_a_bad_one_leaves_land_together() {
+    for how in ["push", "hold", "wait", "cancel"] {
+        let mut search = Search::new(6, &[4]);
+        search.step();
+        let f = &search.line.f;
+        match how {
+            "push" => {
+                search.write(&topic(4), "mended\n");
+                f.run(PREPARE);
+            }
+            "hold" => line::act(f, "hold-landing", &topic(4)),
+            "wait" => opinion::review_on(f, &topic(4), "wait", "No."),
+            _ => line::act(f, "cancel-landing", &topic(4)),
+        }
+        f.run(LAND);
+        assert!(search.step(), "{how}");
+        assert_eq!(search.sizes(), [6, 5], "{how}: {:?}", search.checks);
+        assert_eq!(search.landed, [0, 1, 2, 3, 5].map(topic), "{how}");
+    }
+}
+
+/// Two that are pushed again in turn, once before each check, do not keep the
+/// good ones back for a bad one that stays.
+#[test]
+#[ignore = "requires host Git"]
+fn pushes_in_turn_do_not_keep_the_others_from_landing() {
+    let mut search = Search::new(6, &[3]);
+    let landed = |s: &Search| [2, 4, 5].iter().all(|n| s.landed.contains(&topic(*n)));
+    for n in 0..12 {
+        search.step();
+        if landed(&search) {
+            break;
+        }
+        let one = topic(n % 2);
+        if !search.landed.contains(&one) {
+            search.write(&one, &format!("push {n}\n"));
+            search.line.f.run(PREPARE);
+            opinion::review_on(&search.line.f, &one, "approve", "");
+        }
+    }
+    assert!(
+        landed(&search),
+        "{:?} landed of {:?}",
+        search.landed,
+        search.checks
+    );
+    assert_eq!(search.sizes().get(..3).unwrap(), [6, 5, 4]);
 }
 
 /// An operator's retry of the first check ends the search, also where a half

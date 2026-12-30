@@ -3815,15 +3815,24 @@ next check covers the first half of them, rounded down, in the line's order:
 - One branch is checked by itself, also the last one left. If that fails, it
   waits for a fix or a retry and keeps back those on top of it and nobody else,
   and the others that it was searched with are ordinary again. If two
-  attempts of its check are lost, that explains nothing and the search goes on
-  without it.
+  attempts of its check are lost, that explains nothing, and it is out of the
+  search like one that left (below).
 
 A bad one among eight takes at most six checks with the first, where a check
 of each took nine. The search is kept in the store, as a mark on each member of
 the failed group (`check_group_members.alone`), and holds for that push under
-that standing approval. So a restart changes nothing. A branch that is
-pushed again, held or canceled is out of it, and the rest are still halved;
-one released from its hold is back. An operator's
+that standing approval. So a restart changes nothing.
+
+A branch that is pushed again, held, sent back or canceled is out of it. It
+may have been the bad one, so those of the group that are left and have not
+landed are checked together again, and halved only if that fails. No other
+branch joins them there, so each such check has fewer branches than the
+failure before it: PRs that are pushed again and again cost the others at most
+one check each time, seven in all for a group of eight, and never keep them
+from landing. One released from its hold before that check is back in the
+group, which is then halved after all.
+
+An operator's
 [retry](#retry-a-check) of a check in it, while main is where it was, undoes
 what that failure said and those of its own halves: the same branches are
 checked again. After an earlier half has landed, that check may cover more: a
