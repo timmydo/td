@@ -6,9 +6,18 @@ use td_git::object::Committer;
 /// The most branches in one group, as `group_members` reads.
 pub(super) const MOST: usize = 8;
 
-/// What `searched` says of the branches of a failed group that some have left,
-/// for which no group's key stands: they are not halved yet.
-const REST: [u8; 32] = [0; 32];
+/// The first half of what `searched` says of the branches of a failed group
+/// that some have left: they are not halved yet. No group's key begins so. The
+/// second half is their key's, as another failed group may stand beside them.
+const REST: [u8; 16] = [0; 16];
+
+/// A failed group's key as `searched` has it for those that are left.
+fn rest(mut key: [u8; 32]) -> [u8; 32] {
+    for (byte, zero) in key.iter_mut().zip(REST) {
+        *byte = zero;
+    }
+    key
+}
 
 /// A branch as its group checks it, with the tree main then has.
 pub(super) struct Member {
@@ -183,7 +192,9 @@ pub(super) fn settling(items: &[queue::Item], line: &[Mark]) -> bool {
 
 /// Whether it is one of those that a check of half of them is due for.
 fn halved(mark: &Mark) -> bool {
-    mark.consent.searched.is_some_and(|key| key != REST)
+    mark.consent
+        .searched
+        .is_some_and(|key| !key.starts_with(&REST))
 }
 
 /// How many of the next `run` branches one check covers. Those of a group that
@@ -704,7 +715,7 @@ fn regroup(
         let Some(key) = marks.get(at).and_then(|m| m.consent.searched) else {
             continue;
         };
-        if key == REST || last == Some(key) {
+        if key.starts_with(&REST) || last == Some(key) {
             continue;
         }
         last = Some(key);
@@ -714,7 +725,7 @@ fn regroup(
         }
         if any {
             let its = marks.iter_mut().filter(|m| m.consent.searched == Some(key));
-            its.for_each(|m| m.consent.searched = Some(REST));
+            its.for_each(|m| m.consent.searched = Some(rest(key)));
         }
     }
     Ok(())

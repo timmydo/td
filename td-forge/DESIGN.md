@@ -3830,11 +3830,12 @@ that standing approval. So a restart changes nothing.
 A branch that is pushed again, held, sent back or canceled is out of it. It
 may have been the bad one, so those of the group that are left and have not
 landed are checked together again, and halved only if that fails. No other
-branch joins them there, so each such check has fewer branches than the
-failure before it: PRs that are pushed again and again cost the others at most
-one check each time, seven in all for a group of eight, and never keep them
-from landing. One released from its hold before that check is back in the
-group, which is then halved after all.
+branch joins them there, nor do those of another failed group next to them, so
+each such check has fewer branches than the failure before it: PRs that are
+pushed again and again cost the others at most one check each time, seven in
+all for a group of eight, and never keep them from landing. One released from
+its hold before that check is back in the group, which is then halved after
+all.
 
 An operator's
 [retry](#retry-a-check) of a check in it, while main is where it was, undoes

@@ -304,6 +304,97 @@ fn those_that_a_bad_one_leaves_land_together() {
     }
 }
 
+/// Two failed groups that stand next to each other, from both of which one
+/// leaves or from one only, are never checked together, also with one PR
+/// between them that is in neither. Each is told so.
+#[test]
+#[ignore = "requires host Git"]
+fn two_failed_groups_side_by_side_stay_apart() {
+    // The three from t3 on stand before the three from t0 on, and t1 and t4
+    // are bad. Those that are pushed again, and the checks after that.
+    for (leave, between, then) in [
+        (&[1, 4][..], false, &[&[3, 5][..], &[0, 2]][..]),
+        (&[1, 4], true, &[&[3, 5], &[6], &[0, 2]]),
+        (&[4], false, &[&[3, 5], &[0], &[1], &[2]]),
+        (&[1], false, &[&[3], &[4], &[5], &[0, 2]]),
+        (&[1, 4, 5], false, &[&[3], &[0, 2]]),
+        (&[0, 2, 4], true, &[&[3, 5], &[6], &[1]]),
+        (&[3, 5, 0, 2], false, &[&[4], &[1]]),
+    ] {
+        let what = format!("{leave:?} {between}");
+        let mut search = Search::new(3, &[1, 4]);
+        let f = |s: &Search, action: &str, n: usize| line::act(&s.line.f, action, &topic(n));
+        search.step();
+        for n in 3..if between { 7 } else { 6 } {
+            search.write(&topic(n), "new\n");
+            search.line.f.run(PREPARE);
+            search.line.approve(&topic(n));
+        }
+        if between {
+            f(&search, "front-landing", 6);
+            f(&search, "hold-landing", 6);
+        }
+        for n in [5, 4, 3] {
+            f(&search, "front-landing", n);
+        }
+        search.line.f.run(LAND);
+        search.step();
+        assert_eq!(search.checks.last().unwrap(), &[3, 4, 5].map(topic));
+        if between {
+            f(&search, "release-landing", 6);
+        }
+        for n in leave {
+            search.write(&topic(*n), "again\n");
+        }
+        search.line.f.run(PREPARE);
+        search.line.f.run(LAND);
+        let grant = [
+            "set-agent",
+            "repo",
+            "beta",
+            "0",
+            "refs/heads/work/",
+            "trusted-sha1",
+        ];
+        search.line.f.run(&grant);
+        for (at, check) in then.iter().enumerate() {
+            let turn = match at {
+                0 => "it is next".to_owned(),
+                1 => "1 check goes first".to_owned(),
+                n => format!("{n} checks go first"),
+            };
+            let with = match check.len() {
+                1 => ". It is checked by itself",
+                _ => ". Checked together with up to 1 other approved PR",
+            };
+            let want = format!("Waiting for a builder: {turn}{with}");
+            for n in *check {
+                assert_eq!(order::said(&search.line.f, &topic(*n)), want, "{what} {n}");
+            }
+        }
+        for check in then.iter() {
+            let want: Vec<_> = check.iter().map(|n| topic(*n)).collect();
+            assert!(search.step(), "{what}: {want:?}");
+            assert_eq!(
+                search.checks.last(),
+                Some(&want),
+                "{what}: {:?}",
+                search.checks
+            );
+        }
+        let good = then
+            .iter()
+            .copied()
+            .flatten()
+            .filter(|n| ![1, 4].contains(*n));
+        assert_eq!(
+            search.landed,
+            good.map(|n| topic(*n)).collect::<Vec<_>>(),
+            "{what}"
+        );
+    }
+}
+
 /// Two that are pushed again in turn, once before each check, do not keep the
 /// good ones back for a bad one that stays.
 #[test]
