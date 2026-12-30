@@ -88,6 +88,17 @@ fn read_account<T>(
     }
 }
 
+pub(crate) fn lookup(a: &Alloc, user: bool, id: u32) -> io::Result<Option<Vec<u8>>> {
+    account(a, user, |entry| {
+        if entry.id != id {
+            return Ok(None);
+        }
+        crate::allocation::copy_vec(a, entry.name)
+            .map(Some)
+            .map_err(|_| ErrorKind::OutOfMemory.into())
+    })
+}
+
 pub(crate) fn resolve(a: &Alloc, user: bool, name: &[u8]) -> io::Result<Option<u32>> {
     account(a, user, |v| Ok((v.name == name).then_some(v.id)))
 }

@@ -41,6 +41,7 @@ mod cmp;
 mod cpio;
 mod environment;
 mod filters;
+mod identity;
 mod links;
 mod moves;
 mod numbers;
@@ -215,6 +216,7 @@ const APPLETS: &[(&str, Applet)] = &[
     ("unlink", Applet::Bytes(links::unlink)),
     ("wc", Applet::Bytes(sections::wc)),
     ("which", Applet::Text(which::run)),
+    ("whoami", Applet::Bytes(identity::whoami)),
     ("xargs", Applet::Text(xargs::run)),
     ("yes", Applet::Bytes(text::yes)),
     ("zcat", Applet::Text(gz::zcat)),
@@ -714,6 +716,7 @@ mod confinement {
                 "gen_init_cpio.rs",
                 "gz.rs",
                 "hwcheck.rs",
+                "identity.rs",
                 "less.rs",
                 "links.rs",
                 "main.rs",

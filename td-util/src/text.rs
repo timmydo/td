@@ -262,7 +262,8 @@ pub fn info(args: &[OsString], name: &str, usage: &str) -> Option<Status> {
     let [arg] = args else { return None };
     if arg == "--help" {
         Some(run(name, |out| {
-            writeln!(out, "Usage: {name} {usage}")?;
+            let space = if usage.is_empty() { "" } else { " " };
+            writeln!(out, "Usage: {name}{space}{usage}")?;
             Ok(0)
         }))
     } else if arg == "--version" {
