@@ -1440,6 +1440,7 @@ const TD_UTIL_APPLETS: &[&str] = &[
     "pwd",
     "printenv",
     "env",
+    "yes",
 ];
 
 /// The core file/text userland, served by the uutils `coreutils` multicall (#547). Every
@@ -1453,7 +1454,7 @@ const UUTILS_APPLETS: &[&str] = &[
     "ls", "cat", "echo", "printf", "cp", "mv", "rm", "mkdir", "rmdir", "ln", "id", "df", "du",
     "chmod", "chown", "sleep", "sync", "wc", "head", "tail", "sort", "date", "whoami", "tty", "dd",
     "mktemp", "seq", "touch", "mknod", "kill", "readlink", "cut", "tr", "expr", "tee", "uniq",
-    "install", "mkfifo", "timeout", "yes", "fold", "stat",
+    "install", "mkfifo", "timeout", "fold", "stat",
 ];
 
 enum CoreProbe {
@@ -4944,6 +4945,7 @@ fn td_util_probe_args(applet: &str) -> &'static str {
 
 fn td_util_probe_command(applet: &str) -> String {
     let whole = match applet {
+        "yes" => Some("/bin/yes --help"),
         "env" => Some("/bin/env -i /bin/true"),
         "printenv" => Some("/bin/printenv --help"),
         "pwd" => Some("/bin/pwd -P"),
@@ -14802,12 +14804,12 @@ td_login() {
     fn static_core_commands_have_one_provider() {
         const STATIC_CORE: &[&str] = &[
             "uname", "true", "false", "link", "unlink", "basename", "dirname", "pwd", "printenv",
-            "env",
+            "env", "yes",
         ];
         let Step::ToolFarm { links } = post_rust_tool_farm() else {
             panic!("missing build tools");
         };
-        const IMAGE_ONLY: &[&str] = &["link", "unlink", "printenv"];
+        const IMAGE_ONLY: &[&str] = &["link", "unlink", "printenv", "yes"];
         for name in STATIC_CORE {
             assert!(
                 TD_UTIL_APPLETS.contains(name),

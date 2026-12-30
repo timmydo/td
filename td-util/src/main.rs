@@ -42,6 +42,7 @@ mod cpio;
 mod environment;
 mod links;
 mod pathnames;
+mod text;
 // The engine's CRC, td-inflate's inflater and encoder and the rest of ENGINE
 // below, the ones source preparation trusts, rather than a second copy. The
 // confinement tests below pin each attribute and scan each file.
@@ -191,6 +192,7 @@ const APPLETS: &[(&str, Applet)] = &[
     ("unlink", Applet::Bytes(links::unlink)),
     ("which", Applet::Text(which::run)),
     ("xargs", Applet::Text(xargs::run)),
+    ("yes", Applet::Bytes(text::yes)),
     ("zcat", Applet::Text(gz::zcat)),
 ];
 
@@ -640,6 +642,7 @@ mod confinement {
                 "tar.rs",
                 "term.rs",
                 "test.rs",
+                "text.rs",
                 "truth.rs",
                 "uname.rs",
                 "which.rs",

@@ -153,7 +153,7 @@ fn prove_userland(
          test \"$(\"$util\" uname -s)\" = Linux || exit 97\n\
          rc=0; \"$uutils\" timeout 0.1 \"$uutils\" sleep 5 || rc=$?\n\
          test \"$rc\" = 124 || exit 98\n\
-         lines=$(\"$uutils\" yes striped | \"$uutils\" head -n 2)\n\
+         lines=$(\"$util\" yes striped | \"$uutils\" head -n 2)\n\
          test \"$lines\" = \"$(printf '%s\\n' striped striped)\" || exit 98\n\
          uu_id=$(\"$uutils\" id -u)\n\
          case \"$uu_id\" in ''|*[!0-9]*) exit 98 ;; esac\n\
