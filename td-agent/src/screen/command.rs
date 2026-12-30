@@ -102,12 +102,13 @@ impl Judge {
     }
 
     /// The most a round can cost to hear its request and judge it once:
-    /// none in `ask` mode, which does neither.
+    /// none in `ask` mode or without the classifier's models, when neither
+    /// is done.
     pub(super) fn most(&self, hearing: u64) -> Option<u64> {
-        (self.mode != Mode::Ask).then(|| {
-            let judging = self.stages.as_ref().map_or(0, |stages| stages.most(ROOM));
-            judging.saturating_add(hearing)
-        })
+        let stages = self.stages.as_ref().ok();
+        stages
+            .filter(|_| self.mode != Mode::Ask)
+            .map(|stages| stages.most(ROOM).saturating_add(hearing))
     }
 }
 
@@ -266,7 +267,13 @@ impl Asked<'_> {
             return Err(NO_ROOM);
         }
         if limited && total > room {
-            return Err(TOO_LONG);
+            // A limit can have left no room to hear the request.
+            let hears = self
+                .clip
+                .as_ref()
+                .and_then(|clip| self.judge.most(clip.request.hearing()));
+            let cut = hears.is_some_and(|most| room < most);
+            return Err(if cut { NO_ROOM } else { TOO_LONG });
         }
         Ok(())
     }
@@ -1248,7 +1255,7 @@ mod tests {
             room: Some(0),
             ..case
         };
-        assert!(poor.run("echo ran").1[0].1.contains("one step sets aside"));
+        assert!(poor.run("echo ran").1[0].1.contains(NO_ROOM));
         assert_eq!(provider.requests().len(), before);
     }
 
@@ -1513,6 +1520,10 @@ mod tests {
         let most = |mode| Judge::new(&Client::default(), mode, &models).most(5);
         assert_eq!(most(Mode::Ask), None);
         assert!(most(Mode::Auto).unwrap() > 5);
+        // Nor is anything without the classifier's models.
+        let none = crate::models::Models::from_provider(br#"{"data":[]}"#).unwrap();
+        let judge = Judge::new(&Client::default(), Mode::Auto, &none);
+        assert_eq!(judge.most(5), None);
     }
 
     #[test]
