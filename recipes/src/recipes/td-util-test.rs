@@ -216,6 +216,7 @@ pub fn recipe() -> Recipe {
                      test \"$('{bin}' printf '%04d' 7)\" = 0007 || exit 1; \
                      '{bin}' mkdir --parents -m 700 td-mkdir/sub && test -d td-mkdir/sub || exit 1; \
                      mkdir -p td-rmdir/sub && '{bin}' rmdir -p td-rmdir/sub && test ! -d td-rmdir || exit 1; \
+                     mkdir td-rm && '{bin}' rm -d td-rm && test ! -d td-rm || exit 1; \
                      '{bin}' test -d / || {{ echo 'test -d / must exit 0 (true)' >&2; exit 1; }}; \
                      '{bin}' test -d /no-such-dir-xyz; \
                      [ $? -eq 1 ] || {{ echo 'test must exit 1 for false, not 2 — a boot script reads that as an error' >&2; exit 1; }}; \

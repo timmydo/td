@@ -1,7 +1,9 @@
 //! File commands share native path parsing and retain raw Unix path bytes.
 use crate::allocation::{self, Alloc};
 use std::ffi::{OsStr, OsString};
+use std::fs::Metadata;
 use std::io::{self, ErrorKind, Write};
+use std::os::unix::fs::MetadataExt;
 pub(super) type Status = Result<u8, String>;
 
 pub(super) struct Options<'a> {
@@ -59,6 +61,7 @@ pub(super) fn options<'a>(
             continue;
         }
         let flags = match bytes {
+            b"--recursive" if allowed.contains('R') => b"R".as_slice(),
             b"--parents" if allowed.contains('p') && value != b'p' => b"p".as_slice(),
             b"--force" if matches!(allowed, "frRd" | "fT" | "sfnT") => b"f",
             b"--no-target-directory" if allowed.contains('T') => b"T",
@@ -307,66 +310,6 @@ pub fn mv(args: &[String]) -> Result<u8, String> {
     }
 }
 
-pub fn rm(args: &[String]) -> Result<u8, String> {
-    let usage = "usage: rm [-f] [-r|-R] PATH...";
-    let mut force = false;
-    let mut recursive = false;
-    let mut paths: Vec<&str> = Vec::new();
-    for a in args {
-        match a.as_str() {
-            "-f" => force = true,
-            "-r" | "-R" => recursive = true,
-            "-rf" | "-fr" => {
-                force = true;
-                recursive = true;
-            }
-            other if other.starts_with('-') && other.len() > 1 => {
-                return Err(format!("unrecognised option '{other}'\n{usage}"))
-            }
-            other => paths.push(other),
-        }
-    }
-    if paths.is_empty() {
-        // `rm -f` with no operand is success in POSIX; without `-f` it is a
-        // usage error. td issues neither, but the asymmetry is cheap to honour.
-        return if force { Ok(0) } else { Err(usage.to_string()) };
-    }
-    let mut status = 0u8;
-    for p in paths {
-        let path = Path::new(p);
-        // symlink_metadata: a symlink to a directory is REMOVED, not followed
-        // and recursed into. `rm -rf /sysroot/var/run` runs where that link
-        // exists, and following it would empty the real /run.
-        let meta = std::fs::symlink_metadata(path);
-        let r = match &meta {
-            Ok(m) if m.is_dir() && recursive => std::fs::remove_dir_all(path),
-            // A directory without `-r` is an ERROR even when empty, as coreutils
-            // and busybox both have it. `remove_dir` would quietly succeed and
-            // make `rm` and `rmdir` the same command.
-            Ok(m) if m.is_dir() => Err(std::io::Error::other(format!("{p} is a directory"))),
-            Ok(_) => std::fs::remove_file(path),
-            Err(e) => Err(std::io::Error::new(e.kind(), e.to_string())),
-        };
-        match r {
-            Ok(()) => {}
-            // `-f` licenses silence for what is NOT THERE, and nothing else. An
-            // EACCES or EBUSY swallowed here aborts a `set -e` boot script with an
-            // empty console — the symptom class this landing exists to remove.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if !force {
-                    crate::emit_err(&format!("rm: {p}: {e}\n"));
-                    status = 1;
-                }
-            }
-            Err(e) => {
-                crate::emit_err(&format!("rm: {p}: {e}\n"));
-                status = 1;
-            }
-        }
-    }
-    Ok(status)
-}
-
 pub fn rmdir(a: &Alloc, args: &[OsString]) -> Status {
     if let Some(info) = crate::text::info(args, "rmdir", "[-p] DIR...") {
         return info;
@@ -387,6 +330,66 @@ pub fn rmdir(a: &Alloc, args: &[OsString]) -> Status {
         }
         Ok(())
     })
+}
+
+fn removal_target(p: &Path, recursive: bool) -> io::Result<Metadata> {
+    // Keep a trailing slash from turning a link into its target.
+    let raw = p.as_os_str().as_bytes();
+    let tail = raw.rsplit(|b| *b == b'/').find(|s| !s.is_empty());
+    if matches!(tail, Some(b"." | b"..")) || (tail.is_none() && !raw.is_empty()) {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    let m = fs::symlink_metadata(p)?;
+    if m.is_dir() && recursive {
+        if same(&m, &fs::metadata("/")?) {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        if raw.ends_with(b"/") {
+            let end = raw
+                .iter()
+                .rposition(|b| *b != b'/')
+                .ok_or(ErrorKind::InvalidInput)?;
+            if fs::symlink_metadata(OsStr::from_bytes(
+                raw.get(..=end).ok_or(ErrorKind::InvalidInput)?,
+            ))?
+            .is_symlink()
+            {
+                return Err(ErrorKind::NotADirectory.into());
+            }
+        }
+    }
+    Ok(m)
+}
+
+pub fn rm(a: &Alloc, args: &[OsString]) -> Status {
+    if let Some(info) = crate::text::info(args, "rm", "[-frRd] PATH...") {
+        return info;
+    }
+    let opt = options(a, args, "frRd", 0)?;
+    let force = opt.has(b'f');
+    let recursive = opt.has(b'r') || opt.has(b'R');
+    if opt.paths.is_empty() && !force {
+        return Err(invalid(a, "usage: rm [-frRd] PATH..."));
+    }
+    each(&opt.paths, "rm", |p| {
+        let result = removal_target(p, recursive).and_then(|m| {
+            if m.is_dir() && recursive {
+                fs::remove_dir_all(p)
+            } else if m.is_dir() && opt.has(b'd') {
+                fs::remove_dir(p)
+            } else {
+                fs::remove_file(p)
+            }
+        });
+        match result {
+            Err(e) if force && e.kind() == ErrorKind::NotFound => Ok(()),
+            other => other,
+        }
+    })
+}
+
+fn same(x: &Metadata, y: &Metadata) -> bool {
+    x.dev() == y.dev() && x.ino() == y.ino()
 }
 
 #[cfg(test)]
@@ -449,115 +452,6 @@ mod legacy_tests {
 
         assert!(readlink(&args(&[])).is_err());
         let _ = std::fs::remove_dir_all(&d);
-    }
-
-    /// A DANGLING symlink is removed, not silently left behind.
-    ///
-    /// This is the case that separates `symlink_metadata` from `metadata`, and the
-    /// symlink-to-a-live-directory test below does NOT: `remove_dir_all` already
-    /// refuses to follow a top-level symlink, so that one passes either way. With
-    /// `metadata` a dangling link reports NotFound, `-f` swallows it, and `rm -rf`
-    /// returns 0 having removed nothing.
-    #[test]
-    fn rm_r_removes_a_dangling_symlink() {
-        let d = scratch("rm-dangling");
-        let link = d.join("dangling");
-        std::os::unix::fs::symlink(d.join("was-never-here"), &link).unwrap();
-        assert_eq!(rm(&args(&["-rf", &link.to_string_lossy()])), Ok(0));
-        assert!(
-            std::fs::symlink_metadata(&link).is_err(),
-            "the dangling link survived a successful rm -rf"
-        );
-        let _ = std::fs::remove_dir_all(&d);
-    }
-
-    /// An EMPTY directory still needs -r.
-    ///
-    /// `remove_dir` would quietly succeed here and make `rm` and `rmdir` the same
-    /// command; coreutils and busybox both refuse. The -r test below uses a
-    /// NON-empty directory, so it cannot see this.
-    #[test]
-    fn rm_refuses_an_empty_directory_without_r() {
-        let d = scratch("rm-empty");
-        let sub = d.join("empty");
-        std::fs::create_dir_all(&sub).unwrap();
-        assert_eq!(rm(&args(&["-f", &sub.to_string_lossy()])), Ok(1));
-        assert!(sub.is_dir(), "an empty directory was removed without -r");
-        let _ = std::fs::remove_dir_all(&d);
-    }
-
-    /// `rm -rf` on a symlink-to-directory removes the LINK.
-    ///
-    /// `/sysroot/var/run` is exactly that symlink, and following it would empty
-    /// the real /run — with the boot continuing as though it had tidied up.
-    #[test]
-    fn rm_r_removes_a_symlink_without_following_it() {
-        let d = scratch("rm");
-        let real = d.join("real");
-        std::fs::create_dir_all(&real).unwrap();
-        std::fs::write(real.join("keep"), b"x").unwrap();
-        let link = d.join("link");
-        std::os::unix::fs::symlink(&real, &link).unwrap();
-        assert_eq!(rm(&args(&["-rf", &link.to_string_lossy()])), Ok(0));
-        assert!(!link.exists(), "the link survived");
-        assert!(
-            real.join("keep").exists(),
-            "rm followed the symlink and emptied the directory it pointed at"
-        );
-        let _ = std::fs::remove_dir_all(&d);
-    }
-
-    /// The forge's every-boot cleanup of its retired public origin
-    /// (`RETIRED_FORGE_STATE` in the system recipe): absent operands, a
-    /// symlinked operand and a tree holding links to elsewhere. Nothing
-    /// outside the named paths goes, and the status stays zero.
-    #[test]
-    fn rm_rf_removes_retired_state_without_following_its_links() {
-        let root = td_fs::TempDir::new("rm-retired").unwrap();
-        let kept = root.join("kept");
-        std::fs::create_dir_all(kept.join("dir")).unwrap();
-        std::fs::write(kept.join("dir/key"), b"x").unwrap();
-        std::fs::write(kept.join("file"), b"x").unwrap();
-        let var = root.join("var");
-        let home = var.join("home/td-https");
-        std::fs::create_dir_all(home.join("nested")).unwrap();
-        std::fs::write(home.join("account"), b"key").unwrap();
-        std::os::unix::fs::symlink(kept.join("dir"), home.join("nested/dir")).unwrap();
-        std::os::unix::fs::symlink(kept.join("file"), home.join("file")).unwrap();
-        std::fs::create_dir_all(var.join("lib/td")).unwrap();
-        std::os::unix::fs::symlink(kept.join("dir"), var.join("lib/td/forge-public")).unwrap();
-        std::fs::create_dir_all(var.join("log/svc")).unwrap();
-        std::fs::write(var.join("log/svc/public-https.log"), b"log").unwrap();
-        let operands = [
-            "lib/td/forge-public",
-            "lib/td/forge-snapshots",
-            "home/td-https",
-            "log/svc/public-https.log",
-            "log/svc/public-https.log.1",
-        ]
-        .map(|path| var.join(path).to_string_lossy().into_owned());
-        let mut argv = vec!["-rf"];
-        argv.extend(operands.iter().map(String::as_str));
-        assert_eq!(rm(&args(&argv)), Ok(0));
-        for operand in &operands {
-            assert!(std::fs::symlink_metadata(operand).is_err(), "{operand}");
-        }
-        assert!(kept.join("dir/key").exists() && kept.join("file").exists());
-        // The next boot finds nothing and stays quiet.
-        assert_eq!(rm(&args(&argv)), Ok(0));
-    }
-
-    /// `-f` swallows a missing operand; without it, that is status 1.
-    #[test]
-    fn rm_f_is_silent_about_what_is_not_there() {
-        let missing = format!("/nonexistent/td-util-{}", std::process::id());
-        assert_eq!(rm(&args(&["-f", &missing])), Ok(0));
-        assert_eq!(rm(&args(&[&missing])), Ok(1));
-        assert!(
-            rm(&args(&[])).is_err(),
-            "no operand and no -f is a usage error"
-        );
-        assert_eq!(rm(&args(&["-f"])), Ok(0));
     }
 
     fn ino(path: &Path) -> u64 {
@@ -642,23 +536,6 @@ mod legacy_tests {
         );
         assert_eq!(left, (true, false), "a refused cross-device mv moved data");
     }
-
-    /// A directory needs -r; without it this must not silently recurse.
-    #[test]
-    fn rm_refuses_a_directory_without_r() {
-        let d = scratch("rmdir");
-        let sub = d.join("sub");
-        std::fs::create_dir_all(sub.join("inner")).unwrap();
-        assert_eq!(
-            rm(&args(&["-f", &sub.to_string_lossy()])),
-            Ok(1),
-            "-f alone must not recurse"
-        );
-        assert!(sub.is_dir(), "the directory was removed without -r");
-        assert_eq!(rm(&args(&["-rf", &sub.to_string_lossy()])), Ok(0));
-        assert!(!sub.exists());
-        let _ = std::fs::remove_dir_all(&d);
-    }
 }
 
 #[cfg(test)]
@@ -695,5 +572,164 @@ mod tests {
             Ok(1),
             "without -p it exists"
         );
+    }
+    /// A DANGLING symlink is removed, not silently left behind.
+    ///
+    /// This is the case that separates `symlink_metadata` from `metadata`, and the
+    /// symlink-to-a-live-directory test below does NOT: `remove_dir_all` already
+    /// refuses to follow a top-level symlink, so that one passes either way. With
+    /// `metadata` a dangling link reports NotFound, `-f` swallows it, and `rm -rf`
+    /// returns 0 having removed nothing.
+    #[test]
+    fn rm_r_removes_a_dangling_symlink() {
+        let admission = Alloc::UNLIMITED;
+        let d = scratch("rm-dangling");
+        let link = d.join("dangling");
+        std::os::unix::fs::symlink(d.join("was-never-here"), &link).unwrap();
+        assert_eq!(
+            rm(&admission, &args(&["-rf", &link.to_string_lossy()])),
+            Ok(0)
+        );
+        assert!(
+            std::fs::symlink_metadata(&link).is_err(),
+            "the dangling link survived a successful rm -rf"
+        );
+    }
+
+    /// An EMPTY directory still needs -r.
+    ///
+    /// `remove_dir` would quietly succeed here and make `rm` and `rmdir` the same
+    /// command; coreutils and busybox both refuse. The -r test below uses a
+    /// NON-empty directory, so it cannot see this.
+    #[test]
+    fn rm_refuses_an_empty_directory_without_r() {
+        let admission = Alloc::UNLIMITED;
+        let d = scratch("rm-empty");
+        let sub = d.join("empty");
+        std::fs::create_dir_all(&sub).unwrap();
+        assert_eq!(
+            rm(&admission, &args(&["-f", &sub.to_string_lossy()])),
+            Ok(1)
+        );
+        assert!(sub.is_dir(), "an empty directory was removed without -r");
+    }
+
+    /// `rm -rf` on a symlink-to-directory removes the LINK.
+    ///
+    /// `/sysroot/var/run` is exactly that symlink, and following it would empty
+    /// the real /run — with the boot continuing as though it had tidied up.
+    #[test]
+    fn rm_r_removes_a_symlink_without_following_it() {
+        let admission = Alloc::UNLIMITED;
+        let d = scratch("rm");
+        let real = d.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(real.join("keep"), b"x").unwrap();
+        let link = d.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert_eq!(
+            rm(&admission, &args(&["-rf", &link.to_string_lossy()])),
+            Ok(0)
+        );
+        assert!(!link.exists(), "the link survived");
+        assert!(
+            real.join("keep").exists(),
+            "rm followed the symlink and emptied the directory it pointed at"
+        );
+    }
+
+    /// The forge's every-boot cleanup of its retired public origin
+    /// (`RETIRED_FORGE_STATE` in the system recipe): absent operands, a
+    /// symlinked operand and a tree holding links to elsewhere. Nothing
+    /// outside the named paths goes, and the status stays zero.
+    #[test]
+    fn rm_rf_removes_retired_state_without_following_its_links() {
+        let admission = Alloc::UNLIMITED;
+        let root = td_fs::TempDir::new("rm-retired").unwrap();
+        let kept = root.join("kept");
+        std::fs::create_dir_all(kept.join("dir")).unwrap();
+        std::fs::write(kept.join("dir/key"), b"x").unwrap();
+        std::fs::write(kept.join("file"), b"x").unwrap();
+        let var = root.join("var");
+        let home = var.join("home/td-https");
+        std::fs::create_dir_all(home.join("nested")).unwrap();
+        std::fs::write(home.join("account"), b"key").unwrap();
+        std::os::unix::fs::symlink(kept.join("dir"), home.join("nested/dir")).unwrap();
+        std::os::unix::fs::symlink(kept.join("file"), home.join("file")).unwrap();
+        std::fs::create_dir_all(var.join("lib/td")).unwrap();
+        std::os::unix::fs::symlink(kept.join("dir"), var.join("lib/td/forge-public")).unwrap();
+        std::fs::create_dir_all(var.join("log/svc")).unwrap();
+        std::fs::write(var.join("log/svc/public-https.log"), b"log").unwrap();
+        let operands = [
+            "lib/td/forge-public",
+            "lib/td/forge-snapshots",
+            "home/td-https",
+            "log/svc/public-https.log",
+            "log/svc/public-https.log.1",
+        ]
+        .map(|path| var.join(path).to_string_lossy().into_owned());
+        let mut argv = vec!["-rf"];
+        argv.extend(operands.iter().map(String::as_str));
+        assert_eq!(rm(&admission, &args(&argv)), Ok(0));
+        for operand in &operands {
+            assert!(std::fs::symlink_metadata(operand).is_err(), "{operand}");
+        }
+        assert!(kept.join("dir/key").exists() && kept.join("file").exists());
+        // The next boot finds nothing and stays quiet.
+        assert_eq!(rm(&admission, &args(&argv)), Ok(0));
+    }
+
+    #[test]
+    fn recursive_target_checks_reject_root_and_dot_names_without_removing_anything() {
+        for name in ["/", "///", ".", "..", "dir/..", "dir/../", "dir/."] {
+            assert_eq!(
+                removal_target(Path::new(name), true).unwrap_err().kind(),
+                ErrorKind::InvalidInput,
+                "{name}"
+            );
+        }
+        let dir = scratch("rm-root-alias");
+        std::os::unix::fs::symlink("/", dir.join("root")).unwrap();
+        let alias = dir.join("root/");
+        assert_eq!(
+            removal_target(&alias, true).unwrap_err().kind(),
+            ErrorKind::PermissionDenied
+        );
+        assert!(removal_target(&dir.join("root"), true)
+            .unwrap()
+            .is_symlink());
+    }
+
+    /// `-f` swallows a missing operand; without it, that is status 1.
+    #[test]
+    fn rm_f_is_silent_about_what_is_not_there() {
+        let admission = Alloc::UNLIMITED;
+        let missing = format!("/nonexistent/td-util-{}", std::process::id());
+        assert_eq!(rm(&admission, &args(&["-f", &missing])), Ok(0));
+        assert_eq!(rm(&admission, &args(&[&missing])), Ok(1));
+        assert!(
+            rm(&admission, &args(&[])).is_err(),
+            "no operand and no -f is a usage error"
+        );
+        assert_eq!(rm(&admission, &args(&["-f"])), Ok(0));
+    }
+    /// A directory needs -r; without it this must not silently recurse.
+    #[test]
+    fn rm_refuses_a_directory_without_r() {
+        let admission = Alloc::UNLIMITED;
+        let d = scratch("rmdir");
+        let sub = d.join("sub");
+        std::fs::create_dir_all(sub.join("inner")).unwrap();
+        assert_eq!(
+            rm(&admission, &args(&["-f", &sub.to_string_lossy()])),
+            Ok(1),
+            "-f alone must not recurse"
+        );
+        assert!(sub.is_dir(), "the directory was removed without -r");
+        assert_eq!(
+            rm(&admission, &args(&["-rf", &sub.to_string_lossy()])),
+            Ok(0)
+        );
+        assert!(!sub.exists());
     }
 }

@@ -15,9 +15,9 @@ td-util/src/dmesg.rs	unchecked-growth-or-clone	10
 td-util/src/fileattr.rs	allocating-conversion	3
 td-util/src/fileattr.rs	allocation-macro	8
 td-util/src/fileattr.rs	unchecked-growth-or-clone	1
-td-util/src/fileops.rs	allocating-conversion	9
-td-util/src/fileops.rs	allocation-macro	12
-td-util/src/fileops.rs	unchecked-growth-or-clone	4
+td-util/src/fileops.rs	allocating-conversion	7
+td-util/src/fileops.rs	allocation-macro	8
+td-util/src/fileops.rs	unchecked-growth-or-clone	3
 td-util/src/find.rs	allocating-conversion	7
 td-util/src/find.rs	allocation-macro	14
 td-util/src/find.rs	heap-owner	7
