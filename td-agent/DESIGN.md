@@ -1532,7 +1532,8 @@ whole command and why they are asked, and the compositor takes their key
 (td-compositor/DESIGN.md, "Desktop questions"). So is a command the
 classifier was not asked about: in `ask` mode, for a recording that
 could not be put in words, and without its models, a price or room
-under a limit. The card says which it is (§11, "Outcome"). One refused
+under a limit. The card says which it is (§11, "Outcome"), and Jev's
+probabilities when it answered. One refused
 goes back to the model as refused. One too long to show whole, or not in
 plain ASCII, is not run. A background goal
 has nobody at the prompt, so there only the classifier can allow one.

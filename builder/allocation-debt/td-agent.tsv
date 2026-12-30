@@ -219,7 +219,7 @@ td-agent/src/schedule.rs	allocating-conversion	34
 td-agent/src/schedule.rs	allocation-macro	31
 td-agent/src/schedule.rs	unchecked-growth-or-clone	19
 td-agent/src/screen/command.rs	allocating-conversion	6
-td-agent/src/screen/command.rs	allocation-macro	8
+td-agent/src/screen/command.rs	allocation-macro	7
 td-agent/src/screen/command.rs	unchecked-growth-or-clone	17
 td-agent/src/servers.rs	allocating-conversion	6
 td-agent/src/servers.rs	allocation-macro	5

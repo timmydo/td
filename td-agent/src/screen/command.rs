@@ -46,6 +46,18 @@ fn usable(left: u64) -> u64 {
     left.saturating_sub(REPORT.min(left / 4))
 }
 
+/// What a card gives as why the person is asked, with Jev's probabilities
+/// when it answered: a long reason is cut before them.
+fn because(admission: &Alloc, why: &str, jev: Option<&str>) -> Option<String> {
+    let mut text = td_alloc::format_in(admission, format_args!("Asked because {why}")).ok()?;
+    if let Some(jev) = jev {
+        let tail = td_alloc::format_in(admission, format_args!(" Jev: {jev}.")).ok()?;
+        text.truncate(text.floor_char_boundary(WHY.saturating_sub(tail.len())));
+        td_alloc::push_str_in(admission, &mut text, &tail).ok()?;
+    }
+    Some(text)
+}
+
 /// The command of a call's arguments, and the seconds it asks for.
 pub(super) fn parse(args: &Json) -> Option<(&str, Option<u64>)> {
     let command = args.get("command")?.as_str()?;
@@ -511,6 +523,7 @@ impl Asked<'_> {
         };
         let withdrawn =
             |why: std::fmt::Arguments<'_>| self.decided(at, ("withdrawn", "td-agent"), None, why);
+        let mut jev = None;
         let outcome = match (self.ruling(command), self.settled(instructions)) {
             (Ruling::Deny(why), _) => return denied(&why),
             (Ruling::Ask(why), _) => Err(why),
@@ -529,7 +542,7 @@ impl Asked<'_> {
                 // One that was not asked gives no verdict.
                 if outcome.asked {
                     let said = if outcome.allow { "allow" } else { "ask" };
-                    let jev = outcome.probabilities.as_deref();
+                    let shown = outcome.probabilities.as_deref();
                     let words = self
                         .human
                         .last()
@@ -541,16 +554,18 @@ impl Asked<'_> {
                         Some(words) => self.decided(
                             at,
                             by,
-                            jev,
+                            shown,
                             format_args!("{reason}; the request was heard as: {words}"),
                         ),
-                        None => self.decided(at, by, jev, format_args!("{reason}")),
+                        None => self.decided(at, by, shown, format_args!("{reason}")),
                     }?;
                 }
                 if outcome.allow {
                     Ok(())
                 } else {
-                    Err(outcome.why())
+                    let why = outcome.why();
+                    jev = outcome.probabilities;
+                    Err(why)
                 }
             }
         };
@@ -570,7 +585,7 @@ impl Asked<'_> {
                 instructions.lengthen(serial, Duration::from_secs(APPROVAL_SECONDS + 120));
                 // As a conversation logs a repeated call.
                 let asked = if why == REPEATED { "repeated" } else { &why };
-                let why = format!("Asked because {}", crate::tools::visible(&why));
+                let why = because(admission, &crate::tools::visible(&why), jev.as_deref())?;
                 let unanswered = |end: &str, told: Option<&str>| {
                     withdrawn(format_args!("{end}; asked because {asked}"))?;
                     not_run(&told?)
@@ -1075,6 +1090,7 @@ mod tests {
         assert_eq!(shown.len(), 1);
         assert_eq!(shown[0].0, command);
         assert!(shown[0].1.starts_with("Asked because auto mode runs what its classifier allows and leaves the rest to you"), "{shown:?}");
+        assert!(shown[0].1.contains(" Jev: request matches ("), "{shown:?}");
         let (told, ..) = case(Some(Verdict::Run)).run(command);
         assert!(told.unwrap().contains("Allowed by the person"));
         kept(&[asked, "allow by human: auto mode runs"]);
@@ -1595,6 +1611,11 @@ mod tests {
 
     #[test]
     fn a_call_is_one_command_and_an_exchange_keeps_who_said_what() {
+        // A long reason leaves room for what Jev said.
+        let a = Alloc::UNLIMITED;
+        let why = because(&a, &"é".repeat(WHY), Some("discloses 0.4")).unwrap();
+        assert!(why.len() <= WHY && why.ends_with("é Jev: discloses 0.4."));
+        assert_eq!(because(&a, "x", None).unwrap(), "Asked because x");
         let args = |text: &str| td_json::parse(text).unwrap();
         assert_eq!(
             parse(&args(r#"{"command":"ls | wc"}"#)),
