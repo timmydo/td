@@ -1529,7 +1529,8 @@ words; the last `human` entry is what that request heard. They are what
 the microphone heard, though: a misheard word, another voice or a video
 playing aloud counts as the person's. Text only the classifier reads can
 be any UTF-8 but control, invisible and direction characters. This is
-reserved and charged with the classifier's requests.
+reserved and charged with the classifier's requests. Hearing it and
+judging the command each have two minutes of the task.
 
 What the classifier does not allow is the person's: the prompt shows the
 whole command and why they are asked, and the compositor takes their key

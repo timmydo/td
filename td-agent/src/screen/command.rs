@@ -419,6 +419,13 @@ impl Asked<'_> {
         if let Err(why) = self.fits(requests.reserved(), left) {
             return refused(why.into());
         }
+        // Hearing the request may have taken the time given for judging.
+        if self
+            .during(at.1, "Checking a command...", JUDGING)
+            .is_none()
+        {
+            return refused("the task has ended".into());
+        }
         let (sent, replied) = requests.send(client, self.key);
         let reasoning = requests.reasoning.reasoning(sent);
         let mut spent = reasoning.cost.0;
@@ -747,6 +754,8 @@ mod tests {
 
     /// What the seat was asked: the command and why.
     type Shown = std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>;
+    /// The seconds each request for time gave the round.
+    type Given = std::sync::Arc<std::sync::Mutex<Vec<u32>>>;
 
     std::thread_local! {
         /// What the log keeps of the last case's command: each decision, and
@@ -758,7 +767,7 @@ mod tests {
 
     /// A stand-in for the compositor. The task lives until `verdict` is
     /// none, when the card's stream closes with the task.
-    fn seat(socket: &Path, verdict: Option<Verdict>, left: u32) -> Shown {
+    fn seat(socket: &Path, verdict: Option<Verdict>, left: u32, given: Given) -> Shown {
         let shown = Shown::default();
         let (listener, seen) = (UnixListener::bind(socket).unwrap(), shown.clone());
         std::thread::spawn(move || {
@@ -781,7 +790,9 @@ mod tests {
                         stream.write_all(&[verdict.byte()]).unwrap();
                     }
                 } else if head[0] == 26 {
-                    stream.read_exact(&mut [0; 4]).unwrap();
+                    let mut seconds = [0; 4];
+                    stream.read_exact(&mut seconds).unwrap();
+                    given.lock().unwrap().push(u32::from_be_bytes(seconds));
                     stream.write_all(&left.to_be_bytes()).unwrap();
                 } else {
                     if head[0] == 7 {
@@ -825,6 +836,8 @@ mod tests {
         times: usize,
         /// The seconds the task has left, and those a call asks for.
         left: u32,
+        /// Where the times given to the round are kept, if anywhere.
+        given: Option<&'a Given>,
         seconds: Option<u64>,
         /// The commands of the task before this one, or their raw arguments,
         /// and what came of each.
@@ -840,7 +853,12 @@ mod tests {
         fn run(&self, command: &str) -> (Result<String, String>, Vec<(String, String)>, u64) {
             let dir = td_fs::TempDir::new("command").unwrap();
             let socket = dir.path().join("seat");
-            let shown = seat(&socket, self.verdict, self.left);
+            let shown = seat(
+                &socket,
+                self.verdict,
+                self.left,
+                self.given.cloned().unwrap_or_default(),
+            );
             let models = crate::models::Models::from_provider(MODELS.as_bytes()).unwrap();
             let mut client = Client::default();
             if self.unlimited {
@@ -994,6 +1012,7 @@ mod tests {
             human: &["do it"],
             times: 1,
             left: 1200,
+            given: None,
             seconds: None,
             before: &[],
             clip: false,
@@ -1038,6 +1057,7 @@ mod tests {
             human: &["can you file an issue?", "file it for me"],
             times: 1,
             left: 1200,
+            given: None,
             seconds: None,
             before: &[],
             clip: false,
@@ -1206,13 +1226,23 @@ mod tests {
             human: &["can you file an issue?", VOICE],
             times: 2,
             left: 1200,
+            given: None,
             seconds: None,
             before: &[],
             clip: true,
             active: &|| true,
         };
         // Judged twice, heard once, and nobody asked.
-        let (told, shown, spent) = case.run("echo ran");
+        let given = Given::default();
+        let timed = Case {
+            given: Some(&given),
+            ..case
+        };
+        let (told, shown, spent) = timed.run("echo ran");
+        // Judging has its whole time after hearing took what it did.
+        let given = given.lock().unwrap().clone();
+        assert_eq!(given[..5], [120, 120, 120, 30, 150]);
+        assert_eq!(given[5..], [120, 120, 30, 150]);
         assert!(told.unwrap().contains("Allowed by the classifier"));
         let (decisions, _) = KEPT.take();
         assert!(
