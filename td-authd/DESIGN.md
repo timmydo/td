@@ -1811,7 +1811,8 @@ read-only access, hidden directory covers, omission of a nested mount
 and cleanup while Firefox has no grant. It verifies the
 terminal's uid/gid, primary and render groups, empty capabilities,
 independent process group, exact session cgroup, six-variable environment and absence of
-inherited authority fds. A wrong sender, missing ledger and failed cgroup
+inherited authority fds. It lists an entry of the human's own and starts it by
+name, both through td-login. A wrong sender, missing ledger and failed cgroup
 placement all withhold terminal execution. A missing persistent state
 directory is also refused without recreating it. The fixture's terminal
 stand-in tests the launch boundary; it does not claim a rendered graphical

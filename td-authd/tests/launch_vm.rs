@@ -34,6 +34,25 @@ fn park() -> ! {
     }
 }
 
+/// The name the human's listing holds and the peer then starts.
+const ENTRY: &str = "Box 2 $(id)";
+
+/// td-term's stand-in for request `37`: the listing, printed as the human.
+fn entries() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    assert_eq!(args, ["entries", "--names"]);
+    let status = fs::read_to_string("/proc/self/status").unwrap();
+    let ids = status.lines().find_map(|line| line.strip_prefix("Uid:"));
+    let ids: Vec<_> = ids.unwrap().split_whitespace().collect();
+    assert_eq!(ids, ["1000"; 4]);
+    std::io::stdout().write_all(&listing()).unwrap();
+}
+
+fn listing() -> Vec<u8> {
+    let length = u8::try_from(ENTRY.len()).unwrap();
+    [&[0, 0, 0, 0, length][..], ENTRY.as_bytes()].concat()
+}
+
 fn terminal() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     assert!(matches!(args.len(), 5 | 7));
@@ -47,8 +66,13 @@ fn terminal() {
         ]
     );
     assert!(args[4].starts_with("/run/user/1000/td-auth-terminal-"));
-    let task = args.len() == 7;
-    assert!(args[4].ends_with(if task { "-2.ready" } else { "-1.ready" }));
+    let entry = args.get(5).is_some_and(|flag| flag == "--entry");
+    let task = args.len() == 7 && !entry;
+    let handle = if entry { 3 } else { 1 + u8::from(task) };
+    assert!(args[4].ends_with(&format!("-{handle}.ready")));
+    if entry {
+        assert_eq!(&args[5..], ["--entry", ENTRY]);
+    }
     if task {
         assert_eq!(
             &args[5..],
@@ -130,7 +154,9 @@ fn terminal() {
         "/run/td-compositor/1000/td-control"
     );
     fs::write(
-        if task {
+        if entry {
+            "/run/user/1000/entry-evidence"
+        } else if task {
             "/run/user/1000/task-terminal-evidence"
         } else {
             "/run/user/1000/terminal-evidence"
@@ -187,6 +213,34 @@ fn peer(denied: bool, placement_denied: bool) {
             break;
         }
         assert_eq!(status, [0x82, 0], "task terminal failed: {status:?}");
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // The human's own entries: listed by a program of theirs, and one of
+    // them started by its name.
+    let listed = loop {
+        connection.send(&[0x37]).unwrap();
+        let answer = connection.receive().unwrap();
+        if answer != [0xb7, 0] {
+            break answer;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    // The reader needs no session cgroup, as no program is started.
+    assert_eq!(listed, [&[0xb7, 1][..], &listing()].concat());
+    connection
+        .send(&[&[0x38][..], ENTRY.as_bytes()].concat())
+        .unwrap();
+    let started = connection.receive().unwrap();
+    assert_eq!(started, [0x81, 0, 0, 0, 0, 0, 0, 0, 3]);
+    loop {
+        connection.send(&[2, 0, 0, 0, 0, 0, 0, 0, 3]).unwrap();
+        let status = connection.receive().unwrap();
+        if status == [0x82, if placement_denied { 2 } else { 1 }] {
+            break;
+        }
+        assert_eq!(status, [0x82, 0], "entry failed: {status:?}");
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -370,6 +424,10 @@ fn init() {
         fs::read_to_string("/run/user/1000/task-terminal-evidence").unwrap(),
         "uid 1000; null stdio; no authority descriptor\n"
     );
+    assert_eq!(
+        fs::read_to_string("/run/user/1000/entry-evidence").unwrap(),
+        "uid 1000; null stdio; no authority descriptor\n"
+    );
     if Path::new("/bin/td-web").exists() {
         web::run();
     }
@@ -377,6 +435,7 @@ fn init() {
         taskmgr::run();
     }
     fs::remove_file("/run/user/1000/terminal-evidence").unwrap();
+    fs::remove_file("/run/user/1000/entry-evidence").unwrap();
     fs::remove_file("/run/user/1000/task-terminal-evidence").unwrap();
     attempt(true, true, false);
     assert!(!Path::new("/run/user/1000/terminal-evidence").exists());
@@ -588,7 +647,11 @@ fn main() {
             .file_name()
             .is_some_and(|name| name == "td-term")
     }) {
-        terminal();
+        if args.get(1).is_some_and(|verb| verb == "entries") {
+            entries();
+        } else {
+            terminal();
+        }
         return;
     }
     match args.get(1).map(String::as_str) {
