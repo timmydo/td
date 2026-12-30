@@ -85,6 +85,7 @@ fn seen(run: u64, remote: Option<&str>, here: u64, running: bool) -> Vec<Call> {
         u(1),
         u(5_000),
         u(2),
+        flag(false),
         flag(running),
         a(id(EPOCH)),
     ];
@@ -517,16 +518,20 @@ fn past_the_switch_a_copy_takes_only_new_mail_until_told_to_go_back() {
 fn a_copy_that_stands_still_shows_since_when() {
     with_world(|m, _, e, clock| {
         ok(m.txn(e, OWNER, &open("there.test", false, false)));
-        let mut at = |here: u64| {
+        let mut at = |moves: bool| {
             clock.advance_ms(1_000);
-            ok(m.txn(e, COPY, &seen(1, None, here, true)));
+            let mut calls = seen(1, None, 1, true);
+            calls[0].1[9] = flag(moves);
+            ok(m.txn(e, COPY, &calls));
             Row::read(m, e).times()
         };
-        let (first, moved) = at(1);
+        let (first, moved) = at(false);
         assert_eq!(first, moved);
-        assert_eq!(at(1), (first + 1_000, moved));
-        assert_eq!(at(1), (first + 2_000, moved));
-        assert_eq!(at(2), (first + 3_000, first + 3_000));
+        assert_eq!(at(false), (first + 1_000, moved));
+        assert_eq!(at(false), (first + 2_000, moved));
+        // It does something that no number shows.
+        assert_eq!(at(true), (first + 3_000, first + 3_000));
+        assert_eq!(at(false), (first + 4_000, first + 3_000));
     });
 }
 

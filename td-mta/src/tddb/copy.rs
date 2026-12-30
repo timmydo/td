@@ -275,6 +275,9 @@ struct Run<'a> {
     /// The size of the messages counted.
     bytes: Cell<u64>,
     told: Cell<Option<Instant>>,
+    /// Whether it did something since then. No number shows that a pass goes
+    /// over what the one before did.
+    moved: Cell<bool>,
     homes: RefCell<Homes>,
     /// The folder here that is the inbox.
     inbox: Cell<Option<Id>>,
@@ -357,6 +360,7 @@ impl<'a> Run<'a> {
             count: Cell::default(),
             bytes: Cell::default(),
             told: Cell::default(),
+            moved: Cell::default(),
             homes: RefCell::new(BudgetMap::new(budget)?),
             inbox: Cell::default(),
             odd: Cell::default(),
@@ -460,6 +464,7 @@ impl Run<'_> {
             Value::Uint(self.bytes.get().max(all)),
             // Nothing is deleted yet.
             Value::Uint(0),
+            Value::Bool(self.moved.get()),
             Value::Bool(running),
             Value::Bytes(self.copy.epoch.as_bytes()),
         ]
@@ -474,11 +479,13 @@ impl Run<'_> {
         db.publish(&[call], until(job), |_, _| ())
             .map_err(refusal)?;
         self.told.set(Some(Instant::now()));
+        self.moved.set(false);
         Ok(())
     }
 
-    /// The same, now and then.
+    /// The same, now and then, after each thing that was done.
     fn moving(&self) -> Result<(), Halt> {
+        self.moved.set(true);
         let recent = |told: Instant| told.elapsed() < TELL;
         if self.told.get().is_some_and(recent) {
             return Ok(());

@@ -4202,11 +4202,13 @@ query copies(first bytes(16)) for owner {
 }
 
 -- How far a run is, and whether it goes on: only the owner opens it again.
--- The account's id there is kept once it is known; another one later is
--- `conflict`.
+-- `moved` says that it did something since it was told last, which these
+-- numbers need not show. The account's id there is kept once it is known;
+-- another one later is `conflict`.
 command copy_seen(account bytes(16), run u64, remote text(255)?,
                   state text(32), there u64, here u64, failed u64, bytes u64,
-                  gone u64, running bool, epoch bytes(16)) for copy {
+                  gone u64, moved bool, running bool, epoch bytes(16))
+        for copy {
     require one store_identity where singleton = true and epoch = $epoch
         else epoch;
     require one copies where account = $account and run = $run and running
@@ -4218,10 +4220,8 @@ command copy_seen(account bytes(16), run u64, remote text(255)?,
     update copies set remote = coalesce(remote, $remote), state = $state,
             there = $there, here = $here, failed = $failed, bytes = $bytes,
             gone = $gone, running = $running, seen_at = now(),
-            moved_at = case when state != $state or there != $there
-                or here != $here or failed != $failed or bytes != $bytes
-                or gone != $gone or running != $running then now()
-                else moved_at end
+            moved_at = case when $moved or state != $state
+                or running != $running then now() else moved_at end
         where account = $account;
 }
 

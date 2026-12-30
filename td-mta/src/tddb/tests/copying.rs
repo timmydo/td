@@ -1,8 +1,9 @@
 //! Copying an account from a made-up server.
 use super::{
-    super::{Copy, Count, Halt, Space},
+    super::{Copy, Count, Halt, Owner, Space},
     blobs::{download, usage},
     changes::{ask, emails, folder, set},
+    settings::soon,
     *,
 };
 use crate::copying::{
@@ -1966,6 +1967,65 @@ fn a_run_writes_nothing_while_the_clock_is_wrong() {
         assert!(!state(&site).3, "{before}");
     }
     assert_eq!(stored.len(), 5, "{stored:?}");
+}
+
+/// A second run goes over what is here already, and no number changes. The
+/// store hears all the same that it does something.
+#[test]
+fn a_run_moves_also_where_no_number_shows_it() {
+    struct Slow<'a>(&'a RefCell<Fake>, &'a [usize]);
+    impl Remote for Slow<'_> {
+        fn ask(
+            &mut self,
+            ask: Ask<'_>,
+            take: &mut dyn FnMut(&[u8]) -> Result<(), crate::outbound_http::Error>,
+        ) -> Result<(), There> {
+            // Longer than the time after which the store is told again.
+            if self.1.contains(&(self.0.borrow().asked + 1)) {
+                std::thread::sleep(Duration::from_millis(5_200));
+            }
+            (&mut self.0).ask(ask, take)
+        }
+    }
+    let site = Site::new();
+    let fake = RefCell::new(account());
+    open(&site);
+    copy(&site, &fake).unwrap();
+    open(&site);
+    let before = fake.borrow().asked;
+    copy(&site, &fake).unwrap();
+    let after = fake.borrow().asked;
+    assert!(after > before + 3);
+    open(&site);
+    // The last is about the receipts, and the fourth last about the list.
+    let slow = [after - before - 3, after - before].map(|at| after + at);
+    let rows = RefCell::new(Vec::new());
+    let looks = || {
+        let mut owner = Owner::open(site.service().store, soon(), true).unwrap();
+        let row = owner.copied(ALICE).unwrap().unwrap();
+        let numbers = (row.there, row.here, row.failed);
+        rows.borrow_mut()
+            .push((row.state.to_string(), numbers, row.moved_at));
+        true
+    };
+    let copy = Copy {
+        store: site.service().store,
+        epoch: StoreEpoch::from_bytes(site.epoch),
+        account: ALICE,
+        run: store_run(&site),
+        space: Space::ANY,
+        usable: &looks,
+        wait: &|_| false,
+    };
+    copy.run(Ok(Slow(&fake, &slow)), SESSION).unwrap();
+    // Before it told of the receipts, and before it kept its report.
+    let rows = rows.into_inner();
+    let [.., first, second, _] = rows.as_slice() else {
+        panic!("{rows:?}");
+    };
+    assert_eq!(first.0, "looking for what is left", "{rows:?}");
+    assert_eq!((&first.0, first.1), (&second.0, second.1), "{rows:?}");
+    assert!(second.2 >= first.2 + 5_000, "{rows:?}");
 }
 
 /// The operator closes the copy before the answer to one request after the
