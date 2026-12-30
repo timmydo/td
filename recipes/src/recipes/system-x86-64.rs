@@ -1469,6 +1469,7 @@ const TD_UTIL_APPLETS: &[&str] = &[
     "chmod",
     "chown",
     "whoami",
+    "id",
 ];
 
 /// The core file/text userland, served by the uutils `coreutils` multicall (#547). Every
@@ -1479,8 +1480,7 @@ const TD_UTIL_APPLETS: &[&str] = &[
 /// declared and stages it at its canonical path. uutils is dynamically linked, so — unlike static busybox — it pulls its
 /// reachable runtime store closure onto the erofs root.
 const UUTILS_APPLETS: &[&str] = &[
-    "ls", "echo", "id", "df", "du", "sync", "date", "tty", "mknod", "kill", "mkfifo", "timeout",
-    "stat",
+    "ls", "echo", "df", "du", "sync", "date", "tty", "mknod", "kill", "mkfifo", "timeout", "stat",
 ];
 
 enum CoreProbe {
@@ -4971,6 +4971,7 @@ fn td_util_probe_args(applet: &str) -> &'static str {
 
 fn td_util_probe_command(applet: &str) -> String {
     let whole = match applet {
+        "id" => Some("/bin/id -u"),
         "whoami" => Some("/bin/whoami"),
         "chown" => Some("/bin/chown --help"),
         "chmod" => Some("/bin/chmod --help"),
@@ -14860,13 +14861,13 @@ td_login() {
             "uname", "true", "false", "link", "unlink", "basename", "dirname", "pwd", "printenv",
             "env", "yes", "head", "tail", "wc", "tee", "uniq", "cut", "tr", "sort", "fold", "seq",
             "dd", "expr", "sleep", "cat", "printf", "mkdir", "rmdir", "rm", "touch", "mktemp",
-            "readlink", "mv", "ln", "cp", "install", "chmod", "chown", "whoami",
+            "readlink", "mv", "ln", "cp", "install", "chmod", "chown", "whoami", "id",
         ];
         let Step::ToolFarm { links } = post_rust_tool_farm() else {
             panic!("missing build tools");
         };
         const IMAGE_ONLY: &[&str] = &[
-            "link", "unlink", "printenv", "yes", "fold", "seq", "dd", "chown", "whoami",
+            "link", "unlink", "printenv", "yes", "fold", "seq", "dd", "chown", "whoami", "id",
         ];
         for name in STATIC_CORE {
             assert!(

@@ -155,7 +155,7 @@ fn prove_userland(
          test \"$rc\" = 124 || exit 98\n\
          lines=$(\"$util\" yes striped | \"$util\" head -n 2)\n\
          test \"$lines\" = \"$(printf '%s\\n' striped striped)\" || exit 98\n\
-         uu_id=$(\"$uutils\" id -u)\n\
+         uu_id=$(\"$util\" id -u)\n\
          case \"$uu_id\" in ''|*[!0-9]*) exit 98 ;; esac\n\
          \"$uutils\" --list >/tmp/td-userland/uutils-list || exit 99\n\
          rc=0; \"$txt\" grep -F -x stdbuf /tmp/td-userland/uutils-list >/dev/null || rc=$?; [ \"$rc\" = 1 ] || exit 100\n\

@@ -177,6 +177,7 @@ const APPLETS: &[(&str, Applet)] = &[
     ("gzip", Applet::Text(gz::gzip)),
     ("head", Applet::Bytes(sections::head)),
     ("hwcheck", Applet::Text(hwcheck::run)),
+    ("id", Applet::Bytes(identity::id)),
     ("install", Applet::Bytes(fileops::install)),
     ("less", Applet::Text(less::run)),
     ("link", Applet::Bytes(links::link)),

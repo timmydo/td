@@ -2,11 +2,13 @@
 use crate::allocation::Alloc;
 use std::fs::File;
 use std::io::{self, ErrorKind, Read};
+use std::path::Path;
 
 struct Account<'a> {
     name: &'a [u8],
     id: u32,
     gid: Option<u32>,
+    members: &'a [u8],
 }
 
 fn number(raw: &[u8]) -> Option<u32> {
@@ -27,15 +29,19 @@ fn parse_record(line: &[u8], user: bool) -> Option<Account<'_>> {
         return None;
     }
     let id = number(fields.nth(1)?)?;
-    let gid = if user {
+    let (gid, members) = if user {
         let gid = number(fields.next()?)?;
         fields.nth(2)?;
-        Some(gid)
+        (Some(gid), b"".as_slice())
     } else {
-        fields.next()?;
-        None
+        (None, fields.next()?)
     };
-    fields.next().is_none().then_some(Account { name, id, gid })
+    fields.next().is_none().then_some(Account {
+        name,
+        id,
+        gid,
+        members,
+    })
 }
 
 fn account<T>(
@@ -43,7 +49,7 @@ fn account<T>(
     user: bool,
     select: impl FnMut(Account<'_>) -> io::Result<Option<T>>,
 ) -> io::Result<Option<T>> {
-    let file = File::open(if user { "/etc/passwd" } else { "/etc/group" })?;
+    let file = system().file(user)?;
     read_account(a, file, user, select)
 }
 
@@ -89,14 +95,7 @@ fn read_account<T>(
 }
 
 pub(crate) fn lookup(a: &Alloc, user: bool, id: u32) -> io::Result<Option<Vec<u8>>> {
-    account(a, user, |entry| {
-        if entry.id != id {
-            return Ok(None);
-        }
-        crate::allocation::copy_vec(a, entry.name)
-            .map(Some)
-            .map_err(|_| ErrorKind::OutOfMemory.into())
-    })
+    system().lookup(a, user, id)
 }
 
 pub(crate) fn resolve(a: &Alloc, user: bool, name: &[u8]) -> io::Result<Option<u32>> {
@@ -111,6 +110,89 @@ pub(crate) fn primary(a: &Alloc, name: &[u8], uid: Option<u32>) -> io::Result<Op
             Ok(None)
         }
     })
+}
+
+pub(crate) struct Database<'a> {
+    pub passwd: &'a Path,
+    pub group: &'a Path,
+}
+
+pub(crate) fn system() -> Database<'static> {
+    Database {
+        passwd: Path::new("/etc/passwd"),
+        group: Path::new("/etc/group"),
+    }
+}
+
+pub(crate) struct User {
+    pub name: Vec<u8>,
+    pub uid: u32,
+    pub gid: u32,
+}
+
+fn copy_name(a: &Alloc, name: &[u8]) -> io::Result<Vec<u8>> {
+    crate::allocation::copy_vec(a, name).map_err(|_| ErrorKind::OutOfMemory.into())
+}
+
+impl Database<'_> {
+    fn file(&self, user: bool) -> io::Result<File> {
+        File::open(if user { self.passwd } else { self.group })
+    }
+
+    pub fn lookup(&self, a: &Alloc, user: bool, id: u32) -> io::Result<Option<Vec<u8>>> {
+        read_account(a, self.file(user)?, user, |entry| {
+            if entry.id == id {
+                Ok(Some(copy_name(a, entry.name)?))
+            } else {
+                Ok(None)
+            }
+        })
+    }
+
+    pub fn user(&self, a: &Alloc, operand: &[u8]) -> io::Result<Option<User>> {
+        let uid = number(operand.strip_prefix(b"+").unwrap_or(operand));
+        let mut numeric = None;
+        let named = read_account(a, self.file(true)?, true, |entry| {
+            let Some(gid) = entry.gid else {
+                return Ok(None);
+            };
+            let exact = entry.name == operand;
+            if !exact && (numeric.is_some() || uid != Some(entry.id)) {
+                return Ok(None);
+            }
+            let user = User {
+                name: copy_name(a, entry.name)?,
+                uid: entry.id,
+                gid,
+            };
+            if exact {
+                return Ok(Some(user));
+            }
+            numeric = Some(user);
+            Ok(None)
+        })?;
+        Ok(named.or(numeric))
+    }
+
+    pub fn memberships(
+        &self,
+        a: &Alloc,
+        name: &[u8],
+        mut add: impl FnMut(u32) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let file = match self.file(false) {
+            Ok(file) => file,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        read_account(a, file, false, |entry| {
+            if entry.members.split(|&b| b == b',').any(|v| v == name) {
+                add(entry.id)?;
+            }
+            Ok(None::<()>)
+        })?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
