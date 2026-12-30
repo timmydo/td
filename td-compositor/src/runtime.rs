@@ -14174,10 +14174,14 @@ mod tests {
         rt.desktop_input(&DESKTOP_ALLOWANCE, Request::Prompt(b"ask"))
             .unwrap();
         let (id, ..) = rt.take_agent_capture().unwrap();
+        let until = |rt: &mut Runtime| rt.prompt_mut().unwrap().pending.as_ref().unwrap().1;
+        let round = until(&mut rt);
         assert_eq!(
             heard(&ask_command(&mut rt, id, &b"echo\n".repeat(50))),
             Some(Some(Verdict::Hidden))
         );
+        // It is not shown, so the round gets no time for it.
+        assert_eq!(until(&mut rt), round);
         let y = |rt: &mut Runtime| {
             for down in [true, false] {
                 rt.desktop_input(&DESKTOP_ALLOWANCE, Request::Key { code: 21, down })
@@ -14185,6 +14189,7 @@ mod tests {
             }
         };
         let peer = ask_command(&mut rt, id, b"ls");
+        assert!(until(&mut rt) > round);
         y(&mut rt);
         assert_eq!(heard(&peer), None);
         rt.prompt_mut().unwrap().command.as_mut().unwrap().sight =

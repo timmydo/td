@@ -17,6 +17,21 @@ fn valid_history(history: &td_agent_prompt::History) -> bool {
     })
 }
 
+/// Lays a command out for a display, and whether that is another than
+/// before. None when it cannot be shown there. A viewer's keys do not say
+/// what it showed when they were pressed, so there a command has one page
+/// or none.
+fn lay_out(
+    approval: &mut td_agent_prompt::Approval,
+    size: crate::output::OutputDimensions,
+    viewer: bool,
+) -> Option<bool> {
+    approval
+        .count(size.width, size.height)
+        .filter(|pages| !viewer || *pages == 1)?;
+    approval.lay_out(size.width, size.height)
+}
+
 impl Runtime {
     fn copy_prompt(&mut self) -> Result<(), String> {
         self.revalidate_prompt();
@@ -650,9 +665,11 @@ impl Runtime {
         if !self.command_live(id) || stream.set_nonblocking(true).is_err() {
             return;
         }
+        let (size, viewer) = (self.desktop_dimensions(), self.desktop.prompt.is_some());
         let Some(approval) = field
             .split_at_checked(td_agent_prompt::COMMAND)
             .and_then(|(command, why)| Approval::new(command, why))
+            .and_then(|mut approval| lay_out(&mut approval, size, viewer).map(|_| approval))
         else {
             let _ = stream.write_all(&[Verdict::Hidden.byte()]);
             return;
@@ -671,7 +688,6 @@ impl Runtime {
                 stream,
             });
         }
-        self.lay_out_command();
         if self.asking() {
             self.repaint();
         }
@@ -688,25 +704,15 @@ impl Runtime {
 
     /// Lays the open command out for the display as it is now, from its
     /// first page when that is another, and ends one that cannot be shown.
-    /// A viewer's keys do not say what it showed when they were pressed, so
-    /// there a command has one page or none.
     pub(super) fn lay_out_command(&mut self) {
-        let size = self.desktop_dimensions();
-        let viewer = self.desktop.prompt.is_some();
+        let (size, viewer) = (self.desktop_dimensions(), self.desktop.prompt.is_some());
         let Some(request) = self.prompt_mut().and_then(|p| p.command.as_mut()) else {
             return;
         };
-        let fits = request
-            .approval
-            .count(size.width, size.height)
-            .is_some_and(|pages| !viewer || pages == 1);
-        match request.approval.lay_out(size.width, size.height) {
-            Some(other) if fits => {
-                if other {
-                    self.renew_sight();
-                }
-            }
-            _ => self.settle_command(td_agent_prompt::Verdict::Hidden),
+        match lay_out(&mut request.approval, size, viewer) {
+            Some(true) => self.renew_sight(),
+            Some(false) => {}
+            None => self.settle_command(td_agent_prompt::Verdict::Hidden),
         }
     }
 
