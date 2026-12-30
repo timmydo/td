@@ -351,7 +351,7 @@ struct Choices {
     kept_at: Option<usize>,
     can_split: bool,
     // A control can carry a side through spaces which still hang.
-    hanging: i64,
+    hanging: edges::Hanging,
     // A later nowrap run or cluster can rule out splitting at overflow.
     emergency_at: Option<usize>,
     // Width required for any deferred dash beside a float.
@@ -360,10 +360,13 @@ struct Choices {
 impl Choices {
     fn remember(&mut self, at: usize, item: &Pending) {
         let content = item.content;
-        if item.hangs() {
-            self.hanging = self.hanging.saturating_add(item.advance);
-        } else if item.solid() {
-            self.hanging = 0;
+        // A moved blank brings both its space and the sides that closed it.
+        if item.hangs() || matches!(item.rule, edges::Item::Blank) {
+            self.hanging
+                .hold_space(item.advance - item.leading - item.trailing);
+        }
+        if item.solid() {
+            self.hanging.settle(item.rule);
         }
         if self.can_split
             && matches!(
@@ -385,6 +388,14 @@ impl Choices {
         self.kept_at = None;
         self.wrap_at = Some(at);
         self.deferred = None;
+    }
+    fn recheck_dash(&mut self, at: usize, p: &Pending, room: u32, beside: bool) {
+        if let Content::Text {
+            hyphen: Some(dash), ..
+        } = p.content
+        {
+            self.dash(at + 1, p.pen + p.advance, dash, room, beside);
+        }
     }
     fn dash(&mut self, at: usize, pen: i64, dash: Dash, room: u32, beside: bool) {
         // Moving a tail can leave its first hyphen without a prefix.
@@ -1030,13 +1041,8 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
         if self.choices.deferred.take().is_some() {
             counters.step(self.pending.len())?;
             for (at, p) in self.pending.iter().enumerate() {
-                if let Content::Text {
-                    hyphen: Some(dash), ..
-                } = p.content
-                {
-                    self.choices
-                        .dash(at + 1, p.pen, dash, self.width, self.beside.is_some());
-                }
+                self.choices
+                    .recheck_dash(at, p, self.width, self.beside.is_some());
             }
         }
         Ok(())
@@ -1448,7 +1454,7 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
                 - if item.solid() {
                     0
                 } else {
-                    flow.choices.hanging
+                    flow.choices.hanging.width()
                 }
         };
         if needs_fit && self.choices.ordinary().is_none() && self.beside.is_some() {
@@ -1656,13 +1662,8 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
             }
             self.choices.remember(at, p);
             pen = pen.checked_add(p.advance).ok_or(Error::Invalid)?;
-            if let Content::Text {
-                hyphen: Some(dash), ..
-            } = p.content
-            {
-                self.choices
-                    .dash(at + 1, pen, dash, self.width, self.beside.is_some());
-            }
+            self.choices
+                .recheck_dash(at, p, self.width, self.beside.is_some());
         }
         self.pen = pen;
         Ok(())
@@ -1774,8 +1775,12 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
         let end = prefix.iter().rposition(|p| !p.hangs()).map_or(0, |i| i + 1);
         let mut hang = end;
         if !hyphen {
-            for (i, p) in prefix.iter().take(end).enumerate().rev() {
+            for (i, p) in prefix.iter_mut().take(end).enumerate().rev() {
                 if p.solid() {
+                    if matches!(p.rule, edges::Item::Blank) {
+                        p.content = Content::Empty;
+                        hang = i;
+                    }
                     break;
                 }
                 if p.hangs() {

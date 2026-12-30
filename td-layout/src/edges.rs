@@ -254,6 +254,31 @@ impl Item {
     }
 }
 
+/// Spaces wait through controls. When a space becomes a blank badge,
+/// its sides make earlier spaces interior, but its own glyph still hangs.
+#[derive(Default)]
+pub(crate) struct Hanging {
+    earlier: i64,
+    last: i64,
+}
+impl Hanging {
+    pub(crate) fn width(&self) -> i64 {
+        self.earlier.saturating_add(self.last)
+    }
+    pub(crate) fn hold_space(&mut self, advance: i64) {
+        self.earlier = self.width();
+        self.last = advance;
+    }
+    /// Return the width that becomes interior at a solid item.
+    pub(crate) fn settle(&mut self, item: Item) -> i64 {
+        if matches!(item, Item::Blank) {
+            core::mem::take(&mut self.earlier)
+        } else {
+            core::mem::take(self).width()
+        }
+    }
+}
+
 pub(crate) enum Close {
     Attach,
     Omit,
@@ -454,7 +479,7 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
                 }
                 let last = self.pending.last_mut().ok_or(Error::Invalid)?;
                 last.rule = rule;
-                self.choices.hanging = 0;
+                self.choices.hanging.settle(rule);
                 last.leading = core::mem::take(&mut self.leading);
                 last.advance += last.leading;
                 self.pen += last.leading;
@@ -512,18 +537,13 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
         last.trailing += extra;
         last.advance += extra;
         let blank = matches!(last.rule, Item::Blank);
-        let gap = if blank {
-            last.advance - last.leading - last.trailing
-        } else {
-            0
-        };
         s.right = right;
         self.pen += extra;
         if !coordinate(self.pen as f64 / 64.) {
             return Err(Error::Limit("MAX_COORDINATE"));
         }
         while self.cut.is_none() && (extra > 0 || blank) {
-            let width = self.pen - self.choices.hanging - gap;
+            let width = self.pen - self.choices.hanging.width();
             if !self.over(width, 0) {
                 break;
             }
@@ -563,10 +583,6 @@ pub(super) fn position(
     let Some(mut pen) = items.first().map(|p| p.pen) else {
         return Ok(());
     };
-    if let Some(p) = items.last_mut().filter(|p| matches!(p.rule, Item::Blank)) {
-        p.content = Content::Empty;
-        p.advance = p.leading + p.trailing;
-    }
     counters.step(items.len())?;
     for p in items.iter_mut() {
         p.advance -= p.leading + p.trailing;

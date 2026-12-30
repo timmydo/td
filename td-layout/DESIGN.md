@@ -422,9 +422,11 @@ Outside decorated boxes preformatted trailing spaces and tabs still
 drop, as in prose. Within them preserved spaces and spaces with no
 wrapping keep their advances and the closing decoration. Collapsed
 hanging spaces cannot trigger an early split on that closing edge.
-A gap alone in a badge can allow a wrap after the badge. Only an
-opportunity already present before the gap permits a normal wrap
-before the badge. Kept spaces count toward fit beside floats and
+A badge containing only a collapsed space makes any earlier spaces
+interior. Its own space still hangs through invisible controls, and
+its sides stay on the line. The gap can allow a wrap after the badge.
+Only an opportunity already present before the gap permits a normal
+wrap before the badge. Kept spaces count toward fit beside floats and
 against the line width. A kept space after a wrapping gap or image
 can start a line. When one overflows, try moving the word and its
 kept spaces before breaking inside the run. A break inside that

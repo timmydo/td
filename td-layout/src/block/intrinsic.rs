@@ -5,7 +5,7 @@
 //! uses. Work is charged per box and scalar, as layout's is.
 use super::table::{units, up, Measured};
 use super::*;
-use crate::inline::edges::{self as inline_edges, Close, Item};
+use crate::inline::edges::{self as inline_edges, Close, Hanging, Item};
 use crate::inline::{
     advance, letter_spacing, shown, tab_advance, tab_interval, transformed, white_space,
 };
@@ -26,11 +26,11 @@ struct Measure {
     /// The line's pen excluding hanging spaces.
     line: i64,
     /// Hanging spaces, laid if another solid item follows.
-    pending: i64,
+    pending: Hanging,
     /// The piece no opportunity breaks, and spaces inside it pending.
     word: i64,
     leading: i64,
-    word_pending: i64,
+    word_pending: Hanging,
     min: i64,
     max: i64,
     /// A collapsible space was the last scalar, or the line just started.
@@ -54,23 +54,21 @@ impl Measure {
     fn opportunity(&mut self) {
         self.min = self.min.max(whole(self.word));
         self.word = 0;
-        self.word_pending = 0;
+        self.word_pending = Hanging::default();
     }
     fn opening(&mut self) -> i64 {
         core::mem::take(&mut self.leading).saturating_add(core::mem::take(&mut self.indent))
     }
-    fn solid(&mut self, advance: i64) {
+    fn solid(&mut self, rule: Item, advance: i64) {
         let advance = advance.saturating_add(self.opening());
         self.line = self
             .line
-            .saturating_add(self.pending)
+            .saturating_add(self.pending.settle(rule))
             .saturating_add(advance);
-        self.pending = 0;
         self.word = self
             .word
-            .saturating_add(self.word_pending)
+            .saturating_add(self.word_pending.settle(rule))
             .saturating_add(advance);
-        self.word_pending = 0;
     }
     fn note(&mut self, decision: &crate::breaks::Decision) {
         if decision.intrinsic {
@@ -78,7 +76,7 @@ impl Measure {
                 // A visible dash makes any held spaces interior.
                 self.word = self
                     .word
-                    .saturating_add(self.word_pending)
+                    .saturating_add(self.word_pending.width())
                     .saturating_add(dash);
             }
             self.opportunity();
@@ -87,27 +85,20 @@ impl Measure {
     fn atomic(&mut self, least: i64, most: i64, soft: bool, style: &ComputedStyle) {
         let edge = self.breaks.atomic(soft, style);
         self.note(&edge);
-        self.solid(least);
+        self.solid(Item::solid(soft), least);
         self.line = self.line.saturating_add(most.saturating_sub(least));
     }
     fn item(&mut self, id: BoxId, rule: Item, least: i64, most: i64) {
         self.after_break = false;
         if rule.hangs() {
             self.gap = Some(id);
-            self.pending = self.pending.saturating_add(most);
-            self.word_pending = self.word_pending.saturating_add(least);
+            self.pending.hold_space(most);
+            self.word_pending.hold_space(least);
             return;
         }
         self.last_attached = Some(id);
         self.gap = None;
-        let gap = if matches!(rule, Item::Blank) {
-            self.word_pending = 0;
-            core::mem::take(&mut self.pending)
-        } else {
-            0
-        };
-        self.solid(least);
-        self.pending = gap;
+        self.solid(rule, least);
         self.line = self.line.saturating_add(most.saturating_sub(least));
     }
     fn edge(&mut self, id: BoxId, edge: InlineEdge, style: &ComputedStyle) {
@@ -162,7 +153,7 @@ impl Measure {
         self.opportunity();
         self.max = self.max.max(whole(self.line));
         self.line = 0;
-        self.pending = 0;
+        self.pending = Hanging::default();
         self.last_space = true;
     }
 }
@@ -500,8 +491,11 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
                     let b = *self.styled.box_node(id).ok_or(Error::Invalid)?;
                     let (least, most) = self.block_intrinsic(id, b, None, depth + 1)?;
                     m.min = m.min.max(whole(least));
-                    m.line = m.line.saturating_add(m.pending).saturating_add(most);
-                    m.pending = 0;
+                    m.line = m
+                        .line
+                        .saturating_add(m.pending.width())
+                        .saturating_add(most);
+                    m.pending = Hanging::default();
                     continue;
                 }
                 // An inline-block: whole, its own widths with its edges,
@@ -590,8 +584,8 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
                                     interval,
                                 )
                             };
-                            let least = tab(m.word, m.word_pending);
-                            let most = tab(m.line, m.pending);
+                            let least = tab(m.word, m.word_pending.width());
+                            let most = tab(m.line, m.pending.width());
                             m.item(id, rule, least, most);
                         } else if shown == ' ' {
                             let width = advance(self.metrics, style, ' ', spacing);

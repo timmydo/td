@@ -896,6 +896,80 @@ mod cases {
     }
 
     #[test]
+    fn inline_badge_only_its_own_space_hangs() {
+        for (mode, prefix, expected) in [
+            ("pre-wrap", "a  ", 44.),
+            ("pre", "a\t", 84.),
+            ("normal", "a \u{200d}", 36.),
+        ] {
+            let css =
+                format!("body{{white-space:{mode}}}span{{white-space:normal;padding-left:20px}}");
+            compare_inline_edges(&format!("{prefix}<span> </span>"), &css, expected);
+        }
+    }
+
+    #[test]
+    fn inline_badge_space_hangs_through_controls() {
+        for control in [
+            "\u{200d}",
+            "\u{200b}",
+            "\u{2060}",
+            "\u{feff}",
+            "\u{ad}",
+            "\u{200b}\u{200d}",
+        ] {
+            for (mode, prefix, before) in [
+                ("normal", "a", 8.),
+                ("normal", "a \u{200d}", 16.),
+                ("pre-wrap", "a  ", 24.),
+                ("pre", "a\t", 64.),
+            ] {
+                let css = format!(
+                    "body{{white-space:{mode}}}span{{white-space:normal;padding:0 10px}}i{{padding:0 5px}}"
+                );
+                for (suffix, width) in [
+                    (control.to_string(), 20.),
+                    (format!("<i>{control}</i>"), 30.),
+                    (format!("{control}<br>"), 20.),
+                    (format!("<i>{control}</i>b"), 46.),
+                ] {
+                    let text = format!("{prefix}<span> </span>{suffix}");
+                    compare_inline_edges(&text, &css, before + width);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn inline_badge_control_sides_fit_without_the_space() {
+        let html = "a<span> </span><i>\u{200d}</i>";
+        for sides in ["padding-left:10px", "padding-right:10px", "padding:0 5px"] {
+            let css = format!("span{{padding:0 10px}}i{{{sides}}}");
+            assert_eq!(widths(html, &css, 38.), [38.], "{css}");
+            // Closing the badge moves it with the word to a new line.
+            let moved = Laid::new(&format!("aa {html}"), &css, 38.);
+            assert_eq!(moved.out.lines.len(), 2, "{css}");
+            let line = &moved.out.lines[1];
+            assert_eq!(line.width, 38., "{css}");
+            assert_eq!(line.inlines()[0].border.width, 20.);
+            assert_eq!(line.inlines()[1].border.x, 28.);
+        }
+    }
+
+    #[test]
+    fn inline_badge_deferred_dash_includes_both_sides() {
+        // The next 4 px letter fits beside the taller float, the 28 px
+        // hyphenated prefix only below both.
+        let css = "div{float:left;width:6px;height:30px}#short{float:right;height:10px}
+                   span{padding:0 6px}i{letter-spacing:-4px}";
+        let html = "<div id=short></div><div></div>a<span>\u{ad}</span><i>b</i>ccc";
+        let p = Laid::new(html, css, 32.);
+        let line = &p.out.lines[0];
+        assert_eq!((line.y, line.width), (30., 28.));
+        assert_eq!(line.end(), LineEnd::Wrap);
+    }
+
+    #[test]
     fn inline_controls_fit_the_opening_side() {
         for (html, css) in [
             ("aaaa <span>&#xad;</span>", "span{padding-left:20px}"),
