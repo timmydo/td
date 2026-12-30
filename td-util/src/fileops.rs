@@ -4,8 +4,10 @@ use std::ffi::{OsStr, OsString};
 use std::fs::Metadata;
 use std::fs::{FileTimes, OpenOptions};
 use std::io::{self, ErrorKind, Write};
+use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::fs::OpenOptionsExt;
+use std::path::PathBuf;
 pub(super) type Status = Result<u8, String>;
 
 pub(super) struct Options<'a> {
@@ -454,6 +456,141 @@ pub fn touch(a: &Alloc, args: &[OsString]) -> Status {
     })
 }
 
+fn oom(_: allocation::Error) -> io::Error {
+    ErrorKind::OutOfMemory.into()
+}
+
+pub(super) fn child(a: &Alloc, dir: &Path, name: &OsStr) -> io::Result<PathBuf> {
+    let base = dir.as_os_str().as_bytes();
+    let slash = !base.is_empty() && !base.ends_with(b"/");
+    let len = base
+        .len()
+        .checked_add(usize::from(slash))
+        .and_then(|n| n.checked_add(name.len()))
+        .ok_or(ErrorKind::OutOfMemory)?;
+    let mut raw = allocation::with_capacity_in(a, len).map_err(oom)?;
+    allocation::extend_from_slice_in(a, &mut raw, base).map_err(oom)?;
+    if slash {
+        allocation::push_in(a, &mut raw, b'/').map_err(oom)?;
+    }
+    allocation::extend_from_slice_in(a, &mut raw, name.as_bytes()).map_err(oom)?;
+    Ok(OsString::from_vec(raw).into())
+}
+
+fn write_path(out: &mut impl Write, path: &Path, end: &[u8]) -> io::Result<()> {
+    out.write_all(path.as_os_str().as_bytes())?;
+    out.write_all(end)
+}
+
+fn temp_letter(byte: u8) -> Option<u8> {
+    // Reject the two spare six-bit values to keep each letter equally likely.
+    b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+        .get(usize::from(byte & 63))
+        .copied()
+}
+
+fn fill_template(bytes: &mut [u8]) -> crate::text::Work {
+    let mut pool = [0; 64];
+    let mut slots = bytes.iter_mut();
+    while slots.len() != 0 {
+        td_primitives::random::fill(&mut pool)
+            .map_err(|_| crate::text::Error::Usage("entropy unavailable"))?;
+        for letter in pool.iter().copied().filter_map(temp_letter) {
+            let Some(slot) = slots.next() else {
+                break;
+            };
+            *slot = letter;
+        }
+    }
+    Ok(())
+}
+
+fn create_temp(a: &Alloc, opt: &Options<'_>, out: &mut impl Write) -> crate::text::Work {
+    use crate::text::Error::Usage;
+    if opt.paths.len() > 1 {
+        return Err(Usage("usage: mktemp [-d] [-p DIR] [TEMPLATE]"));
+    }
+    let template = opt
+        .paths
+        .first()
+        .copied()
+        .unwrap_or(Path::new("tmp.XXXXXXXXXX"));
+    if opt.value.is_some() && template.is_absolute() {
+        return Err(Usage("absolute template with -p"));
+    }
+    let name = template.as_os_str();
+    let n = name
+        .as_bytes()
+        .iter()
+        .rev()
+        .take_while(|&&b| b == b'X')
+        .count();
+    if n < 3 {
+        return Err(Usage("template must end in at least three X characters"));
+    }
+    let env;
+    let root = match opt.value {
+        Some(dir) if !dir.is_empty() => Path::new(dir),
+        None if !opt.paths.is_empty() => Path::new(""),
+        _ => {
+            env = std::env::var_os("TMPDIR");
+            env.as_deref()
+                .filter(|p| !p.is_empty())
+                .map(Path::new)
+                .unwrap_or(Path::new("/tmp"))
+        }
+    };
+    let mut raw = child(a, root, name)?.into_os_string().into_vec();
+    let offset = raw.len().saturating_sub(n);
+    for _ in 0..1024 {
+        let end = raw.get_mut(offset..).ok_or(Usage("bad template"))?;
+        fill_template(end)?;
+        let path = Path::new(OsStr::from_bytes(&raw));
+        let result = if opt.has(b'd') {
+            fs::DirBuilder::new().mode(0o700).create(path)
+        } else {
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)
+                .map(drop)
+        };
+        match result {
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+            Ok(()) => {
+                write_path(out, path, b"\n")?;
+                out.flush()?;
+                return Ok(());
+            }
+        }
+    }
+    Err(Usage("could not reserve a unique temporary name"))
+}
+
+pub fn mktemp(a: &Alloc, args: &[OsString]) -> Status {
+    if let Some(info) = crate::text::info(args, "mktemp", "[-d] [-p DIR] [TEMPLATE]") {
+        return info;
+    }
+    let opt = match options(a, args, "dp", b'p') {
+        Ok(opt) => opt,
+        Err(message) => {
+            if !message.is_empty() {
+                let _ = writeln!(io::stderr().lock(), "mktemp: {message}");
+            }
+            return Ok(1);
+        }
+    };
+    match create_temp(a, &opt, &mut io::stdout().lock()) {
+        Ok(()) => Ok(0),
+        Err(e) => {
+            let _ = writeln!(io::stderr().lock(), "mktemp: {e}");
+            Ok(1)
+        }
+    }
+}
+
 #[cfg(test)]
 mod legacy_tests {
     #![allow(clippy::unwrap_used)]
@@ -611,6 +748,49 @@ mod tests {
 
     fn scratch(tag: &str) -> td_fs::TempDir {
         td_fs::TempDir::new(tag).unwrap()
+    }
+
+    #[test]
+    fn mktemp_alphabet_is_uniform_and_only_alphanumeric() {
+        let mut counts = [0u8; 256];
+        for letter in (0..=255).filter_map(temp_letter) {
+            *counts.get_mut(usize::from(letter)).unwrap() += 1;
+        }
+        for (letter, count) in (0..=255u8).zip(counts) {
+            assert_eq!(count, if letter.is_ascii_alphanumeric() { 4 } else { 0 });
+        }
+    }
+
+    #[test]
+    fn mktemp_refusal_never_creates_a_file() {
+        for prefixed in [false, true] {
+            let dir = scratch("mktemp-alloc");
+            let operands = if prefixed {
+                vec!["-p".into(), dir.as_os_str().into(), "test.XXXXXX".into()]
+            } else {
+                vec![dir.join("test.XXXXXX").into_os_string()]
+            };
+            let count = || fs::read_dir(&dir).unwrap().count();
+            let mut attempts = 0;
+            loop {
+                match mktemp(&Alloc::new(attempts), &operands) {
+                    Ok(1) => {
+                        assert_eq!(count(), 0);
+                        attempts += 1;
+                        assert!(attempts <= 2);
+                    }
+                    status => {
+                        assert_eq!(status, Ok(0));
+                        assert!(attempts > 0);
+                        assert_eq!(count(), 1);
+                        break;
+                    }
+                }
+            }
+            let unlimited = Alloc::UNLIMITED;
+            assert_eq!(mktemp(&unlimited, &operands), Ok(0));
+            assert_eq!(count(), 2);
+        }
     }
 
     /// `mkdir -p` is idempotent; a bare `mkdir` over an existing dir is not.

@@ -178,6 +178,7 @@ const APPLETS: &[(&str, Applet)] = &[
     ("link", Applet::Bytes(links::link)),
     ("ln", Applet::Text(fileops::ln)),
     ("mkdir", Applet::Bytes(fileops::mkdir)),
+    ("mktemp", Applet::Bytes(fileops::mktemp)),
     ("mv", Applet::Text(fileops::mv)),
     ("od", Applet::Text(od::run)),
     ("printenv", Applet::Bytes(environment::printenv)),

@@ -27,7 +27,6 @@ pub fn recipe() -> Recipe {
         // Keep this list in sync with UUTILS_APPLETS in system-x86-64.rs.
         .features(&[
             "ls", "echo", "cp", "mv", "ln", "id", "df", "du", "chmod", "chown", "sync", "date",
-            "whoami", "tty", "mktemp", "mknod", "kill", "readlink", "install", "mkfifo", "timeout",
-            "stat",
+            "whoami", "tty", "mknod", "kill", "readlink", "install", "mkfifo", "timeout", "stat",
         ])
 }
