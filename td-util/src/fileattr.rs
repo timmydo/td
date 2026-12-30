@@ -19,7 +19,7 @@ fn usage_chown() -> String {
 /// Octal only, and 4 digits max — `chmod 07777` is the whole permission word.
 /// Refused rather than accepted-and-truncated: a symbolic operand parsed as 0
 /// would strip every bit off a path the boot depends on.
-fn parse_mode(spec: &str) -> Result<u32, String> {
+pub(super) fn parse_mode(spec: &str) -> Result<u32, String> {
     if spec.is_empty() || spec.len() > 4 || !spec.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
         return Err(format!(
             "invalid mode '{spec}' (octal only)\n{}",

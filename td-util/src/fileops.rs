@@ -1,10 +1,112 @@
-//! `ln`, `mkdir`, `mv`, `readlink` and `rm` — the directory and link work the
-//! boot scripts do before, and just after, the pivot, and that a jailed
-//! foreign runtime, which has no td loader, needs a static binary for.
+//! File commands share native path parsing and retain raw Unix path bytes.
+use crate::allocation::{self, Alloc};
+use std::ffi::{OsStr, OsString};
+use std::io::{self, ErrorKind, Write};
+pub(super) type Status = Result<u8, String>;
 
-use std::io::Write;
+pub(super) struct Options<'a> {
+    flags: u128,
+    pub value: Option<&'a OsStr>,
+    pub paths: Vec<&'a Path>,
+}
+
+impl Options<'_> {
+    pub fn has(&self, flag: u8) -> bool {
+        self.flags & (1 << flag) != 0
+    }
+}
+
+pub(super) fn invalid(a: &Alloc, msg: impl std::fmt::Display) -> String {
+    allocation::format_in(a, format_args!("{msg}")).unwrap_or_else(|_| report_out_of_memory())
+}
+
+fn report_out_of_memory() -> String {
+    crate::emit_err("td-util: out of memory\n");
+    String::new()
+}
+
+pub(super) fn options<'a>(
+    a: &Alloc,
+    args: &'a [OsString],
+    allowed: &str,
+    value: u8,
+) -> Result<Options<'a>, String> {
+    let mut opt = Options {
+        flags: 0,
+        value: None,
+        paths: Vec::new(),
+    };
+    let mut args = args.iter();
+    let mut end = false;
+    while let Some(arg) = args.next() {
+        let bytes = arg.as_bytes();
+        if end || !bytes.starts_with(b"-") || bytes == b"-" {
+            allocation::push_in(a, &mut opt.paths, Path::new(arg))
+                .map_err(|_| report_out_of_memory())?;
+            continue;
+        }
+        if bytes == b"--" {
+            end = true;
+            continue;
+        }
+        if let Some(v) = match value {
+            b'c' => bytes.strip_prefix(b"--format="),
+            b'm' => bytes.strip_prefix(b"--mode="),
+            _ => None,
+        } {
+            opt.flags |= 1 << value;
+            opt.value = Some(OsStr::from_bytes(v));
+            continue;
+        }
+        let flags = match bytes {
+            b"--parents" if allowed.contains('p') && value != b'p' => b"p".as_slice(),
+            b"--force" if matches!(allowed, "frRd" | "fT" | "sfnT") => b"f",
+            b"--no-target-directory" if allowed.contains('T') => b"T",
+            b"--symbolic" if allowed == "sfnT" => b"s",
+            b"--mode" if value == b'm' => b"m",
+            b"--format" if value == b'c' => b"c",
+            _ => bytes.get(1..).unwrap_or_default(),
+        };
+        for (i, &flag) in flags.iter().enumerate() {
+            if !flag.is_ascii() || !allowed.as_bytes().contains(&flag) {
+                return Err(invalid(a, format_args!("unknown option {}", arg.display())));
+            }
+            opt.flags |= 1 << flag;
+            if flag == value {
+                let rest = flags.get(i + 1..).unwrap_or_default();
+                opt.value = Some(if rest.is_empty() {
+                    args.next()
+                        .ok_or_else(|| invalid(a, "missing option argument"))?
+                        .as_os_str()
+                } else {
+                    OsStr::from_bytes(rest)
+                });
+                break;
+            }
+        }
+    }
+    Ok(opt)
+}
+
+pub(super) fn each(
+    paths: &[&Path],
+    name: &str,
+    mut action: impl FnMut(&Path) -> io::Result<()>,
+) -> Status {
+    let mut status = 0;
+    for path in paths {
+        if let Err(e) = action(path) {
+            let _ = writeln!(io::stderr().lock(), "{name}: {}: {e}", path.display());
+            status = 1;
+        }
+    }
+    Ok(status)
+}
+
+use std::fs;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::Path;
-
 pub fn ln(args: &[String]) -> Result<u8, String> {
     let usage = "usage: ln -s TARGET LINK";
     let mut symbolic = false;
@@ -31,37 +133,100 @@ pub fn ln(args: &[String]) -> Result<u8, String> {
     Ok(0)
 }
 
-pub fn mkdir(args: &[String]) -> Result<u8, String> {
-    let usage = "usage: mkdir [-p] DIR...";
-    let mut parents = false;
-    let mut dirs: Vec<&str> = Vec::new();
-    for a in args {
-        match a.as_str() {
-            "-p" => parents = true,
-            other if other.starts_with('-') && other.len() > 1 => {
-                return Err(format!("unrecognised option '{other}'\n{usage}"))
+fn mode(a: &Alloc, opt: &Options<'_>) -> Result<Option<u32>, String> {
+    opt.value
+        .map(|v| octal_mode(v).ok_or_else(|| invalid(a, "invalid octal mode")))
+        .transpose()
+}
+
+// chmod accepts at most four digits and formats its own errors. Only
+// hand it a validated permission word, without redundant leading zeros.
+fn octal_mode(value: &OsStr) -> Option<u32> {
+    let spec = value.to_str()?;
+    if spec.is_empty() || !spec.bytes().all(|c| matches!(c, b'0'..=b'7')) {
+        return None;
+    }
+    let digits = spec.trim_start_matches('0');
+    if digits.len() > 4 {
+        return None;
+    }
+    crate::fileattr::parse_mode(if digits.is_empty() { "0" } else { digits }).ok()
+}
+
+// Walk the original prefixes so an intervening '..' resolves through any
+// symlink just as it would during a single kernel lookup.
+fn make_parents(path: &Path) -> io::Result<()> {
+    let bytes = path.as_os_str().as_bytes();
+    for (i, &c) in bytes.iter().enumerate() {
+        if c != b'/' || i == 0 || bytes.get(i - 1) == Some(&b'/') {
+            continue;
+        }
+        let prefix = Path::new(OsStr::from_bytes(
+            bytes.get(..i).ok_or(ErrorKind::InvalidInput)?,
+        ));
+        if prefix.is_dir() {
+            continue;
+        }
+        match fs::create_dir(prefix) {
+            Ok(()) => {
+                let permissions = fs::metadata(prefix)?.permissions();
+                if permissions.mode() & 0o300 != 0o300 {
+                    fs::set_permissions(
+                        prefix,
+                        fs::Permissions::from_mode(permissions.mode() | 0o300),
+                    )?;
+                }
             }
-            other => dirs.push(other),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists && prefix.is_dir() => {}
+            Err(e) => return Err(e),
         }
     }
-    if dirs.is_empty() {
-        return Err(usage.to_string());
-    }
-    let mut status = 0u8;
-    for d in dirs {
-        // `-p` is also what makes an existing directory not an error, which is
-        // the property every `mkdir -p` in the boot scripts relies on.
-        let r = if parents {
-            std::fs::create_dir_all(d)
-        } else {
-            std::fs::create_dir(d)
-        };
-        if let Err(e) = r {
-            crate::emit_err(&format!("mkdir: {d}: {e}\n"));
-            status = 1;
+    Ok(())
+}
+
+fn make_dir(p: &Path, parents: bool, mode: Option<u32>) -> io::Result<()> {
+    let p = if parents {
+        if p.is_dir() {
+            return Ok(());
         }
+        let path = p.components().as_path();
+        make_parents(path)?;
+        path
+    } else {
+        p
+    };
+    match fs::DirBuilder::new().mode(mode.unwrap_or(0o777)).create(p) {
+        Ok(()) => {
+            if let Some(m) = mode {
+                fs::set_permissions(p, fs::Permissions::from_mode(m))
+            } else {
+                Ok(())
+            }
+        }
+        Err(e) if parents && e.kind() == ErrorKind::AlreadyExists && p.is_dir() => Ok(()),
+        Err(e) => Err(e),
     }
-    Ok(status)
+}
+
+pub fn mkdir(a: &Alloc, args: &[OsString]) -> Status {
+    if let Some(info) = crate::text::info(args, "mkdir", "[-p] [-m MODE] DIR...") {
+        return info;
+    }
+    let parsed = options(a, args, "pm", b'm').and_then(|opt| mode(a, &opt).map(|mode| (opt, mode)));
+    let (opt, mode) = match parsed {
+        Ok(config) => config,
+        Err(msg) => {
+            if !msg.is_empty() {
+                let _ = writeln!(io::stderr().lock(), "mkdir: {msg}");
+            }
+            return Ok(1);
+        }
+    };
+    if opt.paths.is_empty() {
+        crate::emit_err("mkdir: usage: mkdir [-p] [-m MODE] DIR...\n");
+        return Ok(1);
+    }
+    each(&opt.paths, "mkdir", |p| make_dir(p, opt.has(b'p'), mode))
 }
 
 pub fn readlink(args: &[String]) -> Result<u8, String> {
@@ -203,7 +368,7 @@ pub fn rm(args: &[String]) -> Result<u8, String> {
 }
 
 #[cfg(test)]
-mod tests {
+mod legacy_tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
 
@@ -232,26 +397,6 @@ mod tests {
         assert!(
             ln(&args(&["-s", "/run"])).is_err(),
             "one operand is a usage error"
-        );
-        let _ = std::fs::remove_dir_all(&d);
-    }
-
-    /// `mkdir -p` is idempotent; a bare `mkdir` over an existing dir is not.
-    #[test]
-    fn mkdir_p_accepts_an_existing_directory() {
-        let d = scratch("mkdir");
-        let nested = d.join("a/b/c");
-        assert_eq!(mkdir(&args(&["-p", &nested.to_string_lossy()])), Ok(0));
-        assert!(nested.is_dir());
-        assert_eq!(
-            mkdir(&args(&["-p", &nested.to_string_lossy()])),
-            Ok(0),
-            "-p must be idempotent"
-        );
-        assert_eq!(
-            mkdir(&args(&[&nested.to_string_lossy()])),
-            Ok(1),
-            "without -p it exists"
         );
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -491,5 +636,42 @@ mod tests {
         assert_eq!(rm(&args(&["-rf", &sub.to_string_lossy()])), Ok(0));
         assert!(!sub.exists());
         let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    fn args(list: &[&str]) -> Vec<OsString> {
+        list.iter().map(|a| OsString::from(*a)).collect()
+    }
+
+    fn scratch(tag: &str) -> td_fs::TempDir {
+        td_fs::TempDir::new(tag).unwrap()
+    }
+
+    /// `mkdir -p` is idempotent; a bare `mkdir` over an existing dir is not.
+    #[test]
+    fn mkdir_p_accepts_an_existing_directory() {
+        let admission = Alloc::UNLIMITED;
+        let d = scratch("mkdir");
+        let nested = d.join("a/b/c");
+        assert_eq!(
+            mkdir(&admission, &args(&["-p", &nested.to_string_lossy()])),
+            Ok(0)
+        );
+        assert!(nested.is_dir());
+        assert_eq!(
+            mkdir(&admission, &args(&["-p", &nested.to_string_lossy()])),
+            Ok(0),
+            "-p must be idempotent"
+        );
+        assert_eq!(
+            mkdir(&admission, &args(&[&nested.to_string_lossy()])),
+            Ok(1),
+            "without -p it exists"
+        );
     }
 }

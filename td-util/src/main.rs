@@ -177,7 +177,7 @@ const APPLETS: &[(&str, Applet)] = &[
     ("less", Applet::Text(less::run)),
     ("link", Applet::Bytes(links::link)),
     ("ln", Applet::Text(fileops::ln)),
-    ("mkdir", Applet::Text(fileops::mkdir)),
+    ("mkdir", Applet::Bytes(fileops::mkdir)),
     ("mv", Applet::Text(fileops::mv)),
     ("od", Applet::Text(od::run)),
     ("printenv", Applet::Bytes(environment::printenv)),
@@ -342,6 +342,34 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn mkdir_reserves_all_paths_before_creating_directories() {
+        let dir = td_fs::TempDir::new("mkdir-allocation").unwrap();
+        let mut args = vec![std::ffi::OsString::from("-p")];
+        for name in ["a", "b", "c", "d", "e"] {
+            args.push(dir.join(name).into_os_string());
+        }
+        let mut attempts = 0;
+        loop {
+            match fileops::mkdir(&allocation::Alloc::new(attempts), &args) {
+                Ok(1) => {
+                    assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
+                    attempts += 1;
+                    assert!(attempts <= 5);
+                }
+                result => {
+                    assert_eq!(result, Ok(0));
+                    assert!(attempts > 0);
+                    break;
+                }
+            }
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 5);
+        let unlimited = allocation::Alloc::UNLIMITED;
+        assert_eq!(fileops::mkdir(&unlimited, &args), Ok(0));
+    }
 
     #[test]
     fn basename_strips_every_leading_component() {
