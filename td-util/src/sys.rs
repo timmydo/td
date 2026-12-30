@@ -18,6 +18,10 @@ const SYS_IOCTL: usize = 16;
 const SYS_FSTATFS: usize = 138;
 const SYS_KILL: usize = 62;
 const SYS_MKNOD: usize = 133;
+const SYS_GETPGRP: usize = 111;
+const SYS_SETPGID: usize = 109;
+const SYS_RT_SIGPROCMASK: usize = 14;
+const SYS_RT_SIGTIMEDWAIT: usize = 128;
 const SYS_SYNC: usize = 162;
 const SYS_SYNCFS: usize = 306;
 const SYS_UMASK: usize = 95;
@@ -30,7 +34,7 @@ pub const TERMIOS_LEN: usize = 36;
 pub const WINSIZE_LEN: usize = 8;
 
 /// The single raw-syscall entry point (x86_64 SysV syscall ABI), copied from
-/// `td-init/src/sys.rs`. Its body is the ONLY `unsafe` in the crate. The scoped
+/// `td-init/src/sys.rs`. A separate child hook restores its signal mask. The scoped
 /// `#[allow]` covers where `unsafe` may appear, not what may be passed here — this
 /// fn is safe to CALL, so its confinement is module privacy plus the typed
 /// wrappers below being its only callers.
@@ -51,6 +55,8 @@ fn syscall3(n: usize, a1: usize, a2: usize, a3: usize) -> isize {
             in("rdi") a1,
             in("rsi") a2,
             in("rdx") a3,
+            // Both signal calls take the kernel signal-set size. Other calls ignore it.
+            in("r10") 8usize,
             out("rcx") _,
             out("r11") _,
             options(nostack),
@@ -206,6 +212,95 @@ pub fn make_device(
 
 pub fn send_signal(pid: i32, signal: u8) -> io::Result<()> {
     check(syscall3(SYS_KILL, pid as usize, signal as usize, 0))
+}
+
+pub fn own_group() -> io::Result<()> {
+    check(syscall3(SYS_SETPGID, 0, 0, 0))
+}
+
+pub fn current_group() -> io::Result<i32> {
+    let group = syscall3(SYS_GETPGRP, 0, 0, 0);
+    check(group)?;
+    Ok(group as i32)
+}
+
+// HUP, INT, QUIT, TERM and CHLD.
+const WATCH: u64 = 0x14007;
+
+#[derive(Clone, Copy)]
+pub struct ChildMask(u64);
+
+pub fn unblock_cancellation(previous: ChildMask, signal: u8) -> io::Result<()> {
+    let bit = match signal {
+        1 | 2 | 15 => 1u64 << (signal - 1),
+        _ => return Err(io::ErrorKind::InvalidInput.into()),
+    };
+    let unblock = bit & !previous.0;
+    check(syscall3(
+        SYS_RT_SIGPROCMASK,
+        1,
+        &unblock as *const u64 as usize,
+        0,
+    ))
+}
+
+pub fn block_timeout(extra: u8) -> io::Result<ChildMask> {
+    let mut old = 0u64;
+    let mut mask = WATCH;
+    if matches!(extra, 1..=31 | 34..=64) {
+        mask |= 1u64 << (extra - 1);
+    }
+    check(syscall3(
+        SYS_RT_SIGPROCMASK,
+        0,
+        &mask as *const u64 as usize,
+        &mut old as *mut u64 as usize,
+    ))?;
+    Ok(ChildMask(old))
+}
+
+#[allow(unsafe_code)]
+pub fn restore_on_exec(cmd: &mut std::process::Command, previous: ChildMask) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: before exec the child only restores the captured mask by
+    // direct syscall and constructs an errno value on failure.
+    unsafe {
+        cmd.pre_exec(move || {
+            check(syscall3(
+                SYS_RT_SIGPROCMASK,
+                2,
+                &previous.0 as *const u64 as usize,
+                0,
+            ))
+        });
+    }
+}
+
+pub fn wait_timeout(delay: Option<std::time::Duration>) -> io::Result<Option<u8>> {
+    let t = delay.unwrap_or_default();
+    let ts = [
+        t.as_secs().min(i64::MAX as u64) as i64,
+        i64::from(t.subsec_nanos()),
+    ];
+    let deadline = if delay.is_some() {
+        ts.as_ptr() as usize
+    } else {
+        0
+    };
+    // Linux x86-64 siginfo_t stores a kill sender's pid at offset 16.
+    let mut info = [0u64; 16];
+    let sig = syscall3(
+        SYS_RT_SIGTIMEDWAIT,
+        &WATCH as *const u64 as usize,
+        info.as_mut_ptr() as usize,
+        deadline,
+    );
+    match sig {
+        -4 | -11 | 17 => Ok(None),
+        n if n < 0 => Err(io::Error::from_raw_os_error(-n as i32)),
+        _ if info.get(2).copied().unwrap_or_default() as u32 == std::process::id() => Ok(None),
+        _ => Ok(Some(sig as u8)),
+    }
 }
 
 #[cfg(test)]

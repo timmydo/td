@@ -151,7 +151,7 @@ fn prove_userland(
          test \"$uu_out\" = TD:UUTILS || exit 95\n\
          test \"$(\"$util\" cat /tmp/td-userland/sub/known-needle.txt)\" = TD-414-NEEDLE || exit 96\n\
          test \"$(\"$util\" uname -s)\" = Linux || exit 97\n\
-         rc=0; \"$uutils\" timeout 0.1 \"$util\" sleep 5 || rc=$?\n\
+         rc=0; \"$util\" timeout 0.1 \"$util\" sleep 5 || rc=$?\n\
          test \"$rc\" = 124 || exit 98\n\
          lines=$(\"$util\" yes striped | \"$util\" head -n 2)\n\
          test \"$lines\" = \"$(printf '%s\\n' striped striped)\" || exit 98\n\

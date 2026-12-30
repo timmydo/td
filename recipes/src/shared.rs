@@ -2722,6 +2722,9 @@ mod tests {
     const TOOL_PROVIDER_BODIES: &[(&str, &str, &[&str])] = &[
         ("td-util", "find.rs", &["find"]),
         ("td-util", "environment.rs", &[]),
+        ("td-util", "system.rs", &[]),
+        // timeout passes its command here to restore the child signal mask.
+        ("td-util", "sys.rs", &[]),
         ("td-util", "flock.rs", &[]),
         ("td-util", "main.rs", &["find", "xargs"]),
         ("td-util", "xargs.rs", &["xargs"]),
@@ -3537,6 +3540,10 @@ mod tests {
             let provider = TOOL_PROVIDER_BODIES
                 .iter()
                 .any(|(name, file, _)| *name == stem && staged_body(name, file) == *path);
+            if stem == "td-util" && *path == staged_body(stem, "sys.rs") && content.contains(SPAWN)
+            {
+                return Some(format!("`{path}' must only configure the supplied command"));
+            }
             if !provider && (content.contains(SPAWN) || content.contains("process::Command")) {
                 return Some(format!("`{path}' spawns but provides no retired tool"));
             }
@@ -3583,6 +3590,10 @@ mod tests {
         };
         let find = staged_body("td-util", "find.rs");
         for (body, want) in [
+            (
+                rs(&staged_body("td-util", "sys.rs"), "Command::new(p)"),
+                "must only configure",
+            ),
             (
                 rs(&find, r#"Command::new("find")"#),
                 "spawns a program it names",

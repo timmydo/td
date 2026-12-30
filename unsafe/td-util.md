@@ -47,7 +47,7 @@ assert the roster and its value-pinned numbers, each request value
 and that each is named exactly twice, the whole `asm!` block including
 which register each argument lands in (and that `options(nomem)` stays
 absent, since two of the three terminal requests have the kernel write through a
-pointer), that the crate names the unsafe lint exactly twice, that
+pointer), that the crate names the unsafe lint exactly three times, that
 `term.rs` is the terminal wrappers' only caller, and that no module names
 the syscall module any way but plain `use crate::sys;` — an alias would
 give the audited calls a name none of those scans looks for. Two of
@@ -158,3 +158,28 @@ confinement tests pin the mask pair, helper body and both call sites.
 
 The system module calls kill (62) with a signed process or group
 ID and a checked signal, including zero for a permission check.
+
+Timeout keeps its child in the same job. Unless foreground mode
+was requested it checks getpgrp (111) and uses setpgid (109) with
+both arguments zero to lead its own group if needed. Only then may
+it send to group zero. It also targets the unreaped child directly
+in case the command has changed groups. Foreground mode addresses
+only the child. A group SIGKILL terminates the monitor too.
+
+The single-threaded applet blocks HUP, INT, QUIT, TERM, CHLD and
+the selected group signal before spawn. The monitor keeps the mask through child exit. The sole pre-exec hook restores the child's
+inherited mask from a captured u64. It uses only the pinned syscall
+and an errno conversion. No heap, lock or handler runs in the hook.
+The rt_sigprocmask (14) operations use live aligned u64 sets, with
+SIG_BLOCK returning the prior set and SIG_SETMASK taking it back
+with a null output. SIG_UNBLOCK after reaping restores only the
+inherited state of HUP, INT or TERM before timeout signals itself
+to preserve a cancellation status. It cannot unblock an unrelated
+pending signal. These calls and rt_sigtimedwait (128) receive the
+kernel set size 8 in r10, ignored by all shorter calls.
+
+The wait uses only the fixed five-signal set. Its deadline is null
+or a live two-i64 relative timespec. The aligned 128-byte siginfo
+receives the kernel reply. A group broadcast from this monitor
+is recognized by its PID at byte 16 and never forwarded again.
+CHLD prompts a child status check. No descriptor is adopted.

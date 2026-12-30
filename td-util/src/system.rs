@@ -10,7 +10,10 @@ use std::io::{self, IsTerminal, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
+use std::process::Command;
+use std::time::{Duration, Instant};
 
 fn same_tty(input: &std::fs::File, path: &std::path::Path) -> io::Result<bool> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
@@ -1099,5 +1102,216 @@ mod kill_tests {
             Ok(0)
         );
         assert!(kill(&HEAP, &["-0".into(), "1oops".into()]).is_err());
+    }
+}
+
+fn duration(a: &Alloc, s: &str) -> Result<Duration, String> {
+    match crate::sleep::parse(s) {
+        Ok(value) if value != Duration::MAX => Ok(value),
+        _ => Err(invalid(a, "invalid time interval")),
+    }
+}
+
+fn supervise(a: &Alloc, mut args: &[OsString]) -> Status {
+    let mut preserve = false;
+    let mut foreground = false;
+    let mut verbose = false;
+    let mut sig = 15;
+    let mut grace = None;
+    while let Some((arg, rest)) = args.split_first() {
+        let option = process_argument(a, arg)?;
+        if !option.starts_with('-') {
+            break;
+        }
+        args = rest;
+        match option {
+            "--" => break,
+            "--preserve-status" => preserve = true,
+            "--foreground" => foreground = true,
+            "-v" | "--verbose" => verbose = true,
+            "-s" | "--signal" | "-k" | "--kill-after" => {
+                let (value, rest) = args
+                    .split_first()
+                    .ok_or_else(|| invalid(a, "missing option value"))?;
+                args = rest;
+                if matches!(option, "-s" | "--signal") {
+                    sig = signal(a, process_argument(a, value)?)?;
+                } else {
+                    grace = Some(duration(a, process_argument(a, value)?)?);
+                }
+            }
+            other => {
+                if let Some(s) = other
+                    .strip_prefix("--signal=")
+                    .or_else(|| other.strip_prefix("-s"))
+                {
+                    sig = signal(a, s)?;
+                } else if let Some(s) = other
+                    .strip_prefix("--kill-after=")
+                    .or_else(|| other.strip_prefix("-k"))
+                {
+                    grace = Some(duration(a, s)?);
+                } else {
+                    return Err(invalid(a, "unknown timeout option"));
+                }
+            }
+        }
+    }
+    let (limit, rest) = args
+        .split_first()
+        .ok_or_else(|| invalid(a, "expected DURATION COMMAND [ARG]..."))?;
+    wait(
+        a,
+        rest,
+        Timed {
+            limit: duration(a, process_argument(a, limit)?)?,
+            grace,
+            sig,
+            foreground,
+            preserve,
+            verbose,
+        },
+    )
+}
+
+struct Timed {
+    limit: Duration,
+    grace: Option<Duration>,
+    sig: u8,
+    foreground: bool,
+    preserve: bool,
+    verbose: bool,
+}
+
+fn deliver(pid: i32, group: bool, sig: u8) -> io::Result<()> {
+    let send = |target| match sys::send_signal(target, sig) {
+        Err(e) if e.raw_os_error() == Some(3) => Ok(()),
+        other => other,
+    };
+    // Address the unreaped child even if it left the group.
+    let direct = send(pid);
+    if group {
+        send(0)?;
+    }
+    direct
+}
+
+fn wait(a: &Alloc, args: &[OsString], plan: Timed) -> Status {
+    let (name, argv) = args
+        .split_first()
+        .ok_or_else(|| invalid(a, "missing command"))?;
+    if matches!(plan.sig, 32 | 33) {
+        return Err(invalid(a, "reserved signal"));
+    }
+    let mut command = Command::new(name);
+    command.args(argv);
+    let group = !plan.foreground;
+    if group && sys::current_group().map_err(|e| invalid(a, e))? != std::process::id() as i32 {
+        sys::own_group().map_err(|e| invalid(a, e))?;
+    }
+    let previous =
+        sys::block_timeout(if group { plan.sig } else { 0 }).map_err(|e| invalid(a, e))?;
+    sys::restore_on_exec(&mut command, previous);
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            let _ = writeln!(io::stderr().lock(), "timeout: {}: {e}", name.display());
+            return Ok(if e.kind() == io::ErrorKind::NotFound {
+                127
+            } else {
+                126
+            });
+        }
+    };
+    let pid = child.id() as i32;
+    let mut started = Instant::now();
+    let mut limit = plan.limit;
+    let mut expired = false;
+    let result = (|| -> io::Result<u8> {
+        loop {
+            if let Some(status) = child.try_wait()? {
+                // Interactive shells distinguish interruption from an exit of 130.
+                if !expired {
+                    if let Some(sig @ (1 | 2 | 15)) = status.signal() {
+                        if sys::unblock_cancellation(previous, sig as u8).is_ok() {
+                            let _ = sys::send_signal(std::process::id() as i32, sig as u8);
+                        }
+                    }
+                }
+                return Ok(if expired && !plan.preserve {
+                    124
+                } else {
+                    status
+                        .code()
+                        .unwrap_or_else(|| 128 + status.signal().unwrap_or_default())
+                        as u8
+                });
+            }
+            let remaining = (!limit.is_zero()).then(|| limit.saturating_sub(started.elapsed()));
+            let sent = if remaining == Some(Duration::ZERO) {
+                let sig = if expired { 9 } else { plan.sig };
+                limit = if !expired && sig != 9 {
+                    plan.grace.unwrap_or_default()
+                } else {
+                    Duration::ZERO
+                };
+                expired = true;
+                started = Instant::now();
+                sig
+            } else if let Some(sig) = sys::wait_timeout(remaining)? {
+                sig
+            } else {
+                continue;
+            };
+            if plan.verbose {
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "timeout: sending signal {sent} to {}",
+                    name.display()
+                );
+            }
+            deliver(pid, group, sent)?;
+            if !matches!(sent, 0 | 9 | 18..=22) {
+                deliver(pid, group, 18)?;
+            }
+        }
+    })();
+    match result {
+        Ok(code) => Ok(code),
+        Err(e) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            Err(invalid(a, e))
+        }
+    }
+}
+
+pub fn timeout(a: &Alloc, args: &[OsString]) -> Status {
+    if let Some(info) = crate::text::info(args, "timeout", "[OPTIONS] DURATION COMMAND [ARG...]") {
+        return info;
+    }
+    match supervise(a, args) {
+        Ok(code) => Ok(code),
+        Err(problem) if problem.is_empty() => Ok(125),
+        Err(problem) => {
+            let _ = writeln!(io::stderr().lock(), "timeout: {problem}");
+            Ok(125)
+        }
+    }
+}
+
+#[cfg(test)]
+mod timeout_tests {
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+    use super::*;
+    static HEAP: Alloc = Alloc::UNLIMITED;
+
+    #[test]
+    fn intervals_and_timeouts() {
+        assert_eq!(timeout(&Alloc::new(0), &["bad".into()]), Ok(125));
+        assert_eq!(duration(&HEAP, ".5m"), Ok(Duration::from_secs(30)));
+        for bad in ["-1", "NaN", "inf", "+infd", "INFINITY", "1w", ""] {
+            assert!(duration(&HEAP, bad).is_err());
+        }
     }
 }

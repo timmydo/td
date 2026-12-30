@@ -223,6 +223,7 @@ const APPLETS: &[(&str, Applet)] = &[
     ("tar", Applet::Native(tar::run)),
     ("tee", Applet::Bytes(text::tee)),
     ("test", Applet::Text(test::run)),
+    ("timeout", Applet::Bytes(system::timeout)),
     ("touch", Applet::Bytes(fileops::touch)),
     ("tr", Applet::Bytes(filters::tr)),
     ("true", Applet::Bytes(truth::run)),
@@ -459,7 +460,7 @@ mod tests {
 /// td-util is a target-side unsafe exception (UNSAFE.md, td-util), and like
 /// every other the exception is worth what its confinement is worth.
 /// The compiler checks that `unsafe` appears only where a scoped `#[allow]`
-/// permits it; it cannot check that there is exactly ONE such allow, that the
+/// permits it; it cannot check that there is exactly TWO such allows, that the
 /// assembly body is the audited one, that the syscall number and the three ioctl
 /// requests are the amended ones, or that nothing but `term.rs` can reach them.
 /// These do, by reading `src/` off disk.
@@ -502,9 +503,13 @@ mod confinement {
         ("SYS_FCNTL", "72"),
         ("SYS_FLOCK", "73"),
         ("SYS_FSTATFS", "138"),
+        ("SYS_GETPGRP", "111"),
         ("SYS_IOCTL", "16"),
         ("SYS_KILL", "62"),
         ("SYS_MKNOD", "133"),
+        ("SYS_RT_SIGPROCMASK", "14"),
+        ("SYS_RT_SIGTIMEDWAIT", "128"),
+        ("SYS_SETPGID", "109"),
         ("SYS_SYNC", "162"),
         ("SYS_SYNCFS", "306"),
         ("SYS_UMASK", "95"),
@@ -537,6 +542,12 @@ mod confinement {
         "make_fifo",
         "make_device",
         "send_signal",
+        "own_group",
+        "current_group",
+        "block_timeout",
+        "unblock_cancellation",
+        "restore_on_exec",
+        "wait_timeout",
     ];
 
     /// Neighbours of the three that are deliberately NOT in the surface, each
@@ -801,8 +812,8 @@ mod confinement {
     }
 
     #[test]
-    fn exactly_one_scoped_allow_and_one_unsafe_block_in_the_whole_crate() {
-        // Every spelling counts against the same budget of one: the outer form,
+    fn only_the_syscall_and_mask_restoration_are_unsafe() {
+        // Every spelling counts against the same budget of two: the outer form,
         // the inner form a new module could carry at its top, and a multi-lint
         // group with the lint somewhere in the middle of it.
         assert_eq!(
@@ -810,16 +821,16 @@ mod confinement {
                 .iter()
                 .map(|(_, t)| unsafe_allows(t))
                 .sum::<usize>(),
-            1,
-            "the crate must carry exactly ONE scoped unsafe allow (the asm body in sys.rs)"
+            2,
+            "expected one scoped unsafe allow per pinned boundary"
         );
         assert_eq!(
             sources()
                 .iter()
                 .map(|(_, t)| unsafe_blocks(t))
                 .sum::<usize>(),
-            1,
-            "the crate must carry exactly ONE unsafe block (the asm body in sys.rs)"
+            2,
+            "expected one unsafe block per pinned boundary"
         );
         for form in ["fn", "impl", "trait"] {
             assert_eq!(
@@ -855,13 +866,13 @@ mod confinement {
     /// be relaxed, so the count below is what stops a second module quietly
     /// allowing itself the same thing.
     #[test]
-    fn the_unsafe_lint_is_named_exactly_twice() {
+    fn the_unsafe_lint_is_named_exactly_three_times() {
         let squeezed = squeezed();
         let lint = concat!("unsafe_", "code");
         assert_eq!(
             squeezed.matches(lint).count(),
-            2,
-            "the unsafe lint must be named exactly twice: the crate deny and the one scoped allow"
+            3,
+            "the crate deny and the two scoped allows"
         );
         assert_eq!(
             squeezed.matches(&format!("{}![deny({lint})]", "#")).count(),
@@ -1061,6 +1072,7 @@ mod confinement {
                 "SYS_FCNTL",
                 "SYS_FLOCK",
                 "SYS_FSTATFS",
+                "SYS_GETPGRP",
                 "SYS_IOCTL",
                 "SYS_IOCTL",
                 "SYS_IOCTL",
@@ -1068,6 +1080,11 @@ mod confinement {
                 "SYS_KILL",
                 "SYS_MKNOD",
                 "SYS_MKNOD",
+                "SYS_RT_SIGPROCMASK",
+                "SYS_RT_SIGPROCMASK",
+                "SYS_RT_SIGPROCMASK",
+                "SYS_RT_SIGTIMEDWAIT",
+                "SYS_SETPGID",
                 "SYS_SYNC",
                 "SYS_SYNCFS",
                 "SYS_UMASK",
@@ -1107,7 +1124,7 @@ mod confinement {
             "safe{core",
             "::arch::a",
             "sm!(\"syscall\",inlateout(\"rax\")nasisize=>ret,",
-            "in(\"rdi\")a1,in(\"rsi\")a2,in(\"rdx\")a3,",
+            "in(\"rdi\")a1,in(\"rsi\")a2,in(\"rdx\")a3,in(\"r10\")8usize,",
             "out(\"rcx\")_,out(\"r11\")_,options(nostack),);}"
         );
         let squeezed = squeezed();
@@ -1182,6 +1199,12 @@ mod confinement {
             "(SYS_MKNOD,path.as_ptr()asusize,kindasusize|(modeasusize&0o777),deviceasusize,)",
             "(SYS_UMASK,0,0,0)",
             "(SYS_UMASK,oldasusize&0o777,0,0)",
+            "(SYS_GETPGRP,0,0,0)",
+            "(SYS_SETPGID,0,0,0)",
+            "(SYS_RT_SIGPROCMASK,0,&maskas*constu64asusize,&mutoldas*mutu64asusize,)",
+            "(SYS_RT_SIGPROCMASK,1,&unblockas*constu64asusize,0,)",
+            "(SYS_RT_SIGPROCMASK,2,&previous.0as*constu64asusize,0,)",
+            "(SYS_RT_SIGTIMEDWAIT,&WATCHas*constu64asusize,info.as_mut_ptr()asusize,deadline,)",
             "(SYS_SYNC,0,0,0)",
             "(SYS_SYNCFS,file.as_raw_fd()asusize,0,0)",
             "(SYS_IOCTL,fdasusize,TCGETS,out.as_mut_ptr()asusize,)",
@@ -1192,6 +1215,17 @@ mod confinement {
         let sys = squeeze(&source("sys.rs"));
         for pin in [
             "constF_SETFD:usize=2;",
+            "constWATCH:u64=0x14007;",
+            "letmutold=0u64;",
+            "letbit=matchsignal{1|2|15=>1u64<<(signal-1),_=>returnErr(io::ErrorKind::InvalidInput.into()),};letunblock=bit&!previous.0;",
+            "letmutinfo=[0u64;16];",
+            "letts=[t.as_secs().min(i64::MAXasu64)asi64,i64::from(t.subsec_nanos()),];",
+            "letdeadline=ifdelay.is_some(){ts.as_ptr()asusize}else{0};",
+            "letmutmask=WATCH;ifmatches!(extra,1..=31|34..=64){mask|=1u64<<(extra-1);}",
+            concat!("#[allow(un","safe_code)]pubfnrestore_on_exec(cmd:&mutstd::process::Command,previous:ChildMask){",
+                    "usestd::os::unix::process::CommandExt;un","safe{cmd.pre_exec(move||{check(sys","call3(",
+                    "SYS_RT_SIGPROCMASK,2,&previous.0as*constu64asusize,0,))});}}"),
+
             "letmutwords=[0u64;15];",
             "enumLockMode{Shared=1,Exclusive=2,Unlock=8,}",
             "letflags=modeasusize|ifnonblocking{4}else{0};",
@@ -1311,6 +1345,12 @@ mod confinement {
                 "sync_all" | "sync_mount" | "make_fifo" | "make_device" | "send_signal" => {
                     &["system.rs"]
                 }
+                "unblock_cancellation"
+                | "current_group"
+                | "own_group"
+                | "block_timeout"
+                | "restore_on_exec"
+                | "wait_timeout" => &["system.rs"],
                 _ => &[],
             };
             assert!(!callers.is_empty(), "unregistered wrapper {wrapper}");
