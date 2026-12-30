@@ -1,6 +1,6 @@
 //! Copying an account from a made-up server.
 use super::{
-    super::{Copy, Count, Halt, Owner, Space},
+    super::{copy::tests::patient, Copy, Count, Halt, Owner, Space},
     blobs::{download, usage},
     changes::{ask, emails, folder, set},
     settings::soon,
@@ -45,7 +45,8 @@ pub(super) fn open_agreed(site: &Site, session: &str, agreed: u64) {
 }
 
 /// Copy what `fake` has, through the store's socket in `run`. After `waits`
-/// the program is to end.
+/// the program is to end, whoever it waits for: a store without time for a
+/// moment ends it too, so this is for a test of just that.
 pub(super) fn copy_by(
     site: &Site,
     run: &Path,
@@ -58,6 +59,26 @@ pub(super) fn copy_by(
         left.set(left.get().saturating_sub(1));
         go_on
     };
+    copy_as(site, run, fake, &wait)
+}
+
+/// The same, but the store may have no time, as it may for the service: only
+/// the other server is waited for no more than `waits` times.
+pub(super) fn copy_calmly(
+    site: &Site,
+    run: &Path,
+    fake: impl Remote,
+    waits: usize,
+) -> Result<Count, Halt> {
+    copy_as(site, run, fake, &patient(waits))
+}
+
+fn copy_as(
+    site: &Site,
+    run: &Path,
+    fake: impl Remote,
+    wait: &dyn Fn(Duration) -> bool,
+) -> Result<Count, Halt> {
     let copy = Copy {
         store: Store {
             run,
@@ -68,28 +89,23 @@ pub(super) fn copy_by(
         run: store_run(site),
         space: Space::ANY,
         usable: &|| true,
-        wait: &wait,
+        wait,
     };
     copy.run(Ok(fake), SESSION)
 }
 
-/// The same as the service does it: while `bad` the clock is wrong, and when
-/// `mends` made it right again, the same run goes on.
+/// The same as `copy_calmly`: while `bad` the clock is wrong, and when
+/// `mends` made it right again, the same run goes on, as in the service.
 pub(super) fn copy_through(
     site: &Site,
     run: &Path,
     fake: &RefCell<Fake>,
-    waits: usize,
     bad: &AtomicBool,
     mends: &dyn Fn(),
 ) -> Result<Count, Halt> {
     let is_well = || !bad.load(sync::atomic::Ordering::SeqCst);
-    let left = Cell::new(waits);
-    let wait = |_: Duration| {
-        let go_on = is_well() && left.get() > 0;
-        left.set(left.get().saturating_sub(1));
-        go_on
-    };
+    let calm = patient(0);
+    let wait = |pause| calm(pause) && is_well();
     let copy = Copy {
         store: Store {
             run,
@@ -113,7 +129,7 @@ pub(super) fn copy_through(
 }
 
 pub(super) fn copy(site: &Site, fake: &RefCell<Fake>) -> Result<Count, Halt> {
-    copy_by(site, &site.run, fake, 0)
+    copy_calmly(site, &site.run, fake, 0)
 }
 
 /// What the store says of the copy: its state, the numbers there and here,
@@ -428,7 +444,11 @@ fn a_copy_that_the_other_server_cuts_off_goes_on_where_it_was() {
             fails: Some((at, There::Away)),
             ..account()
         });
-        assert_eq!(copy_by(&site, &site.run, &fake, 1).unwrap().here, 4, "{at}");
+        assert_eq!(
+            copy_calmly(&site, &site.run, &fake, 1).unwrap().here,
+            4,
+            "{at}"
+        );
         assert_eq!(state(&site), ("complete".into(), 4, 4, false));
         let held = (folders(&site), seen(&site), usage(&site));
         assert_eq!(held, expected, "{at}");
@@ -447,7 +467,7 @@ fn a_copy_that_the_store_cuts_off_stores_nothing_twice() {
         counted.fetch_add(1, sync::atomic::Ordering::SeqCst);
         None
     });
-    copy_by(&whole, &relay.run(), &RefCell::new(account()), 0).unwrap();
+    copy_calmly(&whole, &relay.run(), &RefCell::new(account()), 0).unwrap();
     let sent = sent.load(sync::atomic::Ordering::SeqCst) as usize;
     // Each folder and message, and at least the beginning and the end.
     assert!(sent >= 4 + 4 + 2, "{sent}");
@@ -459,7 +479,7 @@ fn a_copy_that_the_store_cuts_off_stores_nothing_twice() {
             open(&site);
             let relay = Relay::later(&site.run, Role::Copy, cut, at, 1);
             let fake = RefCell::new(account());
-            let done = copy_by(&site, &relay.run(), &fake, 3);
+            let done = copy_calmly(&site, &relay.run(), &fake, 0);
             assert_eq!(done.map(|count| count.here), Ok(4), "{cut:?} {at}");
             let held = (folders(&site), seen(&site), usage(&site));
             assert_eq!(held, expected, "{cut:?} {at}");
@@ -564,7 +584,7 @@ fn a_run_that_cannot_count_is_not_complete() {
             open(&site);
             let fake = RefCell::new(account());
             fake.borrow_mut().uncounted = (times, asked);
-            let count = copy_by(&site, &site.run, &fake, 10).unwrap();
+            let count = copy_calmly(&site, &site.run, &fake, 10).unwrap();
             assert_eq!((count.here, count.unseen), (4, unseen), "{asked} {times}");
         }
     }
@@ -720,7 +740,7 @@ fn a_message_that_cannot_be_copied_does_not_stop_the_others() {
         less: 0,
         unseen: Some(0),
     };
-    assert_eq!(copy_by(&site, &site.run, &fake, 1000), Ok(count));
+    assert_eq!(copy_calmly(&site, &site.run, &fake, 1000), Ok(count));
     let ended = "not complete, see the report";
     assert_eq!(state(&site), (ended.into(), 9, 4, false));
     assert_eq!(seen(&site).len(), 4);
@@ -1037,7 +1057,7 @@ fn copy_tightly<'t>(
         run: store_run(site),
         space: Space::ANY,
         usable: &|| true,
-        wait: &|_| false,
+        wait: &patient(0),
     };
     let remote = Tight {
         fake,
@@ -1535,7 +1555,7 @@ fn nothing_is_copied_into_a_server_that_has_no_room_for_all_of_it() {
             run: store_run(&site),
             space,
             usable: &|| true,
-            wait: &|_| false,
+            wait: &patient(0),
         };
         copy.run(Ok(&fake), SESSION)
     };
@@ -2026,7 +2046,7 @@ fn messages_are_in_their_folders_whatever_happens_to_these() {
                 }
             }
             let what = format!("case {case} run {run}: {steps:?}");
-            let count = copy_by(&site, &relay.run(), &fake, usize::MAX);
+            let count = copy_calmly(&site, &relay.run(), &fake, 0);
             let count = count.unwrap_or_else(|halt| panic!("{halt:?} {what}"));
             for one in &kept {
                 let now = as_it_is(&site, one["id"].as_str().unwrap());
@@ -2081,7 +2101,6 @@ fn a_run_ends_when_the_copy_is_opened_again() {
     let fake = RefCell::new(account());
     let old = store_run(&site);
     open(&site);
-    let wait = |_: Duration| false;
     let copy = Copy {
         store: site.service().store,
         epoch: StoreEpoch::from_bytes(site.epoch),
@@ -2089,7 +2108,7 @@ fn a_run_ends_when_the_copy_is_opened_again() {
         run: old,
         space: Space::ANY,
         usable: &|| true,
-        wait: &wait,
+        wait: &patient(0),
     };
     assert_eq!(copy.run(Ok(&fake), SESSION), Err(Halt::Closed));
     assert_eq!(state(&site), ("starting".into(), 0, 0, true));
@@ -2187,7 +2206,7 @@ fn a_run_moves_also_where_no_number_shows_it() {
         run: store_run(&site),
         space: Space::ANY,
         usable: &looks,
-        wait: &|_| false,
+        wait: &patient(0),
     };
     copy.run(Ok(Slow(&fake, &slow)), SESSION).unwrap();
     // Before it told of the receipts, and before it kept its report.
@@ -2227,7 +2246,7 @@ fn a_copy_that_is_closed_meanwhile_ends_at_what_comes_next() {
         open(&site);
         let fake = RefCell::new(account());
         let left = Cell::new(before);
-        let done = copy_by(&site, &site.run, Closes(&fake, &site, &left), 0);
+        let done = copy_calmly(&site, &site.run, Closes(&fake, &site, &left), 0);
         if left.get() < usize::MAX / 2 {
             assert!(before > 8);
             assert!(done.is_ok(), "{done:?}");
@@ -2252,7 +2271,7 @@ fn a_server_that_takes_one_call_at_a_time_is_not_copied_from() {
     open(&site);
     let refused = Err(Halt::There(There::Answer("calls")));
     // It is not asked again for what it said that it does not do.
-    assert_eq!(copy_by(&site, &site.run, &fake, 0), refused);
+    assert_eq!(copy(&site, &fake), refused);
     assert_eq!(state(&site).0, "takes one call at a time");
     assert!(!state(&site).3);
 }
@@ -2302,7 +2321,7 @@ fn a_message_that_the_list_fails_at_is_named() {
     for (waits, is_enough) in [(3 * 3, true), (3 * 3 - 1, false)] {
         let site = Site::new();
         open(&site);
-        let done = copy_by(&site, &site.run, Fails(&fake), waits);
+        let done = copy_calmly(&site, &site.run, Fails(&fake), waits);
         assert_eq!(done.is_ok(), is_enough, "{waits} {done:?}");
         if is_enough {
             assert_eq!(done.unwrap().failed, 1);

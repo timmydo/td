@@ -8,6 +8,42 @@ use crate::{
     tddb::MailSchema,
 };
 
+thread_local! {
+    /// What the store said last instead of an answer, until somebody took it.
+    static STORE: Cell<Option<Error>> = const { Cell::new(None) };
+}
+
+pub(super) fn store_said(error: Error) {
+    STORE.set(Some(error));
+}
+
+/// How long a run waits for a store that has no time: longer than any load
+/// takes, so that only one that hangs ends the run.
+const PATIENCE: Duration = Duration::from_secs(600);
+
+/// Waits as the service does while the store has no time, but a fiftieth as
+/// long at a time. For the other server it waits only `waits` times, and not
+/// in fact.
+pub(in crate::tddb) fn patient(waits: usize) -> impl Fn(Duration) -> bool {
+    // What a run before was told is not this one's.
+    STORE.set(None);
+    let end = Instant::now() + PATIENCE;
+    let left = Cell::new(waits);
+    move |pause| {
+        let Some(error) = STORE.take() else {
+            let go_on = left.get() > 0;
+            left.set(left.get().saturating_sub(1));
+            return go_on;
+        };
+        if Instant::now() >= end {
+            eprintln!("the store has no time for so long, and said last: {error:?}");
+            return false;
+        }
+        std::thread::sleep((pause / 50).min(PAUSE));
+        true
+    }
+}
+
 /// Whatever a name there is, the report takes no more memory than its text
 /// may have, also while it grows, and has room for a shorter line then.
 #[test]

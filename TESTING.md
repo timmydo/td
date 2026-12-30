@@ -379,7 +379,10 @@ directory.
 td-mta's tests of the td-db store need no database installed: the wrapper
 builds `td-db-server` from the same checkout and names it
 in `TD_MTA_TEST_DB_SERVER`, and each test serves a fresh store of its own,
-which lies in memory ("Synced fixture state on a loaded host"). Only the run
+which lies in memory ("Synced fixture state on a loaded host"). A run of the
+copy waits there for a store that has no time, as the service does, unless
+the test is of a run that may not wait: the owner's requests in between can
+take longer on a loaded host than the ten seconds an answer has. Only the run
 directory is in the temporary directory: the server takes none below a
 directory that others may write to, as `/dev/shm` is. The store has 32 MiB,
 since creating one writes all of it, and grows if a test needs more. Tests

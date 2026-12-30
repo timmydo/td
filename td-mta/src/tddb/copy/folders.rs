@@ -10,7 +10,7 @@
 use super::{
     note,
     report::{write, Report},
-    Copy, Halt, Home, Homes, Is, Noted, Present, Run, CAPACITY, FOLDER, PAUSE,
+    store_said, Copy, Halt, Home, Homes, Is, Noted, Present, Run, CAPACITY, FOLDER, PAUSE,
 };
 use crate::{
     admission::work::Meter,
@@ -747,7 +747,10 @@ impl Run<'_> {
                 // Something else changed first.
                 Ok(false) => {}
                 // It may have been made.
-                Err(Error::Busy | Error::Deadline) => self.rest(&mut pause)?,
+                Err(error @ (Error::Busy | Error::Deadline)) => {
+                    store_said(error);
+                    self.rest(&mut pause)?;
+                }
                 Err(Error::Capacity) => return Ok(Made::Left),
                 Err(error) => return Err(error.into()),
             }

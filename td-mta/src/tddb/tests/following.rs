@@ -4,8 +4,8 @@ use super::{
     super::{Count, Halt, Owner},
     changes::{ask, emails, folder, set},
     copying::{
-        account, copy, copy_by, copy_through, edit, folders, open, open_agreed, report, seen,
-        state, Edit,
+        account, copy, copy_by, copy_calmly, copy_through, edit, folders, open, open_agreed,
+        report, seen, state, Edit,
     },
     meanwhile::folder_id,
     settings::soon,
@@ -153,7 +153,7 @@ fn a_message_follows_what_changes_there_unless_it_was_changed_here() {
                 expected.insert(id.clone(), before[id].clone());
             }
             open(&site);
-            let count = copy_by(&site, &relay.run(), &fake, 40).unwrap();
+            let count = copy_calmly(&site, &relay.run(), &fake, 0).unwrap();
             assert_eq!((count.here, count.failed), (6, 0), "{case} {round}");
             assert_eq!(here(&site), expected, "{case} {round}");
         }
@@ -669,7 +669,7 @@ pub(super) fn trashed(site: &Site) -> u64 {
 /// Copy again as the command does it.
 fn again(site: &Site, run: &Path, fake: &RefCell<Fake>, agreed: u64) -> Result<Count, Halt> {
     open_agreed(site, SESSION, agreed);
-    copy_by(site, run, fake, 0)
+    copy_calmly(site, run, fake, 0)
 }
 
 /// How many messages are in the Trash here. None is ever away.
@@ -960,7 +960,7 @@ fn one_pause(left: [usize; 2], agreed: u64, pause: Pause, at: usize) -> usize {
     open_agreed(&site, SESSION, agreed);
     let done = match pause {
         Pause::Ends(_) => copy_by(&site, &relay.run(), &fake, 0),
-        _ => copy_through(&site, &relay.run(), &fake, 40, &bad, &more),
+        _ => copy_through(&site, &relay.run(), &fake, &bad, &more),
     };
     let steps = steps.load(Ordering::SeqCst);
     let may_end = match pause {
@@ -1271,7 +1271,8 @@ fn a_run_that_is_cut_off_on_the_way_to_the_trash_goes_on() {
             let relay = Relay::with(&site.run, Role::Copy, move |_| {
                 (counted.fetch_add(1, Ordering::SeqCst) == at).then_some(cut)
             });
-            let _ = again(&site, &relay.run(), &fake, 0);
+            open(&site);
+            let _ = copy_by(&site, &relay.run(), &fake, 0);
             if at == usize::MAX {
                 most = sent.load(Ordering::SeqCst);
             }

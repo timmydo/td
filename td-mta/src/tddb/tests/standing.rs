@@ -3,6 +3,7 @@
 //! then, and that there is always a way on and an end to what calls a person.
 use super::{
     super::{
+        copy::tests::patient,
         publish::{upload, Content},
         Copy, Owner, Space, Terms,
     },
@@ -229,7 +230,7 @@ impl World<'_> {
             run: number,
             space: Space::ANY,
             usable: &|| true,
-            wait: &|_| false,
+            wait: &patient(0),
         };
         assert_eq!(copy.run(Ok(fake), SESSION).unwrap().here, 4);
     }

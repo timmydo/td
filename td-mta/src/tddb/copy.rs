@@ -38,7 +38,7 @@ mod remote;
 mod report;
 mod rows;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 use amend::Here;
 use report::{Known, Place, Report, Why};
 pub use rows::{Row, Terms};
@@ -379,6 +379,12 @@ impl<R: Remote> Remote for Patient<'_, R> {
     }
 }
 
+/// A test learns here why a run waits: the other server may be away too.
+#[cfg(test)]
+use tests::store_said;
+#[cfg(not(test))]
+const fn store_said(_: Error) {}
+
 impl Copy<'_> {
     /// Copy what is not here yet of the account that `remote` signs in to at
     /// `session`, or say in the store why there is no way there.
@@ -542,7 +548,10 @@ impl Run<'_> {
         let mut pause = PAUSE;
         loop {
             match step() {
-                Err(Error::Busy | Error::Deadline) => self.rest(&mut pause)?,
+                Err(error @ (Error::Busy | Error::Deadline)) => {
+                    store_said(error);
+                    self.rest(&mut pause)?;
+                }
                 done => return Ok(done?),
             }
         }

@@ -4,7 +4,7 @@
 //! in its place then is named and is there after the next run.
 use super::{
     changes::{ask, folder, set},
-    copying::{as_it_is, copy, copy_by, copy_through, edit, open, report, state, Edit},
+    copying::{as_it_is, copy, copy_calmly, copy_through, edit, open, report, state, Edit},
     following::{delete, here, id_of, those, trashed, tree, Places},
     *,
 };
@@ -299,7 +299,7 @@ fn try_one(act: Act, at: usize) -> usize {
     let what = format!("{act:?} before step {at}");
     let before = Cell::new(0);
     let mends = || before.set(trashed(&site));
-    let done = copy_through(&site, &relay.run(), &fake, 0, &bad, &mends);
+    let done = copy_through(&site, &relay.run(), &fake, &bad, &mends);
     assert!(done.is_ok(), "{what}: {done:?}");
     let steps = steps.load(Ordering::SeqCst);
     let did = did.lock().unwrap().take().unwrap_or_default();
@@ -480,7 +480,7 @@ fn a_folder_is_deleted_while_a_message_goes_into_more_than_one_change_takes() {
         };
         Relay::between(&run, Role::Copy, |_| None, act)
     };
-    let count = copy_by(&site, &relay.run(), &fake, 0).unwrap();
+    let count = copy_calmly(&site, &relay.run(), &fake, 0).unwrap();
     let text = report(&site);
     assert!(gone.lock().unwrap().is_some(), "{text}");
     assert_eq!((count.here, count.less), (1, 0), "{text}");
