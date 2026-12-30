@@ -1551,7 +1551,9 @@ words, and the person's `allow` or `deny` with why they were asked. A
 command nobody answered, the seat could not show or a task did not live
 to run is `withdrawn` by `td-agent` with why. The classifier's reason
 ends with what a spoken request was heard as, since that is what it
-judged. A decision that cannot be kept runs nothing. A turn cut off, as
+judged. A decision that cannot be kept runs nothing, and a turn the
+broker collects without a subscription, which is not logged, has no
+commands. A turn cut off, as
 by a lock, a closed prompt or a canceled task, a background goal's
 included, is logged with these once one was made, ending in a status
 that says it was cut off, with what a command that was stopped had

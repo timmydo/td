@@ -2383,6 +2383,15 @@ pub(crate) enum Pickup {
 }
 
 impl Pickup {
+    /// What decides the commands of a turn collected this way: nothing
+    /// without a subscription, since the log then never hears of the turn.
+    fn judge(self, request: &Request) -> Option<&command::Judge> {
+        request
+            .judge
+            .as_ref()
+            .filter(|_| matches!(self, Self::Round(_)))
+    }
+
     fn open(self, endpoint: &Path) -> Option<UnixStream> {
         match self {
             Self::Current => connect(endpoint, 9),
@@ -2618,7 +2627,7 @@ fn ask(
                     );
                 } else {
                     let (human, answers) = command::exchange(&question, &earlier.get());
-                    let asked = request.judge.as_ref().map(|judge| command::Asked {
+                    let asked = pickup.judge(request).map(|judge| command::Asked {
                         endpoint,
                         id,
                         root,
@@ -3896,9 +3905,14 @@ data: [DONE]
             }
         });
         let admission = td_alloc::Alloc::UNLIMITED;
+        let models = crate::models::Models::from_provider(br#"{"data":[]}"#).unwrap();
         let request = Request {
             speech_reserve: 0,
-            judge: None,
+            judge: Some(command::Judge::new(
+                &Client::default(),
+                crate::config::Mode::Auto,
+                &models,
+            )),
             judged: std::cell::Cell::new(0),
             model: "test".into(),
             provider: client::provider(&Client::default()),
@@ -3927,6 +3941,9 @@ data: [DONE]
             ),
         );
         assert_eq!(cost, crate::cost::ONE / 1000);
+        // The log hears of no turn collected without a subscription.
+        assert!(Pickup::Current.judge(&request).is_none());
+        assert!(Pickup::Round(42).judge(&request).is_some());
         let requests = provider.requests();
         assert_eq!(requests.len(), 1);
         let sent = td_json::parse(&requests[0].text()).unwrap();
