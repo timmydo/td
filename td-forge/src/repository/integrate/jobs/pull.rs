@@ -427,26 +427,23 @@ pub(super) fn offer(
                 None
             }),
     };
+    let record = |size, again| {
+        in_the_end(path, &job, || {
+            finish(
+                path,
+                Some(job.queue),
+                &job.id,
+                report.verdict,
+                &report.evidence,
+                size,
+                again,
+            )
+        })
+    };
     let result = match retained {
         Retained::Dropped => None,
-        Retained::Bridge => Some(finish(
-            path,
-            Some(job.queue),
-            &job.id,
-            report.verdict,
-            &report.evidence,
-            None,
-            None,
-        )),
-        Retained::Kept(size) => Some(finish(
-            path,
-            Some(job.queue),
-            &job.id,
-            report.verdict,
-            &report.evidence,
-            Some(size),
-            again,
-        )),
+        Retained::Bridge => Some(record(None, None)),
+        Retained::Kept(size) => Some(record(Some(size), again)),
     };
     if let (Some(Ok(())), "pass", Some(first)) = (&result, report.verdict, &job.first) {
         match job.group {
@@ -479,6 +476,39 @@ pub(super) fn offer(
             Err(e)
         }
     }
+}
+
+/// `record` the job's result, again for as long as the store has no room or
+/// time for it and the job can take one: the check took longer than that.
+fn in_the_end(
+    path: &Path,
+    job: &Job<'_>,
+    record: impl Fn() -> Result<(), Failure>,
+) -> Result<(), Failure> {
+    let mut result = record();
+    if result.as_ref().err().and_then(Failure::passing).is_none() {
+        return result;
+    }
+    let mut hex = [0; 64];
+    let name =
+        format_into(&mut hex, format_args!("{}", Id::Sha256(job.id))).map_err(|_| invalid())?;
+    let mut stalled = stalled::Service::new(stalled::RESULT, Some(name));
+    while let Some(why) = result.as_ref().err().and_then(Failure::passing) {
+        match state(path, job) {
+            // To be discarded.
+            Ok(Some(false)) => {
+                result = Err(refs::Error::Stale.into());
+                break;
+            }
+            Ok(None) => break,
+            Ok(Some(true)) | Err(_) => {}
+        }
+        stalled.tell(Some(why));
+        std::thread::sleep(CANCEL_POLL);
+        result = record();
+    }
+    stalled.tell(None);
+    result
 }
 
 /// Where a report's bytes went before recording.

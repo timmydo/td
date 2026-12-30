@@ -792,7 +792,8 @@ fn run() -> Result<(), Failure> {
 
 /// The exit status of `news` that found none.
 const NO_NEWS: u8 = 3;
-/// That of a question to ask again soon, sysexits' EX_TEMPFAIL.
+/// That of a question to ask again soon, and of a command that did nothing
+/// since the store had no room or time for it: sysexits' EX_TEMPFAIL.
 const LATER: u8 = 75;
 
 fn main() -> ExitCode {
@@ -840,7 +841,10 @@ fn main() -> ExitCode {
                     _ => report(&e, &mut err),
                 };
             }
-            ExitCode::FAILURE
+            match e.passing() {
+                Some(_) if !repository::applied() => ExitCode::from(LATER),
+                _ => ExitCode::FAILURE,
+            }
         }
     }
 }

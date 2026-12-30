@@ -2880,7 +2880,8 @@ belongs to the line before it. Times are UTC, as in `2026-12-26T21:10Z`.
   landing by hand. It is recorded progress: nobody asks the destination;
 - `waits SERVICE room|busy since TIME tried TIME`, one line for each
   [service](#persistent-services) that the store does nothing for now, as
-  `prepare-live` or `publish-live:NAME`;
+  `prepare-live` or `publish-live:NAME`, and for each result of a check that
+  it has not taken yet, `check-result:JOB`;
 - `update WORD COMMIT job N since TIME`, and `restarts-by TIME` while a
   restart waits. WORD is that of root's update service (`../td-update/ADMIN.md`,
   "Restart when idle"), or `runs` once the system it installed is the running
@@ -3038,10 +3039,21 @@ After that:
   store holds a push 25 s at most for each branch it takes and for the one
   it does not. The sender reads nothing until then. A busy store can also
   hold the reads before it, which each ask for 20 s;
-- a command says the same of itself, that nothing was changed by this, or
-  that only a part of it was done if the store had taken a change of it
-  before. Of several branches those after the first that waited in vain are
-  not tried. A push says so on stderr, beside what it says of each branch;
+- a command says the same of itself, that nothing was changed by this, and
+  its status is 75; or that only a part of it was done, if the store had
+  taken a change of it before, and its status is 1. Of several branches
+  those after the first that waited in vain are not tried, and the status
+  is 1. A push says so on stderr, beside what it says of each branch;
+- the result of a check is not given up, which took up to an hour: the
+  endpoint that has the report records it every 12 s again for as long as
+  the job can take one, and the worker waits for its receipt. `status` and
+  the queue page name it as `check-result:JOB`, like a service that waits. A
+  [restart for an update](#a-restart-for-an-update) waits for it as for a
+  check that runs. If the forge restarts all the same it is lost, and the
+  check runs again: a job ends with the endpoint that gave it out, and a
+  worker has no message that hands in a result on another connection;
+- a reviewer keeps a finished review and hands it in again, on the status
+  75, every 10 s and for as long as `review-stands` does not say `ended`;
 - a page or a form answers 507 for room and 503 for a busy store, and that
   this was not done, or only a part of it. All connections of one page share
   the 20 s, which begin with the page. A form at `/issue` with a text comes

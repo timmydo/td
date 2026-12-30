@@ -17,14 +17,19 @@ const LIMIT: u64 = 64;
 /// The services that say so. That of a mirror has its name after a colon.
 const ROLES: &[&str] = &["check-queue", "prepare-live"];
 const MIRROR: &str = "publish-live:";
+/// The result of a check that ended, followed by a colon and its job.
+pub(super) const RESULT: &str = "check-result";
 
 type Name = SmallText<96>;
 
 /// Whether a file is of one of them: the names are written as they are.
 fn known(service: &str) -> bool {
-    match service.strip_prefix(MIRROR) {
-        Some(name) => mirror::check_name(name).is_ok(),
-        None => ROLES.contains(&service),
+    if let Some(name) = service.strip_prefix(MIRROR) {
+        return mirror::check_name(name).is_ok();
+    }
+    match service.split_once(':') {
+        Some((RESULT, job)) => Id::from_hex(Format::Sha256, job).is_some(),
+        _ => ROLES.contains(&service),
     }
 }
 
@@ -176,6 +181,7 @@ mod tests {
         for name in ["prepare-live", "check-queue", "publish-live:primary"] {
             assert!(known(name), "{name}");
         }
+        assert!(known(&format!("check-result:{}", "a1".repeat(32))));
         for name in [
             "",
             "publish-live",
@@ -183,6 +189,9 @@ mod tests {
             "publish-live:<b>",
             "publish-live:a b",
             "publish-live:a\nupdate",
+            "check-result",
+            "check-result:",
+            "check-result:a1",
             "<b>",
             "other",
         ] {

@@ -1092,7 +1092,7 @@ fn browser_distinguishes_reused_check_inputs_from_the_current_result() {
     }
 }
 
-fn worker(f: &Fixture, bin: &str, suite: &str, mode: &str, interval: &str) -> Command {
+pub(super) fn worker(f: &Fixture, bin: &str, suite: &str, mode: &str, interval: &str) -> Command {
     let dir = f.scratch.path().to_str().unwrap();
     f.command(&[
         "work-checks",

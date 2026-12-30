@@ -30,6 +30,9 @@ const LONGEST: u64 = 1800;
 const REST: Duration = Duration::from_secs(30);
 /// Between two questions whether a review that runs is still wanted.
 const ASK: Duration = Duration::from_secs(30);
+/// Before a review is handed in again that the forge had no room or time
+/// for: it asked its store for 20 s itself.
+const LATER: Duration = Duration::from_secs(10);
 
 /// A problem whose words the operator reads.
 fn wrong(why: &'static str) -> Failure {
@@ -546,9 +549,13 @@ impl Reviewer<'_> {
             .spawn()?)
     }
 
-    fn post(&self, offer: &Offer, text: &str, verdict: &str) -> Result<(), Failure> {
+    /// Hand the review in: whether the forge took it, or false if it needs
+    /// none of this push any more. What passes by itself is waited for.
+    fn post(&self, offer: &Offer, text: &str, verdict: &str) -> Result<bool, Failure> {
         let config = &self.config;
-        for left in [2u8, 1, 0] {
+        let mut wanted = Inquiry::new(ASK, |answer| self.ask(offer, answer));
+        let (mut left, mut said) = (2u8, false);
+        loop {
             let mut child = self
                 .ssh(format_args!(
                     "review {} {} {} {} {verdict} {} {}",
@@ -563,13 +570,32 @@ impl Reviewer<'_> {
                 .ok_or_else(invalid)?
                 .write_all(text.as_bytes());
             match finished(child)? {
-                Some(0) if sent.is_ok() => return Ok(()),
+                Some(0) if sent.is_ok() => return Ok(true),
                 // `ssh` itself failed, not the forge.
-                Some(255) | None if left > 0 => std::thread::sleep(Duration::from_secs(5)),
-                _ => break,
+                Some(255) | None if left > 0 => {
+                    left -= 1;
+                    std::thread::sleep(Duration::from_secs(5));
+                }
+                Some(status) if status == i32::from(crate::LATER) => {
+                    left = 2;
+                    if !std::mem::replace(&mut said, true) {
+                        eprintln!(
+                            "td-forge reviewer: {}: the forge has no room or time for the review, \
+                             it is kept and handed in again",
+                            offer.topic.escape_debug()
+                        );
+                    }
+                    let begun = Instant::now();
+                    while begun.elapsed() < LATER {
+                        if wanted.ended() {
+                            return Ok(false);
+                        }
+                        std::thread::sleep(Duration::from_millis(200));
+                    }
+                }
+                _ => return Err(wrong("the forge did not take the review")),
             }
         }
-        Err(wrong("the forge did not take the review"))
     }
 
     /// Give the offered review. The log has a line for its start, and one
@@ -628,12 +654,12 @@ impl Reviewer<'_> {
                 "the reply has no text and last line `VERDICT approve|comment|wait`",
             ));
         };
-        self.post(offer, text, verdict)?;
+        let taken = self.post(offer, text, verdict)?;
         // It is given, whatever stays of it here.
         if let Err(e) = work.cleanup() {
             report(Some(&offer.topic), e.into());
         }
-        Ok(Some(verdict))
+        Ok(taken.then_some(verdict))
     }
 
     /// Where a `state` directory really is: in the home, and not all of it

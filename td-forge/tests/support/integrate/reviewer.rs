@@ -494,6 +494,53 @@ fn a_lost_connection_stops_no_review() {
     assert!(account.home.join("asked").exists());
 }
 
+/// A finished review that the forge has no room for is handed in again, until
+/// it is taken or its push needs it no more.
+#[test]
+#[ignore = "requires host Git"]
+fn a_finished_review_waits_for_the_forge() {
+    let (f, _) = wanted();
+    let account = Account::new(&f, "echo Fine.; echo VERDICT approve");
+    let ssh = account.home.join("bin/ssh");
+    let real = account.home.join("bin/ssh.real");
+    fs::rename(&ssh, &real).unwrap();
+    let home = account.home.path().display();
+    let with = |first: &str| {
+        script(
+            &ssh,
+            &format!(
+                "for last; do :; done\n\
+                 case $last in\n\
+                 'review '*) echo x >> {home}/tries; {first} exit 75;;\n\
+                 review-stands*) [ ! -e {home}/over ] || {{ echo ended; exit 0; }};;\n\
+                 esac\n\
+                 exec {} \"$@\"\n",
+                real.display()
+            ),
+        );
+    };
+    // Its push is not wanted any more when it is handed in.
+    with(&format!("echo x > {home}/over;"));
+    let (good, said) = account.once();
+    assert!(
+        good && said.contains("it is kept and handed in again"),
+        "{said}"
+    );
+    assert!(said.contains("needs no review any more"), "{said}");
+    fs::remove_file(account.home.join("over")).unwrap();
+    fs::remove_file(account.home.join("tries")).unwrap();
+
+    with(&format!(
+        "[ $(wc -l < {home}/tries) -lt 3 ] || exec {} \"$@\";",
+        real.display()
+    ));
+    let (good, said) = account.once();
+    assert!(good && said.contains(&format!("approve {TOPIC}")), "{said}");
+    assert_eq!(said.matches("handed in again").count(), 1, "{said}");
+    let tries = fs::read_to_string(account.home.join("tries")).unwrap();
+    assert_eq!(tries.lines().count(), 3);
+}
+
 /// Wait for what a program does by itself.
 fn until(what: &str, done: impl FnMut() -> bool) {
     assert!(comes(done), "{what}");

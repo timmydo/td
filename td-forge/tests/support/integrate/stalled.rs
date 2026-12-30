@@ -615,6 +615,67 @@ fn an_acceptance_of_several_waits_for_the_first_alone() {
     }
 }
 
+/// The result of a check waits at the forge for the store, and its worker
+/// for the receipt; one whose attempt ended meanwhile waits no longer.
+#[test]
+#[ignore = "requires host Git"]
+fn a_checks_result_waits_for_the_store() {
+    for ends in [false, true] {
+        let (f, gate, tip) = start();
+        gate.push(&f, &[&format!("HEAD:{TOPIC}")]);
+        ready(&f);
+        let bin = schedule::bridge(f.scratch.path());
+        let file = |name: &str| fs::File::create(f.scratch.join(name)).unwrap();
+        let mut check = schedule::worker(&f, &bin, SUITE, "wait", "once");
+        check
+            .env("TD_FORGE_RUN", gate.run.path())
+            .stdout(file("out"))
+            .stderr(file("log"));
+        let mut check = schedule::Service(check.spawn().unwrap());
+        let log = || fs::read_to_string(f.scratch.join("log")).unwrap();
+        wait_for(|| f.scratch.join("bridge.job").exists());
+        gate.always(Says::Room);
+        fs::write(f.scratch.join("release"), "").unwrap();
+        let job = fs::read_to_string(f.scratch.join("bridge.job")).unwrap();
+        let waits = format!(
+            "\nwaits check-result:{} room",
+            job.split(' ').next().unwrap()
+        );
+        wait_for(|| gate.status(&f).contains(&waits));
+        assert!(gate.refused() > 0);
+        assert!(check.0.try_wait().unwrap().is_none(), "{}", log());
+        if ends {
+            f.git(&["commit", "--amend", "-m", "two"]);
+            let to = format!("--force-with-lease={TOPIC}:{tip}");
+            let out = channel(f.scratch.path(), f.db.run(), &f.scratch.join("repo"))
+                .env("TD_TEST_AGENT", "beta")
+                .args(["push", &to, "host:td.git", &format!("HEAD:{TOPIC}")])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}", said(&out));
+        } else {
+            let out = gate.output(&f, &["set-builder", "repo", "other", "0", "1", "1"]);
+            assert_eq!(out.status.code(), Some(75), "{}", said(&out));
+            gate.next(&[]);
+        }
+        let mut status = None;
+        wait_for(|| {
+            status = check.0.try_wait().unwrap();
+            status.is_some()
+        });
+        let out = fs::read_to_string(f.scratch.join("out")).unwrap();
+        assert!(!gate.status(&f).contains(&waits));
+        assert!(status.unwrap().success(), "{}", log());
+        if ends {
+            assert!(!out.contains(" pass "), "{out}");
+        } else {
+            assert!(out.contains(" pass "), "{out}");
+            let log = f.run(&["candidate-log", "repo", TOPIC, &pin(&f)]);
+            assert!(!log.is_empty());
+        }
+    }
+}
+
 /// The real store with every connection in use closes another at once, before
 /// it reads what that one sends.
 #[test]
