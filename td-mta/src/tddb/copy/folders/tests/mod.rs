@@ -151,7 +151,8 @@ fn run_with(
         if change.at.is_none() {
             new.put(None, tree.copy(&change.is)?)?;
         }
-        Ok(Made::Not(new))
+        *tree = new;
+        Ok(Made::Not)
     });
     let tree = tree.map_err(|halt| format!("{halt:?}"))?;
     if let Some(wrong) = wrong.or(is_in_order(&tree).err()) {

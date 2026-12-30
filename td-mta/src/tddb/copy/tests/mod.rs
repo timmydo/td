@@ -82,7 +82,7 @@ fn a_message_that_is_here_needs_no_memory() {
         object: [4; 16],
         state: [0; 32],
     };
-    let is = run.follow(&page[0], noted, true).unwrap();
+    let is = run.follow(&mut source, &page[0], noted, true).unwrap();
     assert_eq!(is, Here::Unsure);
     run.copied(&page[0], is).unwrap();
     let expected = Count {

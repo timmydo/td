@@ -257,6 +257,9 @@ enum Home {
     Here(Id, BudgetString),
     /// Nothing, as the account has as many folders as it may have.
     None,
+    /// Nothing, as it was deleted here, where it had this id, and nothing to
+    /// come belongs in it.
+    Away(Id),
     /// Nothing yet, for want of memory. The next run may make it.
     Later,
 }
@@ -269,7 +272,7 @@ type Homes = BudgetMap<BudgetString, Home>;
 fn home<'h>(homes: &'h Homes, id: &str) -> Option<(&'h Id, &'h str)> {
     match homes.get(id)? {
         Home::Here(id, name) => Some((id, name)),
-        Home::None | Home::Later => None,
+        Home::None | Home::Away(_) | Home::Later => None,
     }
 }
 
@@ -285,6 +288,10 @@ struct Run<'a> {
     /// over what the one before did.
     moved: Cell<bool>,
     homes: RefCell<Homes>,
+    /// The folders there that a message belongs in which was still to come.
+    wanted: RefCell<BudgetMap<BudgetString, ()>>,
+    /// Those that this run made again.
+    again: RefCell<BudgetMap<BudgetString, ()>>,
     /// The folder here that is the inbox.
     inbox: Cell<Option<Id>>,
     /// How many of them are not the same here.
@@ -368,6 +375,8 @@ impl<'a> Run<'a> {
             told: Cell::default(),
             moved: Cell::default(),
             homes: RefCell::new(BudgetMap::new(budget)?),
+            wanted: RefCell::new(BudgetMap::new(budget)?),
+            again: RefCell::new(BudgetMap::new(budget)?),
             inbox: Cell::default(),
             odd: Cell::default(),
             moves: Cell::new((COUNTING, Count::default(), 0)),
@@ -557,12 +566,21 @@ impl Run<'_> {
     }
 
     /// The folders here that a message belongs in, at most `most` of them and
-    /// in order.
-    fn places(&self, message: &Message<'_>, most: usize) -> Result<BudgetVec<Id>, Error> {
+    /// in order. With `once`, those that were deleted here are among them.
+    fn places(
+        &self,
+        message: &Message<'_>,
+        most: usize,
+        once: bool,
+    ) -> Result<BudgetVec<Id>, Error> {
         let homes = self.homes.try_borrow().map_err(|_| Error::Busy)?;
         let mut folders = BudgetVec::new(self.copy.store.budget).map_err(|_| Error::Capacity)?;
-        let known = message.folders().filter_map(|id| home(&homes, id));
-        for (id, _) in known.take(most) {
+        let known = message.folders().filter_map(|id| match homes.get(id)? {
+            Home::Here(id, _) => Some(id),
+            Home::Away(id) => once.then_some(id),
+            Home::None | Home::Later => None,
+        });
+        for id in known.take(most) {
             folders.try_push(*id).map_err(|_| Error::Capacity)?;
         }
         if folders.is_empty() {
@@ -575,9 +593,13 @@ impl Run<'_> {
     }
 
     /// The folders here of a message there, and the state that it has in
-    /// them.
-    fn wished(&self, message: &Message<'_>) -> Result<(BudgetVec<Id>, [u8; 32]), Error> {
-        let places = self.places(message, amend::FOLDERS)?;
+    /// them, with `once` as [`places`](Self::places) says.
+    fn wished(
+        &self,
+        message: &Message<'_>,
+        once: bool,
+    ) -> Result<(BudgetVec<Id>, [u8; 32]), Error> {
+        let places = self.places(message, amend::FOLDERS, once)?;
         let flags = message.keywords().take(amend::FLAGS);
         let state = copying::message_state(&places, flags).map_err(|_| Error::Capacity)?;
         Ok((places, state))
@@ -585,12 +607,43 @@ impl Run<'_> {
 
     /// Make a message that was copied what it is there now, and say what is
     /// here then.
-    fn follow(&self, message: &Message<'_>, noted: Noted, looked: bool) -> Result<Here, Halt> {
+    fn follow(
+        &self,
+        source: &mut Source<impl Remote>,
+        message: &Message<'_>,
+        noted: Noted,
+        looked: bool,
+    ) -> Result<Here, Halt> {
         // Else it would leave a folder that is only not known yet.
         if self.is_early(message, looked)? {
             return Ok(Here::Unsure);
         }
-        let done = self.wished(message).map_err(Halt::from);
+        if self.is_away(message)? {
+            match self.wished(message, true) {
+                // Nothing changed there. It was taken out of that one here.
+                Ok((_, wished)) if wished == noted.state => return Ok(Here::As),
+                Ok(_) => {}
+                Err(Error::Capacity) => return Ok(Here::Unsure),
+                Err(error) => return Err(error.into()),
+            }
+            // It was put into that one there since. If nobody changed it
+            // here, it needs that folder.
+            let done = self.patiently(|| self.is_as_left(&noted)).and_then(|is| {
+                if !is {
+                    return Ok(Some(Here::Edited));
+                }
+                self.want(message)?;
+                let is_there = self.look_again(source)? && !self.is_away(message)?;
+                Ok((!is_there).then_some(Here::Unsure))
+            });
+            match done {
+                Ok(None) => {}
+                Ok(Some(is)) => return Ok(is),
+                Err(Halt::Store(Error::Capacity)) => return Ok(Here::Unsure),
+                Err(halt) => return Err(halt),
+            }
+        }
+        let done = self.wished(message, false).map_err(Halt::from);
         let done = done.and_then(|(places, wished)| {
             if wished == noted.state {
                 return Ok(Here::As);
@@ -626,7 +679,9 @@ impl Run<'_> {
         };
         match is {
             Here::As => {
-                for less in message.less(|id| home(&homes, id).is_some()) {
+                // Whoever deleted a folder here knows that it is not in it.
+                let has = |id: &str| matches!(homes.get(id), Some(Home::Here(..) | Home::Away(_)));
+                for less in message.less(has) {
                     say(format_args!("is here without {less}"));
                 }
                 let folders = message.folders().filter(|id| home(&homes, id).is_some());
@@ -856,6 +911,7 @@ impl Run<'_> {
             let mut is_new = false;
             for (message, (noted, is_here)) in page.iter().zip(&known) {
                 is_new |= (noted.is_none() || *is_here) && self.is_new(message)?;
+                is_new |= noted.is_none() && self.wants(message)?;
             }
             let looked = !is_new || self.look_again(source)?;
             for (message, (noted, is_here)) in page.iter().zip(&known) {
@@ -871,7 +927,9 @@ impl Run<'_> {
                     None => self.message(source, message, looked)?,
                 };
                 match noted {
-                    Ok(noted) => self.copied(message, self.follow(message, noted, looked)?)?,
+                    Ok(noted) => {
+                        self.copied(message, self.follow(source, message, noted, looked)?)?
+                    }
                     Err(why) => self.failed(message.id, Some(message), why)?,
                 }
                 self.moving()?;
@@ -933,7 +991,7 @@ impl Run<'_> {
         use copying::Error as There;
         let mut own = [0; MAX_ANCHOR_BYTES];
         for all in [true, false] {
-            if self.is_early(message, looked)? {
+            if self.is_early(message, looked)? || self.is_away(message)? {
                 return Ok(Err(Why::Folder));
             }
             let bytes = match source.body(message, self.copy.store.budget) {
@@ -956,6 +1014,7 @@ impl Run<'_> {
             // One of its folders was deleted here. The message is not held
             // while they are looked at, and is asked for again.
             drop(bytes);
+            self.wants(message)?;
             if all && !self.look_again(source)? {
                 return Ok(Err(Why::Folder));
             }
@@ -969,6 +1028,41 @@ impl Run<'_> {
         let homes = self.homes.try_borrow().map_err(|_| Error::Busy)?;
         let mut folders = message.folders();
         Ok(folders.any(|id| !homes.contains_key(id)))
+    }
+
+    /// Whether a message is in a folder that was deleted here.
+    fn is_away(&self, message: &Message<'_>) -> Result<bool, Error> {
+        let homes = self.homes.try_borrow().map_err(|_| Error::Busy)?;
+        let mut folders = message.folders();
+        Ok(folders.any(|id| matches!(homes.get(id), Some(Home::Away(_)))))
+    }
+
+    /// Remember which folders a message belongs in that is still to come.
+    /// Says whether one of them was deleted here, and may be made again.
+    fn want(&self, message: &Message<'_>) -> Result<bool, Error> {
+        let homes = self.homes.try_borrow().map_err(|_| Error::Busy)?;
+        let mut wanted = self.wanted.try_borrow_mut().map_err(|_| Error::Busy)?;
+        let mut is_away = false;
+        for id in message.folders() {
+            let Some(home) = homes.get(id) else {
+                continue;
+            };
+            is_away |= matches!(home, Home::Away(_));
+            if !wanted.contains_key(id) {
+                let id = BudgetString::copy(self.copy.store.budget, id);
+                let id = id.map_err(|_| Error::Capacity)?;
+                wanted.try_insert(id, ()).map_err(|_| Error::Capacity)?;
+            }
+        }
+        Ok(is_away)
+    }
+
+    /// The same. Without memory for it, the message waits for the next run.
+    fn wants(&self, message: &Message<'_>) -> Result<bool, Error> {
+        match self.want(message) {
+            Err(Error::Capacity) => Ok(false),
+            done => done,
+        }
     }
 
     /// Whether a message is in a folder that has no place here yet, but may

@@ -10,7 +10,7 @@
 use super::{
     note,
     report::{write, Report},
-    Copy, Halt, Home, Run, CAPACITY, FOLDER, PAUSE,
+    Copy, Halt, Home, Noted, Run, CAPACITY, FOLDER, PAUSE,
 };
 use crate::{
     admission::work::Meter,
@@ -102,6 +102,10 @@ struct Tree<'a> {
     by: BudgetMap<Id, usize>,
     /// Which one in `here` each in the list is.
     homes: BudgetVec<Option<usize>>,
+    /// What was noted of each in the list when it was copied.
+    was: BudgetVec<Option<Noted>>,
+    /// Whether something that is still to come belongs in it.
+    needed: BudgetVec<bool>,
     /// The most folders an account may have.
     most: usize,
 }
@@ -119,6 +123,8 @@ impl<'a> Tree<'a> {
             here: BudgetVec::new(budget).map_err(full)?,
             by: BudgetMap::new(budget).map_err(full)?,
             homes: BudgetVec::filled(budget, list.len(), None).map_err(full)?,
+            was: BudgetVec::new(budget).map_err(full)?,
+            needed: BudgetVec::new(budget).map_err(full)?,
             most,
         })
     }
@@ -175,6 +181,19 @@ impl<'a> Tree<'a> {
         true
     }
 
+    /// The id here of the one at this place in the list, if it was deleted
+    /// here.
+    fn deleted(&self, at: usize) -> Option<Id> {
+        let was = self.was.get(at).copied().flatten()?;
+        self.home(at).is_none().then_some(was.object)
+    }
+
+    /// The same, if it is not made again.
+    fn away(&self, at: usize) -> Option<Id> {
+        self.deleted(at)
+            .filter(|_| self.needed.get(at) != Some(&true))
+    }
+
     /// Whether the account can have no other folder.
     fn is_full(&self) -> bool {
         self.here.len() >= self.most
@@ -188,6 +207,9 @@ impl<'a> Tree<'a> {
     /// if it is as it can be now, or if there is no room for another one.
     fn change(&self, at: usize) -> Result<Option<Change>, Error> {
         let folder = self.list.get(at).ok_or(Error::Corrupt)?;
+        if self.away(at).is_some() {
+            return Ok(None);
+        }
         let above = self.above(at);
         let own = self.home(at).or_else(|| self.vacant(folder, above));
         match own {
@@ -350,6 +372,14 @@ impl<'a> Tree<'a> {
     /// `there`, and whether anything was.
     fn compare(&self, at: usize, there: &Folder<'_>, report: &mut Report) -> bool {
         let name = there.name;
+        if self.away(at).is_some() {
+            // The owner wanted that.
+            report.line(format_args!(
+                "the folder {name:?} was deleted here, and stays away: \
+                 no message that is still to come belongs in it"
+            ));
+            return false;
+        }
         let Some(here) = self.home(at) else {
             let why = if self.is_full() {
                 "the account has as many folders as it may have"
@@ -540,19 +570,19 @@ fn names<V>(
 const ROUNDS: usize = 8;
 
 /// What became of a change.
-enum Made<'t> {
+enum Made {
     Done,
     /// There is no memory for it, and the others go on without it.
     Left,
-    /// It was not made, or nobody knows, and this is what there is now.
-    Not(Tree<'t>),
+    /// It was not made, or nobody knows, and the tree is what there is now.
+    Not,
 }
 
 /// Let `make` change the folders in `tree` until nothing is left to change.
 fn settle<'t>(
     mut tree: Tree<'t>,
     order: &[usize],
-    mut make: impl FnMut(&Tree<'t>, &mut Change) -> Result<Made<'t>, Halt>,
+    mut make: impl FnMut(&mut Tree<'t>, &mut Change) -> Result<Made, Halt>,
 ) -> Result<Tree<'t>, Halt> {
     for _ in 0..ROUNDS {
         let mut calm = true;
@@ -564,7 +594,7 @@ fn settle<'t>(
                     Ok(None) | Err(Error::Capacity) => break,
                     Err(error) => return Err(error.into()),
                 };
-                match make(&tree, &mut change)? {
+                match make(&mut tree, &mut change)? {
                     Made::Done => {
                         if let Some((at, bare)) = change.bare {
                             tree.put(Some(at), bare)?;
@@ -575,7 +605,7 @@ fn settle<'t>(
                     }
                     Made::Left => break,
                     // Those before this one may be other than they were.
-                    Made::Not(new) => (tree, calm) = (new, false),
+                    Made::Not => calm = false,
                 }
             }
         }
@@ -636,12 +666,24 @@ impl Run<'_> {
         let order = order(budget, &mut list, &ids)?;
         let tree = self.arrange((&list, &ids), &order)?;
         let mut here = BudgetMap::new(budget).map_err(full)?;
+        let again = self.again.try_borrow().map_err(|_| Error::Busy)?;
         for (at, one) in said.iter().enumerate() {
             odd += u64::from(tree.compare(at, one, &mut report));
-            let home = match tree.home(at) {
-                Some(home) => Home::Here(home.id, tree.text(&home.name)?),
-                None if tree.is_full() => Home::None,
-                None => Home::Later,
+            let home = match (tree.home(at), tree.away(at)) {
+                (Some(home), _) => {
+                    if again.contains_key(one.id) {
+                        report.line(format_args!(
+                            "the folder {:?} was deleted here and is made again: \
+                             a message that is still to come belongs in it, \
+                             or in a folder that it is around",
+                            one.name
+                        ));
+                    }
+                    Home::Here(home.id, tree.text(&home.name)?)
+                }
+                (None, Some(was)) => Home::Away(was),
+                (None, None) if tree.is_full() => Home::None,
+                (None, None) => Home::Later,
             };
             here.try_insert(tree.text(one.id)?, home).map_err(full)?;
         }
@@ -667,6 +709,9 @@ impl Run<'_> {
         let mut pause = PAUSE;
         settle(tree, order, |tree, change| {
             self.moving()?;
+            if self.is_again(tree, change) == Err(Error::Capacity) {
+                return Ok(Made::Left);
+            }
             match self.make(tree, change, last) {
                 Ok(true) => {
                     last += 1;
@@ -680,10 +725,42 @@ impl Run<'_> {
                 Err(Error::Capacity) => return Ok(Made::Left),
                 Err(error) => return Err(error.into()),
             }
-            let tree;
-            (tree, last) = read()?;
-            Ok(Made::Not(tree))
+            (*tree, last) = read()?;
+            Ok(Made::Not)
         })
+    }
+
+    /// Remember a folder that is made again, for the report.
+    fn is_again(&self, tree: &Tree<'_>, change: &Change) -> Result<(), Error> {
+        let Of::There(at, _) = change.is.of else {
+            return Ok(());
+        };
+        if change.at.is_none() && tree.deleted(at).is_some() {
+            let id = tree.text(tree.list.get(at).ok_or(Error::Corrupt)?.id)?;
+            let mut again = self.again.try_borrow_mut().map_err(|_| Error::Busy)?;
+            again.try_insert(id, ()).map_err(full)?;
+        }
+        Ok(())
+    }
+
+    /// Which folders in the list a message that is still to come belongs in,
+    /// or in one below them.
+    fn needed(&self, list: &[Folder<'_>], ids: &There<'_>) -> Result<BudgetVec<bool>, Error> {
+        let budget = self.copy.store.budget;
+        let mut needed = BudgetVec::filled(budget, list.len(), false).map_err(full)?;
+        let wanted = self.wanted.try_borrow().map_err(|_| Error::Busy)?;
+        for (id, one) in ids.iter() {
+            let mut next = wanted.contains_key(*id).then_some(*one);
+            while let Some(at) = next {
+                match needed.get_mut(at) {
+                    Some(is) if !*is => *is = true,
+                    _ => break,
+                }
+                let parent = list.get(at).and_then(|one| one.parent);
+                next = parent.and_then(|parent| ids.get(parent)).copied();
+            }
+        }
+        Ok(needed)
     }
 
     /// Make one change, unless there was another one behind `last`.
@@ -772,7 +849,7 @@ impl Run<'_> {
         for one in list {
             sources.try_push(one.id).map_err(|_| CAPACITY)?;
         }
-        let noted = self.noted(db, FOLDER, &sources)?;
+        let copied = self.noted(db, FOLDER, &sources)?;
         for some in all.chunks_mut(256) {
             let mut objects = BudgetVec::new(budget).map_err(|_| CAPACITY)?;
             for one in some.iter() {
@@ -798,7 +875,7 @@ impl Run<'_> {
                 for one in some.iter_mut().filter(|one| one.id == object) {
                     one.of = match ids.get(source) {
                         Some(at) => {
-                            let noted = noted.get(*at).copied().flatten();
+                            let noted = copied.get(*at).copied().flatten();
                             Of::There(*at, noted.ok_or(Integrity)?.state)
                         }
                         None => Of::Gone(text(source)?, [0; 32]),
@@ -829,6 +906,8 @@ impl Run<'_> {
         for one in all {
             tree.put(None, one).map_err(corrupt)?;
         }
+        tree.needed = self.needed(list, ids).map_err(corrupt)?;
+        tree.was = copied;
         Ok(tree)
     }
 }

@@ -777,8 +777,14 @@ what is missing.
 | Another role for the folder that is the inbox here | still the inbox, unless another folder there is it |
 
 Every folder there has one of its own here: the one with its role, else a new
-one. If somebody deleted that here, it is made again. A folder that was made
-here is never taken for one of there because of its name.
+one. A folder that was made here is never taken for one of there because of
+its name.
+
+A folder that was deleted here stays away. It is made again only when a
+message that is still to come belongs in it or in a folder below it, or when a
+message that nobody changed here was put into one of these there. The report
+names each folder that stays away, and each that was made again.
+
 A run that does not come to its end leaves the report of the last one that
 did.
 

@@ -145,6 +145,12 @@ impl Held {
 }
 
 impl Run<'_> {
+    /// Whether nobody changed a message here since it was copied.
+    pub(super) fn is_as_left(&self, noted: &Noted) -> Result<bool, Error> {
+        let held = self.read(|db, last| self.held(db, &noted.object, last))?;
+        Ok(state(&held.folders, held.flags.iter().map(|flag| &**flag))? == noted.state)
+    }
+
     /// Make a message that was copied and `noted` as `wish` says, unless
     /// somebody changed it here. Its id there is `source`.
     pub(super) fn amend(

@@ -2,7 +2,7 @@
 //! since, but for what was changed here.
 use super::{
     changes::{ask, emails, folder, set},
-    copying::{account, copy, copy_by, open, report, seen, state},
+    copying::{account, copy, copy_by, folders, open, report, seen, state},
     *,
 };
 use crate::copying::tests::{folder as there, mail, Fake, Mail};
@@ -85,7 +85,7 @@ fn change(site: &Site, subject: &str, patch: Json) {
         &site.password,
         json!({"update": {id.as_str(): patch}}),
     );
-    assert!(done["notUpdated"].is_null(), "{done:?}");
+    assert!(done["notUpdated"].is_null(), "{subject}: {done:?}");
 }
 
 /// Messages get other folders and flags on both sides between the runs,
@@ -274,4 +274,274 @@ fn a_message_leaves_the_inbox_for_its_folder_once_that_is_listed() {
     assert_eq!(all["n1"].0, ["Late"]);
     assert_eq!(all["n2"].0, ["Mine"]);
     assert_eq!(all["n3"].0, ["Late"]);
+}
+
+/// The owner deletes a folder here.
+fn delete(site: &Site, name: &str) {
+    let every = ask(
+        site.service(),
+        &site.password,
+        "Mailbox/get",
+        json!({"ids": null}),
+    );
+    let mut every = every["list"].as_array().unwrap().iter();
+    let one = every.find(|one| one["name"] == json!(name)).unwrap();
+    let gone = json!({"destroy": [one["id"].clone()]});
+    let gone = ask(site.service(), &site.password, "Mailbox/set", gone);
+    assert!(gone["notDestroyed"].is_null(), "{gone:?}");
+}
+
+/// Each folder here and the one it is in.
+fn tree(site: &Site) -> Vec<(String, Option<String>)> {
+    let outer = |one: &Json| one[0].as_str().map(str::to_owned);
+    let all = folders(site).into_iter();
+    all.map(|(name, one)| (name, outer(&one))).collect()
+}
+
+/// It comes back for a message that is to come into it or below it, and the
+/// report says both.
+#[test]
+fn a_folder_that_was_deleted_here_stays_away_until_it_is_needed() {
+    let site = Site::new();
+    let mut fake = account();
+    for name in ["Note", "Other", "Outer"] {
+        fake.folders.push(there(name, name, None, None));
+    }
+    let fake = RefCell::new(fake);
+    open(&site);
+    copy(&site, &fake).unwrap();
+    let in_one = |name: &str| (name.to_owned(), None);
+    let below = |name: &str, outer: &str| (name.to_owned(), Some(outer.to_owned()));
+    let all = [
+        below("Deep", "Work"),
+        in_one("Eingang"),
+        in_one("Note"),
+        in_one("Other"),
+        in_one("Outer"),
+        below("Spam", "Eingang"),
+        in_one("Work"),
+    ];
+    assert_eq!(tree(&site), all);
+
+    let mine = folder(&site, "Mine");
+    let gone = set(
+        &site,
+        &site.password,
+        json!({"destroy": [id_of(&site, "m4")]}),
+    );
+    assert_eq!(gone["destroyed"].as_array().unwrap().len(), 1);
+    for id in ["m1", "m2"] {
+        change(&site, id, json!({"mailboxIds": {mine.as_str(): true}}));
+    }
+    for name in ["Deep", "Outer", "Note", "Other"] {
+        delete(&site, name);
+    }
+    let run = || {
+        open(&site);
+        let count = copy(&site, &fake).unwrap();
+        (count, report(&site), tree(&site))
+    };
+    let away = |text: &str, name: &str| {
+        let line = format!("the folder {name:?} was deleted here, and stays away: ");
+        text.contains(&line)
+    };
+    let again = |text: &str, name: &str| {
+        let line = format!("the folder {name:?} was deleted here and is made again: ");
+        text.contains(&line)
+    };
+    let (count, text, now) = run();
+    assert_eq!((count.here, count.deleted, count.less), (3, 1, 0), "{text}");
+    assert_eq!(state(&site).0, "complete");
+    let left = [
+        in_one("Eingang"),
+        in_one("Mine"),
+        below("Spam", "Eingang"),
+        in_one("Work"),
+    ];
+    assert_eq!(now, left);
+    for name in ["Deep", "Outer", "Note", "Other"] {
+        assert!(away(&text, name) && !again(&text, name), "{text}");
+    }
+
+    // One message comes into a folder below one of them. Another one goes
+    // into one of them there, and so does one that was changed here.
+    {
+        let mut fake = fake.borrow_mut();
+        let lower = there("lower", "Lower", Some("Outer"), None);
+        fake.folders.push(lower);
+        fake.mail.push(Mail {
+            folders: vec!["lower".into()],
+            ..mail("m6", 2_000)
+        });
+        for one in fake.mail.iter_mut() {
+            match &*one.id {
+                "m1" => one.folders = vec!["Other".into()],
+                "m3" => one.folders = vec!["Note".into()],
+                _ => {}
+            }
+        }
+    }
+    let (count, text, now) = run();
+    assert_eq!((count.here, count.deleted, count.less), (4, 1, 1), "{text}");
+    let expected = [
+        in_one("Eingang"),
+        below("Lower", "Outer"),
+        in_one("Mine"),
+        in_one("Note"),
+        in_one("Outer"),
+        below("Spam", "Eingang"),
+        in_one("Work"),
+    ];
+    assert_eq!(now, expected);
+    for (name, is_again) in [
+        ("Deep", false),
+        ("Other", false),
+        ("Outer", true),
+        ("Note", true),
+    ] {
+        assert_eq!(again(&text, name), is_again, "{name}: {text}");
+        assert_eq!(away(&text, name), !is_again, "{name}: {text}");
+    }
+    let all = here(&site);
+    let is_in = |id: &str| all[id].0.join(" ");
+    let places = ["m1", "m2", "m3", "m6"].map(is_in);
+    assert_eq!(places, ["Mine", "Mine", "Note", "Lower"]);
+
+    // It is not said of them again.
+    let (count, text, now) = run();
+    assert_eq!((count.here, count.less), (4, 1), "{text}");
+    assert_eq!(now, expected);
+    assert!(!text.contains("made again"), "{text}");
+}
+
+/// All that a person can do with a message here, against all that can happen
+/// to it there.
+#[test]
+fn a_message_is_as_the_one_side_says_that_changed_it() {
+    const HERE: &[&str] = &["nothing", "flag", "same", "move", "folder", "delete"];
+    const THERE: &[&str] = &[
+        "nothing",
+        "flag",
+        "move",
+        "lost",
+        "unlisted",
+        "unplaced",
+        "unflagged",
+        "gone",
+    ];
+    let site = Site::new();
+    let mut fake = Fake::default();
+    for id in ["b", "lost"] {
+        fake.folders.push(there(id, id, None, None));
+    }
+    let mut all = Vec::new();
+    for by_here in HERE {
+        for by_there in THERE {
+            let id = format!("{by_here}-{by_there}");
+            let own = format!("f-{id}");
+            fake.folders.push(there(&own, &own, None, None));
+            fake.mail.push(Mail {
+                folders: vec![own.clone()],
+                ..mail(&id, 1_000)
+            });
+            all.push((*by_here, *by_there, id, own));
+        }
+    }
+    let fake = RefCell::new(fake);
+    open(&site);
+    assert_eq!(copy(&site, &fake).unwrap().less, 0);
+
+    delete(&site, "lost");
+    let mine = folder(&site, "Mine");
+    for (by_here, by_there, id, own) in &all {
+        let away = json!({"mailboxIds": {mine.as_str(): true}});
+        match *by_here {
+            "nothing" => {}
+            "flag" => change(&site, id, json!({"keywords/$seen": null})),
+            "same" => change(&site, id, json!({"keywords/$flagged": true})),
+            "move" => change(&site, id, away),
+            "folder" => {
+                change(&site, id, away);
+                delete(&site, own);
+            }
+            _ => {
+                let gone = json!({"destroy": [id_of(&site, id)]});
+                let gone = set(&site, &site.password, gone);
+                assert_eq!(gone["destroyed"].as_array().unwrap().len(), 1);
+            }
+        }
+        let mut fake = fake.borrow_mut();
+        let at = fake.mail.iter().position(|one| one.id == *id).unwrap();
+        let one = &mut fake.mail[at];
+        let marked = || vec!["$seen".to_owned(), "$flagged".to_owned()];
+        match *by_there {
+            "nothing" => {}
+            "flag" => one.keywords = marked(),
+            "move" => one.folders = vec!["b".into()],
+            "lost" => one.folders = vec!["lost".into()],
+            "unlisted" => (one.folders, one.keywords) = (vec!["nowhere".into()], marked()),
+            "unplaced" => one.wrong = vec![("mailboxIds", "null".into())],
+            "unflagged" => {
+                one.folders = vec!["b".into()];
+                one.wrong = vec![("keywords", "7".into())];
+            }
+            _ => drop(fake.mail.remove(at)),
+        }
+    }
+    let before = here(&site);
+    for _ in 0..2 {
+        open(&site);
+        copy(&site, &fake).unwrap();
+        let (now, text) = (here(&site), report(&site));
+        for (by_here, by_there, id, own) in &all {
+            let old = before.get(id);
+            assert_eq!(old.is_none(), *by_here == "delete");
+            if *by_here != "nothing" {
+                assert_eq!(now.get(id), old, "{id}");
+            } else {
+                let place = match *by_there {
+                    "move" | "unflagged" => "b",
+                    "lost" => "lost",
+                    _ => own,
+                };
+                let mut flags = vec!["$seen".to_owned()];
+                if matches!(*by_there, "flag" | "unlisted") {
+                    flags.insert(0, "$flagged".into());
+                }
+                assert_eq!(now[id], (vec![place.to_owned()], flags), "{id}");
+            }
+            // Only what is another way there and here is named.
+            let is_named = !matches!(
+                (*by_here, *by_there),
+                (_, "nothing" | "gone")
+                    | ("delete", _)
+                    | ("same", "flag")
+                    | ("nothing", "flag" | "move" | "lost")
+            );
+            let name = format!("message {id:?}");
+            assert_eq!(text.contains(&name), is_named, "{id}: {text}");
+        }
+    }
+}
+
+/// A server that has lost its folders, or gives a list of some, takes no
+/// message here out of its folder.
+#[test]
+fn a_server_that_forgets_its_folders_moves_nothing() {
+    let site = Site::new();
+    let fake = RefCell::new(account());
+    open(&site);
+    copy(&site, &fake).unwrap();
+    let before = here(&site);
+    let all = std::mem::take(&mut fake.borrow_mut().folders);
+    for left in [0, 1] {
+        fake.borrow_mut().folders = all[..left].to_vec();
+        open(&site);
+        copy(&site, &fake).unwrap();
+        assert_eq!(here(&site), before, "{left}");
+    }
+    fake.borrow_mut().folders = all;
+    open(&site);
+    assert_eq!(copy(&site, &fake).unwrap().less, 0);
+    assert_eq!(here(&site), before);
 }
