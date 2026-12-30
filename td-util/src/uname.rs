@@ -4,6 +4,7 @@
 //! that is unknown.
 //!
 //! std has no uname(2), so the kernel's fields come from /proc/sys/kernel. The
+//! kernel name is fixed for the Linux target so -s works without procfs. The
 //! machine is the architecture this binary was compiled for, which is the one
 //! it is running on. The processor and hardware platform are `unknown`, as
 //! upstream GNU reports them on Linux.
@@ -24,7 +25,7 @@ const FIELDS: &[(char, &str)] = &[
 ];
 
 pub fn run(args: &[String]) -> Result<u8, String> {
-    let mut want = vec![false; FIELDS.len()];
+    let mut want = [false; FIELDS.len()];
     let mut all = false;
     let mut set = |flag: char| match FIELDS.iter().position(|(c, _)| *c == flag) {
         Some(i) => {
@@ -41,6 +42,20 @@ pub fn run(args: &[String]) -> Result<u8, String> {
             return Err(format!("extra operand '{a}'\n{USAGE}"));
         } else if a == "--" {
             operands = true;
+        } else if a == "--help" {
+            crate::emit(USAGE)?;
+            crate::emit("\n  -a --all\n")?;
+            for (flag, name) in FIELDS {
+                crate::emit("  -")?;
+                crate::emit_bytes(&[*flag as u8])?;
+                crate::emit(" ")?;
+                crate::emit(name)?;
+                crate::emit("\n")?;
+            }
+            return Ok(0);
+        } else if a == "--version" {
+            crate::emit("uname (td-util)\n")?;
+            return Ok(0);
         } else if a == "--all" {
             all = true;
         } else if let Some((flag, _)) = FIELDS.iter().find(|(_, long)| long == a) {
@@ -97,14 +112,17 @@ fn field(flag: char) -> Result<String, String> {
             .map(|s| s.trim_end_matches('\n').to_string())
             .map_err(|e| format!("{path}: {e}"))
     };
+    let admission = crate::allocation::Alloc::UNLIMITED;
+    let fixed =
+        |text: &str| crate::allocation::string_in(&admission, text).map_err(|_| String::new());
     match flag {
-        's' => kernel("ostype"),
+        's' => fixed("Linux"),
         'n' => kernel("hostname"),
         'r' => kernel("osrelease"),
         'v' => kernel("version"),
-        'm' => Ok(std::env::consts::ARCH.to_string()),
-        'o' => Ok("GNU/Linux".to_string()),
-        _ => Ok(UNKNOWN.to_string()),
+        'm' => fixed(std::env::consts::ARCH),
+        'o' => fixed("GNU/Linux"),
+        _ => fixed(UNKNOWN),
     }
 }
 
@@ -143,6 +161,11 @@ mod tests {
 
     #[test]
     fn options_and_operands() {
+        assert_eq!(run(&args(&["--help"])), Ok(0));
+        assert_eq!(run(&args(&["--version"])), Ok(0));
+        for flag in ["-smo", "--kernel-name", "--machine", "--hardware-platform"] {
+            assert_eq!(run(&args(&[flag])), Ok(0));
+        }
         assert_eq!(run(&args(&["-x"])).ok(), None);
         assert_eq!(run(&args(&["--", "-m"])).ok(), None);
         assert_eq!(run(&args(&["extra"])).ok(), None);

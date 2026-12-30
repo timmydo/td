@@ -1400,7 +1400,7 @@ fn td_init_probe(applet: &str, probe: &Probe) -> String {
 }
 
 /// The diagnostics userland, served by the static td-util multicall — the busybox names
-/// uutils does not provide, and both SHA-2 applets, which the uutils build leaves out.
+/// plus uname and both SHA-2 applets, omitted from our uutils build.
 /// Like busybox and uutils it dispatches on argv[0]'s basename, so
 /// a `/bin/<applet>` -> td-util symlink runs that applet. Unlike uutils it is an ET_EXEC
 /// with an EMPTY runtime closure, so these entries keep working when no dynamic loader
@@ -1422,6 +1422,7 @@ const TD_UTIL_APPLETS: &[&str] = &[
     "tar",
     "sha256sum",
     "sha512sum",
+    "uname",
 ];
 
 /// The core file/text userland, served by the uutils `coreutils` multicall (#547). Every
@@ -1432,11 +1433,11 @@ const TD_UTIL_APPLETS: &[&str] = &[
 /// declared and stages it at its canonical path. uutils is dynamically linked, so — unlike static busybox — it pulls its
 /// reachable runtime store closure onto the erofs root.
 const UUTILS_APPLETS: &[&str] = &[
-    "uname", "ls", "cat", "echo", "printf", "pwd", "cp", "mv", "rm", "mkdir", "rmdir", "ln", "id",
-    "env", "df", "du", "chmod", "chown", "sleep", "sync", "wc", "head", "tail", "sort", "date",
-    "whoami", "tty", "dd", "mktemp", "seq", "touch", "mknod", "kill", "readlink", "basename",
-    "dirname", "true", "false", "printenv", "link", "unlink", "cut", "tr", "expr", "tee", "uniq",
-    "install", "mkfifo", "timeout", "yes", "fold", "stat",
+    "ls", "cat", "echo", "printf", "pwd", "cp", "mv", "rm", "mkdir", "rmdir", "ln", "id", "env",
+    "df", "du", "chmod", "chown", "sleep", "sync", "wc", "head", "tail", "sort", "date", "whoami",
+    "tty", "dd", "mktemp", "seq", "touch", "mknod", "kill", "readlink", "basename", "dirname",
+    "true", "false", "printenv", "link", "unlink", "cut", "tr", "expr", "tee", "uniq", "install",
+    "mkfifo", "timeout", "yes", "fold", "stat",
 ];
 
 enum UutilsProbe {
@@ -4925,6 +4926,7 @@ fn td_util_probe_args(applet: &str) -> &'static str {
 
 fn td_util_probe_command(applet: &str) -> String {
     let whole = match applet {
+        "uname" => Some("td_uname=$(/bin/uname -sm) && [ \"$td_uname\" = \"Linux x86_64\" ]"),
         "dmesg" => Some(
             "td_dmesg=$(/bin/dmesg) && case \"$td_dmesg\" in \
              *TD-DMESG-INCOMPLETE*) false;; *) :;; esac",
@@ -14767,6 +14769,25 @@ td_login() {
                 );
             }
         }
+    }
+
+    #[test]
+    fn uname_is_static_in_the_image_and_build_farm() {
+        assert!(TD_UTIL_APPLETS.contains(&"uname"));
+        assert!(!UUTILS_APPLETS.contains(&"uname"));
+        let Step::ToolFarm { links } = post_rust_tool_farm() else {
+            panic!("missing build tools");
+        };
+        let targets: Vec<_> = links
+            .iter()
+            .filter(|(name, _)| name == "uname")
+            .map(|(_, target)| target.as_str())
+            .collect();
+        assert_eq!(targets, ["{in:td-util}/bin/td-util"]);
+        assert_eq!(
+            td_util_probe_command("uname"),
+            "td_uname=$(/bin/uname -sm) && [ \"$td_uname\" = \"Linux x86_64\" ]"
+        );
     }
 
     /// The uutils recipe must build exactly the applets we symlink into /bin.

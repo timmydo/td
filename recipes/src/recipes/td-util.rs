@@ -24,7 +24,7 @@ use crate::types::{Recipe, Step};
 //
 // A third kind replaces busybox in the build graph: find, xargs, cmp, diff,
 // od, uname, gzip/gunzip/zcat, cpio and gen_init_cpio. They are served by `td-util <applet>` like the
-// eleven above. The image also exposes /bin/find for development scripts.
+// eleven above. The image also exposes /bin/find and /bin/uname.
 // `find` and `xargs` are the retired
 // findutils words, so the ladder guard's TOOL_PROVIDER_BODIES names the three
 // bodies that serve them. main.rs's `#[path]` includes, ENGINE below, are
@@ -35,7 +35,7 @@ use crate::types::{Recipe, Step};
 // confinement tests.
 //
 // system-x86-64 packs td-util into the real root AND both initramfs cpios, routes
-// /bin/{clear,diff,flock,which,free,ps,dmesg,hwcheck,less,reset,tar,sha256sum,sha512sum} here, and calls the others as
+// /bin/{clear,diff,flock,which,free,ps,dmesg,hwcheck,less,reset,tar,sha256sum,sha512sum,uname} here, and calls the others as
 // `td-util <applet>` where it used to call `busybox <applet>`. The greeter runs each
 // by its /bin path and emits TD_UTIL_RUNTIME_MARKER only if all of them exit 0, so
 // `td-recipe-eval native-boot-system` re-proves the whole

@@ -16,7 +16,7 @@ const PROVED_USERLAND: &[(&str, &str)] =
     &[("ripgrep", "rg"), ("fd", "fd"), ("uutils", "coreutils")];
 
 /// The proof script's own tools, declared after `PROVED_USERLAND`: td-sh
-/// runs it, td-util serves `mkdir` and td-txt `grep`, each a static
+/// runs it, td-util serves `mkdir` and `uname` and td-txt `grep`, each a static
 /// multicall at `bin/<stem>`. None of them is a program the proof grades.
 const SCRIPT_USERLAND: &[&str] = &["td-sh", "td-util", "td-txt"];
 
@@ -150,7 +150,7 @@ fn prove_userland(
          uu_out=$(\"$uutils\" printf '%s:%s\\n' TD UUTILS)\n\
          test \"$uu_out\" = TD:UUTILS || exit 95\n\
          test \"$(\"$uutils\" cat /tmp/td-userland/sub/known-needle.txt)\" = TD-414-NEEDLE || exit 96\n\
-         test \"$(\"$uutils\" uname -s)\" = Linux || exit 97\n\
+         test \"$(\"$util\" uname -s)\" = Linux || exit 97\n\
          rc=0; \"$uutils\" timeout 0.1 \"$uutils\" sleep 5 || rc=$?\n\
          test \"$rc\" = 124 || exit 98\n\
          lines=$(\"$uutils\" yes striped | \"$uutils\" head -n 2)\n\
@@ -159,6 +159,7 @@ fn prove_userland(
          case \"$uu_id\" in ''|*[!0-9]*) exit 98 ;; esac\n\
          \"$uutils\" --list >/tmp/td-userland/uutils-list || exit 99\n\
          rc=0; \"$txt\" grep -F -x stdbuf /tmp/td-userland/uutils-list >/dev/null || rc=$?; [ \"$rc\" = 1 ] || exit 100\n\
+         rc=0; \"$txt\" grep -F -x uname /tmp/td-userland/uutils-list >/dev/null || rc=$?; [ \"$rc\" = 1 ] || exit 101\n\
          printf '%s\\n' TD-USERLAND-OK\n"
     );
     let out = runner
