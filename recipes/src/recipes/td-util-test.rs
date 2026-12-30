@@ -96,11 +96,11 @@ pub fn recipe() -> Recipe {
                 "-c",
                 &format!(
                     "l=$('{bin}' --list) || {{ echo 'td-util --list failed' >&2; exit 1; }}; \
-                     for a in basename cat chmod chown clear cmp cp cpio cut dd diff dirname dmesg env expr false flock fold free gen_init_cpio gunzip gzip head hwcheck less link ln mkdir mktemp mv od printenv printf ps pwd readlink reset rm rmdir seq sha256sum sha512sum sleep sort tail tar tee test touch tr true uname uniq unlink wc which yes zcat; do \
+                     for a in basename cat chmod chown clear cmp cp cpio cut dd diff dirname dmesg env expr false flock fold free gen_init_cpio gunzip gzip head hwcheck install less link ln mkdir mktemp mv od printenv printf ps pwd readlink reset rm rmdir seq sha256sum sha512sum sleep sort tail tar tee test touch tr true uname uniq unlink wc which yes zcat; do \
                          printf '%s\\n' \"$l\" | grep -q -x -F \"$a\" || {{ echo \"td-util does not serve applet '$a'\" >&2; exit 1; }}; \
                      done; \
                      n=$(printf '%s\\n' \"$l\" | wc -l); \
-                     [ \"$n\" -eq 60 ] || {{ echo \"td-util serves $n applets, expected exactly 60 — update this check deliberately when adding one\" >&2; exit 1; }}; \
+                     [ \"$n\" -eq 61 ] || {{ echo \"td-util serves $n applets, expected exactly 61 — update this check deliberately when adding one\" >&2; exit 1; }}; \
                      exec 9>lock || exit 1; '{bin}' flock -n 9 || exit 1; \
                      rc=0; '{bin}' flock -n lock /usr/bin/true || rc=$?; [ \"$rc\" -eq 1 ] || exit 1; \
                      exec 9>&- || exit 1; '{bin}' flock -n lock /usr/bin/true || exit 1; \
@@ -223,6 +223,7 @@ pub fn recipe() -> Recipe {
                      mkdir td-mv && touch td-src && '{bin}' mv -f td-src td-mv && test -f td-mv/td-src || exit 1; \
                      touch td-ln && '{bin}' ln td-ln td-hard && test -f td-hard || exit 1; \
                      printf td > td-original && '{bin}' cp td-original td-duplicate && test \"$(cat td-duplicate)\" = td || exit 1; \
+                     printf td > td-in && '{bin}' install -Dm 755 td-in td-install/sub && test -x td-install/sub || exit 1; \
                      '{bin}' test -d / || {{ echo 'test -d / must exit 0 (true)' >&2; exit 1; }}; \
                      '{bin}' test -d /no-such-dir-xyz; \
                      [ $? -eq 1 ] || {{ echo 'test must exit 1 for false, not 2 — a boot script reads that as an error' >&2; exit 1; }}; \

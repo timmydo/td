@@ -102,9 +102,9 @@ pub(super) fn options<'a>(
             b"--no-dereference" if allowed == COPY_FLAGS => b"P",
             b"--preserve" if allowed == COPY_FLAGS => b"p",
             b"--recursive" if allowed.contains('R') => b"R".as_slice(),
-            b"--parents" if allowed != COPY_FLAGS && allowed.contains('p') && value != b'p' => {
-                b"p".as_slice()
-            }
+            b"--parents" if matches!(allowed, "pm" | "p") => b"p",
+            b"--directory" if allowed == "mDdTp" => b"d",
+            b"--preserve-timestamps" if allowed == "mDdTp" => b"p",
             b"--force" if matches!(allowed, "frRd" | "fT" | "sfnT" | COPY_FLAGS) => b"f",
             b"--no-target-directory" if allowed.contains('T') => b"T",
             b"--symbolic" if allowed == "sfnT" => b"s",
@@ -1195,6 +1195,75 @@ pub fn cp(a: &Alloc, args: &[OsString]) -> Status {
     }
 }
 
+pub fn install(a: &Alloc, args: &[OsString]) -> Status {
+    if let Some(info) = crate::text::info(args, "install", "[-dDpT] [-m MODE] SOURCE... DEST") {
+        return info;
+    }
+    match install_paths(a, args) {
+        Err(msg) => {
+            if !msg.is_empty() {
+                let _ = writeln!(io::stderr().lock(), "install: {msg}");
+            }
+            Ok(1)
+        }
+        status => status,
+    }
+}
+
+fn install_paths(a: &Alloc, args: &[OsString]) -> Status {
+    let opt = options(a, args, "mDdTp", b'm')?;
+    let mode = mode(a, &opt)?.unwrap_or(0o755);
+    if opt.has(b'd') {
+        if opt.paths.is_empty() {
+            return Err(invalid(a, "missing directory"));
+        }
+        return each(&opt.paths, "install", |p| {
+            make_dir(p, true, Some(mode))?;
+            fs::set_permissions(p, fs::Permissions::from_mode(mode))
+        });
+    }
+    targets(a, &opt, |src, dst| {
+        let input = fs::metadata(src)?;
+        if !input.is_file() {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        match fs::symlink_metadata(dst) {
+            Ok(target) => {
+                if same(&input, &target) || same(&fs::symlink_metadata(src)?, &target) {
+                    return Err(ErrorKind::InvalidInput.into());
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        temporary(a, dst, |tmp| {
+            if opt.has(b'D') {
+                if let Some(parent) = dst
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty() && !p.is_dir())
+                {
+                    const O_NONBLOCK: i32 = 0o4000;
+                    const O_NOCTTY: i32 = 0o400;
+                    let source = OpenOptions::new()
+                        .read(true)
+                        .custom_flags(O_NONBLOCK | O_NOCTTY)
+                        .open(src)?;
+                    if !same(&input, &source.metadata()?) {
+                        return Err(ErrorKind::InvalidInput.into());
+                    }
+                    match make_dir(parent, true, Some(0o755)) {
+                        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                            return Err(ErrorKind::NotADirectory.into())
+                        }
+                        other => other?,
+                    }
+                }
+            }
+            regular(src, tmp, Some(mode), opt.has(b'p'), true, Reflink::Never)
+        })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -1466,6 +1535,53 @@ mod tests {
         );
         assert!(!sub.exists());
     }
+    #[test]
+    fn install_reserves_before_creating_directories_or_replacing_files() {
+        for (flags, existing) in [
+            (&["-d", "-m700"][..], false),
+            (&["-D"][..], false),
+            (&["-m755"][..], true),
+        ] {
+            let d = scratch("install-budget");
+            let source = d.join("src");
+            let target = d.join("parent/out");
+            fs::write(&source, b"new").unwrap();
+            if existing {
+                fs::create_dir(d.join("parent")).unwrap();
+                fs::write(&target, b"old").unwrap();
+            }
+            let mut argv = args(flags);
+            if !flags.contains(&"-d") {
+                argv.push(source.into_os_string());
+            }
+            argv.push(target.clone().into_os_string());
+            let mut limit = 0;
+            loop {
+                let result = install(&Alloc::new(limit), &argv);
+                if result == Ok(0) {
+                    break;
+                }
+                assert_eq!(result, Ok(1));
+                if existing {
+                    assert_eq!(fs::read(&target).unwrap(), b"old");
+                    assert_eq!(fs::read_dir(d.join("parent")).unwrap().count(), 1);
+                } else {
+                    assert!(!d.join("parent").exists());
+                }
+                limit += 1;
+                assert!(limit <= 12);
+            }
+            assert!(limit > 0);
+            let unlimited = Alloc::UNLIMITED;
+            assert_eq!(install(&unlimited, &argv), Ok(0));
+            if flags.contains(&"-d") {
+                assert!(target.is_dir());
+            } else {
+                assert_eq!(fs::read(target).unwrap(), b"new");
+            }
+        }
+    }
+
     fn ino(path: &Path) -> u64 {
         use std::os::unix::fs::MetadataExt;
         std::fs::symlink_metadata(path).unwrap().ino()
