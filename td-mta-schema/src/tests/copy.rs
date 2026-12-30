@@ -643,14 +643,17 @@ fn the_role_reaches_an_account_only_through_its_open_copy() {
         let is_query = |name: &str| crate::SCHEMA.contains(&format!("\nquery {name}("));
         ok(m.txn(e, OWNER, &[("seed_account", vec![a(id(OTHER)), u(10)])]));
         let try_all = |m: &mut Mta<'_>, e: &mut Eng<'_>, next, is_open: bool| {
-            for call in all_of_the_role(next) {
-                let (name, args) = &call;
+            for (at, (name, args)) in all_of_the_role(next).iter().enumerate() {
                 if is_query(name) {
                     let rows = m.query(e, COPY, name, args);
                     assert_eq!(rows.is_empty(), !is_open, "{name}");
                 } else if !is_open {
-                    let end = send(m, db, e, std::slice::from_ref(&call));
-                    assert_eq!(end, End::Refused(0, MISSING), "{name}");
+                    // Nor does it learn whether the number is the right one.
+                    for number in [next, next + 1] {
+                        let calls = &all_of_the_role(number)[at..=at];
+                        let end = send(m, db, e, calls);
+                        assert_eq!(end, End::Refused(0, MISSING), "{name} {number}");
+                    }
                 }
             }
         };

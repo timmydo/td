@@ -218,11 +218,11 @@ command emails_touch(account bytes(16), next u64, emails [bytes(16); 256])
 -- FlagBatch, which counts these calls and their rows).
 command keywords_add(account bytes(16), next u64, keyword text(255),
                      emails [bytes(16); 256]) for frontend, owner, copy {
-    require one accounts where id = $account and sequence = $next else stale;
     require one accounts where id = $account
             and (caller() != 'copy' or exists(select c.account
                 from copies as c where c.account = $account and c.running))
         else missing;
+    require one accounts where id = $account and sequence = $next else stale;
     let held = select count(*) from memberships
         where account = $account and email_id in $emails
             and $keyword in ('$seen', '$draft')
@@ -319,11 +319,11 @@ command keywords_remove(account bytes(16), next u64, keyword text(255),
 -- FlagBatch), never splitting it over Txns.
 command memberships_add(account bytes(16), next u64, mailbox bytes(16),
                         emails [bytes(16); 256]) for frontend, owner, copy {
-    require one accounts where id = $account and sequence = $next else stale;
     require one accounts where id = $account
             and (caller() != 'copy' or exists(select c.account
                 from copies as c where c.account = $account and c.running))
         else missing;
+    require one accounts where id = $account and sequence = $next else stale;
     for email in $emails {
         insert memberships (account, email_id, mailbox_id, changed)
             values ($account, email, $mailbox, $next);
@@ -402,11 +402,11 @@ command memberships_remove(account bytes(16), next u64, mailbox bytes(16),
 command mailboxes_touch(account bytes(16), next u64, first u32,
                         mailboxes [bytes(16); 256])
         for frontend, owner, copy {
-    require one accounts where id = $account and sequence = $next else stale;
     require one accounts where id = $account
             and (caller() != 'copy' or exists(select c.account
                 from copies as c where c.account = $account and c.running))
         else missing;
+    require one accounts where id = $account and sequence = $next else stale;
     for mailbox, n in $mailboxes {
         require one mailboxes where account = $account and id = mailbox
             else integrity;
