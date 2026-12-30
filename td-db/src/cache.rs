@@ -23,10 +23,10 @@ use crate::bytes::u64_at;
 use crate::checksum::H128;
 use crate::error::{Error, BUSY_CACHE, BUSY_CACHE_TABLE};
 use crate::io::Storage;
-use crate::layout::{read_block, seal, write_block, Block, Kind, Pointer, BLOCK};
+use crate::layout::{read_block, seal, write_block, Block, Kind, Pointer, BLOCK, BLOCK64};
 use crate::page::Node;
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, RwLock, TryLockError};
 
 /// Storage reads a caller may still make: each cache miss takes one,
@@ -295,6 +295,10 @@ pub struct Cache<S: Storage> {
     hand: AtomicUsize,
     dirty: AtomicUsize,
     unsealed: AtomicUsize,
+    /// Bytes of frames and blobs written to the storage, and how many of
+    /// them a sync has covered (DESIGN.md §7, "Written in parts").
+    written: AtomicU64,
+    synced: AtomicU64,
     /// The running program's stamp, 0 between runs: frames holding it
     /// are not evicted.
     live: AtomicU32,
@@ -385,6 +389,8 @@ impl<S: Storage> Cache<S> {
             hand: AtomicUsize::new(0),
             dirty: AtomicUsize::new(0),
             unsealed: AtomicUsize::new(0),
+            written: AtomicU64::new(0),
+            synced: AtomicU64::new(0),
             live: AtomicU32::new(0),
             stamps: AtomicU32::new(0),
             stopped: AtomicBool::new(false),
@@ -414,7 +420,30 @@ impl<S: Storage> Cache<S> {
             self.stop();
             return Err(e);
         }
+        self.wrote(BLOCK64);
         Ok(())
+    }
+
+    /// `bytes` more were written: counted once they are, so that a sync
+    /// begun meanwhile does not count them as its own.
+    pub(crate) fn wrote(&self, bytes: u64) {
+        self.written.fetch_add(bytes, Ordering::SeqCst);
+    }
+
+    /// Bytes written so far: what a sync that begins now covers.
+    pub(crate) fn written(&self) -> u64 {
+        self.written.load(Ordering::SeqCst)
+    }
+
+    /// A sync succeeded that began when `written` bytes were.
+    pub(crate) fn synced_to(&self, written: u64) {
+        self.synced.fetch_max(written, Ordering::SeqCst);
+    }
+
+    /// Bytes written that no sync has covered: the next one's to write.
+    pub(crate) fn unsynced(&self) -> u64 {
+        let synced = self.synced.load(Ordering::SeqCst);
+        self.written().saturating_sub(synced)
     }
 
     pub fn storage(&self) -> &S {
@@ -830,10 +859,20 @@ impl<S: Storage> Cache<S> {
     /// Write every dirty sealed frame to its own address and mark it
     /// clean. Nothing is synced. Returns the frames written.
     pub fn flush_dirty(&self) -> Result<usize, Error> {
+        self.flush_some(0, usize::MAX).map(|(_, written)| written)
+    }
+
+    /// Write at most `most` dirty frames, from the frame `from` on: the
+    /// frame to go on from, [`Self::frames`] once none is left, and how
+    /// many were written.
+    pub(crate) fn flush_some(&self, from: usize, most: usize) -> Result<(usize, usize), Error> {
         let mut written = 0;
-        for frame in &self.frames {
+        for (i, frame) in self.frames.iter().enumerate().skip(from) {
             if self.dirty() == 0 {
                 break;
+            }
+            if written == most {
+                return Ok((i, written));
             }
             let mut slot = frame.slot.write().map_err(|_| Error::Poisoned)?;
             if slot.state == State::Dirty {
@@ -843,7 +882,7 @@ impl<S: Storage> Cache<S> {
                 written += 1;
             }
         }
-        Ok(written)
+        Ok((self.frames.len(), written))
     }
 
     /// Whether a frame holds `address` dirty or unsealed: bytes that

@@ -925,8 +925,18 @@ impl<'d, S: Storage, C: Clock> Upload<'d, S, C> {
     }
 
     /// Write the next `data`, at most 64 KiB, hashing it. A failed
-    /// write fails the store.
+    /// write fails the store. Before what was written and not synced comes
+    /// to more than a part it is synced here, so that no commit's sync has
+    /// more to write (DESIGN.md §7).
     pub fn write(&mut self, data: &[u8]) -> Result<(), Error> {
+        self.live()?;
+        self.db.sync_part(data.len() as u64)?;
+        self.write_unsynced(data)
+    }
+
+    /// [`Self::write`] without any sync: an offline replay's, beside which
+    /// nothing commits.
+    pub(crate) fn write_unsynced(&mut self, data: &[u8]) -> Result<(), Error> {
         self.live()?;
         if data.len() > MAX_FRAME {
             return Err(Error::Invalid("data frame over 64 KiB"));
@@ -958,6 +968,7 @@ impl<'d, S: Storage, C: Clock> Upload<'d, S, C> {
                 self.db.fail();
                 return Err(Error::Io(e));
             }
+            self.db.cache().wrote(n as u64);
             at += n as u64;
             rest = tail;
         }
@@ -1017,8 +1028,7 @@ impl<'d, S: Storage, C: Clock> Upload<'d, S, C> {
             return Err(Error::Invalid("blob digest mismatch"));
         }
         if sync && self.length > 0 {
-            let storage = self.db.cache().storage();
-            self.db.synced(|| storage.sync().map_err(Error::Io))?;
+            self.db.sync_all()?;
         }
         let mut up = self.db.uploads()?;
         let s = up

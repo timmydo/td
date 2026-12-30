@@ -63,7 +63,7 @@ use std::sync::{Condvar, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 use td_alloc::{Budget, BudgetVec};
 use td_db::blob::{Ticket, Upload, MAX_UPLOADS};
-use td_db::db::{Db, Snapshot};
+use td_db::db::{Db, Snapshot, Sweep};
 use td_db::engine::Engine;
 use td_db::io::FileStorage;
 use td_db_client::schema::{Schema, SOURCE_MAX};
@@ -109,6 +109,12 @@ pub(crate) enum End {
 const RUN: u8 = 0;
 const STOP: u8 = 1;
 const FAILED: u8 = 2;
+
+/// [`Hub::early`]: no checkpoint waits for its pages to be written first;
+/// one does; they are, as far as is worth it.
+const NONE: u8 = 0;
+const ASKED: u8 = 1;
+const WRITTEN: u8 = 2;
 
 /// The writer's queue: slots whose request waits, in order. Each slot
 /// has at most one, so it never holds more than the slots.
@@ -375,6 +381,8 @@ pub(crate) struct ArchiveObs {
 pub(crate) struct EngineObs {
     pub commit_seq: AtomicU64,
     pub checkpoints: AtomicU64,
+    /// Parts of pages written before a checkpoint, on other threads.
+    pub parts: AtomicU64,
     pub groups: AtomicU64,
     pub log_used: AtomicU64,
     pub log_capacity: AtomicU64,
@@ -476,6 +484,9 @@ pub(crate) struct Hub<'d> {
     pub barrier: AtomicBool,
     state: AtomicU8,
     ending: AtomicBool,
+    /// How far the checkpoint thread is with the pages of a checkpoint
+    /// that is due (DESIGN.md §6, "Written first").
+    early: AtomicU8,
     pub queue: Queue,
     pub mail: Vec<Mail>,
     pub wake: Wake,
@@ -536,6 +547,47 @@ impl Hub<'_> {
         self.admin_in.wake();
         self.wake.poke();
         self.room.wake();
+    }
+
+    /// Whether a checkpoint waits for its pages to be written.
+    pub(crate) fn checkpoint_waits(&self) -> bool {
+        self.early.load(Ordering::SeqCst) != NONE
+    }
+
+    /// Have the pages of a checkpoint that is due written first: whether it
+    /// may go on, since they are.
+    pub(crate) fn ask_written(&self) -> bool {
+        self.early
+            .compare_exchange(NONE, ASKED, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err_and(|now| now == WRITTEN)
+    }
+
+    /// The pages of the checkpoint asked for, if any, are written.
+    pub(crate) fn pages_written(&self) {
+        let _ = self
+            .early
+            .compare_exchange(ASKED, WRITTEN, Ordering::SeqCst, Ordering::SeqCst);
+    }
+
+    /// The checkpoint is done.
+    pub(crate) fn checkpointed(&self) {
+        self.early.store(NONE, Ordering::SeqCst);
+    }
+
+    /// Write the dirty pages in parts, commits between them, on a thread
+    /// other than the writer's.
+    pub(crate) fn write_first(&self) -> Result<(), td_db::error::Error> {
+        let mut sweep = Sweep::default();
+        while self.running() && !self.ending() {
+            match self.db.write_part(&mut sweep)? {
+                Some(pause) => {
+                    self.engine.parts.fetch_add(1, Ordering::Relaxed);
+                    std::thread::sleep(Duration::from_nanos(pause));
+                }
+                None => break,
+            }
+        }
+        Ok(())
     }
 
     /// Whether this server's archive is the one a test watches: its

@@ -1347,6 +1347,13 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
                 && self.wanted.is_some_and(|w| !self.judged(&w)))
     }
 
+    /// Whether a checkpoint that is due may wait until most of its pages
+    /// are written ([`Db::write_part`]): there are more than one part of
+    /// them, and the ring has room for commits meanwhile.
+    pub fn may_write_first(&self) -> bool {
+        self.db.behind() && self.log_used().saturating_mul(2) < self.ring.bytes()
+    }
+
     /// Data blocks the last checkpoint reclaimed, the free set's own
     /// replaced pages not counted: none means that another at once
     /// would reclaim none either, while what pins them stays.
@@ -2246,8 +2253,7 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
             .ok_or(Error::Invalid("log position"))?;
         self.ring
             .write(self.store.storage(), self.next_lsn, entry)?;
-        let storage = *self.store.storage();
-        self.db.synced(|| storage.sync().map_err(Error::Io))?;
+        self.db.sync_all()?;
         self.next_lsn = end;
         self.chain = header.checksum;
         self.publish(header.last_seq(), directory, now)?;
@@ -3703,7 +3709,7 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         let clock = self.db.clock();
         let r = self.db.synced(|| {
             if alone {
-                storage.sync()?;
+                self.db.sync_written()?;
             }
             let began = clock.monotonic_ns();
             match storage.extend_to(bytes) {
@@ -4336,7 +4342,7 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         for slot in superblock::pair_slots(sb.sequence) {
             sb.encode(slot, &mut copy);
             storage.write_at(&copy, u64::from(slot) * BLOCK64)?;
-            self.db.synced(|| storage.sync().map_err(Error::Io))?;
+            self.db.sync_all()?;
             bytes += superblock::LEN as u64;
         }
         Ok(bytes)
@@ -4705,7 +4711,7 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         // Its store admitted it: it leaves only a checkpoint's room.
         let mut u =
             db.begin_upload_leaving(length, id, blob::MAX_UPLOAD_MS, Some(self.checkpoint_need))?;
-        blob(id, length, &mut |d| u.write(d))?;
+        blob(id, length, &mut |d| u.write_unsynced(d))?;
         let t = u.end_unsynced()?;
         let mut runs = [0u8; MAX_RUNS * RUN_LEN];
         let mut got = std::mem::take(&mut self.link_hashes);

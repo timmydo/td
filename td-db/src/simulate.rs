@@ -33,7 +33,7 @@ use crate::blob::{self, BlobChange, BLOBS, MAX_FRAME, MAX_READ, MAX_UPLOAD_MS};
 use crate::btree::{Budget as Pace, Direction, Start, Step};
 use crate::cache::Cache;
 use crate::checksum::sha256_parts;
-use crate::db::{Db, DbConfig, Pins, Snapshot, SnapshotCursor, DEFAULT_SNAPSHOT_MAX_MS};
+use crate::db::{Db, DbConfig, Pins, Snapshot, SnapshotCursor, Sweep, DEFAULT_SNAPSHOT_MAX_MS};
 use crate::engine::{
     Abort, Engine, Grow, GrowState, Grown, Outcome, Request, TreeInfo, TxnRequest, Why,
     BACKOFF_MAX_NS, BACKOFF_MIN_NS, DIRECTORY, MIN_ENGINE_FRAMES, TAIL_WAIT_NS,
@@ -2721,7 +2721,11 @@ impl<'b> Sim<'b> {
     ) -> Result<Checkpointed, End> {
         let before = self.before_publish(e)?;
         self.arm(storage, armed, 60)?;
-        let r = e.checkpoint();
+        // As the server's checkpoint thread does, or as an admin's request.
+        let r = match self.rng.below(2) {
+            0 => write_first(e).and_then(|()| e.checkpoint()),
+            _ => e.checkpoint(),
+        };
         self.disarm(storage)?;
         match r {
             Ok(()) => {
@@ -3770,6 +3774,13 @@ fn fragmented(db: &SimDb<'_>, len: u64) -> Result<bool, Error> {
         }
     }
     Ok(largest.iter().sum::<u64>() < blocks)
+}
+
+/// Write the dirty pages in parts, as far as is worth it.
+fn write_first(e: &SimEngine<'_>) -> Result<(), Error> {
+    let mut sweep = Sweep::default();
+    while e.db().write_part(&mut sweep)?.is_some() {}
+    Ok(())
 }
 
 /// Upload `spec` whole through `db`, `frame` its scratch.

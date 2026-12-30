@@ -747,8 +747,30 @@ neither a view's reads (section 17) nor a later engine's checkpoint
 writes a page of an engine gone. A failure to drop them stops the
 cache, which then writes nothing.
 
-No separate checkpoint thread is built: the engine writes every dirty
-frame and checkpoints on the writer's thread between groups, which is
+**Written first.** A checkpoint writes the dirty pages there are, up to
+half the cache, and one on the writer's thread holds every commit until
+they are on the device. So the server lets a checkpoint that is due wait
+while its checkpoint thread writes them (`Db::write_part`), in parts of
+which each is synced by itself (section 7, "Written in parts") and
+followed by a pause of an eighth of its time, for the writer to have the
+sync gate. Groups run meanwhile. The checkpoint goes on, on the writer's
+thread, once
+
+- the pages and bytes left are at most one part;
+- the thread went through the cache and left more than half of what it
+  found: commits dirty pages about as fast as the disk takes them;
+- the ring is half full (`may_write_first`): it must not run full
+  meanwhile, and commits would be refused.
+
+What such a checkpoint waits for is written once: a page changed since is
+another page. The thread starts by itself when a quarter of the cache is
+dirty. `Stats` counts the parts (`checkpoint_parts`). A backup's, an
+export's or a verify's checkpoint is preceded by
+the same on its connection's thread. A stop's, an admin's `Checkpoint`,
+an activation's and every offline one write their pages at once.
+
+The engine writes every dirty
+frame left and checkpoints on the writer's thread between groups, which is
 where the server calls it. As it begins it takes the oldest pin over
 the reader slots, revoking slots past the age limit first (section
 10), and reclaims against it. A snapshot begun after that pins the
@@ -912,6 +934,22 @@ reports: the syncer that sees an error fails the store before the gate
 opens, and every syncer checks the store under the gate before and
 after its own sync, so none publishes, acknowledges or issues a ticket
 once any sync failed.
+
+**Written in parts.** A sync writes whatever the file has dirty, whoever
+wrote it, and holds the gate for all of that. What is written apart from
+any commit, an upload's bytes and the pages before a checkpoint, is
+therefore synced before it comes to more than one part, by the thread
+that writes it. The cache counts the bytes written and those a sync that
+began later has covered. A commit so waits behind at most one part, and
+its own sync has at most another to write with its own. A part is sized
+like a growth's slice (section 16, "Growth"), by what the last ones took:
+128 KiB at first, 8 MiB at most, for 0.5 s of the disk's time. After 10 s
+without one the size starts anew, since the disk may be slower by then.
+Uploads that write at the same time may each pass a part by one frame of
+64 KiB. What this does not bound is as for a slice: a disk under
+256 KiB/s and a sync that stalls. Nor are the pages counted that a
+checkpoint writes of the free set, one for each 509 MiB of the store in
+which blocks were taken or given back.
 
 Blob bytes have their own defence, since an in-place rewrite is none.
 An upload's `end` syncs the bytes under the gate before it yields a
@@ -1498,7 +1536,9 @@ Write path, entirely on the connection thread, through the shared `Db`
    group. Uploads begin only while an engine serves; one detaching
    forgets them all, after any write in flight ends.
 2. `BlobData` frames of at most 64 KiB are written in order at their
-   extents (`Storage::write_at`); the thread hashes as it goes and,
+   extents (`Storage::write_at`), what is not synced before it comes to
+   more than one part (section 7, "Written in parts"), so a frame waits
+   for at most one part's sync; the thread hashes as it goes and,
    while the active schema has a trigram index on a blob column,
    extracts the blob's trigram set from the bytes written (section
    14), which its ticket carries to the writer. Each
@@ -1508,8 +1548,9 @@ Write path, entirely on the connection thread, through the shared `Db`
    flight, so no write lands on blocks another upload or the writer
    took. A write error fails the store.
 3. `BlobEnd`: length and SHA-256 must match (`Invalid`, extents given
-   back); the thread syncs, so the writer's later group sync does not
-   pay for these bytes, and a failed sync fails the store (section 7);
+   back); the thread syncs what is left, so the writer's later group sync
+   does not pay for these bytes, and a failed sync fails the store
+   (section 7);
    the reply is a ticket valid on this connection. Under an archive
    (section 17) each `BlobData` is also written to `upload-SLOT.tmp`
    in the archive's directory, and at `BlobEnd`, the store's upload
@@ -3245,7 +3286,8 @@ process, supervised by td-svc. Threads:
 
 As built the checkpoint itself runs on the writer between groups
 (section 6), so no checkpoint races a group; the checkpoint thread
-writes a quarter-dirty cache out early, which is safe beside the writer.
+writes the pages of one that is due, and a quarter-dirty cache, out
+early and in parts, which is safe beside the writer.
 The acceptors and every slot's buffers live as long as the process. The
 writer, the checkpoint thread and the connection threads live for one
 **generation**: the span one active schema serves. An activation ends
@@ -3666,15 +3708,14 @@ changes, and a commit's own sync has it too.
 - Before a slice, under the same gate, the engine syncs what others wrote
   and did not sync, an upload's bytes mostly, which the slice's sync
   would else write and its time count.
-
 - Two slices of which the smaller took as long say only that one of them
   stalled: the next is at most twice the last.
 
 The bound does not cover a disk under 256 KiB/s, a stalled sync, nor the
 two slices after it: a stall can pass for latency, and a slice then take
-four times what it is sized for, 2 s. Nor does it cover the syncs of
-others, which hold the gate for all they wrote: a large upload's, and a
-checkpoint's.
+four times what it is sized for, 2 s. An upload's syncs and those before
+a checkpoint are bounded the same way (section 7, "Written in parts"),
+each by itself: a commit beside all three may wait for one of each.
 
 **Held for room.** A client need not send a request again because it
 met a growth: a transaction or an upload that the engine refuses `Space`
@@ -5501,7 +5542,10 @@ answer.
   requests held as the server holds them, never refused while the
   growth can give room, held at most one and a quarter times the least
   growth's time and 1 s, and served in two and a half times its bytes'
-  time and 3 s; the pause an eighth from a
+  time and 3 s; on the same disks a mail of 25 MB uploaded, and a
+  checkpoint of 14 MiB of pages that a minute makes due, no commit beside
+  either waiting over 1.25 s, nor the upload for a frame or its end over
+  1 s; the pause an eighth from a
   request's refusal until the published blocks meet its need; a tail's
   wait, ended by `grow_to`, absent with
   no tail or when the engine cannot grow, idle when it ends with no

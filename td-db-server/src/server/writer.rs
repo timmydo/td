@@ -1543,9 +1543,13 @@ impl<'a, 'c, 'd, 's> Writer<'a, 'c, 'd, 's> {
     /// A checkpoint when one is due, and one maintenance step when one
     /// is due and the checkpoint, if any, reclaimed nothing: what pins
     /// the releases, a hold most often, would leave the next checkpoint
-    /// reclaiming nothing either, and the step must not wait on it.
+    /// reclaiming nothing either, and the step must not wait on it. A
+    /// checkpoint with many pages to write waits until the checkpoint
+    /// thread has written them, and the step goes on meanwhile.
     fn maintain(&mut self, pend: Option<&mut Pend<'_>>, idle: bool) -> Result<(), Error> {
-        if self.engine.needs_checkpoint() {
+        let due = self.engine.needs_checkpoint() || self.hub.checkpoint_waits();
+        if due && (!self.engine.may_write_first() || self.hub.ask_written()) {
+            self.hub.checkpointed();
             self.engine.checkpoint()?;
             self.hub.engine.checkpoints.fetch_add(1, Ordering::Relaxed);
             if self.engine.reclaimed() > 0 {

@@ -28,6 +28,7 @@ use crate::error::{Error, BUSY_HOLDS};
 use crate::freeset::{FreeSet, Layout, Space};
 use crate::io::{Clock, Storage};
 use crate::layout::{Header, Kind, BLOCK, BLOCK64};
+use crate::pace::{Parts, NEEDED_PAUSE};
 use crate::receipt::{self, Head, RECEIPTS};
 use crate::superblock::{LogPos, Superblock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -236,6 +237,15 @@ pub(crate) struct Needs {
 /// a slow disk an online growth takes less (`pace.rs`).
 pub const SLICE_BLOCKS: u64 = 1024;
 
+/// How far [`Db::write_part`] has come through the cache.
+#[derive(Debug, Default)]
+pub struct Sweep {
+    /// The frame to go on from.
+    at: usize,
+    /// The dirty frames there were when this pass began.
+    dirty: usize,
+}
+
 /// A slot's word is its generation, shifted, and its state.
 const FREE: u64 = 0;
 const ACTIVE: u64 = 1;
@@ -351,6 +361,9 @@ pub struct Db<S: Storage, C: Clock> {
     /// Held across every sync of the store file and the failure it
     /// reports (DESIGN.md §7).
     sync_gate: Mutex<()>,
+    /// The size of the parts that are synced apart from any commit. A
+    /// leaf: nothing is locked under it.
+    parts: Mutex<Parts>,
     slots: Vec<Slot>,
     snapshot_max_ns: u64,
     attached: AtomicBool,
@@ -440,6 +453,7 @@ impl<S: Storage, C: Clock> Db<S, C> {
             uploads: Mutex::new(uploads),
             uploads_idle: Condvar::new(),
             sync_gate: Mutex::new(()),
+            parts: Mutex::new(Parts::new(SLICE_BLOCKS)),
             slots,
             snapshot_max_ns: config.snapshot_max_ms.saturating_mul(1_000_000),
             attached: AtomicBool::new(false),
@@ -478,6 +492,7 @@ impl<S: Storage, C: Clock> Db<S, C> {
     /// simulator's smaller ones, and the benchmark's of each size.
     pub fn with_slice(mut self, blocks: u64) -> Self {
         self.slice = blocks.max(1);
+        self.parts = Mutex::new(Parts::new(self.slice));
         self
     }
 
@@ -711,6 +726,82 @@ impl<S: Storage, C: Clock> Db<S, C> {
         r
     }
 
+    /// Sync all that was written, under the sync gate.
+    pub(crate) fn sync_all(&self) -> Result<(), Error> {
+        self.synced(|| self.sync_written())
+    }
+
+    /// The sync itself, for [`Self::synced`]'s `f`.
+    pub(crate) fn sync_written(&self) -> Result<(), Error> {
+        let written = self.cache.written();
+        self.cache.storage().sync().map_err(Error::Io)?;
+        self.cache.synced_to(written);
+        Ok(())
+    }
+
+    /// The largest part to sync now, in bytes.
+    fn part(&self) -> Result<u64, Error> {
+        let mut parts = self.parts.lock().map_err(|_| Error::Poisoned)?;
+        Ok(parts
+            .most(self.clock.monotonic_ns())
+            .saturating_mul(BLOCK64))
+    }
+
+    /// Sync what was written unless that and `more` bytes are at most one
+    /// part (DESIGN.md §7, "Written in parts"): what it took, in ns.
+    pub(crate) fn sync_part(&self, more: u64) -> Result<u64, Error> {
+        let small = |part: u64| self.cache.unsynced().saturating_add(more) <= part;
+        if small(self.part()?) {
+            return Ok(0);
+        }
+        self.synced(|| {
+            // Another's sync may have covered it while this waited.
+            let bytes = self.cache.unsynced();
+            if bytes == 0 || small(self.part()?) {
+                return Ok(0);
+            }
+            let began = self.clock.monotonic_ns();
+            self.sync_written()?;
+            let now = self.clock.monotonic_ns();
+            let took = now.saturating_sub(began);
+            let mut parts = self.parts.lock().map_err(|_| Error::Poisoned)?;
+            parts.synced(bytes.div_ceil(BLOCK64), took, now);
+            Ok(took)
+        })
+    }
+
+    /// Whether a checkpoint now would hold the sync gate for more than one
+    /// part: the dirty pages and what was written and not synced.
+    pub fn behind(&self) -> bool {
+        let dirty = (self.cache.dirty() as u64).saturating_mul(BLOCK64);
+        self.part()
+            .is_ok_and(|part| dirty.saturating_add(self.cache.unsynced()) > part)
+    }
+
+    /// Write some of the dirty pages and sync them, one part of what the
+    /// next checkpoint would else write at once; on any thread, beside the
+    /// writer (DESIGN.md §6, "Written first"). The time to wait before the
+    /// next part, in ns, or `None` once no more parts are worth it: the
+    /// checkpoint's own is at most one, or commits dirty pages about as
+    /// fast as these are written.
+    pub fn write_part(&self, sweep: &mut Sweep) -> Result<Option<u64>, Error> {
+        if sweep.at == 0 {
+            sweep.dirty = self.cache.dirty();
+        }
+        let room = self.part()?.saturating_sub(self.cache.unsynced());
+        let most = usize::try_from(room / BLOCK64).unwrap_or(usize::MAX);
+        (sweep.at, _) = self.cache.flush_some(sweep.at, most)?;
+        // As soon as one more page would not fit.
+        let took = self.sync_part(BLOCK64)?;
+        if sweep.at >= self.cache.frames() {
+            sweep.at = 0;
+            if !self.behind() || self.cache.dirty() > sweep.dirty / 2 {
+                return Ok(None);
+            }
+        }
+        Ok(Some(took / NEEDED_PAUSE))
+    }
+
     /// Run `f` on the free set under the sync gate, both taken here,
     /// gate first, as every checkpoint's nesting is (DESIGN.md §6, §7).
     /// `f` returns its result and whether it must fail the store: a
@@ -727,6 +818,7 @@ impl<S: Storage, C: Clock> Db<S, C> {
             return Err(Error::Failed);
         }
         let mut free = self.free_set()?;
+        let written = self.cache.written();
         let (r, fail) = f(&mut free);
         let r = match r {
             Err(e) if fail || fatal(&e) => {
@@ -736,6 +828,9 @@ impl<S: Storage, C: Clock> Db<S, C> {
             Ok(_) if self.failed() => Err(Error::Failed),
             r => r,
         };
+        if r.is_ok() {
+            self.cache.synced_to(written);
+        }
         drop(free);
         drop(gate);
         r

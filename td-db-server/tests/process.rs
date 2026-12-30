@@ -2217,6 +2217,29 @@ fn a_stop_returns_once_the_server_has_let_the_store_go() {
     assert!(wait(&mut child).success());
 }
 
+/// A checkpoint that the ring makes due, with less than a quarter of the
+/// cache dirty, has its pages written before it, in parts.
+#[test]
+fn a_due_checkpoint_has_its_pages_written_first() {
+    let g = gid();
+    let f = Fixture::new(Some(WIDE), &format!("connections 4\nrole app group {g}\n"));
+    let child = f.start();
+    let b = budget();
+    let s = Schema::parse(WIDE.as_bytes(), &b).unwrap();
+    let mut c = connect(&f, "app", &s, &b);
+    let e = c.hello(&digest(WIDE.as_bytes()), "c").unwrap().store_epoch;
+    let before = stat(&f, "checkpoints");
+    let start = Instant::now();
+    put_wide(&mut c, e, 1_600);
+    while stat(&f, "checkpoints") == before {
+        assert!(start.elapsed() < HANG, "no checkpoint");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(stat(&f, "checkpoint_parts") > 0);
+    drop(c);
+    assert!(f.stop(child).success());
+}
+
 /// `checkpoint` has the writer checkpoint now and says at which commit.
 #[test]
 fn checkpoint_forces_one_and_names_its_commit() {

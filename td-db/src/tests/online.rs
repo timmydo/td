@@ -6,7 +6,7 @@ use crate::blob::{BlobChange, Ticket};
 use crate::btree::OP_BLOCKS;
 use crate::cache::Cache;
 use crate::checksum::sha256;
-use crate::db::{need_tag, Db, DbConfig, Need, SLICE_BLOCKS};
+use crate::db::{need_tag, Db, DbConfig, Need, Sweep, SLICE_BLOCKS};
 use crate::engine::{
     Engine, Grow, GrowState, Outcome, Request, TxnRequest, Why, BACKOFF_MAX_NS, BACKOFF_MIN_NS,
     TAIL_WAIT_NS,
@@ -19,6 +19,7 @@ use crate::layout::BLOCK64;
 use crate::log::Op;
 use crate::pace::GROW_WAIT_NS;
 use crate::sim::{Fate, SimClock, SimStorage};
+use crate::store::CreateOptions;
 use crate::txn::Ops;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1271,6 +1272,177 @@ fn a_stalled_sync_does_not_slow_a_growth_for_long() {
         let (_, stalled) = commits_beside(&Disk::new(kb), 6, 16_000 * MS);
         println!("{kb} KB/s: {even} even, {stalled} stalled");
         assert!(stalled <= even + 20_000 * MS, "{kb} KB/s: {even} {stalled}");
+    }
+}
+
+/// A client that commits a row every 200 ms, as soon as the writer is
+/// free.
+struct Client {
+    next: u64,
+    row: u32,
+    /// The longest a commit waited for its answer, in ns.
+    longest: u64,
+}
+
+impl Client {
+    const EVERY: u64 = 200 * MS;
+
+    fn new(clock: &SimClock) -> Self {
+        Self {
+            next: clock.monotonic_ns(),
+            row: 0,
+            longest: 0,
+        }
+    }
+
+    /// The commits that came until now.
+    fn catch_up(&mut self, e: &mut Engine<'_, &Disk, &SimClock>, clock: &SimClock) {
+        while self.next <= clock.monotonic_ns() {
+            let o = put_row(e, self.row % 64, 1);
+            assert!(matches!(o, Outcome::Committed(_)), "{o:?}");
+            self.longest = self.longest.max(clock.monotonic_ns() - self.next);
+            (self.next, self.row) = (self.next + Self::EVERY, self.row + 1);
+        }
+    }
+
+    /// `ns` pass with nothing but the client's commits.
+    fn pass(&mut self, e: &mut Engine<'_, &Disk, &SimClock>, clock: &SimClock, ns: u64) {
+        let end = clock.monotonic_ns() + ns;
+        while self.next < end {
+            clock.advance_ns(self.next.saturating_sub(clock.monotonic_ns()));
+            self.catch_up(e, clock);
+        }
+        clock.advance_ns(end.saturating_sub(clock.monotonic_ns()));
+    }
+}
+
+/// A store with room for what these tests write, on `disk`.
+fn roomy(cache: usize, disk: &Disk) -> Db<&Disk, &SimClock> {
+    let cache = Cache::small(disk, cache).unwrap();
+    Db::new(cache, disk.clock(), &DbConfig::default()).unwrap()
+}
+
+fn roomy_opts() -> CreateOptions {
+    CreateOptions {
+        size: 112 << 20,
+        log_bytes: 24 << 20,
+        ..opts()
+    }
+}
+
+/// A mail of 25 MB is synced in parts beside commits on a slow disk: none
+/// waits longer for them than for a growth's slice, no frame of the upload
+/// longer than for one part, and the upload takes little more than its
+/// bytes' time.
+#[test]
+fn a_large_upload_holds_no_commit_longer_than_the_wait() {
+    for kb in [1_000, 2_000, 8_000, 100_000] {
+        let disk = Disk::new(kb);
+        let clock = disk.clock();
+        let d = roomy(256, &disk);
+        let mut e = Engine::create(&d, &roomy_opts()).unwrap();
+        new_tree(&mut e);
+        let mut client = Client::new(clock);
+        client.pass(&mut e, clock, 1_000 * MS);
+        let still = client.longest;
+        let data = blob(25_000_000 / BLOCK64, 7);
+        let began = clock.monotonic_ns();
+        let mut u = d
+            .begin_upload(data.len() as u64, &sha256(&data), 600_000)
+            .unwrap();
+        let mut frame = 0;
+        for part in data.chunks(1 << 16) {
+            let sent = clock.monotonic_ns();
+            u.write(part).unwrap();
+            frame = frame.max(clock.monotonic_ns() - sent);
+            client.catch_up(&mut e, clock);
+        }
+        let sent = clock.monotonic_ns();
+        let t = u.end().unwrap();
+        let end = clock.monotonic_ns() - sent;
+        client.catch_up(&mut e, clock);
+        let took = clock.monotonic_ns() - began;
+        link(&mut e, t);
+        let longest = client.longest;
+        println!("{kb} KB/s: {still} still, {longest} beside, frame {frame}, end {end}, {took}");
+        assert!(
+            longest <= still + GROW_WAIT_NS,
+            "{kb} KB/s: {longest} ns beside an upload, {still} without"
+        );
+        assert!(frame.max(end) <= GROW_WAIT_NS, "{kb} KB/s: {frame} {end}");
+        let bytes = data.len() as u64 / BLOCK64 * disk.block_ns;
+        assert!(
+            took <= bytes * 5 / 4 + 1_000 * MS,
+            "{kb} KB/s: {took} ns for {bytes}"
+        );
+    }
+}
+
+/// The checkpoint that a minute makes due has 14 MiB of pages to write:
+/// they are written in parts beside commits, of which none waits longer
+/// than for a growth's slice, and the checkpoint has at most a part left.
+#[test]
+fn a_large_checkpoint_holds_no_commit_longer_than_the_wait() {
+    const LEAVES: u32 = 1_800;
+    for kb in [1_000, 2_000, 8_000, 100_000] {
+        let disk = Disk::new(kb);
+        let clock = disk.clock();
+        let d = roomy(4_096, &disk);
+        let mut e = Engine::create(&d, &roomy_opts()).unwrap();
+        new_tree(&mut e);
+        // Every leaf anew, twice: made, and changed after a checkpoint.
+        let mut fill = |step: usize, len: usize| {
+            for from in (0..2 * LEAVES).step_by(40) {
+                let keys: Vec<[u8; 4]> = (from..from + 40)
+                    .step_by(step)
+                    .map(u32::to_be_bytes)
+                    .collect();
+                let value = vec![1; len];
+                let puts: Vec<Op<'_>> = keys
+                    .iter()
+                    .map(|key| Op::Put {
+                        tree: TREE,
+                        key,
+                        value: &value,
+                    })
+                    .collect();
+                let o = commit(&mut e, &puts, &[]);
+                assert!(matches!(o, Outcome::Committed(_)), "{o:?}");
+                if step == 1 {
+                    e.checkpoint().unwrap();
+                }
+            }
+        };
+        fill(1, 3_000);
+        fill(2, 1_000);
+        let dirty = d.cache().dirty() as u64;
+        assert!(dirty * BLOCK64 >= 14 << 20, "{dirty} pages");
+        clock.advance_ns(60_000 * MS);
+        let mut client = Client::new(clock);
+        assert!(e.needs_checkpoint() && e.may_write_first());
+        let began = clock.monotonic_ns();
+        let (mut sweep, mut parts) = (Sweep::default(), 0);
+        while let Some(pause) = d.write_part(&mut sweep).unwrap() {
+            parts += 1;
+            client.catch_up(&mut e, clock);
+            client.pass(&mut e, clock, pause);
+        }
+        client.catch_up(&mut e, clock);
+        let last = clock.monotonic_ns();
+        e.checkpoint().unwrap();
+        let last = clock.monotonic_ns() - last;
+        client.catch_up(&mut e, clock);
+        let took = clock.monotonic_ns() - began;
+        let longest = client.longest;
+        println!("{kb} KB/s: {longest} beside {parts} parts and {last}, {took} in all");
+        assert!(longest <= GROW_WAIT_NS * 5 / 4, "{kb} KB/s: {longest} ns");
+        assert!(last <= GROW_WAIT_NS, "{kb} KB/s: the checkpoint {last} ns");
+        let bytes = dirty * disk.block_ns;
+        assert!(
+            took <= bytes * 3 / 2 + 1_000 * MS,
+            "{kb} KB/s: {took} ns for {bytes}"
+        );
+        assert!(!e.needs_checkpoint());
     }
 }
 

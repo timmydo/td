@@ -128,7 +128,7 @@ fn covers(t: &Summary) {
 
 /// Fixed seeds, in three tests that run beside each other.
 const FIXED: &[&[u64]] = &[
-    &[1, 2, 3, 4, 5, 21],
+    &[1, 2, 3, 4, 40, 21],
     &[7, 8, 9, 44, 11, 12],
     &[13, 14, 15, 16, 24, 18],
 ];

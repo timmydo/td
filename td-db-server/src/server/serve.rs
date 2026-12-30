@@ -517,21 +517,24 @@ fn acceptor(hub: &Hub<'_>, listener: &UnixListener, role: usize) {
     }
 }
 
-/// The checkpoint thread (DESIGN.md §6, §16): early write-out, so that
-/// a quarter of the cache dirty is written before the writer's
-/// checkpoint must; the checkpoint itself runs on the writer's thread
-/// between groups. Scrub and archive come with their steps.
+/// The checkpoint thread (DESIGN.md §6, §16): early write-out, once a
+/// quarter of the cache is dirty or a checkpoint is due that more than one
+/// part's pages would hold up; the checkpoint itself runs on the writer's
+/// thread between groups. Scrub and archive come with their steps.
 fn checkpointer(hub: &Hub<'_>) {
     let cache = hub.db.cache();
     while !hub.ending() && hub.running() {
         std::thread::sleep(TICK);
-        if cache.dirty().saturating_mul(4) >= cache.frames() {
-            if let Err(e) = cache.flush_dirty() {
+        if hub.checkpoint_waits() || cache.dirty().saturating_mul(4) >= cache.frames() {
+            let r = hub.write_first();
+            // Written or not, the writer's checkpoint waits no longer.
+            hub.pages_written();
+            if let Err(e) = r {
                 hub.log.line(format_args!("early write-out: {e}"));
                 if hub.db.failed() {
                     hub.fail();
+                    return;
                 }
-                return;
             }
         }
     }
@@ -679,6 +682,7 @@ fn serve_recovered<'d>(
         barrier: AtomicBool::new(sb.flags & FLAG_BARRIER != 0),
         state: AtomicU8::new(super::RUN),
         ending: AtomicBool::new(false),
+        early: AtomicU8::new(super::NONE),
         queue: Queue::new(&budget, cfg.slots()).map_err(|_| MEMORY)?,
         mail,
         wake: Wake::new().ok_or(Fail::Msg("no random source"))?,

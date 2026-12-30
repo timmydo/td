@@ -29,6 +29,44 @@ const LEAST_PART: u64 = 64;
 /// A slice is at most this many times the last one.
 const RISE: u64 = 4;
 
+/// How long what the last part took says how fast the disk is: 10 s. After
+/// that the parts begin small again, which costs a fast disk three syncs.
+const PARTS_KEEP_NS: u64 = 10 * GROW_WAIT_NS;
+
+/// The parts that an upload's and a checkpoint's bytes are synced in
+/// (DESIGN.md §7, "Written in parts").
+#[derive(Debug)]
+pub(crate) struct Parts {
+    pace: Pace,
+    ended_ns: u64,
+}
+
+impl Parts {
+    pub fn new(most: u64) -> Self {
+        Self {
+            pace: Pace::new(most),
+            ended_ns: 0,
+        }
+    }
+
+    /// The largest part to sync at `now`, in blocks.
+    pub fn most(&mut self, now: u64) -> u64 {
+        if now.saturating_sub(self.ended_ns) > PARTS_KEEP_NS {
+            self.pace = Pace::new(self.pace.most);
+        }
+        self.pace.slice()
+    }
+
+    /// A part of `blocks` took `took` ns until `now`. One much smaller
+    /// than it might have been says nothing of a larger one.
+    pub fn synced(&mut self, blocks: u64, took: u64, now: u64) {
+        self.ended_ns = now;
+        if blocks >= self.pace.slice() / 2 {
+            self.pace.filled(blocks.max(1), took);
+        }
+    }
+}
+
 /// One growth's slices.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Pace {

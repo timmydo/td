@@ -124,7 +124,11 @@ pub(crate) fn run<'d>(
                 // Taken before the request is queued, so that two cannot
                 // both have the writer checkpoint and hold.
                 let next = match super::hold::audit_free(gen) {
-                    Some(a) => writer(hub, i, slot, Some(a)),
+                    Some(a) => {
+                        // The writer's checkpoint says what went wrong here.
+                        let _ = hub.write_first();
+                        writer(hub, i, slot, Some(a))
+                    }
                     None => {
                         let mut g = lock(slot);
                         g.conn.have = 0;
@@ -1446,7 +1450,8 @@ fn stats(hub: &Hub<'_>, gen: &Gen<'_>, st: &mut St<'_>) -> Next {
     let _ = write!(
         t,
         "version {}\ncommit_seq {}\nlog_used {}\nlog_capacity {}\n\
-         clock_gap_ms {}\ncheckpoints {}\ngroups {}\nmaintenance {}\n\
+         clock_gap_ms {}\ncheckpoints {}\ncheckpoint_parts {}\n\
+         groups {}\nmaintenance {}\n\
          migration {}\nmigration_rows {}\nmigration_rows_most {}\n\
          migration_idle_ms {}\nmigration_short_bytes {}\n\
          snapshots {}\ncache_frames {}\ncache_dirty {}\n\
@@ -1457,6 +1462,7 @@ fn stats(hub: &Hub<'_>, gen: &Gen<'_>, st: &mut St<'_>) -> Next {
         e.log_capacity.load(r),
         e.clock_gap_ms.load(r),
         e.checkpoints.load(r),
+        e.parts.load(r),
         e.groups.load(r),
         e.maintenance.load(r),
         migration,
