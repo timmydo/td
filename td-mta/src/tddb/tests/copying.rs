@@ -1847,6 +1847,8 @@ pub(super) enum Edit<'a> {
     Name(&'a str),
     Outer(Option<&'a str>),
     Order(u64),
+    /// It has no role any more.
+    Plain,
 }
 
 /// Change a folder here behind the back of the copy, which has to be open.
@@ -1860,14 +1862,16 @@ pub(super) fn edit(site: &Site, id: &str, what: &Edit<'_>) -> bool {
     let old = of(id);
     let (mut name, mut outer) = (old["name"].as_str().unwrap(), old["parentId"].as_str());
     let mut order = old["sortOrder"].as_u64().unwrap();
+    let mut role = old["role"].as_str();
     match what {
         Edit::Name(new) => name = new,
         Edit::Outer(new) => outer = *new,
         Edit::Order(new) => order = *new,
+        Edit::Plain => role = None,
     }
     let is_in = |one: &Json| one["parentId"].as_str() == outer && one["name"] == json!(name);
     let around = |id: &&str| of(id)["parentId"].as_str();
-    if list.iter().any(is_in) && !matches!(what, Edit::Order(_))
+    if list.iter().any(is_in) && !matches!(what, Edit::Order(_) | Edit::Plain)
         || std::iter::successors(outer, around).any(|one| one == id)
     {
         return false;
@@ -1891,7 +1895,7 @@ pub(super) fn edit(site: &Site, id: &str, what: &Edit<'_>) -> bool {
         Value::Bool(false),
         Value::Text(name),
         outer.as_ref().map_or(Value::Null, |id| Value::Bytes(id)),
-        old["role"].as_str().map_or(Value::Null, Value::Text),
+        role.map_or(Value::Null, Value::Text),
         Value::Uint(order),
         Value::Bool(true),
     ]

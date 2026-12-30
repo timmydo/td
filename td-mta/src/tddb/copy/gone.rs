@@ -32,6 +32,9 @@ use td_mta_schema::{
 pub(super) const SHARE: u64 = 20;
 pub(super) const FEW: u64 = 20;
 
+/// Why a message that is to go to the Trash does not.
+const AWAY: &str = "was deleted there, and the Trash here is not there any more";
+
 /// What the store says of the Trash.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Sum {
@@ -243,20 +246,23 @@ impl Run<'_> {
                 });
                 all.take(most)
             };
-            // Rather too many are counted than too few if the run is cut off.
             let more = now().count() as u64;
-            self.sum_up(more, by_word)?;
             left -= more;
+            if self.trash()?.is_none() {
+                for (id, ..) in now() {
+                    self.stays(id, AWAY)?;
+                }
+                return Ok(left > 0);
+            }
+            // Rather too many are counted than too few if the run is cut off.
+            self.sum_up(more, by_word)?;
             for (id, noted, folders) in now() {
                 match self.patiently(|| self.amend(id, *noted, &wish)) {
                     Ok(Here::As) if self.trash()?.is_some() => {
                         moved += 1;
                         count(&mut from, folders)?;
                     }
-                    Ok(Here::As) => self.stays(
-                        id,
-                        "was deleted there, and the Trash here is not there any more",
-                    )?,
+                    Ok(Here::As) => self.stays(id, AWAY)?,
                     // Somebody was faster.
                     Ok(_) => {}
                     Err(Halt::Store(Error::Capacity)) => self.stays(
@@ -269,6 +275,9 @@ impl Run<'_> {
             }
             Ok(left > 0)
         })?;
+        if moved == 0 {
+            return Ok(());
+        }
         report.line(format_args!(
             "{moved} messages were deleted there, and went to the Trash here"
         ));
@@ -277,7 +286,11 @@ impl Run<'_> {
 
     /// What the store says of the Trash now.
     fn sum(&self) -> Result<Sum, Error> {
-        let args = [Arg::Value(Value::Bytes(self.copy.account.as_bytes()))];
+        let args = [
+            Value::Bytes(self.copy.account.as_bytes()),
+            Value::Uint(self.copy.run),
+        ]
+        .map(Arg::Value);
         let sum = self.read(|db, _| {
             snapshot::singleton(db, "copy_trash", &args, |row| {
                 let (Some(Value::Uint(gone)), Some(Value::Uint(agreed))) = (row.get(0), row.get(1))

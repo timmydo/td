@@ -646,9 +646,15 @@ fn a_copy_that_stands_still_shows_since_when() {
 #[test]
 fn only_the_owners_word_begins_the_count_of_the_trash_anew() {
     with_world(|m, _, e, _| {
+        let at = |m: &mut Mta<'_>, e: &Eng<'_>, run| {
+            let mut rows = m.query(e, COPY, "copy_trash", &[acct(), u(run)]);
+            rows.pop().map(|row| (row[0].u(), row[1].u()))
+        };
+        // The older runs do not take it for theirs.
         let stands = |m: &mut Mta<'_>, e: &Eng<'_>| {
-            let row = m.query(e, COPY, "copy_trash", &[acct()]).remove(0);
-            (row[0].u(), row[1].u())
+            let run = Row::read(m, e).run();
+            assert_eq!((at(m, e, run - 1), at(m, e, run + 1)), (None, None));
+            at(m, e, run).unwrap()
         };
         ok(m.txn(e, OWNER, &open_agreed(0)));
         ok(m.txn(e, COPY, &[trashes(1, (0, 0), 7)]));
@@ -667,7 +673,7 @@ fn only_the_owners_word_begins_the_count_of_the_trash_anew() {
 
         // However the run ends, the next one goes on from there.
         ok(m.txn(e, COPY, &seen(1, None, 1, false)));
-        assert!(m.query(e, COPY, "copy_trash", &[acct()]).is_empty());
+        assert_eq!(at(m, e, 1), None);
         refused(m.txn(e, COPY, &[trashes(1, (7, 0), 1)]), MISSING);
         ok(m.txn(e, OWNER, &open_agreed(0)));
         ok(m.txn(e, OWNER, &close()));
@@ -768,7 +774,7 @@ fn all_of_the_role(next: u64) -> Vec<Call> {
         ("account_state", vec![acct()]),
         ("mailbox_list", vec![acct(), a(id(0))]),
         ("thread_state", vec![acct(), a(id(0x90))]),
-        ("copy_trash", vec![acct()]),
+        ("copy_trash", vec![acct(), u(1)]),
         trashes(1, (0, 0), 1),
         ("copied_rows", vec![acct(), u(EMAIL), source()]),
         ("copied_page", vec![acct(), u(EMAIL), s("")]),

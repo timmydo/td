@@ -4269,9 +4269,10 @@ command copy_seen(account bytes(16), run u64, remote text(255)?,
 }
 
 -- How many went to the Trash since the owner's word, and how many may as the
--- owner agreed.
-query copy_trash(account bytes(16)) for copy {
-    select gone, agreed from copies where account = $account and running
+-- owner agreed. A run that is over does not learn it.
+query copy_trash(account bytes(16), run u64) for copy {
+    select gone, agreed from copies
+    where account = $account and run = $run and running
 }
 
 -- Counts `more` messages that are about to go to the Trash, if the numbers are

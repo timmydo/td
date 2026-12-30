@@ -5,7 +5,7 @@ use super::{
     changes::{ask, emails, folder, set},
     copying::{
         account, copy, copy_by, copy_calmly, copy_through, edit, folders, open, open_agreed,
-        report, seen, state, Edit,
+        report, seen, state, store_run, Edit,
     },
     meanwhile::folder_id,
     settings::soon,
@@ -15,7 +15,10 @@ use crate::copying::tests::{folder as there, mail, Fake, Mail, SESSION};
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Mutex,
+    },
 };
 
 /// The names of a message's folders and its flags, both in order.
@@ -1065,6 +1068,58 @@ fn the_report_names_the_folders_of_what_went_to_the_trash() {
         at = at.wrapping_add(1);
     }
     assert!(seen.contains(&2) && seen.contains(&6), "{seen:?}");
+}
+
+/// How many more may go to the Trash as the owner agreed, while the run goes
+/// on.
+fn agreed_yet(site: &Site) -> Option<u64> {
+    let mut db = connect(&site.mail, &site.run, Role::Copy, &site.budget);
+    let args = [Value::Bytes(ALICE.as_bytes()), Value::Uint(store_run(site))];
+    let args = args.map(Arg::Value);
+    let read = |db: &mut Writer<'_, RoleSocket>| {
+        td_mta_schema::snapshot::singleton(db, "copy_trash", &args, |row| match row.get(1) {
+            Some(Value::Uint(agreed)) => Ok(agreed),
+            _ => panic!("a number"),
+        })
+    };
+    let agreed = td_mta_schema::snapshot::service(&mut db, 5000, &site.epoch, read);
+    agreed.ok().flatten()
+}
+
+/// The Trash is one no more once the first of two requests' messages are
+/// counted: the others are not, as none of them can go.
+#[test]
+fn nothing_is_counted_for_a_trash_that_is_gone() {
+    let site = Arc::new(Site::new());
+    let fake = RefCell::new(full(300));
+    open(&site);
+    copy(&site, &fake).unwrap();
+    let before = here(&site);
+    fake.borrow_mut().mail.clear();
+    let left = Arc::new(Mutex::new(300));
+    let id = folder_id(&site, "Trash").unwrap();
+    let relay = {
+        let (site, left, run) = (site.clone(), left.clone(), site.run.clone());
+        let act = move |_| {
+            let mut left = left.lock().unwrap();
+            if let Some(now) = agreed_yet(&site) {
+                if *left == 300 && now < 300 {
+                    edit(&site, &id, &Edit::Plain);
+                }
+                *left = now;
+            }
+        };
+        Relay::between(&run, Role::Copy, |_| None, act)
+    };
+    again(&site, &relay.run(), &fake, 300).unwrap();
+    relay.rest();
+    assert_eq!(here(&site), before);
+    assert_eq!(*left.lock().unwrap(), 300 - 256);
+    assert_eq!(state(&site).0, "complete, see the report");
+    let text = report(&site);
+    let away = "was deleted there, and the Trash here is not there any more: it stays\n";
+    assert_eq!(text.matches(away).count(), 300, "{text}");
+    assert!(!text.contains("went to the Trash here"), "{text}");
 }
 
 /// The other server may be small: it is not asked about more messages once

@@ -437,7 +437,7 @@ and where it says so more memory or disk.
 | Changes remembered for a device that was away | the last 50,000 | the store | the device reads its list again from the start | |
 | Words of a message that can be searched | the first 8 MiB of its text | the index | the rest is not found, and the answer to a search says that it was not complete | |
 | Accounts | 16 | memory | the command says so | |
-| Lines in the report of an account's copy | 8 MiB each for messages and for folders, some 60,000 lines | memory | the report says how many more there are; its numbers count all of them | |
+| Lines in the report of an account's copy | 8 MiB each for messages, for folders and for deletions, some 60,000 lines | memory | the report says how many more there are; its numbers count all of them | |
 | Devices of an account | 256 that are not revoked | | the command says so | `device-list` |
 
 A mailbox of ten years with 500,000 messages, 1,000 folders and 50 GB meets
@@ -707,7 +707,7 @@ better than it is.
 | `complete` | all that is there is here, and the same |
 | `complete, see the report` | all messages are here, and not all is the same |
 | `not complete, see the report` | some messages could not be copied, or the other server has more than it showed: repeat the command |
-| `asks before moving to the Trash` | much was deleted there, or that server is mistaken: read the report, look there, and [agree to the number](#what-a-copy-does) or leave it. All else was copied |
+| `asks before moving to the Trash` | much was deleted there, or that server is mistaken: read the report, look there, and [agree to the number](#what-a-copy-does) or leave it. All else that could be copied was, and the report counts what failed |
 | `sign-in refused`, `address not found`, `answer not understood` | what the other server said: correct the command and repeat it |
 | `has more folders than it lists` | the other server does not list more than so many folders at once, and has no way to ask for the rest: it cannot be copied from until there are fewer. The version of this server that used PostgreSQL lists 256 |
 | `takes one call at a time` | the other server wants each question in a request of its own, and a copy asks two at once: it cannot be copied from |

@@ -53,7 +53,7 @@ fn the_schema_is_the_one_of_the_stores_that_exist() {
     let digest: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
     assert_eq!(
         digest,
-        "971b306d75d12110aa2732f769f5afabfe0ede7588604d8cc8bb3a45812318d7"
+        "2e29da352c8468e3b09c47aadb790905f8d2a9000a05cf835bd426e42b1d4261"
     );
 }
 
