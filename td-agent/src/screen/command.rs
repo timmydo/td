@@ -510,11 +510,7 @@ impl Asked<'_> {
         let serial = u64::from_be_bytes(self.id);
         // Before anyone is asked: how long it can run at most.
         let left = usable(self.during(instructions, "Checking a command...", JUDGING)?);
-        if let Some(seconds) = seconds.filter(|seconds| *seconds > left) {
-            return not_run(&format_args!(
-                "timeout_seconds is {seconds}, and this task has {left} left for a command. `desktop_timeout` in td-agent's configuration sets a task's time. {BACKGROUND}"
-            ));
-        }
+        let late = seconds.filter(|seconds| *seconds > left);
         let calls = instructions.calls(admission, serial)?;
         let at = (admission, instructions);
         let denied = |why: &str| {
@@ -524,11 +520,16 @@ impl Asked<'_> {
         let withdrawn =
             |why: std::fmt::Arguments<'_>| self.decided(at, ("withdrawn", "td-agent"), None, why);
         let mut jev = None;
-        let outcome = match (self.ruling(command), self.settled(instructions)) {
-            (Ruling::Deny(why), _) => return denied(&why),
-            (Ruling::Ask(why), _) => Err(why),
-            (_, Some(why)) => Err(why.into()),
-            (Ruling::Allow(_) | Ruling::Table, None) => {
+        let outcome = match (self.ruling(command), late, self.settled(instructions)) {
+            (Ruling::Deny(why), ..) => return denied(&why),
+            (_, Some(seconds), _) => {
+                return not_run(&format_args!(
+                    "timeout_seconds is {seconds}, and this task has {left} left for a command. `desktop_timeout` in td-agent's configuration sets a task's time. {BACKGROUND}"
+                ))
+            }
+            (Ruling::Ask(why), ..) => Err(why),
+            (.., Some(why)) => Err(why.into()),
+            (Ruling::Allow(_) | Ruling::Table, None, None) => {
                 let left = instructions.left(serial, self.limit);
                 let outcome = self.classify(
                     (admission, instructions),
@@ -1142,6 +1143,14 @@ mod tests {
         let (told, shown, _) = case(Some(Verdict::Run)).run(command);
         assert!(told.unwrap().contains("denies it") && shown.is_empty());
         assert!(kept(&["deny by rule: "]).contains("denies it"));
+        // A deny refuses also what could not run yet.
+        let (told, ..) = Case {
+            seconds: Some(5000),
+            ..case(Some(Verdict::Run))
+        }
+        .run(command);
+        assert!(told.unwrap().contains("denies it"));
+        kept(&["deny by rule: "]);
         rules("[everywhere]\nask shell touch\n");
         let (_, shown, _) = case(Some(Verdict::Refused)).run(command);
         assert!(shown[0].1.contains("asks"), "{shown:?}");
