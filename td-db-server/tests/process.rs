@@ -41,6 +41,16 @@ use td_fs::TempDir;
 mod support;
 use support::short_root;
 
+/// Only a hang lasts this long, however slow the disk and busy the
+/// processors are: one sync on a loaded disk has taken over 15 s. A wait
+/// ends as soon as what it waits for comes, so the length costs time only
+/// when a test fails.
+const HANG: Duration = Duration::from_secs(600);
+
+/// What an upload asks for: all the server gives, so that the disk's
+/// speed does not end one.
+const UPLOAD_MS: u32 = wire::UPLOAD_TIMEOUT_MAX_MS;
+
 const V1: &str = "store p version 1;
 role app;
 role ro;
@@ -151,12 +161,13 @@ impl Fixture {
             .iter()
             .position(|&a| a == "--size")
             .and_then(|i| args.get(i + 1))
-            .map_or(64 * MIB, |s| megabytes(s));
+            .map_or(16 * MIB, |s| megabytes(s));
         std::fs::write(&f.config, stated(config, size)).unwrap();
         let mut c = Command::new(bin());
         c.args(["create", "--store"]).arg(&f.store);
         if !args.contains(&"--size") {
-            c.args(["--size", "64M"]);
+            // Small: a new store is written whole and synced.
+            c.args(["--size", "16M"]);
         }
         c.args(args);
         if let Some(s) = schema {
@@ -234,7 +245,7 @@ impl Fixture {
             .spawn()
             .unwrap();
         let mut child = Server(child);
-        let until = Instant::now() + Duration::from_secs(20);
+        let until = Instant::now() + HANG;
         loop {
             if let Some(s) = child.try_wait().unwrap() {
                 panic!("the server exited {s}: {}", self.log_text());
@@ -264,7 +275,7 @@ impl Fixture {
             self.run.as_os_str(),
         ]);
         assert!(o.status.success(), "stop: {}", self.log_text());
-        wait(&mut child, Duration::from_secs(20))
+        wait(&mut child)
     }
 
     /// An admin connection the server admitted. A slot is freed when its
@@ -273,7 +284,7 @@ impl Fixture {
     /// `Busy` is the server's answer then, and the connection is made
     /// again.
     fn admin(&self) -> UnixStream {
-        let until = Instant::now() + Duration::from_secs(20);
+        let until = Instant::now() + HANG;
         let mut buf = vec![0u8; BUF];
         loop {
             let mut s = self.admin_once();
@@ -290,7 +301,7 @@ impl Fixture {
     /// An admin connection, admitted or not.
     fn admin_once(&self) -> UnixStream {
         let s = UnixStream::connect(self.socket("admin")).unwrap();
-        s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        s.set_read_timeout(Some(HANG)).unwrap();
         s
     }
 }
@@ -299,7 +310,7 @@ impl Fixture {
 /// answers `Busy` (`Fixture::admin` says why): its output, its standard
 /// error passed on.
 fn cli(args: &[&std::ffi::OsStr]) -> std::process::Output {
-    let until = Instant::now() + Duration::from_secs(20);
+    let until = Instant::now() + HANG;
     loop {
         let o = Command::new(bin()).args(args).output().unwrap();
         let err = String::from_utf8_lossy(&o.stderr);
@@ -338,8 +349,8 @@ impl Drop for Server {
     }
 }
 
-fn wait(child: &mut Child, limit: Duration) -> ExitStatus {
-    let until = Instant::now() + limit;
+fn wait(child: &mut Child) -> ExitStatus {
+    let until = Instant::now() + HANG;
     loop {
         if let Some(s) = child.try_wait().unwrap() {
             return s;
@@ -376,9 +387,7 @@ fn budget() -> Budget {
 
 fn connect<'s>(f: &Fixture, role: &str, s: &'s Schema<'s>, b: &Budget) -> Client<'s, Sock> {
     let stream = UnixStream::connect(f.socket(role)).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(20)))
-        .unwrap();
+    stream.set_read_timeout(Some(HANG)).unwrap();
     Client::new(Sock(stream), s, b).unwrap()
 }
 
@@ -400,20 +409,20 @@ fn head(c: &mut Client<'_, Sock>, epoch: [u8; 16], id: [u8; 16]) -> TxnHead {
 
 /// `calls` as one transaction under `head`'s deadline, its result
 /// dropped, sent again under a new id while it is answered `Aborted`
-/// `Deadline`. On a loaded disk a checkpoint's syncs can hold the
-/// writer's queue past a transaction's deadline, and the engine drops
-/// it unrun, or aborts it at its next call if the deadline passes as it
-/// runs (DESIGN.md section 12): either way a first send's abort applied
-/// nothing (section 16, "Protocol"). The tenth in a row, 50 s with
-/// nothing run, is returned: a writer that answers transactions but
-/// never runs them. Every other outcome is returned as it is.
+/// `Deadline`. On a loaded disk a checkpoint's or a growth's syncs can
+/// hold the writer's queue past a transaction's deadline, and the engine
+/// drops it unrun, or aborts it at its next call if the deadline passes
+/// as it runs (DESIGN.md section 12): either way a first send's abort
+/// applied nothing (section 16, "Protocol"). One answered so for `HANG`
+/// is returned: a writer that answers transactions but never runs them.
+/// Every other outcome is returned as it is.
 fn txn_run(
     c: &mut Client<'_, Sock>,
     epoch: [u8; 16],
     tag: u8,
     calls: &[CallIn<'_>],
 ) -> Outcome<'static> {
-    let mut late = 0;
+    let until = Instant::now() + HANG;
     loop {
         let h = head(c, epoch, op_id(tag));
         let o = match c.txn(&h, calls) {
@@ -426,15 +435,21 @@ fn txn_run(
             Outcome::NotSent(e) => Outcome::NotSent(e),
             Outcome::Unknown(e) => Outcome::Unknown(e),
         };
-        late += 1;
         match o {
             Outcome::Aborted {
                 reason: wire::AbortReason::Deadline,
                 ..
-            } if late < 10 => {}
+            } if Instant::now() < until => {}
             o => return o,
         }
     }
+}
+
+/// `calls` committed as one transaction, as [`txn_run`] sends it.
+#[track_caller]
+fn commit(c: &mut Client<'_, Sock>, epoch: [u8; 16], tag: u8, calls: &[CallIn<'_>]) {
+    let o = txn_run(c, epoch, tag, calls);
+    assert!(matches!(o, Outcome::Committed { .. }), "{o:?}");
 }
 
 fn put(c: &mut Client<'_, Sock>, epoch: [u8; 16], id: u32, v: u32) -> Result<u64, String> {
@@ -555,9 +570,11 @@ fn a_store_serves_its_roles_over_their_sockets() {
     );
 
     // A connection lost right after its `Txn` was sent: `Resolve`
-    // finds what became of it.
-    let id = op_id(7);
-    {
+    // finds what became of it. One dropped past its deadline is absent:
+    // another is sent.
+    let until = Instant::now() + HANG;
+    loop {
+        let id = op_id(7);
         let st = s.statement("put").unwrap();
         let args = [Arg::Value(Value::Uint(500)), Arg::Value(Value::Uint(5))];
         let h = TxnHead {
@@ -597,7 +614,11 @@ fn a_store_serves_its_roles_over_their_sockets() {
             epoch,
             expires_ms,
         });
-        assert!(matches!(r, Resolved::Committed { .. }), "{r:?}");
+        match r {
+            Resolved::Committed { .. } => break,
+            Resolved::Absent if Instant::now() < until => {}
+            r => panic!("{r:?}"),
+        }
     }
     let v = app.statement("get").unwrap();
     let mut got = vec![];
@@ -619,7 +640,6 @@ fn a_store_serves_its_roles_over_their_sockets() {
     let mut counters = [0u64; 1];
     app.wait(&[(0, 0)], 1_000, &mut counters).unwrap();
     let since = counters[0];
-    let start = Instant::now();
     let writer = std::thread::spawn({
         let path = f.socket("app");
         move || {
@@ -632,15 +652,26 @@ fn a_store_serves_its_roles_over_their_sockets() {
             put(&mut c, e, 600, 6).unwrap();
         }
     });
-    app.wait(&[(0, since)], 10_000, &mut counters).unwrap();
+    // The commit may take longer than a wait lasts; the wait that sees it
+    // ends before its time.
+    let until = Instant::now() + HANG;
+    let took = loop {
+        let start = Instant::now();
+        let most = wire::WAIT_MAX_MS;
+        app.wait(&[(0, since)], most, &mut counters).unwrap();
+        if counters[0] != since {
+            break start.elapsed();
+        }
+        assert!(Instant::now() < until, "never woken");
+    };
     assert_eq!(counters[0], since + 1);
-    assert!(start.elapsed() < Duration::from_secs(5));
+    assert!(took < Duration::from_millis(wire::WAIT_MAX_MS.into()));
     writer.join().unwrap();
 
     // A blob: uploaded, linked by a transaction, read in a snapshot.
     let data: Vec<u8> = (0..100_000u32).map(|i| (i * 7) as u8).collect();
     let bid = digest(&data);
-    app.blob_begin(data.len() as u64, &bid, 60_000).unwrap();
+    app.blob_begin(data.len() as u64, &bid, UPLOAD_MS).unwrap();
     for c in data.chunks(wire::BLOB_DATA_MAX) {
         app.blob_data(c).unwrap();
     }
@@ -651,15 +682,11 @@ fn a_store_serves_its_roles_over_their_sockets() {
         Arg::Value(Value::Uint(700)),
         Arg::Value(Value::Blob(&ticket)),
     ];
-    let h = head(&mut app, epoch, op_id(2));
-    let o = app.txn(
-        &h,
-        &[CallIn {
-            statement: pb,
-            args: &args,
-        }],
-    );
-    assert!(matches!(o, Outcome::Committed { .. }), "{o:?}");
+    let calls = [CallIn {
+        statement: pb,
+        args: &args,
+    }];
+    commit(&mut app, epoch, 2, &calls);
     let mut out = vec![0u8; 200_000];
     // Outside a snapshot no handle is held.
     assert_eq!(
@@ -720,9 +747,7 @@ fn a_role_past_its_quota_is_busy_and_idle_connections_close() {
     first.hello(&dg, "1").unwrap();
     // The second of a role with a quota of one: one `Busy`, then closed.
     let mut second = UnixStream::connect(f.socket("app")).unwrap();
-    second
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
+    second.set_read_timeout(Some(HANG)).unwrap();
     let mut frame = vec![];
     second.read_to_end(&mut frame).unwrap();
     let (h, body) = wire::split(&frame).unwrap();
@@ -834,7 +859,7 @@ fn an_admin_migration_builds_while_clients_write_and_activates() {
         let mut n = 0;
         for id in 1000.. {
             if n == 128 {
-                changed.recv_timeout(Duration::from_secs(35)).unwrap();
+                changed.recv_timeout(HANG).unwrap();
             }
             match put(&mut c, e, id, 3) {
                 Ok(_) => {
@@ -852,8 +877,8 @@ fn an_admin_migration_builds_while_clients_write_and_activates() {
         }
         n
     });
-    first.recv_timeout(Duration::from_secs(30)).unwrap();
-    let until = Instant::now() + Duration::from_secs(30);
+    first.recv_timeout(HANG).unwrap();
+    let until = Instant::now() + HANG;
     let done = loop {
         match activate(&mut a, adm::ACTIVATE) {
             Ok(fields) => break fields,
@@ -1047,10 +1072,18 @@ fn a_txn_of_its_most_calls_commits_and_names_each() {
             .collect()
     }
     let rows = args(&mut (0..most));
-    let h = head(&mut c, epoch, op_id(1));
-    let seq = match c.txn(&h, &calls_of(st, &rows)) {
-        Outcome::Committed { commit_seq, .. } => commit_seq,
-        o => panic!("{o:?}"),
+    let until = Instant::now() + HANG;
+    let (h, seq) = loop {
+        let h = head(&mut c, epoch, op_id(1));
+        match c.txn(&h, &calls_of(st, &rows)) {
+            Outcome::Committed { commit_seq, .. } => break (h, commit_seq),
+            // As `txn_run` does.
+            Outcome::Aborted {
+                reason: wire::AbortReason::Deadline,
+                ..
+            } if Instant::now() < until => {}
+            o => panic!("{o:?}"),
+        }
     };
     match c.txn(&h, &calls_of(st, &rows)) {
         Outcome::Committed { commit_seq, .. } => assert_eq!(commit_seq, seq),
@@ -1059,9 +1092,8 @@ fn a_txn_of_its_most_calls_commits_and_names_each() {
     assert_eq!(all(&mut c).len(), wire::CALLS_MAX);
     // The last call puts row 0 again: the conflict names it.
     let last = args(&mut (most..2 * most - 1).chain([0]));
-    let h = head(&mut c, epoch, op_id(2));
     assert_eq!(
-        c.txn(&h, &calls_of(st, &last)),
+        txn_run(&mut c, epoch, 2, &calls_of(st, &last)),
         Outcome::Aborted {
             reason: wire::AbortReason::Constraint(0),
             call: most as u16 - 1,
@@ -1086,7 +1118,7 @@ fn a_hello_of_the_previous_protocol_is_denied() {
     let child = f.start();
     let dg = digest(V1.as_bytes());
     let mut raw = UnixStream::connect(f.socket("app")).unwrap();
-    raw.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    raw.set_read_timeout(Some(HANG)).unwrap();
     let mut b = vec![0u8; BUF];
     let n = wire::Request::Hello {
         protocol: 4,
@@ -1439,7 +1471,7 @@ fn concurrent_admin_requests_are_each_answered_and_a_stop_ends_the_server() {
     let admins: Vec<_> = (0..2)
         .map(|_| {
             let mut a = f.admin();
-            a.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+            a.set_read_timeout(Some(HANG)).unwrap();
             let commits = commits.clone();
             std::thread::spawn(move || {
                 let mut buf = vec![0u8; BUF];
@@ -1509,11 +1541,54 @@ fn upload(c: &mut Client<'_, Sock>, data: &[u8], timeout_ms: u32) -> Result<[u8;
     c.blob_end()
 }
 
+/// Blobs of `data(row)`, each linked as its row, sixteen a commit: the
+/// most uploads a configuration lets a connection hold.
+fn put_blobs(
+    c: &mut Client<'_, Sock>,
+    epoch: [u8; 16],
+    rows: std::ops::Range<u32>,
+    data: impl Fn(u32) -> Vec<u8>,
+) -> Vec<[u8; 32]> {
+    let statement = c.statement("putb").unwrap();
+    let mut all = vec![];
+    for some in rows.collect::<Vec<_>>().chunks(16) {
+        let first = all.len();
+        for &row in some {
+            all.push(upload_retrying(c, &data(row)).unwrap());
+        }
+        let args: Vec<_> = some
+            .iter()
+            .zip(&all[first..])
+            .map(|(&row, id)| [Value::Uint(row.into()), Value::Blob(id)].map(Arg::Value))
+            .collect();
+        let calls: Vec<_> = args.iter().map(|args| CallIn { statement, args }).collect();
+        commit(c, epoch, 24, &calls);
+    }
+    all
+}
+
+/// Rows deleted by `del`, 64 a commit.
+fn delete_rows(c: &mut Client<'_, Sock>, epoch: [u8; 16], rows: impl Iterator<Item = u32>) {
+    let statement = c.statement("del").unwrap();
+    let args: Vec<_> = rows
+        .map(|row| [Arg::Value(Value::Uint(row.into()))])
+        .collect();
+    let calls: Vec<_> = args.iter().map(|args| CallIn { statement, args }).collect();
+    for some in calls.chunks(64) {
+        commit(c, epoch, 25, some);
+    }
+}
+
 #[test]
 fn a_snapshot_refuses_a_page_beyond_its_handle_limit() {
     let source = format!("{V1}query page(lo u32, hi u32) for app {{ select b from t where id >= $lo and id < $hi limit 1025 scan 1026 }}
         query wide() for app {{ select b,b,b,b,b,b,b,b,b from t order by key limit 1025 }}");
-    let f = Fixture::with_args(Some(&source), &config(""), &["--size", "96M"]);
+    let g = gid();
+    let cfg = format!(
+        "connections 4\nuploads-per-connection 16\nrole app group {g} uploads 16\n\
+         role ro group {g}\n"
+    );
+    let f = Fixture::with_args(Some(&source), &cfg, &["--size", "32M"]);
     let child = f.start();
     let b = budget();
     let s = Schema::parse(source.as_bytes(), &b).unwrap();
@@ -1522,23 +1597,10 @@ fn a_snapshot_refuses_a_page_beyond_its_handle_limit() {
         .hello(&digest(source.as_bytes()), "c")
         .unwrap()
         .store_epoch;
-    let pb = s.statement("putb").unwrap();
     let page = s.statement("page").unwrap();
-    let mut handles = Vec::new();
-    for n in 0..1025u64 {
-        let ticket = upload(&mut c, &n.to_le_bytes(), 60_000).unwrap();
-        let args = [Arg::Value(Value::Uint(n)), Arg::Value(Value::Blob(&ticket))];
-        let h = head(&mut c, epoch, op_id(7));
-        let o = c.txn(
-            &h,
-            &[CallIn {
-                statement: pb,
-                args: &args,
-            }],
-        );
-        assert!(matches!(o, Outcome::Committed { .. }), "{n}: {o:?}");
-        handles.push(ticket);
-    }
+    let handles = put_blobs(&mut c, epoch, 0..1025, |n| {
+        u64::from(n).to_le_bytes().to_vec()
+    });
     let query = |c: &mut Client<'_, Sock>, lo, hi| {
         let args = [Arg::Value(Value::Uint(lo)), Arg::Value(Value::Uint(hi))];
         c.query(page, &args, &mut Continuation::new(), &mut |_| {})
@@ -1602,24 +1664,24 @@ fn an_upload_past_the_free_space_aborts_space() {
     let mut c = connect(&f, "app", &s, &b);
     c.hello(&digest(V1.as_bytes()), "c").unwrap();
     assert_eq!(
-        c.blob_begin(7 << 20, &[7; 32], 60_000).err(),
+        c.blob_begin(7 << 20, &[7; 32], UPLOAD_MS).err(),
         Some(Error::Aborted(wire::AbortReason::Space))
     );
-    upload(&mut c, b"small", 60_000).unwrap();
-    c.blob_begin(3 << 20, &[3; 32], 60_000).unwrap();
+    upload(&mut c, b"small", UPLOAD_MS).unwrap();
+    c.blob_begin(3 << 20, &[3; 32], UPLOAD_MS).unwrap();
     let mut d = connect(&f, "app", &s, &b);
     d.hello(&digest(V1.as_bytes()), "d").unwrap();
     assert_eq!(
-        d.blob_begin(3 << 20, &[4; 32], 60_000).err(),
+        d.blob_begin(3 << 20, &[4; 32], UPLOAD_MS).err(),
         Some(Error::Refused(Refusal::Busy))
     );
     assert_eq!(d.message(), "the uploads hold the room");
     drop(c);
     // c's thread gives its reservation back once it sees the close.
     let start = Instant::now();
-    while let Err(err) = d.blob_begin(3 << 20, &[4; 32], 60_000) {
+    while let Err(err) = d.blob_begin(3 << 20, &[4; 32], UPLOAD_MS) {
         assert_eq!(err, Error::Refused(Refusal::Busy));
-        assert!(start.elapsed() < Duration::from_secs(10), "{}", d.message());
+        assert!(start.elapsed() < HANG, "{}", d.message());
         std::thread::sleep(Duration::from_millis(20));
     }
     drop(d);
@@ -1655,29 +1717,22 @@ command del(id u32) for app { delete from t where id = $id; }
     put_blob(&mut c, e, 2, &blob(2));
     let del = c.statement("del").unwrap();
     let args = [Arg::Value(Value::Uint(1))];
-    let h = head(&mut c, e, op_id(5));
-    let o = c.txn(
-        &h,
-        &[CallIn {
-            statement: del,
-            args: &args,
-        }],
-    );
-    assert!(matches!(o, Outcome::Committed { .. }), "{o:?}");
+    let calls = [CallIn {
+        statement: del,
+        args: &args,
+    }];
+    commit(&mut c, e, 5, &calls);
     // Room only once the delete's release is reclaimed.
     let want = 1 << 20;
     assert_eq!(
-        c.blob_begin(want, &[3; 32], 60_000).err(),
+        c.blob_begin(want, &[3; 32], UPLOAD_MS).err(),
         Some(Error::Refused(Refusal::Busy))
     );
     assert_eq!(c.message(), "space awaits a checkpoint");
     let start = Instant::now();
-    while let Err(err) = c.blob_begin(want, &[3; 32], 60_000) {
+    while let Err(err) = c.blob_begin(want, &[3; 32], UPLOAD_MS) {
         assert_eq!(err, Error::Refused(Refusal::Busy));
-        assert!(
-            start.elapsed() < Duration::from_secs(20),
-            "no checkpoint took the release in 20 s"
-        );
+        assert!(start.elapsed() < HANG, "no checkpoint took the release");
         std::thread::sleep(Duration::from_millis(100));
     }
     drop(c);
@@ -1857,9 +1912,8 @@ fn the_stats_space_lines_add_up_under_uploads_and_commits() {
                     Arg::Value(Value::Blob(&id)),
                 ];
                 // A transaction aborted `Deadline` leaves its ticket unspent,
-                // so `txn_run` can send it again, while the ticket lasts: its
-                // 60 s deadline from `BlobBegin` outlasts nine resends, 45 s,
-                // unless the upload itself took the rest, when the resend
+                // so `txn_run` can send it again, while the ticket lasts: the
+                // server's five minutes from `BlobBegin`, past which a resend
                 // fails the test `Invalid`.
                 let calls = [CallIn {
                     statement: pb,
@@ -1906,7 +1960,7 @@ fn space_refusals_rise_on_a_full_store() {
     let e = c.hello(&digest(ROOM.as_bytes()), "c").unwrap().store_epoch;
     assert_eq!(space(&f)["space_refusals"], 0);
     assert_eq!(
-        c.blob_begin(4 << 20, &[4; 32], 60_000).err(),
+        c.blob_begin(4 << 20, &[4; 32], UPLOAD_MS).err(),
         Some(Error::Aborted(wire::AbortReason::Space))
     );
     assert_eq!(space(&f)["space_refusals"], 1);
@@ -1916,7 +1970,7 @@ fn space_refusals_rise_on_a_full_store() {
     let mut id = 0;
     let mut refused = 0;
     while refused < 2 {
-        assert!(start.elapsed() < Duration::from_secs(60), "never full");
+        assert!(start.elapsed() < HANG, "never full");
         let rows = if refused == 0 { 16 } else { 1 };
         match put_rows(&mut c, e, id, rows) {
             Outcome::Committed { .. } => id += rows,
@@ -1944,7 +1998,7 @@ fn space_refusals_rise_on_a_full_store() {
         match activate(&mut a, adm::ACTIVATE) {
             Err(m) if m == "no space" => break,
             Err(m) if m == "space awaits a checkpoint" => {
-                assert!(start.elapsed() < Duration::from_secs(20), "{m}");
+                assert!(start.elapsed() < HANG, "{m}");
                 std::thread::sleep(Duration::from_millis(20));
             }
             r => panic!("{r:?}"),
@@ -1981,49 +2035,42 @@ fn uploads_are_bounded_by_grant_connection_and_role() {
     let e = a.hello(&dg, "a").unwrap().store_epoch;
     let mut a2 = connect(&f, "app", &s, &b);
     a2.hello(&dg, "a2").unwrap();
-    upload(&mut a, b"one", 60_000).unwrap();
-    let two = upload(&mut a, b"two", 60_000).unwrap();
+    upload(&mut a, b"one", UPLOAD_MS).unwrap();
+    let two = upload(&mut a, b"two", UPLOAD_MS).unwrap();
     assert_eq!(
-        a.blob_begin(5, &digest(b"three"), 60_000).err(),
+        a.blob_begin(5, &digest(b"three"), UPLOAD_MS).err(),
         Some(Error::Refused(Refusal::Busy))
     );
-    upload(&mut a2, b"four", 60_000).unwrap();
+    upload(&mut a2, b"four", UPLOAD_MS).unwrap();
     assert_eq!(
-        a2.blob_begin(4, &digest(b"five"), 60_000).err(),
+        a2.blob_begin(4, &digest(b"five"), UPLOAD_MS).err(),
         Some(Error::Refused(Refusal::Busy))
     );
     // A ticket linked by a commit returns its share.
     let pb = s.statement("putb").unwrap();
     let args = [Arg::Value(Value::Uint(1)), Arg::Value(Value::Blob(&two))];
-    let h = head(&mut a, e, op_id(3));
-    let o = a.txn(
-        &h,
-        &[CallIn {
-            statement: pb,
-            args: &args,
-        }],
-    );
-    assert!(matches!(o, Outcome::Committed { .. }), "{o:?}");
-    upload(&mut a2, b"five", 60_000).unwrap();
+    let calls = [CallIn {
+        statement: pb,
+        args: &args,
+    }];
+    commit(&mut a, e, 3, &calls);
+    upload(&mut a2, b"five", UPLOAD_MS).unwrap();
     // A closed connection returns its own.
     drop(a);
     let mut a3 = connect(&f, "app", &s, &b);
     a3.hello(&dg, "a3").unwrap();
-    let mut late = Err(Error::Closed);
-    for _ in 0..50 {
-        late = upload(&mut a3, b"six", 60_000);
-        if late.is_ok() {
-            break;
-        }
+    let until = Instant::now() + HANG;
+    while let Err(err) = upload(&mut a3, b"six", UPLOAD_MS) {
+        assert_eq!(err, Error::Refused(Refusal::Busy));
+        assert!(Instant::now() < until, "never returned");
         std::thread::sleep(Duration::from_millis(20));
     }
-    late.unwrap();
     // A snapshot's blob reads keep its age limit. A loaded host can age
     // one past it before its query or first read, whose refusal is then
     // the limit's; a fresh snapshot tries again.
     let bl = s.statement("blobs").unwrap();
     let mut out = [0u8; 16];
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + HANG;
     loop {
         let begun = Instant::now();
         a3.begin(150).unwrap();
@@ -2073,10 +2120,10 @@ fn the_upload_timeout_bounds_the_clients() {
     let e = a.hello(&digest(V1.as_bytes()), "a").unwrap().store_epoch;
     // The 300 ms run from the upload's begin: a loaded host can expire it
     // before its end, which then refuses it, and a new upload tries again.
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + HANG;
     let held = loop {
         let begun = Instant::now();
-        match upload(&mut a, b"held", 60_000) {
+        match upload(&mut a, b"held", UPLOAD_MS) {
             Ok(ticket) => break ticket,
             Err(Error::Aborted(wire::AbortReason::Invalid))
                 if begun.elapsed() >= Duration::from_millis(300) && Instant::now() < deadline => {}
@@ -2122,7 +2169,7 @@ fn the_run_directory_is_checked_and_no_stale_socket_is_left() {
                 .spawn()
                 .unwrap(),
         );
-        let status = wait(&mut c, Duration::from_secs(20));
+        let status = wait(&mut c);
         let mut stderr = String::new();
         c.stderr
             .take()
@@ -2164,7 +2211,7 @@ fn a_stop_returns_once_the_server_has_let_the_store_go() {
     let o = cli(&[os("verify"), os("--store"), f.store.as_os_str()]);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert_eq!(out, "the store is free at commit 1\n");
-    assert!(wait(&mut child, Duration::from_secs(20)).success());
+    assert!(wait(&mut child).success());
 }
 
 /// `checkpoint` has the writer checkpoint now and says at which commit.
@@ -2225,7 +2272,7 @@ fn a_run_directory_clients_would_refuse_is_refused_at_start() {
                 .spawn()
                 .unwrap(),
         );
-        let status = wait(&mut c, Duration::from_secs(20));
+        let status = wait(&mut c);
         let mut stderr = String::new();
         c.stderr
             .take()
@@ -2322,7 +2369,7 @@ fn a_bind_that_fails_removes_the_directory_it_made() {
             .spawn()
             .unwrap(),
     );
-    let status = wait(&mut c, Duration::from_secs(20));
+    let status = wait(&mut c);
     let mut err = String::new();
     c.stderr.take().unwrap().read_to_string(&mut err).unwrap();
     assert_eq!(status.code(), Some(1), "{err}");
@@ -2845,26 +2892,56 @@ fn field<'a>(report: &'a str, key: &str) -> &'a str {
         .unwrap_or_else(|| panic!("no {key} in {report}"))
 }
 
-/// A writer recording each committed id and its commit sequence.
-fn recording_writer(
-    f: &Fixture,
+/// A client that writes until stopped, and records each committed id and
+/// its commit sequence.
+struct Recorder {
     stop: Arc<AtomicBool>,
-) -> std::thread::JoinHandle<Vec<(u32, u64)>> {
-    let path = f.socket("app");
-    std::thread::spawn(move || {
-        let b = budget();
-        let s = Schema::parse(V1.as_bytes(), &b).unwrap();
-        let stream = UnixStream::connect(path).unwrap();
-        let mut c = Client::new(Sock(stream), &s, &b).unwrap();
-        let e = c.hello(&digest(V1.as_bytes()), "w").unwrap().store_epoch;
-        let mut done = vec![];
-        let mut id = 10_000;
-        while !stop.load(Ordering::Relaxed) {
-            done.push((id, put(&mut c, e, id, 1).unwrap()));
-            id += 1;
+    commits: Arc<AtomicU64>,
+    writer: std::thread::JoinHandle<Vec<(u32, u64)>>,
+}
+
+impl Recorder {
+    fn start(f: &Fixture) -> Self {
+        let path = f.socket("app");
+        let stop = Arc::new(AtomicBool::new(false));
+        let commits = Arc::new(AtomicU64::new(0));
+        let (stopped, count) = (stop.clone(), commits.clone());
+        let writer = std::thread::spawn(move || {
+            let b = budget();
+            let s = Schema::parse(V1.as_bytes(), &b).unwrap();
+            let stream = UnixStream::connect(path).unwrap();
+            let mut c = Client::new(Sock(stream), &s, &b).unwrap();
+            let e = c.hello(&digest(V1.as_bytes()), "w").unwrap().store_epoch;
+            let mut done = vec![];
+            let mut id = 10_000;
+            while !stopped.load(Ordering::Relaxed) {
+                done.push((id, put(&mut c, e, id, 1).unwrap()));
+                count.fetch_add(1, Ordering::Relaxed);
+                id += 1;
+            }
+            done
+        });
+        Recorder {
+            stop,
+            commits,
+            writer,
         }
-        done
-    })
+    }
+
+    /// Wait for a commit sent after this call: of two answered, the
+    /// second.
+    fn another(&self) {
+        let now = self.commits.load(Ordering::Relaxed);
+        until("another commit", || {
+            assert!(!self.writer.is_finished(), "the writer ended");
+            self.commits.load(Ordering::Relaxed) >= now + 2
+        });
+    }
+
+    fn end(self) -> std::thread::Result<Vec<(u32, u64)>> {
+        self.stop.store(true, Ordering::Relaxed);
+        self.writer.join()
+    }
 }
 
 /// A served store's online verify: its report.
@@ -2890,25 +2967,18 @@ fn a_backup_while_clients_write_restores_to_its_checkpoint() {
     let id = upload_big(&mut app, &data);
     let pb = s.statement("putb").unwrap();
     let args = [Arg::Value(Value::Uint(1000)), Arg::Value(Value::Blob(&id))];
-    let h = head(&mut app, e, op_id(4));
-    assert!(matches!(
-        app.txn(
-            &h,
-            &[CallIn {
-                statement: pb,
-                args: &args
-            }]
-        ),
-        Outcome::Committed { .. }
-    ));
+    let calls = [CallIn {
+        statement: pb,
+        args: &args,
+    }];
+    commit(&mut app, e, 4, &calls);
     drop(app);
     let report = verify_online(&f);
     assert_eq!(field(&report, "findings"), "0", "{report}");
 
     // A backup while a client writes: what it holds is the checkpoint's.
-    let stop = Arc::new(AtomicBool::new(false));
-    let w = recording_writer(&f, stop.clone());
-    std::thread::sleep(Duration::from_millis(200));
+    let w = Recorder::start(&f);
+    w.another();
     let out = f.store.with_file_name("backup");
     let (st, said) = run(&[
         os("backup"),
@@ -2918,9 +2988,8 @@ fn a_backup_while_clients_write_restores_to_its_checkpoint() {
         out.as_os_str(),
     ]);
     assert!(st.success(), "{said}{}", f.log_text());
-    std::thread::sleep(Duration::from_millis(200));
-    stop.store(true, Ordering::Relaxed);
-    let written = w.join().unwrap();
+    w.another();
+    let written = w.end().unwrap();
     let at: u64 = said
         .split_whitespace()
         .nth(3)
@@ -3213,17 +3282,11 @@ fn a_stalled_backup_reader_fails_past_backup_max_and_releases_its_hold() {
             Arg::Value(Value::Uint(n.into())),
             Arg::Value(Value::Blob(&id)),
         ];
-        let h = head(&mut app, e, op_id(5));
-        assert!(matches!(
-            app.txn(
-                &h,
-                &[CallIn {
-                    statement: pb,
-                    args: &args
-                }]
-            ),
-            Outcome::Committed { .. }
-        ));
+        let calls = [CallIn {
+            statement: pb,
+            args: &args,
+        }];
+        commit(&mut app, e, 5, &calls);
     }
     let mut a = f.admin();
     let mut frame = vec![0u8; BUF];
@@ -3249,7 +3312,7 @@ fn a_stalled_backup_reader_fails_past_backup_max_and_releases_its_hold() {
     }
     // Read on: the stream ends refused, and nothing is held.
     let mut rest = vec![];
-    let until = Instant::now() + Duration::from_secs(20);
+    let until = Instant::now() + HANG;
     let refusal = b"the backup passed backup-max-ms";
     let mut chunk = vec![0u8; 1 << 16];
     while Instant::now() < until && !rest.windows(refusal.len()).any(|w| w == refusal) {
@@ -3279,9 +3342,11 @@ fn a_stalled_backup_reader_fails_past_backup_max_and_releases_its_hold() {
 /// td-db's online tests cover.
 #[test]
 fn space_pressure_revokes_a_stalled_backup_rather_than_refusing_writes() {
-    let f = Fixture::new(
+    // Neither time ends the backup before the store is full.
+    let f = Fixture::with_args(
         Some(V1),
-        &config("backup-max-ms 600000\nwrite-timeout-ms 60000\nmax-size 0\n"),
+        &config("backup-max-ms 3600000\nwrite-timeout-ms 600000\nmax-size 0\n"),
+        &["--size", "64M"],
     );
     let child = f.start();
     let b = budget();
@@ -3297,14 +3362,11 @@ fn space_pressure_revokes_a_stalled_backup_rather_than_refusing_writes() {
             Arg::Value(Value::Uint(n.into())),
             Arg::Value(Value::Blob(&id)),
         ];
-        let h = head(app, e, op_id(6));
-        match app.txn(
-            &h,
-            &[CallIn {
-                statement: pb,
-                args: &args,
-            }],
-        ) {
+        let calls = [CallIn {
+            statement: pb,
+            args: &args,
+        }];
+        match txn_run(app, e, 6, &calls) {
             Outcome::Committed { .. } => Ok(()),
             o => Err(format!("{o:?}")),
         }
@@ -3350,7 +3412,7 @@ fn space_pressure_revokes_a_stalled_backup_rather_than_refusing_writes() {
     let refusal = b"the backup was revoked: space";
     let mut rest = vec![];
     let mut chunk = vec![0u8; 1 << 16];
-    let until = Instant::now() + Duration::from_secs(20);
+    let until = Instant::now() + HANG;
     while Instant::now() < until && !rest.windows(refusal.len()).any(|w| w == refusal) {
         match a.read(&mut chunk) {
             Ok(0) | Err(_) => break,
@@ -3374,7 +3436,7 @@ fn space_pressure_revokes_a_stalled_backup_rather_than_refusing_writes() {
 
 /// An upload of any size, a frame's worth of data at a time.
 fn upload_big(c: &mut Client<'_, Sock>, data: &[u8]) -> [u8; 32] {
-    c.blob_begin(data.len() as u64, &digest(data), 60_000)
+    c.blob_begin(data.len() as u64, &digest(data), UPLOAD_MS)
         .unwrap();
     for part in data.chunks(64 << 10) {
         c.blob_data(part).unwrap();
@@ -3390,15 +3452,11 @@ fn put_blob(c: &mut Client<'_, Sock>, epoch: [u8; 16], id: u32, data: &[u8]) {
         Arg::Value(Value::Uint(id.into())),
         Arg::Value(Value::Blob(&blob)),
     ];
-    let h = head(c, epoch, op_id(4));
-    let o = c.txn(
-        &h,
-        &[CallIn {
-            statement: pb,
-            args: &args,
-        }],
-    );
-    assert!(matches!(o, Outcome::Committed { .. }), "{o:?}");
+    let calls = [CallIn {
+        statement: pb,
+        args: &args,
+    }];
+    commit(c, epoch, 4, &calls);
 }
 
 /// The ids of table `t` an export holds, read through its reader.
@@ -3463,14 +3521,12 @@ fn an_export_while_clients_write_holds_its_snapshot_and_imports() {
     drop(app);
 
     // An export while a client writes: what it holds is its snapshot's.
-    let stop = Arc::new(AtomicBool::new(false));
-    let w = recording_writer(&f, stop.clone());
-    std::thread::sleep(Duration::from_millis(200));
+    let w = Recorder::start(&f);
+    w.another();
     let out = f.store.with_file_name("export");
     let (at, said) = export_online(&f, &out);
-    std::thread::sleep(Duration::from_millis(200));
-    stop.store(true, Ordering::Relaxed);
-    let written = w.join().unwrap();
+    w.another();
+    let written = w.end().unwrap();
     assert!(written.iter().any(|&(_, c)| c > at), "no write after it");
     assert!(written.iter().any(|&(_, c)| c <= at), "no write before it");
     let mut want: Vec<u64> = (1..=300).chain([1000]).collect();
@@ -3649,7 +3705,7 @@ fn a_tampered_export_is_refused_by_verify_export_and_import() {
 #[test]
 fn an_import_killed_midway_is_never_taken_for_its_store() {
     use std::os::unix::process::ExitStatusExt;
-    let f = Fixture::new(Some(V1), &config(""));
+    let f = Fixture::with_args(Some(V1), &config(""), &["--size", "64M"]);
     let child = f.start();
     let b = budget();
     let s = Schema::parse(V1.as_bytes(), &b).unwrap();
@@ -3686,7 +3742,7 @@ fn an_import_killed_midway_is_never_taken_for_its_store() {
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    let until = Instant::now() + Duration::from_secs(60);
+    let until = Instant::now() + HANG;
     while !temp.exists() {
         assert!(import.try_wait().unwrap().is_none(), "it ended first");
         assert!(Instant::now() < until, "no import file");
@@ -3694,7 +3750,7 @@ fn an_import_killed_midway_is_never_taken_for_its_store() {
     }
     // Killed by its pid, recorded at spawn.
     import.kill().unwrap();
-    let st = wait(&mut import, Duration::from_secs(20));
+    let st = wait(&mut import);
     assert_eq!(st.signal(), Some(9), "{st}");
     assert!(temp.exists() && !new.exists());
     // The next import refuses, naming both, and leaves them as found.
@@ -3892,9 +3948,9 @@ fn stat(f: &Fixture, key: &str) -> u64 {
         .unwrap_or_else(|_| panic!("{key} in {s}"))
 }
 
-/// Wait until `ok` holds, at most 30 s.
+/// Wait until `ok` holds.
 fn until(what: &str, mut ok: impl FnMut() -> bool) {
-    let end = Instant::now() + Duration::from_secs(30);
+    let end = Instant::now() + HANG;
     while !ok() {
         assert!(Instant::now() < end, "never: {what}");
         std::thread::sleep(Duration::from_millis(20));
@@ -4004,7 +4060,7 @@ fn start_fails(f: &Fixture) -> String {
         .spawn()
         .unwrap();
     let mut child = Server(child);
-    let st = wait(&mut child, Duration::from_secs(20));
+    let st = wait(&mut child);
     assert!(!st.success(), "it started: {}", f.log_text());
     f.log_text()[before..].to_string()
 }
@@ -4063,13 +4119,11 @@ fn an_archive_recovers_a_backup_to_a_commit_a_time_and_its_end() {
     let base_commit = backup(&f, &base);
 
     // Clients write; a verify between their commits is the first point.
-    let stop = Arc::new(AtomicBool::new(false));
-    let w = recording_writer(&f, stop.clone());
-    std::thread::sleep(Duration::from_millis(300));
+    let w = Recorder::start(&f);
+    w.another();
     let first = digests(&verify_online(&f));
-    std::thread::sleep(Duration::from_millis(200));
-    stop.store(true, Ordering::Relaxed);
-    let written = w.join().unwrap();
+    w.another();
+    let written = w.end().unwrap();
     let c1: u64 = first.2.parse().unwrap();
     assert!(written.iter().any(|&(_, c)| c > c1), "no write after it");
     // A blob after the backup, then quiet: the second point, and a time
@@ -4439,14 +4493,12 @@ fn a_kill_leaves_temporaries_and_no_gap() {
     puts(&f, 1, 20, 1);
     let base = f.store.with_file_name("base");
     backup(&f, &base);
-    let stop = Arc::new(AtomicBool::new(false));
-    let w = recording_writer(&f, stop.clone());
-    std::thread::sleep(Duration::from_millis(300));
+    let w = Recorder::start(&f);
+    w.another();
     // Killed mid-write: the pid this test spawned.
     child.kill().unwrap();
     let _ = child.wait();
-    stop.store(true, Ordering::Relaxed);
-    let _ = w.join();
+    let _ = w.end();
     // What a crash mid-copy leaves.
     std::fs::write(archive.join("seg.tmp"), vec![0x5a; 10_000]).unwrap();
     std::fs::write(archive.join("upload-3.tmp"), vec![0x5a; 10_000]).unwrap();
@@ -5279,7 +5331,7 @@ fn rows_txn(
             args: a,
         })
         .collect();
-    let mut sends = 0;
+    let until = Instant::now() + HANG;
     loop {
         let h = TxnHead {
             deadline_ms: 10_000,
@@ -5291,13 +5343,12 @@ fn rows_txn(
             Outcome::Aborted { reason, .. } => reason,
             _ => panic!("{o:?}"),
         };
-        sends += 1;
         match (reason, v) {
-            (wire::AbortReason::Deadline, None) if sends < 10 => {}
+            (wire::AbortReason::Deadline, None) if Instant::now() < until => {}
             (wire::AbortReason::ReadBudget | wire::AbortReason::Deadline, Some(_)) => {
                 return Err(reason)
             }
-            _ => panic!("{o:?} after {sends} sends"),
+            _ => panic!("{o:?}"),
         }
     }
 }
@@ -5329,15 +5380,11 @@ fn a_transaction_past_half_the_cache_is_aborted_footprint() {
             .map(|i| Value::Uint(i.into()))
             .collect();
         let args = [Arg::Array(&ids), Arg::Value(Value::Bytes(&pad))];
-        let h = head(&mut app, e, op_id(1));
-        let o = app.txn(
-            &h,
-            &[CallIn {
-                statement: fill,
-                args: &args,
-            }],
-        );
-        assert!(matches!(o, Outcome::Committed { .. }), "{o:?}");
+        let calls = [CallIn {
+            statement: fill,
+            args: &args,
+        }];
+        commit(&mut app, e, 1, &calls);
     }
     // Start cold so the first send must reach the read limit.
     drop(app);
@@ -5405,13 +5452,7 @@ fn recovery_replays_a_group_from_a_primary_with_a_far_larger_cache() {
     let b = budget();
     let s = Schema::parse(VL.as_bytes(), &b).unwrap();
     let dg = digest(VL.as_bytes());
-    // A fill's answer waits for its group's sync after its 10 s
-    // deadline: the connection waits 60 s, as the burst's do.
-    let stream = UnixStream::connect(f.socket("app")).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(60)))
-        .unwrap();
-    let mut app = Client::new(Sock(stream), &s, &b).unwrap();
+    let mut app = connect(&f, "app", &s, &b);
     let e = app.hello(&dg, "app").unwrap().store_epoch;
     // Two transactions' rows, each on a leaf of its own.
     let total = 2 * TXN_ROWS * STRIDE;
@@ -5438,9 +5479,7 @@ fn recovery_replays_a_group_from_a_primary_with_a_far_larger_cache() {
             let b = budget();
             let s = Schema::parse(VL.as_bytes(), &b).unwrap();
             let stream = UnixStream::connect(path).unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(60)))
-                .unwrap();
+            stream.set_read_timeout(Some(HANG)).unwrap();
             let mut c = Client::new(Sock(stream), &s, &b).unwrap();
             let e = c.hello(&digest(VL.as_bytes()), "b").unwrap().store_epoch;
             rows_txn(&mut c, e, from, STRIDE, Some(v))
@@ -5841,9 +5880,9 @@ fn begin_upload_retrying(c: &mut Client<'_, Sock>, data: &[u8]) -> Result<(), Er
     let hash = digest(data);
     let start = Instant::now();
     loop {
-        match c.blob_begin(data.len() as u64, &hash, 60_000) {
+        match c.blob_begin(data.len() as u64, &hash, UPLOAD_MS) {
             Err(Error::Refused(Refusal::Busy)) => {
-                assert!(start.elapsed() < Duration::from_secs(30), "{}", c.message());
+                assert!(start.elapsed() < HANG, "{}", c.message());
                 std::thread::sleep(Duration::from_millis(20));
             }
             result => return result,
@@ -5866,15 +5905,11 @@ fn link_row(c: &mut Client<'_, Sock>, epoch: [u8; 16], row: u32, id: &[u8; 32]) 
         Arg::Value(Value::Uint(row.into())),
         Arg::Value(Value::Blob(id)),
     ];
-    let h = head(c, epoch, op_id(20));
-    let o = c.txn(
-        &h,
-        &[CallIn {
-            statement: pb,
-            args: &args,
-        }],
-    );
-    assert!(matches!(o, Outcome::Committed { .. }), "{o:?}");
+    let calls = [CallIn {
+        statement: pb,
+        args: &args,
+    }];
+    commit(c, epoch, 20, &calls);
 }
 
 type Space = std::collections::BTreeMap<&'static str, u64>;
@@ -5890,9 +5925,9 @@ fn once_a_minute(log: &str, line: &str, since: Instant) {
     );
 }
 
-/// The space and growth lines once `ok` holds of them, at most 30 s.
+/// The space and growth lines once `ok` holds of them.
 fn space_when(f: &Fixture, what: &str, ok: impl Fn(&Space) -> bool) -> Space {
-    let end = Instant::now() + Duration::from_secs(30);
+    let end = Instant::now() + HANG;
     loop {
         let v = space(f);
         if ok(&v) {
@@ -5932,6 +5967,7 @@ fn state(v: &Space) -> &'static str {
 /// the two growths.
 #[test]
 fn a_default_server_grows_its_store_to_its_maximum() {
+    let since = Instant::now();
     let g = gid();
     let f = Fixture::with_args(
         Some(GROWS),
@@ -5951,10 +5987,9 @@ fn a_default_server_grows_its_store_to_its_maximum() {
     let e = c.hello(&digest(GROWS.as_bytes()), "c").unwrap().store_epoch;
     // Half a MiB at a time until the store, at its maximum, is full.
     let mut sizes = vec![first["size_bytes"]];
-    let (mut row, mut tries) = (0, 0);
+    let mut row = 0;
     loop {
-        tries += 1;
-        assert!(tries < 400, "never full: {}", f.log_text());
+        assert!(since.elapsed() < HANG, "never full: {}", f.log_text());
         match upload_retrying(&mut c, &distinct(MIB / 2, row)) {
             Ok(id) => link_row(&mut c, e, row, &id),
             Err(Error::Aborted(wire::AbortReason::Space)) => {
@@ -6015,11 +6050,7 @@ fn a_default_server_grows_its_store_to_its_maximum() {
         last["grows"],
         "{log}"
     );
-    assert_eq!(
-        log.matches("a request was refused for space").count(),
-        1,
-        "{log}"
-    );
+    once_a_minute(&log, "a request was refused for space", since);
     assert!(!log.contains("stopping:"), "{log}");
     assert_eq!(std::fs::metadata(&f.store).unwrap().len(), 32 * MIB);
 }
@@ -6034,7 +6065,10 @@ fn a_refused_write_starts_a_growth_and_succeeds_when_sent_again() {
     let g = gid();
     let f = Fixture::with_args(
         Some(GROWS),
-        &format!("connections 4\nmax-size 64M\ngrow-below 0\nrole app group {g}\n"),
+        &format!(
+            "connections 4\nsnapshot-max-ms {}\nmax-size 64M\ngrow-below 0\nrole app group {g}\n",
+            wire::SNAPSHOT_AGE_MAX_MS
+        ),
         &["--size", "8M"],
     );
     let child = f.start();
@@ -6063,25 +6097,21 @@ fn a_refused_write_starts_a_growth_and_succeeds_when_sent_again() {
         "{log}"
     );
 
-    // A snapshot pins the 6 MiB a delete releases.
+    // A snapshot pins the 6 MiB a delete releases, until the test ends it.
     let mut r = connect(&f, "app", &s, &b);
     r.hello(&digest(GROWS.as_bytes()), "r").unwrap();
-    r.begin(20_000).unwrap();
+    r.begin(wire::SNAPSHOT_AGE_MAX_MS).unwrap();
     let del = c.statement("del").unwrap();
     let args = [Arg::Value(Value::Uint(1))];
-    let h = head(&mut c, e, op_id(21));
-    let o = c.txn(
-        &h,
-        &[CallIn {
-            statement: del,
-            args: &args,
-        }],
-    );
-    assert!(matches!(o, Outcome::Committed { .. }), "{o:?}");
+    let calls = [CallIn {
+        statement: del,
+        args: &args,
+    }];
+    commit(&mut c, e, 21, &calls);
     let before = space(&f);
     let more = distinct(before["free_bytes"] + 2 * MIB, 2);
     assert_eq!(
-        c.blob_begin(more.len() as u64, &digest(&more), 60_000)
+        c.blob_begin(more.len() as u64, &digest(&more), UPLOAD_MS)
             .err(),
         Some(Error::Refused(Refusal::Busy))
     );
@@ -6116,8 +6146,8 @@ fn an_upload_with_its_room_in_too_many_pieces_grows_the_store_for_itself() {
     let f = Fixture::with_args(
         Some(GROWS),
         &format!(
-            "connections 4\nuploads-per-connection 4\nmax-size 64M\ngrow-below 0\n\
-             role app group {g}\n"
+            "connections 4\nuploads-per-connection 16\nmax-size 64M\ngrow-below 0\n\
+             role app group {g} uploads 16\n"
         ),
         &["--size", "16M"],
     );
@@ -6126,48 +6156,15 @@ fn an_upload_with_its_room_in_too_many_pieces_grows_the_store_for_itself() {
     let s = Schema::parse(GROWS.as_bytes(), &b).unwrap();
     let mut c = connect(&f, "app", &s, &b);
     let e = c.hello(&digest(GROWS.as_bytes()), "c").unwrap().store_epoch;
-    let write = |c: &mut Client<'_, Sock>, name: &str, calls: Vec<&[Arg<'_>]>| {
-        let statement = c.statement(name).unwrap();
-        let calls: Vec<_> = calls
-            .into_iter()
-            .map(|args| CallIn { statement, args })
-            .collect();
-        let o = txn_run(c, e, 21, &calls);
-        assert!(matches!(o, Outcome::Committed { .. }), "{o:?}");
-    };
     // Blobs of one block, until less than 3 MiB are left.
     let mut rows = 0u32;
     let left = |v: Space| v["free_bytes"] + v["pending_bytes"];
     while left(space(&f)) > 3 * MIB {
-        let new = rows..rows + 4;
-        let blobs: Vec<_> = new
-            .clone()
-            .map(|row| {
-                let mut small = vec![0; 8 << 10];
-                small[..4].copy_from_slice(&row.to_le_bytes());
-                upload_retrying(&mut c, &small).unwrap()
-            })
-            .collect();
-        let args: Vec<_> = new
-            .zip(&blobs)
-            .map(|(row, id)| {
-                [
-                    Arg::Value(Value::Uint(row.into())),
-                    Arg::Value(Value::Blob(id)),
-                ]
-            })
-            .collect();
-        write(&mut c, "putb", args.iter().map(|a| &a[..]).collect());
-        rows += 4;
+        put_blobs(&mut c, e, rows..rows + 16, |row| blob_of(8 << 10, row));
+        rows += 16;
     }
     // Every second one gone again: runs of one block.
-    let old: Vec<_> = (0..rows)
-        .step_by(2)
-        .map(|row| [Arg::Value(Value::Uint(row.into()))])
-        .collect();
-    for some in old.chunks(64) {
-        write(&mut c, "del", some.iter().map(|a| &a[..]).collect());
-    }
+    delete_rows(&mut c, e, (0..rows).step_by(2));
     let (st, out) = run(&[os("checkpoint"), os("--run"), f.run.as_os_str()]);
     assert!(st.success(), "{out}");
     // All that is free but half the holes: 64 pieces hold less.
@@ -6543,7 +6540,7 @@ fn grow_ends_a_growth_and_automatic_growth_starts_again() {
     );
     // Automatic growth starts again, and is refused again.
     let again = "growing from 16777216 to 33554432 bytes: under grow-below";
-    let end = Instant::now() + Duration::from_secs(30);
+    let end = Instant::now() + HANG;
     while f.log_text().matches("growth stopped at ").count() < 2 {
         assert!(Instant::now() < end, "{}", f.log_text());
         std::thread::sleep(Duration::from_millis(50));
@@ -6573,7 +6570,6 @@ fn grow_ends_a_growth_and_automatic_growth_starts_again() {
 /// writer stepping it within a busy pass.
 #[test]
 fn a_growth_completes_beside_commits() {
-    const HANG: Duration = Duration::from_secs(300);
     let f = Fixture::with_args(
         Some(V1),
         &config("grow-step 0\nmax-size 64M\n"),
@@ -6779,7 +6775,7 @@ fn blob_of(len: u64, row: u32) -> Vec<u8> {
 /// Upload `data` and link it as `row`, sent again while the store,
 /// growing, refuses it for space.
 fn put_growing(f: &Fixture, c: &mut Client<'_, Sock>, e: [u8; 16], row: u32, data: &[u8]) {
-    let end = Instant::now() + Duration::from_secs(30);
+    let end = Instant::now() + HANG;
     loop {
         match upload_retrying(c, data) {
             Ok(id) => return link_row(c, e, row, &id),
@@ -6920,7 +6916,10 @@ fn a_recovery_grows_a_store_too_fragmented_for_a_blob() {
     let parent = archive_parent();
     let g = gid();
     // Growth only by `Grow`, so the holes stay the primary's free space.
-    let cfg = format!("connections 4\nmax-size 64M\ngrow-step 0\nrole app group {g}\n");
+    let cfg = format!(
+        "connections 4\nuploads-per-connection 16\nmax-size 64M\ngrow-step 0\n\
+         role app group {g} uploads 16\n"
+    );
     let f = Fixture::with_args(Some(GROWS), &cfg, &["--size", "16M"]);
     let archive = enable(&f, parent.path());
     archived(&f, &cfg, parent.path());
@@ -6932,22 +6931,8 @@ fn a_recovery_grows_a_store_too_fragmented_for_a_blob() {
     // One-block blobs fill the top of the store from the top down; the
     // odd ones deleted leave as many one-block holes among the even.
     const HOLES: u32 = 400;
-    for row in 0..2 * HOLES {
-        put_growing(&f, &mut c, e, row, &blob_of(8192, row));
-    }
-    let del = c.statement("del").unwrap();
-    for row in (1..2 * HOLES).step_by(2) {
-        let args = [Arg::Value(Value::Uint(row.into()))];
-        let h = head(&mut c, e, op_id(22));
-        let o = c.txn(
-            &h,
-            &[CallIn {
-                statement: del,
-                args: &args,
-            }],
-        );
-        assert!(matches!(o, Outcome::Committed { .. }), "{o:?}");
-    }
+    put_blobs(&mut c, e, 0..2 * HOLES, |row| blob_of(8192, row));
+    delete_rows(&mut c, e, (1..2 * HOLES).step_by(2));
     for _ in 0..2 {
         let (st, out) = run(&[os("checkpoint"), os("--run"), f.run.as_os_str()]);
         assert!(st.success(), "{out}");
@@ -6965,7 +6950,7 @@ fn a_recovery_grows_a_store_too_fragmented_for_a_blob() {
     let sha = digest(&big);
     for refused in 1..=2 {
         assert_eq!(
-            c.blob_begin(big.len() as u64, &sha, 60_000).err(),
+            c.blob_begin(big.len() as u64, &sha, UPLOAD_MS).err(),
             Some(Error::Aborted(wire::AbortReason::Space))
         );
         let after = space(&f);
@@ -7091,7 +7076,6 @@ fn a_primary_fixed_at_its_size_recovers_without_growing() {
     let s = Schema::parse(GROWS.as_bytes(), &b).unwrap();
     let mut c = connect(&f, "app", &s, &b);
     let e = c.hello(&digest(GROWS.as_bytes()), "c").unwrap().store_epoch;
-    let del = c.statement("del").unwrap();
     let mut row = 0;
     for _ in 0..4 {
         let mut rows = vec![];
@@ -7105,18 +7089,7 @@ fn a_primary_fixed_at_its_size_recovers_without_growing() {
             row += 1;
         }
         assert!(!rows.is_empty(), "{row}");
-        for &r in rows.iter().step_by(2) {
-            let args = [Arg::Value(Value::Uint(r.into()))];
-            let h = head(&mut c, e, op_id(23));
-            let o = c.txn(
-                &h,
-                &[CallIn {
-                    statement: del,
-                    args: &args,
-                }],
-            );
-            assert!(matches!(o, Outcome::Committed { .. }), "{o:?}");
-        }
+        delete_rows(&mut c, e, rows.iter().copied().step_by(2));
         for _ in 0..2 {
             let (st, out) = run(&[os("checkpoint"), os("--run"), f.run.as_os_str()]);
             assert!(st.success(), "{out}");
@@ -7167,21 +7140,15 @@ command register(d bytes(32), n u64) for app {
         let id = Sha256::digest(data);
         let path = source.join(format!("{}", td_db_server::audit::Hex(&id)));
         std::fs::write(&path, data).unwrap();
-        let h = head(&mut c, epoch, op_id(n));
         let args = [
             Arg::Value(Value::Bytes(&id)),
             Arg::Value(Value::Uint(data.len() as u64)),
         ];
-        assert!(matches!(
-            c.txn(
-                &h,
-                &[CallIn {
-                    statement: stmt,
-                    args: &args
-                }]
-            ),
-            Outcome::Committed { .. }
-        ));
+        let calls = [CallIn {
+            statement: stmt,
+            args: &args,
+        }];
+        commit(&mut c, epoch, n, &calls);
         path
     };
     let blob = vec![23; 131073];

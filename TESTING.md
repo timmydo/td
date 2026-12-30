@@ -487,5 +487,7 @@ This relies on the test root's private `/dev/shm`, the memory
 filesystem `run-capped`'s sandbox mounts for each run; a fixture run
 outside that sandbox would share the host's. td-db-server's fixtures
 keep their stores on disk instead, since its stores' syncs are what
-those tests are about: a test there sends a transaction the writer
-dropped past its deadline again, as a client does.
+those tests are about. A test there sends a transaction the writer
+dropped past its deadline again, as a client does (`commit`), waits for
+what must come with `HANG`, a bound only a hang meets, and makes its
+store no larger, and its commits no more, than what it shows needs.
