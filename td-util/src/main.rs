@@ -153,6 +153,7 @@ const APPLETS: &[(&str, Applet)] = &[
     ("diff", Applet::Text(diff::run)),
     ("dirname", Applet::Bytes(pathnames::dirname)),
     ("dmesg", Applet::Text(dmesg::run)),
+    ("env", Applet::Bytes(environment::env)),
     ("false", Applet::Bytes(truth::failure)),
     ("find", Applet::Bytes(find::run)),
     ("flock", Applet::Native(flock::run)),
