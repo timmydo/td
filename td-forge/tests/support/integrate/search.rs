@@ -142,6 +142,45 @@ fn one_bad_branch_is_found_wherever_it_stands() {
     }
 }
 
+/// Those that fill main's pack series, and those behind them, go together and
+/// land over its checkpoint, whatever happens to the packs or the forge.
+#[test]
+#[ignore = "requires host Git"]
+fn a_group_goes_past_the_end_of_mains_pack_series() {
+    for (increments, all) in [
+        (62, &["nothing"][..]),
+        (63, &["nothing", "repack"]),
+        (64, &["nothing", "restart", "repack", "second run"]),
+    ] {
+        for &between in all {
+            let what = format!("{increments}, {between}");
+            let world = world_after("candidate", RULES, increments);
+            world.0.run(&["set-builder", "repo", "z", "0", "1", "1"]);
+            let mut search = Search::of(world, 3, &[]);
+            let mut job = Job::take(&search.line.f, NEW);
+            search.checks.push(search.covered(job.field(BRANCH)));
+            assert_eq!(search.sizes(), [3], "{what}");
+            if between == "second run" {
+                job.say(&[(TESTS_Z, "fail")], "");
+                search.land();
+                job = Job::take(&search.line.f, NEW);
+                assert_eq!(job.first()[0], "1", "{what}");
+            }
+            job.say(&[(TESTS_Z, "pass")], "");
+            match between {
+                "restart" => search.line.f.db.restart(),
+                "repack" => drop(search.line.f.run(&["repack-main", "repo"])),
+                _ => {}
+            }
+            search.land();
+            assert_eq!(search.landed, [0, 1, 2].map(topic), "{what}");
+            assert!(Job::within(&search.line.f, NEW, 2).is_none(), "{what}");
+            let f = &search.line.f;
+            f.run(&["fsck", "repo", MAIN, &main_id(f)]);
+        }
+    }
+}
+
 /// `TD_FORGE_PAIRS=8` takes every pair of eight, else those of four.
 #[test]
 #[ignore = "requires host Git"]

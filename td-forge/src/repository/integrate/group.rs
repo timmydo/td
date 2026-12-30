@@ -295,7 +295,10 @@ fn chain<'a>(
     let root = directory(path)?;
     let mut chain = None;
     for mark in due {
-        if chain.as_ref().is_some_and(|c: &Chain| c.full(most)) {
+        if chain
+            .as_ref()
+            .is_some_and(|c: &Chain| c.members.len() >= most)
+        {
             break;
         }
         // One that is left out takes those on top of it along.
@@ -325,10 +328,6 @@ fn chain<'a>(
             // Main moved since the queue was read.
             if selected.target.id != queue.main {
                 return Ok(Err(Next::WAIT));
-            }
-            // Fewer than two more fit.
-            if selected.target.parts.len().saturating_add(2) > MAX_INCREMENTS {
-                return Ok(Err(Next::ALONE));
             }
             chain = Some(Chain {
                 head: selected.target,
@@ -393,11 +392,6 @@ struct Chain {
 }
 
 impl Chain {
-    // One more would write main's packs anew.
-    fn full(&self, most: usize) -> bool {
-        self.members.len() >= most || self.head.parts.len() >= MAX_INCREMENTS
-    }
-
     /// Put a branch on top, unless it does not go there cleanly.
     fn add(
         &mut self,

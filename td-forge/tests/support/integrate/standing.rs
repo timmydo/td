@@ -98,6 +98,27 @@ fn world(scope: &str, rules: &str) -> (Fixture, String) {
     (f, base)
 }
 
+/// The same with a main whose pack series has this many increments, which it
+/// takes over from a branch.
+fn world_after(scope: &str, rules: &str, increments: usize) -> (Fixture, String) {
+    const GROWN: &str = "refs/heads/work/grown";
+    let (f, base) = world(scope, rules);
+    f.run(&["fork-ref", "repo", MAIN, &base, GROWN]);
+    let root = f.scratch.path();
+    let receive = format!(r#"--receive-pack="$TD_FORGE_TEST" receive-pack {GROWN}"#);
+    let url = format!("file://{}/repo", root.display());
+    let to = format!("HEAD:{GROWN}");
+    f.git(&["checkout", "-q", "-b", "grown"]);
+    for n in 0..increments {
+        f.git(&["commit", "-q", "--allow-empty", "-m", &format!("main {n}")]);
+        git_run(root, &["push", "-q", &receive, &url, &to], f.db.run());
+    }
+    set_main::set_main(&f, GROWN, &base);
+    let base = f.git(&["rev-parse", "HEAD"]);
+    f.git(&["checkout", "-q", "work"]);
+    (f, base)
+}
+
 /// Write one file, commit it and push the branch.
 fn edit(f: &Fixture, file: &str, text: impl AsRef<[u8]>) {
     edit_saying(f, file, text, file);

@@ -494,7 +494,9 @@ exact length and a matching manifest digest before opening any named
 file. All members are raw packs. Never recurse into another manifest.
 The count allows 65,535 groups, over four million advances, and a
 repack starts it again.
-Pin at most 81 raw files including the seed and 64 later increments.
+Pin at most 81 raw files including the seed and 64 later increments, and one
+more for each PR that a result that has not landed goes on and for each
+branch of a group.
 The manifest itself is at most 552 bytes.
 
 Historical events keep their original packs. In one linear history
@@ -3742,8 +3744,10 @@ each branch onto the result of the one before, as "Local landing preview"
 does onto main, a PR [on another](#stacks) with its own commits only. One
 that does not go there cleanly, or is too large for a check by itself, is
 left for later, with those on top of it. The
-group also ends where one more would pass the 64 increments of main's
-pack series, and where the search for a bad branch begins or ends (below).
+group also ends where the search for a bad branch begins or ends (below).
+How many increments main's pack series has is no matter: the group's packs go
+on top of them without a checkpoint (`verified-on-` in "Verified snapshot
+indexes"), and the landing that passes the 64th writes it.
 Branches that failed together are not put together again on the same main:
 the first half of them is, or of that half. The group's packs are installed
 like those of a landing that may yet be refused, and its bundle holds the
