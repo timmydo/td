@@ -3494,7 +3494,9 @@ it fits a log line. `http-referer` is `https://github.com/timmydo/td`.
   and shown before any lookup, and again with what the lookups found, so
   a slow lookup holds back no listed model; until it returns, the cache
   lacks a looked-up model, and a crossing that wants Jev in that time
-  goes to the human while `jev_required`. `review` and `calibrate` look
+  goes to the human while `jev_required`. A desktop question in `auto` mode
+  waits for that second list, unless the first has all its models.
+  `review` and `calibrate` look
   up the models they use the same way. Conversation processes read that
   cache.
 - **Credit** is `GET /key` with the key and no redirect followed, at

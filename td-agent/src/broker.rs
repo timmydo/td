@@ -410,6 +410,13 @@ fn save_desktop(state: &StateDir, models: &Models, model: &str) -> Result<(), St
     state.save_desktop_model(model)
 }
 
+fn can_judge(models: &Models, screen: &str, client: &Client, mode: crate::config::Mode) -> bool {
+    let found = |id: &str| models.find(id).is_some();
+    found(screen)
+        && (mode == crate::config::Mode::Ask
+            || (found(&client.classifier_model) && found(&client.classifier_fast_model)))
+}
+
 fn wanted_models(client: &Client, desktop: Option<&String>) -> Vec<String> {
     let mut wanted = client.wanted();
     let admission = td_alloc::Alloc::UNLIMITED;
@@ -2817,6 +2824,19 @@ impl Session {
         self.desktop_model.as_deref().unwrap_or(&self.client.model)
     }
 
+    /// Whether the models found so far can answer a desktop question and
+    /// judge its commands. The list comes before the models it leaves out,
+    /// Jev among them, and a command judged between the two would be put to
+    /// the person for nothing.
+    fn screen_ready(&self) -> bool {
+        can_judge(
+            &self.screen_models,
+            self.screen_id(),
+            &self.client,
+            self.mode,
+        )
+    }
+
     fn set_desktop(&mut self, model: String) {
         let admission = td_alloc::Alloc::UNLIMITED;
         let Ok(id) = td_alloc::string_in(&admission, &model) else {
@@ -3126,7 +3146,7 @@ impl Session {
             }
             // Settle this task's previous reservation before pricing its next round.
             if let Some(pickup) = screen_requested.filter(|pickup| {
-                (!self.models_loading || self.screen_models.find(self.screen_id()).is_some())
+                (!self.models_loading || self.screen_ready())
                     && !workers
                         .iter()
                         .flatten()
@@ -4889,6 +4909,28 @@ mod tests {
             );
             client.model = chosen.clone();
         }
+    }
+
+    #[test]
+    fn a_desktop_question_waits_for_the_classifiers_models() {
+        use super::{can_judge, Client, Models};
+        use crate::config::Mode;
+        let client = Client::default();
+        let list = |ids: &[&str]| {
+            let models: Vec<String> = ids.iter().map(|id| format!(r#"{{"id":"{id}"}}"#)).collect();
+            Models::from_provider(format!(r#"{{"data":[{}]}}"#, models.join(",")).as_bytes())
+                .unwrap()
+        };
+        let first = list(&["screen", &client.classifier_model]);
+        assert!(!can_judge(&first, "screen", &client, Mode::Auto));
+        assert!(can_judge(&first, "screen", &client, Mode::Ask));
+        let all = list(&[
+            "screen",
+            &client.classifier_model,
+            &client.classifier_fast_model,
+        ]);
+        assert!(can_judge(&all, "screen", &client, Mode::Auto));
+        assert!(!can_judge(&all, "other", &client, Mode::Ask));
     }
 
     #[test]
