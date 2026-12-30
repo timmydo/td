@@ -681,11 +681,7 @@ impl Instructions {
                 let step = s.progress.called(admission, call)?;
                 if query.is_none() {
                     step.error = true;
-                    step.result = if lookup {
-                        OUTSIDE_SCHEMA
-                    } else {
-                        "Not run. Only the first call in a reply runs, or up to eight source lookups. Call it again if you still need it."
-                    };
+                    step.result = if lookup { OUTSIDE_SCHEMA } else { SKIPPED };
                 }
             }
             if let Some(query) = query {
@@ -2119,6 +2115,8 @@ fn speech_request(
     Some(success.is_some())
 }
 
+/// The result of a call after the first of a reply, which did not run.
+const SKIPPED: &str = "Not run. Only the first call in a reply runs, or up to eight source lookups. Call it again if you still need it.";
 const OUTSIDE_SCHEMA: &str =
     "Arguments outside the tool's schema. Check the names, types and ranges. No action taken.";
 const INTERRUPTED_TASK: &str = "Task interrupted or step limit reached. Ask again to continue.";

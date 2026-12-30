@@ -313,7 +313,8 @@ impl Asked<'_> {
         if steps.iter().any(refused) {
             return Some(REFUSED_BEFORE);
         }
-        let mut last = steps.iter().rev();
+        // A skipped call beside each one hides no repetition.
+        let mut last = steps.iter().rev().filter(|s| s.result != super::SKIPPED);
         let call = &last.next()?.call;
         let same = last
             .take(2)
@@ -807,7 +808,11 @@ mod tests {
                     call.arguments = command.to_string();
                 }
                 let step = progress.called(&a, &call).unwrap();
-                step.output = output.to_string();
+                if *output == super::super::SKIPPED {
+                    step.result = super::super::SKIPPED;
+                } else {
+                    step.output = output.to_string();
+                }
             }
             let answer = crate::client::Completion {
                 finish: "tool_calls".into(),
@@ -1139,6 +1144,9 @@ mod tests {
         let provider = allowing(root, 1);
         let refused = format!("{NOT_RUN}{REFUSED}\n");
         let same = [("echo ran", "said"), ("echo ran", "said")];
+        // Each came with a second call of its reply, which did not run.
+        let beside = ("ls", super::super::SKIPPED);
+        let paired = [same[0], beside, same[1], beside];
         let respaced = [
             (r#"{ "command" : "echo ran" }"#, "said"),
             (r#"{"command":"echo r\u0061n"}"#, "said"),
@@ -1147,6 +1155,7 @@ mod tests {
             (&[("echo x", refused.as_str())][..], "you refused a command"),
             (&same, "third same command"),
             (&respaced, "third same command"),
+            (&paired, "third same command"),
         ] {
             let (told, shown, spent) = Case {
                 before,
