@@ -134,3 +134,6 @@ test pins that size. The file stays owned by the caller.
 The system module reads at most 16 MiB of mount information and
 64 KiB of descriptor information into checked buffers. Named
 available-space queries need only the filesystem call.
+
+The filelist module also uses the same pinned fstatfs wrapper for
+filesystem statistics.

@@ -212,6 +212,7 @@ const APPLETS: &[(&str, Applet)] = &[
     ),
     ("sleep", Applet::Text(sleep::run)),
     ("sort", Applet::Bytes(filters::sort)),
+    ("stat", Applet::Bytes(filelist::stat)),
     ("sync", Applet::Bytes(system::sync)),
     ("tail", Applet::Bytes(sections::tail)),
     ("tar", Applet::Native(tar::run)),
@@ -621,6 +622,14 @@ mod confinement {
                     assert_eq!(text.matches(call).count(), 1, "{call}");
                 }
                 assert_eq!(text.matches(concat!("td_", "fs::")).count(), 4);
+            } else if name == "filelist.rs" {
+                let text = text.replace(concat!("td_", "fs::TempDir"), "");
+                assert_eq!(
+                    text.matches(concat!("td_", "fs::device_numbers(m.rdev())"))
+                        .count(),
+                    2
+                );
+                assert_eq!(text.matches(concat!("td_", "fs::")).count(), 2);
             } else if name == "gz.rs" {
                 for call in [
                     concat!("td_", "fs::replace_stream(&directory,name,0o600,"),
@@ -1228,7 +1237,7 @@ mod confinement {
                 "inherit_lock" | "lock_descriptor" => &["flock.rs"],
                 "termios_get" | "termios_set" | "window_size" => &["term.rs"],
                 "reflink" => &["fileops.rs"],
-                "filesystem" => &["system.rs"],
+                "filesystem" => &["system.rs", "filelist.rs"],
                 "sync_all" | "sync_mount" => &["system.rs"],
                 _ => &[],
             };

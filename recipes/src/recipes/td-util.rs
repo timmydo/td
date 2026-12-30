@@ -325,12 +325,16 @@ const CIVIL: &[(&str, &str)] = &[
 const STD: &[(&str, &str)] = &[("lib.rs", include_str!("../../../td-std/src/lib.rs"))];
 
 // Cargo exposes these helpers through td-fs. The bootstrap recipe stages
-// the same publication module as its rlib root.
+// publication as its rlib root and adds the device number split.
 const FS: &[(&str, &str)] = &[
     (
         "publication.rs",
-        include_str!("../../../td-fs/src/publication.rs"),
+        concat!(
+            include_str!("../../../td-fs/src/publication.rs"),
+            "\nmod device; pub use device::device_numbers;\n"
+        ),
     ),
+    ("device.rs", include_str!("../../../td-fs/src/device.rs")),
     ("entry.rs", include_str!("../../../td-fs/src/entry.rs")),
     ("replace.rs", include_str!("../../../td-fs/src/replace.rs")),
 ];
@@ -656,6 +660,17 @@ mod tests {
                 let on_disk = std::fs::read_to_string(dir.join(file)).unwrap();
                 assert_eq!(*source, on_disk, "the embedded {name} {file} must match");
             }
+        }
+        for (file, source) in FS {
+            let on_disk = std::fs::read_to_string(repo.join("td-fs/src").join(file)).unwrap();
+            let source = if *file == "publication.rs" {
+                source
+                    .strip_suffix("\nmod device; pub use device::device_numbers;\n")
+                    .unwrap()
+            } else {
+                source
+            };
+            assert_eq!(source, on_disk, "embedded td-fs {file}");
         }
         for (name, path, source) in ENGINE {
             let tree = if name.starts_with("model_") {

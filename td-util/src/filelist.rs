@@ -722,3 +722,243 @@ mod du_tests {
         Err("all reservations should have succeeded".into())
     }
 }
+
+fn stat_format(format: &[u8], filesystem: bool) -> crate::text::Work<(bool, bool)> {
+    let mut user = false;
+    let mut group = false;
+    let mut iter = format.iter().copied();
+    while let Some(b) = iter.next() {
+        if b != b'%' {
+            continue;
+        }
+        match iter.next() {
+            Some(b'%') => {}
+            Some(c) if filesystem && b"nsSbfacdl".contains(&c) => {}
+            Some(b'U') if !filesystem => user = true,
+            Some(b'G') if !filesystem => group = true,
+            Some(c) if !filesystem && b"aAbBdDfFtTghinosuXYZxyz".contains(&c) => {}
+            Some(b'.')
+                if !filesystem
+                    && iter.next() == Some(b'9')
+                    && matches!(iter.next(), Some(b'X' | b'Y' | b'Z')) => {}
+            _ => return Err(crate::text::Error::Usage("invalid format")),
+        }
+    }
+    Ok((user, group))
+}
+
+fn fields(
+    w: &mut impl Write,
+    p: &Path,
+    m: &Metadata,
+    format: &[u8],
+    user: &Owner,
+    group: &Owner,
+) -> io::Result<()> {
+    let mut iter = format.iter();
+    while let Some(&b) = iter.next() {
+        if b != b'%' {
+            w.write_all(&[b])?;
+            continue;
+        }
+        match iter.next().copied().ok_or(ErrorKind::InvalidInput)? {
+            b'%' => w.write_all(b"%")?,
+            b'a' => write!(w, "{:o}", m.mode() & 0o7777)?,
+            b'A' => w.write_all(&mode(m))?,
+            b'b' => write!(w, "{}", m.blocks())?,
+            b'B' => write!(w, "512")?,
+            b'd' => write!(w, "{}", m.dev())?,
+            b'D' => write!(w, "{:x}", m.dev())?,
+            b'f' => write!(w, "{:x}", m.mode())?,
+            b't' => write!(w, "{:x}", td_fs::device_numbers(m.rdev()).0)?,
+            b'T' => write!(w, "{:x}", td_fs::device_numbers(m.rdev()).1)?,
+            b'F' => w.write_all(if m.is_dir() {
+                b"directory"
+            } else if m.is_symlink() {
+                b"symbolic link"
+            } else if m.is_file() && m.len() == 0 {
+                b"regular empty file"
+            } else if m.is_file() {
+                b"regular file"
+            } else if m.file_type().is_fifo() {
+                b"fifo"
+            } else if m.file_type().is_socket() {
+                b"socket"
+            } else if m.file_type().is_char_device() {
+                b"character special file"
+            } else {
+                b"block special file"
+            })?,
+            b'g' => write!(w, "{}", m.gid())?,
+            b'G' => group.write(w, m.gid())?,
+            b'U' => user.write(w, m.uid())?,
+            b'h' => write!(w, "{}", m.nlink())?,
+            b'i' => write!(w, "{}", m.ino())?,
+            b'n' => w.write_all(p.as_os_str().as_bytes())?,
+            b'o' => write!(w, "{}", m.blksize())?,
+            b's' => write!(w, "{}", m.len())?,
+            b'u' => write!(w, "{}", m.uid())?,
+            b'X' => write!(w, "{}", m.atime())?,
+            b'Y' => write!(w, "{}", m.mtime())?,
+            b'Z' => write!(w, "{}", m.ctime())?,
+            b'.' if iter.next() == Some(&b'9') => {
+                let (seconds, nanos) = match iter.next() {
+                    Some(b'X') => (m.atime(), m.atime_nsec()),
+                    Some(b'Y') => (m.mtime(), m.mtime_nsec()),
+                    Some(b'Z') => (m.ctime(), m.ctime_nsec()),
+                    _ => return Err(ErrorKind::InvalidInput.into()),
+                };
+                // A negative POSIX timestamp still has a positive nanosecond part.
+                if seconds < 0 && nanos != 0 {
+                    write!(w, "-{}.{:09}", -(seconds + 1), 1_000_000_000 - nanos)?;
+                } else {
+                    write!(w, "{seconds}.{nanos:09}")?;
+                }
+            }
+            b'x' => time(w, m.atime())?,
+            b'y' => time(w, m.mtime())?,
+            b'z' => time(w, m.ctime())?,
+            _ => return Err(ErrorKind::InvalidInput.into()),
+        }
+    }
+    writeln!(w)
+}
+
+fn filesystem(p: &Path) -> io::Result<[u64; 15]> {
+    use std::os::unix::fs::OpenOptionsExt;
+    const O_PATH: i32 = 0o10000000;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_PATH)
+        .open(p)?;
+    crate::sys::filesystem(&file)
+}
+
+fn filesystem_fields(w: &mut impl Write, p: &Path, fmt: &[u8], words: [u64; 15]) -> io::Result<()> {
+    let [_, size, blocks, free, available, files, ffree, _, names, fragment, ..] = words;
+    let available = available as i64;
+    let mut iter = fmt.iter().copied();
+    while let Some(b) = iter.next() {
+        if b != b'%' {
+            w.write_all(&[b])?;
+            continue;
+        }
+        match iter.next().ok_or(ErrorKind::InvalidInput)? {
+            b'%' => w.write_all(b"%")?,
+            b'n' => w.write_all(p.as_os_str().as_bytes())?,
+            b's' => write!(w, "{size}")?,
+            b'S' => write!(w, "{}", if fragment == 0 { size } else { fragment })?,
+            b'b' => write!(w, "{blocks}")?,
+            b'f' => write!(w, "{free}")?,
+            b'a' => write!(w, "{available}")?,
+            b'c' => write!(w, "{files}")?,
+            b'd' => write!(w, "{ffree}")?,
+            b'l' => write!(w, "{names}")?,
+            _ => return Err(ErrorKind::InvalidInput.into()),
+        }
+    }
+    writeln!(w)
+}
+
+pub fn stat(a: &Alloc, args: &[OsString]) -> Status {
+    if let Some(info) = crate::text::info(args, "stat", "[-Lf] [-c FORMAT] FILE...") {
+        return info;
+    }
+    let opt = match options(a, args, "Lfc", b'c') {
+        Err(e) if e.is_empty() => return Ok(1),
+        result => result?,
+    };
+    crate::text::run("stat", |out| stat_rows(a, &opt, out))
+}
+
+fn stat_rows(a: &Alloc, opt: &Options<'_>, mut w: &mut dyn Write) -> crate::text::Work<u8> {
+    if opt.paths.is_empty() {
+        return Err(crate::text::Error::Usage(
+            "usage: stat [-Lf] [-c FORMAT] FILE...",
+        ));
+    }
+    const FILE: &[u8] = b"  File: %n\n  Size: %s\tBlocks: %b\t%F\nDevice: %d\tInode: %i\tLinks: %h\nAccess: (%a/%A)\tUid: %u\tGid: %g\nAccess: %x\nModify: %y\nChange: %z";
+    const FS: &[u8] = b"  File: %n\nBlock size: %s\tFundamental: %S\nBlocks: Total: %b\tFree: %f\tAvailable: %a\nInodes: Total: %c\tFree: %d";
+    let fs_mode = opt.has(b'f');
+    let format = opt
+        .value
+        .map_or(if fs_mode { FS } else { FILE }, OsStrExt::as_bytes);
+    let (need_user, need_group) = stat_format(format, fs_mode)?;
+    let mut user = Owner::default();
+    let mut group = Owner::default();
+    let mut status = 0;
+    for p in &opt.paths {
+        let error = if fs_mode {
+            match filesystem(p) {
+                Ok(words) => {
+                    filesystem_fields(&mut w, p, format, words)?;
+                    continue;
+                }
+                Err(e) => e,
+            }
+        } else {
+            match if opt.has(b'L') {
+                p.metadata()
+            } else {
+                p.symlink_metadata()
+            } {
+                Ok(m) => {
+                    if need_user {
+                        user.lookup(a, true, m.uid(), false)?;
+                    }
+                    if need_group {
+                        group.lookup(a, false, m.gid(), false)?;
+                    }
+                    fields(&mut w, p, &m, format, &user, &group)?;
+                    continue;
+                }
+                Err(e) => e,
+            }
+        };
+        if error.kind() == ErrorKind::OutOfMemory {
+            return Err(error.into());
+        }
+        let _ = writeln!(io::stderr().lock(), "stat: {}: {error}", p.display());
+        status = 1;
+    }
+    Ok(status)
+}
+
+#[cfg(test)]
+mod stat_tests {
+    use super::*;
+
+    #[test]
+    fn refusal_precedes_output_and_stops_the_command() -> Result<(), Box<dyn std::error::Error>> {
+        let args = ["-c", "owner=%U:%G", "/dev/null", "/dev/null"].map(OsString::from);
+        assert_eq!(stat(&Alloc::new(0), &args), Ok(1));
+        let opt = options(&Alloc::UNLIMITED, &args, "Lfc", b'c')?;
+        let mut out = Vec::new();
+        match stat_rows(&Alloc::new(0), &opt, &mut out) {
+            Err(crate::text::Error::Io(e)) => {
+                assert_eq!(e.kind(), ErrorKind::OutOfMemory);
+                assert!(out.is_empty());
+            }
+            // A build root without account mappings needs no name storage.
+            Ok(0) => {
+                let m = fs::metadata("/dev/null")?;
+                assert_eq!(
+                    out,
+                    format!("owner={}:{}\n", m.uid(), m.gid())
+                        .repeat(2)
+                        .as_bytes()
+                );
+            }
+            other => return Err(format!("unexpected stat result {other:?}").into()),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn signed_available_blocks() -> io::Result<()> {
+        let mut out = Vec::new();
+        filesystem_fields(&mut out, Path::new("."), b"%a", [u64::MAX; 15])?;
+        assert_eq!(out, b"-1\n");
+        Ok(())
+    }
+}

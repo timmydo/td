@@ -1475,6 +1475,7 @@ const TD_UTIL_APPLETS: &[&str] = &[
     "tty",
     "sync",
     "df",
+    "stat",
 ];
 
 /// The core file/text userland, served by the uutils `coreutils` multicall (#547). Every
@@ -1484,7 +1485,7 @@ const TD_UTIL_APPLETS: &[&str] = &[
 /// oracle; the engine-native runtime closure step proves every referenced store item is
 /// declared and stages it at its canonical path. uutils is dynamically linked, so — unlike static busybox — it pulls its
 /// reachable runtime store closure onto the erofs root.
-const UUTILS_APPLETS: &[&str] = &["echo", "date", "mknod", "kill", "mkfifo", "timeout", "stat"];
+const UUTILS_APPLETS: &[&str] = &["echo", "date", "mknod", "kill", "mkfifo", "timeout"];
 
 enum CoreProbe {
     Output {
@@ -4987,6 +4988,7 @@ fn td_util_probe_args(applet: &str) -> &'static str {
 
 fn td_util_probe_command(applet: &str) -> String {
     let whole = match applet {
+        "stat" => Some("/bin/stat -c %s /etc/os-release"),
         "df" => Some("/bin/df --block-size=1 --output=avail -- /"),
         "sync" => Some("/bin/sync --help"),
         "tty" => Some("/bin/tty --help"),
@@ -7864,7 +7866,7 @@ fn render_shape_check(sys: &SystemDef, server_absent_bin: &str) -> String {
      { [ -f \"$uu\" ] && [ -x \"$uu\" ]; } || { echo 'root tree: the uutils coreutils multicall is not packed at real-root{in:uutils}/bin/coreutils - the /bin coreutils symlinks would all dangle (#547)' >&2; exit 1; }; \
      folded=$(printf 'abcd\\n' | \"$tdu\" fold -b -w 2) || exit 1; \
      [ \"$folded\" = \"$(printf 'ab\\ncd')\" ] || exit 1; \
-     identity=$(\"$uu\" stat -c '%d %i %.9Z' \"$root/bin/sh\") || exit 1; \
+     identity=$(\"$tdu\" stat -c '%d %i %.9Z' \"$root/bin/sh\") || exit 1; \
      printf '%s\\n' \"$identity\" | grep -Eq '^[0-9]+ [0-9]+ [0-9]+\\.[0-9]{9}$' || exit 1; \
      for a in @UUTILS_APPLETS@; do \
          [ \"$(readlink \"$root/bin/$a\" 2>/dev/null)\" = \"$uutgt\" ] || { echo \"root tree: /bin/$a is not a symlink to the staged uutils multicall ($uutgt) - the uutils /bin farm regressed (#547)\" >&2; exit 1; }; \
@@ -14900,14 +14902,14 @@ td_login() {
             "env", "yes", "head", "tail", "wc", "tee", "uniq", "cut", "tr", "sort", "fold", "seq",
             "dd", "expr", "sleep", "cat", "printf", "mkdir", "rmdir", "rm", "touch", "mktemp",
             "readlink", "mv", "ln", "cp", "install", "chmod", "chown", "whoami", "id", "ls", "du",
-            "tty", "sync", "df",
+            "tty", "sync", "df", "stat",
         ];
         let Step::ToolFarm { links } = post_rust_tool_farm() else {
             panic!("missing build tools");
         };
         const IMAGE_ONLY: &[&str] = &[
             "link", "unlink", "printenv", "yes", "fold", "seq", "dd", "chown", "whoami", "id",
-            "du", "tty", "sync", "df",
+            "du", "tty", "sync", "df", "stat",
         ];
         for name in STATIC_CORE {
             assert!(
