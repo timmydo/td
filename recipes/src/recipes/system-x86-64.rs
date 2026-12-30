@@ -1453,6 +1453,7 @@ const TD_UTIL_APPLETS: &[&str] = &[
     "seq",
     "dd",
     "expr",
+    "sleep",
 ];
 
 /// The core file/text userland, served by the uutils `coreutils` multicall (#547). Every
@@ -1464,7 +1465,7 @@ const TD_UTIL_APPLETS: &[&str] = &[
 /// reachable runtime store closure onto the erofs root.
 const UUTILS_APPLETS: &[&str] = &[
     "ls", "cat", "echo", "printf", "cp", "mv", "rm", "mkdir", "rmdir", "ln", "id", "df", "du",
-    "chmod", "chown", "sleep", "sync", "date", "whoami", "tty", "mktemp", "touch", "mknod", "kill",
+    "chmod", "chown", "sync", "date", "whoami", "tty", "mktemp", "touch", "mknod", "kill",
     "readlink", "install", "mkfifo", "timeout", "stat",
 ];
 
@@ -4956,6 +4957,7 @@ fn td_util_probe_args(applet: &str) -> &'static str {
 
 fn td_util_probe_command(applet: &str) -> String {
     let whole = match applet {
+        "sleep" => Some("/bin/sleep 0"),
         "expr" => Some("/bin/expr 1 + 1"),
         "dd" => Some("/bin/dd if=/dev/null count=0 status=none"),
         "seq" => Some("/bin/seq 1"),
@@ -14828,7 +14830,7 @@ td_login() {
         const STATIC_CORE: &[&str] = &[
             "uname", "true", "false", "link", "unlink", "basename", "dirname", "pwd", "printenv",
             "env", "yes", "head", "tail", "wc", "tee", "uniq", "cut", "tr", "sort", "fold", "seq",
-            "dd", "expr",
+            "dd", "expr", "sleep",
         ];
         let Step::ToolFarm { links } = post_rust_tool_farm() else {
             panic!("missing build tools");

@@ -49,9 +49,6 @@ td-util/src/procfs.rs	allocation-macro	1
 td-util/src/ps.rs	allocating-conversion	2
 td-util/src/ps.rs	allocation-macro	6
 td-util/src/ps.rs	unchecked-growth-or-clone	1
-td-util/src/sleep.rs	allocating-conversion	1
-td-util/src/sleep.rs	allocation-macro	3
-td-util/src/sleep.rs	unchecked-growth-or-clone	1
 td-util/src/tar.rs	allocating-constructor	2
 td-util/src/tar.rs	allocating-conversion	12
 td-util/src/tar.rs	allocation-macro	28
