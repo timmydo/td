@@ -1523,6 +1523,9 @@ plain ASCII, is not run. A background goal
 has nobody at the prompt, so there only the classifier can allow one.
 As in an unconfined workspace no breaker counts refusals: the prompt
 stays in `auto`. Asking is reserved beside the round and charged to it.
+In `ask` mode nothing is reserved. Under a spending limit a request
+larger than was reserved is not sent, and the card says that; without
+one its size does not matter.
 
 Each round is a fresh Chat Completions request. Offer `run_command`, `ssh_aliases`, `skill`, `search_td_source`,
 `read_td_source`, `list_windows`, `read_window`, `search_history`, `get_window`,

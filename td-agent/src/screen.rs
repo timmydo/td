@@ -2709,21 +2709,22 @@ impl Worker {
         let mut held = None;
         let work = work.map(|(mut request, instructions)| {
             let mut judge = command::Judge::new(client, mode, models);
-            let most = judge.most().saturating_add(request.hearing());
-            let total = request.reserved.saturating_add(most);
-            let now = store::now();
-            let within = request.task_limit.is_none_or(|cap| total <= cap)
-                && cost::within(
-                    cost::DAY,
-                    client.limits.day,
-                    Ledger::today(ledger, now),
-                    most,
-                )
-                .is_ok();
-            held = Id::random()
-                .ok()
-                .filter(|id| within && Ledger::reserve(ledger, id, 1, most, now).is_ok());
-            judge.room = held.as_ref().map(|_| most);
+            if let Some(most) = judge.most(request.hearing()) {
+                let total = request.reserved.saturating_add(most);
+                let now = store::now();
+                let within = request.task_limit.is_none_or(|cap| total <= cap)
+                    && cost::within(
+                        cost::DAY,
+                        client.limits.day,
+                        Ledger::today(ledger, now),
+                        most,
+                    )
+                    .is_ok();
+                held = Id::random()
+                    .ok()
+                    .filter(|id| within && Ledger::reserve(ledger, id, 1, most, now).is_ok());
+                judge.room = held.as_ref().map(|_| most);
+            }
             request.judge = Some(judge);
             (request, instructions)
         });

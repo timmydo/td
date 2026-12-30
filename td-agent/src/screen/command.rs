@@ -30,6 +30,9 @@ const JUDGING: u64 = 120;
 /// of it. It is a quarter of a shorter time.
 const REPORT: u64 = 30;
 const NO_ROOM: &str = "a spending limit leaves no room to ask the classifier";
+const TOO_LONG: &str =
+    "the request to the classifier is larger than one step sets aside for under a spending limit";
+const UNRECORDED: &str = "what asking the classifier costs could not be recorded";
 const BACKGROUND: &str = "Or start it as sh -c '...' > FILE 2>&1 & so that it goes on after the task, and read FILE later.";
 const REPEATED: &str = "it is the third same command in a row";
 const REFUSED_BEFORE: &str = "you refused a command of this task";
@@ -84,9 +87,13 @@ impl Judge {
         }
     }
 
-    /// The most asking the classifier once may cost.
-    pub(super) fn most(&self) -> u64 {
-        self.stages.as_ref().map_or(0, |stages| stages.most(ROOM))
+    /// The most a round can cost to hear its request and judge it once:
+    /// none in `ask` mode, which does neither.
+    pub(super) fn most(&self, hearing: u64) -> Option<u64> {
+        (self.mode != Mode::Ask).then(|| {
+            let judging = self.stages.as_ref().map_or(0, |stages| stages.most(ROOM));
+            judging.saturating_add(hearing)
+        })
     }
 }
 
@@ -209,12 +216,21 @@ impl Asked<'_> {
         self.judge.stages.as_ref().err().cloned()
     }
 
-    /// Whether `cost` more fits what the round holds for the classifier and
-    /// what the task has left.
-    fn fits(&self, cost: u64, left: u64) -> bool {
-        self.judge
-            .room
-            .is_some_and(|room| cost <= room.min(left).saturating_sub(self.spent.get()))
+    /// Whether what the round holds for the classifier and what the task has
+    /// left bear `cost` more, or why not. Without a limit any cost does.
+    fn fits(&self, cost: u64, left: u64) -> Result<(), &'static str> {
+        let limited = self.judge.client.limits.any();
+        let Some(room) = self.judge.room else {
+            return Err(if limited { NO_ROOM } else { UNRECORDED });
+        };
+        let total = self.spent.get().saturating_add(cost);
+        if limited && total > left {
+            return Err(NO_ROOM);
+        }
+        if limited && total > room {
+            return Err(TOO_LONG);
+        }
+        Ok(())
     }
 
     /// The person's messages, a spoken request by its words, and what they
@@ -251,9 +267,7 @@ impl Asked<'_> {
                 .ok_or("the spoken request's recording is gone")?;
             let serial = u64::from_be_bytes(self.id);
             *last = instructions.heard(admission, serial, || {
-                if !self.fits(clip.request.hearing(), left) {
-                    return Err(NO_ROOM);
-                }
+                self.fits(clip.request.hearing(), left)?;
                 self.during(instructions, "Checking a command...", JUDGING)
                     .ok_or("the task has ended")?;
                 let (words, cost) = clip.words(admission, active);
@@ -378,8 +392,8 @@ impl Asked<'_> {
             Ok(requests) => requests,
             Err(why) => return refused(why),
         };
-        if !self.fits(requests.reserved(), left) {
-            return refused(NO_ROOM.into());
+        if let Err(why) = self.fits(requests.reserved(), left) {
+            return refused(why.into());
         }
         let (sent, replied) = requests.send(client, self.key);
         let reasoning = requests.reasoning.reasoning(sent);
@@ -691,6 +705,7 @@ mod tests {
         verdict: Option<Verdict>,
         mode: Mode,
         room: Option<u64>,
+        unlimited: bool,
         human: &'a [&'a str],
         /// How often the task proposes the command, and whether it was spoken.
         times: usize,
@@ -711,7 +726,15 @@ mod tests {
             let socket = dir.path().join("seat");
             let shown = seat(&socket, self.verdict, self.left);
             let models = crate::models::Models::from_provider(MODELS.as_bytes()).unwrap();
-            let mut judge = Judge::new(&Client::default(), self.mode, &models);
+            let mut client = Client::default();
+            if self.unlimited {
+                client.limits = crate::cost::Limits {
+                    turn: None,
+                    conversation: None,
+                    day: None,
+                };
+            }
+            let mut judge = Judge::new(&client, self.mode, &models);
             judge.room = self.room;
             let spent = Cell::new(0);
             let key = Secret::new("sk-test".into());
@@ -831,6 +854,7 @@ mod tests {
             verdict: Some(Verdict::Refused),
             mode: Mode::Auto,
             room: Some(u64::MAX),
+            unlimited: false,
             human: &["do it"],
             times: 1,
             left: 1200,
@@ -873,6 +897,7 @@ mod tests {
             verdict,
             mode: Mode::Auto,
             room: Some(u64::MAX),
+            unlimited: false,
             human: &["can you file an issue?", "file it for me"],
             times: 1,
             left: 1200,
@@ -994,6 +1019,7 @@ mod tests {
             verdict: Some(Verdict::Refused),
             mode: Mode::Auto,
             room: Some(u64::MAX),
+            unlimited: false,
             human: &["can you file an issue?", VOICE],
             times: 2,
             left: 1200,
@@ -1040,7 +1066,7 @@ mod tests {
             room: Some(0),
             ..case
         };
-        assert!(poor.run("echo ran").1[0].1.contains("limit"));
+        assert!(poor.run("echo ran").1[0].1.contains("one step sets aside"));
         assert_eq!(provider.requests().len(), before);
     }
 
@@ -1188,6 +1214,43 @@ mod tests {
         let told = told.unwrap();
         assert!(told.contains("timed out after 1000 ms"), "{told}");
         assert!(told.contains("give timeout_seconds, up to 1169"), "{told}");
+    }
+
+    #[test]
+    fn asking_is_bounded_by_the_persons_limits_alone() {
+        const NAME: &str = "screen::command::tests::asking_is_bounded_by_the_persons_limits_alone";
+        let Some(root) = std::env::var_os("TD_TEST_COMMAND_CHILD") else {
+            return child(NAME);
+        };
+        let root = Path::new(&root);
+        let provider = allowing(root, 1);
+        for (room, unlimited, why) in [
+            (Some(0), false, "one step sets aside"),
+            (None, false, "a spending limit"),
+            (None, true, "could not be recorded"),
+        ] {
+            let (_, shown, _) = Case {
+                room,
+                unlimited,
+                ..plain(root)
+            }
+            .run("echo ran");
+            assert!(shown[0].1.contains(why), "{shown:?}");
+        }
+        assert!(provider.requests().is_empty());
+        let (told, ..) = Case {
+            room: Some(0),
+            unlimited: true,
+            ..plain(root)
+        }
+        .run("echo ran");
+        assert!(told.unwrap().contains("Allowed by the classifier"));
+
+        // `ask` mode neither hears nor judges, so nothing is set aside.
+        let models = crate::models::Models::from_provider(MODELS.as_bytes()).unwrap();
+        let most = |mode| Judge::new(&Client::default(), mode, &models).most(5);
+        assert_eq!(most(Mode::Ask), None);
+        assert!(most(Mode::Auto).unwrap() > 5);
     }
 
     #[test]
