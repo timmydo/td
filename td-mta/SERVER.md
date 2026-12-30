@@ -336,13 +336,20 @@ log, and changes no message: whoever took it over could read mail, make
 searches find the wrong messages, and make mail programs read their lists
 afresh.
 
-`mta-copy` reads what another server says. Its role adds folders and messages
-to the one account whose copy the operator has opened, and changes folders
-there. It reads no message, password, key, configuration, queue or log, and
-can open no copy. The commands reach it at `/run/td-mta-copy/desk`, a socket
-that only root and the operator's account can open, and that a fixed launcher
-makes as root. There it gets the password for the other server, keeps it in
-memory only and forgets it when the copy ends.
+`mta-copy` reads what another server says. The store lets its role reach an
+account only while the operator has the copy of that very account open, and
+asks for that in each statement. Whoever took it over could until then add
+folders and messages there, rename and move its folders, give its messages
+more flags and folders, and say false things of the copy. They could read the
+names of its folders, the ids of its messages and what was noted of the copy.
+In no account could they read or delete a message, take one out of a folder or
+a flag from it, and they would reach no password of this server, key,
+configuration, queue or log, and could open no copy.
+
+The commands reach `mta-copy` at `/run/td-mta-copy/desk`, a socket that only
+root and the operator's account can open, and that a fixed launcher makes as
+root. There it gets the password for the other server, keeps it in memory only
+and forgets it when the copy ends.
 
 The three listening units start as root in a fixed launcher that binds its
 one port and passes the listener to the service account through

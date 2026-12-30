@@ -224,7 +224,7 @@ with active devices, with no limit across pages.
 | `copied_rows`, `copied_page`, `copied_objects` | 16 / 255 / 256 / 256; 16 / 255 / 256; 16 / 16 / 256 / 256 | ids of the other server, 255 bytes (JMAP's own limit for an id), and 256 a call or page | 1 | the next call or page | n/a | none |
 | `copied_put`, `copied_drop` | 16 / 255 / 16 / 32 / 32; 16 / 255 / 256 | the same | 1 | a further call | n/a | none |
 | `copy_mailbox` | 16 / 16 / 1,024 / 16 / 64 / 2 | a folder's name (JMAP's `maxSizeMailboxName`) and role | 1 | the copy reports the folder | n/a | none |
-| `copy_email` | 16 / 16 / 16 / 16 / 32 / 1,004 / 3 / 2 / 3 / 2 / 2 | a Message-ID, as `thread_anchor`'s | 1 | td-mta names none | n/a | `copy::the_largest_message_is_copied` (256 folders, 1,024 flags) |
+| `copy_email` | 16 / 16 / 16 / 16 / 32 / 1,004 / 3 / 2 / 3 / 2 / 2 | a Message-ID, as `thread_anchor`'s | 1 | td-mta names none | n/a | `copy::the_largest_message_is_copied` (256 folders, 240 flags) |
 
 ### Statements whose numbers are widths and codes
 

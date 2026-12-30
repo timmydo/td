@@ -14,6 +14,12 @@ const LINES: &[&str] = &[
     "    update copies set running = false, state = 'stopped', moved_at = now()",
     "        where account = $account and running;",
 ];
+/// What holds the new role to an account with an open copy, in each statement
+/// that it shares with others.
+const GUARD: [&str; 2] = [
+    "            and (caller() != 'copy' or exists(select c.account",
+    "                from copies as c where c.account = $account and c.running))",
+];
 /// How the declarations begin that it lacks, each to a line with only `}`.
 const DECLARATIONS: &[&str] = &[
     "table copies ",
@@ -47,6 +53,7 @@ impl fmt::Display for Earlier<'_> {
             } else if DECLARATIONS.iter().any(|name| line.starts_with(name)) {
                 changes += 1;
                 inside = true;
+            } else if GUARD.contains(&line) {
             } else if LINES.contains(&line) {
                 changes += 1;
             } else if line == "store mail version 3;" {

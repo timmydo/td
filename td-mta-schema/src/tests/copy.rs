@@ -5,6 +5,7 @@ use super::counters::assert_counted;
 use super::exec::*;
 use super::statements::{
     a, fixture, null, ok, s, t, u, ACCOUNT, ARCHIVE, EPOCH, FRONTEND, INBOX, OWNER, SEED,
+    STATEMENTS,
 };
 use crate::fit::TOUCH_CALL_MAILBOXES;
 use td_db_server::exec::Upload;
@@ -334,8 +335,7 @@ fn a_message_is_copied_with_its_folders_flags_time_and_thread() {
     });
 }
 
-/// An email in 256 folders is one transaction with 240 flags of any length,
-/// and 1,024 take three more, as a change.
+/// An email in 256 folders is one transaction with 240 flags of any length.
 #[test]
 fn the_largest_message_is_copied() {
     with_world(|m, db, e, _| {
@@ -350,13 +350,12 @@ fn the_largest_message_is_copied() {
             let args = vec![acct(), a(one.clone()), s("box"), null(), null(), u(1)];
             ok(m.txn(e, OWNER, &[("seed_mailbox", args)]));
         }
-        let words: Vec<String> = (0..1_024).map(|n| format!("{n:0>255}")).collect();
+        let words: Vec<String> = (0..240).map(|n| format!("{n:0>255}")).collect();
         let words: Vec<&str> = words.iter().map(String::as_str).collect();
-        let (words, rest) = words.split_at(240);
         let mail = Mail {
             id: 0x91,
             thread: (0x90, true),
-            keywords: words,
+            keywords: &words,
             mailboxes: &folders,
         };
         let puts = [
@@ -364,19 +363,10 @@ fn the_largest_message_is_copied() {
             put(11, EMAIL, &"m".repeat(255), id(0x91)),
         ];
         ok(send(m, db, e, &mail.sent(10, &puts)));
-        let one = || A::Arr(vec![id(0x91)]);
-        for (rest, old) in rest.chunks(264).zip(11..) {
-            let mut calls = vec![begin(old)];
-            calls.push(("emails_touch", vec![acct(), u(old + 1), one()]));
-            for word in rest {
-                calls.push(("keywords_add", vec![acct(), u(old + 1), s(word), one()]));
-            }
-            calls.push(put(old + 1, EMAIL, &"m".repeat(255), id(0x91)));
-            ok(m.txn(e, COPY, &calls));
-        }
-        assert_eq!(sequence(m, e), 14);
-        let all = m.query(e, OWNER, "email_keywords", &[acct(), one()]);
-        assert_eq!(all.len(), 1_024);
+        assert_eq!(sequence(m, e), 11);
+        let one = A::Arr(vec![id(0x91)]);
+        let all = m.query(e, OWNER, "email_keywords", &[acct(), one]);
+        assert_eq!(all.len(), 240);
         assert_counted(m, e, &id(ACCOUNT), "the largest message");
     });
 }
@@ -517,7 +507,7 @@ fn past_the_switch_a_copy_takes_only_new_mail_until_told_to_go_back() {
         let run = run + 1;
         refused(m.txn(e, COPY, &seen(run, Some("a2"), 0, true)), CONFLICT);
         ok(m.txn(e, COPY, &seen(run, Some("a1"), 0, true)));
-        let row = m.query(e, COPY, "copies", &[a(id(0))]).remove(0);
+        let row = m.query(e, OWNER, "copies", &[a(id(0))]).remove(0);
         assert_eq!(row[3], V::S("a1".into()));
     });
 }
@@ -574,5 +564,132 @@ fn a_role_goes_from_one_folder_to_another_in_one_change() {
         let changes = m.query(e, OWNER, "x_changes", &[acct(), u(11)]);
         let change = |action, mailbox| vec![V::U(1), V::U(action), id(mailbox)];
         assert_eq!(changes, [change(2, INBOX), change(1, 0x60)]);
+    });
+}
+
+/// What the role may run that tells nothing of any account.
+const OF_THE_STORE: [&str; 2] = ["store_epoch", "runtime_admission"];
+
+/// Each statement that the role may run on an account, asked as somebody
+/// would who took its connection over: with everything right, the account's
+/// sequence `next` among it, but without the head that a copy begins with.
+fn all_of_the_role(next: u64) -> Vec<Call> {
+    let one = |n| A::Arr(vec![id(n)]);
+    let source = || A::Arr(vec![V::S("m1".into())]);
+    let digest = td_db::checksum::sha256(BODY);
+    let folder = vec![
+        acct(),
+        u(next),
+        u(40),
+        a(id(0x61)),
+        flag(true),
+        s("Else"),
+        null(),
+        null(),
+        u(0),
+        flag(true),
+    ];
+    let mail = Mail {
+        id: 0x92,
+        thread: (0x93, true),
+        keywords: &[],
+        mailboxes: &[],
+    };
+    let mut calls = vec![
+        ("account_state", vec![acct()]),
+        ("mailbox_list", vec![acct(), a(id(0))]),
+        ("thread_state", vec![acct(), a(id(0x90))]),
+        ("copied_rows", vec![acct(), u(EMAIL), source()]),
+        ("copied_page", vec![acct(), u(EMAIL), s("")]),
+        ("copied_objects", vec![acct(), u(EMAIL), one(0x91)]),
+        ("copy_begin", vec![acct(), u(next), u(1), a(id(EPOCH))]),
+        ("keywords_add", vec![acct(), u(next), s("late"), one(0x91)]),
+        (
+            "memberships_add",
+            vec![acct(), u(next), a(id(ARCHIVE)), one(0x91)],
+        ),
+        ("mailboxes_touch", vec![acct(), u(next), u(50), one(INBOX)]),
+        ("copied_drop", vec![acct(), u(next), u(EMAIL), source()]),
+        put(next, EMAIL, "m2", id(0x91)),
+        ("copy_mailbox", folder),
+        (
+            "copy_report_put",
+            vec![acct(), u(1), a(V::Blob(digest)), a(id(EPOCH))],
+        ),
+    ];
+    calls.extend(mail.calls(next));
+    calls.extend(seen(1, None, 9, true));
+    calls
+}
+
+/// The role's connection reads and writes nothing of an account but while the
+/// owner has a copy of that very account open.
+#[test]
+fn the_role_reaches_an_account_only_through_its_open_copy() {
+    let mut asked: Vec<_> = all_of_the_role(0).iter().map(|(name, _)| *name).collect();
+    asked.extend(OF_THE_STORE);
+    asked.sort_unstable();
+    let held = STATEMENTS.iter().filter(|(_, roles)| {
+        let mut roles = roles.split(' ');
+        roles.any(|one| one == COPY)
+    });
+    let mut held: Vec<_> = held.map(|(name, _)| *name).collect();
+    held.sort_unstable();
+    assert_eq!(asked, held);
+
+    const OTHER: u8 = ACCOUNT + 0x20;
+    with_world(|m, db, e, _| {
+        let is_query = |name: &str| crate::SCHEMA.contains(&format!("\nquery {name}("));
+        ok(m.txn(e, OWNER, &[("seed_account", vec![a(id(OTHER)), u(10)])]));
+        let try_all = |m: &mut Mta<'_>, e: &mut Eng<'_>, next, is_open: bool| {
+            for call in all_of_the_role(next) {
+                let (name, args) = &call;
+                if is_query(name) {
+                    let rows = m.query(e, COPY, name, args);
+                    assert_eq!(rows.is_empty(), !is_open, "{name}");
+                } else if !is_open {
+                    let end = send(m, db, e, std::slice::from_ref(&call));
+                    assert_eq!(end, End::Refused(0, MISSING), "{name}");
+                }
+            }
+        };
+        // Nobody ever opened one.
+        try_all(m, e, 10, false);
+        ok(m.txn(e, OWNER, &open("there.test", false, false)));
+        let folders = [id(INBOX)];
+        let mail = Mail {
+            id: 0x91,
+            thread: (0x90, true),
+            keywords: &[],
+            mailboxes: &folders,
+        };
+        let calls = mail.sent(10, &[put(11, EMAIL, "m1", id(0x91))]);
+        ok(send(m, db, e, &calls));
+        // A number that no change has yet.
+        ok(m.txn(e, COPY, &[begin(11)]));
+        // While it is open all of that finds something.
+        try_all(m, e, 12, true);
+        ok(m.txn(e, OWNER, &close()));
+        try_all(m, e, 12, false);
+        // Another account's is no help.
+        let mut other = open("there.test", false, false);
+        other[0].1[0] = a(id(OTHER));
+        ok(m.txn(e, OWNER, &other));
+        try_all(m, e, 12, false);
+        assert_eq!(sequence(m, e), 12);
+        // The run that comes to its end by itself leaves nothing open either.
+        ok(m.txn(e, OWNER, &open("there.test", false, false)));
+        ok(m.txn(e, COPY, &seen(2, None, 1, false)));
+        try_all(m, e, 12, false);
+        // Nor is it the message that refuses: opened again, each is taken.
+        for call in all_of_the_role(12) {
+            let (name, _) = &call;
+            if is_query(name) || ["copy_begin", "copy_seen", "copy_report_put"].contains(name) {
+                continue;
+            }
+            ok(m.txn(e, OWNER, &open("there.test", false, false)));
+            let end = send(m, db, e, std::slice::from_ref(&call));
+            assert!(matches!(end, End::Committed(_)), "{name}: {end:?}");
+        }
     });
 }

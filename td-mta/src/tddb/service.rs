@@ -272,13 +272,20 @@ pub(super) fn sequence<T: Transport>(
     db: &mut Writer<'_, T>,
     account: AccountId,
 ) -> Result<u64, snapshot::Error> {
+    known_sequence(db, account)?.ok_or(snapshot::Error::Integrity)
+}
+
+/// The same, or none if the store shows no such account.
+pub(super) fn known_sequence<T: Transport>(
+    db: &mut Writer<'_, T>,
+    account: AccountId,
+) -> Result<Option<u64>, snapshot::Error> {
     let args = [Arg::Value(Value::Bytes(account.as_bytes()))];
     singleton(db, "account_state", &args, |row| {
         // Its history does not begin behind its end.
         sequence_within(row, 1, uint(row, 0)?)?;
         uint(row, 0)
-    })?
-    .ok_or(snapshot::Error::Integrity)
+    })
 }
 
 /// Every row of a query that lists an account's folders by id, a page at a

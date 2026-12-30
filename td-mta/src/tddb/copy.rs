@@ -5,7 +5,7 @@
 use super::{
     change::{Calls, Id},
     publish::{refusal, until, upload, Content, Stop},
-    service::{at_epoch, folders, id, sequence, sequence_within, Store},
+    service::{at_epoch, folders, id, known_sequence, sequence_within, Store},
     RoleSocket,
 };
 use crate::{
@@ -1038,10 +1038,12 @@ impl Run<'_> {
         db: &mut Writer<'_, RoleSocket>,
         read: impl FnOnce(&mut Writer<'_, RoleSocket>, u64) -> Result<V, snapshot::Error>,
     ) -> Result<V, Error> {
-        at_epoch(db, self.copy.epoch, |db| {
-            let last = sequence(db, self.copy.account)?;
-            read(db, last)
-        })
+        // The store shows the account only while the copy of it is open.
+        let read = at_epoch(db, self.copy.epoch, |db| {
+            let last = known_sequence(db, self.copy.account)?;
+            last.map(|last| read(db, last)).transpose()
+        })?;
+        read.ok_or(Error::NotFound)
     }
 
     /// What was noted of each of these ids there.

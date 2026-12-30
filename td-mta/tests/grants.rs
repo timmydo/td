@@ -109,34 +109,6 @@ const SHARED: Shared = &[
         ],
     ),
 ];
-/// What the store lets the copying of an account do though no code of it
-/// does so yet: following there what was changed or deleted since. One that
-/// is named leaves this list.
-const LATER: &[&str] = &[
-    "blob_read",
-    "blobs_retire",
-    "copies",
-    "copy_report",
-    "destroy_rows",
-    "email_anchors",
-    "email_destroy",
-    "email_destroy_wide",
-    "email_keywords",
-    "email_keywords_after",
-    "email_mailboxes_after",
-    "email_memberships",
-    "email_metadata",
-    "email_page_asc",
-    "emails_changed",
-    "emails_touch",
-    "keywords_remove",
-    "mailbox_count_list",
-    "mailbox_destroy",
-    "mailbox_destroy_state",
-    "memberships_remove",
-    "thread_emails",
-    "threads_settle",
-];
 /// What td-mta-schema itself asks in every snapshot, in any role.
 const ADMISSION: &str = "runtime_admission";
 
@@ -193,11 +165,6 @@ fn a_service_may_run_only_what_its_code_names() {
             let roles = roles.split_ascii_whitespace().map(str::to_owned);
             runs.entry((*name).into()).or_default().extend(roles);
         }
-    }
-    for name in LATER {
-        let runs = runs.entry((*name).into()).or_default();
-        assert!(runs.insert("copy".into()), "{name}");
-        assert!(grants.get(*name).unwrap().contains("copy"), "{name}");
     }
     let none = BTreeSet::new();
     let wide: Vec<_> = grants

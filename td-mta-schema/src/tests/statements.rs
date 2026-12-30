@@ -2727,22 +2727,22 @@ fn a_cut_mailbox_page_resumes_by_token() {
 
 // ---- which roles hold which statement -----------------------------------
 
-const STATEMENTS: &[(&str, &str)] = &[
+pub const STATEMENTS: &[(&str, &str)] = &[
     ("account_state", "frontend receive relay owner copy"),
     ("selection_state", "frontend receive relay upkeep owner"),
     ("device_credential", "frontend owner"),
     ("mailbox_list", "frontend owner copy"),
-    ("mailbox_count_list", "frontend owner copy"),
-    ("emails_changed", "frontend owner copy"),
+    ("mailbox_count_list", "frontend owner"),
+    ("emails_changed", "frontend owner"),
     ("flag_keywords", "frontend owner"),
-    ("email_memberships", "frontend owner copy"),
+    ("email_memberships", "frontend owner"),
     ("mailbox_rows", "frontend owner"),
     ("publish_begin", "frontend owner"),
-    ("emails_touch", "frontend owner copy"),
+    ("emails_touch", "frontend owner"),
     ("keywords_add", "frontend owner copy"),
-    ("keywords_remove", "frontend owner copy"),
+    ("keywords_remove", "frontend owner"),
     ("memberships_add", "frontend owner copy"),
-    ("memberships_remove", "frontend owner copy"),
+    ("memberships_remove", "frontend owner"),
     ("mailboxes_touch", "frontend owner copy"),
     ("route_owner", "relay owner"),
     ("route_claim", "relay owner"),
@@ -2752,7 +2752,7 @@ const STATEMENTS: &[(&str, &str)] = &[
     ("account_usage", "receive owner"),
     ("submission_publish", "frontend owner"),
     ("recipients_add", "frontend owner"),
-    ("email_page_asc", "frontend owner copy"),
+    ("email_page_asc", "frontend owner"),
     ("email_page_asc_in", "frontend owner"),
     ("email_page_desc", "frontend owner"),
     ("email_page_desc_tie", "frontend owner"),
@@ -2775,15 +2775,15 @@ const STATEMENTS: &[(&str, &str)] = &[
     ("due_recipients", "relay owner"),
     ("attempt_row", "relay owner"),
     ("attempt_claim", "relay owner"),
-    ("destroy_rows", "frontend owner copy"),
-    ("email_keywords", "frontend owner copy"),
-    ("email_anchors", "frontend owner copy"),
-    ("email_destroy", "frontend owner copy"),
-    ("email_destroy_wide", "frontend owner copy"),
-    ("blobs_retire", "frontend relay owner copy"),
-    ("threads_settle", "frontend owner copy"),
-    ("mailbox_destroy_state", "frontend owner copy"),
-    ("mailbox_destroy", "frontend owner copy"),
+    ("destroy_rows", "frontend owner"),
+    ("email_keywords", "frontend owner"),
+    ("email_anchors", "frontend owner"),
+    ("email_destroy", "frontend owner"),
+    ("email_destroy_wide", "frontend owner"),
+    ("blobs_retire", "frontend relay owner"),
+    ("threads_settle", "frontend owner"),
+    ("mailbox_destroy_state", "frontend owner"),
+    ("mailbox_destroy", "frontend owner"),
     ("change_page", "frontend owner"),
     ("history_excess", "upkeep owner"),
     ("history_cut", "upkeep owner"),
@@ -2802,18 +2802,18 @@ const STATEMENTS: &[(&str, &str)] = &[
     ("selection_publish", "owner"),
     ("material", "owner"),
     ("material_add", "owner"),
-    ("email_metadata", "frontend owner copy"),
-    ("blob_read", "frontend owner copy"),
+    ("email_metadata", "frontend owner"),
+    ("blob_read", "frontend owner"),
     ("blob_lease", "frontend owner"),
     ("search_descriptors", "frontend owner"),
-    ("email_mailboxes_after", "frontend owner copy"),
-    ("email_keywords_after", "frontend owner copy"),
+    ("email_mailboxes_after", "frontend owner"),
+    ("email_keywords_after", "frontend owner"),
     ("email_authentications", "frontend owner"),
     ("email_signatures", "frontend owner"),
     ("email_total", "frontend owner"),
     ("email_total_in", "frontend owner"),
     ("thread_state", "frontend owner copy"),
-    ("thread_emails", "frontend owner copy"),
+    ("thread_emails", "frontend owner"),
     ("submission_row", "frontend owner"),
     ("submission_page_asc", "frontend owner"),
     ("submission_page_desc", "frontend owner"),
@@ -2897,10 +2897,10 @@ const STATEMENTS: &[(&str, &str)] = &[
     ("search_put", "upkeep owner"),
     ("copy_open", "owner"),
     ("copy_close", "owner"),
-    ("copies", "owner copy"),
+    ("copies", "owner"),
     ("copy_seen", "copy"),
     ("copy_report_put", "copy"),
-    ("copy_report", "owner copy"),
+    ("copy_report", "owner"),
     ("copy_begin", "copy"),
     ("copied_rows", "copy"),
     ("copied_page", "copy"),
@@ -3020,11 +3020,12 @@ fn upkeep_reads_mail_and_changes_none() {
     assert!(writes.iter().eq(&changed), "{writes:?}");
 }
 
-/// A copy reads what another server sends. Whoever takes it over reads,
-/// changes and deletes the mail of every account, but reaches no password,
-/// key or configuration, hands in nothing to be sent, and opens no copy.
+/// A copy reads what another server sends. Whoever takes it over adds to the
+/// account whose copy is open, and takes nothing away but what was noted of
+/// the copy. They reach no password, key or configuration, hand in nothing to
+/// be sent, and open no copy.
 #[test]
-fn a_copy_reaches_mail_and_nothing_else() {
+fn a_copy_adds_mail_and_does_nothing_else() {
     let [reads, writes] = reaches("copy");
     let seen = [
         "account_usage",
@@ -3035,18 +3036,22 @@ fn a_copy_reaches_mail_and_nothing_else() {
         "copies",
         "emails",
         "keywords",
-        // Whether a body is still held by an upload or a message handed in.
-        "leases",
         "mailbox_counts",
         "mailboxes",
         "memberships",
         "runtime_barrier",
         "store_identity",
-        "submissions",
-        "thread_anchors",
         "threads",
     ];
     assert!(reads.iter().eq(&seen), "{reads:?}");
+    let deleted = STATEMENTS.iter().filter(|(name, roles)| {
+        let text = crate::SCHEMA.split_once(&format!("\ncommand {name}("));
+        let text = text.and_then(|(_, text)| text.split_once("\n}"));
+        roles.split(' ').any(|one| one == "copy")
+            && text.is_some_and(|(text, _)| text.contains("delete from"))
+    });
+    let deleted: Vec<_> = deleted.map(|(name, _)| *name).collect();
+    assert_eq!(deleted, ["copied_drop"]);
     let changed = [
         "account_usage",
         "accounts",
@@ -3060,7 +3065,6 @@ fn a_copy_reaches_mail_and_nothing_else() {
         "mailbox_threads",
         "mailboxes",
         "memberships",
-        "smtp_receipt_recipients",
         "thread_anchors",
         "threads",
     ];

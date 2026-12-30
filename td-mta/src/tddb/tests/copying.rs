@@ -12,6 +12,7 @@ use crate::copying::{
 use std::{
     cell::{Cell, RefCell},
     cmp::Ordering,
+    collections::BTreeSet,
     sync,
 };
 
@@ -1887,6 +1888,47 @@ fn a_run_ends_when_the_copy_is_opened_again() {
     assert_eq!(copy.run(Ok(&fake), SESSION), Err(Halt::Closed));
     assert_eq!(state(&site), ("starting".into(), 0, 0, true));
     assert!(emails(&site).is_empty());
+}
+
+/// The operator closes the copy before the answer to one request after the
+/// other. The store then shows nothing of the account, which is no damage.
+#[test]
+fn a_copy_that_is_closed_meanwhile_ends_at_what_comes_next() {
+    struct Closes<'a>(&'a RefCell<Fake>, &'a Site, &'a Cell<usize>);
+    impl Remote for Closes<'_> {
+        fn ask(
+            &mut self,
+            ask: Ask<'_>,
+            take: &mut dyn FnMut(&[u8]) -> Result<(), crate::outbound_http::Error>,
+        ) -> Result<(), There> {
+            let left = self.2.get();
+            self.2.set(left.wrapping_sub(1));
+            if left == 0 {
+                let mut db = connect(&self.1.mail, &self.1.run, Role::Owner, &self.1.budget);
+                let args = [Value::Bytes(ALICE.as_bytes()), Value::Bytes(&self.1.epoch)];
+                call(&mut db, "copy_close", &args).unwrap();
+            }
+            (&mut self.0).ask(ask, take)
+        }
+    }
+    let mut stored = BTreeSet::new();
+    for before in 0.. {
+        let site = Site::new();
+        open(&site);
+        let fake = RefCell::new(account());
+        let left = Cell::new(before);
+        let done = copy_by(&site, &site.run, Closes(&fake, &site, &left), 0);
+        if left.get() < usize::MAX / 2 {
+            assert!(before > 8);
+            assert!(done.is_ok(), "{done:?}");
+            break;
+        }
+        assert_eq!(done, Err(Halt::Closed), "{before}");
+        assert!(!state(&site).3, "{before}");
+        assert_ne!(state(&site).0, "failed", "{before}");
+        stored.insert(emails(&site).len());
+    }
+    assert_eq!(stored.len(), 5, "{stored:?}");
 }
 
 /// The store says why, as nothing here can be corrected.
