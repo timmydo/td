@@ -601,7 +601,7 @@ impl Run<'_> {
         };
         let mut report = Report::new(budget).map_err(full)?;
         let mut all = BudgetVec::new(budget).map_err(full)?;
-        for folder in folders {
+        for folder in folders.iter() {
             all.try_push(folder).map_err(full)?;
         }
         // So that two runs do the same whatever order it says them in.

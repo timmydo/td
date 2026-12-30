@@ -1,7 +1,11 @@
 //! A made-up server, and what is taken from it.
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 use super::*;
-use std::{cell::RefCell, cmp::Ordering, time::Duration};
+use std::{
+    cell::{Cell, RefCell},
+    cmp::Ordering,
+    time::Duration,
+};
 use td_json::{json, Json};
 
 pub(crate) const SESSION: &str = "https://old.test/.well-known/jmap";
@@ -33,6 +37,14 @@ pub(crate) struct Fake {
     pub fails: Option<(usize, Error)>,
     /// The most messages it lists at once.
     pub most: usize,
+    /// The most messages or folders that one may ask about at once, what it
+    /// says that this is, and how often it had to refuse more messages.
+    pub objects: usize,
+    pub stated: Option<&'static str>,
+    pub refusals: usize,
+    /// A folder that is deleted before the request of this number, if that
+    /// lists some of them.
+    pub gone: Option<(usize, String)>,
     /// A message gets another time before the request of this number.
     pub moves: Option<(usize, String, i64)>,
     /// What is said instead of an answer.
@@ -65,6 +77,10 @@ impl Default for Fake {
             lists: 0,
             fails: None,
             most: usize::MAX,
+            objects: usize::MAX,
+            stated: None,
+            refusals: 0,
+            gone: None,
             moves: None,
             says: None,
             errs: (0, ""),
@@ -140,8 +156,14 @@ impl Fake {
         }
         if ask.url == SESSION {
             let account = Text(&self.account);
+            let stated = self.stated.map_or(String::new(), |most| {
+                format!(
+                    "\"capabilities\":{{\"urn:ietf:params:jmap:core\":\
+                     {{\"maxObjectsInGet\":{most}}}}},"
+                )
+            });
             return Ok(format!(
-                "{{\"primaryAccounts\":{{\"urn:ietf:params:jmap:mail\":{account}}},\
+                "{{{stated}\"primaryAccounts\":{{\"urn:ietf:params:jmap:mail\":{account}}},\
                  \"apiUrl\":\"{API}\",\"downloadUrl\":\"https://old.test/jmap/download/\
                  {{accountId}}/{{blobId}}/{{name}}?type={{type}}\"}}"
             )
@@ -165,9 +187,32 @@ impl Fake {
             let answer = json!({"methodResponses": [["error", error, "g"]]});
             return Ok(answer.to_string().into_bytes());
         }
+        const REFUSED: &str = "[\"error\",{\"type\":\"requestTooLarge\"},\"g\"]";
+        if first[0] == json!("Mailbox/query") {
+            self.folders.retain(|one| {
+                let gone = self.gone.as_ref();
+                !gone.is_some_and(|(at, id)| *at == self.asked && one["id"] == json!(id.as_str()))
+            });
+            let number = |name: &str| first[1][name].as_u64().unwrap() as usize;
+            let some = self.folders.iter().skip(number("position"));
+            let some: Vec<_> = some.take(number("limit")).cloned().collect();
+            let ids: Vec<_> = some.iter().map(|one| one["id"].clone()).collect();
+            let query = json!(["Mailbox/query", {"accountId": self.account.as_str(),
+                "ids": ids, "queryState": format!("s{}", self.folders.len())}, "q"]);
+            let get = json!(["Mailbox/get", {"accountId": self.account.as_str(),
+                "state": "s", "list": some.clone()}, "g"]);
+            let get = match some.len() > self.objects {
+                true => REFUSED.into(),
+                false => get.to_string(),
+            };
+            return Ok(format!("{{\"methodResponses\":[{query},{get}]}}").into_bytes());
+        }
         if first[0] == json!("Mailbox/get") {
             self.lists += 1;
             assert_eq!(first[1]["ids"], Json::Null);
+            if self.folders.len() > self.objects {
+                return Ok(format!("{{\"methodResponses\":[{REFUSED}]}}").into_bytes());
+            }
             return Ok(json!({"methodResponses": [["Mailbox/get", {
                 "accountId": self.account.as_str(), "state": "s",
                 "list": self.folders.clone(), "notFound": []
@@ -182,6 +227,11 @@ impl Fake {
         }
         if first[0] == json!("Email/get") {
             let asked = first[1]["ids"].as_array().unwrap();
+            assert!(!asked.is_empty());
+            if asked.len() > self.objects {
+                self.refusals += 1;
+                return Ok(format!("{{\"methodResponses\":[{REFUSED}]}}").into_bytes());
+            }
             let is_there = |id: &&Json| {
                 self.mail.iter().any(|one| {
                     let wrong = one.wrong.iter().find(|(field, _)| *field == "id");
@@ -233,6 +283,11 @@ impl Fake {
         if request["methodCalls"][1].is_null() {
             let answer = format!("{{\"methodResponses\":[[\"Email/query\",{query},\"q\"]]}}");
             return Ok(answer.into_bytes());
+        }
+        if listed.len() > self.objects {
+            self.refusals += 1;
+            let query = format!("[\"Email/query\",{query},\"q\"]");
+            return Ok(format!("{{\"methodResponses\":[{query},{REFUSED}]}}").into_bytes());
         }
         let all: Vec<_> = listed
             .iter()
@@ -462,6 +517,150 @@ fn a_message_without_a_time_has_that_of_the_one_listed_before_it() {
     }
 }
 
+/// A server that does not give all folders at once is asked for some after
+/// the others, and once more if the list was another one meanwhile.
+#[test]
+fn folders_come_in_parts_from_a_server_that_gives_few_at_once() {
+    let name = |n: usize| format!("f{n}");
+    let some = |count: usize, objects| Fake {
+        folders: (0..count)
+            .map(|n| folder(&name(n), "Name", (n > 0).then_some("f0"), None))
+            .collect(),
+        objects,
+        ..Fake::default()
+    };
+    let ask_in = |budget: Budget, fake: Fake| -> Result<Vec<String>, Error> {
+        let fake = RefCell::new(fake);
+        let mut room = Room::new(&budget).unwrap();
+        let mut source = Source::open(&fake, SESSION, &mut room).unwrap();
+        let folders = source.folders(&mut room)?;
+        let ids = folders.iter().map(|one| {
+            assert_eq!((one.name, one.order, one.role), ("Name", 3, None));
+            assert_eq!(one.parent.is_some(), one.id != "f0");
+            one.id.to_owned()
+        });
+        Ok(ids.collect())
+    };
+    let ask = |fake| ask_in(budget(), fake);
+    let all = |count| Ok((0..count).map(name).collect::<Vec<_>>());
+    // Wherever the memory ends, none comes twice.
+    let mut ends = [0, 0];
+    for bytes in (20 << 10..200 << 10).step_by(251) {
+        let mut fake = some(300, 100);
+        fake.stated = Some("100");
+        let said = ask_in(Budget::new(bytes).unwrap(), fake);
+        ends[usize::from(said.is_ok())] += 1;
+        assert!(
+            said == all(300) || said == Err(Error::Capacity),
+            "{bytes} {said:?}"
+        );
+    }
+    assert!(ends.iter().all(|ends| *ends > 5), "{ends:?}");
+    for (count, objects) in [
+        (0, 1),
+        (7, 7),
+        (7, 6),
+        (7, 3),
+        (7, 1),
+        (600, 256),
+        (600, 100),
+    ] {
+        assert_eq!(ask(some(count, objects)), all(count), "{count} {objects}");
+    }
+    // The session, all at once, and then the first parts of 6, 3 and 3.
+    for (at, gone) in [(3, 0), (4, 1), (5, 11), (5, 0)] {
+        let mut fake = some(12, 6);
+        fake.stated = Some("6");
+        fake.gone = Some((at, name(gone)));
+        let left: Vec<_> = (0..12).filter(|n| *n != gone).map(name).collect();
+        assert_eq!(ask(fake), Ok(left), "{at} {gone}");
+    }
+    // One whose list is another one each time is asked again later.
+    let budget = budget();
+    let mut room = Room::new(&budget).unwrap();
+    let fake = RefCell::new(some(12, 6));
+    let mut source = Source::open(Restless(&fake), SESSION, &mut room).unwrap();
+    let said = source.folders(&mut room).map(|_| ());
+    assert_eq!(said, Err(Error::Fails));
+}
+
+/// Its list of folders has another state each time.
+struct Restless<'a>(&'a RefCell<Fake>);
+impl Remote for Restless<'_> {
+    fn ask(
+        &mut self,
+        ask: Ask<'_>,
+        take: &mut dyn FnMut(&[u8]) -> Result<(), outbound_http::Error>,
+    ) -> Result<(), Error> {
+        let answer = self.0.borrow_mut().say(ask)?;
+        let answer = String::from_utf8(answer).unwrap();
+        let state = format!("\"s{}\"", self.0.borrow().asked);
+        let answer = answer.replace("\"s12\"", &state);
+        take(answer.as_bytes()).map_err(refused)
+    }
+}
+
+#[test]
+fn an_id_that_fits_in_no_request_is_not_asked_about() {
+    let fake = RefCell::new(Fake {
+        mail: vec![mail("m1", 1)],
+        ..Fake::default()
+    });
+    let budget = budget();
+    let mut room = Room::new(&budget).unwrap();
+    let mut source = Source::open(&fake, SESSION, &mut room).unwrap();
+    let long = "m".repeat(NAMED);
+    let asked = fake.borrow().asked;
+    for ids in [&[][..], &[&*long], &[&long, "m1"]] {
+        let count = source.count(ids, &mut room);
+        assert_eq!(count, Err(Error::Answer("message")));
+    }
+    assert_eq!(fake.borrow().asked, asked);
+    assert_eq!(source.count(&["m1", &long], &mut room), Ok((1, 1)));
+}
+
+/// JMAP says with the same status that a request is none and that there are
+/// too many at once, which passes.
+#[test]
+fn a_refused_request_is_repeated_for_a_while() {
+    /// Refuses this many calls, and counts how often it is waited for.
+    struct Refuses<'a>(&'a RefCell<Fake>, usize, &'a Cell<usize>);
+    impl Remote for Refuses<'_> {
+        fn ask(
+            &mut self,
+            ask: Ask<'_>,
+            take: &mut dyn FnMut(&[u8]) -> Result<(), outbound_http::Error>,
+        ) -> Result<(), Error> {
+            if ask.body.is_some() && self.1 > 0 {
+                self.1 -= 1;
+                return Err(refused(outbound_http::Error::Status(400)));
+            }
+            (&mut self.0).ask(ask, take)
+        }
+        fn wait(&mut self) -> Result<(), Error> {
+            self.2.set(self.2.get() + 1);
+            Ok(())
+        }
+    }
+    for (refusals, total) in [
+        (0, Ok(Some(1))),
+        (REFUSALS, Ok(Some(1))),
+        (REFUSALS + 1, Err(Error::Answer("request"))),
+    ] {
+        let fake = RefCell::new(Fake {
+            mail: vec![mail("m1", 1)],
+            ..Fake::default()
+        });
+        let waits = Cell::new(0);
+        let budget = budget();
+        let mut room = Room::new(&budget).unwrap();
+        let remote = Refuses(&fake, refusals, &waits);
+        let mut source = Source::open(remote, SESSION, &mut room).unwrap();
+        assert_eq!(source.total(&mut room), total, "{refusals}");
+        assert_eq!(waits.get(), refusals.min(REFUSALS));
+    }
+}
+
 /// A server that was away and answers again is waited for as little as at
 /// first, whatever it answers.
 #[test]
@@ -649,7 +848,8 @@ fn folders_come_all_at_once_with_all_that_is_copied() {
     let budget = budget();
     let mut room = Room::new(&budget).unwrap();
     let mut source = Source::open(&fake, SESSION, &mut room).unwrap();
-    let all: Vec<_> = source.folders(&mut room).unwrap().collect();
+    let folders = source.folders(&mut room).unwrap();
+    let all: Vec<_> = folders.iter().collect();
     assert_eq!(all.len(), 301);
     let inbox = Folder {
         id: "in",
@@ -780,7 +980,8 @@ fn a_folder_is_taken_without_what_is_wrong_with_it() {
         let budget = budget();
         let mut room = Room::new(&budget).unwrap();
         let mut source = Source::open(&fake, SESSION, &mut room).unwrap();
-        let all: Vec<_> = source.folders(&mut room).unwrap().collect();
+        let folders = source.folders(&mut room).unwrap();
+        let all: Vec<_> = folders.iter().collect();
         assert_eq!(all, [expected], "{what}");
     }
 }

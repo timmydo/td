@@ -650,6 +650,11 @@ run compares the source with the receipts:
 Message bytes, received dates, folders, memberships, keywords, read state,
 drafts and sent mail are kept exactly.
 
+The source is asked for one thing at a time, and for at most 256 messages at
+once, or as many as it says that it takes. If it refuses that all the same,
+it is asked for fewer, one at least. The folders come all at once, or in such
+parts from a source that does not give so many.
+
 A run goes through the source's list of messages twice, as mail that is
 deleted there meanwhile moves the others. Then it compares the number of
 messages that the source says it has with those that have a receipt, and asks

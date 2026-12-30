@@ -8,6 +8,10 @@ use super::{
     sending::{drafted, hand_in},
     *,
 };
+use crate::{
+    copying::{self, Ask, Mark, Remote, Room, Source, PAGE},
+    outbound_http,
+};
 use std::{ffi::OsStr, path::Path};
 
 /// The folders beside the Inbox, and the messages moved to each but the first, which gets a tenth
@@ -295,4 +299,79 @@ fn a_large_account() {
     let mut owner = Owner::open(site.service().store, end, true).unwrap();
     let released = time("give up on what waited", || owner.release().unwrap());
     println!("             {released:?}");
+}
+
+/// This server, as the one that an account is copied from.
+struct There<'s>(&'s Site);
+
+impl Remote for There<'_> {
+    fn ask(
+        &mut self,
+        ask: Ask<'_>,
+        take: &mut dyn FnMut(&[u8]) -> Result<(), outbound_http::Error>,
+    ) -> Result<(), copying::Error> {
+        let account = json!({"urn:ietf:params:jmap:mail": local(ALICE)});
+        let session = json!({"primaryAccounts": account, "apiUrl": "https://old.test/jmap",
+            "downloadUrl": "https://old.test/{accountId}/{blobId}/{name}?type={type}"});
+        let answer = match ask.body {
+            None => session,
+            Some(body) => {
+                let body = td_json::parse_slice(body).unwrap();
+                post(self.0.service(), self.0.phone.expose(), body).unwrap()
+            }
+        };
+        take(answer.to_string().as_bytes()).map_err(copying::refused)
+    }
+}
+
+/// How long the list takes from which an account is copied, when it is this
+/// server's own: each page begins further behind, and the store counts what
+/// is before it.
+#[test]
+#[ignore = "a measurement of many minutes"]
+fn a_large_account_is_listed_to_be_copied() {
+    let messages: usize =
+        std::env::var("TD_MTA_TEST_MESSAGES").map_or(2000, |number| number.parse().unwrap());
+    let server = Server::sized(
+        td_mta_schema::SCHEMA,
+        "256M",
+        "connections 64\ncache-frames 8192\nmax-size 256G\n",
+    );
+    let mut site = Site::on(td_mta_schema::SCHEMA, server);
+    site.quotas.blob_count = 1_000_000;
+    site.quotas.body_bytes = 1 << 34;
+    time(&format!("{messages} messages arrive"), || {
+        for number in 0..messages {
+            deliver(site.service(), TO, &mail(number));
+        }
+    });
+    let mut room = Room::new(&site.budget).unwrap();
+    let mut source = Source::open(There(&site), "https://old.test/", &mut room).unwrap();
+    let (mut mark, mut found, mut pages, mut slowest) = (Mark::default(), 0, 0, 0.0);
+    time("all pages", || loop {
+        let began = Instant::now();
+        let (page, next) = source.page(mark, PAGE, &mut room).unwrap();
+        slowest = began.elapsed().as_secs_f64().max(slowest);
+        pages += 1;
+        found += page.len();
+        match next {
+            Some(next) => mark = next,
+            None => break,
+        }
+    });
+    println!("{pages} pages, of which the slowest took {slowest:.3} s");
+    assert_eq!(found, messages);
+    let total = time("the number of all", || source.total(&mut room));
+    assert_eq!(total, Ok(Some(messages as u64)));
+
+    let relay = Relay::with(&site.run, Role::Frontend, |_| None);
+    let run = relay.run();
+    let mut service = site.service();
+    service.store.run = &run;
+    let last = json!({"position": messages.saturating_sub(PAGE), "limit": PAGE,
+        "sort": [{"property": "receivedAt", "isAscending": true}]});
+    let last = ask(service, &site.phone, "Email/query", last);
+    assert_eq!(last["ids"].as_array().unwrap().len(), messages.min(PAGE));
+    let asked = relay.pages.load(std::sync::atomic::Ordering::SeqCst);
+    println!("the list of the last page takes {asked} pages of the store");
 }

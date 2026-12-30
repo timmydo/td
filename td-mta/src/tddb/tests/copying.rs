@@ -520,6 +520,47 @@ fn a_run_that_cannot_count_is_not_complete() {
     }
 }
 
+/// It is asked for as many as it takes, in the list and in the comparison
+/// behind it, whether or not it says how many that is.
+#[test]
+fn a_server_that_takes_few_at_once_is_asked_for_few() {
+    for (objects, stated, is_refused) in [
+        (1, None, true),
+        (2, None, true),
+        (3, None, true),
+        (1, Some("1"), false),
+        (3, Some("3"), false),
+        (usize::MAX, Some("5000"), false),
+        // These say something else.
+        (2, Some("300"), true),
+        (2, Some("0"), true),
+        (2, Some("\"2\""), true),
+        (2, Some("-1"), true),
+    ] {
+        let site = Site::new();
+        open(&site);
+        let mut there = account();
+        there.objects = objects;
+        there.stated = stated;
+        for id in ["m5", "m6", "m7", "m8", "m9"] {
+            there.mail.push(mail(id, 1_200));
+        }
+        let fake = RefCell::new(there);
+        let all = Count {
+            there: 9,
+            here: 9,
+            failed: 0,
+            less: 0,
+            unseen: Some(0),
+        };
+        assert_eq!(copy(&site, &fake), Ok(all), "{objects} {stated:?}");
+        assert_eq!(state(&site), ("complete".into(), 9, 9, false));
+        assert_eq!(seen(&site).len(), 9);
+        let refusals = fake.borrow().refusals;
+        assert_eq!(refusals > 0, is_refused, "{objects} {stated:?}");
+    }
+}
+
 /// Wherever the other server lists messages without a time, and whatever its
 /// filters do with them, all of them come.
 #[test]

@@ -1,10 +1,46 @@
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 use super::*;
 use crate::{
-    copying::tests::{mail, Fake, SESSION},
+    copying::{
+        tests::{mail, Fake, SESSION},
+        PAGE,
+    },
     tddb::MailSchema,
 };
 use td_alloc::Budget;
+
+/// Whatever a name there is, the report takes no more memory than its text
+/// may have, also while it grows, and has room for a shorter line then.
+#[test]
+fn a_long_name_takes_no_memory_of_the_report() {
+    const MOST: usize = 8 << 20;
+    let budget = Budget::new(64 << 20).unwrap();
+    let mut report = Report::new(&budget).unwrap();
+    // The budget counts itself as well.
+    let empty = budget.used();
+    let is_within = |_: &Report| {
+        let used = budget.used() - empty;
+        assert!(used <= MOST, "{used}");
+    };
+    let long = "\n".repeat(MOST - 8);
+    report.line(format_args!("folder {long:?}"));
+    is_within(&report);
+    report.line(format_args!("a line"));
+    assert_eq!(
+        report.to_string(),
+        "a line\n1 more lines have no room here\n"
+    );
+    let some = "x".repeat(100_003);
+    for _ in 0..100 {
+        report.line(format_args!("folder {some:?}"));
+        is_within(&report);
+    }
+    report.line(format_args!("the last"));
+    let text = report.to_string();
+    assert!(text.len() > MOST - 100_100 && text.len() < MOST + 100);
+    let end = "\"\nthe last\n18 more lines have no room here\n";
+    assert!(text.ends_with(end), "{}", &text[text.len() - 100..]);
+}
 
 /// What is here counts as that, also if there is no memory to compare it or
 /// to tell the store of it.

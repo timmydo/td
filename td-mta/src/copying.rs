@@ -40,6 +40,10 @@ const NAMED: usize = 6 << 10;
 /// otherwise, until that one is left to the next pass. The pauses between
 /// add up to seconds, so a thousand such messages take hours and not days.
 pub const FAILS: usize = 4;
+/// How often a request may be refused as such. JMAP also answers that when
+/// it has too many of the same person at once, which passes. The pauses
+/// between add up to four minutes.
+const REFUSALS: usize = 8;
 /// The longest message, which is also the longest that this server keeps.
 pub const MESSAGE: usize = crate::storage::MAX_BODY_BYTES as usize;
 
@@ -105,10 +109,15 @@ type Take<'a> = dyn FnMut(Option<&[u8]>) -> Result<(), outbound_http::Error> + '
 /// [`Remote::ask`] until the server is there. One that fails is for the
 /// caller to ask again: it may do so at this request only.
 fn ask(remote: &mut dyn Remote, ask: Ask<'_>, take: &mut Take<'_>) -> Result<(), Error> {
+    let mut refusals = 0;
     loop {
         take(None).map_err(refused)?;
         match remote.ask(ask, &mut |part| take(Some(part))) {
             Err(Error::Away) => remote.wait()?,
+            Err(Error::Answer("request")) if ask.body.is_some() && refusals < REFUSALS => {
+                refusals += 1;
+                remote.wait()?;
+            }
             done => return done,
         }
     }
@@ -120,6 +129,7 @@ pub fn refused(error: outbound_http::Error) -> Error {
     match error {
         E::Status(401 | 403) => Error::SignIn,
         E::Status(404 | 410) => Error::Gone,
+        E::Status(400) => Error::Answer("request"),
         E::Status(500) => Error::Fails,
         E::Status(429 | 501..=599) | E::Transport | E::Deadline => Error::Away,
         E::Status(_) => Error::Answer("status"),
@@ -151,6 +161,59 @@ impl Mark {
     }
 }
 
+/// How many messages to ask about at once: as many as the other server says
+/// it takes, and fewer while it refuses that, or fails at it, or says too
+/// much. So a server whose limit is lower than it says is asked for less,
+/// and a message that it fails at is found.
+pub struct Batch {
+    limit: usize,
+    most: usize,
+    fails: usize,
+}
+
+impl Batch {
+    /// One request that cannot be a smaller one.
+    pub fn one() -> Self {
+        Self::of(1)
+    }
+    fn of(most: usize) -> Self {
+        Self {
+            limit: most,
+            most,
+            fails: 0,
+        }
+    }
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+    /// Whether to ask again after `error`, which has waited if that is what
+    /// it takes. If not, it is about the one message that was asked for. An
+    /// error that is about none is given back.
+    pub fn again(&mut self, source: &mut Source<impl Remote>, error: Error) -> Result<bool, Error> {
+        match error {
+            Error::Away => source.wait()?,
+            Error::Fails | Error::Capacity | Error::Answer("message" | "length" | "json") => {
+                if self.limit > 1 {
+                    self.limit /= 2;
+                } else if error == Error::Fails {
+                    source.wait()?;
+                    self.fails += 1;
+                    return Ok(self.fails < FAILS);
+                } else {
+                    return Ok(false);
+                }
+            }
+            error => return Err(error),
+        }
+        Ok(true)
+    }
+    /// What was asked for came, or was given up.
+    pub fn done(&mut self) {
+        self.limit = self.most.min(self.limit * 2);
+        self.fails = 0;
+    }
+}
+
 /// A folder there. Its id and name are empty if it has none.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Folder<'a> {
@@ -161,6 +224,81 @@ pub struct Folder<'a> {
     pub order: u32,
     pub subscribed: bool,
     pub less: FolderLess<'a>,
+}
+
+/// All folders there, in the order in which they were said.
+pub struct Folders {
+    text: BudgetString,
+    rows: BudgetVec<Row>,
+}
+
+/// One folder, whose texts stand behind each other from `start` on: its id,
+/// its name, its parent, its role, and the role that it comes without.
+struct Row {
+    start: usize,
+    lengths: [Option<usize>; 5],
+    order: u32,
+    subscribed: bool,
+    less: [bool; 2],
+}
+
+impl Folders {
+    fn new(budget: &Budget) -> Result<Self, Error> {
+        Ok(Self {
+            text: BudgetString::new(budget).map_err(|_| Error::Capacity)?,
+            rows: BudgetVec::new(budget).map_err(|_| Error::Capacity)?,
+        })
+    }
+
+    fn add(&mut self, folder: &Folder<'_>) -> Result<(), Error> {
+        let start = self.text.len();
+        let texts = [
+            Some(folder.id),
+            Some(folder.name),
+            folder.parent,
+            folder.role,
+            folder.less.role,
+        ];
+        for text in texts.into_iter().flatten() {
+            if self.text.len() + text.len() > FOLDERS {
+                return Err(Error::Answer("length"));
+            }
+            self.text.try_push_str(text).map_err(|_| Error::Capacity)?;
+        }
+        let row = Row {
+            start,
+            lengths: texts.map(|text| text.map(str::len)),
+            order: folder.order,
+            subscribed: folder.subscribed,
+            less: [folder.less.order, folder.less.parent],
+        };
+        self.rows.try_push(row).map_err(|_| Error::Capacity)
+    }
+
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = Folder<'_>> {
+        self.rows.iter().map(|row| {
+            let mut at = row.start;
+            let [id, name, parent, role, less] = row.lengths.map(|length| {
+                let start = at;
+                at += length?;
+                self.text.get(start..at)
+            });
+            let [order, is_apart] = row.less;
+            Folder {
+                id: id.unwrap_or_default(),
+                name: name.unwrap_or_default(),
+                parent,
+                role,
+                order: row.order,
+                subscribed: row.subscribed,
+                less: FolderLess {
+                    role: less,
+                    order,
+                    parent: is_apart,
+                },
+            }
+        })
+    }
 }
 
 /// What of a folder no folder here may have, so that it comes without it.
@@ -373,6 +511,8 @@ pub struct Source<R> {
     account: BudgetString,
     api: BudgetString,
     download: BudgetString,
+    /// The most messages that it lets one ask about at once.
+    most: usize,
 }
 
 impl<R: Remote> Source<R> {
@@ -397,12 +537,20 @@ impl<R: Remote> Source<R> {
         let mail = root.get("primaryAccounts");
         let mail = mail.and_then(|all| all.get("urn:ietf:params:jmap:mail"));
         let (api, download) = (word("apiUrl")?, word("downloadUrl")?);
+        let core = root.get("capabilities");
+        let core = core.and_then(|all| all.get("urn:ietf:params:jmap:core"));
+        let most = core.and_then(|core| number(core.get("maxObjectsInGet")?));
+        let most = most.and_then(|most| usize::try_from(most).ok());
         let own = |text| BudgetString::copy(budget, text).map_err(|_| Error::Capacity);
         let source = Self {
             account: own(name(mail, "session")?)?,
             session: own(session)?,
             api: own(api)?,
             download: own(download)?,
+            // One that lets nobody ask for anything means something else.
+            most: most
+                .filter(|most| *most > 0)
+                .map_or(PAGE, |most| most.min(PAGE)),
             remote,
         };
         // The address of any message fits, or none is asked for.
@@ -433,31 +581,116 @@ impl<R: Remote> Source<R> {
         &self.account
     }
 
+    pub fn batch(&self) -> Batch {
+        Batch::of(self.most)
+    }
+
     /// Wait as for a server that is away, which it said itself.
     pub fn wait(&mut self) -> Result<(), Error> {
         self.remote.wait()
     }
 
     /// All its folders, in the order in which it says them.
-    pub fn folders<'r>(
+    pub fn folders(&mut self, room: &mut Room<'_>) -> Result<Folders, Error> {
+        let mut all = Folders::new(room.budget)?;
+        match self.some_folders(None, &mut all, room) {
+            // They are more than it gives at once.
+            Err(Error::Answer("length")) => {}
+            done => return done.map(|_| all),
+        }
+        let mut batch = self.batch();
+        for _ in 0..FAILS {
+            all.text.clear();
+            all.rows.clear();
+            let (mut position, mut state) = (0, None);
+            let is_one = loop {
+                // Each has an id, and all have to fit.
+                if position > FOLDERS {
+                    return Err(Error::Answer("length"));
+                }
+                let before = (all.text.len(), all.rows.len());
+                match self.some_folders(Some((position, batch.limit())), &mut all, room) {
+                    Ok((listed, now)) => {
+                        if *state.get_or_insert(now) != now {
+                            break false;
+                        }
+                        if listed == 0 {
+                            break true;
+                        }
+                        position += listed;
+                        batch.done();
+                    }
+                    Err(error) => {
+                        // Some of them may have been taken.
+                        all.text.truncate(before.0);
+                        all.rows.truncate(before.1);
+                        if !batch.again(self, error)? {
+                            return Err(error);
+                        }
+                    }
+                }
+            };
+            // One that was made or deleted meanwhile moved the others.
+            if is_one {
+                return Ok(all);
+            }
+        }
+        // It is too busy now.
+        Err(Error::Fails)
+    }
+
+    /// Put behind `all` every folder, or of a list of them the ones behind
+    /// the first so many, at most so many. Says how many the list showed
+    /// there, and what its state was, by a digest.
+    fn some_folders(
         &mut self,
-        room: &'r mut Room<'_>,
-    ) -> Result<impl ExactSizeIterator<Item = Folder<'r>>, Error> {
+        part: Option<(usize, usize)>,
+        all: &mut Folders,
+        room: &mut Room<'_>,
+    ) -> Result<(usize, [u8; 32]), Error> {
+        const FIELDS: &str = "\"properties\":[\"id\",\"name\",\"parentId\",\"role\",\
+                              \"sortOrder\",\"isSubscribed\"]";
         let account = Text(&self.account);
-        call(
-            &mut self.remote,
-            &self.api,
-            room,
-            FOLDERS,
-            format_args!(
-                "[[\"Mailbox/get\",{{\"accountId\":{account},\"ids\":null,\
-                 \"properties\":[\"id\",\"name\",\"parentId\",\"role\",\"sortOrder\",\
-                 \"isSubscribed\"]}},\"g\"]]"
-            ),
-        )?;
-        let list = self.list(room.document()?.root(), "Mailbox/get", 0)?;
+        let (remote, api) = (&mut self.remote, &self.api);
+        match part {
+            None => call(
+                remote,
+                api,
+                room,
+                FOLDERS,
+                format_args!(
+                    "[[\"Mailbox/get\",{{\"accountId\":{account},\"ids\":null,{FIELDS}}},\"g\"]]"
+                ),
+            )?,
+            Some((position, limit)) => call(
+                remote,
+                api,
+                room,
+                ANSWER,
+                format_args!(
+                    "[[\"Mailbox/query\",{{\"accountId\":{account},\"position\":{position},\
+                     \"limit\":{limit}}},\"q\"],\
+                     [\"Mailbox/get\",{{\"accountId\":{account},\
+                     \"#ids\":{{\"resultOf\":\"q\",\"name\":\"Mailbox/query\",\
+                     \"path\":\"/ids\"}},{FIELDS}}},\"g\"]]"
+                ),
+            )?,
+        }
+        let root = room.document()?.root();
+        let mut listed = 0;
+        let mut state = State::new(b"list")?;
+        if part.is_some() {
+            let said = result(root, "Mailbox/query", 0, &self.account)?;
+            let ids = said.get("ids").and_then(Value::as_array);
+            listed = ids.ok_or(Error::Answer("list"))?.len();
+            state.text(text(said.get("queryState")))?;
+        }
+        let list = self.list(root, "Mailbox/get", usize::from(part.is_some()))?;
+        for one in list {
+            all.add(&folder(one))?;
+        }
         self.remote.answered();
-        Ok(list.map(folder))
+        Ok((listed, state.done()?))
     }
 
     /// The messages behind `mark`, at most `limit`, and where the list goes
@@ -549,12 +782,14 @@ impl<R: Remote> Source<R> {
     }
 
     /// Ask about as many of these ids as one request takes, from the first
-    /// on: how many those are, and how many of them are messages there.
+    /// on: how many those are, and how many of them are messages there. A
+    /// first one that none takes is [`Error::Answer`] about the `"message"`.
     pub fn count(&mut self, ids: &[&str], room: &mut Room<'_>) -> Result<(usize, usize), Error> {
         let mut length = Length(0);
         let fits = |id: &&&str| write!(length, "{},", Text(id)).is_ok() && length.0 <= NAMED;
         let asked = ids.iter().take_while(fits).count();
-        let ids = ids.get(..asked).ok_or(Error::Answer("message"))?;
+        let ids = ids.get(..asked).filter(|ids| !ids.is_empty());
+        let ids = ids.ok_or(Error::Answer("message"))?;
         let (account, names) = (Text(&self.account), Names(ids));
         let calls = format_args!(
             "[[\"Email/get\",{{\"accountId\":{account},\"ids\":[{names}],\

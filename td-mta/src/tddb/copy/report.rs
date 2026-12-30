@@ -8,7 +8,8 @@ use std::fmt::{self, Write};
 use td_alloc::{Budget, BudgetError, BudgetString};
 
 /// How long the text may get: some 60,000 messages. It is held in memory
-/// while the run goes on. The numbers in it always count everything.
+/// while the run goes on, which takes no more for it than this, however long
+/// a name there is. The numbers in it always count everything.
 const MOST: usize = 8 << 20;
 
 /// Why a message or a folder is not as it is there.
@@ -106,6 +107,7 @@ impl fmt::Display for Place<'_> {
 
 /// The lines about single messages and folders.
 pub(super) struct Report {
+    /// Its room grows as [`Line`] says, and not beyond [`MOST`].
     text: BudgetString,
     /// How many more there are than have room.
     more: u64,
@@ -125,11 +127,32 @@ impl Report {
     /// Add a line. No room for it is no fault of the copy.
     pub(super) fn line(&mut self, line: fmt::Arguments<'_>) {
         let before = self.text.len();
-        let line = write(&mut self.text, format_args!("{line}\n"));
-        if line.is_err() || self.text.len() > MOST {
+        if writeln!(Line(&mut self.text), "{line}").is_err() {
             self.text.truncate(before);
             self.more += 1;
         }
+    }
+}
+
+/// Writes behind a report's text, as long as that has room.
+struct Line<'t>(&'t mut BudgetString);
+
+impl Write for Line<'_> {
+    fn write_str(&mut self, part: &str) -> fmt::Result {
+        let Self(text) = self;
+        let needed = text.len() + part.len();
+        if needed > MOST {
+            return Err(fmt::Error);
+        }
+        let full = |_| fmt::Error;
+        if needed > text.capacity() {
+            let room = |bytes| td_alloc::BudgetString::with_capacity(text.budget(), bytes);
+            let more = room((text.capacity() * 2).clamp(needed, MOST));
+            let mut more = more.or_else(|_| room(needed)).map_err(full)?;
+            more.push_str_within_capacity(text).map_err(full)?;
+            **text = more;
+        }
+        text.push_str_within_capacity(part).map_err(full)
     }
 }
 

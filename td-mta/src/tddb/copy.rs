@@ -9,7 +9,7 @@ use super::{
     RoleSocket,
 };
 use crate::{
-    copying::{self, Ask, Mark, Message, Remote, Room, Source, FAILS, PAGE},
+    copying::{self, Ask, Batch, Mark, Message, Remote, Room, Source},
     format::key::MAX_ANCHOR_BYTES,
     ids::{AccountId, StoreEpoch},
     outbound_http,
@@ -523,7 +523,8 @@ impl Run<'_> {
         use copying::Error as There;
         // What comes in from here on is not in this number, and is for the
         // next run.
-        let known = match insist(source, |source| source.total(room)) {
+        let total = |source: &mut Source<_>, _| source.total(room);
+        let known = match insist(source, &mut Batch::one(), total) {
             Ok(Some(total)) => self
                 .receipts(source, room)
                 .map(|known| Some((total, known))),
@@ -560,6 +561,7 @@ impl Run<'_> {
         let budget = self.copy.store.budget;
         let full = |_| Error::Capacity;
         let (mut known, mut after) = (0, BudgetString::new(budget).map_err(full)?);
+        let mut batch = source.batch();
         loop {
             let (page, extent) = self.patiently(|| {
                 self.read(|db, _| {
@@ -586,9 +588,12 @@ impl Run<'_> {
             }
             let mut rest = ids.as_slice();
             while !rest.is_empty() {
-                let (asked, found) = insist(source, |source| source.count(rest, room))?;
+                let count = |source: &mut Source<_>, limit| {
+                    source.count(rest.get(..limit).unwrap_or(rest), room)
+                };
+                let (asked, found) = insist(source, &mut batch, count)?;
                 known += found as u64;
-                rest = rest.get(asked.max(1)..).unwrap_or_default();
+                rest = rest.get(asked..).unwrap_or_default();
                 self.moving()?;
             }
             match page.last() {
@@ -604,32 +609,13 @@ impl Run<'_> {
     fn pass(&self, source: &mut Source<impl Remote>, room: &mut Room<'_>) -> Result<(), Halt> {
         use copying::Error as There;
         self.look_again(source)?;
-        let (mut mark, mut limit, mut fails) = (Mark::default(), PAGE, 0);
+        let (mut mark, mut batch) = (Mark::default(), source.batch());
         loop {
-            let (page, next) = match source.page(mark, limit, room) {
+            let (page, next) = match source.page(mark, batch.limit(), room) {
                 Ok(page) => page,
-                Err(There::Away) => {
-                    source.wait()?;
-                    continue;
-                }
-                // Come to the one that it is about.
-                Err(
-                    There::Fails | There::Capacity | There::Answer("message" | "length" | "json"),
-                ) if limit > 1 => {
-                    limit /= 2;
-                    continue;
-                }
-                Err(
-                    error @ (There::Fails
-                    | There::Capacity
-                    | There::Answer("message" | "length" | "json")),
-                ) => {
-                    if error == There::Fails {
-                        source.wait()?;
-                        fails += 1;
-                        if fails < FAILS {
-                            continue;
-                        }
+                Err(error) => {
+                    if batch.again(source, error)? {
+                        continue;
                     }
                     // It is about this one only if the server can still say
                     // that there is one.
@@ -649,16 +635,16 @@ impl Run<'_> {
                         }
                         Err(error) => return Err(error.into()),
                     }
-                    (mark, fails) = (mark.skip(), 0);
+                    mark = mark.skip();
+                    batch.done();
                     continue;
                 }
-                Err(error) => return Err(error.into()),
             };
             let Some(next) = next else {
                 return Ok(());
             };
             mark = next;
-            (limit, fails) = (PAGE.min(limit * 2), 0);
+            batch.done();
             let mut ids = BudgetVec::new(self.copy.store.budget).map_err(|_| Error::Capacity)?;
             for message in &page {
                 ids.try_push(message.id).map_err(|_| Error::Capacity)?;
@@ -1016,26 +1002,31 @@ impl Run<'_> {
 
 const CAPACITY: snapshot::Error = snapshot::Error::Capacity;
 
-/// Ask until the other server is there. If it is and fails each time, that
-/// is its answer.
+/// Ask about at most so many messages as `batch` says until the other server
+/// answers. If it fails each time, that is its answer.
 fn insist<R: Remote, V>(
     source: &mut Source<R>,
-    mut ask: impl FnMut(&mut Source<R>) -> Result<V, copying::Error>,
+    batch: &mut Batch,
+    mut ask: impl FnMut(&mut Source<R>, usize) -> Result<V, copying::Error>,
 ) -> Result<V, copying::Error> {
     use copying::Error as There;
-    let mut fails = 0;
     loop {
-        match ask(source) {
-            Err(There::Away) => {}
-            Err(There::Fails) => fails += 1,
-            done => return done,
+        let error = match ask(source, batch.limit()) {
+            Ok(answer) => {
+                batch.done();
+                return Ok(answer);
+            }
+            Err(error) => error,
+        };
+        if !batch.again(source, error)? {
+            return Err(match error {
+                There::Fails => There::Answer("fails"),
+                error => error,
+            });
         }
-        if fails == FAILS {
-            return Err(There::Answer("fails"));
-        }
-        source.wait()?;
     }
 }
+
 /// What of a message is here.
 enum Found {
     /// It is, in this state.
