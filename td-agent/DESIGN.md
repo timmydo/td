@@ -1496,7 +1496,8 @@ is started.
 It is decided as a command in an unconfined workspace is (§8, §11). The
 person's rules for every workspace come first: a deny refuses it, before
 and after anyone is asked, and an ask or an unread file makes it the
-person's. An allow grants nothing. Then the classifier judges it, with
+person's, also one made while the classifier was asked. An allow grants
+nothing. Then the classifier judges it, with
 `prompt/classifier-unconfined.txt` and the same two stages, settings and
 threshold as a conversation. Its state holds the person's request and up
 to three earlier ones as `human`, and among `untrusted` the command

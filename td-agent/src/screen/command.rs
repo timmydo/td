@@ -558,6 +558,12 @@ impl Asked<'_> {
             withdrawn(format_args!("{ENDED}"));
             return None;
         }
+        // The rules can have changed while the classifier was asked.
+        let outcome = match (outcome, self.ruling(command)) {
+            (_, Ruling::Deny(why)) => return denied(&why),
+            (Ok(()), Ruling::Ask(why)) => Err(why),
+            (outcome, _) => outcome,
+        };
         let allowed = match outcome {
             Ok(()) => "the classifier",
             Err(why) => {
@@ -591,7 +597,7 @@ impl Asked<'_> {
                 "the person"
             }
         };
-        // The rules can have changed while either was asked.
+        // They can have again while the person was.
         if let Ruling::Deny(why) = self.ruling(command) {
             return denied(&why);
         }
@@ -799,8 +805,8 @@ mod tests {
         /// and what came of each.
         before: &'a [(&'a str, &'a str)],
         clip: bool,
-        /// The file at whose appearance the task ends.
-        ends: Option<&'a Path>,
+        /// Whether the task goes on, asked as the seat is.
+        active: &'a dyn Fn() -> bool,
     }
 
     impl Case<'_> {
@@ -915,7 +921,7 @@ mod tests {
                     &a,
                     &answer,
                     super::super::Mode::Prompt,
-                    || !self.ends.is_some_and(Path::exists),
+                    self.active,
                 )
             };
             for _ in 1..self.times {
@@ -966,7 +972,7 @@ mod tests {
             seconds: None,
             before: &[],
             clip: false,
-            ends: None,
+            active: &|| true,
         }
     }
 
@@ -1010,7 +1016,7 @@ mod tests {
             seconds: None,
             before: &[],
             clip: false,
-            ends: None,
+            active: &|| true,
         };
         let ran = root.join("ran");
         let command = "echo said; echo wrong >&2; touch ran; exit 3";
@@ -1169,7 +1175,7 @@ mod tests {
             seconds: None,
             before: &[],
             clip: true,
-            ends: None,
+            active: &|| true,
         };
         // Judged twice, heard once, and nobody asked.
         let (told, shown, spent) = case.run("echo ran");
@@ -1467,7 +1473,7 @@ mod tests {
         let _provider = allowing(root, 1);
         let started = root.join("started");
         let (told, ..) = Case {
-            ends: Some(&started),
+            active: &|| !started.exists(),
             ..plain(root)
         }
         .run("echo half; touch started; exec sleep 50");
@@ -1478,6 +1484,42 @@ mod tests {
             output.contains("Allowed by the classifier") && output.contains("\nhalf\n"),
             "{output}"
         );
+    }
+
+    #[test]
+    fn a_rule_made_while_the_classifier_is_asked_holds() {
+        const NAME: &str =
+            "screen::command::tests::a_rule_made_while_the_classifier_is_asked_holds";
+        let Some(root) = std::env::var_os("TD_TEST_COMMAND_CHILD") else {
+            return child(NAME);
+        };
+        let root = Path::new(&root);
+        let provider = allowing(root, 2);
+        let file = root.join(rules::HUMAN_FILE);
+        for (rule, shows) in [("ask", 1), ("deny", 0)] {
+            let _ = std::fs::remove_file(&file);
+            let before = provider.requests().len();
+            let (told, shown, _) = Case {
+                active: &|| {
+                    if provider.requests().len() > before {
+                        std::fs::write(&file, format!("[everywhere]\n{rule} shell touch\n"))
+                            .unwrap();
+                    }
+                    true
+                },
+                ..plain(root)
+            }
+            .run("touch ran");
+            assert!(told.unwrap().contains("Not run"));
+            assert_eq!(shown.len(), shows, "{shown:?}");
+            let (decisions, _) = KEPT.take();
+            assert_eq!(decisions.len(), 2, "{decisions:?}");
+            assert!(
+                decisions[0].starts_with("allow by classifier")
+                    && decisions[1].starts_with("deny by ")
+            );
+            assert!(!root.join("ran").exists());
+        }
     }
 
     #[test]
