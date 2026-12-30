@@ -127,6 +127,11 @@ const MODULES: &[(&str, &str)] = &[
 // text for the destination of every `#[path]` include it routes here.
 const ENGINE: &[(&str, &str, &str)] = &[
     (
+        "regex",
+        "{src}/td-regex/src/regex.rs",
+        include_str!("../../../td-regex/src/regex.rs"),
+    ),
+    (
         "model_archive",
         "{src}/td-util-model/src/model_archive.rs",
         include_str!("../../../td-util-model/src/model_archive.rs"),
@@ -645,6 +650,8 @@ mod tests {
         for (name, path, source) in ENGINE {
             let tree = if name.starts_with("model_") {
                 "td-util-model"
+            } else if *name == "regex" {
+                "td-regex"
             } else if *name == "stat_fields" {
                 "td-svc-model"
             } else if *name == "gzip" || *name == "deflate" {

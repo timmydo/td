@@ -99,10 +99,14 @@ pub fn run(name: &str, op: impl FnOnce(&mut dyn Write) -> Work<u8>) -> Status {
 fn report(name: &str, op: impl FnOnce() -> Work<u8>) -> Status {
     match op() {
         Ok(code) => Ok(code),
-        Err(Error::Io(e)) if e.kind() == io::ErrorKind::BrokenPipe => Ok(0),
+        Err(Error::Io(e)) if name != "expr" && e.kind() == io::ErrorKind::BrokenPipe => Ok(0),
         Err(e) => {
             let _ = writeln!(io::stderr().lock(), "{name}: {e}");
-            Ok(1)
+            Ok(match (name, e) {
+                ("expr", Error::Usage(_)) => 2,
+                ("expr", _) => 3,
+                _ => 1,
+            })
         }
     }
 }

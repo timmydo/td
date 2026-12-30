@@ -44,6 +44,9 @@ mod filters;
 mod links;
 mod numbers;
 mod pathnames;
+#[path = "../../td-regex/src/regex.rs"]
+#[allow(dead_code)]
+mod regex;
 mod sections;
 mod text;
 // The engine's CRC, td-inflate's inflater and encoder and the rest of ENGINE
@@ -160,6 +163,7 @@ const APPLETS: &[(&str, Applet)] = &[
     ("dirname", Applet::Bytes(pathnames::dirname)),
     ("dmesg", Applet::Text(dmesg::run)),
     ("env", Applet::Bytes(environment::env)),
+    ("expr", Applet::Bytes(numbers::expr)),
     ("false", Applet::Bytes(truth::failure)),
     ("find", Applet::Bytes(find::run)),
     ("flock", Applet::Native(flock::run)),
@@ -455,6 +459,10 @@ mod confinement {
     /// attribute that reaches each. Nothing else may leave `src/`.
     const ENGINE: &[(&str, &str)] = &[
         (
+            "regex.rs",
+            concat!("#[", "path=\"../../td-regex/src/regex.rs\"]"),
+        ),
+        (
             "model_archive.rs",
             concat!("#[", "path=\"../../td-util-model/src/model_archive.rs\"]"),
         ),
@@ -558,6 +566,7 @@ mod confinement {
         for (file, attr) in ENGINE {
             assert_eq!(main.matches(attr).count(), 1, "{file}'s #[path] attribute");
             let (tree, source_file) = match *file {
+                "regex.rs" => ("td-regex", *file),
                 "stat_fields.rs" => ("td-svc-model", *file),
                 "allocation.rs" => ("td-alloc", "lib.rs"),
                 "gzip.rs" | "deflate.rs" => ("td-inflate", *file),

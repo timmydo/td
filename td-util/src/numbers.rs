@@ -393,10 +393,278 @@ pub fn dd(a: &Alloc, args: &[OsString]) -> Status {
     })
 }
 
+// Text is borrowed from argv. Computed numbers and any slices of them
+// fit in the 40 bytes needed to print i128::MIN, sign included.
+#[derive(Debug, Clone, Copy)]
+enum Value<'a> {
+    Text(&'a [u8]),
+    Inline([u8; 40], u8),
+}
+
+impl<'a> Value<'a> {
+    fn numeric(n: i128) -> Work<Self> {
+        let mut buf = [0; 40];
+        let len = allocation::format_into(&mut buf, format_args!("{n}"))
+            .map_err(|_| Usage("integer too long"))?
+            .len();
+        Ok(Self::Inline(buf, len as u8))
+    }
+
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Text(s) => s,
+            Self::Inline(buf, len) => buf.get(..usize::from(*len)).unwrap_or_default(),
+        }
+    }
+
+    fn slice(self, start: usize, end: usize) -> Work<Self> {
+        let end = end.min(self.bytes().len());
+        if start >= end {
+            return Ok(Self::Text(b""));
+        }
+        if let Self::Text(s) = self {
+            return Ok(Self::Text(s.get(start..end).ok_or(Usage("invalid slice"))?));
+        }
+        let bytes = self.bytes().get(start..end).ok_or(Usage("invalid slice"))?;
+        let mut buf = [0; 40];
+        buf.get_mut(..bytes.len())
+            .ok_or(Usage("invalid slice"))?
+            .copy_from_slice(bytes);
+        Ok(Self::Inline(buf, bytes.len() as u8))
+    }
+
+    fn number(self) -> Work<i128> {
+        let s = self.bytes();
+        if s.starts_with(b"+") {
+            return Err(Usage("expected an integer"));
+        }
+        std::str::from_utf8(s)
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .ok_or(Usage("expected an integer"))
+    }
+
+    fn position(self) -> usize {
+        match self.number() {
+            Ok(n) if n > 0 => usize::try_from(n).unwrap_or(usize::MAX),
+            _ => 0,
+        }
+    }
+
+    fn truth(self) -> bool {
+        !self.bytes().is_empty() && !matches!(self.number(), Ok(0))
+    }
+
+    fn matches(self, pattern: Self) -> Work<Self> {
+        use crate::regex::{Filter, OnBudget, Options, Regex};
+        // The same recursion guard and reserved address space as td-txt.
+        const STACK: usize = 256 << 20;
+        const _: () = assert!(
+            crate::regex::MAX_REPEAT_DEPTH as usize * crate::regex::REPEAT_FRAME_BUDGET <= STACK
+        );
+        std::thread::scope(|scope| {
+            let worker =
+                std::thread::Builder::new()
+                    .stack_size(STACK)
+                    .spawn_scoped(scope, move || {
+                        let re = Regex::compile(
+                            pattern.bytes(),
+                            Options {
+                                confusing_bracket_ok: true,
+                                ..Options::default()
+                            },
+                        )
+                        .map_err(|_| Usage("invalid regular expression"))?;
+                        let anchored = Filter {
+                            start: &|at| at == 0,
+                            span: &|at, _| at == 0,
+                        };
+                        let result = re
+                            .search_filtered(self.bytes(), 0, &anchored, OnBudget::Fail)
+                            .map_err(|_| Usage("regular expression too complex"))?;
+                        if re.group_count() == 0 {
+                            return Self::numeric(result.map_or(0, |m| m.end()) as i128);
+                        }
+                        match result.and_then(|m| m.group(1)) {
+                            Some((start, end)) => self.slice(start, end),
+                            None => Ok(Self::Text(b"")),
+                        }
+                    })?;
+            std::thread::ScopedJoinHandle::join(worker)
+                .map_err(|_| Usage("regular expression failed"))?
+        })
+    }
+
+    fn apply(self, op: &str, right: Self) -> Work<Self> {
+        let n = match op {
+            ":" => return self.matches(right),
+            "|" => {
+                return Ok(if self.truth() {
+                    self
+                } else if right.truth() {
+                    right
+                } else {
+                    Self::Text(b"0")
+                })
+            }
+            "&" => {
+                return Ok(if self.truth() && right.truth() {
+                    self
+                } else {
+                    Self::Text(b"0")
+                })
+            }
+            "=" | "==" | "!=" | "<" | ">" | "<=" | ">=" => {
+                let order = if let (Ok(l), Ok(r)) = (self.number(), right.number()) {
+                    l.cmp(&r)
+                } else {
+                    self.bytes().cmp(right.bytes())
+                };
+                return Self::numeric(i128::from(match op {
+                    "=" | "==" => order.is_eq(),
+                    "!=" => !order.is_eq(),
+                    "<" => order.is_lt(),
+                    ">" => order.is_gt(),
+                    "<=" => order.is_le(),
+                    _ => order.is_ge(),
+                }));
+            }
+            _ => {
+                let (l, r) = (self.number()?, right.number()?);
+                match op {
+                    "+" => l.checked_add(r),
+                    "-" => l.checked_sub(r),
+                    "*" => l.checked_mul(r),
+                    "/" => l.checked_div(r),
+                    "%" => l.checked_rem(r),
+                    _ => None,
+                }
+            }
+        };
+        Self::numeric(n.ok_or(Usage("arithmetic overflow or division by zero"))?)
+    }
+}
+
+fn operand<'a>(args: &mut &'a [OsString]) -> Work<&'a [u8]> {
+    let (arg, rest) = args.split_first().ok_or(Usage("missing operand"))?;
+    *args = rest;
+    Ok(arg.as_bytes())
+}
+
+fn expression<'a>(args: &mut &'a [OsString], min: u8, depth: u8, eval: bool) -> Work<Value<'a>> {
+    if depth >= 64 {
+        return Err(Usage("expression too deep"));
+    }
+    // Prefix operands bind more tightly than every binary operator.
+    let primary = |args: &mut &'a [OsString]| expression(args, 7, depth + 1, eval);
+    let mut value = match operand(args)? {
+        b"(" => {
+            let v = expression(args, 1, depth + 1, eval)?;
+            if operand(args)? != b")" {
+                return Err(Usage("missing closing parenthesis"));
+            }
+            v
+        }
+        b"+" => Value::Text(operand(args)?),
+        b"match" => {
+            let subject = primary(args)?;
+            let pattern = primary(args)?;
+            if eval {
+                subject.matches(pattern)?
+            } else {
+                Value::Text(b"0")
+            }
+        }
+        b"length" => Value::numeric(primary(args)?.bytes().len() as i128)?,
+        b"index" => {
+            let subject = primary(args)?;
+            let set = primary(args)?;
+            let mut present = [false; 256];
+            for &b in set.bytes() {
+                *present
+                    .get_mut(usize::from(b))
+                    .ok_or(Usage("invalid byte"))? = true;
+            }
+            let pos = subject
+                .bytes()
+                .iter()
+                .position(|&b| present.get(usize::from(b)) == Some(&true));
+            Value::numeric(pos.map_or(0, |i| i + 1) as i128)?
+        }
+        b"substr" => {
+            let subject = primary(args)?;
+            let start = primary(args)?.position();
+            let length = primary(args)?.position();
+            match start.checked_sub(1) {
+                Some(from) => subject.slice(from, from.saturating_add(length))?,
+                None => Value::Text(b""),
+            }
+        }
+        b")" => return Err(Usage("unexpected parenthesis")),
+        s => Value::Text(s),
+    };
+    while let Some(op) = args.first().and_then(|arg| arg.to_str()) {
+        let priority = match op {
+            "|" => 1,
+            "&" => 2,
+            "=" | "==" | "!=" | "<" | ">" | "<=" | ">=" => 3,
+            "+" | "-" => 4,
+            "*" | "/" | "%" => 5,
+            ":" => 6,
+            _ => break,
+        };
+        if priority < min {
+            break;
+        }
+        operand(args)?;
+        let needed = eval
+            && match op {
+                "|" => !value.truth(),
+                "&" => value.truth(),
+                _ => true,
+            };
+        let right = expression(args, priority + 1, depth + 1, needed)?;
+        if eval {
+            value = value.apply(op, right)?;
+        }
+    }
+    Ok(value)
+}
+
+pub fn expr(_: &Alloc, args: &[OsString]) -> Status {
+    if let Some(info) = text::info(args, "expr", "EXPRESSION") {
+        return info;
+    }
+    text::run("expr", |out| {
+        let mut args = text::no_options(args);
+        let value = expression(&mut args, 1, 0, true)?;
+        if !args.is_empty() {
+            return Err(Usage("unexpected argument or unsupported operator"));
+        }
+        out.write_all(value.bytes())?;
+        out.write_all(b"\n")?;
+        Ok(u8::from(!value.truth()))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    #[test]
+    fn integer_precedence_overflow_and_short_circuit() {
+        let parse = |s: &str| {
+            let args = s
+                .split_ascii_whitespace()
+                .map(OsString::from)
+                .collect::<Vec<_>>();
+            expression(&mut args.as_slice(), 1, 0, true).and_then(Value::number)
+        };
+        assert_eq!(parse("( 5 + 2 ) * 3 - 1").unwrap(), 20);
+        assert_eq!(parse("1 | 4 / 0").unwrap(), 1);
+        assert!(parse("3 / 0").is_err());
+        assert!(parse("170141183460469231731687303715884105727 + 1").is_err());
+    }
     #[test]
     fn block_count_and_partial_final_read() {
         let args = ["bs=4".into(), "count=2".into()];

@@ -83,7 +83,9 @@ digest interface keeps SHA-256's CPU dispatch within the existing
 `unsafe/td-primitives.md` boundary. SHA-512 uses portable Rust.
 
 `main.rs` reaches the td-util-model applet algorithms, td-alloc, the
-engine's CRC, tar extractor and tar writer, and td-inflate's decoder and encoder by
+engine's CRC, tar extractor and tar writer, td-inflate, td-regex and process fields by
+`#[path = "../../td-regex/src/regex.rs"]`,
+`#[path = "../../td-svc-model/src/stat_fields.rs"]`,
 `#[path = "../../td-util-model/src/model_archive.rs"]`,
 `#[path = "../../td-util-model/src/model_printf.rs"]`,
 `#[path = "../../td-util-model/src/model_bytes.rs"]`,

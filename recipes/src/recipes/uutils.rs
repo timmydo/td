@@ -28,6 +28,6 @@ pub fn recipe() -> Recipe {
         .features(&[
             "ls", "cat", "echo", "printf", "cp", "mv", "rm", "mkdir", "rmdir", "ln", "id", "df",
             "du", "chmod", "chown", "sleep", "sync", "date", "whoami", "tty", "mktemp", "touch",
-            "mknod", "kill", "readlink", "expr", "install", "mkfifo", "timeout", "stat",
+            "mknod", "kill", "readlink", "install", "mkfifo", "timeout", "stat",
         ])
 }
