@@ -54,6 +54,7 @@ fn copy_by(site: &Site, run: &Path, fake: impl Remote, waits: usize) -> Result<C
         account: ALICE,
         run: store_run(site),
         space: Space::ANY,
+        usable: &|| true,
         wait: &wait,
     };
     copy.run(Ok(fake), SESSION)
@@ -857,6 +858,7 @@ fn a_server_that_says_that_it_is_away_is_asked_less_and_less() {
             account: ALICE,
             run: store_run(&site),
             space: Space::ANY,
+            usable: &|| true,
             wait: &wait,
         };
         assert_eq!(copy.run(Ok(&fake), SESSION).unwrap().here, 4);
@@ -889,6 +891,7 @@ fn what_the_store_says_of_a_copy_does_not_fall_back() {
         account: ALICE,
         run: store_run(&site),
         space: Space::ANY,
+        usable: &|| true,
         wait: &wait,
     };
 
@@ -967,6 +970,7 @@ fn copy_tightly<'t>(
         account: ALICE,
         run: store_run(site),
         space: Space::ANY,
+        usable: &|| true,
         wait: &|_| false,
     };
     let remote = Tight {
@@ -1051,6 +1055,7 @@ fn a_message_waits_for_a_folder_that_had_no_memory() {
             account: ALICE,
             run: store_run(&site),
             space: Space::ANY,
+            usable: &|| true,
             wait: &|_| {
                 assert_eq!(fake.borrow().lists, 1);
                 let free = budget.limit() - budget.used();
@@ -1419,6 +1424,7 @@ fn nothing_is_copied_into_a_server_that_has_no_room_for_all_of_it() {
             account: ALICE,
             run: store_run(&site),
             space,
+            usable: &|| true,
             wait: &|_| false,
         };
         copy.run(Ok(&fake), SESSION)
@@ -1909,11 +1915,57 @@ fn a_run_ends_when_the_copy_is_opened_again() {
         account: ALICE,
         run: old,
         space: Space::ANY,
+        usable: &|| true,
         wait: &wait,
     };
     assert_eq!(copy.run(Ok(&fake), SESSION), Err(Halt::Closed));
     assert_eq!(state(&site), ("starting".into(), 0, 0, true));
     assert!(emails(&site).is_empty());
+}
+
+/// The clock is wrong before one write after the other. The run then ends and
+/// leaves its row open, and the same run goes on once the clock is right.
+#[test]
+fn a_run_writes_nothing_while_the_clock_is_wrong() {
+    let mut stored = BTreeSet::new();
+    for before in 0_usize.. {
+        let site = Site::new();
+        open(&site);
+        let fake = RefCell::new(account());
+        let (left, asked) = (Cell::new(before), Cell::new(0));
+        let usable = || {
+            asked.set(asked.get() + 1);
+            let is = left.get() > 0;
+            left.set(left.get().saturating_sub(1));
+            is
+        };
+        let run = |usable: &dyn Fn() -> bool| {
+            let copy = Copy {
+                store: site.service().store,
+                epoch: StoreEpoch::from_bytes(site.epoch),
+                account: ALICE,
+                run: store_run(&site),
+                space: Space::ANY,
+                usable,
+                wait: &|_| false,
+            };
+            copy.run(Ok(&fake), SESSION)
+        };
+        let done = run(&usable);
+        if asked.get() <= before {
+            assert_eq!(done.unwrap().here, 4);
+            break;
+        }
+        assert_eq!(done, Err(Halt::Ending), "{before}");
+        let (said, _, _, is_open) = state(&site);
+        assert!(is_open, "{before}");
+        assert_eq!(said == "starting", before == 0, "{before}: {said}");
+        stored.insert(emails(&site).len());
+        assert_eq!(run(&|| true).unwrap().here, 4, "{before}");
+        assert_eq!(emails(&site).len(), 4, "{before}");
+        assert!(!state(&site).3, "{before}");
+    }
+    assert_eq!(stored.len(), 5, "{stored:?}");
 }
 
 /// The operator closes the copy before the answer to one request after the

@@ -74,8 +74,11 @@ pub struct Copy<'a> {
     /// opened. It writes nothing any more once there is another one.
     pub run: u64,
     pub space: Space,
-    /// Wait for so long. False says that the program is to end.
+    /// Wait for so long. False says that the run is to end.
     pub wait: &'a dyn Fn(Duration) -> bool,
+    /// Whether the clock may be written into the store. While it may not the
+    /// run writes nothing, and `wait` ends it.
+    pub usable: &'a dyn Fn() -> bool,
 }
 
 /// The room for what the store grows by.
@@ -151,7 +154,7 @@ impl Count {
 /// Why a copy ended before its end.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Halt {
-    /// The program is to end. The copy goes on when it is started again.
+    /// It is to end now, and goes on when it is run again.
     Ending,
     /// It was ended by the operator, or never opened.
     Closed,
@@ -340,6 +343,7 @@ impl Copy<'_> {
             // The answer to the first telling was lost, or the owner was
             // faster.
             Ok(()) | Err(Halt::Closed) => done,
+            Err(Halt::Ending) => Err(Halt::Ending),
             Err(halt) => done.and(Err(halt)),
         }
     }
@@ -408,6 +412,16 @@ impl Run<'_> {
         Instant::now() + STEP
     }
 
+    /// Asked before each time that the store is written, which keeps the
+    /// time of that for good.
+    fn clock(&self) -> Result<(), Error> {
+        if (self.copy.usable)() {
+            Ok(())
+        } else {
+            Err(Error::Busy)
+        }
+    }
+
     /// Wait for `pause`, longer each time.
     fn rest(&self, pause: &mut Duration) -> Result<(), Halt> {
         if !(self.copy.wait)(*pause) {
@@ -455,6 +469,7 @@ impl Run<'_> {
             statement,
             args: &args,
         };
+        self.clock()?;
         // It says the same if it is told again.
         db.publish(&[call], until(job), |_, _| ())
             .map_err(refusal)?;
@@ -519,6 +534,7 @@ impl Run<'_> {
             statement,
             args: &args,
         };
+        self.clock()?;
         // It is the same if it is written again.
         db.publish(&[call], until(job), |_, _| ())
             .map_err(refusal)?;
@@ -1040,6 +1056,7 @@ impl Run<'_> {
         ]
         .map(Arg::Value);
         let head = ("copy_begin", begin.as_slice());
+        self.clock()?;
         match calls.publish(db, account, next, head, until(job))? {
             Ok(()) => Ok(true),
             Err(Refused::Aborted {

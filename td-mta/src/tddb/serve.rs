@@ -53,7 +53,7 @@ pub const LOOK: Duration = Duration::from_secs(30);
 /// How often to say what a service does, if that is what it did before.
 const SIGN: Duration = Duration::from_secs(60);
 /// How often to see whether the clock can still be used.
-const CLOCK: Duration = Duration::from_secs(1);
+pub(super) const CLOCK: Duration = Duration::from_secs(1);
 /// How long an entry of the log may take.
 const LOG: Duration = Duration::from_secs(2);
 

@@ -59,6 +59,7 @@ fn a_message_that_is_here_needs_no_memory() {
         account: AccountId::from_bytes([2; 16]),
         run: 1,
         space: Space::ANY,
+        usable: &|| true,
         wait: &|_| false,
     });
     let run = run.unwrap();

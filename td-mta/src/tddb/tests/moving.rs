@@ -524,3 +524,87 @@ fn a_service_that_is_killed_while_mail_comes_stores_nothing_twice() {
         assert_eq!(held, expected);
     }
 }
+
+/// The clock goes wrong in the middle of a copy. Nothing is asked or written
+/// then, and the copy goes on by itself once the clock is right.
+#[test]
+fn a_copy_waits_while_the_clock_is_wrong() {
+    let site = Site::new();
+    let [authority, chain, key] = issued("localhost");
+    let old = Old::new(&chain, &key, account());
+    let session = old.session();
+    let trust = TrustStore::from_pem(&authority).unwrap();
+    let files = TempDir::new("mail-clock").unwrap();
+    let file = |name: &str| files.path().join(name);
+    std::fs::write(file("resolv.conf"), "nameserver 127.0.0.1\n").unwrap();
+    let line = format!("{HOST} {LINE}\n");
+    let resolvers = "nameserver 127.0.0.1\n";
+    let machine = Machine::new(&site.budget, &line, resolvers, Listening::default()).unwrap();
+    let desk = UnixListener::bind(file("desk")).unwrap();
+    let time = file("time");
+    hear(&time, 0);
+    let control = Control::default();
+    let said = Mutex::new(Vec::new());
+    let say = |now: Said| said.lock().unwrap().push(now.state());
+    let program = program();
+    let process = Process {
+        store: site.service().store,
+        machine: &machine,
+        look: Duration::from_millis(100),
+        time: &time,
+        stop: &control,
+        say: &say,
+    };
+    let until = |what: &str, is: &dyn Fn() -> bool| {
+        let end = Instant::now() + PATIENCE;
+        while !is() {
+            assert!(Instant::now() < end, "{what}: {:?}", state(&site));
+            thread::sleep(Duration::from_millis(20));
+        }
+    };
+    // Its request for the second message is answered by half.
+    *old.last.lock().unwrap() = Some((7, false));
+    thread::scope(|scope| {
+        let _over = Over(&old, &control);
+        scope.spawn(|| old.serve());
+        let service = scope.spawn(|| process.copy(&desk, &program, &trust));
+        let visit = Visit::new(&file("desk"), PATIENCE).unwrap();
+        open_at(&site, &session);
+        let handed = Handed {
+            account: ALICE,
+            epoch: StoreEpoch::from_bytes(site.epoch),
+            run: store_run(&site),
+            space: crate::tddb::Space::ANY,
+            session: &session,
+            login: "me",
+            password: "pass wörd",
+        };
+        visit.copy(&handed).unwrap();
+        until("silent", &|| old.silent.load(Ordering::Acquire));
+        assert!(state(&site).3);
+        hear(&time, 3600);
+        until("told", &|| {
+            said.lock().unwrap().as_slice() == ["ready", "waiting-for-time"]
+        });
+        let before = (state(&site), changes::emails(&site).len());
+        *old.last.lock().unwrap() = None;
+        old.silent.store(false, Ordering::Release);
+        thread::sleep(Duration::from_millis(2500));
+        assert_eq!(old.fake.lock().unwrap().asked, 7);
+        assert_eq!((state(&site), changes::emails(&site).len()), before);
+        // Who comes to the desk is still told what is copied.
+        let visit = Visit::new(&file("desk"), PATIENCE).unwrap();
+        assert_eq!(visit.busy(), Some(ALICE));
+        drop(visit);
+        hear(&time, 0);
+        let whole = ("complete".to_owned(), 4, 4, false);
+        until("complete", &|| state(&site) == whole);
+        assert_eq!(changes::emails(&site).len(), 4);
+        assert_eq!(
+            *said.lock().unwrap(),
+            ["ready", "waiting-for-time", "ready"]
+        );
+        control.stop();
+        service.join().unwrap().unwrap();
+    });
+}

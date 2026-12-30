@@ -10,7 +10,7 @@
 //! account can come between.
 use super::{
     super::{
-        serve::{Ending, Process, Said, WAIT},
+        serve::{Ending, Process, Said, CLOCK},
         settings::{Secret, Unready},
         Copy, Halt, Space,
     },
@@ -24,6 +24,7 @@ use crate::{
     smtp_receiving::Control,
 };
 use std::{
+    cell::Cell,
     io::{Read, Write},
     net::Shutdown,
     os::unix::net::{UnixListener, UnixStream},
@@ -250,18 +251,22 @@ impl Process<'_> {
         })
     }
 
+    /// See to the visitors, also while the clock cannot be used: then no
+    /// copy goes on, and the commands hand none in.
     fn attend(&self, desk: &UnixListener, slot: &Mutex<Slot>) -> Result<(), Error> {
-        if !network_time::usable(self.time) {
-            (self.say)(Said::Waiting(Unready::Clock));
-            while !network_time::usable(self.time) {
-                if self.stop.stop_requested() {
-                    return Ok(());
-                }
-                self.stop.pause(WAIT);
-            }
-        }
-        (self.say)(Said::Ready);
+        let (mut said, mut looked) = (None, Instant::now());
         while !self.stop.stop_requested() {
+            if said.is_none() || looked.elapsed() >= CLOCK {
+                let now = match network_time::usable(self.time) {
+                    true => Said::Ready,
+                    false => Said::Waiting(Unready::Clock),
+                };
+                if said != Some(now) {
+                    (self.say)(now);
+                    said = Some(now);
+                }
+                looked = Instant::now();
+            }
             match desk.accept() {
                 // Whoever leaves without a word only looked.
                 Ok((visitor, _)) => drop(self.visited(visitor, slot)),
@@ -349,7 +354,15 @@ impl Process<'_> {
                 self.stop.pause(TURN);
                 continue;
             };
-            let go_on = || goes_on(self.stop, slot);
+            let usable = || network_time::usable(self.time);
+            // How the clock was a second ago at most.
+            let clock = Cell::new((usable(), Instant::now()));
+            let go_on = || {
+                if clock.get().1.elapsed() >= CLOCK {
+                    clock.set((usable(), Instant::now()));
+                }
+                clock.get().0 && goes_on(self.stop, slot)
+            };
             let wait = |time: Duration| {
                 let begun = Instant::now();
                 while go_on() {
@@ -368,11 +381,27 @@ impl Process<'_> {
                 run: job.run,
                 space: job.space,
                 wait: &wait,
+                usable: &usable,
+            };
+            let session = job.session();
+            let done = loop {
+                if !usable() {
+                    if !goes_on(self.stop, slot) {
+                        break Err(Halt::Ending);
+                    }
+                    self.stop.pause(CLOCK);
+                    continue;
+                }
+                clock.set((true, Instant::now()));
+                let there = Https::new(executable, session, trust, &job.basic, &go_on);
+                let done = copy.run(there, session);
+                // One that nobody else ended waits for the clock.
+                if done != Err(Halt::Ending) || !goes_on(self.stop, slot) {
+                    break done;
+                }
             };
             // What became of it is in the store, for the operator.
-            let session = job.session();
-            let there = Https::new(executable, session, trust, &job.basic, &go_on);
-            if let Err(Halt::Store(error)) = copy.run(there, session) {
+            if let Err(Halt::Store(error)) = done {
                 (self.say)(Said::Waiting(Unready::Store(error)));
                 (self.say)(Said::Ready);
             }

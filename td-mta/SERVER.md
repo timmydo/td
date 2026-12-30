@@ -183,15 +183,17 @@ clock on the machine itself: put the clock of its host right, and restart it.
 
 A service looks at the clock again every second while it works, the one that
 fills the search index before each text, and the one that gets the certificate
-before each time that it writes. When the clock can no longer be
+before each time that it writes. The one that copies an account does it every
+second, and before each time that it writes. When the clock can no longer be
 used, the service ends its work and waits as it did at the start: other
 servers are told to come again later, td-mail gets no connection, and nothing
-more is sent. Only what was under way is finished: a message that
+more is sent or copied. Only what was under way is finished: a message that
 another server completes within five seconds is still taken, the relay
 finishes the message it is sending and records the answer, since otherwise it
 could go out twice, and a text that is being added to the search index is
 completed. An answer of the certificate authority is not kept then, and asked
-for again. The services go on by themselves once the clock can be used.
+for again. The services go on by themselves once the clock can be used, a copy
+with what is not here yet.
 
 The store's own server writes the clock too, from when the store is made. When
 the clock jumps ahead by more than five minutes while it runs, it writes no time

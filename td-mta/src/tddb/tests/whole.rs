@@ -483,12 +483,16 @@ impl Place {
     /// The service that copies accounts, with a desk of its own, as the
     /// launcher makes one each time.
     pub fn copies(&self) -> Service {
+        let service = self.copies_at_once();
+        service.says("ready");
+        service
+    }
+
+    fn copies_at_once(&self) -> Service {
         let path = self.file("desk");
         let _ = std::fs::remove_file(&path);
         let desk = UnixListener::bind(path).unwrap();
-        let service = self.serve_at("copy", Some(desk.into()));
-        service.says("ready");
-        service
+        self.serve_at("copy", Some(desk.into()))
     }
 
     fn address(&self, role: &str) -> SocketAddr {
@@ -903,7 +907,8 @@ fn a_message_comes_in_and_its_answer_goes_out() {
         place.hear(3600);
         // An empty store: everything waits.
         let services = SERVICES.map(|role| place.serve(role));
-        for service in &services {
+        let copies = place.copies_at_once();
+        for service in services.iter().chain([&copies]) {
             service.says("waiting-for-time");
         }
         assert_eq!(attention(&place, None), ["machine-clock"]);
@@ -913,7 +918,7 @@ fn a_message_comes_in_and_its_answer_goes_out() {
         for service in &services {
             service.says("waiting-for-setup");
         }
-        let copies = place.copies();
+        copies.says("ready");
         let acme = place.serve("acme");
         acme.says("waiting-for-terms");
         let mut challenge = TcpStream::connect(place.address("acme")).unwrap();
@@ -997,7 +1002,7 @@ fn a_message_comes_in_and_its_answer_goes_out() {
         // A clock that goes wrong while they work sends them back to wait,
         // and who comes then is asked to come again.
         place.hear(3600);
-        for service in [&receive, &web, &relay, &upkeep] {
+        for service in [&receive, &web, &relay, &upkeep, &copies] {
             service.says("waiting-for-time");
         }
         let mut heard = String::new();
@@ -1005,7 +1010,7 @@ fn a_message_comes_in_and_its_answer_goes_out() {
         socket.read_to_string(&mut heard).unwrap();
         assert!(heard.starts_with("421 "), "{heard}");
         place.hear(0);
-        for service in [&receive, &web, &relay, &upkeep] {
+        for service in [&receive, &web, &relay, &upkeep, &copies] {
             service.says("ready");
         }
 
