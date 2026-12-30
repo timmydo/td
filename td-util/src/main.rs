@@ -40,6 +40,7 @@ mod cat;
 mod cmp;
 mod cpio;
 mod environment;
+mod filters;
 mod links;
 mod pathnames;
 mod sections;
@@ -193,6 +194,7 @@ const APPLETS: &[(&str, Applet)] = &[
     ("test", Applet::Text(test::run)),
     ("true", Applet::Bytes(truth::run)),
     ("uname", Applet::Text(uname::run)),
+    ("uniq", Applet::Bytes(filters::uniq)),
     ("unlink", Applet::Bytes(links::unlink)),
     ("wc", Applet::Bytes(sections::wc)),
     ("which", Applet::Text(which::run)),
@@ -626,6 +628,7 @@ mod confinement {
                 "environment.rs",
                 "fileattr.rs",
                 "fileops.rs",
+                "filters.rs",
                 "find.rs",
                 "flock.rs",
                 "free.rs",

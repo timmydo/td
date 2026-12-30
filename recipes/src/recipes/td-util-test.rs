@@ -96,11 +96,11 @@ pub fn recipe() -> Recipe {
                 "-c",
                 &format!(
                     "l=$('{bin}' --list) || {{ echo 'td-util --list failed' >&2; exit 1; }}; \
-                     for a in basename cat chmod chown clear cmp cpio diff dirname dmesg env false flock free gen_init_cpio gunzip gzip head hwcheck less link ln mkdir mv od printenv printf ps pwd readlink reset rm sha256sum sha512sum sleep tail tar tee test true uname unlink wc which yes zcat; do \
+                     for a in basename cat chmod chown clear cmp cpio diff dirname dmesg env false flock free gen_init_cpio gunzip gzip head hwcheck less link ln mkdir mv od printenv printf ps pwd readlink reset rm sha256sum sha512sum sleep tail tar tee test true uname uniq unlink wc which yes zcat; do \
                          printf '%s\\n' \"$l\" | grep -q -x -F \"$a\" || {{ echo \"td-util does not serve applet '$a'\" >&2; exit 1; }}; \
                      done; \
                      n=$(printf '%s\\n' \"$l\" | wc -l); \
-                     [ \"$n\" -eq 48 ] || {{ echo \"td-util serves $n applets, expected exactly 48 — update this check deliberately when adding one\" >&2; exit 1; }}; \
+                     [ \"$n\" -eq 49 ] || {{ echo \"td-util serves $n applets, expected exactly 49 — update this check deliberately when adding one\" >&2; exit 1; }}; \
                      exec 9>lock || exit 1; '{bin}' flock -n 9 || exit 1; \
                      rc=0; '{bin}' flock -n lock /usr/bin/true || rc=$?; [ \"$rc\" -eq 1 ] || exit 1; \
                      exec 9>&- || exit 1; '{bin}' flock -n lock /usr/bin/true || exit 1; \
@@ -203,6 +203,7 @@ pub fn recipe() -> Recipe {
                      test \"$(printf 'top\\nbottom\\n' | '{bin}' tail -n 1)\" = bottom || exit 1; \
                      test \"$(printf abc | '{bin}' wc -c)\" = 3 || exit 1; \
                      test \"$(printf td | '{bin}' tee td-tee)\" = td && test \"$(cat td-tee)\" = td || exit 1; \
+                     test \"$(printf 'a\\na\\n' | '{bin}' uniq)\" = a || exit 1; \
                      '{bin}' test -d / || {{ echo 'test -d / must exit 0 (true)' >&2; exit 1; }}; \
                      '{bin}' test -d /no-such-dir-xyz; \
                      [ $? -eq 1 ] || {{ echo 'test must exit 1 for false, not 2 — a boot script reads that as an error' >&2; exit 1; }}; \
