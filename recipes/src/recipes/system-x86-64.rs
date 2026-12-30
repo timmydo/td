@@ -1435,6 +1435,7 @@ const TD_UTIL_APPLETS: &[&str] = &[
     "false",
     "link",
     "unlink",
+    "basename",
 ];
 
 /// The core file/text userland, served by the uutils `coreutils` multicall (#547). Every
@@ -1447,9 +1448,8 @@ const TD_UTIL_APPLETS: &[&str] = &[
 const UUTILS_APPLETS: &[&str] = &[
     "ls", "cat", "echo", "printf", "pwd", "cp", "mv", "rm", "mkdir", "rmdir", "ln", "id", "env",
     "df", "du", "chmod", "chown", "sleep", "sync", "wc", "head", "tail", "sort", "date", "whoami",
-    "tty", "dd", "mktemp", "seq", "touch", "mknod", "kill", "readlink", "basename", "dirname",
-    "printenv", "cut", "tr", "expr", "tee", "uniq", "install", "mkfifo", "timeout", "yes", "fold",
-    "stat",
+    "tty", "dd", "mktemp", "seq", "touch", "mknod", "kill", "readlink", "dirname", "printenv",
+    "cut", "tr", "expr", "tee", "uniq", "install", "mkfifo", "timeout", "yes", "fold", "stat",
 ];
 
 enum CoreProbe {
@@ -4940,6 +4940,7 @@ fn td_util_probe_args(applet: &str) -> &'static str {
 
 fn td_util_probe_command(applet: &str) -> String {
     let whole = match applet {
+        "basename" => Some("/bin/basename /etc/os-release"),
         // Append the status so command substitution cannot trim stray newlines.
         "false" => Some("td_false=$(/bin/false 2>&1; echo \":$?\") && [ \"$td_false\" = \":1\" ]"),
         "uname" => Some("td_uname=$(/bin/uname -sm) && [ \"$td_uname\" = \"Linux x86_64\" ]"),
@@ -14784,6 +14785,40 @@ td_login() {
                     "{name} calls /bin/{called}, which its image does not pack - it would be \
                      a dangling symlink at boot; add it to a farm or call it through the \
                      busybox multiplexer"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn static_core_commands_have_one_provider() {
+        const STATIC_CORE: &[&str] = &["uname", "true", "false", "link", "unlink", "basename"];
+        let Step::ToolFarm { links } = post_rust_tool_farm() else {
+            panic!("missing build tools");
+        };
+        const IMAGE_ONLY: &[&str] = &["link", "unlink"];
+        for name in STATIC_CORE {
+            assert!(
+                TD_UTIL_APPLETS.contains(name),
+                "{name} missing from td-util"
+            );
+            assert!(!UUTILS_APPLETS.contains(name), "{name} returned to uutils");
+            let targets: Vec<_> = links
+                .iter()
+                .filter(|(n, _)| n.as_str() == *name)
+                .map(|(_, target)| target.as_str())
+                .collect();
+            if IMAGE_ONLY.contains(name) {
+                assert!(targets.is_empty(), "{name} is not a build input");
+            } else {
+                assert_eq!(targets, ["{in:td-util}/bin/td-util"], "{name}");
+            }
+        }
+        for (name, target) in &links {
+            if target == "{in:uutils}/bin/coreutils" {
+                assert!(
+                    UUTILS_APPLETS.contains(&name.as_str()),
+                    "{name} has left uutils"
                 );
             }
         }

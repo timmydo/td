@@ -40,6 +40,7 @@ mod cat;
 mod cmp;
 mod cpio;
 mod links;
+mod pathnames;
 // The engine's CRC, td-inflate's inflater and encoder and the rest of ENGINE
 // below, the ones source preparation trusts, rather than a second copy. The
 // confinement tests below pin each attribute and scan each file.
@@ -141,6 +142,7 @@ enum Applet {
 /// ONE table, so a name cannot exist without an arm or an arm without a name —
 /// `--list`, argv[0] dispatch, and the shipped /bin symlink farm all read it.
 const APPLETS: &[(&str, Applet)] = &[
+    ("basename", Applet::Bytes(pathnames::basename)),
     ("cat", Applet::Text(cat::run)),
     ("chmod", Applet::Text(fileattr::chmod)),
     ("chown", Applet::Text(fileattr::chown)),
@@ -621,6 +623,7 @@ mod confinement {
                 "links.rs",
                 "main.rs",
                 "od.rs",
+                "pathnames.rs",
                 "printf.rs",
                 "procfs.rs",
                 "ps.rs",
