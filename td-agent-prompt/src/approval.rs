@@ -8,7 +8,7 @@ pub const APPROVAL_SECONDS: u64 = 90;
 pub const WHY: usize = 512;
 
 const HEADING: &str = "TD-AGENT   Run this command as you?";
-const NOTES: [&str; 2] = [
+const NOTES: &[&str] = &[
     "It can use your files, keys and accounts.",
     "Its output goes to your model provider.",
 ];
