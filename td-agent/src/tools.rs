@@ -1169,6 +1169,16 @@ pub(crate) fn arguments_json(arguments: &str) -> Result<Json, td_json::ParseErro
     })
 }
 
+/// Whether two calls are to the same tool with the same arguments, their
+/// spacing and the order of an object's members aside.
+pub(crate) fn same_call(one: &crate::store::Call, other: &crate::store::Call) -> bool {
+    let canonical = |arguments: &str| Some(arguments_json(arguments).ok()?.to_canonical());
+    one.name == other.name
+        && (one.arguments == other.arguments
+            || canonical(&one.arguments)
+                .is_some_and(|text| canonical(&other.arguments) == Some(text)))
+}
+
 /// A call to `name` with `arguments` from a conversation: its arguments
 /// parsed, or why they cannot be, which the call is answered with and
 /// nothing is done.

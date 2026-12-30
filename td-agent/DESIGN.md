@@ -1497,7 +1497,8 @@ same words: the classifier
 is not asked about its commands. In a later request's history any
 goal is among the answers, not in `human`. A command is also the
 person's, with the classifier not asked, once they refused one in the
-task, and when it is the third same call in a row.
+task, and when it is the third same call in a row, compared as in §11,
+"Repetition".
 
 A request spoken as direct audio is put in words first, once in a task
 and only when it proposes a command the classifier is to judge. The

@@ -8608,17 +8608,7 @@ fn repeats(events: &[Event], reply: u64, at: usize) -> usize {
     let Some(this) = calls.get(at) else {
         return 0;
     };
-    let parsed = td_json::parse(&this.arguments).ok().map(canonical);
-    let same = |other: &&store::Call| {
-        other.name == this.name
-            && match (
-                &parsed,
-                td_json::parse(&other.arguments).ok().map(canonical),
-            ) {
-                (Some(one), Some(two)) => *one == two,
-                _ => other.arguments == this.arguments,
-            }
-    };
+    let same = |other: &&store::Call| tools::same_call(this, other);
     let before = events
         .get(..end)
         .unwrap_or_default()
@@ -8645,23 +8635,6 @@ fn repeats(events: &[Event], reply: u64, at: usize) -> usize {
         .take(REPEATS - 1)
         .take_while(same)
         .count()
-}
-
-/// `value` with every object's members in key order, so arguments the
-/// model wrote in another order compare equal.
-fn canonical(value: td_json::Json) -> td_json::Json {
-    match value {
-        td_json::Json::Obj(members) => {
-            let mut members: Vec<(String, td_json::Json)> = members
-                .into_iter()
-                .map(|(key, value)| (key, canonical(value)))
-                .collect();
-            members.sort_by(|one, other| one.0.cmp(&other.0));
-            td_json::Json::Obj(members)
-        }
-        td_json::Json::Arr(items) => td_json::Json::Arr(items.into_iter().map(canonical).collect()),
-        other => other,
-    }
 }
 
 #[cfg(test)]

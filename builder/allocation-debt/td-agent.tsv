@@ -53,10 +53,10 @@ td-agent/src/confirm.rs	allocating-conversion	10
 td-agent/src/confirm.rs	allocation-macro	37
 td-agent/src/confirm.rs	unchecked-growth-or-clone	15
 td-agent/src/conversation.rs	allocating-constructor	1
-td-agent/src/conversation.rs	allocating-conversion	154
+td-agent/src/conversation.rs	allocating-conversion	152
 td-agent/src/conversation.rs	allocation-macro	220
 td-agent/src/conversation.rs	heap-owner	3
-td-agent/src/conversation.rs	unchecked-growth-or-clone	355
+td-agent/src/conversation.rs	unchecked-growth-or-clone	354
 td-agent/src/cost.rs	allocating-conversion	1
 td-agent/src/cost.rs	allocation-macro	2
 td-agent/src/diagnostics.rs	allocating-conversion	27

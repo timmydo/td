@@ -297,7 +297,7 @@ impl Asked<'_> {
         let call = &last.next()?.call;
         let same = last
             .take(2)
-            .filter(|step| step.call.name == call.name && step.call.arguments == call.arguments)
+            .filter(|step| crate::tools::same_call(&step.call, call))
             .count();
         (same == 2).then_some(REPEATED)
     }
@@ -701,7 +701,8 @@ mod tests {
         /// The seconds the task has left, and those a call asks for.
         left: u32,
         seconds: Option<u64>,
-        /// The commands of the task before this one, and what came of each.
+        /// The commands of the task before this one, or their raw arguments,
+        /// and what came of each.
         before: &'a [(&'a str, &'a str)],
         clip: bool,
     }
@@ -782,7 +783,11 @@ mod tests {
             for (command, output) in self.before {
                 let mut current = instructions.current.lock().unwrap();
                 let progress = &mut current.as_mut().unwrap().progress;
-                let step = progress.called(&a, &call(command)).unwrap();
+                let mut call = call(command);
+                if command.starts_with('{') {
+                    call.arguments = command.to_string();
+                }
+                let step = progress.called(&a, &call).unwrap();
                 step.output = output.to_string();
             }
             let answer = crate::client::Completion {
@@ -1112,9 +1117,14 @@ mod tests {
         let provider = allowing(root, 1);
         let refused = format!("{NOT_RUN}{REFUSED}\n");
         let same = [("echo ran", "said"), ("echo ran", "said")];
+        let respaced = [
+            (r#"{ "command" : "echo ran" }"#, "said"),
+            (r#"{"command":"echo r\u0061n"}"#, "said"),
+        ];
         for (before, why) in [
             (&[("echo x", refused.as_str())][..], "you refused a command"),
             (&same, "third same command"),
+            (&respaced, "third same command"),
         ] {
             let (told, shown, spent) = Case {
                 before,
