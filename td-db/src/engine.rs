@@ -17,7 +17,7 @@ use crate::btree::{self, Budget, Cursor, Direction, Root, Start, Step, Writer, M
 use crate::bytes::{put, put_u64, u64_at};
 use crate::cache::{Cache, Reads};
 use crate::checksum::H128;
-use crate::db::{need_tag, Attached, Db, Leave, LogState, Need, Snapshot};
+use crate::db::{need_tag, Attached, Db, Leave, LogState, Need, Needs, Snapshot};
 use crate::error::{
     Error, BUSY_CACHE, BUSY_CACHE_TABLE, BUSY_GROUP_ALLOCS, BUSY_GROUP_RETRY, BUSY_LOG_FULL,
     BUSY_RELEASES, BUSY_SPACE_WAIT, BUSY_TXN_CACHE, LOG_TOO_LARGE,
@@ -856,6 +856,13 @@ pub struct Engine<'d, S: Storage + Copy, C: Clock> {
     grow_step: u64,
     grow_below: u64,
     wanted: Option<Wanted>,
+    /// What refused requests wait for, until one of them can go on: the
+    /// smallest need noted, and the count that publishes new blocks for
+    /// an upload found scattered. Neither is ever dropped without
+    /// `turned`, which tells them all to ask again.
+    least: Option<Need>,
+    pieces: Option<u64>,
+    turned: bool,
     /// What the need that last started a growth lacked.
     lacked: Option<Lacked>,
     next_slice_ns: u64,
@@ -1061,6 +1068,9 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
             grow_step,
             grow_below,
             wanted: None,
+            least: None,
+            pieces: None,
+            turned: false,
             lacked: None,
             next_slice_ns: now,
             needed_slice_ns: now,
@@ -1264,7 +1274,9 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
     /// short or once a write or an upload was refused for room, or 60 s
     /// with commits pending. Releases a snapshot or a hold pins count
     /// for none of these, so that a hold never makes one due again at
-    /// once. Under space pressure while releases wait
+    /// once; a need told to wait for a checkpoint makes one due though
+    /// all is pinned, and once, for the growth to judge it after. Under
+    /// space pressure while releases wait
     /// that a hold pins, the holds are revoked (DESIGN.md §17), and a
     /// checkpoint is then due to reclaim what they kept.
     pub fn needs_checkpoint(&mut self) -> bool {
@@ -1330,6 +1342,9 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
             || (behind && since >= CHECKPOINT_INTERVAL_NS)
             || self.linked_bytes >= CHECKPOINT_BLOB_BYTES
             || self.publish_due(release_room)
+            || (self.grow == GrowState::Idle
+                && self.can_grow()
+                && self.wanted.is_some_and(|w| !self.judged(&w)))
     }
 
     /// Data blocks the last checkpoint reclaimed, the free set's own
@@ -1860,8 +1875,8 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         )?;
         self.write_receipt(t.role, &t.op_id, &head, result, guard)?;
         // A need this request was refused for is served.
-        if self.txn_tag != 0 && self.wanted.is_some_and(|w| w.need.from == self.txn_tag) {
-            self.wanted = None;
+        if self.txn_tag != 0 {
+            self.served(self.txn_tag);
         }
         Ok(())
     }
@@ -2587,7 +2602,7 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
                     .txn_ops
                     .saturating_sub(self.txn_guarded)
                     .saturating_mul(per_op);
-                self.note_need(Need {
+                let need = Need {
                     base: need_blocks
                         .saturating_sub(leave.of(self.reserve))
                         .saturating_add(held)
@@ -2595,6 +2610,10 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
                     leave,
                     waiting: e != Error::Space,
                     from: self.txn_tag,
+                };
+                self.note_refused(Needs {
+                    all: need,
+                    least: need,
                 });
             }
             return Err(e);
@@ -3521,14 +3540,19 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         // failed on an error after a growth's length change (DESIGN.md
         // §6): no upload reserves in a free set its superblock does not
         // count.
+        let mut late = 0;
         self.reclaimed = db.synced_free(|free| {
             let r = store.checkpoint_publishing(free, &next, pins, publish);
             if store.superblock().block_count != before {
                 // Uploads refused until now had none of the new blocks.
-                db.take_scattered();
+                late = db.take_scattered();
             }
             (r, store.failed())
         })?;
+        // A transaction's need is an estimate, which fewer blocks may do
+        // for, and any may join a scattered upload's pieces.
+        let gave = self.reclaimed > 0 || self.store.superblock().block_count != before;
+        self.turned |= late > 0 || (gave && self.owes_turn());
         if ripe && self.store.superblock().block_count == before {
             self.withheld = self.withheld.saturating_add(1);
         }
@@ -3740,10 +3764,52 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         }
     }
 
-    /// Whether a refused request's need is held: a growth that fills
-    /// publishes for it as soon as it may.
+    /// Whether a refused request waits for blocks: a growth that fills
+    /// pauses less for it, and publishes as soon as that may serve it.
     pub fn holds_need(&self) -> bool {
-        self.wanted.is_some()
+        self.wanted.is_some() || self.least.is_some() || self.pieces.is_some()
+    }
+
+    /// Whether the requests refused for want of blocks should ask again,
+    /// told once: a checkpoint gave blocks, the free ones met the smallest
+    /// of their needs, or what they wait for was dropped and nothing works
+    /// toward it. Until then asking again gives the same refusal, however
+    /// often the engine is stepped. Asked between groups (DESIGN.md §16,
+    /// "Growth").
+    pub fn take_turn(&mut self) -> Result<bool, Error> {
+        self.settle()?;
+        Ok(std::mem::take(&mut self.turned))
+    }
+
+    /// Whether requests refused are owed a turn.
+    pub(crate) fn owes_turn(&self) -> bool {
+        self.least.is_some() || self.pieces.is_some()
+    }
+
+    /// Drop what refused requests wait for once it came, or once nothing
+    /// brings it, and say so.
+    fn settle(&mut self) -> Result<(), Error> {
+        if self.least.is_none() && self.pieces.is_none() {
+            return Ok(());
+        }
+        let available = self.db.free_set()?.available();
+        let published = self.store.superblock().block_count;
+        // No growth runs, awaits its publish or is asked for. One that
+        // may not start answers the requests by itself.
+        let nothing = self.grow == GrowState::Idle
+            && self.filled()? < published.saturating_add(self.least_growth);
+        if self.least.is_some_and(|n| {
+            available >= n.blocks(self.reserve)
+                || (nothing && self.can_grow() && self.wanted.is_none())
+        }) {
+            self.least = None;
+            self.turned = true;
+        }
+        if self.pieces.is_some_and(|p| published >= p || nothing) {
+            self.pieces = None;
+            self.turned = true;
+        }
+        Ok(())
     }
 
     /// Whether automatic growth may start: a step is configured, the
@@ -3776,10 +3842,11 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
     pub fn grow_step(&mut self) -> Result<Grow, Error> {
         self.live()?;
         self.take_needs()?;
+        self.settle()?;
         let scattered = self.db.take_scattered();
         let now = self.db.clock().monotonic_ns();
-        match self.grow {
-            GrowState::Waiting { until_ns, .. } if now < until_ns => Ok(Grow::Idle),
+        let g = match self.grow {
+            GrowState::Waiting { until_ns, .. } if now < until_ns => Grow::Idle,
             GrowState::Waiting {
                 target: Some(target),
                 ..
@@ -3787,15 +3854,36 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
                 self.grow = GrowState::Filling { target };
                 self.grow_moved_ns = now;
                 self.pace = Pace::new(self.db.slice());
-                Ok(Grow::Resumed)
+                Grow::Resumed
             }
             GrowState::Waiting { target: None, .. } => {
                 self.grow = GrowState::Idle;
-                self.trigger(scattered, now)
+                self.trigger(scattered, now)?
             }
-            GrowState::Filling { target } => self.fill_step(target, now),
-            GrowState::Idle => self.trigger(scattered, now),
+            GrowState::Filling { target } => self.fill_step(target, now)?,
+            GrowState::Idle => self.trigger(scattered, now)?,
+        };
+        if scattered > 0 {
+            self.note_pieces(scattered)?;
         }
+        Ok(g)
+    }
+
+    /// An upload of `blocks`, found scattered, waits for the growth there
+    /// is now: for as many new blocks as hold it, or, where they are more
+    /// than it gives, for all of them.
+    fn note_pieces(&mut self, blocks: u64) -> Result<(), Error> {
+        let published = self.store.superblock().block_count;
+        let count = match self.grow {
+            GrowState::Filling { target } => self.need_target(Need::whole(blocks), 0).min(target),
+            GrowState::Idle if self.filled()? >= published.saturating_add(self.least_growth) => {
+                published.saturating_add(1)
+            }
+            // No growth: it is refused.
+            GrowState::Idle | GrowState::Waiting { .. } => return Ok(()),
+        };
+        self.pieces = Some(self.pieces.map_or(count, |p| p.min(count)));
+        Ok(())
     }
 
     /// When the next [`grow_step`](Self::grow_step) can do something,
@@ -3882,14 +3970,7 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
             return Ok(self.start(target, Why::Need, now));
         }
         if scattered > 0 {
-            // All of it in new blocks: those free now meet the reserve.
-            let whole = Need {
-                base: scattered,
-                leave: Leave::None,
-                waiting: false,
-                from: 0,
-            };
-            let target = self.need_target(whole, 0);
+            let target = self.need_target(Need::whole(scattered), 0);
             return Ok(self.start(target, Why::Scattered, now));
         }
         let below = self.grow_below.min(published / 4);
@@ -3962,7 +4043,7 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
     /// one while a request waits for the room, or for a checkpoint that
     /// may not give it.
     fn slice_due_ns(&self) -> u64 {
-        if self.wanted.is_some() {
+        if self.holds_need() {
             self.needed_slice_ns
         } else {
             self.next_slice_ns
@@ -4008,14 +4089,36 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         });
     }
 
-    /// Take the uploads' need from the `Db`'s cell.
-    fn take_needs(&mut self) -> Result<(), Error> {
-        let served = self.db.take_served();
-        if served != 0 && self.wanted.is_some_and(|w| w.need.from == served) {
+    /// Note what refused requests of these needs wait for.
+    fn note_refused(&mut self, needs: Needs) {
+        self.note_need(needs.all);
+        self.least = Some(match self.least {
+            Some(n) => n.lesser(needs.least, self.reserve),
+            None => needs.least,
+        });
+    }
+
+    /// The request tagged `tag` was granted: what was noted for it alone
+    /// is served.
+    fn served(&mut self, tag: u64) {
+        if self.wanted.is_some_and(|w| w.need.from == tag) {
             self.wanted = None;
         }
-        if let Some(need) = self.db.take_need()? {
-            self.note_need(need);
+        if self.least.is_some_and(|n| n.from == tag) {
+            self.least = None;
+            self.turned = true;
+        }
+    }
+
+    /// Take the uploads' needs from the `Db`'s cell.
+    fn take_needs(&mut self) -> Result<(), Error> {
+        let served = self.db.take_served();
+        if served != 0 {
+            self.served(served);
+        }
+        self.turned |= self.db.take_forgot();
+        if let Some(needs) = self.db.take_need()? {
+            self.note_refused(needs);
         }
         Ok(())
     }
@@ -4105,7 +4208,10 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
             self.grow_step
         }
         .max(self.least_growth);
-        self.wanted.is_some() || unpublished >= step
+        self.wanted.is_some()
+            || self.least.is_some()
+            || self.pieces.is_some_and(|p| count >= p)
+            || unpublished >= step
     }
 
     /// The count a checkpoint may publish now: what is filled, but

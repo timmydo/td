@@ -1674,12 +1674,20 @@ by 16 MiB whenever under 4 MiB is left. Room that a checkpoint or a
 reader's end will give back counts as room here: deleting and writing
 as much again does not grow the store.
 
-A transaction or `blob_begin` refused `Space` for lack of blocks
-requests growth of at least the shortfall and at least a step. Retry
-after growth. An upload that the 64 largest runs of free blocks do not
-hold also fails with `Space`, and requests growth by its whole size: the
+A transaction or `blob_begin` that lacks blocks requests growth of at
+least the shortfall and at least a step, and the server holds it until
+there is room: a transaction up to its deadline, an upload up to its
+timeout, at most 9 s. The client need not send it again and sees only a
+slow answer. It is answered `Space` when that time is over, as it can be
+before the least growth is filled on a disk under 1.2 MB/s, or under
+2.2 MB/s for a transaction of 5 s: send it again after the growth. It is
+answered `Space` at once when no growth can help: growth is off, the
+store is at `max-size`, or the filesystem has no space.
+
+An upload that the 64 largest runs of free blocks do not
+hold requests growth by its whole size, and is held likewise: the
 log says "an upload found its room in too many pieces". One refused while
-another growth fills requests it when sent again afterwards. With
+another growth fills waits for that one first. With
 `blob-max` up to 64 MiB, the default, such uploads grow the store by
 little more than what is written meanwhile, deleted or given up blobs
 included; with a larger one they grow it by more, and from near 512 MiB
@@ -1690,9 +1698,9 @@ join some.
 A refusal for room a checkpoint will free (`Busy`, "space awaits a
 checkpoint") makes the server checkpoint at once; if a snapshot,
 backup or export keeps that room from coming back, the store grows by
-what is still lacking, rather than end a backup for space. No client
-waits on a growth. A test delivering half-MiB blobs into an 8 MiB store
-with `max-size 32M` logged:
+what is still lacking, rather than end a backup for space. Such a request
+is held as above, and answered `Busy` if there is no room in time. A test
+delivering half-MiB blobs into an 8 MiB store with `max-size 32M` logged:
 
 ```text
 td-db-server: growing from 8388608 to 16777216 bytes: under grow-below
@@ -1704,11 +1712,15 @@ td-db-server: space is low: 8380416 bytes usable of 33554432; the store cannot g
 td-db-server: a request was refused for space (1 since start)
 ```
 
-The server appends 8 MiB at a time between commit groups, each slice
-written and synced, and starts the next slice only once as long as the
-last one took has passed, so a growth takes at most half the writer's
-time and a commit waits behind at most one slice (DESIGN §20 measured a
-commit's median unchanged and its p99 at 65 ms beside a fill). Any
+The server appends up to 8 MiB at a time between commit groups, each
+slice written and synced. The first is 128 KiB, and the next ones are
+sized by the disk's speed to take about half a second, so that a commit
+waits behind the bytes of at most one slice, 1 s of them at most on a
+disk of 256 KiB/s or more. The next slice starts only once as long as the
+last one took has passed, at most 1 s, or an eighth of that while a
+request is held for the room, so a growth nobody waits for takes at most
+half the writer's time (DESIGN §20 measured a commit's median unchanged
+and its p99 at 65 ms beside a fill). Any
 checkpoint during a fill, such as a busy writer's, publishes what is
 filled up to the least growth short of the target, once that is the
 least growth or more, so a growth can be published in parts, each a

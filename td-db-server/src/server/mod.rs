@@ -37,6 +37,8 @@ pub(crate) use conn::{EXPIRE_READ, PAUSED_FLAGS, PAUSE_FLAGS};
 #[cfg(test)]
 pub(crate) use hold::{PAUSED_STATUS, PAUSE_STATUS};
 #[cfg(test)]
+pub(crate) use room::HELD;
+#[cfg(test)]
 pub(crate) use serve::{audit_bytes, effective_uid, serve_with_budget, upload_sets, AS_ROOT};
 pub(crate) use serve::{audit_store, budget_limit};
 pub use serve::{serve, Exit, Fail, Options, Where};
@@ -45,7 +47,7 @@ pub use serve::{serve, Exit, Fail, Options, Where};
 pub(crate) use tset::{on_blob, Set, Sets, SET_BYTES};
 pub(crate) use writer::EXEC_BYTES;
 #[cfg(test)]
-pub(crate) use writer::{FAIL_BUILDER, FAIL_GENERATION};
+pub(crate) use writer::{FAIL_BUILDER, FAIL_GENERATION, FAIL_QUEUED};
 
 use crate::catalog::Catalog;
 use crate::config::{Config, Role, ADMIN_SLOTS, ROLES_MAX};
@@ -197,59 +199,72 @@ impl Queue {
         self.moved.notify_all();
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        lock(&self.inner).len == 0
+    }
+
     /// Open or close it; a closed queue takes nothing more.
     pub(crate) fn set_open(&self, open: bool) {
         lock(&self.inner).open = open;
     }
 }
 
+/// What the writer posts of one request, in its slot's buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Posted {
+    /// Its answer.
+    Answer,
+    /// Its answer, by which a transaction is refused for want of blocks,
+    /// nothing of it applied: a growth may give them.
+    Short(td_db::error::Error),
+}
+
 /// A slot's answer is ready.
 pub(crate) struct Mail {
-    done: Mutex<bool>,
+    done: Mutex<Option<Posted>>,
     posted: Condvar,
 }
 
 impl Mail {
     fn new() -> Self {
         Self {
-            done: Mutex::new(false),
+            done: Mutex::new(None),
             posted: Condvar::new(),
         }
     }
 
     pub(crate) fn arm(&self) {
-        *lock(&self.done) = false;
+        *lock(&self.done) = None;
     }
 
-    pub(crate) fn post(&self) {
-        *lock(&self.done) = true;
+    pub(crate) fn post(&self, posted: Posted) {
+        *lock(&self.done) = Some(posted);
         self.posted.notify_all();
     }
 
-    /// Wait for the answer: true once posted, false if `gone` says no
+    /// Wait for the answer: what was posted, or `None` if `gone` says no
     /// writer will post it, so that a lost post cannot hold a thread.
     /// `gone` is asked each tick with nothing locked: a keepalive it
     /// writes never holds up the post. A posted answer always wins: a
     /// writer that posts and then ends while `gone` runs is seen posted.
-    pub(crate) fn wait(&self, gone: &mut dyn FnMut() -> bool) -> bool {
+    pub(crate) fn wait(&self, gone: &mut dyn FnMut() -> bool) -> Option<Posted> {
         loop {
-            if *lock(&self.done) {
-                return true;
+            let posted = *lock(&self.done);
+            if posted.is_some() {
+                return posted;
             }
             let ended = gone();
             let g = lock(&self.done);
-            if *g {
-                return true;
-            }
-            if ended {
-                return false;
+            if g.is_some() || ended {
+                return *g;
             }
             let g = match self.posted.wait_timeout(g, TICK) {
                 Ok((g, _)) => g,
                 Err(p) => p.into_inner().0,
             };
-            if *g {
-                return true;
+            if g.is_some() {
+                return *g;
             }
         }
     }
@@ -634,8 +649,6 @@ pub(crate) struct St<'d> {
     pub received_ns: u64,
     /// Until when the transaction may be held for room.
     pub room_until: Instant,
-    /// The writer's answer refuses the transaction for want of blocks.
-    pub short: Option<td_db::error::Error>,
     /// Uploads and tickets counted against its role.
     pub held: u32,
     /// When the upload, and each ticket, expires, on the store's
@@ -735,7 +748,6 @@ impl Conn<'_> {
                 ids_len: 0,
                 received_ns: 0,
                 room_until: Instant::now(),
-                short: None,
                 held: 0,
                 upload_until: 0,
                 ticket_until: [0; MAX_UPLOADS],

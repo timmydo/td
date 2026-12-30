@@ -10,8 +10,8 @@ use super::answer;
 use super::growlog::unpack;
 use super::room::{short, UPLOAD_HOLD};
 use super::{
-    encode, lock, Conn, Gen, Held, Hub, Refused, SSnap, Slot, St, Uploading, DONE_AT, GROW_AT_MAX,
-    GROW_FILLING, GROW_OFF, GROW_WAITING, SNAPSHOT_IDLE, TICK,
+    encode, lock, Conn, Gen, Held, Hub, Posted, Refused, SSnap, Slot, St, Uploading, DONE_AT,
+    GROW_AT_MAX, GROW_FILLING, GROW_OFF, GROW_WAITING, SNAPSHOT_IDLE, TICK,
 };
 use crate::exec::{Call, ExecError, Executor};
 use crate::file;
@@ -470,14 +470,12 @@ fn writer(
                 return refuse_queue(&mut g, stopping());
             }
         };
-        let g = lock(slot);
-        let until = g.conn.st.room_until;
-        if !posted || g.conn.st.short.is_none() {
-            break (own, posted, g);
-        }
+        let Some(Posted::Short(e)) = posted else {
+            break (own, posted.is_some(), lock(slot));
+        };
         // Nothing of it was applied: it may run again as it is, here
         // rather than by a client that knows no better.
-        drop(g);
+        let until = lock(slot).conn.st.room_until;
         if hub.room.wait(turns, until, &gone) {
             continue;
         }
@@ -485,10 +483,10 @@ fn writer(
         if gone() {
             return refuse_queue(&mut g, stopping());
         }
-        if g.conn.st.short == Some(Error::Space) {
+        if e == Error::Space {
             hub.engine.space_refusals.fetch_add(1, Ordering::Relaxed);
         }
-        break (own, posted, g);
+        break (own, true, g);
     };
     g.conn.have = 0;
     if let Some(o) = own {
@@ -533,7 +531,7 @@ fn queue_wait(
     enqueue: &mut dyn FnMut() -> bool,
     gone: &dyn Fn() -> bool,
     every: Duration,
-) -> Result<(Option<Own>, bool), Option<Own>> {
+) -> Result<(Option<Own>, Option<Posted>), Option<Own>> {
     mail.arm();
     let mut own = take();
     if !enqueue() {
@@ -1665,7 +1663,7 @@ mod tests {
                     let mut two = vec![0; 2 * keepalive_frame().len()];
                     let mut peer = peer;
                     let read = peer.read_exact(&mut two);
-                    mail.post();
+                    mail.post(Posted::Answer);
                     read.unwrap();
                     frames.send(two).unwrap();
                 });
@@ -1680,7 +1678,7 @@ mod tests {
                 Duration::from_millis(50),
             );
             let (o, posted) = r.ok().unwrap();
-            assert!(posted);
+            assert_eq!(posted, Some(Posted::Answer));
             own = o;
         });
         // Every frame whole, and the answer's after them all: written
@@ -1706,10 +1704,14 @@ mod tests {
         mail.arm();
         // The writer posts, then ends, while the wait asks whether it is
         // gone: its answer is taken, not refused as lost.
-        assert!(mail.wait(&mut || {
-            mail.post();
+        let posted = mail.wait(&mut || {
+            mail.post(Posted::Short(Error::Space));
             true
-        }));
+        });
+        assert_eq!(posted, Some(Posted::Short(Error::Space)));
+        // The slot's next request has none until it is posted.
+        mail.arm();
+        assert_eq!(mail.wait(&mut || true), None);
     }
 
     #[test]
@@ -1724,7 +1726,7 @@ mod tests {
                 while !asked.load(Ordering::SeqCst) {
                     std::thread::yield_now();
                 }
-                mail.post();
+                mail.post(Posted::Answer);
                 done.store(true, Ordering::SeqCst);
             });
             // A keepalive's write to a slow reader: it ends only once the
@@ -1739,7 +1741,7 @@ mod tests {
                 within = done.load(Ordering::SeqCst);
                 false
             });
-            assert!(posted);
+            assert_eq!(posted, Some(Posted::Answer));
             assert!(within, "the post waited for the keepalive");
         });
     }

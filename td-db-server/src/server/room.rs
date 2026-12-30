@@ -20,15 +20,17 @@ pub(crate) fn short(e: &Error) -> bool {
     matches!(e, Error::Space | Error::Busy(BUSY_SPACE_WAIT))
 }
 
-/// What the writer's last pass left.
+/// Requests held in the process, for a test that waits for one.
+#[cfg(test)]
+pub(crate) static HELD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// What the writer's passes left.
 #[derive(Default)]
 struct State {
-    passes: u64,
-    /// Passes after which a refused request should ask again.
+    /// Passes that told refused requests to ask again.
     turns: u64,
-    /// The growth may give room, and is filling.
-    gives: bool,
-    filling: bool,
+    /// The last one left no growth that may give room.
+    refuses: bool,
     waiting: usize,
 }
 
@@ -45,14 +47,13 @@ impl Room {
     }
 
     /// The writer's pass ends: whether refused requests should ask again,
-    /// whether the growth may give them room, and whether it is filling.
-    pub(crate) fn passed(&self, turn: bool, gives: bool, filling: bool) {
+    /// as the engine says ([`td_db::engine::Engine::take_turn`]), and
+    /// whether a growth may give them room.
+    pub(crate) fn passed(&self, turn: bool, gives: bool) {
         let mut s = lock(&self.state);
-        s.passes = s.passes.wrapping_add(1);
         s.turns = s.turns.wrapping_add(u64::from(turn));
-        s.gives = gives;
-        s.filling = filling;
-        if s.waiting > 0 {
+        s.refuses = !gives;
+        if s.waiting > 0 && (turn || !gives) {
             drop(s);
             self.moved.notify_all();
         }
@@ -63,8 +64,9 @@ impl Room {
     /// growth gives it room, `until` has passed or `gone` says so.
     pub(crate) fn wait(&self, turns: u64, until: Instant, gone: &dyn Fn() -> bool) -> bool {
         let mut s = lock(&self.state);
-        let refused = s.passes;
         s.waiting += 1;
+        #[cfg(test)]
+        HELD.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let again = loop {
             let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() || gone() {
@@ -74,13 +76,8 @@ impl Room {
                 break true;
             }
             // Only a wait for the filesystem that ends turns this.
-            if s.passes > 0 && !s.gives {
+            if s.refuses {
                 break false;
-            }
-            // A pass begun since the refusal took its need: with no
-            // growth filling, the need is met or something else is.
-            if !s.filling && s.passes.wrapping_sub(refused) >= 2 {
-                break true;
             }
             s = match self.moved.wait_timeout(s, left.min(TICK)) {
                 Ok((s, _)) => s,
@@ -88,6 +85,8 @@ impl Room {
             };
         };
         s.waiting -= 1;
+        #[cfg(test)]
+        HELD.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         again
     }
 }
@@ -102,18 +101,19 @@ mod tests {
         Instant::now() + Duration::from_millis(30)
     }
 
-    /// Held while the growth fills, a request asks again only when told
-    /// to, also of a turn that came before it waits.
+    /// Held while a growth may give it room, a request asks again only
+    /// when told to, however many passes go by, also of a turn that came
+    /// before it waits.
     #[test]
     fn a_request_is_held_until_a_turn() {
         let r = Room::default();
-        r.passed(false, true, true);
+        r.passed(false, true);
         let turns = r.turns();
         for _ in 0..5 {
-            r.passed(false, true, true);
+            r.passed(false, true);
         }
         assert!(!r.wait(turns, soon(), &|| false));
-        r.passed(true, true, true);
+        r.passed(true, true);
         assert!(r.wait(turns, Instant::now() + LONG, &|| false));
         let turns = r.turns();
         std::thread::scope(|s| {
@@ -121,8 +121,8 @@ mod tests {
             while lock(&r.state).waiting == 0 {
                 std::thread::yield_now();
             }
-            r.passed(false, true, true);
-            r.passed(true, true, true);
+            r.passed(false, true);
+            r.passed(true, true);
             assert!(matches!(h.join(), Ok(true)));
         });
         assert_eq!(lock(&r.state).waiting, 0);
@@ -133,30 +133,11 @@ mod tests {
     #[test]
     fn a_request_that_no_growth_serves_is_not_held() {
         let r = Room::default();
-        r.passed(false, false, false);
+        r.passed(false, false);
         let began = Instant::now();
         assert!(!r.wait(r.turns(), began + LONG, &|| false));
-        r.passed(false, true, true);
+        r.passed(false, true);
         assert!(!r.wait(r.turns(), began + LONG, &|| true));
         assert!(began.elapsed() < LONG);
-    }
-
-    /// With no growth filling yet, it asks again once a pass that began
-    /// after the refusal has ended.
-    #[test]
-    fn a_request_asks_again_after_a_pass_that_started_nothing() {
-        let r = Room::default();
-        r.passed(false, true, false);
-        let turns = r.turns();
-        assert!(!r.wait(turns, soon(), &|| false));
-        std::thread::scope(|s| {
-            let h = s.spawn(|| r.wait(turns, Instant::now() + LONG, &|| false));
-            while lock(&r.state).waiting == 0 {
-                std::thread::yield_now();
-            }
-            r.passed(false, true, false);
-            r.passed(false, true, false);
-            assert!(matches!(h.join(), Ok(true)));
-        });
     }
 }

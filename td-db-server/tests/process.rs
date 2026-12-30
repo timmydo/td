@@ -6207,6 +6207,102 @@ fn a_transaction_is_held_until_the_growth_it_starts_gives_it_room() {
     assert!(log.contains("bytes: a request lacked "), "{log}");
 }
 
+/// Two clients held for room at once, while a snapshot pins all that a
+/// checkpoint could give back and no growth fills yet: neither is
+/// refused, but by a disk too slow for its deadline, and neither asks
+/// again before something changed. Each time one asks is a group that
+/// commits nothing.
+#[test]
+fn requests_held_beside_each_other_ask_again_only_when_something_changed() {
+    const ROWS: u32 = 16;
+    let source = format!("{ROOM}command del(id u32) for app {{ delete from t where id = $id; }}\n");
+    let g = gid();
+    let f = Fixture::with_args(
+        Some(&source),
+        &format!(
+            "connections 4\nsnapshot-max-ms {}\nmax-size 64M\ngrow-below 0\nrole app group {g}\n",
+            wire::SNAPSHOT_AGE_MAX_MS
+        ),
+        &["--size", "16M"],
+    );
+    let child = f.start();
+    let b = budget();
+    let s = Schema::parse(source.as_bytes(), &b).unwrap();
+    let mut c = connect(&f, "app", &s, &b);
+    let e = c
+        .hello(&digest(source.as_bytes()), "c")
+        .unwrap()
+        .store_epoch;
+    let fill = |c: &mut Client<'_, Sock>, row: u32, bytes: u64| {
+        let id = upload_held(&f, c, &distinct(bytes, row));
+        let statement = c.statement("putb").unwrap();
+        let args = [
+            Arg::Value(Value::Uint(row.into())),
+            Arg::Value(Value::Bytes(b"")),
+            Arg::Value(Value::Blob(&id)),
+        ];
+        let calls = [CallIn {
+            statement,
+            args: &args,
+        }];
+        commit(c, e, 30, &calls);
+    };
+    // All but 2 MiB in two blobs, one of them deleted under a snapshot,
+    // with nothing left that a checkpoint may free.
+    fill(&mut c, 1, 6 * MIB);
+    let left = space(&f)["free_bytes"];
+    fill(&mut c, 2, left - 2 * MIB);
+    let mut r = connect(&f, "app", &s, &b);
+    r.hello(&digest(source.as_bytes()), "r").unwrap();
+    r.begin(wire::SNAPSHOT_AGE_MAX_MS).unwrap();
+    for _ in 0..2 {
+        let (st, out) = run(&[os("checkpoint"), os("--run"), f.run.as_os_str()]);
+        assert!(st.success(), "{out}");
+    }
+    delete_rows(&mut c, e, std::iter::once(1));
+
+    let before = stat(&f, "groups");
+    let client = |k: u32| {
+        let b = budget();
+        let s = Schema::parse(source.as_bytes(), &b).unwrap();
+        let mut c = connect(&f, "app", &s, &b);
+        c.hello(&digest(source.as_bytes()), "h").unwrap();
+        let (mut refused, mut sent) = (vec![], 0);
+        for n in 0..150 {
+            sent += 1;
+            let asked = Instant::now();
+            match put_rows(&mut c, e, 10_000 * k + n * ROWS, ROWS) {
+                Outcome::Committed { .. } => {}
+                o => refused.push(format!("{o:?} {} {:?}", c.message(), asked.elapsed())),
+            }
+            if refused.len() == 4 {
+                break;
+            }
+        }
+        (refused, sent)
+    };
+    let (one, two) = std::thread::scope(|sc| {
+        let h = sc.spawn(|| client(1));
+        (client(2), h.join().unwrap())
+    });
+    let grows = stat(&f, "grows");
+    let groups = stat(&f, "groups") - before;
+    let again = groups.saturating_sub(one.1 + two.1);
+    println!("{again} asked again, {grows} grows, {one:?} {two:?}");
+    assert!(again <= 8 * (grows + 1), "{again}: {one:?} {two:?}");
+    assert!(grows > 0, "{}", f.log_text());
+    // On a disk so slow that the snapshot ended before the growth, a
+    // checkpoint gives room and a deadline may pass.
+    let pinned = r.end().is_ok();
+    drop((r, c));
+    assert!(f.stop(child).success());
+    if pinned {
+        assert!(one.0.is_empty() && two.0.is_empty(), "{one:?} {two:?}");
+        let log = f.log_text();
+        assert!(log.contains(" still lacking after a checkpoint"), "{log}");
+    }
+}
+
 /// Room that no growth gives is not waited for: a request is refused
 /// once the filesystem has refused the growth, and at once while the
 /// growth waits for it, or when it could not fit at the maximum.

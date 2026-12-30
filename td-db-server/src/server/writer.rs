@@ -18,7 +18,7 @@ use super::answer;
 use super::growlog::{left, pack, unpack, Left, Say, Seen};
 use super::serve::SCHEMA_BYTES;
 use super::{
-    encode, lock, End, Gen, Hold, HoldKind, Hub, SEngine, Slot, GROW_AT_MAX, GROW_FILLING,
+    encode, lock, End, Gen, Hold, HoldKind, Hub, Posted, SEngine, Slot, GROW_AT_MAX, GROW_FILLING,
     GROW_IDLE, GROW_OFF, GROW_WAITING, TICK,
 };
 use crate::catalog::{Activation, Begin, Cancel, Pending, Prepared, SourceError, ADMIN_ROLE};
@@ -72,6 +72,13 @@ pub(crate) static FAIL_BUILDER: std::sync::atomic::AtomicBool =
 pub(crate) static FAIL_GENERATION: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Set by a test to fail the generation once a request is queued, as the
+/// store failing before that one runs would: reset when the writer,
+/// between two passes, waits for it.
+#[cfg(test)]
+pub(crate) static FAIL_QUEUED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// What a pass of the writer's loop ended with.
 enum Step {
     End(End),
@@ -115,8 +122,6 @@ pub(crate) struct Writer<'a, 'c, 'd, 's> {
     /// Migration work, and trigram work, that could not progress.
     build_backoff: Option<Instant>,
     trigram_backoff: Option<Instant>,
-    /// The checkpoint the last pass left.
-    checkpoint: u64,
 }
 
 /// The growth as `Stats` names it: its state and target, in blocks.
@@ -268,7 +273,6 @@ impl<'a, 'c, 'd, 's> Writer<'a, 'c, 'd, 's> {
         exec: Option<Executor<'s>>,
         budget: &'a Budget,
     ) -> Self {
-        let checkpoint = engine.superblock().sequence;
         Self {
             hub,
             engine,
@@ -285,7 +289,6 @@ impl<'a, 'c, 'd, 's> Writer<'a, 'c, 'd, 's> {
             dead_done: false,
             build_backoff: None,
             trigram_backoff: None,
-            checkpoint,
         }
     }
 
@@ -294,8 +297,12 @@ impl<'a, 'c, 'd, 's> Writer<'a, 'c, 'd, 's> {
     }
 
     fn post(&self, i: u16) {
+        self.post_as(i, Posted::Answer);
+    }
+
+    fn post_as(&self, i: u16, posted: Posted) {
         if let Some(m) = self.hub.mail.get(usize::from(i)) {
-            m.post();
+            m.post(posted);
         }
     }
 
@@ -551,6 +558,13 @@ impl<'a, 'c, 'd, 's> Writer<'a, 'c, 'd, 's> {
             if self.hub.watched() && FAIL_GENERATION.load(Ordering::SeqCst) {
                 return Step::End(End::Failed);
             }
+            #[cfg(test)]
+            if self.hub.watched() && FAIL_QUEUED.swap(false, Ordering::SeqCst) {
+                while self.hub.queue.is_empty() && self.hub.running() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                return Step::End(End::Failed);
+            }
             if self.hub.running() && !self.hub.db.clock().in_step() {
                 self.hub
                     .log
@@ -588,26 +602,15 @@ impl<'a, 'c, 'd, 's> Writer<'a, 'c, 'd, 's> {
                     self.group(ms, pend.as_deref_mut());
                 }
             }
-            let filled = self.grow();
+            self.grow();
             if let Err(e) = self.maintain(pend.as_deref_mut(), n == 0) {
                 self.hub.log.line(format_args!("maintenance: {e}"));
             }
             self.publish();
-            self.turn(filled);
+            // An engine that cannot say has failed, which ends every hold.
+            let turn = self.engine.take_turn().unwrap_or(false);
+            self.hub.room.passed(turn, self.engine.gives_room());
         }
-    }
-
-    /// Tell the requests held for room what the pass did: they ask again
-    /// after a checkpoint, which alone gives blocks, or, to have their
-    /// need held, after a slice filled for none.
-    fn turn(&mut self, filled: bool) {
-        let sequence = self.engine.superblock().sequence;
-        let turn = sequence != self.checkpoint || (filled && !self.engine.holds_need());
-        self.checkpoint = sequence;
-        let filling = matches!(self.engine.grow_state(), GrowState::Filling { .. });
-        self.hub
-            .room
-            .passed(turn, self.engine.gives_room(), filling);
     }
 
     /// An orderly stop's last checkpoint. A growth under way is ended
@@ -685,18 +688,11 @@ impl<'a, 'c, 'd, 's> Writer<'a, 'c, 'd, 's> {
         }
     }
 
-    /// The engine's growth step, between groups, and its line: whether
-    /// it filled a slice.
-    fn grow(&mut self) -> bool {
+    /// The engine's growth step, between groups, and its line.
+    fn grow(&mut self) {
         match self.engine.grow_step() {
-            Ok(g) => {
-                self.grew(g);
-                g == Grow::Slice
-            }
-            Err(e) => {
-                self.hub.log.line(format_args!("growth: {e}"));
-                false
-            }
+            Ok(g) => self.grew(g),
+            Err(e) => self.hub.log.line(format_args!("growth: {e}")),
         }
     }
 
@@ -1474,10 +1470,10 @@ impl<'a, 'c, 'd, 's> Writer<'a, 'c, 'd, 's> {
             }
         };
         hub.engine.groups.fetch_add(1, Ordering::Relaxed);
+        let mut posted = [Posted::Answer; GROUP];
         let mut at = 0usize;
         for (k, g) in guards.iter_mut().enumerate() {
             let Some(g) = g.as_mut() else { continue };
-            g.conn.st.short = None;
             let txn = is_txn.get(k).copied().unwrap_or(false);
             let a = if !run.get(k).copied().unwrap_or(false) {
                 if self.exec.is_none() || gen.role(g.conn.st.role).is_none() {
@@ -1508,8 +1504,10 @@ impl<'a, 'c, 'd, 's> Writer<'a, 'c, 'd, 's> {
                                 }
                             }
                         }
-                        if let Outcome::Rejected(e) = out {
-                            g.conn.st.short = (txn && super::room::short(&e)).then_some(e);
+                        if let (Outcome::Rejected(e), Some(p)) = (out, posted.get_mut(k)) {
+                            if txn && super::room::short(&e) {
+                                *p = Posted::Short(e);
+                            }
                         }
                         let a = if txn {
                             answer::txn(&out, res)
@@ -1537,8 +1535,8 @@ impl<'a, 'c, 'd, 's> Writer<'a, 'c, 'd, 's> {
             }
         }
         drop(guards);
-        for &i in members {
-            self.post(i);
+        for (&i, p) in members.iter().zip(posted) {
+            self.post_as(i, p);
         }
     }
 

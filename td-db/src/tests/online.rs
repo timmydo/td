@@ -6,12 +6,12 @@ use crate::blob::{BlobChange, Ticket};
 use crate::btree::OP_BLOCKS;
 use crate::cache::Cache;
 use crate::checksum::sha256;
-use crate::db::{Db, DbConfig, SLICE_BLOCKS};
+use crate::db::{need_tag, Db, DbConfig, Need, SLICE_BLOCKS};
 use crate::engine::{
     Engine, Grow, GrowState, Outcome, Request, TxnRequest, Why, BACKOFF_MAX_NS, BACKOFF_MIN_NS,
     TAIL_WAIT_NS,
 };
-use crate::error::{Error, BUSY_SPACE_WAIT};
+use crate::error::{Error, BUSY_LOG_FULL, BUSY_SPACE_WAIT};
 use crate::freeset::{FreeSet, Layout};
 use crate::growth_tests::{commit, opts, restart, verified, SIZE, SLICE, TREE};
 use crate::io::{Clock, IoError, Storage};
@@ -525,13 +525,20 @@ fn an_upload_refused_before_its_growth_is_published_starts_no_other() {
     let data = blob(100, 7);
     assert_eq!(upload(&d, &data).err(), Some(Error::Space));
     let (_, target, _) = started(e.grow_step().unwrap());
-    while e.grow_step().unwrap() != Grow::Filled {}
+    // It waits for these blocks, though it lacks none, and is told once
+    // they are there.
+    assert!(e.holds_need());
+    while e.grow_step().unwrap() != Grow::Filled {
+        assert_eq!(e.take_turn(), Ok(false));
+    }
     assert!(e.superblock().block_count < target);
 
     assert_eq!(upload(&d, &data).err(), Some(Error::Space));
     assert!(d.scattered_recorded());
     e.checkpoint().unwrap();
     assert_eq!(e.superblock().block_count, target);
+    assert_eq!(e.take_turn(), Ok(true));
+    assert_eq!((e.take_turn(), e.holds_need()), (Ok(false), false));
     let t = upload(&d, &data).unwrap();
     link(&mut e, t);
     assert_eq!(e.grow_step(), Ok(Grow::Idle));
@@ -1269,7 +1276,7 @@ fn a_stalled_sync_does_not_slow_a_growth_for_long() {
 
 /// Uploads one after another as fast as a slow disk takes them, each
 /// sent once and, refused for space, held as the server holds it: asked
-/// again only after a checkpoint or a slice that no need was held for.
+/// again only when the engine says so.
 /// The growth can always still give it room, and does: a client that
 /// never asks twice is not refused. It makes that room without its whole
 /// pauses, so all take little more than their bytes twice, once as the
@@ -1305,14 +1312,11 @@ fn growth_keeps_up_with_a_fast_client_on_a_slow_disk() {
                     Err(err) => panic!("{err:?}"),
                 }
             }
-            let checkpoint = e.superblock().sequence;
-            let sliced = e.grow_step().unwrap() == Grow::Slice;
+            e.grow_step().unwrap();
             if e.needs_checkpoint() {
                 e.checkpoint().unwrap();
             }
-            turn = held.is_none()
-                || e.superblock().sequence != checkpoint
-                || (sliced && !e.holds_need());
+            turn = e.take_turn().unwrap() || held.is_none();
             if !turn {
                 assert!(e.gives_room(), "{kb} KB/s: upload {stored} refused");
                 let now = clock.monotonic_ns();
@@ -1335,6 +1339,118 @@ fn growth_keeps_up_with_a_fast_client_on_a_slow_disk() {
             "{kb} KB/s: {took} ns for {bytes}"
         );
     }
+}
+
+/// Two uploads refused for space, one much larger, held as the server
+/// holds them: they ask again only when a checkpoint gave blocks, though
+/// the writer passes far more often, and none asks while the growth waits
+/// for its filesystem. In the end nothing is held for them.
+#[test]
+fn refused_uploads_ask_again_only_when_one_may_go_on() {
+    let s = SimStorage::new(0, 64 << 20, 1).unwrap();
+    let clock = s.clock();
+    let d = gdb(&s, clock, GROWS, None);
+    let mut e = Engine::create(&d, &opts()).unwrap();
+    s.set_capacity(SIZE + SLICE * BLOCK64).unwrap();
+    let mut waiting = vec![blob(300, 4), blob(900, 5)];
+    let (mut turn, mut turns, mut passes, mut publishes) = (true, 0, 0, 0);
+    while !waiting.is_empty() {
+        if turn {
+            waiting.retain(|data| match upload(&d, data) {
+                Ok(t) => {
+                    link(&mut e, t);
+                    false
+                }
+                Err(err) => {
+                    assert!(matches!(err, Error::Space | Error::Busy(BUSY_SPACE_WAIT)));
+                    true
+                }
+            });
+        }
+        let size = e.superblock().block_count;
+        e.grow_step().unwrap();
+        if e.needs_checkpoint() {
+            e.checkpoint().unwrap();
+            publishes += u32::from(e.superblock().block_count != size || e.reclaimed() > 0);
+        }
+        turn = e.take_turn().unwrap();
+        turns += u32::from(turn);
+        // Told once, and not again while nothing changes.
+        assert_eq!(e.take_turn(), Ok(false));
+        passes += 1;
+        if passes == 50 {
+            assert_eq!((turns, publishes), (0, 0));
+            s.set_capacity(64 << 20).unwrap();
+        }
+        assert!(passes < 5_000, "{:?}", e.grow_state());
+        clock.advance_ms(20);
+    }
+    println!("{passes} passes, {publishes} publishes, {turns} turns");
+    assert!(turns >= 1 && turns <= publishes, "{turns} {publishes}");
+    drive(&mut e);
+    e.take_turn().unwrap();
+    assert!(!e.holds_need());
+}
+
+/// Of two uploads of one blob, one is refused as a checkpoint gives room
+/// and notes its need after it, and the other is granted before the
+/// engine took that need, which is then forgotten. The first is told to
+/// ask again, as nothing is kept for it.
+#[test]
+fn a_need_forgotten_untaken_tells_the_others_of_it() {
+    let s = SimStorage::new(0, 64 << 20, 1).unwrap();
+    let clock = s.clock();
+    let d = gdb(&s, clock, GROWS, None);
+    let mut e = Engine::create(&d, &opts()).unwrap();
+    let data = blob(100, 4);
+    let need = Need {
+        from: need_tag(&sha256(&data)),
+        ..Need::whole(5_000)
+    };
+    d.record_need(need, 0).unwrap();
+    let ticket = upload(&d, &data).unwrap();
+    assert!(!d.need_recorded());
+    assert_eq!(e.grow_step(), Ok(Grow::Idle));
+    assert_eq!(e.take_turn(), Ok(true));
+    assert!(!e.holds_need());
+    drop(ticket);
+}
+
+/// A write told to wait for a checkpoint while a snapshot pins all that
+/// one could give back: one is due all the same, once, and after it the
+/// store grows, though nothing else would make one due for a minute.
+#[test]
+fn a_need_that_a_snapshot_pins_is_judged_at_once() {
+    let s = SimStorage::new(0, 64 << 20, 1).unwrap();
+    let clock = SimClock::new(1_000);
+    let d = gdb(&s, &clock, GROWS, None);
+    let mut e = Engine::create(&d, &opts()).unwrap();
+    new_tree(&mut e);
+    let rows = fill_to(&mut e, 0, 120);
+    let pin = d.snapshot().unwrap();
+    e.checkpoint().unwrap();
+    e.checkpoint().unwrap();
+    del_rows(&mut e, 0, rows / 2);
+    let mut next = rows;
+    let refused = loop {
+        match big_puts(&mut e, next) {
+            Outcome::Committed(_) => next += 100,
+            Outcome::Rejected(Error::Busy(BUSY_LOG_FULL)) => e.checkpoint().unwrap(),
+            o => break o,
+        }
+    };
+    assert_eq!(refused, Outcome::Rejected(Error::Busy(BUSY_SPACE_WAIT)));
+    assert_eq!(e.grow_step(), Ok(Grow::Idle));
+    assert!(e.needs_checkpoint());
+    e.checkpoint().unwrap();
+    assert_eq!(e.take_turn(), Ok(false));
+    assert!(!e.needs_checkpoint());
+    let (_, _, why) = started(e.grow_step().unwrap());
+    assert_eq!(why, Why::Need);
+    drive(&mut e);
+    assert_eq!(e.take_turn(), Ok(true));
+    assert!(matches!(big_puts(&mut e, next), Outcome::Committed(_)));
+    drop(pin);
 }
 
 /// Review M3 and review 2, L-4, L-9: a start that finds a tail waits

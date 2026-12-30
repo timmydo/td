@@ -36,8 +36,9 @@ pub(crate) struct Pace {
     most: u64,
     next: u64,
     /// The last slice of at most half or at least twice the size of the
-    /// next: its blocks and time. What the two times differ by is the
-    /// bytes', what they share the sync's.
+    /// one after it: its blocks and time. What the times of two slices so
+    /// different differ by is the bytes', what they share the sync's; of
+    /// two alike it is chance.
     other: Option<(u64, u64)>,
 }
 
@@ -60,8 +61,8 @@ impl Pace {
     pub fn filled(&mut self, blocks: u64, took: u64) {
         let least = Self::new(self.most).next;
         let by_the_other = match self.other {
-            Some((b, t)) if b < blocks => fit(blocks - b, took.saturating_sub(t)),
-            Some((b, t)) if b > blocks => fit(b - blocks, t.saturating_sub(took)),
+            Some((b, t)) if b <= blocks / 2 => fit(blocks - b, took.saturating_sub(t)),
+            Some((b, t)) if b / 2 >= blocks => fit(b - blocks, t.saturating_sub(took)),
             // Nothing to compare with, nor a smaller slice to try.
             _ if blocks <= least => blocks.saturating_mul(2),
             _ => 0,
@@ -149,6 +150,22 @@ mod tests {
                     longest <= latency + GROW_WAIT_NS,
                     "{latency} {kb}: {longest}"
                 );
+            }
+        }
+    }
+
+    /// Two slices nearly alike say nothing of the bytes' time: a sync a
+    /// little quicker or slower than the last is not taken for a fast
+    /// disk, at any speed the bound covers.
+    #[test]
+    fn an_uneven_sync_is_not_taken_for_speed() {
+        for kb in (270..600).step_by(10) {
+            let mut p = Pace::new(MOST);
+            for sync in [100, 170, 40, 120, 60].into_iter().cycle().take(60) {
+                let slice = p.slice();
+                let bytes = slice * block_ns(kb);
+                assert!(bytes <= GROW_WAIT_NS, "{kb} KB/s: {bytes}");
+                p.filled(slice, sync * MS + bytes);
             }
         }
     }

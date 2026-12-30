@@ -653,7 +653,10 @@ any such release waits; 1 GiB of blob bytes linked;
 60 s since the last one with commits pending; a growth to publish
 (below) whose fill has reached its target or has ended in a wait, or
 that leaves at least `MIN_GROW` to fill and has filled a step since
-the last publish or holds a request's need (section 16, "Growth");
+the last publish or may serve a request refused for blocks (section 16,
+"Growth"); from idle, a need told to wait for a checkpoint, until one has
+completed since, so that the growth judges it though a snapshot pins all
+the releases;
 admin request. A release
 a snapshot or a hold (section 17) pins counts for neither release
 trigger: a checkpoint would reclaim none of it, and counting it made
@@ -3599,8 +3602,9 @@ been:
   number, which the engine takes and clears at its next step. If the
   engine is idle, no growth awaits its publish and no need starts one,
   the store then grows by all of the upload, in whole slices past
-  `MIN_GROW`, and every free-set page. Otherwise nothing happens: a
-  growth under way keeps its target, and the upload, sent again, is
+  `MIN_GROW`, and every free-set page. Otherwise a
+  growth under way keeps its target, publishes once it has filled as many
+  blocks as the upload has, and the upload, sent again, is
   granted or asks anew. The checkpoint that publishes new blocks clears
   the number under the free set's mutex: whoever was refused before it
   did not see them, and must not start a second growth.
@@ -3626,8 +3630,9 @@ grows for an upload it replays (section 17).
 
 A slice runs once the last slice's own duration, at most 1 s, has passed
 since it ended, the last growth's slice included: growth has at most half
-the writer's time, unless syncs take over 1 s. While a request's need is
-held, one a checkpoint may yet meet included, the pause is an eighth of
+the writer's time, unless syncs take over 1 s. While a refused request
+waits for blocks, those a checkpoint may yet give and an upload found
+scattered included, the pause is an eighth of
 that: the client waits for that room, and the whole pause would keep a
 slow disk's growth behind it, while none would let the writer take the
 sync gate again before an upload that waits for it wakes. Either way a
@@ -3649,8 +3654,9 @@ changes, and a commit's own sync has it too.
 - The next slice is sized to take 0.5 s, half the bound, by the last
   one's time: a disk that turns twice as slow from one slice to the next
   still keeps it, and one ten times as slow the 5 s.
-- What two slices of different sizes both took is latency, not the
-  bytes', so the size is at least what their difference allows, and a
+- What two slices, one at least twice the other's size, both took is
+  latency, not the bytes', so the size is at least what their difference
+  allows (that of two alike is chance), and a
   least slice that has none to compare with is followed by one of twice
   its size. A disk whose every sync takes seconds is thus not taken for
   one that writes slowly, which would leave the growth to crawl, and one
@@ -3689,12 +3695,45 @@ request not yet queued. A held request waits on its own connection's
 thread: it is not in the writer's queue, takes no writer's time and
 keeps no blocks, and there are no more of them than connections. A
 refused transaction applied nothing and left no receipt, so it runs
-again as it was read, its place among other connections' lost. It is
-tried again after a checkpoint, which alone gives blocks, and after a
-slice when the engine holds no need, so that its own is held and the
-growth published as soon as it may; not after each slice, since each try
-is a transaction's work. Smaller requests may take the room first; the
-need is then noted anew.
+again as it was read, its place among other connections' lost.
+
+It is tried again only when the engine says so (`take_turn`, once a pass
+of the writer), since each try is a transaction's work and the same
+refusal while nothing changed. The engine keeps, until then, the
+smallest need refused and, for uploads found scattered, the count that
+publishes blocks enough for one. All held requests ask again
+
+- after a checkpoint that gave blocks, its own releases' or a growth's:
+  a transaction's need is an estimate, which fewer may do for, and a
+  scattered upload's pieces may be joined;
+- once the free blocks meet that smallest need, whatever else gave them:
+  an upload given up, a refused group's own;
+- when the request of that need is granted, since only it was kept;
+- when nothing works toward it any more: no growth runs, awaits its
+  publish or is asked for. A growth is for the needs there were when it
+  began, and others may take its room.
+
+What is kept is never dropped but by telling them, so none waits for
+nothing; one refused again is noted anew. While it is kept, a growth
+that fills publishes each `MIN_GROW`, for a scattered upload once its
+count is filled. What becomes of a held request, by what happens to it:
+
+| While held | Then | The client is told |
+| --- | --- | --- |
+| Blocks come | tried again, and held on if they are too few or others took them | its answer |
+| A checkpoint that gives none | held; a need told to wait for it now starts a growth | nothing yet |
+| A snapshot pins what a checkpoint would give | the checkpoint is due all the same, then as above | nothing yet |
+| The filesystem refuses the growth, or none may start | refused at the writer's pass | `Space`, or `Busy("space awaits a checkpoint")` |
+| Its deadline, or an upload's 9 s, passes | refused; a try that comes after a transaction's deadline is dropped unrun | the refusal it had, or `Deadline` |
+| The client goes away | held on, and answered into the closed connection; a transaction may so commit, as one queued may | nothing |
+| The schema changes | not run | `SchemaChanged`, an upload `Busy("the schema is changing")` |
+| The server stops | not run | `Busy("the server is stopping")` |
+| The store fails | not run, as nothing of it was applied | as at a stop, or as at a schema's change if it is seen before the server knows |
+| Tried again and queued as the store fails | its outcome is open, as any queued one's | `Fatal` |
+
+The refusal that holds a transaction is posted with the answer to that
+one try (`Posted`), and nothing of it is kept in the connection's slot: no
+later request, nor another connection in the slot, meets it.
 
 A slice refused for space (section 3) leaves the store serving and the
 engine waiting, 1 s, doubling to 60 s and reset by a slice that
@@ -3706,8 +3745,9 @@ filled up to the target less `MIN_GROW`, and only when that is at least
 to publish, none of it is stranded, and a wait on a full filesystem
 withholds less than twice `MIN_GROW` of what it filled. Such a
 checkpoint is due while the growth waits, and, filling, for each
-`grow_step` (at least `MIN_GROW`) it could publish, or while a request's
-need is held. An offline growth (`grow_blocking`) ends an online one
+`grow_step` (at least `MIN_GROW`) it could publish, or once it may serve
+a request refused for blocks. An offline growth (`grow_blocking`) ends an
+online one
 filling or waiting to fill, whose remainder its checkpoints would
 otherwise strand.
 
@@ -5414,7 +5454,10 @@ answer.
   `MIN_GROW` publishes the target whole.
 - **Online growth**: in the soak, no slice runs before a wait ends or
   closer than the last one's duration, up to 1 s, the last growth's
-  included, or an eighth of it while a need is held; a refused slice's
+  included, or an eighth of it while a refused request waits, and none
+  waits for nothing: after a growth step, one refused and not told to ask
+  again since has something kept for it, unless no growth can serve it; a
+  refused slice's
   wait is 1 s doubling to 60 s, reset by a slice; a wait resumes its own
   target; nothing passes the maximum, and a growth starts at least `MIN_GROW`
   past the size; a start finds the 60 s wait exactly when it found a

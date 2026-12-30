@@ -1392,6 +1392,168 @@ fn upload_open_at_the_end(failed: bool, paused: bool) {
     assert_eq!(uploads_left(), 0);
 }
 
+/// `VB` with rows of a size.
+const VR: &str = "store p version 1;
+role app;
+table t { id u32, v bytes(..1000), b blob?, primary key (id), }
+command put(id u32, v bytes(..1000)) for app { insert t (id, v) values ($id, $v); }
+command putb(id u32, v bytes(..1000), b blob) for app { insert t (id, v, b) values ($id, $v, $b); }
+";
+
+/// A store of 8 MiB, growing to `max`, that fails with a transaction
+/// queued, sent by what `f` returns once the writer runs nothing more:
+/// what the transaction was answered.
+fn failed_with_one_queued<T>(
+    max: &str,
+    f: impl FnOnce(&Path, &mut Client<'_, Sock>, [u8; 16]) -> T,
+    held: impl FnOnce(&Path, T, &mut dyn FnMut()),
+) {
+    use td_db_client::client::Error as CError;
+    let dir = td_fs::TempDir::new_in(&short_root().unwrap(), "tdfq").unwrap();
+    let (store, run) = (dir.path().join("s"), dir.path().join("r"));
+    let parent = dir.path().join("a");
+    std::fs::create_dir(&run).unwrap();
+    td_fs::private_dir(&parent).unwrap();
+    file::create(
+        &store,
+        &NewStore {
+            size: 8 << 20,
+            log_bytes: 1 << 20,
+            schema: Some(VR.as_bytes()),
+        },
+    )
+    .unwrap();
+    let on = crate::archive::enable(&store, &parent).unwrap();
+    let _serial = super::hooks();
+    // The hook acts on this server's archive alone.
+    let _watch = Watch::on(on.dir);
+    let g = std::fs::metadata("/proc/self").unwrap().gid();
+    let config = Config::parse(&format!(
+        "connections 4\nmax-size {max}\ngrow-below 0\nrole app group {g}\narchive {}\n",
+        parent.display()
+    ))
+    .unwrap();
+    let opts = Options {
+        store: &store,
+        run: &run,
+        config,
+    };
+    let b = Budget::new(16 << 20).unwrap();
+    let s = Schema::parse(VR.as_bytes(), &b).unwrap();
+    let fail = Hook::unarmed(&crate::server::FAIL_QUEUED);
+    let (exit, ()) = serving(&opts, || {
+        let mut c = Client::new(Sock(app(&run)), &s, &b).unwrap();
+        let epoch = c.hello(&digest(VR.as_bytes()), "t").unwrap().store_epoch;
+        let t = f(&run, &mut c, epoch);
+        fail.arm();
+        let until = Instant::now() + Duration::from_secs(20);
+        while crate::server::FAIL_QUEUED.load(Ordering::SeqCst) {
+            assert!(Instant::now() < until, "the writer never waited");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        held(&run, t, &mut || {
+            let o = put_rows(&mut c, epoch, u32::MAX - 1, 1);
+            assert!(
+                matches!(o, Outcome::Unknown(CError::Refused(Refusal::Fatal))),
+                "{o:?}"
+            );
+        });
+    });
+    assert_eq!(exit, Exit::Failed);
+}
+
+/// `n` rows of 1,000 bytes from `id` on, as one transaction sent once.
+fn put_rows(c: &mut Client<'_, Sock>, epoch: [u8; 16], id: u32, n: u32) -> Outcome<'static> {
+    let statement = c.statement("put").unwrap();
+    let mut op_id = [0u8; 16];
+    td_primitives::random::fill(&mut op_id).unwrap();
+    let h = TxnHead {
+        op_id,
+        epoch,
+        expires_ms: c.now().unwrap() + 3_600_000,
+        deadline_ms: 5_000,
+    };
+    let v = [5u8; 1000];
+    let args: Vec<_> = (id..id + n)
+        .map(|id| {
+            [
+                Arg::Value(Value::Uint(id.into())),
+                Arg::Value(Value::Bytes(&v)),
+            ]
+        })
+        .collect();
+    let calls: Vec<_> = args.iter().map(|args| CallIn { statement, args }).collect();
+    match c.txn(&h, &calls) {
+        Outcome::Committed { commit_seq, .. } => Outcome::Committed {
+            commit_seq,
+            result: &[],
+        },
+        Outcome::Aborted { reason, call } => Outcome::Aborted { reason, call },
+        Outcome::Refused(r) => Outcome::Refused(r),
+        Outcome::NotSent(e) => Outcome::NotSent(e),
+        Outcome::Unknown(e) => Outcome::Unknown(e),
+    }
+}
+
+/// A transaction queued as the store fails is answered `Fatal`, which
+/// says that its outcome is not known, also on a connection whose last
+/// one was refused for want of room: no refusal outlives its request.
+#[test]
+fn a_store_that_fails_says_so_after_a_refusal_for_room() {
+    failed_with_one_queued(
+        "0",
+        |_, c, epoch| {
+            let mut id = 0;
+            let refused = loop {
+                match put_rows(c, epoch, id, 64) {
+                    Outcome::Committed { .. } => id += 64,
+                    o => break o,
+                }
+            };
+            let short = matches!(
+                refused,
+                Outcome::Refused(Refusal::Busy)
+                    | Outcome::Aborted {
+                        reason: AbortReason::Space,
+                        ..
+                    }
+            );
+            assert!(short, "{refused:?}");
+        },
+        |_, (), queued| queued(),
+    );
+}
+
+/// A request held for room as the store fails is told that it was not
+/// done; one queued beside it, `Fatal`.
+#[test]
+fn a_store_that_fails_ends_a_hold_for_room() {
+    use td_db_client::client::Error as CError;
+    failed_with_one_queued(
+        "64M",
+        |_, _, _| (),
+        |run, (), queued| {
+            std::thread::scope(|sc| {
+                let h = sc.spawn(|| {
+                    let b = Budget::new(16 << 20).unwrap();
+                    let s = Schema::parse(VR.as_bytes(), &b).unwrap();
+                    let mut c = Client::new(Sock(app(run)), &s, &b).unwrap();
+                    c.hello(&digest(VR.as_bytes()), "h").unwrap();
+                    c.blob_begin(9 << 20, &[7; 32], 60_000)
+                });
+                let until = Instant::now() + Duration::from_secs(8);
+                while crate::server::HELD.load(Ordering::SeqCst) == 0 {
+                    assert!(Instant::now() < until, "never held");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                queued();
+                let r = h.join().unwrap();
+                assert!(matches!(r, Err(CError::Refused(Refusal::Busy))), "{r:?}");
+            });
+        },
+    );
+}
+
 /// `VB` with a query of the blobs.
 const VBQ: &str = "store p version 1;
 role app;

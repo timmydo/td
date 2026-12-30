@@ -1618,6 +1618,9 @@ struct Sim<'b> {
     /// next slice refused for space must report.
     pace: Option<(u64, u64)>,
     backoff: u64,
+    /// A request was refused for want of blocks since the engine last
+    /// told such to ask again.
+    refused: bool,
     /// When the growth last started, resumed or filled a slice, by the
     /// storage's clock: holds are spared for space while it fills only
     /// within the longest wait of it.
@@ -1703,6 +1706,7 @@ impl<'b> Sim<'b> {
             pace: None,
             moved: 0,
             backoff: BACKOFF_MIN_NS,
+            refused: false,
             queue_refused: false,
             pages: [0; VIEW_TREES],
             finishing: false,
@@ -1870,6 +1874,7 @@ impl<'b> Sim<'b> {
             self.withheld_streak = 0;
             self.pace = None;
             self.backoff = BACKOFF_MIN_NS;
+            self.refused = false;
             // Its maximum raised or lowered across restarts.
             let max = match self.rng.below(10) {
                 0 => 0,
@@ -2171,12 +2176,13 @@ impl<'b> Sim<'b> {
     /// One step of the online growth, a fault armed or not, under the
     /// state machine's oracles (DESIGN.md §16, "Growth"): no slice
     /// before a wait ends or closer than the last one's duration, up to
-    /// [`GROW_WAIT_NS`], or [`NEEDED_PAUSE`]'s part of it while a need is
-    /// held, the wait after a refusal 1 s doubling to 60 s and reset by a
-    /// slice, a wait resuming its own target, nothing past the maximum, and a
-    /// need a checkpoint has not met, or one never told to wait, unmet
-    /// by the free blocks starting a growth whenever the store can
-    /// grow. Returns whether the engine lives.
+    /// [`GROW_WAIT_NS`], or [`NEEDED_PAUSE`]'s part of it while a refused
+    /// request waits, the wait after a refusal 1 s doubling to 60 s and
+    /// reset by a slice, a wait resuming its own target, nothing past the
+    /// maximum, a need a checkpoint has not met, or one never told to
+    /// wait, unmet by the free blocks starting a growth whenever the store
+    /// can grow, and no refused request left waiting for nothing while a
+    /// growth may serve it. Returns whether the engine lives.
     fn grow_step(
         &mut self,
         storage: &SimStorage,
@@ -2192,6 +2198,7 @@ impl<'b> Sim<'b> {
         // their grants served.
         e.take_uploads_needs().map_err(|err| self.harness(err))?;
         let need = e.held_need();
+        let waited = e.holds_need();
         let may = e.may_grow();
         let available = db.free_set().map_err(|err| self.harness(err))?.available();
         let armed = self.chance(self.plan.fault / 2);
@@ -2273,7 +2280,7 @@ impl<'b> Sim<'b> {
             }
             Grow::Slice | Grow::Filled if sliced => {
                 if let Some((end, took)) = self.pace {
-                    let part = if need.is_some() { NEEDED_PAUSE } else { 1 };
+                    let part = if waited { NEEDED_PAUSE } else { 1 };
                     let due = end.saturating_add(took.min(GROW_WAIT_NS) / part);
                     if t0 < due {
                         return Err(self.fail_numbers(
@@ -2320,6 +2327,12 @@ impl<'b> Sim<'b> {
                 }
             }
         }
+        if e.take_turn().map_err(|err| self.harness(err))? {
+            self.refused = false;
+        }
+        if self.refused && e.gives_room() && !e.owes_turn() {
+            return Err(self.fail(Oracle::Engine, "a refused request waits for nothing"));
+        }
         Ok(true)
     }
 
@@ -2328,6 +2341,7 @@ impl<'b> Sim<'b> {
     /// back all its reservations.
     fn upload_noted(&mut self, db: &SimDb<'_>, len: u64, err: &Error) -> Result<(), End> {
         let space = matches!(err, Error::Space | Error::Busy(BUSY_SPACE_WAIT));
+        self.refused |= space;
         if space && !db.need_recorded() {
             let scattered = *err == Error::Space && db.scattered_recorded();
             if scattered && fragmented(db, len).map_err(|e| self.harness(e))? {
@@ -2837,6 +2851,7 @@ impl<'b> Sim<'b> {
                     refused = true;
                     self.needs_checkpoint |= why == BUSY_LOG_FULL;
                     self.queue_refused |= why == BUSY_RELEASES;
+                    self.refused |= why == BUSY_SPACE_WAIT;
                     self.summary.refused_txns += 1;
                     // Told to wait for a checkpoint: a need, judged
                     // after one.
@@ -2850,6 +2865,7 @@ impl<'b> Sim<'b> {
                     refused = true;
                     self.needs_checkpoint = true;
                     self.summary.refused_txns += 1;
+                    self.refused = true;
                     // A refusal for space asks for a growth.
                     if e.held_need().is_none() {
                         return Err(self.fail(Oracle::Engine, "a refusal for space noted no need"));

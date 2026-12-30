@@ -199,6 +199,34 @@ impl Need {
             ..larger
         }
     }
+
+    /// The need of `blocks` in new ones: those free now meet the reserve.
+    pub(crate) fn whole(blocks: u64) -> Self {
+        Self {
+            base: blocks,
+            leave: Leave::None,
+            waiting: false,
+            from: 0,
+        }
+    }
+
+    /// The smaller of two needs, with the reserve `reserve`.
+    pub(crate) fn lesser(self, other: Need, reserve: u64) -> Need {
+        if other.blocks(reserve) < self.blocks(reserve) {
+            other
+        } else {
+            self
+        }
+    }
+}
+
+/// The unmet needs noted since they were last taken.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Needs {
+    /// All of them, merged: what a growth is for.
+    pub all: Need,
+    /// The smallest: what the first request refused may go on with.
+    pub least: Need,
 }
 
 /// Blocks a growth appends at a time at most, written and synced under
@@ -333,10 +361,10 @@ pub struct Db<S: Storage, C: Clock> {
     /// Of those refusals, one for release-queue room: what revokes a
     /// hold whether or not the store can grow.
     queue_pressed: AtomicBool,
-    /// The largest unmet need of free blocks an upload was refused
-    /// for since the engine last took it (DESIGN.md §16, "Growth").
-    /// A leaf: nothing is locked under it.
-    need: Mutex<Option<Need>>,
+    /// The unmet needs of free blocks uploads were refused for since the
+    /// engine last took them (DESIGN.md §16, "Growth"). A leaf: nothing
+    /// is locked under it.
+    need: Mutex<Option<Needs>>,
     /// The blocks of the largest upload whose free blocks lay in more
     /// than 64 runs, since the engine's last step (DESIGN.md §16,
     /// "Growth"); 0 for none.
@@ -348,6 +376,9 @@ pub struct Db<S: Storage, C: Clock> {
     /// blobs and op ids may collide; a request refused again records
     /// its need anew.
     served: AtomicU64,
+    /// A need recorded and not yet taken was forgotten so: another of the
+    /// same blob may still wait for it, and must ask again.
+    forgot: AtomicBool,
     /// The log's places (DESIGN.md §17), and its signal that they moved.
     log: Mutex<LogState>,
     log_moved: Condvar,
@@ -417,6 +448,7 @@ impl<S: Storage, C: Clock> Db<S, C> {
             need: Mutex::new(None),
             scattered: AtomicU64::new(0),
             served: AtomicU64::new(0),
+            forgot: AtomicBool::new(false),
             log: Mutex::new(LogState::default()),
             log_moved: Condvar::new(),
             id: NEXT_DB.fetch_add(1, Ordering::Relaxed),
@@ -471,19 +503,25 @@ impl<S: Storage, C: Clock> Db<S, C> {
         (self.grow_step, self.grow_below, self.tail)
     }
 
-    /// Record an upload's unmet need, kept if larger than the one held,
-    /// both judged with the space reserve `reserve`.
+    /// Record an upload's unmet need beside those held, all judged with
+    /// the space reserve `reserve`.
     pub(crate) fn record_need(&self, need: Need, reserve: u64) -> Result<(), Error> {
         let mut cell = self.need.lock().map_err(|_| Error::Poisoned)?;
         *cell = Some(match *cell {
-            Some(held) => held.merge(need, reserve),
-            None => need,
+            Some(held) => Needs {
+                all: held.all.merge(need, reserve),
+                least: held.least.lesser(need, reserve),
+            },
+            None => Needs {
+                all: need,
+                least: need,
+            },
         });
         Ok(())
     }
 
-    /// The need recorded since the last call, taken.
-    pub(crate) fn take_need(&self) -> Result<Option<Need>, Error> {
+    /// The needs recorded since the last call, taken.
+    pub(crate) fn take_need(&self) -> Result<Option<Needs>, Error> {
         Ok(self.need.lock().map_err(|_| Error::Poisoned)?.take())
     }
 
@@ -502,8 +540,9 @@ impl<S: Storage, C: Clock> Db<S, C> {
     /// served, here and, when the engine next takes the cell, there.
     pub(crate) fn serve_need(&self, tag: u64) -> Result<(), Error> {
         let mut cell = self.need.lock().map_err(|_| Error::Poisoned)?;
-        if cell.is_some_and(|n| n.from == tag) {
+        if cell.is_some_and(|n| n.all.from == tag) {
             *cell = None;
+            self.forgot.store(true, Ordering::SeqCst);
         }
         self.served.store(tag, Ordering::SeqCst);
         Ok(())
@@ -512,6 +551,11 @@ impl<S: Storage, C: Clock> Db<S, C> {
     /// The tag of the upload last granted since the last call, taken.
     pub(crate) fn take_served(&self) -> u64 {
         self.served.swap(0, Ordering::SeqCst)
+    }
+
+    /// Whether a need was forgotten untaken since the last call.
+    pub(crate) fn take_forgot(&self) -> bool {
+        self.forgot.swap(false, Ordering::SeqCst)
     }
 
     /// Whether an upload's need is recorded and not yet taken: for the
