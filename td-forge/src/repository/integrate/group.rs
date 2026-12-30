@@ -690,13 +690,17 @@ fn left(db: &mut Db<'_>, marks: &[Mark], member: &Member) -> Result<bool, Failur
         let soon = matches!(mark.state, "stale" | "unprepared");
         return Ok(mark.consent.held || !soon && mark.out().is_some());
     }
+    // Else a later push of it landed.
+    let Some((tip, true)) = by_name::ended(db, &member.topic, member.revision)? else {
+        return Ok(true);
+    };
     let mut landed = false;
     let args = [
-        Arg::Value(Text(&member.topic)),
         Arg::Value(Uint(member.revision)),
+        Arg::Value(Text(&member.topic)),
     ];
-    db.query("branch_end", &args, |r| {
-        landed = r.get(0) == Some(Value::Bool(true));
+    db.query("submission", &args, |r| {
+        landed = id(text(&r, 0)?)? == tip;
         Ok(())
     })?;
     Ok(!landed)

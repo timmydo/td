@@ -3829,7 +3829,8 @@ that standing approval. So a restart changes nothing.
 
 A branch that is pushed again, held, sent back or canceled is out of it. It
 may have been the bad one, so those of the group that are left and have not
-landed are checked together again, and halved only if that fails. No other
+landed are checked together again, and halved only if that fails. That holds
+also where a later push of the one that left lands before that check. No other
 branch joins them there, nor do those of another failed group next to them, so
 each such check has fewer branches than the failure before it: PRs that are
 pushed again and again cost the others at most one check each time, seven in

@@ -304,6 +304,26 @@ fn those_that_a_bad_one_leaves_land_together() {
     }
 }
 
+/// It has left also where it was mended and landed before the next check.
+#[test]
+#[ignore = "requires host Git"]
+fn those_that_a_bad_one_left_go_together_after_it_landed() {
+    let mut search = Search::new(6, &[4]);
+    search.step();
+    search.write(&topic(4), "mended\n");
+    search.bad.clear();
+    let f = &search.line.f;
+    f.run(PREPARE);
+    opinion::review_on(f, &topic(4), "approve", "");
+    line::act(f, "front-landing", &topic(4));
+    f.run(LAND);
+    search.step();
+    assert_eq!(search.landed, [topic(4)]);
+    search.step();
+    assert_eq!(search.sizes(), [6, 1, 5], "{:?}", search.checks);
+    assert_eq!(search.landed, [4, 0, 1, 2, 3, 5].map(topic));
+}
+
 /// Two failed groups that stand next to each other, from both of which one
 /// leaves or from one only, are never checked together, also with one PR
 /// between them that is in neither. Each is told so.
