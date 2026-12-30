@@ -1226,10 +1226,15 @@ only once the card has been up for 700 ms. `N` refuses it. Enter and
 other text do nothing, and the keys that cancel the task drop the
 command with it. Recheck the task, the seat and the display's size at
 the key. One command waits at a time, and a second request is closed.
-While the card waits and after `Y`, the round gets the time that takes,
+While the card waits the round gets the time that takes,
 never past its task. The compositor runs nothing: any process that can
 open this socket already has the person's authority, so the card keeps
 the agent to the person's answer and grants a caller nothing.
+Opcode 26 asks for time while the agent judges or runs a command. It
+takes the number and big-endian u32 seconds, moves the round's end to
+that far from now, never earlier than it was nor past the task's, and
+answers the seconds the task has left as a big-endian u32, 0 for a round
+that has ended.
 Opcode 7 takes the same fields as a reply. It previews text
 without committing history, acting or enabling copy. It returns the same liveness
 byte as opcode 4. Closing the session rejects later previews.

@@ -2,9 +2,8 @@
 //! runs nothing itself: it only reports the key the person pressed.
 use super::{columns, Draw, Key, CARD, QUESTION};
 
-/// How long the person has to answer, and then the command to run.
+/// How long the person has to answer.
 pub const APPROVAL_SECONDS: u64 = 90;
-pub const RUN_SECONDS: u64 = 60;
 /// The bytes of why the person is asked.
 pub const WHY: usize = 512;
 

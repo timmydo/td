@@ -11,7 +11,7 @@ use std::ffi::OsString;
 use std::io::Read;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
@@ -257,7 +257,35 @@ pub fn run(
     cancel: &AtomicBool,
     sink: &mut dyn FnMut(&[u8]),
 ) -> Result<Exit, String> {
-    run_draining(command, timeout, cancel, sink, false)
+    run_draining(command, timeout, cancel, sink, false, kill)
+}
+
+/// `run` in a process group of its own, which a stop ends whole: only what
+/// left the group goes on. A command that ends by itself leaves what it put
+/// in the background.
+pub fn run_group(
+    mut command: Command,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Result<Exit, String> {
+    command.process_group(0);
+    run_draining(command, timeout, cancel, &mut |_| {}, false, kill_group)
+}
+
+fn kill(child: &mut Child) {
+    let _ = child.kill();
+}
+
+/// The child is not reaped yet, so its id still names its group. `kill` is
+/// the shell's own or a program's, whichever the shell has.
+fn kill_group(child: &mut Child) {
+    let _ = Command::new("sh")
+        .args(["-c", &format!("kill -s KILL -- -{}", child.id())])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    kill(child);
 }
 
 /// `run` for a background process, whose output is all kept: after it
@@ -269,7 +297,7 @@ pub fn run_whole(
     cancel: &AtomicBool,
     sink: &mut dyn FnMut(&[u8]),
 ) -> Result<Exit, String> {
-    run_draining(command, timeout, cancel, sink, true)
+    run_draining(command, timeout, cancel, sink, true, kill)
 }
 
 /// What a background call's answer adds when output was still coming
@@ -286,6 +314,7 @@ fn run_draining(
     cancel: &AtomicBool,
     sink: &mut dyn FnMut(&[u8]),
     whole: bool,
+    kill: fn(&mut Child),
 ) -> Result<Exit, String> {
     let started = Instant::now();
     let (mut reader, writer) = std::io::pipe().map_err(|e| format!("a pipe: {e}"))?;
@@ -317,7 +346,7 @@ fn run_draining(
         }
     });
     if let Err(e) = reading {
-        let _ = child.kill();
+        kill(&mut child);
         let _ = child.wait();
         return Err(format!("a thread to read the output: {e}"));
     }
@@ -343,7 +372,7 @@ fn run_draining(
         } else if let Some(exited) = match child.try_wait() {
             Ok(exited) => exited,
             Err(e) => {
-                let _ = child.kill();
+                kill(&mut child);
                 let _ = child.wait();
                 return Err(format!("waiting: {e}"));
             }
@@ -358,7 +387,7 @@ fn run_draining(
             None
         } {
             stopped = Some(why);
-            let _ = child.kill();
+            kill(&mut child);
             status = Some(child.wait().map_err(|e| format!("waiting: {e}"))?);
             ended_at = Some(Instant::now());
         }

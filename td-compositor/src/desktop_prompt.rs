@@ -602,6 +602,23 @@ impl Runtime {
         crate::allocation::copy_vec(&self.admission, &p.audio).map_err(|_| String::new())
     }
 
+    /// Gives round `id` `seconds` for what the agent does itself, never past
+    /// its task: the seconds the task has left, 0 when it has ended.
+    pub(crate) fn command_time(&mut self, id: u64, seconds: u32) -> u32 {
+        let now = Instant::now();
+        if !self.agent_live(id) {
+            return 0;
+        }
+        let Some(p) = self.prompt_mut() else {
+            return 0;
+        };
+        p.lengthen(now + Duration::from_secs(seconds.into()));
+        let left = p.task.as_ref().map_or(Duration::ZERO, |task| {
+            task.until.saturating_duration_since(now)
+        });
+        u32::try_from(left.as_secs()).unwrap_or(u32::MAX)
+    }
+
     fn command_live(&mut self, id: u64) -> bool {
         self.agent_live(id)
             && self.agent_scene_available()
@@ -673,27 +690,22 @@ impl Runtime {
         let shown = request.approval.fits(size.width, size.height);
         match verdict {
             Some(Verdict::Run) if !armed => {}
-            Some(Verdict::Run) if !shown => self.settle_command(Verdict::Hidden, now),
+            Some(Verdict::Run) if !shown => self.settle_command(Verdict::Hidden),
             Some(Verdict::Run) if !self.command_live(id) => {
                 if let Some(p) = self.prompt_mut() {
                     p.command = None;
                 }
             }
-            Some(verdict) => self.settle_command(verdict, now),
+            Some(verdict) => self.settle_command(verdict),
             None => {}
         }
         true
     }
 
-    fn settle_command(&mut self, verdict: td_agent_prompt::Verdict, now: Instant) {
+    fn settle_command(&mut self, verdict: td_agent_prompt::Verdict) {
         use std::io::Write;
-        use td_agent_prompt::{Verdict, RUN_SECONDS};
         if let Some(p) = self.prompt_mut() {
             if let Some(mut request) = p.command.take() {
-                if verdict == Verdict::Run {
-                    // The command's own time, and a while to report it.
-                    p.lengthen(now + Duration::from_secs(RUN_SECONDS + 10));
-                }
                 let _ = request.stream.write_all(&[verdict.byte()]);
             }
         }
@@ -706,7 +718,7 @@ impl Runtime {
             .and_then(|p| p.command.as_ref())
             .is_some_and(|request| now >= request.until);
         if expired {
-            self.settle_command(td_agent_prompt::Verdict::Unanswered, now);
+            self.settle_command(td_agent_prompt::Verdict::Unanswered);
         }
         expired
     }

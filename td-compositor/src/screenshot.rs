@@ -1801,7 +1801,7 @@ pub(crate) fn deliver(mut stream: UnixStream, runtime: &Mutex<Runtime>) -> Resul
             }
             return Ok(());
         }
-        [3] | [4] | [6] | [7] | [11] | [14] | [20] | [23] | [24] | [25] => {
+        [3] | [4] | [6] | [7] | [11] | [14] | [20] | [23] | [24] | [25] | [26] => {
             let mut id = [0; 8];
             stream.read_exact(&mut id).map_err(|_| String::new())?;
             if matches!(request, [4] | [14] | [20]) {
@@ -1816,6 +1816,15 @@ pub(crate) fn deliver(mut stream: UnixStream, runtime: &Mutex<Runtime>) -> Resul
                 };
                 drop(rt);
                 return crate::control::write_answer(&mut stream, &[u8::from(live)], deadline);
+            }
+            if request == [26] {
+                let mut seconds = [0; 4];
+                stream.read_exact(&mut seconds).map_err(|_| String::new())?;
+                let left = runtime
+                    .lock()
+                    .map_err(|_| String::new())?
+                    .command_time(u64::from_be_bytes(id), u32::from_be_bytes(seconds));
+                return crate::control::write_answer(&mut stream, &left.to_be_bytes(), deadline);
             }
             let mut answer = [0; td_agent_prompt::QUESTION + td_agent_prompt::WHY];
             let size = if request == [25] {

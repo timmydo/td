@@ -1454,10 +1454,26 @@ any other program needs none of its own: the model finds how one is
 called in its help or, for td's, in the source and documentation. It
 runs `sh -c` as the person, in their home, outside any jail, with a
 command's environment and what locates their session and SSH agent
-(`git::kept_env`), no input and no terminal, for at most 60 seconds.
+(`git::kept_env`), no input and no terminal. It is stopped after 120
+seconds, as a conversation's command is (`shell::DEFAULT_TIMEOUT`), or
+after the `timeout_seconds` the call gives, which can be all the time
+the task has left but 30 seconds, kept for the model to say what came of
+it. A call that asks for more is refused with the time there is, before
+anyone is asked. The task's own time is `desktop_timeout`.
 The model gets the exit status and 3,500 bytes of each end of the
-output, untrusted. A task that ends takes the command with it. Only the
-shell itself is stopped, so a program it started can go on.
+output, untrusted and with the provider's key taken out. While a command
+is judged or runs, the prompt says so and shows what runs, so the person
+sees also what they were not asked about, and the round gets the time
+(td-compositor/DESIGN.md, opcode 26).
+
+A command runs in a process group of its own. Its time limit, and the
+end of its task, kill the group: a shell's `kill` is given the
+group while the shell is not yet reaped, so the number names no other,
+and td-agent needs no `unsafe`. A task counts as ended when three looks
+in a row, half a second apart, say so. What left the group, as a program
+in a session of its own does, goes on. So does what a command that ended
+by itself left in the background, which is how work longer than the task
+is started.
 
 It is decided as a command in an unconfined workspace is (§8, §11). The
 person's rules for every workspace come first: a deny refuses it, before
@@ -5613,7 +5629,7 @@ cancels it, and the host kills its `sh`. Dropping a host's client, as
 a call's deadline, a killed background process or the conversation's
 end does, shuts its channel, on which the host cancels every call it
 runs and ends; only one still running a few seconds later is killed.
-td-agent signals no process group, which would need `unsafe`, so what
+td-agent signals no process group here, so what
 a command started beside its `sh`, in the background or under another
 session, is not ended; nothing binds it to the conversation. A scratch
 workspace is made under the jail directory as a jailed one's is, and

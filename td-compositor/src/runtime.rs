@@ -13977,8 +13977,17 @@ mod tests {
         assert_eq!(heard(&peer), Some(Some(Verdict::Run)));
         assert!(rt.agent_live(id));
         assert!(rt.prompt_mut().unwrap().command.is_none());
-        let left = rt.prompt_mut().unwrap().pending.as_ref().unwrap().1 - Instant::now();
-        assert!(left > Duration::from_secs(td_agent_prompt::RUN_SECONDS));
+        // A command takes the time it asks for, never past its task.
+        let until = |rt: &mut Runtime| rt.prompt_mut().unwrap().pending.as_ref().unwrap().1;
+        let task = rt.prompt_mut().unwrap().task.as_ref().unwrap().until;
+        let left = rt.command_time(id, 600);
+        assert!((1100..=1200).contains(&left), "{left}");
+        assert!(until(&mut rt) > Instant::now() + Duration::from_secs(590));
+        assert!(rt.command_time(id, 1) > 0);
+        assert!(until(&mut rt) > Instant::now() + Duration::from_secs(590));
+        assert!(rt.command_time(id, u32::MAX) > 0);
+        assert_eq!(until(&mut rt), task);
+        assert_eq!(rt.command_time(id + 1, 600), 0);
 
         let peer = ask(&mut rt, id, b"ls");
         rt.screenshot(Type(b'n')).unwrap();

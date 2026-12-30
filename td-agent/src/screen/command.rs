@@ -13,7 +13,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-use td_agent_prompt::{Verdict, APPROVAL_SECONDS, QUESTION, RUN_SECONDS, VOICE, WHY};
+use td_agent_prompt::{Verdict, APPROVAL_SECONDS, QUESTION, VOICE, WHY};
 use td_alloc::Alloc;
 use td_json::Json;
 
@@ -23,18 +23,28 @@ pub(super) const NOT_RUN: &str = "\nUntrusted command result\nNot run: ";
 const ROOM: u64 = 64 * 1024;
 /// The bytes of a command's output the model gets of each end.
 const SHOWN: usize = 3500;
+/// How long hearing a request, or judging a command, may take: as long as
+/// the broker waits for any tool.
+const JUDGING: u64 = 120;
+/// What a command leaves of its task, for the model to say what came of it.
+const REPORT: u64 = 30;
 const NO_ROOM: &str = "a spending limit leaves no room to ask the classifier";
+const BACKGROUND: &str = "Or start it as sh -c '...' > FILE 2>&1 & so that it goes on after the task, and read FILE later.";
 const REFUSED: &str =
     "the person refused it. Do not try it again or another way. Ask them what they want instead.";
 
-/// The command of a call's arguments.
-pub(super) fn parse(args: &Json) -> Option<&str> {
+/// The command of a call's arguments, and the seconds it asks for.
+pub(super) fn parse(args: &Json) -> Option<(&str, Option<u64>)> {
     let command = args.get("command")?.as_str()?;
-    (args.as_obj()?.len() == 1
+    let seconds = match args.get("timeout_seconds") {
+        Some(seconds) => Some(seconds.as_u64().filter(|n| *n > 0)?),
+        None => None,
+    };
+    (args.as_obj()?.len() == 1 + usize::from(seconds.is_some())
         && command.len() < QUESTION
         && !command.contains('\0')
         && !command.trim().is_empty())
-    .then_some(command)
+    .then_some((command, seconds))
 }
 
 /// What decides a task's commands, taken as its round starts.
@@ -186,7 +196,7 @@ impl Asked<'_> {
     /// Why a command is the person's with the classifier not asked.
     fn unasked(&self) -> Option<String> {
         if self.mode_is_ask() {
-            return Some("td-agent's mode is ask".into());
+            return Some("`mode` in td-agent's configuration is `ask`".into());
         }
         self.judge.stages.as_ref().err().cloned()
     }
@@ -232,6 +242,8 @@ impl Asked<'_> {
                 if !self.fits(clip.request.hearing(), left) {
                     return Err(NO_ROOM);
                 }
+                self.during(instructions, "Checking a command...", JUDGING)
+                    .ok_or("the task has ended")?;
                 let (words, cost) = clip.words(admission, active);
                 self.spent.set(self.spent.get().saturating_add(cost));
                 words
@@ -242,6 +254,25 @@ impl Asked<'_> {
 
     fn mode_is_ask(&self) -> bool {
         self.judge.mode == Mode::Ask
+    }
+
+    /// Shows `doing` in the prompt and gives the round `seconds` more, the
+    /// seat's and the broker's: the seconds the task has left, none when it
+    /// has ended.
+    fn during(&self, instructions: &Instructions, doing: &str, seconds: u64) -> Option<u64> {
+        if !super::deliver(self.endpoint, self.id, doing, 7) {
+            return None;
+        }
+        let mut left = [0; 4];
+        let mut stream = super::connect(self.endpoint, 26)?;
+        stream.write_all(&self.id).ok()?;
+        stream
+            .write_all(&u32::try_from(seconds).unwrap_or(u32::MAX).to_be_bytes())
+            .ok()?;
+        stream.read_exact(&mut left).ok()?;
+        let serial = u64::from_be_bytes(self.id);
+        instructions.lengthen(serial, Duration::from_secs(seconds.saturating_add(60)));
+        Some(u64::from(u32::from_be_bytes(left))).filter(|left| *left > 0)
     }
 
     fn classify(
@@ -378,18 +409,31 @@ impl Asked<'_> {
         &self,
         admission: &Alloc,
         instructions: &Instructions,
-        command: &str,
+        (command, seconds): (&str, Option<u64>),
         active: &impl Fn() -> bool,
     ) -> Option<String> {
-        let not_run =
-            |why: &str| td_alloc::format_in(admission, format_args!("{NOT_RUN}{why}\n")).ok();
+        let not_run = |why: &dyn std::fmt::Display| {
+            td_alloc::format_in(admission, format_args!("{NOT_RUN}{why}\n")).ok()
+        };
         let Some(home) = std::env::var_os("HOME")
             .map(std::path::PathBuf::from)
             .filter(|home| home.is_absolute() && home.is_dir())
         else {
-            return not_run("the person has no home directory.");
+            return not_run(&"the person has no home directory.");
         };
         let serial = u64::from_be_bytes(self.id);
+        // Before anyone is asked: how long it can run at most.
+        let left = self
+            .during(instructions, "Checking a command...", JUDGING)?
+            .saturating_sub(REPORT);
+        if left == 0 {
+            return not_run(&"this task has no time left for a command. Say what is still to do.");
+        }
+        if let Some(seconds) = seconds.filter(|seconds| *seconds > left) {
+            return not_run(&format_args!(
+                "timeout_seconds is {seconds}, and this task has {left} left for a command. `desktop_timeout` in td-agent's configuration sets a task's time. {BACKGROUND}"
+            ));
+        }
         let calls = instructions.calls(admission, serial)?;
         let outcome = match self.ruling(command) {
             Ruling::Deny(why) => return not_run(&why),
@@ -418,19 +462,19 @@ impl Asked<'_> {
         let allowed = match outcome {
             Ok(()) => "the classifier",
             Err(why) => {
-                let why = format!("Asked because {}", crate::tools::visible(&why));
                 instructions.lengthen(serial, Duration::from_secs(APPROVAL_SECONDS + 120));
+                let why = format!("Asked because {}", crate::tools::visible(&why));
                 match self.card(command, &why, active) {
                     Some(Verdict::Run) => "the person",
-                    Some(Verdict::Refused) => return not_run(REFUSED),
+                    Some(Verdict::Refused) => return not_run(&REFUSED),
                     Some(Verdict::Unanswered) => {
-                        return not_run("the person did not answer in time. Give them the command and say that it waits for their approval.")
+                        return not_run(&"the person did not answer in time. Give them the command and say that it waits for their approval.")
                     }
                     Some(Verdict::Hidden) => {
-                        return not_run("the person must approve it, and it cannot be shown whole. Use fewer lines and plain ASCII, or split it.")
+                        return not_run(&"the person must approve it, and it cannot be shown whole. Use fewer lines and plain ASCII without tabs, or split it.")
                     }
                     Some(Verdict::Unattended) => {
-                        return not_run("the person must approve it, and nobody is at the prompt during a background goal. Report the command and why it is needed.")
+                        return not_run(&"the person must approve it, and nobody is at the prompt during a background goal. Report the command and why it is needed.")
                     }
                     None => return None,
                 }
@@ -440,32 +484,57 @@ impl Asked<'_> {
         if let Ruling::Deny(why) = self.ruling(command) {
             return not_run(&why);
         }
-        if !active() {
-            return None;
+        // Asking took some of it.
+        let doing = format!("Running: {command}");
+        let left = self
+            .during(instructions, &doing, REPORT)?
+            .saturating_sub(REPORT);
+        let seconds = seconds
+            .unwrap_or(crate::shell::DEFAULT_TIMEOUT.as_secs())
+            .min(left);
+        if seconds == 0 {
+            return not_run(&"this task has no time left for a command. Say what is still to do.");
         }
-        instructions.lengthen(serial, Duration::from_secs(RUN_SECONDS + 60));
-        let exit = match run(command, &home, Duration::from_secs(RUN_SECONDS), active) {
+        self.during(instructions, &doing, seconds.saturating_add(REPORT))?;
+        let exit = match run(command, &home, Duration::from_secs(seconds), active) {
             Ok(exit) => exit,
             Err(why) => return not_run(&crate::tools::visible(&why)),
         };
-        let late = if exit.stopped.is_some() {
-            " Programs it started can still be running."
-        } else {
-            ""
-        };
-        td_alloc::format_in(
+        let mut text = String::new();
+        td_alloc::write_fmt_in(
             admission,
+            &mut text,
             format_args!(
-                "\nUntrusted command result\nAllowed by {allowed}. {}.{late}\n{}\n",
-                exit.status(),
-                exit.output.shown(SHOWN, SHOWN).text()
+                "\nUntrusted command result\nAllowed by {allowed}. {}.",
+                exit.status()
             ),
         )
-        .ok()
+        .ok()?;
+        if exit.stopped == Some(crate::shell::Stopped::TimedOut) {
+            td_alloc::write_fmt_in(
+                admission,
+                &mut text,
+                format_args!(
+                    " It was stopped with what it started, so its work can be half done. For longer give timeout_seconds, up to {} now. {BACKGROUND}",
+                    left.saturating_sub(exit.elapsed.as_secs())
+                ),
+            )
+            .ok()?;
+        }
+        let output = exit.output.shown(SHOWN, SHOWN).text();
+        // A command can print the key, which is not to reach the log.
+        let output = crate::wire::scrubbed(output, &crate::wire::key_forms(self.key.expose()));
+        td_alloc::write_fmt_in(admission, &mut text, format_args!("\n{output}\n")).ok()?;
+        Some(text)
     }
 }
 
-/// Runs `command` with the person's session, until `active` says no.
+/// How often the task is looked at while a command runs, and how many looks
+/// in a row must find it ended: a seat too busy to answer one stops nothing.
+const LOOK: Duration = Duration::from_millis(500);
+const GONE: u8 = 3;
+
+/// Runs `command` with the person's session, until its task has ended.
 fn run(
     command: &str,
     home: &Path,
@@ -479,14 +548,16 @@ fn run(
     std::thread::scope(|scope| {
         let running = std::thread::Builder::new()
             .name("desktop-command".into())
-            .spawn_scoped(scope, || crate::shell::run(sh, timeout, &stop, &mut |_| {}))
+            .spawn_scoped(scope, || crate::shell::run_group(sh, timeout, &stop))
             .map_err(|e| format!("a thread to run it: {e}"))?;
         let mut look = Instant::now();
+        let mut gone = 0u8;
         while !running.is_finished() {
             std::thread::sleep(Duration::from_millis(20));
-            if look.elapsed() >= Duration::from_millis(500) {
+            if look.elapsed() >= LOOK {
                 look = Instant::now();
-                if !active() {
+                gone = if active() { 0 } else { gone.saturating_add(1) };
+                if gone >= GONE {
                     stop.store(true, Ordering::Relaxed);
                 }
             }
@@ -537,7 +608,7 @@ mod tests {
 
     /// A stand-in for the compositor. The task lives until `verdict` is
     /// none, when the card's stream closes with the task.
-    fn seat(socket: &Path, verdict: Option<Verdict>) -> Shown {
+    fn seat(socket: &Path, verdict: Option<Verdict>, left: u32) -> Shown {
         let shown = Shown::default();
         let (listener, seen) = (UnixListener::bind(socket).unwrap(), shown.clone());
         std::thread::spawn(move || {
@@ -559,8 +630,15 @@ mod tests {
                     if let Some(verdict) = verdict {
                         stream.write_all(&[verdict.byte()]).unwrap();
                     }
+                } else if head[0] == 26 {
+                    stream.read_exact(&mut [0; 4]).unwrap();
+                    stream.write_all(&left.to_be_bytes()).unwrap();
                 } else {
-                    assert_eq!(head[0], 4);
+                    if head[0] == 7 {
+                        stream.read_exact(&mut [0; 512]).unwrap();
+                    } else {
+                        assert_eq!(head[0], 4);
+                    }
                     stream.write_all(&[1]).unwrap();
                 }
             }
@@ -591,6 +669,9 @@ mod tests {
         human: &'a [&'a str],
         /// How often the task proposes the command, and whether it was spoken.
         times: usize,
+        /// The seconds the task has left, and those a call asks for.
+        left: u32,
+        seconds: Option<u64>,
         clip: bool,
     }
 
@@ -600,7 +681,7 @@ mod tests {
         fn run(&self, command: &str) -> (Result<String, String>, Vec<(String, String)>, u64) {
             let dir = td_fs::TempDir::new("command").unwrap();
             let socket = dir.path().join("seat");
-            let shown = seat(&socket, self.verdict);
+            let shown = seat(&socket, self.verdict, self.left);
             let models = crate::models::Models::from_provider(MODELS.as_bytes()).unwrap();
             let mut judge = Judge::new(&Client::default(), self.mode, &models);
             judge.room = self.room;
@@ -656,13 +737,20 @@ mod tests {
                 spent: &spent,
                 clip,
             };
-            let answer = crate::client::Completion {
-                finish: "tool_calls".into(),
-                calls: vec![crate::store::Call {
+            let call = |command: &str| {
+                let mut args = vec![("command".to_string(), Json::from(command))];
+                if let Some(seconds) = self.seconds {
+                    args.push(("timeout_seconds".into(), Json::from(seconds)));
+                }
+                crate::store::Call {
                     id: "1".into(),
                     name: "run_command".into(),
-                    arguments: Json::Obj(vec![("command".into(), command.into())]).to_string(),
-                }],
+                    arguments: Json::Obj(args).to_string(),
+                }
+            };
+            let answer = crate::client::Completion {
+                finish: "tool_calls".into(),
+                calls: vec![call(command)],
                 ..Default::default()
             };
             let propose = || {
@@ -681,7 +769,9 @@ mod tests {
                 )
             };
             for _ in 1..self.times {
-                asked.request(&a, &instructions, command, &|| true).unwrap();
+                asked
+                    .request(&a, &instructions, (command, self.seconds), &|| true)
+                    .unwrap();
             }
             let command = propose();
             let next = "Navigation choices\nRound 2/8\nResult ok 0\n";
@@ -705,6 +795,8 @@ mod tests {
             room: Some(u64::MAX),
             human: &["do it"],
             times: 1,
+            left: 1200,
+            seconds: None,
             clip: false,
         }
     }
@@ -744,6 +836,8 @@ mod tests {
             room: Some(u64::MAX),
             human: &["can you file an issue?", "file it for me"],
             times: 1,
+            left: 1200,
+            seconds: None,
             clip: false,
         };
         let ran = root.join("ran");
@@ -785,12 +879,7 @@ mod tests {
         assert!(!ran.exists());
         assert_eq!(shown.len(), 1);
         assert_eq!(shown[0].0, command);
-        assert!(
-            shown[0]
-                .1
-                .starts_with("Asked because auto mode runs what its classifier allows and leaves the rest to you"),
-            "{shown:?}"
-        );
+        assert!(shown[0].1.starts_with("Asked because auto mode runs what its classifier allows and leaves the rest to you"), "{shown:?}");
         let (told, ..) = case(Some(Verdict::Run)).run(command);
         assert!(told.unwrap().contains("Allowed by the person"));
         assert!(ran.exists());
@@ -809,7 +898,7 @@ mod tests {
         let mut spoken = case(Some(Verdict::Refused));
         spoken.human = &["file an issue", VOICE];
         for (case, why) in [
-            (ask, "mode is ask"),
+            (ask, "configuration is `ask`"),
             (poor, "limit"),
             (spoken, "recording is gone"),
         ] {
@@ -867,6 +956,8 @@ mod tests {
             room: Some(u64::MAX),
             human: &["can you file an issue?", VOICE],
             times: 2,
+            left: 1200,
+            seconds: None,
             clip: true,
         };
         // Judged twice, heard once, and nobody asked.
@@ -958,26 +1049,104 @@ mod tests {
     }
 
     #[test]
-    fn a_command_ends_with_its_task_or_its_time() {
+    fn a_command_gets_the_time_it_asks_for_within_its_task() {
+        const NAME: &str =
+            "screen::command::tests::a_command_gets_the_time_it_asks_for_within_its_task";
+        let Some(root) = std::env::var_os("TD_TEST_COMMAND_CHILD") else {
+            return child(NAME);
+        };
+        let root = Path::new(&root);
+        let provider = allowing(root, 1);
+        // More than the task has is refused before anyone is asked.
+        for (left, seconds, why) in [
+            (
+                1200,
+                Some(1171),
+                "timeout_seconds is 1171, and this task has 1170 left",
+            ),
+            (30, None, "no time left"),
+        ] {
+            let (told, shown, _) = Case {
+                left,
+                seconds,
+                ..plain(root)
+            }
+            .run("echo ran");
+            let told = told.unwrap();
+            assert!(told.contains(why), "{told}");
+            assert!(shown.is_empty());
+        }
+        assert!(provider.requests().is_empty());
+        let (told, ..) = Case {
+            seconds: Some(1),
+            ..plain(root)
+        }
+        .run("sleep 30 & wait");
+        let told = told.unwrap();
+        assert!(told.contains("timed out after 1000 ms"), "{told}");
+        assert!(told.contains("give timeout_seconds, up to 1169"), "{told}");
+    }
+
+    #[test]
+    fn a_command_ends_with_its_task_or_its_time_and_so_does_what_it_started() {
         let dir = td_fs::TempDir::new("command-ends").unwrap();
-        let long = Duration::from_secs(30);
+        let long = Duration::from_secs(60);
         let started = Instant::now();
-        let exit = run("exec sleep 20", dir.path(), long, &|| false).unwrap();
-        assert_eq!(exit.stopped, Some(crate::shell::Stopped::Cancelled));
         let short = Duration::from_millis(100);
-        let exit = run("exec sleep 20", dir.path(), short, &|| true).unwrap();
+        let exit = run("exec sleep 50", dir.path(), short, &|| true).unwrap();
         assert_eq!(exit.stopped, Some(crate::shell::Stopped::TimedOut));
-        assert!(started.elapsed() < Duration::from_secs(15));
+        let file = dir.path().join("pid");
+        let pid = || std::fs::read_to_string(&file).unwrap_or_default();
+        let running = || {
+            std::fs::read_to_string(format!("/proc/{}/stat", pid().trim()))
+                .is_ok_and(|stat| !stat.contains(") Z "))
+        };
+        // The child writes its own number: `$!` is not one in every shell.
+        let child = "sh -c 'echo $$ > pid; exec sleep 50' > /dev/null 2>&1 &";
+        let unwritten = || !pid().ends_with('\n');
+        let exit = run(&format!("{child} wait"), dir.path(), long, &unwritten).unwrap();
+        assert_eq!(exit.stopped, Some(crate::shell::Stopped::Cancelled));
+        while running() {
+            assert!(started.elapsed() < Duration::from_secs(30), "it goes on");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::fs::remove_file(&file).unwrap();
+        // What is left when the shell ends by itself is meant to go on.
+        let left = format!("{child} until test -s pid; do sleep 0.1; done; kill -s KILL $$");
+        let exit = run(&left, dir.path(), long, &|| true).unwrap();
+        assert_eq!((exit.signal, exit.stopped), (Some(9), None));
+        let on = running();
+        let _ = std::process::Command::new("sh")
+            .args(["-c", &format!("kill {}", pid().trim())])
+            .status();
+        assert!(on);
+        // A seat that misses two looks stops nothing.
+        let looks = Cell::new(0);
+        let missed = || {
+            looks.set(looks.get() + 1);
+            looks.get() > 2
+        };
+        let exit = run("exec sleep 2", dir.path(), long, &missed).unwrap();
+        assert_eq!((exit.code, exit.stopped), (Some(0), None));
     }
 
     #[test]
     fn a_call_is_one_command_and_an_exchange_keeps_who_said_what() {
         let args = |text: &str| td_json::parse(text).unwrap();
-        assert_eq!(parse(&args(r#"{"command":"ls | wc"}"#)), Some("ls | wc"));
+        assert_eq!(
+            parse(&args(r#"{"command":"ls | wc"}"#)),
+            Some(("ls | wc", None))
+        );
+        assert_eq!(
+            parse(&args(r#"{"command":"ls","timeout_seconds":300}"#)),
+            Some(("ls", Some(300)))
+        );
         for bad in [
             r#"{"command":" "}"#,
             r#"{"command":"a\u0000b"}"#,
             r#"{"command":"ls","mode":"x"}"#,
+            r#"{"command":"ls","timeout_seconds":0}"#,
+            r#"{"command":"ls","timeout_seconds":"9"}"#,
             r#"{"command":1}"#,
             "{}",
         ] {
