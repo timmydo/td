@@ -1,7 +1,7 @@
 //! Shared streaming I/O for byte-oriented commands.
 use crate::allocation::{self, Alloc};
 use std::ffi::{OsStr, OsString};
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 
@@ -89,10 +89,15 @@ impl std::fmt::Display for Error {
 
 pub fn run(name: &str, op: impl FnOnce(&mut dyn Write) -> Work<u8>) -> Status {
     let mut out = io::stdout().lock();
-    match op(&mut out).and_then(|status| {
+    report(name, || {
+        let status = op(&mut out)?;
         out.flush()?;
         Ok(status)
-    }) {
+    })
+}
+
+fn report(name: &str, op: impl FnOnce() -> Work<u8>) -> Status {
+    match op() {
         Ok(code) => Ok(code),
         Err(Error::Io(e)) if e.kind() == io::ErrorKind::BrokenPipe => Ok(0),
         Err(e) => {
@@ -237,4 +242,104 @@ pub fn info(args: &[OsString], name: &str, usage: &str) -> Option<Status> {
     } else {
         None
     }
+}
+
+#[test]
+fn tee_reserves_targets_before_reading() {
+    let args = [OsString::from("/dev/null")];
+    let mut input = b"copy".as_slice();
+    assert_eq!(
+        tee_stream(&Alloc::new(0), &args, &mut input, &mut io::sink()),
+        Ok(1)
+    );
+    assert_eq!(input, b"copy");
+    assert_eq!(
+        tee_stream(&Alloc::new(1), &args, &mut input, &mut io::sink()),
+        Ok(0)
+    );
+    assert!(input.is_empty());
+    let unlimited = Alloc::UNLIMITED;
+    assert_eq!(
+        tee_stream(&unlimited, &args, &mut b"again".as_slice(), &mut io::sink()),
+        Ok(0)
+    );
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn tee_stops_reading_when_the_last_output_closes() {
+    let (reader, mut writer) = io::pipe().unwrap();
+    drop(reader);
+    let mut input = io::repeat(1).take(100_000);
+    let unlimited = Alloc::UNLIMITED;
+    assert_eq!(tee_stream(&unlimited, &[], &mut input, &mut writer), Ok(0));
+    assert!(input.limit() > 0);
+}
+
+pub fn tee(a: &Alloc, args: &[OsString]) -> Status {
+    if let Some(info) = info(args, "tee", "[-a|--append] [FILE...]") {
+        return info;
+    }
+    tee_stream(a, args, &mut io::stdin().lock(), &mut io::stdout().lock())
+}
+
+fn tee_stream(
+    a: &Alloc,
+    mut args: &[OsString],
+    input: &mut dyn Read,
+    out: &mut dyn Write,
+) -> Status {
+    report("tee", || {
+        let mut append = false;
+        while let Some((arg, rest)) = args.split_first() {
+            if arg == "-a" || arg == "--append" {
+                append = true;
+                args = rest;
+            } else if arg == "--" {
+                args = rest;
+                break;
+            } else if arg.as_bytes().starts_with(b"-") && arg != "-" {
+                return Err(Error::Usage("usage: tee [-a] [FILE...]"));
+            } else {
+                break;
+            }
+        }
+        let mut targets = allocation::with_capacity_in(a, args.len())?;
+        let mut status = 0;
+        let mut options = OpenOptions::new();
+        options.create(true).write(true).truncate(!append);
+        OpenOptions::append(&mut options, append);
+        for path in args {
+            match options.open(path) {
+                Ok(f) => allocation::push_in(a, &mut targets, (path, f))?,
+                Err(e) => {
+                    let _ = writeln!(io::stderr().lock(), "tee: {}: {e}", path.display());
+                    status = 1;
+                }
+            }
+        }
+        let mut write_stdout = true;
+        chunks(input, |bytes| {
+            if write_stdout {
+                // A prompt without a newline must reach its reader before the next read.
+                if let Err(e) = out.write_all(bytes).and_then(|()| out.flush()) {
+                    write_stdout = false;
+                    if e.kind() != io::ErrorKind::BrokenPipe {
+                        let _ = writeln!(io::stderr().lock(), "tee: standard output: {e}");
+                        status = 1;
+                    }
+                }
+            }
+            targets.retain_mut(|(path, f)| match f.write_all(bytes) {
+                Ok(()) => true,
+                Err(e) => {
+                    let _ = writeln!(io::stderr().lock(), "tee: {}: {e}", path.display());
+                    status = 1;
+                    false
+                }
+            });
+            Ok(write_stdout || !targets.is_empty())
+        })?;
+        Ok(status)
+    })
 }

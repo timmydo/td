@@ -189,6 +189,7 @@ const APPLETS: &[(&str, Applet)] = &[
     ("sleep", Applet::Text(sleep::run)),
     ("tail", Applet::Bytes(sections::tail)),
     ("tar", Applet::Native(tar::run)),
+    ("tee", Applet::Bytes(text::tee)),
     ("test", Applet::Text(test::run)),
     ("true", Applet::Bytes(truth::run)),
     ("uname", Applet::Text(uname::run)),
