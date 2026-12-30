@@ -1512,6 +1512,7 @@ fn a_sandbox_allocation_avoids_rows_ids_and_left_homes() {
     // With every workload uid taken there is none to give.
     let (temp, directory) = allocation_fixture(&Registry::parse(SESSION).unwrap(), Some(SEEDED));
     let everything: BTreeSet<u32> = workload_accounts::WORKLOAD_UIDS.collect();
+    assert!(everything.len() <= MAX_HOMES, "one home per workload uid");
     assert!(allocate_sandbox(&directory, "default", everything, &mut Vec::new()).is_err());
     assert_eq!(account_ledger(&directory).as_deref(), Some(SEEDED));
     temp.cleanup().unwrap();

@@ -75,9 +75,9 @@ pub(crate) enum NetworkChange {
     Changed,
     Unchanged,
 }
-/// How many entries an allocation reads in any directory it lists, the
-/// homes below `/var/lib/td/applications` and `/var/lib/td/workloads`
-/// among them: past every uid of either range.
+/// Bound each directory scan separately. The workload home and scratch
+/// parents each have room for exactly one entry per workload uid,
+/// including those retained after deletion.
 const MAX_HOMES: usize = 1 << 16;
 /// `flathub_app::RUNTIME_STORE`'s last component, below `/var/lib/td`, and
 /// the runtime account that owns it (`flathub_app::RUNTIME_UID`). This file
