@@ -6928,8 +6928,23 @@ file's bytes are not searched, since no page can foretell the number; or
 line `name=value` an entry, nothing escaped. A file sends its name,
 its line breaks CR LF, and a file input of no file an empty value, in
 a GET, an urlencoded and a plain body, as HTML's name-value pairs make
-it. The
-body goes with its encoding's type as the fetch service's
+it.
+
+Only a native form submission can use the person's choices. Drop a
+selection when the input disappears or changes form owner. If any
+enabled entry would send a chosen file's name or bytes, the window
+asks for confirmation after checking the destination. It shows the
+full origin, warns about plain HTTP and never prints a file name in
+the prompt. If the origin does not fit, widen the window and submit
+again. The next fresh Enter sends that prepared submission while the
+page has focus and the full prompt is visible. Any other key cancels
+it. A repeat cannot confirm. The same cancellation rules as for a
+password apply. An empty file still sends a name. An input without
+a selection needs no confirmation. Neither a script's FormData nor
+requestSubmit can use a selection. A 307 or 308 cannot forward a
+confirmed POST to another origin.
+
+The body goes with its encoding's type as the fetch service's
 `content-type` header (no `content-length`, which the
 service sets). Its fields make at most `MAX_FORM_BODY` (1 MiB): they are
 held in memory and in the history, and the refusal says so. They are
@@ -6946,9 +6961,8 @@ a link the page followed is and its cookies so (§6), its redirects as
 "Network" says. Its answer's history entry keeps the body and its type, in
 the window's
 budget, moved to it as the page is left, and zeroes it when the last
-entry holding it goes; but a body holding chosen files' bytes is not
-kept: it is let go, zeroed, as its answer is shown (one whose files
-are all empty holds their names alone and is kept). A reload of that
+entry holding it goes. A body carrying chosen file names or bytes is
+zeroed and released when the answer is shown. A reload of that
 answer sends nothing and says the files are not kept and are to be
 chosen again on the form's page; a history step to it is made, sends
 nothing, and shows td-web's own page saying so in the answer's place,

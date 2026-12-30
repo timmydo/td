@@ -853,6 +853,8 @@ pub enum Value<'a> {
 pub struct Entries {
     /// A password field with a value is among them.
     pub password: bool,
+    /// At least one chosen file contributes its name, even if empty.
+    pub chosen: bool,
 }
 
 /// The controls form `form` owns (HTML §4.10.17.3), in tree order, each
@@ -1094,6 +1096,7 @@ pub fn form_entries<E>(
                 match files.next() {
                     None => out(&mut name.chars(), Value::File(None))?,
                     Some(first) => {
+                        entries.chosen = true;
                         for file in core::iter::once(first).chain(files) {
                             out(&mut name.chars(), Value::File(Some(file)))?;
                         }

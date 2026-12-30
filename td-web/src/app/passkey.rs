@@ -604,7 +604,7 @@ impl App {
             || to.origin() != url.origin()
             || to.path_and_query() != "/"
             || entries.password
-            || body.holds_files()
+            || entries.chosen
             || body.bytes().len() > 1024
         {
             return None;

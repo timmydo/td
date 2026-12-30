@@ -132,7 +132,8 @@ A page made, laid out and painted, and the places over it:
   caller's sink, each value text or a file input's file, none while
   none is chosen (`controls::Value`), the files a file input holds the
   caller's (`State::file`, which paint shows too, its first file's name
-  and how many), saying whether a password with a value is among them;
+  and how many). Report both a password with a value and whether an
+  entry carries a chosen file, including one of zero length;
   `controls::implicit` says how `Enter` in a field submits a form;
   `controls::owned` walks the controls a form owns and
   `controls::form_owner` gives a control's form, a `form` attribute's

@@ -421,7 +421,18 @@ impl Forms {
 
     /// A public input task reports its final value including any writes
     /// by handlers. Its snapshot now owns the value for those controls.
-    pub fn published(&mut self, tree: &Tree, pending: impl Fn(NodeId) -> bool) {
+    pub fn published(&mut self, before: &Tree, tree: &Tree, pending: impl Fn(NodeId) -> bool) {
+        // A script can move a private input or replace its named form.
+        if let Some(list) = self.files.as_mut() {
+            keep(list, |(node, _)| {
+                tree.rank(*node) != td_page::tree::NONE
+                    && matches!(
+                        controls::control(tree.document(), *node),
+                        Some(controls::Control::File)
+                    )
+                    && controls::form_owner(before, *node) == controls::form_owner(tree, *node)
+            });
+        }
         if let Some(list) = self.picked.as_mut() {
             // Projection can hide picks or move them into one group.
             // Keep the last pick in tree order.
@@ -638,7 +649,7 @@ mod tests {
             .snapshot_with_fragments(&budget, &[(a, first), (b, second)], None, &mut fuel)
             .unwrap();
         let tree = Tree::from_snapshot(doc, &budget).unwrap();
-        forms.published(&tree, |_| false);
+        forms.published(&tree, &tree, |_| false);
         assert_eq!(forms.checked(&tree, x), Some(false));
         assert_eq!(forms.checked(&tree, y), Some(true));
         forms.pick(&budget, &tree, x).unwrap();
@@ -656,7 +667,7 @@ mod tests {
             )
             .unwrap();
         let tree = Tree::from_snapshot(doc, &budget).unwrap();
-        forms.published(&tree, |_| false);
+        forms.published(&tree, &tree, |_| false);
         assert_eq!(forms.checked(&tree, l), None);
         forms.pick(&budget, &tree, l).unwrap();
         assert_eq!(forms.count(), 2);
@@ -670,7 +681,7 @@ mod tests {
             )
             .unwrap();
         let tree = Tree::from_snapshot(doc, &budget).unwrap();
-        forms.published(&tree, |_| false);
+        forms.published(&tree, &tree, |_| false);
         assert_eq!(forms.checked(&tree, l), Some(true));
         assert_eq!(forms.checked(&tree, x), Some(true));
     }

@@ -195,6 +195,7 @@ impl Posted {
         Some(fetch::Post {
             body: body.bytes(),
             files: body.holds_files().then_some(&**body),
+            chosen: body.chosen,
             media: body.content_type(),
             public: self.resent.public,
             origin: body.origin(),
@@ -206,7 +207,7 @@ impl Posted {
     fn kept(self) -> Self {
         Self {
             once: self.once,
-            body: self.body.filter(|body| !self.once && !body.holds_files()),
+            body: self.body.filter(|body| !self.once && !body.chosen),
             resent: self.resent,
         }
     }
@@ -412,6 +413,36 @@ enum Pending {
     ),
     /// A history step or reload that sends a form again.
     Resend(Motion),
+}
+
+const DOWNGRADE_PROMPT: &str =
+    "this form sends data unencrypted (http): Enter sends it, any other key does not";
+
+impl Pending {
+    fn recipient(&self) -> Option<&Url> {
+        let target = match self {
+            Self::Get(reference) | Self::Post(reference, ..) => &**reference,
+            Self::Resend(_) => return None,
+        };
+        match target {
+            Reference::Fetch { url, .. } => Some(url),
+            Reference::Other { .. } => None,
+        }
+    }
+
+    // File prompts carry the exact checked origin. Static prompts
+    // are never sufficient for a selected file.
+    fn visible(&self, prefix: &str, message: Option<&Cow<'_, str>>) -> bool {
+        match message {
+            Some(Cow::Borrowed(s)) => {
+                matches!(prefix, PASSWORD_PROMPT | RESEND_PROMPT | DOWNGRADE_PROMPT) && *s == prefix
+            }
+            Some(Cow::Owned(s)) => self
+                .recipient()
+                .is_some_and(|url| s.strip_prefix(prefix) == Some(url.origin())),
+            None => false,
+        }
+    }
 }
 
 /// What an entry made of a key.
@@ -4201,8 +4232,8 @@ impl App {
         self.passkey = None;
         self.discard_draft();
         self.redraw |= self.current.excerpt.take().is_some();
-        if let Some((_, prompt)) = self.current.pending.take() {
-            if matches!(&self.message, Some(Cow::Borrowed(m)) if *m == prompt) {
+        if let Some((pending, prompt)) = self.current.pending.take() {
+            if pending.visible(prompt, self.message.as_ref()) {
                 self.message = None;
             }
         }
@@ -6348,13 +6379,13 @@ impl App {
         let exposed = |entries: &td_page::controls::Entries, to: &Url| {
             !to.https && (downgrade || (entries.password && !to.is_local()))
         };
-        let (pending, waits) = match made {
+        let (pending, waits, entries) = match made {
             Ok(Submission::Get(reference, entries)) => {
                 let bare = match &*reference {
                     Reference::Fetch { url, .. } => exposed(&entries, url),
                     Reference::Other { .. } => false,
                 };
-                (Pending::Get(reference), bare)
+                (Pending::Get(reference), bare, entries)
             }
             Ok(Submission::Post(reference, body, entries)) => {
                 let Reference::Fetch { url: to, .. } = &*reference else {
@@ -6368,7 +6399,7 @@ impl App {
                 } else {
                     Context::CrossSiteNavigation
                 };
-                (Pending::Post(reference, body, context), bare)
+                (Pending::Post(reference, body, context), bare, entries)
             }
             Ok(Submission::Nowhere) => return,
             Err(crate::submit::Refusal::TooLong(bytes)) => {
@@ -6383,9 +6414,35 @@ impl App {
                 return;
             }
         };
-        if waits {
+        if entries.chosen {
+            let Some(to) = pending.recipient() else {
+                return;
+            };
+            let prompt = if !to.https && entries.password {
+                "Enter sends files and password unencrypted to "
+            } else if !to.https {
+                "Enter sends chosen file data unencrypted to "
+            } else if matches!(&pending, Pending::Post(_, body, _) if body.holds_files()) {
+                "Enter sends chosen files to "
+            } else {
+                "Enter sends chosen file names to "
+            };
+            let Ok(text) =
+                td_alloc::format_in(&self.window_budget, format_args!("{prompt}{}", to.origin()))
+            else {
+                self.message = Some(Cow::Borrowed("no room to confirm the upload"));
+                return;
+            };
+            if text.len() > self.status().columns() {
+                self.message = Some(Cow::Borrowed("widen the window to confirm the upload"));
+                return;
+            }
+            self.stop_task();
+            self.current.pending = Some((pending, prompt));
+            self.message = Some(Cow::Owned(text));
+        } else if waits {
             let prompt = if downgrade {
-                "this form sends data unencrypted (http): Enter sends it, any other key does not"
+                DOWNGRADE_PROMPT
             } else {
                 PASSWORD_PROMPT
             };
@@ -6533,10 +6590,19 @@ impl App {
     /// row says it and the page has the keys. A navigation begun lets it
     /// go (`load_restoring`).
     fn prompted(&self) -> bool {
-        self.current.pending.as_ref().is_some_and(|(_, prompt)| {
-            self.focus == Focus::Page
-                && matches!(&self.message, Some(Cow::Borrowed(m)) if m == prompt)
-        })
+        self.current
+            .pending
+            .as_ref()
+            .is_some_and(|(pending, prompt)| {
+                self.focus == Focus::Page
+                    && pending.visible(prompt, self.message.as_ref())
+                    && self.message.as_ref().is_none_or(|message| {
+                        matches!(message, Cow::Borrowed(_))
+                            || (!self.window_blurred
+                                && !self.slow
+                                && message.len() <= self.status().columns())
+                    })
+            })
     }
 
     /// What waits on the person let go unsent by an act of theirs other
@@ -15926,6 +15992,82 @@ mod tests {
         assert_eq!(table.posted_types.lock().unwrap()[1], types[0]);
     }
 
+    #[test]
+    fn chosen_files_do_not_mask_password_warnings_or_confirm_a_hidden_prompt() {
+        let form = "<form action='http://example.org/p' method=post enctype=multipart/form-data>\
+            <input type=file name=up><input type=password name=pass value=secret>\
+            <input type=submit></form>";
+        let table = Arc::new(site().page("https://example.org/f", "text/html", form));
+        let mut app = app_over(table.clone());
+        app.picker = Chooser::answering(vec![Answer::Files(vec![("private.txt", b"x".to_vec())])]);
+        typed(&mut app, "example.org/f");
+        key(&mut app, "Tab");
+        key(&mut app, "space");
+        picked(&mut app);
+        key(&mut app, "Tab");
+        key(&mut app, "Tab");
+        key(&mut app, "Return");
+        assert!(app.prompted(), "{}", app.status_text());
+        assert!(
+            app.status_text().contains("password") && app.status_text().contains("unencrypted")
+        );
+        assert!(!app.status_text().contains("secret"));
+        app.message = Some(Cow::Borrowed("unrelated"));
+        assert!(!app.prompted());
+        key(&mut app, "Return");
+        assert!(app.loading.is_none() && table.posts.lock().unwrap().is_empty());
+        key(&mut app, "Escape");
+        assert_eq!(table.urls(), ["https://example.org/f"]);
+    }
+
+    #[test]
+    fn chosen_files_wait_for_the_destination_and_do_not_follow_a_new_origin() {
+        for (method, kind, bytes) in [
+            ("get", "", &b""[..]),
+            ("post", "text/plain", &b"x"[..]),
+            ("post", "application/x-www-form-urlencoded", &b""[..]),
+            ("post", "multipart/form-data", &b""[..]),
+            ("post", "multipart/form-data", &b"chosen bytes"[..]),
+        ] {
+            let form = format!(
+                "<form action='https://other.example/p' method={method} enctype='{kind}'>\
+                <input type=file name=up><input type=submit></form>"
+            );
+            let table = Arc::new(
+                site()
+                    .page("https://example.org/f", "text/html", &form)
+                    .reply(
+                        "POST https://other.example/p",
+                        307,
+                        &[("location", "https://third.example/r")],
+                        b"",
+                    )
+                    .page("POST https://third.example/r", "text/html", "wrong"),
+            );
+            let mut app = app_over(table.clone());
+            app.picker =
+                Chooser::answering(vec![Answer::Files(vec![("private.txt", bytes.to_vec())])]);
+            typed(&mut app, "example.org/f");
+            key(&mut app, "Tab");
+            key(&mut app, "space");
+            picked(&mut app);
+            key(&mut app, "Tab");
+            key(&mut app, "Return");
+            assert!(app.prompted() && app.loading.is_none(), "{method} {kind}");
+            assert!(app.status_text().contains("https://other.example"));
+            assert!(!app.status_text().contains("private.txt"));
+            if method == "get" {
+                key(&mut app, "Escape");
+                assert!(table.urls().iter().all(|u| !u.contains("private.txt")));
+            } else {
+                key(&mut app, "Return");
+                settle(&mut app);
+                assert_eq!(table.posts.lock().unwrap().len(), 1, "{kind}");
+                assert!(table.urls().iter().all(|u| !u.contains("third.example")));
+            }
+        }
+    }
+
     /// Files chosen are held for their input, asked with its `multiple`,
     /// the page's host and the room the page's other inputs leave, never
     /// its `accept` (the one below spells a phrase, and reaches no ask);
@@ -15990,6 +16132,23 @@ mod tests {
             assert_eq!(asked[1], (false, "example.org".into()));
         }
         key(&mut app, "Tab");
+        key(&mut app, "Return");
+        assert!(app.prompted() && app.loading.is_none());
+        assert!(app.status_text().contains("https://example.org"));
+        assert!(!app.status_text().contains("a.txt"));
+        app.input(
+            Input::Key {
+                chord: "Return",
+                repeat: true,
+            },
+            &mut Board::default(),
+        );
+        assert!(app.prompted() && app.loading.is_none());
+        key(&mut app, "Escape");
+        assert!(!app.prompted() && app.loading.is_none());
+        assert!(table.posts.lock().unwrap().is_empty());
+        key(&mut app, "Return");
+        assert!(app.prompted(), "{}", app.status_text());
         key(&mut app, "Return");
         settle(&mut app);
         assert_eq!(app.title(), "P - td-web");
@@ -16177,6 +16336,8 @@ mod tests {
         picked(&mut app);
         key(&mut app, "Tab");
         key(&mut app, "Return");
+        assert!(app.prompted(), "{}", app.status_text());
+        key(&mut app, "Return");
         for (step, says) in [(1, "sending 2."), (2, "loading ")] {
             app.redraw = false;
             wait(&mut app, |_| uploads.at.load(Ordering::SeqCst) == step);
@@ -16216,6 +16377,8 @@ mod tests {
         key(&mut app, "space");
         picked(&mut app);
         key(&mut app, "Tab");
+        key(&mut app, "Return");
+        assert!(app.prompted(), "{}", app.status_text());
         key(&mut app, "Return");
         assert!(app.loading.is_some(), "the files sent");
         key(&mut app, "C-t");

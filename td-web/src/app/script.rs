@@ -1024,7 +1024,7 @@ impl App {
         self.current.pending_hit_test |= self.current.pending_style.take().is_some();
         self.current
             .forms
-            .published(&page.tree, |id| edits.pending(id));
+            .published(&old.tree, &page.tree, |id| edits.pending(id));
         let mut refreshed = false;
         if let Some(field) = self
             .current

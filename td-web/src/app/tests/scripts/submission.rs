@@ -1,6 +1,75 @@
 use super::*;
 
 #[test]
+fn chosen_files_do_not_follow_controls_to_another_form() {
+    let (mut app, _) = visit(
+        true,
+        200,
+        HTML,
+        r#"
+        <p>Move</p><form id=f><input type=file name=up id=up></form>
+        <form id=g></form>
+        <script>
+        document.addEventListener('click',()=>{
+            document.getElementById('g').appendChild(document.getElementById('up'));
+        });
+        </script>"#,
+    );
+    let id = by_id(&app, "up");
+    app.picker = Chooser::answering(vec![Answer::Files(vec![(
+        "private.txt",
+        b"private".to_vec(),
+    )])]);
+    app.choose_files(id);
+    picked(&mut app);
+    assert!(app.current.forms.file(id, 0).is_some());
+    dispatch(&mut app);
+    assert_eq!(
+        td_page::controls::form_owner(laid(&app).tree(), id),
+        Some(by_id(&app, "g"))
+    );
+    assert!(app.current.forms.file(id, 0).is_none());
+}
+
+#[test]
+fn chosen_files_stay_out_of_script_formdata_and_wait_for_the_person() {
+    let (mut app, table) = visit(
+        true,
+        200,
+        HTML,
+        r#"
+        <p>Inspect</p><form id=f method=post action=/upload enctype=multipart/form-data>
+        <input type=password name=secret value=private>
+        <input type=file name=selected id=up></form>
+        <script>
+        document.addEventListener("click",()=>{
+            const f=document.querySelector("form");
+            const fields=new FormData(f);
+            const file=fields.get("selected");
+            document.title=file.name+"/"+file.size+"/"+fields.has("secret");
+            f.requestSubmit();
+        });
+        </script>"#,
+    );
+    app.picker = Chooser::answering(vec![Answer::Files(vec![(
+        "secret.txt",
+        b"private file".to_vec(),
+    )])]);
+    let id = by_id(&app, "up");
+    app.choose_files(id);
+    picked(&mut app);
+    assert_eq!(app.current.forms.file(id, 0).unwrap().name, "secret.txt");
+    dispatch(&mut app);
+    assert_eq!(app.current.doc.title.as_deref(), Some("/0/false"));
+    assert!(!app.prompted());
+    assert_eq!(table.urls(), [HERE]);
+    app.submit_form(by_id(&app, "f"), None);
+    assert!(app.prompted() && app.loading.is_none());
+    key(&mut app, "Escape");
+    assert_eq!(table.urls(), [HERE]);
+}
+
+#[test]
 fn during_task_passkey_does_not_exempt_a_queued_link_from_revalidation() {
     let (mut app, table) = visit(
         true,

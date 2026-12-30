@@ -129,7 +129,7 @@ impl App {
         };
         let own = |to: &Reference| matches!(to, Reference::Fetch { url: to, .. } if to.origin() == url.origin());
         let was_own = own(&reference);
-        if entries.password {
+        if entries.password || entries.chosen {
             return;
         }
         let (reference, _room) = reference.into_charged();

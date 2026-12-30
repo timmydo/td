@@ -162,6 +162,8 @@ pub struct Post<'a> {
     pub body: &'a [u8],
     /// The body itself when it carries files, `body` then only part of it.
     pub files: Option<&'a crate::submit::Body>,
+    /// The person authorized this origin for file names or bytes.
+    pub chosen: bool,
     pub media: &'a str,
     pub public: bool,
     pub origin: &'a str,
@@ -1178,6 +1180,7 @@ fn follow(
     let mut context = first.context;
     let initiator = post.map_or("", |p| p.origin);
     let mut tainted = post.is_some_and(|p| p.tainted);
+    let chosen = post.is_some_and(|p| p.chosen);
     let mut post = post.map(|p| Body {
         bytes: p.body,
         files: p.files,
@@ -1366,6 +1369,9 @@ fn follow(
         // `https` to plain `http`.
         if post.is_some() && url.https && !next.https {
             return Err(UNENCRYPTED.into());
+        }
+        if chosen && post.is_some() && next.origin() != url.origin() {
+            return Err("the form's files cannot be redirected to another site".into());
         }
         public = public || !next.same_host(&url);
         // Fetch's redirect-taint: a hop between two origins from one not
@@ -2662,6 +2668,7 @@ pub mod tests {
             Context::SameSite,
             &|| table.2.load(Ordering::SeqCst),
             Some(Post {
+                chosen: false,
                 body: b"x",
                 files: None,
                 media: "text/plain",
@@ -2720,6 +2727,7 @@ pub mod tests {
                 Context::SameSite,
                 &going,
                 Some(Post {
+                    chosen: false,
                     body: b"q=1",
                     files: None,
                     media: "application/x-www-form-urlencoded",
@@ -2750,6 +2758,7 @@ pub mod tests {
         // POST names `null` though its own hop is untainted.
         let post = |tainted| {
             Some(Post {
+                chosen: false,
                 body: b"q=1",
                 files: None,
                 media: "application/x-www-form-urlencoded",
@@ -2791,6 +2800,7 @@ pub mod tests {
     fn a_post_is_sent_and_its_redirects_followed_as_fetch_says() {
         let post = |body: &'static [u8]| {
             Some(Post {
+                chosen: false,
                 body,
                 files: None,
                 media: "application/x-www-form-urlencoded",
@@ -2935,6 +2945,7 @@ pub mod tests {
         assert_eq!(tail, ["n=1", "l=1; n=1; d=1"]);
         // Sent again as it went: a `public` POST's first hop asked so.
         let again = Some(Post {
+            chosen: false,
             body: b"q=6",
             files: None,
             media: "application/x-www-form-urlencoded",

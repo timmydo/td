@@ -53,6 +53,8 @@ pub struct Body {
     /// numbered, in order.
     files: BudgetVec<(usize, Source)>,
     len: u64,
+    /// A chosen file contributed a name, even without a file body.
+    pub chosen: bool,
     /// How much of it the hop under way has handed on.
     sent: AtomicU64,
     media: [u8; MAX_MEDIA],
@@ -165,8 +167,8 @@ impl Sources for () {
 /// A body with files equals none: each is sent once.
 impl PartialEq for Body {
     fn eq(&self, other: &Self) -> bool {
-        self.files.is_empty()
-            && other.files.is_empty()
+        !self.chosen
+            && !other.chosen
             && self.bytes == other.bytes
             && self.content_type() == other.content_type()
             && self.origin == other.origin
@@ -465,6 +467,7 @@ fn body(
             bytes,
             files,
             len,
+            chosen: entries.chosen,
             sent: AtomicU64::new(0),
             media,
             media_len,
