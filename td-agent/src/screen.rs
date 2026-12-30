@@ -489,7 +489,8 @@ enum Mode {
 #[derive(Default)]
 pub(crate) struct Instructions {
     current: std::sync::Mutex<Option<Snapshot>>,
-    /// Turns another question replaced before their commands were logged.
+    /// Turns another question replaced. Those still to be logged stay
+    /// (`log::Receipt::poll`).
     past: std::sync::Mutex<Vec<Snapshot>>,
     skill_dir: Option<std::path::PathBuf>,
 }
@@ -604,22 +605,21 @@ impl Instructions {
         model: &str,
         mut reply: log::Reply,
     ) -> Option<()> {
-        let mut current = self.current.lock().ok()?;
-        let s = current.as_mut().filter(|s| s.last == serial)?;
-        reply.round = serial.checked_sub(s.first)?.checked_add(1)?;
-        s.spent = s.spent.saturating_add(reply.cost);
-        if s.model.is_empty() {
-            td_alloc::push_str_in(admission, &mut s.model, model).ok()?;
-        }
-        td_alloc::push_in(admission, &mut s.progress.replies, reply).ok()
+        self.turn(serial, |s| {
+            reply.round = serial.checked_sub(s.first)?.checked_add(1)?;
+            s.spent = s.spent.saturating_add(reply.cost);
+            if s.model.is_empty() {
+                td_alloc::push_str_in(admission, &mut s.model, model).ok()?;
+            }
+            td_alloc::push_in(admission, &mut s.progress.replies, reply).ok()
+        })
     }
 
     fn answered(&self, admission: &td_alloc::Alloc, serial: u64, text: &str) {
-        if let Ok(mut current) = self.current.lock() {
-            if let Some(s) = current.as_mut().filter(|s| s.last == serial) {
-                s.progress.answer = td_alloc::string_in(admission, text).ok();
-            }
-        }
+        self.turn(serial, |s| {
+            s.progress.answer = td_alloc::string_in(admission, text).ok();
+            Some(())
+        });
     }
 
     /// Answers a call that did not run, or failed, with why, and goes on to
@@ -833,7 +833,7 @@ impl Instructions {
     }
 
     /// The turn whose latest round is `serial`, also once another question
-    /// has replaced it: a command can still be decided then.
+    /// has replaced it: its worker can still end a request or a command then.
     fn turn<T>(&self, serial: u64, f: impl FnOnce(&mut Snapshot) -> Option<T>) -> Option<T> {
         let mut current = self.current.lock().ok()?;
         if let Some(s) = current.as_mut().filter(|s| s.last == serial) {
@@ -992,11 +992,9 @@ impl Instructions {
             if current.as_ref().is_some_and(|s| s.last >= serial) {
                 return Err(stale);
             }
-            let commanded = |s: &Snapshot| {
-                let mut steps = s.progress.activity.iter();
-                steps.any(|step| step.call.name == "run_command")
-            };
-            if let Some(old) = current.take().filter(commanded) {
+            if let Some(mut old) = current.take() {
+                // Its watch ends with it.
+                old.follow_up = None;
                 let mut past = self.past.lock().map_err(|_| stale)?;
                 td_alloc::push_in(admission, &mut past, old).map_err(|_| stale)?;
             }

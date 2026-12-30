@@ -156,10 +156,18 @@ impl super::Instructions {
         let Ok(mut past) = self.past.lock() else {
             return Turn::default();
         };
-        let turn = past.iter_mut().find(|s| s.first == first).map(take);
-        // Turns are saved in order, so an earlier one is not asked for.
-        past.retain(|s| s.first > first);
-        turn.unwrap_or_default()
+        match past.iter().position(|s| s.first == first) {
+            Some(at) => take(&mut past.remove(at)),
+            None => Turn::default(),
+        }
+    }
+
+    /// Drops the replaced turns the log will not ask for: a caption, one
+    /// saved already, or one collected without a subscription.
+    fn keep_past(&self, pending: impl Fn(u64) -> bool) {
+        if let Ok(mut past) = self.past.lock() {
+            past.retain(|s| pending(s.first));
+        }
     }
 }
 
@@ -307,6 +315,14 @@ impl Receipt {
             if Self::end(slot, ended, end).is_none() {
                 return Some(Err(String::new()));
             }
+        }
+        if let Some(instructions) = instructions {
+            // A turn is subscribed to before its first round, so none is
+            // replaced before it is seen here.
+            let running = slot.as_ref().map(|receipt| receipt.first);
+            instructions.keep_past(|first| {
+                running == Some(first) || ended.iter().any(|e| e.first == first)
+            });
         }
         if busy(ended.first()?.first) {
             return None;
@@ -1278,6 +1294,193 @@ mod tests {
         let asked = |e: &&Event| matches!(&e.kind, Kind::Approval { .. });
         assert_eq!(events.iter().filter(asked).count(), 2);
         assert!(slot.is_none() && ended.is_empty());
+    }
+
+    /// Turns collected one after another, as their workers and the seat
+    /// have it.
+    struct Turns<'a> {
+        state: &'a StateDir,
+        instructions: super::super::Instructions,
+        ended: Vec<Ended>,
+    }
+
+    impl Turns<'_> {
+        /// The first round of turn `first`: a reply that calls `name`.
+        fn begin(&self, first: u64, name: &str) {
+            let a = td_alloc::Alloc::UNLIMITED;
+            let mut context = "Navigation choices\nRound 1/3\nResult ok 0\n".to_owned();
+            let i = &self.instructions;
+            i.system(&a, self.state.root(), first, 1, &mut context)
+                .unwrap();
+            let asked = Reply {
+                outcome: "tool_calls".into(),
+                cost: crate::cost::ONE,
+                reasoning: Some("look first".into()),
+                ..Default::default()
+            };
+            i.replied(&a, first, "maker/model", asked).unwrap();
+            i.admit_tool(&a, first, name, "MORE CONTINUE", Instant::now())
+                .unwrap();
+        }
+
+        /// The turn's answer, longer than the seat's record holds.
+        fn answer(&self, first: u64) -> String {
+            let long = format!("{first} {}", "more ".repeat(200));
+            let unlimited = td_alloc::Alloc::UNLIMITED;
+            self.instructions.answered(&unlimited, first, &long);
+            long
+        }
+
+        /// One pass of the broker, with the workers of turns `busy` running.
+        fn poll(&mut self, slot: &mut Option<Receipt>, busy: &[u64]) -> Option<Row> {
+            let deadline = Instant::now() + store::LOCK_WAIT;
+            // A child another test forked can keep the last writer's lock.
+            while let Some(first) = self.ended.first().filter(|e| !busy.contains(&e.first)) {
+                let name = std::str::from_utf8(&first.session).unwrap();
+                let dir = self.state.conversation(&Id::parse(name).unwrap());
+                if !dir.exists() || store::lock_conversation(&dir, Duration::ZERO).is_ok() {
+                    break;
+                }
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Receipt::poll(
+                slot,
+                &mut self.ended,
+                self.state,
+                Some(&self.instructions),
+                |first| busy.contains(&first),
+                |_| {},
+            )
+            .map(Result::unwrap)
+        }
+
+        fn kept(&self) -> Vec<u64> {
+            let past = self.instructions.past.lock().unwrap();
+            past.iter().map(|s| s.first).collect()
+        }
+    }
+
+    /// The seat's record of a turn that ended well.
+    fn recorded(sender: &mut UnixStream, create: bool) {
+        let mut bytes = [0; RECORD];
+        bytes[0] = 2 | u8::from(create);
+        bytes[1..33].fill(b'a');
+        bytes[33..38].copy_from_slice(b"Hello");
+        bytes[33 + td_agent_prompt::QUESTION..35 + td_agent_prompt::QUESTION]
+            .copy_from_slice(b"Hi");
+        sender.write_all(&bytes).unwrap();
+    }
+
+    /// Whether the log's last turn has its request, cost, call and `answer`.
+    fn whole(state: &StateDir, row: &Row, answer: &str) -> bool {
+        let events = store::read_log(state, &row.id).unwrap();
+        let last = events
+            .iter()
+            .rposition(|e| matches!(&e.kind, Kind::User { .. }))
+            .unwrap();
+        let has = |test: &dyn Fn(&Kind) -> bool| events[last..].iter().any(|e| test(&e.kind));
+        has(
+            &|k| matches!(k, Kind::Notice { text } if text.contains("maker/model") && text.contains("$1")),
+        ) && has(&|k| matches!(k, Kind::ToolCall { name, .. } if name == "look"))
+            && has(
+                &|k| matches!(k, Kind::Assistant { reasoning, .. } if reasoning.as_deref() == Some("look first")),
+            )
+            && has(
+                &|k| matches!(k, Kind::Assistant { content, .. } if content.as_deref() == Some(answer)),
+            )
+    }
+
+    #[test]
+    fn a_turn_waiting_behind_a_canceled_one_is_logged_whole() {
+        let tmp = td_fs::TempDir::new("desktop-behind").unwrap();
+        let state = StateDir::at(tmp.path().to_path_buf());
+        state.ensure().unwrap();
+        let mut turns = Turns {
+            state: &state,
+            instructions: Default::default(),
+            ended: Vec::new(),
+        };
+        // The first is let go while its worker asks the classifier.
+        turns.begin(17, "run_command");
+        let (mut slot, seat) = subscribed(17, false);
+        seat.shutdown(std::net::Shutdown::Both).unwrap();
+        assert!(turns.poll(&mut slot, &[17]).is_none());
+        // The second ends well behind it, and a third begins.
+        turns.begin(30, "look");
+        let answer = turns.answer(30);
+        let (mut slot, mut seat) = subscribed(30, true);
+        recorded(&mut seat, true);
+        assert!(turns.poll(&mut slot, &[17, 30]).is_none());
+        assert_eq!(turns.ended.len(), 2);
+        turns.begin(40, "look");
+        let (mut slot, _seat) = subscribed(40, false);
+        assert!(turns.poll(&mut slot, &[17, 40]).is_none());
+        // The first leaves nothing, as nothing was decided in it.
+        assert!(turns.poll(&mut slot, &[40]).is_none());
+        let row = turns.poll(&mut slot, &[40]).unwrap();
+        assert!(whole(&state, &row, &answer));
+        assert!(turns.ended.is_empty() && turns.kept().is_empty());
+    }
+
+    #[test]
+    fn a_follow_up_before_the_last_worker_ends_leaves_the_turn_whole() {
+        let tmp = td_fs::TempDir::new("desktop-follow").unwrap();
+        let state = StateDir::at(tmp.path().to_path_buf());
+        state.ensure().unwrap();
+        let mut turns = Turns {
+            state: &state,
+            instructions: Default::default(),
+            ended: Vec::new(),
+        };
+        turns.begin(17, "look");
+        let answer = turns.answer(17);
+        let (mut slot, mut seat) = subscribed(17, true);
+        recorded(&mut seat, true);
+        // The record is here before the worker that brought the answer ends.
+        assert!(turns.poll(&mut slot, &[17]).is_none());
+        turns.begin(18, "look");
+        let (mut slot, mut seat) = subscribed(18, false);
+        let row = turns.poll(&mut slot, &[18]).unwrap();
+        assert!(whole(&state, &row, &answer));
+        // So is a turn replaced while its subscription still runs.
+        turns.begin(19, "look");
+        let late = turns.answer(18);
+        assert!(turns.poll(&mut slot, &[18, 19]).is_none());
+        recorded(&mut seat, false);
+        let row = turns.poll(&mut slot, &[19]).unwrap();
+        assert!(whole(&state, &row, &late));
+        assert!(turns.kept().is_empty());
+    }
+
+    #[test]
+    fn only_turns_still_to_be_logged_are_kept() {
+        let tmp = td_fs::TempDir::new("desktop-past").unwrap();
+        let state = StateDir::at(tmp.path().to_path_buf());
+        state.ensure().unwrap();
+        let mut turns = Turns {
+            state: &state,
+            instructions: Default::default(),
+            ended: Vec::new(),
+        };
+        // Neither a caption nor a turn without a subscription is.
+        for first in 1..5 {
+            turns.begin(first, "run_command");
+            assert!(turns.poll(&mut None, &[first]).is_none());
+            assert!(turns.kept().is_empty(), "{:?}", turns.kept());
+        }
+        turns.begin(5, "look");
+        let (mut slot, seat) = subscribed(5, false);
+        for first in 6..9 {
+            turns.begin(first, "look");
+            assert!(turns.poll(&mut slot, &[5, first]).is_none());
+            assert_eq!(turns.kept(), [5]);
+        }
+        seat.shutdown(std::net::Shutdown::Both).unwrap();
+        assert!(turns.poll(&mut slot, &[5]).is_none());
+        assert_eq!(turns.kept(), [5]);
+        assert!(turns.poll(&mut slot, &[]).is_none());
+        assert!(turns.kept().is_empty());
     }
 
     #[test]

@@ -1081,8 +1081,10 @@ creates a desktop log and lists it without switching the active window.
 Closing or discarding before the result drops the subscription, and
 the turn is not kept unless something was decided of a command in it
 (below). A turn is saved once no worker of it runs, since one can still
-be deciding a command when the seat lets the turn go. Turns are saved in
-the order they ended.
+be deciding a command, or ending the request that answered, when the
+seat lets the turn go. Turns are saved in the order they ended. What the
+log needs of one is kept until then, also when another question begins
+first. Nothing is kept of a turn that is not to be saved.
 The subscription binds the first serial and conversation ID. A single
 N byte from the seat queues the next provider turn in this broker. A
 terminal record or disconnect cancels pending collection. Every
