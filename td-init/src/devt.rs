@@ -1,17 +1,33 @@
 //! The kernel's 32-bit mknod encoding has narrower limits than the
 //! 64-bit device numbers decoded by td-fs. On valid inputs they agree.
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum EncodeError {
+    Major(u32),
+    Minor(u32),
+}
+
+impl std::fmt::Display for EncodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (field, value) = match self {
+            Self::Major(n) => ("major", n),
+            Self::Minor(n) => ("minor", n),
+        };
+        write!(f, "{field} {value} does not fit the dev encoding")
+    }
+}
+
 /// The kernel's `new_encode_dev`, which is what `mknod(2)` reads: minor's low 8
 /// bits, then major, then minor's high bits above it.
 ///
 /// Out of range is an ERROR rather than a truncation. A major of 0x1000 quietly
 /// losing its top bit is a node pointing at driver 0, created successfully.
-pub fn encode(major: u32, minor: u32) -> Result<usize, String> {
+pub fn encode(major: u32, minor: u32) -> Result<usize, EncodeError> {
     if major > 0xfff {
-        return Err(format!("major {major} does not fit the dev encoding"));
+        return Err(EncodeError::Major(major));
     }
     if minor > 0xf_ffff {
-        return Err(format!("minor {minor} does not fit the dev encoding"));
+        return Err(EncodeError::Minor(minor));
     }
     Ok(((minor & 0xff) | (major << 8) | ((minor & !0xff) << 12)) as usize)
 }

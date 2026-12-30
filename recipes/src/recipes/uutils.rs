@@ -25,5 +25,5 @@ pub fn recipe() -> Recipe {
         .bins(&["coreutils"])
         .no_default_features()
         // Keep this list in sync with UUTILS_APPLETS in system-x86-64.rs.
-        .features(&["echo", "date", "mknod", "kill", "timeout"])
+        .features(&["echo", "date", "kill", "timeout"])
 }

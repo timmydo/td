@@ -96,11 +96,11 @@ pub fn recipe() -> Recipe {
                 "-c",
                 &format!(
                     "l=$('{bin}' --list) || {{ echo 'td-util --list failed' >&2; exit 1; }}; \
-                     for a in basename cat chmod chown clear cmp cp cpio cut dd df diff dirname dmesg du env expr false flock fold free gen_init_cpio gunzip gzip head hwcheck id install less link ln ls mkdir mkfifo mktemp mv od printenv printf ps pwd readlink reset rm rmdir seq sha256sum sha512sum sleep sort stat sync tail tar tee test touch tr true tty uname uniq unlink wc which whoami yes zcat; do \
+                     for a in basename cat chmod chown clear cmp cp cpio cut dd df diff dirname dmesg du env expr false flock fold free gen_init_cpio gunzip gzip head hwcheck id install less link ln ls mkdir mkfifo mknod mktemp mv od printenv printf ps pwd readlink reset rm rmdir seq sha256sum sha512sum sleep sort stat sync tail tar tee test touch tr true tty uname uniq unlink wc which whoami yes zcat; do \
                          printf '%s\\n' \"$l\" | grep -q -x -F \"$a\" || {{ echo \"td-util does not serve applet '$a'\" >&2; exit 1; }}; \
                      done; \
                      n=$(printf '%s\\n' \"$l\" | wc -l); \
-                     [ \"$n\" -eq 70 ] || {{ echo \"td-util serves $n applets, expected exactly 70 — update this check deliberately when adding one\" >&2; exit 1; }}; \
+                     [ \"$n\" -eq 71 ] || {{ echo \"td-util serves $n applets, expected exactly 71 — update this check deliberately when adding one\" >&2; exit 1; }}; \
                      exec 9>lock || exit 1; '{bin}' flock -n 9 || exit 1; \
                      rc=0; '{bin}' flock -n lock /usr/bin/true || rc=$?; [ \"$rc\" -eq 1 ] || exit 1; \
                      exec 9>&- || exit 1; '{bin}' flock -n lock /usr/bin/true || exit 1; \
@@ -240,6 +240,8 @@ pub fn recipe() -> Recipe {
                      done; \
                      test \"$('{bin}' stat -c '%s' /dev/null)\" = 0 || exit 1; \
                      '{bin}' mkfifo -m 600 td-pipe && test -p td-pipe || exit 1; \
+                     (umask 077 && '{bin}' mknod -m 666 td-node p) && test -p td-node || exit 1; \
+                     test \"$('{bin}' stat -c '%a' td-node)\" = 666 || exit 1; \
                      '{bin}' test -d / || {{ echo 'test -d / must exit 0 (true)' >&2; exit 1; }}; \
                      '{bin}' test -d /no-such-dir-xyz; \
                      [ $? -eq 1 ] || {{ echo 'test must exit 1 for false, not 2 — a boot script reads that as an error' >&2; exit 1; }}; \

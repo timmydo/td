@@ -180,6 +180,29 @@ pub fn make_fifo(path: &std::ffi::CStr, mode: Option<u32>) -> io::Result<()> {
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub enum DeviceKind {
+    Character = 0o020000,
+    Block = 0o060000,
+}
+
+pub fn make_device(
+    path: &std::ffi::CStr,
+    mode: Option<u32>,
+    kind: DeviceKind,
+    device: u32,
+) -> io::Result<()> {
+    with_node_mode(mode, |mode| {
+        syscall3(
+            SYS_MKNOD,
+            path.as_ptr() as usize,
+            kind as usize | (mode as usize & 0o777),
+            device as usize,
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]

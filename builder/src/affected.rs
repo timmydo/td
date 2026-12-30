@@ -533,6 +533,7 @@ const TARGET_STATIC_RECIPES: &[(&str, &str)] = &[
     ("td-regex/src", "recipes/src/recipes/td-txt.rs"),
     ("td-std/src", "recipes/src/recipes/td-txt.rs"),
     ("td-regex/src", "recipes/src/recipes/td-util.rs"),
+    ("td-init/src", "recipes/src/recipes/td-util.rs"),
     ("td-util-model/src", "recipes/src/recipes/td-util.rs"),
     ("td-util/src", "recipes/src/recipes/td-util.rs"),
     ("td-primitives/src", "recipes/src/recipes/td-util.rs"),

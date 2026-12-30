@@ -1,4 +1,5 @@
 //! System commands.
+
 use crate::allocation::Alloc;
 use crate::fileops::{each, invalid, options, Status};
 use crate::sys;
@@ -783,5 +784,123 @@ pub fn mkfifo(a: &Alloc, args: &[OsString]) -> Status {
         Ok((paths, permissions)) => each(&paths, "mkfifo", |path| {
             sys::make_fifo(node_path(path, &mut [0; 4096])?, permissions)
         }),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Node {
+    Fifo,
+    Device(sys::DeviceKind, u32),
+}
+
+fn parse_node<'a>(
+    a: &Alloc,
+    args: &'a [OsString],
+) -> Result<(&'a Path, Node, Option<u32>), String> {
+    let opt = options(a, args, "m", b'm')?;
+    let permissions = mode(a, opt.value)?;
+    let number = |p: &Path| {
+        p.to_str()
+            .and_then(|s| s.parse::<u32>().ok())
+            .ok_or_else(|| invalid(a, "invalid device number"))
+    };
+    let (path, node) = match opt.paths.as_slice() {
+        [path, ty] if ty.as_os_str() == "p" => (*path, Node::Fifo),
+        [path, ty, major, minor] => {
+            let kind = match ty.to_str() {
+                Some("c" | "u") => sys::DeviceKind::Character,
+                Some("b") => sys::DeviceKind::Block,
+                _ => {
+                    return Err(invalid(
+                        a,
+                        "expected a block (b) or character (c, u) device",
+                    ))
+                }
+            };
+            let packed =
+                crate::devt::encode(number(major)?, number(minor)?).map_err(|e| invalid(a, e))?;
+            let device = u32::try_from(packed).map_err(|_| invalid(a, "invalid device number"))?;
+            (*path, Node::Device(kind, device))
+        }
+        _ => return Err(invalid(a, "usage: mknod [-m MODE] PATH TYPE [MAJOR MINOR]")),
+    };
+    Ok((path, node, permissions))
+}
+
+pub fn mknod(a: &Alloc, args: &[OsString]) -> Status {
+    if let Some(info) = crate::text::info(args, "mknod", "[-m MODE] PATH {p|b|c|u} [MAJOR MINOR]") {
+        return info;
+    }
+    let (path, node, permissions) = match parse_node(a, args) {
+        Err(msg) if msg.is_empty() => return Ok(1),
+        result => result?,
+    };
+    each(&[path], "mknod", |path| {
+        let mut raw = [0; 4096];
+        let path = node_path(path, &mut raw)?;
+        match node {
+            Node::Fifo => sys::make_fifo(path, permissions),
+            Node::Device(kind, device) => sys::make_device(path, permissions, kind, device),
+        }
+    })
+}
+
+#[cfg(test)]
+mod mknod_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    static HEAP: Alloc = Alloc::UNLIMITED;
+
+    #[test]
+    fn parses_nodes_without_creating_devices() {
+        for (args, node, permissions) in [
+            (&["node", "p"][..], Node::Fifo, None),
+            (
+                &["-m", "660", "node", "b", "7", "9"],
+                Node::Device(sys::DeviceKind::Block, 0x709),
+                Some(0o660),
+            ),
+            (
+                &["node", "c", "1", "3"],
+                Node::Device(sys::DeviceKind::Character, 0x103),
+                None,
+            ),
+            (
+                &["--mode=640", "node", "u", "259", "1024"],
+                Node::Device(sys::DeviceKind::Character, 0x41_0300),
+                Some(0o640),
+            ),
+        ] {
+            let args: Vec<_> = args.iter().map(OsString::from).collect();
+            assert_eq!(
+                parse_node(&HEAP, &args).unwrap(),
+                (Path::new("node"), node, permissions)
+            );
+        }
+        assert_eq!(sys::DeviceKind::Character as usize, 0o020000);
+        assert_eq!(sys::DeviceKind::Block as usize, 0o060000);
+    }
+
+    #[test]
+    fn range_diagnostics_require_an_allocation_allowance() {
+        for (major, minor) in [("4096", "0"), ("0", "1048576")] {
+            let dir = td_fs::TempDir::new("mknod-budget").unwrap();
+            let path = dir.join("device");
+            let args = [
+                path.clone().into_os_string(),
+                "b".into(),
+                major.into(),
+                minor.into(),
+            ];
+            let result = parse_node(&Alloc::new(1), &args);
+            assert!(matches!(&result, Err(s) if s.is_empty()), "{result:?}");
+            for attempts in 0..=1 {
+                assert_eq!(mknod(&Alloc::new(attempts), &args), Ok(1));
+            }
+            let error = mknod(&HEAP, &args).unwrap_err();
+            assert!(error.contains("does not fit"), "{error}");
+            assert!(path.symlink_metadata().is_err());
+        }
     }
 }

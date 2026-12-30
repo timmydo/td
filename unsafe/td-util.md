@@ -93,6 +93,7 @@ digest interface keeps SHA-256's CPU dispatch within the existing
 engine's CRC, tar extractor and tar writer, td-inflate, td-regex and process fields by
 `#[path = "../../td-regex/src/regex.rs"]`,
 `#[path = "../../td-svc-model/src/stat_fields.rs"]`,
+`#[path = "../../td-init/src/devt.rs"]`,
 `#[path = "../../td-util-model/src/model_archive.rs"]`,
 `#[path = "../../td-util-model/src/model_printf.rs"]`,
 `#[path = "../../td-util-model/src/model_bytes.rs"]`,
@@ -138,17 +139,19 @@ available-space queries need only the filesystem call.
 The filelist module also uses the same pinned fstatfs wrapper for
 filesystem statistics.
 
-The mkfifo applet in system.rs passes a borrowed NUL-terminated path
-to the FIFO wrapper. It pins mknod (133) to S_IFIFO (0o010000), nine
-permission bits and device number zero. The default mode is 0666 under
-the inherited mask.
+The mkfifo and mknod applets in system.rs pass borrowed NUL-terminated
+paths to typed wrappers for mknod (133). For pipes the FIFO wrapper pins
+S_IFIFO (0o010000) and device zero. Only mknod requests a device node.
+Its wrapper accepts a character (0o020000) or block (0o060000) kind
+and a 32-bit device number checked by td-init's shared encoder. Both
+wrappers admit only nine permission bits. The default mode is 0666
+under the inherited mask.
 
 Explicit permissions must survive a restrictive creation mask. Changing
 permissions via the name after creation could affect a substituted
-file. The single-threaded applet instead saves and clears the process
-mask with umask (95) just for the creation syscall. A private helper
+file. Each single-threaded applet saves and clears the process mask
+with umask (95) just for the creation syscall. A private helper
 restores the returned mask before checking the creation result, even
 on failure. No other thread or child may run in that interval. Tests
 exercise explicit creation only through separate processes. The
-confinement tests pin the mask pair, the helper body and its sole
-caller around the fixed FIFO request.
+confinement tests pin the mask pair, helper body and both call sites.

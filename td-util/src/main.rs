@@ -39,6 +39,8 @@ mod accounts;
 mod cat;
 mod cmp;
 mod cpio;
+#[path = "../../td-init/src/devt.rs"]
+mod devt;
 mod environment;
 mod filelist;
 mod filters;
@@ -191,6 +193,7 @@ const APPLETS: &[(&str, Applet)] = &[
     ("ls", Applet::Bytes(filelist::ls)),
     ("mkdir", Applet::Bytes(fileops::mkdir)),
     ("mkfifo", Applet::Bytes(system::mkfifo)),
+    ("mknod", Applet::Bytes(system::mknod)),
     ("mktemp", Applet::Bytes(fileops::mktemp)),
     ("mv", Applet::Bytes(fileops::mv)),
     ("od", Applet::Text(od::run)),
@@ -530,6 +533,7 @@ mod confinement {
         "sync_all",
         "sync_mount",
         "make_fifo",
+        "make_device",
     ];
 
     /// Neighbours of the three that are deliberately NOT in the surface, each
@@ -541,6 +545,10 @@ mod confinement {
     /// The sibling files this crate compiles by `#[path]`, and the squeezed
     /// attribute that reaches each. Nothing else may leave `src/`.
     const ENGINE: &[(&str, &str)] = &[
+        (
+            "devt.rs",
+            concat!("#[", "path=\"../../td-init/src/devt.rs\"]"),
+        ),
         (
             "regex.rs",
             concat!("#[", "path=\"../../td-regex/src/regex.rs\"]"),
@@ -667,6 +675,7 @@ mod confinement {
             assert_eq!(main.matches(attr).count(), 1, "{file}'s #[path] attribute");
             let (tree, source_file) = match *file {
                 "regex.rs" => ("td-regex", *file),
+                "devt.rs" => ("td-init", *file),
                 "stat_fields.rs" => ("td-svc-model", *file),
                 "hash_map.rs" => ("td-alloc-std", *file),
                 "allocation.rs" => ("td-alloc", "lib.rs"),
@@ -1054,6 +1063,7 @@ mod confinement {
                 "SYS_IOCTL",
                 "SYS_IOCTL",
                 "SYS_MKNOD",
+                "SYS_MKNOD",
                 "SYS_SYNC",
                 "SYS_SYNCFS",
                 "SYS_UMASK",
@@ -1120,9 +1130,26 @@ mod confinement {
     }
 
     #[test]
+    fn device_creation_accepts_only_character_and_block_kinds() {
+        let sys = squeeze(&source("sys.rs"));
+        assert_eq!(
+            sys.matches("enumDeviceKind{Character=0o020000,Block=0o060000,}")
+                .count(),
+            1
+        );
+        let args =
+            "(SYS_MKNOD,path.as_ptr()asusize,kindasusize|(modeasusize&0o777),deviceasusize,)";
+        let body = format!(
+            "pubfnmake_device(path:&std::ffi::CStr,mode:Option<u32>,kind:DeviceKind,device:u32,)\
+            ->io::Result<()>{{with_node_mode(mode,|mode|{{{CALL}{args}}})}}"
+        );
+        assert_eq!(sys.matches(&body).count(), 1);
+    }
+
+    #[test]
     fn only_node_creation_can_run_with_the_mask_cleared() {
         let sys = squeeze(&source("sys.rs"));
-        assert_eq!(sys.matches("with_node_mode").count(), 2);
+        assert_eq!(sys.matches("with_node_mode").count(), 3);
         let body = format!(
             "fnwith_node_mode(mode:Option<u32>,call:implFnOnce(u32)->isize)->io::Result<()>{{\
              letSome(mode)=modeelse{{returncheck(call(0o666));}};\
@@ -1147,6 +1174,7 @@ mod confinement {
             "(SYS_FSTATFS,file.as_raw_fd()asusize,words.as_mut_ptr()asusize,0,)",
             "(SYS_IOCTL,dst.as_raw_fd()asusize,FICLONE,src.as_raw_fd()asusize,)",
             "(SYS_MKNOD,path.as_ptr()asusize,S_IFIFO|(modeasusize&0o777),0,)",
+            "(SYS_MKNOD,path.as_ptr()asusize,kindasusize|(modeasusize&0o777),deviceasusize,)",
             "(SYS_UMASK,0,0,0)",
             "(SYS_UMASK,oldasusize&0o777,0,0)",
             "(SYS_SYNC,0,0,0)",
@@ -1275,7 +1303,7 @@ mod confinement {
                 "termios_get" | "termios_set" | "window_size" => &["term.rs"],
                 "reflink" => &["fileops.rs"],
                 "filesystem" => &["system.rs", "filelist.rs"],
-                "sync_all" | "sync_mount" | "make_fifo" => &["system.rs"],
+                "sync_all" | "sync_mount" | "make_fifo" | "make_device" => &["system.rs"],
                 _ => &[],
             };
             assert!(!callers.is_empty(), "unregistered wrapper {wrapper}");

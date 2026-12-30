@@ -8,7 +8,6 @@ td-init/src/cttyhack.rs	allocating-conversion	3
 td-init/src/cttyhack.rs	allocation-macro	10
 td-init/src/devpts.rs	allocating-conversion	7
 td-init/src/devpts.rs	allocation-macro	16
-td-init/src/devt.rs	allocation-macro	2
 td-init/src/getty.rs	allocating-conversion	3
 td-init/src/getty.rs	allocation-macro	16
 td-init/src/getty.rs	unchecked-growth-or-clone	5

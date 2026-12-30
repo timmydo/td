@@ -132,6 +132,11 @@ const MODULES: &[(&str, &str)] = &[
 // text for the destination of every `#[path]` include it routes here.
 const ENGINE: &[(&str, &str, &str)] = &[
     (
+        "devt",
+        "{src}/td-init/src/devt.rs",
+        include_str!("../../../td-init/src/devt.rs"),
+    ),
+    (
         "regex",
         "{src}/td-regex/src/regex.rs",
         include_str!("../../../td-regex/src/regex.rs"),
@@ -679,6 +684,8 @@ mod tests {
                 "td-alloc-std"
             } else if *name == "regex" {
                 "td-regex"
+            } else if *name == "devt" {
+                "td-init"
             } else if *name == "stat_fields" {
                 "td-svc-model"
             } else if *name == "gzip" || *name == "deflate" {
