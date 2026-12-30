@@ -30,7 +30,7 @@ pub(super) fn repeat(
     seconds: &str,
     mut pass: impl FnMut() -> Result<(), Failure>,
 ) -> Result<(), Failure> {
-    let delay = jobs::interval(seconds)?.ok_or(Failure::Usage)?;
+    let delay = jobs::interval(seconds)?;
     let mut wait = delay;
     let mut stalled = stalled::Service::new(role, name);
     loop {

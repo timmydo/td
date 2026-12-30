@@ -476,12 +476,8 @@ fn run() -> Result<(), Failure> {
         | "machines"
         | "builder-log"
         | "set-builder"
-        | "check-queue"
-        | "run-check"
         | "retry-check"
         | "free-checks"
-        | "claim-check"
-        | "complete-check"
         | "job-log"
         | "queue"
         | "review-scgi"
@@ -529,9 +525,7 @@ fn run() -> Result<(), Failure> {
     {
         return repository::integrate::run(&admission, op, Path::new(&path), args, out);
     }
-    if let Some(op @ ("start-check" | "finish-check" | "check-status" | "check-log")) =
-        command.to_str()
-    {
+    if let Some(op @ ("check-status" | "check-log")) = command.to_str() {
         return repository::checks::run(op, Path::new(&path), args, out);
     }
     if command == "review-log" || command == "mark-review" {

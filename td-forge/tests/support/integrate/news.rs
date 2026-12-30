@@ -463,30 +463,6 @@ fn a_check_is_news_after_its_second_run() {
 
 #[test]
 #[ignore = "requires host Git"]
-fn a_check_recorded_by_hand_names_no_output() {
-    let (f, _, p) = unreviewed("branch");
-    grant(&f);
-    let mut w = Watcher::new(&f, &[TOPIC]);
-    for last in ["0", "1"] {
-        let next = if last == "0" { "1" } else { "2" };
-        let pin = pin(&f);
-        f.run(&["start-check", "repo", TOPIC, &pin, &p.context, last]);
-        f.run(&[
-            "finish-check",
-            "repo",
-            TOPIC,
-            &pin,
-            &p.context,
-            next,
-            "fail",
-            EVIDENCE,
-        ]);
-        w.once(&["work/topic: a check failed, which the operator recorded by hand"]);
-    }
-}
-
-#[test]
-#[ignore = "requires host Git"]
 fn a_review_that_does_not_come_is_news_for_each_request() {
     let (f, ..) = unreviewed("branch");
     grant(&f);

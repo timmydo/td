@@ -458,18 +458,12 @@ impl<A: Reservations, W: Write> Teller<'_, A, W> {
         let later = mark.and_then(|m| m.waits.as_ref()).map(|m| &m.check);
         let checks = [Some(&p.checks.full), p.checks.record.as_ref(), later];
         // A first failure that runs again is none yet.
-        let mut checks = checks.into_iter().enumerate();
-        let failed = checks.find_map(|(i, c)| c.filter(|c| c.failed()).map(|c| (i, c)));
-        let Some((which, check)) = failed else {
+        let Some(check) = checks.into_iter().flatten().find(|c| c.failed()) else {
             return Ok(());
         };
+        // One that an older forge's operator recorded has none.
         let Some(job) = check.job.map(Id::Sha256) else {
-            // The operator recorded it by hand, so no job wrote anything.
-            return self.say(
-                name,
-                format_args!("check {revision} {which} {}", check.attempt),
-                format_args!("a check failed, which the operator recorded by hand"),
-            );
+            return Ok(());
         };
         let word = format_args!("check {revision} {job}");
         match check.given_up() {

@@ -467,6 +467,8 @@ fn exercise(format: &str) {
     f(&["pair-review", "private", code]);
     let claim = review.page("/", session(&page), "pair=claim", 200);
     let auth = session(&claim);
+    f(&["set-builder", "repo", "desk", "0", "1", "1"]);
+    let verdict = format!("read -r id rest; cat > /dev/null; echo \"$id pass {SUITE}\"");
     let mut prior = base.clone();
     for (i, revision) in [3, 5].into_iter().enumerate() {
         let name = format!("revision-{i}");
@@ -493,17 +495,20 @@ fn exercise(format: &str) {
         ]);
         let fields: Vec<_> = row.split_whitespace().collect();
         let (ticket, result, context) = (fields[1], fields[5], fields[11]);
-        f(&["start-check", "repo", TOPIC, &reference, context, "0"]);
-        f(&[
-            "finish-check",
-            "repo",
-            TOPIC,
-            &reference,
-            context,
-            "1",
-            "pass",
-            SUITE,
-        ]);
+        let status = ["check-status", "repo", TOPIC, &reference, context];
+        drop(service(
+            forge(&["work-checks", SUITE, "live", "--"])
+                .args(["/bin/sh", "-c", &verdict, "--connect"])
+                .arg(&tool)
+                .args([
+                    "serve-builder",
+                    "repo",
+                    "desk",
+                    "Tester <test@example.invalid>",
+                    SUITE,
+                ]),
+            || f(&status).contains(" pass "),
+        ));
         let link = format!("/?pr={ticket}");
         let page = review.page(&link, auth, "", 200);
         let land = form(&page, "approve-land");

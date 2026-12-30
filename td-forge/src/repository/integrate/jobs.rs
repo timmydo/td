@@ -1,4 +1,4 @@
-//! Only the trusted operator can claim or attest check work.
+//! Hands checks to the enrolled builders and takes their reports.
 use super::*;
 use order::Kind;
 use std::time::Instant;
@@ -83,7 +83,7 @@ impl Job<'_> {
         &self,
         admission: &impl Reservations,
         path: &Path,
-        slot: Option<&pool::Slot<'_>>,
+        slot: &pool::Slot<'_>,
     ) -> Result<bool, Failure> {
         let opening = match self.group {
             Some(group) if !group.open => {
@@ -126,35 +126,29 @@ impl Job<'_> {
                 opening.calls(admission, db, &mut calls)?;
             }
             td_alloc::push_in(admission, &mut calls, claim).map_err(|_| refs::Error::Allocation)?;
-            if let Some(slot) = slot {
-                let root = directory(path)?;
-                root.lock()?;
-                // Under the lock that `restart::tell` looks for jobs under.
-                if self.prerequisite.is_none() && !slot.light() && restart::held() {
-                    return Ok(false);
-                }
-                slot.assign(
-                    admission,
-                    db,
-                    &root,
-                    &self.id,
-                    pool::eligible(
-                        self.asked || self.prior != [0; 32],
-                        self.prepared.prepared_ms,
-                        match &self.first {
-                            Some(first) => Some(first.finished_ms),
-                            None => self
-                                .prerequisite
-                                .map(|_| self.prepared.checks.full.finished_ms),
-                        },
-                    ),
-                    calls,
-                )
-            } else if db.txn(&calls)? {
-                Ok(true)
-            } else {
-                Err(refs::Error::Stale.into())
+            let root = directory(path)?;
+            root.lock()?;
+            // Under the lock that `restart::tell` looks for jobs under.
+            if self.prerequisite.is_none() && !slot.light() && restart::held() {
+                return Ok(false);
             }
+            slot.assign(
+                admission,
+                db,
+                &root,
+                &self.id,
+                pool::eligible(
+                    self.asked || self.prior != [0; 32],
+                    self.prepared.prepared_ms,
+                    match &self.first {
+                        Some(first) => Some(first.finished_ms),
+                        None => self
+                            .prerequisite
+                            .map(|_| self.prepared.checks.full.finished_ms),
+                    },
+                ),
+                calls,
+            )
         })
     }
 
@@ -200,11 +194,6 @@ impl Job<'_> {
     }
 }
 
-enum Route<'a> {
-    Program(&'a [OsString]),
-    Worker(&'a [u8], Option<ready::Transfer>),
-}
-
 /// What the worker of a slot understands.
 #[derive(Clone, Copy)]
 struct Peer {
@@ -213,15 +202,6 @@ struct Peer {
     /// What a second run is.
     second: bool,
     compare: bool,
-}
-
-enum Dispatch<'a> {
-    Print,
-    Pool(&'a pool::Slot<'a>, Peer),
-    One(&'a [OsString]),
-    AllFull(&'a [OsString]),
-    AllRecords(&'a [OsString]),
-    AllExact(&'a [OsString]),
 }
 
 /// Whether a check that could not be handed out is no fault of the push or
@@ -252,15 +232,15 @@ struct Seen {
 /// What the line's branches are checked for at once, by the ID no ticket has.
 const GROUP: &[u8; 32] = &[0; 32];
 
-/// Hand out the next check, or with `All` each one. `Seen` keeps those
-/// that could not be from holding up the others (DESIGN.md, "The order of
-/// checks").
+/// Hand out the next check. `Seen` keeps those that could not be from
+/// holding up the others (DESIGN.md, "The order of checks").
 fn claim(
     admission: &(impl Reservations + Sync),
     path: &Path,
     suite: &[u8; 32],
     retry: Option<&Retry>,
-    dispatch: Dispatch<'_>,
+    slot: &pool::Slot<'_>,
+    peer: Peer,
     Seen {
         retries,
         documents,
@@ -282,16 +262,11 @@ fn claim(
     if &queue.policy.suite != suite {
         return Err(refs::Error::Stale.into());
     }
-    // `claim-check` prints a job whose commits the operator then fetches by
-    // ticket, which does not give a group's.
-    let light = matches!(dispatch, Dispatch::Pool(slot, _) if slot.light());
-    let grouping = matches!(dispatch, Dispatch::Pool(..) | Dispatch::One(_));
-    // Only an endpoint asks again, and so can tell when it is enough. A small
-    // slot keeps the line back no longer than what that waits for.
-    let settling = match dispatch {
-        Dispatch::Pool(..) if light => plan.settling,
-        Dispatch::Pool(..) => plan.moments(|t| documents.only(admission, path, t))?,
-        _ => false,
+    let light = slot.light();
+    // A small slot keeps the line back no longer than what that waits for.
+    let settling = match light {
+        true => plan.settling,
+        false => plan.moments(|t| documents.only(admission, path, t))?,
     };
     let before = *patience;
     let settling = patience.waits(settling, queue.main, Instant::now());
@@ -300,13 +275,12 @@ fn claim(
     // The next look sees how the line is by then.
     let look_again = |patience: &mut order::Patience| {
         *patience = before;
-        matches!(dispatch, Dispatch::Pool(..)) && patience.waits(true, queue.main, Instant::now())
+        patience.waits(true, queue.main, Instant::now())
     };
     let mut marks = Some(marks);
     let mut wait = false;
     let (mut formed, mut packed) = (None, None);
     let mut wanted = Vec::new();
-    let mut unable = None;
     for step in &plan.steps {
         let due = step.kind != Kind::Record;
         if settling && due {
@@ -326,7 +300,7 @@ fn claim(
         let now = retry.is_some() || (allowed && due && step.lined);
         if let Some(marks) = marks.take_if(|_| now) {
             if retry.is_none() {
-                let grouping = grouping && !light && !retries.waits(GROUP, GROUP, Instant::now());
+                let grouping = !light && !retries.waits(GROUP, GROUP, Instant::now());
                 let next = match group::next(admission, path, &queue, &marks, grouping) {
                     Err(e) if !fatal(&e) && !stale(&e) => {
                         retries.failed(admission, GROUP, GROUP, Instant::now());
@@ -392,14 +366,6 @@ fn claim(
         if retry.is_some_and(|r| expected != r.state) {
             continue;
         }
-        let program = match dispatch {
-            Dispatch::Print | Dispatch::Pool(..) => None,
-            Dispatch::One(argv) => Some(argv),
-            Dispatch::AllFull(argv) if step.kind == Kind::Full => Some(argv),
-            Dispatch::AllRecords(argv) if step.kind == Kind::Record => Some(argv),
-            Dispatch::AllExact(argv) if step.kind == Kind::Exact => Some(argv),
-            _ => continue,
-        };
         let ticket = &prepared.ticket;
         if group.is_none() && retry.is_none() && retries.waits(ticket, ticket, Instant::now()) {
             continue;
@@ -427,17 +393,14 @@ fn claim(
             group,
             first,
             seconded: selected.second,
-            told: matches!(dispatch, Dispatch::Pool(_, peer) if peer.second),
-            compare: matches!(dispatch, Dispatch::Pool(_, peer) if peer.compare),
+            told: peer.second,
+            compare: peer.compare,
         };
         let mut buf = [0; pull::HEADER];
-        let input = if matches!(dispatch, Dispatch::Print) {
-            None
-        } else {
-            let packed = packed.take();
-            let proven = matches!(dispatch, Dispatch::Pool(_, peer) if peer.proven);
-            match input(admission, path, &job, program, proven, packed, &mut buf) {
-                Ok(Some(input)) => Some(input),
+        let packed = packed.take();
+        let (header, transfer, bundle) =
+            match input(admission, path, &job, peer.proven, packed, &mut buf) {
+                Ok(Some(input)) => input,
                 Ok(None) => {
                     settling |= group.is_some() && look_again(patience);
                     continue;
@@ -455,71 +418,42 @@ fn claim(
                     let key = group.map_or(ticket, |_| GROUP);
                     retries.failed(admission, key, key, Instant::now());
                     skipped(&item.name, &e);
-                    unable = unable.or(Some(e));
                     continue;
                 }
-            }
-        };
-        let slot = if let Dispatch::Pool(slot, _) = dispatch {
-            slot.waiting(path)?;
-            pull::ping(&mut out)?;
-            Some(slot)
-        } else {
-            None
-        };
+            };
+        slot.waiting(path)?;
+        pull::ping(&mut out)?;
         match job.start(admission, path, slot) {
             Ok(false) => return Ok(()),
             Ok(true) => {
-                let Some((program, bundle)) = input else {
-                    return job.write(out).map_err(Failure::CheckStarted);
-                };
-                let program = match program {
-                    Route::Program(p) => p,
-                    Route::Worker(header, transfer) => {
-                        let marker = slot.map(pool::Slot::marker);
-                        return pull::offer(
-                            admission, path, job, header, bundle, transfer, marker, out,
-                        );
-                    }
-                };
-                let result = bridge::dispatch(path, program, job, bundle, &mut out);
-                if matches!(dispatch, Dispatch::One(_)) {
-                    return result;
-                }
-                match result {
-                    Ok(()) | Err(Failure::Refs(refs::Error::Stale)) => (),
-                    Err(e) => return Err(e),
-                }
+                let marker = slot.marker();
+                return pull::offer(admission, path, job, header, bundle, transfer, marker, out);
             }
-            Err(Failure::Refs(refs::Error::Stale)) if slot.is_some() => break,
-            Err(Failure::Refs(refs::Error::Stale)) => continue,
+            Err(Failure::Refs(refs::Error::Stale)) => break,
             Err(e) => return Err(e),
         }
     }
     if retry.is_some() {
         return Err(refs::Error::Stale.into());
     }
-    match (dispatch, unable) {
-        // The operator asked for one.
-        (Dispatch::One(_), Some(e)) => Err(e),
-        _ => Ok(()),
-    }
+    Ok(())
 }
 
 fn stale(failure: &Failure) -> bool {
     matches!(failure, Failure::Refs(refs::Error::Stale))
 }
 
-/// What the check of a job reads. `None` if the push changed meanwhile.
+/// What the check of a job reads: its line, what comes with it for a worker
+/// that sends whole reports, and the bundle. `None` if the push changed
+/// meanwhile.
 fn input<'a>(
     admission: &(impl Reservations + Sync),
     path: &Path,
     job: &Job<'_>,
-    program: Option<&'a [OsString]>,
     proven: bool,
     packed: Option<Vec<u8>>,
     buf: &'a mut [u8; pull::HEADER],
-) -> Result<Option<(Route<'a>, Vec<u8>)>, Failure> {
+) -> Result<Option<(&'a [u8], Option<ready::Transfer>, Vec<u8>)>, Failure> {
     let prior = if proven {
         let Some(bytes) = ready::Transfer::prior(admission, path, job)? else {
             return Ok(None);
@@ -536,22 +470,16 @@ fn input<'a>(
             bridge::prepare(admission, ticket, selected)?
         }
     };
-    let route = match program {
-        Some(p) => Route::Program(p),
-        None => {
-            let header = pull::frame(job, bundle.len(), buf)?;
-            let transfer = prior
-                .map(|prior| ready::Transfer::prepare(admission, path, job, prior, header, &bundle))
-                .transpose()?;
-            Route::Worker(header, transfer)
-        }
-    };
-    Ok(Some((route, bundle)))
+    let header = pull::frame(job, bundle.len(), buf)?;
+    let transfer = prior
+        .map(|prior| ready::Transfer::prepare(admission, path, job, prior, header, &bundle))
+        .transpose()?;
+    Ok(Some((header, transfer, bundle)))
 }
 
 fn finish(
     path: &Path,
-    expected: Option<&queue::Queue>,
+    expected: &queue::Queue,
     job: &[u8; 32],
     verdict: &str,
     proof: &[u8; 32],
@@ -564,9 +492,7 @@ fn finish(
     connect(|db| {
         Objects::open(path, &db.ready.store_id, false)?;
         let epoch = db.ready.store_epoch;
-        if expected
-            .is_some_and(|q| q.ready.store_id != db.ready.store_id || q.ready.store_epoch != epoch)
-        {
+        if expected.ready.store_id != db.ready.store_id || expected.ready.store_epoch != epoch {
             return Err(io::Error::other("check queue store changed").into());
         }
         let args = &[
@@ -666,64 +592,10 @@ pub(super) fn program(
     Ok(argv)
 }
 
-pub(super) fn interval(mode: &str) -> Result<Option<std::time::Duration>, Failure> {
-    match mode {
-        "once" => Ok(None),
-        n => match revision_number(n)? {
-            seconds @ 1..=3600 => Ok(Some(std::time::Duration::from_secs(seconds))),
-            _ => Err(Failure::Usage),
-        },
-    }
-}
-
-fn watch(
-    admission: &(impl Reservations + Sync),
-    path: &Path,
-    identity: &str,
-    mut args: impl Iterator<Item = OsString>,
-    mut out: impl Write,
-) -> Result<(), Failure> {
-    let (Some(suite), Some(mode)) = (args.next(), args.next()) else {
-        return Err(Failure::Usage);
-    };
-    let suite = checks::digest(arg(&suite)?)?;
-    let interval = interval(arg(&mode)?)?;
-    let argv = program(admission, args)?;
-    let mut seen = Seen::default();
-    let mut pass = || {
-        schedule::prepare(
-            admission,
-            path,
-            identity,
-            schedule::Mode::Automatic(&suite),
-            &mut seen.stacks,
-            &mut out,
-        )?;
-        for dispatch in [
-            Dispatch::AllFull(&argv),
-            Dispatch::AllRecords(&argv),
-            Dispatch::AllExact(&argv),
-        ] {
-            claim(admission, path, &suite, None, dispatch, &mut seen, &mut out)?;
-        }
-        Ok(())
-    };
-    let Some(interval) = interval else {
-        return pass();
-    };
-    let mut stalled = stalled::Service::new("check-queue", None);
-    loop {
-        let result = pass();
-        let lack = result.as_ref().err().and_then(Failure::passing);
-        stalled.tell(lack);
-        match lack {
-            Some(why) => writeln!(
-                io::stderr().lock(),
-                "td-forge: check-queue: {why}, retrying"
-            )?,
-            None => result?,
-        }
-        std::thread::sleep(interval);
+pub(super) fn interval(seconds: &str) -> Result<std::time::Duration, Failure> {
+    match revision_number(seconds)? {
+        n @ 1..=3600 => Ok(std::time::Duration::from_secs(n)),
+        _ => Err(Failure::Usage),
     }
 }
 
@@ -832,7 +704,8 @@ pub(super) fn run(
                     path,
                     &suite,
                     retry.as_ref(),
-                    Dispatch::Pool(&slot, peer),
+                    &slot,
+                    peer,
                     &mut seen,
                     &mut out,
                 )?;
@@ -845,9 +718,6 @@ pub(super) fn run(
             pull::ping(&mut out)?;
         }
     }
-    if command == "check-queue" {
-        return watch(admission, path, arg(&first)?, args, out);
-    }
     if command == "retry-check" {
         let (Some(ticket), Some(job), Some(state), None) =
             (args.next(), args.next(), args.next(), args.next())
@@ -857,41 +727,7 @@ pub(super) fn run(
         let retry = Retry::parse(arg(&ticket)?, arg(&job)?, arg(&state)?)?;
         return retry::run(admission, path, &checks::digest(arg(&first)?)?, &retry, out);
     }
-    if matches!(command, "run-check" | "claim-check") {
-        let suite = checks::digest(arg(&first)?)?;
-        let mut args = args.peekable();
-        let retry = if command == "run-check" && args.peek().is_some_and(|a| a != "--") {
-            let (Some(ticket), Some(job), Some(state)) = (args.next(), args.next(), args.next())
-            else {
-                return Err(Failure::Usage);
-            };
-            Some(Retry::parse(arg(&ticket)?, arg(&job)?, arg(&state)?)?)
-        } else {
-            None
-        };
-        let argv;
-        let dispatch = if command == "run-check" {
-            argv = program(admission, args)?;
-            Dispatch::One(&argv)
-        } else {
-            if args.next().is_some() {
-                return Err(Failure::Usage);
-            }
-            Dispatch::Print
-        };
-        let seen = &mut Seen::default();
-        return claim(admission, path, &suite, retry.as_ref(), dispatch, seen, out);
-    }
     match (command, args.next(), args.next(), args.next()) {
-        ("complete-check", Some(verdict), Some(proof), None) => finish(
-            path,
-            None,
-            &checks::digest(arg(&first)?)?,
-            arg(&verdict)?,
-            &checks::digest(arg(&proof)?)?,
-            None,
-            None,
-        ),
         ("job-log", Some(pin), Some(key), None) => log(
             path,
             Pin::parse(&first, &pin)?,

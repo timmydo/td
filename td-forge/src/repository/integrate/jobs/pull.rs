@@ -372,7 +372,7 @@ pub(super) fn offer(
     header: &[u8],
     bundle: Vec<u8>,
     mut transfer: Option<ready::Transfer>,
-    slot: Option<&File>,
+    slot: &File,
     mut out: impl Write,
 ) -> Result<(), Failure> {
     let id = Id::Sha256(job.id);
@@ -432,7 +432,7 @@ pub(super) fn offer(
         in_the_end(path, &job, || {
             finish(
                 path,
-                Some(job.queue),
+                job.queue,
                 &job.id,
                 report.verdict,
                 &report.evidence,
@@ -555,7 +555,7 @@ fn note(job: &Job<'_>, message: &str) {
 // the builder slot at once. The worker runs on: keep its stream, so its
 // late report gets a receipt that discards it. A worker silent past its
 // guest monitor's limit and SLACK has lost the job: cancel it and exit.
-fn watch<T>(path: &Path, job: &Job<'_>, slot: Option<&File>, wait: impl FnOnce() -> T) -> T {
+fn watch<T>(path: &Path, job: &Job<'_>, slot: &File, wait: impl FnOnce() -> T) -> T {
     let done = AtomicBool::new(false);
     let note = |message: &str| note(job, message);
     let deadline = ready::monitor_limit(job.prerequisite.is_some()).saturating_add(SLACK);
@@ -585,15 +585,11 @@ fn watch<T>(path: &Path, job: &Job<'_>, slot: Option<&File>, wait: impl FnOnce()
                     Ok(Some(false)) => {
                         // Unlocking the marker frees the slot. Exiting
                         // frees it too, should unlocking fail.
-                        if slot.is_some_and(|marker| marker.unlock().is_err()) {
+                        if slot.unlock().is_err() {
                             note("its attempt ended and its slot cannot be freed");
                             std::process::exit(1);
                         }
-                        note(if slot.is_some() {
-                            "its attempt ended; freed its slot, awaiting the report"
-                        } else {
-                            "its attempt ended; awaiting the report"
-                        });
+                        note("its attempt ended; freed its slot, awaiting the report");
                         ended = true;
                     }
                     Ok(Some(true)) => failing = false,

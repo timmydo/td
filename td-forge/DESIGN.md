@@ -372,7 +372,11 @@ the text of every earlier deployed schema, from version 1, as
 `schema/forge-vN.tdb`, listed oldest first in `EARLIER`
 (`src/appliance/migration.rs`). The tests create and migrate stores
 from the same files. A new version moves the schema it replaces to
-`schema/` and appends that file to the list.
+`schema/` and appends that file to the list. The next version that changes
+a table drops with it what no command of the forge uses any more:
+`start_check` and `finish_check`, and, as every running job has a builder
+since `free-checks` last ran, that command with `free_job` and
+`unheld_job`.
 
 The server profile's `forge-db` readiness probe, `td-forge appliance
 database-ready`, reads the served version from `td-db-server stats`
@@ -1391,32 +1395,21 @@ selection. Always discard incomplete output on failure.
 The bundle of a PR [on another](#stacks) also holds the commits of those
 below, over main.
 
-### Operator check results
+### Check attempts
 
-Use an inbox pin `REV:TIP` and a CONTEXT per check or suite. Except
-for the ticket key assigned to a split result check, CONTEXT
-is the SHA-256 of the operator's canonical input description. Include
-the check definition, toolchain, environment, policy and every other
-input the result depends on. For a branch-only test, moving main alone
-leaves this key unchanged. For integration tests include the target
-commit or candidate tree and recompute the key when it changes.
-EVIDENCE is the SHA-256 of the retained result record. Both digests
-are nonzero, lowercase and full length. The operator must keep and
-verify the records and choose the right context. The forge stores
-the digests and the reported verdict. It does not run code, accept
-check claims from Git or grant approval.
+A check of a push has a key, its CONTEXT: a candidate's own, which
+[preparation](#durable-preparations) derives from every input the result
+depends on, the ticket of a split result check, or one of those that an
+automatic landing needs ([Standing approval](#standing-approval)). With the
+inbox pin `REV:TIP` it names a series of attempts. EVIDENCE is the SHA-256
+of the retained report. Both digests are nonzero, lowercase and full length.
+The forge does not run code, accept check claims from Git or grant approval.
+Only the endpoint that gave a [connected builder](#connected-pool) a job
+records its verdict.
 
 - `check-status REPO BRANCH REV:TIP CONTEXT` reads the latest attempt
   for an active submission in one snapshot. Output is `unchecked` or
   `ATTEMPT STATE EVIDENCE`. Only a current `pass` is a reuse candidate.
-- `start-check REPO BRANCH REV:TIP CONTEXT PREVIOUS` compares PREVIOUS
-  with the latest attempt number (0 for unchecked) and prints the new
-  number. A retry immediately displaces a pass or failure and marks
-  any previous running attempt `superseded`.
-- `finish-check REPO BRANCH REV:TIP CONTEXT ATTEMPT pass|fail EVIDENCE`
-  completes the running attempt once. Both writes require the active
-  revision, branch and tip in the same transaction. Neither changes
-  the ref generation. Use positive decimal attempts without padding.
 - `check-log REPO BRANCH REV:TIP CONTEXT` lists all attempts oldest
   first, including after a new push or deletion. The change that
   archived the log canceled its running attempts. A store migrated
@@ -1426,26 +1419,24 @@ check claims from Git or grant approval.
 
 Both read commands use a single snapshot and print `-` for missing
 evidence. Discard partial output on error.
-Inspect the log after an uncertain outcome. Never infer ownership
-from a failed start. Before restoring a backup, fence old workers
+Before restoring a backup, fence old workers
 and discard outstanding requests. An attempt number can recur after
 rollback. A fresh push always starts with no results, even if its
 tip matches an older submission.
 
 ### Check scheduling
 
-The local operator runs `claim-check REPO SUITE` with the expected
-suite digest. Refuse a configuration mismatch. Go through the current
-pending tickets in [their order](#the-order-of-checks). Claim at
-most one unchecked key, returning nothing if none can be claimed. A key
+An endpoint claims a check for its builder. It refuses a suite that is not
+the policy's, goes through the current pending tickets in [their
+order](#the-order-of-checks) and claims at most one unchecked key. A key
 whose latest attempt an [override](#check-override) canceled counts as
 unchecked for a later ticket, and so does one that waits for its [second
-run](#a-second-run). Skip an overridden ticket. Never retry otherwise,
-supersede ongoing work,
-approve or land. Concurrent callers can dispatch different jobs.
+run](#a-second-run). It skips an overridden ticket, and never retries
+otherwise, supersedes ongoing work, approves or lands. Concurrent endpoints
+can hand out different jobs.
 The start, unique random job ID and ticket association commit together
 under the active pin, epoch, policy, decision, preparation and main.
-Only a successful claim with complete output authorizes dispatch.
+The worker is then sent the job's line:
 
 ```text
 JOB STAGE TICKET BRANCH REV:TIP SOURCE_BASE THROUGH AGAINST RESULT TREE SCOPE SUITE KEY ATTEMPT FULL_ATTEMPT FULL_EVIDENCE
@@ -1456,30 +1447,28 @@ needs ("Standing approval") or for a group's key, or `record` for a split
 result under TICKET. Schedule a record only after a full pass. Give that worker
 the exact full attempt and digest to verify. Use `0 -` for a full
 job. A job ID is a correlation value, never authentication. Keep
-operator access away from workers. The operator is responsible for
-transferring the exact candidate, verifying the response and retaining
-evidence. A failed report remains failed until explicitly retried.
+operator access away from workers.
+A failed report remains failed until explicitly retried.
 
-Use `complete-check REPO JOB pass|fail EVIDENCE` only after verifying
-the report. Require the same epoch, active revision and latest running
-attempt, so a canceled job's late report is refused. As with manual
-checks, a concurrent main move can leave a useful full pass. A
-displaced result cannot authorize another ticket.
+A verdict requires the same epoch, active revision and latest running
+attempt, so a canceled job's late report is refused. A concurrent main move
+can leave a useful full pass. A displaced result cannot authorize another
+ticket.
 Use `job-log REPO BRANCH REV:TIP KEY` for the recorded associations,
 including after the branch moves. Rows are `ATTEMPT JOB TICKET STAGE
-STATE EVIDENCE`. Manual attempts appear only in `check-log`. After
-lost output or a worker outage reconcile with both logs before retrying.
-For a manual takeover use `start-check`.
+STATE EVIDENCE`. An attempt that an operator recorded by hand, which an
+older forge allowed, has no job and appears only in `check-log`. After
+a worker outage look at both logs before retrying.
 
 #### Retry a check
 
 `retry-check REPO SUITE TICKET JOB running|fail|canceled` puts a job's check
 back for the builders. Supply the current ticket and the job and state observed
 in the log. JOB must be the latest attempt's, in that state, at commit. A pass
-and a manual attempt are never retried. One transaction ends the attempt, a
-running one as `superseded`, and puts after it an attempt that is `canceled`,
-has no job and is marked as asked for. `check-log` lists it. The next
-connected builder takes the check with a new attempt, under the rules of
+and an attempt without a job are never retried. One transaction ends the
+attempt, a running one as `superseded`, and puts after it an attempt that is
+`canceled`, has no job and is marked as asked for. `check-log` lists it. The
+next connected builder takes the check with a new attempt, under the rules of
 "The order of checks". The command starts nothing itself and prints:
 
 ```text
@@ -1517,16 +1506,16 @@ A previous full job can belong to a displaced ticket only when the
 current ticket uses exactly the same check key. A result check is
 always ticket-specific.
 
-`claim-check` alone replaces a canceled attempt, which has no
+A claim alone replaces a canceled attempt, which has no
 verdict to lose, and needs no retry, unless its key has lost two
 attempts; then only a retry naming the last job runs the check again.
 
-`free-checks REPO` ends each running job that no builder was given, without
-a verdict and as no lost attempt, so that the pool can take its check. It
-clears the key's lost attempts too. It looks at every running attempt. Jobs of `claim-check` and `run-check` look
-the same, so use it only where nobody checks by hand. No operator request
-of the server profile starts such a job, and its `prepare` service runs
-this once as it starts.
+`free-checks REPO` ends each running job that no builder was given, as an
+older forge could start one, without a verdict and as no lost attempt, so
+that the pool can take its check. It clears the key's lost attempts too. It
+looks at every running attempt. The server profile's `prepare` service runs
+it once as it starts. It goes with [a next schema
+version](#local-branch-transactions).
 
 ### The order of checks
 
@@ -1549,7 +1538,7 @@ The full check on a moved main that only a landing by itself needs has
 turn 2. Within a turn the oldest push goes first. In turn 2 the branches of
 [the line](#the-line) keep the line's order: each counts as old as the
 oldest push it goes before, and one the owner moved to the front goes before
-all. An endpoint and `run-check` take [a group](#a-group) at its first
+all. An endpoint takes [a group](#a-group) at its first
 branch's place. The [second run](#a-second-run) of an open group goes before
 all others of the line, and only its own branches are told that it covers
 them.
@@ -1582,9 +1571,9 @@ These get no check. The first that holds is the reason told:
 A push's own check, or its result check, that `retry-check` put back goes
 with the approved and reviewed ones, and neither a hold nor a
 review keeps it back or puts it last. The check on a moved main has no such
-privilege. A retry that the operator pins to one connection or runs by hand is held up
-by neither the turn nor these reasons, but for that check. A PR on another
-has no check of its own in any case.
+privilege. A retry that the operator pins to one connection is held up by
+neither the turn nor these reasons, but for that check. A PR on another has no
+check of its own in any case.
 
 A review that asks to wait, or a [hold](#comments-on-a-pr), can arrive while
 the push's full check runs, and an issue that it waits for can be reopened.
@@ -1617,7 +1606,7 @@ checks that end in seconds, a small slot go on. So that a landing, a
 preparation or a short check that hangs stops no others, each endpoint waits
 at most two minutes on one main, and then hands out what is due outside the
 line. That also bounds the wait where `prepare-live` is down or waits for
-room in the store, since it alone lands and ends groups. The commands do not ask again and do not wait.
+room in the store, since it alone lands and ends groups.
 
 A candidate whose check cannot be handed out for a reason of its own, as
 where a pack is missing, keeps nobody back: the endpoint says so on stderr,
@@ -1626,7 +1615,6 @@ longer, up to five minutes. A bundle over a push's limits leaves the empty
 file `too-large-TICKET` in the repository's directory, and is not made again.
 Such files go after 30 days, when another is written. Where branches cannot
 be checked together for such a reason, each is checked by itself.
-`run-check` reports the reason if it finds no other check to hand out.
 
 While this machine is about to restart, no full check starts ([A restart
 for an update](#a-restart-for-an-update)).
@@ -1643,10 +1631,9 @@ appliance sets to `/run/td-restart/state`. Without that variable there is no
 such machine, and none of this applies.
 
 While the file says `waiting` or `restarting`, no full check is handed out,
-neither to an endpoint, on an explicit retry nor by the operator's commands,
-and a push that this holds back says so. A claim looks again under the
-builders lock. Result checks go on, and so does [the small
-slot](#the-small-slot): the restart does not wait for these.
+not on an explicit retry either, and a push that this holds back says so. A
+claim looks again under the builders lock. Result checks go on, and so does
+[the small slot](#the-small-slot): the restart does not wait for these.
 
 While it says `waiting`:
 
@@ -1656,10 +1643,10 @@ While it says `waiting`:
 - each pass of `prepare-live` looks under the same lock whether a pool job
   is held outside a small slot. If none is, it writes `idle JOB`, with the
   number the file gave, to `idle` in the run directory, and otherwise
-  removes that. So "idle" cannot cross a claim. A check outside the pool
-  is not waited for. A [send to a mirror](#a-send-that-was-cut-off) whose
-  process lives keeps "idle" away too. New ones begin meanwhile, so one can
-  still be cut off, and is then tried again after the boot.
+  removes that. So "idle" cannot cross a claim. A [send to a
+  mirror](#a-send-that-was-cut-off) whose process lives keeps "idle" away
+  too. New ones begin meanwhile, so one can still be cut off, and is then
+  tried again after the boot.
 
 While it says `restarting`, a job that ends for want of its endpoint or its
 worker is no [lost attempt](#lost-jobs): its check starts over. The word is
@@ -1709,8 +1696,7 @@ for an update"). A lost attempt reads `canceled` in `check-log` and on
 the pages, and is claimed again automatically like any canceled attempt,
 unless two attempts of its key were lost: a check that keeps losing its
 worker then waits for a [retry](#retry-a-check) naming the last job, or for
-an override. Jobs from `claim-check` and `run-check` have no endpoint
-and are never lost. Recovery never reads a worker's local state and
+an override. Recovery never reads a worker's local state and
 never infers a verdict.
 
 ### A second run
@@ -1764,7 +1750,7 @@ is awaited, the next landing pass ends the
 group; the same branches, put together again, get the second run still due.
 Once the second run has failed, the check has. If it is lost, "Lost jobs"
 applies, and what is handed out after that is still the second run. A
-person's retry, by `retry-check` or run by hand, takes its place, runs
+person's retry takes its place, runs
 everything and compares nothing. No page calls it a second run.
 
 The steps that failed must run again and pass. A worker that greets with
@@ -1796,22 +1782,19 @@ so every later check there runs it, and the clean check of main runs all
 
 ### Check transport
 
-`run-check REPO SUITE [TICKET JOB running|fail|canceled] -- PROGRAM [ARG ...]`
-claims one job or performs an explicit retry. Resolve the candidate's
-two pinned inputs and materialize the verified incremental bundle
-under the allocation budget before committing the claim. A local
-failure at this point leaves no running job. If no new work is
-available, exit successfully without output or a child. After claiming,
-launch the fixed trusted operator program directly with an empty
-environment, working directory `/` and stderr discarded. Apply the
-same argument size and absolute program path limits as for mirrors.
-No repository value appears in the command line. Use a trusted
+An endpoint resolves the candidate's two pinned inputs and makes the
+verified incremental bundle under the allocation budget before it commits
+the claim. A local failure at this point leaves no running job. For each
+job `work-checks` launches its runner, a fixed trusted program, directly
+with an empty environment, working directory `/` and stderr discarded.
+The same argument size and absolute program path limits apply as for
+mirrors. No repository value appears in the command line. Use a trusted
 supervisor to bound the whole process group including descendants.
 The synchronous exchange has no built-in timeout.
 
-The program is a trusted bridge to an isolated worker. It runs with
-operator privileges. It must never build or execute submitted code
-itself. Supply the job line from `claim-check` followed immediately
+The runner is a trusted bridge to an isolated worker. It runs with
+the privileges of `work-checks`. It must never build or execute submitted
+code itself. It gets [the job's line](#check-scheduling) followed immediately
 by the incremental `candidate-bundle` on stdin. The bridge must read
 to EOF before replying. Verify the suite and job, obtain trusted
 base history through AGAINST, validate the bundle and check the
@@ -1822,12 +1805,11 @@ result against these exact inputs before returning the digest.
 Never forward untrusted build stdout as the bridge response.
 
 Return exactly `JOB pass|fail EVIDENCE` with one ASCII space between
-fields and one final LF, then EOF and exit zero. Record the verdict
-only after a complete exchange. Print the same line after recording
-it. An actual failed check is a successful delivery. Transport errors
-leave the attempt running. Inspect the logs before explicit recovery,
-including after a missing or uncertain response. Keep the forge and
-its sockets, publish keys and other submissions away from the worker.
+fields and one final LF, then EOF and exit zero. The verdict is recorded
+only after a complete exchange. An actual failed check is a successful
+delivery. An exchange that breaks records none ([Lost jobs](#lost-jobs)).
+Keep the forge and its sockets, publish keys and other submissions away from
+the worker.
 
 ### Optional ready runner
 
@@ -1909,9 +1891,8 @@ searches immutable store bin and sbin directories resolved from absolute
 worker PATH entries and /run/current-system/profile/bin. Include the
 selected profiles in the suite definition. The store must contain only
 public inputs. Never mount a home profile or forward the worker's PATH.
-For a local `run-check` with tools in a user profile, configure a fixed
-worker PATH via an absolute `env` program before `ready-runner`. The
-transport itself starts with an empty environment.
+For tools in a user profile, configure a fixed worker PATH via an absolute
+`env` program before `ready-runner`, which starts with an empty environment.
 If present, `SOURCES/crate-vendor` must be a real directory from an
 idle, trusted main build. Full jobs copy it into a fresh checkout
 cache with the same private copy procedure as the build cache.
@@ -3073,33 +3054,7 @@ After that:
   back with it, on a page that asks the store nothing. What was saved is
   never called lost because the page to show it could not be found, and what
   was refused for another reason says that one;
-- a [service](#persistent-services) and `check-queue` with an interval go on
-  with their next pass.
-
-### Unattended review preparation
-
-`check-queue REPO IDENTITY SUITE once|SECONDS -- PROGRAM [ARG ...]`
-combines preparation and check transport. Validate the operator command
-and expected suite before preparing anything. An iteration makes one
-preparation pass, one full check pass and one split result pass in
-that order. Each uses a fresh queue snapshot. Dispatch at most one
-job per eligible ticket per pass, sequentially. Revalidate every
-claim transactionally. A new submission may wait until the next
-iteration. A reported failure blocks that key without stopping other
-submissions. Discard a late result for a replaced submission or
-superseded attempt and continue. A changed store or restore epoch
-at completion stops the pass. Emit the same lines as `prepare-queue`
-and `run-check` for preparation and recorded results respectively.
-Never approve, land, publish or retry from this command.
-
-Use `once` with a timer or a supervisor deadline. A positive decimal
-interval from 1 through 3600 sleeps that many seconds after each
-iteration and then repeats. Bound the bridge's runtime independently
-in continuous mode. A suite mismatch, transport or storage error
-stops the process, but not a [store without room or
-time](#a-store-without-room-or-time). Reconcile any outstanding jobs before replacing
-them. A restart skips live claims. Multiple processes can share one
-protected queue.
+- a [service](#persistent-services) goes on with its next pass.
 
 ### Builder policy
 
@@ -3303,11 +3258,9 @@ keeps the worker's stream. A worker whose guest still runs asks about
 its job and stops the guest ("Desktop worker"). Any other worker runs on
 until it reports: the endpoint takes the report, records nothing, and
 answers with the discard receipt ("Connected pool"). Either way
-the worker clears its slot and takes new work. `complete-check` refuses
-an ended attempt. A local
-`run-check` or `check-queue` program runs on to its end, and its
-report is refused. The same watch enforces the deadline of "Lost
-jobs": past it the endpoint cancels its job as lost and exits.
+the worker clears its slot and takes new work. The same watch enforces the
+deadline of "Lost jobs": past it the endpoint cancels its job as lost and
+exits.
 
 ### Landing by name
 
@@ -3509,7 +3462,7 @@ lands, or of [the group](#a-group) it lands in. A pass counts if the
 policy's scope is `candidate`, if this is
 the push's first preparation, or if the
 scheduled job that passed ran for a candidate with the same tree and
-main. Otherwise, once the required checks pass, `claim-check` and the
+main. Otherwise, once the required checks pass, the
 endpoints also hand out a `full` job for the candidate under a key of its
 own: the SHA-256 of `td-forge exact candidate v1` and a zero byte, the
 raw CONTEXT, and the hexadecimal main and tree, each ending with a zero
@@ -3704,12 +3657,11 @@ one check covers up to eight of them together, as they would land one
 after the other. A pass lands them all. A branch that is the only one
 keeps its own checks ("Standing approval").
 
-A group is put together when an endpoint, or `run-check`, asks for a full
+A group is put together when an endpoint asks for a full
 check, the line has its turn, no group is open, automatic landing is not
 paused, main has a valid [landing policy](#landing-policy), and no branch
 of the line is being checked or about to land, which would move main.
-`claim-check` hands out no group, since its caller
-fetches the commits by ticket. The forge goes down the line and replays
+The forge goes down the line and replays
 each branch onto the result of the one before, as "Local landing preview"
 does onto main, a PR [on another](#stacks) with its own commits only. One
 that does not go there cleanly, or is too large for a check by itself, is
@@ -5894,8 +5846,7 @@ For each attempt in the live review or the approval record, look up
 the scheduled job by revision, check key and exact attempt number in
 the same snapshot. Show its ID, original main, result and tree. Link
 to the original PR's history when it differs and label a reused
-pass. A manual attempt has no recorded job. A claim records its inputs
-even if the operator later records the result manually.
+pass. An attempt that an operator recorded by hand has no job.
 
 Local CLI actions do not create web history. After a lost response
 inspect status and history before retrying.
@@ -6969,27 +6920,23 @@ the submitted tree. Stop and request a new full check if evidence
 cannot be verified. Do not give a job the host's transport,
 personal account files or publication keys.
 
-Handle disconnections through the existing job log and
+Handle disconnections through the job log and
 explicit replacement. Elapsed time alone never authorizes reuse
 or destruction of an attempt.
 
 ### Optional td policy
 
-For td use the [shared ready pool](#shared-ready-reports) to
-automate the two checks below, or handle them manually on a trusted
-builder. Keep the runner outside the forge. The operator verifies
-two separate reports.
+For td the [shared ready pool](#shared-ready-reports) runs the two checks
+on trusted builders outside the forge, each with a report of its own.
 
-1. Run trusted `td-builder ready` on the selected work in a disposable
-   worker checkout with the intended base. Retain the exact input
+1. Trusted `td-builder ready` runs on the selected work in a disposable
+   worker checkout with the intended base. The report has the exact input
    range, tested base, result and tree, toolchain, checks and any
-   deferrals. Report the verdict with `finish-check` under CONTEXT.
-2. For each new ticket verify that the recorded full pass covers the
-   same work and that the replay qualifies under DEVELOPMENT.md. Run
-   `td-builder ready --record-only` on the exact candidate against
-   AGAINST. Report the result under TICKET. Require a fresh full run
-   on any substantive change or uncertain reuse. Start that retry
-   under CONTEXT before proceeding, displacing the previous pass.
+   deferrals.
+2. For each new ticket the recorded full pass must cover the
+   same work, and the replay must qualify under DEVELOPMENT.md. Then
+   `td-builder ready --record-only` runs on the exact candidate against
+   AGAINST, under TICKET.
 
 Only approve with both passing reports in hand. A trusted worker
 can use the optional ready runner above. The server delegates

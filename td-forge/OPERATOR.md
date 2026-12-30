@@ -120,8 +120,8 @@ free takes it ([retry a check](DESIGN.md#retry-a-check)). To choose the
 machine, stop its worker and move its key to the role `retry laptop TICKET
 JOB STATE` with `remove-key` and `add-key` instead. Reconnect with
 `work-ready` in `one` mode, then move the key back to its original role.
-Use `ssh operator complete-check JOB VERDICT DIGEST` only for a running job
-whose report you recovered and verified.
+Where no builder can check a PR, [land it without
+checks](#land-without-checks).
 
 The operator sends space-separated CLI words with the repository
 argument omitted. No quoting or shell expansion runs on the VM.
@@ -672,9 +672,9 @@ terminal leaves the submission and its task intact.
 
 ## Prepare and check unattended
 
-Use this path for a queue of private submissions. The manual steps
-below remain available for selecting a prefix or working without a
-check service. Start by preparing tickets without dispatching jobs.
+Use this path for a queue of private submissions. To select a prefix of one,
+[pick it](#pick-one-item) by hand. Start by preparing tickets, which
+hands out no check.
 
 ```sh
 identity='I. Example <i@example.org>'
@@ -691,33 +691,12 @@ The scheduler skips unchanged blockers. Use `prepare-queue` again
 to retry them immediately. The unattended form, `prepare-live`, also
 lands candidates under a [standing approval](#land-when-ready).
 
-Use [connected builders](#offer-capacity-from-your-own-machines) for
-a shared queue. If you prefer to dispatch directly from the forge,
-first provision a trusted program implementing
-the [check transport](DESIGN.md#check-transport). Set `bridge` to its
-absolute path. For td use the [ready pool](#run-td-ready-on-connected-builders)
-below to retain reports on the forge. The standalone
-[ready runner](DESIGN.md#optional-ready-runner) also works as a
-direct bridge with a separate trusted report directory.
-Keep the program and its configuration under operator control. It
-runs in `/` with an empty environment and must handle all submitted
-content in an isolated worker. Keep worker reports outside the checkout.
-
-```sh
-"$forge" check-queue "$repo" "$identity" "$suite" once -- "$bridge"
-```
-
-This prepares pending submissions, dispatches full checks, then
-requests any required result checks. A clean replay under split
-policy can reuse the original full report. Verify its applicability
-before accepting the new result check. The review page links reused
+[Connected builders](#offer-capacity-from-your-own-machines) run the
+checks. For td use the [ready pool](#run-td-ready-on-connected-builders)
+below, which retains reports on the forge. A clean replay under split
+policy can reuse the original full report. The review page links reused
 checks to the original job inputs. Inspect the actual reports before
 [approving and landing](#approve-and-land) each ticket.
-
-Use a timer for one pass or replace `once` with an interval in seconds
-from 1 to 3600. Supervise the process and bound worker time and memory.
-A failed verdict leaves other tickets moving. A transport failure
-stops the pass. Restarting skips running and failed attempts.
 
 To prepare tickets even with all builders offline, supervise the
 following foreground service on the forge. It wakes every five
@@ -896,8 +875,8 @@ Jobs search `/toolchain/bin`, `/bin` and `/usr/bin` first. On Guix put
 Git, cp and other tools in a trusted profile on the worker's PATH.
 The worker resolves the profile before starting the job and mounts
 `/gnu/store` read-only. Keep private data outside the store. Include
-the profile in the suite definition. A local `run-check` starts its
-transport with an empty environment. For user profiles use an absolute
+the profile in the suite definition. A runner starts
+with an empty environment. For user profiles use an absolute
 path to `env`, then `PATH=/absolute/profile/bin`, then the absolute
 forge executable and `ready-runner` arguments.
 
@@ -1459,24 +1438,7 @@ endpoint after the attempt. Check the logs again if the response is lost.
 "$forge" serve-ready "$repo" laptop "$identity" "$suite" "$ticket" "$job" "$state"
 ```
 
-For a digest-only deployment, if you recovered and verified a report for a running job, use
-`complete-check` with its job ID, verdict and evidence digest. If
-you need to replace the attempt, stop the old worker and use the
-current ticket with the observed job ID and state (`running` or
-`fail`). Choose one recovery action.
-
-```sh
-"$forge" complete-check "$repo" "$job" "$verdict" "$digest"
-```
-
-```sh
-"$forge" run-check "$repo" "$suite" "$ticket" "$job" "$state" -- "$bridge"
-```
-
-For an operator managing dispatch separately, `claim-check`
-returns a [job description](DESIGN.md#check-scheduling).
-Transfer the matching candidate bundle privately. Only the operator
-records verified outcomes. Never pass the forge socket to a worker.
+Never pass the forge socket to a worker.
 
 ## Pick one item
 
@@ -1513,62 +1475,6 @@ The raw streams contain untrusted bytes. Review the actual commits
 and paths using a suitable viewer. For a Git checkout, transfer the
 private candidate bundle and the main history through `base` to an
 isolated worker. Never serve this incremental bundle publicly.
-
-## Collect the reports
-
-Check the latest attempts first. Use zero as the previous attempt
-only for an unchecked key. For a clean replay with an eligible full
-pass, retain its attempt and evidence and skip both `start-check`
-and `finish-check` for `context`. Always run the ticket check.
-Starting a retry immediately invalidates the previous pass.
-
-```sh
-"$forge" check-status "$repo" "$branch" "$pin" "$context"
-"$forge" check-status "$repo" "$branch" "$pin" "$ticket"
-"$forge" start-check "$repo" "$branch" "$pin" "$context" "$previous_full"
-"$forge" start-check "$repo" "$branch" "$pin" "$ticket" "$previous_record"
-```
-
-Use `previous_full` and `previous_record` for the latest attempts of
-those two keys respectively. Use the returned attempt numbers as
-`full` and `record`. If reusing a pass, take `full` and `full_digest` from
-the verified existing report.
-
-Set `bundle` to the absolute path of the transferred file. In a clean
-disposable worker checkout with the exact base present, verify and
-fetch the candidate. Compare HEAD and its tree with the
-IDs from the preparation before running checks.
-
-```sh
-git bundle verify "$bundle"
-git fetch --no-tags "$bundle" refs/heads/candidate
-git checkout --detach FETCH_HEAD
-git rev-parse HEAD 'HEAD^{tree}'
-git log --reverse --stat "$base..HEAD"
-git diff "$base" HEAD
-```
-
-For td, follow [the reuse rules](../DEVELOPMENT.md#rebasing-after-ready).
-Run the trusted builder's `ready --base "$base"` for the full check.
-Run `ready --base "$base" --record-only` on each prepared result for
-the fresh record check. A record-only pass cannot replace a full run.
-Preserve the tested inputs, toolchain, verdict and output for each.
-
-Back on the operator side, verify each report and compute its SHA-256.
-Only finish attempts you started. Report the actual verdict for each.
-Use `pass` for success and `fail` for failure.
-The forge records digests and verdicts. Retain the original reports.
-
-```sh
-"$forge" finish-check "$repo" "$branch" "$pin" "$context" "$full" "$full_verdict" "$full_digest"
-"$forge" finish-check "$repo" "$branch" "$pin" "$ticket" "$record" "$record_verdict" "$record_digest"
-"$forge" candidate-status "$repo" "$ticket"
-```
-
-For a current ticket awaiting approval, the first status field
-follows the full check until it passes. Then `await-record`
-means the ticket check is outstanding. Inspect the later fields for
-its individual state.
 
 ## Let an agent review
 
@@ -1788,8 +1694,14 @@ can approve this particular result. To send it back instead, use
 [`mark-review`](DESIGN.md#private-review-triage) with `changes`.
 
 ```sh
+"$forge" check-status "$repo" "$branch" "$pin" "$context"
+"$forge" check-status "$repo" "$branch" "$pin" "$ticket"
 "$forge" approve "$repo" "$ticket" "$result" "$full" "$full_digest" "$record" "$record_digest"
 ```
+
+The first line prints the attempt and the evidence to give as `full` and
+`full_digest`, the second those of a split policy's result check. Without
+that policy, give `0 -` for the last two.
 
 A separate step advances main. If any inputs moved, return to the
 queue. This approval never carries over to a different ticket; a

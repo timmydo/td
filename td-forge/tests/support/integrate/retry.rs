@@ -467,6 +467,20 @@ fn a_stuck_job_behind_many_others_is_freed() {
     }
 }
 
+#[test]
+#[ignore = "requires host Git"]
+fn an_attempt_from_an_older_forge_with_no_job_says_so() {
+    use td_db_types::Value::{Bytes, Text, Uint};
+    let (f, _, p) = approved("branch");
+    let pin = pin(&f);
+    let (revision, tip) = pin.split_once(':').unwrap();
+    let (revision, key) = (Uint(revision.parse().unwrap()), id32(&p.context));
+    let args = [Text(TOPIC), revision, Text(tip), Bytes(&key), Uint(0)];
+    f.db.call_as(support::SCHEMA, "start_check", &args);
+    let page = pr(&f, &p);
+    assert!(page.contains("Manual attempt"), "{page}");
+}
+
 /// Without the approval nobody waits for that check.
 #[test]
 #[ignore = "requires host Git"]

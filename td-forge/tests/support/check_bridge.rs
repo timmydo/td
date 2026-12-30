@@ -27,14 +27,6 @@ fn main() {
     fs::write(dir.join("bridge.job"), header).unwrap();
     let id = header.split_ascii_whitespace().next().unwrap();
     match mode.as_str() {
-        "mixed" => {
-            let verdict = if header.contains(" refs/heads/work/topic ") {
-                "fail"
-            } else {
-                "pass"
-            };
-            println!("{id} {verdict} {proof}");
-        }
         "wait" => {
             // Only for a test that was killed: twice its HANG, as one may wait
             // that long before it writes the release.

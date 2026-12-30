@@ -332,12 +332,8 @@ pub(crate) fn run(
         "serve-ready"
             | "check-report"
             | "serve-builder"
-            | "check-queue"
-            | "run-check"
             | "retry-check"
             | "free-checks"
-            | "claim-check"
-            | "complete-check"
             | "job-log"
     ) {
         return jobs::run(admission, command, path, args, out);

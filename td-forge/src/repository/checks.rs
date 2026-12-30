@@ -70,42 +70,6 @@ impl Check<'_> {
             }
         })
     }
-
-    fn record(
-        &self,
-        db: &mut Db<'_>,
-        number: u64,
-        result: Option<(&str, [u8; 32])>,
-    ) -> Result<(), Failure> {
-        let mut fields = [
-            Arg::Value(Text(self.pin.name)),
-            Arg::Value(Uint(self.pin.revision)),
-            Arg::Value(Text(self.pin.tip)),
-            Arg::Value(Bytes(&self.context)),
-            Arg::Value(Uint(number)),
-            Arg::Value(Value::Null),
-            Arg::Value(Value::Null),
-            Arg::Value(Uint(timestamp_ms())),
-        ];
-        let call = if let Some((status, ref evidence)) = result {
-            let [.., state, proof, _] = &mut fields;
-            *state = Arg::Value(Text(status));
-            *proof = Arg::Value(Bytes(evidence));
-            CallIn {
-                statement: db.statement("finish_check")?,
-                args: &fields,
-            }
-        } else {
-            CallIn {
-                statement: db.statement("start_check")?,
-                args: fields.get(..5).ok_or_else(invalid)?,
-            }
-        };
-        if !db.txn(&[call])? {
-            return Err(refs::Error::Stale.into());
-        }
-        Ok(())
-    }
 }
 
 pub(crate) fn run(
@@ -121,49 +85,12 @@ pub(crate) fn run(
         pin: Pin::parse(&name, &pin)?,
         context: digest(context.to_str().ok_or(Failure::Usage)?)?,
     };
-    let (n, state, proof) = (args.next(), args.next(), args.next());
     if args.next().is_some() {
         return Err(Failure::Usage);
     }
-    enum Action<'a> {
-        Read(bool),
-        Start(u64),
-        Finish(u64, &'a str, [u8; 32]),
-    }
-    let action = match (command, n.as_deref(), state.as_deref(), proof.as_deref()) {
-        ("check-status" | "check-log", None, None, None) => Action::Read(command == "check-log"),
-        ("start-check", Some(n), None, None) => {
-            let prev = previous_number(n.to_str().ok_or(Failure::Usage)?)?;
-            Action::Start(prev.checked_add(1).ok_or(Failure::Usage)?)
-        }
-        ("finish-check", Some(n), Some(state), Some(proof)) => {
-            let Some(status @ ("pass" | "fail")) = state.to_str() else {
-                return Err(Failure::Usage);
-            };
-            Action::Finish(
-                revision_number(n.to_str().ok_or(Failure::Usage)?)?,
-                status,
-                digest(proof.to_str().ok_or(Failure::Usage)?)?,
-            )
-        }
-        _ => return Err(Failure::Usage),
-    };
     connect(|db| {
         Objects::open(path, &db.ready.store_id, false)?;
-        match action {
-            Action::Read(history) => {
-                check.read(db, history, &mut out)?;
-                Ok(out.flush()?)
-            }
-            Action::Start(attempt) => {
-                check.record(db, attempt - 1, None)?;
-                writeln!(out, "{attempt}")
-                    .and_then(|()| out.flush())
-                    .map_err(Failure::CheckStarted)
-            }
-            Action::Finish(attempt, status, evidence) => {
-                check.record(db, attempt, Some((status, evidence)))
-            }
-        }
+        check.read(db, command == "check-log", &mut out)?;
+        Ok(out.flush()?)
     })
 }

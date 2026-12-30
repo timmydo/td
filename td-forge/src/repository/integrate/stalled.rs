@@ -15,7 +15,7 @@ const FRESH: Duration = Duration::from_secs(600);
 const LIMIT: u64 = 64;
 
 /// The services that say so. That of a mirror has its name after a colon.
-const ROLES: &[&str] = &["check-queue", "prepare-live"];
+const ROLES: &[&str] = &["prepare-live"];
 const MIRROR: &str = "publish-live:";
 /// The result of a check that ended, followed by a colon and its job.
 pub(super) const RESULT: &str = "check-result";
@@ -178,7 +178,7 @@ mod tests {
 
     #[test]
     fn a_service_has_a_name_that_can_be_written_anywhere() {
-        for name in ["prepare-live", "check-queue", "publish-live:primary"] {
+        for name in ["prepare-live", "publish-live:primary"] {
             assert!(known(name), "{name}");
         }
         assert!(known(&format!("check-result:{}", "a1".repeat(32))));

@@ -392,20 +392,26 @@ impl Forge {
         let fields: Vec<&str> = row.split_whitespace().collect();
         let (ticket, context) = (fields[1].to_owned(), fields[11]);
         if passing {
-            forge(&["start-check", "repo", TOPIC, &pin, context, "0"], "");
-            forge(
-                &[
-                    "finish-check",
-                    "repo",
-                    TOPIC,
-                    &pin,
-                    context,
-                    "1",
-                    "pass",
-                    SUITE,
-                ],
-                "",
-            );
+            forge(&["set-builder", "repo", "desk", "0", "1", "1"], "");
+            let verdict = format!("read -r id rest; cat > /dev/null; echo \"$id pass {SUITE}\"");
+            let status = ["check-status", "repo", TOPIC, &pin, context];
+            drop(service(
+                Command::new(&tool)
+                    .current_dir(&root)
+                    .env_clear()
+                    .env("TD_FORGE_RUN", root.join("run"))
+                    .args(["work-checks", SUITE, "live", "--"])
+                    .args(["/bin/sh", "-c", &verdict, "--connect"])
+                    .arg(&tool)
+                    .args([
+                        "serve-builder",
+                        "repo",
+                        "desk",
+                        "Tester <test@example.invalid>",
+                        SUITE,
+                    ]),
+                || forge(&status, "").contains(" pass "),
+            ));
         }
         let private = tls.unwrap_or(&root).join("private");
         let socket = private.join("review.sock");
@@ -735,7 +741,7 @@ fn check_palettes(app: &mut App, label: &str) {
 
 // Only the CGI operator can edit capacity. The paired site is read-only.
 fn qualify_builder() {
-    let forge = Forge::start(false, None);
+    let forge = Forge::prepared(false, None, false);
     forge.run(&["set-builder", "repo", "desk", "0", "9", "1"]);
     let mut app = app_over(Arc::new(Gateway::Operator {
         tool: forge.tool.clone(),

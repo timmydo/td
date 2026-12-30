@@ -11,35 +11,7 @@ fn check_syntax_precedes_database_access() {
     let pin = format!("1:{}", "b".repeat(40));
     let context = "c".repeat(64);
     for args in [
-        &[
-            "start-check",
-            "repo",
-            TOPIC,
-            &pin,
-            &context,
-            "18446744073709551615",
-        ][..],
-        &[
-            "finish-check",
-            "repo",
-            TOPIC,
-            &pin,
-            &context,
-            "01",
-            "fail",
-            &context,
-        ],
-        &[
-            "finish-check",
-            "repo",
-            TOPIC,
-            &pin,
-            &context,
-            "1",
-            "pass",
-            "-",
-        ],
-        &["check-status", "repo", TOPIC, &pin, &context, "extra"],
+        &["check-status", "repo", TOPIC, &pin, &context, "extra"][..],
         &["check-log", "repo", TOPIC, &pin, &context, "extra"],
         &["triage", "repo", "bad"],
         &[

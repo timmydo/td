@@ -348,7 +348,6 @@ pub(super) const FORWARDED: &[&str] = &[
     "job-builder",
     "job-log",
     "retry-check",
-    "complete-check",
     "main-policy",
     "protect-main",
     "show-ref",

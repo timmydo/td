@@ -113,23 +113,6 @@ pub(in super::super) fn collect<A: Reservations>(
     Ok(bundle.data)
 }
 
-pub(super) fn dispatch(
-    path: &Path,
-    program: &[OsString],
-    job: Job<'_>,
-    bundle: Vec<u8>,
-    out: impl Write,
-) -> Result<(), Failure> {
-    let id = Id::Sha256(job.id);
-    let report = execute(program, id, |mut stream| {
-        job.write(&mut stream)?;
-        stream.write_all(&bundle)?;
-        drop(bundle);
-        Ok(())
-    })?;
-    record(path, job, report, out)
-}
-
 pub(super) fn execute(
     program: &[OsString],
     id: Id,
@@ -157,28 +140,6 @@ pub(super) fn execute(
         return Err(failure());
     }
     result.ok_or_else(failure)
-}
-
-fn record(path: &Path, job: Job<'_>, report: Report, out: impl Write) -> Result<(), Failure> {
-    let id = Id::Sha256(job.id);
-    finish(
-        path,
-        Some(job.queue),
-        &job.id,
-        report.verdict,
-        &report.evidence,
-        None,
-        None,
-    )
-    .inspect_err(|_| {
-        let _ = writeln!(
-            io::stderr().lock(),
-            "td-forge: could not confirm job {id}, inspect job-log"
-        );
-    })?;
-    report
-        .send(id, out)
-        .map_err(|e| Failure::CheckDelivered(id, e))
 }
 
 #[cfg(test)]
