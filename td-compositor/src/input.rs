@@ -520,6 +520,8 @@ struct KeyDecision {
     launcher: Option<LauncherAction>,
     help: Option<HelpAction>,
     screenshot: Option<ScreenshotAction>,
+    /// The event's evdev time, which a key for the prompt is given with.
+    pressed: u128,
     launch: Option<LaunchRequest>,
     forward: Option<KeyInput>,
     modifiers: Option<ModifierState>,
@@ -577,6 +579,7 @@ impl KeyBindings {
             launcher: None,
             help: None,
             screenshot: None,
+            pressed: event.timestamp,
             launch: None,
             forward: None,
             modifiers: None,
@@ -2326,8 +2329,13 @@ trait InputTarget {
     /// adapter must know to route the NEXT key to it.
     fn help(&mut self, action: HelpAction) -> Result<bool, String>;
     /// Print and its card's keys, answering whether the card is up
-    /// afterwards. A target with no screenshots never opens it.
-    fn screenshot(&mut self, _action: ScreenshotAction) -> Result<bool, String> {
+    /// afterwards. `pressed` is a key's evdev time. A target with no
+    /// screenshots never opens it.
+    fn screenshot(
+        &mut self,
+        _action: ScreenshotAction,
+        _pressed: Option<u128>,
+    ) -> Result<bool, String> {
         Ok(false)
     }
     /// None for targets that only change cards through key bindings.
@@ -3524,11 +3532,15 @@ impl InputTarget for LiveInputTarget {
             .help(action)
     }
 
-    fn screenshot(&mut self, action: ScreenshotAction) -> Result<bool, String> {
+    fn screenshot(
+        &mut self,
+        action: ScreenshotAction,
+        pressed: Option<u128>,
+    ) -> Result<bool, String> {
         self.runtime
             .lock()
             .map_err(|_| "runtime lock poisoned".to_string())?
-            .screenshot(action)
+            .screenshot_at(action, pressed)
     }
 
     fn asking(&self) -> Option<bool> {
@@ -5382,7 +5394,7 @@ fn deliver_pointer_frame<T: InputTarget>(
     bindings.commit_pointer(buttons);
     // The modal filter above keeps new button presses out of seat state.
     if bindings.asking && pressed_here {
-        deliver_screenshot(runtime, bindings, ScreenshotAction::PointerPress)?;
+        deliver_screenshot(runtime, bindings, ScreenshotAction::PointerPress, None)?;
     }
     delivery?;
     // The launcher's own door, the one a key takes, so its capture follows
@@ -5408,11 +5420,12 @@ fn deliver_screenshot<T: InputTarget>(
     runtime: &mut T,
     bindings: &mut KeyBindings,
     action: ScreenshotAction,
+    pressed: Option<u128>,
 ) -> Result<(), String> {
     if action == ScreenshotAction::Ask {
         bindings.asking = true;
     }
-    let answer = runtime.screenshot(action);
+    let answer = runtime.screenshot(action, pressed);
     bindings.settle_screenshot(Some(answer.as_ref().is_ok_and(|visible| *visible)));
     answer.map(|_| ())
 }
@@ -5530,7 +5543,7 @@ fn deliver_key_decision<T: InputTarget>(
         bindings.settle_help(Some(visible));
     }
     if let Some(action) = decision.screenshot {
-        deliver_screenshot(runtime, bindings, action)?;
+        deliver_screenshot(runtime, bindings, action, Some(decision.pressed))?;
     }
     if let Some(request) = decision.launch {
         runtime.launch(request)?;
@@ -9353,6 +9366,7 @@ mod tests {
         help_actions: Vec<HelpAction>,
         help: crate::help::Help,
         screenshots: Vec<ScreenshotAction>,
+        screenshot_pressed: Option<u128>,
         screenshot_up: bool,
         /// The next card action fails after closing it, as a failed paint
         /// does.
@@ -9531,7 +9545,12 @@ mod tests {
             self.prompt_visible
         }
 
-        fn screenshot(&mut self, action: ScreenshotAction) -> Result<bool, String> {
+        fn screenshot(
+            &mut self,
+            action: ScreenshotAction,
+            pressed: Option<u128>,
+        ) -> Result<bool, String> {
+            self.screenshot_pressed = pressed;
             self.screenshots.push(action);
             self.screenshot_up = matches!(action, ScreenshotAction::Take | ScreenshotAction::Ask);
             if let Some(error) = self.screenshot_error.take() {
@@ -10964,7 +10983,10 @@ mod tests {
         let mut pointer = PointerMotion::default();
         apply(
             &target,
-            key(KEY_ESC, KEY_PRESS),
+            Event {
+                timestamp: 5,
+                ..key(KEY_ESC, KEY_PRESS)
+            },
             0,
             &bindings,
             &mut pointer,
@@ -10975,6 +10997,7 @@ mod tests {
             target.lock().unwrap().screenshots,
             [ScreenshotAction::Cancel]
         );
+        assert_eq!(target.lock().unwrap().screenshot_pressed, Some(5));
     }
 
     #[test]
@@ -10990,7 +11013,7 @@ mod tests {
             bindings.feed(key(KEY_A, KEY_PRESS)).screenshot,
             Some(ScreenshotAction::Ask)
         );
-        deliver_screenshot(&mut target, &mut bindings, ScreenshotAction::Ask).unwrap();
+        deliver_screenshot(&mut target, &mut bindings, ScreenshotAction::Ask, None).unwrap();
         assert!(bindings.asking && bindings.screenshot_open);
     }
 

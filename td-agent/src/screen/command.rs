@@ -13,7 +13,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-use td_agent_prompt::{Verdict, APPROVAL_SECONDS, COMMAND, QUESTION, VOICE, WHY};
+use td_agent_prompt::{Verdict, COMMAND, QUESTION, VOICE, WHY};
 use td_alloc::Alloc;
 use td_json::Json;
 
@@ -461,9 +461,9 @@ impl Asked<'_> {
         stream
             .set_read_timeout(Some(Duration::from_millis(500)))
             .ok()?;
-        let until = Instant::now() + Duration::from_secs(APPROVAL_SECONDS + 10);
         let mut byte = [0];
-        while Instant::now() < until {
+        // The seat keeps the card for as long as the task has.
+        while active() {
             match stream.read(&mut byte) {
                 Ok(1) => return Verdict::parse(u8::from_be_bytes(byte)),
                 Ok(_) => return None,
@@ -473,9 +473,6 @@ impl Asked<'_> {
                         ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
                     ) => {}
                 Err(_) => return None,
-            }
-            if !active() {
-                return None;
             }
         }
         None
@@ -525,7 +522,8 @@ impl Asked<'_> {
         };
         let serial = u64::from_be_bytes(self.id);
         // Before anyone is asked: how long it can run at most.
-        let left = usable(self.during(instructions, "Checking a command...", JUDGING)?);
+        let task = self.during(instructions, "Checking a command...", JUDGING)?;
+        let left = usable(task);
         let late = seconds.filter(|seconds| *seconds > left);
         let calls = instructions.calls(admission, serial)?;
         let at = (admission, instructions);
@@ -599,7 +597,7 @@ impl Asked<'_> {
         let allowed = match outcome {
             Ok(()) => "the classifier",
             Err(why) => {
-                instructions.lengthen(serial, Duration::from_secs(APPROVAL_SECONDS + 120));
+                instructions.lengthen(serial, Duration::from_secs(task.saturating_add(60)));
                 // As a conversation logs a repeated call.
                 let asked = if why == REPEATED { "repeated" } else { &why };
                 let why = because(admission, &crate::tools::visible(&why), jev.as_deref())?;
@@ -614,9 +612,6 @@ impl Asked<'_> {
                     Some(Verdict::Refused) => {
                         self.decided(at, ("deny", "human"), None, format_args!("{asked}"))?;
                         return not_run(&REFUSED);
-                    }
-                    Some(Verdict::Unanswered) => {
-                        return unanswered("nobody answered in time", Some("the person did not answer in time. Give them the command and say that it waits for their approval."))
                     }
                     Some(Verdict::Hidden) => {
                         return unanswered("it could not be shown whole", Some("the person must approve it, and it cannot be shown whole. Use fewer lines and plain ASCII without tabs, or first write long text to a file in several commands."))
@@ -974,9 +969,20 @@ mod tests {
                     progress.called(&a, &call(command)).unwrap();
                     progress.running = Some(progress.activity.len() - 1);
                 }
+                let waiting = |until| {
+                    let mut current = instructions.current.lock().unwrap();
+                    std::mem::replace(&mut current.as_mut().unwrap().waiting, until)
+                };
+                // The call's own step leaves the round waiting for it.
+                waiting(Some(Instant::now()));
                 asked
                     .request(&a, &instructions, (command, self.seconds), &|| true)
                     .unwrap();
+                let until = waiting(None).unwrap();
+                // The broker waits for a card as long as the task has.
+                if !shown.lock().unwrap().is_empty() {
+                    assert!(until > Instant::now() + Duration::from_secs(self.left.into()));
+                }
             }
             let command = propose();
             let kept = instructions.current.lock().unwrap();
@@ -1139,6 +1145,7 @@ mod tests {
         let asked = provider.requests().len();
         let mut ask = case(Some(Verdict::Refused));
         ask.mode = Mode::Ask;
+        ask.times = 2;
         let mut poor = case(Some(Verdict::Refused));
         poor.room = None;
         let mut spoken = case(Some(Verdict::Refused));
@@ -1156,7 +1163,6 @@ mod tests {
         }
         // Nobody's answer is logged as nobody's.
         for (verdict, why) in [
-            (Verdict::Unanswered, "nobody answered"),
             (Verdict::Hidden, "it could not be shown whole"),
             (Verdict::Unattended, "nobody is at the prompt"),
         ] {

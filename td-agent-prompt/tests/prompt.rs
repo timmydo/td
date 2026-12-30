@@ -295,48 +295,136 @@ fn a_live_caption_leaves_room_for_the_last_hands_free_answer() {
     assert_eq!(visible, 512);
 }
 
+/// The rows of the open page as they read, once each lies inside the card
+/// and the display.
+fn card_rows(approval: &Approval, size: (usize, usize)) -> Vec<String> {
+    let mut rows = Vec::<(usize, String)>::new();
+    let mut card = (0, 0, 0, 0);
+    Card::<()>::default().paint(
+        size,
+        View {
+            approval: Some(approval),
+            ..view()
+        },
+        |op| match op {
+            Draw::Fill(rect, _) => card = rect,
+            Draw::Text((x, y), text, _, (left, top, width, height)) => {
+                assert_eq!((left, top, width, height), card);
+                assert!(x >= left && x + text.len() * CELL_WIDTH <= left + width);
+                assert!(y >= top && y + 16 <= top + height, "{size:?} {text}");
+                assert!(left + width <= size.0 && top + height <= size.1);
+                match rows.last_mut().filter(|(row, _)| *row == y) {
+                    Some((_, row)) => row.push_str(text),
+                    None => {
+                        assert!(rows.last().is_none_or(|(row, _)| *row + 19 <= y));
+                        rows.push((y, text.to_string()));
+                    }
+                }
+            }
+            Draw::Border(..) => {}
+        },
+    );
+    rows.into_iter().map(|(_, row)| row).collect()
+}
+
+/// The command on the open page: what is between why and the keys.
+fn command_rows(approval: &Approval, size: (usize, usize)) -> Vec<String> {
+    let rows = card_rows(approval, size);
+    let why = rows.iter().rposition(|row| row.contains("wwww")).unwrap();
+    rows[why + 1..rows.len() - 1].to_vec()
+}
+
+fn turned(approval: &mut Approval, key: Key) {
+    assert_eq!(approval.answer(key, Pressed::After), Some(Answer::Turned));
+}
+
 #[test]
-fn a_command_is_shown_whole_or_not_offered() {
+fn a_command_is_shown_whole_on_as_many_pages_as_it_needs() {
     let mut field = [0; td_agent_prompt::QUESTION];
     let command = format!("printf '%s' '{}' |\nssh host issue-new", "word ".repeat(60));
     field[..command.len()].copy_from_slice(command.as_bytes());
     let why = [b'w'; td_agent_prompt::WHY];
-    let approval = Approval::new(&field, &why).unwrap();
-    let card = Card::<()>::default();
-    for (size, whole) in [((1024, 768), true), ((800, 600), true), ((800, 160), false)] {
-        assert_eq!(approval.fits(size.0, size.1), whole, "{size:?}");
-        let mut shown = String::new();
-        let mut lines = 0;
-        card.paint(
-            size,
-            View {
-                approval: Some(&approval),
-                ..view()
-            },
-            |op| {
-                if let Draw::Text((x, y), text, _, (left, top, width, height)) = op {
-                    if whole {
-                        assert!(x + text.len() * CELL_WIDTH <= left + width, "{text}");
-                        assert!(y + 16 <= top + height && y + 16 <= size.1, "{text}");
-                    }
-                    if text == ">" {
-                        lines += 1;
-                    } else {
-                        shown.push_str(text);
-                    }
-                }
-            },
-        );
-        assert!(shown.contains(&command.replace('\n', "")), "{shown}");
-        assert!(shown.contains(std::str::from_utf8(&why).unwrap()));
-        assert_eq!(lines, 2);
+    let mut approval = Approval::new(&field, &why).unwrap();
+    for size in [(1024, 768), (800, 600)] {
+        assert_eq!(approval.count(size.0, size.1), Some(1));
+        assert_eq!(approval.lay_out(size.0, size.1), Some(true));
+        assert_eq!(approval.lay_out(size.0, size.1), Some(false));
+        let rows = card_rows(&approval, size);
+        assert_eq!(rows[0], "TD-AGENT   Run this command as you?");
+        assert!(rows.last().unwrap().starts_with("Y run   N refuse"));
+        let shown = command_rows(&approval, size);
+        assert_eq!(shown.iter().filter(|row| row.starts_with('>')).count(), 2);
+        assert_eq!(shown.concat().replace('>', ""), command.replace('\n', ""));
     }
-    assert!(!approval.fits(200, 4000));
-    // A text to file, longer than a question, shows whole where it fits.
-    let long = format!("cat <<'EOF'\n{}\nEOF", "word ".repeat(700));
-    let approval = Approval::new(long.as_bytes(), &why).unwrap();
-    assert!(approval.fits(1920, 1080));
-    assert!(!approval.fits(1024, 768));
+    // Too small for a card, which then draws nothing.
+    for (width, height) in [(200, 4000), (800, 160), (0, 0)] {
+        assert_eq!(approval.lay_out(width, height), None);
+        assert_eq!(card_rows(&approval, (width, height)), [""; 0]);
+    }
+
+    // The longest issue the forge takes, in lines of 72 columns.
+    let lines: Vec<String> = (0..56)
+        .map(|n| format!("{n:02} {}", "x".repeat(69)))
+        .collect();
+    let issue = format!("issue-new <<'EOF'\n{}\nEOF", lines.join("\n"));
+    let mut approval = Approval::new(issue.as_bytes(), &why).unwrap();
+    // Each page's rows, and the rows of the last one.
+    for (size, rooms) in [
+        ((1920, 1080), [45, 13].as_slice()),
+        ((1920, 1200), &[51, 7]),
+        ((640, 480), &[11, 11, 11, 11, 11, 3]),
+    ] {
+        let pages = rooms.len();
+        assert_eq!(approval.lay_out(size.0, size.1), Some(true));
+        assert_eq!(approval.count(size.0, size.1), Some(pages));
+        let mut shown = Vec::new();
+        let mut top = Vec::new();
+        for (page, room) in rooms.iter().enumerate() {
+            let rows = card_rows(&approval, size);
+            let heading = format!("   Page {} of {pages}", page + 1);
+            assert!(rows[0].ends_with(&heading), "{}", rows[0]);
+            assert!(rows.iter().any(|row| row.contains("your files")));
+            let last = page + 1 == pages;
+            let keys = rows.last().unwrap();
+            assert_eq!(keys.contains("Y run"), last, "{keys}");
+            assert_eq!(keys.contains("Space more"), !last, "{keys}");
+            assert_eq!(keys.contains("Left back"), page > 0, "{keys}");
+            assert!(keys.contains("N refuse") && keys.contains("Esc end"));
+            let command = command_rows(&approval, size);
+            assert_eq!(command.len(), *room, "{size:?} {page}");
+            shown.extend(command);
+            top.push(rows[0].clone());
+            if !last {
+                turned(&mut approval, Key::Type(b' '));
+            }
+        }
+        // Each row once and in order.
+        let whole: Vec<String> = issue.split('\n').map(|line| format!(">{line}")).collect();
+        assert_eq!(shown, whole);
+        for page in (0..pages - 1).rev() {
+            turned(&mut approval, Key::Left);
+            assert_eq!(card_rows(&approval, size)[0], top[page]);
+        }
+    }
+
+    // A wide display has rows of 120 characters and no longer ones.
+    let mut wide = Approval::new(&[b'x'; 1200], b"wwww").unwrap();
+    for width in [1920, 3840] {
+        wide.lay_out(width, 1080).unwrap();
+        let rows = command_rows(&wide, (width, 1080));
+        assert_eq!(rows.len(), 10);
+        assert!(rows
+            .iter()
+            .all(|row| row.trim_start_matches('>').len() == 120));
+    }
+
+    // The most a command can be, on the smallest display with a card.
+    let most = [b'\n', b'x'].repeat(td_agent_prompt::COMMAND / 2);
+    let mut approval = Approval::new(&most, b"wwww").unwrap();
+    assert_eq!(approval.lay_out(520, 161), Some(true));
+    assert_eq!(approval.count(520, 161), Some(most.len() / 2 + 1));
+    turned(&mut approval, Key::Right);
+    assert!(card_rows(&approval, (520, 161))[0].ends_with("Page 2 of 10241"));
     for bad in [
         b"".as_slice(),
         b" \n ",
@@ -353,25 +441,79 @@ fn a_command_is_shown_whole_or_not_offered() {
 }
 
 #[test]
-fn only_y_runs_a_command() {
-    let approval = Approval::new(b"ls", b"").unwrap();
+fn only_y_runs_a_command_and_only_once_every_page_appeared() {
+    use Pressed::{After, Before, Settled};
+    const RUN: Option<Answer> = Some(Answer::Verdict(Verdict::Run));
+    const REFUSED: Option<Answer> = Some(Answer::Verdict(Verdict::Refused));
+    const NOTHING: Option<Answer> = Some(Answer::Nothing);
+    let mut approval = Approval::new(b"ls", b"").unwrap();
+    approval.lay_out(800, 600).unwrap();
     for byte in 0..=255 {
-        assert_eq!(
-            approval.answer(Key::Type(byte)),
-            Some(match byte {
-                b'y' | b'Y' => Some(Verdict::Run),
-                b'n' | b'N' => Some(Verdict::Refused),
-                _ => None,
-            })
-        );
+        let expected = match byte {
+            b'y' | b'Y' => RUN,
+            b'n' | b'N' => REFUSED,
+            _ => NOTHING,
+        };
+        assert_eq!(approval.answer(Key::Type(byte), Settled), expected);
     }
-    assert_eq!(approval.answer(Key::Submit), Some(None));
+    for key in [Key::Submit, Key::Left, Key::Right] {
+        assert_eq!(approval.answer(key, Settled), NOTHING);
+    }
     for key in [Key::Pause, Key::Tab, Key::Backspace, Key::PointerPress] {
-        assert_eq!(approval.answer(key), None);
+        assert_eq!(approval.answer(key, Settled), None);
     }
+    for pressed in [Before, After] {
+        assert_eq!(approval.answer(Key::Type(b'y'), pressed), NOTHING);
+        assert_eq!(approval.answer(Key::Type(b'n'), pressed), REFUSED);
+    }
+
+    let size = (800, 600);
+    let mut approval = Approval::new(&b"echo\n".repeat(50), b"wwww").unwrap();
+    approval.lay_out(size.0, size.1).unwrap();
+    assert_eq!(approval.count(size.0, size.1), Some(3));
+    let keys = |approval: &Approval| card_rows(approval, size).pop().unwrap();
+    let page = |approval: &Approval| card_rows(approval, size)[0].clone();
+    let (y, n, space) = (Key::Type(b'y'), Key::Type(b'n'), Key::Type(b' '));
+    for (key, number) in [(space, "Page 2 of 3"), (Key::Right, "Page 3 of 3")] {
+        // Early, it says that there is more, whenever it was pressed.
+        for pressed in [Before, After, Settled] {
+            assert_eq!(approval.answer(y, pressed), NOTHING);
+            assert!(keys(&approval).starts_with("There is more. Space shows it."));
+        }
+        assert_eq!(approval.answer(n, Before), REFUSED);
+        // A page that did not appear yet is not left.
+        assert_eq!(approval.answer(key, Before), NOTHING);
+        assert_eq!(approval.answer(Key::Left, Before), NOTHING);
+        turned(&mut approval, key);
+        assert!(page(&approval).ends_with(number));
+        assert!(!keys(&approval).starts_with("There is more"));
+    }
+    // The last page alone is not enough: the key has to answer it.
+    assert_eq!(approval.answer(y, Before), NOTHING);
+    assert_eq!(approval.answer(y, After), NOTHING);
+    assert_eq!(approval.answer(space, After), NOTHING);
+    assert_eq!(approval.answer(n, After), REFUSED);
+    assert_eq!(approval.answer(y, Settled), RUN);
+    // Leaving it before it appeared would not have shown it.
+    assert_eq!(approval.answer(Key::Left, Before), NOTHING);
+    // All read, any page takes the answer once it appeared.
+    turned(&mut approval, Key::Left);
+    turned(&mut approval, Key::Left);
+    assert!(keys(&approval).starts_with("Y run   Space more"));
+    assert_eq!(approval.answer(y, Before), NOTHING);
+    assert_eq!(approval.answer(y, Settled), RUN);
+    // Another size starts over, and the same one does not.
+    assert_eq!(approval.lay_out(size.0, size.1), Some(false));
+    assert_eq!(approval.answer(y, Settled), RUN);
+    assert_eq!(approval.lay_out(800, 620), Some(true));
+    assert_eq!(approval.answer(y, Settled), NOTHING);
+    assert_eq!(approval.lay_out(size.0, size.1), Some(true));
+    assert!(page(&approval).ends_with("Page 1 of 3"));
+    assert_eq!(approval.answer(y, Settled), NOTHING);
+
     for byte in 0..=255 {
         assert!(Verdict::parse(byte).is_none_or(|v| v.byte() == byte));
     }
     assert_eq!(Verdict::parse(1), Some(Verdict::Run));
-    assert_eq!(Verdict::parse(5), None);
+    assert_eq!(Verdict::parse(4), None);
 }

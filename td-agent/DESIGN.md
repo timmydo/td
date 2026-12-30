@@ -1539,8 +1539,11 @@ classifier was not asked about: in `ask` mode, for a recording that
 could not be put in words, and without its models, a price or room
 under a limit. The card says which it is (§11, "Outcome"), and Jev's
 probabilities when it answered. One refused
-goes back to the model as refused. One too long to show whole, or not in
-plain ASCII, is not run. A background goal
+goes back to the model as refused. A long one takes several pages, and
+one that is not plain ASCII, or takes more than one page in a remote
+viewer, is not run. The card waits until the task's own time
+(`desktop_timeout`) ends, and what is left of that time then is the
+command's. A background goal
 has nobody at the prompt, so there only the classifier can allow one.
 As in an unconfined workspace no breaker counts refusals: the prompt
 stays in `auto`. Asking is reserved beside the round and charged to it.

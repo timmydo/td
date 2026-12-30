@@ -1216,21 +1216,42 @@ zero-padded bytes. Opcode 24 previews the same field and returns the
 liveness byte. Accept both only for a live caption request.
 Opcode 25 asks the person whether the agent may run a command as them.
 It takes the number, 20480 zero-padded command bytes and 512 bytes of why
-they are asked, and answers one byte: 1 to run it, 0 refused, 2 for no
-answer within 90 seconds, 3 when the command is not printable ASCII and
-newlines or the display cannot show every row of it, 4 for a background
-goal, which has nobody at the prompt. A closed socket answers no. Show
-the whole command, each line marked, below the reason, which a model
-wrote part of. Only `Y` on the seat that holds the prompt runs it, and
-only once the card has been up for 700 ms. `N` refuses it. Enter and
-other text do nothing, and the keys that cancel the task drop the
-command with it. Recheck the task, the seat and the display's size at
-the key. One command waits at a time: a second request is closed before
-anything else about it is looked at.
-While the card waits the round gets the time that takes,
-never past its task. The compositor runs nothing: any process that can
-open this socket already has the person's authority, so the card keeps
-the agent to the person's answer and grants a caller nothing.
+they are asked, and answers one byte: 1 to run it, 0 refused, 2 when the
+command is not printable ASCII and newlines or cannot be shown whole, 3
+for a background goal, which has nobody at the prompt. A closed socket
+answers no. One command waits at a time: a second request is closed
+before anything else about it is looked at.
+
+Show the whole command, each line marked, below the reason, which a model
+wrote part of. A row has up to 120 characters of it, about as many as
+still read easily. What does not fit goes on further pages, each with
+the reason, the keys and "Page 2 of 3": Space or Right turns to the next
+and Left back. The compositor keeps the text and the page and decides
+what was seen; the agent hears only the answer. Every page's paint gets a
+number before it is made. A key turns a page only when its evdev time is
+after that paint was on glass, so the last page comes up only after every
+other was shown. Only `Y` on the seat that holds the prompt runs the
+command, and only once the last page has been up, with an evdev time at
+least 700 ms after the page that is up was on glass. A key pressed
+earlier and read later does not count. `Y` before the last page says
+that there is more. `N` refuses on any page. Enter and other text do
+nothing. The keys that cancel the task drop the command with it on any
+page, as do a pause, the lock and the attention screen. Another display
+size lays the pages out anew, from the first and with none seen.
+Recheck the task, the seat and the size at the key.
+
+A viewer's keys do not say what it showed when they were pressed, and
+its frames and keys are separate streams. So a viewer is asked only
+about a command of one page, and `Y` counts 700 ms after the card was
+set; one that needs more pages is answered 2.
+
+The card waits as long as its task lives, and the round's end moves to
+the task's. No shorter time is needed: nothing is spent and nothing else
+of the task goes on while it waits, and a person still reading would
+lose what they read. The task's own time, which the person sets, ends
+it, and then the task with it. The compositor runs nothing: any process
+that can open this socket already has the person's authority, so the card
+keeps the agent to the person's answer and grants a caller nothing.
 Opcode 26 asks for time while the agent judges or runs a command. It
 takes the number and big-endian u32 seconds, moves the round's end to
 that far from now, never earlier than it was nor past the task's, and

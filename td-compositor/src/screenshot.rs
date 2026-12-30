@@ -905,14 +905,40 @@ impl Recording {
     }
 }
 
+/// How long a page of a command shows before `Y` answers it.
+pub(crate) const COMMAND_ARMS: Duration = Duration::from_millis(700);
+
+/// How the page of a command that is up is known to have appeared.
+pub(crate) enum CommandSight {
+    /// Its paint reached the glass of the physical seat.
+    Glass(crate::runtime::NoticePresentation),
+    /// A viewer had this long to show it.
+    Viewer(Instant),
+}
+
+impl CommandSight {
+    /// When the key was pressed. On the physical seat its keyboard's own
+    /// time says it, so one that waited to be read counts for what was up
+    /// when it was pressed.
+    pub fn pressed(&self, at: Option<u128>) -> td_agent_prompt::Pressed {
+        use td_agent_prompt::Pressed;
+        match (self, at) {
+            (Self::Glass(page), Some(at)) if page.settled(at, COMMAND_ARMS.as_nanos()) => {
+                Pressed::Settled
+            }
+            (Self::Glass(page), Some(at)) if page.answers(at) => Pressed::After,
+            (Self::Viewer(armed), None) if Instant::now() >= *armed => Pressed::Settled,
+            _ => Pressed::Before,
+        }
+    }
+}
+
 /// A command the agent asked to run, until the person answers. Dropping
 /// it closes the stream, which the agent reads as no permission.
 pub(crate) struct CommandRequest {
     pub id: u64,
     pub approval: td_agent_prompt::Approval,
-    /// A key already on its way when the card came up answers nothing.
-    pub armed: Instant,
-    pub until: Instant,
+    pub sight: CommandSight,
     pub stream: UnixStream,
 }
 

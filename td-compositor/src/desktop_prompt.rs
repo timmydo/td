@@ -1,9 +1,7 @@
 //! Seat adapter for the desktop prompt. Privileged effects run here only
 //! after checking the current seat, destination and live task.
 use super::*;
-
-/// How long a command shows before a key can run it.
-const COMMAND_ARMS: Duration = Duration::from_millis(700);
+use crate::screenshot::{CommandSight, COMMAND_ARMS};
 
 fn valid_field(field: &[u8]) -> bool {
     let text = field.split(|b| *b == 0).next().unwrap_or_default();
@@ -631,9 +629,9 @@ impl Runtime {
             })
     }
 
-    /// Shows a command and why the person is asked. The answer is
-    /// one byte on `stream`, and nothing else but the person's key sends
-    /// `Run`. A closed stream answers no.
+    /// Shows a command and why the person is asked, for as long as the task
+    /// has. The answer is one byte on `stream`, and nothing else but the
+    /// person's key sends `Run`. A closed stream answers no.
     pub(crate) fn ask_command(
         &mut self,
         id: u64,
@@ -641,7 +639,7 @@ impl Runtime {
         mut stream: std::os::unix::net::UnixStream,
     ) {
         use std::io::Write;
-        use td_agent_prompt::{Approval, Verdict, APPROVAL_SECONDS};
+        use td_agent_prompt::{Approval, Verdict};
         if self.prompt_mut().is_some_and(|p| p.command.is_some()) {
             return;
         }
@@ -652,55 +650,102 @@ impl Runtime {
         if !self.command_live(id) || stream.set_nonblocking(true).is_err() {
             return;
         }
-        let size = self.desktop_dimensions();
         let Some(approval) = field
             .split_at_checked(td_agent_prompt::COMMAND)
             .and_then(|(command, why)| Approval::new(command, why))
-            .filter(|approval| approval.fits(size.width, size.height))
         else {
             let _ = stream.write_all(&[Verdict::Hidden.byte()]);
             return;
         };
-        let now = Instant::now();
+        let Some(sight) = self.command_sight() else {
+            return;
+        };
         if let Some(p) = self.prompt_mut() {
-            let until = now + Duration::from_secs(APPROVAL_SECONDS);
-            p.lengthen(until + Duration::from_secs(10));
+            if let Some(until) = p.task.as_ref().map(|task| task.until) {
+                p.lengthen(until);
+            }
             p.command = Some(crate::screenshot::CommandRequest {
                 id,
                 approval,
-                armed: now + COMMAND_ARMS,
-                until,
+                sight,
                 stream,
             });
         }
+        self.lay_out_command();
         if self.asking() {
             self.repaint();
         }
     }
 
-    /// Whether the key was the open command's to take.
-    fn command_key(&mut self, key: td_agent_prompt::Key, now: Instant) -> bool {
-        use td_agent_prompt::Verdict;
+    /// How a page set now will be known to have appeared.
+    fn command_sight(&self) -> Option<CommandSight> {
+        if self.desktop.prompt.is_some() {
+            return Some(CommandSight::Viewer(Instant::now() + COMMAND_ARMS));
+        }
+        let epoch = self.next_epoch().ok()?;
+        Some(CommandSight::Glass(self.presented.notice(epoch)))
+    }
+
+    /// Lays the open command out for the display as it is now, from its
+    /// first page when that is another, and ends one that cannot be shown.
+    /// A viewer's keys do not say what it showed when they were pressed, so
+    /// there a command has one page or none.
+    pub(super) fn lay_out_command(&mut self) {
         let size = self.desktop_dimensions();
-        let Some(request) = self.prompt_mut().and_then(|p| p.command.as_ref()) else {
+        let viewer = self.desktop.prompt.is_some();
+        let Some(request) = self.prompt_mut().and_then(|p| p.command.as_mut()) else {
+            return;
+        };
+        let fits = request
+            .approval
+            .count(size.width, size.height)
+            .is_some_and(|pages| !viewer || pages == 1);
+        match request.approval.lay_out(size.width, size.height) {
+            Some(other) if fits => {
+                if other {
+                    self.renew_sight();
+                }
+            }
+            _ => self.settle_command(td_agent_prompt::Verdict::Hidden),
+        }
+    }
+
+    fn renew_sight(&mut self) {
+        let sight = self.command_sight();
+        if let Some(p) = self.prompt_mut() {
+            match (sight, p.command.as_mut()) {
+                (Some(sight), Some(request)) => request.sight = sight,
+                _ => p.command = None,
+            }
+        }
+    }
+
+    /// Whether the key, pressed at `at` as the physical seat's keyboard
+    /// says, was the open command's to take.
+    fn command_key(&mut self, key: td_agent_prompt::Key, at: Option<u128>) -> bool {
+        use td_agent_prompt::{Answer, Verdict};
+        if self.prompt_mut().is_none_or(|p| p.command.is_none()) {
+            return false;
+        }
+        // The display can change under an open card.
+        self.lay_out_command();
+        let Some(request) = self.prompt_mut().and_then(|p| p.command.as_mut()) else {
+            return true;
+        };
+        let pressed = request.sight.pressed(at);
+        let id = request.id;
+        let Some(answer) = request.approval.answer(key, pressed) else {
             return false;
         };
-        let Some(verdict) = request.approval.answer(key) else {
-            return false;
-        };
-        let (id, armed) = (request.id, now >= request.armed);
-        // The display can shrink under an open card.
-        let shown = request.approval.fits(size.width, size.height);
-        match verdict {
-            Some(Verdict::Run) if !armed => {}
-            Some(Verdict::Run) if !shown => self.settle_command(Verdict::Hidden),
-            Some(Verdict::Run) if !self.command_live(id) => {
+        match answer {
+            Answer::Nothing => {}
+            Answer::Turned => self.renew_sight(),
+            Answer::Verdict(Verdict::Run) if !self.command_live(id) => {
                 if let Some(p) = self.prompt_mut() {
                     p.command = None;
                 }
             }
-            Some(verdict) => self.settle_command(verdict),
-            None => {}
+            Answer::Verdict(verdict) => self.settle_command(verdict),
         }
         true
     }
@@ -714,26 +759,19 @@ impl Runtime {
         }
     }
 
-    /// Answers a command nobody answered in time.
-    pub(super) fn expire_command(&mut self, now: Instant) -> bool {
-        let expired = self
-            .prompt_mut()
-            .and_then(|p| p.command.as_ref())
-            .is_some_and(|request| now >= request.until);
-        if expired {
-            self.settle_command(td_agent_prompt::Verdict::Unanswered);
-        }
-        expired
+    pub(super) fn prompt_action(&mut self, action: ScreenshotAction) -> Result<(), String> {
+        self.prompt_press(action, None)
     }
 
-    pub(super) fn prompt_action(&mut self, action: ScreenshotAction) -> Result<(), String> {
+    /// `prompt_action` for a key pressed at `at`.
+    fn prompt_press(&mut self, action: ScreenshotAction, at: Option<u128>) -> Result<(), String> {
         use td_agent_prompt::{Action, Input, Key, Stop};
 
         let local = !self.desktop.attached;
         let Some(key) = action.prompt_key() else {
             return Ok(());
         };
-        if self.command_key(key, Instant::now()) {
+        if self.command_key(key, at) {
             return Ok(());
         }
         let Some(p) = self.prompt_mut().filter(|p| p.remote.is_none()) else {
@@ -1330,7 +1368,11 @@ impl Runtime {
             .is_some_and(|p| !p.card.paused)
     }
 
-    pub(super) fn ask_local(&mut self, action: ScreenshotAction) -> Result<bool, String> {
+    pub(super) fn ask_local(
+        &mut self,
+        action: ScreenshotAction,
+        at: Option<u128>,
+    ) -> Result<bool, String> {
         if action == ScreenshotAction::Ask {
             if self.scene.modal()
                 || self.scene.portal_modal().is_some()
@@ -1366,7 +1408,7 @@ impl Runtime {
             return Ok(false);
         } else if self.scene.screenshot.prompt.is_some() {
             let focused = self.scene.focused();
-            if let Err(e) = self.prompt_action(action) {
+            if let Err(e) = self.prompt_press(action, at) {
                 self.scene.screenshot.close();
                 return Err(e);
             }

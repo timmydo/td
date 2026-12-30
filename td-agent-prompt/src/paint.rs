@@ -51,12 +51,19 @@ pub struct View<'a> {
     pub approval: Option<&'a crate::Approval>,
 }
 
-struct Heading {
+pub(crate) struct Heading {
     bytes: [u8; 64],
     len: usize,
 }
 impl Heading {
-    fn text(&self) -> &str {
+    pub(crate) fn new() -> Self {
+        Self {
+            bytes: [0; 64],
+            len: 0,
+        }
+    }
+
+    pub(crate) fn text(&self) -> &str {
         self.bytes
             .get(..self.len)
             .and_then(|s| core::str::from_utf8(s).ok())
@@ -337,10 +344,7 @@ impl<T> Card<T> {
             }
             return;
         }
-        let mut progress = Heading {
-            bytes: [0; 64],
-            len: 0,
-        };
+        let mut progress = Heading::new();
         if let Some(task) = view.task {
             let _ = write!(
                 progress,

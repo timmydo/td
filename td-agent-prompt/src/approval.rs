@@ -1,9 +1,9 @@
-//! A command the agent wants to run as the person, shown whole. The host
-//! runs nothing itself: it only reports the key the person pressed.
-use super::{columns, Draw, Key, CARD};
+//! A command the agent wants to run as the person, shown whole, on as many
+//! pages as it needs. The host runs nothing itself: it only reports the key
+//! the person pressed. It keeps the pages here and nobody else turns them.
+use super::{paint::Heading, Draw, Key, CARD, CELL_WIDTH};
+use core::fmt::Write;
 
-/// How long the person has to answer.
-pub const APPROVAL_SECONDS: u64 = 90;
 /// The bytes of a command, more than a display 2160 pixels high shows.
 pub const COMMAND: usize = 20480;
 /// The bytes of why the person is asked.
@@ -15,19 +15,34 @@ const NOTES: &[&str] = &[
     "Its output goes to your model provider.",
 ];
 const KEYS: &str = "Y run   N refuse   Backspace cancel   Esc end";
+const FIRST: &str = "Space more   N refuse   Backspace cancel   Esc end";
+const MIDDLE: &str = "Space more   Left back   N refuse   Esc end";
+const LAST: &str = "Y run   Left back   N refuse   Esc end";
+const READ: &str = "Y run   Space more   Left back   N refuse   Esc end";
+const MORE: &str = "There is more. Space shows it.   N refuse   Esc end";
 /// The rows around the command: the heading, the notes and the keys.
 const AROUND: usize = NOTES.len() + 2;
+/// The columns of the longest of those rows with pages, the heading's
+/// number of them included.
+const PAGED: usize = HEADING.len() + 24;
+
+/// The card's widest: a command's row of 120 characters, as long as one
+/// still reads easily, its mark and the edges.
+const WIDEST: usize = 122 * CELL_WIDTH + 24;
+
+fn columns(width: usize) -> usize {
+    (width.saturating_sub(16).min(WIDEST).saturating_sub(24) / CELL_WIDTH).max(1)
+}
 
 /// How a request to run a command ended, as the host reports it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
     Refused = 0,
     Run = 1,
-    Unanswered = 2,
-    /// The whole command does not fit the display, or is not plain text.
-    Hidden = 3,
+    /// The whole command cannot be shown, or is not plain text.
+    Hidden = 2,
     /// No one is at the prompt, as for a background goal.
-    Unattended = 4,
+    Unattended = 3,
 }
 
 impl Verdict {
@@ -36,21 +51,50 @@ impl Verdict {
     }
 
     pub fn parse(byte: u8) -> Option<Self> {
-        [
-            Self::Refused,
-            Self::Run,
-            Self::Unanswered,
-            Self::Hidden,
-            Self::Unattended,
-        ]
-        .into_iter()
-        .find(|v| v.byte() == byte)
+        [Self::Refused, Self::Run, Self::Hidden, Self::Unattended]
+            .into_iter()
+            .find(|v| v.byte() == byte)
     }
+}
+
+/// When a key was pressed, as the host knows it of the page that is up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pressed {
+    /// Before the page appeared, or nobody can tell.
+    Before,
+    /// After it appeared.
+    After,
+    /// Long enough after it to be an answer to it.
+    Settled,
+}
+
+/// What a key did to the card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Answer {
+    Nothing,
+    /// Another page is to be shown, and has not appeared yet.
+    Turned,
+    Verdict(Verdict),
+}
+
+/// How the command's rows are shared out.
+#[derive(Clone, Copy)]
+struct Pages {
+    /// The rows of the command on each.
+    rows: usize,
+    count: usize,
 }
 
 pub struct Approval {
     command: [u8; COMMAND],
     why: [u8; WHY],
+    /// The display the pages are for.
+    size: (usize, usize),
+    page: usize,
+    /// Whether the last page, and so each before it, appeared.
+    read: bool,
+    /// Whether `Y` came before that.
+    early: bool,
 }
 
 impl Approval {
@@ -72,6 +116,10 @@ impl Approval {
         Some(Self {
             command,
             why: shown,
+            size: (0, 0),
+            page: 0,
+            read: false,
+            early: false,
         })
     }
 
@@ -97,33 +145,90 @@ impl Approval {
         self.why.split(|b| *b == 0).next().unwrap_or_default()
     }
 
-    fn height(&self, width: usize) -> usize {
-        let why = self.why().len().div_ceil(columns(width));
-        27 + (AROUND + why + self.rows(columns(width)).count()) * 19
+    /// The rows of the card that are not the command's.
+    fn around(&self, width: usize) -> usize {
+        AROUND + self.why().len().div_ceil(columns(width))
     }
 
-    /// Whether every row shows. The person allows only what they can read.
-    pub fn fits(&self, width: usize, height: usize) -> bool {
-        columns(width) >= KEYS.len() && height >= self.height(width) + 20
-    }
-
-    /// What a key says about the command. `Some(None)` leaves it waiting
-    /// and `None` leaves the key to the prompt. Enter, which starts a
-    /// voice turn, never runs one.
-    pub fn answer(&self, key: Key) -> Option<Option<Verdict>> {
-        match key {
-            Key::Type(b'y' | b'Y') => Some(Some(Verdict::Run)),
-            Key::Type(b'n' | b'N') => Some(Some(Verdict::Refused)),
-            Key::Type(_) | Key::Submit => Some(None),
-            _ => None,
+    /// The pages of a display, none for one too small for a card.
+    fn pages(&self, (width, height): (usize, usize)) -> Option<Pages> {
+        let columns = columns(width);
+        let room = (height.saturating_sub(47) / 19).checked_sub(self.around(width))?;
+        let rows = self.rows(columns).count();
+        if columns >= KEYS.len() && rows <= room {
+            return Some(Pages { rows, count: 1 });
         }
+        (columns >= PAGED && room > 0).then(|| Pages {
+            rows: room,
+            count: rows.div_ceil(room),
+        })
+    }
+
+    /// How many pages a display takes, none for one too small for a card.
+    pub fn count(&self, width: usize, height: usize) -> Option<usize> {
+        self.pages((width, height)).map(|pages| pages.count)
+    }
+
+    /// Lays the pages out for a display, from the first one again when it is
+    /// another. Whether it was, none for one too small for a card.
+    pub fn lay_out(&mut self, width: usize, height: usize) -> Option<bool> {
+        self.pages((width, height))?;
+        let other = self.size != (width, height);
+        if other {
+            self.size = (width, height);
+            self.page = 0;
+            self.read = false;
+            self.early = false;
+        }
+        Some(other)
+    }
+
+    /// What a key says about the command, none for a key that is the
+    /// prompt's. A page is left only by a key pressed after it appeared, so
+    /// the last one comes after every other was shown. Enter, which starts a
+    /// voice turn, never runs a command.
+    pub fn answer(&mut self, key: Key, pressed: Pressed) -> Option<Answer> {
+        let count = self.pages(self.size).map_or(0, |pages| pages.count);
+        let last = self.page + 1 == count;
+        let appeared = pressed != Pressed::Before;
+        match key {
+            Key::Type(b'y' | b'Y') => {
+                if !last && !self.read {
+                    self.early = true;
+                } else if pressed == Pressed::Settled {
+                    return Some(Answer::Verdict(Verdict::Run));
+                }
+            }
+            Key::Type(b'n' | b'N') => return Some(Answer::Verdict(Verdict::Refused)),
+            Key::Type(b' ') | Key::Right if appeared && self.page + 1 < count => {
+                self.page += 1;
+                self.early = false;
+                return Some(Answer::Turned);
+            }
+            Key::Left if appeared && self.page > 0 => {
+                self.read |= last;
+                self.page -= 1;
+                self.early = false;
+                return Some(Answer::Turned);
+            }
+            Key::Type(_) | Key::Submit | Key::Left | Key::Right => {}
+            _ => return None,
+        }
+        Some(Answer::Nothing)
     }
 
     pub(crate) fn paint(&self, (width, height): (usize, usize), draw: &mut impl FnMut(Draw<'_>)) {
+        // A display the pages are not laid out for shows none of them.
+        let Some(pages) = self
+            .pages(self.size)
+            .filter(|_| self.size == (width, height))
+        else {
+            return;
+        };
         let accent = [0xff, 0xc8, 0x70, 0];
         let white = [255, 255, 255, 0];
-        let w = width.saturating_sub(16).min(800);
-        let h = self.height(width).min(height.saturating_sub(16));
+        let w = width.saturating_sub(16).min(WIDEST);
+        let h = 27 + (self.around(width) + pages.rows) * 19;
         let (x, y) = (
             width.saturating_sub(w) / 2,
             height.saturating_sub(h.saturating_add(12)),
@@ -133,13 +238,24 @@ impl Approval {
         draw(Draw::Border(card, accent));
         let mut line = |row: usize, left: usize, label: &str, ink| {
             draw(Draw::Text(
-                (x + 12 + left * super::CELL_WIDTH, y + 10 + row * 19),
+                (x + 12 + left * CELL_WIDTH, y + 10 + row * 19),
                 label,
                 (ink, CARD),
                 card,
             ));
         };
-        line(0, 0, HEADING, accent);
+        if pages.count == 1 {
+            line(0, 0, HEADING, accent);
+        } else {
+            let mut heading = Heading::new();
+            let _ = write!(
+                heading,
+                "{HEADING}   Page {} of {}",
+                self.page + 1,
+                pages.count
+            );
+            line(0, 0, heading.text(), accent);
+        }
         let mut at = 1;
         for note in NOTES {
             line(at, 0, note, accent);
@@ -150,13 +266,26 @@ impl Approval {
             line(at, 0, part, [0x98, 0xa8, 0xb8, 0]);
             at += 1;
         }
-        for (first, part) in self.rows(columns(width)) {
+        let rows = self.rows(columns(width));
+        for (row, (first, part)) in rows
+            .skip(self.page * pages.rows)
+            .take(pages.rows)
+            .enumerate()
+        {
             if first {
-                line(at, 0, ">", accent);
+                line(at + row, 0, ">", accent);
             }
-            line(at, 2, part, white);
-            at += 1;
+            line(at + row, 2, part, white);
         }
-        line(at, 0, KEYS, accent);
+        let last = self.page + 1 == pages.count;
+        let keys = match (self.page, last) {
+            (0, true) => KEYS,
+            _ if self.early => MORE,
+            (_, true) => LAST,
+            _ if self.read => READ,
+            (0, false) => FIRST,
+            _ => MIDDLE,
+        };
+        line(at + pages.rows, 0, keys, accent);
     }
 }

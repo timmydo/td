@@ -111,6 +111,7 @@ impl Runtime {
     }
 
     pub(super) fn revalidate_prompt(&mut self) {
+        self.lay_out_command();
         if let Some(mut plan) = self.prompt_mut().and_then(|p| p.apps.take()) {
             let result = self.check_app_plan(&mut plan);
             if let Some(p) = self.prompt_mut() {
@@ -512,7 +513,7 @@ impl Runtime {
             return true;
         }
         if p.command.is_some() {
-            return self.expire_command(now);
+            return false;
         }
         let Some(mut link) = task.follow_up.take() else {
             return false;

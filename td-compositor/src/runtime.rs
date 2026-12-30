@@ -7304,16 +7304,26 @@ impl Runtime {
     /// Print's chooser (DESIGN.md, "Screenshots"). Answers whether the card
     /// is up afterwards, as `help` does, so the adapter routes the next key
     /// to it.
+    #[cfg(test)]
     pub fn screenshot(&mut self, action: ScreenshotAction) -> Result<bool, String> {
+        self.screenshot_at(action, None)
+    }
+
+    /// `at` is when the key was pressed, for a key of the physical seat.
+    pub fn screenshot_at(
+        &mut self,
+        action: ScreenshotAction,
+        at: Option<u128>,
+    ) -> Result<bool, String> {
         if self.scene.screenshot.memo.is_some() {
             return self.memo_action(action);
         }
         if self.asking() {
-            return self.ask_local(action);
+            return self.ask_local(action, at);
         }
         let destination = match action {
             ScreenshotAction::Take => return self.take_screenshot(),
-            ScreenshotAction::Ask => return self.ask_local(action),
+            ScreenshotAction::Ask => return self.ask_local(action, at),
             ScreenshotAction::RecordMemo
             | ScreenshotAction::Pause
             | ScreenshotAction::PointerPress
@@ -10776,6 +10786,7 @@ mod tests {
     use crate::keyboard::{KeyState, KeyboardEvent, MOD_SHIFT};
     use crate::layout::{Direction, Presentation};
     use crate::pointer::{PointerButtonState, PointerEvent};
+    use crate::screenshot::CommandSight;
     use crate::seat_queue::{MAX_WAITING, RELAXED_WAITING};
     use std::fs;
     use std::path::PathBuf;
@@ -13928,61 +13939,84 @@ mod tests {
         assert!(context.contains("Result skipped"), "{context}");
     }
 
-    #[test]
-    fn a_command_waits_for_the_persons_own_key() {
-        use std::io::Read;
-        use td_agent_prompt::Verdict;
+    /// The local prompt with a task that asks for its next step.
+    fn asking_task() -> (Runtime, impl Sized, u64) {
         use ScreenshotAction::*;
         let (mut rt, _) = recorded(false);
-        let _queue = app_launcher(&mut rt);
+        let queue = app_launcher(&mut rt);
         app_window(&mut rt, 1, "td-news");
         for action in [Ask, Type(b'x'), Submit] {
             rt.screenshot(action).unwrap();
         }
         let (id, ..) = rt.take_agent_capture().unwrap();
-        let ask = |rt: &mut Runtime, id: u64, command: &[u8]| {
-            let mut field = [0; td_agent_prompt::COMMAND + td_agent_prompt::WHY];
-            field[..command.len()].copy_from_slice(command);
-            let (stream, peer) = std::os::unix::net::UnixStream::pair().unwrap();
-            peer.set_read_timeout(Some(Duration::from_millis(50)))
-                .unwrap();
-            rt.ask_command(id, &field, stream);
-            peer
-        };
-        // The byte that came, nothing for a closed stream, or none yet.
-        let heard = |mut peer: &std::os::unix::net::UnixStream| {
-            let mut byte = [0];
-            match peer.read(&mut byte) {
-                Ok(1) => Some(Verdict::parse(byte[0])),
-                Ok(_) => Some(None),
-                Err(_) => None,
-            }
-        };
-        let arm = |rt: &mut Runtime| {
-            rt.prompt_mut().unwrap().command.as_mut().unwrap().armed = Instant::now();
-        };
-        let peer = ask(&mut rt, id, b"ls -l");
+        (rt, queue, id)
+    }
+
+    fn ask_command(rt: &mut Runtime, id: u64, command: &[u8]) -> std::os::unix::net::UnixStream {
+        let mut field = [0; td_agent_prompt::COMMAND + td_agent_prompt::WHY];
+        field[..command.len()].copy_from_slice(command);
+        let (stream, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        rt.ask_command(id, &field, stream);
+        peer
+    }
+
+    /// The byte that came, nothing for a closed stream, or none yet.
+    fn heard(
+        mut peer: &std::os::unix::net::UnixStream,
+    ) -> Option<Option<td_agent_prompt::Verdict>> {
+        use std::io::Read;
+        let mut byte = [0];
+        match peer.read(&mut byte) {
+            Ok(1) => Some(td_agent_prompt::Verdict::parse(byte[0])),
+            Ok(_) => Some(None),
+            Err(_) => None,
+        }
+    }
+
+    fn stamp() -> u128 {
+        crate::sys::monotonic_time().unwrap()
+    }
+
+    /// A key pressed a second after what is on glass now.
+    fn press_later(rt: &mut Runtime, action: ScreenshotAction) {
+        rt.screenshot_at(action, Some(stamp() + 1_000_000_000))
+            .unwrap();
+    }
+
+    #[test]
+    fn a_command_waits_for_the_persons_own_key() {
+        use td_agent_prompt::Verdict;
+        use ScreenshotAction::*;
+        let (mut rt, _queue, id) = asking_task();
+        let early = stamp();
+        let peer = ask_command(&mut rt, id, b"ls -l");
         assert_eq!(heard(&peer), None);
         // A second request cannot replace what is on the display, whatever
         // it asks.
         for second in [b"rm -r x".as_slice(), b"echo \x1b[2K", b""] {
-            assert_eq!(heard(&ask(&mut rt, id, second)), Some(None));
+            assert_eq!(heard(&ask_command(&mut rt, id, second)), Some(None));
         }
         // Neither a key already on its way, nor any other, runs it.
-        rt.screenshot(Type(b'y')).unwrap();
-        arm(&mut rt);
-        for action in [Submit, Type(b'x'), Type(b' ')] {
-            rt.screenshot(action).unwrap();
+        for at in [None, Some(early), Some(stamp())] {
+            rt.screenshot_at(Type(b'y'), at).unwrap();
+        }
+        for action in [Submit, Type(b'x'), Type(b' '), Left, Right] {
+            press_later(&mut rt, action);
         }
         assert_eq!(heard(&peer), None);
         assert!(rt.agent_live(id));
-        rt.screenshot(Type(b'y')).unwrap();
+        press_later(&mut rt, Type(b'y'));
         assert_eq!(heard(&peer), Some(Some(Verdict::Run)));
         assert!(rt.agent_live(id));
         assert!(rt.prompt_mut().unwrap().command.is_none());
         // A command takes the time it asks for, never past its task.
         let until = |rt: &mut Runtime| rt.prompt_mut().unwrap().pending.as_ref().unwrap().1;
         let task = rt.prompt_mut().unwrap().task.as_ref().unwrap().until;
+        assert_eq!(until(&mut rt), task);
+        rt.prompt_mut().unwrap().pending.as_mut().unwrap().1 =
+            Instant::now() + Duration::from_secs(20);
         let left = rt.command_time(id, 600);
         assert!((1100..=1200).contains(&left), "{left}");
         assert!(until(&mut rt) > Instant::now() + Duration::from_secs(590));
@@ -13992,42 +14026,171 @@ mod tests {
         assert_eq!(until(&mut rt), task);
         assert_eq!(rt.command_time(id + 1, 600), 0);
 
-        let peer = ask(&mut rt, id, b"ls");
-        rt.screenshot(Type(b'n')).unwrap();
+        let peer = ask_command(&mut rt, id, b"ls");
+        press_later(&mut rt, Type(b'n'));
         assert_eq!(heard(&peer), Some(Some(Verdict::Refused)));
         assert_eq!(
-            heard(&ask(&mut rt, id, b"echo \x1b[2K")),
+            heard(&ask_command(&mut rt, id, b"echo \x1b[2K")),
             Some(Some(Verdict::Hidden))
         );
-        assert_eq!(
-            heard(&ask(&mut rt, id, &[b'\n', b'x'].repeat(500))),
-            Some(Some(Verdict::Hidden))
-        );
-        assert_eq!(heard(&ask(&mut rt, id + 1, b"ls")), Some(None));
-
-        let peer = ask(&mut rt, id, b"ls");
-        let until = rt.prompt_mut().unwrap().command.as_ref().unwrap().until;
-        assert!(!rt.advance_desktop_task(Instant::now()));
-        assert!(rt.advance_desktop_task(until));
-        assert_eq!(heard(&peer), Some(Some(Verdict::Unanswered)));
-        assert!(rt.agent_live(id));
+        assert_eq!(heard(&ask_command(&mut rt, id + 1, b"ls")), Some(None));
 
         // A background goal has no one at the prompt.
         let (lease, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
         lease.set_nonblocking(true).unwrap();
         rt.prompt_mut().unwrap().lease = Some(lease);
         assert_eq!(
-            heard(&ask(&mut rt, id, b"ls")),
+            heard(&ask_command(&mut rt, id, b"ls")),
             Some(Some(Verdict::Unattended))
         );
         rt.prompt_mut().unwrap().lease = None;
 
         // Canceling the task takes the command with it.
-        let peer = ask(&mut rt, id, b"ls");
-        arm(&mut rt);
-        rt.screenshot(Backspace).unwrap();
+        let peer = ask_command(&mut rt, id, b"ls");
+        press_later(&mut rt, Backspace);
         assert_eq!(heard(&peer), Some(None));
         assert!(!rt.agent_live(id));
+    }
+
+    #[test]
+    fn a_command_waits_as_long_as_its_task() {
+        let (mut rt, _queue, id) = asking_task();
+        let peer = ask_command(&mut rt, id, b"ls");
+        let task = rt.prompt_mut().unwrap().task.as_ref().unwrap().until;
+        let almost = task - Duration::from_secs(1);
+        assert!(almost > Instant::now() + Duration::from_secs(1000));
+        assert!(!rt.advance_desktop_task(almost));
+        assert_eq!(heard(&peer), None);
+        assert!(rt.agent_live(id));
+        assert!(rt.advance_desktop_task(task));
+        assert_eq!(heard(&peer), Some(None));
+        assert!(!rt.agent_live(id));
+    }
+
+    #[test]
+    fn a_long_command_runs_only_once_its_last_page_was_seen() {
+        use td_agent_prompt::Verdict;
+        use ScreenshotAction::*;
+        let (mut rt, _queue, id) = asking_task();
+        // Three pages at 800 by 600.
+        let long = b"echo\n".repeat(50);
+        let peer = ask_command(&mut rt, id, &long);
+        press_later(&mut rt, Type(b'y'));
+        press_later(&mut rt, Type(b' '));
+        press_later(&mut rt, Type(b'y'));
+        // Pressed long after the second page came and read once the third
+        // is up.
+        let command = rt.prompt_mut().unwrap().command.as_ref().unwrap();
+        if let CommandSight::Glass(page) = &command.sight {
+            page.completed_for_test(0);
+        }
+        let before = stamp();
+        press_later(&mut rt, Right);
+        rt.screenshot_at(Type(b'y'), Some(before)).unwrap();
+        // On glass, but not for as long as an answer takes.
+        rt.screenshot_at(Type(b'y'), Some(stamp())).unwrap();
+        assert_eq!(heard(&peer), None);
+        press_later(&mut rt, Type(b'y'));
+        assert_eq!(heard(&peer), Some(Some(Verdict::Run)));
+
+        // A page whose paint is not on glass is neither left nor answered.
+        let peer = ask_command(&mut rt, id, &long);
+        press_later(&mut rt, Right);
+        press_later(&mut rt, Right);
+        let unpainted = rt.presented.notice(rt.paints + 2);
+        rt.prompt_mut().unwrap().command.as_mut().unwrap().sight = CommandSight::Glass(unpainted);
+        let unseen = stamp() + 60_000_000_000;
+        rt.screenshot_at(Type(b'y'), Some(unseen)).unwrap();
+        assert_eq!(heard(&peer), None);
+        press_later(&mut rt, Type(b'n'));
+        assert_eq!(heard(&peer), Some(Some(Verdict::Refused)));
+
+        // A refusal needs no page, nor does what ends the task.
+        let peer = ask_command(&mut rt, id, &long);
+        press_later(&mut rt, Right);
+        rt.screenshot_at(Type(b'n'), None).unwrap();
+        assert_eq!(heard(&peer), Some(Some(Verdict::Refused)));
+        for action in [Pause, Backspace, Cancel] {
+            let (mut rt, _queue, id) = asking_task();
+            let peer = ask_command(&mut rt, id, &long);
+            press_later(&mut rt, Right);
+            rt.screenshot_at(action, None).unwrap();
+            assert_eq!(heard(&peer), Some(None));
+            assert!(!rt.agent_live(id));
+        }
+    }
+
+    #[test]
+    fn a_command_laid_out_for_another_size_starts_over() {
+        use td_agent_prompt::Verdict;
+        use ScreenshotAction::*;
+        let (mut rt, _queue, id) = asking_task();
+        // Every page is to be seen at the new size.
+        let long = b"echo\n".repeat(50);
+        let peer = ask_command(&mut rt, id, &long);
+        press_later(&mut rt, Right);
+        press_later(&mut rt, Right);
+        let viewport = crate::desktop_viewport::Viewport::new(
+            &DESKTOP_ALLOWANCE,
+            OutputDimensions {
+                width: 800,
+                height: 500,
+            },
+            rt.backend.dimensions(),
+        )
+        .unwrap();
+        rt.install_desktop_viewport(Some(viewport), 1).unwrap();
+        for _ in 0..2 {
+            press_later(&mut rt, Type(b'y'));
+            assert_eq!(heard(&peer), None);
+            press_later(&mut rt, Right);
+        }
+        press_later(&mut rt, Type(b'y'));
+        assert_eq!(heard(&peer), Some(Some(Verdict::Run)));
+        // One with no room for a card cannot ask.
+        let peer = ask_command(&mut rt, id, &long);
+        let viewport = crate::desktop_viewport::Viewport::new(
+            &DESKTOP_ALLOWANCE,
+            OutputDimensions {
+                width: 320,
+                height: 200,
+            },
+            rt.backend.dimensions(),
+        )
+        .unwrap();
+        rt.install_desktop_viewport(Some(viewport), 2).unwrap();
+        assert_eq!(heard(&peer), Some(Some(Verdict::Hidden)));
+    }
+
+    #[test]
+    fn a_viewer_is_asked_only_about_a_command_of_one_page() {
+        use crate::desktop_wire::Request;
+        use td_agent_prompt::Verdict;
+        let (mut rt, _) = recorded(true);
+        let enrolled = login(&[1, 1, 7, 7, 7, 7]).current().unwrap();
+        rt.first_paint(Some(&enrolled), None).unwrap();
+        assert!(rt.attach_desktop());
+        let _queue = app_launcher(&mut rt);
+        rt.desktop_input(&DESKTOP_ALLOWANCE, Request::Prompt(b"ask"))
+            .unwrap();
+        let (id, ..) = rt.take_agent_capture().unwrap();
+        assert_eq!(
+            heard(&ask_command(&mut rt, id, &b"echo\n".repeat(50))),
+            Some(Some(Verdict::Hidden))
+        );
+        let y = |rt: &mut Runtime| {
+            for down in [true, false] {
+                rt.desktop_input(&DESKTOP_ALLOWANCE, Request::Key { code: 21, down })
+                    .unwrap();
+            }
+        };
+        let peer = ask_command(&mut rt, id, b"ls");
+        y(&mut rt);
+        assert_eq!(heard(&peer), None);
+        rt.prompt_mut().unwrap().command.as_mut().unwrap().sight =
+            CommandSight::Viewer(Instant::now());
+        y(&mut rt);
+        assert_eq!(heard(&peer), Some(Some(Verdict::Run)));
     }
 
     #[test]
