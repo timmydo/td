@@ -48,6 +48,7 @@ pub mod log;
 #[path = "tests/online.rs"]
 mod online_tests;
 mod overlay;
+pub mod pace;
 pub mod page;
 pub mod receipt;
 pub mod row;

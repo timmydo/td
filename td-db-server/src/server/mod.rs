@@ -20,6 +20,7 @@ mod conn;
 mod growlog;
 mod hold;
 mod log;
+mod room;
 mod serve;
 mod tset;
 mod wake;
@@ -379,9 +380,8 @@ pub(crate) struct EngineObs {
     /// the server's clock ([`Hub::ms`]).
     pub migration_moved: AtomicU64,
     /// Refusals for space since start: clients' transactions answered
-    /// `Aborted(Space)` and admin transactions refused "no space", by
-    /// the writer; uploads answered `Aborted(Space)`, by their
-    /// connection.
+    /// `Aborted(Space)` and uploads answered so, by their connection;
+    /// admin transactions refused "no space", by the writer.
     pub space_refusals: AtomicU64,
     /// The store's effective maximum, in bytes: the larger of
     /// `max-size` and its size, or its size under `max-size 0`.
@@ -464,6 +464,7 @@ pub(crate) struct Hub<'d> {
     pub queue: Queue,
     pub mail: Vec<Mail>,
     pub wake: Wake,
+    pub room: room::Room,
     roles_in: Handoff,
     admin_in: Handoff,
     quota: Mutex<Quota>,
@@ -631,6 +632,10 @@ pub(crate) struct St<'d> {
     pub ids_len: usize,
     /// When the request was read, on the store's monotonic clock.
     pub received_ns: u64,
+    /// Until when the transaction may be held for room.
+    pub room_until: Instant,
+    /// The writer's answer refuses the transaction for want of blocks.
+    pub short: Option<td_db::error::Error>,
     /// Uploads and tickets counted against its role.
     pub held: u32,
     /// When the upload, and each ticket, expires, on the store's
@@ -729,6 +734,8 @@ impl Conn<'_> {
                 ids: [0; CALLS_MAX],
                 ids_len: 0,
                 received_ns: 0,
+                room_until: Instant::now(),
+                short: None,
                 held: 0,
                 upload_until: 0,
                 ticket_until: [0; MAX_UPLOADS],

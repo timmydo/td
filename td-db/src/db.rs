@@ -201,10 +201,11 @@ impl Need {
     }
 }
 
-/// Blocks a growth appends at a time, written and synced under the sync
-/// gate: 8 MiB (DESIGN.md §3). td-db-bench's `grow` group sets it: a
-/// slice costs a sync, so smaller slices fill slowly and hold commits
-/// behind more syncs, and larger ones hold a commit longer.
+/// Blocks a growth appends at a time at most, written and synced under
+/// the sync gate: 8 MiB (DESIGN.md §3). td-db-bench's `grow` group sets
+/// it: a slice costs a sync, so smaller slices fill slowly and hold
+/// commits behind more syncs, and larger ones hold a commit longer. On
+/// a slow disk an online growth takes less (`pace.rs`).
 pub const SLICE_BLOCKS: u64 = 1024;
 
 /// A slot's word is its generation, shifted, and its state.
@@ -448,7 +449,7 @@ impl<S: Storage, C: Clock> Db<S, C> {
         self
     }
 
-    /// A growth's slice, in blocks.
+    /// A growth's largest slice, in blocks.
     pub(crate) fn slice(&self) -> u64 {
         self.slice
     }

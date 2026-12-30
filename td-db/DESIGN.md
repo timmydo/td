@@ -188,8 +188,9 @@ without an admin step; the online path is the same `Prepare` and
 
 The file never grows on a request path, and a store never shrinks.
 Growth has two phases, both run by the engine on the writer's thread
-between groups. The fill appends zeros toward a target in slices of
-8 MiB: each written from the storage's size on, then `sync_all`ed under
+between groups. The fill appends zeros toward a target in slices of at
+most 8 MiB, smaller on a slow disk (section 16, "Growth"): each written
+from the storage's size on, then `sync_all`ed under
 the sync gate (section 7), and only then counted in the size. The
 publish is a checkpoint whose superblock carries the larger block count
 (section 6). Nothing writes zeros over a range the store counts, and
@@ -3588,8 +3589,9 @@ been:
   tag, 64 bits of a blob or op id, can match another's; the request
   refused again records its need anew. A larger one raises a growth
   already filling; one noted while waiting is judged when the wait ends;
-  a new engine starts with none. A refused request stays refused, and
-  succeeds when sent again.
+  a new engine starts with none. To the engine a refused request stays
+  refused, and succeeds when sent again. The server holds it instead
+  ("Held for room" below).
 
 - when an upload found enough free blocks, but not in 64 runs, and
   was refused `Space` for it. Free blocks cannot meet that, and it notes
@@ -3622,10 +3624,79 @@ Never past the maximum. There a store whose free blocks are scattered
 refuses large uploads until deletions join free blocks. Offline `recover`
 grows for an upload it replays (section 17).
 
-A slice runs once the last slice's own duration has passed since it
-ended, the last growth's slice included: growth has at most half the
-writer's time, and a commit waits behind at most one slice's sync. A
-slice refused for space (section 3) leaves the store serving and the
+A slice runs once the last slice's own duration, at most 1 s, has passed
+since it ended, the last growth's slice included: growth has at most half
+the writer's time, unless syncs take over 1 s. While a request's need is
+held, one a checkpoint may yet meet included, the pause is an eighth of
+that: the client waits for that room, and the whole pause would keep a
+slow disk's growth behind it, while none would let the writer take the
+sync gate again before an upload that waits for it wakes. Either way a
+group runs between two slices, so a commit waits behind at most one.
+
+The slice's size bounds that wait (`pace.rs`). A slice's bytes take at
+most 1 s (`GROW_WAIT_NS`): the shortest deadline td's clients give a
+transaction is the forge's 5 s (the mail server's is 9 s), one that
+passes in the queue drops the transaction, and 4 s are left for what else
+is before it, a group, a checkpoint, the bytes their syncs write and a
+sync's latency. The time is the bytes' alone: a sync's latency no size
+changes, and a commit's own sync has it too.
+
+- A growth, and one resumed after a wait, begins at a 64th of the largest
+  slice, 128 KiB of 8 MiB, which keeps the bound with nothing measured at
+  256 KiB/s or more. Each slice is at most four times the last, so on a
+  fast disk the fourth is the largest. On a filesystem nearly full, each
+  resumed growth so fills some of what is left, down to a least slice.
+- The next slice is sized to take 0.5 s, half the bound, by the last
+  one's time: a disk that turns twice as slow from one slice to the next
+  still keeps it, and one ten times as slow the 5 s.
+- What two slices of different sizes both took is latency, not the
+  bytes', so the size is at least what their difference allows, and a
+  least slice that has none to compare with is followed by one of twice
+  its size. A disk whose every sync takes seconds is thus not taken for
+  one that writes slowly, which would leave the growth to crawl, and one
+  stalled sync costs its own time, a pause of 1 s and a few small slices.
+- Before a slice, under the same gate, the engine syncs what others wrote
+  and did not sync, an upload's bytes mostly, which the slice's sync
+  would else write and its time count.
+
+The bound does not cover a disk under 256 KiB/s, a stalled sync, nor the
+slice after it: a stall can pass for latency, and that slice then take
+four times what it is sized for, 2 s. Nor does it cover the syncs of
+others, which hold the gate for all they wrote: a large upload's, and a
+checkpoint's.
+
+**Held for room.** A client need not send a request again because it
+met a growth: a transaction or an upload that the engine refuses `Space`
+or `Busy("space awaits a checkpoint")` is held by the server while a
+growth may give it room (`room.rs`), and answered the refusal only when
+
+- no growth can: the growth waits for the filesystem, having been
+  refused; or none runs and none may start (off, at the maximum, or
+  `grow-step 0`); or an upload would not fit beside what is live at the
+  maximum;
+- its time is over: a transaction's deadline, and for an upload its
+  timeout, at most 9 s (`UPLOAD_HOLD`). An upload's timeout says how long
+  it may live, up to an hour, not how long its client waits for an
+  answer: the mail server waits 10 s, as long as a transaction's deadline
+  may be, and then gives up the connection. A held upload keeps the
+  connection and one of the role's uploads even once its client has
+  gone. The least growth, 8 MiB,
+  is filled and published in 9 s on a disk of 1.2 MB/s or more, and in
+  the 5 s the forge gives a transaction on one of 2.2 MB/s.
+
+The end of the generation or the server ends the hold as it does a
+request not yet queued. A held request waits on its own connection's
+thread: it is not in the writer's queue, takes no writer's time and
+keeps no blocks, and there are no more of them than connections. A
+refused transaction applied nothing and left no receipt, so it runs
+again as it was read, its place among other connections' lost. It is
+tried again after a checkpoint, which alone gives blocks, and after a
+slice when the engine holds no need, so that its own is held and the
+growth published as soon as it may; not after each slice, since each try
+is a transaction's work. Smaller requests may take the room first; the
+need is then noted anew.
+
+A slice refused for space (section 3) leaves the store serving and the
 engine waiting, 1 s, doubling to 60 s and reset by a slice that
 succeeds; then it fills again toward the same target, and so takes space
 as the filesystem regains it. While a growth fills or waits to fill
@@ -3885,7 +3956,9 @@ bounds, and answers that. A `Query` aborts `Constraint`, `Budget`,
 (section 11), call 0. Discard any rows already sent for this page.
 `BlobBegin` aborts `Space`,
 call 0, when the store lacks room and nothing held would free it or
-the upload needs more than 64 extents (sections 6, 11). `BlobEnd` aborts
+the upload needs more than 64 extents (sections 6, 11), and no growth
+gives the room in time ("Held for room" above); it may take 9 s to
+answer. `BlobEnd` aborts
 `Invalid` on a
 length or digest other than declared; `BlobRead` on a handle or range
 the snapshot does not hold. `Resolve` aborts `Abandoned` or `Mismatch`.
@@ -4133,9 +4206,9 @@ before it; so an insert later in a group, or one with a receipt (whose
 receipt trees the transaction changes), can be refused while
 `usable_bytes` still shows up to 17 blocks per tree the group changed,
 plus that allocation. `space_refusals` is counted where each answer is
-decided: the writer's for a client's transaction answered
-`Aborted(Space)` and an admin's refused "no space", the connection's
-for a `BlobBegin` answered `Aborted(Space)`. A `Busy` refusal, room a
+decided: the connection's for a transaction or a `BlobBegin` answered
+`Aborted(Space)`, once however often it was tried while held, the
+writer's for an admin's refused "no space". A `Busy` refusal, room a
 checkpoint or a reader's end would return, is not counted.
 
 ## 17. Backup, shipping and export
@@ -5093,7 +5166,7 @@ before it was set keep their binding.
 | --- | --- |
 | Block / log sector | 8,192 / 4,096 bytes |
 | Store file | 4 MiB – 1 TiB, default 8 GiB; the free-set index allows 55.8 TiB |
-| Growth | to `max-size`, default 64 GiB, 0 for none; step default 1 GiB, at most the store's size, published by any checkpoint during its fill that can publish `MIN_GROW` and leave `MIN_GROW` to its end; slices of 8 MiB; an increment at least `need` in whole slices, 8 MiB by default; wait 1 s to 60 s, 60 s at a start that found an unfinished growth |
+| Growth | to `max-size`, default 64 GiB, 0 for none; step default 1 GiB, at most the store's size, published by any checkpoint during its fill that can publish `MIN_GROW` and leave `MIN_GROW` to its end; slices of at most 8 MiB, from 128 KiB up, sized for 0.5 s of writing; an increment at least `need` in whole slices, 8 MiB by default; wait 1 s to 60 s, 60 s at a start that found an unfinished growth |
 | Checkpoint's floor | a block and a release slot for each free-set page at the maximum: 131 at 64 GiB, 2,069 at 1 TiB, whose `MIN_GROW` is 24 MiB |
 | Log area | 1 MiB – 4 GiB, even blocks, at most a quarter of the file; default 256 MiB |
 | Log ring capacity | half the area: two copies; the largest group needs 8 MiB + 4 KiB |
@@ -5163,6 +5236,7 @@ before it was set keep their binding.
 | Reader slots | 1 – 1,024; as served, two a connection slot and four more |
 | Space reserve | max(2%, min(1,024 blocks, 1/16), min(68 blocks, 1/4)) of the grid, 335,544 blocks (2.56 GiB) at most |
 | Statement / transaction deadline | default 5 s, ceiling 30 s / 10 s |
+| Held for room | a transaction to its deadline, an upload 9 s at most |
 | Cache frames | 1,024 minimum, default 8,192 |
 | Release queue | 65,536 runs |
 | Trigrams indexed per row | 65,536; 960 per pending part or posting block; scope 128 bytes |
@@ -5339,10 +5413,10 @@ answer.
   it. A stepped growth whose last step would leave a remainder under
   `MIN_GROW` publishes the target whole.
 - **Online growth**: in the soak, no slice runs before a wait ends or
-  closer than the last one's duration, the last growth's included; a
-  refused slice's wait is 1 s
-  doubling to 60 s, reset by a slice; a wait resumes its own target;
-  nothing passes the maximum, and a growth starts at least `MIN_GROW`
+  closer than the last one's duration, up to 1 s, the last growth's
+  included, or an eighth of it while a need is held; a refused slice's
+  wait is 1 s doubling to 60 s, reset by a slice; a wait resumes its own
+  target; nothing passes the maximum, and a growth starts at least `MIN_GROW`
   past the size; a start finds the 60 s wait exactly when it found a
   tail and can grow; a refusal for too few blocks or a checkpoint
   wait notes a need, a transaction's in the engine and an upload's
@@ -5369,7 +5443,17 @@ answer.
   revoked; needs either side of a slice's edge and of a bitmap page's
   end, on grids where the reserve is a sixteenth, with and without a
   hold, pass after their one growth; pacing and backoff under a clock
-  that slices advance; a tail's wait, ended by `grow_to`, absent with
+  that slices advance; on simulated disks of 1 to 100 MB/s, whose syncs
+  take their bytes' time, no slice past 1 s from the first one on, no
+  commit waiting over 1 s longer than with no growth, the fill at two
+  fifths of the disk or better, a sync stalled 16 s made up within 4 s
+  more, and a client that uploads without a pause, each once, its
+  requests held as the server holds them, never refused while the
+  growth can give room, held at most one and a quarter times the least
+  growth's time and 1 s, and served in two and a half times its bytes'
+  time and 3 s; the pause an eighth from a
+  request's refusal until the published blocks meet its need; a tail's
+  wait, ended by `grow_to`, absent with
   no tail or when the engine cannot grow, idle when it ends with no
   target, and a fill that fails every time tried at most once a
   simulated minute across restarts; a stale need starts no growth, a
@@ -5833,7 +5917,12 @@ answer.
   `SIGKILL` to the recorded pid recovering every acknowledged write;
   both admin slots' checkpoints queued together, each answered, under a
   writing client, and the stop after; a request longer than the idle
-  limit leaving its connection open; uploads refused a role with no blob
+  limit leaving its connection open; an upload short of blocks, one that
+  awaits a checkpoint a snapshot keeps from helping, one that finds its
+  room in too many pieces, and transactions of rows until the store has
+  grown twice, each sent once and granted by the growth it starts; one
+  refused, not held, once the filesystem refuses the growth or when it
+  exceeds the maximum; uploads refused a role with no blob
   command, and held to a connection's and a role's share, returned by a
   linking commit or a close, the upload deadline held to the
   configuration's, and a snapshot's blob read refused past its age; a
@@ -6350,10 +6439,10 @@ tails for:
   bodies; 256 readers against a steady writer;
 - recovery time against log volume; checkpoint, backup and export
   throughput; resident memory against the section 10 formula;
-- a growth's fill (section 3) against its slice, 1 to 32 MiB, written
-  and synced and as paced (section 16, "Growth"), and a writer pass,
+- a growth's fill (section 3) against its largest slice, 1 to 32 MiB,
+  written and synced and as paced (section 16, "Growth"), and a writer pass,
   the growth's step and a one-put group, with no fill and beside a
-  paced fill at slices of 1, 8 and 32 MiB. They set the slice at
+  paced fill at slices of up to 1, 8 and 32 MiB. They set the largest at
   8 MiB: a slice costs a sync, so on the reference machine (btrfs,
   NVMe) 1 MiB slices fill at 90 MiB/s written, 45 paced, and double a
   pass's median; 8 MiB fills at 400 MiB/s, 210 paced, with the median

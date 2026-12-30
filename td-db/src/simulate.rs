@@ -44,6 +44,7 @@ use crate::io::{Clock, IoKind, IoOp, Storage};
 use crate::key::KEY_MAX;
 use crate::layout::{BLOCK64, LOG_FIRST, SECTOR};
 use crate::log::Op;
+use crate::pace::{GROW_WAIT_NS, NEEDED_PAUSE};
 use crate::page::{INLINE_MAX, VALUE_MAX};
 use crate::receipt::{self, Status, RECEIPTS, RECEIPT_EXPIRY};
 use crate::sim::{ExtendFault, Fate, Faults, Rng, SimClock, SimStats, SimStorage};
@@ -2169,9 +2170,10 @@ impl<'b> Sim<'b> {
 
     /// One step of the online growth, a fault armed or not, under the
     /// state machine's oracles (DESIGN.md §16, "Growth"): no slice
-    /// before a wait ends or closer than the last one's duration, the
-    /// wait after a refusal 1 s doubling to 60 s and reset by a slice,
-    /// a wait resuming its own target, nothing past the maximum, and a
+    /// before a wait ends or closer than the last one's duration, up to
+    /// [`GROW_WAIT_NS`], or [`NEEDED_PAUSE`]'s part of it while a need is
+    /// held, the wait after a refusal 1 s doubling to 60 s and reset by a
+    /// slice, a wait resuming its own target, nothing past the maximum, and a
     /// need a checkpoint has not met, or one never told to wait, unmet
     /// by the free blocks starting a growth whenever the store can
     /// grow. Returns whether the engine lives.
@@ -2271,12 +2273,14 @@ impl<'b> Sim<'b> {
             }
             Grow::Slice | Grow::Filled if sliced => {
                 if let Some((end, took)) = self.pace {
-                    if t0 < end.saturating_add(took) {
+                    let part = if need.is_some() { NEEDED_PAUSE } else { 1 };
+                    let due = end.saturating_add(took.min(GROW_WAIT_NS) / part);
+                    if t0 < due {
                         return Err(self.fail_numbers(
                             Oracle::Engine,
                             "a slice closer than the last one's duration",
                             t0,
-                            end.saturating_add(took),
+                            due,
                         ));
                     }
                 }

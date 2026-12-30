@@ -682,6 +682,7 @@ fn serve_recovered<'d>(
         queue: Queue::new(&budget, cfg.slots()).map_err(|_| MEMORY)?,
         mail,
         wake: Wake::new().ok_or(Fail::Msg("no random source"))?,
+        room: super::room::Room::default(),
         roles_in: Handoff::new(&budget, cfg.slots()).map_err(|_| MEMORY)?,
         admin_in: Handoff::new(&budget, ADMIN_SLOTS as usize).map_err(|_| MEMORY)?,
         quota: Mutex::new(Quota {

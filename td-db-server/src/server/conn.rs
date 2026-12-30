@@ -8,6 +8,7 @@
 use super::admin::{self as adm, Body};
 use super::answer;
 use super::growlog::unpack;
+use super::room::{short, UPLOAD_HOLD};
 use super::{
     encode, lock, Conn, Gen, Held, Hub, Refused, SSnap, Slot, St, Uploading, DONE_AT, GROW_AT_MAX,
     GROW_FILLING, GROW_OFF, GROW_WAITING, SNAPSHOT_IDLE, TICK,
@@ -447,26 +448,48 @@ fn writer(
     };
     let stopping = || hub.stopping() || !hub.running();
     let mut take = || audit.is_some().then(|| Own::take(&mut lock(slot).conn.st));
-    let waited = queue_wait(
-        mail,
-        &mut take,
-        &mut || hub.queue.enqueue(idx),
-        &|| hub.writer_done(),
-        super::hold::KEEPALIVE,
-    );
-    let (own, posted) = match waited {
-        Ok(w) => w,
-        Err(own) => {
-            drop(audit);
-            let mut g = lock(slot);
-            if let Some(o) = own {
-                // Not queued: the stream goes back unwritten.
-                let _ = o.put(&mut g.conn.st);
+    let gone = || hub.ending() || !hub.running();
+    let (own, posted, mut g) = loop {
+        let turns = hub.room.turns();
+        let waited = queue_wait(
+            mail,
+            &mut take,
+            &mut || hub.queue.enqueue(idx),
+            &|| hub.writer_done(),
+            super::hold::KEEPALIVE,
+        );
+        let (own, posted) = match waited {
+            Ok(w) => w,
+            Err(own) => {
+                drop(audit);
+                let mut g = lock(slot);
+                if let Some(o) = own {
+                    // Not queued: the stream goes back unwritten.
+                    let _ = o.put(&mut g.conn.st);
+                }
+                return refuse_queue(&mut g, stopping());
             }
+        };
+        let g = lock(slot);
+        let until = g.conn.st.room_until;
+        if !posted || g.conn.st.short.is_none() {
+            break (own, posted, g);
+        }
+        // Nothing of it was applied: it may run again as it is, here
+        // rather than by a client that knows no better.
+        drop(g);
+        if hub.room.wait(turns, until, &gone) {
+            continue;
+        }
+        let mut g = lock(slot);
+        if gone() {
             return refuse_queue(&mut g, stopping());
         }
+        if g.conn.st.short == Some(Error::Space) {
+            hub.engine.space_refusals.fetch_add(1, Ordering::Relaxed);
+        }
+        break (own, posted, g);
     };
-    let mut g = lock(slot);
     g.conn.have = 0;
     if let Some(o) = own {
         if !o.put(&mut g.conn.st) {
@@ -481,12 +504,7 @@ fn writer(
         // pinning its checkpoint for as long as the connection stays.
         g.conn.st.hold = None;
         drop(audit);
-        let a = if stopping() {
-            Answer::Busy("the server is stopping")
-        } else {
-            Answer::Busy("the schema is changing")
-        };
-        return send(&mut g.conn.st, &a);
+        return send(&mut g.conn.st, &Answer::Busy(over(stopping())));
     }
     sync_held(hub, &mut g.conn.st);
     if g.conn.st.hold.is_some() {
@@ -543,10 +561,27 @@ fn refuse_queue(g: &mut MutexGuard<'_, Slot<'_, '_>>, stopping: bool) -> Next {
     c.st.source.clear();
     let a = match kind.map(|h| h.kind) {
         Some(Kind::Txn) if !stopping => Answer::SchemaChanged,
-        _ if stopping => Answer::Busy("the server is stopping"),
-        _ => Answer::Busy("the schema is changing"),
+        _ => Answer::Busy(over(stopping)),
     };
     send(&mut c.st, &a)
+}
+
+/// Why a generation's end refuses a request.
+fn over(stopping: bool) -> &'static str {
+    if stopping {
+        "the server is stopping"
+    } else {
+        "the schema is changing"
+    }
+}
+
+/// Whether an upload of `length` bytes may fit in the store at its
+/// maximum: what is live and the blocks it takes, no margin counted.
+fn may_fit(hub: &Hub<'_>, length: u64) -> bool {
+    let max = hub.engine.size_max.load(Ordering::Relaxed) / BLOCK64;
+    hub.db
+        .space()
+        .is_ok_and(|s| s.prefix.saturating_add(s.used) + length.div_ceil(BLOCK64) <= max)
 }
 
 /// A connection's stream held by its thread, out of the slot, while a
@@ -752,6 +787,8 @@ fn request<'d>(hub: &Hub<'d>, gen: &Gen<'_>, i: usize, frame: &[u8], st: &mut St
                 Ok((len, n)) => {
                     st.canon_len = len;
                     st.ids_len = n;
+                    st.room_until =
+                        Instant::now() + Duration::from_millis(u64::from(head.deadline_ms));
                     Next::Queue
                 }
                 Err(_) => send(st, &Answer::TooLarge),
@@ -818,7 +855,22 @@ fn request<'d>(hub: &Hub<'d>, gen: &Gen<'_>, i: usize, frame: &[u8], st: &mut St
                 Some(Ok(t)) => Some(t),
                 None => None,
             };
-            match hub.db.begin_upload(length, sha256, u64::from(timeout)) {
+            let hold = Duration::from_millis(u64::from(timeout)).min(UPLOAD_HOLD);
+            let until = Instant::now() + hold;
+            let gone = || hub.ending() || !hub.running();
+            let begun = loop {
+                let turns = hub.room.turns();
+                let r = hub.db.begin_upload(length, sha256, u64::from(timeout));
+                if !r.as_ref().is_err_and(short) || !may_fit(hub, length) {
+                    break r;
+                }
+                // The writer takes its need now rather than at a tick.
+                hub.queue.wake();
+                if !hub.room.wait(turns, until, &gone) {
+                    break r;
+                }
+            };
+            match begun {
                 Ok(up) => {
                     // Its trigram set, extracted as its bytes arrive,
                     // while a trigram index is on a blob column. A set's
@@ -837,6 +889,9 @@ fn request<'d>(hub: &Hub<'d>, gen: &Gen<'_>, i: usize, frame: &[u8], st: &mut St
                     count.fetch_sub(1, Ordering::SeqCst);
                     st.held -= 1;
                     match e {
+                        e if short(&e) && gone() => {
+                            send(st, &Answer::Busy(over(hub.stopping() || !hub.running())))
+                        }
                         // Too few blocks or too many extents for one
                         // manifest. Both require a change in available
                         // space (DESIGN.md §6, §11, §16).

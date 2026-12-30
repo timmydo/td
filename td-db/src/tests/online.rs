@@ -6,7 +6,7 @@ use crate::blob::{BlobChange, Ticket};
 use crate::btree::OP_BLOCKS;
 use crate::cache::Cache;
 use crate::checksum::sha256;
-use crate::db::{Db, DbConfig};
+use crate::db::{Db, DbConfig, SLICE_BLOCKS};
 use crate::engine::{
     Engine, Grow, GrowState, Outcome, Request, TxnRequest, Why, BACKOFF_MAX_NS, BACKOFF_MIN_NS,
     TAIL_WAIT_NS,
@@ -17,6 +17,7 @@ use crate::growth_tests::{commit, opts, restart, verified, SIZE, SLICE, TREE};
 use crate::io::{Clock, IoError, Storage};
 use crate::layout::BLOCK64;
 use crate::log::Op;
+use crate::pace::GROW_WAIT_NS;
 use crate::sim::{Fate, SimClock, SimStorage};
 use crate::txn::Ops;
 use std::ops::Range;
@@ -164,6 +165,13 @@ fn drive<S: Storage + Copy, C: Clock>(e: &mut Engine<'_, S, C>) -> Vec<Grow> {
     }
     let last = &seen[seen.len() - 5..];
     panic!("the growth did not settle: {last:?}, {:?}", e.grow_state());
+}
+
+/// Fill slices, publishing none, until the storage has `blocks`.
+fn fill_past<C: Clock>(e: &mut Engine<'_, &SimStorage, C>, s: &SimStorage, blocks: u64) {
+    while s.size().unwrap() / BLOCK64 < blocks {
+        assert_eq!(e.grow_step(), Ok(Grow::Slice));
+    }
 }
 
 fn started(g: Grow) -> (u64, u64, Why) {
@@ -963,10 +971,11 @@ fn the_target_fits_at_a_slice_edge() {
     }
 }
 
-/// Review M5: slices are paced by their own duration, never closer;
-/// a refused slice waits 1 s doubling to 60 s, then resumes the same
-/// target, and a slice that succeeds resets the wait. What was filled
-/// before the refusal is published.
+/// Review M5: slices start small and rise to the largest on a disk that
+/// writes them in time, paced by their own duration, never closer; a
+/// refused slice waits 1 s doubling to 60 s, then resumes the same
+/// target, small again, and a slice that succeeds resets the wait. What
+/// was filled before the refusal is published.
 #[test]
 fn slices_are_paced_and_refusals_back_off() {
     let s = SimStorage::new(0, 64 << 20, 1).unwrap();
@@ -976,28 +985,30 @@ fn slices_are_paced_and_refusals_back_off() {
     let mut e = Engine::create(&d, &opts()).unwrap();
     let target = BLOCKS + 8 * SLICE;
     assert!(matches!(e.grow_to(target), Ok(Grow::Started { .. })));
-    let t0 = clock.monotonic_ns();
-    assert_eq!(e.grow_step(), Ok(Grow::Slice));
-    let end = clock.monotonic_ns();
-    assert_eq!(end - t0, SLICE * MS);
-    assert_eq!(e.grow_due_ns(), Some(end + SLICE * MS));
-    assert_eq!(e.grow_step(), Ok(Grow::Idle));
-    clock.advance_ns(SLICE * MS - 1);
-    assert_eq!(e.grow_step(), Ok(Grow::Idle));
-    clock.advance_ns(1);
-    assert_eq!(e.grow_step(), Ok(Grow::Slice));
-    // The filesystem full past two slices.
-    s.set_capacity((BLOCKS + 2 * SLICE) * BLOCK64).unwrap();
-    clock.advance_ns(SLICE * MS);
+    let mut filled = BLOCKS;
+    for slice in [1, 4, 16, SLICE, SLICE] {
+        let t0 = clock.monotonic_ns();
+        assert_eq!(e.grow_step(), Ok(Grow::Slice));
+        let end = clock.monotonic_ns();
+        assert_eq!(end - t0, slice * MS);
+        assert_eq!(e.grow_due_ns(), Some(end + slice * MS));
+        assert_eq!(e.grow_step(), Ok(Grow::Idle));
+        clock.advance_ns(slice * MS - 1);
+        assert_eq!(e.grow_step(), Ok(Grow::Idle));
+        clock.advance_ns(1);
+        filled += slice;
+    }
+    // The filesystem full past them.
+    s.set_capacity(filled * BLOCK64).unwrap();
     let mut want = BACKOFF_MIN_NS;
     for _ in 0..9 {
         match e.grow_step().unwrap() {
             Grow::NoSpace {
-                filled,
+                filled: f,
                 target: t,
                 retry_ns,
             } => {
-                assert_eq!((filled, t, retry_ns), (BLOCKS + 2 * SLICE, target, want));
+                assert_eq!((f, t, retry_ns), (filled, target, want));
             }
             g => panic!("{g:?}"),
         }
@@ -1008,7 +1019,7 @@ fn slices_are_paced_and_refusals_back_off() {
         if e.needs_checkpoint() {
             e.checkpoint().unwrap();
         }
-        assert_eq!(e.superblock().block_count, BLOCKS + 2 * SLICE);
+        assert_eq!(e.superblock().block_count, filled);
         let until = e.grow_due_ns().unwrap();
         clock.advance_ns(until - clock.monotonic_ns() - 1);
         assert_eq!(e.grow_step(), Ok(Grow::Idle));
@@ -1020,8 +1031,8 @@ fn slices_are_paced_and_refusals_back_off() {
     // Room again: the same target, and the wait reset.
     s.set_capacity(64 << 20).unwrap();
     assert_eq!(e.grow_step(), Ok(Grow::Slice));
-    s.set_capacity((BLOCKS + 3 * SLICE) * BLOCK64).unwrap();
-    clock.advance_ns(SLICE * MS);
+    s.set_capacity((filled + 1) * BLOCK64).unwrap();
+    clock.advance_ns(MS);
     assert!(matches!(
         e.grow_step(),
         Ok(Grow::NoSpace { retry_ns, .. }) if retry_ns == BACKOFF_MIN_NS
@@ -1031,6 +1042,299 @@ fn slices_are_paced_and_refusals_back_off() {
     clock.advance_ns(BACKOFF_MIN_NS);
     drive(&mut e);
     assert_eq!(e.superblock().block_count, target);
+}
+
+/// While a request refused for space waits for the room, the pause after
+/// a slice is an eighth of the slice's time, not all of it, and whole
+/// again once the published blocks meet the need.
+#[test]
+fn a_request_that_waits_for_the_room_shortens_the_pauses() {
+    let s = SimStorage::new(0, 64 << 20, 1).unwrap();
+    s.set_extend_cost(MS);
+    let clock = s.clock();
+    let d = gdb(&s, clock, Growth { step: 0, ..GROWS }, None);
+    let mut e = Engine::create(&d, &opts()).unwrap();
+    e.grow_to(BLOCKS + 32 * SLICE).unwrap();
+    let mut whole = Vec::new();
+    for round in 0..40 {
+        let t0 = clock.monotonic_ns();
+        assert_eq!(e.grow_step(), Ok(Grow::Slice));
+        let end = clock.monotonic_ns();
+        if round == 1 {
+            let t = upload(&d, &blob(500, 9));
+            assert_eq!(t.err(), Some(Error::Space));
+            assert_eq!(e.grow_step(), Ok(Grow::Idle));
+        }
+        if e.needs_checkpoint() {
+            e.checkpoint().unwrap();
+            assert_eq!(e.grow_step(), Ok(Grow::Idle));
+        }
+        let due = e.grow_due_ns().unwrap();
+        let took = end - t0;
+        assert!(due == end + took || due == end + took / 8, "{took} {due}");
+        whole.push(due == end + took);
+        clock.advance_ns(due - clock.monotonic_ns());
+        if round > 1 && due == end + took {
+            break;
+        }
+    }
+    assert!(whole.len() > 4, "{whole:?}");
+    let short = whole.iter().filter(|w| !**w).count();
+    assert_eq!(short, whole.len() - 2, "{whole:?}");
+    assert_eq!((whole.first(), whole.last()), (Some(&true), Some(&true)));
+    assert_eq!(e.held_need(), None);
+    upload(&d, &blob(500, 9)).unwrap();
+}
+
+/// A request told to wait for a checkpoint shortens them too, before that
+/// checkpoint: it may not give the room.
+#[test]
+fn a_request_that_waits_for_a_checkpoint_shortens_the_pauses() {
+    let s = SimStorage::new(0, 64 << 20, 1).unwrap();
+    s.set_extend_cost(MS);
+    let clock = s.clock();
+    let d = gdb(&s, clock, Growth { step: 0, ..GROWS }, None);
+    let mut e = Engine::create(&d, &opts()).unwrap();
+    new_tree(&mut e);
+    let rows = fill_to(&mut e, 0, 40);
+    del_rows(&mut e, 0, rows * 3 / 4);
+    e.grow_to(BLOCKS + 32 * SLICE).unwrap();
+    let t0 = clock.monotonic_ns();
+    assert_eq!(e.grow_step(), Ok(Grow::Slice));
+    let end = clock.monotonic_ns();
+    assert_eq!(e.grow_due_ns(), Some(end + (end - t0)));
+    let o = big_puts(&mut e, rows);
+    assert_eq!(o, Outcome::Rejected(Error::Busy(BUSY_SPACE_WAIT)));
+    let held = e.held_need().unwrap();
+    assert!(held.1 && !held.2, "{held:?}");
+    assert_eq!(e.grow_due_ns(), Some(end + (end - t0) / 8));
+}
+
+/// A disk whose every sync takes simulated time: a latency, and the
+/// time of the bytes written since the last one.
+struct Disk {
+    inner: SimStorage,
+    block_ns: u64,
+    latency_ns: u64,
+    /// Blocks written and not synced.
+    dirty: AtomicU64,
+    /// What the next extension takes besides, once.
+    stall_ns: AtomicU64,
+    /// The longest extension's time.
+    longest_ns: AtomicU64,
+}
+
+impl Disk {
+    /// A disk that writes `kb` KB/s and takes 5 ms a sync.
+    fn new(kb: u64) -> Self {
+        Self {
+            inner: SimStorage::new(0, 128 << 20, 1).unwrap(),
+            block_ns: BLOCK64 * 1_000_000 / kb,
+            latency_ns: 5 * MS,
+            dirty: AtomicU64::new(0),
+            stall_ns: AtomicU64::new(0),
+            longest_ns: AtomicU64::new(0),
+        }
+    }
+
+    fn clock(&self) -> &SimClock {
+        self.inner.clock()
+    }
+
+    /// The dirty blocks and `blocks` more are written and synced.
+    fn written(&self, blocks: u64) -> u64 {
+        let blocks = blocks + self.dirty.swap(0, Ordering::SeqCst);
+        let ns = self.latency_ns + blocks * self.block_ns;
+        self.clock().advance_ns(ns);
+        ns
+    }
+}
+
+impl Storage for Disk {
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<(), IoError> {
+        self.inner.read_at(buf, offset)
+    }
+    fn write_at(&self, buf: &[u8], offset: u64) -> Result<(), IoError> {
+        let blocks = (buf.len() as u64).div_ceil(BLOCK64);
+        self.dirty.fetch_add(blocks, Ordering::SeqCst);
+        self.inner.write_at(buf, offset)
+    }
+    fn sync(&self) -> Result<(), IoError> {
+        self.written(0);
+        self.inner.sync()
+    }
+    fn size(&self) -> Result<u64, IoError> {
+        self.inner.size()
+    }
+    fn extend_to(&self, new_size: u64) -> Result<(), IoError> {
+        let from = self.inner.size()?;
+        self.inner.extend_to(new_size)?;
+        let stall = self.stall_ns.swap(0, Ordering::SeqCst);
+        self.clock().advance_ns(stall);
+        let ns = stall + self.written((new_size - from) / BLOCK64);
+        self.longest_ns.fetch_max(ns, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+/// Slices as served stores have them, up to 128 MiB, by the admin only.
+const SERVED: Growth = Growth {
+    max: 16_384,
+    step: 0,
+    below: 0,
+    tail: false,
+    slice: SLICE_BLOCKS,
+    layout: Layout::REAL,
+};
+
+/// A client that commits a row every 200 ms beside a growth of `slices`
+/// largest slices on `disk`, whose fourth slice stalls for `stall` ns.
+/// A pass is the server's: the growth's step, a due checkpoint, then the
+/// commits that came meanwhile. The longest a commit waited for its
+/// answer, and how long the growth took, both in ns.
+fn commits_beside(disk: &Disk, slices: u64, stall: u64) -> (u64, u64) {
+    const EVERY: u64 = 200 * MS;
+    let clock = disk.clock();
+    let d = gdb(disk, clock, SERVED, None);
+    let mut e = Engine::create(&d, &opts()).unwrap();
+    new_tree(&mut e);
+    disk.longest_ns.store(0, Ordering::SeqCst);
+    let began = clock.monotonic_ns();
+    let target = BLOCKS + slices * SLICE_BLOCKS;
+    e.grow_to(target).unwrap();
+    let (mut next, mut longest, mut took, mut steps, mut row) = (began, 0, 0, 0, 0);
+    while clock.monotonic_ns() - began < 10_000 * MS || e.superblock().block_count < target {
+        let due = e.grow_due_ns().map_or(next, |g| g.min(next));
+        clock.advance_ns(due.saturating_sub(clock.monotonic_ns()));
+        if steps == 3 {
+            disk.stall_ns.store(stall, Ordering::SeqCst);
+        }
+        match e.grow_step().unwrap() {
+            Grow::Slice => steps += 1,
+            Grow::Filled => took = clock.monotonic_ns() - began,
+            _ => {}
+        }
+        if e.needs_checkpoint() {
+            e.checkpoint().unwrap();
+        }
+        while next <= clock.monotonic_ns() {
+            match put_row(&mut e, row % 64, 1) {
+                Outcome::Committed(_) => {}
+                // Sent again after the checkpoint it waits for.
+                Outcome::Rejected(Error::Busy(BUSY_SPACE_WAIT)) => break,
+                o => panic!("{o:?}"),
+            }
+            longest = longest.max(clock.monotonic_ns() - next);
+            (next, row) = (next + EVERY, row + 1);
+        }
+    }
+    (longest, took)
+}
+
+/// On a disk of any speed td is likely to meet, a commit waits behind a
+/// growth's bytes at most `GROW_WAIT_NS`, from the first slice on, and
+/// the growth still has two fifths of the disk.
+#[test]
+fn a_slow_disk_holds_no_commit_behind_a_slice_longer_than_the_wait() {
+    for kb in [1_000, 2_000, 4_000, 8_000, 100_000] {
+        let still = commits_beside(&Disk::new(kb), 0, 0).0;
+        let disk = Disk::new(kb);
+        let (longest, took) = commits_beside(&disk, 6, 0);
+        let slice = disk.longest_ns.load(Ordering::SeqCst);
+        println!("{kb} KB/s: {still} still, {longest} beside {slice}, filled in {took}");
+        assert!(slice <= GROW_WAIT_NS, "{kb} KB/s: a slice of {slice} ns");
+        assert!(
+            longest <= still + GROW_WAIT_NS,
+            "{kb} KB/s: {longest} ns beside a growth, {still} without"
+        );
+        let bytes = 6 * SLICE_BLOCKS * disk.block_ns;
+        assert!(
+            took <= bytes * 5 / 2 + 1_000 * MS,
+            "{kb} KB/s: {took} ns for {bytes}"
+        );
+    }
+}
+
+/// One sync that stalls for 16 s costs the growth that, and at most the
+/// wait and a few small slices more.
+#[test]
+fn a_stalled_sync_does_not_slow_a_growth_for_long() {
+    for kb in [2_000, 100_000] {
+        let (_, even) = commits_beside(&Disk::new(kb), 6, 0);
+        let (_, stalled) = commits_beside(&Disk::new(kb), 6, 16_000 * MS);
+        println!("{kb} KB/s: {even} even, {stalled} stalled");
+        assert!(stalled <= even + 20_000 * MS, "{kb} KB/s: {even} {stalled}");
+    }
+}
+
+/// Uploads one after another as fast as a slow disk takes them, each
+/// sent once and, refused for space, held as the server holds it: asked
+/// again only after a checkpoint or a slice that no need was held for.
+/// The growth can always still give it room, and does: a client that
+/// never asks twice is not refused. It makes that room without its whole
+/// pauses, so all take little more than their bytes twice, once as the
+/// growth's zeros.
+#[test]
+fn growth_keeps_up_with_a_fast_client_on_a_slow_disk() {
+    for kb in [1_000, 2_000, 8_000, 100_000] {
+        let disk = Disk::new(kb);
+        let clock = disk.clock();
+        let g = Growth {
+            step: SLICE_BLOCKS,
+            ..SERVED
+        };
+        let d = gdb(&disk, clock, g, None);
+        let mut e = Engine::create(&d, &opts()).unwrap();
+        let began = clock.monotonic_ns();
+        let (mut stored, mut asked, mut longest) = (0, 0, 0);
+        let (mut held, mut turn) = (None, true);
+        while stored < 48 {
+            if turn {
+                asked += 1;
+                match upload(&d, &blob(128, stored)) {
+                    Ok(t) => {
+                        link(&mut e, t);
+                        stored += 1;
+                        if let Some(since) = held.take() {
+                            longest = longest.max(clock.monotonic_ns() - since);
+                        }
+                    }
+                    Err(Error::Space | Error::Busy(BUSY_SPACE_WAIT)) => {
+                        held = held.or(Some(clock.monotonic_ns()));
+                    }
+                    Err(err) => panic!("{err:?}"),
+                }
+            }
+            let checkpoint = e.superblock().sequence;
+            let sliced = e.grow_step().unwrap() == Grow::Slice;
+            if e.needs_checkpoint() {
+                e.checkpoint().unwrap();
+            }
+            turn = held.is_none()
+                || e.superblock().sequence != checkpoint
+                || (sliced && !e.holds_need());
+            if !turn {
+                assert!(e.gives_room(), "{kb} KB/s: upload {stored} refused");
+                let now = clock.monotonic_ns();
+                let due = e.grow_due_ns().unwrap_or(now);
+                clock.advance_ns(due.saturating_sub(now).clamp(MS, 100 * MS));
+            }
+        }
+        let took = clock.monotonic_ns() - began;
+        let bytes = 48 * 128 * disk.block_ns;
+        println!("{kb} KB/s: {took} ns for {bytes}, asked {asked}, held {longest} at most");
+        // The least growth, which is a largest slice, must be filled to
+        // be published, beside a pause of an eighth.
+        let room = SLICE_BLOCKS * disk.block_ns;
+        assert!(
+            longest <= room * 5 / 4 + 1_000 * MS,
+            "{kb} KB/s: held {longest} ns, {room} for the room"
+        );
+        assert!(
+            took <= bytes * 5 / 2 + 3_000 * MS,
+            "{kb} KB/s: {took} ns for {bytes}"
+        );
+    }
 }
 
 /// Review M3 and review 2, L-4, L-9: a start that finds a tail waits
@@ -1131,7 +1435,8 @@ fn a_tail_starts_growth_in_a_wait() {
     assert!(matches!(e.grow_state(), GrowState::Waiting { .. }));
     let (_, _, why) = started(e.grow_to(count + SLICE).unwrap());
     assert_eq!(why, Why::Admin);
-    assert_eq!(e.grow_step(), Ok(Grow::Filled));
+    drive(&mut e);
+    assert_eq!(e.superblock().block_count, count + SLICE);
 }
 
 /// A disk that fails every slice's sync: each restart finds a tail and
@@ -1220,9 +1525,14 @@ fn a_stale_need_starts_no_growth() {
     let size = e.superblock().block_count;
     s.set_capacity((size + SLICE) * BLOCK64).unwrap();
     e.grow_to(size + 2 * SLICE).unwrap();
-    assert_eq!(e.grow_step(), Ok(Grow::Slice));
-    clock.advance_ms(1_000);
-    assert!(matches!(e.grow_step(), Ok(Grow::NoSpace { .. })));
+    while e.grow_step() == Ok(Grow::Slice) {}
+    assert!(matches!(
+        e.grow_state(),
+        GrowState::Waiting {
+            target: Some(_),
+            ..
+        }
+    ));
     let huge = blob(size + 500, 7);
     assert_eq!(upload(&d, &huge).err(), Some(Error::Space));
     assert_eq!(e.grow_step(), Ok(Grow::Idle));
@@ -1327,9 +1637,8 @@ fn an_engine_opened_again_in_one_process_is_idle() {
     e.grow_to(BLOCKS + 4 * SLICE).unwrap();
     drive(&mut e);
     e.grow_to(BLOCKS + 8 * SLICE).unwrap();
-    assert_eq!(e.grow_step(), Ok(Grow::Slice));
+    fill_past(&mut e, &s, BLOCKS + 5 * SLICE);
     let filled = s.size().unwrap() / BLOCK64;
-    assert_eq!(filled, BLOCKS + 5 * SLICE);
     drop(e);
     // The same `Db`.
     let (mut e, _) = Engine::open(&d).unwrap();
@@ -1337,7 +1646,7 @@ fn an_engine_opened_again_in_one_process_is_idle() {
     assert_eq!(e.superblock().block_count, filled);
     assert!(matches!(put_row(&mut e, 1, 1), Outcome::Committed(_)));
     e.grow_to(BLOCKS + 8 * SLICE).unwrap();
-    assert_eq!(e.grow_step(), Ok(Grow::Slice));
+    fill_past(&mut e, &s, filled + SLICE);
     drop(e);
     drop(d);
     // A new `Db` on the same storage, its maximum under what is filled.

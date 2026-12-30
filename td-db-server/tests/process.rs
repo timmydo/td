@@ -5902,6 +5902,32 @@ fn upload_retrying(c: &mut Client<'_, Sock>, data: &[u8]) -> Result<[u8; 32], Er
     c.blob_end()
 }
 
+/// How long the server holds an upload for room, and a little less.
+const HELD: Duration = Duration::from_millis(8_900);
+
+/// Upload `data` to a store that can grow for it, refused only by a disk
+/// so slow that the server held the request for as long as it holds one.
+fn upload_held(f: &Fixture, c: &mut Client<'_, Sock>, data: &[u8]) -> [u8; 32] {
+    let start = Instant::now();
+    let hash = digest(data);
+    loop {
+        let asked = Instant::now();
+        match c.blob_begin(data.len() as u64, &hash, UPLOAD_MS) {
+            Ok(()) => break,
+            Err(Error::Aborted(wire::AbortReason::Space) | Error::Refused(Refusal::Busy))
+                if asked.elapsed() >= HELD =>
+            {
+                assert!(start.elapsed() < HANG, "never room: {}", f.log_text());
+            }
+            Err(e) => panic!("{e:?} {}: {}", c.message(), f.log_text()),
+        }
+    }
+    for part in data.chunks(64 << 10) {
+        c.blob_data(part).unwrap();
+    }
+    c.blob_end().unwrap()
+}
+
 /// Link blob `id` as row `row`.
 fn link_row(c: &mut Client<'_, Sock>, epoch: [u8; 16], row: u32, id: &[u8; 32]) {
     let pb = c.statement("putb").unwrap();
@@ -5927,6 +5953,17 @@ fn once_a_minute(log: &str, line: &str, since: Instant) {
         (1..=most).contains(&n),
         "{n} of {line:?}, at most {most}: {log}"
     );
+}
+
+/// The number after `before` where the log first has it.
+fn logged(log: &str, before: &str) -> u64 {
+    let (_, rest) = log
+        .split_once(before)
+        .unwrap_or_else(|| panic!("no {before:?}: {log}"));
+    let end = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    rest[..end].parse().unwrap()
 }
 
 /// The space and growth lines once `ok` holds of them.
@@ -6059,13 +6096,13 @@ fn a_default_server_grows_its_store_to_its_maximum() {
     assert_eq!(std::fs::metadata(&f.store).unwrap().len(), 32 * MIB);
 }
 
-/// An upload refused `Space` starts a growth of what it lacked, and the
-/// same upload sent again succeeds. One refused `Busy("space awaits a
-/// checkpoint")` while a snapshot pins the room a delete released waits
-/// for the checkpoint it presses for, finds itself still short, and
-/// grows by what it still lacks; sent again it succeeds too.
+/// An upload the store lacks room for starts a growth of what it lacked
+/// and is held until that gives it, so that a client that never sends one
+/// again is not refused. So is one that awaits a checkpoint while a
+/// snapshot pins the room a delete released: the checkpoint it presses
+/// for leaves it short, and the store grows by what it still lacks.
 #[test]
-fn a_refused_write_starts_a_growth_and_succeeds_when_sent_again() {
+fn an_upload_is_held_until_the_growth_it_starts_gives_it_room() {
     let g = gid();
     let f = Fixture::with_args(
         Some(GROWS),
@@ -6080,17 +6117,12 @@ fn a_refused_write_starts_a_growth_and_succeeds_when_sent_again() {
     let s = Schema::parse(GROWS.as_bytes(), &b).unwrap();
     let mut c = connect(&f, "app", &s, &b);
     let e = c.hello(&digest(GROWS.as_bytes()), "c").unwrap().store_epoch;
-    let big = distinct(6 * MIB, 1);
-    assert_eq!(
-        upload_retrying(&mut c, &big).err(),
-        Some(Error::Aborted(wire::AbortReason::Space))
-    );
+    let id = upload_held(&f, &mut c, &distinct(6 * MIB, 1));
     // The least growth, 8 MiB, is all of this one: no checkpoint during
     // its fill publishes part of it.
     let grown = space_when(&f, "grown once for the upload", |v| {
         v["size_bytes"] > 8 * MIB && state(v) == "idle" && v["grows"] == 1
     });
-    let id = upload_retrying(&mut c, &big).unwrap();
     link_row(&mut c, e, 1, &id);
     let log = f.log_text();
     assert!(
@@ -6101,7 +6133,8 @@ fn a_refused_write_starts_a_growth_and_succeeds_when_sent_again() {
         "{log}"
     );
 
-    // A snapshot pins the 6 MiB a delete releases, until the test ends it.
+    // A snapshot pins the 6 MiB a delete releases, until the upload that
+    // needs them is stored.
     let mut r = connect(&f, "app", &s, &b);
     r.hello(&digest(GROWS.as_bytes()), "r").unwrap();
     r.begin(wire::SNAPSHOT_AGE_MAX_MS).unwrap();
@@ -6114,20 +6147,14 @@ fn a_refused_write_starts_a_growth_and_succeeds_when_sent_again() {
     commit(&mut c, e, 21, &calls);
     let before = space(&f);
     let more = distinct(before["free_bytes"] + 2 * MIB, 2);
-    assert_eq!(
-        c.blob_begin(more.len() as u64, &digest(&more), UPLOAD_MS)
-            .err(),
-        Some(Error::Refused(Refusal::Busy))
-    );
-    assert_eq!(c.message(), "space awaits a checkpoint");
-    let id = upload_retrying(&mut c, &more).unwrap();
+    let id = upload_held(&f, &mut c, &more);
+    r.end().unwrap();
     link_row(&mut c, e, 2, &id);
     // Its growth whole and published: no line or count to come.
     let after = space_when(&f, "the growth published and counted", |v| {
         state(v) == "idle" && v["grow_filled_bytes"] == 0 && v["grows"] >= 2
     });
     assert!(after["size_bytes"] > before["size_bytes"]);
-    r.end().unwrap();
     drop((r, c));
     assert!(f.stop(child).success());
     let log = f.log_text();
@@ -6141,9 +6168,78 @@ fn a_refused_write_starts_a_growth_and_succeeds_when_sent_again() {
     assert_eq!(log.matches("grew to ").count() as u64, after["grows"]);
 }
 
+/// Rows until the store has grown twice, each transaction sent once: one
+/// that lacks room is held until the growth gives it, within its deadline
+/// (5 s), and none is refused. Nothing starts a growth before one lacks.
+#[test]
+fn a_transaction_is_held_until_the_growth_it_starts_gives_it_room() {
+    let g = gid();
+    let f = Fixture::with_args(
+        Some(ROOM),
+        &format!("connections 4\nmax-size 64M\ngrow-below 0\nrole app group {g}\n"),
+        &["--size", "4M"],
+    );
+    let child = f.start();
+    let b = budget();
+    let s = Schema::parse(ROOM.as_bytes(), &b).unwrap();
+    let mut c = connect(&f, "app", &s, &b);
+    let e = c.hello(&digest(ROOM.as_bytes()), "c").unwrap().store_epoch;
+    let start = Instant::now();
+    let (mut id, mut slow) = (0, 0);
+    while space(&f)["grows"] < 2 {
+        assert!(start.elapsed() < HANG, "{}", f.log_text());
+        let asked = Instant::now();
+        match put_rows(&mut c, e, id, 16) {
+            Outcome::Committed { .. } => id += 16,
+            // A disk that takes longer than the deadline for the growth.
+            Outcome::Aborted {
+                reason: wire::AbortReason::Space | wire::AbortReason::Deadline,
+                ..
+            } if asked.elapsed() >= Duration::from_millis(4_900) => slow += 1,
+            o => panic!("{o:?} {}: {}", c.message(), f.log_text()),
+        }
+    }
+    let v = space(&f);
+    assert!(v["space_refusals"] <= slow, "{v:?}");
+    drop(c);
+    assert!(f.stop(child).success());
+    let log = f.log_text();
+    assert!(log.contains("bytes: a request lacked "), "{log}");
+}
+
+/// Room that no growth gives is not waited for: a request is refused
+/// once the filesystem has refused the growth, and at once while the
+/// growth waits for it, or when it could not fit at the maximum.
+#[test]
+fn a_request_is_not_held_for_room_no_growth_gives() {
+    let g = gid();
+    let f = Fixture::with_args(
+        Some(GROWS),
+        &format!("connections 4\nmax-size 32M\ngrow-below 0\nrole app group {g}\n"),
+        &["--size", "8M"],
+    );
+    let child = f.start_limited(10 * MIB);
+    let b = budget();
+    let s = Schema::parse(GROWS.as_bytes(), &b).unwrap();
+    let mut c = connect(&f, "app", &s, &b);
+    c.hello(&digest(GROWS.as_bytes()), "c").unwrap();
+    for (n, size) in [(1, 40), (2, 6), (3, 6)] {
+        let asked = Instant::now();
+        assert_eq!(
+            upload(&mut c, &distinct(size * MIB, n), UPLOAD_MS).err(),
+            Some(Error::Aborted(wire::AbortReason::Space))
+        );
+        assert!(asked.elapsed() < HELD, "{size} MiB: {}", f.log_text());
+        let v = space(&f);
+        assert_eq!(v["space_refusals"], u64::from(n), "{v:?}");
+        assert_eq!(v["grow_failures"] >= 1, n > 1, "{v:?}");
+    }
+    drop(c);
+    assert!(f.stop(child).success());
+}
+
 /// An upload whose free blocks lie in more pieces than it may have is
-/// refused `Space`, the store grows for it and says so, and the same
-/// upload sent again succeeds.
+/// held while the store grows for it, and says so.
 #[test]
 fn an_upload_with_its_room_in_too_many_pieces_grows_the_store_for_itself() {
     let g = gid();
@@ -6175,14 +6271,10 @@ fn an_upload_with_its_room_in_too_many_pieces_grows_the_store_for_itself() {
     let holes = u64::from(rows / 2) * (8 << 10);
     let big = distinct(space(&f)["free_bytes"] - holes / 2, 1);
 
-    assert_eq!(
-        upload_retrying(&mut c, &big).err(),
-        Some(Error::Aborted(wire::AbortReason::Space))
-    );
+    let id = upload_held(&f, &mut c, &big);
     let grown = space_when(&f, "grown once for the upload", |v| {
         v["size_bytes"] > 16 * MIB && state(v) == "idle" && v["grows"] == 1
     });
-    let id = upload_retrying(&mut c, &big).unwrap();
     link_row(&mut c, e, rows, &id);
     drop(c);
     assert!(f.stop(child).success());
@@ -6335,13 +6427,11 @@ fn a_refused_fill_waits_and_a_restart_waits_for_its_tail() {
     let v = space(&f);
     assert!(matches!(state(&v), "waiting" | "filling"), "{v:?}");
     assert_eq!(
-        (
-            v["size_bytes"],
-            v["grow_target_bytes"],
-            v["grow_filled_bytes"]
-        ),
-        (16 * MIB, 32 * MIB, 0)
+        (v["size_bytes"], v["grow_target_bytes"]),
+        (16 * MIB, 32 * MIB)
     );
+    // The slices before the refused one, short of what publishes.
+    assert!(v["grow_filled_bytes"] <= 4 * MIB, "{v:?}");
     assert!(v["grow_failures"] >= 1, "{v:?}");
     // It serves at its size meanwhile.
     let b = budget();
@@ -6353,18 +6443,17 @@ fn a_refused_fill_waits_and_a_restart_waits_for_its_tail() {
     drop(c);
     assert!(f.stop(child).success());
     let log = f.log_text();
+    let at = logged(&log, "growth stopped at ");
+    assert!((16 * MIB..=20 * MIB).contains(&at), "{log}");
     assert!(
-        log.contains(
-            "growth stopped at 16777216 of 33554432 bytes: no space on the filesystem; \
-             again in 1 s"
-        ),
+        log.contains(&format!(
+            "growth stopped at {at} of 33554432 bytes: no space on the filesystem; again in 1 s"
+        )),
         "{log}"
     );
     once_a_minute(&log, "growth stopped at ", since);
-    assert!(
-        log.contains("stopping: growth to 33554432 left at 16777216"),
-        "{log}"
-    );
+    let left = logged(&log, "stopping: growth to 33554432 left at ");
+    assert!((at..=20 * MIB).contains(&left), "{log}");
     assert_eq!(std::fs::metadata(&f.store).unwrap().len(), 20 * MIB);
 
     let child = f.start();
@@ -6536,11 +6625,14 @@ fn grow_ends_a_growth_and_automatic_growth_starts_again() {
         ),
         "{out}"
     );
+    let log = f.log_text();
+    let at = logged(&log, "growth ended at ");
+    assert!((16 * MIB..=20 * MIB).contains(&at), "{log}");
     assert!(
-        f.log_text()
-            .contains("growth ended at 16777216 bytes by the admin's request"),
-        "{}",
-        f.log_text()
+        log.contains(&format!(
+            "growth ended at {at} bytes by the admin's request"
+        )),
+        "{log}"
     );
     // Automatic growth starts again, and is refused again.
     let again = "growing from 16777216 to 33554432 bytes: under grow-below";
@@ -6680,10 +6772,8 @@ fn an_activation_mid_fill_keeps_the_growth_and_what_was_said() {
     let log = f.log_text();
     assert_eq!(log.matches("growing from ").count(), 1, "{log}");
     once_a_minute(&log, "growth stopped at ", since);
-    assert!(
-        log.contains("stopping: growth to 33554432 left at 16777216"),
-        "{log}"
-    );
+    let left = logged(&log, "stopping: growth to 33554432 left at ");
+    assert!((16 * MIB..=20 * MIB).contains(&left), "{log}");
 }
 
 /// A stop while a fill is refused short of its target, its remainder
@@ -6698,27 +6788,29 @@ fn a_stop_publishes_what_a_refused_fill_filled() {
         &format!("connections 4\nmax-size 32M\nrole app group {g}\n"),
         &["--size", "16M"],
     );
-    let child = f.start_limited(26 * MIB);
+    // No whole slice ends at the limit, half the least one past 26 MiB.
+    let limit = 26 * MIB + (64 << 10);
+    let child = f.start_limited(limit);
     let (st, out, err) = grow_run(&f, &["--to", "28M"]);
     assert!(st.success(), "{out}{err}");
-    space_when(&f, "refused a fill", |v| v["grow_failures"] >= 1);
+    // Each try fills some slices more, until the least growth is filled.
+    let v = space_when(&f, "refused past the least growth", |v| {
+        v["grow_failures"] >= 1 && v["grow_filled_bytes"] >= 8 * MIB
+    });
+    assert_eq!(v["size_bytes"], 16 * MIB, "{}", f.log_text());
     assert!(f.stop(child).success());
     let log = f.log_text();
-    assert!(
-        log.contains("growth stopped at 25165824 of 29360128 bytes"),
-        "{log}"
-    );
-    assert!(
-        log.contains("stopping: growth to 29360128 left at 25165824"),
-        "{log}"
-    );
+    let left = logged(&log, "stopping: growth to 29360128 left at ");
+    assert!((24 * MIB..limit).contains(&left), "{log}");
     let child = f.start();
     let v = space(&f);
-    assert_eq!(v["size_bytes"], 24 * MIB, "{}", f.log_text());
+    assert_eq!(v["size_bytes"], left, "{}", f.log_text());
+    let tail = std::fs::metadata(&f.store).unwrap().len() - left;
     assert!(
-        f.log_text()
-            .contains("2097152 bytes past the store's size, 25165824"),
-        "{}",
+        tail > 0
+            && f.log_text()
+                .contains(&format!("{tail} bytes past the store's size, {left}")),
+        "{tail} {}",
         f.log_text()
     );
     assert!(f.stop(child).success());

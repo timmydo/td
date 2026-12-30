@@ -10,7 +10,8 @@
 //! here one at a time: a checkpoint, the last `Prepare` frame,
 //! `Activate`'s begin, cancel and activation, and `Grow`. Before each
 //! maintenance step it calls the engine's growth step and logs what
-//! the growth did (DESIGN.md §16, "Growth").
+//! the growth did (DESIGN.md §16, "Growth"); each pass ends by telling
+//! the requests held for room whether to ask again (`room.rs`).
 
 use super::admin::{self as adm, Body};
 use super::answer;
@@ -114,6 +115,8 @@ pub(crate) struct Writer<'a, 'c, 'd, 's> {
     /// Migration work, and trigram work, that could not progress.
     build_backoff: Option<Instant>,
     trigram_backoff: Option<Instant>,
+    /// The checkpoint the last pass left.
+    checkpoint: u64,
 }
 
 /// The growth as `Stats` names it: its state and target, in blocks.
@@ -265,6 +268,7 @@ impl<'a, 'c, 'd, 's> Writer<'a, 'c, 'd, 's> {
         exec: Option<Executor<'s>>,
         budget: &'a Budget,
     ) -> Self {
+        let checkpoint = engine.superblock().sequence;
         Self {
             hub,
             engine,
@@ -281,6 +285,7 @@ impl<'a, 'c, 'd, 's> Writer<'a, 'c, 'd, 's> {
             dead_done: false,
             build_backoff: None,
             trigram_backoff: None,
+            checkpoint,
         }
     }
 
@@ -583,12 +588,26 @@ impl<'a, 'c, 'd, 's> Writer<'a, 'c, 'd, 's> {
                     self.group(ms, pend.as_deref_mut());
                 }
             }
-            self.grow();
+            let filled = self.grow();
             if let Err(e) = self.maintain(pend.as_deref_mut(), n == 0) {
                 self.hub.log.line(format_args!("maintenance: {e}"));
             }
             self.publish();
+            self.turn(filled);
         }
+    }
+
+    /// Tell the requests held for room what the pass did: they ask again
+    /// after a checkpoint, which alone gives blocks, or, to have their
+    /// need held, after a slice filled for none.
+    fn turn(&mut self, filled: bool) {
+        let sequence = self.engine.superblock().sequence;
+        let turn = sequence != self.checkpoint || (filled && !self.engine.holds_need());
+        self.checkpoint = sequence;
+        let filling = matches!(self.engine.grow_state(), GrowState::Filling { .. });
+        self.hub
+            .room
+            .passed(turn, self.engine.gives_room(), filling);
     }
 
     /// An orderly stop's last checkpoint. A growth under way is ended
@@ -666,11 +685,18 @@ impl<'a, 'c, 'd, 's> Writer<'a, 'c, 'd, 's> {
         }
     }
 
-    /// The engine's growth step, between groups, and its line.
-    fn grow(&mut self) {
+    /// The engine's growth step, between groups, and its line: whether
+    /// it filled a slice.
+    fn grow(&mut self) -> bool {
         match self.engine.grow_step() {
-            Ok(g) => self.grew(g),
-            Err(e) => self.hub.log.line(format_args!("growth: {e}")),
+            Ok(g) => {
+                self.grew(g);
+                g == Grow::Slice
+            }
+            Err(e) => {
+                self.hub.log.line(format_args!("growth: {e}"));
+                false
+            }
         }
     }
 
@@ -1451,6 +1477,7 @@ impl<'a, 'c, 'd, 's> Writer<'a, 'c, 'd, 's> {
         let mut at = 0usize;
         for (k, g) in guards.iter_mut().enumerate() {
             let Some(g) = g.as_mut() else { continue };
+            g.conn.st.short = None;
             let txn = is_txn.get(k).copied().unwrap_or(false);
             let a = if !run.get(k).copied().unwrap_or(false) {
                 if self.exec.is_none() || gen.role(g.conn.st.role).is_none() {
@@ -1481,8 +1508,8 @@ impl<'a, 'c, 'd, 's> Writer<'a, 'c, 'd, 's> {
                                 }
                             }
                         }
-                        if txn && out == Outcome::Rejected(Error::Space) {
-                            hub.engine.space_refusals.fetch_add(1, Ordering::Relaxed);
+                        if let Outcome::Rejected(e) = out {
+                            g.conn.st.short = (txn && super::room::short(&e)).then_some(e);
                         }
                         let a = if txn {
                             answer::txn(&out, res)

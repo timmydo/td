@@ -31,6 +31,7 @@ use crate::log::{
     MAX_RESULT, MAX_TXN_PAYLOAD, PROBE, SECTOR64, TXN_FIXED,
 };
 use crate::overlay::{IdTable, Overlay};
+use crate::pace::{Pace, GROW_WAIT_NS, NEEDED_PAUSE};
 use crate::page::{overflow_pages, Entry, Node, INLINE_MAX, OVERFLOW_PAGES, VALUE_MAX};
 use crate::receipt::{
     self, Head, Status, DAY_MS, GRACE_MS, MAINTENANCE_RECEIPTS, MAX_STATEMENTS, NO_OP_ID,
@@ -858,6 +859,10 @@ pub struct Engine<'d, S: Storage + Copy, C: Clock> {
     /// What the need that last started a growth lacked.
     lacked: Option<Lacked>,
     next_slice_ns: u64,
+    /// When it is, earlier, while a request waits for the room.
+    needed_slice_ns: u64,
+    /// The slices' size.
+    pace: Pace,
     backoff_ns: u64,
     /// When the growth last started, resumed or filled a slice: holds
     /// are spared for space while it fills only as long as it moves.
@@ -1058,6 +1063,8 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
             wanted: None,
             lacked: None,
             next_slice_ns: now,
+            needed_slice_ns: now,
+            pace: Pace::new(db.slice()),
             backoff_ns: BACKOFF_MIN_NS,
             grow_moved_ns: now,
             txn_ops: 0,
@@ -3628,7 +3635,7 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         let slice = self.db.slice();
         while filled < target {
             let to = filled.saturating_add(slice).min(target);
-            if !self.fill(to)? {
+            if self.fill(to, false)?.is_none() {
                 // As at the end: what was filled publishes if a few
                 // checkpoints find the release queue room for it.
                 for _ in 0..FINAL_CHECKPOINTS {
@@ -3659,18 +3666,27 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
     }
 
     /// Fill the storage to `blocks` with one extension under the sync
-    /// gate; false when the filesystem refused it for space, the soft
-    /// failure (DESIGN.md §3). Any other error fails the store.
-    fn fill(&mut self, blocks: u64) -> Result<bool, Error> {
+    /// gate: the time it took, or `None` when the filesystem refused it
+    /// for space, the soft failure (DESIGN.md §3). Any other error fails
+    /// the store. `alone` first syncs what others wrote, which the
+    /// extension's sync would else write and the time count.
+    fn fill(&mut self, blocks: u64, alone: bool) -> Result<Option<u64>, Error> {
         self.live()?;
         let bytes = blocks
             .checked_mul(BLOCK64)
             .ok_or(Error::Invalid("store size"))?;
         let storage = self.store.storage();
-        let r = self.db.synced(|| match storage.extend_to(bytes) {
-            Ok(()) => Ok(true),
-            Err(e) if e.soft() => Ok(false),
-            Err(e) => Err(Error::Io(e)),
+        let clock = self.db.clock();
+        let r = self.db.synced(|| {
+            if alone {
+                storage.sync()?;
+            }
+            let began = clock.monotonic_ns();
+            match storage.extend_to(bytes) {
+                Ok(()) => Ok(Some(clock.monotonic_ns().saturating_sub(began))),
+                Err(e) if e.soft() => Ok(None),
+                Err(e) => Err(Error::Io(e)),
+            }
         });
         match r {
             Err(e) if fatal(&e) => Err(self.fail(e)),
@@ -3707,6 +3723,29 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         self.can_grow()
     }
 
+    /// Whether a request refused for want of blocks may yet find them
+    /// through a growth: one fills, or filled what awaits its publish, or
+    /// may start. Not while one waits for the filesystem.
+    pub fn gives_room(&self) -> bool {
+        match self.grow {
+            GrowState::Filling { .. } => true,
+            GrowState::Waiting { .. } => false,
+            GrowState::Idle => {
+                let published = self.store.superblock().block_count;
+                self.can_grow()
+                    || self
+                        .filled()
+                        .is_ok_and(|f| f >= published.saturating_add(self.least_growth))
+            }
+        }
+    }
+
+    /// Whether a refused request's need is held: a growth that fills
+    /// publishes for it as soon as it may.
+    pub fn holds_need(&self) -> bool {
+        self.wanted.is_some()
+    }
+
     /// Whether automatic growth may start: a step is configured, the
     /// store is at least the least growth under its maximum, and no
     /// wait is running.
@@ -3729,10 +3768,11 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
     /// step, or a need recorded by a refusal for space is still unmet
     /// (one told to wait for a checkpoint, once a checkpoint has
     /// completed since); filling, it raises the target for a larger need,
-    /// then fills one slice once the last slice's own duration has passed
-    /// since it ended; a slice refused for space waits, 1 s doubling to
-    /// 60 s, then fills toward the same target again. A caller that never
-    /// calls it leaves the engine idle.
+    /// then fills one slice once the last slice's own duration, at most
+    /// [`GROW_WAIT_NS`], has passed since it ended, an eighth of that
+    /// while a need is held; a slice refused for space waits, 1 s doubling
+    /// to 60 s, then fills toward the same target again. A caller that
+    /// never calls it leaves the engine idle.
     pub fn grow_step(&mut self) -> Result<Grow, Error> {
         self.live()?;
         self.take_needs()?;
@@ -3746,6 +3786,7 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
             } => {
                 self.grow = GrowState::Filling { target };
                 self.grow_moved_ns = now;
+                self.pace = Pace::new(self.db.slice());
                 Ok(Grow::Resumed)
             }
             GrowState::Waiting { target: None, .. } => {
@@ -3764,7 +3805,7 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
     pub fn grow_due_ns(&self) -> Option<u64> {
         match self.grow {
             GrowState::Idle => None,
-            GrowState::Filling { .. } => Some(self.next_slice_ns),
+            GrowState::Filling { .. } => Some(self.slice_due_ns()),
             GrowState::Waiting { until_ns, .. } => Some(until_ns),
         }
     }
@@ -3792,11 +3833,13 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         Ok(self.start(blocks, Why::Admin, self.db.clock().monotonic_ns()))
     }
 
-    /// Start filling toward `target`; the pacing carries over from the
-    /// last growth's slices.
+    /// Start filling toward `target`. The next slice still waits for the
+    /// last growth's; its size starts anew, as the disk may be slower by
+    /// now.
     fn start(&mut self, target: u64, why: Why, now: u64) -> Grow {
         self.grow = GrowState::Filling { target };
         self.grow_moved_ns = now;
+        self.pace = Pace::new(self.db.slice());
         Grow::Started {
             from: self.store.superblock().block_count,
             target,
@@ -3862,7 +3905,12 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
     fn fill_step(&mut self, mut target: u64, now: u64) -> Result<Grow, Error> {
         let available = self.db.free_set()?.available();
         self.drop_met(available);
-        if let Some(w) = self.wanted.filter(|w| self.judged(w)) {
+        // Counted from a count published mid-slice, a need the target
+        // meets may ask for part of a slice more.
+        if let Some(w) = self
+            .wanted
+            .filter(|w| self.judged(w) && !self.fits(w.need, available, target))
+        {
             let wanted = self.need_target(w.need, available);
             if wanted > target {
                 target = wanted;
@@ -3875,13 +3923,13 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
             self.grow = GrowState::Idle;
             return Ok(Grow::Filled);
         }
-        if now < self.next_slice_ns {
+        if now < self.slice_due_ns() {
             return Ok(Grow::Idle);
         }
-        let to = filled.saturating_add(self.db.slice()).min(target);
-        let filled_slice = self.fill(to)?;
+        let to = filled.saturating_add(self.pace.slice()).min(target);
+        let took = self.fill(to, true)?;
         let end = self.db.clock().monotonic_ns();
-        if !filled_slice {
+        let Some(took) = took else {
             let retry_ns = self.backoff_ns;
             self.backoff_ns = retry_ns.saturating_mul(2).min(BACKOFF_MAX_NS);
             self.grow = GrowState::Waiting {
@@ -3893,17 +3941,32 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
                 target,
                 retry_ns,
             });
-        }
+        };
         self.backoff_ns = BACKOFF_MIN_NS;
         self.grow_moved_ns = end;
-        // At most half the writer's time: the next slice after as long
-        // as this one took.
-        self.next_slice_ns = end.saturating_add(end.saturating_sub(now));
+        // The next slice after as long as this one took: half the
+        // writer's time is the groups'. After a stall those held up need
+        // no longer than the wait.
+        let pause = took.min(GROW_WAIT_NS);
+        self.next_slice_ns = end.saturating_add(pause);
+        self.needed_slice_ns = end.saturating_add(pause / NEEDED_PAUSE);
+        self.pace.filled(to.saturating_sub(filled), took);
         if to >= target {
             self.grow = GrowState::Idle;
             return Ok(Grow::Filled);
         }
         Ok(Grow::Slice)
+    }
+
+    /// When the next slice is due: past the last one's pause, a shorter
+    /// one while a request waits for the room, or for a checkpoint that
+    /// may not give it.
+    fn slice_due_ns(&self) -> u64 {
+        if self.wanted.is_some() {
+            self.needed_slice_ns
+        } else {
+            self.next_slice_ns
+        }
     }
 
     /// Forget a need the free blocks now meet.
@@ -3984,35 +4047,39 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
     fn need_target(&self, need: Need, available: u64) -> u64 {
         let published = self.store.superblock().block_count;
         let slice = self.db.slice();
-        let layout = self.db.layout();
-        let grid_first = self.store.grid_first();
         let capacity = self.capacity;
         let at = |k: u64| {
             published
                 .saturating_add(k.saturating_mul(slice))
                 .min(capacity)
         };
-        let fits = |t: u64| {
-            let reserve = space_reserve(t.saturating_sub(grid_first));
-            available.saturating_add(t.saturating_sub(published))
-                >= need.blocks(reserve).saturating_add(layout.need(t))
-        };
         let mut lo = self.least_growth / slice;
         let mut hi = capacity.saturating_sub(published).div_ceil(slice);
-        if !fits(at(hi)) {
+        if !self.fits(need, available, at(hi)) {
             return capacity;
         }
         // A slice adds more blocks than the reserve and the pages rise
         // by, so the counts that fit are those from one on: bisect.
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            if fits(at(mid)) {
+            if self.fits(need, available, at(mid)) {
                 hi = mid;
             } else {
                 lo = mid + 1;
             }
         }
         at(lo)
+    }
+
+    /// Whether `need` finds its blocks at the count `t`, as
+    /// [`need_target`](Self::need_target) says.
+    fn fits(&self, need: Need, available: u64, t: u64) -> bool {
+        let published = self.store.superblock().block_count;
+        let reserve = space_reserve(t.saturating_sub(self.store.grid_first()));
+        available.saturating_add(t.saturating_sub(published))
+            >= need
+                .blocks(reserve)
+                .saturating_add(self.db.layout().need(t))
     }
 
     /// Whether a checkpoint is due to publish a growth: one would

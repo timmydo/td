@@ -151,8 +151,8 @@ fn db<'m>(
     growing(budget, m, frames, 0, SLICE_BLOCKS)
 }
 
-/// [`db`] for a store that may grow to `max` blocks in slices of
-/// `slice`.
+/// [`db`] for a store that may grow to `max` blocks in slices of at
+/// most `slice`.
 pub(crate) fn growing<'m>(
     budget: &td_alloc::Budget,
     m: &'m Metered,
@@ -929,7 +929,7 @@ fn blocks(m: &Metered) -> Result<u64, Fail> {
 }
 
 /// A growth's two costs (DESIGN.md §16, "Growth"): what a fill appends
-/// a second against its slice, each slice written and synced, and a
+/// a second against its largest slice, each written and synced, and a
 /// commit's wait on the writer beside a paced fill, against none.
 pub(crate) fn grow(b: &mut Bench<'_>) -> Result<(), Fail> {
     let path = at(b.dir, "grow")?;
@@ -1047,7 +1047,7 @@ fn publish(b: &mut Bench<'_>, path: &Path) -> Result<(), Fail> {
 /// One writer pass after another, each the growth's step and a group
 /// of one put, as the server's writer makes them: the time a commit
 /// that arrived as the pass began waits, with no fill, and beside a
-/// paced fill in slices of each size.
+/// paced fill in slices of at most each size.
 fn beside(b: &mut Bench<'_>, path: &Path) -> Result<(), Fail> {
     let rows = b.pick(20_000u64, 500);
     let passes = b.pick(2000usize, 20);
