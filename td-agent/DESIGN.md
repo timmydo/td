@@ -1090,12 +1090,14 @@ subscribed collection supplies the first serial, including when
 reporting a model configuration or budget error. While
 that row is open, show the latest requested tool in the window.
 Store each call in the conversation's ordinary call and result events
-with the arguments the model wrote, the broker's status, the text the
+with the arguments the model wrote, or the start and length of ones
+longer than their tool takes, the broker's status, the text the
 tool returned and, as what the log alone keeps, the window list that
 followed. Give every model request a notice with its step and step
 limit, model, finish reason or failure, body size, duration, token
 counts and cost, and the turn a closing one with its totals. Keep the
-reply's text and reasoning. The requests that decide a command have no
+reply's text and reasoning, cut with its length where a line of the log
+could not hold it. The requests that decide a command have no
 notice: their cost is in that of the reply that asked for it, and what
 they said in its approval. Each event has the time it happened,
 although the turn is saved when it ends. Replace every form of the

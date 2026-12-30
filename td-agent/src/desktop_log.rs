@@ -17,6 +17,64 @@ pub(super) const REPEATED: &str = "Not run again. You already have this result."
 const UNSENT: &str = "The turn ended before the model was given this.";
 /// The answer logged for a turn the seat gave no record of.
 const CUT_OFF: &str = "Cut off: the prompt closed, the screen locked, or the task was stopped.";
+/// The bytes a reply's texts and arguments share in its line of the log. The
+/// rest is for 32 calls' ids and names and the line's own fields.
+const LINE: usize = store::MAX_LINE - 32 * 1024;
+/// The start kept of arguments too long to have run.
+const START: usize = 512;
+
+/// The bytes `text` takes in a line of the log.
+fn escaped(text: &str) -> usize {
+    struct Count(usize);
+    impl std::fmt::Write for Count {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            self.0 = self.0.saturating_add(s.len());
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    let _ = td_json::write_escaped(text, &mut count);
+    count.0
+}
+
+/// `text`, or its start and its length when it takes more than `room`, which
+/// it uses up: past a line's bound the whole turn would be lost.
+fn short(admission: &td_alloc::Alloc, text: String, room: &mut usize) -> Option<String> {
+    let size = escaped(&text);
+    if size <= *room {
+        *room -= size;
+        return Some(text);
+    }
+    // A byte takes at most six, as \u0000 does.
+    let start = text.get(..text.floor_char_boundary(*room / 6))?;
+    *room = 0;
+    td_alloc::format_in(
+        admission,
+        format_args!("{start} [cut: {} bytes in all]", text.len()),
+    )
+    .ok()
+}
+
+/// The arguments of a call as the log keeps them: whole when they could have
+/// run, else as an object with their start and length. Only a reply's first
+/// call can be a command, so the others are held to the other tools' bound.
+fn arguments(admission: &td_alloc::Alloc, call: &store::Call, first: bool) -> Option<String> {
+    let text = call.arguments.as_str();
+    let most = if first {
+        super::most_arguments(&call.name)
+    } else {
+        super::MAX_ARGUMENTS
+    };
+    if text.len() <= most {
+        return td_alloc::string_in(admission, text).ok();
+    }
+    let start = super::Quoted(text.get(..text.floor_char_boundary(START))?);
+    td_alloc::format_in(
+        admission,
+        format_args!(r#"{{"cut":{start},"bytes":{}}}"#, text.len()),
+    )
+    .ok()
+}
 
 /// One decision about a step's command: what, by whom and why, as a
 /// conversation logs it (DESIGN.md §11).
@@ -449,6 +507,7 @@ fn write(
             continue;
         }
         let mut calls = Vec::new();
+        let mut room = LINE;
         for (n, step) in made.iter().enumerate() {
             let id =
                 td_alloc::format_in(&admission, format_args!("desktop-{started}-{}", index + n))
@@ -456,17 +515,24 @@ fn write(
             let call = store::Call {
                 id,
                 name: copy(&step.call.name)?,
-                arguments: copy(&step.call.arguments)?,
+                arguments: arguments(&admission, &step.call, n == 0).ok_or_else(String::new)?,
             };
+            room = room.saturating_sub(escaped(&call.arguments));
             td_alloc::push_in(&admission, &mut calls, call).map_err(|_| String::new())?;
         }
+        let mut fit = |text: Option<String>| {
+            text.map(|text| short(&admission, text, &mut room).ok_or_else(String::new))
+                .transpose()
+        };
+        let content = fit(reply.content.take())?;
+        let reasoning = fit(reply.reasoning.take())?;
         let asked = log
             .append_at(
                 reply.time,
                 Kind::Assistant {
                     request: started,
-                    content: reply.content.take(),
-                    reasoning: reply.reasoning.take(),
+                    content,
+                    reasoning,
                     details: None,
                     finish: copy(&reply.outcome)?,
                     incomplete: false,
@@ -540,6 +606,11 @@ fn write(
         .map_err(|_| String::new())?;
         Conversation::append(&mut log, Kind::Notice { text })?;
     }
+    let mut room = LINE;
+    let content = short(&admission, content, &mut room).ok_or_else(String::new)?;
+    let reasoning = reasoning
+        .map(|text| short(&admission, text, &mut room).ok_or_else(String::new))
+        .transpose()?;
     Conversation::append(
         &mut log,
         Kind::Assistant {
@@ -1207,5 +1278,71 @@ mod tests {
         let asked = |e: &&Event| matches!(&e.kind, Kind::Approval { .. });
         assert_eq!(events.iter().filter(asked).count(), 2);
         assert!(slot.is_none() && ended.is_empty());
+    }
+
+    #[test]
+    fn a_turn_with_arguments_past_a_line_is_logged_with_their_start() {
+        let tmp = td_fs::TempDir::new("desktop-long").unwrap();
+        let state = StateDir::at(tmp.path().to_path_buf());
+        state.ensure().unwrap();
+        let a = td_alloc::Alloc::UNLIMITED;
+        let mut progress = super::super::session::Progress::default();
+        progress.replies.push(Reply {
+            content: Some("\u{1}".repeat(store::MAX_LINE)),
+            reasoning: Some("so".into()),
+            outcome: "tool_calls".into(),
+            ..Default::default()
+        });
+        // The most a reply can carry: a command that ran, one that was too
+        // long to, and as many as fit beside them that did not.
+        let ran = format!(
+            r#"{{"command":"{}"}}"#,
+            "\\\"".repeat((td_agent_prompt::COMMAND - 14) / 2)
+        );
+        let long = "é".repeat(2 * store::MAX_LINE);
+        for (name, arguments) in [("run_command", &ran), ("run_command", &long)]
+            .into_iter()
+            .chain([("look", &"\u{1}".repeat(super::super::MAX_ARGUMENTS)); 30])
+        {
+            let call = store::Call {
+                id: "1".into(),
+                name: name.into(),
+                arguments: arguments.clone(),
+            };
+            progress.called(&a, &call).unwrap();
+        }
+        assert_eq!(progress.activity.len(), super::super::MAX_CALLS);
+        let mut record = [0; RECORD];
+        record[0] = 3;
+        record[1..33].fill(b'a');
+        record[33..38].copy_from_slice(b"Hello");
+        record[33 + td_agent_prompt::QUESTION..35 + td_agent_prompt::QUESTION]
+            .copy_from_slice(b"Hi");
+        let turn = Turn {
+            replies: std::mem::take(&mut progress.replies),
+            steps: std::mem::take(&mut progress.activity),
+            answer: Some("x".repeat(store::MAX_LINE)),
+            ..Default::default()
+        };
+        let row = save(&state, &record, turn).unwrap();
+        let events = store::read_log(&state, &row.id).unwrap();
+        let replies: Vec<_> = events
+            .iter()
+            .filter_map(|e| match &e.kind {
+                Kind::Assistant { content, calls, .. } => Some((content.as_deref()?, calls)),
+                _ => None,
+            })
+            .collect();
+        let (content, calls) = replies[0];
+        let bytes = store::MAX_LINE;
+        assert!(content.ends_with(&format!("\u{1} [cut: {bytes} bytes in all]")));
+        assert_eq!(calls[0].arguments, ran);
+        let cut = td_json::parse(&calls[1].arguments).unwrap();
+        assert_eq!(cut.get("bytes").unwrap().as_u64(), Some(long.len() as u64));
+        assert_eq!(
+            cut.get("cut").unwrap().as_str().unwrap(),
+            "é".repeat(START / 2)
+        );
+        assert!(replies[1].0.ends_with(" bytes in all]"));
     }
 }
