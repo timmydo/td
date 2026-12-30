@@ -23,8 +23,8 @@ path = "src/main.rs"
 [dependencies]
 # td-net speaks HTTP/1.1 and HTTP/2 itself (src/transport over td-h1, td-h2
 # and td-url); rustls carries its TLS. td-primitives is td-net's TLS and
-# signature cryptography,
-# sha2 its file hashing: td-tls-provider puts td-primitives behind rustls,
+# signature cryptography and handles file hashing.
+# td-tls-provider puts td-primitives behind rustls,
 # td-release signs with it and td-test-https mints with it. rustls names no
 # crypto backend: `custom-provider` is what stops it ever falling back on a
 # built-in one. ring stays listed in Cargo.lock because rustls-webpki names it
@@ -34,7 +34,6 @@ path = "src/main.rs"
 # webpki-roots is the trust store the transport's public roots are; the exact
 # pin is the reviewed store.
 rustls = { version = "0.23.49", default-features = false, features = ["custom-provider", "std", "tls12"] }
-sha2 = "0.11"
 webpki-roots = "=1.0.12"
 td-alloc = { path = "../td-alloc" }
 td-inflate = { path = "../td-inflate" }

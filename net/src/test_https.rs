@@ -65,9 +65,9 @@ use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer, ServerNam
 use rustls::{
     ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection, StreamOwned,
 };
-use sha2::Digest;
 use td_primitives::ec::p256;
 use td_primitives::random;
+use td_primitives::sha::{Digest, Sha256};
 
 const VALID_SECS: u64 = 24 * 60 * 60;
 /// Validity starts this far back, so a guest clock that steps
@@ -182,7 +182,7 @@ impl Key {
 
     /// RFC 7093 §2 method 1: SHA-256 of the public key, cut to 160 bits.
     fn id(&self) -> Vec<u8> {
-        let digest = sha2::Sha256::digest(self.public);
+        let digest = Sha256::digest(&self.public);
         digest.get(..20).unwrap_or(&[]).to_vec()
     }
 

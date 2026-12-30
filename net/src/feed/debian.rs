@@ -16,8 +16,7 @@
 //
 // InRelease's signature is not checked: the index hashes it lists only steer
 // discovery, and what a build trusts is the reviewed lock diff.
-use super::{download_verified, sources_dir, write_atomic};
-use sha2::{Digest, Sha256};
+use super::{download_verified, hex_sha256, sources_dir, write_atomic};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -764,10 +763,6 @@ fn tar_member<'a>(tar: &'a [u8], path: &str) -> Option<&'a [u8]> {
     }
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    crate::sig::to_hex(&Sha256::digest(bytes))
-}
-
 fn json_str<'a>(value: &'a td_engine::json::Json, key: &str) -> Option<&'a str> {
     value.get(key).and_then(td_engine::json::Json::as_str)
 }
@@ -919,7 +914,7 @@ fn render(spec_text: &str, spec: &Spec, resolved: &Resolved) -> Result<String, S
 
 fn fetch_verified(url: &str, want_hex: &str, want_size: u64) -> Result<Vec<u8>, String> {
     let body = crate::http::get_body(url)?;
-    if u64::try_from(body.len()).ok() != Some(want_size) || sha256_hex(&body) != want_hex {
+    if u64::try_from(body.len()).ok() != Some(want_size) || hex_sha256(&body) != want_hex {
         return Err(format!("{url} does not match its InRelease entry"));
     }
     Ok(body)
@@ -945,7 +940,7 @@ fn image_layer(spec_text: &str, repository: &str, tag: &str) -> Result<(String, 
     let index_body = crate::http::get_registry_manifest(&format!("{manifests}/{tag}"))?;
     let index_text = std::str::from_utf8(&index_body).map_err(|_| "index is not UTF-8")?;
     let index_json = td_engine::json::parse(index_text)?;
-    let index = format!("sha256:{}", sha256_hex(&index_body));
+    let index = format!("sha256:{}", hex_sha256(&index_body));
     let recorded = spec_text
         .lines()
         .find_map(|line| line.strip_prefix("index "))
@@ -1011,7 +1006,7 @@ fn resolve_lock(path: &Path) -> Result<(), String> {
         let text =
             std::str::from_utf8(&packages).map_err(|_| format!("{dists} index is not UTF-8"))?;
         universe.add_index(archive, text)?;
-        inreleases.push((archive.clone(), suite.clone(), sha256_hex(&inrelease)));
+        inreleases.push((archive.clone(), suite.clone(), hex_sha256(&inrelease)));
     }
 
     let packages = resolve(&universe, &installed, &spec.want)?;

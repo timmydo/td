@@ -19,7 +19,6 @@
 //
 // Pure-Rust TLS (td-net's own transport, rustls/td-primitives), no node/curl/openssl. The loopback server uses
 // only std::net, so it adds no crate to the vendored closure.
-use sha2::{Digest, Sha256};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -27,6 +26,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use td_primitives::sha::{Digest, Sha256};
 
 const MAX_FETCH_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 

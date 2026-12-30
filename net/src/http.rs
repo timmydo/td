@@ -516,12 +516,11 @@ fn get_registry_manifest_with(
     blob: &RegistryBlob,
     digest: Option<&str>,
 ) -> Result<Vec<u8>, String> {
-    use sha2::Digest as _;
     let mut last = String::new();
     for attempt in 1..=ATTEMPTS {
         match registry_manifest_once(&Limit::Idle.agent(false)?, url, blob) {
             Ok(body) => {
-                let got = crate::sig::to_hex(&sha2::Sha256::digest(&body));
+                let got = crate::feed::hex_sha256(&body);
                 return match digest {
                     Some(want) if want != got => Err(format!(
                         "{url}: manifest hashes to sha256:{got}, not the digest asked for"

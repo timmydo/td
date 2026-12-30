@@ -1,6 +1,6 @@
 // td-feed — td's OWN local HTTP mirror of the artifacts this repo downloads over the
 // network. A sibling of fetch/ (td-fetch) reusing the same pure-Rust HTTP(S)+sha256 stack
-// (td-net's own transport + rustls/td-primitives + sha2); the mirror server uses only std::net (no extra crate).
+// (td-net's own transport + rustls/td-primitives); the mirror server uses only std::net (no extra crate).
 //
 // It is run as a SHARED, persistent host daemon (`td-feed ensure-serve`) serving a shared
 // store across worktrees, so a td-native download happens ONCE. Two verification layers:
@@ -33,7 +33,6 @@ mod debian;
 mod outdated;
 mod vendor;
 
-use sha2::{Digest, Sha256};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, Write};
 use std::net::{TcpListener, TcpStream};
@@ -44,6 +43,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use td_primitives::sha::{Digest, Sha256};
 
 const SERVE_WORKERS: usize = 8;
 const SERVE_WORKER_STACK_BYTES: usize = 512 * 1024;
@@ -3703,11 +3703,31 @@ pub(crate) mod tests {
     use std::io::Read;
     use std::path::PathBuf;
 
+    #[test]
+    fn network_lock_excludes_external_sha2() {
+        let lock = parse_locked_cargo_sources(include_str!("../Cargo.lock")).unwrap();
+        assert!(
+            lock.registry.iter().all(|package| package.name != "sha2"),
+            "td-net uses td-primitives for SHA-256"
+        );
+    }
+
+    #[test]
+    fn streamed_and_single_update_match_million_a_vector() {
+        let bytes = vec![b'a'; 1_000_000];
+        let expected = "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0";
+        assert_eq!(super::hex_sha256(&bytes), expected);
+        assert_eq!(
+            super::reader_sha256_before(&mut bytes.as_slice(), 1_000_000, None).unwrap(),
+            expected
+        );
+    }
+
     fn locked(name: &str, version: &str, bytes: &[u8]) -> LockedRegistryPackage {
         LockedRegistryPackage {
             name: name.into(),
             version: version.into(),
-            checksum: crate::sig::to_hex(&<sha2::Sha256 as sha2::Digest>::digest(bytes)),
+            checksum: super::hex_sha256(bytes),
         }
     }
 

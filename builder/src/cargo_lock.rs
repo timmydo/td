@@ -88,19 +88,20 @@ checksum = \"48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf\"\
     }
 
     #[test]
-    fn parse_lock_checksums_covers_the_real_td_net_lock() {
-        // The td-net crate-closure warm vendors 34 crates; the parser must see at
-        // least 30 in the real net/Cargo.lock (drift guard: a lockfile-format change
-        // that blinds the parser reds here, not as a silently-cold warm).
-        let lock =
-            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../net/Cargo.lock"))
-                .unwrap();
+    fn parse_lock_checksums_covers_the_real_fd_lock() {
+        // A new lock format must not silently leave the vendor cache cold.
+        let lock = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../recipes/locks/fd/Cargo.lock"
+        ))
+        .unwrap();
         let got = parse_lock_checksums(&lock);
-        assert!(
-            got.len() >= 30,
-            "only {} checksummed packages parsed",
-            got.len()
-        );
+        let sources = lock
+            .lines()
+            .filter(|line| line.starts_with("source = "))
+            .count();
+        assert!(sources > 0);
+        assert_eq!(got.len(), sources);
         assert!(
             got.iter()
                 .all(|(n, v, s)| !n.is_empty() && !v.is_empty() && s.len() == 64),
