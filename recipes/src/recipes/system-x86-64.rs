@@ -1437,6 +1437,7 @@ const TD_UTIL_APPLETS: &[&str] = &[
     "unlink",
     "basename",
     "dirname",
+    "pwd",
 ];
 
 /// The core file/text userland, served by the uutils `coreutils` multicall (#547). Every
@@ -1447,10 +1448,10 @@ const TD_UTIL_APPLETS: &[&str] = &[
 /// declared and stages it at its canonical path. uutils is dynamically linked, so — unlike static busybox — it pulls its
 /// reachable runtime store closure onto the erofs root.
 const UUTILS_APPLETS: &[&str] = &[
-    "ls", "cat", "echo", "printf", "pwd", "cp", "mv", "rm", "mkdir", "rmdir", "ln", "id", "env",
-    "df", "du", "chmod", "chown", "sleep", "sync", "wc", "head", "tail", "sort", "date", "whoami",
-    "tty", "dd", "mktemp", "seq", "touch", "mknod", "kill", "readlink", "printenv", "cut", "tr",
-    "expr", "tee", "uniq", "install", "mkfifo", "timeout", "yes", "fold", "stat",
+    "ls", "cat", "echo", "printf", "cp", "mv", "rm", "mkdir", "rmdir", "ln", "id", "env", "df",
+    "du", "chmod", "chown", "sleep", "sync", "wc", "head", "tail", "sort", "date", "whoami", "tty",
+    "dd", "mktemp", "seq", "touch", "mknod", "kill", "readlink", "printenv", "cut", "tr", "expr",
+    "tee", "uniq", "install", "mkfifo", "timeout", "yes", "fold", "stat",
 ];
 
 enum CoreProbe {
@@ -4941,6 +4942,7 @@ fn td_util_probe_args(applet: &str) -> &'static str {
 
 fn td_util_probe_command(applet: &str) -> String {
     let whole = match applet {
+        "pwd" => Some("/bin/pwd -P"),
         "dirname" => Some("/bin/dirname /etc/os-release"),
         "basename" => Some("/bin/basename /etc/os-release"),
         // Append the status so command substitution cannot trim stray newlines.
@@ -14795,7 +14797,7 @@ td_login() {
     #[test]
     fn static_core_commands_have_one_provider() {
         const STATIC_CORE: &[&str] = &[
-            "uname", "true", "false", "link", "unlink", "basename", "dirname",
+            "uname", "true", "false", "link", "unlink", "basename", "dirname", "pwd",
         ];
         let Step::ToolFarm { links } = post_rust_tool_farm() else {
             panic!("missing build tools");

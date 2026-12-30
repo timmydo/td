@@ -168,6 +168,7 @@ const APPLETS: &[(&str, Applet)] = &[
     ("od", Applet::Text(od::run)),
     ("printf", Applet::Text(printf::run)),
     ("ps", Applet::Text(ps::run)),
+    ("pwd", Applet::Bytes(pathnames::pwd)),
     ("readlink", Applet::Text(fileops::readlink)),
     ("reset", Applet::Native(reset::run)),
     ("rm", Applet::Text(fileops::rm)),

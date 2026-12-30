@@ -176,3 +176,56 @@ pub fn dirname(a: &Alloc, args: &[OsString]) -> Result<u8, String> {
         }
     })
 }
+
+pub fn pwd(a: &Alloc, args: &[OsString]) -> Result<u8, String> {
+    const HELP: &str =
+        "Usage: pwd [-LP]\nPrint the physical directory (-P) or verified logical path (-L).\n";
+    let mut logical = false;
+    let mut end = false;
+    for arg in args {
+        let bytes = arg.as_bytes();
+        match bytes {
+            _ if end => return Err(invalid(a, HELP)),
+            b"--" => end = true,
+            b"-h" | b"--help" => {
+                crate::emit(HELP)?;
+                return Ok(0);
+            }
+            b"-V" | b"--version" => {
+                crate::emit("pwd (td-util) 0.1.0\n")?;
+                return Ok(0);
+            }
+            b"--logical" => logical = true,
+            b"--physical" => logical = false,
+            [b'-', rest @ ..] if !rest.is_empty() => {
+                for flag in rest {
+                    logical = match flag {
+                        b'P' => false,
+                        b'L' => true,
+                        _ => return Err(invalid(a, HELP)),
+                    }
+                }
+            }
+            _ => return Err(invalid(a, HELP)),
+        }
+    }
+    let current = std::env::current_dir().map_err(|e| invalid(a, e))?;
+    let pwd = logical
+        .then(|| std::env::var_os("PWD"))
+        .flatten()
+        .filter(|value| {
+            let path = std::path::Path::new(value);
+            path.is_absolute()
+                && !value
+                    .as_bytes()
+                    .split(|&b| b == b'/')
+                    .any(|s| matches!(s, b"." | b".."))
+                && path.canonicalize().is_ok_and(|p| p == current)
+        });
+    let name = pwd.as_deref().unwrap_or_else(|| current.as_os_str());
+    let mut out = io::stdout().lock();
+    print(&mut out, name.as_bytes(), false)
+        .and_then(|_| out.flush())
+        .map_err(|e| invalid(a, e))?;
+    Ok(0)
+}
