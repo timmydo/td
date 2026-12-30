@@ -958,7 +958,11 @@ fn section(html: &str, topic: &str) -> String {
 /// in, and what its row and its page say.
 const HELD_UP: &[(&str, &str, &str)] = &[
     ("approved", "standing", ""),
-    ("held", "hold", "On hold: not checked and not landed"),
+    (
+        "held",
+        "hold",
+        "On hold: it does not land and is checked last",
+    ),
     ("wait", "fix", "Waiting for a fix: a review asks for one"),
     (
         "part",
@@ -2010,9 +2014,14 @@ fn a_pr_sent_back_holds_up_the_one_on_top_only_while_it_is_there() {
         }
         pile.prepare();
         if end == "closed" {
-            // The commits are its own now, so the owner looks at them first.
-            assert!(pile.check("pass").is_empty());
+            // The commits are its own now, so it lands once the owner has
+            // looked at them.
+            opinion::review_on(&pile.f, UPPER, "approve", "");
+            assert_eq!(named(&pile.check("pass")), Some(UPPER));
+            assert!(pile.line.land().is_empty());
             moves::release(&pile, UPPER);
+            assert_eq!(pile.line.land(), [UPPER]);
+            continue;
         }
         // An amended one may have a check of its own first.
         let mut last = None;

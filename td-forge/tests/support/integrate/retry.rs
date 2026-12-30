@@ -365,7 +365,7 @@ fn a_retried_check_on_main_waits_while_nothing_may_land() {
     c.owner("hold-landing");
     waits(
         "On hold until the owner releases it",
-        "On hold: not checked and not landed",
+        "On hold: it does not land and is checked last",
     );
     c.owner("release-landing");
     due();
@@ -441,12 +441,8 @@ fn an_attempt_that_an_override_ended_is_no_retry() {
     opinion::review(&f, "wait", "Fix it.");
     assert_eq!(f.run(CLAIM), "");
     opinion::review(&f, "approve", "");
-    let id = standing(&f).first().unwrap().clone();
-    f.run(&["hold-landing", "repo", &id]);
-    assert_eq!(f.run(CLAIM), "");
     let page = pr(&f, &q);
     assert!(page.contains("Manual attempt"), "{page}");
-    f.run(&["release-landing", "repo", &id]);
     check(&f, "pass");
 }
 

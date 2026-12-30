@@ -57,6 +57,8 @@ pub(super) enum Turn {
     Approved,
     Reviewed,
     Rest,
+    /// The owner keeps it from landing, so its author only learns something.
+    Held,
 }
 
 impl Turn {
@@ -67,7 +69,7 @@ impl Turn {
                 Self::Rest => Self::Reviewed,
                 Self::Reviewed => Self::Approved,
                 Self::Approved => Self::Ready,
-                Self::Result | Self::Ready => return turn,
+                Self::Result | Self::Ready | Self::Held => return turn,
             };
         }
         turn
@@ -99,7 +101,7 @@ impl Push {
         let asked = self.asked && !exact;
         if self.due == Due::Nothing {
             Err(Why::Nothing)
-        } else if self.held && !asked {
+        } else if self.held && exact {
             Err(Why::Owner)
         } else if self.stacked {
             Err(Why::Below)
@@ -108,7 +110,8 @@ impl Push {
         } else if self.lost {
             Err(Why::Lost)
         } else if self.due == Due::Result {
-            Ok(Turn::Result)
+            let last = self.held && !asked;
+            Ok(if last { Turn::Held } else { Turn::Result })
         } else if asked {
             Ok(Turn::Ready)
         } else if let Some(who) = self.fix {
@@ -121,6 +124,8 @@ impl Push {
             Err(Why::Landing)
         } else if exact && !self.reviewed {
             Err(Why::Review)
+        } else if self.held {
+            Ok(Turn::Held)
         } else {
             let turn = match (self.approved, self.reviewed) {
                 (true, true) => Turn::Ready,
@@ -618,9 +623,10 @@ impl Plan {
         Ok(true)
     }
 
-    /// Whether a full check waits for a builder only.
+    /// Whether a full check waits for a builder only. One of a push on hold
+    /// has time.
     fn full(&self) -> bool {
-        let full = |s: &Step| s.kind != Kind::Record && !self.waits(s);
+        let full = |s: &Step| s.kind != Kind::Record && s.turn != Turn::Held && !self.waits(s);
         self.steps.iter().any(full)
     }
 }
@@ -831,10 +837,11 @@ mod tests {
                 // The first row that fits, as DESIGN.md lists them.
                 let rows = [
                     (due == Due::Nothing, Err(Why::Nothing)),
-                    (push.held && !asked, Err(Why::Owner)),
+                    (push.held && exact, Err(Why::Owner)),
                     (push.stacked, Err(Why::Below)),
                     (push.large, Err(Why::Large)),
                     (push.lost, Err(Why::Lost)),
+                    (due == Due::Result && push.held && !asked, Ok(Turn::Held)),
                     (due == Due::Result, Ok(Turn::Result)),
                     (asked, Ok(Turn::Ready)),
                     (push.fix.is_some(), Err(Why::Held(Holder::Agent))),
@@ -842,6 +849,7 @@ mod tests {
                     (push.after, Err(Why::After)),
                     (exact && !push.landing, Err(Why::Landing)),
                     (exact && !push.reviewed, Err(Why::Review)),
+                    (push.held, Ok(Turn::Held)),
                     (push.approved && push.reviewed, Ok(Turn::Ready)),
                     (push.approved, Ok(Turn::Approved)),
                     (push.reviewed, Ok(Turn::Reviewed)),
@@ -854,7 +862,10 @@ mod tests {
                     waited_ms: u64::MAX,
                     ..push
                 };
-                let later = want.map(|t| if t == Turn::Result { t } else { Turn::Ready });
+                let later = want.map(|t| match t {
+                    Turn::Result | Turn::Held => t,
+                    _ => Turn::Ready,
+                });
                 assert_eq!(old.turn(), later, "{due:?} {bits:010b}");
                 seen += 1;
             }

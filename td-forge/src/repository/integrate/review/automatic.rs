@@ -125,7 +125,7 @@ fn words(
             "Yours to land; later pushes still land when ready"
         })?;
     } else if mark.consent.held {
-        page.text("On hold: not checked and not landed")?;
+        page.text("On hold: it does not land and is checked last")?;
         for run in &mark.consent.unseen {
             page.text(". You have not approved ")?;
             foreign(page, run, &mark.consent.topic)?;

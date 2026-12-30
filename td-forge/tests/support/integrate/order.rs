@@ -101,8 +101,9 @@ impl Known {
     /// The less, the sooner it is checked; none if it is not.
     fn turn(&self) -> Option<(u8, usize)> {
         let turn = match (self.approved, self.review) {
-            _ if !self.due || self.held => return None,
+            _ if !self.due => return None,
             (_, Some(false)) => return None,
+            _ if self.held => 6,
             (true, Some(true)) => 2,
             (true, None) => 3,
             (false, Some(true)) => 4,

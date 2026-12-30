@@ -1542,6 +1542,7 @@ words.
 | 3 | A full check, approved, and no review allows it yet |
 | 4 | A full check, not approved, and a review allows it |
 | 5 | A full check, neither |
+| 6 | A check of a push on hold: it cannot land, but its author learns the result |
 
 A review does not allow a push while another is `wanted` or `reviewing`.
 The full check on a moved main that only a landing by itself needs has
@@ -1556,10 +1557,12 @@ them.
 For every six hours since its push was first prepared, a full check moves
 up one turn, but not past turn 2. There it is among the oldest. So a push
 is checked in the end, whatever is pushed, approved and reviewed meanwhile.
+One on hold stays in turn 6.
 
 These get no check. The first that holds is the reason told:
 
-- a branch on hold;
+- for the full check on a moved main, a branch on hold: only its landing
+  needs that one;
 - a PR on [another](#stacks), except in a group;
 - a candidate whose commits are too large for a check, which reads one
   bundle of at most 256 MiB;
@@ -1578,8 +1581,8 @@ These get no check. The first that holds is the reason told:
 
 A push's own check, or its result check, that `retry-check` put back goes
 with the approved and reviewed ones, and neither a hold nor a
-review keeps it back. The check on a moved main has no such privilege. A
-retry that the operator pins to one connection or runs by hand is held up
+review keeps it back or puts it last. The check on a moved main has no such
+privilege. A retry that the operator pins to one connection or runs by hand is held up
 by neither the turn nor these reasons, but for that check. A PR on another
 has no check of its own in any case.
 
@@ -3699,8 +3702,9 @@ failed, also on the current main, and an [agent's
 review](#agents-reviews) allows it while none holds it. Until its review
 has come it is not in the line, nor while another one is `wanted` or
 `reviewing`: one that asks to wait would waste a check of hours. A branch
-outside the line that is not on hold still gets the checks every push gets,
-in [their order](#the-order-of-checks). A pause leaves the line as it is.
+outside the line still gets the checks every push gets, in [their
+order](#the-order-of-checks), one on hold last of all. A pause leaves the
+line as it is.
 
 The place is by the branch's current push, the oldest first, so a branch
 that keeps changing does not keep the others back. When the owner
@@ -3716,8 +3720,8 @@ changes the line with
 
 - `front-landing REPO APPROVAL`, which moves the branch before all
   others, the one moved last being the first;
-- `hold-landing REPO APPROVAL`, which keeps it out: it is neither checked
-  nor landed, though a check of its own that runs goes on to its end;
+- `hold-landing REPO APPROVAL`, which keeps it out: it does not land and
+  its own checks come last, though one that runs goes on to its end;
 - `release-landing REPO APPROVAL [TICKET]`, which ends the hold. With the
   ticket of a candidate of the branch it also covers the commits that one
   [took over](#commits-that-change-hands); without one only the owner's own

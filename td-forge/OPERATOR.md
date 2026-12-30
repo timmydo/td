@@ -1907,8 +1907,8 @@ ssh operator hold-landing "$approval"
 ssh operator release-landing "$approval" "$ticket"
 ```
 
-A branch on hold is neither checked nor landed, and approving it again
-does not end the hold ([the line](DESIGN.md#the-line)).
+A branch on hold does not land and is checked after all others, and approving
+it again does not end the hold ([the line](DESIGN.md#the-line)).
 An approval is also on hold while the PR has commits that another PR was
 the first to push and that you did not see when you approved, as when the
 branch below is closed; the list then says `took COMMIT BRANCH` under it.
@@ -1917,8 +1917,8 @@ PREPARED, to approve them too. Without a ticket only your own hold ends
 ([commits that change hands](DESIGN.md#commits-that-change-hands)).
 
 The queue, a PR's page and `checks` say why a push is not checked yet: it
-waits for a builder behind so many others, you or an agent hold it, a review
-asks for a fix, it waits for an issue, or its commits are over what a check
+waits for a builder behind so many others, you or an agent hold it until a
+fix, a review asks for a fix, it waits for an issue, or its commits are over what a check
 takes. A push that a review sends
 back gets no full check until it is pushed again or that reviewer thinks
 otherwise; to check it anyway, retry its last check, or land it without

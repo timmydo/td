@@ -169,16 +169,16 @@ fn an_approved_branch_is_checked_before_an_older_push() {
 
 #[test]
 #[ignore = "requires host Git"]
-fn a_branch_on_hold_is_neither_checked_nor_landed() {
-    let (f, p, q) = two();
+fn a_branch_on_hold_is_checked_last_and_does_not_land() {
+    let (f, _, q) = two();
     act(&f, "hold-landing", TOPIC);
     assert_eq!(places(&f), at(&[(TOPIC, "held"), (OTHER, "1")]));
     let [_, id, _] = listed(&f).into_iter().next().unwrap();
     f.reject(&["hold-landing", "repo", &id]);
+    // The older push is not the first now.
     assert_eq!(check(&f, "pass").get(3).unwrap(), OTHER);
+    assert_eq!(check(&f, "pass").get(3).unwrap(), TOPIC);
     assert_eq!(f.run(CLAIM), "");
-    // Its checks may have passed before.
-    p.pass(&f, &pin(&f), 0);
     f.run(LAND);
     assert_eq!(main_id(&f), q.tip);
     ready(&f);
@@ -264,7 +264,7 @@ fn the_site_shows_the_line_and_moves_it() {
     assert_eq!(done(&f, &hold), at);
     assert!(post(&f, &hold, 409).contains("That had been done already"));
     let page = view(&f, &two);
-    assert!(page.contains("On hold: not checked and not landed"));
+    assert!(page.contains("On hold: it does not land and is checked last"));
     assert!(!page.contains("name=\"front\"") && !page.contains("name=\"hold\""));
     let queue = view(&f, "");
     before(&queue, "Landing when ready</h2>", "On hold</h2>");
