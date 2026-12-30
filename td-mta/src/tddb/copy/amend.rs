@@ -2,7 +2,7 @@
 //! the copy left it: as long as it is still so, nobody changed it here, and
 //! its folders and flags follow those there. A change that is too long for
 //! one Txn takes several, and each leaves a receipt of what is here by then.
-use super::{note, Noted, Run, CAPACITY, EMAIL, TOGETHER};
+use super::{note, Noted, Present, Run, CAPACITY, EMAIL, TOGETHER};
 use crate::{
     copying::{message_state, Message},
     ports::Error,
@@ -10,7 +10,7 @@ use crate::{
         change::{Calls, Id},
         destroy::in_parts,
         emails::{memberships, Ids},
-        service::{folders, id, sequence_within},
+        service::{id, sequence_within},
         RoleSocket,
     },
 };
@@ -37,8 +37,6 @@ pub(super) enum Here {
     Edited,
     /// It, and there was no memory to see how it is.
     Unsure,
-    /// It, and its folders here changed whenever it was to go there.
-    Busy,
     /// Nothing: it was deleted here.
     Deleted,
 }
@@ -49,10 +47,12 @@ struct Held {
     flags: BudgetVec<BudgetString>,
 }
 
+/// Which folders of these that are here a message is to have, in order.
+type Folders<'a> = dyn Fn(&Present) -> Result<Option<BudgetVec<Id>>, Error> + 'a;
+
 /// How a message is to be. What is not said stays as it is.
 pub(super) struct Wish<'a, 'm> {
-    /// Its folders here, in order.
-    pub folders: Option<&'a [Id]>,
+    pub folders: &'m Folders<'m>,
     /// Whether it stays in the others that it has.
     pub keeps: bool,
     /// The message there with its flags.
@@ -88,9 +88,10 @@ impl Held {
     fn steps<'a>(
         &'a self,
         budget: &Budget,
+        folders: Option<&'a [Id]>,
         wish: &Wish<'a, '_>,
     ) -> Result<BudgetVec<Step<'a>>, Error> {
-        let folders = wish.folders.unwrap_or(&self.folders);
+        let folders = folders.unwrap_or(&self.folders);
         let mut flags = BudgetVec::new(budget).map_err(full)?;
         match wish.flags {
             Some(there) => {
@@ -154,21 +155,14 @@ impl Held {
 }
 
 impl Run<'_> {
-    /// Whether nobody changed a message here since it was copied.
-    pub(super) fn is_as_left(&self, noted: &Noted) -> Result<bool, Error> {
-        let held = self.read(|db, last| self.held(db, &noted.object, last))?;
-        Ok(state(&held.folders, held.flags.iter().map(|flag| &**flag))? == noted.state)
-    }
-
     /// Make a message that was copied and `noted` as `wish` says, unless
-    /// somebody changed it here. Its id there is `source`. None says that one
-    /// of the folders that it is to have is not here any more.
+    /// somebody changed it here. Its id there is `source`.
     pub(super) fn amend(
         &self,
         source: &str,
         noted: Noted,
         wish: &Wish<'_, '_>,
-    ) -> Result<Option<Here>, Error> {
+    ) -> Result<Here, Error> {
         let (email, mut left) = (&noted.object, noted.state);
         let store = self.copy.store;
         let budget = store.budget;
@@ -176,29 +170,27 @@ impl Run<'_> {
         let mut entropy = SystemEntropy::try_new()?;
         let mut db = store.connect(Role::Copy, job, &mut entropy)?;
         loop {
-            let (last, noted, held, are_here) = self.read_with(&mut db, |db, last| {
+            let (last, noted, held, present) = self.read_with(&mut db, |db, last| {
                 let noted = self.one(db, EMAIL, source)?;
                 let held = self.held(db, email, last)?;
-                let are_here = self.are_here(db, &held, wish)?;
-                Ok((last, noted, held, are_here))
+                Ok((last, noted, held, self.present(db)?))
             })?;
             // This run may have changed it, and the answer was lost.
             if let Some(noted) = noted {
                 left = noted.state;
             }
             if held.folders.is_empty() {
-                return Ok(Some(Here::Deleted));
+                return Ok(Here::Deleted);
             }
-            let steps = held.steps(budget, wish)?;
+            let folders = (wish.folders)(&present)?;
+            self.saw(present)?;
+            let steps = held.steps(budget, folders.as_deref(), wish)?;
             // Whoever changed it here may have made it the same.
             if steps.is_empty() {
-                return Ok(Some(Here::As));
+                return Ok(Here::As);
             }
             if state(&held.folders, held.flags.iter().map(|flag| &**flag))? != left {
-                return Ok(Some(Here::Edited));
-            }
-            if !are_here {
-                return Ok(None);
+                return Ok(Here::Edited);
             }
             let after = held.after(budget, &steps)?;
             let mut calls = Calls::new(budget, None)?;
@@ -243,28 +235,6 @@ impl Run<'_> {
                 left = after;
             }
         }
-    }
-
-    /// Whether the folders are here that a message is to have and has not.
-    fn are_here(
-        &self,
-        db: &mut Writer<'_, RoleSocket>,
-        held: &Held,
-        wish: &Wish<'_, '_>,
-    ) -> Result<bool, snapshot::Error> {
-        let wished = wish.folders.unwrap_or_default().iter();
-        let count = wished.filter(|id| held.folders.binary_search(id).is_err());
-        let mut left = count.count();
-        if left > 0 && !held.folders.is_empty() {
-            folders(db, "mailbox_list", self.copy.account, |row| {
-                let folder = id(row, 0)?;
-                let is_wished = wish.folders.is_some_and(|all| all.contains(&folder));
-                let is_new = is_wished && held.folders.binary_search(&folder).is_err();
-                left -= usize::from(is_new);
-                Ok(())
-            })?;
-        }
-        Ok(left == 0)
     }
 
     /// The folders and flags of `email` here. It is in none if it is not

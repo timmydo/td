@@ -10,7 +10,7 @@
 use super::{
     note,
     report::{write, Report},
-    Copy, Halt, Home, Noted, Run, CAPACITY, FOLDER, PAUSE,
+    Copy, Halt, Home, Homes, Is, Noted, Present, Run, CAPACITY, FOLDER, PAUSE,
 };
 use crate::{
     admission::work::Meter,
@@ -25,7 +25,7 @@ use crate::{
         RoleSocket,
     },
 };
-use std::time::Instant;
+use std::{cell::Cell, time::Instant};
 use td_alloc::{Budget, BudgetMap, BudgetString, BudgetVec};
 use td_crypto::{Entropy, SystemEntropy};
 use td_db_client::wire::Arg;
@@ -104,8 +104,6 @@ struct Tree<'a> {
     homes: BudgetVec<Option<usize>>,
     /// What was noted of each in the list when it was copied.
     was: BudgetVec<Option<Noted>>,
-    /// Whether something that is still to come belongs in it.
-    needed: BudgetVec<bool>,
     /// The most folders an account may have.
     most: usize,
 }
@@ -124,7 +122,6 @@ impl<'a> Tree<'a> {
             by: BudgetMap::new(budget).map_err(full)?,
             homes: BudgetVec::filled(budget, list.len(), None).map_err(full)?,
             was: BudgetVec::new(budget).map_err(full)?,
-            needed: BudgetVec::new(budget).map_err(full)?,
             most,
         })
     }
@@ -159,10 +156,21 @@ impl<'a> Tree<'a> {
             .and_then(|at| self.here.get(at))
     }
 
-    /// The folder here that the one at this place in the list belongs in.
+    fn outer(&self, at: usize) -> Option<usize> {
+        self.ids.get(self.list.get(at)?.parent?).copied()
+    }
+
+    /// The places in the list of those that this one lies in there, from the
+    /// nearest on. None lies in itself.
+    fn around(&self, at: usize) -> impl Iterator<Item = usize> + '_ {
+        std::iter::successors(self.outer(at), |at| self.outer(*at))
+    }
+
+    /// The folder here that the one at this place in the list belongs in: the
+    /// nearest around it that is here.
     fn above(&self, at: usize) -> Option<Id> {
-        let parent = self.list.get(at)?.parent?;
-        self.home(*self.ids.get(parent)?).map(|one| one.id)
+        let here = self.around(at).find_map(|at| self.home(at));
+        here.map(|one| one.id)
     }
 
     /// Whether `one` is `other` or lies in it.
@@ -181,31 +189,10 @@ impl<'a> Tree<'a> {
         true
     }
 
-    /// The id here of the one at this place in the list, if it was deleted
-    /// here.
-    fn deleted(&self, at: usize) -> Option<Id> {
-        let was = self.was.get(at).copied().flatten()?;
-        self.home(at).is_none().then_some(was.object)
-    }
-
-    /// The same, if it is not made again.
-    fn away(&self, at: usize) -> Option<Id> {
-        self.deleted(at)
-            .filter(|_| self.needed.get(at) != Some(&true))
-    }
-
-    /// Whether the one at this place in the list is new, and lies in one that
-    /// is not made again. It would only stand at the top.
-    fn is_below(&self, at: usize) -> bool {
-        if self.home(at).is_some() || self.needed.get(at) == Some(&true) {
-            return false;
-        }
-        let around = |at: &usize| {
-            let parent = self.list.get(*at)?.parent?;
-            self.ids.get(parent).copied()
-        };
-        // None lies in itself.
-        std::iter::successors(around(&at), around).any(|at| self.away(at).is_some())
+    /// Whether the one at this place in the list was deleted here. It is
+    /// never made again.
+    fn is_deleted(&self, at: usize) -> bool {
+        self.home(at).is_none() && matches!(self.was.get(at), Some(Some(_)))
     }
 
     /// Whether the account can have no other folder.
@@ -221,13 +208,13 @@ impl<'a> Tree<'a> {
     /// if it is as it can be now, or if there is no room for another one.
     fn change(&self, at: usize) -> Result<Option<Change>, Error> {
         let folder = self.list.get(at).ok_or(Error::Corrupt)?;
-        if self.away(at).is_some() {
+        if self.is_deleted(at) {
             return Ok(None);
         }
         let above = self.above(at);
         let own = self.home(at).or_else(|| self.vacant(folder, above));
         match own {
-            None if self.is_full() || self.is_below(at) => return Ok(None),
+            None if self.is_full() => return Ok(None),
             Some(own) if own.edited => {
                 let Of::Gone(_, noted) = own.of else {
                     return Ok(None);
@@ -386,19 +373,9 @@ impl<'a> Tree<'a> {
     /// `there`, and whether anything was.
     fn compare(&self, at: usize, there: &Folder<'_>, report: &mut Report) -> bool {
         let name = there.name;
-        if self.away(at).is_some() {
-            // The owner wanted that.
-            report.line(format_args!(
-                "the folder {name:?} was deleted here, and stays away: \
-                 no message that is still to come belongs in it"
-            ));
-            return false;
-        }
-        if self.is_below(at) {
-            report.line(format_args!(
-                "the folder {name:?} is not made: it lies in one that was deleted here, and no \
-                 message that is still to come belongs in it"
-            ));
+        if self.is_deleted(at) {
+            // The owner wanted that. What came of it is said when all
+            // messages were seen.
             return false;
         }
         let Some(here) = self.home(at) else {
@@ -434,14 +411,11 @@ impl<'a> Tree<'a> {
             (None, Some(role)) => say(format_args!("has the role {role:?} here, and none there")),
             (None, None) => {}
         }
-        let outer = there.parent.map(|parent| {
-            let at = self.ids.get(parent);
-            at.and_then(|at| self.home(*at)).map(|one| one.id)
-        });
-        let is_in_place = match outer {
-            None => here.parent.is_none() && !there.less.parent,
-            Some(outer) => here.parent.is_some() && outer == here.parent,
-        };
+        // One that was deleted here is not missed.
+        let outer = self.around(at).find(|at| !self.is_deleted(*at));
+        let is_there = outer.is_none_or(|at| self.home(at).is_some())
+            && there.parent.is_some() == self.outer(at).is_some();
+        let is_in_place = is_there && here.parent == self.above(at) && !there.less.parent;
         if !is_in_place {
             if here.parent.is_none() {
                 say(format_args!(
@@ -686,33 +660,36 @@ impl Run<'_> {
         }
         let order = order(budget, &mut list, &ids)?;
         let tree = self.arrange((&list, &ids), &order)?;
-        let mut here = BudgetMap::new(budget).map_err(full)?;
-        let again = self.again.try_borrow().map_err(|_| Error::Busy)?;
+        let mut homes = Homes::new(budget).map_err(full)?;
+        let mut old = self.homes.try_borrow_mut().map_err(|_| Error::Busy)?;
         for (at, one) in said.iter().enumerate() {
             odd += u64::from(tree.compare(at, one, &mut report));
-            let home = match (tree.home(at), tree.away(at)) {
-                (Some(home), _) => {
-                    if again.contains_key(one.id) {
-                        report.line(format_args!(
-                            "the folder {:?} was deleted here and is made again: \
-                             a message that is still to come belongs in it, \
-                             or in a folder that it is around",
-                            one.name
-                        ));
-                    }
-                    Home::Here(home.id, tree.text(&home.name)?)
-                }
-                (None, Some(was)) => Home::Away(was),
-                (None, None) if tree.is_below(at) => Home::Below,
-                (None, None) if tree.is_full() => Home::None,
-                (None, None) => Home::Later,
+            let was = tree.was.get(at).copied().flatten();
+            let (is, name) = match (tree.home(at), was) {
+                (Some(home), _) => (Is::At(home.id), &*home.name),
+                (None, Some(was)) => (Is::At(was.object), one.name),
+                (None, None) if tree.is_full() => (Is::None, one.name),
+                (None, None) => (Is::Later, one.name),
             };
-            here.try_insert(tree.text(one.id)?, home).map_err(full)?;
+            let outer = tree.outer(at).and_then(|at| said.get(at));
+            let home = Home {
+                is,
+                name: tree.text(name)?,
+                outer: outer.map(|outer| tree.text(outer.id)).transpose()?,
+                held: Cell::new(old.get(one.id).map_or(0, |old| old.held.get())),
+            };
+            homes.try_insert(tree.text(one.id)?, home).map_err(full)?;
         }
         self.odd.set(odd);
+        let mut present = Present::new(budget).map_err(full)?;
+        for one in &tree.here {
+            present.ids.try_push(one.id).map_err(full)?;
+        }
+        present.ids.sort_unstable();
         let mut inbox = tree.here.iter().filter(|one| one.has_role(Some("inbox")));
-        self.inbox.set(inbox.next().map(|one| one.id));
-        *self.homes.try_borrow_mut().map_err(|_| Error::Busy)? = here;
+        present.inbox = inbox.next().map(|one| one.id);
+        *self.present.try_borrow_mut().map_err(|_| Error::Busy)? = present;
+        *old = homes;
         *self.folders.try_borrow_mut().map_err(|_| Error::Busy)? = report;
         Ok(())
     }
@@ -731,9 +708,6 @@ impl Run<'_> {
         let mut pause = PAUSE;
         settle(tree, order, |tree, change| {
             self.moving()?;
-            if self.is_again(tree, change) == Err(Error::Capacity) {
-                return Ok(Made::Left);
-            }
             match self.make(tree, change, last) {
                 Ok(true) => {
                     last += 1;
@@ -750,39 +724,6 @@ impl Run<'_> {
             (*tree, last) = read()?;
             Ok(Made::Not)
         })
-    }
-
-    /// Remember a folder that is made again, for the report.
-    fn is_again(&self, tree: &Tree<'_>, change: &Change) -> Result<(), Error> {
-        let Of::There(at, _) = change.is.of else {
-            return Ok(());
-        };
-        if change.at.is_none() && tree.deleted(at).is_some() {
-            let id = tree.text(tree.list.get(at).ok_or(Error::Corrupt)?.id)?;
-            let mut again = self.again.try_borrow_mut().map_err(|_| Error::Busy)?;
-            again.try_insert(id, ()).map_err(full)?;
-        }
-        Ok(())
-    }
-
-    /// Which folders in the list a message that is still to come belongs in,
-    /// or in one below them.
-    fn needed(&self, list: &[Folder<'_>], ids: &There<'_>) -> Result<BudgetVec<bool>, Error> {
-        let budget = self.copy.store.budget;
-        let mut needed = BudgetVec::filled(budget, list.len(), false).map_err(full)?;
-        let wanted = self.wanted.try_borrow().map_err(|_| Error::Busy)?;
-        for (id, one) in ids.iter() {
-            let mut next = wanted.contains_key(*id).then_some(*one);
-            while let Some(at) = next {
-                match needed.get_mut(at) {
-                    Some(is) if !*is => *is = true,
-                    _ => break,
-                }
-                let parent = list.get(at).and_then(|one| one.parent);
-                next = parent.and_then(|parent| ids.get(parent)).copied();
-            }
-        }
-        Ok(needed)
     }
 
     /// Make one change, unless there was another one behind `last`.
@@ -928,7 +869,6 @@ impl Run<'_> {
         for one in all {
             tree.put(None, one).map_err(corrupt)?;
         }
-        tree.needed = self.needed(list, ids).map_err(corrupt)?;
         tree.was = copied;
         Ok(tree)
     }

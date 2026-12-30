@@ -2,12 +2,11 @@
 use super::*;
 use crate::{
     copying::{
-        tests::{mail, Fake, SESSION},
+        tests::{mail, Fake, Mail, SESSION},
         PAGE,
     },
     tddb::MailSchema,
 };
-use td_alloc::Budget;
 
 /// Whatever a name there is, the report takes no more memory than its text
 /// may have, also while it grows, and has room for a shorter line then.
@@ -63,10 +62,25 @@ fn a_message_that_is_here_needs_no_memory() {
         wait: &|_| false,
     });
     let run = run.unwrap();
-    run.inbox.set(Some([3; 16]));
+    run.present.borrow_mut().inbox = Some([3; 16]);
+    // For one of its folders there was none either. It is not taken for one
+    // that is in none.
+    let later = Home {
+        is: Is::Later,
+        name: BudgetString::copy(&budget, "Late").unwrap(),
+        outer: None,
+        held: Cell::default(),
+    };
+    let late = BudgetString::copy(&budget, "late").unwrap();
+    run.homes.borrow_mut().try_insert(late, later).unwrap();
     let fake = RefCell::new(Fake {
-        mail: vec![mail("m1", 1)],
-        most: 1,
+        mail: vec![
+            mail("m1", 1),
+            Mail {
+                folders: vec!["late".into(), "in".into()],
+                ..mail("m2", 2)
+            },
+        ],
         ..Fake::default()
     });
     let mut room = Room::new(&own).unwrap();
@@ -77,12 +91,14 @@ fn a_message_that_is_here_needs_no_memory() {
     report.line(format_args!("{:1000}", ""));
     report.clear();
     drop(report);
-    let _all = budget.charge(budget.limit() - budget.used()).unwrap();
     let noted = Noted {
         object: [4; 16],
         state: [0; 32],
     };
-    let is = run.follow(&mut source, &page[0], noted, true).unwrap();
+    let late = page.iter().find(|one| one.id == "m2").unwrap();
+    assert_eq!(run.follow(late, noted, true), Ok(Here::Unsure));
+    let _all = budget.charge(budget.limit() - budget.used()).unwrap();
+    let is = run.follow(&page[0], noted, true).unwrap();
     assert_eq!(is, Here::Unsure);
     run.copied(&page[0], is).unwrap();
     let expected = Count {

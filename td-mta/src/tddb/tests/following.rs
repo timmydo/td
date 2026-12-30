@@ -2,7 +2,8 @@
 //! since, but for what was changed here.
 use super::{
     changes::{ask, emails, folder, set},
-    copying::{account, copy, copy_by, folders, open, report, seen, state},
+    copying::{account, copy, copy_by, edit, folders, open, report, seen, state, Edit},
+    meanwhile::folder_id,
     *,
 };
 use crate::copying::tests::{folder as there, mail, Fake, Mail};
@@ -298,10 +299,10 @@ pub(super) fn tree(site: &Site) -> Vec<(String, Option<String>)> {
     all.map(|(name, one)| (name, outer(&one))).collect()
 }
 
-/// It comes back for a message that is to come into it or below it, and the
-/// report says both.
+/// Whatever comes into it there. New mail goes to the nearest one around it,
+/// and what is here already stays where it is.
 #[test]
-fn a_folder_that_was_deleted_here_stays_away_until_it_is_needed() {
+fn a_folder_that_was_deleted_here_is_never_made_again() {
     let site = Site::new();
     let mut fake = account();
     for name in ["Note", "Other", "Outer"] {
@@ -312,23 +313,9 @@ fn a_folder_that_was_deleted_here_stays_away_until_it_is_needed() {
     copy(&site, &fake).unwrap();
     let in_one = |name: &str| (name.to_owned(), None);
     let below = |name: &str, outer: &str| (name.to_owned(), Some(outer.to_owned()));
-    let all = [
-        below("Deep", "Work"),
-        in_one("Eingang"),
-        in_one("Note"),
-        in_one("Other"),
-        in_one("Outer"),
-        below("Spam", "Eingang"),
-        in_one("Work"),
-    ];
-    assert_eq!(tree(&site), all);
-
     let mine = folder(&site, "Mine");
-    let gone = set(
-        &site,
-        &site.password,
-        json!({"destroy": [id_of(&site, "m4")]}),
-    );
+    let gone = json!({"destroy": [id_of(&site, "m4")]});
+    let gone = set(&site, &site.password, gone);
     assert_eq!(gone["destroyed"].as_array().unwrap().len(), 1);
     for id in ["m1", "m2"] {
         change(&site, id, json!({"mailboxIds": {mine.as_str(): true}}));
@@ -341,13 +328,13 @@ fn a_folder_that_was_deleted_here_stays_away_until_it_is_needed() {
         let count = copy(&site, &fake).unwrap();
         (count, report(&site), tree(&site))
     };
-    let away = |text: &str, name: &str| {
-        let line = format!("the folder {name:?} was deleted here, and stays away: ");
-        text.contains(&line)
-    };
-    let again = |text: &str, name: &str| {
-        let line = format!("the folder {name:?} was deleted here and is made again: ");
-        text.contains(&line)
+    // The line that says what came of a folder.
+    let is_said = |text: &str, name: &str, count: u64, near: &str| {
+        let line = format!(
+            "the folder {name:?} was deleted here, and is not made again: {count} messages that \
+             are in it there are elsewhere here, and what is new in it goes to {near}\n"
+        );
+        assert_eq!(text.matches(&line).count(), 1, "{line}{text}");
     };
     let (count, text, now) = run();
     assert_eq!((count.here, count.deleted, count.less), (3, 1, 0), "{text}");
@@ -359,59 +346,105 @@ fn a_folder_that_was_deleted_here_stays_away_until_it_is_needed() {
         in_one("Work"),
     ];
     assert_eq!(now, left);
-    for name in ["Deep", "Outer", "Note", "Other"] {
-        assert!(away(&text, name) && !again(&text, name), "{text}");
+    is_said(&text, "Deep", 1, "\"Work\"");
+    for name in ["Outer", "Note", "Other"] {
+        is_said(&text, name, 0, "the inbox");
     }
 
-    // One message comes into a folder below one of them. Another one goes
-    // into one of them there, and so does one that was changed here.
+    // New mail comes into two of them and into a new one in the third. An
+    // old message goes into one of them there, and so does one that was
+    // changed here.
     {
         let mut fake = fake.borrow_mut();
         let lower = there("lower", "Lower", Some("Outer"), None);
         fake.folders.push(lower);
-        fake.mail.push(Mail {
-            folders: vec!["lower".into()],
-            ..mail("m6", 2_000)
-        });
+        for (id, folders) in [
+            ("m6", vec!["lower"]),
+            ("m7", vec!["Outer"]),
+            ("m8", vec!["deep"]),
+            ("m9", vec!["deep", "Outer", "spam"]),
+        ] {
+            fake.mail.push(Mail {
+                folders: folders.into_iter().map(str::to_owned).collect(),
+                ..mail(id, 2_000)
+            });
+        }
         for one in fake.mail.iter_mut() {
             match &*one.id {
                 "m1" => one.folders = vec!["Other".into()],
-                "m3" => one.folders = vec!["Note".into()],
+                "m3" => {
+                    one.folders = vec!["Note".into()];
+                    one.keywords = vec!["$flagged".into()];
+                }
                 _ => {}
             }
         }
     }
-    let (count, text, now) = run();
-    assert_eq!((count.here, count.deleted, count.less), (4, 1, 1), "{text}");
-    let expected = [
-        in_one("Eingang"),
-        below("Lower", "Outer"),
-        in_one("Mine"),
-        in_one("Note"),
-        in_one("Outer"),
-        below("Spam", "Eingang"),
-        in_one("Work"),
-    ];
-    assert_eq!(now, expected);
-    for (name, is_again) in [
-        ("Deep", false),
-        ("Other", false),
-        ("Outer", true),
-        ("Note", true),
-    ] {
-        assert_eq!(again(&text, name), is_again, "{name}: {text}");
-        assert_eq!(away(&text, name), !is_again, "{name}: {text}");
+    for _ in 0..2 {
+        let (count, text, now) = run();
+        assert_eq!((count.here, count.deleted, count.less), (7, 1, 0), "{text}");
+        let expected = [
+            in_one("Eingang"),
+            in_one("Lower"),
+            in_one("Mine"),
+            below("Spam", "Eingang"),
+            in_one("Work"),
+        ];
+        assert_eq!(now, expected, "{text}");
+        is_said(&text, "Deep", 3, "\"Work\"");
+        is_said(&text, "Outer", 2, "the inbox");
+        is_said(&text, "Note", 1, "the inbox");
+        is_said(&text, "Other", 1, "the inbox");
+        let all = here(&site);
+        let is_in = |id: &str| all[id].0.join(" ");
+        let places = ["m1", "m2", "m3", "m6", "m7", "m8", "m9"].map(is_in);
+        let expected = [
+            "Mine", "Mine", "Eingang", "Lower", "Eingang", "Work", "Spam",
+        ];
+        assert_eq!(places, expected, "{text}");
+        assert_eq!(all["m3"].1, ["$flagged"]);
     }
-    let all = here(&site);
-    let is_in = |id: &str| all[id].0.join(" ");
-    let places = ["m1", "m2", "m3", "m6"].map(is_in);
-    assert_eq!(places, ["Mine", "Mine", "Note", "Lower"]);
+}
 
-    // It is not said of them again.
-    let (count, text, now) = run();
-    assert_eq!((count.here, count.less), (4, 1), "{text}");
-    assert_eq!(now, expected);
-    assert!(!text.contains("made again"), "{text}");
+/// What the owner moved out of a folder that they deleted then does not bring
+/// that back, and what is new in it is made there.
+#[test]
+fn a_folder_that_was_moved_here_needs_none_of_those_around_it_there() {
+    let site = Site::new();
+    let mut fake = account();
+    fake.folders.push(there("outer", "Outer", None, None));
+    fake.folders
+        .push(there("child", "Child", Some("outer"), None));
+    let fake = RefCell::new(fake);
+    open(&site);
+    copy(&site, &fake).unwrap();
+    open(&site);
+    let child = folder_id(&site, "Child").unwrap();
+    assert!(edit(&site, &child, &Edit::Outer(None)));
+    delete(&site, "Outer");
+    {
+        let mut fake = fake.borrow_mut();
+        fake.folders
+            .push(there("last", "Last", Some("child"), None));
+        for (id, folder) in [("m6", "child"), ("m7", "last")] {
+            fake.mail.push(Mail {
+                folders: vec![folder.into()],
+                ..mail(id, 2_000)
+            });
+        }
+    }
+    for _ in 0..2 {
+        open(&site);
+        copy(&site, &fake).unwrap();
+        let (text, now) = (report(&site), tree(&site));
+        assert!(!now.iter().any(|one| one.0 == "Outer"), "{now:?} {text}");
+        assert!(now.contains(&("Child".into(), None)), "{now:?} {text}");
+        let last = ("Last".to_owned(), Some("Child".to_owned()));
+        assert!(now.contains(&last), "{now:?} {text}");
+        let all = here(&site);
+        assert_eq!(all["m6"].0, ["Child"], "{text}");
+        assert_eq!(all["m7"].0, ["Last"], "{text}");
+    }
 }
 
 /// All that a person can do with a message here, against all that can happen
@@ -501,7 +534,6 @@ fn a_message_is_as_the_one_side_says_that_changed_it() {
             } else {
                 let place = match *by_there {
                     "move" | "unflagged" => "b",
-                    "lost" => "lost",
                     _ => own,
                 };
                 let mut flags = vec!["$seen".to_owned()];
@@ -516,7 +548,8 @@ fn a_message_is_as_the_one_side_says_that_changed_it() {
                 (_, "nothing" | "gone")
                     | ("delete", _)
                     | ("same", "flag")
-                    | ("nothing", "flag" | "move" | "lost")
+                    | ("nothing", "flag" | "move")
+                    | ("nothing" | "move" | "folder", "lost")
             );
             let name = format!("message {id:?}");
             assert_eq!(text.contains(&name), is_named, "{id}: {text}");
@@ -544,54 +577,6 @@ fn a_server_that_forgets_its_folders_moves_nothing() {
     open(&site);
     assert_eq!(copy(&site, &fake).unwrap().less, 0);
     assert_eq!(here(&site), before);
-}
-
-/// It would stand at the top for ever, and what the owner deleted would never
-/// be wanted for it.
-#[test]
-fn a_new_folder_in_one_that_was_deleted_here_waits_for_a_message() {
-    // Whether a message is in it at first sight, and whether it is an old one.
-    for (is_late, is_old) in [(false, true), (true, false), (true, true)] {
-        let site = Site::new();
-        let mut fake = account();
-        fake.folders.push(there("Outer", "Outer", None, None));
-        let fake = RefCell::new(fake);
-        open(&site);
-        copy(&site, &fake).unwrap();
-        delete(&site, "Outer");
-        let moves = |fake: &mut Fake| {
-            if is_old {
-                let mut all = fake.mail.iter_mut();
-                all.find(|one| one.id == "m3").unwrap().folders = vec!["lower".into()];
-            } else {
-                fake.mail.push(Mail {
-                    folders: vec!["lower".into()],
-                    ..mail("m6", 2_000)
-                });
-            }
-        };
-        let lower = there("lower", "Lower", Some("Outer"), None);
-        fake.borrow_mut().folders.push(lower);
-        if is_late {
-            open(&site);
-            let count = copy(&site, &fake).unwrap();
-            let text = report(&site);
-            assert_eq!((count.here, count.less), (4, 0), "{text}");
-            let folders = tree(&site);
-            assert!(!folders.iter().any(|one| one.0 == "Lower"), "{folders:?}");
-            let line = "the folder \"Lower\" is not made: it lies in one that was deleted here";
-            assert!(text.contains(line), "{text}");
-        }
-        moves(&mut fake.borrow_mut());
-        open(&site);
-        let count = copy(&site, &fake).unwrap();
-        let text = report(&site);
-        assert_eq!(count.less, 0, "{text}");
-        let below = ("Lower".to_owned(), Some("Outer".to_owned()));
-        assert!(tree(&site).contains(&below), "{:?}", tree(&site));
-        let id = if is_old { "m3" } else { "m6" };
-        assert_eq!(here(&site)[id].0, ["Lower"], "{text}");
-    }
 }
 
 /// More of them than one change takes, one of which the list does not have.

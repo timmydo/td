@@ -21,8 +21,6 @@ pub(super) enum Why {
     There(copying::Error),
     /// The other server says too much of it.
     Listed,
-    /// The account here has no folder at all.
-    NoFolder,
     /// There is no memory for it.
     Room,
     /// There was none for one of its folders, so its place is not here yet.
@@ -52,7 +50,6 @@ impl fmt::Display for Why {
                 "the other server refuses to give its bytes, though the sign-in is good"
             }
             Self::There(_) => "the answer of the other server was not understood",
-            Self::NoFolder => "there is no folder here for it",
             Self::Room => "there was no memory for it",
             Self::Folder => "there was no memory for one of its folders",
         };
@@ -107,6 +104,18 @@ pub(super) struct Place<'a>(pub(super) Option<&'a str>);
 impl fmt::Display for Place<'_> {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.0.map_or(Ok(()), |name| write!(out, " in {name:?}"))
+    }
+}
+
+/// The folder that a message comes into instead of its own.
+pub(super) struct Near<'a>(pub(super) Option<&'a str>);
+
+impl fmt::Display for Near<'_> {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Some(name) => write!(out, "{name:?}"),
+            None => out.write_str("the inbox"),
+        }
     }
 }
 

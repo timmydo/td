@@ -763,7 +763,7 @@ what is missing.
 | There | Here |
 | --- | --- |
 | A flag that JMAP does not allow | the message without it |
-| A folder that is not in the list, or that the account has no room for | the message in its other folders, else in the inbox, until a later run finds that folder. One that was copied before stays in the folders that it has if the list lacks one of its new ones |
+| A folder that is not in the list, or that the account has no room for | the message in its other folders, else in the nearest around it that is here, else in the inbox, until a later run finds that folder. One that was copied before stays where it is if none of its folders is here, and leaves none if the list lacks one |
 | Folders or flags that are not understood | the message in the inbox or without flags. One that was copied before keeps those that it has |
 | More than 1,024 flags or more than 256 folders | the message with the first of them |
 | No time that can be read | that of the message before it |
@@ -771,6 +771,7 @@ what is missing.
 | A folder name that is not allowed, or that two folders in one place have | another name: without what is not allowed, or with a number |
 | A role or a place in the order that no folder may have, or a role that two folders have | the folder without the role, or behind the others |
 | A role that a folder made or changed here has | the folder with the role it has here already, or with none |
+| A folder in one that is not here | in the nearest around it that is here, else at the top |
 | A folder in one that is not there, or in itself | at the top |
 | A name that a folder made here has | the name it has here already, or one with a number, until its own is free |
 | A folder in one that lies in it here, as it was moved here | at the top, until that is no longer so |
@@ -780,14 +781,19 @@ Every folder there has one of its own here: the one with its role, else a new
 one. A folder that was made here is never taken for one of there because of
 its name.
 
-A folder that was deleted here stays away. It is made again only when a
-message that is still to come belongs in it or in a folder below it, or when a
-message that nobody changed here was put into one of these there. A new folder
-there that lies in one that stays away is not made either until then. The report
-names each folder that stays away, and each that was made again.
+A folder that was deleted here is never made again. New mail in it there goes
+to the nearest folder around it that is here, else to the inbox. A message that
+is here already stays where it is if it was moved into that folder there, and
+only its flags follow. A new folder in it there is made in the nearest one that
+is here, else at the top. The report has one line for each folder that was
+deleted here: how many messages that are in it there are elsewhere here, and
+where new ones go. So repeating the copy does not bring back a folder that was
+deleted by mistake. Make one by hand then and move the mail there, also what
+later runs bring.
 
-Whoever uses the account while a copy runs does not disturb it. If a folder is
-deleted between two steps, the run looks at the folders again, and what the
+Whoever uses the account while a copy runs does not disturb it. Where a message
+goes is worked out from the folders that are here at that moment, so a folder
+that is deleted between two steps is one that was deleted here, and what the
 owner did last holds. What cannot be settled in that run is named in the report
 and left for the next one.
 

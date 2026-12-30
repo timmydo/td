@@ -61,6 +61,10 @@ const ACTS: &[Act] = &[
     Act::Take("m1"),
     Act::Take("m3"),
     Act::Take("n1"),
+    // It went into a folder there that was deleted here.
+    Act::Flag("m5"),
+    Act::Take("m5"),
+    Act::Destroy("m5"),
     Act::Destroy("m1"),
     Act::Destroy("n3"),
     Act::Arrive,
@@ -71,13 +75,13 @@ const ACTS: &[Act] = &[
 struct Did {
     /// The folder that was changed, and how it was then.
     folder: Option<Json>,
-    /// The folder that was deleted.
-    gone: Option<String>,
+    /// The folder that was deleted, and its name.
+    gone: Option<(String, &'static str)>,
     /// The messages that were changed, and how they were then.
     mail: BTreeMap<String, Option<Places>>,
 }
 
-fn folder_id(site: &Site, name: &str) -> Option<String> {
+pub(super) fn folder_id(site: &Site, name: &str) -> Option<String> {
     let every = json!({"ids": null});
     let every = ask(site.service(), &site.password, "Mailbox/get", every);
     let mut every = every["list"].as_array().unwrap().iter();
@@ -97,9 +101,9 @@ impl Act {
         let mut did = Did::default();
         let ask = |args| ask(site.service(), &site.password, "Mailbox/set", args);
         let set = |args| set(site, &site.password, args);
-        let destroy = |did: &mut Did, id: String| {
+        let destroy = |did: &mut Did, id: String, name| {
             let done = ask(json!({"destroy": [id.as_str()]}));
-            did.gone = done["notDestroyed"].is_null().then_some(id);
+            did.gone = done["notDestroyed"].is_null().then_some((id, name));
         };
         let update = |did: &mut Did, id: String, change: Edit<'_>| {
             if edit(site, &id, &change) {
@@ -110,7 +114,7 @@ impl Act {
         match self {
             Self::Delete(name) => {
                 if let Some(id) = folder_id(site, name) {
-                    destroy(&mut did, id);
+                    destroy(&mut did, id, name);
                 }
             }
             Self::Empty(name) => {
@@ -126,7 +130,7 @@ impl Act {
                         did.mail.insert(subject, now);
                     }
                 }
-                destroy(&mut did, id);
+                destroy(&mut did, id, name);
             }
             Self::Rename(name) => {
                 if let Some(id) = folder_id(site, name) {
@@ -196,6 +200,7 @@ fn scene() -> (Site, RefCell<Fake>) {
         one("m2", "work", 1_001),
         one("m3", "old", 1_002),
         one("m4", "deep", 1_003),
+        one("m5", "work", 1_004),
     ];
     let fake = RefCell::new(fake);
     open(&site);
@@ -207,10 +212,16 @@ fn scene() -> (Site, RefCell<Fake>) {
         fake.mail[0].folders = vec!["to".into()];
         fake.mail[1].keywords = vec!["$flagged".into()];
         fake.mail[2].folders = vec!["late".into()];
+        fake.mail[4].folders = vec!["outer".into()];
         fake.folders.push(there("late", "Late", None, None));
         fake.folders
             .push(there("lower", "Lower", Some("outer"), None));
-        for (id, folder) in [("n1", "to"), ("n2", "box"), ("n3", "lower")] {
+        for (id, folder) in [
+            ("n1", "to"),
+            ("n2", "box"),
+            ("n3", "lower"),
+            ("n4", "outer"),
+        ] {
             fake.mail.push(one(id, folder, 2_000));
         }
         // It is changed on both sides for some of what is done.
@@ -268,10 +279,25 @@ fn try_one(act: Act, at: usize) -> usize {
     assert!(done.is_ok(), "{what}: {done:?}");
     let steps = steps.load(Ordering::SeqCst);
     let did = did.lock().unwrap().take().unwrap_or_default();
-    let wished = those(&fake.borrow());
+    let mut wished = those(&fake.borrow());
+    let is_away =
+        |name: &String| *name == "Outer" || did.gone.as_ref().is_some_and(|(_, gone)| name == gone);
+    for (id, (folders, _)) in wished.iter_mut() {
+        // No folder that was deleted here is made again. What was here stays
+        // where it was, and what is new goes to the inbox.
+        if folders.iter().any(is_away) {
+            let at = match &**id {
+                "m1" => "Inbox",
+                "m3" => "Old",
+                "m5" => "Labour",
+                _ => "Inbox",
+            };
+            *folders = vec![at.into()];
+        }
+    }
     let holds = |text: &str| {
         let is_here = |id: &str| tree_ids(&site).iter().any(|one| one == id);
-        if let Some(id) = &did.gone {
+        if let Some((id, _)) = &did.gone {
             assert!(!is_here(id), "{what}: {text}");
         }
         if let Some(one) = &did.folder {
@@ -328,19 +354,17 @@ fn try_one(act: Act, at: usize) -> usize {
         // None is there twice, and none stands where it does not belong.
         let folders = tree(&site);
         for name in ["Late", "Lower", "Outer", "To", "Box", "Old"] {
-            let like = |one: &&(String, Option<String>)| one.0.starts_with(name);
-            let most = 1 + usize::from(act == Act::Make(name));
-            assert!(
-                folders.iter().filter(like).count() <= most,
-                "{what}: {folders:?}"
-            );
+            let like = |one: &(String, Option<String>)| one.0.starts_with(name);
+            let own = usize::from(act == Act::Make(name) && did.folder.is_some());
+            let count = usize::from(!is_away(&name.to_owned())) + own;
+            let is_named = |one: &(String, _)| act == Act::Rename(name) && one.0 == "Named";
+            let found = folders.iter().filter(|one| like(one) || is_named(one));
+            assert_eq!(found.count(), count, "{what} {name}: {folders:?}");
+            let line = format!("the folder {name:?} was deleted here, and is not made again: ");
+            assert_eq!(text.contains(&line), is_away(&name.to_owned()), "{text}");
         }
         let lower = folders.iter().find(|one| one.0 == "Lower");
-        let is_below = lower.is_none_or(|one| {
-            let outer = one.1.as_deref();
-            outer.is_some_and(|outer| outer.starts_with("Outer"))
-        });
-        assert!(is_below, "{what}: {folders:?}");
+        assert!(lower.is_none_or(|one| one.1.is_none()), "{folders:?}");
     }
     steps
 }
@@ -426,5 +450,5 @@ fn a_folder_is_deleted_while_a_message_goes_into_more_than_one_change_takes() {
     assert!(gone.lock().unwrap().is_some(), "{text}");
     assert_eq!((count.here, count.less), (1, 0), "{text}");
     assert!(!text.contains("was changed here"), "{text}");
-    assert_eq!(here(&site)["m1"].0.len(), 230, "{text}");
+    assert_eq!(here(&site)["m1"].0.len(), 229, "{text}");
 }

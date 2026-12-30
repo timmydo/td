@@ -1168,10 +1168,10 @@ fn folders_without_memory_for_them_do_not_stop_a_copy() {
     assert!(ended > 0);
 }
 
-/// Its folder is deleted here before it is stored, and there is no memory to
-/// make that again at once.
+/// Its folder is deleted here right before it is stored. Nobody has to look
+/// at the folders again for that, or ask for its bytes once more.
 #[test]
-fn a_message_waits_for_a_folder_that_was_deleted_here() {
+fn a_message_goes_to_the_inbox_if_its_folder_goes_away() {
     let site = Site::new();
     let mut account = account();
     account.folders.push(there("late", "Late", None, None));
@@ -1182,25 +1182,59 @@ fn a_message_waits_for_a_folder_that_was_deleted_here() {
     let fake = RefCell::new(account);
     let asked = Cell::new(0);
     let when = |request: &Ask<'_>| {
-        if request.url.contains("/b-m6/") && asked.replace(asked.get() + 1) == 0 {
-            let all = json!({"ids": null});
-            let all = ask(site.service(), &site.password, "Mailbox/get", all);
-            let mut all = all["list"].as_array().unwrap().iter();
-            let late = all.find(|one| one["name"] == json!("Late")).unwrap();
-            let gone = json!({"destroy": [late["id"].clone()]});
-            let gone = ask(site.service(), &site.password, "Mailbox/set", gone);
-            assert!(gone["notDestroyed"].is_null(), "{gone:?}");
+        if request.url.contains("/b-m6/") {
+            asked.set(asked.get() + 1);
+            super::following::delete(&site, "Late");
         }
-        is_for_folders(request) && fake.borrow().lists == 1
+        false
     };
     let budget = Budget::new(16 << 20).unwrap();
-    let count = copy_tightly(&site, &budget, &fake, (&when, 1 << 10, true));
-    assert_eq!(count.unwrap().here, 5);
-    // In the first pass, and once more in the second.
-    assert_eq!((asked.get(), fake.borrow().lists), (2, 3));
+    let count = copy_tightly(&site, &budget, &fake, (&when, 0, false)).unwrap();
+    assert_eq!((count.here, count.less), (5, 0));
+    assert_eq!((asked.get(), fake.borrow().lists), (1, 2));
     let held = seen(&site);
     let late = held.iter().find(|one| one.0.contains(": m6\r\n")).unwrap();
-    assert_eq!(late.1, ["Late"]);
+    assert_eq!(late.1, ["Eingang"]);
+    let text = report(&site);
+    assert!(
+        text.contains("the folder \"Late\" was deleted here"),
+        "{text}"
+    );
+}
+
+/// A folder comes up there in one that was deleted here, and a message in it,
+/// after a pass has looked at the folders.
+#[test]
+fn a_folder_may_come_up_in_a_deleted_one_at_any_time() {
+    for pass in [1, 2] {
+        let site = Site::new();
+        let mut account = account();
+        account.folders.push(there("outer", "Outer", None, None));
+        let fake = RefCell::new(account);
+        open(&site);
+        copy(&site, &fake).unwrap();
+        super::following::delete(&site, "Outer");
+        fake.borrow_mut().lists = 0;
+        let when = |request: &Ask<'_>| {
+            let mut fake = fake.borrow_mut();
+            if fake.lists == pass && fake.mail.len() == 4 && !is_for_folders(request) {
+                fake.folders.push(there("sub", "Sub", Some("outer"), None));
+                fake.mail.push(Mail {
+                    folders: vec!["sub".into()],
+                    ..mail("m6", 2_000)
+                });
+            }
+            false
+        };
+        let budget = Budget::new(16 << 20).unwrap();
+        let count = copy_tightly(&site, &budget, &fake, (&when, 0, false)).unwrap();
+        let text = report(&site);
+        assert_eq!((count.here, count.failed, count.less), (5, 0, 0), "{text}");
+        assert_eq!(state(&site).0, "complete", "{text}");
+        let held = seen(&site);
+        let sub = held.iter().find(|one| one.0.contains(": m6\r\n")).unwrap();
+        assert_eq!(sub.1, ["Sub"], "{text}");
+    }
 }
 
 /// What a server names that is nowhere in its list costs one look for each
@@ -1423,8 +1457,8 @@ fn a_folder_or_message_deleted_here_does_not_stop_a_copy() {
     assert_eq!((count.there, count.here, count.deleted), (4, 0, 4));
     assert_eq!(state(&site), ("complete".into(), 4, 0, false));
     assert!(report(&site).contains("\n4 of them were deleted here\n"));
-    // An answer to the thread that is gone begins it anew, in the folder
-    // that is made again.
+    // An answer to the thread that is gone begins it anew, in the folder that
+    // the deleted one was in.
     fake.borrow_mut().mail.push(Mail {
         thread: "t1".into(),
         folders: vec!["deep".into()],
@@ -1434,7 +1468,7 @@ fn a_folder_or_message_deleted_here_does_not_stop_a_copy() {
     assert_eq!(copy(&site, &fake).unwrap().here, 1);
     let held = seen(&site);
     assert_eq!(held.len(), 1);
-    assert_eq!(held[0].1, ["Deep"]);
+    assert_eq!(held[0].1, ["Work"]);
 }
 
 #[test]
