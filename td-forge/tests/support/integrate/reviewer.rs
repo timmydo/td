@@ -495,12 +495,8 @@ fn a_lost_connection_stops_no_review() {
 }
 
 /// Wait for what a program does by itself.
-fn until(what: &str, mut done: impl FnMut() -> bool) {
-    let end = std::time::Instant::now() + std::time::Duration::from_secs(90);
-    while !done() {
-        assert!(std::time::Instant::now() < end, "{what}");
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
+fn until(what: &str, done: impl FnMut() -> bool) {
+    assert!(comes(done), "{what}");
 }
 
 /// A program that serves until it is stopped, its log in the home.
@@ -689,7 +685,7 @@ fn a_reviewer_reports_its_machine_and_reviews_where_it_cannot() {
             false => note.exists(),
         };
         while !(told() && said().contains("reviewer: approve ")) {
-            let waits = start.elapsed().as_secs() < 60 && child.try_wait().unwrap().is_none();
+            let waits = start.elapsed() < HANG && child.try_wait().unwrap().is_none();
             if !waits {
                 let _ = child.kill();
             }

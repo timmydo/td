@@ -1,6 +1,6 @@
 //! The operator's retry of a check, which a connected worker then takes.
 use super::*;
-use schedule::pool::{after_poll, live, status, wait_for};
+use schedule::pool::{live, status};
 use schedule::Service;
 
 const WAITS: &str = "canceled -\n";
@@ -121,7 +121,7 @@ fn a_retry_of_a_running_check_replaces_its_job() {
     let release = c.f.scratch.join("first/release");
     std::fs::write(release, "").unwrap();
     let passed = format!("1 superseded -\n2 {WAITS}3 pass {EVIDENCE}\n");
-    after_poll(|| c.log() == passed);
+    wait_for(|| c.log() == passed);
     assert_ne!(c.job(), job);
     drop(held);
 }

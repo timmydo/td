@@ -1,6 +1,5 @@
 //! A publisher that ended during a send, as a restart of the forge ends it.
 use super::mirror::{bare, held_transfer, landed, register};
-use super::ready::wait_for;
 use super::schedule::Service;
 use super::*;
 use std::os::unix::fs::PermissionsExt;
@@ -28,7 +27,7 @@ fn said(out: &std::process::Output) -> String {
 }
 
 /// A landing whose publisher waits for the destination to move its main,
-/// which this file holds back.
+/// which this file holds back. The destination has the whole pack.
 fn sending() -> (Fixture, Plan, Service, std::path::PathBuf) {
     let (f, base) = start("sha1", "branch");
     let p = landed(&f, &base, 3, "one");
@@ -37,9 +36,15 @@ fn sending() -> (Fixture, Plan, Service, std::path::PathBuf) {
     register(&f, "peer", &p, &base);
     let lock = f.scratch.join("peer/refs/heads/main.lock");
     fs::write(&lock, []).unwrap();
+    // Git runs this hook once it has the pack. Told to keep the line alive,
+    // it would end at its first word to a publisher that is gone.
+    let taken = f.scratch.join("taken");
+    hook(&f, "pre-receive", &format!(": > '{}'", taken.display()));
+    f.git(&["-C", "peer", "config", "receive.keepAlive", "0"]);
     let recv = receiver();
     let args = ["publish-live", "repo", "peer", "1", "--", &recv, "peer"];
     let (child, _) = held_transfer(&f, f.command(&args));
+    wait_for(|| taken.exists());
     (f, p, Service(child), lock)
 }
 
@@ -74,7 +79,7 @@ fn a_destination_that_took_the_cut_off_send_is_only_observed() {
     let (mut f, p, sender, lock) = sending();
     drop(sender);
     f.db.restart();
-    // The receiver has the whole pack and goes on by itself.
+    // The receiver goes on by itself.
     fs::remove_file(lock).unwrap();
     wait_for(|| f.git(&["-C", "peer", "rev-parse", MAIN]) == p.tip);
     let out = queue(&f);
@@ -115,7 +120,7 @@ fn a_publisher_that_still_sends_is_not_overtaken() {
 #[test]
 #[ignore = "requires host Git"]
 fn a_restored_store_still_waits_for_resume_mirror() {
-    let (mut f, p, sender, _lock) = sending();
+    let (mut f, p, sender, lock) = sending();
     drop(sender);
     f.db.restore(f.scratch.path());
     let row = f.run(STATUS);
@@ -143,7 +148,9 @@ fn a_restored_store_still_waits_for_resume_mirror() {
         &receiver(),
         "peer",
     ]);
-    fs::remove_file(f.scratch.join("peer/refs/heads/main.lock")).unwrap();
+    fs::remove_file(lock).unwrap();
+    // The cut-off send ends first, so that the two do not meet.
+    wait_for(|| f.git(&["-C", "peer", "rev-parse", MAIN]) == p.tip);
     mirror::send(&f, "peer", &p);
     f.db.restore(f.scratch.path());
     let page = review::view(&f, "");

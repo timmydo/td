@@ -480,10 +480,10 @@ fn a_worker_reports_and_works_on_where_it_cannot() {
         let note = f.scratch.join("repo/machine-builder-laptop");
         let said = || fs::read_to_string(&log).unwrap();
         if old {
-            ready::wait_for(|| said().contains("the forge does not take the report"));
+            wait_for(|| said().contains("the forge does not take the report"));
             assert!(f.scratch.join("old.asked").exists() && !note.exists());
         } else {
-            ready::wait_for(|| note.exists());
+            wait_for(|| note.exists());
             let text = fs::read_to_string(&note).unwrap();
             assert!(text.starts_with("machine box2\n"), "{text}");
             assert!(
@@ -494,7 +494,7 @@ fn a_worker_reports_and_works_on_where_it_cannot() {
             assert!(text.contains("\ndisk 64 64\n"), "{text}");
         }
         // Its slot is there for work in both cases.
-        ready::wait_for(|| f.run(&["builder-status", "repo"]) == "laptop 1 0\n");
+        wait_for(|| f.run(&["builder-status", "repo"]) == "laptop 1 0\n");
         assert_eq!(
             said().matches("the report of this machine").count(),
             usize::from(old)

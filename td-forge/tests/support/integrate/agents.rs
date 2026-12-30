@@ -648,14 +648,6 @@ fn landing_loop(f: &Fixture) -> schedule::Service {
     schedule::Service(live.stdout(std::process::Stdio::null()).spawn().unwrap())
 }
 
-/// Wait for it, two minutes at least, for a busy machine.
-fn becomes(is: impl Fn() -> bool) -> bool {
-    (0..2400).any(|_| {
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        is()
-    })
-}
-
 #[test]
 #[ignore = "requires host Git"]
 fn the_running_loop_sees_that_an_agent_lost_its_access() {
@@ -664,7 +656,7 @@ fn the_running_loop_sees_that_an_agent_lost_its_access() {
     pile.start(LOWER, &pile.base);
     pile.push(LOWER, FREE, "free\n");
     let _live = landing_loop(f);
-    assert!(becomes(|| policy(&pile, LOWER)));
+    assert!(comes(|| policy(&pile, LOWER)));
     for (previous, access) in [("2", "off"), ("3", "trusted-sha1")] {
         f.run(&[
             "set-agent",
@@ -675,7 +667,7 @@ fn the_running_loop_sees_that_an_agent_lost_its_access() {
             access,
         ]);
         let approved = access != "off";
-        assert!(becomes(|| policy(&pile, LOWER) == approved), "{access}");
+        assert!(comes(|| policy(&pile, LOWER) == approved), "{access}");
     }
 }
 
@@ -690,7 +682,7 @@ fn the_running_loop_tells_an_agent_s_hold_from_the_owner_s() {
     pile.start(LOWER, &pile.base);
     pile.push(LOWER, FREE, "free\n");
     let _live = landing_loop(f);
-    assert!(becomes(|| policy(&pile, LOWER)));
+    assert!(comes(|| policy(&pile, LOWER)));
     let given = || {
         let list = f.run(&["standing-approvals", "repo"]);
         let line = list.lines().find(|l| l.contains(LOWER)).unwrap_or_default();
@@ -700,7 +692,7 @@ fn the_running_loop_tells_an_agent_s_hold_from_the_owner_s() {
     let passed = |topic: &str, file: &str| {
         pile.start(topic, &pile.base);
         pile.push(topic, file, "free\n");
-        assert!(becomes(|| policy(&pile, topic)), "{topic}");
+        assert!(comes(|| policy(&pile, topic)), "{topic}");
     };
     let first = given();
     remarks::stop(f, "beta", LOWER, "It breaks the build.");
@@ -713,14 +705,14 @@ fn the_running_loop_tells_an_agent_s_hold_from_the_owner_s() {
     // The owner's counts at once and until it is lifted, with an agent's or
     // without.
     hold();
-    assert!(becomes(|| !policy(&pile, LOWER)));
+    assert!(comes(|| !policy(&pile, LOWER)));
     remarks::stop(f, "beta", LOWER, "Nor do I like it.");
     f.run(&["lift-hold", "repo", LOWER]);
-    assert!(becomes(|| policy(&pile, LOWER)));
+    assert!(comes(|| policy(&pile, LOWER)));
     hold();
     remarks::stop(f, "beta", LOWER, "No.");
     remarks::lift(f, "beta", LOWER).unwrap();
-    assert!(becomes(|| !policy(&pile, LOWER)));
+    assert!(comes(|| !policy(&pile, LOWER)));
     passed(TOP, "a/top.rs");
     assert!(!policy(&pile, LOWER));
     pile.push(LOWER, FREE, "last\n");
@@ -747,13 +739,13 @@ fn the_running_loop_tries_a_note_again() {
     for (topic, file) in [(UPPER, "a/upper.rs"), (TOPIC, "a/topic.rs")] {
         pile.start(topic, &pile.base);
         pile.push(topic, file, "free\n");
-        assert!(becomes(|| policy(&pile, topic)), "{topic}");
+        assert!(comes(|| policy(&pile, topic)), "{topic}");
     }
     fs::remove_dir(&lower).unwrap();
-    assert!(becomes(|| lower.is_file()));
+    assert!(comes(|| lower.is_file()));
     // Such a note goes after a month, and the PR may still wait.
     fs::remove_file(&lower).unwrap();
-    assert!(becomes(|| lower.is_file()));
+    assert!(comes(|| lower.is_file()));
     drop(live);
 
     pile.start(TOP, &pile.base);
@@ -763,11 +755,11 @@ fn the_running_loop_tries_a_note_again() {
     let kept = note("kept");
     fs::create_dir(&kept).unwrap();
     let _live = landing_loop(f);
-    assert!(becomes(|| !policy(&pile, UPPER) && !policy(&pile, TOPIC)));
+    assert!(comes(|| !policy(&pile, UPPER) && !policy(&pile, TOPIC)));
     let late = note("late");
     fs::write(&late, "kept\na/key\n").unwrap();
     fs::remove_dir(&kept).unwrap();
-    assert!(becomes(|| !late.exists()));
+    assert!(comes(|| !late.exists()));
 }
 
 #[test]

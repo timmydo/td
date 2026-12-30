@@ -1,7 +1,5 @@
 //! The client and fixture writer are stock Git. Only the host preflight has it.
 #![allow(clippy::unwrap_used)]
-#[path = "../src/repository/integrate/jobs/pull/poll.rs"]
-mod cancel_poll;
 #[path = "support/inbox.rs"]
 mod inbox;
 #[path = "../src/job_runtime.rs"]
@@ -12,7 +10,7 @@ mod support;
 use std::fs::{self, File};
 use std::path::Path;
 use std::process::Command;
-use support::Database;
+use support::{comes, wait_for, Database, HANG};
 use td_alloc::Alloc;
 use td_fs::TempDir;
 use td_git::{pack::Id, Format, Tip};

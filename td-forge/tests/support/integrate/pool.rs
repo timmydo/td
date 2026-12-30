@@ -1,27 +1,4 @@
 use super::*;
-use crate::cancel_poll::CANCEL_POLL;
-use std::time::{Duration, Instant};
-
-const DEADLINE: Duration = Duration::from_secs(25);
-
-pub(in super::super) fn wait_for(ready: impl FnMut() -> bool) {
-    wait_within(DEADLINE, ready);
-}
-
-fn wait_within(limit: Duration, mut ready: impl FnMut() -> bool) {
-    let until = Instant::now() + limit;
-    while !ready() {
-        assert!(Instant::now() < until, "builder deadline");
-        std::thread::sleep(Duration::from_millis(80));
-    }
-}
-
-/// An endpoint notices a canceled job or a changed store only at its
-/// next poll, up to CANCEL_POLL away; the ordinary deadline then covers
-/// that poll's connection and what follows it.
-pub(in super::super) fn after_poll(ready: impl FnMut() -> bool) {
-    wait_within(CANCEL_POLL + DEADLINE, ready);
-}
 
 pub(in super::super) fn live(f: &Fixture, bin: &str, name: &str, dir: &str, mode: &str) -> Service {
     live_via(f, bin, name, dir, mode, &[])
@@ -399,7 +376,7 @@ fn an_override_ends_the_running_job_and_frees_its_slot() {
     );
     // The endpoint holding the job frees its slot at its next poll: no
     // slot of the builder is busy or idle.
-    after_poll(|| f.run(&["builder-status", "repo"]) == "z 0 0\n");
+    wait_for(|| f.run(&["builder-status", "repo"]) == "z 0 0\n");
     f.reject(&["complete-check", "repo", &id, "pass", EVIDENCE]);
     // The endpoint kept the stream: the worker's late verdict gets a
     // receipt that discards it, and the same worker takes new work.
@@ -447,7 +424,7 @@ fn deleting_a_branch_ends_its_running_check() {
     f.run(&["update-refs", "repo", TOPIC, tip, "-"]);
     let log = || f.run(&["check-log", "repo", TOPIC, &pin, &plan.context]);
     assert_eq!(log(), "1 canceled -\n");
-    after_poll(|| f.run(&["builder-status", "repo"]) == "z 0 0\n");
+    wait_for(|| f.run(&["builder-status", "repo"]) == "z 0 0\n");
     // The report for the vanished branch is taken and discarded, and the
     // worker stays in the pool.
     std::fs::write(f.scratch.path().join("held/release"), "").unwrap();
@@ -467,7 +444,7 @@ fn a_new_push_ends_the_previous_revisions_check() {
         f.run(&["check-log", "repo", TOPIC, &pin, &plan.context]),
         "1 canceled -\n"
     );
-    after_poll(|| f.run(&["builder-status", "repo"]) == "z 0 0\n");
+    wait_for(|| f.run(&["builder-status", "repo"]) == "z 0 0\n");
     std::fs::write(f.scratch.path().join("held/release"), "").unwrap();
     // The same worker discards the old report and checks the new push.
     assigned(&f, "held", "z 1 2\n");
@@ -577,7 +554,7 @@ fn a_replaced_store_ends_the_cancel_watch() {
     // A fresh store has another identity, and this repository holds no
     // objects directory for it. The watch ends rather than retrying.
     f.db.replace();
-    after_poll(|| {
+    wait_for(|| {
         std::fs::read_to_string(&log)
             .unwrap_or_default()
             .contains("the store changed; no longer watching its attempt")

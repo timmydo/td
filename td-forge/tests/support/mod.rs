@@ -21,6 +21,27 @@ mod sockets;
 #[path = "../../src/appliance/migration.rs"]
 mod migration;
 
+/// Only a hang lasts this long, however busy the machine is. A wait ends as
+/// soon as its state comes, so the length costs time only when it fails.
+pub const HANG: Duration = Duration::from_secs(600);
+
+/// Whether `ready` comes true. False is a hang.
+pub fn comes(mut ready: impl FnMut() -> bool) -> bool {
+    let until = Instant::now() + HANG;
+    while !ready() {
+        if Instant::now() > until {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    true
+}
+
+#[track_caller]
+pub fn wait_for(ready: impl FnMut() -> bool) {
+    assert!(comes(ready), "this did not come in {HANG:?}");
+}
+
 /// The schema this build serves.
 pub const SCHEMA: &[u8] = include_bytes!("../../forge.tdb");
 
@@ -135,7 +156,7 @@ fn database_server() {
         config,
     };
     // A concurrent fork during restore can hold the lock until exec.
-    let until = Instant::now() + Duration::from_secs(30);
+    let until = Instant::now() + HANG;
     loop {
         match server::serve(&opts) {
             Err(server::Fail::File(file::FileError::Locked)) if Instant::now() < until => {
@@ -297,7 +318,7 @@ impl Database {
             cmd.env("TD_FORGE_TEST_CREATE", version);
         }
         let mut server = Server(cmd.spawn().unwrap());
-        let until = Instant::now() + Duration::from_secs(30);
+        let until = Instant::now() + HANG;
         while UnixStream::connect(run.join("admin/socket")).is_err() {
             assert!(
                 server.0.try_wait().unwrap().is_none() && Instant::now() < until,
@@ -406,7 +427,8 @@ impl Database {
         let mut steps = Vec::new();
         let mut pending = Vec::new();
         let mut at = 0;
-        for _ in 0..1000 {
+        let until = Instant::now() + HANG;
+        while Instant::now() < until {
             let mut stats = Vec::new();
             let (reply, _) = self.admin(Admin::Stats, &[], &mut |b| stats.extend_from_slice(b));
             assert!(reply.is_ok());
@@ -542,11 +564,11 @@ impl Database {
         buf: &mut [u8],
         out: &mut dyn FnMut(&[u8]),
     ) -> Result<(UnixStream, admin::Reply), String> {
-        let until = Instant::now() + Duration::from_secs(60);
+        let until = Instant::now() + HANG;
         loop {
             let mut s = UnixStream::connect(self.run.join("admin/socket"))
                 .map_err(|e| format!("the admin socket: {e}"))?;
-            s.set_read_timeout(Some(Duration::from_secs(20)))
+            s.set_read_timeout(Some(HANG))
                 .map_err(|e| format!("the admin socket: {e}"))?;
             match admin::call_parts(&mut s, kind, parts, buf, out).map_err(|e| e.to_string())? {
                 admin::Reply::Other(Kind::Busy, n)
@@ -658,7 +680,7 @@ fn database_exits_when_its_parent_pipe_closes() {
     let mut db = Database::start();
     let mut server = db.server.take().unwrap();
     drop(server.0.stdin.take().unwrap());
-    let until = Instant::now() + Duration::from_secs(10);
+    let until = Instant::now() + HANG;
     loop {
         if let Some(status) = server.0.try_wait().unwrap() {
             assert_eq!(status.code(), Some(1));

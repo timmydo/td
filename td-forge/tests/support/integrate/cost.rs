@@ -487,17 +487,11 @@ impl Handler {
             log,
             reader: Some(reader),
         };
-        let mut up = false;
-        for _ in 0..1000 {
+        wait_for(|| {
             let exited = handler.service.0.try_wait().unwrap();
             assert!(exited.is_none(), "the review handler exited: {exited:?}");
-            up = handler.socket().is_ok();
-            if up {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        assert!(up, "the review handler did not start");
+            handler.socket().is_ok()
+        });
         // The probe that connected reports as a request.
         handler.requests.store(1, Ordering::SeqCst);
         handler.cookie = handler.pair(f);
@@ -532,14 +526,11 @@ impl Handler {
         let (host, cookie) = (review::HOST, &self.cookie);
         let head = format!("CONTENT_LENGTH\x000\0SCGI\x001\0REQUEST_METHOD\0GET\0PATH_INFO\0/\0QUERY_STRING\0{query}\0HTTPS\0on\0HTTP_HOST\0{host}\0HTTP_COOKIE\0{cookie}\0");
         let mut text = String::new();
-        for _ in 0..3000 {
+        wait_for(|| {
             text = review::sessions::exchange(&self.dir, &head, b"");
             self.requests.fetch_add(1, Ordering::SeqCst);
-            if !text.starts_with("Status: 503 ") {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
+            !text.starts_with("Status: 503 ")
+        });
         assert!(text.starts_with("Status: 200 "), "{query}: {text}");
         text
     }
@@ -548,19 +539,13 @@ impl Handler {
     /// each does after its response. Each field only grows.
     fn totals(&self) -> Work {
         let requests = self.requests.load(Ordering::SeqCst);
-        for _ in 0..6000 {
-            let reports = self.reports.lock().unwrap();
-            if reports.len() >= requests {
-                return reports
-                    .iter()
-                    .fold(Work::default(), |a, &b| a.zip(b, u64::max));
-            }
-            drop(reports);
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        let reported = self.reports.lock().unwrap().len();
-        assert!(reported >= requests, "{reported} of {requests} reported");
-        Work::default()
+        let reported = || self.reports.lock().unwrap().len();
+        let all = comes(|| reported() >= requests);
+        assert!(all, "{} of {requests} reported", reported());
+        let reports = self.reports.lock().unwrap();
+        reports
+            .iter()
+            .fold(Work::default(), |a, &b| a.zip(b, u64::max))
     }
 
     fn socket(&self) -> std::io::Result<std::os::unix::net::UnixStream> {
@@ -694,14 +679,11 @@ fn a_format_change_leaves_every_branch_readable() {
     let before = outdated(&f);
     // Answered at the first request, with no page that reloads.
     assert!(handler.get(&query).contains("work/a"));
-    for _ in 0..3000 {
-        if outdated(&f) < before {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
+    let renewed = comes(|| {
         handler.get(&query);
-    }
-    assert!(outdated(&f) < before, "nothing was renewed");
+        outdated(&f) < before
+    });
+    assert!(renewed, "nothing was renewed");
     drop(handler);
 
     let mut limits = Limits::new("previous-format");
@@ -806,20 +788,14 @@ fn a_failed_renewal_is_not_tried_again() {
     // A copy, as a panic with the lock held would lose the handler's end.
     let log = || handler.log.lock().unwrap().clone();
     let count = |what: &str| log().matches(what).count();
-    let mut names = 0;
     // One renewal at a time: each request may start the next branch's.
-    for _ in 0..100 {
+    let failed = comes(|| {
         assert!(handler.get(&query).contains("work/a"));
-        names = ["main", "work/a"]
+        ["main", "work/a"]
             .iter()
-            .filter(|name| count(&format!("indexing refs/heads/{name} failed after ")) > 0)
-            .count();
-        if names == 2 {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-    assert_eq!(names, 2, "{}", log());
+            .all(|name| count(&format!("indexing refs/heads/{name} failed after ")) > 0)
+    });
+    assert!(failed, "{}", log());
     for _ in 0..5 {
         assert!(handler.get(&query).contains("work/a"));
         std::thread::sleep(std::time::Duration::from_millis(50));

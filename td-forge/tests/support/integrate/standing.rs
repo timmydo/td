@@ -1465,26 +1465,18 @@ fn the_preparation_loop_lands_every_ready_branch() {
     );
     // The second is prepared and checked again on the main the first made.
     let landings = || f.run(&["landing-log", "repo"]);
-    for _ in 0..600 {
+    wait_for(|| {
         if let Some(job) = f.run(CLAIM).split(' ').next().filter(|j| j.len() == 64) {
             f.run(&["complete-check", "repo", job, "pass", EVIDENCE]);
         }
-        if landings().lines().count() == 2 {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
+        landings().lines().count() == 2
+    });
     let log = landings();
     let mut results = log.lines().map(|l| l.split(' ').nth(7).unwrap());
     assert_eq!(results.next(), Some(&*p.tip));
     assert_eq!(results.next(), Some(&*main_id(&f)));
     // The first landed on the first pass, and its issue is closed too.
-    for _ in 0..200 {
-        if f.run(&["issues", "repo"]).is_empty() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
+    wait_for(|| f.run(&["issues", "repo"]).is_empty());
     let shown = f.run(&["issue", "repo", "1001"]);
     assert!(shown.contains(&format!("\nlanded {}\n", p.tip)), "{shown}");
     drop(service);

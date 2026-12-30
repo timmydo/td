@@ -849,7 +849,7 @@ fn periodic_scheduler_finds_later_work_and_stops_on_policy_change() {
     );
     for name in ["one", "two"] {
         let tip = f.submit(name);
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + HANG;
         loop {
             let queue = f.run(&["queue", "repo"]);
             if queue.contains(&tip) && queue.contains(" pass ") {
@@ -863,15 +863,8 @@ fn periodic_scheduler_finds_later_work_and_stops_on_policy_change() {
         }
     }
     f.run(&["protect-main", "repo", &base, "1", "candidate", EVIDENCE]);
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        if let Some(status) = service.0.try_wait().unwrap() {
-            assert!(!status.success());
-            break;
-        }
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    wait_for(|| service.0.try_wait().unwrap().is_some());
+    assert!(!service.0.wait().unwrap().success());
     assert!(!f
         .run(&["ref-log", "repo"])
         .contains(&format!(" {MAIN} {base} ")));
@@ -888,7 +881,6 @@ impl Drop for Service {
 #[test]
 #[ignore = "requires host Git"]
 fn one_cycle_isolates_failed_running_and_displaced_jobs() {
-    use std::time::{Duration, Instant};
     let (f, base) = start("sha1", "split");
     let bin = bridge(f.scratch.path());
     let dir = f.scratch.path().to_str().unwrap();
@@ -914,11 +906,10 @@ fn one_cycle_isolates_failed_running_and_displaced_jobs() {
             .spawn()
             .unwrap(),
     );
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while !f.scratch.join("bridge.job").exists() {
-        assert!(child.0.try_wait().unwrap().is_none() && Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    wait_for(|| {
+        assert!(child.0.try_wait().unwrap().is_none());
+        f.scratch.join("bridge.job").exists()
+    });
     let p = latest(&f, &format!("3:{tip}"));
     let second = f.submit("second");
     fs::write(f.scratch.join("release"), "").unwrap();
@@ -1284,7 +1275,6 @@ fn worker_rejects_invalid_configuration_before_dispatch() {
 #[test]
 #[ignore = "requires host Git"]
 fn local_pause_and_availability_control_the_live_daemon() {
-    use std::time::{Duration, Instant};
     let (f, base) = start("sha1", "candidate");
     let bin = bridge(f.scratch.path());
     let dir = f.scratch.path().to_str().unwrap();
@@ -1415,25 +1405,18 @@ fn local_pause_and_availability_control_the_live_daemon() {
             .spawn()
             .unwrap(),
     );
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while !seen.exists() {
-        assert!(daemon.0.try_wait().unwrap().is_none() && Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    wait_for(|| {
+        assert!(daemon.0.try_wait().unwrap().is_none());
+        seen.exists()
+    });
     fs::remove_file(&busy).unwrap();
-    while !f.run(&["queue", "repo"]).contains(" pass ") {
-        assert!(daemon.0.try_wait().unwrap().is_none() && Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    wait_for(|| {
+        assert!(daemon.0.try_wait().unwrap().is_none());
+        f.run(&["queue", "repo"]).contains(" pass ")
+    });
     f.run(&["protect-main", "repo", &base, "1", "candidate", EVIDENCE]);
-    loop {
-        if let Some(s) = daemon.0.try_wait().unwrap() {
-            assert!(!s.success());
-            break;
-        }
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    wait_for(|| daemon.0.try_wait().unwrap().is_some());
+    assert!(!daemon.0.wait().unwrap().success());
 }
 
 #[path = "pool.rs"]

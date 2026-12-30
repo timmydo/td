@@ -322,7 +322,7 @@ fn mirrors_publish_a_move_and_lease_a_rewrite() {
         .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    let deadline = std::time::Instant::now() + HANG;
     let exit = loop {
         if let Some(exit) = live.try_wait().unwrap() {
             break exit;

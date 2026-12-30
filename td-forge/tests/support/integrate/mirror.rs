@@ -475,27 +475,24 @@ fn delivery_attempts_survive_restart_and_pin_the_outcome() {
     check_full(&f.db, f.scratch.path(), &log);
 }
 
+/// A send whose destination waits for its main as long as the test does. It
+/// is on record as `sending`, but may not have reached the destination yet.
 pub(super) fn held_transfer(f: &Fixture, mut command: Command) -> (std::process::Child, String) {
     use std::process::Stdio;
-    use std::time::{Duration, Instant};
     let mut child = command
         .env("GIT_CONFIG_COUNT", "1")
         .env("GIT_CONFIG_KEY_0", "core.filesRefLockTimeout")
-        .env("GIT_CONFIG_VALUE_0", "30000")
+        .env("GIT_CONFIG_VALUE_0", HANG.as_millis().to_string())
         .stderr(Stdio::piped())
         .stdout(Stdio::null())
         .spawn()
         .unwrap();
-    let until = Instant::now() + Duration::from_secs(10);
-    let row = loop {
-        let row = f.run(&["mirror-status", "repo", "peer"]);
-        if row.starts_with("peer sending ") {
-            break row;
-        }
-        assert!(child.try_wait().unwrap().is_none() && Instant::now() < until);
-        std::thread::sleep(Duration::from_millis(10));
-    };
-
+    let mut row = String::new();
+    wait_for(|| {
+        assert!(child.try_wait().unwrap().is_none());
+        row = f.run(&["mirror-status", "repo", "peer"]);
+        row.starts_with("peer sending ")
+    });
     (child, row)
 }
 

@@ -441,7 +441,7 @@ impl Drop for Live {
 /// The word that the last landing has once its findings are settled.
 fn settled(f: &Fixture) -> String {
     let _live = Live::new(f);
-    schedule::pool::wait_for(|| recorded(f).starts_with("accepted:"));
+    wait_for(|| recorded(f).starts_with("accepted:"));
     recorded(f)
 }
 

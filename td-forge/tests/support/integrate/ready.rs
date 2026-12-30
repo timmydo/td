@@ -1407,9 +1407,7 @@ fn reject_wrong_bundle_report_and_retry() {
     f.reject(&["complete-check", "repo", id, "pass", &proof]);
 }
 
-pub(super) fn wait_for(predicate: impl FnMut() -> bool) {
-    wait_for_secs(60, predicate)
-}
+/// For steps of a real check, which may take longer than HANG.
 fn wait_for_secs(secs: u64, mut predicate: impl FnMut() -> bool) {
     let start = std::time::Instant::now();
     while !predicate() {
@@ -1721,14 +1719,7 @@ fn health(f: &Fixture) -> String {
 }
 
 pub(super) fn expect_off(mut service: schedule::Service) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while service.0.try_wait().unwrap().is_none() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "idle worker still running"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
+    wait_for(|| service.0.try_wait().unwrap().is_some());
     assert!(service.0.wait().unwrap().success());
 }
 
@@ -2122,7 +2113,7 @@ fn managed_guest_crash_reclaims_only_after_fencing() {
         } else {
             // The forge lost the job with its endpoint: the restarted
             // worker reclaims the guest and clears the slot itself.
-            wait_for_secs(10, || !path.exists());
+            wait_for(|| !path.exists());
             wait_for(|| fs::read_to_string(state.join("slot-1")).map_or(true, |m| m != job));
         }
         assert!(managed(&f, "disable").status().unwrap().success());

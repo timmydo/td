@@ -49,9 +49,9 @@ fn main() {
             println!("{id} {verdict} {proof}");
         }
         "wait" => {
-            // A hang guard only: a test holds the job across an endpoint's
-            // cancel poll, so stay well past its deadline for that.
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+            // Only for a test that was killed: twice its HANG, as one may wait
+            // that long before it writes the release.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1200);
             while !dir.join("release").exists() {
                 assert!(std::time::Instant::now() < deadline);
                 std::thread::sleep(std::time::Duration::from_millis(50));

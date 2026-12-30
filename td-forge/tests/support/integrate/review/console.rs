@@ -24,9 +24,7 @@ fn console_round_trip() {
             .spawn()
             .unwrap(),
     );
-    viewer
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
+    viewer.set_read_timeout(Some(HANG)).unwrap();
     viewer.write_all(b"\x01A\0\x18\0P").unwrap();
     let mut ack = [0];
     viewer.read_exact(&mut ack).unwrap();
@@ -67,7 +65,7 @@ fn console_round_trip() {
             .spawn()
             .unwrap(),
     );
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + HANG;
     let port = loop {
         let text = fs::read_to_string(&log).unwrap();
         if let Some(port) = text
@@ -93,7 +91,7 @@ fn console_round_trip() {
         let mut form = format!("console=open.lab.{}", td_encoding::hex(hello));
         let mut display = Vec::new();
         let mut keys = command;
-        let until = Instant::now() + Duration::from_secs(12);
+        let until = Instant::now() + HANG;
         loop {
             let page = visit(&fd, "", &auth, &form, HOST, 200);
             let (nonce, data) = page.split_once("\r\n\r\n").unwrap().1.split_at(64);

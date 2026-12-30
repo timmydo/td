@@ -380,7 +380,7 @@ pub(super) fn loopback_as(
             }
         }
         assert!(
-            start.elapsed().as_secs() < 20 && daemon.0.try_wait().unwrap().is_none(),
+            start.elapsed() < HANG && daemon.0.try_wait().unwrap().is_none(),
             "{text}"
         );
         std::thread::sleep(std::time::Duration::from_millis(20));

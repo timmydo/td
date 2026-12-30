@@ -1,7 +1,7 @@
 //! The clean check that has the machine to itself, from the worker's look to
 //! the note it leaves. The forge is a script that writes down what it is
 //! asked, and the guest one that fails, or runs until it is stopped.
-use super::ready::{expect_off, managed, wait_for};
+use super::ready::{expect_off, managed};
 use super::*;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;

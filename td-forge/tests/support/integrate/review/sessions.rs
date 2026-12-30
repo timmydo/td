@@ -47,24 +47,20 @@ fn logged_at(
             .unwrap(),
     );
     let fd = fs::File::open(&dir).unwrap();
-    for _ in 0..1000 {
+    wait_for(|| {
         assert!(child.0.try_wait().unwrap().is_none());
-        if socket(&fd).is_ok() {
-            for (file, mode) in [
-                ("operator", 0o700),
-                ("operator/control.sock", 0o600),
-                ("review.sock", 0o660),
-            ] {
-                assert_eq!(
-                    dir.join(file).metadata().unwrap().permissions().mode() & 0o777,
-                    mode
-                );
-            }
-            return (child, fd);
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        socket(&fd).is_ok()
+    });
+    for (file, mode) in [
+        ("operator", 0o700),
+        ("operator/control.sock", 0o600),
+        ("review.sock", 0o660),
+    ] {
+        assert_eq!(
+            dir.join(file).metadata().unwrap().permissions().mode() & 0o777,
+            mode
+        );
     }
-    assert!(socket(&fd).is_ok(), "handler failed to start");
     (child, fd)
 }
 
@@ -99,9 +95,7 @@ fn visit_at(
 
 pub(in super::super) fn exchange(fd: &fs::File, head: &str, form: &[u8]) -> String {
     let mut stream = socket(fd).unwrap();
-    stream
-        .set_read_timeout(Some(std::time::Duration::from_secs(30)))
-        .unwrap();
+    stream.set_read_timeout(Some(HANG)).unwrap();
     write!(stream, "{}:{head},", head.len()).unwrap();
     stream.write_all(form).unwrap();
     stream.shutdown(std::net::Shutdown::Write).unwrap();
@@ -271,7 +265,7 @@ fn a_missed_index_is_rebuilt_in_the_background() {
     // once while the branch, then main, is verified on another thread.
     let head = format!("CONTENT_LENGTH\x000\0SCGI\x001\0REQUEST_METHOD\0GET\0PATH_INFO\0/\0QUERY_STRING\0{query}\0HTTPS\0on\0HTTP_HOST\0{HOST}\0HTTP_COOKIE\0{token}\0");
     let mut indexing = 0;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let deadline = std::time::Instant::now() + HANG;
     loop {
         let text = exchange(&fd, &head, b"");
         if text.starts_with("Status: 200 ") {
@@ -287,10 +281,7 @@ fn a_missed_index_is_rebuilt_in_the_background() {
     assert!(indexing >= 2);
     // A rebuild publishes its index before it logs.
     let done = format!("td-forge: indexed {MAIN} in ");
-    while !fs::read_to_string(&log).unwrap().contains(&done) {
-        assert!(std::time::Instant::now() < deadline);
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
+    wait_for(|| fs::read_to_string(&log).unwrap().contains(&done));
     drop(service);
     let log = fs::read_to_string(log).unwrap();
     for name in [TOPIC, MAIN] {
@@ -332,15 +323,12 @@ fn a_failed_background_rebuild_answers_once_then_retries() {
         let text = exchange(&fd, &head, b"");
         text.get(8..11).unwrap().to_owned()
     };
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    let until = |want: &str| loop {
-        let got = status();
-        if got == want {
-            return;
-        }
-        assert_eq!(got, "503");
-        assert!(std::time::Instant::now() < deadline);
-        std::thread::sleep(std::time::Duration::from_millis(20));
+    let until = |want: &str| {
+        wait_for(|| {
+            let got = status();
+            assert!(got == want || got == "503", "{got}");
+            got == want
+        })
     };
     assert_eq!(status(), "503");
     // Once the rebuild fails, one read says so; the next tries again.

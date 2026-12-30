@@ -1,7 +1,7 @@
 //! Which push a builder is given next, and what the others are told.
 use super::*;
 use group::push_on;
-use schedule::pool::{after_poll, live, status, wait_for};
+use schedule::pool::{live, status};
 #[path = "restart.rs"]
 mod restart;
 
@@ -329,7 +329,7 @@ fn ends_its_check(send_back: impl Fn(&Fixture, &str)) {
     f.run(PREPARE);
     f.run(LAND);
     assert!(p.status(&f).starts_with("canceled "));
-    after_poll(|| f.run(&["builder-status", "repo"]) == "z 0 0\n");
+    wait_for(|| f.run(&["builder-status", "repo"]) == "z 0 0\n");
     fs::write(f.scratch.path().join("held/release"), "").unwrap();
     given(other);
     status(&f, "z 1 0\n");
