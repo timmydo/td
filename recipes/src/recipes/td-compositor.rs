@@ -260,6 +260,10 @@ const STAGED_FILES: &[(&str, &str)] = &[
         include_str!("../../../td-agent-prompt/src/lib.rs"),
     ),
     (
+        "td-agent-prompt/src/approval.rs",
+        include_str!("../../../td-agent-prompt/src/approval.rs"),
+    ),
+    (
         "td-agent-prompt/src/apps.rs",
         include_str!("../../../td-agent-prompt/src/apps.rs"),
     ),
