@@ -1457,6 +1457,7 @@ const TD_UTIL_APPLETS: &[&str] = &[
     "cat",
     "printf",
     "mkdir",
+    "rmdir",
 ];
 
 /// The core file/text userland, served by the uutils `coreutils` multicall (#547). Every
@@ -1467,8 +1468,8 @@ const TD_UTIL_APPLETS: &[&str] = &[
 /// declared and stages it at its canonical path. uutils is dynamically linked, so — unlike static busybox — it pulls its
 /// reachable runtime store closure onto the erofs root.
 const UUTILS_APPLETS: &[&str] = &[
-    "ls", "echo", "cp", "mv", "rm", "rmdir", "ln", "id", "df", "du", "chmod", "chown", "sync",
-    "date", "whoami", "tty", "mktemp", "touch", "mknod", "kill", "readlink", "install", "mkfifo",
+    "ls", "echo", "cp", "mv", "rm", "ln", "id", "df", "du", "chmod", "chown", "sync", "date",
+    "whoami", "tty", "mktemp", "touch", "mknod", "kill", "readlink", "install", "mkfifo",
     "timeout", "stat",
 ];
 
@@ -4960,6 +4961,7 @@ fn td_util_probe_args(applet: &str) -> &'static str {
 
 fn td_util_probe_command(applet: &str) -> String {
     let whole = match applet {
+        "rmdir" => Some("/bin/rmdir --help"),
         "mkdir" => Some("/bin/mkdir -p /tmp"),
         "printf" => Some("/bin/printf %s td"),
         "cat" => Some("/bin/cat /etc/os-release"),
@@ -14836,7 +14838,7 @@ td_login() {
         const STATIC_CORE: &[&str] = &[
             "uname", "true", "false", "link", "unlink", "basename", "dirname", "pwd", "printenv",
             "env", "yes", "head", "tail", "wc", "tee", "uniq", "cut", "tr", "sort", "fold", "seq",
-            "dd", "expr", "sleep", "cat", "printf", "mkdir",
+            "dd", "expr", "sleep", "cat", "printf", "mkdir", "rmdir",
         ];
         let Step::ToolFarm { links } = post_rust_tool_farm() else {
             panic!("missing build tools");

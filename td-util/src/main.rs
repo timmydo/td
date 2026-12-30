@@ -187,6 +187,7 @@ const APPLETS: &[(&str, Applet)] = &[
     ("readlink", Applet::Text(fileops::readlink)),
     ("reset", Applet::Native(reset::run)),
     ("rm", Applet::Text(fileops::rm)),
+    ("rmdir", Applet::Bytes(fileops::rmdir)),
     ("seq", Applet::Bytes(numbers::seq)),
     (
         "sha256sum",

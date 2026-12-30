@@ -367,6 +367,28 @@ pub fn rm(args: &[String]) -> Result<u8, String> {
     Ok(status)
 }
 
+pub fn rmdir(a: &Alloc, args: &[OsString]) -> Status {
+    if let Some(info) = crate::text::info(args, "rmdir", "[-p] DIR...") {
+        return info;
+    }
+    let opt = options(a, args, "p", 0)?;
+    if opt.paths.is_empty() {
+        return Err(invalid(a, "usage: rmdir [-p] DIR..."));
+    }
+    each(&opt.paths, "rmdir", |p| {
+        for dir in p.ancestors() {
+            if dir.as_os_str().is_empty() && dir != p {
+                break;
+            }
+            fs::remove_dir(dir)?;
+            if !opt.has(b'p') {
+                break;
+            }
+        }
+        Ok(())
+    })
+}
+
 #[cfg(test)]
 mod legacy_tests {
     #![allow(clippy::unwrap_used)]
