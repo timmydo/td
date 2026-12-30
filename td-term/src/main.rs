@@ -9,6 +9,7 @@ mod entries;
     reason = "root and the compositor read what is written here"
 )]
 mod entry_names;
+mod entry_web;
 mod job;
 mod ready;
 mod render_trial;

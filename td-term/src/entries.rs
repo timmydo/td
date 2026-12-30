@@ -3,6 +3,7 @@
 //! as the person, starts what it names.
 
 use crate::entry_names::{self, LISTING_BYTES, NAME_BYTES, WHOLE_FILE};
+use crate::entry_web::{self, Desktop};
 use crate::session::{self, Account};
 use std::ffi::OsString;
 use std::fs::File;
@@ -13,6 +14,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use td_alloc::{Alloc, Reservations};
 use td_pty::ChildCommand;
+use td_ui::open::{web_link, NotWeb, MAX_WEB_LINK};
 
 pub static UNLIMITED: Alloc = Alloc::UNLIMITED;
 
@@ -34,11 +36,13 @@ const SIGTERM: i32 = 15;
 /// What a terminal's child is told about its terminal.
 const TERMINAL_ONLY: &[&str] = &["COLORTERM", "TERM", "TERMINFO"];
 
-const KIND: &str = "it does not start with `terminal` or `window`";
+const KIND: &str = "it does not start with `terminal`, `window` or `web`";
 const EQUALS: &str = "it has no `=` between the name and the command";
 const NAME: &str =
     "a name is 1 to 64 plain letters, digits, signs and spaces, and does not start with `-`";
 const COMMAND: &str = "it has no command after the `=`";
+const LINK: &str = "after the `=` goes one http:// or https:// link, with no space in it";
+const LONG: &str = "its link is longer than the 8192 bytes the desktop opens";
 const CONTROL: &str = "it holds a control character";
 const TEXT: &str = "it is not UTF-8 text";
 const OPEN: &str = "a quotation mark is not closed";
@@ -54,12 +58,14 @@ Write one line for each entry, for example:
 
     terminal  Box 2 Codex = td-mux connect box2 codex
     window    My notes    = td-editor ~/notes.md
+    web       Forge       = https://code.tdlinux.org/
 ";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Kind {
     Terminal,
     Window,
+    Web,
 }
 
 impl Kind {
@@ -67,6 +73,7 @@ impl Kind {
         match self {
             Self::Terminal => "terminal",
             Self::Window => "window",
+            Self::Web => "web",
         }
     }
 }
@@ -95,7 +102,7 @@ fn entry(line: &str) -> Result<Option<Entry<'_>>, &'static str> {
         return Err(CONTROL);
     }
     let (kind, rest) = line.split_once([' ', '\t']).ok_or(KIND)?;
-    let kind = [Kind::Terminal, Kind::Window]
+    let kind = [Kind::Terminal, Kind::Window, Kind::Web]
         .into_iter()
         .find(|known| known.word() == kind)
         .ok_or(KIND)?;
@@ -174,6 +181,25 @@ fn words(
     Ok(words)
 }
 
+/// What an entry runs: its command's words, or its one link as written.
+fn runs(
+    admission: &impl Reservations,
+    entry: &Entry,
+    home: &str,
+) -> Result<Vec<String>, &'static str> {
+    if entry.kind != Kind::Web {
+        return words(admission, entry.command, home);
+    }
+    web_link(entry.command).map_err(|why| match why {
+        NotWeb::Long => LONG,
+        NotWeb::Scheme | NotWeb::Form => LINK,
+    })?;
+    let mut runs = Vec::new();
+    let link = td_alloc::string_in(admission, entry.command).map_err(|_| MEMORY)?;
+    td_alloc::push_in(admission, &mut runs, link).map_err(|_| MEMORY)?;
+    Ok(runs)
+}
+
 fn entries<'a>(
     admission: &impl Reservations,
     file: &'a [u8],
@@ -187,7 +213,7 @@ fn entries<'a>(
             .and_then(entry)
             .and_then(|entry| {
                 let Some(entry) = entry else { return Ok(None) };
-                words(admission, entry.command, home)?;
+                runs(admission, &entry, home)?;
                 let same = |known: &Entry| known.name.eq_ignore_ascii_case(entry.name);
                 if found.good.iter().any(same) {
                     return Err(TWICE);
@@ -300,7 +326,7 @@ fn unreadable(error: &io::Error) -> String {
     said(format_args!("~/{FILE} cannot be read: {error}"))
 }
 
-fn said(text: std::fmt::Arguments<'_>) -> String {
+pub fn said(text: std::fmt::Arguments<'_>) -> String {
     td_alloc::format_in(&UNLIMITED, text).unwrap_or_default()
 }
 
@@ -311,7 +337,7 @@ fn find(home: &str, name: &str) -> Result<(Kind, Vec<String>), String> {
         .unwrap_or_default();
     let found = entries(&UNLIMITED, &file, home)?;
     if let Some(entry) = found.good.iter().find(|entry| entry.name == name) {
-        return Ok((entry.kind, words(&UNLIMITED, entry.command, home)?));
+        return Ok((entry.kind, runs(&UNLIMITED, entry, home)?));
     }
     Err(match found.wrong.first() {
         None => said(format_args!("~/{FILE} no longer has this entry.")),
@@ -331,9 +357,18 @@ fn search_path(home: &str) -> String {
 }
 
 /// Starts entry `name` and answers what this terminal then runs: a
-/// `terminal` entry's command, or the reason why a `window` program did not
-/// start or failed. A `window` program that ended well leaves nothing to say.
+/// `terminal` entry's command, or the reason why a `window` program or a `web`
+/// page did not start or failed. One that went well leaves nothing to say.
 pub fn start(
+    account: &Account,
+    name: &str,
+    display: &Path,
+) -> Result<Option<Vec<OsString>>, String> {
+    start_on(&Desktop::here(), account, name, display)
+}
+
+fn start_on(
+    desktop: &Desktop,
     account: &Account,
     name: &str,
     display: &Path,
@@ -363,6 +398,19 @@ pub fn start(
                 said(format_args!("{program} could not be started: {error}"))
             }
         },
+        Ok((Kind::Web, words)) => {
+            let link = words.first().ok_or(LINK)?;
+            let bus = entry_web::bus(account.uid);
+            let program = |name: &str| {
+                let mut command = program(account, name, display)?;
+                command.env("DBUS_SESSION_BUS_ADDRESS", &bus);
+                Ok(command)
+            };
+            match entry_web::open(desktop, link, program) {
+                Ok(()) => return Ok(None),
+                Err(why) => why,
+            }
+        }
         Err(why) => why,
     };
     push(SAY.into())?;
@@ -375,16 +423,21 @@ fn asked(signal: i32) -> bool {
     matches!(signal, SIGHUP | SIGINT | SIGTERM)
 }
 
-/// A `window` entry's program, with what a program typed in a terminal
-/// window has around it but the terminal.
 fn window(account: &Account, words: &[String], display: &Path) -> Result<Command, String> {
-    let (program, arguments) = words.split_first().ok_or(COMMAND)?;
+    let (name, arguments) = words.split_first().ok_or(COMMAND)?;
+    let mut command = program(account, name, display)?;
+    command.args(arguments);
+    Ok(command)
+}
+
+/// A program, with what one typed in a terminal window has around it but the
+/// terminal.
+fn program(account: &Account, name: &str, display: &Path) -> Result<Command, String> {
     let display = display.to_str().ok_or("the display's path is not UTF-8")?;
     let control = std::env::var("TD_CONTROL_SOCKET").ok();
     let environment = session::environment(account, control.as_deref(), display);
-    let mut command = Command::new(program);
+    let mut command = Command::new(name);
     command
-        .args(arguments)
         .stdin(Stdio::null())
         .current_dir(&account.home)
         .env_clear()
@@ -469,6 +522,8 @@ fn held(
 
 // NAME spells the bound.
 const _: () = assert!(NAME_BYTES == 64);
+// LONG as well.
+const _: () = assert!(MAX_WEB_LINK == 8192);
 
 #[cfg(test)]
 mod tests {
@@ -530,7 +585,8 @@ mod tests {
         }
         for (line, why) in [
             ("terminal", KIND),
-            ("web Forge = https://example.org/", KIND),
+            ("Web Forge = https://example.org/", KIND),
+            ("app Forge = firefox", KIND),
             ("Terminal a = b", KIND),
             ("terminals a = b", KIND),
             ("a = b", KIND),
@@ -547,6 +603,29 @@ mod tests {
         let long = "x".repeat(NAME_BYTES);
         assert!(entry(&format!("terminal {long} = b")).is_ok());
         assert_eq!(entry(&format!("terminal {long}x = b")), Err(NAME));
+    }
+
+    #[test]
+    fn a_web_line_holds_one_link_the_portal_takes_as_it_is_written() {
+        let link = "https://e.example/a?b=c&d=$x;*#'e";
+        let line = format!("web  My page =  {link}\r");
+        let read = entry(&line).unwrap().unwrap();
+        assert_eq!((read.kind, read.name), (Kind::Web, "My page"));
+        assert_eq!(runs(&UNLIMITED, &read, HOME).unwrap(), [link]);
+        let long = |n: usize| format!("http://e/{}", "x".repeat(n - "http://e/".len()));
+        let text = format!(
+            "web a = {}\nweb b = {}\nweb c =\nweb d = file:///etc/passwd\nweb e = https://e/ f\n\
+             web f = javascript:alert(1)\nweb g = 'https://e/'\nweb h = -https://e/\n\
+             web i = td-mux://box2/codex\nweb j = https://\nweb k = HTTPS://e\n",
+            long(MAX_WEB_LINK),
+            long(MAX_WEB_LINK + 1),
+        );
+        let found = entries(&UNLIMITED, text.as_bytes(), HOME).unwrap();
+        let good: Vec<_> = found.good.iter().map(|entry| entry.name).collect();
+        assert_eq!(good, ["a", "k"]);
+        let wrong = (3..=10).map(|line| (line, LINK));
+        let wrong: Vec<_> = [(2, LONG)].into_iter().chain(wrong).collect();
+        assert_eq!(found.wrong, wrong);
     }
 
     #[test]
@@ -748,6 +827,40 @@ mod tests {
         assert_eq!(told[2], "--say");
         let said = told[3].to_str().unwrap();
         assert!(said.contains("td-no-such-program could not be started: No such file"));
+    }
+
+    /// td-open is told what a program typed in a terminal window is, and the
+    /// session's bus as well.
+    #[test]
+    fn a_page_is_opened_by_a_program_that_finds_the_session() {
+        let home = home(b"web My page = https://e.example/?a=b&c\n");
+        let account = account(home.path());
+        let shown = Path::new("/run/wayland-0");
+        let says = "[ -z \"$TERM$COLORTERM$TERMINFO\" ] || exit 1\n\
+                    echo \"$2 $3 $DBUS_SESSION_BUS_ADDRESS $WAYLAND_DISPLAY $USER $PATH\" > told";
+        let (_scratch, desktop) = entry_web::tests::desktop(&["ok\n"], says);
+        let started = start_on(&desktop, &account, "My page", shown);
+        assert_eq!(started, Ok(None));
+        let at = home.path().display();
+        assert_eq!(
+            std::fs::read_to_string(home.path().join("told")).unwrap(),
+            format!(
+                "web https://e.example/?a=b&c unix:path=/run/td-bus/1000/bus /run/wayland-0 \
+                 tester /bin:{at}/.local/bin\n"
+            )
+        );
+        // Whatever kept it from opening is in a terminal.
+        let (_scratch, desktop) = entry_web::tests::desktop(&["error no\n"], "");
+        let told = start_on(&desktop, &account, "My page", shown);
+        assert_eq!(
+            told.unwrap().unwrap(),
+            [
+                "/bin/td-term",
+                "hold",
+                "--say",
+                "My page: td-web was not started: no"
+            ]
+        );
     }
 
     /// `held` on a terminal of its own: what is on it, and when it ends.

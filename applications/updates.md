@@ -415,12 +415,14 @@ message codec and client opening (and td-secret's descriptor module),
 built by its own recipe and copied with its debug companion into the
 `mail`, `news` and `web` closures at `/app/bin/td-open`. Mail and News set
 `BROWSER=/app/bin/td-open`. Web uses the fixed path only on a person's
-menu action (td-web/DESIGN.md §7). It authenticates to the session bus as the
-application's UID, calls `OpenURI` with its own `handle_token`, waits up
-to 200 seconds for that Request's `Response`, the portal's bound on a
-file whose handler the person picks on the open-with card
-(`applications/portals.md`, OpenURI), and exits 0 only for
-response 0. The web package's two executables share a private mode.
+menu action (td-web/DESIGN.md §7). A `web` entry of a person's own in the
+launcher runs the web package's copy outside the jail, as the person
+(td-term/DESIGN.md, "Own launcher entries"). The program authenticates to
+the session bus as its caller's UID, calls `OpenURI` with its own
+`handle_token`, waits up to 200 seconds for that Request's `Response`, the
+portal's bound on a file whose handler the person picks on the open-with
+card (`applications/portals.md`, OpenURI), and exits 0 only for response 0.
+The web package's two executables share a private mode.
 With `TD_WEB_FIREFOX_HANDOFF` set, the helper accepts only an explicit
 `--with firefox` and one HTTP or HTTPS link. It runs the same 35-second
 portal request as the host browser. Only this paired invocation uses a

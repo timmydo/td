@@ -624,7 +624,9 @@ to `PathBuf`, handles file I/O and owns the display connection.
   `link_on`, the same on a display the caller names, `url`, the same on
   a URL a program lists from markup, `url_on`, that on a display the
   caller names (td-term's OSC 8 links), `is_url`, whether `url` takes a
-  URL, and `file`, the same on a local file the program wrote; under
+  URL, `web_link`, the desktop portal's rule for an `http` or `https`
+  link, which td-portal and td-term's own launcher entries share, and
+  `file`, the same as `link` on a local file the program wrote; under
   "Following links" below.
 - `viewer`: td's PDF viewer for a program that saves or shows
   documents (td-pdf/DESIGN.md §8.5): `is_pdf`, whether a document is

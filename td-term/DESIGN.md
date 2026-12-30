@@ -2104,10 +2104,12 @@ in one text file, `~/.config/td-launcher`:
 terminal  Box 2 Codex = td-mux connect box2 codex
 # the program opens its own window
 window    My notes    = td-editor ~/notes.md
+# td-web shows the page
+web       Forge       = https://code.tdlinux.org/
 ```
 
-Each line is a word that says how the entry starts, its name, `=` and its
-command. An empty line and one that starts with `#` say nothing. The next
+Each line is a word that says how the entry starts, its name, `=` and what it
+starts. An empty line and one that starts with `#` say nothing. The next
 opening of the card shows a change. `td-term entries` lists what the file
 says and names each wrong line with what is wrong in it.
 
@@ -2119,6 +2121,10 @@ says and names each wrong line with what is wrong in it.
 - `window` starts the program with no terminal, for one that opens a window.
   If it cannot be started, or ends with a failure, a terminal window says so
   and stays until Enter. A logout or a plain `kill` of it is no failure.
+- `web` opens one `http` or `https` link in td-web, which it starts first if
+  it is not running. The link is the rest of the line as it is, with no
+  quotes: a `&`, `?` or `#` in it needs none. If the page does not open, a
+  terminal window says why, and no other browser is asked.
 
 A command is split into words as on a command line: at spaces and tabs, with
 `'...'` for text as it is, `"..."` in which `\` stands before a `"` or `\`,
@@ -2133,7 +2139,7 @@ is told of none.
 A name is 1 to 64 printable ASCII characters, does not start with `-` and has
 no `=`: what the card's filter takes, so a name can be typed whole. A second
 line with a name that differs at most in case is wrong; the first keeps the
-name. A line that starts with any other word than the two above is wrong, so
+name. A line that starts with any other word than the three above is wrong, so
 a kind that this td does not know is named and never guessed at. A wrong line
 takes nothing from the good ones.
 
@@ -2162,6 +2168,26 @@ now. If no good line has the name, the terminal says that it is gone, and
 names a wrong line if there is one. So a file that changes between the card's
 listing and the choice can change what a name runs, as the person wrote, but
 never runs another name's command.
+
+A `web` entry has no way of its own to td-web (`src/entry_web.rs`): td-term
+does, as the person, what a program of theirs could do from a shell. It asks
+the compositor to `launch web`, as `td-ctl` does, which raises td-web's window
+or has root start its unit as the card's own row would. It then runs `td-open
+--with web LINK`, from td-web's package in the image, for the desktop portal
+to hand td-web the link. td-web takes links from the portal alone.
+
+Only what passes is waited for, asked again every 250 ms. An `unavailable` of
+the compositor has 10 seconds: it waits for root's next answer or for a queue
+ahead of it, both a matter of about a second. td-open's status for a browser
+that is not running has the 120 seconds the image's boot gives td-web's first
+window. Any other failure is told at once, in the words that came with it. So
+is a portal that gave up on a td-web that has the link and is silent: that one
+may open it yet, and a second try could open it twice. That td-web's unit
+failed to start is not told apart from a slow start here; the bar says it at
+once, as for any application.
+
+The link is held to the portal's own rule (`td_ui::open::web_link`), so a line
+the portal would refuse is a wrong line.
 
 `td-term hold -- PROGRAM [ARG...]` is the held terminal's child, and
 `td-term hold --say TEXT` one that only says why nothing runs. It runs outside

@@ -18,6 +18,40 @@ pub fn is_url(url: &str) -> bool {
             .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
 }
 
+/// The longest link the desktop portal's `OpenURI` takes.
+pub const MAX_WEB_LINK: usize = 8192;
+
+/// Why `web_link` refuses a text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotWeb {
+    /// It has another scheme than `http` and `https`, or none.
+    Scheme,
+    Long,
+    /// No host after `//`, or whitespace or a control character.
+    Form,
+}
+
+/// The scheme of the one `http` or `https` link that `uri` is, in any case,
+/// by the portal's rule. td-portal holds what it is asked to open to it, and
+/// td-term the links in a person's own launcher entries.
+pub fn web_link(uri: &str) -> Result<&'static str, NotWeb> {
+    let (scheme, rest) = uri.split_once(':').ok_or(NotWeb::Scheme)?;
+    let scheme = ["https", "http"]
+        .into_iter()
+        .find(|known| scheme.eq_ignore_ascii_case(known))
+        .ok_or(NotWeb::Scheme)?;
+    if uri.len() > MAX_WEB_LINK {
+        return Err(NotWeb::Long);
+    }
+    let host = rest
+        .strip_prefix("//")
+        .and_then(|rest| rest.split(['/', '?', '#']).next());
+    if host.is_none_or(str::is_empty) || uri.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(NotWeb::Form);
+    }
+    Ok(scheme)
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum FileError {
     Path,
@@ -163,6 +197,39 @@ impl<'a> Browser<'a> {
 mod tests {
     use super::*;
     use td_alloc::Alloc;
+
+    #[test]
+    fn one_web_link_has_a_host_and_no_blank_and_fits_the_portal() {
+        for (uri, scheme) in [
+            ("https://example.org/a?b=c#d", "https"),
+            ("HTTP://example.org", "http"),
+            ("https://e.example/a=b&c='d'$x;*|y", "https"),
+        ] {
+            assert_eq!(web_link(uri), Ok(scheme), "{uri}");
+        }
+        for (uri, why) in [
+            ("", NotWeb::Scheme),
+            ("example.org", NotWeb::Scheme),
+            ("file:///etc/passwd", NotWeb::Scheme),
+            ("javascript:alert(1)", NotWeb::Scheme),
+            ("td-mux://box2/codex", NotWeb::Scheme),
+            ("-https://a", NotWeb::Scheme),
+            ("https:example.org", NotWeb::Form),
+            ("https://", NotWeb::Form),
+            ("https:///a", NotWeb::Form),
+            ("https://?a", NotWeb::Form),
+            ("https://a b", NotWeb::Form),
+            ("https://a\n", NotWeb::Form),
+            ("https://a/\u{85}", NotWeb::Form),
+        ] {
+            assert_eq!(web_link(uri), Err(why), "{uri:?}");
+        }
+        let mut long = String::from("https://e.example/");
+        long.extend(core::iter::repeat_n('a', MAX_WEB_LINK - long.len()));
+        assert_eq!(web_link(&long), Ok("https"));
+        long.push('a');
+        assert_eq!(web_link(&long), Err(NotWeb::Long));
+    }
 
     #[test]
     fn arguments_borrow_words_and_reuse_one_compound_buffer() -> Result<(), td_alloc::Error> {

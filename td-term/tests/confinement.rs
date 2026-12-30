@@ -28,6 +28,7 @@ const SOURCES: &[&str] = &[
     "app.rs",
     "entries.rs",
     "entry_names.rs",
+    "entry_web.rs",
     "render_trial.rs",
     "job.rs",
     "main.rs",

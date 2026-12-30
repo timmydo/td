@@ -93,4 +93,13 @@ mod tests {
             assert!(SYSTEM.contains(&link), "the image has no /bin/{program}");
         }
     }
+
+    /// td-term asks td-open again for one status alone, and must know it.
+    #[test]
+    fn a_web_entry_knows_td_opens_status_for_a_browser_that_is_not_running() {
+        let entry = include_str!("../../../td-term/src/entry_web.rs");
+        let opener = include_str!("../../../td-busd/src/portal_open.rs");
+        assert!(entry.contains("\nconst NOT_RUNNING: i32 = 3;\n"));
+        assert!(opener.contains("\npub const ABSENT: u8 = 3;\n"));
+    }
 }

@@ -9,8 +9,8 @@
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
-pub use td_widgets::open::is_url;
 use td_widgets::open::{file_url_in, Browser, FileError};
+pub use td_widgets::open::{is_url, web_link, NotWeb, MAX_WEB_LINK};
 
 static STORAGE: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
 

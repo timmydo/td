@@ -17,6 +17,7 @@
 //! over and never called.
 
 use super::*;
+use td_ui::open::{web_link, NotWeb};
 
 pub(super) const INTERFACE: &str = "org.freedesktop.portal.OpenURI";
 pub(super) const VERSION: u32 = 1;
@@ -25,7 +26,6 @@ pub(super) const UNSUPPORTED_FILE: &str =
 
 const LIMIT: usize = 16;
 const PER_OWNER: usize = 4;
-const MAX_URI_BYTES: usize = 8192;
 const MAX_PARENT_BYTES: usize = 256;
 const MAX_LISTED_NAMES: usize = 4096;
 /// Names under the grant tried before failing: a same-uid process may hold
@@ -273,41 +273,30 @@ fn refusal(text: &'static str) -> Refusal {
 }
 
 /// The scheme of the link `uri` names, when the portal opens it: one session's
-/// in the grammar every program shares, or one the browser is handed, an `http` or
-/// `https` scheme in any case, an authority after `//`, no whitespace or
-/// control character, and a bounded length.
+/// in the grammar every program shares, or one the browser is handed, an
+/// `http` or `https` link by the toolkit's rule (`td_ui::open::web_link`).
 fn link(uri: &str) -> Result<&'static str, Refusal> {
-    let (scheme, rest) = uri
+    match web_link(uri) {
+        Ok(scheme) => return Ok(scheme),
+        Err(NotWeb::Long) => return Err(refusal("the URI is longer than the portal admits")),
+        Err(NotWeb::Form) => return Err(refusal("the URI is not one http or https link")),
+        Err(NotWeb::Scheme) => {}
+    }
+    let (scheme, _) = uri
         .split_once(':')
         .ok_or_else(|| refusal("the URI has no scheme"))?;
-    let scheme = if scheme.eq_ignore_ascii_case("https") {
-        "https"
-    } else if scheme.eq_ignore_ascii_case("http") {
-        "http"
-    } else if scheme.eq_ignore_ascii_case(SESSION_SCHEME) {
-        return session_link::Target::parse(uri)
+    if scheme.eq_ignore_ascii_case(SESSION_SCHEME) {
+        session_link::Target::parse(uri)
             .map(|_| SESSION_SCHEME)
-            .ok_or_else(|| refusal("the URI is not td-mux://HOST or td-mux://HOST/SESSION"));
+            .ok_or_else(|| refusal("the URI is not td-mux://HOST or td-mux://HOST/SESSION"))
     } else if scheme.eq_ignore_ascii_case("file") {
-        return Err((UNSUPPORTED_OPEN, UNSUPPORTED_FILE));
+        Err((UNSUPPORTED_OPEN, UNSUPPORTED_FILE))
     } else {
-        return Err((
+        Err((
             UNSUPPORTED_OPEN,
             "td OpenURI opens only http, https and td-mux",
-        ));
-    };
-    if uri.len() > MAX_URI_BYTES {
-        return Err(refusal("the URI is longer than the portal admits"));
+        ))
     }
-    let authority = rest
-        .strip_prefix("//")
-        .map(|rest| rest.split(['/', '?', '#']).next().unwrap_or_default());
-    if authority.is_none_or(str::is_empty)
-        || uri.chars().any(|c| c.is_whitespace() || c.is_control())
-    {
-        return Err(refusal("the URI is not one http or https link"));
-    }
-    Ok(scheme)
 }
 
 fn parse<'a>(call: &'a Message<'a>) -> Result<Parsed<'a>, Refusal> {
@@ -1670,7 +1659,10 @@ mod tests {
         ] {
             assert_eq!(parsed(&open(uri, None)).unwrap_err().0, error, "{uri:?}");
         }
-        let long = format!("https://e.example/{}", "a".repeat(MAX_URI_BYTES));
+        let long = format!(
+            "https://e.example/{}",
+            "a".repeat(td_ui::open::MAX_WEB_LINK)
+        );
         assert!(parsed(&open(&long, None)).is_err());
         assert_eq!(
             parsed(&open("file:///x", None)).unwrap_err().1,
