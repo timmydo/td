@@ -624,6 +624,29 @@ impl Drop for Peer {
     }
 }
 
+/// The running check of a PR that a review sent back makes way for another's,
+/// but not for one on hold, which has time.
+#[test]
+#[ignore = "requires host Git"]
+fn a_check_makes_no_way_for_a_branch_on_hold() {
+    let (f, base) = pushed_all("candidate", &[A]);
+    f.run(&["set-builder", "repo", "z", "0", "1", "1"]);
+    let mut peer = Peer::new(&f, "z", 4);
+    assert!(peer.job(30).unwrap().contains(A));
+    let running = plan(&f, A);
+    opinion::review_on(&f, A, "wait", "Fix it.");
+    push_on(&f, &base, B, "c/b", "new\n");
+    f.run(PREPARE);
+    stand(&f, &plan(&f, B));
+    line::act(&f, "hold-landing", B);
+    f.run(LAND);
+    assert!(said(&f, B).starts_with("Waiting for a builder"));
+    assert!(running.status(&f).starts_with("running "));
+    line::act(&f, "release-landing", B);
+    f.run(LAND);
+    assert!(running.status(&f).starts_with("canceled "));
+}
+
 #[test]
 #[ignore = "requires host Git"]
 fn a_small_slot_takes_documents_beside_a_full_check() {

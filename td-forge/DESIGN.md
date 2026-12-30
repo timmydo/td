@@ -1589,9 +1589,10 @@ has no check of its own in any case.
 A review that asks to wait, or a [hold](#comments-on-a-pr), can arrive while
 the push's full check runs, and an issue that it waits for can be reopened.
 The next landing pass then ends that check, as no lost attempt, if a
-full check of another push waits for a builder. Otherwise it goes on: its
-result still tells the author something. A check that no connected builder
-took goes on too, and so does a push's own that the operator retried.
+full check of another push waits for a builder. One of a push on hold does
+not count, as it has time. Otherwise the check goes on: its result still
+tells the author something. A check that no connected builder took goes on
+too, and so does a push's own that the operator retried.
 
 An endpoint hands out no full check in the moments when that would keep the
 line back for the length of one:
