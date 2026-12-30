@@ -365,8 +365,8 @@ fn extract_native_vendor(root: &Path) -> Result<NativeVendor, String> {
     extract_vendor(root, "td-net", "net/Cargo.lock")
 }
 
-/// The registry sources a lock names, checked and unpacked. td-crypto's over
-/// td-tls names none, and gives an empty directory: there Cargo finds nothing
+/// The registry sources a lock names, checked and unpacked. A local
+/// closure names none, and gives an empty directory: there Cargo finds nothing
 /// from outside.
 fn extract_vendor(root: &Path, destination: &str, lock_path: &str) -> Result<NativeVendor, String> {
     let home = std::env::var_os("HOME").filter(|home| !home.is_empty());
@@ -405,9 +405,14 @@ fn extract_locked(
     let vendor = vendored_set(root, destination);
     let want = crate::cargo_lock::parse_lock_checksums(&lock);
     let staged = match crates {
-        // td-crypto over td-tls: the one lock with nothing external.
+        // Both local TLS consumers can have a lock with no archives.
         _ if want.is_empty()
-            && destination == "td-crypto"
+            && matches!(destination, "td-net" | "td-crypto")
+            && lock.lines().any(|line| {
+                line.strip_prefix("name = \"")
+                    .and_then(|name| name.strip_suffix('"'))
+                    == Some(destination)
+            })
             && lock.lines().any(|line| line == "name = \"td-tls\"") =>
         {
             Ok(0)
@@ -1198,8 +1203,11 @@ mod native_vendor_tests {
         fs::write(&lock, &local).unwrap();
         fs::create_dir(fixture.join("net")).unwrap();
         fs::write(fixture.join("net/Cargo.lock"), &local).unwrap();
-        let refused = prepare_native_vendor(&fixture).unwrap_err();
-        assert!(refused.contains("nothing from outside"), "{refused}");
+        assert!(prepare_native_vendor(&fixture).is_err());
+        let local_net = local.replace("td-crypto", "td-net");
+        fs::write(fixture.join("net/Cargo.lock"), local_net).unwrap();
+        let native = prepare_native_vendor(&fixture).unwrap();
+        assert_eq!(fs::read_dir(native).unwrap().count(), 0);
         let prepared = prepare_crypto_vendor(&fixture).unwrap();
         assert_eq!(fs::read_dir(&prepared).unwrap().count(), 0);
         fs::write(prepared.join("smuggled"), "").unwrap();
