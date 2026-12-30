@@ -1541,6 +1541,9 @@ plain ASCII, is not run. A background goal
 has nobody at the prompt, so there only the classifier can allow one.
 As in an unconfined workspace no breaker counts refusals: the prompt
 stays in `auto`. Asking is reserved beside the round and charged to it.
+Each fits a limit by itself: the classifier is asked when the task has
+its cost left once the reply is charged, not what the round reserved.
+Where hearing a spoken request does not fit, a typed one is still judged.
 In `ask` mode nothing is reserved. Under a spending limit a request
 larger than was reserved is not sent, and the card says that; without
 one its size does not matter.

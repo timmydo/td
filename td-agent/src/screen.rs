@@ -2744,6 +2744,31 @@ pub(crate) struct Worker {
     handle: std::thread::JoinHandle<(u64, u64)>,
 }
 
+/// Sets aside what asking the classifier can cost beside the round, in the
+/// day's ledger and in `judge`: with what hearing the request costs, or
+/// without where only that fits. What the task has left is looked at when
+/// the classifier is asked, by what its rounds did cost. This round reserves
+/// far more than it is likely to, so that says nothing of it here.
+fn set_aside(
+    request: &Request,
+    judge: &mut command::Judge,
+    limits: &cost::Limits,
+    ledger: &mut Ledger,
+) -> Option<Id> {
+    let now = store::now();
+    let most = [request.hearing(), 0]
+        .into_iter()
+        .filter_map(|hearing| judge.most(hearing))
+        .find(|most| {
+            request.task_limit.is_none_or(|cap| *most <= cap)
+                && cost::within(cost::DAY, limits.day, Ledger::today(ledger, now), *most).is_ok()
+        })?;
+    let id = Id::random().ok()?;
+    Ledger::reserve(ledger, &id, 1, most, now).ok()?;
+    judge.room = Some(most);
+    Some(id)
+}
+
 impl Worker {
     pub fn blocks(&self, next: Pickup) -> bool {
         matches!(next, Pickup::Round(_)) && next == self.pickup
@@ -2789,22 +2814,7 @@ impl Worker {
         let mut held = None;
         let work = work.map(|(mut request, instructions)| {
             let mut judge = command::Judge::new(client, mode, models);
-            if let Some(most) = judge.most(request.hearing()) {
-                let total = request.reserved.saturating_add(most);
-                let now = store::now();
-                let within = request.task_limit.is_none_or(|cap| total <= cap)
-                    && cost::within(
-                        cost::DAY,
-                        client.limits.day,
-                        Ledger::today(ledger, now),
-                        most,
-                    )
-                    .is_ok();
-                held = Id::random()
-                    .ok()
-                    .filter(|id| within && Ledger::reserve(ledger, id, 1, most, now).is_ok());
-                judge.room = held.as_ref().map(|_| most);
-            }
+            held = set_aside(&request, &mut judge, &client.limits, ledger);
             request.judge = Some(judge);
             (request, instructions)
         });
@@ -4868,6 +4878,46 @@ data: [DONE]
         assert!(instructions
             .admit_tool(&admission, 10, "desktop_action", "LOOK", end)
             .is_err());
+    }
+
+    #[test]
+    fn the_classifier_is_set_aside_for_beside_a_round_that_fills_a_limit() {
+        let a = td_alloc::Alloc::UNLIMITED;
+        let id = Id::random().unwrap();
+        let models = Models::from_provider(
+            br#"{"data":[{
+            "id":"provider/test","architecture":{"input_modalities":["text","image","audio"]},
+            "supported_parameters":["max_tokens","tools"],
+            "pricing":{"prompt":"0.000001","completion":"0.000001"}},
+            {"id":"typesafe/jev-1.13","pricing":{"prompt":"0.000001","completion":"0"}},
+            {"id":"openai/gpt-oss-safeguard-20b","supported_parameters":["max_tokens"],
+            "pricing":{"prompt":"0.000001","completion":"0.000001"}}]}"#,
+        )
+        .unwrap();
+        let mut client = Client {
+            model: "provider/test".into(),
+            ..Client::default()
+        };
+        let mut held = |turn: Option<u64>, day: Option<u64>| {
+            (client.limits.turn, client.limits.day) = (turn, day);
+            let mut ledger = Ledger::load(None, day, store::now());
+            let request = prepare((0, 0), &id, &a, &client, None, &models, &mut ledger).unwrap();
+            let mut judge = command::Judge::new(&client, crate::config::Mode::Auto, &models);
+            let most = [request.hearing(), 0].map(|hearing| judge.most(hearing).unwrap());
+            let set = set_aside(&request, &mut judge, &client.limits, &mut ledger);
+            assert_eq!(set.is_some(), judge.room.is_some());
+            let more = ledger.today(store::now()) - request.reserved;
+            assert_eq!(more, judge.room.unwrap_or(0));
+            (request.reserved, most, judge.room)
+        };
+        let (round, [heard, typed], room) = held(None, None);
+        assert!(heard > typed && room == Some(heard));
+        // The limit bears the round or the classifier, not both at once.
+        let cap = round.max(heard);
+        assert_eq!(held(Some(cap), None).2, Some(heard));
+        // A typed request is judged where hearing one would not fit.
+        assert_eq!(held(None, Some(round + typed)).2, Some(typed));
+        assert_eq!(held(None, Some(round + typed - 1)).2, None);
     }
 
     #[test]
