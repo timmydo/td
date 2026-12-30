@@ -187,7 +187,7 @@ recipes/src/recipes/system-secret-vm-test.rs	allocation-macro	7
 recipes/src/recipes/system-secret-vm-test.rs	unchecked-growth-or-clone	5
 recipes/src/recipes/system-x86-64.rs	allocating-constructor	1
 recipes/src/recipes/system-x86-64.rs	allocating-conversion	93
-recipes/src/recipes/system-x86-64.rs	allocation-macro	165
+recipes/src/recipes/system-x86-64.rs	allocation-macro	164
 recipes/src/recipes/system-x86-64.rs	heap-owner	6
 recipes/src/recipes/system-x86-64.rs	unchecked-growth-or-clone	134
 recipes/src/recipes/td-adblock-notice.rs	allocation-macro	1

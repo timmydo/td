@@ -11,6 +11,15 @@ pub fn run(_: &Alloc, args: &[OsString]) -> Result<u8, String> {
     Ok(0)
 }
 
+pub fn failure(_: &Alloc, args: &[OsString]) -> Result<u8, String> {
+    match args {
+        [arg] if arg == "--help" => emit("Usage: false [ARG...]\nExit with status one.\n")?,
+        [arg] if arg == "--version" => emit("false (td-util) 0.1.0\n")?,
+        _ => {}
+    }
+    Ok(1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

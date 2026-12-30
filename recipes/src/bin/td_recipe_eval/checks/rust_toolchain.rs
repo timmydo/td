@@ -161,6 +161,7 @@ fn prove_userland(
          rc=0; \"$txt\" grep -F -x stdbuf /tmp/td-userland/uutils-list >/dev/null || rc=$?; [ \"$rc\" = 1 ] || exit 100\n\
          rc=0; \"$txt\" grep -F -x uname /tmp/td-userland/uutils-list >/dev/null || rc=$?; [ \"$rc\" = 1 ] || exit 101\n\
          rc=0; \"$txt\" grep -F -x true /tmp/td-userland/uutils-list >/dev/null || rc=$?; [ \"$rc\" = 1 ] || exit 102\n\
+         rc=0; \"$txt\" grep -F -x false /tmp/td-userland/uutils-list >/dev/null || rc=$?; [ \"$rc\" = 1 ] || exit 103\n\
          printf '%s\\n' TD-USERLAND-OK\n"
     );
     let out = runner

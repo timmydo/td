@@ -148,6 +148,7 @@ const APPLETS: &[(&str, Applet)] = &[
     ("cpio", Applet::Text(cpio::run)),
     ("diff", Applet::Text(diff::run)),
     ("dmesg", Applet::Text(dmesg::run)),
+    ("false", Applet::Bytes(truth::failure)),
     ("find", Applet::Bytes(find::run)),
     ("flock", Applet::Native(flock::run)),
     ("free", Applet::Text(free::run)),
@@ -255,7 +256,10 @@ fn main() -> ExitCode {
     let spelled = prog.to_string_lossy();
     let invoked = basename(&spelled);
     let explicit;
-    let name = if lookup(invoked).is_some() {
+    // A login shell is invoked as -false. Its operands must never select an applet.
+    let name = if invoked == "-false" {
+        "false"
+    } else if lookup(invoked).is_some() {
         invoked
     } else {
         explicit = args.next();

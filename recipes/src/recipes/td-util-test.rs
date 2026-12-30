@@ -96,11 +96,11 @@ pub fn recipe() -> Recipe {
                 "-c",
                 &format!(
                     "l=$('{bin}' --list) || {{ echo 'td-util --list failed' >&2; exit 1; }}; \
-                     for a in cat chmod chown clear cmp cpio diff dmesg flock free gen_init_cpio gunzip gzip hwcheck less ln mkdir mv od printf ps readlink reset rm sha256sum sha512sum sleep tar test true uname which zcat; do \
+                     for a in cat chmod chown clear cmp cpio diff dmesg false flock free gen_init_cpio gunzip gzip hwcheck less ln mkdir mv od printf ps readlink reset rm sha256sum sha512sum sleep tar test true uname which zcat; do \
                          printf '%s\\n' \"$l\" | grep -q -x -F \"$a\" || {{ echo \"td-util does not serve applet '$a'\" >&2; exit 1; }}; \
                      done; \
                      n=$(printf '%s\\n' \"$l\" | wc -l); \
-                     [ \"$n\" -eq 35 ] || {{ echo \"td-util serves $n applets, expected exactly 35 — update this check deliberately when adding one\" >&2; exit 1; }}; \
+                     [ \"$n\" -eq 36 ] || {{ echo \"td-util serves $n applets, expected exactly 36 — update this check deliberately when adding one\" >&2; exit 1; }}; \
                      exec 9>lock || exit 1; '{bin}' flock -n 9 || exit 1; \
                      rc=0; '{bin}' flock -n lock /usr/bin/true || rc=$?; [ \"$rc\" -eq 1 ] || exit 1; \
                      exec 9>&- || exit 1; '{bin}' flock -n lock /usr/bin/true || exit 1; \
@@ -180,6 +180,15 @@ pub fn recipe() -> Recipe {
                      }}; \
                      check_true '{bin}' true || {{ echo 'td-util true failed' >&2; exit 1; }}; \
                      check_true \"$d/true\" || {{ echo 'argv[0] dispatch: /bin/true failed' >&2; exit 1; }}; \
+                     ln -sf '{bin}' \"$d/false\" || exit 1; \
+                     check_false() {{ \
+                         rc=0; \"$@\" >false-out 2>&1 || rc=$?; \
+                         [ \"$rc\" -eq 1 ] && [ ! -s false-out ]; \
+                     }}; \
+                     check_false '{bin}' false || {{ echo 'td-util false failed' >&2; exit 1; }}; \
+                     check_false \"$d/false\" || {{ echo 'argv[0] dispatch: /bin/false failed' >&2; exit 1; }}; \
+                     check_false \"$d/false\" -c true || exit 1; \
+                     check_false \"$d/false\" --help extra || exit 1; \
                      '{bin}' test -d / || {{ echo 'test -d / must exit 0 (true)' >&2; exit 1; }}; \
                      '{bin}' test -d /no-such-dir-xyz; \
                      [ $? -eq 1 ] || {{ echo 'test must exit 1 for false, not 2 — a boot script reads that as an error' >&2; exit 1; }}; \

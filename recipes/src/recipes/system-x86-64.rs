@@ -1433,6 +1433,7 @@ const TD_UTIL_APPLETS: &[&str] = &[
     "sha512sum",
     "uname",
     "true",
+    "false",
 ];
 
 /// The core file/text userland, served by the uutils `coreutils` multicall (#547). Every
@@ -1446,7 +1447,7 @@ const UUTILS_APPLETS: &[&str] = &[
     "ls", "cat", "echo", "printf", "pwd", "cp", "mv", "rm", "mkdir", "rmdir", "ln", "id", "env",
     "df", "du", "chmod", "chown", "sleep", "sync", "wc", "head", "tail", "sort", "date", "whoami",
     "tty", "dd", "mktemp", "seq", "touch", "mknod", "kill", "readlink", "basename", "dirname",
-    "false", "printenv", "link", "unlink", "cut", "tr", "expr", "tee", "uniq", "install", "mkfifo",
+    "printenv", "link", "unlink", "cut", "tr", "expr", "tee", "uniq", "install", "mkfifo",
     "timeout", "yes", "fold", "stat",
 ];
 
@@ -1456,7 +1457,6 @@ enum UutilsProbe {
         args: &'static str,
         expected: &'static str,
     },
-    Fails(&'static str),
     Cut,
     Tr,
     Expr,
@@ -1480,7 +1480,6 @@ const UUTILS_BEHAVIOR_PROBES: &[UutilsProbe] = &[
         args: "/tmp/td-uutils-probe/source",
         expected: "/tmp/td-uutils-probe",
     },
-    UutilsProbe::Fails("false"),
     UutilsProbe::Cut,
     UutilsProbe::Tr,
     UutilsProbe::Expr,
@@ -1496,7 +1495,7 @@ const UUTILS_BEHAVIOR_PROBES: &[UutilsProbe] = &[
 impl UutilsProbe {
     fn applet(&self) -> &'static str {
         match self {
-            Self::Output { applet, .. } | Self::Fails(applet) => applet,
+            Self::Output { applet, .. } => applet,
             Self::Cut => "cut",
             Self::Tr => "tr",
             Self::Expr => "expr",
@@ -1521,11 +1520,6 @@ fn uutils_behavior_probe(probe: &UutilsProbe) -> String {
              [ \"$o\" = \"{expected}\" ] || \
              {{ echo \"uutils: /bin/{applet} returned unexpected output: $o\"; u=0; }}; \
              else echo \"uutils: /bin/{applet} failed: $o\"; u=0; fi; "
-        ),
-        UutilsProbe::Fails(_) => format!(
-            "o=$(/bin/{applet} 2>&1); s=$?; \
-             if [ \"$s\" != 1 ] || [ -n \"$o\" ]; then \
-             echo \"uutils: /bin/{applet} exited $s: $o\"; u=0; fi; "
         ),
         UutilsProbe::Cut => format!(
             "if o=$(/bin/printf \"%s\\n\" left:right | /bin/{applet} -d: -f2 2>&1); then \
@@ -4945,6 +4939,8 @@ fn td_util_probe_args(applet: &str) -> &'static str {
 
 fn td_util_probe_command(applet: &str) -> String {
     let whole = match applet {
+        // Append the status so command substitution cannot trim stray newlines.
+        "false" => Some("td_false=$(/bin/false 2>&1; echo \":$?\") && [ \"$td_false\" = \":1\" ]"),
         "uname" => Some("td_uname=$(/bin/uname -sm) && [ \"$td_uname\" = \"Linux x86_64\" ]"),
         "dmesg" => Some(
             "td_dmesg=$(/bin/dmesg) && case \"$td_dmesg\" in \
@@ -13641,7 +13637,9 @@ td_login() {
             assert!(
                 (u.uid == ADMIN_ACCOUNT.uid && u.shell == "/bin/td-admin")
                     || packed_applet.is_some_and(|a| {
-                        TD_SH_APPLETS.contains(&a) || UUTILS_APPLETS.contains(&a)
+                        TD_SH_APPLETS.contains(&a)
+                            || (a == "false" && TD_UTIL_APPLETS.contains(&a))
+                            || UUTILS_APPLETS.contains(&a)
                     }),
                 "user '{}' login shell '{}' must be \"/bin/<applet>\" packed by a /bin farm \
                  (td-login execs it by absolute path)",
@@ -15899,11 +15897,6 @@ td_login() {
                 "dirname exact output",
                 "if o=$(/bin/dirname /tmp/td-uutils-probe/source 2>&1); then \
                  [ \"$o\" = \"/tmp/td-uutils-probe\" ]",
-            ),
-            ("false captured status", "o=$(/bin/false 2>&1); s=$?;"),
-            (
-                "false exact status and output",
-                "if [ \"$s\" != 1 ] || [ -n \"$o\" ]; then",
             ),
             ("printenv exact lookup", "/bin/printenv TD_UUTILS_PROBE"),
             (
@@ -19238,6 +19231,10 @@ different deployment'; healthy=0; else echo {marker}; fi; fi;",
             td_util_probe_args("flock"),
             " -n -s /etc/os-release /bin/true"
         );
+        assert_eq!(
+            td_util_probe_command("false"),
+            "td_false=$(/bin/false 2>&1; echo \":$?\") && [ \"$td_false\" = \":1\" ]"
+        );
         for applet in TD_UTIL_APPLETS {
             // Match the WHOLE generated segment, failure branch included. Matching the name
             // alone is satisfied by the diagnostic `echo`, which also contains it — the
@@ -21355,9 +21352,9 @@ mod server_tests {
                         || user
                             .shell
                             .strip_prefix("/bin/")
-                            .is_some_and(
-                                |a| TD_SH_APPLETS.contains(&a) || UUTILS_APPLETS.contains(&a)
-                            ),
+                            .is_some_and(|a| TD_SH_APPLETS.contains(&a)
+                                || (a == "false" && TD_UTIL_APPLETS.contains(&a))
+                                || UUTILS_APPLETS.contains(&a)),
                     "{}",
                     user.name
                 );

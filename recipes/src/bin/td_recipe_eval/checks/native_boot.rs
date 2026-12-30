@@ -2487,8 +2487,8 @@ fn validate_system_boot(
     if !result.evidence.td_util_runtime {
         return Err(format!(
             "the greeter was reached and root/userland/sshd checks passed, but the td-util runtime \
-             marker ({TD_UTIL_RUNTIME_MARKER:?}) was absent — at least one /bin name the td-util \
-             farm serves did not exit 0, so a shipped diagnostics command is broken on the image. \
+             marker ({TD_UTIL_RUNTIME_MARKER:?}) was absent — at least one td-util applet \
+             failed its unprivileged probe. \
              The console names the applet (`td-util: /bin/<name> failed`). Either the static \
              multicall does not run on the erofs root, its argv[0] dispatch regressed, or the \
              /proc or /dev/kmsg the applet reads is unavailable there. td-util-test covers ELF \

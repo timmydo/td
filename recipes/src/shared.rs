@@ -687,8 +687,8 @@ const POST_RUST_TOOLS: &[(&str, &str, &[&str])] = &[
         "td-util",
         "{in:td-util}/bin/td-util",
         &[
-            "cmp", "diff", "find", "gunzip", "gzip", "od", "test", "true", "uname", "which",
-            "xargs", "zcat",
+            "cmp", "diff", "false", "find", "gunzip", "gzip", "od", "test", "true", "uname",
+            "which", "xargs", "zcat",
         ],
     ),
     (
@@ -696,9 +696,9 @@ const POST_RUST_TOOLS: &[(&str, &str, &[&str])] = &[
         "{in:uutils}/bin/coreutils",
         &[
             "basename", "cat", "chmod", "cp", "cut", "date", "dirname", "echo", "env", "expr",
-            "false", "head", "install", "kill", "ln", "ls", "mkdir", "mkfifo", "mktemp", "mv",
-            "printf", "pwd", "readlink", "rm", "rmdir", "sleep", "sort", "tail", "tee", "touch",
-            "tr", "uniq", "wc",
+            "head", "install", "kill", "ln", "ls", "mkdir", "mkfifo", "mktemp", "mv", "printf",
+            "pwd", "readlink", "rm", "rmdir", "sleep", "sort", "tail", "tee", "touch", "tr",
+            "uniq", "wc",
         ],
     ),
 ];
@@ -1284,9 +1284,9 @@ pub const ROOT_SSH_REFUSAL_KEY_FINGERPRINT: &str =
 /// (applications/privilege-separation.md#administration-today-and-retiring-the-escape-hatch).
 pub const SU_ABSENT_MARKER: &str = "TD-SU-ABSENT";
 
-/// Printed by the root-owned health target only after EVERY `/bin` name the static td-util
-/// multicall serves exits 0 as the unprivileged login user. Absolute paths cover the shipped
-/// symlinks and argv[0] dispatch plus `/proc` and `/dev/kmsg` reads skipped in the sandbox.
+/// Printed only after the unprivileged login user's probes pass for every td-util /bin
+/// name, including silent exit 1 from false. Absolute paths cover the shipped symlinks,
+/// argv[0] dispatch and the /proc and /dev/kmsg reads skipped in the sandbox.
 pub const TD_UTIL_RUNTIME_MARKER: &str = "TD-UTIL-RUN-OK";
 
 /// Printed by the root-owned health target only after both `/bin` names the static td-txt

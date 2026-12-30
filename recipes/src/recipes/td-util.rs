@@ -35,9 +35,9 @@ use crate::types::{Recipe, Step};
 // confinement tests.
 //
 // system-x86-64 packs td-util into the real root AND both initramfs cpios, routes
-// the /bin names in TD_UTIL_APPLETS here, including true, and calls the others as
+// the /bin names in TD_UTIL_APPLETS here, including true and false, and calls the others as
 // `td-util <applet>` where it used to call `busybox <applet>`. The greeter runs each
-// by its /bin path and emits TD_UTIL_RUNTIME_MARKER only if all of them exit 0, so
+// by its /bin path and emits TD_UTIL_RUNTIME_MARKER only if every probe passes, so
 // `td-recipe-eval native-boot-system` re-proves the whole
 // farm on every boot — including the /proc and /dev/kmsg applets whose legs below
 // are skipped when the build sandbox lacks /proc. That oracle is operator-run (td-vmm
