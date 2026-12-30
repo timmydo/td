@@ -42,8 +42,11 @@ const NAMED: usize = 6 << 10;
 pub const FAILS: usize = 4;
 /// How often a request may be refused as such. JMAP also answers that when
 /// it has too many of the same person at once, which passes. The pauses
-/// between add up to four minutes.
+/// between add up to four minutes. It is taken at its word at once where it
+/// says itself that it takes no such request.
 const REFUSALS: usize = 8;
+/// How long an answer is that lists something, as a rule.
+const LIST: usize = 100 << 10;
 /// The longest message, which is also the longest that this server keeps.
 pub const MESSAGE: usize = crate::storage::MAX_BODY_BYTES as usize;
 
@@ -78,6 +81,11 @@ pub struct Ask<'a> {
     pub body: Option<&'a [u8]>,
     /// The longest answer that is taken.
     pub most: usize,
+    /// How long it should be, by what is known. The other server may be wrong
+    /// about it.
+    pub likely: usize,
+    /// How often it is repeated if it is refused as such.
+    pub refusals: usize,
 }
 
 /// How a request gets to the other server.
@@ -114,7 +122,7 @@ fn ask(remote: &mut dyn Remote, ask: Ask<'_>, take: &mut Take<'_>) -> Result<(),
         take(None).map_err(refused)?;
         match remote.ask(ask, &mut |part| take(Some(part))) {
             Err(Error::Away) => remote.wait()?,
-            Err(Error::Answer("request")) if ask.body.is_some() && refusals < REFUSALS => {
+            Err(Error::Answer("request")) if refusals < ask.refusals => {
                 refusals += 1;
                 remote.wait()?;
             }
@@ -524,6 +532,8 @@ impl<R: Remote> Source<R> {
             url: session,
             body: None,
             most: ANSWER,
+            likely: LIST,
+            refusals: 0,
         };
         while let Err(error) = room.ask(&mut remote, ask) {
             if error != Error::Fails {
@@ -662,7 +672,7 @@ impl<R: Remote> Source<R> {
                 remote,
                 api,
                 room,
-                FOLDERS,
+                (FOLDERS, REFUSALS),
                 format_args!(
                     "[[\"Mailbox/get\",{{\"accountId\":{account},\"ids\":null,{FIELDS}}},\"g\"]]"
                 ),
@@ -671,7 +681,7 @@ impl<R: Remote> Source<R> {
                 remote,
                 api,
                 room,
-                ANSWER,
+                (ANSWER, twice(single)),
                 format_args!(
                     "[[\"Mailbox/query\",{{\"accountId\":{account},\"position\":{position},\
                      \"limit\":{limit}}},\"q\"],\
@@ -719,7 +729,7 @@ impl<R: Remote> Source<R> {
             &mut self.remote,
             &self.api,
             room,
-            ANSWER,
+            (ANSWER, twice(self.single)),
             format_args!(
                 "[{query},[\"Email/get\",{{\"accountId\":{account},\
                  \"#ids\":{{\"resultOf\":\"q\",\"name\":\"Email/query\",\"path\":\"/ids\"}},\
@@ -782,7 +792,7 @@ impl<R: Remote> Source<R> {
             "[[\"Email/query\",{{\"accountId\":{account},\"position\":0,\"limit\":1,\
              \"calculateTotal\":true}},\"q\"]]"
         );
-        call(&mut self.remote, &self.api, room, ANSWER, calls)?;
+        call(&mut self.remote, &self.api, room, (ANSWER, REFUSALS), calls)?;
         let said = result(room.document()?.root(), "Email/query", 0, &self.account)?;
         self.remote.answered();
         Ok(said.get("total").and_then(number))
@@ -802,7 +812,7 @@ impl<R: Remote> Source<R> {
             "[[\"Email/get\",{{\"accountId\":{account},\"ids\":[{names}],\
              \"properties\":[\"id\"]}},\"g\"]]"
         );
-        call(&mut self.remote, &self.api, room, ANSWER, calls)?;
+        call(&mut self.remote, &self.api, room, (ANSWER, REFUSALS), calls)?;
         let list = self.list(room.document()?.root(), "Email/get", 0)?;
         self.remote.answered();
         let is_there = |id: &&&str| {
@@ -825,7 +835,7 @@ impl<R: Remote> Source<R> {
             limit: 1,
         };
         let calls = format_args!("[{query}]");
-        call(&mut self.remote, &self.api, room, ANSWER, calls)?;
+        call(&mut self.remote, &self.api, room, (ANSWER, REFUSALS), calls)?;
         let listed = result(room.document()?.root(), "Email/query", 0, &self.account)?;
         let listed = listed.get("ids").and_then(Value::as_array);
         let mut listed = listed.ok_or(Error::Answer("list"))?;
@@ -859,6 +869,8 @@ impl<R: Remote> Source<R> {
             url,
             body: None,
             most: MESSAGE,
+            likely: message.size.map_or(MESSAGE, |size| size.min(MESSAGE)),
+            refusals: 0,
         };
         loop {
             bytes.clear();
@@ -889,6 +901,8 @@ impl<R: Remote> Source<R> {
             url: &self.session,
             body: None,
             most: ANSWER,
+            likely: LIST,
+            refusals: 0,
         };
         let well = self.remote.ask(ask, &mut |_| Ok(())).is_ok();
         if well {
@@ -910,12 +924,13 @@ impl<R: Remote> Source<R> {
     }
 }
 
-/// Ask for `calls`, a JSON array, at `url`.
+/// Ask for `calls`, a JSON array, at `url`. Its answer may be `most` long, and
+/// it may be refused so many times.
 fn call(
     remote: &mut dyn Remote,
     url: &str,
     room: &mut Room<'_>,
-    most: usize,
+    (most, refusals): (usize, usize),
     calls: std::fmt::Arguments<'_>,
 ) -> Result<(), Error> {
     let mut buffer = [0; REQUEST];
@@ -931,8 +946,18 @@ fn call(
         url,
         body: Some(body.as_bytes()),
         most,
+        likely: LIST,
+        refusals,
     };
     room.ask(remote, ask)
+}
+
+/// How often a request of two calls may be refused.
+fn twice(single: bool) -> usize {
+    match single {
+        true => 0,
+        false => REFUSALS,
+    }
 }
 
 /// What it means that a request of two calls was refused.

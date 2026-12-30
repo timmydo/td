@@ -1941,7 +1941,8 @@ fn a_server_that_takes_one_call_at_a_time_is_not_copied_from() {
     });
     open(&site);
     let refused = Err(Halt::There(There::Answer("calls")));
-    assert_eq!(copy_by(&site, &site.run, &fake, 8), refused);
+    // It is not asked again for what it said that it does not do.
+    assert_eq!(copy_by(&site, &site.run, &fake, 0), refused);
     assert_eq!(state(&site).0, "takes one call at a time");
     assert!(!state(&site).3);
 }

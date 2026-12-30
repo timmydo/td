@@ -94,24 +94,29 @@ impl Old {
     }
 
     fn serve(&self) {
-        while !self.over.load(Ordering::Acquire) {
-            let Ok((socket, _)) = self.listener.accept() else {
-                thread::sleep(Duration::from_millis(5));
-                continue;
-            };
-            let config = ServerConfig::new(
-                std::slice::from_ref(&self.identity),
-                TlsProtocol::Http1,
-                IdentitySelection::RequiredName,
-                None,
-                time(),
-            );
-            let session = TlsSession::server(Arc::new(config.unwrap())).unwrap();
-            // Who does not trust its certificate leaves.
-            if let Some(mut line) = agree(socket, session) {
-                self.connections.fetch_add(1, Ordering::SeqCst);
-                while self.answer(&mut line).is_some() {}
+        thread::scope(|scope| {
+            while !self.over.load(Ordering::Acquire) {
+                match self.listener.accept() {
+                    Ok((socket, _)) => drop(scope.spawn(|| self.attend(socket))),
+                    Err(_) => thread::sleep(Duration::from_millis(5)),
+                }
             }
+        });
+    }
+
+    fn attend(&self, socket: std::net::TcpStream) {
+        let config = ServerConfig::new(
+            std::slice::from_ref(&self.identity),
+            TlsProtocol::Http1,
+            IdentitySelection::RequiredName,
+            None,
+            time(),
+        );
+        let session = TlsSession::server(Arc::new(config.unwrap())).unwrap();
+        // Who does not trust its certificate leaves.
+        if let Some(mut line) = agree(socket, session) {
+            self.connections.fetch_add(1, Ordering::SeqCst);
+            while self.answer(&mut line).is_some() {}
         }
     }
 
@@ -153,6 +158,8 @@ impl Old {
                 url: &url,
                 body: length.map(|_| body),
                 most: usize::MAX,
+                likely: 0,
+                refusals: 0,
             };
             let mut fake = self.fake.lock().unwrap();
             let said = fake.say(ask);
@@ -349,8 +356,13 @@ fn the_operator_copies_an_account_from_another_server() {
         assert!(!calls_a_person(&place));
         old.away.store(false, Ordering::Release);
 
+        old.connections.store(0, Ordering::SeqCst);
         place.done(&copy, PASSWORD);
         let done = stands(&place, "complete");
+        // One for all that is short, and one for the long message. A pause
+        // of four seconds may end the first.
+        let connections = old.connections.load(Ordering::SeqCst);
+        assert!((2..=4).contains(&connections), "{connections}");
         assert_eq!(done["address"], json!("alice@example.test"));
         for (field, count) in [
             ("messages_there", 3),

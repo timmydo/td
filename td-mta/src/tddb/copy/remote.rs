@@ -12,11 +12,15 @@ use std::{
 use td_alloc::{Budget, Buffer};
 use td_crypto::TrustStore;
 
-/// An answer that may be longer than this has a connection of its own. The
+#[cfg(test)]
+mod tests;
+
+/// An answer that should be longer than this has a connection of its own. The
 /// others share one, which ends after a minute: even 3 KiB a second do.
 const SHORT: usize = 128 << 10;
 /// How long a longer one may take: this, and as much as its length takes at
-/// so many bytes a second. What is slower is asked for again.
+/// so many bytes a second. One that took too long is asked for again with
+/// the time for the longest that is taken, on a connection of its own.
 const ASKING: Duration = Duration::from_secs(60);
 const SLOWEST: u64 = 16 << 10;
 
@@ -59,13 +63,15 @@ impl Basic {
     }
 }
 
-/// The other server, asked over one connection at a time, as it has few for
-/// one client.
+/// The other server, asked for one thing at a time, over two connections at
+/// most, as it has few for one client.
 pub(super) struct Https<'a> {
     client: Client<'a>,
     kept: ReusableClient<'a>,
     basic: &'a Basic,
     go_on: &'a dyn Fn() -> bool,
+    /// The last answer took too long.
+    late: bool,
 }
 
 impl<'a> Https<'a> {
@@ -93,8 +99,17 @@ impl<'a> Https<'a> {
             kept: ReusableClient::new(client()).map_err(refused)?,
             basic,
             go_on,
+            late: false,
         })
     }
+}
+
+/// How long a request may take on a connection of its own, or none if it
+/// shares one. `late` says that the one before took too long.
+fn alone(ask: &Ask<'_>, late: bool) -> Option<Duration> {
+    let length = if late { ask.most } else { ask.likely };
+    let slowly = Duration::from_secs(length as u64 / SLOWEST);
+    (length > SHORT).then_some(ASKING + slowly)
 }
 
 impl Remote for Https<'_> {
@@ -120,16 +135,15 @@ impl Remote for Https<'_> {
                 Err(outbound_http::Error::Transport)
             }
         };
-        let done = if ask.most <= SHORT {
-            self.kept.exchange_success(request, take)
-        } else {
-            let slowly = Duration::from_secs(ask.most as u64 / SLOWEST);
-            Client {
-                deadline: Instant::now() + ASKING + slowly,
+        let done = match alone(&ask, self.late) {
+            None => self.kept.exchange_success(request, take),
+            Some(time) => Client {
+                deadline: Instant::now() + time,
                 ..self.client
             }
-            .exchange_long(request, take)
+            .exchange_long(request, take),
         };
+        self.late = matches!(done, Err(outbound_http::Error::Deadline));
         done.map(drop).map_err(refused)
     }
 }
