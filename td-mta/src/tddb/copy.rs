@@ -655,9 +655,18 @@ impl Run<'_> {
             }
             // A server that lists only some of its folders, or gives a
             // message without its flags, does not say that they are gone.
-            let is_placed = message.folders().next().is_some() && !self.is_new(message)?;
+            let keeps = self.is_new(message)?;
+            let is_placed = {
+                let homes = self.homes.try_borrow().map_err(|_| Error::Busy)?;
+                let mut folders = message.folders();
+                match keeps {
+                    true => folders.any(|id| home(&homes, id).is_some()),
+                    false => folders.next().is_some(),
+                }
+            };
             let wish = amend::Wish {
                 folders: is_placed.then_some(&*places),
+                keeps,
                 flags: message.has_flags().then_some(message),
             };
             self.patiently(|| self.amend(message.id, noted, &wish))
@@ -839,12 +848,13 @@ impl Run<'_> {
                     &[]
                 }
             };
-            for (message, (noted, _)) in page.iter().zip(&self.known(page)?) {
+            for (message, (noted, is_here)) in page.iter().zip(&self.known(page)?) {
                 let size = message.size.unwrap_or(0).min(copying::MESSAGE) as u64;
                 all.there += 1;
                 bytes = bytes.saturating_add(size);
                 match noted {
-                    Some(_) => all.here += 1,
+                    Some(_) if *is_here => all.here += 1,
+                    Some(_) => all.deleted += 1,
                     None => need = need.saturating_add(ROWS + size + size / 4),
                 }
             }

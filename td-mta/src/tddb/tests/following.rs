@@ -13,7 +13,7 @@ use std::{
 };
 
 /// The names of a message's folders and its flags, both in order.
-type Places = (Vec<String>, Vec<String>);
+pub(super) type Places = (Vec<String>, Vec<String>);
 
 fn subject(bytes: &str) -> String {
     let line = bytes
@@ -24,7 +24,7 @@ fn subject(bytes: &str) -> String {
 
 /// Each message here by its subject. The numbers that the store keeps of
 /// each folder are what they say.
-fn here(site: &Site) -> BTreeMap<String, Places> {
+pub(super) fn here(site: &Site) -> BTreeMap<String, Places> {
     let mut all = BTreeMap::new();
     let mut numbers = BTreeMap::<String, (u64, u64)>::new();
     for (bytes, mut folders, mut flags, ..) in seen(site) {
@@ -51,7 +51,7 @@ fn here(site: &Site) -> BTreeMap<String, Places> {
 }
 
 /// The same of the other server.
-fn those(fake: &Fake) -> BTreeMap<String, Places> {
+pub(super) fn those(fake: &Fake) -> BTreeMap<String, Places> {
     let name = |id: &String| {
         let mut all = fake.folders.iter();
         let one = all.find(|one| one["id"] == json!(id.as_str())).unwrap();
@@ -68,7 +68,7 @@ fn those(fake: &Fake) -> BTreeMap<String, Places> {
 }
 
 /// The id here of the message with this subject.
-fn id_of(site: &Site, subject: &str) -> String {
+pub(super) fn id_of(site: &Site, subject: &str) -> String {
     let ids = emails(site);
     let args = json!({"ids": ids, "properties": ["subject"]});
     let all = ask(site.service(), &site.password, "Email/get", args);
@@ -277,7 +277,7 @@ fn a_message_leaves_the_inbox_for_its_folder_once_that_is_listed() {
 }
 
 /// The owner deletes a folder here.
-fn delete(site: &Site, name: &str) {
+pub(super) fn delete(site: &Site, name: &str) {
     let every = ask(
         site.service(),
         &site.password,
@@ -292,7 +292,7 @@ fn delete(site: &Site, name: &str) {
 }
 
 /// Each folder here and the one it is in.
-fn tree(site: &Site) -> Vec<(String, Option<String>)> {
+pub(super) fn tree(site: &Site) -> Vec<(String, Option<String>)> {
     let outer = |one: &Json| one[0].as_str().map(str::to_owned);
     let all = folders(site).into_iter();
     all.map(|(name, one)| (name, outer(&one))).collect()
@@ -592,4 +592,39 @@ fn a_new_folder_in_one_that_was_deleted_here_waits_for_a_message() {
         let id = if is_old { "m3" } else { "m6" };
         assert_eq!(here(&site)[id].0, ["Lower"], "{text}");
     }
+}
+
+/// More of them than one change takes, one of which the list does not have.
+#[test]
+fn a_message_gets_all_folders_that_are_known_though_one_is_not() {
+    let site = Site::new();
+    let mut fake = account();
+    let many: Vec<_> = (0..230).map(|n| format!("f{n:03}")).collect();
+    fake.folders
+        .extend(many.iter().map(|id| there(id, id, None, None)));
+    fake.mail[0].folders = many.clone();
+    fake.mail[0].folders.push("late".into());
+    fake.mail[1].folders = vec!["work".into(), "f000".into(), "late".into()];
+    let fake = RefCell::new(fake);
+    open(&site);
+    assert_eq!(copy(&site, &fake).unwrap().less, 2);
+    let text = report(&site);
+    assert_eq!(here(&site)["m1"].0, many, "{text}");
+    // It leaves none of those that it has, and comes into those it has not.
+    fake.borrow_mut().mail[1].folders = vec!["f001".into(), "late".into()];
+    open(&site);
+    copy(&site, &fake).unwrap();
+    let mut two = here(&site)["m2"].0.clone();
+    two.sort();
+    assert_eq!(two, ["Work", "f000", "f001"]);
+    // With the whole list it is as it is there.
+    let late = there("late", "Late", None, None);
+    fake.borrow_mut().folders.push(late);
+    open(&site);
+    assert_eq!(copy(&site, &fake).unwrap().less, 0);
+    let all = here(&site);
+    assert_eq!(all["m1"].0.len(), 231);
+    let mut two = all["m2"].0.clone();
+    two.sort();
+    assert_eq!(two, ["Late", "f001"]);
 }

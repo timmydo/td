@@ -51,6 +51,8 @@ struct Held {
 pub(super) struct Wish<'a, 'm> {
     /// Its folders here, in order.
     pub folders: Option<&'a [Id]>,
+    /// Whether it stays in the others that it has.
+    pub keeps: bool,
     /// The message there with its flags.
     pub flags: Option<&'m Message<'a>>,
 }
@@ -102,8 +104,13 @@ impl Held {
         }
         let new = |id: &&Id| self.folders.binary_search(id).is_err();
         let old = |id: &&Id| folders.binary_search(id).is_err();
-        let enter = || folders.iter().filter(new).map(Step::Enter);
-        let leave = self.folders.iter().filter(old).map(Step::Leave);
+        let room = match wish.keeps {
+            true => FOLDERS.saturating_sub(self.folders.len()),
+            false => FOLDERS,
+        };
+        let enter = || folders.iter().filter(new).take(room).map(Step::Enter);
+        let leave = self.folders.iter().filter(|_| !wish.keeps);
+        let leave = leave.filter(old).map(Step::Leave);
         let off = self.flags.iter().map(|flag| &**flag);
         let off = off.filter(|flag| flags.binary_search(flag).is_err());
         let on = flags.iter().copied().filter(|flag| !self.has(flag));

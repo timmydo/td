@@ -348,8 +348,8 @@ other folders and change their flags, and say false things of the copy.
 One of these outlasts the copy: a false id of the account at the other server.
 Once something was copied, every later copy of the true one ends with `another
 account than before`, and only the backup from before helps.
-They could read the names of its folders, the ids of its messages and what was
-noted of the copy.
+They could read the names of its folders, the ids of its messages, which
+folders and flags each has, and what was noted of the copy.
 In no account could they read or delete a message, take one out of its last
 folder, or take the inbox away. They would reach no password of this
 server, key, configuration, queue or log, and could open no copy.
