@@ -260,6 +260,12 @@ and confined td-agent workspaces and reviews run as separate accounts,
 which fail that peer check. Their jails also exclude `/run/td-authd` and
 the compositor control socket: td-jail reserves `/run` from workspaces by
 path and alias, and applications receive only the public Wayland socket.
-An unconfined td-agent workspace deliberately runs as the human with no
-jail and can reach both authorities. Root's grant writer still refuses a
+An unconfined td-agent workspace, and a command the desktop prompt runs
+with `run_command`, deliberately run as the human with no jail and can
+reach both authorities: each can grant, launch, empty and delete as the
+human's own programs can (above), in a command a model wrote after
+reading text that can be hostile. The human's rules, the classifier and
+the human's answer on a card come before it, and none of them is a
+boundary once it runs (WORKLOADS.md, "The decision"). Root's grant writer
+still refuses a
 source not owned by the human or reached through a link.

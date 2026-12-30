@@ -19,7 +19,8 @@ Each confined workload runs as an account of its own, sees a
 read-only runtime, owns a private writable home, and reaches anything of
 the human's only through a grant the human made and td-authd performed.
 
-One exception is deliberate, and the repository user chose it:
+Two exceptions are deliberate, and the repository user chose both. The
+first is
 td-agent's unconfined workspace, which the human picks through
 Diagnose or Directory…, unconfined for a conversation, or which is all
 the chooser offers where td-jail cannot run and the human enabled
@@ -39,6 +40,31 @@ empty or enter any confined conversation's slot; the admin service's
 read-only status socket, so it can read every retained update job's
 status and log (td-update/ADMIN.md); and no bound on the
 processes it leaves (`td-login/threat-model/assets-and-adversaries.md`).
+
+The second is the desktop prompt's `run_command` (Super+A;
+td-agent/DESIGN.md §2, "Desktop questions"): td-agent's broker runs a
+shell command line the desktop model wrote, as the human with no jail,
+in the human's home and session. Such a command holds all of the above.
+What the model read before it, a window, a page or a picture of the
+screen, can be hostile. The human's rules for every workspace can refuse
+or ask, then the classifier allows a command unasked or leaves it to the
+human's key in the prompt; in `ask` mode every command is the human's.
+These risks stay:
+
+- The classifier is a judgment, not a wall. It sees the command, the
+  human's requests and which tools were called, not what they read, and
+  can allow a command that a page shaped.
+- A spoken request counts as the microphone heard it, another voice
+  included.
+- A goal runs with nobody at the prompt. Only one the human gave and
+  resumed themselves can have a command allowed there, but any command
+  that runs has the human's authority over the record of who gave it.
+- What a command changes stays, and what leaves its process group, or is
+  left in the background, goes on after the task.
+- Its output goes to the desktop model's provider.
+
+The desktop worker, which reads files for the same prompt, stays
+confined.
 Every other td-agent workspace on td is jailed and runs as a workload
 account. A template explicitly naming a td-sandbox profile shares that
 sandbox’s account, home and grants with its other commands and
@@ -69,6 +95,7 @@ must NOT share a uid with anything an application can become").
 | td-agent desktop worker | a dedicated persistent agent-N slot, isolated native runtime, existing Documents and src writable | the supervised broker through the workspace intake |
 | td-agent reviews | a leased `review-N` ledger account on td; the caller on a development host | td-agent → root intake → td-login → td-jail |
 | td-agent unconfined workspace | the human, no jail | td-agent `--unconfined` |
+| td-agent desktop prompt's `run_command` | the human, no jail | the broker, for a Super+A request or a background goal |
 
 Already built and reused by this design:
 
@@ -382,9 +409,9 @@ All confined workload launches on td go through root:
 
 td-sandbox launches no jail itself; it asks root's intake for a launch,
 as do td-agent's confined conversations and reviews. td-agent's unconfined
-workspace, which runs tools as the human
-with no jail, stays as the decision's one deliberate exception, with
-what it holds (above); every other agent workspace is jailed under its
+workspace and its desktop prompt's `run_command`, which run tools as the
+human with no jail, stay as the decision's two deliberate exceptions, with
+what they hold (above); every other agent workspace is jailed under its
 own account.
 
 ## Open questions
