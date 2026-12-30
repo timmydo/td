@@ -29,11 +29,20 @@ pub struct Row {
     pub here: u64,
     pub failed: u64,
     /// How many messages went to the Trash here, as they were deleted there,
-    /// since the owner last agreed to a number.
+    /// since the owner's agreement to that was last used.
     pub trashed: u64,
     pub started_at: i64,
     /// When any of this changed last.
     pub moved_at: i64,
+}
+
+/// What the owner says of a run that is opened.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Terms {
+    /// The source is the one of before at another address.
+    pub is_moved: bool,
+    /// So many messages may go to the Trash here, as they were deleted there.
+    pub agreed: u64,
 }
 
 impl Owner<'_> {
@@ -97,15 +106,16 @@ impl Owner<'_> {
     }
 
     /// Open a run of the copy of `account`, and end the one before it. The
-    /// answer is how it stands then, or none if something was copied from
-    /// another source, and `is_moved` does not say that this is the same one.
+    /// answer is its number, or none if something was copied from another
+    /// source, and the terms do not say that this is the same one.
     pub fn open_copy(
         &mut self,
         account: AccountId,
         source: &str,
         login: &str,
-        is_moved: bool,
-    ) -> Result<Option<Row>, Failure> {
+        terms: Terms,
+    ) -> Result<Option<u64>, Failure> {
+        let Terms { is_moved, agreed } = terms;
         let epoch = self.epoch;
         let args = [
             Value::Bytes(account.as_bytes()),
@@ -114,6 +124,7 @@ impl Owner<'_> {
             Value::Bool(is_moved),
             Value::Bool(false),
             Value::Bool(false),
+            Value::Uint(agreed),
             Value::Bytes(epoch.as_bytes()),
         ]
         .map(Arg::Value);
@@ -122,7 +133,7 @@ impl Owner<'_> {
             done => done?,
         }
         match self.copied(account)? {
-            Some(row) if row.running => Ok(Some(row)),
+            Some(row) if row.running => Ok(Some(row.run)),
             // Somebody ended it again.
             _ => Err(Failure::Superseded),
         }

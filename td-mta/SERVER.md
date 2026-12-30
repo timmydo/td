@@ -815,18 +815,21 @@ it says that there are in all; else none goes to the Trash.
 
 A server that was emptied, or that a backup set back, says the same as one where
 somebody cleaned up. So 20 messages may go to the Trash without a word, or one
-in twenty of those that were copied if that is more. This counts over all
-runs. If more would go, none does: the state is `asks before moving to the
-Trash`, `attention` names it, and the report says how many they are, out of
-which folders, and how many went before. It cannot name the messages, as the
-copy may not read the mail here. To see them, compare these folders in td-mail
-with the same ones at the old server: what is here and not there would go. If
-that is right, repeat the command with `--trash` and that number: so many may go
-in that run, and the count begins anew. A message that is in the Trash here
-already does not count, so an emptied Trash there asks nothing.
+in twenty of the copied ones that were there until now if that is more. This
+counts over all runs, also those that were interrupted. If more would go, none
+does: the state is `asks before moving to the Trash`, `attention` names it, and
+the report says how many they are, out of which folders, and how many went
+before. It cannot name the messages, as the copy may not read the mail here. To
+see them, compare these folders in td-mail with the same ones at the old server:
+what is here and not there would go. If that is right, repeat the command with
+`--trash` and that number: so many may go in that run, and the count begins
+anew. What went is taken off your number, so a run that pauses and starts again
+does not use it twice. The number ends with the run. A message that is in the
+Trash here already does not count, so an emptied Trash there asks nothing.
 
-The count is kept by the service that copies, so it is a brake for a mistaken
-server, not for somebody who took over the service.
+The store keeps the count and your number, and only the use of your number
+lowers the count. But the service that copies says what it moves, so this is a
+brake for a mistaken server, not for somebody who took over the service.
 
 A run that does not come to its end leaves the report of the last one that
 did.

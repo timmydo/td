@@ -28,6 +28,8 @@ const DECLARATIONS: &[&str] = &[
     "command copy_close(",
     "query copies(",
     "command copy_seen(",
+    "query copy_trash(",
+    "command copy_trashes(",
     "command copy_report_put(",
     "query copy_report(",
     "command copy_begin(",

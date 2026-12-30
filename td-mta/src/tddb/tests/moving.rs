@@ -320,7 +320,7 @@ fn the_operator_copies_an_account_from_another_server() {
             "else\0",
             &format!("else\0{account}\0"),
             &format!("copy\0{account}\0"),
-            &format!("copy\0{account}\0{account}\0one\0two\0three\0{session}\0me\0secret\0"),
+            &format!("copy\0{account}\0{account}\0one\0two\0{session}\0me\0secret\0"),
             &long,
         ] {
             let mut visitor = UnixStream::connect(place.file("desk")).unwrap();
@@ -536,7 +536,6 @@ fn a_service_that_is_killed_while_mail_comes_stores_nothing_twice() {
                 epoch: StoreEpoch::from_bytes(site.epoch),
                 run: store_run(&site),
                 space: crate::tddb::Space::ANY,
-                trash: crate::tddb::Trash::default(),
                 session: &session,
                 login: "me",
                 password: "pass wörd",
@@ -626,7 +625,6 @@ fn a_copy_waits_while_the_clock_is_wrong() {
             epoch: StoreEpoch::from_bytes(site.epoch),
             run: store_run(&site),
             space: crate::tddb::Space::ANY,
-            trash: crate::tddb::Trash::default(),
             session: &session,
             login: "me",
             password: "pass wörd",

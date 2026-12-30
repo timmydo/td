@@ -4,16 +4,16 @@
 //! in its place then is named and is there after the next run.
 use super::{
     changes::{ask, folder, set},
-    copying::{as_it_is, copy, copy_by, edit, open, report, state, Edit},
-    following::{delete, here, id_of, those, tree, Places},
+    copying::{as_it_is, copy, copy_by, copy_through, edit, open, report, state, Edit},
+    following::{delete, here, id_of, those, trashed, tree, Places},
     *,
 };
 use crate::copying::tests::{folder as there, mail, Fake, Mail};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::BTreeMap,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Mutex,
     },
 };
@@ -38,6 +38,9 @@ enum Act {
     Destroy(&'static str),
     /// Other mail comes.
     Arrive,
+    /// The clock is wrong for a while, and the same run starts from its
+    /// beginning.
+    Clock,
 }
 
 const ACTS: &[Act] = &[
@@ -76,6 +79,7 @@ const ACTS: &[Act] = &[
     Act::Destroy("m6"),
     Act::Destroy("m7"),
     Act::Arrive,
+    Act::Clock,
 ];
 
 /// What the owner did, if it could be done.
@@ -180,6 +184,7 @@ impl Act {
             Self::Arrive => {
                 deliver(site.service(), &["alice@example.test"], MESSAGE);
             }
+            Self::Clock => {}
         }
         did
     }
@@ -277,19 +282,24 @@ fn try_one(act: Act, at: usize) -> usize {
     let (site, fake) = scene();
     let site = Arc::new(site);
     let (steps, did) = (Arc::new(AtomicUsize::new(0)), Arc::new(Mutex::new(None)));
+    let bad = Arc::new(AtomicBool::new(false));
     let relay = {
         let run = site.run.clone();
         let (site, steps, did) = (site.clone(), steps.clone(), did.clone());
+        let bad = bad.clone();
         let act = move |step| {
             steps.store(step + 1, Ordering::SeqCst);
             if step == at {
                 *did.lock().unwrap() = Some(act.go(&site));
+                bad.store(act == Act::Clock, Ordering::SeqCst);
             }
         };
         Relay::between(&run, Role::Copy, |_| None, act)
     };
     let what = format!("{act:?} before step {at}");
-    let done = copy_by(&site, &relay.run(), &fake, 0);
+    let before = Cell::new(0);
+    let mends = || before.set(trashed(&site));
+    let done = copy_through(&site, &relay.run(), &fake, 0, &bad, &mends);
     assert!(done.is_ok(), "{what}: {done:?}");
     let steps = steps.load(Ordering::SeqCst);
     let did = did.lock().unwrap().take().unwrap_or_default();
@@ -342,6 +352,14 @@ fn try_one(act: Act, at: usize) -> usize {
     let text = report(&site);
     assert_ne!(state(&site).0, "failed", "{what}");
     let now = holds(&text);
+    // Each that went to the Trash is counted, and stays so.
+    let went = ["m6", "m7"].iter().filter(|id| {
+        let is_there = now.get(**id).is_some_and(|one| one.0 == ["Trash"]);
+        is_there && !did.mail.contains_key(**id)
+    });
+    let sum = trashed(&site);
+    assert!(sum >= went.count() as u64, "{what}: {sum}");
+    assert!(sum >= before.get(), "{what}: {sum} {before:?}");
     for (id, wished) in &wished {
         let is_right = now
             .get(id)

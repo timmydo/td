@@ -458,9 +458,10 @@ fn execute(options: &Options) -> Result<Option<Answer>, Refusal> {
         }
         (["account-list", "", ..], _) => context.accounts()?,
         (["account-copy", address, session, login], rest) if !login.is_empty() => {
-            let way = copying::Way::read(rest);
-            let way = way.ok_or_else(|| Refusal::new("arguments", "invalid-arguments", USAGE))?;
-            context.copy(address, session, login, way)?
+            let terms = copying::terms(rest);
+            let terms =
+                terms.ok_or_else(|| Refusal::new("arguments", "invalid-arguments", USAGE))?;
+            context.copy(address, session, login, terms)?
         }
         (["account-copy-stop", address, "", _], _) if !address.is_empty() => {
             context.stop_copy(address)?

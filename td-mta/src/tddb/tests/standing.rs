@@ -4,7 +4,7 @@
 use super::{
     super::{
         publish::{upload, Content},
-        Copy, Owner, Space, Trash,
+        Copy, Owner, Space, Terms,
     },
     copying::account,
     settings::soon,
@@ -206,8 +206,12 @@ impl World<'_> {
             budget: self.budget,
         };
         let mut owner = Owner::open(store, soon(), true).unwrap();
-        let opened = owner.open_copy(account, SESSION, "me", true).unwrap();
-        (owner.epoch, opened.unwrap().run)
+        let terms = Terms {
+            is_moved: true,
+            agreed: 0,
+        };
+        let opened = owner.open_copy(account, SESSION, "me", terms).unwrap();
+        (owner.epoch, opened.unwrap())
     }
 
     /// Copy four messages, so that ids from there are known.
@@ -224,7 +228,6 @@ impl World<'_> {
             account,
             run: number,
             space: Space::ANY,
-            trash: Trash::default(),
             usable: &|| true,
             wait: &|_| false,
         };
@@ -251,7 +254,6 @@ impl World<'_> {
                 Value::Uint(3),
                 Value::Uint(0),
                 Value::Uint(5_000),
-                Value::Uint(0),
                 Value::Bool(true),
                 Value::Bool(way.how != How::Ended),
                 Value::Bytes(epoch.as_bytes()),
@@ -387,11 +389,22 @@ fn the_operator_is_done_with_a_copy_whatever_the_service_says_and_does() {
                     most,
                     most,
                     most,
-                    most,
                     Value::Bool(true),
                     Value::Bool(running),
                     Value::Bytes(epoch.as_bytes()),
                 ];
+                let none = Value::Uint(0);
+                let trashes = [
+                    Value::Bytes(own.as_bytes()),
+                    Value::Uint(run),
+                    none,
+                    none,
+                    most,
+                    Value::Bool(false),
+                    Value::Bytes(epoch.as_bytes()),
+                ];
+                // Once, and there are no more numbers then.
+                let _ = call(&mut db, "copy_trashes", &trashes);
                 call(&mut db, "copy_seen", &args).unwrap();
             };
             let stop = |address: &str| {

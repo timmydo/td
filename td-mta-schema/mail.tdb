@@ -685,9 +685,12 @@ table copies {
     failed u64,
     bytes u64,
     -- The messages that went to the Trash here, as the other server deleted
-    -- them, since the owner last agreed to a number. Too large a share of
-    -- those copied waits for the owner's word, and it is over all runs.
+    -- them, since an agreement of the owner was last used. Too large a share
+    -- of those copied waits for the owner's word, and it is over all runs.
     gone u64,
+    -- How many more may go there as the owner agreed to when the run was
+    -- opened, whatever `gone` is.
+    agreed u64,
     -- What the last run that came to its end found on both sides, for the
     -- owner to read when it is long over.
     report blob?,

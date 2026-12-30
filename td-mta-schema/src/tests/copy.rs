@@ -74,9 +74,35 @@ fn open(source: &str, only_new: bool, go_back: bool) -> Vec<Call> {
         flag(false),
         flag(only_new),
         flag(go_back),
+        u(0),
         a(id(EPOCH)),
     ];
     vec![("copy_open", args)]
+}
+
+/// The owner agrees to so many for the Trash.
+fn open_agreed(agreed: u64) -> Vec<Call> {
+    let mut calls = open("there.test", false, false);
+    calls[0].1[6] = u(agreed);
+    calls
+}
+
+/// So many more go to the Trash, if so many went and were agreed to.
+fn trashes(run: u64, old: (u64, u64), more: u64) -> Call {
+    trashes_by(run, old, more, false)
+}
+
+fn trashes_by(run: u64, (gone, agreed): (u64, u64), more: u64, by_word: bool) -> Call {
+    let args = vec![
+        acct(),
+        u(run),
+        u(gone),
+        u(agreed),
+        u(more),
+        flag(by_word),
+        a(id(EPOCH)),
+    ];
+    ("copy_trashes", args)
 }
 
 /// The same server at another address.
@@ -97,7 +123,6 @@ fn seen(run: u64, remote: Option<&str>, here: u64, running: bool) -> Vec<Call> {
         u(here),
         u(1),
         u(5_000),
-        u(2),
         flag(false),
         flag(running),
         a(id(EPOCH)),
@@ -602,7 +627,7 @@ fn a_copy_that_stands_still_shows_since_when() {
         let mut at = |moves: bool| {
             clock.advance_ms(1_000);
             let mut calls = seen(1, None, 1, true);
-            calls[0].1[9] = flag(moves);
+            calls[0].1[8] = flag(moves);
             ok(m.txn(e, COPY, &calls));
             Row::read(m, e).times()
         };
@@ -613,6 +638,57 @@ fn a_copy_that_stands_still_shows_since_when() {
         // It does something that no number shows.
         assert_eq!(at(true), (first + 3_000, first + 3_000));
         assert_eq!(at(false), (first + 4_000, first + 3_000));
+    });
+}
+
+/// Nothing that a run says makes the number of those that went to the Trash
+/// smaller, but that it uses up what the owner agreed to.
+#[test]
+fn only_the_owners_word_begins_the_count_of_the_trash_anew() {
+    with_world(|m, _, e, _| {
+        let stands = |m: &mut Mta<'_>, e: &Eng<'_>| {
+            let row = m.query(e, COPY, "copy_trash", &[acct()]).remove(0);
+            (row[0].u(), row[1].u())
+        };
+        ok(m.txn(e, OWNER, &open_agreed(0)));
+        ok(m.txn(e, COPY, &[trashes(1, (0, 0), 7)]));
+        ok(m.txn(e, COPY, &seen(1, None, 1, true)));
+        assert_eq!(stands(m, e), (7, 0));
+        // The same again, as an answer was lost, or with other numbers.
+        for old in [(0, 0), (6, 0), (7, 1), (u64::MAX, 0), (0, u64::MAX)] {
+            refused(m.txn(e, COPY, &[trashes(1, old, 7)]), STALE);
+        }
+        refused(m.txn(e, COPY, &[trashes(1, (7, 0), 0)]), INTEGRITY);
+        refused(m.txn(e, COPY, &[trashes(2, (7, 0), 1)]), MISSING);
+        // A number that wraps around would be smaller.
+        let end = m.txn(e, COPY, &[trashes(1, (7, 0), u64::MAX)]);
+        assert!(!matches!(end, End::Committed(_)), "{end:?}");
+        assert_eq!(stands(m, e), (7, 0));
+
+        // However the run ends, the next one goes on from there.
+        ok(m.txn(e, COPY, &seen(1, None, 1, false)));
+        assert!(m.query(e, COPY, "copy_trash", &[acct()]).is_empty());
+        refused(m.txn(e, COPY, &[trashes(1, (7, 0), 1)]), MISSING);
+        ok(m.txn(e, OWNER, &open_agreed(0)));
+        ok(m.txn(e, OWNER, &close()));
+        ok(m.txn(e, OWNER, &open_agreed(5)));
+        assert_eq!(stands(m, e), (7, 5));
+        refused(m.txn(e, COPY, &[trashes(1, (7, 5), 1)]), MISSING);
+        // No more go by the owner's word than it says.
+        refused(m.txn(e, COPY, &[trashes_by(3, (7, 5), 6, true)]), INTEGRITY);
+        ok(m.txn(e, COPY, &[trashes_by(3, (7, 5), 3, true)]));
+        assert_eq!(stands(m, e), (0, 2));
+        ok(m.txn(e, COPY, &[trashes_by(3, (0, 2), 2, true)]));
+        assert_eq!(stands(m, e), (0, 0));
+        refused(m.txn(e, COPY, &[trashes_by(3, (0, 0), 1, true)]), INTEGRITY);
+        // Those that go without it end it.
+        ok(m.txn(e, OWNER, &open_agreed(8)));
+        ok(m.txn(e, COPY, &[trashes(4, (0, 8), 4)]));
+        assert_eq!(stands(m, e), (4, 0));
+        // An agreement that was not used is over with its run.
+        ok(m.txn(e, OWNER, &open_agreed(9)));
+        ok(m.txn(e, OWNER, &open_agreed(0)));
+        assert_eq!(stands(m, e), (4, 0));
     });
 }
 
@@ -692,6 +768,8 @@ fn all_of_the_role(next: u64) -> Vec<Call> {
         ("account_state", vec![acct()]),
         ("mailbox_list", vec![acct(), a(id(0))]),
         ("thread_state", vec![acct(), a(id(0x90))]),
+        ("copy_trash", vec![acct()]),
+        trashes(1, (0, 0), 1),
         ("copied_rows", vec![acct(), u(EMAIL), source()]),
         ("copied_page", vec![acct(), u(EMAIL), s("")]),
         ("copied_objects", vec![acct(), u(EMAIL), one(0x91)]),
@@ -779,13 +857,20 @@ fn worst_of_the_role(next: u64) -> Vec<(String, Call, Option<u16>)> {
     add("a run to come", told(1, u(MOST)), Some(MISSING));
     add("no name there", told(2, s("")), CHECK);
     add("a long name there", told(2, s(&"\u{7}".repeat(255))), None);
-    for number in 4..=8 {
+    for number in 4..=7 {
         add("a huge number", told(number, u(MOST)), None);
         add("a number that fell", told(number, u(0)), None);
     }
     for moved in [true, false] {
-        add("moved or not", told(9, flag(moved)), None);
+        add("moved or not", told(8, flag(moved)), None);
     }
+    add("all there are", trashes(1, (0, 0), MOST), None);
+    add("none", trashes(1, (0, 0), 0), Some(INTEGRITY));
+    add("more than went", trashes(1, (1, 0), 1), Some(STALE));
+    add("more than was agreed", trashes(1, (0, 1), 1), Some(STALE));
+    add("another run", trashes(MOST, (0, 0), 1), Some(MISSING));
+    let by_word = trashes_by(1, (0, 0), 1, true);
+    add("a word that nobody gave", by_word, Some(INTEGRITY));
     let report = |run| {
         (
             "copy_report_put",
@@ -1130,7 +1215,8 @@ fn the_role_reaches_an_account_only_through_its_open_copy() {
             ok(m.txn(e, COPY, &[begun]));
             let call = all_of_the_role(last + 1).swap_remove(at);
             let (name, _) = &call;
-            if is_query(name) || ["copy_begin", "copy_seen", "copy_report_put"].contains(name) {
+            const HEADS: &[&str] = &["copy_begin", "copy_seen", "copy_report_put", "copy_trashes"];
+            if is_query(name) || HEADS.contains(name) {
                 continue;
             }
             let end = send(m, db, e, std::slice::from_ref(&call));

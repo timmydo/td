@@ -32,13 +32,13 @@ use td_mta_schema::{
 pub(super) const SHARE: u64 = 20;
 pub(super) const FEW: u64 = 20;
 
-/// What the owner agreed to.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct Trash {
-    /// So many messages went to the Trash since the owner last agreed.
-    pub before: u64,
-    /// So many may go there now, whatever their share is.
-    pub agreed: u64,
+/// What the store says of the Trash.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Sum {
+    /// So many messages went there since the owner's agreement was last used.
+    gone: u64,
+    /// So many more may go, as the owner agreed.
+    agreed: u64,
 }
 
 /// What the other server says of all messages that have a receipt.
@@ -61,18 +61,34 @@ enum Fate {
     Away,
 }
 
+/// How many messages went or would go out of each folder.
+type From = BudgetMap<Id, u64>;
+
+/// One more goes out of each of these.
+fn count(from: &mut From, folders: &[Id]) -> Result<(), Error> {
+    for folder in folders {
+        match from.get_mut(folder) {
+            Some(count) => *count += 1,
+            None => {
+                from.try_insert(*folder, 1).map_err(full)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn full(_: td_alloc::BudgetError) -> Error {
     Error::Capacity
 }
 
 impl Run<'_> {
     /// Ask of every message that has a receipt whether it is still there, and
-    /// give `see` those of each request that are not.
+    /// give `see` those of each request that are not, as long as it says yes.
     pub(super) fn receipts(
         &self,
         source: &mut Source<impl Remote>,
         room: &mut Room<'_>,
-        mut see: impl FnMut(&[&str]) -> Result<(), Halt>,
+        mut see: impl FnMut(&[&str]) -> Result<bool, Halt>,
     ) -> Result<Said, Halt> {
         let budget = self.copy.store.budget;
         let mut said = Said::default();
@@ -118,8 +134,8 @@ impl Run<'_> {
                 }
                 said.all += answer.len() as u64;
                 said.gone += gone.len() as u64;
-                if !gone.is_empty() {
-                    see(&gone)?;
+                if !gone.is_empty() && !see(&gone)? {
+                    return Ok(said);
                 }
                 rest = rest.get(answer.len()..).unwrap_or_default();
                 self.moving()?;
@@ -146,21 +162,14 @@ impl Run<'_> {
         }
         let budget = self.copy.store.budget;
         let (mut goes, mut lies) = (0u64, 0u64);
-        let mut from = BudgetMap::<Id, u64>::new(budget).map_err(full)?;
+        let mut from = From::new(budget).map_err(full)?;
         self.receipts(source, room, |ids| {
             let fates = self.fates(ids)?;
             for (id, fate) in ids.iter().zip(&fates) {
                 match fate {
                     Fate::Goes(_, folders) => {
                         goes += 1;
-                        for folder in folders {
-                            match from.get_mut(folder) {
-                                Some(count) => *count += 1,
-                                None => {
-                                    from.try_insert(*folder, 1).map_err(full)?;
-                                }
-                            }
-                        }
+                        count(&mut from, folders)?;
                     }
                     Fate::Lies => lies += 1,
                     Fate::Edited => self.stays(
@@ -170,7 +179,7 @@ impl Run<'_> {
                     Fate::Away => {}
                 }
             }
-            Ok(())
+            Ok(true)
         })?;
         let mut report = self.gone.try_borrow_mut().map_err(|_| Error::Busy)?;
         if lies > 0 {
@@ -189,14 +198,15 @@ impl Run<'_> {
             self.less(1);
             return Ok(());
         }
-        let Trash { before, agreed } = self.copy.trash;
-        let may = FEW.max(said.all / SHARE);
-        let is_agreed = goes <= agreed;
-        if !is_agreed && before.saturating_add(goes) > may {
+        let Sum { gone, agreed } = self.patiently(|| self.sum())?;
+        // What is long gone makes the account no larger.
+        let may = FEW.max(said.there.saturating_add(goes) / SHARE);
+        let by_word = goes <= agreed;
+        if !by_word && gone.saturating_add(goes) > may {
             self.asks.set(true);
             report.line(format_args!(
                 "{goes} messages were deleted there, and would go to the Trash here. None did: \
-                 with {before} that went there since you last agreed, that is more than {may}. \
+                 with {gone} that went there since you last agreed, that is more than {may}. \
                  If it is right, repeat account-copy with --trash {goes}"
             ));
             self.name(&mut report, &from)?;
@@ -206,12 +216,10 @@ impl Run<'_> {
             ));
             return Ok(());
         }
-        // Rather too many are counted than too few if the run is cut off.
-        self.trashed.set(before.saturating_add(goes));
-        self.patiently(|| self.tell(None, self.moves.get().0, true))?;
         // Each is asked about once more, right before it goes. Those that are
         // more by then wait for the next run.
-        let mut moved = 0;
+        let (mut moved, mut left) = (0u64, goes);
+        let mut from = From::new(budget).map_err(full)?;
         let into = |present: &Present, _: &[Id]| {
             let Some(trash) = present.trash else {
                 return Ok(None);
@@ -227,15 +235,24 @@ impl Run<'_> {
         };
         self.receipts(source, room, |ids| {
             let fates = self.fates(ids)?;
-            for (id, fate) in ids.iter().zip(&fates) {
-                let Fate::Goes(noted, _) = fate else {
-                    continue;
-                };
-                if moved == goes {
-                    return Ok(());
-                }
+            let most = usize::try_from(left).unwrap_or(usize::MAX);
+            let now = || {
+                let all = ids.iter().zip(&fates).filter_map(|(id, fate)| match fate {
+                    Fate::Goes(noted, folders) => Some((id, noted, folders)),
+                    Fate::Lies | Fate::Edited | Fate::Away => None,
+                });
+                all.take(most)
+            };
+            // Rather too many are counted than too few if the run is cut off.
+            let more = now().count() as u64;
+            self.sum_up(more, by_word)?;
+            left -= more;
+            for (id, noted, folders) in now() {
                 match self.patiently(|| self.amend(id, *noted, &wish)) {
-                    Ok(Here::As) if self.trash()?.is_some() => moved += 1,
+                    Ok(Here::As) if self.trash()?.is_some() => {
+                        moved += 1;
+                        count(&mut from, folders)?;
+                    }
                     Ok(Here::As) => self.stays(
                         id,
                         "was deleted there, and the Trash here is not there any more",
@@ -250,19 +267,57 @@ impl Run<'_> {
                 }
                 self.moving()?;
             }
-            Ok(())
+            Ok(left > 0)
         })?;
-        // Those that the owner agreed to begin no new sum.
-        let since = before.saturating_add(moved);
-        self.trashed.set(if is_agreed { 0 } else { since });
         report.line(format_args!(
             "{moved} messages were deleted there, and went to the Trash here"
         ));
         self.name(&mut report, &from)
     }
 
+    /// What the store says of the Trash now.
+    fn sum(&self) -> Result<Sum, Error> {
+        let args = [Arg::Value(Value::Bytes(self.copy.account.as_bytes()))];
+        let sum = self.read(|db, _| {
+            snapshot::singleton(db, "copy_trash", &args, |row| {
+                let (Some(Value::Uint(gone)), Some(Value::Uint(agreed))) = (row.get(0), row.get(1))
+                else {
+                    return Err(snapshot::Error::Integrity);
+                };
+                Ok(Sum { gone, agreed })
+            })
+        })?;
+        sum.ok_or(Error::NotFound)
+    }
+
+    /// Count `more` that are about to go there. The store takes them off what
+    /// the owner agreed to if they go by that word, or adds them to what went.
+    fn sum_up(&self, more: u64, by_word: bool) -> Result<(), Halt> {
+        if more == 0 {
+            return Ok(());
+        }
+        let old = self.patiently(|| self.sum())?;
+        self.patiently(|| {
+            let args = [
+                Value::Bytes(self.copy.account.as_bytes()),
+                Value::Uint(self.copy.run),
+                Value::Uint(old.gone),
+                Value::Uint(old.agreed),
+                Value::Uint(more),
+                Value::Bool(by_word),
+                Value::Bytes(self.copy.epoch.as_bytes()),
+            ]
+            .map(Arg::Value);
+            match self.say("copy_trashes", &args) {
+                // It was counted, and the answer was lost.
+                Err(_) if self.sum()? != old => Ok(()),
+                done => done,
+            }
+        })
+    }
+
     /// Say how many messages of each folder that is about.
-    fn name(&self, report: &mut Report, from: &BudgetMap<Id, u64>) -> Result<(), Halt> {
+    fn name(&self, report: &mut Report, from: &From) -> Result<(), Halt> {
         let budget = self.copy.store.budget;
         let names = self.patiently(|| {
             self.read(|db, _| {

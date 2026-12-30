@@ -40,9 +40,8 @@ mod rows;
 #[cfg(test)]
 mod tests;
 use amend::Here;
-pub use gone::Trash;
 use report::{Known, Place, Report, Why};
-pub use rows::Row;
+pub use rows::{Row, Terms};
 
 /// The kinds of `copied`, which are those of changes.
 const FOLDER: u64 = 1;
@@ -79,7 +78,6 @@ pub struct Copy<'a> {
     /// opened. It writes nothing any more once there is another one.
     pub run: u64,
     pub space: Space,
-    pub trash: Trash,
     /// Wait for so long. False says that the run is to end.
     pub wait: &'a dyn Fn(Duration) -> bool,
     /// Whether the clock may be written into the store. While it may not the
@@ -342,9 +340,7 @@ struct Run<'a> {
     present: RefCell<Present>,
     /// What the last comparison said, if its numbers agree.
     said: Cell<Option<gone::Said>>,
-    /// How many messages went to the Trash since the owner last agreed, and
-    /// whether the owner has to.
-    trashed: Cell<u64>,
+    /// Whether the owner has to agree that so many go to the Trash.
     asks: Cell<bool>,
     /// How many of them are not the same here.
     odd: Cell<u64>,
@@ -430,7 +426,6 @@ impl<'a> Run<'a> {
             homes: RefCell::new(BudgetMap::new(budget)?),
             present: RefCell::new(Present::new(budget)?),
             said: Cell::default(),
-            trashed: Cell::new(copy.trash.before),
             asks: Cell::default(),
             odd: Cell::default(),
             moves: Cell::new((COUNTING, Count::default(), 0)),
@@ -557,9 +552,6 @@ impl Run<'_> {
     fn tell(&self, remote: Option<&str>, state: &str, running: bool) -> Result<(), Error> {
         let (count, (_, before, all)) = (self.count.get(), self.moves.get());
         let failed = |count: Count| count.failed + count.unseen.unwrap_or(0);
-        let mut entropy = SystemEntropy::try_new()?;
-        let job = self.job();
-        let mut db = self.copy.store.connect(Role::Copy, job, &mut entropy)?;
         let args = [
             Value::Bytes(self.copy.account.as_bytes()),
             Value::Uint(self.copy.run),
@@ -569,27 +561,30 @@ impl Run<'_> {
             Value::Uint(count.here.max(before.here)),
             Value::Uint(failed(count).max(failed(before))),
             Value::Uint(self.bytes.get().max(all)),
-            Value::Uint(self.trashed.get()),
             Value::Bool(self.moved.get()),
             Value::Bool(running),
             Value::Bytes(self.copy.epoch.as_bytes()),
         ]
         .map(Arg::Value);
-        let statement = db.statement("copy_seen").ok_or(Error::Corrupt)?;
-        let call = CallIn {
-            statement,
-            args: &args,
-        };
-        self.clock()?;
         // It says the same if it is told again.
-        db.publish(&[call], until(job), |_, _| ())
-            .map_err(refusal)?;
+        self.say("copy_seen", &args)?;
         self.told.set(Some(Instant::now()));
         self.moved.set(false);
         Ok(())
     }
 
-    /// The same, now and then, after each thing that was done.
+    /// Write the one statement `name`.
+    fn say(&self, name: &str, args: &[Arg<'_>]) -> Result<(), Error> {
+        let mut entropy = SystemEntropy::try_new()?;
+        let job = self.job();
+        let mut db = self.copy.store.connect(Role::Copy, job, &mut entropy)?;
+        let statement = db.statement(name).ok_or(Error::Corrupt)?;
+        self.clock()?;
+        db.publish(&[CallIn { statement, args }], until(job), |_, _| ())
+            .map_err(refusal)
+    }
+
+    /// The same as `tell`, now and then, after each thing that was done.
     fn moving(&self) -> Result<(), Halt> {
         self.moved.set(true);
         let recent = |told: Instant| told.elapsed() < TELL;
@@ -857,7 +852,7 @@ impl Run<'_> {
         let total = |source: &mut Source<_>, _| source.total(room);
         let known = match insist(source, &mut Batch::one(), total) {
             Ok(Some(total)) => self
-                .receipts(source, room, |_| Ok(()))
+                .receipts(source, room, |_| Ok(true))
                 .map(|said| Some((total, said))),
             Ok(None) => Ok(None),
             Err(error) => Err(error.into()),

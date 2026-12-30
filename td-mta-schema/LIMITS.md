@@ -218,7 +218,7 @@ with active devices, with no limit across pages.
 
 | Name | Value | Meaning, where | Cat | At it | What clears it | Test |
 | --- | --- | --- | --- | --- | --- | --- |
-| `copy_open`, `copy_seen`, `copy_close`, `copy_report_put`, `copy_report` | 16 / 255 / 255 / 16; 16 / 255 / 32 / 16; 16 / 16; 16 / 16; 16 | the address, the login and the other server's id of the account, 255 bytes each | 1 | an argument past its width is refused before sending | n/a | none |
+| `copy_open`, `copy_seen`, `copy_close`, `copy_trash`, `copy_trashes`, `copy_report_put`, `copy_report` | 16 / 255 / 255 / 16; 16 / 255 / 32 / 16; 16 / 16; 16; 16 / 16; 16 / 16; 16 | the address, the login and the other server's id of the account, 255 bytes each | 1 | an argument past its width is refused before sending | n/a | none |
 | `copies` | 16 / 64 | a page of 64 accounts' copies | 1 | the next page | n/a | none |
 | `copy_begin` | 16 / 16 / 18,446,744,073,709,550,590 | sequence headroom as publish_begin | 2 | Capacity at sequence exhaustion: the copy ends | nothing | none |
 | `copied_rows`, `copied_page`, `copied_objects` | 16 / 255 / 256 / 256; 16 / 255 / 256; 16 / 16 / 256 / 256 | ids of the other server, 255 bytes (JMAP's own limit for an id), and 256 a call or page | 1 | the next call or page | n/a | none |
@@ -381,7 +381,7 @@ mutation check does not change.
 | Recipients a claim | 100 | `attempt_claim`'s `ordinals` | 1 | a further attempt, no refusal | n/a | not mutated here |
 | Queue submissions an account | 10,000 | the configured `queue_submissions`' ceiling (`limits.rs`), which `notice_candidates`' `scan 10001` relies on | 2 | `overQuota` on EmailSubmission/set create | the end of a queued message: delivery, a stored report or cancellation | not mutated here |
 | Application log | 65,536 / 600 / 30 days | ring slots, events a minute, retention | 2 | events past 600 a minute are counted in `suppressed`, not stored | the ring overwrites; the window restarts each minute | not mutated here; sustained: `service::sustained_logs_cross_the_ring_and_drain` |
-| A copy's messages to the Trash without the owner's word | 20, or one in 20 of those copied if that is more | `copy/gone.rs`, `FEW` and `SHARE`, over all runs since the last word. Nothing is lost by it, so this is about surprise and work: 20 are looked through in the Trash in a minute, and who tidies up between two runs seldom deletes a twentieth of all mail, while a source that was emptied lacks nearly all | 2 | none goes there; the state is `asks before moving to the Trash`, and the report names the number and the folders | `account-copy` with `--trash` and the number | not mutated here; `following::the_brake_counts_over_all_runs_until_the_owner_agrees` |
+| A copy's messages to the Trash without the owner's word | 20, or one in 20 of those copied that were still there before, if that is more | `copy/gone.rs`, `FEW` and `SHARE`, over all runs since the last word was used; the store counts, `copies.gone` and `copies.agreed`. Nothing is lost by it, so this is about surprise and work: 20 are looked through in the Trash in a minute, and who tidies up between two runs seldom deletes a twentieth of all mail, while a source that was emptied lacks nearly all | 2 | none goes there; the state is `asks before moving to the Trash`, and the report names the number and the folders | `account-copy` with `--trash` and the number | not mutated here; `following::the_brake_counts_over_all_runs_until_the_owner_agrees` |
 
 ## What can fill
 

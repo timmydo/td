@@ -12,7 +12,7 @@ use super::{
     super::{
         serve::{Ending, Process, Said, CLOCK},
         settings::{Secret, Unready},
-        Copy, Halt, Space, Trash,
+        Copy, Halt, Space,
     },
     remote::{Basic, Https},
 };
@@ -44,7 +44,8 @@ const PATIENCE: Duration = Duration::from_secs(90);
 /// How often the two threads look for something new.
 const TURN: Duration = Duration::from_millis(100);
 
-/// What the command hands in.
+/// What the command hands in. A run may begin again from it, so nothing that a
+/// run uses up is in it: that is in the store.
 #[derive(Clone, Copy)]
 pub struct Handed<'a> {
     pub account: AccountId,
@@ -52,7 +53,6 @@ pub struct Handed<'a> {
     /// The number that the store gave the run.
     pub run: u64,
     pub space: Space,
-    pub trash: Trash,
     /// The address of the session there, and who signs in.
     pub session: &'a str,
     pub login: &'a str,
@@ -146,13 +146,12 @@ impl Visit {
                     free,
                     backup,
                 },
-            trash: Trash { before, agreed },
             session,
             login,
             password,
         } = *handed;
         let fields = format_args!(
-            "copy\0{account}\0{epoch}\0{run}\0{store}\0{free}\0{backup}\0{before}\0{agreed}\0\
+            "copy\0{account}\0{epoch}\0{run}\0{store}\0{free}\0{backup}\0\
              {session}\0{login}\0{password}\0"
         );
         self.say(fields)
@@ -211,13 +210,12 @@ struct Job {
     epoch: StoreEpoch,
     run: u64,
     space: Space,
-    trash: Trash,
     basic: Basic,
 }
 
 impl Job {
     fn session(&self) -> &str {
-        fields(&self.text).nth(9).unwrap_or_default()
+        fields(&self.text).nth(7).unwrap_or_default()
     }
 }
 
@@ -232,7 +230,7 @@ enum Asked {
     Copy {
         account: AccountId,
         epoch: StoreEpoch,
-        numbers: [u64; 6],
+        numbers: [u64; 4],
         basic: Basic,
     },
 }
@@ -249,7 +247,7 @@ impl Asked {
             _ => return Err(Error::Invalid),
         }
         let epoch = StoreEpoch::parse(next()?).map_err(|_| Error::Invalid)?;
-        let mut numbers = [0; 6];
+        let mut numbers = [0; 4];
         for number in &mut numbers {
             *number = next()?.parse().map_err(|_| Error::Invalid)?;
         }
@@ -366,7 +364,7 @@ impl Process<'_> {
             Asked::Copy {
                 account,
                 epoch,
-                numbers: [run, store, free, backup, before, agreed],
+                numbers: [run, store, free, backup],
                 basic,
             } if busy.is_none_or(|busy| busy == account) => {
                 let job = Job {
@@ -379,7 +377,6 @@ impl Process<'_> {
                         free,
                         backup,
                     },
-                    trash: Trash { before, agreed },
                     basic,
                 };
                 slot.lock().map_err(|_| Error::Busy)?.next = Some(job);
@@ -435,7 +432,6 @@ impl Process<'_> {
                 account: job.account,
                 run: job.run,
                 space: job.space,
-                trash: job.trash,
                 wait: &wait,
                 usable: &usable,
             };

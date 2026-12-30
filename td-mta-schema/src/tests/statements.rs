@@ -2899,6 +2899,8 @@ pub const STATEMENTS: &[(&str, &str)] = &[
     ("copy_close", "owner"),
     ("copies", "owner"),
     ("copy_seen", "copy"),
+    ("copy_trash", "copy"),
+    ("copy_trashes", "copy"),
     ("copy_report_put", "copy"),
     ("copy_report", "owner"),
     ("copy_begin", "copy"),

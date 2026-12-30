@@ -39,7 +39,7 @@ mod upkeep;
 pub(crate) mod view;
 pub use api::Api;
 pub use certificate::{Certificate, Issuance, Step};
-pub use copy::{desk, Copy, Count, Halt, Row as CopyRow, Space, Trash};
+pub use copy::{desk, Copy, Count, Halt, Row as CopyRow, Space, Terms};
 pub use health::{Full, Logged, Queue};
 pub use index::Pass;
 pub use owner::{Device, Failure, NewAccount, Owner, Selected};

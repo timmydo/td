@@ -41,6 +41,22 @@ fn a_long_name_takes_no_memory_of_the_report() {
     assert!(text.ends_with(end), "{}", &text[text.len() - 100..]);
 }
 
+/// The command reads no more of a report than `WHOLE`, so all its parts have
+/// to be in that, however full they are.
+#[test]
+fn all_parts_of_a_full_report_are_read() {
+    let budget = Budget::new(32 << 20).unwrap();
+    let mut part = Report::new(&budget).unwrap();
+    let line = "x".repeat(1_023);
+    for _ in 0..(9 << 10) {
+        part.line(format_args!("{line}"));
+    }
+    let text = part.to_string();
+    assert!(text.ends_with("more lines have no room here\n"));
+    // Of deletions, of folders and of messages, and the numbers before that.
+    assert!(3 * text.len() + (32 << 10) < report::WHOLE);
+}
+
 /// What is here counts as that, also if there is no memory to compare it or
 /// to tell the store of it.
 #[test]
@@ -58,7 +74,6 @@ fn a_message_that_is_here_needs_no_memory() {
         account: AccountId::from_bytes([2; 16]),
         run: 1,
         space: Space::ANY,
-        trash: Trash::default(),
         usable: &|| true,
         wait: &|_| false,
     });

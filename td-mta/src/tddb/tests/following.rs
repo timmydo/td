@@ -1,18 +1,21 @@
 //! A copy that is made again takes over what changed on the other server
 //! since, but for what was changed here.
 use super::{
-    super::{Count, Halt, Owner, Trash},
+    super::{Count, Halt, Owner},
     changes::{ask, emails, folder, set},
-    copying::{account, copy, copy_by, copy_with, edit, folders, open, report, seen, state, Edit},
+    copying::{
+        account, copy, copy_by, copy_through, edit, folders, open, open_agreed, report, seen,
+        state, Edit,
+    },
     meanwhile::folder_id,
     settings::soon,
     *,
 };
-use crate::copying::tests::{folder as there, mail, Fake, Mail};
+use crate::copying::tests::{folder as there, mail, Fake, Mail, SESSION};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 /// The names of a message's folders and its flags, both in order.
@@ -658,16 +661,15 @@ fn full(count: usize) -> Fake {
 }
 
 /// How many messages the store says went to the Trash since the owner agreed.
-fn trashed(site: &Site) -> u64 {
+pub(super) fn trashed(site: &Site) -> u64 {
     let mut owner = Owner::open(site.service().store, soon(), true).unwrap();
     owner.copied(ALICE).unwrap().unwrap().trashed
 }
 
 /// Copy again as the command does it.
 fn again(site: &Site, run: &Path, fake: &RefCell<Fake>, agreed: u64) -> Result<Count, Halt> {
-    let before = trashed(site);
-    open(site);
-    copy_with(site, run, fake, 0, Trash { before, agreed })
+    open_agreed(site, SESSION, agreed);
+    copy_by(site, run, fake, 0)
 }
 
 /// How many messages are in the Trash here. None is ever away.
@@ -849,6 +851,137 @@ fn the_brake_counts_over_all_runs_until_the_owner_agrees() {
     }
 }
 
+/// What interrupts a run on the way to the Trash.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Pause {
+    /// The clock is wrong for a while, and the same run goes on.
+    Clock,
+    /// The owner gives the same command again, or stops it before that.
+    Again,
+    Stop,
+    /// The store loses the connection at a transaction, and the same run goes
+    /// on, or its process ends there.
+    Lost(Cut),
+    Ends(Cut),
+}
+
+const PAUSES: &[Pause] = &[
+    Pause::Clock,
+    Pause::Again,
+    Pause::Stop,
+    Pause::Lost(Cut::Before),
+    Pause::Lost(Cut::After),
+    Pause::Ends(Cut::Before),
+    Pause::Ends(Cut::After),
+];
+
+/// More is deleted there while a run is interrupted, before each of its
+/// steps: no more goes than may without the owner's word, or than the owner
+/// agreed to beside that, and the count is never less than what went.
+#[test]
+fn no_interruption_lets_more_go_to_the_trash_than_may() {
+    each_pause(5);
+}
+
+/// The same before every step.
+#[test]
+#[ignore = "takes minutes"]
+fn no_interruption_lets_more_go_to_the_trash_than_may_at_any_step() {
+    each_pause(1);
+}
+
+fn each_pause(every: usize) {
+    // How many are there after each deletion, and what the owner agreed to.
+    const CASES: &[([usize; 2], u64)] = &[([50, 38], 0), ([30, 5], 30)];
+    let most = one_pause([50, 38], 0, Pause::Clock, usize::MAX);
+    assert!(most > 10, "{most}");
+    // More goes in the other case, and takes more steps.
+    let most = most.max(one_pause([30, 5], 30, Pause::Clock, usize::MAX));
+    println!("{most} steps");
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| loop {
+                let case = next.fetch_add(1, Ordering::SeqCst);
+                let (kind, step) = (case / most, case % most);
+                let Some((left, agreed)) = CASES.get(kind / PAUSES.len()) else {
+                    return;
+                };
+                if (kind + step) % every == 0 {
+                    one_pause(*left, *agreed, PAUSES[kind % PAUSES.len()], step);
+                }
+            });
+        }
+    });
+}
+
+fn one_pause(left: [usize; 2], agreed: u64, pause: Pause, at: usize) -> usize {
+    let what = format!("{pause:?} before step {at}, agreed {agreed}");
+    let site = Arc::new(Site::new());
+    let fake = RefCell::new(full(60));
+    open(&site);
+    copy(&site, &fake).unwrap();
+    fake.borrow_mut().mail.truncate(left[0]);
+    let (steps, bad) = (
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let relay = {
+        let (run, site) = (site.run.clone(), site.clone());
+        let (steps, bad) = (steps.clone(), bad.clone());
+        let act = move |step| {
+            steps.fetch_add(1, Ordering::SeqCst);
+            if step != at {
+                return;
+            }
+            match pause {
+                Pause::Clock => bad.store(true, Ordering::SeqCst),
+                Pause::Again => open(&site),
+                Pause::Stop => {
+                    let mut owner = Owner::open(site.service().store, soon(), true).unwrap();
+                    owner.close_copy(ALICE).unwrap();
+                }
+                Pause::Lost(_) | Pause::Ends(_) => {}
+            }
+        };
+        let fate = move |before| match pause {
+            Pause::Lost(cut) | Pause::Ends(cut) => (before == at).then_some(cut),
+            _ => None,
+        };
+        Relay::between(&run, Role::Copy, fate, act)
+    };
+    let counted = Cell::new(0);
+    let more = || {
+        let now = trashed(&site);
+        assert!(now >= in_trash(&site, 60).saturating_sub(agreed as usize) as u64);
+        counted.set(now);
+        fake.borrow_mut().mail.truncate(left[1]);
+    };
+    open_agreed(&site, SESSION, agreed);
+    let done = match pause {
+        Pause::Ends(_) => copy_by(&site, &relay.run(), &fake, 0),
+        _ => copy_through(&site, &relay.run(), &fake, 40, &bad, &more),
+    };
+    let steps = steps.load(Ordering::SeqCst);
+    let may_end = match pause {
+        Pause::Again | Pause::Stop => done == Err(Halt::Closed),
+        Pause::Ends(_) => done.is_err(),
+        Pause::Clock | Pause::Lost(_) => false,
+    };
+    if may_end {
+        more();
+        again(&site, &site.run, &fake, 0).unwrap();
+    } else {
+        done.expect(&what);
+    }
+    let (lies, text) = (in_trash(&site, 60), report(&site));
+    assert!(lies <= 20 + agreed as usize, "{what}: {lies} {text}");
+    let sum = trashed(&site) as usize;
+    assert!(sum + agreed as usize >= lies, "{what}: {sum} {lies}");
+    assert!(sum as u64 >= counted.get() || agreed > 0, "{what}: {sum}");
+    steps
+}
+
 /// Of a large account one in twenty may go.
 #[test]
 fn the_share_grows_with_the_account() {
@@ -861,6 +994,96 @@ fn the_share_grows_with_the_account() {
         again(&site, &site.run, &fake, 0).unwrap();
         assert_eq!(in_trash(&site, 500), moved, "{left}");
     }
+}
+
+/// What is long gone there makes no share larger.
+#[test]
+fn the_share_is_one_of_what_was_still_there() {
+    let site = Site::new();
+    let fake = RefCell::new(full(500));
+    open(&site);
+    copy(&site, &fake).unwrap();
+    fake.borrow_mut().mail.truncate(24);
+    again(&site, &site.run, &fake, 476).unwrap();
+    assert_eq!((in_trash(&site, 500), trashed(&site)), (476, 0));
+    // One in twenty of 500 would be all of these.
+    fake.borrow_mut().mail.clear();
+    again(&site, &site.run, &fake, 0).unwrap();
+    assert_eq!(in_trash(&site, 500), 476);
+    let text = report(&site);
+    assert!(text.contains("--trash 24\n"), "{text}");
+}
+
+/// Of those that would go, some are changed here before they do.
+#[test]
+fn the_report_names_the_folders_of_what_went_to_the_trash() {
+    let mut steps = 0;
+    let mut seen = BTreeSet::new();
+    let mut at = usize::MAX;
+    while at == usize::MAX || at < steps {
+        let site = Arc::new(Site::new());
+        let mut fake = full(6);
+        fake.folders.push(there("work", "Work", None, None));
+        for one in &mut fake.mail[..3] {
+            one.folders = vec!["work".into()];
+        }
+        let fake = RefCell::new(fake);
+        open(&site);
+        copy(&site, &fake).unwrap();
+        fake.borrow_mut().mail.clear();
+        let (count, own) = (Arc::new(AtomicUsize::new(0)), site.clone());
+        let relay = {
+            let count = count.clone();
+            let act = move |step| {
+                count.fetch_add(1, Ordering::SeqCst);
+                if step == at {
+                    for id in ["m000", "m001", "m002", "m005"] {
+                        change(&own, id, json!({"keywords/$flagged": true}));
+                    }
+                }
+            };
+            Relay::between(&site.run, Role::Copy, |_| None, act)
+        };
+        again(&site, &relay.run(), &fake, 0).unwrap();
+        steps = steps.max(count.load(Ordering::SeqCst));
+        let text = report(&site);
+        // Those that were in the Trash by then only got a flag there.
+        let lies = in_trash(&site, 6);
+        let line = format!("{lies} messages were deleted there, and went to the Trash here\n");
+        assert_eq!(text.contains(&line), lies > 0, "{at}: {text}");
+        let named = text.lines().filter_map(|line| {
+            let (count, folder) = line.strip_prefix("- ")?.split_once(" of them out of ")?;
+            Some((folder.to_owned(), count.parse::<usize>().unwrap()))
+        });
+        let named: Vec<_> = named.collect();
+        let sum: usize = named.iter().map(|(_, count)| count).sum();
+        assert_eq!(sum, lies, "{at}: {text}");
+        assert!(named.iter().all(|(_, count)| *count > 0), "{at}: {text}");
+        seen.insert(lies);
+        at = at.wrapping_add(1);
+    }
+    assert!(seen.contains(&2) && seen.contains(&6), "{seen:?}");
+}
+
+/// The other server may be small: it is not asked about more messages once
+/// all that go are gone.
+#[test]
+fn nothing_is_asked_there_after_the_last_message_went_to_the_trash() {
+    let site = Site::new();
+    let fake = RefCell::new(full(600));
+    let asked = |agreed| {
+        let before = fake.borrow().asked;
+        again(&site, &site.run, &fake, agreed).unwrap();
+        fake.borrow().asked - before
+    };
+    asked(0);
+    // They are among the first that it is asked about.
+    fake.borrow_mut().mail.drain(..5);
+    let with = asked(0);
+    assert_eq!(in_trash(&site, 600), 5);
+    // The next run only counts them, and this one asked once more.
+    let after = asked(0);
+    assert_eq!(with, after + 1);
 }
 
 /// Somebody empties the Trash there, which is no more than an ordinary

@@ -577,6 +577,7 @@ fn a_release_closes_a_copy_that_was_open() {
             a(V::B(false)),
             a(V::B(true)),
             a(V::B(false)),
+            u(0),
             a(id(OLD_EPOCH)),
         ];
         ok(m.txn(e, OWNER, &[("copy_open", args)]));
