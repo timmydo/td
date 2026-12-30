@@ -786,6 +786,11 @@ message that nobody changed here was put into one of these there. A new folder
 there that lies in one that stays away is not made either until then. The report
 names each folder that stays away, and each that was made again.
 
+Whoever uses the account while a copy runs does not disturb it. If a folder is
+deleted between two steps, the run looks at the folders again, and what the
+owner did last holds. What cannot be settled in that run is named in the report
+and left for the next one.
+
 A run that does not come to its end leaves the report of the last one that
 did.
 

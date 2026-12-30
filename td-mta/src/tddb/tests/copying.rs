@@ -1726,17 +1726,95 @@ fn change_here(site: &Site, (what, a, b): (usize, usize, usize)) -> Option<Json>
     let list = list["list"].as_array().unwrap();
     let id = list[a % list.len()]["id"].as_str().unwrap().to_owned();
     let to = list.get(b % (list.len() + 1));
-    let change = match what {
-        0 => json!({"name": format!("Mine {b}")}),
-        _ => json!({"parentId": to.map_or(Json::Null, |one| one["id"].clone())}),
-    };
-    let update = json!({"update": {id.as_str(): change}});
+    let to = to.and_then(|one| one["id"].as_str());
     let old = as_it_is(site, &id);
-    ask(site.service(), &site.password, "Mailbox/set", update);
-    Some(as_it_is(site, &id)).filter(|new| *new != old)
+    let is_done = match what {
+        0 => edit(site, &id, &Edit::Name(&format!("Mine {b}"))),
+        _ => edit(site, &id, &Edit::Outer(to)),
+    };
+    let new = as_it_is(site, &id);
+    assert_eq!(is_done, new != old);
+    is_done.then_some(new)
 }
 
-fn as_it_is(site: &Site, id: &str) -> Json {
+/// What becomes of a folder.
+pub(super) enum Edit<'a> {
+    Name(&'a str),
+    Outer(Option<&'a str>),
+    Order(u64),
+}
+
+/// Change a folder here behind the back of the copy, which has to be open.
+/// No client can do that yet, so this does it in the store. Says whether it
+/// may be so and was another way.
+pub(super) fn edit(site: &Site, id: &str, what: &Edit<'_>) -> bool {
+    let get = json!({"ids": null});
+    let list = ask(site.service(), &site.password, "Mailbox/get", get);
+    let list = list["list"].as_array().unwrap();
+    let of = |id: &str| list.iter().find(|one| one["id"] == json!(id)).unwrap();
+    let old = of(id);
+    let (mut name, mut outer) = (old["name"].as_str().unwrap(), old["parentId"].as_str());
+    let mut order = old["sortOrder"].as_u64().unwrap();
+    match what {
+        Edit::Name(new) => name = new,
+        Edit::Outer(new) => outer = *new,
+        Edit::Order(new) => order = *new,
+    }
+    let is_in = |one: &Json| one["parentId"].as_str() == outer && one["name"] == json!(name);
+    let around = |id: &&str| of(id)["parentId"].as_str();
+    if list.iter().any(is_in) && !matches!(what, Edit::Order(_))
+        || std::iter::successors(outer, around).any(|one| one == id)
+    {
+        return false;
+    }
+    let bytes = |id: &str| -> [u8; 16] {
+        let digit = |at: usize| u8::from_str_radix(&id[1 + 2 * at..3 + 2 * at], 16).unwrap();
+        std::array::from_fn(digit)
+    };
+    let (id, outer) = (bytes(id), outer.map(bytes));
+    let mut db = connect(&site.mail, &site.run, Role::Copy, &site.budget);
+    let last = td_mta_schema::snapshot::service(&mut db, 5000, &site.epoch, |db| {
+        super::super::service::sequence(db, ALICE)
+    });
+    let last = last.unwrap();
+    let account = Value::Bytes(ALICE.as_bytes());
+    let args = [
+        account,
+        Value::Uint(last + 1),
+        Value::Uint(0),
+        Value::Bytes(&id),
+        Value::Bool(false),
+        Value::Text(name),
+        outer.as_ref().map_or(Value::Null, |id| Value::Bytes(id)),
+        old["role"].as_str().map_or(Value::Null, Value::Text),
+        Value::Uint(order),
+        Value::Bool(true),
+    ]
+    .map(Arg::Value);
+    // Which run is open is not looked up.
+    let done = (1..100).any(|run| {
+        let begin = [
+            account,
+            Value::Uint(last),
+            Value::Uint(run),
+            Value::Bytes(&site.epoch),
+        ];
+        let begin = begin.map(Arg::Value);
+        let call = |name, args| CallIn {
+            statement: db.statement(name).unwrap(),
+            args,
+        };
+        let calls = [
+            call("copy_begin", &begin[..]),
+            call("copy_mailbox", &args[..]),
+        ];
+        db.publish(&calls, |_| 5000, |_, _| ()).is_ok()
+    });
+    assert!(done, "no copy is open");
+    true
+}
+
+pub(super) fn as_it_is(site: &Site, id: &str) -> Json {
     let properties = ["name", "parentId", "role", "sortOrder", "isSubscribed"];
     let get = json!({"ids": [id], "properties": properties.to_vec()});
     let one = ask(site.service(), &site.password, "Mailbox/get", get);
@@ -1797,6 +1875,7 @@ fn messages_are_in_their_folders_whatever_happens_to_these() {
             }
         });
         for run in 0..3 {
+            open(&site);
             for _ in 0..if run > 0 { draw(3) } else { 0 } {
                 let step = (draw(2), draw(60), draw(60));
                 if let Some(new) = change_here(&site, step) {
@@ -1861,7 +1940,6 @@ fn messages_are_in_their_folders_whatever_happens_to_these() {
                     }
                 }
             }
-            open(&site);
             let what = format!("case {case} run {run}: {steps:?}");
             let count = copy_by(&site, &relay.run(), &fake, usize::MAX);
             let count = count.unwrap_or_else(|halt| panic!("{halt:?} {what}"));

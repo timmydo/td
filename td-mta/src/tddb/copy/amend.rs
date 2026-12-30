@@ -10,7 +10,7 @@ use crate::{
         change::{Calls, Id},
         destroy::in_parts,
         emails::{memberships, Ids},
-        service::{id, sequence_within},
+        service::{folders, id, sequence_within},
         RoleSocket,
     },
 };
@@ -37,6 +37,8 @@ pub(super) enum Here {
     Edited,
     /// It, and there was no memory to see how it is.
     Unsure,
+    /// It, and its folders here changed whenever it was to go there.
+    Busy,
     /// Nothing: it was deleted here.
     Deleted,
 }
@@ -159,13 +161,14 @@ impl Run<'_> {
     }
 
     /// Make a message that was copied and `noted` as `wish` says, unless
-    /// somebody changed it here. Its id there is `source`.
+    /// somebody changed it here. Its id there is `source`. None says that one
+    /// of the folders that it is to have is not here any more.
     pub(super) fn amend(
         &self,
         source: &str,
         noted: Noted,
         wish: &Wish<'_, '_>,
-    ) -> Result<Here, Error> {
+    ) -> Result<Option<Here>, Error> {
         let (email, mut left) = (&noted.object, noted.state);
         let store = self.copy.store;
         let budget = store.budget;
@@ -173,24 +176,29 @@ impl Run<'_> {
         let mut entropy = SystemEntropy::try_new()?;
         let mut db = store.connect(Role::Copy, job, &mut entropy)?;
         loop {
-            let (last, noted, held) = self.read_with(&mut db, |db, last| {
+            let (last, noted, held, are_here) = self.read_with(&mut db, |db, last| {
                 let noted = self.one(db, EMAIL, source)?;
-                Ok((last, noted, self.held(db, email, last)?))
+                let held = self.held(db, email, last)?;
+                let are_here = self.are_here(db, &held, wish)?;
+                Ok((last, noted, held, are_here))
             })?;
             // This run may have changed it, and the answer was lost.
             if let Some(noted) = noted {
                 left = noted.state;
             }
             if held.folders.is_empty() {
-                return Ok(Here::Deleted);
+                return Ok(Some(Here::Deleted));
             }
             let steps = held.steps(budget, wish)?;
             // Whoever changed it here may have made it the same.
             if steps.is_empty() {
-                return Ok(Here::As);
+                return Ok(Some(Here::As));
             }
             if state(&held.folders, held.flags.iter().map(|flag| &**flag))? != left {
-                return Ok(Here::Edited);
+                return Ok(Some(Here::Edited));
+            }
+            if !are_here {
+                return Ok(None);
             }
             let after = held.after(budget, &steps)?;
             let mut calls = Calls::new(budget, None)?;
@@ -235,6 +243,28 @@ impl Run<'_> {
                 left = after;
             }
         }
+    }
+
+    /// Whether the folders are here that a message is to have and has not.
+    fn are_here(
+        &self,
+        db: &mut Writer<'_, RoleSocket>,
+        held: &Held,
+        wish: &Wish<'_, '_>,
+    ) -> Result<bool, snapshot::Error> {
+        let wished = wish.folders.unwrap_or_default().iter();
+        let count = wished.filter(|id| held.folders.binary_search(id).is_err());
+        let mut left = count.count();
+        if left > 0 && !held.folders.is_empty() {
+            folders(db, "mailbox_list", self.copy.account, |row| {
+                let folder = id(row, 0)?;
+                let is_wished = wish.folders.is_some_and(|all| all.contains(&folder));
+                let is_new = is_wished && held.folders.binary_search(&folder).is_err();
+                left -= usize::from(is_new);
+                Ok(())
+            })?;
+        }
+        Ok(left == 0)
     }
 
     /// The folders and flags of `email` here. It is in none if it is not

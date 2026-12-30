@@ -32,6 +32,10 @@ pub enum Cut {
 /// What to do with a transaction, given how many there were before it.
 type Fate = dyn Fn(usize) -> Option<Cut> + Send + Sync;
 
+/// What happens before a snapshot or a transaction, given how many there were
+/// before it.
+type Act = dyn Fn(usize) + Send + Sync;
+
 /// An answer, after how many more queries it comes.
 pub type Instead = Mutex<Option<(usize, Vec<u8>)>>;
 
@@ -92,6 +96,17 @@ impl Relay {
         role: Role,
         fate: impl Fn(usize) -> Option<Cut> + Send + Sync + 'static,
     ) -> Self {
+        Self::between(run, role, fate, |_| {})
+    }
+
+    /// The same, and `act` comes before each time that the store is looked at
+    /// or written, so between any two steps of whoever is at it.
+    pub fn between(
+        run: &Path,
+        role: Role,
+        fate: impl Fn(usize) -> Option<Cut> + Send + Sync + 'static,
+        act: impl Fn(usize) + Send + Sync + 'static,
+    ) -> Self {
         let dir = TempDir::new("store-relay").unwrap();
         let relay = Self {
             socket: dir.path().join(role.name()).join("socket"),
@@ -112,7 +127,11 @@ impl Relay {
         let listener = UnixListener::bind(&socket).unwrap();
         fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
         let store = run.join(name).join("socket");
-        let fate: Arc<(AtomicUsize, Box<Fate>)> = Arc::new((AtomicUsize::new(0), Box::new(fate)));
+        let count = || AtomicUsize::new(0);
+        let fate = Arc::new(Fates {
+            fate: (count(), Box::new(fate)),
+            act: (count(), Box::new(act)),
+        });
         let over = relay.over.clone();
         let counts = [
             &relay.pages,
@@ -143,10 +162,18 @@ impl Relay {
     }
 }
 
+struct Fates {
+    fate: (AtomicUsize, Box<Fate>),
+    act: (AtomicUsize, Box<Act>),
+}
+
 fn serve(
     client: UnixStream,
     store: UnixStream,
-    (count, fate): &(AtomicUsize, Box<Fate>),
+    Fates {
+        fate: (count, fate),
+        act: (steps, act),
+    }: &Fates,
     instead: &Instead,
     [pages, uploads, snapshots, broken, last, left]: &[Arc<AtomicUsize>; 6],
 ) {
@@ -177,6 +204,9 @@ fn serve(
             Kind::Begin => snapshots.fetch_add(1, Ordering::SeqCst),
             _ => 0,
         };
+        if matches!(kind, Kind::Begin | Kind::Txn) {
+            act(steps.fetch_add(1, Ordering::SeqCst));
+        }
         if kind == Kind::Query {
             let mut instead = instead.lock().unwrap();
             match &mut *instead {

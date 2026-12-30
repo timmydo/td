@@ -1,0 +1,430 @@
+//! Whoever uses an account while it is copied does each thing that can be
+//! done to a folder or a message once between any two steps of the run. None
+//! of that ends the run, what was done last here holds, and whatever is not
+//! in its place then is named and is there after the next run.
+use super::{
+    changes::{ask, folder, set},
+    copying::{as_it_is, copy, copy_by, edit, open, report, state, Edit},
+    following::{delete, here, id_of, those, tree, Places},
+    *,
+};
+use crate::copying::tests::{folder as there, mail, Fake, Mail};
+use std::{
+    cell::RefCell,
+    collections::BTreeMap,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Mutex,
+    },
+};
+
+/// How many cases are tried at once.
+const TOGETHER: usize = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Act {
+    /// The folder is deleted, if it is empty.
+    Delete(&'static str),
+    /// All messages in the first go to the owner's folder, and it is deleted.
+    Empty(&'static str),
+    Rename(&'static str),
+    /// The first goes into the second, or to the top.
+    Move(&'static str, Option<&'static str>),
+    Make(&'static str),
+    Order(&'static str),
+    /// Of messages.
+    Flag(&'static str),
+    Take(&'static str),
+    Destroy(&'static str),
+    /// Other mail comes.
+    Arrive,
+}
+
+const ACTS: &[Act] = &[
+    Act::Delete("To"),
+    Act::Delete("Box"),
+    Act::Delete("Late"),
+    Act::Delete("Lower"),
+    Act::Empty("Old"),
+    Act::Empty("Work"),
+    Act::Empty("To"),
+    Act::Rename("To"),
+    Act::Rename("Work"),
+    Act::Move("To", Some("Box")),
+    Act::Move("Box", Some("Work")),
+    Act::Move("Deep", None),
+    Act::Order("To"),
+    Act::Make("Late"),
+    Act::Make("Outer"),
+    Act::Flag("m1"),
+    Act::Flag("m2"),
+    Act::Take("m1"),
+    Act::Take("m3"),
+    Act::Take("n1"),
+    Act::Destroy("m1"),
+    Act::Destroy("n3"),
+    Act::Arrive,
+];
+
+/// What the owner did, if it could be done.
+#[derive(Default)]
+struct Did {
+    /// The folder that was changed, and how it was then.
+    folder: Option<Json>,
+    /// The folder that was deleted.
+    gone: Option<String>,
+    /// The messages that were changed, and how they were then.
+    mail: BTreeMap<String, Option<Places>>,
+}
+
+fn folder_id(site: &Site, name: &str) -> Option<String> {
+    let every = json!({"ids": null});
+    let every = ask(site.service(), &site.password, "Mailbox/get", every);
+    let mut every = every["list"].as_array().unwrap().iter();
+    let one = every.find(|one| one["name"] == json!(name))?;
+    Some(one["id"].as_str().unwrap().to_owned())
+}
+
+/// Each message here, but for the other mail.
+fn copied(site: &Site) -> BTreeMap<String, Places> {
+    let mut all = here(site);
+    all.retain(|id, _| id.len() == 2);
+    all
+}
+
+impl Act {
+    fn go(self, site: &Site) -> Did {
+        let mut did = Did::default();
+        let ask = |args| ask(site.service(), &site.password, "Mailbox/set", args);
+        let set = |args| set(site, &site.password, args);
+        let destroy = |did: &mut Did, id: String| {
+            let done = ask(json!({"destroy": [id.as_str()]}));
+            did.gone = done["notDestroyed"].is_null().then_some(id);
+        };
+        let update = |did: &mut Did, id: String, change: Edit<'_>| {
+            if edit(site, &id, &change) {
+                did.folder = Some(as_it_is(site, &id));
+            }
+        };
+        let mine = || json!({folder_id(site, "Mine").unwrap().as_str(): true});
+        match self {
+            Self::Delete(name) => {
+                if let Some(id) = folder_id(site, name) {
+                    destroy(&mut did, id);
+                }
+            }
+            Self::Empty(name) => {
+                let Some(id) = folder_id(site, name) else {
+                    return did;
+                };
+                for (subject, (folders, _)) in copied(site) {
+                    if folders.iter().any(|one| one == name) {
+                        let one = id_of(site, &subject);
+                        let done = set(json!({"update": {one.as_str(): {"mailboxIds": mine()}}}));
+                        assert!(done["notUpdated"].is_null(), "{done:?}");
+                        let now = copied(site).remove(&subject);
+                        did.mail.insert(subject, now);
+                    }
+                }
+                destroy(&mut did, id);
+            }
+            Self::Rename(name) => {
+                if let Some(id) = folder_id(site, name) {
+                    update(&mut did, id, Edit::Name("Named"));
+                }
+            }
+            Self::Order(name) => {
+                if let Some(id) = folder_id(site, name) {
+                    update(&mut did, id, Edit::Order(7));
+                }
+            }
+            Self::Move(name, outer) => {
+                if let Some(id) = folder_id(site, name) {
+                    let outer = outer.and_then(|outer| folder_id(site, outer));
+                    update(&mut did, id, Edit::Outer(outer.as_deref()));
+                }
+            }
+            Self::Make(name) => {
+                let made = ask(json!({"create": {"new": {"name": name}}}));
+                if let Some(id) = made["created"]["new"]["id"].as_str() {
+                    did.folder = Some(as_it_is(site, id));
+                }
+            }
+            Self::Flag(subject) | Self::Take(subject) | Self::Destroy(subject) => {
+                if !copied(site).contains_key(subject) {
+                    return did;
+                }
+                let id = id_of(site, subject);
+                let done = match self {
+                    Self::Flag(_) => json!({"update": {id.as_str(): {"keywords/$seen": null}}}),
+                    Self::Take(_) => json!({"update": {id.as_str(): {"mailboxIds": mine()}}}),
+                    _ => json!({"destroy": [id.as_str()]}),
+                };
+                let done = set(done);
+                assert!(done["notUpdated"].is_null() && done["notDestroyed"].is_null());
+                did.mail
+                    .insert(subject.into(), copied(site).remove(subject));
+            }
+            Self::Arrive => {
+                deliver(site.service(), &["alice@example.test"], MESSAGE);
+            }
+        }
+        did
+    }
+}
+
+/// An account that was copied, with much that changed there since.
+fn scene() -> (Site, RefCell<Fake>) {
+    let site = Site::new();
+    let mut fake = Fake::default();
+    for (id, name, outer) in [
+        ("to", "To", None),
+        ("box", "Box", None),
+        ("old", "Old", None),
+        ("work", "Work", None),
+        ("deep", "Deep", Some("work")),
+        ("outer", "Outer", None),
+    ] {
+        fake.folders.push(there(id, name, outer, None));
+    }
+    let one = |id: &str, folder: &str, received| Mail {
+        folders: vec![folder.into()],
+        ..mail(id, received)
+    };
+    fake.mail = vec![
+        one("m1", "in", 1_000),
+        one("m2", "work", 1_001),
+        one("m3", "old", 1_002),
+        one("m4", "deep", 1_003),
+    ];
+    let fake = RefCell::new(fake);
+    open(&site);
+    assert_eq!(copy(&site, &fake).unwrap().less, 0);
+    folder(&site, "Mine");
+    delete(&site, "Outer");
+    {
+        let fake = &mut *fake.borrow_mut();
+        fake.mail[0].folders = vec!["to".into()];
+        fake.mail[1].keywords = vec!["$flagged".into()];
+        fake.mail[2].folders = vec!["late".into()];
+        fake.folders.push(there("late", "Late", None, None));
+        fake.folders
+            .push(there("lower", "Lower", Some("outer"), None));
+        for (id, folder) in [("n1", "to"), ("n2", "box"), ("n3", "lower")] {
+            fake.mail.push(one(id, folder, 2_000));
+        }
+        // It is changed on both sides for some of what is done.
+        let work = fake
+            .folders
+            .iter_mut()
+            .find(|one| one["id"] == json!("work"));
+        *work.unwrap() = there("work", "Labour", None, None);
+    }
+    open(&site);
+    (site, fake)
+}
+
+/// Whether a message that belongs into `wished` there is in its place.
+fn is_right(places: &Places, wished: &Places, act: Act, did: &Did) -> bool {
+    let is = |here: &String, there: &String| {
+        // A folder that was changed here meanwhile keeps its name, and one
+        // whose name was taken has a number.
+        let own = did.folder.as_ref().and_then(|one| one["name"].as_str());
+        match act {
+            Act::Rename(name) if name == there || (name == "Work" && there == "Labour") => {
+                here == there || Some(&**here) == own
+            }
+            Act::Order(name) | Act::Move(name, _) if name == "Work" => here == there,
+            Act::Make(name) if name == there && own.is_some() => {
+                here != there && here.starts_with(name)
+            }
+            _ => here == there,
+        }
+    };
+    let (folders, flags) = places;
+    let same = folders.len() == wished.0.len();
+    same && folders.iter().zip(&wished.0).all(|(a, b)| is(a, b)) && *flags == wished.1
+}
+
+/// Do `act` before the step `at` of the run, or never if there are not so
+/// many. Says how many there were.
+fn try_one(act: Act, at: usize) -> usize {
+    let (site, fake) = scene();
+    let site = Arc::new(site);
+    let (steps, did) = (Arc::new(AtomicUsize::new(0)), Arc::new(Mutex::new(None)));
+    let relay = {
+        let run = site.run.clone();
+        let (site, steps, did) = (site.clone(), steps.clone(), did.clone());
+        let act = move |step| {
+            steps.store(step + 1, Ordering::SeqCst);
+            if step == at {
+                *did.lock().unwrap() = Some(act.go(&site));
+            }
+        };
+        Relay::between(&run, Role::Copy, |_| None, act)
+    };
+    let what = format!("{act:?} before step {at}");
+    let done = copy_by(&site, &relay.run(), &fake, 0);
+    assert!(done.is_ok(), "{what}: {done:?}");
+    let steps = steps.load(Ordering::SeqCst);
+    let did = did.lock().unwrap().take().unwrap_or_default();
+    let wished = those(&fake.borrow());
+    let holds = |text: &str| {
+        let is_here = |id: &str| tree_ids(&site).iter().any(|one| one == id);
+        if let Some(id) = &did.gone {
+            assert!(!is_here(id), "{what}: {text}");
+        }
+        if let Some(one) = &did.folder {
+            assert_eq!(
+                as_it_is(&site, one["id"].as_str().unwrap()),
+                *one,
+                "{what}: {text}"
+            );
+        }
+        let now = copied(&site);
+        for (id, places) in &did.mail {
+            // The folder itself gets the name that it has there.
+            let named = |places: &Places| {
+                let mut places = places.clone();
+                for name in places.0.iter_mut().filter(|name| *name == "Work") {
+                    *name = "Labour".into();
+                }
+                places
+            };
+            let now = now.get(id).map(named);
+            assert_eq!(now, places.as_ref().map(named), "{what} {id}: {text}");
+        }
+        now
+    };
+    let text = report(&site);
+    assert_ne!(state(&site).0, "failed", "{what}");
+    let now = holds(&text);
+    for (id, wished) in &wished {
+        let is_right = now
+            .get(id)
+            .is_some_and(|now| is_right(now, wished, act, &did));
+        let is_named = text.contains(&format!("message {id:?}"));
+        assert!(
+            is_right || is_named || did.mail.contains_key(id),
+            "{what} {id} {:?}: {text}",
+            now.get(id)
+        );
+    }
+    // The next run settles what is left, and the one behind it finds nothing.
+    for _ in 0..2 {
+        open(&site);
+        copy(&site, &fake).unwrap();
+        let text = report(&site);
+        let now = holds(&text);
+        for (id, wished) in &wished {
+            if !did.mail.contains_key(id) {
+                let now = &now[id];
+                assert!(
+                    is_right(now, wished, act, &did),
+                    "{what} {id} {now:?}: {text}"
+                );
+            }
+        }
+        // None is there twice, and none stands where it does not belong.
+        let folders = tree(&site);
+        for name in ["Late", "Lower", "Outer", "To", "Box", "Old"] {
+            let like = |one: &&(String, Option<String>)| one.0.starts_with(name);
+            let most = 1 + usize::from(act == Act::Make(name));
+            assert!(
+                folders.iter().filter(like).count() <= most,
+                "{what}: {folders:?}"
+            );
+        }
+        let lower = folders.iter().find(|one| one.0 == "Lower");
+        let is_below = lower.is_none_or(|one| {
+            let outer = one.1.as_deref();
+            outer.is_some_and(|outer| outer.starts_with("Outer"))
+        });
+        assert!(is_below, "{what}: {folders:?}");
+    }
+    steps
+}
+
+fn tree_ids(site: &Site) -> Vec<String> {
+    let every = json!({"ids": null});
+    let every = ask(site.service(), &site.password, "Mailbox/get", every);
+    let every = every["list"].as_array().unwrap().iter();
+    every
+        .map(|one| one["id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn nothing_that_is_done_during_a_run_ends_it_or_is_undone() {
+    try_all(5);
+}
+
+/// The same before every step. It is to be run by hand after a change of what
+/// a copy does.
+#[test]
+#[ignore = "takes minutes"]
+fn nothing_that_is_done_at_any_step_of_a_run_ends_it_or_is_undone() {
+    try_all(1);
+}
+
+/// Each before one of so many steps, and each one before others.
+fn try_all(every: usize) {
+    let most = try_one(Act::Arrive, usize::MAX);
+    assert!(most > 20, "{most}");
+    println!("{most} steps");
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..TOGETHER {
+            scope.spawn(|| loop {
+                let case = next.fetch_add(1, Ordering::SeqCst);
+                let (number, step) = (case / most, case % most);
+                let Some(act) = ACTS.get(number) else {
+                    return;
+                };
+                if (number + step) % every == 0 {
+                    try_one(*act, step);
+                }
+            });
+        }
+    });
+}
+
+/// It is half done then, which nobody else did.
+#[test]
+fn a_folder_is_deleted_while_a_message_goes_into_more_than_one_change_takes() {
+    let site = Site::new();
+    let mut fake = Fake::default();
+    let many: Vec<_> = (0..230).map(|n| format!("f{n:03}")).collect();
+    let folders = many.iter().map(|id| there(id, id, None, None));
+    fake.folders.extend(folders);
+    fake.mail = vec![Mail {
+        folders: vec!["f000".into()],
+        ..mail("m1", 1_000)
+    }];
+    let fake = RefCell::new(fake);
+    open(&site);
+    copy(&site, &fake).unwrap();
+    fake.borrow_mut().mail[0].folders = many.clone();
+    open(&site);
+    let site = Arc::new(site);
+    let gone = Arc::new(Mutex::new(None));
+    let relay = {
+        let (site, gone, run) = (site.clone(), gone.clone(), site.run.clone());
+        let act = move |_| {
+            let mut gone = gone.lock().unwrap();
+            let is_in = &here(&site)["m1"].0;
+            if gone.is_none() && is_in.len() > 1 {
+                let left = many.iter().find(|name| !is_in.contains(name)).unwrap();
+                delete(&site, left);
+                *gone = Some(left.clone());
+            }
+        };
+        Relay::between(&run, Role::Copy, |_| None, act)
+    };
+    let count = copy_by(&site, &relay.run(), &fake, 0).unwrap();
+    let text = report(&site);
+    assert!(gone.lock().unwrap().is_some(), "{text}");
+    assert_eq!((count.here, count.less), (1, 0), "{text}");
+    assert!(!text.contains("was changed here"), "{text}");
+    assert_eq!(here(&site)["m1"].0.len(), 230, "{text}");
+}

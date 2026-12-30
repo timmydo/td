@@ -234,6 +234,10 @@ impl From<copying::Error> for Halt {
     }
 }
 
+/// How often a message is put into its folders anew, as one of them was
+/// deleted here meanwhile.
+const TRIES: usize = 4;
+
 /// What the store may need for a message beside its bytes: its rows and
 /// what the search knows of it. Its words take less than its text.
 const ROWS: u64 = 8 << 10;
@@ -615,67 +619,79 @@ impl Run<'_> {
         source: &mut Source<impl Remote>,
         message: &Message<'_>,
         noted: Noted,
-        looked: bool,
+        mut looked: bool,
     ) -> Result<Here, Halt> {
-        // Else it would leave a folder that is only not known yet.
-        if self.is_early(message, looked)? {
-            return Ok(Here::Unsure);
-        }
-        if self.is_away(message)? {
-            match self.wished(message, true) {
-                // Nothing changed there. It was taken out of that one here.
-                Ok((_, wished)) if wished == noted.state && !self.is_below(message)? => {
-                    return Ok(Here::As);
-                }
-                Ok(_) => {}
-                Err(Error::Capacity) => return Ok(Here::Unsure),
-                Err(error) => return Err(error.into()),
-            }
-            // It was put into that one there since. If nobody changed it
-            // here, it needs that folder.
-            let done = self.patiently(|| self.is_as_left(&noted)).and_then(|is| {
-                if !is {
-                    return Ok(Some(Here::Edited));
-                }
-                self.want(message)?;
-                let is_there = self.look_again(source)? && !self.is_away(message)?;
-                Ok((!is_there).then_some(Here::Unsure))
-            });
-            match done {
-                Ok(None) => {}
+        for _ in 0..TRIES {
+            match self.followed(source, message, noted, looked) {
                 Ok(Some(is)) => return Ok(is),
+                // One of its folders was deleted here meanwhile. It belongs in
+                // that one, so it is made again.
+                Ok(None) => {}
+                // It is here, whether or not there is memory to change it.
                 Err(Halt::Store(Error::Capacity)) => return Ok(Here::Unsure),
                 Err(halt) => return Err(halt),
             }
-        }
-        let done = self.wished(message, false).map_err(Halt::from);
-        let done = done.and_then(|(places, wished)| {
-            if wished == noted.state {
-                return Ok(Here::As);
+            match self.want(message) {
+                Err(Error::Capacity) => return Ok(Here::Unsure),
+                done => done?,
+            };
+            if !self.look_again(source)? {
+                return Ok(Here::Unsure);
             }
-            // A server that lists only some of its folders, or gives a
-            // message without its flags, does not say that they are gone.
-            let keeps = self.is_new(message)?;
-            let is_placed = {
-                let homes = self.homes.try_borrow().map_err(|_| Error::Busy)?;
-                let mut folders = message.folders();
-                match keeps {
-                    true => folders.any(|id| home(&homes, id).is_some()),
-                    false => folders.next().is_some(),
-                }
-            };
-            let wish = amend::Wish {
-                folders: is_placed.then_some(&*places),
-                keeps,
-                flags: message.has_flags().then_some(message),
-            };
-            self.patiently(|| self.amend(message.id, noted, &wish))
-        });
-        match done {
-            // It is here, whether or not there is memory to change it.
-            Err(Halt::Store(Error::Capacity)) => Ok(Here::Unsure),
-            done => done,
+            looked = true;
         }
+        Ok(Here::Busy)
+    }
+
+    /// The same as far as it goes with the folders that were found last. None
+    /// says that one of them is not here any more.
+    fn followed(
+        &self,
+        source: &mut Source<impl Remote>,
+        message: &Message<'_>,
+        noted: Noted,
+        looked: bool,
+    ) -> Result<Option<Here>, Halt> {
+        // Else it would leave a folder that is only not known yet.
+        if self.is_early(message, looked)? {
+            return Ok(Some(Here::Unsure));
+        }
+        if self.is_away(message)? {
+            // Nothing changed there. It was taken out of that one here.
+            if self.wished(message, true)?.1 == noted.state && !self.is_below(message)? {
+                return Ok(Some(Here::As));
+            }
+            // It was put into that one there since. If nobody changed it
+            // here, it needs that folder.
+            if !self.patiently(|| self.is_as_left(&noted))? {
+                return Ok(Some(Here::Edited));
+            }
+            self.want(message)?;
+            if !self.look_again(source)? || self.is_away(message)? {
+                return Ok(Some(Here::Unsure));
+            }
+        }
+        let (places, wished) = self.wished(message, false)?;
+        if wished == noted.state {
+            return Ok(Some(Here::As));
+        }
+        // A server that lists only some of its folders, or gives a message
+        // without its flags, does not say that they are gone.
+        let keeps = self.is_new(message)?;
+        let is_placed = {
+            let homes = self.homes.try_borrow().map_err(|_| Error::Busy)?;
+            let mut folders = message.folders();
+            match keeps {
+                true => folders.any(|id| home(&homes, id).is_some()),
+                false => folders.next().is_some(),
+            }
+        };
+        let wish = amend::Wish {
+            folders: is_placed.then_some(&*places),
+            keeps,
+            flags: message.has_flags().then_some(message),
+        };
+        self.patiently(|| self.amend(message.id, noted, &wish))
     }
 
     /// Count a message that was copied, and say what of it is not as it is
@@ -714,6 +730,10 @@ impl Run<'_> {
             )),
             Here::Unsure => say(format_args!(
                 "is here, and there was no memory to see to its folders and flags"
+            )),
+            Here::Busy => say(format_args!(
+                "is here, and its folders here changed again and again while it was seen to: \
+                 the next run does that"
             )),
             // The report says how many.
             Here::Deleted => {}
