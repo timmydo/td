@@ -498,8 +498,9 @@ fn only_y_runs_a_command_and_only_once_every_page_appeared() {
     assert_eq!(approval.answer(Key::Left, Before), NOTHING);
     // All read, any page takes the answer once it appeared.
     turned(&mut approval, Key::Left);
+    assert!(keys(&approval).starts_with("Y run   Space more   Left back"));
     turned(&mut approval, Key::Left);
-    assert!(keys(&approval).starts_with("Y run   Space more"));
+    assert!(keys(&approval).starts_with("Y run   Space more   N refuse"));
     assert_eq!(approval.answer(y, Before), NOTHING);
     assert_eq!(approval.answer(y, Settled), RUN);
     // Another size starts over, and the same one does not.

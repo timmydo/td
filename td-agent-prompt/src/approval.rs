@@ -18,6 +18,7 @@ const KEYS: &str = "Y run   N refuse   Backspace cancel   Esc end";
 const FIRST: &str = "Space more   N refuse   Backspace cancel   Esc end";
 const MIDDLE: &str = "Space more   Left back   N refuse   Esc end";
 const LAST: &str = "Y run   Left back   N refuse   Esc end";
+const REREAD: &str = "Y run   Space more   N refuse   Backspace cancel   Esc end";
 const READ: &str = "Y run   Space more   Left back   N refuse   Esc end";
 const MORE: &str = "There is more. Space shows it.   N refuse   Esc end";
 /// The rows around the command: the heading, the notes and the keys.
@@ -282,6 +283,7 @@ impl Approval {
             (0, true) => KEYS,
             _ if self.early => MORE,
             (_, true) => LAST,
+            (0, _) if self.read => REREAD,
             _ if self.read => READ,
             (0, false) => FIRST,
             _ => MIDDLE,
