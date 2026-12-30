@@ -3505,7 +3505,9 @@ it fits a log line. `http-referer` is `https://github.com/timmydo/td`.
   a slow lookup holds back no listed model; until it returns, the cache
   lacks a looked-up model, and a crossing that wants Jev in that time
   goes to the human while `jev_required`. A desktop question in `auto` mode
-  waits for that second list, unless the first has all its models.
+  waits for the first lookups to end, unless the list before them has its
+  models. A question that still finds no classifier has the lookups made
+  again, for the commands after it, and does not wait for them.
   `review` and `calibrate` look
   up the models they use the same way. Conversation processes read that
   cache.

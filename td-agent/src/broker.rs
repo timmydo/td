@@ -306,6 +306,8 @@ pub struct Session {
     desktop_limits: crate::config::DesktopLimits,
     speech: crate::config::Speech,
     models_loading: bool,
+    /// Whether the lookups have ended once, found or not.
+    models_tried: bool,
     fetcher: Option<Fetcher>,
     client: Client,
     /// The configuration's `model` key as the window started with it,
@@ -414,7 +416,25 @@ fn can_judge(models: &Models, screen: &str, client: &Client, mode: crate::config
     let found = |id: &str| models.find(id).is_some();
     found(screen)
         && (mode == crate::config::Mode::Ask
-            || (found(&client.classifier_model) && found(&client.classifier_fast_model)))
+            || (found(&client.classifier_model)
+                // Jev is asked only where the provider has it.
+                && (crate::classifier::jev_url(&client.base_url).is_none()
+                    || found(&client.classifier_fast_model))))
+}
+
+/// Whether the models wanted for the desktop are looked up again: for a
+/// question or its next round without its model, and for a question
+/// without the classifier's, which a lookup may have missed for want of a
+/// network.
+fn looks_again(question: bool, found: bool, ready: bool) -> bool {
+    !found || (question && !ready)
+}
+
+/// Whether a round waits for the lookups under way: until its model is
+/// known, and in the first ones for the classifier's too. A later lookup
+/// may miss those again, and holds nothing up.
+fn waits(tried: bool, found: bool, ready: bool) -> bool {
+    !ready && !(tried && found)
 }
 
 fn wanted_models(client: &Client, desktop: Option<&String>) -> Vec<String> {
@@ -2801,7 +2821,10 @@ impl Session {
         let results: Vec<Fetched> = fetcher.results.try_iter().collect();
         for fetched in results {
             match fetched {
-                Fetched::ModelsDone => self.models_loading = false,
+                Fetched::ModelsDone => {
+                    self.models_loading = false;
+                    self.models_tried = true;
+                }
                 Fetched::Models(Ok(models)) => self.show_models(models),
                 Fetched::Models(Err(e)) => {
                     logged!("td-agent: the models list: {e}");
@@ -3134,10 +3157,13 @@ impl Session {
                 }
             }
             screen_requested = next_round.or(screen_requested);
+            let asked = screen_requested.is_some();
+            let found = asked && self.screen_models.find(self.screen_id()).is_some();
+            let ready = asked && self.screen_ready();
             if (wake || next_round.is_some())
-                && screen_requested.is_some()
+                && asked
                 && !self.models_loading
-                && self.screen_models.find(self.screen_id()).is_none()
+                && looks_again(wake, found, ready)
             {
                 self.models_loading = self
                     .fetcher
@@ -3146,7 +3172,7 @@ impl Session {
             }
             // Settle this task's previous reservation before pricing its next round.
             if let Some(pickup) = screen_requested.filter(|pickup| {
-                (!self.models_loading || self.screen_ready())
+                !(self.models_loading && waits(self.models_tried, found, ready))
                     && !workers
                         .iter()
                         .flatten()
@@ -3717,6 +3743,7 @@ pub fn run(
         state,
         ledger,
         models_loading: false,
+        models_tried: false,
         screen_models: Models::default(),
         desktop_model,
         fetcher,
@@ -4913,7 +4940,7 @@ mod tests {
 
     #[test]
     fn a_desktop_question_waits_for_the_classifiers_models() {
-        use super::{can_judge, Client, Models};
+        use super::{can_judge, looks_again, waits, Client, Models};
         use crate::config::Mode;
         let client = Client::default();
         let list = |ids: &[&str]| {
@@ -4931,6 +4958,18 @@ mod tests {
         ]);
         assert!(can_judge(&all, "screen", &client, Mode::Auto));
         assert!(!can_judge(&all, "other", &client, Mode::Ask));
+        let elsewhere = Client {
+            base_url: "https://models.example/api".into(),
+            ..Client::default()
+        };
+        assert!(can_judge(&first, "screen", &elsewhere, Mode::Auto));
+
+        // A question looks for a missing classifier again, but waits for it
+        // only the first time, and always for its own model.
+        assert!(looks_again(true, true, false) && !looks_again(false, true, false));
+        assert!(!looks_again(true, true, true) && looks_again(false, false, false));
+        assert!(waits(false, true, false) && !waits(true, true, false));
+        assert!(waits(true, false, false) && !waits(false, true, true));
     }
 
     #[test]
