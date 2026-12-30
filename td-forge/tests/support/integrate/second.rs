@@ -479,6 +479,34 @@ fn many_failed_tests_leave_the_branches_named() {
     }
 }
 
+/// Until the landing pass has ended a group that failed, its halves are not
+/// due, and no other check takes the builder from them. Where nothing lands,
+/// the endpoint waits only so long.
+#[test]
+#[ignore = "requires host Git"]
+fn no_early_check_goes_between_a_group_that_failed_and_its_halves() {
+    const C: &str = "refs/heads/work/c";
+    for lands in [true, false] {
+        let line = line(&[A, B]);
+        group::push_on(&line.f, &line.base, C, "c/new.rs", "new\n");
+        line.f.run(PREPARE);
+        for _ in 0..2 {
+            let job = Job::take(&line.f, NEW);
+            assert_eq!(job.field(BRANCH), B);
+            job.say(&[(TESTS_Z, "fail")], LOG);
+        }
+        assert!(Job::within(&line.f, NEW, 4).is_none());
+        if lands {
+            line.f.run(LAND);
+            assert_eq!(Job::take(&line.f, NEW).field(BRANCH), A);
+        } else {
+            let mut peer = Peer::waiting(&line.f, "serve-ready", "z", NEW, "2");
+            let job = peer.job(30).unwrap();
+            assert!(job.contains(C), "{job}");
+        }
+    }
+}
+
 /// None is given out for a branch that the line has no place for, also before
 /// a landing pass has ended the group.
 #[test]
@@ -498,13 +526,8 @@ fn a_branch_out_of_the_line_ends_a_group_that_waits_for_its_second_run() {
         let line = line(&[A, B]);
         Job::take(&line.f, NEW).say(&[(TESTS_Z, "fail")], LOG);
         event(&line);
-        // Neither held nor told to wait, the branch is due its own check.
-        let own = Job::within(&line.f, NEW, 2);
-        assert_eq!(own.is_some(), matches!(*what, "end" | "read again"));
-        if let Some(own) = own {
-            assert_eq!((own.field(BRANCH), own.first()), (A, ["0", "-"]), "{what}");
-            own.say(&[(TESTS_Z, "pass")], "");
-        }
+        // The group ends first, whatever else is due.
+        assert!(Job::within(&line.f, NEW, 4).is_none(), "{what}");
         assert_eq!(line.land(), Vec::<String>::new());
         let next = Job::take(&line.f, NEW);
         assert_eq!(

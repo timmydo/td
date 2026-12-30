@@ -156,20 +156,25 @@ pub(super) fn under_way<'a>(
     })
 }
 
-/// Whether main is about to move under the line, or some that could stand in
-/// it are about to be prepared on main. A branch that only runs its check may
-/// take hours, so it is none of these.
+/// Whether main is about to move under the line, or its open group to end, or
+/// some that could stand in it are about to be prepared on main. A branch that
+/// only runs its check may take hours, so it is none of these.
 pub(super) fn settling(items: &[queue::Item], line: &[Mark]) -> bool {
-    let passed = |m: &Mark| match &m.group {
-        Some(group) => group.check.state == "pass",
-        None => matches!(m.place, Place::Nth(_)) && m.lands(),
+    let lands = |m: &Mark| m.group.is_none() && matches!(m.place, Place::Nth(_)) && m.lands();
+    // The next landing pass lands of a group that passed and ends any other
+    // that is not checked, nor is to be again with all its branches in place.
+    let grouped = || lined(line).filter(|m| m.group.is_some()).count();
+    let ends = |group: &Together| match group.check.state {
+        "running" => false,
+        "again" => grouped() < group.more.saturating_add(2),
+        _ => true,
     };
     let prepares = |m: &Mark| {
         let item = items.iter().find(|i| i.name == m.consent.topic);
         item.is_some_and(|i| i.prepares() && !i.gate.holds() && !standing::awaited(i.review))
     };
     line.iter()
-        .any(|m| !m.consent.held && (passed(m) || prepares(m)))
+        .any(|m| m.group.as_ref().is_some_and(ends) || !m.consent.held && (lands(m) || prepares(m)))
 }
 
 /// How many of the next `run` branches one check covers. Those of a group that

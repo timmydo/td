@@ -536,10 +536,22 @@ impl Peer {
     }
 
     pub(in super::super) fn of(f: &Fixture, serve: &str, name: &str, request: u8) -> Self {
+        Self::waiting(f, serve, name, request, "120")
+    }
+
+    /// The same from an endpoint that waits this many seconds for the line.
+    pub(in super::super) fn waiting(
+        f: &Fixture,
+        serve: &str,
+        name: &str,
+        request: u8,
+        seconds: &str,
+    ) -> Self {
         use std::io::Write;
         use std::process::Stdio;
         let mut child = f
             .command(&[serve, "repo", name, "Scheduler <s@example.test>", SUITE])
+            .env("TD_FORGE_TEST_SETTLING", seconds)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()

@@ -1593,6 +1593,11 @@ line back for the length of one:
 
 - while a branch of the line or of a group has passed and is about to land,
   which would leave a builder busy when the next group can start;
+- while the open group is about to end, having failed, been lost twice or lost
+  one of its branches before its second run, for the same reason: the next
+  landing pass ends it, and only then its halves are due;
+- where the line changed while its next check was put together, which the next
+  look, a second later, sees;
 - while all that the next group waits for are checks that end in seconds, be
   it a result check or the full check of a branch that changes documents only
   ([the small slot](#the-small-slot)), for the same reason;
@@ -1601,10 +1606,12 @@ line back for the length of one:
   branch would be checked alone that goes with the others.
 
 A line with a longer check that runs keeps no other builder idle, and result
-checks, a retry pinned to one connection and, in the second case, a small slot
-go on. So that a landing, a preparation or a short check that hangs stops no
-others, each endpoint waits at most two minutes on one main. The commands do
-not ask again and do not wait.
+checks, a retry pinned to one connection and, where the group waits for
+checks that end in seconds, a small slot go on. So that a landing, a
+preparation or a short check that hangs stops no others, each endpoint waits
+at most two minutes on one main, and then hands out what is due outside the
+line. That also bounds the wait where `prepare-live` is down or waits for
+room in the store, since it alone lands and ends groups. The commands do not ask again and do not wait.
 
 A candidate whose check cannot be handed out for a reason of its own, as
 where a pack is missing, keeps nobody back: the endpoint says so on stderr,

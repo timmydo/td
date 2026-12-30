@@ -297,9 +297,15 @@ fn claim(
         Dispatch::Pool(..) => plan.moments(|t| documents.only(admission, path, t))?,
         _ => false,
     };
+    let before = *patience;
     let settling = patience.waits(settling, queue.main, Instant::now());
     // It would cut a full check off. Those of a small slot take seconds.
-    let settling = settling || !light && restart::held();
+    let mut settling = settling || !light && restart::held();
+    // The next look sees how the line is by then.
+    let look_again = |patience: &mut order::Patience| {
+        *patience = before;
+        matches!(dispatch, Dispatch::Pool(..)) && patience.waits(true, queue.main, Instant::now())
+    };
     let mut marks = Some(marks);
     let mut wait = false;
     let (mut formed, mut packed) = (None, None);
@@ -337,6 +343,9 @@ fn claim(
                 // If it is not claimed, another caller was first or the
                 // line changed: a check of one's own is no substitute.
                 wait = next.wait || formed.is_some();
+                if plan.moved(next.wait) {
+                    settling |= look_again(patience);
+                }
             }
             if allowed {
                 wanted = standing::wanted(admission, marks)?;
@@ -431,8 +440,14 @@ fn claim(
             let proven = matches!(dispatch, Dispatch::Pool(_, peer) if peer.proven);
             match input(admission, path, &job, program, proven, packed, &mut buf) {
                 Ok(Some(input)) => Some(input),
-                Ok(None) => continue,
-                Err(e) if stale(&e) => continue,
+                Ok(None) => {
+                    settling |= group.is_some() && look_again(patience);
+                    continue;
+                }
+                Err(e) if stale(&e) => {
+                    settling |= group.is_some() && look_again(patience);
+                    continue;
+                }
                 Err(e) if fatal(&e) || retry.is_some() => return Err(e),
                 // It waits, and no other for it.
                 Err(e) => {

@@ -171,7 +171,8 @@ pub(super) struct Plan {
     paused: bool,
     /// Some of those cannot land for this.
     lack: Option<Lack>,
-    /// Some of the line land or are prepared now, which takes seconds.
+    /// Some of the line land or are prepared now, or their group ends, which
+    /// takes seconds.
     pub(super) settling: bool,
     /// Where all that the line waits for are checks that may end as soon: the
     /// candidates whose full check runs. Of documents only, it does.
@@ -183,19 +184,31 @@ pub(super) struct Plan {
 }
 
 /// Since when an endpoint hands out no full check, and on which main.
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub(super) struct Patience(Option<(Id, Instant)>);
 
 impl Patience {
-    /// So a preparation or a landing that hangs stops no checks.
+    /// So a preparation or a landing that hangs stops no checks, nor does the
+    /// want of the service that lands.
     const LONGEST: Duration = Duration::from_secs(120);
+
+    /// A test waits less.
+    fn longest() -> Duration {
+        #[cfg(debug_assertions)]
+        if let Some(seconds) =
+            std::env::var_os("TD_FORGE_TEST_SETTLING").and_then(|v| v.to_str()?.parse().ok())
+        {
+            return Duration::from_secs(seconds);
+        }
+        Self::LONGEST
+    }
 
     /// Whether full checks wait, as some of the line are `settling`.
     pub(super) fn waits(&mut self, settling: bool, main: Id, now: Instant) -> bool {
         let began = self.0.filter(|(at, _)| *at == main);
         self.0 = settling.then(|| began.unwrap_or((main, now)));
         self.0
-            .is_some_and(|(_, since)| now.duration_since(since) < Self::LONGEST)
+            .is_some_and(|(_, since)| now.duration_since(since) < Self::longest())
     }
 }
 
@@ -575,6 +588,12 @@ impl Plan {
         };
         let first = before.iter().enumerate().filter(|(_, s)| !self.waits(s));
         Some(Said::Turn(first.filter(counts).count()))
+    }
+
+    /// Whether nothing that the line waits for says why its next check does:
+    /// the line changed since it was read.
+    pub(super) fn moved(&self, wait: bool) -> bool {
+        wait && !self.under_way && !self.paused
     }
 
     /// Whether it is a check of the line that others of the line hold up.
