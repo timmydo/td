@@ -687,14 +687,14 @@ const POST_RUST_TOOLS: &[(&str, &str, &[&str])] = &[
         "td-util",
         "{in:td-util}/bin/td-util",
         &[
-            "basename", "cat", "chmod", "cmp", "cp", "cut", "diff", "dirname", "env", "expr",
-            "false", "find", "gunzip", "gzip", "head", "install", "kill", "ln", "ls", "mkdir",
-            "mkfifo", "mktemp", "mv", "od", "printf", "pwd", "readlink", "rm", "rmdir", "sleep",
-            "sort", "tail", "tee", "test", "touch", "tr", "true", "uname", "uniq", "wc", "which",
-            "xargs", "zcat",
+            "basename", "cat", "chmod", "cmp", "cp", "cut", "date", "diff", "dirname", "env",
+            "expr", "false", "find", "gunzip", "gzip", "head", "install", "kill", "ln", "ls",
+            "mkdir", "mkfifo", "mktemp", "mv", "od", "printf", "pwd", "readlink", "rm", "rmdir",
+            "sleep", "sort", "tail", "tee", "test", "touch", "tr", "true", "uname", "uniq", "wc",
+            "which", "xargs", "zcat",
         ],
     ),
-    ("uutils", "{in:uutils}/bin/coreutils", &["date", "echo"]),
+    ("uutils", "{in:uutils}/bin/coreutils", &["echo"]),
 ];
 
 /// The `{tools}` farm for a post-Rust build: `POST_RUST_TOOLS`. Put

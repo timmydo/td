@@ -72,6 +72,7 @@ const MAIN_RS: &str = include_str!("../../../td-util/src/main.rs");
 
 // (module basename, source text). rustc resolves `mod NAME;` to `{src}/NAME.rs`.
 const MODULES: &[(&str, &str)] = &[
+    ("date", include_str!("../../../td-util/src/date.rs")),
     ("system", include_str!("../../../td-util/src/system.rs")),
     ("filelist", include_str!("../../../td-util/src/filelist.rs")),
     ("identity", include_str!("../../../td-util/src/identity.rs")),

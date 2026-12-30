@@ -39,6 +39,7 @@ mod accounts;
 mod cat;
 mod cmp;
 mod cpio;
+mod date;
 #[path = "../../td-init/src/devt.rs"]
 mod devt;
 mod environment;
@@ -167,6 +168,7 @@ const APPLETS: &[(&str, Applet)] = &[
     ("cp", Applet::Bytes(fileops::cp)),
     ("cpio", Applet::Text(cpio::run)),
     ("cut", Applet::Bytes(filters::cut)),
+    ("date", Applet::Bytes(date::run)),
     ("dd", Applet::Bytes(numbers::dd)),
     ("df", Applet::Bytes(system::df)),
     ("diff", Applet::Text(diff::run)),
@@ -764,6 +766,7 @@ mod confinement {
                 "cat.rs",
                 "cmp.rs",
                 "cpio.rs",
+                "date.rs",
                 "diff.rs",
                 "dmesg.rs",
                 "environment.rs",

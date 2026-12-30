@@ -31,7 +31,8 @@ fn tz_file_path(tz: Option<&str>) -> &str {
         .unwrap_or("/etc/localtime")
 }
 
-fn zone_from_file(path: &Path, scratch: &mut [u8]) -> Option<Zone> {
+/// Load an explicit TZif path without falling back to another zone.
+pub fn zone_from_file(path: &Path, scratch: &mut [u8]) -> Option<Zone> {
     let file = File::open(path).ok()?;
     if !file.metadata().ok()?.is_file() {
         return None;

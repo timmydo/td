@@ -479,6 +479,73 @@ pub struct Zone {
 }
 
 impl Zone {
+    /// A complete numeric or mail-style timestamp. Missing offsets use
+    /// this zone. Refuse ambiguous local times and unrepresentable seconds.
+    pub fn parse_timestamp(&self, input: &str) -> Option<(i64, u32)> {
+        let s = input.trim();
+        let mut nanos = 0;
+        let (civil, offset) = if let Some((mut civil, tail)) = parse_date_part(s) {
+            if tail.is_empty() {
+                return Some((self.from_local_single(&checked(civil)?)?, 0));
+            }
+            let time = tail.strip_prefix(['T', 't', ' '])?;
+            let full = parse_time_part(time, true);
+            let (h, m, sec, mut tail) = full.or_else(|| parse_time_part(time, false))?;
+            if let Some(digits) = tail.strip_prefix('.') {
+                full?;
+                let (value, rest) = take_digits(digits, 1, 9)?;
+                let places = u32::try_from(digits.len().checked_sub(rest.len())?).ok()?;
+                nanos = value * 10u32.pow(9u32.checked_sub(places)?);
+                tail = rest;
+            }
+            civil.hour = h;
+            civil.minute = m;
+            civil.second = sec;
+            let offset = if tail.is_empty() {
+                None
+            } else {
+                if tail.ends_with(':') {
+                    return None;
+                }
+                Some(parse_offset(tail)?)
+            };
+            (checked(civil)?, offset)
+        } else {
+            let mut fields = s.split_whitespace();
+            let first = fields.next()?;
+            let label = first.strip_suffix(',').unwrap_or(first);
+            let day = if label.len() == 3 && is_day_name(label) {
+                fields.next()?
+            } else {
+                first
+            };
+            let day = u8::try_from(all_digits(day, 2)?).ok()?;
+            let month = fields.next().filter(|m| m.len() == 3)?;
+            let month = month_num(month)?;
+            let year = rfc2822_year(fields.next()?)?;
+            let time = fields.next()?;
+            let (h, m, sec, rest) =
+                parse_time_part(time, true).or_else(|| parse_time_part(time, false))?;
+            if !rest.is_empty() {
+                return None;
+            }
+            let offset = match fields.next() {
+                None => None,
+                Some(zone) if (2..=6).contains(&zone.len()) => Some(rfc2822_zone(zone)?),
+                _ => return None,
+            };
+            if fields.next().is_some() {
+                return None;
+            }
+            (checked(Civil::new(year, month, day, h, m, sec))?, offset)
+        };
+        let seconds = match offset {
+            Some(off) => civil_to_unix_utc(&civil)?.checked_sub(i64::from(off))?,
+            None => self.from_local_single(&civil)?,
+        };
+        Some((seconds, nanos))
+    }
+
     /// UTC, used whenever the system zone cannot be read.
     pub fn utc() -> Zone {
         Zone { rules: None }
