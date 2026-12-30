@@ -35,6 +35,7 @@
 //! Terminal and file operations outside safe std live in sys.rs. The confinement tests pin the instructions, operations and callers
 //! recorded in UNSAFE.md, td-util.
 
+mod accounts;
 mod cat;
 mod cmp;
 mod cpio;
@@ -153,7 +154,7 @@ const APPLETS: &[(&str, Applet)] = &[
     ("basename", Applet::Bytes(pathnames::basename)),
     ("cat", Applet::Bytes(cat::run)),
     ("chmod", Applet::Bytes(fileattr::chmod)),
-    ("chown", Applet::Text(fileattr::chown)),
+    ("chown", Applet::Bytes(fileattr::chown)),
     ("clear", Applet::Text(clear)),
     ("cmp", Applet::Text(cmp::run)),
     ("cp", Applet::Bytes(fileops::cp)),
@@ -697,6 +698,7 @@ mod confinement {
         assert_eq!(
             paths,
             [
+                "accounts.rs",
                 "cat.rs",
                 "cmp.rs",
                 "cpio.rs",

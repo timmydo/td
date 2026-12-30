@@ -1,6 +1,6 @@
 //! Apply the requested attributes only after parsing the entire specification.
 use crate::allocation::{self, Alloc};
-use crate::fileops::{each, invalid, options, Status};
+use crate::fileops::{invalid, options, Status};
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, ErrorKind, Write};
@@ -78,65 +78,39 @@ fn symbolic(spec: &str, mut mode: u32, dir: bool, mask: u32) -> Option<u32> {
     Some(mode)
 }
 
-fn usage_chown() -> String {
-    "usage: chown UID:GID PATH...".to_string()
-}
-/// `UID:GID`, both numeric. A NAME would need `/etc/passwd`, which does not
-/// exist in the initramfs and which this deliberately does not parse; every td
-/// caller passes the numbers it already has.
-fn parse_owner(spec: &str) -> Result<(u32, u32), String> {
-    let Some((u, g)) = spec.split_once(':') else {
-        return Err(format!("owner '{spec}' is not UID:GID\n{}", usage_chown()));
-    };
-    let uid: u32 = u
-        .parse()
-        .map_err(|_| format!("uid '{u}' is not a number\n{}", usage_chown()))?;
-    let gid: u32 = g
-        .parse()
-        .map_err(|_| format!("gid '{g}' is not a number\n{}", usage_chown()))?;
-    Ok((uid, gid))
-}
-
-fn split(args: &[String], usage: fn() -> String) -> Result<(&str, Vec<&str>), String> {
-    let mut rest: Vec<&str> = Vec::new();
-    for a in args {
-        if a.starts_with('-') && a.len() > 1 {
-            return Err(format!("unrecognised option '{a}'\n{}", usage()));
+fn parse_owner(a: &Alloc, spec: &str) -> io::Result<(Option<u32>, Option<u32>)> {
+    fn number(s: &str) -> io::Result<u32> {
+        s.parse::<u32>()
+            .ok()
+            .filter(|v| *v != u32::MAX)
+            .ok_or_else(|| ErrorKind::InvalidInput.into())
+    }
+    fn resolve(a: &Alloc, user: bool, id: &str) -> io::Result<Option<u32>> {
+        if id.is_empty() {
+            return Ok(None);
         }
-        rest.push(a.as_str());
+        let n = if id.bytes().all(|b| b.is_ascii_digit()) {
+            number(id)?
+        } else {
+            crate::accounts::resolve(a, user, id.as_bytes())?.ok_or(ErrorKind::InvalidInput)?
+        };
+        Ok(Some(n))
     }
-    let Some((spec, paths)) = rest.split_first() else {
-        return Err(usage());
-    };
-    if paths.is_empty() {
-        return Err(usage());
+    let (u, g) = spec.split_once(':').unwrap_or((spec, ""));
+    if u.is_empty() && g.is_empty() || g.contains(':') {
+        return Err(ErrorKind::InvalidInput.into());
     }
-    Ok((spec, paths.to_vec()))
-}
-pub fn chown(args: &[String]) -> Result<u8, String> {
-    let (spec, paths) = split(args, usage_chown)?;
-    let (uid, gid) = parse_owner(spec)?;
-    let mut status = 0u8;
-    for p in paths {
-        // `chown`, not `lchown`: the busybox call this replaces followed
-        // symlinks, and the homes it retargets are real directories.
-        if let Err(e) = std::os::unix::fs::chown(Path::new(p), Some(uid), Some(gid)) {
-            crate::emit_err(&format!("chown: {p}: {e}\n"));
-            status = 1;
-        }
+    if spec.ends_with(':') {
+        let uid = u
+            .bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| number(u))
+            .transpose()?;
+        let (uid, gid) =
+            crate::accounts::primary(a, u.as_bytes(), uid)?.ok_or(ErrorKind::InvalidInput)?;
+        return Ok((Some(uid), Some(gid)));
     }
-    Ok(status)
-}
-fn tree(
-    a: &Alloc,
-    root: &Path,
-    recurse: bool,
-    mut apply: impl FnMut(&Path, &fs::Metadata) -> io::Result<()>,
-) -> io::Result<()> {
-    if !recurse {
-        return apply(root, &fs::symlink_metadata(root)?);
-    }
-    walk(a, root, false, |_, p, m| apply(p, m), |_, err| Err(err))
+    Ok((resolve(a, true, u)?, resolve(a, false, g)?))
 }
 
 fn pinned<'a>(file: &fs::File, buf: &'a mut [u8; 48]) -> io::Result<&'a Path> {
@@ -147,7 +121,8 @@ fn pinned<'a>(file: &fs::File, buf: &'a mut [u8; 48]) -> io::Result<&'a Path> {
 
 struct Directory {
     children: fs::ReadDir,
-    held: Option<(fs::File, Option<fs::Metadata>)>,
+    held: fs::File,
+    pending: Option<fs::Metadata>,
 }
 
 fn visit(
@@ -158,18 +133,9 @@ fn visit(
     report: &mut impl FnMut(&Path, io::Error) -> io::Result<()>,
 ) -> io::Result<Option<Directory>> {
     let name = access.unwrap_or(path);
-    if !chmod {
-        let meta = fs::symlink_metadata(name)?;
-        let children = meta.is_dir().then(|| fs::read_dir(name)).transpose()?;
-        apply(path, name, &meta)?;
-        return Ok(children.map(|children| Directory {
-            children,
-            held: None,
-        }));
-    }
     const O_PATH: i32 = 0o10000000;
     const O_NOFOLLOW: i32 = 0o400000;
-    let flags = if access.is_some() {
+    let flags = if !chmod || access.is_some() {
         O_PATH | O_NOFOLLOW
     } else {
         O_PATH
@@ -179,7 +145,7 @@ fn visit(
         .custom_flags(flags)
         .open(name)?;
     let meta = file.metadata()?;
-    if meta.is_symlink() {
+    if chmod && meta.is_symlink() {
         return Ok(None);
     }
     let mut buf = [0; 48];
@@ -190,7 +156,7 @@ fn visit(
     }
     // Grant missing read/search before descent. Otherwise wait
     // until the last child so removing search cannot strand it.
-    let grant = meta.mode() & 0o500 != 0o500;
+    let grant = chmod && meta.mode() & 0o500 != 0o500;
     if grant {
         // The caller can still have access through another class even
         // when it lacks permission to change the directory itself.
@@ -201,10 +167,19 @@ fn visit(
             report(path, e)?;
         }
     }
-    let children = fs::read_dir(target)?;
+    let children = match fs::read_dir(target) {
+        Ok(children) => children,
+        Err(e) if !grant && e.kind() != ErrorKind::OutOfMemory => {
+            report(path, e)?;
+            apply(path, target, &meta)?;
+            return Ok(None);
+        }
+        Err(e) => return Err(e),
+    };
     Ok(Some(Directory {
         children,
-        held: Some((file, (!grant).then_some(meta))),
+        held: file,
+        pending: (!grant).then_some(meta),
     }))
 }
 
@@ -242,19 +217,14 @@ fn walk(
                 let name = entry.file_name();
                 let path = crate::fileops::child(a, display, &name)?;
                 let mut buf = [0; 48];
-                let access = match &top.held {
-                    Some((file, _)) => {
-                        Some(crate::fileops::child(a, pinned(file, &mut buf)?, &name)?)
-                    }
-                    None => None,
-                };
-                next = Some((path, access));
+                let child = crate::fileops::child(a, pinned(&top.held, &mut buf)?, &name)?;
+                next = Some((path, Some(child)));
             }
             Some(Err(e)) => report(display, e)?,
             None => {
-                if let Some((file, Some(meta))) = top.held.take() {
+                if let Some(meta) = top.pending.take() {
                     let mut buf = [0; 48];
-                    if let Err(e) = apply(display, pinned(&file, &mut buf)?, &meta) {
+                    if let Err(e) = apply(display, pinned(&top.held, &mut buf)?, &meta) {
                         report(display, e)?;
                     }
                 }
@@ -293,7 +263,7 @@ fn chmod_paths(a: &Alloc, args: &[OsString]) -> Status {
         }
     }
     let mut mask_status = 0;
-    let mut change = |display: &Path, path: &Path, meta: &fs::Metadata| -> io::Result<()> {
+    let change = |display: &Path, path: &Path, meta: &fs::Metadata| -> io::Result<()> {
         let old = meta.mode() & 0o7777;
         let dir = meta.is_dir();
         let mode = if let Some(bits) = numeric {
@@ -318,67 +288,98 @@ fn chmod_paths(a: &Alloc, args: &[OsString]) -> Status {
         }
         Ok(())
     };
-    if !opt.has(b'R') {
-        let status = each(paths, "chmod", |p| {
-            tree(a, p, false, |p, m| {
-                if m.is_symlink() {
-                    change(p, p, &fs::metadata(p)?)
-                } else {
-                    change(p, p, m)
-                }
-            })
-        })?;
-        return Ok(status | mask_status);
-    }
+    let status = attributes(a, paths, opt.has(b'R'), true, change)?;
+    Ok(status | mask_status)
+}
+
+fn attributes(
+    a: &Alloc,
+    paths: &[&Path],
+    recursive: bool,
+    chmod: bool,
+    mut change: impl FnMut(&Path, &Path, &fs::Metadata) -> io::Result<()>,
+) -> Status {
+    let command = if chmod { "chmod" } else { "chown" };
     let mut status = 0;
     for path in paths {
-        let result = walk(a, path, true, &mut change, |p, e| {
-            if e.kind() == ErrorKind::OutOfMemory {
-                return Err(e);
-            }
-            let _ = writeln!(io::stderr().lock(), "chmod: {}: {e}", p.display());
-            status = 1;
-            Ok(())
-        });
+        let result = if recursive {
+            walk(a, path, chmod, &mut change, |p, e| {
+                if e.kind() == ErrorKind::OutOfMemory {
+                    return Err(e);
+                }
+                let _ = writeln!(io::stderr().lock(), "{command}: {}: {e}", p.display());
+                status = 1;
+                Ok(())
+            })
+        } else {
+            let meta = if chmod {
+                fs::metadata(path)
+            } else {
+                fs::symlink_metadata(path)
+            };
+            meta.and_then(|m| change(path, path, &m))
+        };
         if let Err(e) = result {
             if e.kind() == ErrorKind::OutOfMemory {
                 crate::emit_err("td-util: out of memory\n");
                 return Ok(1);
             }
-            let _ = writeln!(io::stderr().lock(), "chmod: {}: {e}", path.display());
+            let _ = writeln!(io::stderr().lock(), "{command}: {}: {e}", path.display());
             status = 1;
         }
     }
-    Ok(status | mask_status)
+    Ok(status)
+}
+
+pub fn chown(a: &Alloc, args: &[OsString]) -> Status {
+    if let Some(info) = crate::text::info(args, "chown", "[-Rh] OWNER[:GROUP] PATH...") {
+        return info;
+    }
+    match chown_paths(a, args) {
+        Err(msg) if msg.is_empty() => Ok(1),
+        other => other,
+    }
+}
+
+fn chown_paths(a: &Alloc, args: &[OsString]) -> Status {
+    let opt = options(a, args, "Rh", 0)?;
+    let Some((spec, paths)) = opt
+        .paths
+        .split_first()
+        .filter(|(_, paths)| !paths.is_empty())
+    else {
+        return Err(invalid(a, "usage: chown [-Rh] OWNER[:GROUP] PATH..."));
+    };
+    let spec = spec
+        .to_str()
+        .ok_or_else(|| invalid(a, "invalid owner or group"))?;
+    let (uid, gid) = match parse_owner(a, spec) {
+        Ok(ids) => ids,
+        Err(e) if e.kind() == ErrorKind::OutOfMemory => {
+            crate::emit_err("td-util: out of memory\n");
+            return Ok(1);
+        }
+        Err(e) if e.kind() == ErrorKind::InvalidInput => {
+            return Err(invalid(a, "invalid owner or group"))
+        }
+        Err(e) => return Err(invalid(a, format_args!("account lookup: {e}"))),
+    };
+    let recursive = opt.has(b'R');
+    attributes(a, paths, recursive, false, |_, p, _| {
+        // A recursive O_PATH | O_NOFOLLOW descriptor pins even a symlink
+        // itself. Follow its procfs handle to that inode.
+        if !recursive && opt.has(b'h') {
+            std::os::unix::fs::lchown(p, uid, gid)
+        } else {
+            std::os::unix::fs::chown(p, uid, gid)
+        }
+    })
 }
 
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
-
-    fn old_args(list: &[&str]) -> Vec<String> {
-        list.iter().map(|a| (*a).to_string()).collect()
-    }
-    #[test]
-    fn only_numeric_owners_are_accepted() {
-        assert_eq!(parse_owner("0:0"), Ok((0, 0)));
-        assert_eq!(parse_owner("1000:1000"), Ok((1000, 1000)));
-        for bad in [
-            "root:root",
-            "1000",
-            "1000:",
-            ":1000",
-            "",
-            "1000:1000:1",
-            "-1:0",
-        ] {
-            assert!(
-                parse_owner(bad).is_err(),
-                "'{bad}' was accepted as an owner"
-            );
-        }
-    }
 
     fn args(list: &[&str]) -> Vec<OsString> {
         list.iter().map(|a| OsString::from(*a)).collect()
@@ -405,6 +406,26 @@ mod tests {
     }
 
     #[test]
+    fn owners_reject_invalid_and_no_change_sentinel() {
+        let admission = Alloc::UNLIMITED;
+        assert_eq!(
+            parse_owner(&admission, "0:0").ok(),
+            Some((Some(0), Some(0)))
+        );
+        assert_eq!(
+            parse_owner(&admission, "1000").ok(),
+            Some((Some(1000), None))
+        );
+        assert_eq!(
+            parse_owner(&admission, ":1000").ok(),
+            Some((None, Some(1000)))
+        );
+        for spec in ["", ":", "0:0:0", "4294967295", "-1:0"] {
+            assert!(parse_owner(&admission, spec).is_err(), "{spec}");
+        }
+    }
+
+    #[test]
     fn an_operand_is_required() {
         let admission = Alloc::UNLIMITED;
         assert!(
@@ -412,11 +433,11 @@ mod tests {
             "a mode with no path is a usage error"
         );
         assert!(
-            chown(&old_args(&["0:0"])).is_err(),
+            chown(&admission, &args(&["0:0"])).is_err(),
             "an owner with no path is a usage error"
         );
         assert!(chmod(&admission, &args(&[])).is_err());
-        assert!(chown(&old_args(&[])).is_err());
+        assert!(chown(&admission, &args(&[])).is_err());
     }
 
     #[test]
@@ -564,13 +585,20 @@ mod tests {
         let admission = Alloc::UNLIMITED;
         for p in [&root, &link] {
             let mut seen = false;
-            tree(&admission, p, true, |name, meta| {
-                if meta.is_symlink() {
-                    assert_eq!(name, link);
-                    seen = true;
-                }
-                Ok(())
-            })
+            walk(
+                &admission,
+                p,
+                false,
+                |name, actual, meta| {
+                    if meta.is_symlink() {
+                        assert_eq!(name, link);
+                        assert_eq!(fs::metadata(actual)?.ino(), meta.ino());
+                        seen = true;
+                    }
+                    Ok(())
+                },
+                |_, e| Err(e),
+            )
             .unwrap();
             assert!(seen);
         }
@@ -597,6 +625,66 @@ mod tests {
         let admission = Alloc::UNLIMITED;
         let missing = format!("/nonexistent/td-util-{}", std::process::id());
         assert_eq!(chmod(&admission, &args(&["0755", &missing])), Ok(1));
-        assert_eq!(chown(&old_args(&["0:0", &missing])), Ok(1));
+        assert_eq!(chown(&admission, &args(&["0:0", &missing])), Ok(1));
+    }
+
+    #[test]
+    fn chown_refusals_are_statuses() {
+        let d = td_fs::TempDir::new("chown-budget").unwrap();
+        let f = d.join("f");
+        fs::write(&f, b"test").unwrap();
+        let uid = fs::metadata(&f).unwrap().uid().to_string();
+        for args in [
+            args(&[&uid, &f.to_string_lossy()]),
+            args(&["-R", &uid, &d.to_string_lossy()]),
+        ] {
+            let mut limit = 0;
+            loop {
+                let result = chown(&Alloc::new(limit), &args);
+                if result == Ok(0) {
+                    break;
+                }
+                assert_eq!(result, Ok(1));
+                limit += 1;
+                assert!(limit < 32);
+            }
+            assert!(limit > 0);
+        }
+    }
+
+    #[test]
+    fn physical_walk_visits_unreadable_directory_and_siblings() {
+        let d = td_fs::TempDir::new("chown-walk").unwrap();
+        let locked = d.join("locked");
+        fs::create_dir(&locked).unwrap();
+        fs::write(d.join("file"), b"x").unwrap();
+        fs::write(d.join("other"), b"x").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let mut changed = Vec::new();
+        let mut failed = Vec::new();
+        let a = Alloc::UNLIMITED;
+        walk(
+            &a,
+            &d,
+            false,
+            |p, _, m| {
+                changed.push(p.to_path_buf());
+                if m.is_file() {
+                    return Err(ErrorKind::PermissionDenied.into());
+                }
+                Ok(())
+            },
+            |p, _| {
+                failed.push(p.to_path_buf());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(changed.contains(&locked));
+        assert!(failed.contains(&d.join("file")));
+        assert!(failed.contains(&d.join("other")));
+        if fs::read_dir(&locked).is_err() {
+            assert!(failed.contains(&locked));
+        }
     }
 }

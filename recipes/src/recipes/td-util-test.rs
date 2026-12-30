@@ -225,6 +225,7 @@ pub fn recipe() -> Recipe {
                      printf td > td-original && '{bin}' cp td-original td-duplicate && test \"$(cat td-duplicate)\" = td || exit 1; \
                      printf td > td-in && '{bin}' install -Dm 755 td-in td-install/sub && test -x td-install/sub || exit 1; \
                      touch td-mode && '{bin}' chmod u+x td-mode && test -x td-mode || exit 1; \
+                     '{bin}' chown --help >/dev/null || exit 1; \
                      '{bin}' test -d / || {{ echo 'test -d / must exit 0 (true)' >&2; exit 1; }}; \
                      '{bin}' test -d /no-such-dir-xyz; \
                      [ $? -eq 1 ] || {{ echo 'test must exit 1 for false, not 2 — a boot script reads that as an error' >&2; exit 1; }}; \

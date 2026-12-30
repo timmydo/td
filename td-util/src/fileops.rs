@@ -127,6 +127,7 @@ pub(super) fn options<'a>(
             b"--mode" if value == b'm' => b"m",
             b"--format" if value == b'c' => b"c",
             b"--no-dereference" if allowed == "sfnT" => b"n",
+            b"--no-dereference" if allowed == "Rh" => b"h",
             _ => bytes.get(1..).unwrap_or_default(),
         };
         for (i, &flag) in flags.iter().enumerate() {
