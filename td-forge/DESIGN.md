@@ -3019,6 +3019,8 @@ same request, with the same operation ID, is sent again. An answer that
 leaves the outcome open is never one of them: it stays "unknown transaction
 outcome". Before a request is sent again the connection is tried, since on
 one that has ended the next answer would leave open what this one settles.
+A read that the store is too busy for is sent again too, but not on a
+snapshot that expired.
 
 One connection asks again for 20 s in all, first after 50 ms and at most a
 second apart. A full store grows for the first request it refuses; its
@@ -3038,12 +3040,14 @@ After that:
   hold the reads before it, which each ask for 20 s;
 - a command says the same of itself, that nothing was changed by this, or
   that only a part of it was done if the store had taken a change of it
-  before. A push says so on stderr, beside what it says of each branch;
+  before. Of several branches those after the first that waited in vain are
+  not tried. A push says so on stderr, beside what it says of each branch;
 - a page or a form answers 507 for room and 503 for a busy store, and that
   this was not done, or only a part of it. All connections of one page share
   the 20 s, which begin with the page. A form at `/issue` with a text comes
   back with it, on a page that asks the store nothing. What was saved is
-  never called lost because the page to show it could not be found;
+  never called lost because the page to show it could not be found, and what
+  was refused for another reason says that one;
 - a [service](#persistent-services) and `check-queue` with an interval go on
   with their next pass.
 

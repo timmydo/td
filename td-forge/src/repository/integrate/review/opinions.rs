@@ -242,8 +242,9 @@ pub(super) fn submit(
         &topic,
         Some(revision),
     )?;
-    // Main may have moved since that page: show the PR as it is now.
-    let now = connect(|db| opinion::prepared(db, &topic))?;
+    // Main may have moved since that page: show the PR as it is now. It was
+    // asked for, so if that cannot be read the page that was shown has to do.
+    let now = connect(|db| opinion::prepared(db, &topic)).unwrap_or(Some(token));
     Ok(now.map_or(After::Queue, |ticket| After::Pr(Id::Sha256(ticket))))
 }
 

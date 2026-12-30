@@ -27,12 +27,18 @@ pub(super) enum Says {
     /// Every connection is used, or it stops: each closes the connection.
     Full,
     Stops,
+    /// No more than this one read, which waits for an executor.
+    Slow,
+    Expired,
+    /// The connection ends without an answer.
+    Cut,
 }
 
 #[derive(Default)]
 struct Answers {
     /// Of a connection's first request, and of its transactions.
     greets: VecDeque<Says>,
+    reads: VecDeque<Says>,
     next: VecDeque<Says>,
     always: Option<Says>,
     /// How many transactions are let through before that.
@@ -41,6 +47,8 @@ struct Answers {
     shut: bool,
     /// None is after the next transaction.
     last: bool,
+    /// A snapshot is not begun.
+    cut: bool,
     /// The transactions that were refused.
     refused: BTreeSet<Vec<u8>>,
 }
@@ -50,6 +58,8 @@ impl Answers {
         match kind {
             Kind::Hello if self.shut => Some(Says::Full),
             Kind::Hello => self.greets.pop_front(),
+            Kind::Begin if self.cut => Some(Says::Cut),
+            Kind::Query => self.reads.pop_front(),
             Kind::Txn if self.first > 0 => {
                 self.first -= 1;
                 None
@@ -109,6 +119,20 @@ impl Gate {
         });
     }
 
+    fn reads(&self, says: &[Says]) {
+        self.set(Answers {
+            reads: says.iter().copied().collect(),
+            ..Answers::default()
+        });
+    }
+
+    fn cut_snapshots(&self) {
+        self.set(Answers {
+            cut: true,
+            ..Answers::default()
+        });
+    }
+
     pub(super) fn always(&self, says: Says) {
         self.set(Answers {
             always: Some(says),
@@ -134,6 +158,7 @@ impl Gate {
     pub(super) fn refused(&self) -> usize {
         let answers = self.answers.lock().unwrap();
         assert!(answers.next.is_empty() && answers.greets.is_empty());
+        assert!(answers.reads.is_empty());
         answers.refused.len()
     }
 
@@ -199,6 +224,12 @@ fn pass(mut client: UnixStream, store: &Path, answers: &Mutex<Answers>) -> Optio
             Says::Busy => Answer::Busy("space awaits a checkpoint"),
             Says::Full => Answer::Busy("connections"),
             Says::Stops => Answer::Busy("the server is stopping"),
+            Says::Slow => Answer::Busy("the role's executors are in use"),
+            Says::Expired => Answer::Busy("snapshot expired"),
+            Says::Cut => {
+                let _ = server.shutdown(std::net::Shutdown::Both);
+                return client.shutdown(std::net::Shutdown::Both).ok();
+            }
         };
         let len = answer.encode(&mut frame).ok()?;
         client.write_all(frame.get(..len)?).ok()?;
@@ -481,6 +512,107 @@ fn a_comment_that_was_saved_is_not_said_to_be_lost() {
     let to = format!("\r\nLocation: /?push={revision}#said\r\n");
     assert!(html.contains(&to), "{html}");
     assert!(f.run(&["reviews", "repo", TOPIC]).contains("Mine."));
+}
+
+/// Nor is a review that was asked for.
+#[test]
+#[ignore = "requires host Git"]
+fn a_review_that_was_asked_for_is_not_said_to_be_lost() {
+    let (f, _, p) = unreviewed("branch");
+    let ask = form(&view(&f, &format!("pr={}", p.ticket)), "ask");
+    let gate = Gate::new(&f);
+    gate.shut_after_a_change();
+    let mut cmd = posting(&f, &ask);
+    cmd.env("TD_FORGE_RUN", gate.run.path());
+    let html = response(send(&mut cmd, &ask), 303);
+    let to = format!(r#"href="?pr={}""#, p.ticket);
+    assert!(html.contains(&to), "{html}");
+}
+
+/// What was refused before the store failed was certainly not saved, and the
+/// page says why.
+#[test]
+#[ignore = "requires host Git"]
+fn a_refused_form_says_why_though_the_store_fails() {
+    let (f, ..) = unreviewed("branch");
+    let gate = Gate::new(&f);
+    let (_service, site) = issues::site_over(&f, gate.run.path());
+    site.post("new=issue&area=other&title=One&text=Two", 303);
+    let revision = pin(&f).split_once(':').unwrap().0.to_owned();
+    gate.cut_snapshots();
+    for (form, status, why, typed) in [
+        (
+            format!("say={revision}&text="),
+            422,
+            "Not saved: a comment needs a text.",
+            "",
+        ),
+        (
+            "edit=1001.9&area=other&title=Three&text=My+%3Cwords".to_owned(),
+            409,
+            "Not saved: ",
+            "My &lt;words",
+        ),
+    ] {
+        let html = site.post(&form, status);
+        assert!(html.contains(why) && html.contains(typed), "{html}");
+        assert!(!html.contains("not certain"), "{html}");
+    }
+}
+
+/// A read waits for an executor, but not for a snapshot that is gone.
+#[test]
+#[ignore = "requires host Git"]
+fn a_read_waits_for_the_store() {
+    let (f, gate, _) = start();
+    let ask = ["show-ref", "repo"];
+    let want = f.run(&ask);
+    gate.reads(&[Says::Slow; 3]);
+    let out = gate.output(&f, &ask);
+    assert!(out.status.success(), "{}", said(&out));
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), want);
+    assert_eq!(gate.refused(), 0);
+    gate.reads(&[Says::Expired]);
+    let out = gate.output(&f, &ask);
+    assert!(!out.status.success());
+    assert_eq!(gate.refused(), 0);
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn an_acceptance_of_several_waits_for_the_first_alone() {
+    let (f, gate, _) = start();
+    gate.shut();
+    for (args, not) in [
+        (
+            &[
+                "accept-review",
+                "repo",
+                "work/a",
+                "work/b",
+                "work/c",
+                "--",
+                "Good.",
+            ][..],
+            "accepted",
+        ),
+        (
+            &["unaccept-review", "repo", "work/a", "work/b", "work/c"],
+            "changed",
+        ),
+    ] {
+        let begun = Instant::now();
+        let out = gate.output(&f, args);
+        assert!(
+            !out.status.success() && begun.elapsed() < GATEWAY,
+            "{}",
+            said(&out)
+        );
+        let told = String::from_utf8(out.stdout).unwrap();
+        let first = format!("work/a: not {not}: the forge's store is busy");
+        assert!(told.starts_with(&first), "{told}");
+        assert!(told.ends_with("\nwork/b: not tried: the forge's store is busy\nwork/c: not tried: the forge's store is busy\n"), "{told}");
+    }
 }
 
 /// The real store with every connection in use closes another at once, before

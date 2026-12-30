@@ -250,6 +250,7 @@ impl Db<'_> {
         let stmt = self.statement(name)?;
         let mut cont = Continuation::new();
         loop {
+            let begun = Instant::now();
             let mut status = Ok(());
             let mut rows = 0;
             let done = self.client.query(stmt, args, &mut cont, &mut |r| {
@@ -259,7 +260,22 @@ impl Db<'_> {
                 }
             });
             crate::meter::query(rows);
-            let done = done?;
+            let done = match done {
+                Ok(done) => done,
+                // Of a snapshot that ended nothing more can be read.
+                Err(e)
+                    if rows == 0
+                        && passing(&e).is_some()
+                        && self.client.message() != "snapshot expired"
+                        && self.patience.again(begun) =>
+                {
+                    match self.client.now() {
+                        Ok(_) | Err(Error::Refused(Refusal::Busy)) => continue,
+                        Err(_) => return Err(e.into()),
+                    }
+                }
+                Err(e) => return Err(e.into()),
+            };
             status?;
             if !done.partial {
                 return Ok(());

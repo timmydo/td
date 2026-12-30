@@ -483,7 +483,10 @@ impl<'s, T: Transport> Client<'s, T> {
             // One that the server does not take it answers and closes
             // without reading, maybe before this was sent.
             Err(Error::Send(TransportError::Closed | TransportError::Failed(_)))
-                if self.receive().is_ok_and(|h| h.kind == Kind::Busy) =>
+                if self.receive().is_ok_and(|h| {
+                    let body = self.buf.get(HEAD..HEAD + h.body).unwrap_or_default();
+                    matches!(Answer::decode(h, body), Ok(Answer::Busy(_)))
+                }) =>
             {
                 self.state = State::Broken;
                 Err(Error::Refused(Refusal::Busy))

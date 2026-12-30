@@ -618,11 +618,12 @@ fn close(
 }
 
 /// What was typed, in its form again, after a failure of the store: this page
-/// needs nothing of it. `at` is the issue's, unless it is a new one.
+/// needs nothing of it. `at` is the issue's, unless it is a new one. A form
+/// that was `refused` before the failure was certainly not saved.
 fn kept(
     page: &mut Page<'_, impl Reservations>,
     actor: &str,
-    failure: &Failure,
+    (failure, refused): (&Failure, Option<Refused>),
     at: Option<(u64, u64)>,
     typed: Typed<'_>,
 ) -> Result<&'static str, Failure> {
@@ -636,11 +637,17 @@ fn kept(
     page.text(
         r#"</h1><nav class="tools"><a href="/?issues=open">Issues</a></nav></div><p class="cut">"#,
     )?;
-    let (status, why) = for_now(failure, true).unwrap_or((
-        "500 Internal Server Error",
-        "It is not certain that this was saved. Look at the issues before you send it again.",
-    ));
-    page.text(why)?;
+    let status = if let Some(refused) = refused {
+        page.markup(format_args!("Not saved: {refused}."))?;
+        status_of(refused)
+    } else {
+        let (status, why) = for_now(failure, true).unwrap_or((
+            "500 Internal Server Error",
+            "It is not certain that this was saved. Look at the issues before you send it again.",
+        ));
+        page.text(why)?;
+        status
+    };
     page.text("</p>")?;
     // The one that was chosen is all that is known of the list.
     let areas = Areas(Vec::new());
@@ -656,6 +663,18 @@ fn kept(
     }
     page.text("</main></body></html>")?;
     Ok(status)
+}
+
+fn status_of(refused: Refused) -> &'static str {
+    match refused {
+        Refused::Changed
+        | Refused::Closed
+        | Refused::Open
+        | Refused::Full
+        | Refused::Unclaimed
+        | Refused::UnknownArea => "409 Conflict",
+        _ => "422 Unprocessable Content",
+    }
 }
 
 /// The open issues a landing of this PR closes.
@@ -855,7 +874,7 @@ fn apply(
         }
         _ => return Err(Failure::Usage),
     };
-    let keep = |page: &mut Page<'_, _>, failure: Failure| {
+    let keep = |page: &mut Page<'_, _>, failure: Failure, refused: Option<Refused>| {
         if matches!(typed, Typed::Nothing)
             || matches!(
                 failure,
@@ -865,12 +884,12 @@ fn apply(
             return Err(failure);
         }
         log(Some("issue form"), started, &failure);
-        Ok(Err(kept(page, actor, &failure, issue, typed)?))
+        Ok(Err(kept(page, actor, (&failure, refused), issue, typed)?))
     };
     let refused = match result {
         Ok(number) => return Ok(Ok(number)),
         Err(Failure::Issue(refused)) if refused != Refused::Missing => refused,
-        Err(failure) => return keep(page, failure),
+        Err(failure) => return keep(page, failure, None),
     };
     outside(page, actor)?;
     let again = Again { refused, typed };
@@ -880,18 +899,10 @@ fn apply(
         (None, _) => return Err(Failure::Usage),
     };
     if let Err(failure) = shown {
-        return keep(page, failure);
+        return keep(page, failure, Some(refused));
     }
     page.text("</main></body></html>")?;
-    Ok(Err(match refused {
-        Refused::Changed
-        | Refused::Closed
-        | Refused::Open
-        | Refused::Full
-        | Refused::Unclaimed
-        | Refused::UnknownArea => "409 Conflict",
-        _ => "422 Unprocessable Content",
-    }))
+    Ok(Err(status_of(refused)))
 }
 
 /// Answer one form to `/issue`.

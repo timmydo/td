@@ -147,6 +147,29 @@ fn hello_presents_the_digest_and_reads_its_answer() {
 }
 
 #[test]
+fn hello_takes_only_a_whole_refusal_of_what_it_could_not_send() {
+    let s = schema();
+    for whole in [true, false] {
+        let mut sc = Script::new();
+        sc.answer(Answer::Busy("connections"));
+        if !whole {
+            // Its text is no UTF-8.
+            *sc.answers.last_mut().unwrap() = 0xff;
+        }
+        sc.fail_write_at = Some(0);
+        let mut c = Client::new(&mut sc, &s, &budget()).unwrap();
+        let want = if whole {
+            Error::Refused(Refusal::Busy)
+        } else {
+            Error::Send(TransportError::Failed(32))
+        };
+        assert_eq!(c.hello(&DIGEST, "mta"), Err(want));
+        assert_eq!(c.message(), if whole { "connections" } else { "" });
+        assert_eq!(c.hello(&DIGEST, "mta"), Err(Error::Closed));
+    }
+}
+
+#[test]
 fn an_answer_not_the_requests_leaves_the_client_closed() {
     let s = schema();
     let cases: Vec<(Vec<u8>, Error)> = vec![

@@ -764,9 +764,15 @@ pub(super) fn accept(
         ));
     }
     let mut failed = false;
+    // Each would wait as long as the first for the same store.
+    let mut waited = None;
     for spec in &specs {
         let (name, start) = parse(arg(spec)?)?;
         let shown = short(name.as_str());
+        if let Some(why) = waited {
+            writeln!(out, "{shown}: not tried: {why}")?;
+            continue;
+        }
         let done = push(name.as_str(), start).and_then(|(revision, tip)| {
             let actor = overrides::CLI_ACTOR;
             if accepts {
@@ -811,6 +817,7 @@ pub(super) fn accept(
             )?,
             Err(e) => {
                 failed = true;
+                waited = e.passing();
                 let what = if accepts { "accepted" } else { "changed" };
                 write!(out, "{shown}: not {what}: ")?;
                 crate::report(&e, &mut out)?;

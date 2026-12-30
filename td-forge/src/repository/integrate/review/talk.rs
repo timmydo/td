@@ -523,12 +523,15 @@ fn apply(
     let typed = buf.get(..len).ok_or_else(invalid)?;
     let text = std::str::from_utf8(typed).map_err(|_| Failure::Usage)?;
     // The form as it was, with what was typed. It needs nothing of the store.
-    let kept = |page: &mut Page<'_, _>, topic: Option<&str>, failure: Failure| {
+    // One that was `refused` before the failure was certainly not saved.
+    type Why = (&'static str, &'static str);
+    let kept = |page: &mut Page<'_, _>, topic: Option<&str>, failure, refused: Option<Why>| {
         if matches!(failure, Failure::Usage | Failure::MissingCandidate) {
             return Err(failure);
         }
         log(Some("comment form"), started, &failure);
-        let (status, why) = for_now(&failure, true).unwrap_or((
+        let told = refused.or_else(|| for_now(&failure, true));
+        let (status, why) = told.unwrap_or((
             "500 Internal Server Error",
             "It is not certain that this was saved. Look at the push before you send it again.",
         ));
@@ -546,7 +549,7 @@ fn apply(
     };
     let name = match connect(|db| topic(admission, db, revision)) {
         Ok(name) => name,
-        Err(e) => return kept(page, None, e),
+        Err(e) => return kept(page, None, e, None),
     };
     let (mut why, status) = match opinion::said(admission, typed) {
         Ok(said) if said.is_empty() => (
@@ -561,7 +564,7 @@ fn apply(
             "Not saved: a comment holds at most 64 KiB of text.",
             "422 Unprocessable Content",
         ),
-        Err(e) => return kept(page, Some(&name), e),
+        Err(e) => return kept(page, Some(&name), e, None),
         Ok(said) if accept.is_some() => {
             let shown = accept.as_ref().map(|a| (a.reviews, a.ticket));
             let seen = opinion::accept::Seen {
@@ -574,7 +577,7 @@ fn apply(
                     "Not saved: the push, its commits or its reviews changed since you read them. Look at the PR again.",
                     PASSED,
                 ),
-                Err(e) => return kept(page, Some(&name), e),
+                Err(e) => return kept(page, Some(&name), e, None),
             }
         }
         Ok(said) => {
@@ -589,7 +592,7 @@ fn apply(
                     "Not saved: the PR is over: it landed, or its branch was deleted.",
                     PASSED,
                 ),
-                Err(e) => return kept(page, Some(&name), e),
+                Err(e) => return kept(page, Some(&name), e, None),
             }
         }
     };
@@ -605,7 +608,7 @@ fn apply(
     });
     let (now, other) = match read {
         Ok(read) => read,
-        Err(e) => return kept(page, Some(&name), e),
+        Err(e) => return kept(page, Some(&name), e, Some((status, why))),
     };
     let told = status == PASSED;
     if other && told && !accepts {
