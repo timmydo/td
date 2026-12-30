@@ -116,11 +116,13 @@ fn profile_long_addresses_name_the_omission_without_naming_the_visit() {
     let dir = td_fs::TempDir::new("td-web-profile-visit").unwrap();
     let long = format!("https://example.org/private-token?{}", "x".repeat(60_000));
     let table = Arc::new(site().page(&long, "text/html", "ok"));
-    let mut app = app_with_profile(table, &dir);
+    let app = app_with_profile(table.clone(), &dir);
     {
         let profile = app.profile.as_ref().unwrap();
-        let mut write = profile.writing();
-        for n in 0..230 {
+        let mut write = profile.of(&crate::profile::HISTORY).0.writing();
+        let ordinary = td_url::MAX_URL + 12 + 13 + "history".len();
+        let rows = (crate::profile::OWN_HISTORY.bytes - 32_000) / ordinary;
+        for n in 0..rows {
             let prefix = format!("https://example.org/kept/{n}?");
             let name = format!("{prefix}{}", "x".repeat(td_url::MAX_URL - prefix.len()));
             write.put(&crate::profile::HISTORY, name.as_bytes(), &[0; 12]);
@@ -130,6 +132,8 @@ fn profile_long_addresses_name_the_omission_without_naming_the_visit() {
         write.put(&crate::profile::HISTORY, previous.as_bytes(), &[0; 12]);
         write.commit().unwrap();
     }
+    drop(app);
+    let mut app = app_with_profile(table, &dir);
     let before = history_rows(&app);
     app.open(&long);
     settle(&mut app);

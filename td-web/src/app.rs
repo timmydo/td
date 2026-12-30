@@ -1196,6 +1196,7 @@ pub struct App {
     /// "Suggestions"), the one chosen by `Down` and `Up`, and the text
     /// typed, given back by `Up` from the first.
     suggestions: Option<td_alloc::BudgetVec<suggest::Suggestion>>,
+    pending_suggestions: Option<(usize, u64)>,
     suggested: Option<usize>,
     suggestion_hint: Option<Cow<'static, str>>,
     window_blurred: bool,
@@ -1719,6 +1720,7 @@ impl App {
             cookies_aside: None,
             private_terms,
             suggestions: None,
+            pending_suggestions: None,
             suggested: None,
             suggestion_hint: None,
             window_blurred: false,
@@ -7063,12 +7065,27 @@ impl App {
         if self.private || self.window_blurred {
             return;
         }
+        self.suggest_batch(admission, 0);
+    }
+
+    fn suggest_batch(&mut self, admission: td_alloc::Alloc, offset: usize) {
         let Ok(profile) = &self.profile else {
             return;
         };
-        let Ok(found) = suggest::suggest(profile, self.address.text(), &self.window_budget) else {
+        let old = self.suggestions.as_deref().unwrap_or_default();
+        let Ok((found, more)) = suggest::next(
+            profile,
+            self.address.text(),
+            &self.window_budget,
+            offset,
+            old,
+        ) else {
             return;
         };
+        self.pending_suggestions = more.map(|next| (next, history::revision(profile)));
+        if old == found.as_slice() {
+            return;
+        }
         let Some(first) = found.first() else {
             return;
         };
@@ -7085,6 +7102,7 @@ impl App {
         self.typed = td_alloc::BudgetString::copy(&self.window_budget, self.address.text()).ok();
         self.gesture.cancel();
         self.suggestions = Some(found);
+        self.redraw = true;
         self.refresh_hover();
     }
 
@@ -7095,6 +7113,7 @@ impl App {
         let Some(found) = &self.suggestions else {
             return false;
         };
+        self.pending_suggestions = None;
         let last = found.len().saturating_sub(1);
         let at = match (self.suggested, forward) {
             (None, true) => Some(0),
@@ -7135,6 +7154,7 @@ impl App {
 
     /// Lets the suggestions go, the address row left as it is.
     fn let_suggestions_go(&mut self) {
+        self.pending_suggestions = None;
         let visible = self.suggestions.take().is_some();
         self.suggestion_hint = None;
         if visible {
@@ -7144,10 +7164,17 @@ impl App {
         self.typed = None;
     }
 
+    fn history_profile(&self) -> Option<&Profile> {
+        self.profile
+            .as_deref()
+            .ok()
+            .filter(|profile| !self.private && profile.history.is_some())
+    }
+
     /// Shows the history page (`Ctrl+H`, DESIGN.md §6, "Pages of
     /// td-web's own"), the page shown before it a step back.
     fn show_history(&mut self) {
-        let Ok(profile) = &self.profile else {
+        let Some(profile) = self.history_profile() else {
             self.message = Some(Cow::Borrowed("no history is kept"));
             return;
         };
@@ -7526,6 +7553,7 @@ impl App {
         let result = history::forget(profile);
         if result.1 != Forgetting::Refused {
             self.checkpoint_failed = false;
+            self.discard_history_lists();
         }
         self.message = match result {
             (_, Forgetting::Refused) => Some(Cow::Borrowed(
@@ -7543,6 +7571,13 @@ impl App {
                 "forgot the history",
             )),
         };
+    }
+
+    fn discard_history_lists(&mut self) {
+        if self.current.doc.own_list && self.current.doc.title.as_deref() == Some("History") {
+            self.install(Document::blank(), None, None, false);
+            self.show_history();
+        }
         // A list of td-web's own a parked tab kept may show what was
         // forgotten: each goes, its tab blank when shown again.
         loop {
@@ -8490,7 +8525,7 @@ const BROWSER_KEYS: &[(&str, &str)] = &[
     ("Ctrl+H", "the history"),
     ("Ctrl+Alt+H", "search history"),
     ("Ctrl+Alt+B", "manage bookmarks"),
-    ("Ctrl+Delete", "twice in bookmarks to remove"),
+    ("Ctrl+Delete", "twice in bookmarks or history to remove"),
     ("Ctrl+D", "bookmark the page, or let its bookmark go"),
     ("Ctrl+Shift+D", "file the page's bookmark in a folder"),
     ("Ctrl+Shift+O", "the bookmarks"),
@@ -8820,6 +8855,20 @@ impl Handler for App {
             self.key_poll();
             return self.flow();
         }
+        self.poll_history_picker();
+        if let Some((offset, revision)) = self.pending_suggestions.take() {
+            if !self.private
+                && !self.window_blurred
+                && self.focus == Focus::Address
+                && self.pressed.is_none()
+                && self
+                    .profile
+                    .as_ref()
+                    .is_ok_and(|profile| history::revision(profile) == revision)
+            {
+                self.suggest_batch(td_alloc::Alloc::UNLIMITED, offset);
+            }
+        }
         let had_task = self.current.task.is_some();
         self.settle_task();
         if self.passkey.is_some() {
@@ -8918,6 +8967,9 @@ impl Handler for App {
     fn wait_ms(&self, now: u64) -> u64 {
         if self.passkey.is_some() {
             return 40;
+        }
+        if self.pending_suggestions.is_some() || self.history_picker_pending() {
+            return 1;
         }
         if self
             .current
@@ -9453,9 +9505,10 @@ fn run_window(
     let opened = if private {
         Err(Unkept::Private)
     } else {
-        crate::profile::open(
+        crate::profile::open_in(
             std::env::var_os(td_ui::xdg::Base::Data.variable()).as_deref(),
             app.home.as_deref().map(std::path::Path::as_os_str),
+            &app.window_budget,
         )
     };
     app.private = private;
@@ -12186,6 +12239,71 @@ mod tests {
         assert!(app.current.held.is_none());
         assert!(app.current.pending.is_none());
         assert_ne!(app.status_text(), RESEND_PROMPT);
+    }
+
+    #[test]
+    fn history_store_unavailable_does_not_show_an_empty_picker_or_claim_deletion() {
+        let dir = td_fs::TempDir::new("td-web-history-offline").unwrap();
+        std::fs::create_dir_all(dir.path().join("td-web/history.tdkv")).unwrap();
+        let mut app = app_with_profile(Arc::new(cookie_sites()), &dir);
+        assert!(app.history_profile().is_none());
+        key(&mut app, "C-M-h");
+        assert!(app.switcher.is_none());
+        assert_eq!(app.status_text(), "unavailable in this window");
+        key(&mut app, "C-h");
+        assert_eq!(app.status_text(), "no history is kept");
+        key(&mut app, "C-S-Backspace");
+        assert!(app.status_text().contains("profile refused"));
+    }
+
+    #[test]
+    fn history_search_continues_until_interrupted_or_private() {
+        let dir = td_fs::TempDir::new("td-web-suggest-polls").unwrap();
+        let mut app = app_with_profile(Arc::new(cookie_sites()), &dir);
+        let profile = app.profile.as_ref().unwrap();
+        for n in 0..=history::BATCH {
+            let url = Url::parse(&format!("https://example.org/{n}")).unwrap();
+            let title = (n == 0).then_some("Rare title");
+            if n == 0 {
+                assert!(history::record(profile, &app.window_budget, &url, title, 0));
+            }
+            assert!(history::record(
+                profile,
+                &app.window_budget,
+                &url,
+                title,
+                n as u64
+            ));
+        }
+        let find = |app: &mut App, text: &str| {
+            key(app, "C-l");
+            app.input(Input::Paste(text), &mut Board::default());
+            assert!(app.pending_suggestions.is_some());
+        };
+        find(&mut app, "rare");
+        assert!(app.suggestions.is_none());
+        app.poll(0);
+        assert!(app.pending_suggestions.is_none());
+        assert_eq!(
+            app.suggestions.as_ref().unwrap()[0].title.as_str(),
+            "Rare title"
+        );
+
+        find(&mut app, "example");
+        app.pressed = Some(crate::app::navigation::Hit::Suggestion(0));
+        app.poll(0);
+        assert!(app.pending_suggestions.is_none());
+        assert!(app.suggestions.as_ref().unwrap()[0].title.is_empty());
+        app.pressed = None;
+        find(&mut app, "rare");
+        key(&mut app, "C-S-p");
+        app.poll(0);
+        assert!(app.suggestions.is_none());
+        assert!(app.pending_suggestions.is_none());
+        key(&mut app, "C-h");
+        settle(&mut app);
+        assert!(!app.current.doc.own_list);
+        assert_eq!(app.status_text(), "no history is kept");
     }
 
     /// Typing in the address row suggests from the history; `Down` and

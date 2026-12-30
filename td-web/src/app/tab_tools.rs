@@ -1,11 +1,13 @@
 //! Tab controls and the window-local switcher.
 use super::*;
 use td_ui::chrome::{Panel, Row, PANEL_ROWS};
+mod visits;
+use visits::{Direction, Scope, Visits};
 
 const QUERY: usize = 256;
 /// The most cells of its site a search row shows.
 const SITE_CELLS: usize = 200;
-/// The place in a bookmark's address before it is scrolled: cut to fit.
+/// The place in an address before it is scrolled: cut to fit.
 const UNSCROLLED: usize = usize::MAX;
 
 pub(super) struct Switcher {
@@ -85,7 +87,7 @@ struct Place {
 }
 
 struct Library {
-    collection: Collection,
+    visits: Option<Visits>,
     rows: td_alloc::BudgetVec<Place>,
     removing: Option<usize>,
 }
@@ -94,31 +96,23 @@ impl Library {
     fn new(app: &App, collection: Collection) -> Option<Self> {
         let budget = &app.window_budget;
         let profile = app.profile.as_ref().ok()?;
-        let (store, table) = profile.of(match collection {
-            Collection::Bookmarks => &profile::BOOKMARKS,
-            Collection::History => &profile::HISTORY,
-        });
         let mut rows = td_alloc::BudgetVec::new(budget).ok()?;
+        if collection == Collection::History {
+            let mut list = Self {
+                visits: Some(Visits::new(profile)),
+                rows,
+                removing: None,
+            };
+            list.read_visits(app, "", None).ok()?;
+            return Some(list);
+        }
+        let (store, table) = profile.of(&profile::BOOKMARKS);
         store.scan(table, |entries| {
             for (key, value) in entries {
-                let (url, title, folder, rank) = match collection {
-                    Collection::Bookmarks => {
-                        let Some(b) = bookmarks::read(key, value) else {
-                            continue;
-                        };
-                        (b.url, b.title, b.folder, b.id)
-                    }
-                    Collection::History => {
-                        let (Ok(url), Some((_, title)), Some(time)) = (
-                            std::str::from_utf8(key),
-                            history::visits_and_title(value),
-                            history::last_visit(value),
-                        ) else {
-                            continue;
-                        };
-                        (url, title, "", time)
-                    }
+                let Some(b) = bookmarks::read(key, value) else {
+                    continue;
                 };
+                let (url, title, folder, rank) = (b.url, b.title, b.folder, b.id);
                 let title = if title.is_empty() { url } else { title };
                 let mut label =
                     td_alloc::BudgetString::with_capacity(budget, folder.len() + title.len() + 3)
@@ -140,7 +134,7 @@ impl Library {
         })?;
         rows.sort_unstable_by_key(|p| std::cmp::Reverse(p.rank));
         Some(Self {
-            collection,
+            visits: None,
             rows,
             removing: None,
         })
@@ -152,13 +146,20 @@ impl Library {
             .enumerate()
             .filter_map(move |(index, row)| {
                 let url = row.url.as_str();
-                let label = row.label.as_str();
-                (needle.is_empty() || suggest::holds(label, needle) || suggest::holds(url, needle))
-                    .then_some(Choice {
-                        index,
-                        label,
-                        host: url,
-                    })
+                let label = if row.label.is_empty() {
+                    url
+                } else {
+                    row.label.as_str()
+                };
+                (self.visits.is_some()
+                    || needle.is_empty()
+                    || suggest::holds(label, needle)
+                    || suggest::holds(url, needle))
+                .then_some(Choice {
+                    index,
+                    label,
+                    host: url,
+                })
             })
     }
 }
@@ -214,7 +215,9 @@ impl App {
     }
 
     pub(super) fn search_library(&mut self, collection: Collection) {
-        if self.profile.is_err() || (self.private && collection == Collection::History) {
+        if self.profile.is_err()
+            || (collection == Collection::History && self.history_profile().is_none())
+        {
             self.message = Some(Cow::Borrowed("unavailable in this window"));
             return;
         }
@@ -411,12 +414,8 @@ impl App {
         let mut keep = true;
         let mut consumed = true;
         let mut activate = None;
-        let bookmarks = picker
-            .library
-            .as_mut()
-            .filter(|l| l.collection == Collection::Bookmarks);
         let mut edit = None;
-        if let Some(list) = bookmarks {
+        if let Some(list) = picker.library.as_mut() {
             match input {
                 Input::Key {
                     chord: "C-Delete",
@@ -427,13 +426,28 @@ impl App {
                             edit = Some(true);
                         } else {
                             list.removing = Some(UNSCROLLED);
+                            if let Some(visits) = &mut list.visits {
+                                visits.scope = Scope::Page;
+                            }
                         }
                     }
                 }
                 Input::Key {
                     chord: "C-S-d",
                     repeat: false,
-                } if count > 0 => edit = Some(false),
+                } if count > 0 && list.visits.is_none() => edit = Some(false),
+                Input::Key {
+                    chord: chord @ ("Tab" | "S-Tab"),
+                    repeat,
+                } if list.removing.is_some() && list.visits.is_some() => {
+                    if !repeat {
+                        if let Some(visits) = &mut list.visits {
+                            visits.scope = visits.scope.next(chord == "S-Tab");
+                        }
+                    }
+                    self.switcher = Some(picker);
+                    return true;
+                }
                 Input::Key {
                     chord: chord @ ("Left" | "Right" | "Home" | "End"),
                     ..
@@ -473,19 +487,30 @@ impl App {
             if let Some(list) = &picker.library {
                 let index = self.choices(&picker).nth(picker.selected).map(|c| c.index);
                 if let Some(place) = index.and_then(|i| list.rows.get(i)) {
-                    self.edit_selected_bookmark(place, remove);
+                    if let Some(visits) = &list.visits {
+                        self.remove_visit(visits, place);
+                    } else {
+                        self.edit_selected_bookmark(place, remove);
+                    }
                 }
             }
             self.refresh_hover();
             return true;
         }
+        let mut changed = false;
         match input {
             Input::Key { chord, repeat } => match chord {
-                "C-Delete" | "C-S-d"
-                    if picker
-                        .library
-                        .as_ref()
-                        .is_some_and(|l| l.collection == Collection::Bookmarks) => {}
+                "C-Delete" | "C-S-d" if picker.library.is_some() => {}
+                "PageUp" | "PageDown"
+                    if picker.library.as_ref().is_some_and(|l| l.visits.is_some()) =>
+                {
+                    let direction = if chord == "PageDown" {
+                        Direction::Older
+                    } else {
+                        Direction::Newer
+                    };
+                    keep = self.read_history_picker(&mut picker, Some(direction));
+                }
                 "C-v" => {
                     if clipboard.paste().is_ok() {
                         picker.pending = true;
@@ -505,7 +530,7 @@ impl App {
                         &mut self.message,
                     ) == Edited::Changed
                     {
-                        picker.selected = 0;
+                        changed = true;
                     }
                 }
             },
@@ -513,7 +538,7 @@ impl App {
                 if picker.query.paste(text.lines().next().unwrap_or_default())
                     == Ok(Outcome::Changed)
                 {
-                    picker.selected = 0;
+                    changed = true;
                 }
             }
             Input::Wheel { rows, .. } => picker.step(count, rows),
@@ -542,6 +567,10 @@ impl App {
             Input::Focus(true) => consumed = false,
             Input::Context { .. } => keep = false,
             _ => {}
+        }
+        if changed {
+            picker.selected = 0;
+            keep = self.read_history_picker(&mut picker, None);
         }
         if let Some(at) = activate {
             let target = self.choices(&picker).nth(at).map(|c| c.index);
@@ -581,12 +610,14 @@ impl App {
             picker.query.reveal(entry);
             entry.emit(
                 picker.query.field(
-                    match picker.library.as_ref().map(|l| l.collection) {
+                    match picker.library.as_ref() {
                         None => "Search tabs",
-                        Some(Collection::Bookmarks) => {
+                        Some(list) if list.visits.is_none() => {
                             "Bookmarks   Ctrl+Shift+D folder   Ctrl+Delete remove"
                         }
-                        Some(Collection::History) => "Search history",
+                        Some(_) => {
+                            "Search history   PageUp newer   PageDown older   Ctrl+Delete forget"
+                        }
                     },
                     true,
                     true,
@@ -605,6 +636,7 @@ impl App {
         // Half the row less a cell, so the label keeps its half.
         let room = (columns / 2).saturating_sub(1).min(SITE_CELLS);
         let removing = picker.library.as_ref().and_then(|l| l.removing);
+        let visits = picker.library.as_ref().and_then(|l| l.visits.as_ref());
         if let Some(offset) = removing {
             if let Some(choice) = self.choices(picker).nth(selected) {
                 // First cut to keep the site, then the whole address
@@ -626,20 +658,26 @@ impl App {
             .zip(&mut sites)
             .map(|((at, c), site)| Row {
                 label: if removing.is_some() && at == selected {
-                    "Ctrl+Delete again to remove   Left/Right to inspect URL"
+                    visits.map_or(
+                        "Ctrl+Delete again to remove   Left/Right to inspect URL",
+                        |v| v.scope.prompt(),
+                    )
                 } else {
                     c.label
                 },
-                shortcut: td_alloc::format_into(
-                    site,
-                    format_args!("{}", shown::address(c.host, room)),
-                )
-                .unwrap_or_default(),
+                shortcut: if removing.is_some() && at == selected && visits.is_some() {
+                    ""
+                } else {
+                    td_alloc::format_into(site, format_args!("{}", shown::address(c.host, room)))
+                        .unwrap_or_default()
+                },
                 enabled: true,
                 checked: picker.library.is_none() && self.tabs.pinned(c.index),
             });
         let empty = (count == 0).then_some(Row {
-            label: if picker.library.is_some() {
+            label: if let Some(v) = visits {
+                v.empty()
+            } else if picker.library.is_some() {
                 "No matching pages"
             } else {
                 "No matching tabs"

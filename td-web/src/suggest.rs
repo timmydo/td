@@ -13,7 +13,9 @@ pub const MAX_SUGGESTIONS: usize = 5;
 pub const MIN_TYPED: usize = 2;
 
 /// A page suggested: its URL, and its title, maybe empty.
+#[derive(PartialEq)]
 pub struct Suggestion {
+    rank: (bool, bool, u32, u64),
     pub url: BudgetString,
     pub title: BudgetString,
 }
@@ -43,88 +45,102 @@ fn prefix(url: &str, typed: &str) -> bool {
     starts(url) || starts(rest) || rest.strip_prefix("www.").is_some_and(starts)
 }
 
-/// The suggestions for `typed`, its spaces about it trimmed, copied into
-/// `budget`: none for fewer than `MIN_TYPED` bytes.
+/// Read one slice, folding it into the five best matches so far.
+pub fn next(
+    profile: &Profile,
+    typed: &str,
+    budget: &Budget,
+    offset: usize,
+    previous: &[Suggestion],
+) -> Result<(BudgetVec<Suggestion>, Option<usize>), BudgetError> {
+    let mut out = td_alloc::BudgetVec::with_capacity(budget, MAX_SUGGESTIONS)?;
+    let typed = typed.trim();
+    if typed.len() < MIN_TYPED {
+        return Ok((out, None));
+    }
+    let more = history::batch(profile, offset, |rows, total| {
+        profile.places(|bookmarks, history| {
+            let mut best: [Option<Ranked<'_>>; MAX_SUGGESTIONS] = [None; MAX_SUGGESTIONS];
+            let kept = bookmarks
+                .iter()
+                .filter(|_| offset == 0)
+                .flat_map(|table| table.iter())
+                .filter_map(|(key, value)| {
+                    let mark = crate::bookmarks::read(key, value)?;
+                    let visits = history.as_ref().and_then(|t| t.get(mark.url.as_bytes()));
+                    let (count, last_title) = visits
+                        .and_then(history::visits_and_title)
+                        .unwrap_or((0, ""));
+                    let title = if !holds(mark.title, typed) && holds(last_title, typed) {
+                        last_title
+                    } else {
+                        mark.title
+                    };
+                    Some((
+                        mark.url,
+                        title,
+                        true,
+                        count,
+                        visits.and_then(history::last_visit).unwrap_or(0),
+                    ))
+                });
+            let past = rows.iter().rev().filter_map(|row| {
+                let (url, value) = row.read()?;
+                let (visits, title) = history::visits_and_title(value)?;
+                Some((url, title, false, visits, history::last_visit(value)?))
+            });
+            for (slot, old) in best.iter_mut().zip(previous) {
+                *slot = Some((old.rank, old.url.as_str(), old.title.as_str()));
+            }
+            for (url, title, saved, visits, last) in kept.chain(past) {
+                if !holds(url, typed) && !holds(title, typed)
+                    || best.iter().flatten().any(|row| row.1 == url)
+                {
+                    continue;
+                }
+                let mut moving = Some(((prefix(url, typed), saved, visits, last), url, title));
+                for slot in best.iter_mut() {
+                    match (moving, *slot) {
+                        (Some(this), None) => {
+                            *slot = Some(this);
+                            moving = None;
+                        }
+                        (Some(this), Some(there)) if this.0 > there.0 => {
+                            *slot = Some(this);
+                            moving = Some(there);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            for (rank, url, title) in best.iter().flatten() {
+                let suggestion = Suggestion {
+                    rank: *rank,
+                    url: BudgetString::copy(budget, url)?,
+                    title: BudgetString::copy(budget, title)?,
+                };
+                if out.push_within_capacity(suggestion).is_err() {
+                    break;
+                }
+            }
+            let end = offset.saturating_add(rows.len());
+            Ok::<_, BudgetError>((end < total).then_some(end))
+        })
+    })?;
+    Ok((out, more))
+}
+
+#[cfg(test)]
 pub fn suggest(
     profile: &Profile,
     typed: &str,
     budget: &Budget,
 ) -> Result<BudgetVec<Suggestion>, BudgetError> {
-    let mut out = td_alloc::BudgetVec::with_capacity(budget, MAX_SUGGESTIONS)?;
-    let typed = typed.trim();
-    if typed.len() < MIN_TYPED {
-        return Ok(out);
+    let (mut best, mut more) = next(profile, typed, budget, 0, &[])?;
+    while let Some(offset) = more {
+        (best, more) = next(profile, typed, budget, offset, &best)?;
     }
-    profile.places(|bookmarks, history| {
-        let mut best: [Option<Ranked<'_>>; MAX_SUGGESTIONS] = [None; MAX_SUGGESTIONS];
-        let kept = bookmarks
-            .iter()
-            .flat_map(|table| table.iter())
-            .filter_map(|(key, value)| {
-                let mark = crate::bookmarks::read(key, value)?;
-                let visits = history.as_ref().and_then(|t| t.get(mark.url.as_bytes()));
-                let (count, last_title) = visits
-                    .and_then(history::visits_and_title)
-                    .unwrap_or((0, ""));
-                let title = if !holds(mark.title, typed) && holds(last_title, typed) {
-                    last_title
-                } else {
-                    mark.title
-                };
-                Some((
-                    mark.url,
-                    title,
-                    true,
-                    count,
-                    visits.and_then(history::last_visit).unwrap_or(0),
-                ))
-            });
-        let past = history
-            .iter()
-            .flat_map(|table| table.iter())
-            .filter_map(|(key, value)| {
-                let (visits, title) = history::visits_and_title(value)?;
-                Some((
-                    core::str::from_utf8(key).ok()?,
-                    title,
-                    false,
-                    visits,
-                    history::last_visit(value)?,
-                ))
-            });
-        for (url, title, saved, visits, last) in kept.chain(past) {
-            if !holds(url, typed) && !holds(title, typed)
-                || best.iter().flatten().any(|row| row.1 == url)
-            {
-                continue;
-            }
-            let mut moving = Some(((prefix(url, typed), saved, visits, last), url, title));
-            for slot in best.iter_mut() {
-                match (moving, *slot) {
-                    (Some(this), None) => {
-                        *slot = Some(this);
-                        moving = None;
-                    }
-                    (Some(this), Some(there)) if this.0 > there.0 => {
-                        *slot = Some(this);
-                        moving = Some(there);
-                    }
-                    _ => {}
-                }
-            }
-        }
-        for (_, url, title) in best.iter().flatten() {
-            let suggestion = Suggestion {
-                url: BudgetString::copy(budget, url)?,
-                title: BudgetString::copy(budget, title)?,
-            };
-            if out.push_within_capacity(suggestion).is_err() {
-                break;
-            }
-        }
-        Ok::<(), BudgetError>(())
-    })?;
-    Ok(out)
+    Ok(best)
 }
 
 #[cfg(test)]

@@ -181,6 +181,113 @@ fn reopening_search_does_not_inherit_a_pending_paste() {
     assert_eq!(app.tabs.active(), 0);
 }
 
+fn visit_at(app: &App, url: &str, title: &str, when: u64) {
+    assert!(history::record(
+        app.profile.as_ref().unwrap(),
+        &app.window_budget,
+        &Url::parse(url).unwrap(),
+        Some(title),
+        when
+    ));
+}
+
+#[test]
+fn history_picker_pages_and_finds_a_match_beyond_the_first_batch() {
+    let dir = td_fs::TempDir::new("td-history-picker-pages").unwrap();
+    let mut app = app_with_profile(Arc::new(site()), &dir);
+    let newest = history::BATCH * 2 + 7;
+    for index in 0..=newest {
+        visit_at(
+            &app,
+            &format!("https://example.org/{index}"),
+            &format!("Visit {index}."),
+            index as u64,
+        );
+    }
+    key(&mut app, "C-M-h");
+    let first = format!("Visit {newest}.");
+    assert!(framed_text(&mut app).contains(&first));
+    key(&mut app, "PageDown");
+    assert!(framed_text(&mut app).contains(&format!("Visit {}.", newest - history::BATCH)));
+    key(&mut app, "PageUp");
+    assert!(framed_text(&mut app).contains(&first));
+    app.input(Input::Paste("Visit 0."), &mut Board::default());
+    assert!(app.history_picker_pending());
+    app.poll(0);
+    assert!(app.history_picker_pending());
+    app.poll(0);
+    assert!(!app.history_picker_pending());
+    assert!(framed_text(&mut app).contains("Visit 0."));
+    key(&mut app, "C-a");
+    app.input(Input::Paste("missing"), &mut Board::default());
+    assert!(app.history_picker_pending());
+    key(&mut app, "C-a");
+    app.input(Input::Paste(&first), &mut Board::default());
+    assert!(!app.history_picker_pending());
+    assert!(framed_text(&mut app).contains(&first));
+    key(&mut app, "Escape");
+    assert!(app.switcher.is_none());
+}
+
+#[test]
+fn history_picker_requires_confirmation_and_only_removes_the_chosen_scope() {
+    let dir = td_fs::TempDir::new("td-history-picker-remove").unwrap();
+    let mut app = app_with_profile(Arc::new(site()), &dir);
+    let now = cookies::now();
+    visit_at(&app, "https://example.org/a", "First", now);
+    visit_at(&app, "https://example.org/b", "Second", now - 1);
+    visit_at(&app, "http://example.org:8080/a", "Third", now - 2);
+    visit_at(&app, "https://cdn.example.org/a", "Fourth", now - 3);
+    visit_at(&app, "https://elsewhere.org/a", "Fifth", now - 7200);
+    key(&mut app, "C-h");
+    relaid(&mut app);
+    assert!(page_text(&app).contains("First"));
+    key(&mut app, "C-M-h");
+    key(&mut app, "C-Delete");
+    assert!(framed_text(&mut app).contains("Forget page"));
+    app.input(
+        Input::Key {
+            chord: "C-Delete",
+            repeat: true,
+        },
+        &mut Board::default(),
+    );
+    assert_eq!(history_rows(&app).len(), 5);
+    key(&mut app, "Escape");
+    assert_eq!(history_rows(&app).len(), 5);
+    for (tabs, scope, remaining) in [(0, "page", 4), (1, "host", 2), (2, "last hour", 1)] {
+        key(&mut app, "C-M-h");
+        key(&mut app, "C-Delete");
+        for _ in 0..tabs {
+            key(&mut app, "Tab");
+        }
+        assert!(framed_text(&mut app).contains(&format!("Forget {scope}")));
+        key(&mut app, "C-Delete");
+        assert!(app.switcher.is_none());
+        let rows = history_rows(&app);
+        assert_eq!(rows.len(), remaining, "{rows:?}");
+        assert!(rows.iter().all(|s| !s.contains("First")));
+        relaid(&mut app);
+        assert!(!page_text(&app).contains("First"));
+        assert!(page_text(&app).contains("Fifth"));
+        assert_eq!(rows.iter().any(|s| s.contains("Fourth")), remaining > 1);
+        assert!(rows.iter().any(|s| s.contains("Fifth")));
+    }
+}
+
+#[test]
+fn history_picker_cancels_removal_on_change() {
+    let dir = td_fs::TempDir::new("td-history-picker-stale").unwrap();
+    let mut app = app_with_profile(Arc::new(site()), &dir);
+    visit_at(&app, "https://example.org/a", "Before", 30);
+    key(&mut app, "C-M-h");
+    key(&mut app, "C-Delete");
+    visit_at(&app, "https://example.org/a", "After", 40);
+    key(&mut app, "C-Delete");
+    assert!(app.switcher.is_none());
+    assert!(history_rows(&app).iter().any(|s| s.contains("After")));
+}
+
 #[test]
 fn library_search_filters_by_url_title_and_folder_without_navigating_to_edit() {
     let dir = td_fs::TempDir::new("td-library").unwrap();

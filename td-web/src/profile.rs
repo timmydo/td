@@ -121,7 +121,16 @@ pub const COOKIES: Table = Table {
     bytes: 768 << 10,
 };
 
-/// The pages visited (DESIGN.md §6, "History").
+/// Visits in the store beside the profile. See DESIGN.md §6, "History".
+pub const OWN_HISTORY: Table = Table {
+    name: "history",
+    rows: 50_000,
+    bytes: 8 << 20,
+};
+
+const HISTORY_FILE: Kind = own(&OWN_HISTORY);
+
+/// Visits in the profile left by an older td-web.
 pub const HISTORY: Table = Table {
     name: "history",
     rows: 1000,
@@ -281,6 +290,7 @@ pub struct Profile {
     /// could not be opened, and this one keeps what is added this run.
     bookmarks: Option<BudgetShared<Profile>>,
     cookies: Option<BudgetShared<Profile>>,
+    pub history: Option<BudgetShared<crate::history::History>>,
     /// Where sites keep their databases; none when the disk refused it, or
     /// refused what `DATABASES` holds, which then stays.
     origins: Option<Origins>,
@@ -370,7 +380,11 @@ pub const ORIGINS_NOTICE: &str =
      stored before stays there";
 
 /// The profile under the data directory `XDG_DATA_HOME` and `HOME` name.
-pub fn open(data: Option<&OsStr>, home: Option<&OsStr>) -> Result<Opened, Unkept> {
+pub fn open_in(
+    data: Option<&OsStr>,
+    home: Option<&OsStr>,
+    budget: &Budget,
+) -> Result<Opened, Unkept> {
     let (root, suffix) = xdg::parts(Base::Data, data, home).ok_or(Unkept::NoDirectory)?;
     let root = root.to_str().ok_or(Unkept::NoDirectory)?;
     let mut file = [0u8; MAX_PATH];
@@ -380,12 +394,18 @@ pub fn open(data: Option<&OsStr>, home: Option<&OsStr>) -> Result<Opened, Unkept
         .map_err(|_| Unkept::NoDirectory)?;
     let aside = td_alloc::format_into(&mut aside, format_args!("{root}/{suffix}/{SET_ASIDE}"))
         .map_err(|_| Unkept::NoDirectory)?;
-    open_at(Path::new(file), Path::new(aside))
+    open_at_in(Path::new(file), Path::new(aside), budget)
+}
+
+#[cfg(test)]
+pub fn open_at(file: &Path, aside: &Path) -> Result<Opened, Unkept> {
+    let budget = Budget::new(crate::memory::PAGES).map_err(|_| Unkept::Memory)?;
+    open_at_in(file, aside, &budget)
 }
 
 /// The profile at `file`, a damaged one renamed to `aside`, with the stores
 /// beside it.
-pub fn open_at(file: &Path, aside: &Path) -> Result<Opened, Unkept> {
+fn open_at_in(file: &Path, aside: &Path, budget: &Budget) -> Result<Opened, Unkept> {
     let (mut profile, set_aside) = Profile::store_at(file, aside, &PROFILE)?;
     let mut notice = set_aside.then_some(SET_ASIDE_NOTICE);
     let filed = profile.filed().is_ok();
@@ -415,6 +435,16 @@ pub fn open_at(file: &Path, aside: &Path) -> Result<Opened, Unkept> {
     let [bookmarks, cookies] = own;
     profile.bookmarks = bookmarks;
     profile.cookies = cookies;
+    match profile.open_history(file, budget) {
+        Ok((history, damaged)) => {
+            if damaged {
+                notice =
+                    Some("the history was set aside as history.tdkv.damaged and a new one begun");
+            }
+            profile.history = Some(history);
+        }
+        Err(_) => notice = Some("the history could not be opened: no visits kept this run"),
+    }
     let directory = file.with_file_name(crate::origins::DIRECTORY);
     if filed {
         profile.origins = profile.carried(&directory).ok();
@@ -457,6 +487,7 @@ impl Profile {
             kind,
             bookmarks: None,
             cookies: None,
+            history: None,
             origins: None,
             began: Instant::now(),
             rewritten: AtomicU64::new(0),
@@ -478,6 +509,31 @@ impl Profile {
         Ok((profile, set_aside))
     }
 
+    /// Charge the store before opening it. Only replay holds the whole
+    /// file. One live state and the changes to it may coexist.
+    fn open_history(
+        &self,
+        file: &Path,
+        budget: &Budget,
+    ) -> Result<(BudgetShared<crate::history::History>, bool), Unkept> {
+        let charge = budget
+            .charge(2 * (HISTORY_FILE.budget + HISTORY_FILE.rows * 128))
+            .map_err(|_| Unkept::Memory)?;
+        let (store, damaged) = {
+            let _replay = budget
+                .charge(HISTORY_FILE.max_file as usize)
+                .map_err(|_| Unkept::Memory)?;
+            Self::store_at(
+                &file.with_file_name("history.tdkv"),
+                &file.with_file_name("history.tdkv.damaged"),
+                &HISTORY_FILE,
+            )?
+        };
+        let history = crate::history::History::open(store, self, charge)?;
+        let history = BudgetShared::new(budget, history).map_err(|_| Unkept::Memory)?;
+        Ok((history, damaged))
+    }
+
     /// The store that keeps `table`'s entries, and the bounds it has there.
     pub fn of(&self, table: &'static Table) -> (&Self, &'static Table) {
         let store = self.keeper(table);
@@ -485,6 +541,9 @@ impl Profile {
     }
 
     fn keeper(&self, table: &Table) -> &Self {
+        if table.name == HISTORY.name {
+            return self.history.as_ref().map_or(self, |history| &history.store);
+        }
         let own = if table.name == BOOKMARKS.name {
             &self.bookmarks
         } else if table.name == COOKIES.name {
@@ -843,7 +902,7 @@ impl Profile {
             None if read.tables().next().is_some() => return Err(Unkept::Version),
             None => {}
         }
-        let (rows, bytes) = Self::usage(&read);
+        let (rows, bytes) = Self::usage(&read, None);
         if rows > self.kind.rows || bytes > self.kind.budget {
             return Err(Unkept::TooLarge);
         }
@@ -879,17 +938,28 @@ impl Profile {
         own.into_iter()
             .flatten()
             .map(|store| store.bytes())
-            .fold(Self::usage(&self.store.read()).1, usize::saturating_add)
+            .fold(
+                Self::usage(&self.store.read(), None).1,
+                usize::saturating_add,
+            )
+            .saturating_add(self.history.as_ref().map_or(0, |history| {
+                Self::usage(&history.store.store.read(), Some(history.bytes())).1
+            }))
     }
 
-    /// Its entries and their bytes.
-    fn usage(read: &ReadTxn) -> (usize, usize) {
+    /// Use the live index for a control query so reporting the size of
+    /// the profile need not walk the whole history after each keypress.
+    fn usage(read: &ReadTxn, history_bytes: Option<usize>) -> (usize, usize) {
         let (mut rows, mut bytes) = (0usize, 0usize);
         for name in read.tables() {
             let Some(table) = read.table(name) else {
                 continue;
             };
             rows = rows.saturating_add(table.len());
+            if let Some(total) = history_bytes.filter(|_| name == HISTORY.name) {
+                bytes = bytes.saturating_add(total);
+                continue;
+            }
             for (key, value) in table.iter() {
                 bytes = bytes
                     .saturating_add(ENTRY_FRAMING)
@@ -906,9 +976,15 @@ impl Profile {
         &self,
         rank: impl FnOnce(Option<td_kv::Table<'_>>, Option<td_kv::Table<'_>>) -> R,
     ) -> R {
-        let read = self.store.read();
+        let read = self
+            .history
+            .as_ref()
+            .map(|history| history.store.store.read());
         let kept = self.keeper(&BOOKMARKS).store.read();
-        rank(kept.table(BOOKMARKS.name), read.table(HISTORY.name))
+        rank(
+            kept.table(BOOKMARKS.name),
+            read.as_ref().and_then(|read| read.table(HISTORY.name)),
+        )
     }
 
     /// Calls `row` with each of `table`'s entries, in key order.
@@ -1299,6 +1375,10 @@ mod tests {
     use std::ffi::OsString;
     use td_fs::TempDir;
 
+    fn open(data: Option<&OsStr>, home: Option<&OsStr>) -> Result<Opened, Unkept> {
+        super::open_in(data, home, &Budget::new(crate::memory::PAGES).unwrap())
+    }
+
     fn paths(dir: &TempDir) -> (std::path::PathBuf, std::path::PathBuf) {
         (
             dir.path().join("td-web/profile.tdkv"),
@@ -1311,6 +1391,24 @@ mod tests {
         open_at(&file, &aside)
     }
 
+    #[test]
+    fn history_store_fits_beside_picture_work_and_releases_its_charge() {
+        let dir = TempDir::new("td-web-history-budget").unwrap();
+        let (file, aside) = paths(&dir);
+        let budget = crate::memory::root(usize::MAX).unwrap();
+        let _picture = budget.charge(crate::memory::PICTURE_WORK).unwrap();
+        let before = budget.used();
+        let opened = open_at_in(&file, &aside, &budget).unwrap();
+        assert!(opened.profile.history.is_some());
+        assert!(budget.used() >= before + 2 * OWN_HISTORY.bytes);
+        drop(opened);
+        assert_eq!(budget.used(), before);
+        let tiny = Budget::new(1 << 20).unwrap();
+        let refused = open_at_in(&file, &aside, &tiny).unwrap();
+        assert!(refused.profile.history.is_none());
+        assert!(refused.notice.is_some());
+    }
+
     /// A new profile is stamped with its version, which a second run
     /// reads back; td-web keeps it under the data directory's `td-web`.
     #[test]
@@ -1321,7 +1419,7 @@ mod tests {
         assert!(opened.notice.is_none());
         assert_eq!(
             opened.profile.bytes(),
-            6 * ENTRY_FRAMING + 3 * (4 + 7 + 1) + (4 + 5 + 8) + (7 + 5 + 8) + (4 + 2 + 8)
+            7 * ENTRY_FRAMING + 4 * (4 + 7 + 1) + (4 + 5 + 8) + (7 + 5 + 8) + (4 + 2 + 8)
         );
         drop(opened);
         assert!(dir.path().join("td-web/profile.tdkv").is_file());
@@ -2116,7 +2214,7 @@ mod tests {
         );
         assert_eq!(
             opened.profile.bytes(),
-            6 * ENTRY_FRAMING + 3 * (4 + 7 + 1) + (4 + 5 + 8) + (7 + 5 + 8) + (4 + 2 + 8)
+            7 * ENTRY_FRAMING + 4 * (4 + 7 + 1) + (4 + 5 + 8) + (7 + 5 + 8) + (4 + 2 + 8)
         );
     }
 }

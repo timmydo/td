@@ -1021,11 +1021,11 @@ the jail is the account's own (§3). `profile.rs` holds it:
   several times the term before it is refused; only td-web writes the
   account's data directory (§3), and `MAX_FILE` is what bounds such a
   file.
-- **Stores beside it.** The bookmarks and the persistent cookies have
-  td-kv stores of their own beside the profile, `bookmarks.tdkv` and
-  `cookies.tdkv`, one table and a `meta` with the version `1` each,
+- **Stores beside it.** Bookmarks, persistent cookies and history have
+  td-kv stores beside the profile in `bookmarks.tdkv`, `cookies.tdkv`
+  and `history.tdkv`, one table and a `meta` with the version `1` each,
   opened, bounded, repaired, set aside when damaged and rewritten as the
-  profile is, so that neither takes the other's room and a change to one
+  profile is. Each has its own space and a change to one
   writes and rewrites only its own log: a change appends, and td-kv
   rewrites a log once it is past twice its live entries and 1 MiB, or when
   a rewrite is owed. `Profile::of` leads to a table's store.
@@ -1033,7 +1033,8 @@ the jail is the account's own (§3). `profile.rs` holds it:
   a heavy keeper has; `cookies`: as many rows and bytes as the jar holds
   (`OWN_COOKIES`), so that a cookie in the jar has room there. td-kv keeps
   them in memory, which is what these bounds protect (§10, "The jail").
-- **Rows moved.** Rows of those tables in the profile, where td-web kept
+  See "History" for the history store's limits and migration.
+- **Rows moved.** Bookmarks and cookies in the profile, where td-web kept
   them before, move at the start: one commit puts them in their store, a
   second takes them, and by a rewrite their bytes, out of the profile. A
   crash between leaves both, and the next start moves only what the store
@@ -1110,7 +1111,7 @@ all that `meta` may hold within `BUDGET` and `MAX_ROWS` (a test holds the
 sum),
 so a profile td-web wrote always opens again: `cookies`, 1,000 rows and
 768 KiB ("Cookies", "Kept between runs"), `history`, 1,000 rows and
-512 KiB ("History"), `indexed`, 128 rows and 1 MiB, which td-web only
+512 KiB left by older versions ("History"), `indexed`, 128 rows and 1 MiB, which td-web only
 empties ("Site files"),
 `bookmarks`, 1,000 rows and 252 KiB ("Bookmarks"; these and the cookies
 stand here only while their own store does not open), `search`, one
@@ -1580,23 +1581,71 @@ recorded when a page arrives, by any navigation, reload or history
 step, whose answer a site gave with a 2xx status: an error page of
 td-web's own, a failed fetch and a 4xx or 5xx answer are not recorded,
 nor is a page's source (§8, "Source") or an automatic refresh.
-A visit again counts one more and takes the latest title and time. The
-window's thread makes the commit, its `fdatasync` included, as the page
-arrives: a few milliseconds on a local disk, once a page. The table
-holds at most 1,000 rows and 512 KiB (`profile::HISTORY`). At the row
-limit alone a new visit replaces the least recent one. To reclaim
+A visit again counts one more and takes the latest title and time.
+The window thread appends a single td-kv transaction and waits for
+`fdatasync` as the page arrives. The log contains one put and any
+evictions, with the occasional compaction described under "The profile".
+A window index holds one copy of each row in last-visit order, with
+the URL breaking ties. Count bytes there, so a write need look up only
+its previous visit and the victims. Reserve room first and publish the
+index changes only on a successful commit. A visit normally appends.
+A revisit or eviction shifts entries in memory.
+
+The first start moves the old rows into `history.tdkv` before deleting
+them from `profile.tdkv` and requesting its rewrite. After a crash or
+rollback, each URL keeps the newer timestamp, preferring the separate
+store on a tie. Trim the merged set in one pass. An older td-web still
+opens the version 4 profile and sees only visits made there since the
+move. Clearing history in that older release cannot erase the separate
+store. If opening it or completing the move fails, leave history
+unavailable for this run, report it and retry next start.
+
+**History limits.** Keep up to 50,000 visits and 8 MiB
+(`profile::OWN_HISTORY`). The binding limit is the window's memory.
+These are ranges of medians from two runs of 11 trials each of
+`history_scale_measure` in the
+td-web test profile on x86-64, with synthetic URLs and titles (112
+bytes together with the time and count), no bookmarks and a local
+temporary file. Query time covers the first 256 rows for a six-byte
+miss. Write time covers one new visit to an already full store,
+including eviction, the append, sync and index update. The index column
+counts its charged bytes. The last column includes td-kv's two live
+states at 128 bytes of overhead per row, the table's byte limit twice,
+and the maximum log record at open (four times the byte limit). Replay
+ends before the index is allocated.
+
+| Rows | Table | Query | Write | Index | Open reservation |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 10,000 | 2 MiB | 0.82–1.28 ms | 0.03–0.08 ms | 1.68 MB | 14.4 MiB |
+| 50,000 | 8 MiB | 0.82–0.95 ms | 0.16–0.28 ms | 8.40 MB | 60.2 MiB |
+| 100,000 | 16 MiB | 0.82–1.32 ms | 0.34–0.50 ms | 16.80 MB | 120.4 MiB |
+| 200,000 | 32 MiB | 0.84–1.28 ms | 0.88–1.60 ms | 33.60 MB | 240.8 MiB |
+
+Reserve history within the existing 320 MiB page root (§10). Even
+its opening peak should leave room for the 200 MiB picture term.
+50,000 is the largest size tested that does. For a responsive edit
+the first batch should complete in one display frame. The opt-in
+measurement checks a median below 16 ms. The ordinary suite checks
+that even a miss on a full table reads just one batch on the edit.
+
+At the row limit alone replace the least recent visit. To reclaim
 bytes, drop the least recently visited first. A new address over
 td-url's ordinary 2,048 bytes can reclaim bytes only from other
 addresses over that size. If that would not suffice, leave every
 prior row intact. When a long visit cannot be saved, the status row says
 so without showing the address, unless another message takes precedence.
-`Ctrl+Shift+Backspace` forgets the whole history at once, td-kv's log
-rewritten so its URLs and titles
-leave the file ("The profile", "At rest"), and the status row says how
-many pages went, that the profile refused, or that it forgot them but
-the disk refused the rewrite, which stays owed ("The profile",
-"Rewrites owed"). A refused write leaves the previous visits intact.
-The window keeps its back and forward steps (§8) separately in memory.
+
+In the `Ctrl+Alt+H` picker (§8), remove a page, its exact host across
+schemes and ports, or the last hour. A row aggregates all visits to its
+URL, so the time test takes the row's last visit and removes that whole
+row. These operations leave the saved tab list alone.
+`Ctrl+Shift+Backspace` clears the restart list first, then forgets the
+whole history. If the first commit fails, leave both intact. If only
+the second fails, visits remain but restoration is already off.
+Every explicit removal asks td-kv to rewrite the affected logs so the
+URLs and titles leave the files ("The profile", "At rest"). Report a
+refusal or a rewrite that stays owed ("Rewrites owed"). The window
+keeps its back and forward steps (§8) separately in memory.
 
 **Session restoration.** The browser menu's Restore on launch opts
 in to saving ordinary HTTP and HTTPS addresses. Every five seconds
@@ -1683,12 +1732,13 @@ absolute URL the profile kept, followed as one the person typed
 (`Context::SameSite` for its cookies): a list td-web wrote is no site
 of the target's, and the person chose the address from it.
 
-- **History** (`Ctrl+H`, seam action `history`): the pages visited, the
-  most recent first, each a link named by its title, else its URL, with
-  its visits. Count each entry that would exceed 1 MiB in
-  `N more not shown` and continue with later entries. It says
-  `Ctrl+Shift+Backspace` forgets them. In a window with no profile the
-  status row says `no history is kept`.
+- **History** (`Ctrl+H`, seam action `history`) lists up to the 256
+  most recently visited pages, newest first, named by title or URL,
+  with their visit counts. Count older pages and any entry that would
+  exceed 1 MiB in `N more not shown`. Continue past an oversized link.
+  `Ctrl+Alt+H` searches all visits and `Ctrl+Shift+Backspace` forgets
+  them. In private mode or without a history store the status row says
+  `no history is kept`.
 - **Bookmarks** (`Ctrl+Shift+O`, seam action `bookmarks`): by folder,
   those in none first under `No folder`, then the folders by name, each
   a heading and its links in the order added, named by their titles,
@@ -2239,9 +2289,12 @@ once at least `MIN_TYPED` (2) bytes are typed (`suggest.rs`): at most
 `MAX_SUGGESTIONS` (5). Address prefixes come first, including prefixes
 after the scheme or a leading www. Within each group put saved
 bookmarks first and show a URL only once. Break ties by the most
-visited first, then the most recently
-visited, read in one snapshot of the profile and copied into the
-window's budget. A clickable list under the field shows the URLs,
+visited first, then the most recently visited. Search bookmarks and
+the newest 256 visits on the edit, then another 256 visits per poll.
+Carry only the five best rows forward in the window budget. A new edit
+starts over. A change to the history or focus, a press or stepping
+through the results stops the pending search, so the chosen row stays
+put. A clickable list under the field shows the URLs,
 with titles beside them when they fit. The list covers the strip and
 page without passing a click through. The status row names the first (`Down: URL and
 more`) unless the edit said something of its own. `Down` puts the
@@ -2395,11 +2448,24 @@ click a result. Escape, focus loss, resizing or a press outside
 dismisses the list. Input stays out of the page, including a paste
 delivered after dismissal.
 
-History and bookmark search use this same window control with up to
-as many entries as their tables keep (1,000 visits, 20,000 bookmarks)
-copied under the window budget, newest first. Opening a
-result follows its URL as a person's choice. Search history is disabled
-in private mode. A bookmark's label includes its folder. Ctrl+Shift+D
+History and bookmark search use this same window control. Opening a
+result follows its URL as a person's choice. History search is disabled
+in private mode. Ctrl+Alt+H starts with the newest visits. PageDown
+asks for older visits and PageUp for newer ones. Each edit starts at
+the newest again. Read at most one batch of visits per input or poll
+and keep only the matches in that batch under the window budget.
+On a miss, continue on the next poll until a match or the end.
+
+In history search Ctrl+Delete offers to forget the selected page.
+Tab and Shift+Tab cycle between that page, all pages on its exact host
+and all pages last visited in the past hour, across hosts. The status
+row shows the address and scrolls as for bookmarks. A second fresh
+Ctrl+Delete confirms. Refuse removal if the history changed meanwhile.
+Retire the response cache, refresh the displayed history and drop
+parked lists that could still show forgotten pages.
+
+Bookmark search copies up to 20,000 entries under the window budget,
+newest first. A bookmark's label includes its folder. Ctrl+Shift+D
 opens the selected bookmark's folder editor. Press Ctrl+Delete twice
 to remove the selected bookmark. The first press shows the address in
 the status row, cut to fit, and Left, Right, Home and End then scroll
@@ -4213,12 +4279,13 @@ relayout does not fit beside it and lets the old layout go first.
 - the store of site files, 20.9 MB (§6, "Site files"): its budget,
   `origins::MEMORY`, the images waiting and one beside them with the names
   of the files, and its writer's stack;
-- the stores beside it, 36.0 MB: of the bookmarks and of the cookies, each
+- the bookmarks and cookies beside it, 36.0 MB, each
   the bytes of its table and what its rows are reckoned at, twice. The
   record of an import's commit, whose buffer grows to twice the table's
   bytes, and that of a replay, at most the file (32 MiB), are not in it:
   for their moment they take the margin under `memory-high` and what the
-  jail has above that;
+  jail has above that. The separate history store and index are charged
+  inside the page root (§6, "History limits");
 - the filter lists, 6.8 MB: their index's budget, `blocking::INDEX`
   (3 MiB and its control block), and the 3.5 MiB of their text it reads,
   resident once read ("Blocking");

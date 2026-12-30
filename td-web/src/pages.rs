@@ -5,7 +5,7 @@
 
 use core::fmt;
 
-use td_alloc::{Budget, BudgetError, BudgetString, BudgetVec};
+use td_alloc::{Budget, BudgetError, BudgetString};
 use td_page::tree::MAX_OWN_MARKUP;
 
 use crate::bookmarks;
@@ -100,57 +100,39 @@ impl Html {
 /// those past the page's bound are counted, not listed.
 pub fn history(profile: &Profile, budget: &Budget) -> Result<BudgetString, BudgetError> {
     let mut html = Html::new(budget)?;
-    profile.scan(&profile::HISTORY, |found| {
-        let mut rows: BudgetVec<(u64, &[u8], &[u8])> =
-            td_alloc::BudgetVec::with_capacity(budget, profile::HISTORY.rows)?;
-        let _ = html.raw(
-            "<!doctype html><title>History</title><h1>History</h1>\
-             <p>The pages td-web visited, the latest first. Ctrl+Alt+H searches them. \
-             Ctrl+Shift+Backspace forgets them all.</p><ol>",
-        );
-        let mut beyond = 0usize;
-        for (key, value) in found {
-            let Some(last) = crate::history::last_visit(value) else {
-                continue;
-            };
-            if rows.push_within_capacity((last, key, value)).is_err() {
-                beyond = beyond.saturating_add(1);
-            }
+    let _ = html.raw(
+        "<!doctype html><title>History</title><h1>History</h1>\
+         <p>The pages td-web visited, the latest first. Ctrl+Alt+H searches them. \
+         Ctrl+Shift+Backspace forgets them all.</p><ol>",
+    );
+    let mut shown = 0usize;
+    let count = crate::history::recent(profile, 0, |url, value| {
+        let Some((visits, title)) = crate::history::visits_and_title(value) else {
+            return;
+        };
+        let written = html.entry(|html| {
+            html.raw("<li><a href=\"")?;
+            html.escaped(url)?;
+            html.raw("\">")?;
+            html.escaped(if title.is_empty() { url } else { title })?;
+            html.raw("</a> · ")?;
+            html.number(visits)?;
+            html.raw(if visits == 1 { " visit" } else { " visits" })?;
+            html.raw("</li>")
+        });
+        if written.is_ok() {
+            shown = shown.saturating_add(1);
         }
-        rows.sort_unstable_by_key(|row| core::cmp::Reverse(row.0));
-        let mut shown = 0usize;
-        for &(_, key, value) in rows.iter() {
-            let (Ok(url), Some((visits, title))) = (
-                core::str::from_utf8(key),
-                crate::history::visits_and_title(value),
-            ) else {
-                continue;
-            };
-            let written = html.entry(|html| {
-                html.raw("<li><a href=\"")?;
-                html.escaped(url)?;
-                html.raw("\">")?;
-                html.escaped(if title.is_empty() { url } else { title })?;
-                html.raw("</a> · ")?;
-                html.number(visits)?;
-                html.raw(if visits == 1 { " visit" } else { " visits" })?;
-                html.raw("</li>")
-            });
-            if written.is_ok() {
-                shown = shown.saturating_add(1);
-            }
-        }
-        html.tail("</ol>");
-        let left = rows.len().saturating_sub(shown).saturating_add(beyond);
-        if left > 0 {
-            html.tail("<p>");
-            let _ = html.number(left);
-            html.tail(" more not shown here: Ctrl+Alt+H finds them.</p>");
-        } else if shown == 0 {
-            html.tail("<p>No pages are kept.</p>");
-        }
-        Ok::<(), BudgetError>(())
-    })?;
+    });
+    html.tail("</ol>");
+    let left = count.saturating_sub(shown);
+    if left > 0 {
+        html.tail("<p>");
+        let _ = html.number(left);
+        html.tail(" more not shown here: Ctrl+Alt+H finds them.</p>");
+    } else if shown == 0 {
+        html.tail("<p>No pages are kept.</p>");
+    }
     Ok(html.text)
 }
 
@@ -390,6 +372,8 @@ mod tests {
             write.put(&crate::profile::HISTORY, key.as_bytes(), &value);
         }
         write.commit().unwrap();
+        drop(profile);
+        let profile = profile_in(&dir);
         let page = history(&profile, &Budget::new(4 << 20).unwrap()).unwrap();
         assert!(page.contains("example.org/second/"));
         assert!(page.contains("example.org/short"));

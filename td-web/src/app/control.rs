@@ -939,7 +939,7 @@ mod tests {
         app.message = None;
         app.keep_profile(crate::profile::open_at(&file, &aside));
         let facts = state(&mut app);
-        assert!(has(&facts, "profile=kept 165"), "{facts:?}");
+        assert!(has(&facts, "profile=kept 190"), "{facts:?}");
         assert!(!facts.iter().any(|f| f.starts_with("line=nothing")));
         let mut second = crate::app::tests::app(site());
         second.keep_profile(crate::profile::open_at(&file, &aside));
@@ -957,7 +957,7 @@ mod tests {
         let mut third = crate::app::tests::app(site());
         third.keep_profile(crate::profile::open_at(&file, &aside));
         let facts = state(&mut third);
-        assert!(has(&facts, "profile=kept 165"), "{facts:?}");
+        assert!(has(&facts, "profile=kept 190"), "{facts:?}");
         assert!(
             has(
                 &facts,
