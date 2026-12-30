@@ -1255,8 +1255,11 @@ private desktop-tasks index holds up to 32 IDs, phases, log cursors
 and goals of up to 180 printable ASCII characters. A leading `+` on
 the decimal cursor marks a new completion or request for input. A
 leading `0` before the number marks a goal the person gave, in the
-panel or on the command line; one the desktop model wrote has none, and
-so has one whose writer is not known. Older readers still parse the
+panel or on the command line. One the desktop model started has none,
+nor has one it resumed, one started by a command td-agent ran in an
+unconfined workspace or for the prompt (`TD_AGENT_TOOL` in its
+environment), and one whose giver is not known. The person resuming such
+a goal does not make it theirs. Older readers still parse the
 cursor. Serialize updates
 under desktop-tasks.lock and replace the index atomically. An update
 releases the lock with `LOCK_UN` before closing it, as a review slot's
@@ -1454,7 +1457,7 @@ any other program needs none of its own: the model finds how one is
 called in its help or, for td's, in the source and documentation. It
 runs `sh -c` as the person, in their home, outside any jail, with a
 command's environment and what locates their session and SSH agent
-(`git::kept_env`), no input and no terminal. It is stopped after 120
+(`git::kept_env`), `TD_AGENT_TOOL`, no input and no terminal. It is stopped after 120
 seconds, as a conversation's command is (`shell::DEFAULT_TIMEOUT`), or
 after the `timeout_seconds` the call gives, which can be all the time
 the task has left but 30 seconds, kept for the model to say what came of
@@ -1487,9 +1490,11 @@ so that a page or a window read before it shows. The text of those
 reads is left out, as a conversation's is. Allowed by both stages, the
 command runs with nobody asked.
 
-A background goal the person gave is their request. One the desktop
-model wrote is not, since a page could have asked for it: the classifier
-is not asked about its commands, and in a later request's history the
+A background goal the person gave is their request while it is the one
+that runs. A goal the desktop model started or resumed is not, since a
+page could have asked for it, also when the person once gave one in the
+same words: the classifier
+is not asked about its commands. In a later request's history any
 goal is among the answers, not in `human`. A command is also the
 person's, with the classifier not asked, once they refused one in the
 task, and when it is the third same call in a row.
@@ -5624,7 +5629,8 @@ when it reads a meta. A meta written before reads as jailed.
 Its tool hosts are td-agent's own `tool-host`, started by the
 conversation process outside td-jail, one per call as a jailed
 instance is (§12), with its roots and td-txt named by their real paths,
-`--whole-environment` and the conversation process's own environment, so
+`--whole-environment` and the conversation process's own environment with
+`TD_AGENT_TOOL` set, by which `td-agent tasks` knows a model's command, so
 `HOME` is the human's own, and in a process group of its own. With `TD_AGENT_TXT` unset, `grep` and `sed`
 are refused by name and the other tools run; one set but not an
 absolute path to an executable refuses the workspace's tools, saying

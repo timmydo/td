@@ -217,18 +217,27 @@ pub fn keep_whole_environment() {
     WHOLE_ENVIRONMENT.store(true, Ordering::Relaxed);
 }
 
+/// Set for a command a model runs with everything the person has, so that
+/// td-agent, run by it, does not take it for the person.
+pub const TOOL: &str = "TD_AGENT_TOOL";
+
 /// The environment a call's process gets: `PATH`, `HOME`, `TMPDIR` and
 /// `LANG`, the jail's CA settings when present, and `TERM=dumb` (§8).
 /// Unconfined workspaces keep the tool host's whole environment.
 pub fn environment() -> Vec<(OsString, OsString)> {
     if WHOLE_ENVIRONMENT.load(Ordering::Relaxed) {
-        let mut env: Vec<(OsString, OsString)> = std::env::vars_os()
-            .filter(|(name, _)| name != "TERM")
-            .collect();
-        env.push(("TERM".into(), "dumb".into()));
-        return env;
+        return whole_environment(std::env::vars_os());
     }
     confined_environment(|key| std::env::var_os(key))
+}
+
+fn whole_environment(
+    vars: impl Iterator<Item = (OsString, OsString)>,
+) -> Vec<(OsString, OsString)> {
+    let mut env: Vec<(OsString, OsString)> = vars.filter(|(name, _)| name != "TERM").collect();
+    env.push(("TERM".into(), "dumb".into()));
+    env.push((TOOL.into(), "1".into()));
+    env
 }
 
 fn confined_environment(lookup: impl Fn(&str) -> Option<OsString>) -> Vec<(OsString, OsString)> {
@@ -767,6 +776,19 @@ mod tests {
         assert_eq!(
             confined_environment(|_| None),
             [("TERM".into(), "dumb".into())]
+        );
+        // One with everything the person has says a model runs it.
+        let vars = [
+            ("TERM".into(), "xterm".into()),
+            ("HOME".into(), "/h".into()),
+        ];
+        assert_eq!(
+            whole_environment(vars.into_iter()),
+            [
+                ("HOME".into(), "/h".into()),
+                ("TERM".into(), "dumb".into()),
+                (TOOL.into(), "1".into())
+            ]
         );
         for (name, _) in environment {
             assert!(

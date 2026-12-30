@@ -212,7 +212,8 @@ impl Asked<'_> {
     }
 
     /// The person's messages, a spoken request by its words, and what they
-    /// were answered. A goal a model wrote is not one of them.
+    /// were answered. A goal is the person's message only while it is the
+    /// one that runs and they gave it; an earlier one is with the answers.
     fn said(
         &self,
         (admission, instructions): (&Alloc, &Instructions),
@@ -221,19 +222,22 @@ impl Asked<'_> {
     ) -> Result<(Vec<String>, String), &'static str> {
         let mut answers = self.answers.clone();
         let mut human = Vec::new();
-        for text in &self.human {
-            let written = crate::tasks::by_model(self.root, text)
-                .map_err(|_| "the desktop tasks could not be read")?;
-            if written {
+        let (last, earlier) = self.human.split_last().ok_or("there is no request")?;
+        for text in earlier {
+            if crate::tasks::is_goal(text) {
                 answers.push_str(text);
                 answers.push('\n');
             } else {
                 human.push(text.clone());
             }
         }
-        if human.last() != self.human.last() {
-            return Err("td-agent wrote this goal itself, so it is not your request");
+        if crate::tasks::is_goal(last)
+            && !crate::tasks::runs_the_persons(self.root, last)
+                .map_err(|_| "the desktop tasks could not be read")?
+        {
+            return Err("td-agent started this goal itself, so it is not your request");
         }
+        human.push(last.clone());
         if let Some(last) = human.last_mut().filter(|text| *text == VOICE) {
             let clip = self
                 .clip
@@ -567,6 +571,7 @@ fn run(
 ) -> Result<crate::shell::Exit, String> {
     let mut sh = crate::shell::shell(command, home, false);
     sh.envs(crate::git::kept_env());
+    sh.env(crate::shell::TOOL, "1");
     sh.env_remove("SSL_CERT_FILE").env_remove("SSL_CERT_DIR");
     let stop = AtomicBool::new(false);
     std::thread::scope(|scope| {
@@ -1039,17 +1044,26 @@ mod tests {
     }
 
     #[test]
-    fn a_goal_a_model_wrote_is_not_the_persons_request() {
+    fn a_goal_a_model_started_is_not_the_persons_request() {
         const NAME: &str =
-            "screen::command::tests::a_goal_a_model_wrote_is_not_the_persons_request";
+            "screen::command::tests::a_goal_a_model_started_is_not_the_persons_request";
         let Some(root) = std::env::var_os("TD_TEST_COMMAND_CHILD") else {
             return child(NAME);
         };
         let root = Path::new(&root);
         let state = crate::store::StateDir::at(root.into());
         state.ensure().unwrap();
+        // The person once gave the goal the model starts again.
+        let own = crate::tasks::command(&state, "start take x").unwrap();
+        let own = own.split_once(' ').unwrap().0;
+        crate::tasks::command(&state, &format!("cancel {own}")).unwrap();
         crate::tasks::from_prompt(root, "start take x").unwrap();
         crate::tasks::command(&state, "start keep y").unwrap();
+        let index = root.join("desktop-tasks");
+        let running = std::fs::read_to_string(&index)
+            .unwrap()
+            .replace(" queued ", " running ");
+        std::fs::write(&index, running).unwrap();
         let goal = |goal: &str| {
             format!("Inspect first. Avoid repeats. If blocked reply NEED INPUT. Goal: {goal}")
         };
@@ -1061,18 +1075,22 @@ mod tests {
         }
         .run("echo ran");
         assert!(told.unwrap().contains("the person refused it"));
-        assert!(shown[0].1.contains("wrote this goal itself"), "{shown:?}");
+        assert!(shown[0].1.contains("started this goal itself"), "{shown:?}");
         assert_eq!(spent, 0);
         assert!(provider.requests().is_empty());
 
-        // Before the person's words it is text a model wrote.
+        // A goal before the person's words is text among the answers.
         for human in [&[persons.as_str()][..], &[&models, "yes"]] {
-            let (told, ..) = Case {
+            let (told, shown, _) = Case {
                 human,
                 ..plain(root)
             }
             .run("echo ran");
-            assert!(told.unwrap().contains("Allowed by the classifier"));
+            let told = told.unwrap();
+            assert!(
+                told.contains("Allowed by the classifier"),
+                "{told} {shown:?}"
+            );
         }
         let requests: Vec<String> = provider.requests().iter().map(|r| r.text()).collect();
         let last = requests

@@ -215,16 +215,21 @@ pub(crate) fn from_prompt(root: &Path, line: &str) -> Result<String, String> {
     change(&StateDir::at(path.into()), line, false)
 }
 
-/// Whether `question` is a goal's and no goal the person gave asks it: a
-/// model wrote it, or it is not known who did. A removed goal is not.
-pub(crate) fn by_model(root: &Path, question: &str) -> Result<bool, String> {
-    let watch = question.starts_with("Inspect ") && question.contains(WATCH);
-    if !watch && !question.starts_with(GOAL) {
-        return Ok(false);
-    }
-    Ok(!load(root)?
+/// Whether `question` has the form of a goal's, whoever gave the goal.
+pub(crate) fn is_goal(question: &str) -> bool {
+    question.starts_with(GOAL) || (question.starts_with("Inspect ") && question.contains(WATCH))
+}
+
+/// Whether the goal running now, whose question is `question`, is one the
+/// person gave. Another goal of the same words, ended or waiting, says
+/// nothing of this one.
+pub(crate) fn runs_the_persons(root: &Path, question: &str) -> Result<bool, String> {
+    let tasks = load(root)?;
+    let mut running = tasks
         .iter()
-        .any(|t| t.typed && t.question() == question))
+        .filter(|t| t.phase == Phase::Running && t.question() == question)
+        .peekable();
+    Ok(running.peek().is_some() && running.all(|t| t.typed))
 }
 
 pub(crate) fn managed(state: &StateDir) -> Result<impl Fn(&Id) -> bool, String> {
@@ -282,12 +287,14 @@ pub(crate) fn command(state: &StateDir, line: &str) -> Result<String, String> {
     change(state, line, true)
 }
 
+/// `line` of the desktop model or, with `typed`, of the person. A goal is
+/// the person's while they alone started and resumed it.
 fn change(state: &StateDir, line: &str, typed: bool) -> Result<String, String> {
     let root = state.root();
     if let Some(spec) = line.strip_prefix("profile ") {
         if let Some(name) = spec.strip_prefix("restore ") {
             profiles::run(root, &error_in(&A, format_args!("show {name}")))?;
-            return command(
+            return change(
                 state,
                 &error_in(
                     &A,
@@ -295,6 +302,7 @@ fn change(state: &StateDir, line: &str, typed: bool) -> Result<String, String> {
                         "start Restore desktop profile {name}. Keep unrelated windows open."
                     ),
                 ),
+                typed,
             );
         }
         return profiles::run(root, spec);
@@ -398,6 +406,7 @@ fn change(state: &StateDir, line: &str, typed: bool) -> Result<String, String> {
         _ => return Err(err(HELP)),
     };
     if next == Phase::Ready {
+        t.typed &= typed;
         if let Some(w) = &mut t.watch {
             w.wakes = 0;
         }
@@ -633,7 +642,9 @@ pub fn cli(state: &StateDir, program: &Path, args: &[String]) -> Result<(), Stri
         let sep = if line.is_empty() { "" } else { " " };
         write_fmt_in(&A, &mut line, format_args!("{sep}{word}")).map_err(|_| String::new())?;
     }
-    let output = command(state, &line)?;
+    // A command td-agent runs for a model is not the person's own.
+    let typed = std::env::var_os(crate::shell::TOOL).is_none();
+    let output = change(state, &line, typed)?;
     if line.starts_with("profile restore ")
         || line.starts_with("watch ")
         || line.starts_with("start ")
@@ -884,9 +895,94 @@ mod tests {
             (one.typed, one.cursor, two.typed, two.cursor),
             (false, 0, true, 7)
         );
-        assert_eq!(by_model(root.path(), &one.question()), Ok(true));
-        assert_eq!(by_model(root.path(), &two.question()), Ok(false));
-        assert_eq!(by_model(root.path(), "two"), Ok(false));
+    }
+    #[test]
+    fn a_goal_is_the_persons_only_while_theirs_alone_runs() {
+        let root = td_fs::TempDir::new("desktop-goal-runs").unwrap();
+        let state = StateDir::at(root.path().into());
+        state.ensure().unwrap();
+        let root = root.path();
+        let id = |made: String| made.split_once(' ').unwrap().0.to_string();
+        let phase = |id: &str, phase: Phase| {
+            let mut tasks = load(root).unwrap();
+            tasks
+                .iter_mut()
+                .find(|t| t.id.as_str() == id)
+                .unwrap()
+                .phase = phase;
+            save(root, &tasks).unwrap();
+        };
+        let persons = id(command(&state, "start send x").unwrap());
+        let question = load(root).unwrap().first().unwrap().question();
+        assert!(is_goal(&question) && !is_goal("send x"));
+        let own = || runs_the_persons(root, &question).unwrap();
+        for ended in [Phase::Ready, Phase::Paused, Phase::Input, Phase::Done] {
+            phase(&persons, ended);
+            assert!(!own());
+        }
+        phase(&persons, Phase::Running);
+        assert!(own());
+
+        // The same words from the model, beside the person's goal or in
+        // place of one that ended or went.
+        let models = id(from_prompt(root, "start send x").unwrap());
+        phase(&models, Phase::Running);
+        assert!(!own());
+        phase(&persons, Phase::Done);
+        assert!(!own());
+        command(&state, &format!("remove {persons}")).unwrap();
+        assert!(!own());
+
+        // Started again by the model, the person's goal is not theirs, and
+        // the model's does not become theirs when they resume it.
+        phase(&models, Phase::Paused);
+        command(&state, &format!("resume {models}")).unwrap();
+        phase(&models, Phase::Running);
+        assert!(!own());
+        phase(&models, Phase::Done);
+        let again = id(command(&state, "start send x").unwrap());
+        for (by_model, theirs) in [(false, true), (true, false)] {
+            phase(&again, Phase::Input);
+            let line = format!("resume {again}");
+            if by_model {
+                from_prompt(root, &line).unwrap();
+            } else {
+                command(&state, &line).unwrap();
+            }
+            phase(&again, Phase::Running);
+            assert_eq!(own(), theirs);
+        }
+        let watch = change(&state, "watch term send x", false).unwrap();
+        phase(&id(watch), Phase::Running);
+        let question = load(root).unwrap().last().unwrap().question();
+        assert!(is_goal(&question) && !runs_the_persons(root, &question).unwrap());
+    }
+    #[test]
+    fn a_goal_started_by_a_models_command_is_not_the_persons() {
+        const NAME: &str = "tasks::tests::a_goal_started_by_a_models_command_is_not_the_persons";
+        const ROOT: &str = "TD_TEST_GOAL_ROOT";
+        if let Some(root) = std::env::var_os(ROOT) {
+            // Saved before the broker, which is not there, is woken.
+            let words = ["start".to_string(), "send x".to_string()];
+            let _ = cli(
+                &StateDir::at(root.into()),
+                Path::new("/no/td-agent"),
+                &words,
+            );
+            return;
+        }
+        for marked in [false, true] {
+            let root = td_fs::TempDir::new("desktop-goal-cli").unwrap();
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", NAME]).env(ROOT, root.path());
+            child.env_remove(crate::shell::TOOL);
+            if marked {
+                child.env(crate::shell::TOOL, "1");
+            }
+            assert!(child.status().unwrap().success());
+            let tasks = load(root.path()).unwrap();
+            assert_eq!(tasks.first().unwrap().typed, !marked);
+        }
     }
     #[test]
     fn desktop_tasks_reopen_pause_resume_and_finish() {

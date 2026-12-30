@@ -220,7 +220,7 @@ td-agent/src/schedule.rs	allocation-macro	31
 td-agent/src/schedule.rs	unchecked-growth-or-clone	19
 td-agent/src/screen/command.rs	allocating-conversion	6
 td-agent/src/screen/command.rs	allocation-macro	8
-td-agent/src/screen/command.rs	unchecked-growth-or-clone	15
+td-agent/src/screen/command.rs	unchecked-growth-or-clone	17
 td-agent/src/servers.rs	allocating-conversion	6
 td-agent/src/servers.rs	allocation-macro	5
 td-agent/src/servers.rs	heap-owner	2
@@ -232,7 +232,7 @@ td-agent/src/serving.rs	unchecked-growth-or-clone	38
 td-agent/src/shell.rs	allocating-conversion	10
 td-agent/src/shell.rs	allocation-macro	27
 td-agent/src/shell.rs	heap-owner	2
-td-agent/src/shell.rs	unchecked-growth-or-clone	34
+td-agent/src/shell.rs	unchecked-growth-or-clone	35
 td-agent/src/skills.rs	allocating-conversion	7
 td-agent/src/skills.rs	unchecked-growth-or-clone	2
 td-agent/src/sse.rs	unchecked-growth-or-clone	3
