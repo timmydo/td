@@ -5,6 +5,9 @@ mod builders;
 
 #[path = "integrate/forced.rs"]
 mod forced;
+#[path = "integrate/hand.rs"]
+mod hand;
+pub(super) use hand::Hands;
 #[path = "integrate/issues.rs"]
 mod issues;
 #[path = "integrate/keys.rs"]
@@ -213,28 +216,8 @@ impl Plan {
         self.pass_on(f, TOPIC, pin, previous)
     }
     fn pass_on(&self, f: &Fixture, topic: &str, pin: &str, previous: u64) {
-        let next = (previous + 1).to_string();
-        assert_eq!(
-            f.run(&[
-                "start-check",
-                "repo",
-                topic,
-                pin,
-                &self.context,
-                &previous.to_string()
-            ]),
-            format!("{next}\n")
-        );
-        f.run(&[
-            "finish-check",
-            "repo",
-            topic,
-            pin,
-            &self.context,
-            &next,
-            "pass",
-            EVIDENCE,
-        ]);
+        let job = f.begin(topic, pin, &self.context, previous);
+        f.end(&job, "pass", EVIDENCE);
     }
     fn approve(&self, f: &Fixture, attempt: &str) {
         f.run(&[
@@ -273,46 +256,23 @@ fn approve_one_current_pass_and_recheck_on_retry() {
         p.status(&f),
         format!("approved 1 {EVIDENCE} 1 {EVIDENCE}\n")
     );
-    f.run(&["start-check", "repo", TOPIC, &pin, &p.context, "1"]);
-    assert_eq!(p.status(&f), format!("stale 2 - 1 {EVIDENCE}\n"));
-    let second = ["approve", "repo", &p.ticket, &tip, "2", EVIDENCE];
-    f.reject(&second);
-    f.run(&[
-        "finish-check",
-        "repo",
-        TOPIC,
-        &pin,
-        &p.context,
-        "2",
-        "pass",
-        EVIDENCE,
-    ]);
-    f.reject(&second);
-    assert_eq!(p.status(&f), format!("stale 2 {EVIDENCE} 1 {EVIDENCE}\n"));
     let q = prepare(&f, &pin, &base, &tip, "1");
-    q.approve(&f, "2");
+    assert_eq!(p.status(&f), format!("stale 1 {EVIDENCE} 1 {EVIDENCE}\n"));
+    f.reject(&["approve", "repo", &q.ticket, &tip, "2", EVIDENCE]);
+    q.approve(&f, "1");
     f.run(&["mark-review", "repo", TOPIC, &pin, "0", "deferred"]);
     f.reject(&["prepare", "repo", TOPIC, &pin, &base, &tip, WHO, "2"]);
     f.run(&["mark-review", "repo", TOPIC, &pin, "1", "pending"]);
     assert!(q.status(&f).starts_with("stale "));
     let r = prepare(&f, &pin, &base, &tip, "2");
     f.run(&["protect-main", "repo", &base, "1", "branch", SUITE]);
-    f.reject(&["approve", "repo", &r.ticket, &tip, "2", EVIDENCE]);
+    f.reject(&["approve", "repo", &r.ticket, &tip, "1", EVIDENCE]);
     assert!(r.status(&f).starts_with("stale "));
     let s = prepare(&f, &pin, &base, &tip, "3");
     assert_eq!(s.status(&f), "unchecked 0 - 0 -\n");
-    f.run(&["start-check", "repo", TOPIC, &pin, &s.context, "0"]);
+    f.begin(TOPIC, &pin, &s.context, 0);
     assert_eq!(s.status(&f), "running 1 - 0 -\n");
-    f.run(&[
-        "finish-check",
-        "repo",
-        TOPIC,
-        &pin,
-        &s.context,
-        "1",
-        "fail",
-        EVIDENCE,
-    ]);
+    f.finish(TOPIC, &pin, &s.context, 1, "fail", EVIDENCE);
     assert_eq!(s.status(&f), format!("fail 1 {EVIDENCE} 0 -\n"));
     f.reject(&["approve", "repo", &s.ticket, &tip, "1", EVIDENCE]);
     let r = f
@@ -468,10 +428,9 @@ fn land_prefix_racing_and_require_fresh_approval() {
     let p = prepare(&f, &pin, &base, &first, "1");
     p.pass(&f, &pin, 0);
     p.approve(&f, "1");
-    p.pass(&f, &pin, 1);
-    f.reject(&p.land());
     let q = prepare(&f, &pin, &base, &first, "2");
-    q.approve(&f, "2");
+    f.reject(&p.land());
+    q.approve(&f, "1");
     f.race(&q.land());
     assert!(f.run(&["inbox", "repo"]).contains(&tip));
     let r = prepare(&f, &pin, &first, &tip, "3");
@@ -1002,7 +961,6 @@ fn recover_landing_log_from_generation_without_a_live_topic() {
     p.approve(&f, "1");
     f.run(&p.land());
     f.run(&["fork-ref", "repo", MAIN, &first, "refs/heads/gap"]);
-    p.pass(&f, &pin, 1);
     let q = prepare(&f, &pin, &first, &tip, "1");
     q.pass(&f, &pin, 0);
     q.approve(&f, "1");
@@ -1125,26 +1083,10 @@ fn split_checks_reuse_full_pass_but_require_live_record_pass() {
         p.status(&f),
         format!("approved 1 {EVIDENCE} 1 {EVIDENCE} pass 1 {EVIDENCE} 1 {EVIDENCE}\n")
     );
-    f.run(&["start-check", "repo", TOPIC, &pin, &p.ticket, "1"]);
-    assert_eq!(
-        p.status(&f),
-        format!("stale 1 {EVIDENCE} 1 {EVIDENCE} running 2 - 1 {EVIDENCE}\n")
-    );
-    f.reject(&p.land());
-    f.run(&[
-        "finish-check",
-        "repo",
-        TOPIC,
-        &pin,
-        &p.ticket,
-        "2",
-        "pass",
-        EVIDENCE,
-    ]);
+    let onto = advance_main(&f, &base, 5);
     assert!(p.status(&f).starts_with("stale "));
     assert!(f.run(&["queue", "repo"]).contains("1 stale "));
     f.reject(&p.land());
-    let onto = advance_main(&f, &base, 5);
     let q = prepare(&f, &pin, &onto, &tip, "1");
     assert_eq!(q.context, p.context);
     assert!(q.status(&f).starts_with("await-record "));
@@ -1156,53 +1098,32 @@ fn split_checks_reuse_full_pass_but_require_live_record_pass() {
         "approve", "repo", &q.ticket, &q.tip, "1", EVIDENCE, "1", SUITE,
     ]);
     accept(&f, &q);
-    q.pass(&f, &pin, 1);
-    f.reject(&q.land());
     let r = prepare(&f, &pin, &onto, &tip, "2");
-    f.run(&["start-check", "repo", TOPIC, &pin, &r.ticket, "0"]);
-    f.run(&[
-        "finish-check",
-        "repo",
-        TOPIC,
-        &pin,
-        &r.ticket,
-        "1",
-        "fail",
-        SUITE,
-    ]);
+    f.reject(&q.land());
+    f.begin(TOPIC, &pin, &r.ticket, 0);
+    f.finish(TOPIC, &pin, &r.ticket, 1, "fail", SUITE);
     assert_eq!(
         r.status(&f),
-        format!("fail 2 {EVIDENCE} 0 - fail 1 {SUITE} 0 -\n")
+        format!("fail 1 {EVIDENCE} 0 - fail 1 {SUITE} 0 -\n")
     );
     assert!(f.run(&["queue", "repo"]).contains("pending 3 fail "));
     f.reject(&[
-        "approve", "repo", &r.ticket, &r.tip, "2", EVIDENCE, "1", SUITE,
+        "approve", "repo", &r.ticket, &r.tip, "1", EVIDENCE, "1", SUITE,
     ]);
-    for (prev, n) in [("1", "2"), ("2", "3")] {
-        f.run(&["start-check", "repo", TOPIC, &pin, &r.ticket, prev]);
-        f.run(&[
-            "finish-check",
-            "repo",
-            TOPIC,
-            &pin,
-            &r.ticket,
-            n,
-            "pass",
-            SUITE,
-        ]);
-    }
+    f.begin(TOPIC, &pin, &r.ticket, 1);
+    f.finish(TOPIC, &pin, &r.ticket, 2, "pass", SUITE);
     f.run(&[
-        "approve", "repo", &r.ticket, &r.tip, "2", EVIDENCE, "3", SUITE,
+        "approve", "repo", &r.ticket, &r.tip, "1", EVIDENCE, "2", SUITE,
     ]);
     f.db.restart();
     f.run(&r.land());
     assert_eq!(
         r.status(&f),
-        format!("landed 2 {EVIDENCE} 2 {EVIDENCE} pass 3 {SUITE} 3 {SUITE}\n")
+        format!("landed 1 {EVIDENCE} 1 {EVIDENCE} pass 2 {SUITE} 2 {SUITE}\n")
     );
     assert!(f
         .run(&["landing-log", "repo"])
-        .ends_with(&format!(" 2 {EVIDENCE} 3 {SUITE} unreviewed -\n")));
+        .ends_with(&format!(" 1 {EVIDENCE} 2 {SUITE} unreviewed -\n")));
 }
 
 #[test]

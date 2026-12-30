@@ -1,4 +1,5 @@
 use super::*;
+use standing::order::Peer;
 
 const IDENTITY: &str = "Scheduler <s@example.test>";
 const PREPARE: &[&str] = &["prepare-queue", "repo", IDENTITY];
@@ -134,18 +135,9 @@ fn competing_passes_keep_current_work_and_reopen_explicitly() {
     let p = latest(&f, &pin);
     p.pass(&f, &pin, 0);
     assert_eq!(f.run(PREPARE), "");
-    f.run(&["start-check", "repo", TOPIC, &pin, &p.ticket, "0"]);
+    f.begin(TOPIC, &pin, &p.ticket, 0);
     assert_eq!(f.run(PREPARE), "");
-    f.run(&[
-        "finish-check",
-        "repo",
-        TOPIC,
-        &pin,
-        &p.ticket,
-        "1",
-        "fail",
-        SUITE,
-    ]);
+    f.finish(TOPIC, &pin, &p.ticket, 1, "fail", SUITE);
     assert_eq!(f.run(PREPARE), "");
     for (n, state) in ["deferred", "pending"].into_iter().enumerate() {
         f.run(&["mark-review", "repo", TOPIC, &pin, &n.to_string(), state]);
@@ -237,18 +229,7 @@ fn conflict_does_not_displace_a_ticket() {
     assert!(both.find("id=\"land\"").unwrap() < both.find("id=\"blocked\"").unwrap());
     f.run(&q.land());
     assert!(!review::view(&f, "").contains("Merge conflict"));
-    assert_eq!(
-        f.run(&[
-            "check-queue",
-            "repo",
-            IDENTITY,
-            SUITE,
-            "once",
-            "--",
-            "/unused"
-        ]),
-        format!("conflict {TOPIC} {pin}\n")
-    );
+    assert_eq!(f.run(PREPARE), format!("conflict {TOPIC} {pin}\n"));
     f.git(&["checkout", "work"]);
     f.git(&["merge", "-s", "ours", "--no-ff", "other", "-m", "merge"]);
     let merge = f.push();
@@ -257,13 +238,11 @@ fn conflict_does_not_displace_a_ticket() {
     assert!(review::view(&f, "").contains("Nonlinear history"));
 }
 
-const CLAIM: &[&str] = &["claim-check", "repo", SUITE];
-
 fn claim(f: &Fixture, p: &Plan, kind: &str) -> String {
     claim_with_full(f, p, kind, "1")
 }
 fn claim_with_full(f: &Fixture, p: &Plan, kind: &str, expected_full: &str) -> String {
-    let line = f.run(CLAIM);
+    let line = f.claim();
     let fields: Vec<_> = line.split_ascii_whitespace().collect();
     let [job, stage, ticket, name, pin, source, through, against, result, tree, scope, suite, key, attempt, full, proof]: [&str;
         16] = fields.try_into().unwrap();
@@ -303,26 +282,18 @@ fn claim_with_full(f: &Fixture, p: &Plan, kind: &str, expected_full: &str) -> St
 
 #[test]
 #[ignore = "requires host Git"]
-fn claims_require_current_epoch_and_recover_lost_output() {
-    Fixture::new("sha1").reject(CLAIM);
+fn claims_require_current_epoch() {
     let (mut f, base) = start("sha256", "candidate");
     let tip = f.submit("one");
     let pin = format!("3:{tip}");
     let p = prepare(&f, &pin, &base, &tip, "0");
-    f.reject(&["claim-check", "repo", SUITE, "extra"]);
-    f.reject(&["claim-check", "repo", &"0".repeat(64)]);
-    f.reject(&["claim-check", "unknown", SUITE]);
-    check_full(&f.db, f.scratch.path(), CLAIM);
+    let job = &claim(&f, &p, "full");
     let log = ["job-log", "repo", TOPIC, &pin, &p.context];
     let row = f.run(&log);
-    let job = row.split_ascii_whitespace().nth(1).unwrap();
-    f.reject(&["complete-check", "repo", job, "other", EVIDENCE]);
-    f.reject(&["complete-check", "repo", job, "pass", "00"]);
     f.db.restore(f.scratch.path());
     assert_eq!(row, f.run(&log));
     f.reject(&["retry-check", "repo", SUITE, &p.ticket, job, "running"]);
-    f.reject(&["complete-check", "repo", job, "pass", EVIDENCE]);
-    assert_eq!(f.run(CLAIM), "");
+    f.late(job, "pass", EVIDENCE);
     f.run(PREPARE);
     let q = latest(&f, &pin);
     assert_ne!(p.context, q.context);
@@ -339,7 +310,7 @@ fn full_job_can_finish_after_main_moves() {
     let job = claim(&f, &p, "full");
     advance_main(&f, &base, 5);
     f.run(PREPARE);
-    f.run(&["complete-check", "repo", &job, "pass", EVIDENCE]);
+    f.end(&job, "pass", EVIDENCE);
     let q = latest(&f, &pin);
     assert_eq!(p.context, q.context);
     let record = claim(&f, &q, "record");
@@ -357,6 +328,12 @@ fn full_job_can_finish_after_main_moves() {
     );
 }
 
+/// Two that ask for a job at once.
+fn compete(f: &Fixture) -> [Peer; 2] {
+    f.run(&["set-builder", "repo", "z", "0", "1", "2"]);
+    [(); 2].map(|()| Peer::waiting(f, "serve-builder", "z", 2, "0"))
+}
+
 #[test]
 #[ignore = "requires host Git"]
 fn concurrent_claims_reach_distinct_tickets() {
@@ -364,25 +341,14 @@ fn concurrent_claims_reach_distinct_tickets() {
     f.submit("one");
     also_submit(&f, &base);
     f.run(PREPARE);
-    let spawn = || {
-        f.command(CLAIM)
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .unwrap()
-    };
-    let mut names = [spawn(), spawn()].map(|child| {
-        let result = child.wait_with_output().unwrap();
-        assert!(result.status.success());
-        String::from_utf8(result.stdout)
-            .unwrap()
-            .split_ascii_whitespace()
-            .nth(3)
-            .unwrap()
-            .to_owned()
+    let mut peers = compete(&f);
+    let mut names = peers.each_mut().map(|peer| {
+        let line = peer.job(3).unwrap();
+        line.split_ascii_whitespace().nth(3).unwrap().to_owned()
     });
     names.sort();
     assert_eq!(names, [TOPIC, LATER]);
-    assert_eq!(f.run(CLAIM), "");
+    assert_eq!(f.claim(), "");
 }
 
 #[test]
@@ -394,12 +360,12 @@ fn claim_skips_paused_and_already_running_work() {
     let pin = format!("3:{tip}");
     f.run(PREPARE);
     f.run(&["mark-review", "repo", TOPIC, &pin, "0", "changes"]);
-    assert!(f.run(CLAIM).contains(LATER));
-    assert_eq!(f.run(CLAIM), "");
+    assert!(f.claim().contains(LATER));
+    assert_eq!(f.claim(), "");
     f.run(&["mark-review", "repo", TOPIC, &pin, "1", "pending"]);
     f.run(PREPARE);
-    assert!(f.run(CLAIM).contains(TOPIC));
-    assert_eq!(f.run(CLAIM), "");
+    assert!(f.claim().contains(TOPIC));
+    assert_eq!(f.claim(), "");
 }
 
 #[test]
@@ -411,35 +377,36 @@ fn claim_and_complete_preserve_individual_approval() {
         ("sha1", "branch"),
     ] {
         let (mut f, base) = start(fmt, scope);
-        f.reject(&["claim-check", "repo", EVIDENCE]);
-        assert_eq!(f.run(CLAIM), "");
+        assert_eq!(f.claim(), "");
         let tip = f.submit("one");
-        assert_eq!(f.run(CLAIM), "");
         let pin = format!("3:{tip}");
         let p = prepare(&f, &pin, &base, &tip, "0");
         let refs = f.run(&["ref-log", "repo"]);
         let job = claim(&f, &p, "full");
+        let bundle = f.command(&["candidate-bundle", "repo", &p.ticket]).output();
+        let given = fs::read(f.scratch.join(hand::BUNDLE)).unwrap();
+        assert_eq!(given, bundle.unwrap().stdout);
+        f.git(&["bundle", "verify", hand::BUNDLE]);
         f.db.restart();
-        assert_eq!(f.run(CLAIM), "");
+        assert_eq!(f.claim(), "");
         let log = ["job-log", "repo", TOPIC, &pin, &p.context];
         assert_eq!(
             f.run(&log),
             format!("1 {job} {} full running -\n", p.ticket)
         );
-        let finish = ["complete-check", "repo", &job, "pass", EVIDENCE];
-        f.reject(&["complete-check", "repo", &p.ticket, "pass", EVIDENCE]);
-        f.run(&finish);
-        f.reject(&finish);
+        f.late(&p.ticket, "pass", EVIDENCE);
+        f.end(&job, "pass", EVIDENCE);
+        f.late(&job, "pass", EVIDENCE);
         assert_eq!(
             f.run(&log),
             format!("1 {job} {} full pass {EVIDENCE}\n", p.ticket)
         );
         if scope == "split" {
             let record = claim(&f, &p, "record");
-            assert_eq!(f.run(CLAIM), "");
-            f.run(&["complete-check", "repo", &record, "pass", SUITE]);
+            assert_eq!(f.claim(), "");
+            f.end(&record, "pass", SUITE);
         }
-        assert_eq!(f.run(CLAIM), "");
+        assert_eq!(f.claim(), "");
         assert!(p.status(&f).starts_with("pass "));
         f.reject(&p.land());
         assert_eq!(refs, f.run(&["ref-log", "repo"]));
@@ -449,74 +416,50 @@ fn claim_and_complete_preserve_individual_approval() {
 #[test]
 #[ignore = "requires host Git"]
 fn competing_claims_and_displaced_jobs() {
-    use std::process::Stdio;
     let (f, base) = start("sha1", "split");
     let tip = f.submit("one");
     let pin = format!("3:{tip}");
     let p = prepare(&f, &pin, &base, &tip, "0");
-    let spawn = || f.command(CLAIM).stdout(Stdio::piped()).spawn().unwrap();
-    let [a, b] = [spawn(), spawn()].map(|child| {
-        let out = child.wait_with_output().unwrap();
-        assert!(out.status.success());
-        String::from_utf8(out.stdout).unwrap()
-    });
-    assert_ne!(a.is_empty(), b.is_empty());
-    let output = a + &b;
+    let mut peers = compete(&f);
+    let lines = peers.each_mut().map(|peer| peer.job(3));
+    assert_eq!(lines.iter().flatten().count(), 1);
+    let output = lines.into_iter().flatten().next().unwrap();
     let job = output.split_ascii_whitespace().next().unwrap();
-    f.run(&["start-check", "repo", TOPIC, &pin, &p.context, "1"]);
+    let second = f.begin(TOPIC, &pin, &p.context, 1);
     f.reject(&["retry-check", "repo", SUITE, &p.ticket, job, "running"]);
-    f.reject(&["complete-check", "repo", job, "pass", EVIDENCE]);
-    assert_eq!(f.run(CLAIM), "");
-    f.run(&[
-        "finish-check",
-        "repo",
-        TOPIC,
-        &pin,
-        &p.context,
-        "2",
-        "pass",
-        EVIDENCE,
-    ]);
-    let record = f.run(CLAIM);
+    f.late(job, "pass", EVIDENCE);
+    assert_eq!(f.claim(), "");
+    f.end(&second, "pass", EVIDENCE);
+    let record = f.claim();
     assert!(record.ends_with(&format!(" 1 2 {EVIDENCE}\n")));
     f.submit("replacement");
-    f.reject(&[
-        "complete-check",
-        "repo",
+    f.late(
         record.split_ascii_whitespace().next().unwrap(),
         "pass",
         EVIDENCE,
-    ]);
+    );
     assert_eq!(
         f.run(&["job-log", "repo", TOPIC, &pin, &p.context]),
-        format!("1 {job} {} full superseded -\n", p.ticket)
+        format!(
+            "1 {job} {ticket} full superseded -\n2 {second} {ticket} full pass {EVIDENCE}\n",
+            ticket = p.ticket
+        )
     );
 }
 
 #[test]
 #[ignore = "requires host Git"]
-fn failed_and_manually_started_checks_are_not_retried() {
+fn failed_checks_are_not_retried() {
     let (f, base) = start("sha1", "split");
     let tip = f.submit("one");
     let pin = format!("3:{tip}");
     let p = prepare(&f, &pin, &base, &tip, "0");
-    f.run(&["start-check", "repo", TOPIC, &pin, &p.context, "0"]);
-    f.reject(&["retry-check", "repo", SUITE, &p.ticket, EVIDENCE, "running"]);
-    f.run(&[
-        "finish-check",
-        "repo",
-        TOPIC,
-        &pin,
-        &p.context,
-        "1",
-        "pass",
-        EVIDENCE,
-    ]);
+    p.pass(&f, &pin, 0);
     let job = claim(&f, &p, "record");
-    f.run(&["complete-check", "repo", &job, "fail", EVIDENCE]);
+    f.end(&job, "fail", EVIDENCE);
     assert!(review::view(&f, "").contains("Failed checks"));
     assert!(p.status(&f).starts_with("fail "));
-    assert_eq!(f.run(CLAIM), "");
+    assert_eq!(f.claim(), "");
     assert_eq!(f.run(PREPARE), "");
 }
 
@@ -543,25 +486,25 @@ fn retry_compares_the_observed_job_and_state() {
     let waiting = format!("waiting {TOPIC} {pin} {} 2\n", p.context);
     let said = results.into_iter().find(|r| r.status.success()).unwrap();
     assert_eq!(String::from_utf8(said.stdout).unwrap(), waiting);
-    let line = f.run(CLAIM);
+    let line = f.claim();
     assert!(line.ends_with(" 3 0 -\n"));
     let second = line.split_ascii_whitespace().next().unwrap();
     assert_ne!(second, job);
     f.reject(&retry);
-    f.reject(&["complete-check", "repo", &job, "pass", EVIDENCE]);
-    f.run(&["complete-check", "repo", second, "pass", EVIDENCE]);
+    f.late(&job, "pass", EVIDENCE);
+    f.end(second, "pass", EVIDENCE);
     f.reject(&["retry-check", "repo", SUITE, &p.ticket, second, "pass"]);
     for state in ["running", "fail"] {
         f.reject(&["retry-check", "repo", SUITE, &p.ticket, second, state]);
     }
     let record = claim_with_full(&f, &p, "record", "3");
-    f.run(&["complete-check", "repo", &record, "fail", EVIDENCE]);
+    f.end(&record, "fail", EVIDENCE);
     f.reject(&["retry-check", "repo", SUITE, &p.ticket, &record, "running"]);
     f.run(&["retry-check", "repo", SUITE, &p.ticket, &record, "fail"]);
-    let row = f.run(CLAIM);
+    let row = f.claim();
     assert!(row.ends_with(&format!(" 3 3 {EVIDENCE}\n")));
     let job = row.split_ascii_whitespace().next().unwrap();
-    f.run(&["complete-check", "repo", job, "pass", EVIDENCE]);
+    f.end(job, "pass", EVIDENCE);
     assert!(p.status(&f).starts_with("pass 3 "));
     let log = f.run(&["job-log", "repo", TOPIC, &pin, &p.ticket]);
     assert_eq!(log.lines().count(), 2);
@@ -582,9 +525,9 @@ fn stranded_full_job_follows_context_across_clean_replay() {
     assert_eq!(p.context, q.context);
     f.reject(&["retry-check", "repo", SUITE, &p.ticket, &first, "running"]);
     f.run(&["retry-check", "repo", SUITE, &q.ticket, &first, "running"]);
-    let row = f.run(CLAIM);
+    let row = f.claim();
     assert!(row.contains(&q.ticket) && row.ends_with(" 3 0 -\n"));
-    f.reject(&["complete-check", "repo", &first, "pass", EVIDENCE]);
+    f.late(&first, "pass", EVIDENCE);
     let second = row.split_ascii_whitespace().next().unwrap();
     assert_eq!(
         f.run(&["job-log", "repo", TOPIC, &pin, &p.context]),
@@ -607,7 +550,7 @@ fn split_job_cannot_retry_against_a_new_ticket() {
     let new = prepare(&f, &pin, &base, &tip, "1");
     let current = claim(&f, &new, "record");
     f.reject(&["retry-check", "repo", SUITE, &new.ticket, &old, "running"]);
-    f.run(&["complete-check", "repo", &current, "pass", EVIDENCE]);
+    f.end(&current, "pass", EVIDENCE);
 }
 
 pub(super) fn bridge(dir: &Path) -> String {
@@ -937,7 +880,7 @@ fn one_cycle_isolates_failed_running_and_displaced_jobs() {
     );
     let third = f.submit("third");
     f.run(PREPARE);
-    let line = f.run(CLAIM);
+    let line = f.claim();
     assert!(line.contains(&third));
     let idle = cycle("pass").output().unwrap();
     assert!(idle.status.success() && idle.stdout.is_empty());
@@ -981,41 +924,37 @@ fn polling_retains_only_current_blockers() {
     let pin = format!("3:{tip}");
     let p = prepare(&f, &pin, &base, &tip, "0");
     advance_main(&f, &base, 5);
-    let run = [
-        "check-queue",
-        "repo",
-        IDENTITY,
-        SUITE,
-        "once",
-        "--",
-        "/unused",
-    ];
+    // A builder that asks for work has the forge prepare it.
+    let asked = |f: &Fixture| {
+        assert_eq!(f.claim(), "");
+        let page = review::view(f, "");
+        assert!(page.contains("Merge conflict"), "{page}");
+        page
+    };
     let conflict = format!("conflict {TOPIC} {pin}\n");
-    assert_eq!(f.run(&run), conflict);
-    let page = review::view(&f, "");
+    let page = asked(&f);
     assert!(f.run(&["queue", "repo"]).contains(" stale "));
     let ticket = format!("pr={}", p.ticket);
     let history = format!("history={}", p.ticket);
-    assert!(page.contains("Merge conflict") && page.contains(r##"href="#blocked"><b>1</b>"##));
+    assert!(page.contains(r##"href="#blocked"><b>1</b>"##));
     assert!(page.contains(&format!("?{history}")) && !page.contains(&ticket));
     review::moved(&f, &ticket);
     let past = review::view(&f, &history);
     assert!(past.contains("No longer eligible") && !past.contains("<form"));
     f.db.restart();
-    assert_eq!(f.run(&run), "");
     assert_eq!(f.run(PREPARE), conflict);
     f.db.restore(f.scratch.path());
     assert!(!review::view(&f, "").contains("Merge conflict"));
-    assert_eq!(f.run(&run), conflict);
+    asked(&f);
     let onto = f.git(&["rev-parse", "other"]);
     f.run(&["protect-main", "repo", &onto, "1", "candidate", SUITE]);
     assert!(!review::view(&f, "").contains("Merge conflict"));
-    assert_eq!(f.run(&run), conflict);
+    asked(&f);
     f.run(&["mark-review", "repo", TOPIC, &pin, "0", "deferred"]);
     assert!(review::view(&f, "").contains("Deferred"));
     f.run(&["mark-review", "repo", TOPIC, &pin, "1", "pending"]);
     assert!(!review::view(&f, "").contains("Merge conflict"));
-    assert_eq!(f.run(&run), conflict);
+    asked(&f);
     let shorter = prepare(&f, &pin, &onto, &prefix, "1");
     let page = review::view(&f, "");
     assert!(!page.contains("Merge conflict") && page.contains(&shorter.ticket));
@@ -1040,16 +979,7 @@ fn browser_distinguishes_reused_check_inputs_from_the_current_result() {
         assert_ne!(p.tip, q.tip);
         let page = review::view(&f, &format!("pr={}", q.ticket));
         assert!(page.contains("Started for another PR") && !page.contains("Reused"));
-        f.run(&[
-            "finish-check",
-            "repo",
-            TOPIC,
-            &pin,
-            &p.context,
-            "1",
-            "pass",
-            EVIDENCE,
-        ]);
+        f.finish(TOPIC, &pin, &p.context, 1, "pass", EVIDENCE);
         let log = f.run(&["candidate-log", "repo", TOPIC, &pin]);
         let trees: Vec<_> = log
             .lines()
@@ -1058,7 +988,7 @@ fn browser_distinguishes_reused_check_inputs_from_the_current_result() {
         let [first, second]: [&str; 2] = trees.try_into().unwrap();
         assert_ne!(first, second);
         let record = claim(&f, &q, "record");
-        f.run(&["complete-check", "repo", &record, "pass", EVIDENCE]);
+        f.end(&record, "pass", EVIDENCE);
         let check = |page: &str| {
             assert!(page.contains(&full) && page.contains(&record));
             assert!(page.contains(&format!("?history={}", p.ticket)));
@@ -1079,16 +1009,7 @@ fn browser_distinguishes_reused_check_inputs_from_the_current_result() {
         f.run(&[
             "approve", "repo", &q.ticket, &q.tip, "1", EVIDENCE, "1", EVIDENCE,
         ]);
-        p.pass(&f, &pin, 1);
         check(&review::view(&f, &format!("history={}", q.ticket)));
-        f.run(PREPARE);
-        let r = latest(&f, &pin);
-        let now = review::view(&f, &format!("pr={}", r.ticket));
-        assert!(
-            now.matches("Manual attempt").count() == 1
-                && !now.contains(&full)
-                && !now.contains(&record)
-        );
     }
 }
 
@@ -1182,7 +1103,7 @@ fn competing_outbound_workers_and_runner_loss() {
     let r = worker(&f, &bin, SUITE, "exit", "once").output().unwrap();
     assert!(!r.status.success() && r.stdout.is_empty());
     assert!(f.run(&["queue", "repo"]).contains(" running "));
-    assert_eq!(f.run(CLAIM), "");
+    assert_eq!(f.claim(), "");
 }
 
 #[test]

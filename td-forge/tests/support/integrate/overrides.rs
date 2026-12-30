@@ -74,7 +74,7 @@ fn override_approve_and_land_with_no_builder() {
         assert!(at.parse::<u64>().unwrap() > 1_700_000_000_000);
         assert_eq!(audit.lines().count(), 1);
         // No builder claims the exempted candidate.
-        assert_eq!(f.run(&["claim-check", "repo", SUITE]), "");
+        assert_eq!(f.claim(), "");
         let queue = f.run(&["queue", "repo"]);
         assert!(
             queue.contains(&format!(" overridden {} ", p.ticket)),
@@ -117,26 +117,14 @@ fn a_push_or_preparation_voids_the_override() {
     let tip = f.submit("one");
     let pin = format!("3:{tip}");
     let p = prepare(&f, &pin, &base, &tip, "0");
-    assert_eq!(
-        f.run(&["start-check", "repo", TOPIC, &pin, &p.context, "0"]),
-        "1\n"
-    );
+    let job = f.begin(TOPIC, &pin, &p.context, 0);
     assert!(overrule(&f, &p, &[WHY]).status.success());
     // The running attempt ends without a verdict; a late result is refused.
     assert_eq!(
         f.run(&["check-log", "repo", TOPIC, &pin, &p.context]),
         "1 canceled -\n"
     );
-    f.reject(&[
-        "finish-check",
-        "repo",
-        TOPIC,
-        &pin,
-        &p.context,
-        "1",
-        "pass",
-        EVIDENCE,
-    ]);
+    f.late(&job, "pass", EVIDENCE);
     // A fresh preparation of the same work starts without the override,
     // and the canceled attempt is scheduled again.
     let q = prepare(&f, &pin, &base, &tip, "1");
@@ -145,7 +133,7 @@ fn a_push_or_preparation_voids_the_override() {
     assert_eq!(q.status(&f), "canceled 1 - 0 -\n");
     f.reject(&no_checks(&p)[..6]);
     f.reject(&no_checks(&q)[..6]);
-    let claim = f.run(&["claim-check", "repo", SUITE]);
+    let claim = f.claim();
     assert!(
         claim.contains(&format!(" full {} ", q.ticket)) && claim.ends_with(" 2 0 -\n"),
         "{claim}"
@@ -211,6 +199,7 @@ fn approvals_and_attempts_survive_the_override_migration() {
         let mut f = Fixture {
             db: Database::start_at(2),
             scratch: TempDir::new("forge-inbox").unwrap(),
+            hands: Hands::default(),
         };
         f.git(&["init", "--object-format=sha1", "-b", "main"]);
         f.git(&["commit", "--allow-empty", "-m", "base"]);
@@ -379,7 +368,7 @@ fn approvals_and_attempts_survive_the_override_migration() {
             f.run(&["job-log", "repo", HELD, &held_pin, &hex(&held_key)]),
             format!("1 {job_t} {held_t} full canceled -\n")
         );
-        f.reject(&["complete-check", "repo", &job_t, "pass", &ev]);
+        f.late(&job_t, "pass", &ev);
         f.run(&["approve", "repo", &held_t, &base, "0", "-"]);
         assert_eq!(
             f.run(&["candidate-status", "repo", &held_t]),
@@ -439,7 +428,7 @@ fn an_override_approval_keeps_its_canceled_job_visible() {
     let tip = f.submit("one");
     let pin = format!("3:{tip}");
     let p = prepare(&f, &pin, &base, &tip, "0");
-    let claim = f.run(&["claim-check", "repo", SUITE]);
+    let claim = f.claim();
     let job = claim.split_whitespace().next().unwrap().to_owned();
     assert!(overrule(&f, &p, &[WHY]).status.success());
     approve_without_checks(&f, &p);

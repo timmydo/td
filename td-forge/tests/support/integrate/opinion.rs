@@ -593,6 +593,7 @@ fn what_was_there_before_reviews_counts_as_unreviewed() {
     let mut f = Fixture {
         db: Database::start_at(12),
         scratch: TempDir::new("forge-reviews").unwrap(),
+        hands: Hands::default(),
     };
     let id = |c: char| c.to_string().repeat(40);
     let (main, one, two) = (id('a'), id('b'), id('c'));
@@ -749,6 +750,7 @@ fn a_store_from_before_reviews_takes_them() {
         let mut f = Fixture {
             db: Database::start_at(12),
             scratch: TempDir::new("forge-reviews").unwrap(),
+            hands: Hands::default(),
         };
         f.reject(&["review-auto", "repo"]);
         let steps = support::migration_steps(12, interrupt);
@@ -792,6 +794,7 @@ fn an_approval_that_needed_the_owner_lands_after_the_update() {
         let mut f = Fixture {
             db: Database::start_at(14),
             scratch: TempDir::new("forge-approved").unwrap(),
+            hands: Hands::default(),
         };
         let (main, tip) = ("a".repeat(40), "b".repeat(40));
         let format = [Text("sha1")];
@@ -874,18 +877,7 @@ fn an_approval_that_needed_the_owner_lands_after_the_update() {
         assert_eq!(wanted::stands(&f), "offline");
         let pin = pin(&f);
         let context = "09".repeat(32);
-        let start = ["start-check", "repo", TOPIC, &pin, &context, "0"];
-        f.run(&start);
-        f.run(&[
-            "finish-check",
-            "repo",
-            TOPIC,
-            &pin,
-            &context,
-            "1",
-            "pass",
-            EVIDENCE,
-        ]);
+        f.end(&f.begin(TOPIC, &pin, &context, 0), "pass", EVIDENCE);
         assert_eq!(awaits(&f), "await-review");
         let post = [
             Bytes(&ticket),

@@ -1,4 +1,5 @@
 use super::*;
+use integrate::Hands;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -66,6 +67,8 @@ fn check_syntax_precedes_database_access() {
 }
 
 struct Fixture {
+    /// Their endpoints end before the database does.
+    hands: Hands,
     db: Database,
     scratch: TempDir,
 }
@@ -115,6 +118,7 @@ impl Fixture {
         let fixture = Self {
             db: Database::start(),
             scratch: TempDir::new("forge-inbox").unwrap(),
+            hands: Hands::default(),
         };
         fixture.run(&["init", "repo", format]);
         fixture.git(&["init", &format!("--object-format={format}"), "-b", "main"]);
@@ -306,120 +310,54 @@ fn inspect_superseded_submissions() {
     }
 }
 
+/// A forge that checks branches, and its base.
+fn protected(format: &str) -> (Fixture, String) {
+    let f = Fixture::new(format);
+    let base = f.git(&["rev-parse", "HEAD"]);
+    let suite = "9a".repeat(32);
+    f.run(&["protect-main", "repo", &base, "0", "branch", &suite]);
+    (f, base)
+}
+
 #[test]
 #[ignore = "requires host Git"]
 fn reuse_checks_only_within_their_submission_and_context() {
     for format in ["sha1", "sha256"] {
-        let mut f = Fixture::new(format);
-        let base = f.git(&["rev-parse", "HEAD"]);
+        let (mut f, _) = protected(format);
         let tip = f.submit("one");
         let pin = format!("2:{tip}");
-        let context = &"ab".repeat(32);
+        let context = &f.prepared(TOPIC, &pin);
         let other = &"cd".repeat(32);
         let proof = &"34".repeat(32);
-        let start = ["start-check", "repo", TOPIC, &pin, context, "0"];
-        let finish = [
-            "finish-check",
-            "repo",
-            TOPIC,
-            &pin,
-            context,
-            "1",
-            "pass",
-            proof,
-        ];
         let log = ["check-log", "repo", TOPIC, &pin, context];
         let status = ["check-status", "repo", TOPIC, &pin, context];
         assert_eq!(f.run(&status), "unchecked\n");
         assert_eq!(f.run(&log), "");
-        f.reject(&finish);
-        f.reject(&["start-check", "repo", TOPIC, &pin, context, "1"]);
-        assert_eq!(f.run(&start), "1\n");
-        f.reject(&start);
+        let first = f.begin(TOPIC, &pin, context, 0);
         assert_eq!(f.run(&status), "1 running -\n");
-        for bad in ["", "0", "01", "+2", "18446744073709551616"] {
-            f.reject(&[
-                "finish-check",
-                "repo",
-                TOPIC,
-                &pin,
-                context,
-                bad,
-                "pass",
-                proof,
-            ]);
-        }
-        f.reject(&[
-            "finish-check",
-            "repo",
-            TOPIC,
-            &pin,
-            context,
-            "1",
-            "pass",
-            &"0".repeat(64),
-        ]);
-        f.reject(&[
-            "finish-check",
-            "repo",
-            TOPIC,
-            &pin,
-            context,
-            "1",
-            "PASS",
-            proof,
-        ]);
-        f.run(&finish);
-        f.reject(&finish);
+        f.end(&first, "fail", proof);
+        f.late(&first, "pass", proof);
         f.db.restart();
-        let first = format!("1 pass {proof}\n");
-        assert_eq!(f.run(&status), first);
+        assert_eq!(f.run(&status), format!("1 fail {proof}\n"));
         assert_eq!(
             f.run(&["check-status", "repo", TOPIC, &pin, other]),
             "unchecked\n"
         );
-        f.git(&["checkout", "-b", "target", &base]);
-        f.git(&["commit", "--allow-empty", "-m", "target moved"]);
-        f.git(&["branch", "-f", "main"]);
-        f.git(&["bundle", "create", "target.bundle", MAIN]);
-        f.run(&["update-refs", "repo", MAIN, &base, "target.bundle"]);
-        assert_eq!(f.run(&status), first);
-        f.reject(&start);
-        let retry = |prev: &str| f.run(&["start-check", "repo", TOPIC, &pin, context, prev]);
-        assert_eq!(retry("1"), "2\n");
+        let second = f.begin(TOPIC, &pin, context, 1);
         assert_eq!(f.run(&status), "2 running -\n");
-        assert_eq!(retry("2"), "3\n");
-        f.reject(&[
-            "finish-check",
-            "repo",
-            TOPIC,
-            &pin,
-            context,
-            "2",
-            "pass",
-            proof,
-        ]);
-        f.run(&[
-            "finish-check",
-            "repo",
-            TOPIC,
-            &pin,
-            context,
-            "3",
-            "fail",
-            other,
-        ]);
-        assert_eq!(f.run(&status), format!("3 fail {other}\n"));
-        let history = format!("{first}2 superseded -\n3 fail {other}\n");
+        let third = f.begin(TOPIC, &pin, context, 2);
+        f.late(&second, "pass", proof);
+        f.end(&third, "pass", other);
+        assert_eq!(f.run(&status), format!("3 pass {other}\n"));
+        let history = format!("1 fail {proof}\n2 superseded -\n3 pass {other}\n");
         assert_eq!(f.run(&log), history);
         f.run(&["update-refs", "repo", TOPIC, &tip, "-"]);
         f.git(&["checkout", "--detach", &tip]);
         f.push();
         f.reject(&status);
-        f.reject(&["start-check", "repo", TOPIC, &pin, context, "3"]);
         assert_eq!(f.run(&log), history);
         assert_eq!(
-            f.run(&["check-status", "repo", TOPIC, &format!("5:{tip}"), context]),
+            f.run(&["check-status", "repo", TOPIC, &format!("4:{tip}"), context]),
             "unchecked\n"
         );
     }
@@ -427,97 +365,23 @@ fn reuse_checks_only_within_their_submission_and_context() {
 
 #[test]
 #[ignore = "requires host Git"]
-fn check_attempts_are_serialized_and_pinned() {
-    let f = Fixture::new("sha1");
+fn every_attempt_is_listed_under_its_push() {
+    let (f, _) = protected("sha1");
     let tip = f.submit("first");
     let pin = format!("2:{tip}");
-    let context = &"aa".repeat(32);
-    let proof = &"ff".repeat(32);
-    let start = ["start-check", "repo", TOPIC, &pin, context, "0"];
-    let finish = [
-        "finish-check",
-        "repo",
-        TOPIC,
-        &pin,
-        context,
-        "1",
-        "pass",
-        proof,
-    ];
-    for bad in ["", "deadbeef", &"AA".repeat(32), &"0".repeat(64)] {
-        f.reject(&["start-check", "repo", TOPIC, &pin, bad, "0"]);
+    let context = &f.prepared(TOPIC, &pin);
+    let mut last = String::new();
+    for previous in 0..65 {
+        last = f.begin(TOPIC, &pin, context, previous);
     }
-    f.race(&start);
-    f.race(&finish);
-    f.reject(&[
-        "check-log",
-        "repo",
-        TOPIC,
-        &format!("2:{}", "a".repeat(40)),
-        context,
-    ]);
+    let elsewhere = format!("2:{}", "a".repeat(40));
+    f.reject(&["check-log", "repo", TOPIC, &elsewhere, context]);
     f.reject(&["check-log", "repo", "refs/heads/another", &pin, context]);
-    f.reject(&[
-        "start-check",
-        "repo",
-        TOPIC,
-        &format!("2:{}", "a".repeat(40)),
-        context,
-        "1",
-    ]);
-    let failed = f
-        .command(&["start-check", "repo", TOPIC, &pin, context, "1"])
-        .stdout(
-            fs::OpenOptions::new()
-                .write(true)
-                .open("/dev/full")
-                .unwrap(),
-        )
-        .output()
-        .unwrap();
-    assert!(!failed.status.success());
-    assert!(String::from_utf8_lossy(&failed.stderr).contains("check-log"));
-    assert_eq!(
-        f.run(&["check-status", "repo", TOPIC, &pin, context]),
-        "2 running -\n"
-    );
-    for previous in 2..65 {
-        f.run(&[
-            "start-check",
-            "repo",
-            TOPIC,
-            &pin,
-            context,
-            &previous.to_string(),
-        ]);
-    }
     let next = f.submit("next");
-    let mut history = format!("1 pass {proof}\n");
-    for n in 2..65 {
-        history.push_str(&format!("{n} superseded -\n"));
-    }
+    let mut history: String = (1..65).map(|n| format!("{n} superseded -\n")).collect();
     history.push_str("65 canceled -\n");
     assert_eq!(f.run(&["check-log", "repo", TOPIC, &pin, context]), history);
-    f.reject(&[
-        "finish-check",
-        "repo",
-        TOPIC,
-        &pin,
-        context,
-        "2",
-        "pass",
-        proof,
-    ]);
-    f.reject(&[
-        "finish-check",
-        "repo",
-        TOPIC,
-        &pin,
-        context,
-        "65",
-        "pass",
-        proof,
-    ]);
+    f.late(&last, "pass", context);
     f.reject(&["check-status", "repo", TOPIC, &pin, context]);
     assert_eq!(
         f.run(&["check-status", "repo", TOPIC, &format!("3:{next}"), context]),
@@ -528,15 +392,17 @@ fn check_attempts_are_serialized_and_pinned() {
 #[test]
 #[ignore = "requires host Git"]
 fn triage_one_received_revision_at_a_time() {
-    let mut f = Fixture::new("sha1");
+    let (mut f, _) = protected("sha1");
     let tip = f.submit("one");
     let pin = format!("2:{tip}");
-    let context = &"12".repeat(32);
+    let context = &f.prepared(TOPIC, &pin);
     let other = &"23".repeat(32);
     let view = ["triage", "repo", context];
     let history = ["review-log", "repo", TOPIC, &pin];
     let prefix = format!("2 {TOPIC} {tip}");
     assert_eq!(f.run(&view), format!("{prefix} 0 pending unchecked\n"));
+    let job = f.begin(TOPIC, &pin, context, 0);
+    assert_eq!(f.run(&view), format!("{prefix} 0 pending running\n"));
     assert_eq!(f.run(&history), "");
     let mark = ["mark-review", "repo", TOPIC, &pin, "0", "deferred"];
     f.reject(&["mark-review", "repo", TOPIC, &pin, "0", "approved"]);
@@ -545,20 +411,10 @@ fn triage_one_received_revision_at_a_time() {
     f.reject(&mark);
     check_full(&f.db, f.scratch.path(), &view);
     check_full(&f.db, f.scratch.path(), &history);
-    f.run(&["start-check", "repo", TOPIC, &pin, context, "0"]);
     assert_eq!(f.run(&view), format!("{prefix} 1 deferred running\n"));
-    f.run(&[
-        "finish-check",
-        "repo",
-        TOPIC,
-        &pin,
-        context,
-        "1",
-        "pass",
-        other,
-    ]);
+    f.end(&job, "fail", other);
     f.db.restart();
-    assert_eq!(f.run(&view), format!("{prefix} 1 deferred pass\n"));
+    assert_eq!(f.run(&view), format!("{prefix} 1 deferred fail\n"));
     assert_eq!(
         f.run(&["triage", "repo", other]),
         format!("{prefix} 1 deferred unchecked\n")
@@ -567,19 +423,11 @@ fn triage_one_received_revision_at_a_time() {
         f.run(&["mark-review", "repo", TOPIC, &pin, previous, state]);
     }
     f.reject(&mark);
-    f.run(&["start-check", "repo", TOPIC, &pin, context, "1"]);
+    assert_eq!(&f.prepared(TOPIC, &pin), context);
+    let job = f.begin(TOPIC, &pin, context, 1);
     assert_eq!(f.run(&view), format!("{prefix} 4 pending running\n"));
-    f.run(&[
-        "finish-check",
-        "repo",
-        TOPIC,
-        &pin,
-        context,
-        "2",
-        "fail",
-        other,
-    ]);
-    assert_eq!(f.run(&view), format!("{prefix} 4 pending fail\n"));
+    f.end(&job, "pass", other);
+    assert_eq!(f.run(&view), format!("{prefix} 4 pending pass\n"));
     f.run(&["mark-review", "repo", TOPIC, &pin, "4", "changes"]);
     let next = f.submit("two");
     assert_eq!(
@@ -612,9 +460,11 @@ fn triage_one_received_revision_at_a_time() {
 #[test]
 #[ignore = "requires host Git"]
 fn independently_page_review_decisions_for_same_tip() {
-    let f = Fixture::new("sha256");
+    let (f, _) = protected("sha256");
     let tip = f.submit("one");
     let pin = format!("2:{tip}");
+    let context = &f.prepared(TOPIC, &pin);
+    f.begin(TOPIC, &pin, context, 0);
     let root = f.scratch.path();
     let url = format!("file://{}/repo", root.display());
     git_run(
@@ -628,14 +478,12 @@ fn independently_page_review_decisions_for_same_tip() {
         f.db.run(),
     );
     let fork = "refs/heads/work/fork";
-    let context = &"57".repeat(32);
     let mut expected = String::new();
     for i in 0..65 {
         let state = if i % 2 == 0 { "changes" } else { "pending" };
         f.run(&["mark-review", "repo", TOPIC, &pin, &i.to_string(), state]);
         expected.push_str(&format!("{} {state}\n", i + 1));
     }
-    f.run(&["start-check", "repo", TOPIC, &pin, context, "0"]);
     f.reject(&["mark-review", "repo", fork, &pin, "0", "changes"]);
     f.reject(&[
         "mark-review",

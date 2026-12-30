@@ -339,6 +339,7 @@ fn holds_from_before_agents_had_them_mean_the_same() {
         let mut f = Fixture {
             db: Database::start_at(26),
             scratch: TempDir::new("forge-holds").unwrap(),
+            hands: Hands::default(),
         };
         let write = |calls: &[(&str, &[td_db_types::Value<'_>])]| {
             let (ready, why) = f.db.abort_as(BEFORE, calls);
@@ -456,10 +457,7 @@ fn holds_from_before_agents_had_them_mean_the_same() {
         let context = "09".repeat(32);
         for name in [TOPIC, LIFTED, PUSHED] {
             let pin = pin_on(&f, name);
-            let args = [name, &pin, &context, "0"];
-            f.run(&[&["start-check", "repo"], &args[..]].concat());
-            let args = [name, &pin, &context, "1", "pass", EVIDENCE];
-            f.run(&[&["finish-check", "repo"], &args[..]].concat());
+            f.end(&f.begin(name, &pin, &context, 0), "pass", EVIDENCE);
         }
         let state = |name: &str| {
             let list = f.run(&["standing-approvals", "repo"]);

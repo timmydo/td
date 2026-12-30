@@ -739,32 +739,21 @@ fn a_person_s_retry_takes_the_place_of_the_second_run() {
     assert!(!page(&line, B).contains("Failed once"));
 }
 
-/// So does a retry that a person runs by hand, naming the failed job.
+/// So does a retry that a person asked for, naming the failed job.
 #[test]
 #[ignore = "requires host Git"]
-fn a_retry_run_by_hand_is_no_second_run() {
-    for end in ["pass", "lost", "no job"] {
+fn a_retry_asked_for_is_no_second_run() {
+    for end in ["pass", "lost"] {
         let line = line(&[B]);
-        let job = Job::take(&line.f, NEW);
-        let id = job.field(0).to_owned();
-        job.say(&[(TESTS_Z, "fail")], LOG);
-        let p = schedule::latest_on(&line.f, B, &pin_on(&line.f, B));
-        let dir = line.f.scratch.path().to_str().unwrap();
-        let verdict = if end == "pass" { "pass" } else { "exit" };
-        let args = ["run-check", "repo", SUITE, &p.ticket, &id, "fail", "--"];
-        let args = [&args[..], &[&line.bridge, dir, verdict, EVIDENCE]].concat();
+        Job::take(&line.f, NEW).say(&[(TESTS_Z, "fail")], LOG);
+        let pin = pin_on(&line.f, B);
+        let p = schedule::latest_on(&line.f, B, &pin);
+        let again = line.f.begin(B, &pin, &p.context, 1);
         if end == "pass" {
-            line.f.run(&args);
-        } else if end == "no job" {
-            let of = ["repo", B, &pin_on(&line.f, B), &p.context];
-            line.f.run(&[&["start-check"], &of[..], &["1"]].concat());
-            let pass = ["2", "pass", EVIDENCE];
-            line.f.run(&[&["finish-check"], &of[..], &pass].concat());
+            line.f.end(&again, "pass", EVIDENCE);
         } else {
-            line.f.reject(&args);
             use td_db_types::Value::{Bytes, Uint};
-            let said = fs::read_to_string(line.f.scratch.join("bridge.job")).unwrap();
-            let lost = standing::id32(said.split(' ').next().unwrap());
+            let lost = standing::id32(&again);
             let lost = [Bytes(&lost), Uint(1)];
             line.f.db.call_as(support::SCHEMA, "lose_job", &lost);
             let next = Job::take(&line.f, NEW);

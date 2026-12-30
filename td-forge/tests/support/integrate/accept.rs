@@ -86,10 +86,7 @@ fn an_accepted_push_is_checked_and_lands_only_if_that_passes() {
     assert!(f.run(&["standing-approvals", "repo"]).contains(more));
     // It is no pass of a check, and a red one still stops it.
     assert!(!lands(&f));
-    let args = [TOPIC, &pin(&f), &p.context, "0"];
-    f.run(&[&["start-check", "repo"], &args[..]].concat());
-    let args = [TOPIC, &pin(&f), &p.context, "1", "fail", EVIDENCE];
-    f.run(&[&["finish-check", "repo"], &args[..]].concat());
+    f.end(&f.begin(TOPIC, &pin(&f), &p.context, 0), "fail", EVIDENCE);
     assert!(!lands(&f));
     p.pass(&f, &pin(&f), 1);
     assert!(lands(&f));

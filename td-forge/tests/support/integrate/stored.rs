@@ -84,6 +84,7 @@ impl Old {
         let f = Fixture {
             db: Database::start_at(Self::VERSION),
             scratch: TempDir::new("forge-stored").unwrap(),
+            hands: Hands::default(),
         };
         f.git(&["init", "--object-format=sha1", "-b", "main"]);
         fs::write(f.scratch.join(POLICY), RULES).unwrap();
@@ -401,8 +402,7 @@ fn work_that_is_under_way_goes_on_after_the_upgrade() {
     }
     assert_eq!(named(&pile.check("pass")), Some(ASKED));
     // The check ends after the upgrade and covers both.
-    pile.f
-        .run(&["complete-check", "repo", &hex(&job), "pass", EVIDENCE]);
+    pile.f.end(&hex(&job), "pass", EVIDENCE);
     assert_eq!(pile.line.land(), [LOWER, OTHER]);
     assert_eq!(pile.trees(), [one, two]);
     assert_eq!(pile.own(UPPER), ["upper.rs: text"]);

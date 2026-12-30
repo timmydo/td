@@ -40,6 +40,7 @@ fn store() -> Fixture {
     Fixture {
         db: Database::start(),
         scratch: TempDir::new("forge-issues").unwrap(),
+        hands: Hands::default(),
     }
 }
 
@@ -336,6 +337,7 @@ fn a_store_from_before_issues_or_claims_takes_them() {
         let mut f = Fixture {
             db: Database::start_at(from),
             scratch: TempDir::new("forge-issues").unwrap(),
+            hands: Hands::default(),
         };
         f.reject(&["issues", "repo"]);
         // One filed before claims takes one.

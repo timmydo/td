@@ -85,8 +85,8 @@ fn isolated_ready_and_record() {
         }
         let tip = docs(&f, pass);
         let plan = prepare(&f, &format!("3:{tip}"), &base, &tip, "0");
-        // run-check clears the transport environment. Configure the
-        // worker's tool search path explicitly, as on a remote host.
+        // The worker clears its program's environment. Configure the tool
+        // search path explicitly, as on a remote host.
         let env = td_fs::executable_on_path("env").unwrap();
         let bins = ["git", "cp", "sh"].map(|name| td_fs::executable_on_path(name).unwrap());
         let mut profiles = Vec::new();
@@ -97,11 +97,8 @@ fn isolated_ready_and_record() {
         }
         let dirs = std::env::join_paths(profiles).unwrap();
         let path = format!("PATH={}", dirs.to_str().unwrap());
-        let cmd = [
-            "run-check",
-            "repo",
-            SUITE,
-            "--",
+        f.run(&["set-builder", "repo", "z", "0", "1", "1"]);
+        let program = [
             env.to_str().unwrap(),
             &path,
             SERVER,
@@ -121,7 +118,7 @@ fn isolated_ready_and_record() {
         } else {
             vec!["full"]
         } {
-            let result = f.run(&cmd);
+            let result = schedule::pool::work(&f, "z", &program);
             let [id, verdict, digest]: [&str; 3] = result
                 .split_whitespace()
                 .collect::<Vec<_>>()
@@ -165,7 +162,7 @@ fn isolated_ready_and_record() {
                 "{log}"
             );
         }
-        assert!(f.run(&cmd).is_empty());
+        assert_eq!(f.claim(), "");
         f.reject(&plan.land());
     }
 }
@@ -215,7 +212,7 @@ fn a_solo_second_failure_compares_only_failed_steps() {
         submitted_tool(&f, advisory);
         let tip = docs(&f, true);
         let plan = prepare(&f, &format!("3:{tip}"), &base, &tip, "0");
-        let first = f.run(&["claim-check", "repo", SUITE]);
+        let first = f.claim();
         let line = format!(
             "{} 2 1 {SUITE} alone\n",
             first.trim_end().strip_suffix(" 1 0 -").unwrap()
@@ -681,7 +678,7 @@ fn reuse_ready_image() {
     args.extend(["--kvm".to_owned(), kit]);
     let tip = docs(&f, true);
     let plan = prepare(&f, &format!("3:{tip}"), &base, &tip, "0");
-    let line = f.run(&["claim-check", "repo", SUITE]);
+    let line = f.claim();
     let bundle = f
         .command(&["candidate-bundle", "repo", &plan.ticket])
         .output()
@@ -708,11 +705,11 @@ fn reuse_ready_image() {
             .try_into()
             .unwrap();
         assert_eq!(verdict, "pass", "{text}");
-        f.run(&["complete-check", "repo", id, verdict, digest]);
+        f.end(id, verdict, digest);
     };
     report(&full, "image=built");
     let before = image().metadata().unwrap();
-    let record = f.run(&["claim-check", "repo", SUITE]);
+    let record = f.claim();
     report(&run(&record), "image=reuse");
     let after = image().metadata().unwrap();
     assert_eq!(
@@ -862,7 +859,7 @@ fn a_guest_has_the_files_its_commit_pins() {
     fs::set_permissions(stub.join("curl"), fs::Permissions::from_mode(0o700)).unwrap();
     let path = std::env::var_os("PATH").unwrap();
     let path = std::env::join_paths([stub].into_iter().chain(std::env::split_paths(&path)));
-    let line = f.run(&["claim-check", "repo", SUITE]);
+    let line = f.claim();
     let bundle = f
         .command(&["candidate-bundle", "repo", &plan.ticket])
         .output()
@@ -1118,7 +1115,7 @@ fn refuses_bad_candidate_and_unverifiable_prior() {
     }
     let tip = docs(&f, true);
     let plan = prepare(&f, &format!("3:{tip}"), &base, &tip, "0");
-    let line = f.run(&["claim-check", "repo", SUITE]);
+    let line = f.claim();
     let output = f
         .command(&["candidate-bundle", "repo", &plan.ticket])
         .output()
@@ -1149,8 +1146,8 @@ fn refuses_bad_candidate_and_unverifiable_prior() {
         .try_into()
         .unwrap();
     assert_eq!(verdict, "pass");
-    f.run(&["complete-check", "repo", id, verdict, digest]);
-    let line = f.run(&["claim-check", "repo", SUITE]);
+    f.end(id, verdict, digest);
+    let line = f.claim();
     reject(
         &line.replace(&format!(" 1 {digest}"), &format!(" 2 {digest}")),
         bundle,
@@ -1251,7 +1248,7 @@ fn agents_list_unprepared_and_running_checks() {
         "{CHECKS}{TOPIC} {pin} unchecked unchecked - unchecked - - -\n    Waiting for a builder: it is next\n"
     );
     assert_eq!(list(), idle);
-    let line = f.run(&["claim-check", "repo", SUITE]);
+    let line = f.claim();
     let job = line.split(' ').next().unwrap();
     let running = format!("{CHECKS}{TOPIC} {pin} running running {job} unchecked - - -\n");
     assert_eq!(list(), running);
@@ -1539,7 +1536,7 @@ fn reject_wrong_bundle_report_and_retry() {
             .1
             .starts_with("1)"));
     }
-    f.reject(&["complete-check", "repo", id, "pass", &proof]);
+    f.late(id, "pass", &proof);
 }
 
 /// For steps of a real check, which may take longer than HANG.

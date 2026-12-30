@@ -48,7 +48,7 @@ fn row(f: &Fixture, topic: &str) -> String {
 }
 
 fn next(f: &Fixture) -> String {
-    f.run(CLAIM).split(' ').nth(3).unwrap_or("none").to_owned()
+    f.claim().split(' ').nth(3).unwrap_or("none").to_owned()
 }
 
 #[test]
@@ -82,7 +82,7 @@ fn approval_goes_before_a_review_and_both_before_age() {
         assert_eq!(next(&f), topic);
         assert_eq!(said(&f, topic), "");
     }
-    assert_eq!(f.run(CLAIM), "");
+    assert_eq!(f.claim(), "");
 }
 
 /// What a game knows of a branch.
@@ -183,7 +183,7 @@ fn builders_keep_to_the_order_whatever_happens() {
                         assert_eq!(said(&f, topic), words, "game {game}: {log:?}");
                     }
                     let Some((_, topic)) = turns.first() else {
-                        assert_eq!(f.run(CLAIM), "", "game {game}: {log:?}");
+                        assert_eq!(f.claim(), "", "game {game}: {log:?}");
                         continue;
                     };
                     let job = check(&f, "pass");
@@ -247,7 +247,7 @@ fn a_push_that_a_review_sends_back_gets_no_full_check() {
     assert_eq!(check(&f, "pass").get(3).unwrap(), other);
     // Its result check, and nothing else.
     assert_eq!(check(&f, "pass").get(1).unwrap(), "record");
-    assert_eq!(f.run(CLAIM), "");
+    assert_eq!(f.claim(), "");
     // The same reviewer thinks otherwise.
     opinion::review_on(&f, sent, "approve", "");
     assert_eq!(check(&f, "pass").get(3).unwrap(), sent);
@@ -336,7 +336,7 @@ fn ends_its_check(send_back: impl Fn(&Fixture, &str)) {
     status(&f, "z 1 0\n");
     // It was no lost attempt, and is not handed out again.
     assert!(p.status(&f).starts_with("canceled "));
-    assert_eq!(f.run(CLAIM), "");
+    assert_eq!(f.claim(), "");
 }
 
 /// The operator wants to know all the same, also with others waiting.
@@ -381,27 +381,17 @@ fn a_push_that_cannot_be_handed_out_keeps_nobody_back() {
     for (i, pack) in lost.iter().enumerate() {
         fs::rename(pack, root.join(format!("lost{i}"))).unwrap();
     }
-    let bin = schedule::bridge(root);
-    let dir = root.to_str().unwrap();
-    let run = [
-        "run-check",
-        "repo",
-        SUITE,
-        "--",
-        &bin,
-        dir,
-        "pass",
-        EVIDENCE,
-    ];
-    assert!(f.run(&run).contains(" pass "));
+    let pass = || f.end(f.claim().split(' ').next().unwrap(), "pass", EVIDENCE);
+    pass();
     assert!(q.status(&f).starts_with("pass "));
     assert!(p.status(&f).starts_with("unchecked "));
-    // Asked for the one that is left, it says what is wrong.
-    f.reject(&run);
+    // The one that is left is given to nobody.
+    assert_eq!(f.claim(), "");
+    assert!(p.status(&f).starts_with("unchecked "));
     for (i, pack) in lost.iter().enumerate() {
         fs::rename(root.join(format!("lost{i}")), pack).unwrap();
     }
-    assert!(f.run(&run).contains(" pass "));
+    pass();
     assert!(p.status(&f).starts_with("pass "));
 }
 
@@ -417,7 +407,7 @@ fn a_push_over_the_limit_is_told_so_and_passed_over() {
     assert_eq!(said(&f, large), WORDS);
     assert!(row(&f, large).contains(WORDS));
     assert_eq!(next(&f), other);
-    assert_eq!(f.run(CLAIM), "");
+    assert_eq!(f.claim(), "");
 }
 
 /// Two whose group failed are checked alone, so they part the line.
@@ -464,9 +454,9 @@ fn a_push_says_that_two_groups_take_two_checks() {
 fn the_older_push_gets_its_result_check_first() {
     let (f, _) = pushed_all("split", &[A, B]);
     let (older, fronted) = (A, B);
-    for job in [older, fronted].map(|_| f.run(CLAIM)) {
+    for job in [older, fronted].map(|_| f.claim()) {
         let id = job.split(' ').next().unwrap();
-        f.run(&["complete-check", "repo", id, "pass", EVIDENCE]);
+        f.end(id, "pass", EVIDENCE);
     }
     stand(&f, &plan(&f, fronted));
     opinion::review_on(&f, fronted, "approve", "");
@@ -497,10 +487,11 @@ fn a_long_check_is_still_found_after_many_short_ones() {
     let p = plan(&f, sent);
     push_on(&f, &base, busy, "c/c", "new\n");
     f.run(PREPARE);
-    let ticket = plan(&f, busy).ticket;
-    let mut last = f.run(CLAIM);
+    let short = plan(&f, busy);
+    let pin = pin_on(&f, busy);
     for n in 0..40 {
-        let id = last.split(' ').next().unwrap().to_owned();
+        // A retry is an attempt of its own, which waits for a builder.
+        let id = f.begin(busy, &pin, &short.context, 2 * n);
         let given = [
             Bytes(&standing::id32(&id)),
             Text("y"),
@@ -511,8 +502,7 @@ fn a_long_check_is_still_found_after_many_short_ones() {
             Uint(0),
         ];
         f.db.call_as(support::SCHEMA, "assign_builder", &given);
-        f.run(&["retry-check", "repo", SUITE, &ticket, &id, "running"]);
-        last = f.run(CLAIM);
+        f.run(&["retry-check", "repo", SUITE, &short.ticket, &id, "running"]);
     }
     opinion::review_on(&f, sent, "wait", "Fix it.");
     push_on(&f, &base, other, "c/b", "new\n");
@@ -599,6 +589,27 @@ impl Peer {
         let mut bundle = vec![0; usize::try_from(self.size).unwrap()];
         self.rx.read_exact(&mut bundle).unwrap();
         (prior, bundle)
+    }
+
+    /// The bundle that follows a job's line for a worker of any program.
+    pub(in super::super) fn bundle(&mut self) -> Vec<u8> {
+        use std::io::Read;
+        let mut bundle = vec![0; usize::try_from(self.size).unwrap()];
+        self.rx.read_exact(&mut bundle).unwrap();
+        bundle
+    }
+
+    /// Send such a worker's verdict. The receipt, or nothing where the
+    /// endpoint had gone.
+    pub(in super::super) fn answer(&mut self, line: &str) -> String {
+        use std::io::{Read, Write};
+        let mut tx = self.tx.take().unwrap();
+        let _ = tx.write_all(line.as_bytes());
+        drop(tx);
+        let mut receipt = String::new();
+        self.rx.read_to_string(&mut receipt).unwrap();
+        let _ = self.child.wait();
+        receipt
     }
 
     /// Send a report. The forge's receipt, or nothing where it refused it.
@@ -751,13 +762,13 @@ fn no_full_check_starts_while_the_line_waits_for_a_short_one() {
         opinion::review_on(&f, A, "approve", "");
         let pass = |job: &str| {
             let id = job.split(' ').next().unwrap();
-            f.run(&["complete-check", "repo", id, "pass", EVIDENCE]);
+            f.end(id, "pass", EVIDENCE);
         };
         let mut first = None;
         let job = if scope == "split" {
             // Only its result check is left.
-            pass(&f.run(CLAIM));
-            f.run(CLAIM)
+            pass(&f.claim());
+            f.claim()
         } else {
             let peer = Peer::new(&f, "z", if short { 8 } else { 4 });
             first.insert(peer).job(30).unwrap()

@@ -255,6 +255,7 @@ fn forge() -> Fixture {
     let f = Fixture {
         db: Database::start(),
         scratch: TempDir::new("forge-cost").unwrap(),
+        hands: Hands::default(),
     };
     f.run(&["init", "repo", "sha1"]);
     f.git(&["init", "-q", "--object-format=sha1", "-b", "main"]);
@@ -909,8 +910,7 @@ fn warm_clone_and_review_pages_are_bounded() {
         prs.push(prepare_pr(&f, name, &tip, &base, 0).0);
         tips.push((name, tip));
     }
-    f.run(&["set-builder", "repo", "laptop", "0", "10", "2"]);
-    let claimed = f.run(&["claim-check", "repo", SUITE]);
+    let claimed = f.claim();
     let job = claimed.split_whitespace().next().unwrap();
     let pr = prs.first().unwrap();
     let waiting = prs.last().unwrap();
@@ -929,7 +929,7 @@ fn warm_clone_and_review_pages_are_bounded() {
         ("waiting PR", format!("pr={waiting}"), 200, 81, 52), // (81, 50)
         ("commit", format!("pr={pr}&commit=1"), 200, 21, 16), // (20, 15)
         ("history", format!("history={pr}"), 200, 31, 16),    // (31, 14)
-        ("builders", "builders".to_owned(), 200, 6, 4),       // (4, 2)
+        ("builders", "builders".to_owned(), 200, 6, 4),       // (4, 4)
         ("publication", "mirrors=".to_owned(), 200, 5, 4),    // (3, 2)
         // A claimed job with no output yet: the page says so.
         ("log", format!("log={job}"), 404, 4, 3), // (2, 1)
@@ -959,11 +959,11 @@ fn warm_clone_and_review_pages_are_bounded() {
     // whose own check failed for one: four queries more for each PR.
     let end = |line: &str, verdict| {
         let job = line.split_whitespace().next().unwrap();
-        f.run(&["complete-check", "repo", job, verdict, EVIDENCE]);
+        f.end(job, verdict, EVIDENCE);
     };
     end(&claimed, "pass");
     for _ in 1..6 {
-        end(&f.run(&["claim-check", "repo", SUITE]), "pass");
+        end(&f.claim(), "pass");
     }
     for (name, tip) in &tips {
         let line = format!("review td.git refs/heads/work/{name} {tip} {base} approve m high");
@@ -985,7 +985,20 @@ fn warm_clone_and_review_pages_are_bounded() {
         prs.push(prepare_pr(&f, name, tip, &moved, 1).0);
     }
     assert_eq!(f.run(&["land-ready", "repo"]), "");
-    let line = f.run(&["claim-check", "repo", SUITE]);
+    // On hold, the others are not checked together with the first.
+    let approved = f.run(&["standing-approvals", "repo"]);
+    let ids = approved
+        .lines()
+        .skip(1)
+        .filter(|l| !l.starts_with("waits "));
+    let act = |action| {
+        for line in ids.clone().skip(1) {
+            f.run(&[action, "repo", line.split(' ').next().unwrap()]);
+        }
+    };
+    act("hold-landing");
+    let line = f.claim();
+    act("release-landing");
     let failed = line.split_whitespace().nth(2).unwrap().to_owned();
     assert!(prs.contains(&failed), "{line}");
     end(&line, "fail");

@@ -24,6 +24,21 @@ fn live_via(f: &Fixture, bin: &str, name: &str, dir: &str, mode: &str, wrap: &[&
     Service(f.command(&args).spawn().unwrap())
 }
 
+/// What a worker that runs PROGRAM says of the next job, which has to be due.
+pub(in super::super) fn work(f: &Fixture, name: &str, program: &[&str]) -> String {
+    use std::io::BufRead;
+    let head = ["work-checks", SUITE, "live", "--"];
+    let ask = ["--connect", SERVER, "serve-builder"];
+    let of = ["repo", name, IDENTITY, SUITE];
+    let args = [&head[..], program, &ask, &of].concat();
+    let out = std::process::Stdio::piped();
+    let mut worker = Service(f.command(&args).stdout(out).spawn().unwrap());
+    let mut line = String::new();
+    let mut out = std::io::BufReader::new(worker.0.stdout.take().unwrap());
+    out.read_line(&mut line).unwrap();
+    line
+}
+
 pub(in super::super) fn status(f: &Fixture, expected: &str) {
     wait_for(|| f.run(&["builder-status", "repo"]) == expected);
 }
@@ -267,17 +282,10 @@ fn live_limits_and_unassigned_jobs() {
         ]);
     }
     assert_eq!(f.run(&["job-builder", "repo", SUITE]), "");
-    f.submit("standalone");
+    let pin = format!("3:{}", f.submit("standalone"));
     f.run(PREPARE);
-    let line = f.run(CLAIM);
-    assert_eq!(
-        f.run(&[
-            "job-builder",
-            "repo",
-            line.split_whitespace().next().unwrap()
-        ]),
-        ""
-    );
+    let job = f.begin(TOPIC, &pin, &latest(&f, &pin).context, 0);
+    assert_eq!(f.run(&["job-builder", "repo", &job]), "");
     f.run(&["set-builder", "repo", "desk", "0", "1", "1"]);
     let _held: Vec<_> = (0..16)
         .map(|i| {
@@ -377,7 +385,7 @@ fn an_override_ends_the_running_job_and_frees_its_slot() {
     // The endpoint holding the job frees its slot at its next poll: no
     // slot of the builder is busy or idle.
     wait_for(|| f.run(&["builder-status", "repo"]) == "z 0 0\n");
-    f.reject(&["complete-check", "repo", &id, "pass", EVIDENCE]);
+    f.late(&id, "pass", EVIDENCE);
     // The endpoint kept the stream: the worker's late verdict gets a
     // receipt that discards it, and the same worker takes new work.
     std::fs::write(f.scratch.path().join("held/release"), "").unwrap();

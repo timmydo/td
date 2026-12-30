@@ -342,13 +342,7 @@ fn a_push_into_a_kept_path_leaves_the_group_that_is_checked() {
     assert!(job.contains(&TOP.to_owned()), "{job:?}");
     pile.push(TOP, KEY, "new\n");
     // What it checked is no more what is pushed.
-    f.reject(&[
-        "complete-check",
-        "repo",
-        job.first().unwrap(),
-        "pass",
-        EVIDENCE,
-    ]);
+    f.late(job.first().unwrap(), "pass", EVIDENCE);
     let main = pile.main();
     f.run(LAND);
     pile.prepare();

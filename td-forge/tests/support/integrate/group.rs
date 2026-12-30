@@ -1,6 +1,7 @@
 //! One full check for several approved branches.
 use super::*;
 use line::act;
+use order::Peer;
 
 pub(super) const THIRD: &str = "refs/heads/work/third";
 const NAMES: &[&str] = &[TOPIC, OTHER, THIRD];
@@ -9,7 +10,6 @@ const NAMES: &[&str] = &[TOPIC, OTHER, THIRD];
 pub(super) struct Line {
     pub(super) f: Fixture,
     pub(super) base: String,
-    pub(super) bridge: String,
 }
 
 /// Push a commit that writes `file`, a branch's first one on `base`.
@@ -58,8 +58,7 @@ fn id(fields: &[String]) -> &str {
 impl Line {
     /// A forge that nothing was pushed to yet, of `world`.
     pub(super) fn on((f, base): (Fixture, String)) -> Self {
-        let bridge = schedule::bridge(f.scratch.path());
-        Self { f, base, bridge }
+        Self { f, base }
     }
 
     /// One branch for each file, approved in reverse.
@@ -92,44 +91,18 @@ impl Line {
 
     /// Run the next check: its job line, or nothing.
     pub(super) fn check(&self, verdict: &str) -> Vec<String> {
-        let job = self.f.scratch.join("bridge.job");
-        let _ = fs::remove_file(&job);
-        let dir = self.f.scratch.path().to_str().unwrap();
-        self.f.run(&[
-            "run-check",
-            "repo",
-            SUITE,
-            "--",
-            &self.bridge,
-            dir,
-            verdict,
-            EVIDENCE,
-        ]);
-        let said = fs::read_to_string(job).unwrap_or_default();
-        said.split_whitespace().map(str::to_owned).collect()
+        let fields = self.begin();
+        if !fields.is_empty() {
+            self.end(&fields, verdict);
+        }
+        fields
     }
 
     /// Start the next check and leave it running: its fields, or nothing where
     /// none is due.
     pub(super) fn begin(&self) -> Vec<String> {
-        let job = self.f.scratch.join("bridge.job");
-        let _ = fs::remove_file(&job);
-        // A program that gives no verdict leaves its attempt.
-        let dir = self.f.scratch.path().to_str().unwrap();
-        let args = [
-            "run-check",
-            "repo",
-            SUITE,
-            "--",
-            &self.bridge,
-            dir,
-            "exit",
-            EVIDENCE,
-        ];
-        let done = self.f.command(&args).output().unwrap().status.success();
-        let said = fs::read_to_string(job).unwrap_or_default();
-        assert_eq!(done, said.is_empty());
-        said.split_whitespace().map(str::to_owned).collect()
+        let line = self.f.claim();
+        line.split_whitespace().map(str::to_owned).collect()
     }
 
     /// Start a group's check and leave it running: its fields.
@@ -141,25 +114,25 @@ impl Line {
 
     /// End that check.
     pub(super) fn end(&self, fields: &[String], verdict: &str) {
-        self.f
-            .run(&["complete-check", "repo", id(fields), verdict, EVIDENCE]);
+        self.f.end(id(fields), verdict, EVIDENCE);
     }
 
     fn late(&self, fields: &[String]) {
-        self.f
-            .reject(&["complete-check", "repo", id(fields), "pass", EVIDENCE]);
+        self.f.late(id(fields), "pass", EVIDENCE);
     }
 
     /// The builder of the group's check is gone, twice.
-    fn lose_twice(&self) {
+    fn lose_twice(&self) -> Vec<String> {
         use td_db_types::Value::{Bytes, Uint};
+        let mut job = Vec::new();
         for _ in 0..2 {
-            let job = self.start();
+            job = self.start();
             assert_eq!(job.get(BRANCH).unwrap(), OTHER);
             let lost = [Bytes(&id32(id(&job))), Uint(1)];
             self.f.db.call_as(support::SCHEMA, "lose_job", &lost);
             assert_eq!(self.land(), Vec::<String>::new());
         }
+        job
     }
 
     /// Landing passes as the loop runs them, until nothing lands.
@@ -205,9 +178,9 @@ fn one_check_lands_every_branch_of_the_group_in_order() {
         assert_eq!(job.get(1).unwrap(), "full");
         assert_eq!(job.get(BRANCH).unwrap(), THIRD);
         // What was checked holds every branch, on main.
-        line.f.git(&["bundle", "verify", "bridge.bundle"]);
+        line.f.git(&["bundle", "verify", hand::BUNDLE]);
         line.f
-            .git(&["fetch", "-q", "bridge.bundle", "+refs/*:refs/checked/*"]);
+            .git(&["fetch", "-q", hand::BUNDLE, "+refs/*:refs/checked/*"]);
         let checked = line
             .f
             .git(&["for-each-ref", "--format=%(objectname)", "refs/checked"]);
@@ -586,20 +559,11 @@ fn a_branch_that_conflicts_with_main_holds_up_nobody() {
 fn callers_at_once_start_one_check_of_the_line() {
     let line = Line::new("branch", FILES);
     let f = &line.f;
-    let dir = f.scratch.path().to_str().unwrap();
-    // A program that gives no verdict leaves its attempt.
-    let end = [&line.bridge, dir, "exit", EVIDENCE];
-    let args = [&["run-check", "repo", SUITE, "--"][..], &end].concat();
-    let callers: Vec<_> = (0..8)
-        .map(|_| {
-            let mut caller = f.command(&args);
-            caller.stdout(std::process::Stdio::null());
-            caller.spawn().unwrap()
-        })
-        .collect();
-    callers.into_iter().for_each(|mut c| {
-        c.wait().unwrap();
-    });
+    f.run(&["set-builder", "repo", "z", "0", "1", "8"]);
+    let caller = |_| Peer::waiting(f, "serve-builder", "z", 2, "0");
+    let mut callers: Vec<_> = (0..8).map(caller).collect();
+    let jobs = callers.iter_mut().filter_map(|c| c.job(3));
+    assert_eq!(jobs.count(), 1);
     let list = f.run(&["standing-approvals", "repo"]);
     assert_eq!(list.matches(" await-group ").count(), 3, "{list}");
     for topic in NAMES {
@@ -968,7 +932,10 @@ fn a_branch_whose_group_failed_says_so() {
 fn a_group_waits_for_a_check_that_would_move_main_under_it() {
     let line = Line::new("split", FILES);
     // The first has its own check already.
-    let job = line.f.run(CLAIM);
+    let rest = [OTHER, THIRD];
+    rest.iter().for_each(|t| act(&line.f, "hold-landing", t));
+    let job = line.f.claim();
+    rest.iter().for_each(|t| act(&line.f, "release-landing", t));
     assert!(job.contains(&format!(" full {} ", line.plan(TOPIC).ticket)));
     assert!(line.check("pass").is_empty());
     let own: Vec<_> = job.split(' ').map(str::to_owned).collect();
@@ -1013,31 +980,20 @@ fn a_group_has_at_most_eight_branches() {
 fn a_group_is_checked_again_on_a_retry() {
     for end in ["fail", "lost"] {
         let line = Line::new("branch", &[ONE, TWO]);
-        let (key, job, state) = match end {
-            "fail" => {
-                let job = line.check("fail");
-                assert_eq!(line.land(), Vec::<String>::new());
-                (job.get(12).unwrap().clone(), id(&job).to_owned(), "fail")
-            }
-            _ => {
-                line.lose_twice();
-                let said = fs::read_to_string(line.f.scratch.join("bridge.job")).unwrap();
-                let job: Vec<_> = said.split_whitespace().map(str::to_owned).collect();
-                (
-                    job.get(12).unwrap().clone(),
-                    id(&job).to_owned(),
-                    "canceled",
-                )
-            }
+        let (job, state) = match end {
+            "fail" => (line.check("fail"), "fail"),
+            _ => (line.lose_twice(), "canceled"),
         };
+        assert_eq!(line.land(), Vec::<String>::new());
+        let key = job.get(12).unwrap();
         assert!(view(&line.f, "").contains("Failed together with others"));
         let ticket = line.plan(OTHER).ticket;
-        let retry = ["retry-check", "repo", SUITE, &ticket, &job, state];
+        let retry = ["retry-check", "repo", SUITE, &ticket, id(&job), state];
         line.f.run(&retry);
         line.f.reject(&retry);
         assert!(!view(&line.f, "").contains("Failed together with others"));
         let again = line.check("pass");
-        assert_eq!(again.get(12), Some(&key), "{end}");
+        assert_eq!(again.get(12), Some(key), "{end}");
         assert_eq!(line.land(), [TOPIC, OTHER], "{end}");
     }
 }

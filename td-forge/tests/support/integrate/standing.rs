@@ -623,25 +623,15 @@ fn a_decision_ends_the_approval() {
 fn failed_checks_wait_and_other_exceptions_stay_the_owner_s() {
     let (f, base, p) = approved("branch");
     let pin = pin(&f);
-    let check = |n: &str, state: &str| {
-        let previous = (n.parse::<u64>().unwrap() - 1).to_string();
-        f.run(&["start-check", "repo", TOPIC, &pin, &p.context, &previous]);
+    let check = |previous, state: &str| {
+        let job = f.begin(TOPIC, &pin, &p.context, previous);
         assert_eq!(f.run(LAND), "");
-        f.run(&[
-            "finish-check",
-            "repo",
-            TOPIC,
-            &pin,
-            &p.context,
-            n,
-            state,
-            EVIDENCE,
-        ]);
+        f.end(&job, state, EVIDENCE);
     };
-    check("1", "fail");
+    check(0, "fail");
     assert_eq!(f.run(LAND), "");
     assert_eq!(main_id(&f), base);
-    check("2", "pass");
+    check(1, "pass");
     assert!(f.run(LAND).starts_with("landed "));
     // An override neither lands by itself nor takes a standing approval.
     let (f, base, p) = approved("branch");
@@ -778,8 +768,13 @@ fn the_landing_transaction_rechecks_every_condition() {
         ("decision", |f, _, _| {
             f.run(&["mark-review", "repo", TOPIC, &pin(f), "0", "deferred"]);
         }),
+        // As an older forge could run a check again that had passed.
         ("retry", |f, p, _| {
-            f.run(&["start-check", "repo", TOPIC, &pin(f), &p.context, "1"]);
+            let pin = pin(f);
+            let (revision, tip) = pin.split_once(':').unwrap();
+            let (revision, key) = (Uint(revision.parse().unwrap()), id32(&p.context));
+            let args = [Text(TOPIC), revision, Text(tip), Bytes(&key), Uint(1)];
+            f.db.call_as(support::SCHEMA, "start_check", &args);
         }),
         ("policy", |f, _, _| {
             let main = main_id(f);
@@ -1040,14 +1035,12 @@ fn one_pass_lands_one_candidate() {
     assert!(log.contains("landed refs/heads/work/other "), "{log}");
 }
 
-const CLAIM: &[&str] = &["claim-check", "repo", SUITE];
-
 /// Claim the next check, end it and return its fields.
 fn check(f: &Fixture, verdict: &str) -> Vec<String> {
-    let line = f.run(CLAIM);
+    let line = f.claim();
     let fields: Vec<_> = line.split_whitespace().map(str::to_owned).collect();
     let job = fields.first().unwrap();
-    f.run(&["complete-check", "repo", job, verdict, EVIDENCE]);
+    f.end(job, verdict, EVIDENCE);
     fields
 }
 
@@ -1111,7 +1104,7 @@ fn a_moved_main_needs_the_full_check_on_the_exact_candidate() {
         }
         // Paused, it takes no builder. Else its check runs on this result.
         f.run(&["pause-landing", "repo"]);
-        assert_eq!(f.run(CLAIM), "");
+        assert_eq!(f.claim(), "");
         f.run(&["resume-landing", "repo"]);
         let failed = check(&f, "fail");
         for (at, value) in [(1, "full"), (2, &*p.ticket), (7, &*onto), (8, &*p.tip)] {
@@ -1129,15 +1122,15 @@ fn a_moved_main_needs_the_full_check_on_the_exact_candidate() {
         let log = f.run(&["job-log", "repo", TOPIC, &pin(&f), key]);
         let job = failed.first().unwrap();
         assert!(log.starts_with(&format!("1 {job} ")), "{log}");
-        assert_eq!((f.run(LAND), f.run(CLAIM)), (String::new(), String::new()));
+        assert_eq!((f.run(LAND), f.claim()), (String::new(), String::new()));
         assert!(p.status(&f).starts_with("pass "));
         // A retry names it like any other check.
         let job = failed.first().unwrap();
         f.run(&["retry-check", "repo", SUITE, &p.ticket, job, "fail"]);
-        let line = f.run(CLAIM);
+        let line = f.claim();
         let job = line.split(' ').next().unwrap();
         assert_eq!(f.run(LAND), "");
-        f.run(&["complete-check", "repo", job, "pass", EVIDENCE]);
+        f.end(job, "pass", EVIDENCE);
         assert_eq!(f.run(LAND), format!("landed {TOPIC} {}\n", p.ticket));
         assert_eq!(main_id(&f), p.tip);
     }
@@ -1293,17 +1286,8 @@ fn result_checks_go_first_and_then_the_older_push() {
             let log = f.run(&["candidate-log", "repo", OTHER, &pin]);
             assert!(log.contains(&tip), "{log}");
             let key = log.split_whitespace().nth(11).unwrap();
-            f.run(&["start-check", "repo", OTHER, &pin, key, "0"]);
-            f.run(&[
-                "finish-check",
-                "repo",
-                OTHER,
-                &pin,
-                key,
-                "1",
-                "pass",
-                EVIDENCE,
-            ]);
+            f.begin(OTHER, &pin, key, 0);
+            f.finish(OTHER, &pin, key, 1, "pass", EVIDENCE);
         }
         let order: Vec<_> = (0..if passed { 3 } else { 4 })
             .map(|_| {
@@ -1320,7 +1304,7 @@ fn result_checks_go_first_and_then_the_older_push() {
             let other = [row(OTHER, false), row(OTHER, true)];
             assert_eq!(order, [topic, other].concat());
         }
-        assert_eq!(f.run(CLAIM), "");
+        assert_eq!(f.claim(), "");
     }
 }
 
@@ -1339,7 +1323,7 @@ fn an_exact_check_goes_first_and_yields_to_a_change_of_plan() {
     let (other_pin, _) = pushed(&f, &onto, "b/y.rs", "third\n");
     f.run(PREPARE);
     let claim = || {
-        let line = f.run(CLAIM);
+        let line = f.claim();
         assert_eq!(line.split(' ').nth(3), Some(TOPIC), "{line}");
         line.split(' ').next().unwrap().to_owned()
     };
@@ -1361,7 +1345,7 @@ fn an_exact_check_goes_first_and_yields_to_a_change_of_plan() {
     f.run(&["pause-landing", "repo"]);
     f.run(LAND);
     assert!(ended(&was.0, &was.1));
-    f.reject(&["complete-check", "repo", &was.1, "pass", EVIDENCE]);
+    f.late(&was.1, "pass", EVIDENCE);
     // Nor does the store take a claim made just before the pause.
     let row = standing(&f);
     let (epoch, _) =
@@ -1416,7 +1400,7 @@ fn an_exact_check_goes_first_and_yields_to_a_change_of_plan() {
     f.run(&["cancel-landing", "repo", &id]);
     f.run(LAND);
     assert!(ended(&was.0, &was.1));
-    assert_eq!(f.run(CLAIM), "");
+    assert_eq!(f.claim(), "");
 }
 
 #[test]
@@ -1439,7 +1423,7 @@ fn the_owner_lands_on_a_moved_main_without_the_extra_check() {
     let p = ready(&f);
     f.run(LAND);
     p.approve(&f, "1");
-    assert_eq!(f.run(CLAIM), "");
+    assert_eq!(f.claim(), "");
     f.run(&p.land());
     assert_eq!(main_id(&f), p.tip);
 }
@@ -1489,8 +1473,8 @@ fn the_preparation_loop_lands_every_ready_branch() {
     // The second is prepared and checked again on the main the first made.
     let landings = || f.run(&["landing-log", "repo"]);
     wait_for(|| {
-        if let Some(job) = f.run(CLAIM).split(' ').next().filter(|j| j.len() == 64) {
-            f.run(&["complete-check", "repo", job, "pass", EVIDENCE]);
+        if let Some(job) = f.claim().split(' ').next().filter(|j| j.len() == 64) {
+            f.end(job, "pass", EVIDENCE);
         }
         landings().lines().count() == 2
     });
@@ -1513,6 +1497,7 @@ fn a_store_from_before_standing_approvals_takes_them() {
         let mut f = Fixture {
             db: Database::start_at(9),
             scratch: TempDir::new("forge-inbox").unwrap(),
+            hands: Hands::default(),
         };
         f.reject(&["standing-approvals", "repo"]);
         assert_eq!(

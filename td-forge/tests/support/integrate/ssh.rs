@@ -702,6 +702,7 @@ fn exact_grants_survive_the_schema_migration() {
         let mut f = Fixture {
             db: Database::start_first(),
             scratch: TempDir::new("forge-inbox").unwrap(),
+            hands: Hands::default(),
         };
         f.git(&["init", "--object-format=sha1", "-b", "main"]);
         f.git(&["commit", "--allow-empty", "-m", "base"]);

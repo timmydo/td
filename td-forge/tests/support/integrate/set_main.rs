@@ -410,6 +410,7 @@ fn landings_and_mirrors_survive_the_set_main_migration() {
         let mut f = Fixture {
             db: Database::start_at(3),
             scratch: TempDir::new("forge-inbox").unwrap(),
+            hands: Hands::default(),
         };
         f.git(&["init", "--object-format=sha1", "-b", "main"]);
         f.git(&["commit", "--allow-empty", "-m", "base"]);

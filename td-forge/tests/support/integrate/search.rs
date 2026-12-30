@@ -242,13 +242,7 @@ fn the_search_goes_on_whatever_happens_between_two_checks() {
             search.line.f.run(PREPARE);
         }
         search.line.f.run(LAND);
-        search.line.f.reject(&[
-            "complete-check",
-            "repo",
-            job.first().unwrap(),
-            "pass",
-            EVIDENCE,
-        ]);
+        search.line.f.late(job.first().unwrap(), "pass", EVIDENCE);
         let rest = [0, 2, 3, 4, 5].map(topic);
         let job = search.begin().unwrap();
         assert_eq!(search.checks.last().unwrap(), &rest);
@@ -607,7 +601,7 @@ fn a_retry_ends_a_group_that_shares_a_branch() {
     let id = red.first().unwrap();
     f.run(&["retry-check", "repo", SUITE, &last.ticket, id, "fail"]);
     let late = shared.first().unwrap();
-    f.reject(&["complete-check", "repo", late, "pass", EVIDENCE]);
+    f.late(late, "pass", EVIDENCE);
     search.bad.clear();
     while search.step() {}
     assert_eq!(search.landed, [2, 4, 0, 1, 3].map(topic));

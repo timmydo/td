@@ -112,7 +112,7 @@ fn a_pr_lands_by_itself_once_the_issue_it_waits_for_is_closed() {
         assert!(page.contains(names) && page.contains(link), "{page}");
         assert!(checked(&line).iter().all(|topic| topic == B));
         assert_eq!(line.land(), [B]);
-        assert_eq!(f.run(CLAIM), "");
+        assert_eq!(f.claim(), "");
         assert!(holds(&line, A));
 
         // Then it goes on without a push or another approval.
@@ -157,7 +157,7 @@ fn every_issue_of_a_pr_s_own_commits_counts() {
     let said = |words: &str| {
         let told = told(&line, A);
         assert_eq!(told.last().unwrap(), &format!("approved: {words}"));
-        assert_eq!(line.f.run(CLAIM), "");
+        assert_eq!(line.f.claim(), "");
     };
     said(&format!("{WAITS} and 2 other issues"));
     close(&line, "1001");

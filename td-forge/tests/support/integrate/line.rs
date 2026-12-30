@@ -71,12 +71,15 @@ fn the_older_push_goes_first_unless_the_owner_says_otherwise() {
         let line = said.lines().find(|l| l.starts_with(topic)).unwrap();
         assert_eq!(line.split(' ').nth(7), Some(place), "{said}");
     }
-    // The checks go in this order, before an older push without approval.
-    assert_eq!(check(&f, "pass").get(3).unwrap(), OTHER);
+    // They are checked together in this order: the job names the last.
     assert_eq!(check(&f, "pass").get(3).unwrap(), TOPIC);
+    assert_eq!(f.claim(), "");
     // And so do the landings.
-    let log = f.run(LAND);
-    assert!(log.contains(&format!("landed {OTHER} ")), "{log}");
+    let first = f.run(LAND);
+    f.run(PREPARE);
+    let log = first + &f.run(LAND);
+    let at = |topic| log.find(&format!("landed {topic} "));
+    assert!(at(OTHER).is_some() && at(OTHER) < at(TOPIC), "{log}");
 }
 
 #[test]
@@ -112,6 +115,19 @@ fn an_approved_push_is_in_the_line_once_reviewed() {
     assert_eq!(places(&f), first);
 }
 
+/// The next check while OTHER is on hold, so that it is of no group.
+fn alone(f: &Fixture) -> String {
+    let other = listed(f).iter().any(|r| r[0] == OTHER);
+    if other {
+        act(f, "hold-landing", OTHER);
+    }
+    let line = f.claim();
+    if other {
+        act(f, "release-landing", OTHER);
+    }
+    line
+}
+
 /// Nothing runs such a check again, so its branch must not keep others back.
 #[test]
 #[ignore = "requires host Git"]
@@ -121,7 +137,9 @@ fn a_check_lost_twice_leaves_the_line_until_a_retry() {
     for (scope, passed, moved) in [("branch", 0, 0), ("split", 1, 0), ("branch", 1, 1)] {
         let (f, mut p, q) = two_in(scope);
         for _ in 0..passed {
-            assert_eq!(check(&f, "pass").get(3).unwrap(), TOPIC);
+            let line = alone(&f);
+            assert_eq!(line.split(' ').nth(3), Some(TOPIC));
+            f.end(line.split(' ').next().unwrap(), "pass", EVIDENCE);
         }
         for _ in 0..moved {
             f.run(&["override-checks", "repo", &q.ticket, &q.tip, "why"]);
@@ -137,7 +155,7 @@ fn a_check_lost_twice_leaves_the_line_until_a_retry() {
         let mut job = String::new();
         for _ in 0..2 {
             assert_eq!(places(&f), others(["1", "2"]));
-            let line = f.run(CLAIM);
+            let line = alone(&f);
             assert!(line.contains(&format!(" {TOPIC} ")), "{line}");
             job = line.split(' ').next().unwrap().to_owned();
             let lost = [Bytes(&id32(&job)), Uint(1)];
@@ -178,7 +196,7 @@ fn a_branch_on_hold_is_checked_last_and_does_not_land() {
     // The older push is not the first now.
     assert_eq!(check(&f, "pass").get(3).unwrap(), OTHER);
     assert_eq!(check(&f, "pass").get(3).unwrap(), TOPIC);
-    assert_eq!(f.run(CLAIM), "");
+    assert_eq!(f.claim(), "");
     f.run(LAND);
     assert_eq!(main_id(&f), q.tip);
     ready(&f);
@@ -186,7 +204,7 @@ fn a_branch_on_hold_is_checked_last_and_does_not_land() {
     assert_eq!(main_id(&f), q.tip);
     // Nor is it checked on the moved main, until it is released.
     assert_eq!(places(&f), at(&[(TOPIC, "held")]));
-    assert_eq!(f.run(CLAIM), "");
+    assert_eq!(f.claim(), "");
     act(&f, "release-landing", TOPIC);
     assert_eq!(places(&f), at(&[(TOPIC, "1")]));
     let fields = check(&f, "pass");
@@ -230,12 +248,12 @@ fn a_hold_ends_the_check_only_a_landing_needs() {
     land_other(&f, &base, "b/y.rs", "other\n");
     ready(&f);
     f.run(LAND);
-    let line = f.run(CLAIM);
+    let line = f.claim();
     let job = line.split(' ').next().unwrap();
     act(&f, "hold-landing", TOPIC);
     f.run(LAND);
-    f.reject(&["complete-check", "repo", job, "pass", EVIDENCE]);
-    assert_eq!(f.run(CLAIM), "");
+    f.late(job, "pass", EVIDENCE);
+    assert_eq!(f.claim(), "");
 }
 
 #[test]

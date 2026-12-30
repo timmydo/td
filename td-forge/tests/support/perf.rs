@@ -760,31 +760,20 @@ fn integration_trial(
     let bundle = root.join("main.bundle");
     forge(&["update-refs", "repo", MAIN, "-", bundle.to_str().unwrap()]);
     let suite = "a".repeat(64);
-    let evidence = "b".repeat(64);
     forge(&["protect-main", "repo", base, "0", "topic", &suite]);
     let prepared = String::from_utf8(forge(&[
         "prepare", "repo", TOPIC, pin, base, last, WHO, "0",
     ]))
     .unwrap();
     let fields: Vec<_> = prepared.split_whitespace().collect();
-    let [_, ticket, from, through, against, result, _, _, _, _, _, context]: &[&str; 12] =
+    let [_, ticket, from, through, against, result, ..]: &[&str; 12] =
         fields.as_slice().try_into().unwrap();
     assert_eq!(
         [*from, *through, *against, *result],
         [base, last, base, last]
     );
-    forge(&["start-check", "repo", TOPIC, pin, context, "0"]);
-    forge(&[
-        "finish-check",
-        "repo",
-        TOPIC,
-        pin,
-        context,
-        "1",
-        "pass",
-        &evidence,
-    ]);
-    forge(&["approve", "repo", ticket, last, "1", &evidence]);
+    forge(&["override-checks", "repo", ticket, last, "no", "builder"]);
+    forge(&["approve", "repo", ticket, last, "0", "-"]);
     let count = packs(root).len();
     times.measure("land-ff", || forge(&["land", "repo", ticket, last]));
     assert!(String::from_utf8(forge(&["show-ref", "repo"]))

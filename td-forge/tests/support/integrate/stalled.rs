@@ -689,15 +689,18 @@ fn a_checks_result_waits_for_the_store() {
         let (f, gate, tip) = start();
         gate.push(&f, &[&format!("HEAD:{TOPIC}")]);
         ready(&f);
+        f.run(&["set-builder", "repo", "desk", "0", "1", "1"]);
         let bin = schedule::bridge(f.scratch.path());
         let file = |name: &str| fs::File::create(f.scratch.join(name)).unwrap();
         // A worker does not keep what the endpoint says.
         let endpoint = f.scratch.join("endpoint.log");
-        let plain = schedule::worker(&f, &bin, SUITE, "wait", "once");
-        let mut args: Vec<_> = plain.get_args().map(|a| a.to_str().unwrap()).collect();
-        let at = args.iter().position(|a| *a == "--connect").unwrap() + 1;
-        args.splice(at..at, [bin.as_str(), "stderr", endpoint.to_str().unwrap()]);
-        let mut check = f.command(&args);
+        let dir = f.scratch.path().to_str().unwrap();
+        let run = ["work-checks", SUITE, "live", "--", &bin, dir, "wait"];
+        let keep = [EVIDENCE, "--connect", &bin, "stderr"];
+        let serve = [SERVER, "serve-builder", "repo", "desk"];
+        let of = ["Scheduler <s@example.test>", SUITE];
+        let args = [&run[..], &keep, &[endpoint.to_str().unwrap()], &serve, &of];
+        let mut check = f.command(&args.concat());
         check
             .env("TD_FORGE_RUN", gate.run.path())
             .stdout(file("out"))
@@ -751,17 +754,19 @@ fn a_checks_result_waits_for_the_store() {
                 });
             }
         }
-        let mut status = None;
-        wait_for(|| {
-            status = check.0.try_wait().unwrap();
-            status.is_some()
+        let out = || fs::read_to_string(f.scratch.join("out")).unwrap();
+        // It goes on to the next check, unless this one's end is not known.
+        wait_for(|| match end {
+            "recorded" => out().contains(" pass "),
+            "ended" => log().contains(" discarded: its attempt ended on the forge"),
+            _ => check.0.try_wait().unwrap().is_some(),
         });
         gate.next(&[]);
-        let out = fs::read_to_string(f.scratch.join("out")).unwrap();
         assert!(!gate.status(&f).contains(&waits));
-        let done = status.unwrap().success();
-        assert_eq!(done, end != "another store", "{end}: {}", log());
-        assert_eq!(out.contains(" pass "), end == "recorded", "{end}: {out}");
+        if end == "another store" {
+            assert!(!check.0.wait().unwrap().success(), "{}", log());
+        }
+        assert_eq!(out().contains(" pass "), end == "recorded", "{end}");
         match end {
             "recorded" => {
                 let log = f.run(&["candidate-log", "repo", TOPIC, &pin(&f)]);

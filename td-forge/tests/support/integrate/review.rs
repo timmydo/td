@@ -125,12 +125,12 @@ fn private_gateway_and_errors() {
 fn scheduled_log_links_survive_retries_and_ticket_displacement() {
     let (f, base) = start("sha256", "candidate");
     let tip = f.submit("one");
-    let plan = prepare(&f, &format!("3:{tip}"), &base, &tip, "0");
+    let pin = format!("3:{tip}");
+    let plan = prepare(&f, &pin, &base, &tip, "0");
     let ticket = format!("pr={}", plan.ticket);
     let history = format!("history={}", plan.ticket);
     assert!(!view(&f, &ticket).contains("?log="));
-    let id = |line: String| line.split_ascii_whitespace().next().unwrap().to_owned();
-    let first = id(f.run(&["claim-check", "repo", SUITE]));
+    let first = f.begin(TOPIC, &pin, &plan.context, 0);
     let log = format!("log={first}");
     // A running check's state leads to its live log, in the header
     // badge and the check list.
@@ -165,9 +165,9 @@ fn scheduled_log_links_survive_retries_and_ticket_displacement() {
         get(&mut request(&f, &bad), 400);
     }
     let mut last = first.clone();
-    for _ in 0..32 {
+    for n in 1..=32 {
         f.run(&["retry-check", "repo", SUITE, &plan.ticket, &last, "running"]);
-        last = id(f.run(&["claim-check", "repo", SUITE]));
+        last = f.begin(TOPIC, &pin, &plan.context, 2 * n);
     }
     assert!(view(&f, &ticket).contains(&format!("?{history}#jobs")));
     f.submit("two");
@@ -201,7 +201,9 @@ fn displaced_approval_is_unlinked() {
     for value in ["Ready to land", "Approved", "Prefix", &key] {
         assert!(page.contains(value));
     }
-    f.run(&["start-check", "repo", TOPIC, &pin, &p.context, "1"]);
+    for (n, state) in ["deferred", "pending"].into_iter().enumerate() {
+        f.run(&["mark-review", "repo", TOPIC, &pin, &n.to_string(), state]);
+    }
     moved(&f, &key);
     let displaced = get(&mut request(&f, ""), 200);
     assert!(displaced.contains("Waiting for preparation"));
@@ -209,7 +211,8 @@ fn displaced_approval_is_unlinked() {
     for (n, state) in ["changes", "rejected", "deferred"].into_iter().enumerate() {
         let page = get(&mut request(&f, ""), 200);
         assert!(!page.contains("Prefix") && !page.contains(&key));
-        f.run(&["mark-review", "repo", TOPIC, &pin, &n.to_string(), state]);
+        let previous = (n + 2).to_string();
+        f.run(&["mark-review", "repo", TOPIC, &pin, &previous, state]);
         moved(&f, &key);
     }
 }
@@ -364,9 +367,10 @@ fn review_queue_and_pr() {
         assert!(queue.contains(waiting), "{queue}");
         assert!(!queue.contains("Submission check"), "{queue}");
         assert!(!detail.contains("?report="));
-        p.records().pass(&f, &pin, 0);
+        let job = f.begin(TOPIC, &pin, &p.ticket, 0);
+        f.end(&job, "pass", EVIDENCE);
         let queue = get(&mut request(&f, ""), 200);
-        let passed = format!("<a href=\"?{key}#checks\" class=\"badge good\">Checks passed</a>");
+        let passed = format!("<a href=\"?log={job}\" class=\"badge good\">Checks passed</a>");
         assert!(queue.contains(&passed), "{queue}");
         prepare(&f, &pin, &base, &tip, "1");
         moved(&f, &key);
@@ -1050,12 +1054,8 @@ fn one_click_lands_only_the_displayed_checks_once() {
         let old = form(&html, "approve-land");
         response(send(submit(&f, &old).env_remove("HTTP_ORIGIN"), &old), 403);
         post(&f, &old.replace(&tip, &base), 409);
-        if scope == "split" {
-            p.records().pass(&f, &pin, 1);
-        } else {
-            p.pass(&f, &pin, 1);
-        }
-        post(&f, &old, 409);
+        // Of another attempt than the one that passed.
+        post(&f, &old.replace(".1.", ".2."), 409);
         assert_eq!(f.run(&audit), "");
         assert_eq!(f.run(&["ref-log", "repo"]), before);
         let now = form(&page(), "approve-land");
@@ -1148,29 +1148,6 @@ fn land_existing_cli_approval_from_the_browser() {
 
 #[test]
 #[ignore = "requires host Git"]
-fn retry_invalidates_a_saved_landing_after_cli_approval() {
-    let (f, base) = start("sha1", "split");
-    let tip = f.submit("two");
-    let pin = format!("3:{tip}");
-    let p = prepare(&f, &pin, &base, &tip, "0");
-    p.pass(&f, &pin, 0);
-    p.records().pass(&f, &pin, 0);
-    f.run(&[
-        "approve", "repo", &p.ticket, &tip, "1", EVIDENCE, "1", EVIDENCE,
-    ]);
-    let key = format!("pr={}", p.ticket);
-    let land = form(&get(&mut request(&f, &key), 200), "land");
-    let before = f.run(&["ref-log", "repo"]);
-    p.pass(&f, &pin, 1);
-    post(&f, &land, 409);
-    assert_eq!(f.run(&["ref-log", "repo"]), before);
-    assert_eq!(f.run(&["review-audit", "repo", &p.ticket]), "");
-    let history = get(&mut request(&f, &format!("history={}", p.ticket)), 200);
-    assert!(history.contains("No longer eligible") && !history.contains("Current review"));
-}
-
-#[test]
-#[ignore = "requires host Git"]
 fn approval_requires_origin_and_fresh_checks() {
     let (f, base) = start("sha1", "split");
     let tip = f.submit("two");
@@ -1178,7 +1155,8 @@ fn approval_requires_origin_and_fresh_checks() {
     let p = prepare(&f, &pin, &base, &tip, "0");
     let key = format!("pr={}", p.ticket);
     p.pass(&f, &pin, 0);
-    p.records().pass(&f, &pin, 0);
+    f.end(&f.begin(TOPIC, &pin, &p.ticket, 0), "fail", EVIDENCE);
+    p.records().pass(&f, &pin, 1);
     let old = form(&get(&mut request(&f, &key), 200), "approve-land");
     for (field, value, code) in [
         ("HTTP_ORIGIN", "null", 403),
@@ -1210,8 +1188,8 @@ fn approval_requires_origin_and_fresh_checks() {
     }
     post(&f, &format!("{old}&{old}"), 400);
     post(&f, &old.replace("approve-land=", "push="), 400);
-    p.records().pass(&f, &pin, 1);
-    post(&f, &old, 409);
+    // Of the attempt that failed.
+    post(&f, &old.replace(".2.", ".1."), 409);
     assert_eq!(f.run(&["review-audit", "repo", &p.ticket]), "");
     let fresh = form(&get(&mut request(&f, &key), 200), "approve-land");
     see_other(send(
@@ -1277,7 +1255,7 @@ fn land_without_checks_from_the_browser() {
             post(&f, &bad, 400);
         }
         // A page drawn before a check started is stale.
-        f.run(&["start-check", "repo", TOPIC, &pin, &p.context, "0"]);
+        f.begin(TOPIC, &pin, &p.context, 0);
         post(&f, &body, 409);
         assert_eq!(f.run(&audit), "");
         assert_eq!(f.run(&["ref-log", "repo"]), before);

@@ -547,6 +547,7 @@ fn a_run_outlives_the_forge_s_update() {
     let mut f = Fixture {
         db: Database::start_at(20),
         scratch: TempDir::new("forge-wanted").unwrap(),
+        hands: Hands::default(),
     };
     let (main, tip) = ("a".repeat(40), "b".repeat(40));
     let (none, suite, ticket) = ([0; 32], [9; 32], [11; 32]);
@@ -735,6 +736,7 @@ fn a_store_from_before_requests_takes_them() {
         let mut f = Fixture {
             db: Database::start_at(13),
             scratch: TempDir::new("forge-wanted").unwrap(),
+            hands: Hands::default(),
         };
         f.reject(&["review-auto", "repo"]);
         let steps = support::migration_steps(13, interrupt);

@@ -159,26 +159,12 @@ fn a_job_that_nobody_holds_is_freed_for_the_builders() {
         let log = || f.run(&["check-log", "repo", TOPIC, &pin, &p.context]);
         let mut before = String::new();
         for n in 1..=lost {
-            let line = f.run(CLAIM);
-            let job = line.split(' ').next().unwrap();
-            let gone = [Bytes(&id32(job)), Uint(1)];
+            let job = f.begin(TOPIC, &pin, &p.context, n - 1);
+            let gone = [Bytes(&id32(&job)), Uint(1)];
             f.db.call_as(support::SCHEMA, "lose_job", &gone);
             before += &format!("{n} {WAITS}");
         }
-        let line = match lost {
-            0 => f.run(CLAIM),
-            // As a retry that names the lost job starts one by hand.
-            _ => {
-                let jobs = f.run(&["job-log", "repo", TOPIC, &pin, &p.context]);
-                let job = jobs.lines().last().unwrap().split(' ').nth(1).unwrap();
-                let dir = f.scratch.path().to_str().unwrap();
-                let end = ["--", &bin, dir, "exit", EVIDENCE];
-                let named = ["run-check", "repo", SUITE, &p.ticket, job, "canceled"];
-                f.reject(&[&named[..], &end].concat());
-                std::fs::read_to_string(f.scratch.join("bridge.job")).unwrap()
-            }
-        };
-        let job = line.split(' ').next().unwrap();
+        let job = &f.begin(TOPIC, &pin, &p.context, lost);
         let stuck = format!("{before}{} running -\n", lost + 1);
         let worker = live(&f, &bin, "z", "worker", "pass");
         status(&f, "z 1 0\n");
@@ -188,7 +174,7 @@ fn a_job_that_nobody_holds_is_freed_for_the_builders() {
         f.run(&["free-checks", "repo"]);
         let passed = format!("{before}{} {WAITS}{} pass {EVIDENCE}\n", lost + 1, lost + 2);
         wait_for(|| log() == passed);
-        f.reject(&["complete-check", "repo", job, "fail", EVIDENCE]);
+        f.late(job, "fail", EVIDENCE);
         drop(worker);
     }
 }
@@ -359,7 +345,7 @@ fn a_retried_check_on_main_waits_while_nothing_may_land() {
         for shown in [view(&c.f, ""), view(&c.f, &format!("pr={}", c.p.ticket))] {
             assert!(shown.contains(page), "{page}: {shown}");
         }
-        assert_eq!(c.f.run(CLAIM), "", "{why}");
+        assert_eq!(c.f.claim(), "", "{why}");
     };
     due();
     c.owner("hold-landing");
@@ -427,49 +413,51 @@ fn a_retried_check_on_main_ends_for_a_hold_or_a_fix() {
     }
 }
 
-/// A check started by hand ends with the override: nobody asked for it.
+/// A check that the override ended is not handed out again as if it was
+/// asked for.
 #[test]
 #[ignore = "requires host Git"]
 fn an_attempt_that_an_override_ended_is_no_retry() {
     let (f, base, p) = approved("branch");
-    f.run(&["start-check", "repo", TOPIC, &pin(&f), &p.context, "0"]);
+    f.begin(TOPIC, &pin(&f), &p.context, 0);
     f.run(&["override-checks", "repo", &p.ticket, &p.tip, "why"]);
     land_other(&f, &base, "b/y.rs", "other\n");
     let q = ready(&f);
     assert_eq!(q.context, p.context);
     assert!(q.status(&f).starts_with("canceled 1 "));
     opinion::review(&f, "wait", "Fix it.");
-    assert_eq!(f.run(CLAIM), "");
+    assert_eq!(f.claim(), "");
     opinion::review(&f, "approve", "");
     let page = pr(&f, &q);
-    assert!(page.contains("Manual attempt"), "{page}");
+    assert!(page.contains(">Check canceled</a>"), "{page}");
     check(&f, "pass");
 }
 
-/// However many attempts by hand come first.
+/// However many attempts that an operator recorded by hand come first, which
+/// an older forge could.
 #[test]
 #[ignore = "requires host Git"]
 fn a_stuck_job_behind_many_others_is_freed() {
     let (f, base, _) = approved("branch");
     let first = pin(&f);
     let keys: Vec<_> = (1..=130).map(|n| format!("{n:064x}")).collect();
+    let (revision, tip) = first.split_once(':').unwrap();
     for key in &keys {
-        f.run(&["start-check", "repo", TOPIC, &first, key, "0"]);
+        use td_db_types::Value::{Bytes, Text, Uint};
+        let revision = Uint(revision.parse().unwrap());
+        let key = id32(key);
+        let args = [Text(TOPIC), revision, Text(tip), Bytes(&key), Uint(0)];
+        f.db.call_as(support::SCHEMA, "start_check", &args);
     }
     let (last, _) = pushed(&f, &base, "b/y.rs", "other\n");
     f.run(PREPARE);
-    let stuck: Vec<_> = [0; 2]
-        .iter()
-        .map(|_| {
-            let line = f.run(CLAIM);
-            let field = |n| line.split(' ').nth(n).unwrap().to_owned();
-            (field(3), field(12))
-        })
-        .collect();
-    assert_eq!(stuck.last().unwrap().0, OTHER);
+    let stuck = [(TOPIC, &first), (OTHER, &last)].map(|(topic, of)| {
+        let key = schedule::latest_on(&f, topic, of).context;
+        f.begin(topic, of, &key, 0);
+        (topic, of, key)
+    });
     f.run(&["free-checks", "repo"]);
-    for (topic, key) in &stuck {
-        let of = if topic == OTHER { &last } else { &first };
+    for (topic, of, key) in &stuck {
         let log = f.run(&["check-log", "repo", topic, of, key]);
         assert_eq!(log, format!("1 {WAITS}"), "{topic}");
     }

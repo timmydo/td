@@ -258,6 +258,7 @@ fn delegated_keys_import_once_through_the_schema_migration() {
         let mut f = Fixture {
             db: Database::start_at(FROM),
             scratch: TempDir::new("forge-inbox").unwrap(),
+            hands: Hands::default(),
         };
         f.git(&["init", "--object-format=sha1", "-b", "main"]);
         f.git(&["commit", "--allow-empty", "-m", "base"]);
@@ -399,6 +400,7 @@ fn keys_work_before_init_and_the_table_holds_512() {
     let f = Fixture {
         db: Database::start(),
         scratch: TempDir::new("forge-inbox").unwrap(),
+        hands: Hands::default(),
     };
     f.run(&["add-key", "repo", "reader", &key(1)]);
     assert_eq!(
