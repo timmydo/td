@@ -1,6 +1,6 @@
 //! Copying an account from a made-up server.
 use super::{
-    super::{Copy, Count, Halt, Owner, Space},
+    super::{Copy, Count, Halt, Owner, Space, Trash},
     blobs::{download, usage},
     changes::{ask, emails, folder, set},
     settings::soon,
@@ -46,6 +46,17 @@ pub(super) fn copy_by(
     fake: impl Remote,
     waits: usize,
 ) -> Result<Count, Halt> {
+    copy_with(site, run, fake, waits, Trash::default())
+}
+
+/// The same, with what the owner agreed to.
+pub(super) fn copy_with(
+    site: &Site,
+    run: &Path,
+    fake: impl Remote,
+    waits: usize,
+    trash: Trash,
+) -> Result<Count, Halt> {
     let left = Cell::new(waits);
     let wait = |_: Duration| {
         let go_on = left.get() > 0;
@@ -61,6 +72,7 @@ pub(super) fn copy_by(
         account: ALICE,
         run: store_run(site),
         space: Space::ANY,
+        trash,
         usable: &|| true,
         wait: &wait,
     };
@@ -474,6 +486,8 @@ fn what_failed_or_went_is_not_missed() {
     let site = Site::new();
     open(&site);
     let fake = RefCell::new(account());
+    let trash = there("trash", "Trash", None, Some("trash"));
+    fake.borrow_mut().folders.push(trash);
     copy(&site, &fake).unwrap();
     fake.borrow_mut().mail.remove(0);
     fake.borrow_mut().mail.push(Mail {
@@ -875,6 +889,7 @@ fn a_server_that_says_that_it_is_away_is_asked_less_and_less() {
             account: ALICE,
             run: store_run(&site),
             space: Space::ANY,
+            trash: Trash::default(),
             usable: &|| true,
             wait: &wait,
         };
@@ -908,6 +923,7 @@ fn what_the_store_says_of_a_copy_does_not_fall_back() {
         account: ALICE,
         run: store_run(&site),
         space: Space::ANY,
+        trash: Trash::default(),
         usable: &|| true,
         wait: &wait,
     };
@@ -923,6 +939,8 @@ fn what_the_store_says_of_a_copy_does_not_fall_back() {
     // Numbers that are lower in the end are.
     open(&site);
     fake.borrow_mut().mail.truncate(3);
+    let trash = there("trash", "Trash", None, Some("trash"));
+    fake.borrow_mut().folders.push(trash);
     assert_eq!(copy(&site, &fake).unwrap().here, 3);
     assert_eq!(state(&site), ("complete".into(), 3, 3, false));
 }
@@ -987,6 +1005,7 @@ fn copy_tightly<'t>(
         account: ALICE,
         run: store_run(site),
         space: Space::ANY,
+        trash: Trash::default(),
         usable: &|| true,
         wait: &|_| false,
     };
@@ -1072,6 +1091,7 @@ fn a_message_waits_for_a_folder_that_had_no_memory() {
             account: ALICE,
             run: store_run(&site),
             space: Space::ANY,
+            trash: Trash::default(),
             usable: &|| true,
             wait: &|_| {
                 assert_eq!(fake.borrow().lists, 1);
@@ -1485,6 +1505,7 @@ fn nothing_is_copied_into_a_server_that_has_no_room_for_all_of_it() {
             account: ALICE,
             run: store_run(&site),
             space,
+            trash: Trash::default(),
             usable: &|| true,
             wait: &|_| false,
         };
@@ -1655,7 +1676,7 @@ fn a_message_is_copied_whatever_the_ids_of_its_folders_are() {
     assert_eq!(copy(&site, &fake).unwrap().less, 6);
 }
 
-/// What is deleted there or was changed here stays as it is here.
+/// What was changed here stays as it is here.
 #[test]
 fn messages_here_stay_as_they_are_whatever_happens_to_those_there() {
     let site = Site::new();
@@ -1673,13 +1694,15 @@ fn messages_here_stay_as_they_are_whatever_happens_to_those_there() {
     fake.borrow_mut().mail.remove(1);
     open(&site);
     let count = copy(&site, &fake).unwrap();
-    assert_eq!((count.there, count.less), (3, 1));
+    assert_eq!((count.there, count.less), (3, 2));
     assert_eq!(seen(&site), held);
-    let line = report(&site).lines().last().unwrap().to_owned();
-    assert!(
-        line.starts_with("message \"m1\" in \"Eingang\" is another way"),
-        "{line}"
-    );
+    let text = report(&site);
+    for line in [
+        "\nmessage \"m1\" in \"Eingang\" is another way",
+        "\nmessage \"m2\" was deleted there, and was changed here",
+    ] {
+        assert!(text.contains(line), "{text}");
+    }
 }
 
 /// The message comes all the same, and both are named.
@@ -2037,6 +2060,7 @@ fn a_run_ends_when_the_copy_is_opened_again() {
         account: ALICE,
         run: old,
         space: Space::ANY,
+        trash: Trash::default(),
         usable: &|| true,
         wait: &wait,
     };
@@ -2068,6 +2092,7 @@ fn a_run_writes_nothing_while_the_clock_is_wrong() {
                 account: ALICE,
                 run: store_run(&site),
                 space: Space::ANY,
+                trash: Trash::default(),
                 usable,
                 wait: &|_| false,
             };
@@ -2135,6 +2160,7 @@ fn a_run_moves_also_where_no_number_shows_it() {
         account: ALICE,
         run: store_run(&site),
         space: Space::ANY,
+        trash: Trash::default(),
         usable: &looks,
         wait: &|_| false,
     };

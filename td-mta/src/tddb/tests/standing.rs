@@ -4,7 +4,7 @@
 use super::{
     super::{
         publish::{upload, Content},
-        Copy, Owner, Space,
+        Copy, Owner, Space, Trash,
     },
     copying::account,
     settings::soon,
@@ -126,6 +126,7 @@ const WAYS: &[Way] = &[
     failed("failed", false),
     failed("failed", true),
     failed("not complete, see the report", true),
+    failed("asks before moving to the Trash", true),
     over("complete, see the report", true),
     over("complete", true),
 ];
@@ -206,7 +207,7 @@ impl World<'_> {
         };
         let mut owner = Owner::open(store, soon(), true).unwrap();
         let opened = owner.open_copy(account, SESSION, "me", true).unwrap();
-        (owner.epoch, opened.unwrap())
+        (owner.epoch, opened.unwrap().run)
     }
 
     /// Copy four messages, so that ids from there are known.
@@ -223,6 +224,7 @@ impl World<'_> {
             account,
             run: number,
             space: Space::ANY,
+            trash: Trash::default(),
             usable: &|| true,
             wait: &|_| false,
         };
@@ -524,7 +526,7 @@ fn a_copy_has_a_way_on_from_wherever_it_stands() {
             ends(way.stopped);
 
             // The same command again, and with another user.
-            for user in ["me", "you"] {
+            for user in ["me", "you", "me --trash 21", "me --trash 0"] {
                 stand();
                 copy(address, SESSION, user);
                 ends("stopped");
@@ -596,6 +598,7 @@ fn a_copy_has_a_way_on_from_wherever_it_stands() {
             "stopped",
             "sign-in refused",
             "not complete, see the report",
+            "asks before moving to the Trash",
             "complete",
             "copying",
         ] {

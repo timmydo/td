@@ -381,6 +381,7 @@ mutation check does not change.
 | Recipients a claim | 100 | `attempt_claim`'s `ordinals` | 1 | a further attempt, no refusal | n/a | not mutated here |
 | Queue submissions an account | 10,000 | the configured `queue_submissions`' ceiling (`limits.rs`), which `notice_candidates`' `scan 10001` relies on | 2 | `overQuota` on EmailSubmission/set create | the end of a queued message: delivery, a stored report or cancellation | not mutated here |
 | Application log | 65,536 / 600 / 30 days | ring slots, events a minute, retention | 2 | events past 600 a minute are counted in `suppressed`, not stored | the ring overwrites; the window restarts each minute | not mutated here; sustained: `service::sustained_logs_cross_the_ring_and_drain` |
+| A copy's messages to the Trash without the owner's word | 20, or one in 20 of those copied if that is more | `copy/gone.rs`, `FEW` and `SHARE`, over all runs since the last word. Nothing is lost by it, so this is about surprise and work: 20 are looked through in the Trash in a minute, and who tidies up between two runs seldom deletes a twentieth of all mail, while a source that was emptied lacks nearly all | 2 | none goes there; the state is `asks before moving to the Trash`, and the report names the number and the folders | `account-copy` with `--trash` and the number | not mutated here; `following::the_brake_counts_over_all_runs_until_the_owner_agrees` |
 
 ## What can fill
 
@@ -418,7 +419,7 @@ time. Everything else here that goes by age goes by the store's own clock.
 | acme_profiles | 16 sets of the certificate's names | `accept-terms` for a new one | the same command first forgets all but the one the services show | - |
 | application_logs, application_log_state | a ring of 65,536, and 600 a minute | an event | the oldest is written over; 30 days | events past 600 a minute are counted, not kept |
 | copies | one row an account, with one report; one of them open, in the store: `copy_open` | `account-copy` | nothing; the copy that is open ends, or `account-copy-stop` | the command names the account whose copy is open |
-| copied | none: a row for each folder, thread and message there | the copy | the copy, with what the other server deleted | the store grows by the row and its index, about 400 bytes a message |
+| copied | none: a row for each folder, thread and message there | the copy | one of a folder whose place another took; else none | the store grows by the row and its index, about 400 bytes a message |
 | store_identity, runtime_barrier, services | one row, one row, one a service | setting up | - | - |
 
 What td-db keeps for it all:

@@ -463,6 +463,7 @@ mod tests {
             there: 0,
             here: 0,
             failed: 0,
+            trashed: 0,
             started_at: 0,
             moved_at: 0,
         };

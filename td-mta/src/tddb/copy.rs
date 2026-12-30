@@ -26,19 +26,21 @@ use td_db_client::wire::{AbortReason, Arg, CallIn};
 use td_db_types::Value;
 use td_mta_schema::{
     abort,
-    snapshot::{self, singleton, Extent},
+    snapshot::{self, singleton},
     write::{Failure as Refused, Role, Writer},
 };
 
 mod amend;
 pub mod desk;
 mod folders;
+mod gone;
 mod remote;
 mod report;
 mod rows;
 #[cfg(test)]
 mod tests;
 use amend::Here;
+pub use gone::Trash;
 use report::{Known, Place, Report, Why};
 pub use rows::Row;
 
@@ -77,6 +79,7 @@ pub struct Copy<'a> {
     /// opened. It writes nothing any more once there is another one.
     pub run: u64,
     pub space: Space,
+    pub trash: Trash,
     /// Wait for so long. False says that the run is to end.
     pub wait: &'a dyn Fn(Duration) -> bool,
     /// Whether the clock may be written into the store. While it may not the
@@ -180,6 +183,7 @@ const WAITING: &str = fits("waiting for the other server");
 const COMPLETE: &str = fits("complete");
 const LESS: &str = fits("complete, see the report");
 const PART: &str = fits("not complete, see the report");
+const ASKS: &str = fits("asks before moving to the Trash");
 
 /// What `copies.state` holds.
 const STATE: usize = 32;
@@ -282,6 +286,7 @@ struct Present {
     /// In order.
     ids: BudgetVec<Id>,
     inbox: Option<Id>,
+    trash: Option<Id>,
 }
 
 impl Present {
@@ -289,6 +294,7 @@ impl Present {
         Ok(Self {
             ids: BudgetVec::new(budget)?,
             inbox: None,
+            trash: None,
         })
     }
     fn has(&self, id: &Id) -> bool {
@@ -334,11 +340,18 @@ struct Run<'a> {
     homes: RefCell<Homes>,
     /// The folders here, as they were seen last.
     present: RefCell<Present>,
+    /// What the last comparison said, if its numbers agree.
+    said: Cell<Option<gone::Said>>,
+    /// How many messages went to the Trash since the owner last agreed, and
+    /// whether the owner has to.
+    trashed: Cell<u64>,
+    asks: Cell<bool>,
     /// How many of them are not the same here.
     odd: Cell<u64>,
     /// The state while the run goes on, and what the pass before counted,
     /// below which no number falls until a pass has come to its end.
     moves: Cell<(&'static str, Count, u64)>,
+    gone: RefCell<Report>,
     folders: RefCell<Report>,
     messages: RefCell<Report>,
 }
@@ -385,11 +398,11 @@ impl Copy<'_> {
         // One that did not come to its end leaves the report of the last that
         // did. Its state says why.
         if let Ok(count) = done {
-            done = run.patiently(|| run.keep(count.state())).and(done);
+            done = run.patiently(|| run.keep(run.state(count))).and(done);
         }
         let mut text = [0; STATE];
         let ended = match done {
-            Ok(count) => Some(count.state()),
+            Ok(count) => Some(run.state(count)),
             Err(halt) => halt.state(&mut text),
         };
         let Some(ended) = ended else {
@@ -416,8 +429,12 @@ impl<'a> Run<'a> {
             moved: Cell::default(),
             homes: RefCell::new(BudgetMap::new(budget)?),
             present: RefCell::new(Present::new(budget)?),
+            said: Cell::default(),
+            trashed: Cell::new(copy.trash.before),
+            asks: Cell::default(),
             odd: Cell::default(),
             moves: Cell::new((COUNTING, Count::default(), 0)),
+            gone: RefCell::new(Report::new(budget)?),
             folders: RefCell::new(Report::new(budget)?),
             messages: RefCell::new(Report::new(budget)?),
         })
@@ -426,6 +443,7 @@ impl<'a> Run<'a> {
 
 impl Run<'_> {
     fn passes(&self, remote: impl Remote, session: &str) -> Result<Count, Halt> {
+        use copying::Error as There;
         let mut room = Room::new(self.copy.store.budget)?;
         let patient = Patient {
             remote,
@@ -457,6 +475,21 @@ impl Run<'_> {
                 break;
             }
         }
+        if let Some(said) = self.said.take() {
+            match self.follow_gone(&mut source, &mut room, said) {
+                Err(Halt::There(There::Answer(_) | There::Capacity))
+                | Err(Halt::Store(Error::Capacity)) => {
+                    let mut report = self.messages.try_borrow_mut().map_err(|_| Error::Busy)?;
+                    report.line(format_args!(
+                        "the other server did not say of each message whether it still has it, \
+                         or there was no memory for that: some that were deleted there may not \
+                         be in the Trash here"
+                    ));
+                    self.less(1);
+                }
+                done => done?,
+            }
+        }
         // The last pass has the right numbers, also where they are lower.
         self.moves.set((AGAIN, Count::default(), 0));
         self.deleted()?;
@@ -467,6 +500,23 @@ impl Run<'_> {
         Count {
             less: count.less + self.odd.get(),
             ..count
+        }
+    }
+    /// Count what is not the same here, which the report names.
+    fn less(&self, more: u64) {
+        let count = self.count.get();
+        self.count.set(Count {
+            less: count.less + more,
+            ..count
+        });
+    }
+
+    /// What the store keeps of a run that came to its end.
+    fn state(&self, count: Count) -> &'static str {
+        if self.asks.get() {
+            ASKS
+        } else {
+            count.state()
         }
     }
     fn job(&self) -> Instant {
@@ -519,8 +569,7 @@ impl Run<'_> {
             Value::Uint(count.here.max(before.here)),
             Value::Uint(failed(count).max(failed(before))),
             Value::Uint(self.bytes.get().max(all)),
-            // Nothing is deleted yet.
-            Value::Uint(0),
+            Value::Uint(self.trashed.get()),
             Value::Bool(self.moved.get()),
             Value::Bool(running),
             Value::Bytes(self.copy.epoch.as_bytes()),
@@ -565,6 +614,7 @@ impl Run<'_> {
         let count = self.count();
         let folders = self.folders.try_borrow().map_err(|_| Error::Busy)?;
         let messages = self.messages.try_borrow().map_err(|_| Error::Busy)?;
+        let gone = self.gone.try_borrow().map_err(|_| Error::Busy)?;
         let mut text = BudgetString::new(store.budget).map_err(|_| Error::Capacity)?;
         let Count {
             there,
@@ -582,7 +632,7 @@ impl Run<'_> {
              {unseen} more are there, and not in the list that the other server gives\n\
              {less} messages and folders are not the same here\n"
         );
-        report::write(&mut text, format_args!("{head}{folders}{messages}"))?;
+        report::write(&mut text, format_args!("{head}{gone}{folders}{messages}"))?;
         let content = Content::of(text.as_bytes())?;
         let mut entropy = SystemEntropy::try_new()?;
         let job = self.job();
@@ -688,7 +738,7 @@ impl Run<'_> {
 
     /// Make a message that was copied what it is there now, and say what is
     /// here then. It goes only to folders that are its own: if none of these
-    /// is here, it stays where it is.
+    /// is here, it stays where it is, but not in the Trash.
     fn follow(&self, message: &Message<'_>, noted: Noted, looked: bool) -> Result<Here, Halt> {
         let follow = || {
             // Else it would leave a folder that is only not known yet.
@@ -698,15 +748,18 @@ impl Run<'_> {
             if self.is_as_noted(message, &noted)? {
                 return Ok(Here::As);
             }
-            let folders = |present: &Present| {
+            // A server that lists only some of its folders, or gives a
+            // message without its flags, does not say that they are gone.
+            let keeps = self.is_new(message)?;
+            let folders = |present: &Present, held: &[Id]| {
                 let places = self.places(message, present, amend::FOLDERS)?;
-                Ok(places.are_own.then_some(places.ids))
+                // It was deleted there, and is there again.
+                let is_back = present.trash.is_some_and(|trash| held == [trash]);
+                Ok((places.are_own || is_back && !keeps).then_some(places.ids))
             };
             let wish = amend::Wish {
                 folders: &folders,
-                // A server that lists only some of its folders, or gives a
-                // message without its flags, does not say that they are gone.
-                keeps: self.is_new(message)?,
+                keeps,
                 flags: message.has_flags().then_some(message),
             };
             self.amend(message.id, noted, &wish)
@@ -798,25 +851,46 @@ impl Run<'_> {
     /// whether there is none.
     fn compare(&self, source: &mut Source<impl Remote>, room: &mut Room<'_>) -> Result<bool, Halt> {
         use copying::Error as There;
+        self.said.set(None);
         // What comes in from here on is not in this number, and is for the
         // next run.
         let total = |source: &mut Source<_>, _| source.total(room);
         let known = match insist(source, &mut Batch::one(), total) {
             Ok(Some(total)) => self
-                .receipts(source, room)
-                .map(|known| Some((total, known))),
+                .receipts(source, room, |_| Ok(()))
+                .map(|said| Some((total, said))),
             Ok(None) => Ok(None),
             Err(error) => Err(error.into()),
         };
         let mut count = self.count.get();
         let why = match known {
-            Ok(Some((total, known))) => {
-                let known = known.min(total);
+            Ok(Some((total, said))) => {
+                // Else one of its answers is wrong, or it changed meanwhile.
+                let agrees = said.there.saturating_add(count.failed) == total;
+                self.said.set(agrees.then_some(said));
+                let known = said.there.min(total);
                 count.here = known.saturating_sub(count.deleted);
                 count.there = total.max(known + count.failed);
                 let unseen = count.there - known - count.failed;
                 count.unseen = Some(unseen);
                 self.count.set(count);
+                let unsaid = said.all.saturating_sub(said.there + said.gone);
+                let mut report = self.messages.try_borrow_mut().map_err(|_| Error::Busy)?;
+                if unsaid > 0 {
+                    report.line(format_args!(
+                        "the other server did not say of {unsaid} messages whether it still has \
+                         them: they stay as they are here"
+                    ));
+                    self.less(1);
+                }
+                if !agrees && said.gone > 0 {
+                    report.line(format_args!(
+                        "{} messages seem to be deleted there, and stay here: the numbers that \
+                         the other server gives do not agree",
+                        said.gone
+                    ));
+                    self.less(1);
+                }
                 return Ok(unseen == 0);
             }
             Ok(None) | Err(Halt::There(There::Answer(_))) => {
@@ -832,55 +906,6 @@ impl Run<'_> {
             "{why}, so nobody knows whether its list showed all"
         ));
         Ok(true)
-    }
-
-    /// How many of the messages that have a receipt are still there.
-    fn receipts(&self, source: &mut Source<impl Remote>, room: &mut Room<'_>) -> Result<u64, Halt> {
-        let budget = self.copy.store.budget;
-        let full = |_| Error::Capacity;
-        let (mut known, mut after) = (0, BudgetString::new(budget).map_err(full)?);
-        let mut batch = source.batch();
-        loop {
-            let (page, extent) = self.patiently(|| {
-                self.read(|db, _| {
-                    let mut page = BudgetVec::new(budget).map_err(|_| CAPACITY)?;
-                    let args = [
-                        Value::Bytes(self.copy.account.as_bytes()),
-                        Value::Uint(EMAIL),
-                        Value::Text(&after),
-                    ]
-                    .map(Arg::Value);
-                    let extent = snapshot::page(db, "copied_page", &args, |row| {
-                        let Some(Value::Text(source)) = row.get(0) else {
-                            return Err(snapshot::Error::Integrity);
-                        };
-                        let source = BudgetString::copy(budget, source).map_err(|_| CAPACITY)?;
-                        page.try_push(source).map_err(|_| CAPACITY)
-                    })?;
-                    Ok((page, extent))
-                })
-            })?;
-            let mut ids = BudgetVec::new(budget).map_err(full)?;
-            for id in &page {
-                ids.try_push(&**id).map_err(full)?;
-            }
-            let mut rest = ids.as_slice();
-            while !rest.is_empty() {
-                let count = |source: &mut Source<_>, limit| {
-                    source.count(rest.get(..limit).unwrap_or(rest), room)
-                };
-                let (asked, found) = insist(source, &mut batch, count)?;
-                known += found as u64;
-                rest = rest.get(asked..).unwrap_or_default();
-                self.moving()?;
-            }
-            match page.last() {
-                Some(last) if extent == Extent::Cut => {
-                    after = BudgetString::copy(budget, last).map_err(full)?;
-                }
-                _ => return Ok(known),
-            }
-        }
     }
 
     /// Add up what is there, and see whether what is not here yet has room.
@@ -1197,8 +1222,10 @@ impl Run<'_> {
         let mut present = Present::new(self.copy.store.budget).map_err(|_| CAPACITY)?;
         folders(db, "mailbox_list", self.copy.account, |row| {
             let folder = id(row, 0)?;
-            if row.get(3) == Some(Value::Text("inbox")) {
-                present.inbox = Some(folder);
+            match row.get(3) {
+                Some(Value::Text("inbox")) => present.inbox = Some(folder),
+                Some(Value::Text("trash")) => present.trash = Some(folder),
+                _ => {}
             }
             present.ids.try_push(folder).map_err(|_| CAPACITY)
         })?;

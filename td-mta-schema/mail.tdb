@@ -684,8 +684,9 @@ table copies {
     here u64,
     failed u64,
     bytes u64,
-    -- The copied messages that the other server deleted since. Too large a
-    -- share of them waits for the owner's word.
+    -- The messages that went to the Trash here, as the other server deleted
+    -- them, since the owner last agreed to a number. Too large a share of
+    -- those copied waits for the owner's word, and it is over all runs.
     gone u64,
     -- What the last run that came to its end found on both sides, for the
     -- owner to read when it is long over.

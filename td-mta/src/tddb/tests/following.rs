@@ -1,9 +1,11 @@
 //! A copy that is made again takes over what changed on the other server
 //! since, but for what was changed here.
 use super::{
+    super::{Count, Halt, Owner, Trash},
     changes::{ask, emails, folder, set},
-    copying::{account, copy, copy_by, edit, folders, open, report, seen, state, Edit},
+    copying::{account, copy, copy_by, copy_with, edit, folders, open, report, seen, state, Edit},
     meanwhile::folder_id,
+    settings::soon,
     *,
 };
 use crate::copying::tests::{folder as there, mail, Fake, Mail};
@@ -490,6 +492,7 @@ fn a_message_is_as_the_one_side_says_that_changed_it() {
     ];
     let site = Site::new();
     let mut fake = Fake::default();
+    fake.folders.push(trash());
     for id in ["b", "lost"] {
         fake.folders.push(there(id, id, None, None));
     }
@@ -560,6 +563,7 @@ fn a_message_is_as_the_one_side_says_that_changed_it() {
             } else {
                 let place = match *by_there {
                     "move" | "unflagged" => "b",
+                    "gone" => "Trash",
                     _ => own,
                 };
                 let mut flags = vec!["$seen".to_owned()];
@@ -571,10 +575,10 @@ fn a_message_is_as_the_one_side_says_that_changed_it() {
             // Only what is another way there and here is named.
             let is_named = !matches!(
                 (*by_here, *by_there),
-                (_, "nothing" | "gone")
+                (_, "nothing")
                     | ("delete", _)
                     | ("same", "flag")
-                    | ("nothing", "flag" | "move")
+                    | ("nothing", "flag" | "move" | "gone")
                     | ("nothing" | "move" | "folder", "lost")
             );
             let name = format!("message {id:?}");
@@ -638,4 +642,424 @@ fn a_message_gets_all_folders_that_are_known_though_one_is_not() {
     let mut two = all["m2"].0.clone();
     two.sort();
     assert_eq!(two, ["Late", "f001"]);
+}
+
+fn trash() -> Json {
+    there("trash", "Trash", None, Some("trash"))
+}
+
+/// An account with a Trash and so many messages in its inbox.
+fn full(count: usize) -> Fake {
+    let mut fake = Fake::default();
+    fake.folders.push(trash());
+    let mail = |n| mail(&format!("m{n:03}"), 1_000 + n as i64);
+    fake.mail = (0..count).map(mail).collect();
+    fake
+}
+
+/// How many messages the store says went to the Trash since the owner agreed.
+fn trashed(site: &Site) -> u64 {
+    let mut owner = Owner::open(site.service().store, soon(), true).unwrap();
+    owner.copied(ALICE).unwrap().unwrap().trashed
+}
+
+/// Copy again as the command does it.
+fn again(site: &Site, run: &Path, fake: &RefCell<Fake>, agreed: u64) -> Result<Count, Halt> {
+    let before = trashed(site);
+    open(site);
+    copy_with(site, run, fake, 0, Trash { before, agreed })
+}
+
+/// How many messages are in the Trash here. None is ever away.
+fn in_trash(site: &Site, all: usize) -> usize {
+    let messages = here(site);
+    assert_eq!(messages.len(), all);
+    let is_there = |one: &&Places| one.0 == ["Trash"];
+    messages.values().filter(is_there).count()
+}
+
+/// Whatever the other server says, no message is away here, and only what it
+/// surely deleted goes to the Trash.
+#[test]
+fn a_mistaken_server_takes_no_mail_away() {
+    type Mistake = (
+        &'static str,
+        fn(&mut Fake),
+        usize,
+        &'static str,
+        &'static str,
+    );
+    const ASKS: &str = "asks before moving to the Trash";
+    const PART: &str = "not complete, see the report";
+    const LESS: &str = "complete, see the report";
+    const ODD: &str = "seem to be deleted there, and stay here";
+    let cases: &[Mistake] = &[
+        ("nothing", |_| {}, 0, "complete", "40 messages there"),
+        ("empty", |fake| fake.mail.clear(), 0, ASKS, "--trash 40\n"),
+        (
+            "few",
+            |fake| fake.mail.truncate(20),
+            20,
+            "complete",
+            "20 of them out of",
+        ),
+        (
+            "many",
+            |fake| fake.mail.truncate(19),
+            0,
+            ASKS,
+            "--trash 21\n",
+        ),
+        (
+            "all are others",
+            |fake| {
+                for one in &mut fake.mail {
+                    *one = mail(&format!("other-{}", one.id), one.received);
+                }
+            },
+            0,
+            ASKS,
+            "--trash 40\n",
+        ),
+        (
+            "the list ends early",
+            |fake| fake.hidden = (30..40).map(|n| (format!("m{n:03}"), usize::MAX)).collect(),
+            0,
+            "complete",
+            "40 messages there",
+        ),
+        (
+            "it does not say what is gone",
+            |fake| {
+                fake.mail.truncate(30);
+                fake.mute = true;
+            },
+            0,
+            LESS,
+            "did not say of 10 messages",
+        ),
+        (
+            "it counts what it says is gone",
+            |fake| {
+                fake.mail.truncate(30);
+                fake.total = Some("40");
+            },
+            0,
+            PART,
+            ODD,
+        ),
+        (
+            "it counts fewer than it has",
+            |fake| {
+                fake.mail.truncate(30);
+                fake.total = Some("0");
+            },
+            0,
+            LESS,
+            ODD,
+        ),
+        (
+            "it gives no number",
+            |fake| {
+                fake.mail.truncate(30);
+                fake.total = Some("null");
+            },
+            0,
+            PART,
+            "did not say how many messages there are",
+        ),
+    ];
+    for (name, mistake, moved, ended, line) in cases {
+        let site = Site::new();
+        let fake = RefCell::new(full(40));
+        open(&site);
+        assert_eq!(copy(&site, &fake).unwrap().here, 40);
+        mistake(&mut fake.borrow_mut());
+        for _ in 0..2 {
+            again(&site, &site.run, &fake, 0).unwrap();
+            let left = if *name == "all are others" { 80 } else { 40 };
+            assert_eq!(in_trash(&site, left), *moved, "{name}");
+            let text = report(&site);
+            assert_eq!(state(&site).0, *ended, "{name}: {text}");
+            if trashed(&site) == 0 || *moved == 0 {
+                assert!(text.contains(line), "{name}: {text}");
+            }
+        }
+        assert_eq!(trashed(&site), *moved as u64, "{name}");
+        // It was one, and is no more: all is as it was.
+        *fake.borrow_mut() = full(40);
+        again(&site, &site.run, &fake, 0).unwrap();
+        if *name != "all are others" {
+            assert_eq!(in_trash(&site, 40), 0, "{name}");
+            assert_eq!(here(&site), those(&fake.borrow()), "{name}");
+        }
+    }
+
+    // Another account at the same address is none that is copied here.
+    let site = Site::new();
+    let fake = RefCell::new(full(3));
+    open(&site);
+    copy(&site, &fake).unwrap();
+    fake.borrow_mut().account = "another".into();
+    fake.borrow_mut().mail.clear();
+    let halt = again(&site, &site.run, &fake, u64::MAX);
+    assert_eq!(halt, Err(Halt::Store(Error::Conflict)));
+    assert_eq!(in_trash(&site, 3), 0);
+}
+
+/// A few in each run come to the same as many in one, and the owner's word
+/// begins the sum anew.
+#[test]
+fn the_brake_counts_over_all_runs_until_the_owner_agrees() {
+    let site = Site::new();
+    let fake = RefCell::new(full(60));
+    open(&site);
+    copy(&site, &fake).unwrap();
+    // What is there, what the owner agrees to, what is in the Trash then,
+    // the sum, and whether it asks.
+    for (left, agreed, lies, sum, asks) in [
+        (52, 0, 8, 8, false),
+        (52, 0, 8, 8, false),
+        (44, 0, 16, 16, false),
+        (36, 0, 16, 16, true),
+        (36, 7, 16, 16, true),
+        (36, 8, 24, 0, false),
+        (16, 0, 44, 20, false),
+        (15, 0, 44, 20, true),
+        (14, 1, 44, 20, true),
+        (14, 100, 46, 0, false),
+        // Those that lie there already need no move.
+        (14, 0, 46, 0, false),
+    ] {
+        fake.borrow_mut().mail.truncate(left);
+        again(&site, &site.run, &fake, agreed).unwrap();
+        let text = report(&site);
+        assert_eq!(in_trash(&site, 60), lies, "{left} {agreed}: {text}");
+        assert_eq!(trashed(&site), sum, "{left} {agreed}: {text}");
+        let state = state(&site).0;
+        assert_eq!(state == "asks before moving to the Trash", asks, "{state}");
+        if asks {
+            let goes = 60 - lies - left;
+            let line = format!("- {goes} of them out of \"Inbox\"\n");
+            assert!(text.contains(&line), "{text}");
+            let line = format!("repeat account-copy with --trash {goes}\n");
+            assert!(text.contains(&line), "{text}");
+            assert!(text.contains("compare these folders in td-mail"), "{text}");
+        }
+    }
+}
+
+/// Of a large account one in twenty may go.
+#[test]
+fn the_share_grows_with_the_account() {
+    for (left, moved) in [(475, 25), (474, 0)] {
+        let site = Site::new();
+        let fake = RefCell::new(full(500));
+        open(&site);
+        copy(&site, &fake).unwrap();
+        fake.borrow_mut().mail.truncate(left);
+        again(&site, &site.run, &fake, 0).unwrap();
+        assert_eq!(in_trash(&site, 500), moved, "{left}");
+    }
+}
+
+/// Somebody empties the Trash there, which is no more than an ordinary
+/// clean-up.
+#[test]
+fn an_emptied_trash_there_asks_nobody() {
+    let site = Site::new();
+    let mut fake = full(60);
+    for one in &mut fake.mail[..50] {
+        one.folders = vec!["trash".into()];
+    }
+    let fake = RefCell::new(fake);
+    open(&site);
+    copy(&site, &fake).unwrap();
+    // One of them has two folders, so it does move.
+    fake.borrow_mut().mail[0].folders.push("in".into());
+    again(&site, &site.run, &fake, 0).unwrap();
+    assert_eq!(in_trash(&site, 60), 49);
+    fake.borrow_mut().mail.drain(..50);
+    again(&site, &site.run, &fake, 0).unwrap();
+    assert_eq!(in_trash(&site, 60), 50);
+    assert_eq!((state(&site).0.as_str(), trashed(&site)), ("complete", 1));
+    let text = report(&site);
+    let line = "49 messages that were deleted there are in the Trash here already\n";
+    assert!(text.contains(line), "{text}");
+}
+
+/// The Trash is the folder with that role, whatever its name, and none is
+/// made for this.
+#[test]
+fn a_message_stays_where_no_folder_is_the_trash() {
+    let site = Site::new();
+    let mut fake = full(3);
+    fake.folders.retain(|one| one["id"] != json!("trash"));
+    let fake = RefCell::new(fake);
+    open(&site);
+    copy(&site, &fake).unwrap();
+    let before = here(&site);
+    fake.borrow_mut().mail.clear();
+    for _ in 0..2 {
+        again(&site, &site.run, &fake, 100).unwrap();
+        assert_eq!(here(&site), before);
+        assert_eq!(state(&site).0, "complete, see the report");
+        let text = report(&site);
+        assert!(
+            text.contains("no folder here has the role of the Trash"),
+            "{text}"
+        );
+    }
+    let weg = there("trash", "Weg", None, Some("trash"));
+    fake.borrow_mut().folders.push(weg);
+    again(&site, &site.run, &fake, 0).unwrap();
+    assert!(here(&site).values().all(|one| one.0 == ["Weg"]));
+}
+
+/// A folder is deleted there, with its mail or after that was moved.
+#[test]
+fn a_folder_that_was_deleted_there_stays_and_is_named() {
+    let site = Site::new();
+    let mut fake = account();
+    fake.folders.push(trash());
+    let fake = RefCell::new(fake);
+    open(&site);
+    copy(&site, &fake).unwrap();
+    let before = tree(&site);
+    {
+        let mut fake = fake.borrow_mut();
+        let gone = ["deep", "work"];
+        fake.folders
+            .retain(|one| !gone.contains(&one["id"].as_str().unwrap()));
+        fake.mail.retain(|one| one.id != "m2");
+    }
+    for _ in 0..2 {
+        again(&site, &site.run, &fake, 0).unwrap();
+        assert_eq!(tree(&site), before);
+        assert_eq!(here(&site)["m2"].0, ["Trash"]);
+        let text = report(&site);
+        let lines = text
+            .lines()
+            .filter(|line| line.contains("were deleted there, and stay"));
+        let lines: Vec<_> = lines.collect();
+        let either = |names| format!("2 folders were deleted there, and stay here: {names}");
+        assert_eq!(lines.len(), 1, "{text}");
+        assert!(
+            lines[0] == either("\"Deep\", \"Work\"") || lines[0] == either("\"Work\", \"Deep\""),
+            "{text}"
+        );
+    }
+}
+
+/// Its folder was deleted here meanwhile, so it goes where new mail of that
+/// folder goes, and not on lying in the Trash.
+#[test]
+fn a_message_that_is_there_again_leaves_the_trash_though_its_folder_is_gone() {
+    let site = Site::new();
+    let mut fake = account();
+    fake.folders.push(trash());
+    fake.folders.push(there("up", "Up", None, None));
+    fake.folders.push(there("low", "Low", Some("up"), None));
+    fake.mail = ["m2", "m8"].map(|id| mail(id, 1_500)).into();
+    fake.mail[1].folders = vec!["low".into()];
+    let fake = RefCell::new(fake);
+    let go = || again(&site, &site.run, &fake, 0).unwrap();
+    open(&site);
+    go();
+    let all = std::mem::take(&mut fake.borrow_mut().mail);
+    go();
+    assert_eq!(here(&site)["m8"].0, ["Trash"]);
+    delete(&site, "Low");
+    fake.borrow_mut().mail = all;
+    for _ in 0..2 {
+        go();
+        let (now, text) = (here(&site), report(&site));
+        assert_eq!(now["m8"].0, ["Up"], "{text}");
+        assert_ne!(now["m2"].0, ["Trash"], "{text}");
+    }
+    // What the owner put there stays there.
+    let bin = folder_id(&site, "Trash").unwrap();
+    change(&site, "m2", json!({"mailboxIds": {bin.as_str(): true}}));
+    fake.borrow_mut().mail[0].folders = vec!["low".into()];
+    go();
+    assert_eq!(here(&site)["m2"].0, ["Trash"]);
+}
+
+/// A folder is the same one as long as its id is, whatever its name and
+/// place: none is deleted there and none is new.
+#[test]
+fn a_folder_that_was_renamed_there_is_the_same_one_here() {
+    let site = Site::new();
+    let mut fake = account();
+    fake.folders.push(trash());
+    let fake = RefCell::new(fake);
+    open(&site);
+    copy(&site, &fake).unwrap();
+    let ids = || {
+        let every = json!({"ids": null});
+        let every = ask(site.service(), &site.password, "Mailbox/get", every);
+        let every = every["list"].as_array().unwrap().iter();
+        let id = |one: &Json| {
+            let text = |field: &str| one[field].as_str().unwrap().to_owned();
+            (text("name"), text("id"))
+        };
+        every.map(id).collect::<BTreeMap<_, _>>()
+    };
+    let before = ids();
+    let mails = here(&site);
+    for one in &mut fake.borrow_mut().folders {
+        // One alone, one that also moves to the top, and one with a role.
+        *one = match one["id"].as_str().unwrap() {
+            "work" => there("work", "Labour", None, None),
+            "deep" => there("deep", "Work", None, None),
+            "trash" => there("trash", "Bin", None, Some("trash")),
+            _ => continue,
+        };
+    }
+    for _ in 0..2 {
+        assert_eq!(again(&site, &site.run, &fake, 0).unwrap().less, 0);
+        let now = ids();
+        assert_eq!(now.len(), before.len());
+        for (old, new) in [("Work", "Labour"), ("Deep", "Work"), ("Trash", "Bin")] {
+            assert_eq!(now[new], before[old], "{old}");
+        }
+        assert!(!report(&site).contains("deleted there"));
+        assert_eq!(here(&site), those(&fake.borrow()));
+        assert_eq!(here(&site).len(), mails.len());
+    }
+}
+
+/// Every transaction loses its connection once, before the store has it or
+/// behind that: no message is away, and the sum is never too small.
+#[test]
+fn a_run_that_is_cut_off_on_the_way_to_the_trash_goes_on() {
+    let sent = Arc::new(AtomicUsize::new(0));
+    let (mut at, mut most) = (usize::MAX, 0);
+    while at == usize::MAX || at < most {
+        for cut in [Cut::Before, Cut::After] {
+            let site = Site::new();
+            let fake = RefCell::new(full(4));
+            open(&site);
+            copy(&site, &fake).unwrap();
+            fake.borrow_mut().mail.truncate(1);
+            sent.store(0, Ordering::SeqCst);
+            let counted = sent.clone();
+            // The run ends there, as it may not wait.
+            let relay = Relay::with(&site.run, Role::Copy, move |_| {
+                (counted.fetch_add(1, Ordering::SeqCst) == at).then_some(cut)
+            });
+            let _ = again(&site, &relay.run(), &fake, 0);
+            if at == usize::MAX {
+                most = sent.load(Ordering::SeqCst);
+            }
+            let moved = in_trash(&site, 4);
+            assert!(trashed(&site) >= moved as u64, "{at}");
+            let count = again(&site, &site.run, &fake, 0).unwrap();
+            assert_eq!((count.here, count.less), (1, 0), "{at}");
+            assert_eq!(in_trash(&site, 4), 3, "{at}");
+            assert_eq!(state(&site).0, "complete", "{at}");
+        }
+        at = at.wrapping_add(1);
+    }
+    assert!(most > 5);
 }

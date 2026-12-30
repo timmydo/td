@@ -68,6 +68,8 @@ pub(crate) struct Fake {
     pub total: Option<&'static str>,
     /// How often it fails at this call when that is asked to count.
     pub uncounted: (usize, &'static str),
+    /// It does not say which ids it has nothing for.
+    pub mute: bool,
 }
 
 impl Default for Fake {
@@ -94,6 +96,7 @@ impl Default for Fake {
             hidden: Vec::new(),
             total: None,
             uncounted: (0, ""),
+            mute: false,
         }
     }
 }
@@ -249,8 +252,11 @@ impl Fake {
             };
             let list = asked.iter().filter(is_there);
             let list: Vec<_> = list.map(|id| json!({"id": id.clone()})).collect();
+            let gone = asked.iter().filter(|id| !self.mute && !is_there(id));
+            let gone: Vec<_> = gone.cloned().collect();
             return Ok(json!({"methodResponses": [["Email/get", {
-                "accountId": self.account.as_str(), "state": "s", "list": list
+                "accountId": self.account.as_str(), "state": "s", "list": list,
+                "notFound": gone
             }, "g"]]})
             .to_string()
             .into_bytes());
@@ -620,11 +626,29 @@ fn an_id_that_fits_in_no_request_is_not_asked_about() {
     let long = "m".repeat(NAMED);
     let asked = fake.borrow().asked;
     for ids in [&[][..], &[&*long], &[&long, "m1"]] {
-        let count = source.count(ids, &mut room);
-        assert_eq!(count, Err(Error::Answer("message")));
+        let found = source.find(ids, &mut room);
+        assert_eq!(found.err(), Some(Error::Answer("message")));
     }
     assert_eq!(fake.borrow().asked, asked);
-    assert_eq!(source.count(&["m1", &long], &mut room), Ok((1, 1)));
+    let found = source.find(&["m1", &long], &mut room).unwrap();
+    assert_eq!(*found, [Is::There]);
+}
+
+/// Only an id that the other server names so is gone.
+#[test]
+fn an_id_is_gone_only_if_the_other_server_says_so() {
+    let fake = RefCell::new(Fake {
+        mail: vec![mail("m1", 1)],
+        ..Fake::default()
+    });
+    let budget = budget();
+    let mut room = Room::new(&budget).unwrap();
+    let mut source = Source::open(&fake, SESSION, &mut room).unwrap();
+    for (mute, is) in [(false, Is::Gone), (true, Is::Unsaid)] {
+        fake.borrow_mut().mute = mute;
+        let found = source.find(&["m0", "m1", "m2"], &mut room).unwrap();
+        assert_eq!(*found, [is, Is::There, is]);
+    }
 }
 
 /// JMAP says with the same status that a request is none and that there are

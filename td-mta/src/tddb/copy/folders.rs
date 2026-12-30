@@ -25,7 +25,7 @@ use crate::{
         RoleSocket,
     },
 };
-use std::{cell::Cell, time::Instant};
+use std::{cell::Cell, fmt, time::Instant};
 use td_alloc::{Budget, BudgetMap, BudgetString, BudgetVec};
 use td_crypto::{Entropy, SystemEntropy};
 use td_db_client::wire::Arg;
@@ -106,6 +106,19 @@ struct Tree<'a> {
     was: BudgetVec<Option<Noted>>,
     /// The most folders an account may have.
     most: usize,
+}
+
+/// The names of the folders that were deleted there.
+struct Gone<'t, 'a>(&'t Tree<'a>);
+
+impl fmt::Display for Gone<'_, '_> {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (at, one) in self.0.gone().enumerate() {
+            let comma = if at > 0 { ", " } else { "" };
+            write!(out, "{comma}{:?}", &*one.name)?;
+        }
+        Ok(())
+    }
 }
 
 impl<'a> Tree<'a> {
@@ -193,6 +206,12 @@ impl<'a> Tree<'a> {
     /// never made again.
     fn is_deleted(&self, at: usize) -> bool {
         self.home(at).is_none() && matches!(self.was.get(at), Some(Some(_)))
+    }
+
+    /// The folders here that were deleted there.
+    fn gone(&self) -> impl Iterator<Item = &Here> {
+        let is_gone = |one: &&Here| matches!(one.of, Of::Gone(..));
+        self.here.iter().filter(is_gone)
     }
 
     /// Whether the account can have no other folder.
@@ -687,10 +706,20 @@ impl Run<'_> {
             present.ids.try_push(one.id).map_err(full)?;
         }
         present.ids.sort_unstable();
-        let mut inbox = tree.here.iter().filter(|one| one.has_role(Some("inbox")));
-        present.inbox = inbox.next().map(|one| one.id);
-        *self.present.try_borrow_mut().map_err(|_| Error::Busy)? = present;
+        let role = |role| {
+            let mut its = tree.here.iter().filter(|one| one.has_role(Some(role)));
+            its.next().map(|one| one.id)
+        };
+        (present.inbox, present.trash) = (role("inbox"), role("trash"));
+        self.saw(present)?;
         *old = homes;
+        let count = tree.gone().count();
+        if count > 0 {
+            report.line(format_args!(
+                "{count} folders were deleted there, and stay here: {}",
+                Gone(&tree)
+            ));
+        }
         *self.folders.try_borrow_mut().map_err(|_| Error::Busy)? = report;
         Ok(())
     }

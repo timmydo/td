@@ -47,8 +47,9 @@ struct Held {
     flags: BudgetVec<BudgetString>,
 }
 
-/// Which folders of these that are here a message is to have, in order.
-type Folders<'a> = dyn Fn(&Present) -> Result<Option<BudgetVec<Id>>, Error> + 'a;
+/// Which folders of these that are here a message is to have that is in
+/// those, all in order.
+type Folders<'a> = dyn Fn(&Present, &[Id]) -> Result<Option<BudgetVec<Id>>, Error> + 'a;
 
 /// How a message is to be. What is not said stays as it is.
 pub(super) struct Wish<'a, 'm> {
@@ -155,6 +156,20 @@ impl Held {
 }
 
 impl Run<'_> {
+    /// The folders that a message is in here, none if it is not here, and
+    /// whether nobody changed it since it was copied.
+    pub(super) fn stands(
+        &self,
+        db: &mut Writer<'_, RoleSocket>,
+        noted: &Noted,
+        last: u64,
+    ) -> Result<(BudgetVec<Id>, bool), snapshot::Error> {
+        let held = self.held(db, &noted.object, last)?;
+        let flags = held.flags.iter().map(|flag| &**flag);
+        let state = state(&held.folders, flags).map_err(|_| CAPACITY)?;
+        Ok((held.folders, state == noted.state))
+    }
+
     /// Make a message that was copied and `noted` as `wish` says, unless
     /// somebody changed it here. Its id there is `source`.
     pub(super) fn amend(
@@ -182,7 +197,7 @@ impl Run<'_> {
             if held.folders.is_empty() {
                 return Ok(Here::Deleted);
             }
-            let folders = (wish.folders)(&present)?;
+            let folders = (wish.folders)(&present, &held.folders)?;
             self.saw(present)?;
             let steps = held.steps(budget, folders.as_deref(), wish)?;
             // Whoever changed it here may have made it the same.

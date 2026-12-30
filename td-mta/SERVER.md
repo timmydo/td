@@ -511,7 +511,7 @@ use them.
 | `account-create ADDRESS [NAME]` | an account with its address, its domain, the folders that td-mail files mail in and a password for td-mail |
 | `account-list` | every address and its account |
 | `device-create ADDRESS LABEL`, `device-list ADDRESS`, `device-revoke ADDRESS ID` | td-mail passwords |
-| `account-copy ADDRESS URL USER [--new-address]` | copy the account of USER at another server into that of ADDRESS; the option says that it is the same server as before at another URL |
+| `account-copy ADDRESS URL USER [--new-address] [--trash NUMBER]` | copy the account of USER at another server into that of ADDRESS. `--new-address`: it is the same server as before at another URL. `--trash`: so many messages that were deleted there may go to the Trash here |
 | `account-copy-stop ADDRESS` | end that copy, or be done with one that failed; what is here stays |
 | `account-copy-report ADDRESS` | what the last copy that came to its end found, as text |
 | `route-repair` | try the smart host again after it refused a password or showed a wrong certificate |
@@ -707,6 +707,7 @@ better than it is.
 | `complete` | all that is there is here, and the same |
 | `complete, see the report` | all messages are here, and not all is the same |
 | `not complete, see the report` | some messages could not be copied, or the other server has more than it showed: repeat the command |
+| `asks before moving to the Trash` | much was deleted there, or that server is mistaken: read the report, look there, and [agree to the number](#what-a-copy-does) or leave it. All else was copied |
 | `sign-in refused`, `address not found`, `answer not understood` | what the other server said: correct the command and repeat it |
 | `has more folders than it lists` | the other server does not list more than so many folders at once, and has no way to ask for the rest: it cannot be copied from until there are fewer. The version of this server that used PostgreSQL lists 256 |
 | `takes one call at a time` | the other server wants each question in a request of its own, and a copy asks two at once: it cannot be copied from |
@@ -732,7 +733,11 @@ run compares the source with the receipts:
   and a message if it changed there as well;
 - a message that was deleted here is not brought back, and the report says
   how many those are;
-- a folder or message that was deleted there stays here;
+- a message that was deleted there goes to the Trash here, if nobody changed it
+  here since it was copied, else it stays and the report names it. If that
+  server has it again later, it leaves the Trash again;
+- a folder that was deleted there stays here, and the report names it. One
+  that has another name there is the same one;
 - what did not come from the source is never touched, so mail that already
   arrives here is safe. Only a folder with a role, such as the inbox, becomes
   that of the first folder there with this role.
@@ -784,11 +789,12 @@ its name.
 A folder that was deleted here is never made again. New mail in it there goes
 to the nearest folder around it that is here, else to the inbox. A message that
 is here already stays where it is if it was moved into that folder there, and
-only its flags follow. A new folder in it there is made in the nearest one that
-is here, else at the top. The report has one line for each folder that was
-deleted here: how many messages that are in it there are elsewhere here, and
-where new ones go. So repeating the copy does not bring back a folder that was
-deleted by mistake. Make one by hand then and move the mail there, also what
+only its flags follow; if it is in the Trash here, it goes where new mail would.
+A new folder in it there is made in the nearest one that is here, else at the
+top. The report has one line for each folder that was deleted here: how many
+messages that are in it there are elsewhere here, and where new ones go. So
+repeating the copy does not bring back a folder that was deleted by mistake.
+Make one by hand then and move the mail there, also what
 later runs bring.
 
 Whoever uses the account while a copy runs does not disturb it. Where a message
@@ -796,6 +802,31 @@ goes is worked out from the folders that are here at that moment, so a folder
 that is deleted between two steps is one that was deleted here, and what the
 owner did last holds. What cannot be settled in that run is named in the report
 and left for the next one.
+
+The copy deletes no message, and the store gives it no right to. A message in
+the Trash stays there until somebody empties the Trash: nothing here does that
+by age. If no folder here has the role of the Trash, what was deleted there
+stays where it is, and the report says so.
+
+A message is taken for deleted only if the old server says of its id that it has
+none. That a list does not show it says nothing. The messages that the server
+still has by their ids, with those that failed, must also be exactly as many as
+it says that there are in all; else none goes to the Trash.
+
+A server that was emptied, or that a backup set back, says the same as one where
+somebody cleaned up. So 20 messages may go to the Trash without a word, or one
+in twenty of those that were copied if that is more. This counts over all
+runs. If more would go, none does: the state is `asks before moving to the
+Trash`, `attention` names it, and the report says how many they are, out of
+which folders, and how many went before. It cannot name the messages, as the
+copy may not read the mail here. To see them, compare these folders in td-mail
+with the same ones at the old server: what is here and not there would go. If
+that is right, repeat the command with `--trash` and that number: so many may go
+in that run, and the count begins anew. A message that is in the Trash here
+already does not count, so an emptied Trash there asks nothing.
+
+The count is kept by the service that copies, so it is a brake for a mistaken
+server, not for somebody who took over the service.
 
 A run that does not come to its end leaves the report of the last one that
 did.

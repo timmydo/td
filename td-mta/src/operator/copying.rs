@@ -7,7 +7,7 @@ use std::{
 };
 use td_mta::tddb::{
     desk::{possible, Away, Handed, Visit},
-    Owner,
+    Owner, Trash,
 };
 
 /// How long the service may take to see to whoever comes to its desk.
@@ -41,6 +41,31 @@ fn unreachable(_: Away) -> Refusal {
     Refusal::new("copy", "unreachable", help)
 }
 
+/// How an account is to be copied.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) struct Way {
+    /// The source is the one of before at another address.
+    is_moved: bool,
+    /// So many messages may go to the Trash here, as they were deleted there.
+    agreed: u64,
+}
+
+impl Way {
+    /// What `words` behind the sign-in say.
+    pub(super) fn read(words: &str) -> Option<Self> {
+        let mut way = Self::default();
+        let mut words = words.split_ascii_whitespace();
+        while let Some(word) = words.next() {
+            match word {
+                "--new-address" => way.is_moved = true,
+                "--trash" => way.agreed = words.next()?.parse().ok()?,
+                _ => return None,
+            }
+        }
+        Some(way)
+    }
+}
+
 impl Context<'_> {
     /// Copy what is not here yet of an account there. The service goes on
     /// with it after this command.
@@ -49,7 +74,7 @@ impl Context<'_> {
         address: &str,
         session: &str,
         login: &str,
-        is_moved: bool,
+        way: Way,
     ) -> Result<Answer, Refusal> {
         let input = input(PASSWORD)?;
         let password = std::str::from_utf8(&input).unwrap_or_default();
@@ -104,7 +129,7 @@ impl Context<'_> {
                 "the account has moved here, and a copy would undo what was done here since",
             ));
         }
-        let Some(run) = owner.open_copy(account, session, login, is_moved)? else {
+        let Some(opened) = owner.open_copy(account, session, login, way.is_moved)? else {
             let help = format!(
                 "mail was copied from {} before, and that of another server would come beside \
                  it. If it is the same server at a new address, add --new-address",
@@ -115,8 +140,13 @@ impl Context<'_> {
         let handed = Handed {
             account,
             epoch: owner.epoch,
-            run,
+            run: opened.run,
             space,
+            trash: Trash {
+                // The run before this one adds nothing to it any more.
+                before: opened.trashed,
+                agreed: way.agreed,
+            },
             session,
             login,
             password,
@@ -176,4 +206,30 @@ impl Context<'_> {
 
 fn never() -> Refusal {
     Refusal::new("copy", "missing", "the account was never copied")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_words_of_a_copy_are_read_whole_or_not_at_all() {
+        let way = |is_moved, agreed| Some(Way { is_moved, agreed });
+        for (words, read) in [
+            ("", way(false, 0)),
+            (" --new-address", way(true, 0)),
+            (" --trash 40", way(false, 40)),
+            (" --trash 40 --new-address", way(true, 40)),
+            (" --new-address --trash 0", way(true, 0)),
+            (" --trash", None),
+            (" --trash all", None),
+            (" --trash -1", None),
+            (" --trash 1 2", None),
+            (" --trash --new-address", None),
+            (" 40", None),
+            (" --delete 40", None),
+        ] {
+            assert_eq!(Way::read(words), read, "{words}");
+        }
+    }
 }

@@ -320,7 +320,7 @@ fn the_operator_copies_an_account_from_another_server() {
             "else\0",
             &format!("else\0{account}\0"),
             &format!("copy\0{account}\0"),
-            &format!("copy\0{account}\0{account}\0one\0two\0{session}\0me\0secret\0"),
+            &format!("copy\0{account}\0{account}\0one\0two\0three\0{session}\0me\0secret\0"),
             &long,
         ] {
             let mut visitor = UnixStream::connect(place.file("desk")).unwrap();
@@ -414,6 +414,33 @@ fn the_operator_copies_an_account_from_another_server() {
         assert!(again.contains("at this now: sign-in refused."), "{again}");
         assert!(again.ends_with(&text), "{again}");
         refused(&elsewhere, PASSWORD, "another-source");
+
+        // Much is deleted there, and the owner is asked for a number.
+        let more = (10..32).map(|n| mail(&format!("n{n}"), 5_000 + n));
+        old.fake.lock().unwrap().mail.extend(more);
+        place.done(&copy, PASSWORD);
+        assert_eq!(stands(&place, "complete")["messages_here"], json!(25));
+        old.fake.lock().unwrap().mail.truncate(3);
+        let asks = "asks before moving to the Trash";
+        for words in ["", " --trash 21"] {
+            place.done(&format!("{copy}{words}"), PASSWORD);
+            stands(&place, asks);
+            assert!(calls_a_person(&place));
+        }
+        let text = String::from_utf8(place.operator(report, b"").1).unwrap();
+        assert!(text.starts_with(asks), "{text}");
+        assert!(
+            text.contains("repeat account-copy with --trash 22\n"),
+            "{text}"
+        );
+        assert!(text.contains("- 22 of them out of \"Eingang\"\n"), "{text}");
+        refused(&format!("{copy} --trash"), PASSWORD, "invalid-arguments");
+        place.done(&format!("{copy} --trash 22"), PASSWORD);
+        stands(&place, "complete");
+        let text = String::from_utf8(place.operator(report, b"").1).unwrap();
+        let line = "22 messages were deleted there, and went to the Trash here\n";
+        assert!(text.contains(line), "{text}");
+        assert!(!calls_a_person(&place));
         control.stop();
         service.join().unwrap().unwrap();
     });
@@ -509,6 +536,7 @@ fn a_service_that_is_killed_while_mail_comes_stores_nothing_twice() {
                 epoch: StoreEpoch::from_bytes(site.epoch),
                 run: store_run(&site),
                 space: crate::tddb::Space::ANY,
+                trash: crate::tddb::Trash::default(),
                 session: &session,
                 login: "me",
                 password: "pass wörd",
@@ -598,6 +626,7 @@ fn a_copy_waits_while_the_clock_is_wrong() {
             epoch: StoreEpoch::from_bytes(site.epoch),
             run: store_run(&site),
             space: crate::tddb::Space::ANY,
+            trash: crate::tddb::Trash::default(),
             session: &session,
             login: "me",
             password: "pass wörd",

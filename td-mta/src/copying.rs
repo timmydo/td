@@ -515,6 +515,15 @@ fn take(bytes: &mut BudgetVec<u8>, part: &[u8], most: usize) -> Result<(), outbo
         .map_err(|_| outbound_http::Error::Crypto)
 }
 
+/// What the other server says of the id of a message.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Is {
+    There,
+    /// It has none with this id.
+    Gone,
+    Unsaid,
+}
+
 /// An account of another server.
 pub struct Source<R> {
     remote: R,
@@ -803,9 +812,9 @@ impl<R: Remote> Source<R> {
     }
 
     /// Ask about as many of these ids as one request takes, from the first
-    /// on: how many those are, and how many of them are messages there. A
-    /// first one that none takes is [`Error::Answer`] about the `"message"`.
-    pub fn count(&mut self, ids: &[&str], room: &mut Room<'_>) -> Result<(usize, usize), Error> {
+    /// on, and give what is said of each. A first one that none takes is
+    /// [`Error::Answer`] about the `"message"`.
+    pub fn find(&mut self, ids: &[&str], room: &mut Room<'_>) -> Result<BudgetVec<Is>, Error> {
         let mut length = Length(0);
         let fits = |id: &&&str| write!(length, "{},", Text(id)).is_ok() && length.0 <= NAMED;
         let asked = ids.iter().take_while(fits).count();
@@ -817,13 +826,26 @@ impl<R: Remote> Source<R> {
              \"properties\":[\"id\"]}},\"g\"]]"
         );
         call(&mut self.remote, &self.api, room, (ANSWER, REFUSALS), calls)?;
-        let list = self.list(room.document()?.root(), "Email/get", 0)?;
+        let budget = room.budget;
+        let root = room.document()?.root();
+        let list = self.list(root, "Email/get", 0)?;
+        let gone = result(root, "Email/get", 0, &self.account)?;
+        let gone = gone.get("notFound").and_then(Value::as_array);
+        let mut all = BudgetVec::new(budget).map_err(|_| Error::Capacity)?;
+        for id in ids {
+            let is = |one: Value<'_>| text(Some(one)) == Some(*id);
+            let (mut list, mut gone) = (list, gone);
+            let is_there = list.any(|one| one.get("id").is_some_and(is));
+            let is_gone = gone.as_mut().is_some_and(|gone| gone.any(is));
+            all.try_push(match (is_there, is_gone) {
+                (true, _) => Is::There,
+                (false, true) => Is::Gone,
+                (false, false) => Is::Unsaid,
+            })
+            .map_err(|_| Error::Capacity)?;
+        }
         self.remote.answered();
-        let is_there = |id: &&&str| {
-            let mut list = list;
-            list.any(|one| text(one.get("id")) == Some(**id))
-        };
-        Ok((asked, ids.iter().filter(is_there).count()))
+        Ok(all)
     }
 
     /// The id of the message behind `mark`, if there is one. That much is

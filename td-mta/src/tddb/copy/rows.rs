@@ -28,6 +28,9 @@ pub struct Row {
     pub there: u64,
     pub here: u64,
     pub failed: u64,
+    /// How many messages went to the Trash here, as they were deleted there,
+    /// since the owner last agreed to a number.
+    pub trashed: u64,
     pub started_at: i64,
     /// When any of this changed last.
     pub moved_at: i64,
@@ -69,6 +72,7 @@ impl Owner<'_> {
                         there: uint(row, 8)?,
                         here: uint(row, 9)?,
                         failed: uint(row, 10)?,
+                        trashed: uint(row, 12)?,
                         started_at: time(13)?,
                         moved_at: time(15)?,
                     };
@@ -93,15 +97,15 @@ impl Owner<'_> {
     }
 
     /// Open a run of the copy of `account`, and end the one before it. The
-    /// answer is its number, or none if something was copied from another
-    /// source, and `is_moved` does not say that this is the same one.
+    /// answer is how it stands then, or none if something was copied from
+    /// another source, and `is_moved` does not say that this is the same one.
     pub fn open_copy(
         &mut self,
         account: AccountId,
         source: &str,
         login: &str,
         is_moved: bool,
-    ) -> Result<Option<u64>, Failure> {
+    ) -> Result<Option<Row>, Failure> {
         let epoch = self.epoch;
         let args = [
             Value::Bytes(account.as_bytes()),
@@ -118,7 +122,7 @@ impl Owner<'_> {
             done => done?,
         }
         match self.copied(account)? {
-            Some(row) if row.running => Ok(Some(row.run)),
+            Some(row) if row.running => Ok(Some(row)),
             // Somebody ended it again.
             _ => Err(Failure::Superseded),
         }

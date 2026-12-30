@@ -67,6 +67,14 @@ const ACTS: &[Act] = &[
     Act::Destroy("m5"),
     Act::Destroy("m1"),
     Act::Destroy("n3"),
+    Act::Delete("Trash"),
+    Act::Rename("Trash"),
+    Act::Empty("Trash"),
+    // These two were deleted there.
+    Act::Flag("m6"),
+    Act::Take("m6"),
+    Act::Destroy("m6"),
+    Act::Destroy("m7"),
     Act::Arrive,
 ];
 
@@ -201,7 +209,11 @@ fn scene() -> (Site, RefCell<Fake>) {
         one("m3", "old", 1_002),
         one("m4", "deep", 1_003),
         one("m5", "work", 1_004),
+        one("m6", "work", 1_005),
+        one("m7", "old", 1_006),
     ];
+    fake.folders
+        .push(there("trash", "Trash", None, Some("trash")));
     let fake = RefCell::new(fake);
     open(&site);
     assert_eq!(copy(&site, &fake).unwrap().less, 0);
@@ -209,6 +221,8 @@ fn scene() -> (Site, RefCell<Fake>) {
     delete(&site, "Outer");
     {
         let fake = &mut *fake.borrow_mut();
+        // The last two were deleted there.
+        fake.mail.truncate(5);
         fake.mail[0].folders = vec!["to".into()];
         fake.mail[1].keywords = vec!["$flagged".into()];
         fake.mail[2].folders = vec!["late".into()];
@@ -294,6 +308,9 @@ fn try_one(act: Act, at: usize) -> usize {
             };
             *folders = vec![at.into()];
         }
+    }
+    for id in ["m6", "m7"] {
+        wished.insert(id.into(), (vec!["Trash".into()], vec!["$seen".into()]));
     }
     let holds = |text: &str| {
         let is_here = |id: &str| tree_ids(&site).iter().any(|one| one == id);

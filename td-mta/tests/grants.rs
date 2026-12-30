@@ -53,6 +53,7 @@ const SERVICES: &[(&str, &[&str])] = &[
             "copy/amend",
             "copy/desk",
             "copy/folders",
+            "copy/gone",
             "copy/remote",
         ],
     ),
