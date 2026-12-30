@@ -447,6 +447,32 @@ fn a_folder_that_was_moved_here_needs_none_of_those_around_it_there() {
     }
 }
 
+/// The name that it has there is free, as it never comes here.
+#[test]
+fn a_folder_that_was_deleted_here_takes_no_name_from_another() {
+    let site = Site::new();
+    let mut fake = Fake::default();
+    for (id, name) in [("one", "One"), ("away", "Away")] {
+        fake.folders.push(there(id, name, None, None));
+    }
+    let fake = RefCell::new(fake);
+    open(&site);
+    copy(&site, &fake).unwrap();
+    delete(&site, "Away");
+    folder(&site, "Taken");
+    let one = folder_id(&site, "One");
+    for (id, name) in [("one", "Taken"), ("away", "One")] {
+        let mut fake = fake.borrow_mut();
+        let mut all = fake.folders.iter_mut();
+        *all.find(|one| one["id"] == json!(id)).unwrap() = there(id, name, None, None);
+    }
+    for _ in 0..2 {
+        open(&site);
+        copy(&site, &fake).unwrap();
+        assert_eq!(folder_id(&site, "One"), one, "{:?}", tree(&site));
+    }
+}
+
 /// All that a person can do with a message here, against all that can happen
 /// to it there.
 #[test]

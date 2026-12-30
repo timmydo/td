@@ -660,7 +660,9 @@ impl Run<'_> {
     }
 
     /// Whether nothing changed there since a message was `noted`. What was
-    /// deleted here changes nothing there.
+    /// deleted here changes nothing there. One that was moved there out of
+    /// the very place that new mail of its folder goes to looks the same: it
+    /// is in its place, and no receipt tells the two apart.
     fn is_as_noted(&self, message: &Message<'_>, noted: &Noted) -> Result<bool, Error> {
         let state = |ids: &[Id]| {
             let flags = message.keywords().take(amend::FLAGS);
@@ -935,6 +937,9 @@ impl Run<'_> {
                     let objects = objects.map(|noted| &noted.object);
                     let mut found = BudgetVec::new(budget).map_err(|_| CAPACITY)?;
                     let asked = Ids::new(budget, 256, objects)?;
+                    if asked.is_empty() {
+                        continue;
+                    }
                     asked.query(db, "emails_changed", self.copy.account, (1, 1), |row| {
                         sequence_within(row, 1, last)?;
                         found.try_push(id(row, 0)?).map_err(|_| CAPACITY)

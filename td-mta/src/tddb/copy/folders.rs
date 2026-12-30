@@ -336,8 +336,9 @@ impl<'a> Tree<'a> {
         };
         let wishes = || {
             let all = self.list.iter().enumerate();
-            // One that was changed here has the name it has.
-            let gets = |at| !self.home(at).is_some_and(|one| one.edited);
+            // One that was changed here has the name it has, and one that was
+            // deleted here gets none.
+            let gets = |at| !self.is_deleted(at) && !self.home(at).is_some_and(|one| one.edited);
             all.filter(move |(other, _)| {
                 *other != at && self.above(*other) == above && gets(*other)
             })
