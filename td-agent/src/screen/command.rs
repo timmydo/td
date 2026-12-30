@@ -195,6 +195,30 @@ fn spoken(admission: &Alloc, finish: &str, content: Option<&str>) -> Option<Stri
         .then_some(words)
 }
 
+/// What the task's own calls say against asking the classifier.
+fn settled(instructions: &Instructions, serial: u64) -> Option<&'static str> {
+    let refused = |step: &super::log::Step| {
+        step.output
+            .strip_prefix(NOT_RUN)
+            .is_some_and(|why| why.starts_with(REFUSED))
+    };
+    // Another question can have replaced the task meanwhile.
+    instructions.turn(serial, |s| {
+        let steps = &s.progress.activity;
+        if steps.iter().any(refused) {
+            return Some(REFUSED_BEFORE);
+        }
+        // A skipped call beside each one hides no repetition.
+        let mut last = steps.iter().rev().filter(|s| s.result != super::SKIPPED);
+        let call = &last.next()?.call;
+        let same = last
+            .take(2)
+            .filter(|step| crate::tools::same_call(&step.call, call))
+            .count();
+        (same == 2).then_some(REPEATED)
+    })
+}
+
 impl Asked<'_> {
     /// The person's rules for every workspace, and why they are unread.
     fn rules(&self) -> (Vec<Sourced>, Vec<(String, String)>) {
@@ -313,28 +337,6 @@ impl Asked<'_> {
         let serial = u64::from_be_bytes(self.id);
         instructions.lengthen(serial, Duration::from_secs(seconds.saturating_add(60)));
         Some(u64::from(u32::from_be_bytes(left))).filter(|left| *left > 0)
-    }
-
-    /// What the task's own calls say against asking the classifier.
-    fn settled(&self, instructions: &Instructions) -> Option<&'static str> {
-        let current = instructions.current.lock().ok()?;
-        let steps = &current.as_ref()?.progress.activity;
-        let refused = |step: &super::log::Step| {
-            step.output
-                .strip_prefix(NOT_RUN)
-                .is_some_and(|why| why.starts_with(REFUSED))
-        };
-        if steps.iter().any(refused) {
-            return Some(REFUSED_BEFORE);
-        }
-        // A skipped call beside each one hides no repetition.
-        let mut last = steps.iter().rev().filter(|s| s.result != super::SKIPPED);
-        let call = &last.next()?.call;
-        let same = last
-            .take(2)
-            .filter(|step| crate::tools::same_call(&step.call, call))
-            .count();
-        (same == 2).then_some(REPEATED)
     }
 
     fn classify(
@@ -520,7 +522,7 @@ impl Asked<'_> {
         let withdrawn =
             |why: std::fmt::Arguments<'_>| self.decided(at, ("withdrawn", "td-agent"), None, why);
         let mut jev = None;
-        let outcome = match (self.ruling(command), late, self.settled(instructions)) {
+        let outcome = match (self.ruling(command), late, settled(instructions, serial)) {
             (Ruling::Deny(why), ..) => return denied(&why),
             (_, Some(seconds), _) => {
                 return not_run(&format_args!(
@@ -1358,6 +1360,32 @@ mod tests {
         }
         .run("echo ran");
         assert!(told.unwrap().contains("Allowed by the classifier"));
+    }
+
+    #[test]
+    fn a_task_another_question_replaced_is_settled_by_its_own_calls() {
+        let a = Alloc::UNLIMITED;
+        let dir = td_fs::TempDir::new("command-settled").unwrap();
+        let instructions = Instructions::default();
+        let begin = |serial| {
+            let mut context = String::from("Navigation choices\nRound 1/8\nResult ok 0\n");
+            instructions
+                .system(&a, dir.path(), serial, 1, &mut context)
+                .unwrap();
+        };
+        begin(7);
+        let call = crate::store::Call {
+            id: "1".into(),
+            name: "run_command".into(),
+            arguments: r#"{"command":"ls"}"#.into(),
+        };
+        instructions.turn(7, |s| {
+            s.progress.called(&a, &call)?.output = format!("{NOT_RUN}{REFUSED}\n");
+            Some(())
+        });
+        begin(9);
+        assert_eq!(settled(&instructions, 7), Some(REFUSED_BEFORE));
+        assert_eq!(settled(&instructions, 9), None);
     }
 
     #[test]
