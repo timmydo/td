@@ -124,3 +124,6 @@ call sites, their selectors and flags, and flock.rs as their only caller.
 Only fileops.rs calls the FICLONE ioctl (0x4004_9409). The source
 and destination are live file descriptors. The kernel checks access
 and filesystem support. No descriptor is adopted.
+
+The system module calls sync (162) with no arguments and syncfs
+(306) on one live file descriptor to flush its filesystem.

@@ -15,6 +15,8 @@ compile_error!("td-util's terminal layer is x86_64-linux only (raw syscall ABI)"
 const SYS_FCNTL: usize = 72;
 const SYS_FLOCK: usize = 73;
 const SYS_IOCTL: usize = 16;
+const SYS_SYNC: usize = 162;
+const SYS_SYNCFS: usize = 306;
 
 /// `struct termios` as the x86_64 kernel lays it out: four `u32` flag words, a
 /// `c_line` byte, then `NCCS` = 19 control characters.
@@ -128,6 +130,14 @@ pub fn reflink(dst: &std::fs::File, src: &std::fs::File) -> io::Result<()> {
         FICLONE,
         src.as_raw_fd() as usize,
     ))
+}
+
+pub fn sync_all() -> io::Result<()> {
+    check(syscall3(SYS_SYNC, 0, 0, 0))
+}
+
+pub fn sync_mount(file: &std::fs::File) -> io::Result<()> {
+    check(syscall3(SYS_SYNCFS, file.as_raw_fd() as usize, 0, 0))
 }
 
 #[cfg(test)]

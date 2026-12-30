@@ -211,6 +211,7 @@ const APPLETS: &[(&str, Applet)] = &[
     ),
     ("sleep", Applet::Text(sleep::run)),
     ("sort", Applet::Bytes(filters::sort)),
+    ("sync", Applet::Bytes(system::sync)),
     ("tail", Applet::Bytes(sections::tail)),
     ("tar", Applet::Native(tar::run)),
     ("tee", Applet::Bytes(text::tee)),
@@ -494,6 +495,8 @@ mod confinement {
         ("SYS_FCNTL", "72"),
         ("SYS_FLOCK", "73"),
         ("SYS_IOCTL", "16"),
+        ("SYS_SYNC", "162"),
+        ("SYS_SYNCFS", "306"),
     ];
 
     const CALL: &str = concat!("sys", "call3");
@@ -514,6 +517,8 @@ mod confinement {
         "inherit_lock",
         "lock_descriptor",
         "reflink",
+        "sync_all",
+        "sync_mount",
     ];
 
     /// Neighbours of the three that are deliberately NOT in the surface, each
@@ -1028,6 +1033,8 @@ mod confinement {
                 "SYS_IOCTL",
                 "SYS_IOCTL",
                 "SYS_IOCTL",
+                "SYS_SYNC",
+                "SYS_SYNCFS"
             ]
         );
         // ...and the definition, and NOTHING else. The loop skips any mention
@@ -1091,6 +1098,8 @@ mod confinement {
             "(SYS_FCNTL,file.as_raw_fd()asusize,F_SETFD,0)",
             "(SYS_FLOCK,fdasusize,flags,0)",
             "(SYS_IOCTL,dst.as_raw_fd()asusize,FICLONE,src.as_raw_fd()asusize,)",
+            "(SYS_SYNC,0,0,0)",
+            "(SYS_SYNCFS,file.as_raw_fd()asusize,0,0)",
             "(SYS_IOCTL,fdasusize,TCGETS,out.as_mut_ptr()asusize,)",
             "(SYS_IOCTL,fdasusize,TCSETS,termios.as_ptr()asusize,)",
             "(SYS_IOCTL,fdasusize,TIOCGWINSZ,out.as_mut_ptr()asusize,)",
@@ -1213,6 +1222,7 @@ mod confinement {
                 "inherit_lock" | "lock_descriptor" => &["flock.rs"],
                 "termios_get" | "termios_set" | "window_size" => &["term.rs"],
                 "reflink" => &["fileops.rs"],
+                "sync_all" | "sync_mount" => &["system.rs"],
                 _ => &[],
             };
             assert!(!callers.is_empty(), "unregistered wrapper {wrapper}");
