@@ -17,7 +17,7 @@
 
 mod publication;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub use publication::{has_attributes, publish_unnamed, rename_entry, space, Space};
+pub use publication::{has_attributes, publish_unnamed, rename_entry, space, touch_path, Space};
 pub use publication::{replace, replace_with};
 #[cfg(target_os = "linux")]
 pub use publication::{replace_cache, replace_stream, replace_stream_strict, SyncTimes};

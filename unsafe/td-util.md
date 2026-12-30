@@ -71,6 +71,13 @@ repair. Its tests compare the result with an untouched PTY, opened through
 td-pty (`unsafe/td-pty.md`) as a test-only dependency because this roster
 has no PTY request.
 
+The touch applet in `fileops.rs` uses the shared `td-fs::touch_path`
+wrapper for existing files and directories (see `unsafe/td-editor.md`).
+It follows links and requests kernel time, reference time or preservation
+for each field. Safe std requires opening the object and cannot request
+kernel time. The confinement test pins the call. Only a missing path
+without `-c` triggers a nonblocking, non-truncating create with O_NOCTTY.
+
 The tar and gzip publishers reach td-fs wrappers from td-editor's surface
 (`unsafe/td-editor.md`). tar checks
 the previous and staged regular file with the size-only attribute query.

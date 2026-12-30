@@ -113,9 +113,13 @@ safe `std` does not supply. The document model and renderer remain safe Rust.
 Before adding a syscall module, read and amend `UNSAFE.md`, define its exact
 callers and descriptor ownership, and add source confinement tests. Reusing
 another module does not transfer its unsafe authorization to a new crate.
-The shared td-fs boundary includes an unnamed-file publication call
-for td-web. The editor never imports it. Its confinement test pins this
-third syscall alongside the two the editor uses.
+The editor imports only the size-only `flistxattr` query and the
+no-replace `renameat2` wrapper from the shared td-fs syscall layer.
+Its confinement tests also pin the wrappers that other programs use.
+td-web publishes unnamed files with `linkat` and shares `fstatfs` with
+td-db-server. Only td-util's `touch` calls `utimensat` through
+`touch_path`, with `AT_FDCWD` and zero flags. The editor and its model
+never call that wrapper.
 
 ## User interface
 
@@ -2301,10 +2305,10 @@ lookup is involved.
 The descriptor transport (sendmsg, recvmsg and F_DUPFD_CLOEXEC, one syscall
 site and one owned-descriptor adoption site) is td-ui's, recorded as
 `unsafe/td-ui.md`, as are the clipboard destination's fcntl status
-commands, moved there with the outgoing writer; the file adapter’s shared td-fs surface,
-§14, is the file adapter's size-only flistxattr query and renameat2,
-through one syscall site that adopts no descriptor and changes no
-transport authorization. Endpoint resolution, the borrowed
+commands, moved there with the outgoing writer. The file adapter uses
+the two td-fs wrappers recorded in `unsafe/td-editor.md` through one
+syscall site that adopts no descriptor and changes no transport
+authorization. Endpoint resolution, the borrowed
 `WAYLAND_SOCKET` and the bounded FIFO that owns every incoming descriptor
 are td-ui's `endpoint`, `connect` and `Connection`, under the rules
 `td-ui/DESIGN.md` records; the adapter passes the three environment values

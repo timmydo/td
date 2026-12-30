@@ -203,6 +203,7 @@ const APPLETS: &[(&str, Applet)] = &[
     ("tar", Applet::Native(tar::run)),
     ("tee", Applet::Bytes(text::tee)),
     ("test", Applet::Text(test::run)),
+    ("touch", Applet::Bytes(fileops::touch)),
     ("tr", Applet::Bytes(filters::tr)),
     ("true", Applet::Bytes(truth::run)),
     ("uname", Applet::Text(uname::run)),
@@ -383,6 +384,33 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::unwrap_used)]
+    fn touch_reserves_all_paths_before_creating_files() {
+        let dir = td_fs::TempDir::new("touch-allocation").unwrap();
+        let args: Vec<_> = ["a", "b", "c", "d", "e"]
+            .map(|s| dir.join(s).into_os_string())
+            .into();
+        let mut attempts = 0;
+        loop {
+            match fileops::touch(&allocation::Alloc::new(attempts), &args) {
+                Ok(1) => {
+                    assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
+                    attempts += 1;
+                    assert!(attempts <= args.len());
+                }
+                result => {
+                    assert_eq!(result, Ok(0));
+                    assert!(attempts > 0);
+                    break;
+                }
+            }
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), args.len());
+        let unlimited = allocation::Alloc::UNLIMITED;
+        assert_eq!(fileops::touch(&unlimited, &args), Ok(0));
+    }
+
+    #[test]
     fn applet_list_is_sorted_and_unique() {
         let mut sorted = names();
         sorted.sort_unstable();
@@ -554,10 +582,15 @@ mod confinement {
     ];
 
     #[test]
-    fn only_tar_and_gzip_reach_the_shared_publication_wrappers() {
+    fn shared_filesystem_wrappers_have_only_the_expected_callers() {
         for (name, source) in sources() {
             let text = squeeze(&source);
-            if name == "tar.rs" {
+            if name == "fileops.rs" {
+                let text = text.replace(concat!("td_", "fs::TempDir"), "");
+                let call = concat!("td_", "fs::touch_path(p,reference.as_ref(),access,modify)");
+                assert_eq!(text.matches(call).count(), 1);
+                assert_eq!(text.matches(concat!("td_", "fs::")).count(), 1);
+            } else if name == "tar.rs" {
                 for call in [
                     concat!("td_", "fs::has_attributes(file)"),
                     concat!("td_", "fs::has_attributes(staged)"),

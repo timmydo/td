@@ -4,10 +4,12 @@ One surface record of `UNSAFE.md`, which holds the rule and the
 roster; read it first.
 
 The editor's `sys.rs` imports two safe wrappers from `td-fs/src/entry.rs`.
-That shared module carries exactly four x86-64 Linux syscalls through
-one function-scoped instruction. The editor uses `flistxattr` (196)
-and `renameat2` (316). `linkat` (265) is td-web's, `fstatfs` (138) td-web's
-and td-db-server's. It adopts no descriptor: the Wayland transport — `recvmsg`, `sendmsg`,
+That shared module carries five x86-64 Linux syscalls through one
+function-scoped instruction. The editor uses `flistxattr` (196) and
+`renameat2` (316). td-web uses `linkat` (265) and shares `fstatfs` (138)
+with td-db-server. Only td-util uses `utimensat` (280).
+The shared module adopts no descriptor.
+The Wayland transport — `recvmsg`, `sendmsg`,
 `fcntl` pinned to `F_DUPFD_CLOEXEC` and the one adoption site — and the
 clipboard destination owner's `fcntl` pinned to `F_GETFL` and `F_SETFL`
 are td-ui's (`unsafe/td-ui.md`), which the editor depends on by path and
@@ -52,6 +54,17 @@ statistics. It borrows an opened file across the call and lends the
 kernel fifteen words of the caller's stack, `struct statfs` with its
 tail padding; it returns two sizes and changes nothing.
 The editor's confinement test pins the entire module and its constants.
+
+td-util's `touch` calls `touch_path` to update timestamps without opening
+the target for I/O. The wrapper rejects interior NULs and reserves the
+last byte of a zeroed 4096-byte stack buffer for the terminator.
+It builds two Linux x86-64 `timespec` values in access then modification
+order, each a pair of signed 64-bit seconds and nanoseconds. Each time
+comes from the corresponding reference metadata or uses `UTIME_NOW`
+or `UTIME_OMIT` in the nanoseconds field. Both buffers live through the
+synchronous call. `syscall3` passes `AT_FDCWD`, the path and the times
+to `utimensat`, zeroing the flags in r10 so the final symlink is
+followed. Callers supply no pointers, descriptors or flags.
 
 The td-util tar writer also queries the opened archive and staged file for
 attributes before replacing a regular archive. It uses the same size-only
@@ -134,6 +147,6 @@ against a scripted peer.
 
 No mmap, ioctl, GPU access, poll, close syscall, credential call, child exec,
 raw environment-fd adoption or other received-fd consumer is authorized here. A
-third syscall, another caller, incoming descriptor consumer, or
+new syscall, another caller, incoming descriptor consumer, or
 additional allowance amends this section and `td-editor/DESIGN.md` in the
 same landing.

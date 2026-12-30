@@ -2,8 +2,10 @@
 use crate::allocation::{self, Alloc};
 use std::ffi::{OsStr, OsString};
 use std::fs::Metadata;
+use std::fs::{FileTimes, OpenOptions};
 use std::io::{self, ErrorKind, Write};
 use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::OpenOptionsExt;
 pub(super) type Status = Result<u8, String>;
 
 pub(super) struct Options<'a> {
@@ -390,6 +392,66 @@ pub fn rm(a: &Alloc, args: &[OsString]) -> Status {
 
 fn same(x: &Metadata, y: &Metadata) -> bool {
     x.dev() == y.dev() && x.ino() == y.ino()
+}
+
+pub fn touch(a: &Alloc, args: &[OsString]) -> Status {
+    if let Some(info) = crate::text::info(args, "touch", "[-acm] [-r REFERENCE] FILE...") {
+        return info;
+    }
+    let opt = match options(a, args, "acmr", b'r') {
+        Ok(opt) => opt,
+        Err(msg) => {
+            if !msg.is_empty() {
+                let _ = writeln!(io::stderr().lock(), "touch: {msg}");
+            }
+            return Ok(1);
+        }
+    };
+    if opt.paths.is_empty() {
+        crate::emit_err("usage: touch [-acm] [-r REFERENCE] FILE...\n");
+        return Ok(1);
+    }
+    let reference = match opt.value {
+        None => None,
+        Some(path) => match fs::metadata(path) {
+            Ok(meta) => Some(meta),
+            Err(e) => {
+                let _ = writeln!(io::stderr().lock(), "touch: {}: {e}", path.display());
+                return Ok(1);
+            }
+        },
+    };
+    let access = opt.has(b'a') || !opt.has(b'm');
+    let modify = opt.has(b'm') || !opt.has(b'a');
+    each(&opt.paths, "touch", |p| {
+        match td_fs::touch_path(p, reference.as_ref(), access, modify) {
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                if opt.has(b'c') {
+                    return Ok(());
+                }
+            }
+            result => return result,
+        }
+        const O_NONBLOCK: i32 = 0o4000;
+        const O_NOCTTY: i32 = 0o400;
+        let file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .custom_flags(O_NONBLOCK | O_NOCTTY)
+            .open(p)?;
+        if let Some(meta) = &reference {
+            let mut times = FileTimes::new();
+            if access {
+                times = times.set_accessed(meta.accessed()?);
+            }
+            if modify {
+                times = times.set_modified(meta.modified()?);
+            }
+            file.set_times(times)?;
+        }
+        Ok(())
+    })
 }
 
 #[cfg(test)]

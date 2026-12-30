@@ -97,6 +97,11 @@ fn check_inventory(root: &Path, expected: BTreeSet<String>, model: bool) {
         let name = entry.file_name().into_string().unwrap();
         actual.insert(name.clone());
         let text = std::fs::read_to_string(entry.path()).unwrap();
+        assert_eq!(
+            identifier_count(&text, "touch_path"),
+            0,
+            "td-util alone updates timestamps via touch_path: {name}"
+        );
         if !matches!(name.as_str(), "wayland.rs" | "control_frame.rs") {
             assert_eq!(
                 identifier_count(&text, "Frames"),
@@ -279,12 +284,13 @@ fn complete_raw_layer_and_production_callers_are_pinned() {
         (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
     });
     assert_eq!(
-        hash, 0x9e32f85fbb9291ab,
+        hash, 0x48b584447b0e2495,
         "review the complete raw layer before updating its fingerprint"
     );
     for pin in [
         "const SYS_FLISTXATTR: usize = 196;",
         "const SYS_LINKAT: usize = 265;",
+        "const SYS_UTIMENSAT: usize = 280;",
         "const SYS_FSTATFS: usize = 138;",
         "let mut words = [0u64; 15];",
         "const AT_FDCWD: usize = (-100isize) as usize;",
@@ -300,6 +306,31 @@ fn complete_raw_layer_and_production_callers_are_pinned() {
     ] {
         assert!(raw.contains(pin), "{pin}");
     }
+    // syscall3 zeroes r10, so utimensat follows the final symlink.
+    assert_eq!(identifier_count(raw, "SYS_UTIMENSAT"), 2);
+    let touch = raw.split_once("pub fn touch_path(").unwrap().1;
+    let touch = touch.split_once("\n}").unwrap().0;
+    for pin in [
+        "const UTIME_NOW: i64 = (1 << 30) - 1;",
+        "const UTIME_OMIT: i64 = (1 << 30) - 2;",
+        "let mut name = [0u8; 4096];",
+        "if bytes.len() >= name.len() {",
+        "if bytes.contains(&0) {",
+        "name.as_mut_slice().write_all(bytes)?;",
+    ] {
+        assert!(touch.contains(pin), "{pin}");
+    }
+    let body: String = touch.lines().map(str::trim).collect();
+    assert!(body.contains(concat!(
+        "let times = [",
+        "if access {reference.map_or([0, UTIME_NOW], |m| [m.atime(), m.atime_nsec()])}",
+        " else {[0, UTIME_OMIT]},",
+        "if modify {reference.map_or([0, UTIME_NOW], |m| [m.mtime(), m.mtime_nsec()])}",
+        " else {[0, UTIME_OMIT]},",
+        "];",
+        "result(syscall3(SYS_UTIMENSAT,AT_FDCWD,",
+        "name.as_ptr() as usize,times.as_ptr() as usize,))",
+    )));
     // The clipboard destination's status commands went to td-ui with the
     // writer (UNSAFE.md, td-ui): no fcntl, no descriptor owner here.
     for gone in [
