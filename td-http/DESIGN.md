@@ -49,7 +49,7 @@ Any other exchange has a connection of its own and 60 seconds, or the
 caller's deadline if that is nearer. A long exchange has the caller's
 deadline alone, for a body that a slow line takes longer for. Whatever
 the deadline, a peer that sends nothing for 60 seconds while it is waited
-for ends the exchange.
+for, or takes nothing of the request for as long, ends the exchange.
 An error discards the connection. Callers decide whether a request is
 safe to repeat.
 

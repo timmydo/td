@@ -110,6 +110,12 @@ mod tests {
     }
 
     fn peer(responses: &[&[u8]], run: impl FnOnce(&mut ReusableClient<'_>)) {
+        peer_that(responses, true, run);
+    }
+
+    /// Without `reads` it takes nothing after the last response.
+    fn peer_that(responses: &[&[u8]], reads: bool, run: impl FnOnce(&mut ReusableClient<'_>)) {
+        let (over, ended) = std::sync::mpsc::channel::<()>();
         let (identity, ca) = super::tls_test::identity_material();
         let trust = TrustStore::from_pem(&ca).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -188,6 +194,10 @@ mod tests {
                         }
                     }
                 }
+                if !reads {
+                    let _ = ended.recv();
+                    return;
+                }
                 // Keep the final response's TLS peer alive until the client is done.
                 while tls.read(&mut [0]).is_ok_and(|p| p == IoProgress::Pending) {
                     if !tls.wait_input(deadline).unwrap() {
@@ -211,6 +221,7 @@ mod tests {
             });
             run(&mut client);
             drop(client);
+            drop(over);
             worker.join().unwrap();
         });
     }
@@ -305,6 +316,24 @@ mod tests {
                 Some(Error::Invalid)
             );
             assert!(client.retained.is_none());
+        });
+    }
+    /// Its buffers and those of the system fill up, and then nothing moves.
+    #[test]
+    fn a_peer_that_takes_nothing_ends_a_request_long_before_its_deadline() {
+        peer_that(&[], false, |client| {
+            let part = vec![b'x'; 1 << 20];
+            let transport = &mut client.retained.as_mut().unwrap().transport;
+            let begun = Instant::now();
+            let deadline = begun + Duration::from_secs(50);
+            let sent = send(
+                transport,
+                &[&part[..]; 256],
+                deadline,
+                Duration::from_millis(200),
+            );
+            assert_eq!(sent, Err(Error::Deadline));
+            assert!(Instant::now() < deadline);
         });
     }
     #[test]

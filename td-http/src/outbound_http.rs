@@ -16,8 +16,8 @@ use td_transport::{
 };
 
 const MAX_HEAD: usize = 16384;
-/// How long the other side may say nothing while it is waited for, however
-/// far off the deadline is.
+/// How long the other side may say nothing while it is waited for, or take
+/// nothing of a request, however far off the deadline is.
 const STILL: Duration = Duration::from_secs(60);
 use crate::outgoing::{validate, Validated};
 pub use crate::outgoing::{Error, Request, MAX_AUTHORIZATION, MAX_BODY};
@@ -61,7 +61,7 @@ impl Client<'_> {
     }
     /// [`Client::exchange_success`] with no other end than the deadline, for
     /// a body that takes longer than a minute on a slow line. A peer that
-    /// says nothing for a minute ends it all the same.
+    /// says or takes nothing for a minute ends it all the same.
     pub fn exchange_long(
         &self,
         request: Request<'_>,
@@ -173,6 +173,34 @@ fn connected(
     }
     Ok(transport)
 }
+/// Send all `parts`. The other side has to take something of them within
+/// `still`, each time.
+fn send(
+    transport: &mut Connection,
+    parts: &[&[u8]],
+    deadline: Instant,
+    still: Duration,
+) -> Result<(), Error> {
+    let end = || deadline.min(Instant::now() + still);
+    let mut until = end();
+    for mut part in parts.iter().copied() {
+        while !part.is_empty() {
+            pause_check(deadline)?;
+            match transport.write(part).map_err(transport_error)? {
+                IoProgress::Bytes(n) if n > 0 => {
+                    part = part.get(n..).ok_or(Error::Protocol)?;
+                    until = end();
+                }
+                IoProgress::Pending => pause(until)?,
+                _ => return Err(Error::Transport),
+            }
+        }
+    }
+    while transport.flush().map_err(transport_error)? != FlushProgress::Complete {
+        pause(until)?;
+    }
+    Ok(())
+}
 fn exchange_on(
     transport: &mut Connection,
     checked: Validated<'_>,
@@ -185,19 +213,7 @@ fn exchange_on(
     let head = checked.write_head(keep_alive, &mut storage)?;
     let request = checked.request();
     let method = request.method;
-    for mut part in [head.as_bytes(), request.body] {
-        while !part.is_empty() {
-            pause_check(deadline)?;
-            match transport.write(part).map_err(transport_error)? {
-                IoProgress::Bytes(n) if n > 0 => part = part.get(n..).ok_or(Error::Protocol)?,
-                IoProgress::Pending => pause(deadline)?,
-                _ => return Err(Error::Transport),
-            }
-        }
-    }
-    while transport.flush().map_err(transport_error)? != FlushProgress::Complete {
-        pause(deadline)?;
-    }
+    send(transport, &[head.as_bytes(), request.body], deadline, STILL)?;
     let reader = Wire {
         transport,
         deadline,
