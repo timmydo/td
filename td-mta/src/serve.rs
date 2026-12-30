@@ -4,7 +4,10 @@ use std::{
     ffi::OsString,
     io::{self, Write},
     net::TcpListener,
-    os::fd::AsFd,
+    os::{
+        fd::{AsFd, OwnedFd},
+        unix::net::UnixListener,
+    },
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -13,6 +16,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use td_crypto::TrustStore;
 use td_mta::{
     machine::{Listening, Machine},
     network_time, ports,
@@ -35,6 +39,7 @@ enum Role {
     Relay,
     Upkeep,
     Acme,
+    Copy,
 }
 impl Role {
     const ALL: &[(&str, Self)] = &[
@@ -43,6 +48,7 @@ impl Role {
         ("relay", Self::Relay),
         ("upkeep", Self::Upkeep),
         ("acme", Self::Acme),
+        ("copy", Self::Copy),
     ];
 
     /// Its role in the store.
@@ -53,6 +59,7 @@ impl Role {
             Self::Relay => store::Role::Relay,
             Self::Upkeep => store::Role::Upkeep,
             Self::Acme => store::Role::Acme,
+            Self::Copy => store::Role::Copy,
         }
     }
 }
@@ -102,13 +109,9 @@ pub(super) fn arguments(mut args: impl Iterator<Item = OsString>) -> Option<Opti
 }
 
 /// The listener that the launcher passed on standard input.
-fn inherited() -> Result<TcpListener, Failure> {
-    let failed = |_| failure("listener", "io");
-    let socket = io::stdin().as_fd().try_clone_to_owned().map_err(failed)?;
-    let listener = TcpListener::from(socket);
-    // Refuses what is no socket at all.
-    listener.local_addr().map_err(failed)?;
-    Ok(listener)
+fn inherited() -> Result<OwnedFd, Failure> {
+    let socket = io::stdin().as_fd().try_clone_to_owned();
+    socket.map_err(|_| failure("listener", "io"))
 }
 
 pub(super) fn text(path: &Path, stage: &'static str) -> Result<String, Failure> {
@@ -125,19 +128,26 @@ pub(super) fn run(options: Options) -> Result<(), Failure> {
     let budget = td_alloc::Budget::new(BUDGET).map_err(memory)?;
     let schema = MailSchema::load(&budget).map_err(|error| adapter("schema", error))?;
     let mut listening = Listening::default();
-    let listener = match options.role {
-        Role::Receive | Role::Web | Role::Acme => Some(inherited()?),
-        Role::Relay | Role::Upkeep => None,
-    };
-    if let Some(listener) = &listener {
-        let own = listener
-            .local_addr()
-            .map_err(|_| failure("listener", "io"))?;
-        match options.role {
-            Role::Receive => listening.smtp = own,
-            Role::Web => listening.https = own,
-            _ => {}
+    // One that is no socket of its kind has no address.
+    let failed = |_| failure("listener", "io");
+    let (mut listener, mut desk) = (None, None);
+    match options.role {
+        Role::Receive | Role::Web | Role::Acme => {
+            let socket = TcpListener::from(inherited()?);
+            let own = socket.local_addr().map_err(failed)?;
+            match options.role {
+                Role::Receive => listening.smtp = own,
+                Role::Web => listening.https = own,
+                _ => {}
+            }
+            listener = Some(socket);
         }
+        Role::Copy => {
+            let socket = UnixListener::from(inherited()?);
+            socket.local_addr().map_err(failed)?;
+            desk = Some(socket);
+        }
+        Role::Relay | Role::Upkeep => {}
     }
     let present = || {
         let line = text(&options.mail, "mail")?;
@@ -175,13 +185,20 @@ pub(super) fn run(options: Options) -> Result<(), Failure> {
                 let own = std::env::current_exe()?;
                 process.certify(listener, &own)
             }
+            (Role::Copy, ..) => {
+                let desk = desk.ok_or(ports::Error::Invalid)?;
+                let trust = TrustStore::public_roots().map_err(|_| ports::Error::Crypto)?;
+                process.copy(&desk, &std::env::current_exe()?, &trust)
+            }
             (Role::Relay, ..) => process.relay(),
             (Role::Upkeep, ..) => process.upkeep(),
             _ => Err(ports::Error::Invalid),
         }
     };
     thread::scope(|scope| {
-        let signs = scope.spawn(|| process.sign(options.role.of(), &state, &over));
+        // Whether this one works is seen at its desk, not in the store.
+        let signs = (options.role != Role::Copy)
+            .then(|| scope.spawn(|| process.sign(options.role.of(), &state, &over)));
         let work = scope.spawn(work);
         let mut looked = Instant::now();
         while !work.is_finished() {
@@ -201,7 +218,9 @@ pub(super) fn run(options: Options) -> Result<(), Failure> {
             thread::sleep(Duration::from_millis(100));
         }
         over.store(true, Ordering::Release);
-        signs.thread().unpark();
+        if let Some(signs) = signs {
+            signs.thread().unpark();
+        }
         match work.join() {
             Ok(result) => result.map_err(|error| adapter(options.name, error)),
             Err(_) => Err(failure(options.name, "panicked")),

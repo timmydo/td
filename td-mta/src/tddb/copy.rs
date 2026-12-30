@@ -29,11 +29,15 @@ use td_mta_schema::{
     write::{Failure as Refused, Role, Writer},
 };
 
+pub mod desk;
 mod folders;
+mod remote;
 mod report;
+mod rows;
 #[cfg(test)]
 mod tests;
 use report::{Known, Place, Report, Why};
+pub use rows::Row;
 
 /// The kinds of `copied`, which are those of changes.
 const FOLDER: u64 = 1;
@@ -69,6 +73,8 @@ pub struct Copy<'a> {
     /// The number that the store gave this run of the copy when it was
     /// opened. It writes nothing any more once there is another one.
     pub run: u64,
+    /// By how many bytes the store may grow.
+    pub room: u64,
     /// Wait for so long. False says that the program is to end.
     pub wait: &'a dyn Fn(Duration) -> bool,
 }
@@ -89,6 +95,26 @@ pub struct Count {
     pub unseen: Option<u64>,
 }
 
+impl Count {
+    /// What the store keeps of a run that came to its end.
+    fn state(self) -> &'static str {
+        match self {
+            Self {
+                failed: 0,
+                unseen: Some(0),
+                less,
+                ..
+            } if less > 0 => LESS,
+            Self {
+                failed: 0,
+                unseen: Some(0),
+                ..
+            } => COMPLETE,
+            _ => PART,
+        }
+    }
+}
+
 /// Why a copy ended before its end.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Halt {
@@ -96,10 +122,14 @@ pub enum Halt {
     Ending,
     /// It was ended by the operator, or never opened.
     Closed,
+    /// The store has too little room for what is not here yet, by so many
+    /// bytes. Nothing was copied.
+    Room(u64),
     There(copying::Error),
     Store(Error),
 }
 
+const COUNTING: &str = fits("adding up what is there");
 const COPYING: &str = fits("copying");
 const AGAIN: &str = fits("looking for what is left");
 const WAITING: &str = fits("waiting for the other server");
@@ -107,20 +137,30 @@ const COMPLETE: &str = fits("complete");
 const LESS: &str = fits("complete, see the report");
 const PART: &str = fits("not complete, see the report");
 
-/// What `copies.state` holds, or this does not compile.
+/// What `copies.state` holds.
+const STATE: usize = 32;
+
+/// A state that does not compile if it is too long for the store.
 const fn fits(state: &str) -> &str {
-    assert!(state.len() <= 32);
+    assert!(state.len() <= STATE);
     state
 }
 
 impl Halt {
     /// What the store keeps of it, if a person has to do something first.
-    fn state(self) -> Option<&'static str> {
+    fn state(self, text: &mut [u8; STATE]) -> Option<&str> {
         use copying::Error as There;
         Some(match self {
             Self::Ending | Self::Closed => return None,
+            Self::Room(short) => {
+                // Rounded up, and never longer than what fits.
+                let short = short.div_ceil(1 << 20);
+                let text = td_alloc::format_into(text, format_args!("no room: {short} MiB more"));
+                text.unwrap_or(const { fits("no room") })
+            }
             Self::There(There::SignIn) => const { fits("sign-in refused") },
             Self::There(There::Gone) => const { fits("address not found") },
+            Self::There(There::Answer("calls")) => const { fits("takes one call at a time") },
             Self::There(_) => const { fits("answer not understood") },
             // The epoch is checked first, and `tell` then fails as well.
             Self::Store(Error::Conflict) => const { fits("another account than before") },
@@ -144,6 +184,17 @@ impl From<copying::Error> for Halt {
             error => Self::There(error),
         }
     }
+}
+
+/// What the store may need for a message beside its bytes: its rows and
+/// what the search knows of it. Its words take less than its text.
+const ROWS: u64 = 8 << 10;
+
+/// What the list there shows next.
+enum Listed<'a> {
+    Page(&'a [Message<'a>]),
+    /// One of which only the id is known, and why.
+    Not(&'a str, copying::Error),
 }
 
 /// What was noted of an id there.
@@ -223,26 +274,27 @@ impl<R: Remote> Remote for Patient<'_, R> {
 
 impl Copy<'_> {
     /// Copy what is not here yet of the account that `remote` signs in to at
-    /// `session`.
-    pub fn run(&self, remote: impl Remote, session: &str) -> Result<Count, Halt> {
+    /// `session`, or say in the store why there is no way there.
+    pub fn run(
+        &self,
+        remote: Result<impl Remote, copying::Error>,
+        session: &str,
+    ) -> Result<Count, Halt> {
         let run = Run::new(*self).map_err(|_| Error::Capacity)?;
-        let state = |done| match done {
-            Ok(Count {
-                failed: 0,
-                unseen: Some(0),
-                less,
-                ..
-            }) => Some(if less == 0 { COMPLETE } else { LESS }),
-            Ok(_) => Some(PART),
-            Err(halt) => Halt::state(halt),
-        };
-        let mut done = run.passes(remote, session);
+        let mut done = remote
+            .map_err(Halt::from)
+            .and_then(|remote| run.passes(remote, session));
         // One that did not come to its end leaves the report of the last that
         // did. Its state says why.
-        if let (Ok(_), Some(ended)) = (done, state(done)) {
-            done = run.patiently(|| run.keep(ended)).and(done);
+        if let Ok(count) = done {
+            done = run.patiently(|| run.keep(count.state())).and(done);
         }
-        let Some(ended) = state(done) else {
+        let mut text = [0; STATE];
+        let ended = match done {
+            Ok(count) => Some(count.state()),
+            Err(halt) => halt.state(&mut text),
+        };
+        let Some(ended) = ended else {
             return done;
         };
         match run.patiently(|| run.tell(None, ended, false)) {
@@ -265,7 +317,7 @@ impl<'a> Run<'a> {
             homes: RefCell::new(BudgetMap::new(budget)?),
             inbox: Cell::default(),
             odd: Cell::default(),
-            moves: Cell::new((COPYING, Count::default(), 0)),
+            moves: Cell::new((COUNTING, Count::default(), 0)),
             folders: RefCell::new(Report::new(budget)?),
             messages: RefCell::new(Report::new(budget)?),
         })
@@ -281,7 +333,8 @@ impl Run<'_> {
             pause: PAUSE,
         };
         let mut source = Source::open(patient, session, &mut room)?;
-        self.patiently(|| self.tell(Some(source.account()), COPYING, true))?;
+        self.patiently(|| self.tell(Some(source.account()), COUNTING, true))?;
+        self.measure(&mut source, &mut room)?;
         // What is deleted or gets another time there meanwhile moves the
         // list, so a message may slip through a pass. One that slips through
         // all of them waits for the next run, and is not taken for deleted:
@@ -605,10 +658,97 @@ impl Run<'_> {
         }
     }
 
+    /// Add up what is there, and see whether what is not here yet has room.
+    fn measure(&self, source: &mut Source<impl Remote>, room: &mut Room<'_>) -> Result<(), Halt> {
+        let (mut all, mut bytes, mut need) = (Count::default(), 0u64, 0u64);
+        self.list(source, room, |_, listed| {
+            let page = match listed {
+                Listed::Page(page) => page,
+                Listed::Not(..) => {
+                    all.there += 1;
+                    &[]
+                }
+            };
+            for (message, noted) in page.iter().zip(&self.known(page)?) {
+                let size = message.size.unwrap_or(0).min(copying::MESSAGE) as u64;
+                all.there += 1;
+                bytes = bytes.saturating_add(size);
+                if noted.is_none() {
+                    need = need.saturating_add(ROWS + size + size / 4);
+                }
+            }
+            self.moves.set((COUNTING, all, bytes));
+            self.moving()
+        })?;
+        self.moves.set((COPYING, all, bytes));
+        match need.checked_sub(self.copy.room) {
+            None | Some(0) => Ok(()),
+            Some(short) => {
+                self.count.set(all);
+                self.bytes.set(bytes);
+                Err(Halt::Room(short))
+            }
+        }
+    }
+
+    /// What was noted of each message of a page.
+    fn known(&self, page: &[Message<'_>]) -> Result<BudgetVec<Option<Noted>>, Halt> {
+        let mut ids = BudgetVec::new(self.copy.store.budget).map_err(|_| Error::Capacity)?;
+        for message in page {
+            ids.try_push(message.id).map_err(|_| Error::Capacity)?;
+        }
+        self.patiently(|| self.read(|db, _| self.noted(db, EMAIL, &ids)))
+    }
+
     /// One pass over the folders and messages there.
     fn pass(&self, source: &mut Source<impl Remote>, room: &mut Room<'_>) -> Result<(), Halt> {
-        use copying::Error as There;
         self.look_again(source)?;
+        self.list(source, room, |source, listed| {
+            let page = match listed {
+                Listed::Page(page) => page,
+                Listed::Not(id, why) => {
+                    let why = match why {
+                        copying::Error::Answer("length") => Why::Listed,
+                        copying::Error::Capacity => Why::Room,
+                        why => Why::There(why),
+                    };
+                    return Ok(self.failed(id, None, why)?);
+                }
+            };
+            let known = self.known(page)?;
+            // A folder may be new there. What is not in the list then either
+            // is none. This is looked at for a whole page at once, and before
+            // any message is held.
+            let mut is_new = false;
+            for (message, _) in page.iter().zip(&known).filter(|(_, noted)| noted.is_none()) {
+                is_new |= self.is_new(message)?;
+            }
+            let looked = !is_new || self.look_again(source)?;
+            for (message, noted) in page.iter().zip(&known) {
+                let size = message.size.unwrap_or(0) as u64;
+                self.bytes.set(self.bytes.get().saturating_add(size));
+                let state = match noted {
+                    Some(noted) => Ok(noted.state),
+                    None => self.message(source, message, looked)?,
+                };
+                match state {
+                    Ok(state) => self.copied(message, state)?,
+                    Err(why) => self.failed(message.id, Some(message), why)?,
+                }
+                self.moving()?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Show all messages there to `see`.
+    fn list<R: Remote>(
+        &self,
+        source: &mut Source<R>,
+        room: &mut Room<'_>,
+        mut see: impl FnMut(&mut Source<R>, Listed<'_>) -> Result<(), Halt>,
+    ) -> Result<(), Halt> {
+        use copying::Error as There;
         let (mut mark, mut batch) = (Mark::default(), source.batch());
         loop {
             let (page, next) = match source.page(mark, batch.limit(), room) {
@@ -620,14 +760,7 @@ impl Run<'_> {
                     // It is about this one only if the server can still say
                     // that there is one.
                     match source.next(mark, room) {
-                        Ok(Some(id)) => {
-                            let why = match error {
-                                There::Answer("length") => Why::Listed,
-                                There::Capacity => Why::Room,
-                                error => Why::There(error),
-                            };
-                            self.failed(id, None, why)?;
-                        }
+                        Ok(Some(id)) => see(source, Listed::Not(id, error))?,
                         Ok(None) => return Ok(()),
                         Err(There::Away | There::Fails) => {
                             source.wait()?;
@@ -645,32 +778,7 @@ impl Run<'_> {
             };
             mark = next;
             batch.done();
-            let mut ids = BudgetVec::new(self.copy.store.budget).map_err(|_| Error::Capacity)?;
-            for message in &page {
-                ids.try_push(message.id).map_err(|_| Error::Capacity)?;
-            }
-            let noted = self.patiently(|| self.read(|db, _| self.noted(db, EMAIL, &ids)))?;
-            // A folder may be new there. What is not in the list then either
-            // is none. This is looked at for a whole page at once, and before
-            // any message is held.
-            let mut is_new = false;
-            for (message, _) in page.iter().zip(&noted).filter(|(_, noted)| noted.is_none()) {
-                is_new |= self.is_new(message)?;
-            }
-            let looked = !is_new || self.look_again(source)?;
-            for (message, noted) in page.iter().zip(&noted) {
-                let size = message.size.unwrap_or(0) as u64;
-                self.bytes.set(self.bytes.get().saturating_add(size));
-                let state = match noted {
-                    Some(noted) => Ok(noted.state),
-                    None => self.message(source, message, looked)?,
-                };
-                match state {
-                    Ok(state) => self.copied(message, state)?,
-                    Err(why) => self.failed(message.id, Some(message), why)?,
-                }
-                self.moving()?;
-            }
+            see(source, Listed::Page(&page))?;
         }
     }
 

@@ -6,7 +6,14 @@ use std::{
     fs,
     io::{self, Write},
     net::{Ipv4Addr, TcpListener},
-    os::{fd::OwnedFd, unix::process::CommandExt},
+    os::{
+        fd::OwnedFd,
+        unix::{
+            fs::{chown, DirBuilderExt, MetadataExt, PermissionsExt},
+            net::UnixListener,
+            process::CommandExt,
+        },
+    },
     path::Path,
     process::{Command, ExitCode, Stdio},
     thread,
@@ -54,6 +61,7 @@ pub(super) fn unit(mut args: impl Iterator<Item = OsString>) -> io::Result<ExitC
         ("receive", None) => listen(25, "td-mta-in", what),
         ("web", None) => listen(443, "td-mta-web", what),
         ("acme", None) => listen(80, "td-mta-acme", what),
+        ("copy", None) => copying(),
         _ => Ok(ExitCode::from(2)),
     }
 }
@@ -144,6 +152,37 @@ fn listen(port: u16, user: &str, role: &str) -> io::Result<ExitCode> {
     Err(serve.stdin(OwnedFd::from(listener)).exec())
 }
 
+/// Make the desk of the service that copies accounts, where only root and
+/// the operator come in, and give it to that service as its standard input.
+/// The service itself could make none there.
+fn desk(path: &Path, group: u32) -> io::Result<UnixListener> {
+    let place = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    match fs::DirBuilder::new().mode(0o700).create(place) {
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        other => other?,
+    }
+    // Nobody comes in until it is ready.
+    fs::set_permissions(place, fs::Permissions::from_mode(0o700))?;
+    match fs::remove_file(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        other => other?,
+    }
+    let desk = UnixListener::bind(path)?;
+    for (path, mode) in [(path, 0o660), (place, 0o710)] {
+        chown(path, None, Some(group))?;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+    }
+    Ok(desk)
+}
+
+fn copying() -> io::Result<ExitCode> {
+    // The directory of the store's sockets is the operator's.
+    let desk = desk(Path::new(operator::DESK), fs::metadata(RUN)?.gid())?;
+    let mut serve = Command::new(LOGIN);
+    serve.args(["exec-service-as", "td-mta-copy", "--", OWN, "serve", "copy"]);
+    Err(serve.stdin(OwnedFd::from(desk)).exec())
+}
+
 /// Run the request that came over SSH, as the key's role allows. The key's
 /// forced command names the role. Without one there is no request in the
 /// environment, so what a client sends never chooses its role.
@@ -186,5 +225,21 @@ mod tests {
             }
         });
         assert_eq!(waits, 3);
+    }
+
+    #[test]
+    fn a_desk_is_made_anew_for_its_group_alone() {
+        let place = td_fs::TempDir::new("td-mta-desk").unwrap();
+        let path = place.path().join("own").join("desk");
+        let group = fs::metadata(place.path()).unwrap().gid();
+        for _ in 0..2 {
+            let desk = desk(&path, group).unwrap();
+            for (path, mode) in [(&*path, 0o660), (path.parent().unwrap(), 0o710)] {
+                let found = fs::metadata(path).unwrap();
+                assert_eq!((found.mode() & 0o7777, found.gid()), (mode, group));
+            }
+            let _visitor = std::os::unix::net::UnixStream::connect(&path).unwrap();
+            desk.accept().unwrap();
+        }
     }
 }

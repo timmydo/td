@@ -17,11 +17,16 @@ use std::{
 
 /// The operator opens a copy of Alice's account.
 fn open(site: &Site) {
+    open_at(site, SESSION);
+}
+
+/// The same from the server with this session.
+pub(super) fn open_at(site: &Site, session: &str) {
     use Value::{Bool, Bytes, Text};
     let mut db = connect(&site.mail, &site.run, Role::Owner, &site.budget);
     let args = [
         Bytes(ALICE.as_bytes()),
-        Text(SESSION),
+        Text(session),
         Text("me"),
         Bool(false),
         Bool(false),
@@ -47,18 +52,19 @@ fn copy_by(site: &Site, run: &Path, fake: &RefCell<Fake>, waits: usize) -> Resul
         epoch: StoreEpoch::from_bytes(site.epoch),
         account: ALICE,
         run: store_run(site),
+        room: u64::MAX,
         wait: &wait,
     };
-    copy.run(fake, SESSION)
+    copy.run(Ok(fake), SESSION)
 }
 
-fn copy(site: &Site, fake: &RefCell<Fake>) -> Result<Count, Halt> {
+pub(super) fn copy(site: &Site, fake: &RefCell<Fake>) -> Result<Count, Halt> {
     copy_by(site, &site.run, fake, 0)
 }
 
 /// What the store says of the copy: its state, the numbers there and here,
 /// and whether it goes on.
-fn state(site: &Site) -> (String, u64, u64, bool) {
+pub(super) fn state(site: &Site) -> (String, u64, u64, bool) {
     let mut db = connect(&site.mail, &site.run, Role::Owner, &site.budget);
     let args = [Arg::Value(Value::Bytes(&[0; 16]))];
     let read = |db: &mut Writer<'_, RoleSocket>| {
@@ -105,7 +111,7 @@ fn report(site: &Site) -> String {
 }
 
 /// Which run the store has open, or had. None was ever opened: 1.
-fn store_run(site: &Site) -> u64 {
+pub(super) fn store_run(site: &Site) -> u64 {
     let mut db = connect(&site.mail, &site.run, Role::Owner, &site.budget);
     let args = [Arg::Value(Value::Bytes(&[0; 16]))];
     let read = |db: &mut Writer<'_, RoleSocket>| {
@@ -120,10 +126,10 @@ fn store_run(site: &Site) -> u64 {
 
 /// A message as td-mail sees it: bytes, folders, flags, time and the text
 /// of the first message of its thread.
-type Seen = (String, Vec<String>, Vec<String>, String, String);
+pub(super) type Seen = (String, Vec<String>, Vec<String>, String, String);
 
 /// Every folder with the one it lies in, its role, order and subscription.
-fn folders(site: &Site) -> Vec<(String, Json)> {
+pub(super) fn folders(site: &Site) -> Vec<(String, Json)> {
     let all = ask(
         site.service(),
         &site.password,
@@ -155,7 +161,7 @@ fn folders(site: &Site) -> Vec<(String, Json)> {
         .collect()
 }
 
-fn seen(site: &Site) -> Vec<Seen> {
+pub(super) fn seen(site: &Site) -> Vec<Seen> {
     let names = ask(
         site.service(),
         &site.password,
@@ -203,7 +209,7 @@ fn seen(site: &Site) -> Vec<Seen> {
 }
 
 /// An account with folders in folders, and messages of all sorts.
-fn account() -> Fake {
+pub(super) fn account() -> Fake {
     let more = |id: &str, received, folders: &[&str], keywords: &[&str], thread: &str| Mail {
         folders: folders.iter().map(|one| one.to_string()).collect(),
         keywords: keywords.iter().map(|one| one.to_string()).collect(),
@@ -323,9 +329,9 @@ fn an_account_is_copied_with_all_that_belongs_to_it() {
         unseen: Some(0),
     };
     assert_eq!(copy(&site, &fake), Ok(all));
-    // The session, twice the folders, a page and the end, the number, the
-    // receipts, and one body.
-    assert_eq!(fake.borrow().asked, asked + 1 + 2 * 3 + 2 + 1);
+    // The session, a page and the end, twice the folders and these, the
+    // number, the receipts, and one body.
+    assert_eq!(fake.borrow().asked, asked + 1 + 2 + 2 * 3 + 2 + 1);
     assert_eq!(seen(&site).len(), 6);
     assert!(folders(&site).iter().any(|(name, _)| name == "Own"));
     let gone = ask(
@@ -416,10 +422,11 @@ fn a_message_that_is_counted_there_and_not_listed_is_missed() {
         less: 0,
         unseen: Some(unseen),
     };
-    // The first pass asks for the folders, a page, three messages and the
-    // end, and each other for the folders, a page, the end, the number and
-    // the receipts. So the second lists it, the third, the fourth or none.
-    let second = 1 + 2 + 3 + 1 + 2;
+    // Behind the session and the list, the first pass asks for the folders,
+    // a page, three messages and the end, and each other for the folders, a
+    // page, the end, the number and the receipts. So the second lists it,
+    // the third, the fourth or none.
+    let second = 3 + 2 + 3 + 1 + 2;
     for (until, unseen) in [
         (second, 0),
         (second + 5, 0),
@@ -835,7 +842,7 @@ fn a_server_that_says_that_it_is_away_is_asked_less_and_less() {
         let site = Site::new();
         open(&site);
         let fake = RefCell::new(Fake {
-            errs: (12, error),
+            errs: (12, error, "Mailbox/get"),
             ..account()
         });
         let waited = RefCell::new(Vec::new());
@@ -848,9 +855,10 @@ fn a_server_that_says_that_it_is_away_is_asked_less_and_less() {
             epoch: StoreEpoch::from_bytes(site.epoch),
             account: ALICE,
             run: store_run(&site),
+            room: u64::MAX,
             wait: &wait,
         };
-        assert_eq!(copy.run(&fake, SESSION).unwrap().here, 4);
+        assert_eq!(copy.run(Ok(&fake), SESSION).unwrap().here, 4);
         let expected = [1, 2, 4, 8, 16, 32, 64, 128, 256, 300, 300, 300];
         assert_eq!(*waited.borrow(), expected, "{error}");
     }
@@ -862,8 +870,9 @@ fn what_the_store_says_of_a_copy_does_not_fall_back() {
     let site = Site::new();
     open(&site);
     let fake = RefCell::new(account());
-    // The first pass asks for the folders, a page, its messages and the end.
-    let whole = 1 + 3 + 4 + 1;
+    // First it asks for the session, a page and the end, and in the first
+    // pass for the folders, a page, its messages and the end.
+    let whole = 3 + 3 + 4 + 1;
     fake.borrow_mut().fails = Some((whole, There::Away));
     let seen = Cell::new(0);
     let wait = |_: Duration| {
@@ -878,14 +887,15 @@ fn what_the_store_says_of_a_copy_does_not_fall_back() {
         epoch: StoreEpoch::from_bytes(site.epoch),
         account: ALICE,
         run: store_run(&site),
+        room: u64::MAX,
         wait: &wait,
     };
 
-    assert_eq!(run.run(&fake, SESSION).unwrap().here, 4);
+    assert_eq!(run.run(Ok(&fake), SESSION).unwrap().here, 4);
     assert_eq!(seen.get(), 1);
     // Also when the second pass ends early.
     open(&site);
-    let next = fake.borrow().asked + 1 + 3 + 1;
+    let next = fake.borrow().asked + 1 + 2 + 3 + 1;
     fake.borrow_mut().fails = Some((next, There::SignIn));
     assert_eq!(copy(&site, &fake), Err(Halt::There(There::SignIn)));
     assert_eq!(state(&site), ("sign-in refused".into(), 4, 4, false));
@@ -955,6 +965,7 @@ fn copy_tightly<'t>(
         epoch: StoreEpoch::from_bytes(site.epoch),
         account: ALICE,
         run: store_run(site),
+        room: u64::MAX,
         wait: &|_| false,
     };
     let remote = Tight {
@@ -965,7 +976,7 @@ fn copy_tightly<'t>(
         left,
         before,
     };
-    copy.run(remote, SESSION)
+    copy.run(Ok(remote), SESSION)
 }
 
 fn is_for_folders(ask: &Ask<'_>) -> bool {
@@ -1038,6 +1049,7 @@ fn a_message_waits_for_a_folder_that_had_no_memory() {
             epoch: StoreEpoch::from_bytes(site.epoch),
             account: ALICE,
             run: store_run(&site),
+            room: u64::MAX,
             wait: &|_| {
                 assert_eq!(fake.borrow().lists, 1);
                 let free = budget.limit() - budget.used();
@@ -1045,7 +1057,7 @@ fn a_message_waits_for_a_folder_that_had_no_memory() {
                 true
             },
         };
-        let done = copy.run(Until(&fake, &held, &early), SESSION);
+        let done = copy.run(Ok(Until(&fake, &held, &early)), SESSION);
         (site, done, early.get())
     };
     // The least with which the folders here can be read, but not changed.
@@ -1375,6 +1387,54 @@ fn a_folder_or_message_deleted_here_does_not_stop_a_copy() {
     assert_eq!(held[0].1, ["Deep"]);
 }
 
+/// Until a run also takes over what changes there, its report names it.
+#[test]
+fn a_message_that_changed_there_is_not_called_the_same() {
+    let site = Site::new();
+    open(&site);
+    let fake = RefCell::new(account());
+    assert_eq!(copy(&site, &fake).unwrap().less, 0);
+    fake.borrow_mut().mail[0].keywords.push("$flagged".into());
+    open(&site);
+    assert_eq!(copy(&site, &fake).unwrap().less, 1);
+    let line = report(&site).lines().last().unwrap().to_owned();
+    assert!(
+        line.starts_with("message \"m1\" in \"Eingang\" is not in"),
+        "{line}"
+    );
+}
+
+#[test]
+fn nothing_is_copied_into_a_server_that_has_no_room_for_all_of_it() {
+    let site = Site::new();
+    open(&site);
+    let fake = RefCell::new(account());
+    let need = |one: &Mail| 8192 + one.bytes.len() as u64 * 5 / 4;
+    let need: u64 = fake.borrow().mail.iter().map(need).sum();
+    let run = |room| {
+        let copy = Copy {
+            store: site.service().store,
+            epoch: StoreEpoch::from_bytes(site.epoch),
+            account: ALICE,
+            run: store_run(&site),
+            room,
+            wait: &|_| false,
+        };
+        copy.run(Ok(&fake), SESSION)
+    };
+    let before = folders(&site);
+    assert_eq!(run(need - 1), Err(Halt::Room(1)));
+    let ended = "no room: 1 MiB more";
+    assert_eq!(state(&site), (ended.into(), 4, 0, false));
+    assert_eq!(folders(&site), before);
+    assert!(emails(&site).is_empty());
+    open(&site);
+    assert_eq!(run(need).unwrap().here, 4);
+    // What is here needs none.
+    open(&site);
+    assert_eq!(run(0).unwrap().here, 4);
+}
+
 /// It was deleted there, and another one has its name or role since.
 #[test]
 fn a_folder_made_anew_there_takes_the_place_of_the_old_one() {
@@ -1478,9 +1538,9 @@ fn a_message_is_copied_whatever_the_ids_of_its_folders_are() {
     let count = copy(&site, &fake).unwrap();
     assert_eq!((count.here, count.failed, count.less), (12, 0, 8));
     // The unknown one is looked for once, whoever is in it: beside the
-    // session, twice the folders, a page and the end, the number, the
-    // receipts, and 12 bodies.
-    assert_eq!(fake.borrow().asked, asked + 1 + 2 * 3 + 2 + 12 + 1);
+    // session, a page and the end, twice the folders and these, the number,
+    // the receipts, and 12 bodies.
+    assert_eq!(fake.borrow().asked, asked + 1 + 2 + 2 * 3 + 2 + 12 + 1);
     for (bytes, places, ..) in seen(&site).iter().filter(|one| one.0.contains(": n")) {
         assert!(
             *places == ["Eingang"] || *places == ["Work"],
@@ -1821,11 +1881,27 @@ fn a_run_ends_when_the_copy_is_opened_again() {
         epoch: StoreEpoch::from_bytes(site.epoch),
         account: ALICE,
         run: old,
+        room: u64::MAX,
         wait: &wait,
     };
-    assert_eq!(copy.run(&fake, SESSION), Err(Halt::Closed));
+    assert_eq!(copy.run(Ok(&fake), SESSION), Err(Halt::Closed));
     assert_eq!(state(&site), ("starting".into(), 0, 0, true));
     assert!(emails(&site).is_empty());
+}
+
+/// The store says why, as nothing here can be corrected.
+#[test]
+fn a_server_that_takes_one_call_at_a_time_is_not_copied_from() {
+    let site = Site::new();
+    let fake = RefCell::new(Fake {
+        single: true,
+        ..account()
+    });
+    open(&site);
+    let refused = Err(Halt::There(There::Answer("calls")));
+    assert_eq!(copy_by(&site, &site.run, &fake, 8), refused);
+    assert_eq!(state(&site).0, "takes one call at a time");
+    assert!(!state(&site).3);
 }
 
 #[test]

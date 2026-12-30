@@ -21,7 +21,11 @@ use td_mta::{
 };
 
 mod backup;
+mod copying;
 mod status;
+
+/// Where the service that copies accounts takes them in.
+pub(super) const DESK: &str = "/run/td-mta-copy/desk";
 
 /// What a command may use of the memory.
 const BUDGET: usize = 64 << 20;
@@ -33,6 +37,7 @@ const MAX_SECRET: u64 = 2 << 20;
 const LOGS: usize = 100;
 /// The commands that write nothing into the store.
 const LOOKS: &[&str] = &[
+    "account-copy-report",
     "account-list",
     "backup",
     "device-list",
@@ -50,6 +55,7 @@ pub(super) struct Options {
     store: PathBuf,
     database: PathBuf,
     database_config: PathBuf,
+    desk: PathBuf,
     smtp: SocketAddr,
     https: SocketAddr,
     words: Vec<String>,
@@ -67,6 +73,7 @@ impl Options {
             store: "/var/home/td-mta/mail.store".into(),
             database: "/bin/td-db-server".into(),
             database_config: "/etc/td-mta/database".into(),
+            desk: DESK.into(),
             smtp: (Ipv4Addr::LOCALHOST, 25).into(),
             https: (Ipv4Addr::LOCALHOST, 443).into(),
             words: Vec::new(),
@@ -127,6 +134,7 @@ pub(super) fn arguments(args: impl Iterator<Item = OsString>) -> Option<Options>
             "--store" => &mut options.store,
             "--database" => &mut options.database,
             "--database-config" => &mut options.database_config,
+            "--desk" => &mut options.desk,
             _ => {
                 options.words.push(word);
                 continue;
@@ -162,7 +170,7 @@ pub(super) fn run(options: &Options) -> io::Result<ExitCode> {
     let mut out = io::stdout().lock();
     let name = json_text(command);
     let code = match result {
-        // The whole output was the backup.
+        // The whole output was the backup, or a report.
         Ok(None) => return Ok(ExitCode::SUCCESS),
         Ok(Some(answer)) => {
             writeln!(
@@ -178,7 +186,7 @@ pub(super) fn run(options: &Options) -> io::Result<ExitCode> {
         }
         Err(refusal) => {
             let mut err = io::stderr().lock();
-            let out: &mut dyn Write = if command == "backup" {
+            let out: &mut dyn Write = if matches!(command, "backup" | "account-copy-report") {
                 &mut err
             } else {
                 &mut out
@@ -382,7 +390,8 @@ impl From<io::Error> for Refusal {
 }
 
 const USAGE: &str = "accept-terms | smart-host-set HOST PORT USER < PASSWORD [AND CERTIFICATES] | \
-account-create ADDRESS [NAME] | account-list | device-create ADDRESS LABEL | \
+account-create ADDRESS [NAME] | account-list | account-copy ADDRESS URL USER < PASSWORD | \
+account-copy-stop ADDRESS | account-copy-report ADDRESS | device-create ADDRESS LABEL | \
 device-list ADDRESS | device-revoke ADDRESS ID | route-repair | dns | status | logs [COUNT] | \
 backup-key-set < PUBLIC-KEY | backup | restore < BACKUP";
 
@@ -447,6 +456,16 @@ fn execute(options: &Options) -> Result<Option<Answer>, Refusal> {
             context.create_account(address, name.trim_end())?
         }
         (["account-list", "", ..], _) => context.accounts()?,
+        (["account-copy", address, session, login], "") if !login.is_empty() => {
+            context.copy(address, session, login)?
+        }
+        (["account-copy-stop", address, "", _], _) if !address.is_empty() => {
+            context.stop_copy(address)?
+        }
+        (["account-copy-report", address, "", _], _) if !address.is_empty() => {
+            context.copy_report(address, &mut io::stdout().lock())?;
+            return Ok(None);
+        }
         (["device-create", address, first, second], rest) if !first.is_empty() => {
             let label = format!("{first} {second}{rest}");
             context.create_device(address, label.trim_end())?

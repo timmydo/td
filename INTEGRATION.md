@@ -229,6 +229,12 @@ health and answer over SSH, with the operator's commands refused and ports 25,
 again. Before all that a guest without a network makes a second disk whose
 store has an earlier version of the schema. The last boot has that one: the
 store must come to the system's own version by itself, and take an account.
+In each boot with a store the service that copies accounts must run under an
+account of its own, without a capability or another service's group, and the
+store, the machine's key and the other services' sockets must be closed to
+that. A copy from a server that does not answer must wait for it, end when it
+is stopped, and be said to be interrupted after the reboot and after the
+power cut, all with one process of the service in each boot.
 Run it with `td-recipe-eval native-boot-mail /absolute/path/to/td-vmm`.
 
 The `native-deploy-rollback` step boots a private two-deployment desktop

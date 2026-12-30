@@ -314,14 +314,16 @@ shell, except that `td-mta` has the operator commands as its shell.
 | `mta-web` | `td-mta-web` | `frontend` | JMAP over HTTPS on TCP 443 |
 | `mta-relay` | `td-mta-out` | `relay` | the queue, to every smart host, and its retention |
 | `mta-upkeep` | `td-mta-upkeep` | `upkeep` | search index, length of the change history |
+| `mta-copy` | `td-mta-copy` | `copy` | copies an account from another server while the operator wants that |
 
-Each of the last five runs `td-mta serve` with `acme`, `receive`, `web`,
-`relay` or `upkeep`. It prints one JSON line when it is ready, or when it
-waits and for what, and ends in order on SIGTERM. What the first four note of
-their work goes to the application log in the store; `upkeep` notes nothing.
+Each of the last six runs `td-mta serve` with `acme`, `receive`, `web`,
+`relay`, `upkeep` or `copy`. It prints one JSON line when it is ready, or when
+it waits and for what, and ends in order on SIGTERM. What the first four note
+of their work goes to the application log in the store; `upkeep` and `copy`
+note nothing there.
 
 Every unit uses `restart=always` and `stop=leaf`, logs under `/var/log/svc`
-and requires the disk of the store. The last five start after `mta-db`, and
+and requires the disk of the store. The last six start after `mta-db`, and
 wait for it themselves if it answers late. There is one relay for all
 accounts. td-svc has no timers, so `mta-upkeep` is one process that schedules
 its own bounded work.
@@ -333,6 +335,14 @@ and its own sign of life. It reads no password, key, configuration, queue or
 log, and changes no message: whoever took it over could read mail, make
 searches find the wrong messages, and make mail programs read their lists
 afresh.
+
+`mta-copy` reads what another server says. Its role adds folders and messages
+to the one account whose copy the operator has opened, and changes folders
+there. It reads no message, password, key, configuration, queue or log, and
+can open no copy. The commands reach it at `/run/td-mta-copy/desk`, a socket
+that only root and the operator's account can open, and that a fixed launcher
+makes as root. There it gets the password for the other server, keeps it in
+memory only and forgets it when the copy ends.
 
 The three listening units start as root in a fixed launcher that binds its
 one port and passes the listener to the service account through
@@ -482,6 +492,9 @@ use them.
 | `account-create ADDRESS [NAME]` | an account with its address, its domain, the folders that td-mail files mail in and a password for td-mail |
 | `account-list` | every address and its account |
 | `device-create ADDRESS LABEL`, `device-list ADDRESS`, `device-revoke ADDRESS ID` | td-mail passwords |
+| `account-copy ADDRESS URL USER` | copy the account of USER at another server into that of ADDRESS |
+| `account-copy-stop ADDRESS` | end that copy; what is here stays |
+| `account-copy-report ADDRESS` | what the last copy that came to its end found, as text |
 | `route-repair` | try the smart host again after it refused a password or showed a wrong certificate |
 | `dns` | the records the domains need, and whether DNS has them |
 | `status`, `logs [COUNT]` | health and the application log |
@@ -552,8 +565,8 @@ receives as soon as the restore is done.
 days, how long the oldest message has waited to be sent, whether the smart host
 was refused, whether the time service has heard the time from the network, and
 when it last did if not, which account is fullest and how full it is in
-percent, how full the store and its disk are and when the last backup was
-given out.
+percent, how full the store and its disk are, when the last backup was given
+out and how far each [copy of an account](#moving-an-account-in) is.
 `attention` names what needs a person, and the command fails if it names
 anything. The machine that pulls the backups runs it on a schedule and raises
 the alert. The server sends no mail about itself: a mail server that is down
@@ -563,7 +576,8 @@ changes: `starting`, `ready`, or what it waits for, as in the line it prints.
 Its role in the store gives it its name there, so none can speak for another.
 `status` calls one `silent` that has written nothing for five minutes. It also
 connects to ports 25 and 443 itself, and calls the service there `unreachable`
-if it does not greet or answer TLS although it says that it is ready.
+if it does not greet or answer TLS although it says that it is ready. `copy`
+writes no state: it is `ready` if it answers the command, else `unreachable`.
 
 A start takes seconds, and is cut off within two minutes when the store or the
 certificate authority is slow. So `starting` needs a person once it has lasted
@@ -615,10 +629,10 @@ running and is never written to.
 
 1. Create the account, its addresses and a device password on this server.
    Mail for the domain still goes to the old server.
-2. Run `account-copy` with the source's address, account and user, and its
-   password on standard input. It copies folders and messages in the
-   background and can be interrupted and repeated. It has to manage 500,000
-   messages, and to go on where it was interrupted.
+2. Run `account-copy`, with the address of the source's JMAP session, which
+   is `https://HOST/.well-known/jmap`, the user there, and the password that
+   td-mail uses for it on standard input. The server copies folders and
+   messages in the background. `status` shows how far it is.
 3. Check the account in td-mail beside the old one.
 4. Lower the DNS lifetime a day ahead, run `account-copy` again, then point
    the domain's MX at this server and td-mail at the new account.
@@ -628,6 +642,37 @@ running and is never written to.
 
 Going back is a DNS change as long as no mail has arrived here. After that,
 the new mail has to be copied back first.
+
+### Running a copy
+
+The command returns as soon as the copy has begun. One account is copied at a
+time, and always from the same place. A copy first adds up the messages that
+are not here yet, and refuses to begin if the store and a backup beside it have
+no room for them. The state in `status` then says how many MiB are missing.
+
+While the other server or the store is away, a copy waits and asks again after
+one second to five minutes, however long that takes. `status` says
+`waiting for the other server`, and `attention` names `account-copy` if nothing
+has moved for an hour.
+
+Nothing of a copy is lost if it is cut off, and `account-copy` goes on with
+what is missing. The password is kept nowhere, so after a restart of the
+service or the machine the command has to be given again: `status` says
+`interrupted, repeat account-copy`, and `attention` names it. The same command
+while the copy runs begins it anew with the password given last.
+
+| State | What it means |
+| --- | --- |
+| `adding up what is there`, `copying`, `looking for what is left`, `waiting for the other server` | it goes on |
+| `complete` | all that is there is here, and the same |
+| `complete, see the report` | all messages are here, and not all is the same |
+| `not complete, see the report` | some messages could not be copied, or the other server has more than it showed: repeat the command |
+| `sign-in refused`, `address not found`, `answer not understood` | what the other server said: correct the command and repeat it |
+| `takes one call at a time` | the other server wants each question in a request of its own, and a copy asks two at once: it cannot be copied from |
+| `no room: N MiB more` | the disk has to be bigger first |
+| `another account than before` | the user there has another account than the one that was copied |
+| `failed` | the store did not take it: look into `/var/log/svc/mta-copy.log` |
+| `stopped` | by `account-copy-stop` |
 
 ### What a copy does
 

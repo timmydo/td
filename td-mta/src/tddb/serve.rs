@@ -47,7 +47,7 @@ use td_mta_schema::write::Role;
 const VISIT: Duration = Duration::from_secs(10);
 /// How long to wait while something is missing, or for the next step
 /// towards a certificate.
-const WAIT: Duration = Duration::from_secs(5);
+pub(super) const WAIT: Duration = Duration::from_secs(5);
 /// How often each process looks for something newer in the store.
 pub const LOOK: Duration = Duration::from_secs(30);
 /// How often to say what a service does, if that is what it did before.
@@ -118,7 +118,7 @@ struct Under<'c> {
 }
 
 /// Stops the other threads when one ends, however it ends.
-struct Ending<'c>(&'c Control);
+pub(super) struct Ending<'c>(pub(super) &'c Control);
 impl Drop for Ending<'_> {
     fn drop(&mut self) {
         self.0.stop();

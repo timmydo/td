@@ -99,6 +99,12 @@ impl Secret {
         own.copy_from_slice(bytes);
         Ok(Self::new(own))
     }
+    pub(super) fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+    pub(super) fn bytes_mut(&mut self) -> &mut [u8] {
+        &mut self.bytes
+    }
 }
 impl Drop for Secret {
     fn drop(&mut self) {

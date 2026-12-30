@@ -48,10 +48,10 @@ const SMART_HOST: &str = "smart-host.test";
 const PATIENCE: Duration = Duration::from_secs(300);
 const PROTOCOL: &str = "td-fetch 1";
 
-type Line = TlsIo<TcpTransport, Box<[u8; TLS_WIRE_BYTES]>>;
+pub(super) type Line = TlsIo<TcpTransport, Box<[u8; TLS_WIRE_BYTES]>>;
 
 /// TLS over `socket`, if both sides agree.
-fn agree(socket: TcpStream, session: TlsSession) -> Option<Line> {
+pub(super) fn agree(socket: TcpStream, session: TlsSession) -> Option<Line> {
     let clock = Arc::new(RuntimeClock::new());
     let end = Deadline::after(clock.monotonic().unwrap(), 60_000).unwrap();
     let wire = || Box::new([0; TLS_WIRE_BYTES]);
@@ -64,7 +64,7 @@ fn agree(socket: TcpStream, session: TlsSession) -> Option<Line> {
     Some(line)
 }
 
-fn time() -> Arc<ClockHandle> {
+pub(super) fn time() -> Arc<ClockHandle> {
     let clock = Arc::new(RuntimeClock::new());
     Arc::new(ClockHandle::new(crate::clock::TlsClockSource::new(clock)))
 }
@@ -221,7 +221,7 @@ impl Drop for Over<'_> {
 
 /// The program, which cargo built beside these tests. For the tests of the
 /// library alone it builds none, and leaves an old one as it is.
-fn program() -> PathBuf {
+pub(super) fn program() -> PathBuf {
     let help = "run all tests of td-mta once, which builds its program";
     let tests = std::env::current_exe().unwrap();
     let program = tests.ancestors().nth(2).unwrap().join("td-mta");
@@ -355,7 +355,7 @@ pub(super) fn hear(status: &Path, ahead: i64) {
 
 /// The machine the server runs on: its store, its files and its listeners.
 pub(super) struct Place {
-    program: PathBuf,
+    pub program: PathBuf,
     dir: TempDir,
     /// Where the operator's commands find the store.
     run: PathBuf,
@@ -408,6 +408,7 @@ impl Place {
         operator.arg("--resolvers").arg(self.file("resolv.conf"));
         operator.arg("--time").arg(self.file("time"));
         operator.arg("--health").arg(self.file("health"));
+        operator.arg("--desk").arg(self.file("desk"));
         for (flag, role) in [("--smtp", "receive"), ("--https", "web")] {
             operator.arg(flag).arg(self.address(role).to_string());
         }
@@ -420,15 +421,15 @@ impl Place {
             .arg(std::env::var_os("TD_MTA_TEST_DB_SERVER").unwrap());
         operator.args(command.split(' '));
         operator.stdin(Stdio::piped()).stdout(Stdio::piped());
-        if command == "backup" {
+        if gives_text(command) {
             operator.stderr(Stdio::piped());
         }
         operator.spawn().unwrap()
     }
 
     /// What an operator command says, and whether all was well. A refused
-    /// backup says it on standard error.
-    fn operator(&self, command: &str, input: &[u8]) -> (bool, Vec<u8>) {
+    /// backup or report says it on standard error.
+    pub fn operator(&self, command: &str, input: &[u8]) -> (bool, Vec<u8>) {
         let mut child = self.begin(command);
         let mut stdin = child.stdin.take().unwrap();
         // A command that is refused reads nothing.
@@ -436,7 +437,7 @@ impl Place {
         drop(stdin);
         let output = child.wait_with_output().unwrap();
         let well = output.status.success();
-        let said = if command == "backup" && !well {
+        let said = if gives_text(command) && !well {
             output.stderr
         } else {
             output.stdout
@@ -479,11 +480,22 @@ impl Place {
         known.find(|(name, _)| *name == role).map(|(_, own)| own)
     }
 
+    /// The service that copies accounts, with a desk of its own, as the
+    /// launcher makes one each time.
+    pub fn copies(&self) -> Service {
+        let path = self.file("desk");
+        let _ = std::fs::remove_file(&path);
+        let desk = UnixListener::bind(path).unwrap();
+        let service = self.serve_at("copy", Some(desk.into()));
+        service.says("ready");
+        service
+    }
+
     fn address(&self, role: &str) -> SocketAddr {
         self.listener(role).unwrap().local_addr().unwrap()
     }
 
-    fn machine(&self, budget: &Budget) -> Machine {
+    pub fn machine(&self, budget: &Budget) -> Machine {
         let text = |name| std::fs::read_to_string(self.file(name)).unwrap();
         let listening = Listening {
             smtp: self.address("receive"),
@@ -493,7 +505,15 @@ impl Place {
     }
 
     /// Start one process the way its unit does.
-    fn serve(&self, role: &'static str) -> Service {
+    pub fn serve(&self, role: &'static str) -> Service {
+        self.serve_at(
+            role,
+            self.listener(role)
+                .map(|own| own.try_clone().unwrap().into()),
+        )
+    }
+
+    pub fn serve_at(&self, role: &'static str, listener: Option<OwnedFd>) -> Service {
         let mut command = Command::new(&self.program);
         command
             .args(["serve", role, "--run"])
@@ -504,10 +524,7 @@ impl Place {
         if role == "web" {
             command.arg("--scratch").arg(self.file("scratch"));
         }
-        command.stdin(match self.listener(role) {
-            Some(own) => Stdio::from(OwnedFd::from(own.try_clone().unwrap())),
-            None => Stdio::null(),
-        });
+        command.stdin(listener.map_or_else(Stdio::null, Stdio::from));
         let mut child = command.stdout(Stdio::piped()).spawn().unwrap();
         let out = BufReader::new(child.stdout.take().unwrap());
         let (tell, said) = mpsc::channel();
@@ -520,8 +537,13 @@ impl Place {
     }
 }
 
+/// Whether the output of an operator command is no line of JSON.
+fn gives_text(command: &str) -> bool {
+    command == "backup" || command.starts_with("account-copy-report")
+}
+
 /// One process of the server.
-struct Service {
+pub(super) struct Service {
     role: &'static str,
     child: Child,
     said: Receiver<String>,
@@ -529,7 +551,7 @@ struct Service {
 
 impl Service {
     /// Wait until it says that its state is this.
-    fn says(&self, state: &str) {
+    pub fn says(&self, state: &str) {
         let expected = format!("\"state\":\"{state}\"");
         let (until, mut before) = (Instant::now() + PATIENCE, Vec::new());
         while let Ok(line) = self
@@ -545,7 +567,7 @@ impl Service {
     }
 
     /// End it as the supervisor does.
-    fn end(self) {
+    pub fn end(self) {
         let mut stop = Command::new("kill");
         stop.arg("-TERM").arg(self.child.id().to_string());
         assert!(stop.status().unwrap().success());
@@ -891,6 +913,7 @@ fn a_message_comes_in_and_its_answer_goes_out() {
         for service in &services {
             service.says("waiting-for-setup");
         }
+        let copies = place.copies();
         let acme = place.serve("acme");
         acme.says("waiting-for-terms");
         let mut challenge = TcpStream::connect(place.address("acme")).unwrap();
@@ -1040,15 +1063,16 @@ fn a_message_comes_in_and_its_answer_goes_out() {
         place.done(&format!("{set}-two"), &secrets);
         let (well, backup) = place.operator("backup", b"");
         assert!(well);
-        for service in [receive, web, upkeep] {
+        for service in [receive, web, upkeep, copies] {
             service.end();
         }
         // The ports are still bound, but nobody answers there.
         assert_eq!(attention(&place, Some(store)), ["services"]);
         let line = place.told("status", b"").1;
-        for name in ["receive", "web"] {
+        for name in ["receive", "web", "copy"] {
             assert_eq!(line["services"][name], json!("unreachable"));
         }
+        let _copies = place.copies();
         assert!(world.taken(0).is_empty());
         place.server.stop();
         let services = ["receive", "web", "relay", "upkeep"].map(|role| place.serve(role));

@@ -41,6 +41,8 @@ pub(crate) struct Fake {
     /// says that this is, and how often it had to refuse more messages.
     pub objects: usize,
     pub stated: Option<&'static str>,
+    /// It takes one call at a time, and says so.
+    pub single: bool,
     pub refusals: usize,
     /// A folder that is deleted before the request of this number, if that
     /// lists some of them.
@@ -49,8 +51,9 @@ pub(crate) struct Fake {
     pub moves: Option<(usize, String, i64)>,
     /// What is said instead of an answer.
     pub says: Option<String>,
-    /// How many calls get this error in an answer that is a good one.
-    pub errs: (usize, &'static str),
+    /// How many calls get this error in an answer that is a good one, and
+    /// what those are.
+    pub errs: (usize, &'static str, &'static str),
     /// Messages that go away between the list and what it says of them.
     pub vanish: Vec<String>,
     /// Where it lists messages without a time: before all others, or behind
@@ -79,11 +82,12 @@ impl Default for Fake {
             most: usize::MAX,
             objects: usize::MAX,
             stated: None,
+            single: false,
             refusals: 0,
             gone: None,
             moves: None,
             says: None,
-            errs: (0, ""),
+            errs: (0, "", ""),
             vanish: Vec::new(),
             undated: Ordering::Equal,
             lets_in: true,
@@ -142,7 +146,7 @@ impl Mail {
 }
 
 impl Fake {
-    fn say(&mut self, ask: Ask<'_>) -> Result<Vec<u8>, Error> {
+    pub fn say(&mut self, ask: Ask<'_>) -> Result<Vec<u8>, Error> {
         self.asked += 1;
         if let Some((_, id, time)) = self.moves.take_if(|(at, ..)| *at == self.asked) {
             let mut mail = self.mail.iter_mut();
@@ -156,12 +160,13 @@ impl Fake {
         }
         if ask.url == SESSION {
             let account = Text(&self.account);
-            let stated = self.stated.map_or(String::new(), |most| {
-                format!(
-                    "\"capabilities\":{{\"urn:ietf:params:jmap:core\":\
-                     {{\"maxObjectsInGet\":{most}}}}},"
-                )
-            });
+            let stated = match (self.single, self.stated) {
+                (true, _) => "\"maxCallsInRequest\":1".to_owned(),
+                (false, Some(most)) => format!("\"maxObjectsInGet\":{most}"),
+                (false, None) => String::new(),
+            };
+            let stated =
+                format!("\"capabilities\":{{\"urn:ietf:params:jmap:core\":{{{stated}}}}},");
             return Ok(format!(
                 "{{{stated}\"primaryAccounts\":{{\"urn:ietf:params:jmap:mail\":{account}}},\
                  \"apiUrl\":\"{API}\",\"downloadUrl\":\"https://old.test/jmap/download/\
@@ -179,9 +184,12 @@ impl Fake {
         assert_eq!(ask.url, API);
         let request = std::str::from_utf8(ask.body.unwrap()).unwrap();
         let request = td_json::parse(request).unwrap();
+        if self.single && !request["methodCalls"][1].is_null() {
+            return Err(refused(outbound_http::Error::Status(400)));
+        }
         let first = &request["methodCalls"][0];
         assert_eq!(first[1]["accountId"], json!(self.account.as_str()));
-        if self.errs.0 > 0 {
+        if self.errs.0 > 0 && first[0] == json!(self.errs.2) {
             self.errs.0 -= 1;
             let error = json!({"type": self.errs.1});
             let answer = json!({"methodResponses": [["error", error, "g"]]});

@@ -46,6 +46,11 @@ const SERVICES: &[(&str, &[&str])] = &[
         ],
     ),
     ("upkeep", &["forget", "index", "upkeep"]),
+    // Copying an account from another server.
+    (
+        "copy",
+        &["copy", "copy/desk", "copy/folders", "copy/remote"],
+    ),
 ];
 /// The files that several roles run, and which of them run each statement
 /// that a file names. What only the owner runs has no other role.
@@ -67,11 +72,11 @@ const SHARED: Shared = &[
     (
         "service",
         &[
-            ("account_state", "frontend receive relay"),
+            ("account_state", "frontend receive relay copy"),
             // Delivery and the relay's reports.
             ("role_mailboxes", "receive relay"),
             ("selection_state", "frontend receive relay upkeep"),
-            ("store_epoch", "frontend receive relay acme upkeep"),
+            ("store_epoch", "frontend receive relay acme upkeep copy"),
             // Delivery and what a client sends.
             ("thread_anchor", "frontend receive"),
         ],
@@ -104,6 +109,34 @@ const SHARED: Shared = &[
         ],
     ),
 ];
+/// What the store lets the copying of an account do though no code of it
+/// does so yet: following there what was changed or deleted since. One that
+/// is named leaves this list.
+const LATER: &[&str] = &[
+    "blob_read",
+    "blobs_retire",
+    "copies",
+    "copy_report",
+    "destroy_rows",
+    "email_anchors",
+    "email_destroy",
+    "email_destroy_wide",
+    "email_keywords",
+    "email_keywords_after",
+    "email_mailboxes_after",
+    "email_memberships",
+    "email_metadata",
+    "email_page_asc",
+    "emails_changed",
+    "emails_touch",
+    "keywords_remove",
+    "mailbox_count_list",
+    "mailbox_destroy",
+    "mailbox_destroy_state",
+    "memberships_remove",
+    "thread_emails",
+    "threads_settle",
+];
 /// What td-mta-schema itself asks in every snapshot, in any role.
 const ADMISSION: &str = "runtime_admission";
 
@@ -116,12 +149,9 @@ fn grants() -> BTreeMap<String, BTreeSet<String>> {
         .iter()
         .map(|role| schema.text(*role))
         .collect();
-    // No service runs as `copy` yet, and none can: the image gives it no
-    // socket. The one that will is listed above with its files.
-    let apart = ["owner", "copy"];
     let held = |bits: u64| {
         let held = roles.iter().enumerate();
-        held.filter(move |(index, role)| bits & (1 << index) != 0 && !apart.contains(role))
+        held.filter(move |(index, role)| bits & (1 << index) != 0 && **role != "owner")
             .map(|(_, role)| (*role).to_owned())
             .collect()
     };
@@ -163,6 +193,11 @@ fn a_service_may_run_only_what_its_code_names() {
             let roles = roles.split_ascii_whitespace().map(str::to_owned);
             runs.entry((*name).into()).or_default().extend(roles);
         }
+    }
+    for name in LATER {
+        let runs = runs.entry((*name).into()).or_default();
+        assert!(runs.insert("copy".into()), "{name}");
+        assert!(grants.get(*name).unwrap().contains("copy"), "{name}");
     }
     let none = BTreeSet::new();
     let wide: Vec<_> = grants

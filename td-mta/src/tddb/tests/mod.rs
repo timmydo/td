@@ -69,6 +69,7 @@ mod changes;
 mod copying;
 mod drafts;
 mod lasting;
+mod moving;
 mod relay;
 mod relaying;
 mod reported;

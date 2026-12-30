@@ -5,7 +5,11 @@
 //! without the time, for which it waits ten minutes. Without the
 //! disk, or with one that is damaged, the machine answers over SSH, takes no
 //! mail and makes no new store; the disk put right serves again. A disk whose
-//! store has the version before comes to this system's.
+//! store has the version before comes to this system's. The service that
+//! copies accounts has an account of its own that opens nothing of the mail
+//! server's, and is one process from the start of the machine to its end,
+//! whatever becomes of a copy. One that a reboot or a power cut ends is said
+//! to be, and begins again when told to.
 use super::{
     child, create_persistent_volume_layout, error, line, peer::Peer, provision_selector,
     root_owned_identity, End, ImageInputs, Machine, RecipeCheckRunner, Source, TempDir, TestProbes,
@@ -99,6 +103,107 @@ logged() {
     client -i /root/metadata "$account@192.0.2.2" "/bin/grep -q '$2' /var/log/svc/mta-$1.log" </dev/null
 }
 gave_up() { units; case "$reply" in *'mta-disk failed '*) ;; *) return 1 ;; esac; }
+# What the supervisor says of the service that copies accounts: its process,
+# and how often it ended soon after its start.
+copier() {
+    units
+    echo "$reply" | while read -r unit phase pid failures rest; do
+        [ "$unit" != mta-copy ] || echo "$pid $failures"
+    done
+}
+copier_runs() {
+    copier=$(copier)
+    case "$copier" in pid=[1-9]*' failures=0') ;; *) return 1 ;; esac
+    process=${copier#pid=}
+    process=${process%% *}
+    reply=$(client -i /root/metadata "$account@192.0.2.2" "/bin/cat /proc/$process/status" </dev/null) || return 1
+    who=$(echo "$reply" | while read -r key a b c d rest; do
+        case "$key" in Uid:|Gid:|Groups:|CapEff:) printf '%s' "$key$a,$b,$c,$d; " ;; esac
+    done)
+    case "$who" in
+        'Uid:976,976,976,976; Gid:976,976,976,976; Groups:,,,; CapEff:0000000000000000,,,; ') ;;
+        'Uid:976,976,976,976; Gid:976,976,976,976; Groups:976,,,; CapEff:0000000000000000,,,; ') ;;
+        *) return 1 ;;
+    esac
+}
+# This login stands for the service that copies, as which nobody can sign in.
+# Its account is as strange to the mail server as that one: neither owns the
+# place, is in its group or may do more than others.
+closed() {
+    if reply=$(client -i /root/metadata "$account@192.0.2.2" "$1" </dev/null 2>&1); then fail "it could $1"; fi
+    has "${1#* }"
+    has 'ermission denied'
+}
+# Nothing of the mail server's is that account's or everybody's: the store,
+# which holds the keys, the key of the machine, and the socket of each role but
+# its own.
+apart() {
+    until_true copier_runs
+    tell "mta-copy: $copier $who"
+    began=$copier
+    found=$(client -i /root/metadata "$account@192.0.2.2" "/bin/ls -ldn /var/home/td-mta /var/home/td-mta-web /run/td-mta/owner /run/td-mta/receive /run/td-mta/relay /run/td-mta/frontend /run/td-mta/acme /run/td-mta/upkeep /run/td-mta/copy /run/td-mta-copy /var/lib/td/ssh/ssh_host_ed25519_key" </dev/null 2>/dev/null) || :
+    count=0
+    while read -r mode links uid gid size rest; do
+        [ -n "$mode" ] || continue
+        tell "$mode $uid $gid $rest"
+        case "$mode" in ???????---) ;; *) fail 'others may open it' ;; esac
+        [ "$uid" != 976 ] || fail 'it is of the service that copies'
+        case "$gid $rest" in
+            976*' /run/td-mta/copy') ;;
+            976*) fail 'it is of the group of the service that copies' ;;
+        esac
+        count=$((count + 1))
+    done <<FOUND
+$found
+FOUND
+    [ "$count" -ge 10 ] || fail "only $count places were seen"
+    for place in /var/home/td-mta /run/td-mta/owner /run/td-mta/receive /run/td-mta/relay /run/td-mta/frontend /run/td-mta/acme /run/td-mta/upkeep /run/td-mta/copy /run/td-mta-copy; do
+        closed "/bin/ls $place"
+    done
+    closed '/bin/cat /var/home/td-mta/mail.store'
+    closed '/bin/cat /var/lib/td/ssh/ssh_host_ed25519_key'
+    tell 'none of them opens for another account'
+}
+steady() {
+    copier=$(copier)
+    [ "$copier" = "$began" ] || fail "mta-copy was started again: $began, now $copier"
+}
+copy_begins() {
+    reply=$(echo 'no password' | mail operator 'account-copy ada@mail.example.test https://old.example.test/.well-known/jmap ada' 2>&1) || :
+    tell "account-copy: $reply"
+    case "$reply" in *'"copy":"started"'*) return 0 ;; esac
+    has '"unreachable"'
+    return 1
+}
+copy_waits() {
+    ask operator status
+    case "$reply" in *'"state":"waiting for the other server"'*) return 0 ;; esac
+    return 1
+}
+# Nothing answers for the other server, so a copy waits for it until it is
+# stopped or the machine is.
+copies() {
+    apart
+    ask operator status
+    if [ "$1" = again ]; then
+        has '"state":"interrupted, repeat account-copy"'
+        has '"account-copy"'
+    else
+        has_not '"copies"'
+    fi
+    until_true copy_begins
+    until_true copy_waits
+    ask operator 'account-copy-stop ada@mail.example.test'
+    has '"service_told":true'
+    ask operator status
+    has '"state":"stopped"'
+    has_not '"account-copy"'
+    until_true copy_begins
+    until_true copy_waits
+    has_not '"account-copy"'
+    /bin/td-util sleep 30
+    steady
+}
 kept() {
     until_true answers
     has ada@mail.example.test
@@ -137,11 +242,13 @@ case "$mail_action" in
         # Nor does the authority answer.
         until_true logged acme certificate-failed
         /bin/td-netd reach 192.0.2.2 25
+        copies first
         echo TD-MAIL-SET-UP
         client -i /root/mail-admin td-admin@192.0.2.2 reboot </dev/null
         ;;
     kept)
         kept
+        copies again
         echo TD-MAIL-KEPT
         ;;
     moved)
@@ -156,6 +263,7 @@ case "$mail_action" in
         has '"status":"ok"'
         # Its role is one that the store did not know.
         until_true logged upkeep ready
+        apart
         echo TD-MAIL-MOVED
         ;;
     refused)
@@ -172,6 +280,8 @@ case "$mail_action" in
         for port in 25 80 443; do
             if /bin/td-netd reach 192.0.2.2 "$port"; then fail "port $port is open"; fi
         done
+        copier=$(copier)
+        case "$copier" in 'pid=- '*) ;; *) fail "mta-copy runs without the store: $copier" ;; esac
         echo TD-MAIL-REFUSED
         ;;
 esac

@@ -84,6 +84,29 @@ ssh operator status
 
 `attention` is empty but for `backup`, until the first one was pulled.
 
+## Copy an account from another server
+
+The other server has to speak JMAP over HTTPS, as td's do. It keeps running
+and is never written to. Create the account here first, as in step 4 above.
+Then start this, type the password that td-mail uses at the other server,
+press Enter and then Ctrl-D:
+
+```text
+ssh operator account-copy you@example.com https://OLD/.well-known/jmap USER
+```
+
+It returns at once, and `ssh operator status` shows under `copies` how far the
+copy is. When its state begins with `complete`, read what was found:
+
+```text
+ssh operator account-copy-report you@example.com
+```
+
+Repeat the command whenever you like: it adds what is not here yet. It also
+has to be repeated when `status` says `interrupted`, which a restart of the
+server does. [What a copy does](SERVER.md#what-a-copy-does) says what becomes of
+what changed on either side since.
+
 ## Pull a backup every day
 
 The machine that keeps the backups needs `td-db-server`, which checks them. In

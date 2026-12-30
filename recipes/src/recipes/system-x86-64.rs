@@ -983,6 +983,7 @@ const MAIL: SystemDef = SystemDef {
                 "td-mta-web",
                 "td-mta-acme",
                 "td-mta-upkeep",
+                "td-mta-copy",
             ],
             ..ADMIN_ACCOUNT
         },
@@ -1024,6 +1025,14 @@ const MAIL: SystemDef = SystemDef {
             gid: 975,
             gecos: "Mail Search",
             home: "/home/td-mta-upkeep",
+            ..ADMIN_BUILD_ACCOUNT
+        },
+        User {
+            name: "td-mta-copy",
+            uid: 976,
+            gid: 976,
+            gecos: "Mail Copying",
+            home: "/home/td-mta-copy",
             ..ADMIN_BUILD_ACCOUNT
         },
     ],
@@ -1988,6 +1997,7 @@ fn td_svc_units(sys: &SystemDef) -> &'static [&'static str] {
             "mta-web",
             "mta-relay",
             "mta-upkeep",
+            "mta-copy",
             "server-setup",
             "power-button",
             "metadata",
@@ -2338,6 +2348,15 @@ requires=mta-disk
 restart=always
 stop=leaf
 log=/var/log/svc/mta-upkeep.log
+
+[mta-copy]
+type=daemon
+exec=/bin/td-mta appliance copy
+after=mta-db
+requires=mta-disk
+restart=always
+stop=leaf
+log=/var/log/svc/mta-copy.log
 ";
 
 /// The store server's settings: each role's socket admits its account. When
@@ -2357,6 +2376,7 @@ role relay group 972 reserve 4 uploads 3
 role frontend group 973 reserve 16 uploads 4
 role acme group 974 reserve 2 uploads 1
 role upkeep group 975 reserve 2 uploads 2
+role copy group 976 reserve 2 uploads 2
 ";
 
 /// `/etc/td-svc.conf` — the boot's ordering contract, as a graph rather than as line
@@ -21579,6 +21599,7 @@ mod server_tests {
             ("mta-acme", "/bin/td-mta appliance acme"),
             ("mta-receive", "/bin/td-mta appliance receive"),
             ("mta-web", "/bin/td-mta appliance web"),
+            ("mta-copy", "/bin/td-mta appliance copy"),
             (
                 "mta-relay",
                 "/bin/td-login exec-service-as td-mta-out -- /bin/td-mta serve relay",
@@ -21618,6 +21639,7 @@ mod server_tests {
             ("frontend", "td-mta-web"),
             ("acme", "td-mta-acme"),
             ("upkeep", "td-mta-upkeep"),
+            ("copy", "td-mta-copy"),
         ] {
             let user = MAIL.users.iter().find(|user| user.name == account).unwrap();
             assert!(
@@ -21626,11 +21648,13 @@ mod server_tests {
             );
             if account != "td-mta" {
                 assert!(user.service_only && user.shell == "/bin/false");
-                // The store's server gives each socket to its account.
+                // The store's server gives each socket to its account, which
+                // is in no group but its own.
                 assert!(supplementary_gids(&MAIL, "td-mta").contains(&user.gid));
+                assert!(supplementary_gids(&MAIL, account).is_empty(), "{account}");
             }
         }
-        assert_eq!(MAIL_DATABASE.matches("role ").count(), 6);
+        assert_eq!(MAIL_DATABASE.matches("role ").count(), 7);
         let uploads = MAIL_DATABASE.lines().filter_map(|line| {
             let (role, uploads) = line.split_once(" uploads ")?;
             let role = role.split(' ').nth(1)?;
@@ -21645,7 +21669,7 @@ mod server_tests {
         let all = own(include_str!("../../../td-db/src/blob.rs"), "MAX_UPLOADS");
         let limits = include_str!("../../../td-mta/src/limits.rs");
         assert!(uploads.contains(&("receive", 2 * own(limits, "SMTP_DATA_JOBS"))));
-        assert_eq!(uploads.len(), 6);
+        assert_eq!(uploads.len(), 7);
         assert!(uploads.iter().map(|(_, uploads)| uploads).sum::<usize>() <= all);
         assert!(MAIL_DATABASE.contains("\nclock-jump-ms 300000\n"));
         // The image check looks into no other directory under /etc.

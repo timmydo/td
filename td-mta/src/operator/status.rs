@@ -13,7 +13,8 @@ use std::{
 use td_crypto::{ClientConfig, ClockHandle, TlsProtocol, TlsSession, TrustStore};
 use td_mta::{
     clock::{RuntimeClock, TlsClockSource},
-    tddb::{records, Mx, Owner, Sign},
+    ids::AccountId,
+    tddb::{desk::Visit, records, CopyRow, Mx, Owner, Sign},
 };
 
 const HOUR_MS: i64 = 3_600_000;
@@ -30,6 +31,11 @@ const START_MS: i64 = 5 * 60_000;
 /// update, a reboot or a changed setting.
 const STARTS: u64 = 5;
 const RESTLESS_MS: i64 = 10 * 60_000;
+/// How long the service that copies may take to say what it does.
+const DESK: Duration = Duration::from_secs(5);
+/// How long a copy may stand still. The longest message takes an hour at
+/// some 20 KiB a second.
+const STILL_MS: i64 = HOUR_MS;
 
 /// Connect to a listener of this machine, which may serve nobody.
 fn dial(at: SocketAddr) -> io::Result<TcpStream> {
@@ -92,6 +98,21 @@ fn doing(sign: Option<&Sign>, now: i64) -> (&str, bool) {
         state => matches!(state, "panicked" | "waiting-for-store" | "schema-changed"),
     };
     (&sign.state, ill)
+}
+
+/// How the copy in `row` stands `now`, while the service copies `busy`, and
+/// whether a person has to do something.
+fn copying(row: &CopyRow, busy: Option<AccountId>, now: i64) -> (&str, bool) {
+    if row.running && busy != Some(row.account) {
+        // The sign-in is kept nowhere, so it cannot go on by itself.
+        return ("interrupted, repeat account-copy", true);
+    }
+    let ill = if row.running {
+        now.saturating_sub(row.moved_at) > STILL_MS
+    } else {
+        !(row.state.starts_with("complete") || &*row.state == "stopped")
+    };
+    (&row.state, ill)
 }
 
 /// The fields of a status line, and what of them needs a person.
@@ -172,7 +193,37 @@ impl Context<'_> {
             report.attend(has && days < 14, "certificate-renewal");
         }
 
-        self.services(&mut owner, now, &mut report)?;
+        // The desk is asked first: what it copies then has its row.
+        let desk = Visit::new(&self.options.desk, DESK);
+        self.services(&mut owner, now, desk.is_ok(), &mut report)?;
+        let busy = desk.ok().and_then(|visit| visit.busy());
+        let (mut copies, mut ill) = (String::new(), false);
+        for row in &owner.copies()? {
+            let mut address = String::new();
+            edits::addresses(&selected.text, |own, account| {
+                if address.is_empty() && account == row.account {
+                    address = json_text(own);
+                }
+            })?;
+            let (state, unwell) = copying(row, busy, now);
+            ill |= unwell;
+            let comma = if copies.is_empty() { "" } else { "," };
+            let _ = write!(
+                copies,
+                "{comma}{{\"address\":\"{address}\",\"state\":\"{}\",\"messages_there\":{},\
+                 \"messages_here\":{},\"not_copied\":{},\"started\":\"{}\",\"moved\":\"{}\"}}",
+                json_text(state),
+                row.there,
+                row.here,
+                row.failed,
+                date(row.started_at),
+                date(row.moved_at)
+            );
+        }
+        if !copies.is_empty() {
+            report.field("copies", format_args!("[{copies}]"));
+        }
+        report.attend(ill, "account-copy");
 
         let queue = owner.queue()?;
         if let Some(oldest) = queue.oldest_ms {
@@ -253,6 +304,7 @@ impl Context<'_> {
         &self,
         owner: &mut Owner<'_>,
         now: i64,
+        copies: bool,
         report: &mut Report,
     ) -> Result<(), Refusal> {
         let signs = owner.signs()?;
@@ -274,8 +326,9 @@ impl Context<'_> {
             let comma = if fields.is_empty() { "" } else { "," };
             let _ = write!(fields, "{comma}\"{name}\":\"{}\"", json_text(state));
         }
-        report.field("services", format_args!("{{{fields}}}"));
-        report.attend(ill, "services");
+        let copy = if copies { "ready" } else { "unreachable" };
+        report.field("services", format_args!("{{{fields},\"copy\":\"{copy}\"}}"));
+        report.attend(ill || !copies, "services");
         report.attend(refused, "configuration-refused");
         Ok(())
     }
@@ -381,6 +434,48 @@ mod tests {
             doing(Some(&sign("ready", -11 * MINUTE, 5)), 0),
             ("ready", false)
         );
+    }
+
+    #[test]
+    fn a_copy_needs_somebody_when_it_does_not_go_on_by_itself() {
+        let budget = td_alloc::Budget::new(1 << 20).unwrap();
+        let text = |text| td_alloc::BudgetString::copy(&budget, text).unwrap();
+        let account = AccountId::from_bytes([1; 16]);
+        let other = AccountId::from_bytes([2; 16]);
+        let row = |state, running| CopyRow {
+            account,
+            source: text("https://old.test/"),
+            login: text("me"),
+            only_new: false,
+            run: 1,
+            running,
+            state: text(state),
+            there: 0,
+            here: 0,
+            failed: 0,
+            started_at: 0,
+            moved_at: 0,
+        };
+        let lost = ("interrupted, repeat account-copy", true);
+        for (busy, minutes, expected) in [
+            (Some(account), 0, ("copying", false)),
+            (Some(account), 60, ("copying", false)),
+            (Some(account), 61, ("copying", true)),
+            (Some(other), 0, lost),
+            (None, 0, lost),
+        ] {
+            let row = row("copying", true);
+            assert_eq!(copying(&row, busy, minutes * MINUTE), expected);
+        }
+        for (state, ill) in [
+            ("complete", false),
+            ("complete, see the report", false),
+            ("stopped", false),
+            ("not complete, see the report", true),
+            ("sign-in refused", true),
+        ] {
+            assert_eq!(copying(&row(state, false), None, 90 * MINUTE), (state, ill));
+        }
     }
 
     #[test]

@@ -513,6 +513,8 @@ pub struct Source<R> {
     download: BudgetString,
     /// The most messages that it lets one ask about at once.
     most: usize,
+    /// It says that it takes one call at a time.
+    single: bool,
 }
 
 impl<R: Remote> Source<R> {
@@ -539,8 +541,8 @@ impl<R: Remote> Source<R> {
         let (api, download) = (word("apiUrl")?, word("downloadUrl")?);
         let core = root.get("capabilities");
         let core = core.and_then(|all| all.get("urn:ietf:params:jmap:core"));
-        let most = core.and_then(|core| number(core.get("maxObjectsInGet")?));
-        let most = most.and_then(|most| usize::try_from(most).ok());
+        let limit = |name| core.and_then(|core| number(core.get(name)?));
+        let most = limit("maxObjectsInGet").and_then(|most| usize::try_from(most).ok());
         let own = |text| BudgetString::copy(budget, text).map_err(|_| Error::Capacity);
         let source = Self {
             account: own(name(mail, "session")?)?,
@@ -551,6 +553,7 @@ impl<R: Remote> Source<R> {
             most: most
                 .filter(|most| *most > 0)
                 .map_or(PAGE, |most| most.min(PAGE)),
+            single: limit("maxCallsInRequest") == Some(1),
             remote,
         };
         // The address of any message fits, or none is asked for.
@@ -651,7 +654,7 @@ impl<R: Remote> Source<R> {
         const FIELDS: &str = "\"properties\":[\"id\",\"name\",\"parentId\",\"role\",\
                               \"sortOrder\",\"isSubscribed\"]";
         let account = Text(&self.account);
-        let (remote, api) = (&mut self.remote, &self.api);
+        let (remote, api, single) = (&mut self.remote, &self.api, self.single);
         match part {
             None => call(
                 remote,
@@ -674,7 +677,8 @@ impl<R: Remote> Source<R> {
                      \"#ids\":{{\"resultOf\":\"q\",\"name\":\"Mailbox/query\",\
                      \"path\":\"/ids\"}},{FIELDS}}},\"g\"]]"
                 ),
-            )?,
+            )
+            .map_err(|error| two(single, error))?,
         }
         let root = room.document()?.root();
         let mut listed = 0;
@@ -720,7 +724,8 @@ impl<R: Remote> Source<R> {
                  \"properties\":[\"id\",\"blobId\",\"threadId\",\"mailboxIds\",\"keywords\",\
                  \"size\",\"receivedAt\"]}},\"g\"]]"
             ),
-        )?;
+        )
+        .map_err(|error| two(self.single, error))?;
         let budget = room.budget;
         let root = room.document()?.root();
         let listed = result(root, "Email/query", 0, &self.account)?;
@@ -926,6 +931,14 @@ fn call(
         most,
     };
     room.ask(remote, ask)
+}
+
+/// What it means that a request of two calls was refused.
+fn two(single: bool, error: Error) -> Error {
+    match error {
+        Error::Answer("request") if single => Error::Answer("calls"),
+        error => error,
+    }
 }
 
 /// What the `index`th answer says, which is to `method`.

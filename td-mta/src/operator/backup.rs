@@ -94,6 +94,12 @@ impl Space {
     pub fn fits_backup(&self) -> bool {
         self.free >= self.used.saturating_add(SPARE)
     }
+    /// By how many bytes the store may grow so that a backup still has room:
+    /// both take them.
+    pub fn room(&self) -> u64 {
+        let both = self.free.saturating_sub(self.used.saturating_add(SPARE)) / 2;
+        self.most.saturating_sub(self.used).min(both)
+    }
 }
 
 fn full(help: &'static str) -> Refusal {
