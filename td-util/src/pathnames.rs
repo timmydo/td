@@ -123,3 +123,56 @@ pub fn basename(a: &Alloc, args: &[OsString]) -> Result<u8, String> {
         }
     })
 }
+
+pub fn dirname(a: &Alloc, args: &[OsString]) -> Result<u8, String> {
+    const HELP: &str = "Usage: dirname [-z|--zero] NAME...\n\
+        Print each directory prefix, terminating with NUL for -z.\n";
+
+    // An option before -- governs even the names to its left.
+    let mut groups = args.splitn(2, |arg| arg == "--");
+    let mixed = groups.next().unwrap_or_default();
+    let literal = groups.next().unwrap_or_default();
+    let option = |arg: &OsString| arg.as_bytes().starts_with(b"-") && arg != "-";
+    let mut zero = false;
+    for arg in mixed.iter().filter(|arg| option(arg)) {
+        let bytes = arg.as_bytes();
+        let flags = if b"--zero".starts_with(bytes) {
+            b"z".as_slice()
+        } else if b"--version".starts_with(bytes) {
+            b"V"
+        } else if b"--help".starts_with(bytes) {
+            b"h"
+        } else {
+            bytes.get(1..).unwrap_or_default()
+        };
+        for flag in flags {
+            match flag {
+                b'z' => zero = true,
+                b'V' => {
+                    crate::emit("dirname (td-util) 0.1.0\n")?;
+                    return Ok(0);
+                }
+                b'h' => {
+                    crate::emit(HELP)?;
+                    return Ok(0);
+                }
+                _ => return Err(invalid(a, HELP.trim_end())),
+            }
+        }
+    }
+    let mut names = mixed
+        .iter()
+        .filter(|arg| !option(arg))
+        .chain(literal)
+        .peekable();
+    if names.peek().is_none() {
+        return Err(invalid(a, HELP.trim_end()));
+    }
+    print_names(a, names, zero, |raw| {
+        match raw.iter().rposition(|b| *b == b'/') {
+            None => b".".as_slice(),
+            Some(0) => b"/",
+            Some(i) => strip_slashes(raw.get(..i).unwrap_or_default()),
+        }
+    })
+}
