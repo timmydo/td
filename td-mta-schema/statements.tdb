@@ -4199,15 +4199,17 @@ command copy_open(account bytes(16), source text(255), login text(255),
 }
 
 -- Closes an account's copy, whether or not the process that made it is still
--- there: it writes nothing any more. One that failed is `stopped` from then on
--- too, as the owner is done with it, and one that came to its end stays so.
+-- there: it writes nothing any more. One that is open is `stopped` whatever
+-- was said of it. So is one that failed, as the owner is done with it, and one
+-- that came to its end stays so.
 command copy_close(account bytes(16), epoch bytes(16)) for owner {
     require one store_identity where singleton = true and epoch = $epoch
         else epoch;
     require one copies where account = $account else missing;
     update copies set running = false, state = 'stopped', moved_at = now()
-        where account = $account and state != 'complete'
-            and state != 'complete, see the report';
+        where account = $account
+            and (running or (state != 'complete'
+                and state != 'complete, see the report'));
 }
 
 -- The copies by account, a page. td-mta reads on behind the last.
@@ -4221,7 +4223,9 @@ query copies(first bytes(16)) for owner {
 -- How far a run is, and whether it goes on: only the owner opens it again.
 -- `moved` says that it did something since it was told last, which these
 -- numbers need not show. The account's id there is kept once it is known;
--- another one later is `conflict`.
+-- another one later is `conflict`. A run says one of four things while it goes
+-- on and none of them when it ends: anything else is `integrity`, as nobody
+-- could tell from it whether the copy is open.
 command copy_seen(account bytes(16), run u64, remote text(255)?,
                   state text(32), there u64, here u64, failed u64, bytes u64,
                   gone u64, moved bool, running bool, epoch bytes(16))
@@ -4234,6 +4238,14 @@ command copy_seen(account bytes(16), run u64, remote text(255)?,
         where account = $account and remote is not null
             and $remote is not null and remote != $remote
         else conflict;
+    require one copies
+        where account = $account
+            and (($running and $state in ('adding up what is there', 'copying',
+                    'looking for what is left', 'waiting for the other server'))
+                or (not $running and $state not in ('adding up what is there',
+                    'copying', 'looking for what is left',
+                    'waiting for the other server', 'starting', 'stopped')))
+        else integrity;
     update copies set remote = coalesce(remote, $remote), state = $state,
             there = $there, here = $here, failed = $failed, bytes = $bytes,
             gone = $gone, running = $running, seen_at = now(),

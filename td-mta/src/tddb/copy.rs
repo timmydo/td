@@ -167,6 +167,7 @@ pub enum Halt {
     Store(Error),
 }
 
+// The store knows the first four, and takes no other while a run goes on.
 const COUNTING: &str = fits("adding up what is there");
 const COPYING: &str = fits("copying");
 const AGAIN: &str = fits("looking for what is left");

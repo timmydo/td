@@ -18,6 +18,7 @@ const CONFLICT: u16 = 7;
 const MISSING: u16 = 11;
 const WRONG_EPOCH: u16 = 14;
 const BUSY: u16 = 4;
+const INTEGRITY: u16 = 8;
 const MAILBOX: u64 = 1;
 const THREAD: u64 = 2;
 const EMAIL: u64 = 3;
@@ -28,6 +29,9 @@ command x_usage(account bytes(16)) for owner {
     insert account_usage (account, body_bytes, blob_count, upload_bytes,
             queue_bytes, queue_submissions)
         values ($account, 0, 0, 0, 0, 0);
+}
+command x_says(account bytes(16), state text(32)) for owner {
+    update copies set state = $state where account = $account;
 }
 query x_usage_row(account bytes(16)) for owner {
     select body_bytes, blob_count from account_usage where account = $account
@@ -83,11 +87,12 @@ fn open_moved(source: &str) -> Vec<Call> {
 }
 
 fn seen(run: u64, remote: Option<&str>, here: u64, running: bool) -> Vec<Call> {
+    let state = if running { "copying" } else { "failed" };
     let args = vec![
         acct(),
         u(run),
         remote.map_or(null(), s),
-        s("copying"),
+        s(state),
         u(9),
         u(here),
         u(1),
@@ -708,6 +713,268 @@ fn all_of_the_role(next: u64) -> Vec<Call> {
     calls.extend(mail.calls(next));
     calls.extend(seen(1, None, 9, true));
     calls
+}
+
+/// Each statement with the worst that somebody can put into it who took the
+/// role's connection over, and why it is refused, if it is.
+fn worst_of_the_role(next: u64) -> Vec<(String, Call, Option<u16>)> {
+    const MOST: u64 = u64::MAX;
+    /// What the schema's own checks refuse.
+    const CHECK: Option<u16> = Some(0);
+    let blob = || a(V::Blob(td_db::checksum::sha256(BODY)));
+    let ids = |all: &[u8]| A::Arr(all.iter().map(|one| id(*one)).collect());
+    let mut all = Vec::new();
+    let mut add = |what: &str, (name, args): Call, code| {
+        all.push((format!("{name}: {what}"), (name, args), code));
+    };
+
+    // Every state while the run goes on, and as its end.
+    const GOES_ON: &[&str] = &[
+        "adding up what is there",
+        "copying",
+        "looking for what is left",
+        "waiting for the other server",
+    ];
+    const ENDS: &[&str] = &[
+        "complete",
+        "complete, see the report",
+        "not complete, see the report",
+        "failed",
+        "completely else",
+        "interrupted, repeat account-copy",
+        "\u{1b}[2J\n",
+    ];
+    for running in [true, false] {
+        let is = |fits| if fits { None } else { Some(INTEGRITY) };
+        for (state, fits) in GOES_ON
+            .iter()
+            .map(|state| (*state, running))
+            .chain(ENDS.iter().map(|state| (*state, !running)))
+            .chain([("starting", false), ("stopped", false)])
+        {
+            let mut calls = seen(1, None, 1, running);
+            calls[0].1[3] = s(state);
+            add(&format!("{state:?} {running}"), calls.remove(0), is(fits));
+        }
+    }
+    let told = |at: usize, value: A| {
+        let mut calls = seen(1, None, 1, true);
+        calls[0].1[at] = value;
+        calls.remove(0)
+    };
+    add("no state", told(3, s("")), Some(INTEGRITY));
+    add("another run", told(1, u(0)), Some(MISSING));
+    add("a run to come", told(1, u(MOST)), Some(MISSING));
+    add("no name there", told(2, s("")), CHECK);
+    add("a long name there", told(2, s(&"\u{7}".repeat(255))), None);
+    for number in 4..=8 {
+        add("a huge number", told(number, u(MOST)), None);
+        add("a number that fell", told(number, u(0)), None);
+    }
+    for moved in [true, false] {
+        add("moved or not", told(9, flag(moved)), None);
+    }
+    let report = |run| {
+        (
+            "copy_report_put",
+            vec![acct(), u(run), blob(), a(id(EPOCH))],
+        )
+    };
+    add("anything", report(1), None);
+    add("another run", report(MOST), Some(MISSING));
+
+    add("the next", begin(next), None);
+    add("one to come", begin(MOST), Some(STALE));
+    add("the first", begin(0), Some(STALE));
+    add("another run", begin_as(MOST, next), Some(MISSING));
+
+    for kind in [MAILBOX, THREAD, EMAIL] {
+        add(
+            "an id of nothing",
+            put(next, kind, "\u{1b}", id(0xee)),
+            None,
+        );
+    }
+    for kind in [0, 4, 255] {
+        add("no such kind", put(next, kind, "x", id(1)), CHECK);
+    }
+    add("no id", put(next, EMAIL, "", id(1)), CHECK);
+    add(
+        "a change to come",
+        put(MOST, EMAIL, "x", id(1)),
+        Some(STALE),
+    );
+    let source = |of: &str| A::Arr(vec![V::S(of.into())]);
+    let drop = |kind, of| ("copied_drop", vec![acct(), u(next), u(kind), source(of)]);
+    add("what was copied", drop(EMAIL, "m1"), None);
+    add("no such kind", drop(255, ""), None);
+
+    let folder = |mailbox, made, at: usize, value: A| {
+        let mut args = vec![
+            acct(),
+            u(next),
+            u(0),
+            a(id(mailbox)),
+            flag(made),
+            s("New"),
+            null(),
+            null(),
+            u(0),
+            flag(true),
+        ];
+        args[at] = value;
+        ("copy_mailbox", args)
+    };
+    let new = |at, value| folder(0x61, true, at, value);
+    let inbox = |at, value| folder(INBOX, false, at, value);
+    add("one more inbox", new(7, s("inbox")), None);
+    add("a long name", new(5, s(&"\n".repeat(1024))), None);
+    add("no name", new(5, s("")), CHECK);
+    add("no role", new(7, s("")), CHECK);
+    add("in nothing", new(6, a(id(0xee))), CHECK);
+    add("in itself", new(6, a(id(0x61))), CHECK);
+    add("the last place", new(8, u(u64::from(u32::MAX))), CHECK);
+    add("the last change", new(2, u(u64::from(u32::MAX))), CHECK);
+    add(
+        "one that is there",
+        folder(ARCHIVE, true, 6, null()),
+        Some(CONFLICT),
+    );
+    add(
+        "one that is not",
+        folder(0x61, false, 6, null()),
+        Some(MISSING),
+    );
+    add("no inbox", inbox(7, null()), Some(CONFLICT));
+    add("the inbox as another", inbox(7, s("trash")), Some(CONFLICT));
+    add(
+        "the inbox elsewhere",
+        {
+            let mut call = inbox(7, s("inbox"));
+            call.1[6] = a(id(ARCHIVE));
+            call
+        },
+        None,
+    );
+
+    let mail = Mail {
+        id: 0x92,
+        thread: (0x93, true),
+        keywords: &[],
+        mailboxes: &[],
+    };
+    let mail = |at: usize, value: A| {
+        let mut calls = mail.calls(next);
+        calls[0].1[at] = value;
+        calls.remove(0)
+    };
+    add("no length", mail(7, u(0)), None);
+    add("a huge length", mail(7, u(MOST)), CHECK);
+    add("another digest", mail(8, a(content())), None);
+    add("the first time", mail(9, t(i64::MIN)), None);
+    add("the last time", mail(9, t(i64::MAX)), None);
+    add("no message id", mail(10, s("")), CHECK);
+    add("no thread", mail(4, flag(false)), Some(MISSING));
+
+    let none = || ids(&[0xee, 0xef]);
+    let word = |word: &str, of| ("keywords_add", vec![acct(), u(next), s(word), of]);
+    add("a word of nothing", word("late", none()), CHECK);
+    add("a strange word", word("\u{1b}\u{202e}", ids(&[0x91])), None);
+    add("no word", word("", ids(&[0x91])), CHECK);
+    let into = |folder, of| ("memberships_add", vec![acct(), u(next), a(id(folder)), of]);
+    add("nothing in a folder", into(ARCHIVE, none()), CHECK);
+    add("a message in no folder", into(0xee, ids(&[0x91])), CHECK);
+    let touch = |at, of| ("mailboxes_touch", vec![acct(), u(next), u(at), of]);
+    add("no folder", touch(0, none()), Some(INTEGRITY));
+    add(
+        "the last change",
+        touch(u64::from(u32::MAX), ids(&[INBOX])),
+        CHECK,
+    );
+    all
+}
+
+/// Whatever one call of the role says, the owner sees what is open, closes it
+/// and opens the copy of another account, and mail still finds one inbox.
+#[test]
+fn the_owner_is_done_with_a_copy_whatever_was_said_of_it() {
+    const OTHER: u8 = ACCOUNT + 0x20;
+    let named: Vec<_> = worst_of_the_role(0)
+        .into_iter()
+        .map(|(_, call, _)| call.0)
+        .collect();
+    for (name, _) in all_of_the_role(0) {
+        let is_query = crate::SCHEMA.contains(&format!("\nquery {name}("));
+        assert!(is_query || named.contains(&name), "{name}");
+    }
+    for at in 0..named.len() {
+        with_world(|m, db, e, _| {
+            ok(m.txn(e, OWNER, &[("seed_account", vec![a(id(OTHER)), u(10)])]));
+            ok(m.txn(e, OWNER, &open("there.test", false, false)));
+            let folders = [id(INBOX)];
+            let mail = Mail {
+                id: 0x91,
+                thread: (0x90, true),
+                keywords: &[],
+                mailboxes: &folders,
+            };
+            let calls = mail.sent(10, &[put(11, EMAIL, "m1", id(0x91))]);
+            ok(send(m, db, e, &calls));
+
+            // A number that no change has yet.
+            ok(m.txn(e, COPY, &[begin(11)]));
+            let (what, call, code) = worst_of_the_role(12).swap_remove(at);
+            let end = send(m, db, e, &[call]);
+            match code {
+                Some(code) => assert_eq!(end, End::Refused(0, code), "{what}"),
+                None => assert!(matches!(end, End::Committed(_)), "{what}: {end:?}"),
+            }
+            let inboxes = [acct(), s("inbox")];
+            assert_eq!(
+                m.query(e, OWNER, "role_mailboxes", &inboxes).len(),
+                1,
+                "{what}"
+            );
+
+            // It is open or not, and a call to the role tells the same.
+            let (running, state) = Row::read(m, e).state();
+            let sequence = sequence(m, e);
+            let begun = send(m, db, e, &[begin(sequence)]);
+            assert_eq!(running, matches!(begun, End::Committed(_)), "{what}");
+            ok(m.txn(e, OWNER, &close()));
+            let ended = !running && state.starts_with("complete") && !state.ends_with("else");
+            let after = if ended { state } else { "stopped".into() };
+            assert_eq!(Row::read(m, e).state(), (false, after), "{what}");
+            let next = self::sequence(m, e);
+            refused(send(m, db, e, &[begin(next)]), MISSING);
+
+            let mut other = open("there.test", false, false);
+            other[0].1[0] = a(id(OTHER));
+            ok(m.txn(e, OWNER, &other));
+            let rows = m.query(e, OWNER, "copies", &[a(id(0))]);
+            let open = rows.iter().filter(|row| row[6] == V::B(true));
+            let open: Vec<_> = open.map(|row| row[0].clone()).collect();
+            assert_eq!(open, [id(OTHER)], "{what}");
+            let shut = vec![a(id(OTHER)), a(id(EPOCH))];
+            ok(m.txn(e, OWNER, &[("copy_close", shut)]));
+            // And that of this one again.
+            ok(m.txn(e, OWNER, &open_moved("there.test")));
+        });
+    }
+}
+
+/// Even if the store says itself that an open copy came to its end.
+#[test]
+fn a_copy_that_is_open_is_always_closed() {
+    with_world(|m, _, e, _| {
+        for state in ["complete", "complete, see the report", "copying"] {
+            ok(m.txn(e, OWNER, &open("there.test", false, false)));
+            ok(m.txn(e, OWNER, &[("x_says", vec![acct(), s(state)])]));
+            assert_eq!(Row::read(m, e).state(), (true, state.into()));
+            ok(m.txn(e, OWNER, &close()));
+            assert_eq!(Row::read(m, e).state(), (false, "stopped".into()));
+        }
+    });
 }
 
 /// The role's connection reads and writes nothing of an account but while the
