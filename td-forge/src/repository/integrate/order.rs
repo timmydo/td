@@ -428,8 +428,11 @@ impl Plan {
             let push = Push::new(&root, items, item, mark(item), found, landing)?;
             td_alloc::push_in(admission, &mut pushes, (push, found)).map_err(short)?;
         }
-        // Only one that others go before needs its age.
-        let young = |push: &Push| push.turn().is_ok_and(|turn| turn > Turn::Ready);
+        // Only one that others go before for now needs its age.
+        let young = |push: &Push| {
+            let rises = |turn| !matches!(turn, Turn::Result | Turn::Ready | Turn::Held);
+            push.turn().is_ok_and(rises)
+        };
         if pushes.iter().any(|(push, _)| young(push)) {
             let now = checks::timestamp_ms();
             connect(|db| {
