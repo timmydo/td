@@ -4,10 +4,8 @@
 //! This is the SHIPPED binary. The recipe (`recipes/src/recipes/td-sh.rs`)
 //! compiles this crate root and its sibling modules directly with rustc into a
 //! static ET_EXEC with an empty runtime closure, so `/bin/sh` can run in stage-1
-//! init before the dynamic uutils glibc closure is reachable. The conformance
-//! harness that scores this binary against the Oils spec corpus lives in the
-//! crate's `lib.rs` and is host-side test tooling — it is NOT part of this
-//! binary and runs the built shell as a subprocess.
+//! init before the real root is mounted. The host conformance harness in
+//! `lib.rs` runs the built shell as a subprocess against the Oils spec corpus.
 //!
 //! The interpreter keeps a per-environment descriptor table. External commands
 //! inherit its explicit file descriptors through the handoff in `fd_exec`.

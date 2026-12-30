@@ -678,7 +678,7 @@ pub fn static_local_source_program(name: &str, shared: &[(&str, &str)]) -> Recip
 pub const POST_RUST_SH: &str = "{in:td-sh}/bin/td-sh";
 
 /// The post-Rust build userland: the tool names every post-Rust farm call
-/// needs, each with exactly one td provider. td-txt, td-util and uutils
+/// needs, each with exactly one td provider. td-txt and td-util
 /// dispatch on argv[0]. No awk: no td build runs one.
 const POST_RUST_TOOLS: &[(&str, &str, &[&str])] = &[
     ("td-sh", "{in:td-sh}/bin/td-sh", &["sh"]),
@@ -694,7 +694,6 @@ const POST_RUST_TOOLS: &[(&str, &str, &[&str])] = &[
             "uniq", "wc", "which", "xargs", "zcat",
         ],
     ),
-    ("uutils", "{in:uutils}/bin/coreutils", &[]),
 ];
 
 /// The `{tools}` farm for a post-Rust build: `POST_RUST_TOOLS`. Put

@@ -21,7 +21,7 @@ will separate a bump's red from one already there.
 | --- | --- | --- |
 | Source tarballs, data and the pinned Rust crates | `recipes/src/source_pins.rs`, watched from `recipes/src/source_watches.rs` | [Source pins](#source-pins) |
 | The Rust toolchain (rustc, rust-std, Cargo, Clippy, rustfmt) | the five `rust-*-dist` source pins | [Rust toolchain](#rust-toolchain) |
-| fd, ripgrep and uutils' crate closures | `recipes/locks/*/Cargo.lock` | with their crate pin ([Crate pins](#crate-pins)) |
+| Crate closures for fd and ripgrep | `recipes/locks/*/Cargo.lock` | with their crate pin ([Crate pins](#crate-pins)) |
 | The Debian build root: every C build tool, and the glibc and gcc-runtime td imports from it | `recipes/src/debian-root.lock` | [Debian build root](#debian-build-root) |
 | Test peers: Debian's OpenSSL, which td-tls is tested against, and Go, which compiles BoringSSL's test suite | `recipes/src/test-peers.lock` | [Debian build root](#debian-build-root) |
 | BoringSSL's test suite (`boringssl-suite-source`) | `recipes/src/source_pins.rs` | [Debian build root](#debian-build-root), step 4 |
@@ -243,7 +243,7 @@ that is off, or one this kernel renamed, fails.
 
 ## Crate pins
 
-fd, ripgrep and uutils pin a crates.io `.crate`. Their recipe builds against
+fd and ripgrep each pin a crates.io `.crate`. Each recipe builds against
 the crate's own published Cargo.lock, committed verbatim at
 `recipes/locks/<name>/Cargo.lock`. Bump the pin as above, then replace that
 lock with the one inside the new `.crate`. Nothing else edits it. Check the

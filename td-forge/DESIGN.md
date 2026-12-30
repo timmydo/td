@@ -2146,7 +2146,7 @@ it is. The adapter copies them over the guest's private `/sources` before
 the job starts, and the job finds the crates in `$HOME/.td/crates`, where
 td-feed looks before any registry.
 
-A program from crates.io, such as uutils, has its lock in
+A program from crates.io, such as ripgrep, has its lock in
 `recipes/locks/NAME`, and its recipe refuses a vendored set with a crate
 too few or too many. When the snapshot's set is of another lock, the worker
 lays out the whole of `crate-vendor/NAME` as td-feed leaves it: the crates,

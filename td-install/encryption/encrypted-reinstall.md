@@ -79,8 +79,8 @@ Execution has this order:
 1. After consent and all revalidation, test the supplied recovery key
    against slot 0 again. Preflight space for the verified deployment,
    both ESP files and the protector transition before changing anything.
-   After staging, query the mounted filesystem through the existing uutils
-   `df` applet and require space for the publisher's second complete copy
+   After staging, query the mounted filesystem with td-util's `df` applet
+   and require space for the publisher's second complete copy
    plus a 32 MiB metadata reserve before protector mutation. This is an
    admission estimate, not a guarantee against later filesystem errors.
    Stage and verify the approved bundle and prepare the selector for the

@@ -290,7 +290,7 @@ fn warm_timeout_secs() -> Option<u64> {
     }
 }
 
-/// Wrap a warm step with `timeout` (warm_timeout_secs) when coreutils timeout
+/// Wrap a warm step with `timeout` (warm_timeout_secs) when the command
 /// exists — one hung mirror must not stall the prelude.
 fn warm_argv(base: &[String]) -> Vec<String> {
     match warm_timeout_secs() {
@@ -1179,11 +1179,11 @@ mod tests {
 
         // The `warm crate` form, whose dest is not the last field of the line
         // either. Short and malformed lines must not panic.
-        let crate_line: Vec<String> = ["warm", "crate", "coreutils", "0.9.0", "uutils", "L"]
+        let crate_line: Vec<String> = ["warm", "crate", "fd-find", "10.2.0", "fd", "L"]
             .iter()
             .map(|f| f.to_string())
             .collect();
-        assert_eq!(super::vendor_dest(&crate_line), "uutils");
+        assert_eq!(super::vendor_dest(&crate_line), "fd");
         assert_eq!(super::vendor_dest(&[]), "?");
         assert_eq!(super::vendor_lock(&[]), None);
         assert!(super::vendor_argv(&[]).is_empty());

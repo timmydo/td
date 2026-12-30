@@ -389,8 +389,8 @@ fn require_publish_capacity(
 }
 
 fn preflight_publish_space(root: &Path, volume: &Path, stage: &Path) -> io::Result<()> {
-    // df is the installed uutils applet. It is asked for one numeric field
-    // of one held mount, with no ambient locale or caller-supplied options.
+    // Ask td-util's df for one numeric field of the held mount, with no
+    // ambient locale or caller-supplied options.
     let mut child = Command::new(root.join("bin/df"))
         .env_clear()
         .current_dir("/")

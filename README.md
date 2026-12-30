@@ -14,7 +14,8 @@ this repository, from pinned build inputs to the bootable image.
   read-only. Updates replace complete deployments and retain the previous
   version for rollback, while user files and writable state persist.
 - **Build with Rust and keep dependencies small.** td develops its own
-  system tools, UI toolkit and desktop applications alongside Rust uutils.
+  system tools, UI toolkit and desktop applications. The static `td-util`
+  executable supplies the core command-line tools.
   Shared code lives in local crates; external dependencies are reviewed
   explicitly.
 - **Keep local builds possible.** The recipe graph travels in Git, so you

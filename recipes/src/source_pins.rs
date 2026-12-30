@@ -1355,17 +1355,6 @@ const PINS: &[PinDef] = &[
         version: "2026f",
     },
     PinDef {
-        key: "uutils-source",
-        aliases: &[],
-        // uutils coreutils 0.13.0 — the read-only-root Rust core userland (#547).
-        // The `--auto` source_input pin; the dependency closure is pinned
-        // separately by the committed recipes/locks/uutils/Cargo.lock.
-        url: "https://static.crates.io/crates/coreutils/coreutils-0.13.0.crate",
-        sha256: "0c36f1cd46a6a46d40ccfa4fdcabd0beb3097c5abc1c4357d4bbb5a92bb6224e",
-        file: "coreutils-0.13.0.crate",
-        version: "0.13.0",
-    },
-    PinDef {
         key: "zlib-x86-64-source",
         aliases: &[],
         url: "https://github.com/madler/zlib/releases/download/v1.4/zlib-1.4.tar.gz",
@@ -1661,7 +1650,7 @@ mod tests {
 
     #[test]
     fn catalog_carries_all_legacy_source_locks() {
-        assert_eq!(all().len(), 155);
+        assert_eq!(all().len(), 154);
     }
 
     /// A roster keyed by NAME can name nothing, and this workstream has twice

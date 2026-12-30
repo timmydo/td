@@ -493,16 +493,16 @@ mod tests {
     #[test]
     fn recipe_rows_are_typed_and_cannot_choose_commands_or_escape_destinations() {
         let valid = "warm\tcrate-local\tnet\ttd-net\tnet/Cargo.lock\n\
-                     warm\tcrate\tcoreutils\t0.9.0\tuutils\t.td-build-cache/crate-vendor/uutils/src/coreutils-0.9.0/Cargo.lock\n";
+                     warm\tcrate\tfd-find\t10.2.0\tfd\t.td-build-cache/crate-vendor/fd/src/fd-find-10.2.0/Cargo.lock\n";
         assert_eq!(parse_jobs(valid).unwrap().len(), 2);
         for text in [
             valid.replace("crate-local", "shell"),
             valid.replace("td-net", "../td-net"),
             valid.replace("net/Cargo.lock", "/tmp/Cargo.lock"),
-            valid.replace("0.9.0", "../0.9.0"),
+            valid.replace("10.2.0", "../10.2.0"),
             format!("{valid}{valid}"),
             format!(
-                "{valid}warm\tcrate-source\tsource.tar.gz\t{}\trecipes/locks/uutils/Cargo.lock\tuutils2\trecipes/locks/uutils/Cargo.lock\n",
+                "{valid}warm\tcrate-source\tsource.tar.gz\t{}\trecipes/locks/fd/Cargo.lock\tfd2\trecipes/locks/fd/Cargo.lock\n",
                 "a".repeat(64)
             ),
         ] {

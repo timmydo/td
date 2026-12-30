@@ -47,8 +47,8 @@ use std::time::{Duration, Instant};
 
 const DEFAULT_PATH: &str = "/etc/inittab";
 
-/// The environment every inittab job starts with, matching busybox init. td's
-/// own `/bin` is the uutils farm, so the search path is the usual four.
+/// The environment every inittab job starts with, matching busybox init.
+/// The search path includes td's command symlinks in `/bin`.
 const DEFAULT_ENV: &[(&str, &str)] = &[
     ("HOME", "/"),
     ("PATH", "/sbin:/usr/sbin:/bin:/usr/bin"),

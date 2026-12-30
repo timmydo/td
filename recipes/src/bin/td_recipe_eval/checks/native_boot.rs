@@ -2442,10 +2442,7 @@ fn validate_system_boot(
         return Err(format!(
             "the greeter was reached and root checks passed, but the core tools runtime marker \
              ({CORE_TOOLS_RUNTIME_MARKER:?}) was absent — a named unprivileged core tool probe failed \
-             its exact output, exit-status, environment, or hard-link mutation contract, or the \
-             dynamically-linked coreutils runtime closure (ELF interp, glibc, libgcc_s) does not \
-             resolve on the erofs root. Static shape checks cannot see that runtime DT_NEEDED \
-             failure. The guest console names the failed applet. Each health leg emits its own \
+             its output, status, environment or filesystem check. The guest console names the failed applet. Each health leg emits its own \
              marker, so this absence localizes to the core tools. Last serial output:\n{}",
             tail(&result.console, 80)
         ));

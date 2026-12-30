@@ -1998,7 +1998,7 @@ also sweeps `/bin` for every name the desktop links and the server
 does not, a list derived from both profiles' staging rather than
 written out. The server keeps what its
 own units and probes run (td-jail and its product configuration
-`/etc/td-app.conf`, git, ripgrep, fd and the uutils userland), the
+`/etc/td-app.conf`, git, ripgrep, fd and td-util), the
 login-key record codec td-secret, td-luks and td-btrfs for the
 installer-shared volume tools, and td-net's source and Rust launchers
 so the machine can build td itself.

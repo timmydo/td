@@ -1,10 +1,8 @@
 //! `hostname` — print or set the kernel hostname.
 //!
-//! uutils' coreutils ships no `hostname` at all, and the flag td's boot glue
-//! actually needs is `-F FILE`: sysinit reads `/etc/hostname` and calls
-//! `sethostname(2)`. That is the single reason `hostname` is still busybox on
-//! the image, so this applet covers the set paths (`-F FILE`, `NAME`) and the
-//! print paths (`hostname`, `-s`).
+//! td-firstboot passes the installed name as a single operand. An explicit
+//! `-F FILE` reads the name from a file. With no operand the applet prints
+//! the current hostname, shortened to the first component with `-s`.
 //!
 //! Setting goes through the syscall, not a write to `/proc/sys/kernel/hostname`,
 //! because sysinit may run before `/proc` is mounted. PRINTING reads `/proc`:

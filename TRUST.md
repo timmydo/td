@@ -445,10 +445,11 @@ td-net, have only local Cargo dependencies.
 The gateway target has no mail service or database client input.
 `td-crypto/DESIGN.md` specifies the host and portable checks.
 
-The final image uses uutils for its core userland and carries no GNU
-userland. glibc and libgcc, the kernel, boot/firmware components, and
-explicitly reviewed non-Rust packages are the exceptions; it ships no C
-compiler.
+The final image and the post-Rust build tools use td's static `td-util`
+for core commands. GNU coreutils stays in the Debian build root. The
+image carries no GNU userland or C compiler. The exceptions to the Rust
+policy remain glibc and libgcc, the kernel, boot and firmware components,
+and explicitly reviewed non-Rust packages.
 
 ## Target user-mode profiling contract
 

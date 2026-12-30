@@ -15183,15 +15183,15 @@ kept-input /gnu/store/cccccccccccccccccccccccccccccccc-kept-input-1.0
             "version = 4\n\n[[package]]\nname = \"bar\"\nversion = \"0.1.0\"\nsource = \"git+https://example.com/bar?rev={commit}#{commit}\"\n"
         );
         assert!(build::validate_cargo_lock_sources(&exact).is_err());
-        // The actual committed uutils lock (verbatim upstream) must pass the gate.
+        // The actual committed fd lock (verbatim upstream) must pass the gate.
         let real = concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../recipes/locks/uutils/Cargo.lock"
+            "/../recipes/locks/fd/Cargo.lock"
         );
         if let Ok(text) = std::fs::read_to_string(real) {
             assert!(
                 build::validate_cargo_lock_sources(&text).is_ok(),
-                "the committed uutils Cargo.lock must be fully checksum-pinned"
+                "the committed fd Cargo.lock must be fully checksum-pinned"
             );
         }
     }

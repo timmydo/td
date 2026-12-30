@@ -21,7 +21,7 @@ use crate::types::{Recipe, Step};
 //
 // Why mesboot-style (rustc invoked directly) rather than `Recipe::rust`, and why
 // static: identical to td-kexec. The busybox `sh` it replaces is boot-critical and
-// runs in stage-1 init BEFORE the dynamic uutils glibc closure is reachable, so
+// runs in stage-1 init BEFORE the dynamic glibc closure is reachable, so
 // the replacement must be a static ET_EXEC with an EMPTY runtime closure (no
 // PT_INTERP, no DT_NEEDED) — which the cargo target-Rust path cannot produce (it
 // only knows the dynamic /td/store link). `+crt-static` pulls libc.a/libm.a and

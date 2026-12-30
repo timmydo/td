@@ -1,6 +1,5 @@
 //! `which` — resolve a command name against $PATH.
 //!
-//! uutils' coreutils has no `which`, so this is a straight busybox replacement.
 
 use std::path::{Path, PathBuf};
 

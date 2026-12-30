@@ -1,7 +1,7 @@
 use crate::shared::{split_target_debug, target_rustc};
 use crate::types::{Recipe, Step};
 
-// td-util — target-built static multicall for td's diagnostics userland.
+// td-util — target-built static multicall for td's core commands.
 //
 // This recipe compiles the td-util CRATE's binary source (`src/main.rs` plus its
 // sibling modules) into a statically-linked target ELF. The sources are embedded
@@ -9,22 +9,10 @@ use crate::types::{Recipe, Step};
 // ONE source of truth and cannot drift; the path escapes the
 // `recipes/src/recipes/*.rs` catalog glob, so it is not itself a recipe module.
 //
-// SCOPE: the applets that must run where uutils' coreutils cannot. Two kinds.
-// `clear`, `which`, `free`, `ps`, `dmesg`, `hwcheck`, `less` and `reset` are names uutils does not
-// provide at all, and get `/bin` symlinks — `less` not quite: uutils has a pager
-// behind a feature flag that compiles a crossterm stack in, which is a dependency
-// this image does not take, so busybox was being carried for `more` alone.
-// Both checksum applets use td-primitives, avoiding the uutils checksum closure.
-// `cat`, `chmod`, `chown`, `ln`, `mkdir`, `printf`, `readlink`, `rm`, `sleep` and
-// `test` it DOES provide — dynamically linked, which the pre-pivot initramfs has no
-// loader for and which `/etc/rootcheck` must not depend on, since reporting a broken
-// runtime closure is its job. `mv` joins them for td-jail-test's jailed foreign
-// runtime, where /td/store is not mounted. Those eleven carry no `/bin` name here
-// (uutils owns them and the farms are disjoint) and are reached as `td-util <applet>`.
+// The image and build recipes name their public links separately.
+// Boot scripts and the jail fixture can also use explicit dispatch,
+// including before the real root or its runtime closure is mounted.
 //
-// A third kind replaces busybox in the build graph: find, xargs, cmp, diff,
-// od, uname, gzip/gunzip/zcat, cpio and gen_init_cpio. They are served by `td-util <applet>` like the
-// eleven above. The image also exposes /bin/find and /bin/uname.
 // `find` and `xargs` are the retired
 // findutils words, so the ladder guard's TOOL_PROVIDER_BODIES names the three
 // bodies that serve them. main.rs's `#[path]` includes, ENGINE below, are

@@ -1,9 +1,8 @@
 #![forbid(unsafe_code)]
-//! td-txt — the static, dependency-free multicall behind td's TEXT userland: the
-//! `grep` and `sed` on the image, which busybox owned until this corpus covered the
-//! shapes the image's own scripts use (uutils ships neither).
+//! td-txt is the static multicall that serves `grep` and `sed` on the image.
+//! Its tests cover the command forms used by the image's scripts.
 //!
-//! Dispatch is on argv[0]'s basename, the busybox/uutils/td-util convention, so a
+//! Dispatch is on argv[0]'s basename, so a
 //! `/bin/<applet> -> td-txt` symlink runs that applet. An explicit
 //! `td-txt <applet> [args]` form covers the un-symlinked case.
 //!

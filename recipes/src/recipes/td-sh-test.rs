@@ -6,7 +6,7 @@ use crate::types::{CheckRunner, Recipe, RecipeCheck, Step};
 // This asserts — per repo policy that recipes test their output — that the
 // shipped td-sh binary is the self-contained STATIC ELF the boot-critical
 // `/bin/sh` slot requires (`/bin/sh` runs in stage-1 init before the dynamic
-// uutils glibc closure is reachable). It re-proves, with an independent readelf
+// glibc closure is reachable). It re-proves, with an independent readelf
 // walk, what the producer's `assert_static` fail-closes on:
 //   1. td-sh is an ELF64 x86-64 *executable* (readelf: class ELF64, machine
 //      x86-64, type EXEC) — EXEC (not DYN) is the non-PIE static shape,

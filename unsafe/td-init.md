@@ -8,9 +8,9 @@ The `td-init` boot-glue multicall, whose one `syscall5` body in
 applet that safe `std` cannot reach: `reboot(2)` + `sync(2)`
 (reboot/poweroff/halt), `mount(2)` + `umount2(2)` (mount/umount, and
 switch_root's `MS_MOVE`), `chroot(2)` (switch_root), `setsid(2)` +
-`ioctl(2)` (cttyhack and losetup), `sethostname(2)` (`hostname -F`, the
-flag uutils lacks), `wait4(2)` (init, which as PID 1 must reap the
-orphans a targeted `Child::wait` cannot see), `mknod(2)` (mknod),
+`ioctl(2)` (cttyhack and losetup), `sethostname(2)` (`hostname -F`),
+`wait4(2)` (init, which as PID 1 must reap the orphans a targeted
+`Child::wait` cannot see), `mknod(2)` (mknod),
 `poll(2)`, secret-line's wait over its two lines (below), and
 `swapon(2)`, zram-swap's (below). Both initramfs link `losetup` and
 `mknod`: the deployment's binds the verified root, and the selector's

@@ -548,8 +548,20 @@ mod tests {
 
     #[test]
     fn unchecked_recipes_have_zero_check_bodies() {
-        let uutils = catalog::lookup("uutils").unwrap();
-        assert_eq!(recipe_checks(&uutils).len(), 0);
+        let fd = catalog::lookup("fd").unwrap();
+        assert!(recipe_checks(&fd).is_empty());
+    }
+
+    #[test]
+    fn retired_coreutils_has_no_recipe_or_lock() {
+        for name in ["uutils", "coreutils"] {
+            assert!(catalog::lookup(name).is_none());
+            let lock = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("locks")
+                .join(name)
+                .join("Cargo.lock");
+            assert!(!lock.try_exists().unwrap(), "retired lock {lock:?}");
+        }
     }
 
     #[test]
@@ -585,7 +597,7 @@ mod tests {
         let pins = td_recipe::source_pins::all();
         // source_pins::tests::catalog_carries_all_legacy_source_locks names
         // each of them.
-        assert_eq!(pins.len(), 155);
+        assert_eq!(pins.len(), 154);
         assert!(pins.iter().all(|pin| pin.key != "stage0-source"));
         // The build root lists through `build-root-pins` alone.
         assert!(pins.iter().all(|pin| !pin.key.starts_with("debian-root-")));
@@ -606,7 +618,9 @@ mod tests {
         ] {
             assert!(pins.iter().any(|pin| pin.key == key), "{key}");
         }
-        assert!(pins.iter().any(|pin| pin.key == "uutils-source"));
+        assert!(!pins.iter().any(|pin| pin.key == "uutils-source"
+            || pin.url.contains("/crates/coreutils/")
+            || pin.url.contains("/uutils/coreutils/")));
         assert!(pins
             .iter()
             .any(|pin| pin.key == "ripgrep-seed-source" && pin.foreign()));
@@ -660,37 +674,6 @@ mod tests {
         assert_eq!(
             pins[0].sha256,
             "f7e6acb754467c87dddb589ea068a0b07249da8b99231fec1c329419c9cfc72e"
-        );
-
-        let uutils = catalog::lookup("uutils").unwrap();
-        assert_eq!(uutils.no_default_features, Some(true));
-        let features = uutils.features.as_deref().unwrap();
-        // Applets are selected individually, never via an aggregate: the aggregates
-        // (`unix`/`feat_Tier1`/the `feat_require_unix_*` groups) pull the checksum,
-        // factor, pager, and stdbuf crate subtrees we never ship. (The exact
-        // feature<->/bin farm equality is asserted in system-x86-64.rs.)
-        assert!(features.is_empty());
-        for banned in [
-            "unix",
-            "stdbuf",
-            "feat_Tier1",
-            "feat_common_core",
-            "feat_require_unix_core",
-            "feat_require_unix_hostid",
-            "feat_require_unix_utmpx",
-        ] {
-            assert!(
-                !features.iter().any(|feature| feature == banned),
-                "aggregate/unshipped feature '{banned}' must not be selected"
-            );
-        }
-        let pins = uutils.source_pins.unwrap();
-        assert_eq!(pins.len(), 1);
-        let pin = pins.first().unwrap();
-        assert_eq!(pin.key, "uutils-source");
-        assert_eq!(
-            pin.sha256,
-            "0c36f1cd46a6a46d40ccfa4fdcabd0beb3097c5abc1c4357d4bbb5a92bb6224e"
         );
     }
 

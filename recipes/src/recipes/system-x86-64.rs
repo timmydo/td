@@ -121,7 +121,7 @@ const BOOT_FAIL_PARKED: &str = "td-boot-parked-v1";
 // reviewed symlink per mutable file out to writable state (the `MUTABLE_ETC` table
 // below) rather than an overlay — so the read-only-`/etc` assertion survives while
 // per-machine identity still persists; `/home` and `/root` are root-image symlinks
-// into `/var`. The real root is store-native: uutils, ripgrep, fd and Git at
+// into `/var`. The real root is store-native: td-util, ripgrep, fd and Git at
 // their /td/store paths, a /bin symlink farm, and generated /etc. The
 // typed PackErofs step invokes
 // the dependency-free control-plane image writer directly; no recipe process can
@@ -136,15 +136,9 @@ const BOOT_FAIL_PARKED: &str = "td-boot-parked-v1";
 // td-vmm, and gives you a shell. The headless `td-recipe-eval
 // native-boot-system` asserts the deployment state machine across repeated boots.
 //
-// Userland strategy (v0): the static Rust td-init multicall provides the boot
-// glue — PID 1, the pivot, and every mount/umount on the machine — the static
-// Rust td-login serves the credential switch (/bin/{login,td-login}), td-util the
-// diagnostics, td-sh the shell (/bin/{sh,ash,bash}), td-txt the text tools uutils
-// lacks, and — since the getty applet landed — the tty setup that was busybox's
-// last job here; source-built Rust uutils provides the interactive core
-// file/text userland with its declared glibc runtime closure. NO third-party
-// multicall is packed at all: every /bin entry resolves into a td-built binary
-// or uutils.
+// Five static programs serve the base system. td-init handles boot and
+// getty, td-login switches credentials, td-sh runs the shell, td-txt
+// provides grep and sed, and td-util serves the remaining core tools.
 
 //
 // Layout: the image is STORE-NATIVE. Every packed binary sits at its
@@ -1067,25 +1061,17 @@ const TD_PORTAL_SETTINGS_PATH: &str = "/etc/td-portal-settings";
 const TD_PORTAL_SETTINGS: &str = include_str!("../../../td-portal/default-settings.conf");
 // ────────────────────────────────────────────────────────────────────────────────
 
-/// The real-root `/bin` is split across six closed applet farms plus the
+/// The real-root `/bin` is split across five closed applet farms plus the
 /// open-ended application farm. The closed farms dispatch
 /// on argv[0]'s basename except td-sh, which answers to both its names with one
 /// program: the static Rust **td-sh** (the shell — see `TD_SH_APPLETS`), the static
 /// Rust **td-init** (the boot glue and the tty setup — see `TD_INIT_FARM`), the static
 /// Rust **td-login** (the credential switch — see `TD_LOGIN_APPLETS`), the static Rust
 /// **td-txt** (grep/sed — see `TD_TXT_APPLETS`), the static Rust **td-util**
-/// (diagnostics), and the dynamically-linked Rust **uutils** `coreutils` (the core
-/// file/text userland — #547's cutover). A name goes in exactly one list;
+/// (core commands and diagnostics). A name goes in exactly one list;
 /// `shape_check` asserts the owning binary actually provides it.
 ///
-/// The application farm is empty until the jail exists. BusyBox is gone: `getty` was
-/// the last name it held,
-/// and it moved to td-init with the `TCGETS`/`TCSETS` amendment that lets the multicall
-/// set a line's speed and put it back in canonical mode. The binary went with the name:
-/// nothing packs it, `/bin/busybox` is not a symlink any more, and
-/// `nothing_on_the_image_is_busybox` is what keeps it that way. Every /bin entry now
-/// resolves into a binary td built from source — the four static multicalls, uutils,
-/// ripgrep, fd and the SSH daemon.
+/// The image guard rejects retired multicalls and checks each link.
 /// td-util also serves find and xargs. Only find gets a public link.
 
 /// All shell names run td-sh. `ash` preserves the busybox spelling and
@@ -1099,9 +1085,9 @@ const TD_PORTAL_SETTINGS: &str = include_str!("../../../td-portal/default-settin
 const TD_SH_APPLETS: &[&str] = &["sh", "ash", "bash"];
 
 /// The text userland, served by the static td-txt multicall — the `grep` and `sed` busybox
-/// used to own, because uutils ships neither. Like every other farm here it dispatches on
+/// used to own. Like every other farm here it dispatches on
 /// argv[0]'s basename, so a `/bin/<applet>` -> td-txt symlink runs that applet; like td-util
-/// and td-init (and unlike uutils) it is an ET_EXEC with an EMPTY runtime closure.
+/// and td-init it is an ET_EXEC with an EMPTY runtime closure.
 ///
 /// These names are LOAD-BEARING, which is what separates this farm from td-util's: the real
 /// root's `/etc/rootcheck` decides whether the boot is healthy with eight `grep -Eq` runs over
@@ -1153,8 +1139,7 @@ const TD_LOGIN_APPLETS: &[&str] = &["login"];
 /// `#![forbid(unsafe_code)]` farm. Unlike every other farm here these names are LOAD-BEARING:
 /// `/init` is PID 1, `switch_root` is the stage-1 pivot, `mount`/`umount` bring up and
 /// release every filesystem the machine has (both `/init` scripts, sysinit, td-boot and
-/// `/etc/shutdown`), `hostname` runs through td-firstboot at sysinit (uutils
-/// ships no `hostname` at all), and `reboot` is how a boot ends. So this farm is not merely
+/// `/etc/shutdown`), `hostname` runs through td-firstboot at sysinit, and `reboot` is how a boot ends. So this farm is not merely
 /// symlinked and probed; the image's actual boot path runs it, and `shape_check` additionally
 /// dry-runs the shipped `/etc/inittab` through the packed binary so a table PID 1 would
 /// reject reds the BUILD rather than the boot.
@@ -1407,10 +1392,8 @@ fn td_init_probe(applet: &str, probe: &Probe) -> String {
     }
 }
 
-/// The diagnostics userland, served by the static td-util multicall — the busybox names
-/// plus the static core tools and both SHA-2 applets, omitted from our uutils build.
-/// Like busybox and uutils it dispatches on argv[0]'s basename, so
-/// a `/bin/<applet>` -> td-util symlink runs that applet. Unlike uutils it is an ET_EXEC
+/// The static td-util multicall serves the core commands and diagnostics.
+/// It dispatches on argv[0]'s basename. It is an ET_EXEC
 /// with an EMPTY runtime closure, so these entries keep working when no dynamic loader
 /// would: a diagnostics tool that dies with the closure is useless exactly when it is
 /// needed. `shape_check` probes each name against the packed binary's own `--list`, so an
@@ -1483,15 +1466,6 @@ const TD_UTIL_APPLETS: &[&str] = &[
     "date",
     "echo",
 ];
-
-/// The core file/text userland, served by the uutils `coreutils` multicall (#547). Every
-/// name must be a coreutils utility the built binary implements. Unlike td-util's, the
-/// names are not probed against `coreutils --list` at build time, though the recipe's
-/// tool farm runs this binary in the sandbox. A missing applet surfaces on the boot
-/// oracle; the engine-native runtime closure step proves every referenced store item is
-/// declared and stages it at its canonical path. uutils is dynamically linked, so — unlike static busybox — it pulls its
-/// reachable runtime store closure onto the erofs root.
-const UUTILS_APPLETS: &[&str] = &[];
 
 enum CoreProbe {
     Output {
@@ -4686,7 +4660,7 @@ fn td_login_exec_as_probe(sys: &SystemDef) -> String {
 
 /// Each component marker is emitted by its OWN leg, not from one block gated on every leg
 /// passing. Emitting them together meant any single failure withheld every marker, so the oracle
-/// reported whichever it checked first — uutils — and the diagnostics the other farms went to
+/// reported whichever it checked first and the diagnostics the other farms went to
 /// trouble to produce named a component nobody would look at. The `m*` flags keep a retry from
 /// reprinting a marker it already earned. `SYSTEM_BOOT_SUCCESS_MARKER` stays gated on the whole
 /// transaction, which is what it means.
@@ -6447,11 +6421,7 @@ fn build_initramfs_spec(init: &str, phase: Phase) -> String {
     // /dev/loop0 first when devtmpfs has none.
     s.push_str("slink /bin/losetup {in:td-init}/bin/td-init 0777 0 0\n");
     s.push_str("slink /bin/mknod {in:td-init}/bin/td-init 0777 0 0\n");
-    // td-util, for the same reason td-init is here: /init needs cat, printf, mkdir,
-    // chmod, chown, ln, rm and sleep BEFORE the pivot, and uutils serves every one
-    // of those names dynamically — against a closure no loader has been mounted for
-    // yet. It is reached as `td-util <applet>`, not through /bin/<applet>, because
-    // uutils owns those names on the real root and the farms are disjoint.
+    // /init invokes the static td-util directly before the pivot.
     s.push_str("dir {in:td-util} 0755 0 0\n");
     s.push_str("dir {in:td-util}/bin 0755 0 0\n");
     s.push_str("file {in:td-util}/bin/td-util {in:td-util}/bin/td-util 0755 0 0\n");
@@ -6645,11 +6615,8 @@ fn collect_root_steps(
     sys: &SystemDef,
 ) -> Result<Vec<Step>, RootError> {
     // Each declared applet contributes at least one symlink step.
-    let applets = TD_SH_APPLETS.len()
-        + TD_TXT_APPLETS.len()
-        + TD_LOGIN_APPLETS.len()
-        + TD_UTIL_APPLETS.len()
-        + UUTILS_APPLETS.len();
+    let applets =
+        TD_SH_APPLETS.len() + TD_TXT_APPLETS.len() + TD_LOGIN_APPLETS.len() + TD_UTIL_APPLETS.len();
     allocation::reserve_vec(admission, &mut steps, applets)?;
     let mut add = |step| allocation::push_in(admission, &mut steps, step);
     // Empty mountpoints and the immutable root-image skeleton. State directories are
@@ -7196,11 +7163,10 @@ fn collect_root_steps(
         link: format!("{{root}}/real-root/bin/{}", td_boot_protocol::TD_LUKS),
     })?;
     // Stage the dynamically linked userland and every transitively referenced store item
-    // at its canonical absolute path. uutils, ripgrep, fd and Git pull their
+    // at its canonical absolute path. ripgrep, fd and Git pull their
     // td glibc closures. The engine admits only direct recipe inputs, so a Rust bootstrap
     // or other build-only reference fails closed rather than entering the EROFS image.
     let mut runtime_roots = vec![
-        "{in:uutils}".into(),
         "{in:ripgrep}".into(),
         "{in:fd}".into(),
         "{in:git-x86-64}".into(),
@@ -7239,15 +7205,6 @@ fn collect_root_steps(
             link: format!("{{root}}/real-root/bin/{app}"),
         })?;
     }
-    // The core file/text userland resolves into the uutils `coreutils` multicall instead of
-    // busybox (#547). uutils dispatches on argv[0]'s basename exactly like busybox, so a
-    // /bin/<applet> -> coreutils symlink runs that applet.
-    for app in UUTILS_APPLETS {
-        add(Step::Symlink {
-            target: "{in:uutils}/bin/coreutils".into(),
-            link: format!("{{root}}/real-root/bin/{app}"),
-        })?;
-    }
     for (name, target) in [
         ("awk", "{in:td-awk}/bin/td-awk"),
         ("rg", "{in:ripgrep}/bin/rg"),
@@ -7283,7 +7240,7 @@ fn collect_root_steps(
         link: "{root}/real-root/init".into(),
     })?;
     // /bin/td-netd resolves into the store td-netd package (a single static binary,
-    // NOT a multicall — it is its own /bin entry, unlike the busybox/uutils farms).
+    // NOT a multicall — it is its own /bin entry, unlike the applet farms).
     add(Step::Symlink {
         target: "{in:td-netd}/bin/td-netd".into(),
         link: "{root}/real-root/bin/td-netd".into(),
@@ -7588,9 +7545,6 @@ fn collect_root_steps(
 /// to td-init: the check that the binary WAS packed, and that it implemented every name
 /// symlinked at it. What used to be config drift leaving a dead `/bin/getty` is now a
 /// build tool leaking into an image, and both are things only a build-time check sees.
-/// For the
-/// uutils farm: the `coreutils` multicall is staged and every UUTILS_APPLETS /bin symlink
-/// exists. Its transitive store closure is enforced and staged by `StageRuntimeClosure`.
 /// All strings are ASCII (td-builder's config reader is Latin-1).
 ///
 /// The td-init legs are the exception to "shape assert, not behavioural test", and
@@ -7869,20 +7823,16 @@ fn render_shape_check(sys: &SystemDef, server_absent_bin: &str) -> String {
      [ \"$(readlink \"$root/home\")\" = var/home ] || { echo 'root tree: /home must point to var/home' >&2; exit 1; }; \
      [ \"$(readlink \"$root/root\")\" = var/root ] || { echo 'root tree: /root must point to var/root' >&2; exit 1; }; \
      if [ -e \"$root/bin/busybox\" ] || [ -L \"$root/bin/busybox\" ]; then echo 'root tree: /bin/busybox is packed - the multicall left this image with its last applet, and a symlink is how it would come back' >&2; exit 1; fi; \
+     if [ -e \"$root/bin/coreutils\" ] || [ -L \"$root/bin/coreutils\" ]; then echo 'root tree: retired /bin/coreutils is packed' >&2; exit 1; fi; \
      for a in @DROPPED_APPLETS@; do \
          if [ -e \"$root/bin/$a\" ] || [ -L \"$root/bin/$a\" ]; then echo \"root tree: /bin/$a is packed, but '$a' is in DROPPED_APPLETS - the busybox retirement dropped this name rather than reimplementing it\" >&2; exit 1; fi; \
          if printf '%s\\n' \"$selector_list\" | grep -q -x -F \"bin/$a\"; then echo \"selector initramfs: bin/$a is packed, but '$a' is in DROPPED_APPLETS\" >&2; exit 1; fi; \
          if printf '%s\\n' \"$init_list\" | grep -q -x -F \"bin/$a\"; then echo \"deployment initramfs: bin/$a is packed, but '$a' is in DROPPED_APPLETS\" >&2; exit 1; fi; \
      done; \
-     uu=\"{root}/real-root{in:uutils}/bin/coreutils\"; uutgt=\"{in:uutils}/bin/coreutils\"; \
-     { [ -f \"$uu\" ] && [ -x \"$uu\" ]; } || { echo 'root tree: the uutils coreutils multicall is not packed at real-root{in:uutils}/bin/coreutils - the /bin coreutils symlinks would all dangle (#547)' >&2; exit 1; }; \
      folded=$(printf 'abcd\\n' | \"$tdu\" fold -b -w 2) || exit 1; \
      [ \"$folded\" = \"$(printf 'ab\\ncd')\" ] || exit 1; \
      identity=$(\"$tdu\" stat -c '%d %i %.9Z' \"$root/bin/sh\") || exit 1; \
      printf '%s\\n' \"$identity\" | grep -Eq '^[0-9]+ [0-9]+ [0-9]+\\.[0-9]{9}$' || exit 1; \
-     for a in @UUTILS_APPLETS@; do \
-         [ \"$(readlink \"$root/bin/$a\" 2>/dev/null)\" = \"$uutgt\" ] || { echo \"root tree: /bin/$a is not a symlink to the staged uutils multicall ($uutgt) - the uutils /bin farm regressed (#547)\" >&2; exit 1; }; \
-     done; \
      rg=\"{root}/real-root{in:ripgrep}/bin/rg\"; rgtgt=\"{in:ripgrep}/bin/rg\"; \
      { [ -f \"$rg\" ] && [ -x \"$rg\" ]; } || { echo 'root tree: ripgrep is not packed/executable at real-root{in:ripgrep}/bin/rg - /bin/rg would dangle and StageRuntimeClosure did not stage it' >&2; exit 1; }; \
      [ \"$(readlink \"$root/bin/rg\" 2>/dev/null)\" = \"$rgtgt\" ] || { echo 'root tree: /bin/rg is not a symlink to staged ripgrep' >&2; exit 1; }; \
@@ -7928,11 +7878,10 @@ fn render_shape_check(sys: &SystemDef, server_absent_bin: &str) -> String {
         // shell-safe identifiers, so a space-joined `for` list is safe unquoted. Compare
         // symlink text without resolving it: a /bin link names its target as the booted
         // root sees it, not as this scratch tree holds it. The headless boot oracle
-        // executes uutils after pivoting and remains the behavioral runtime check.
+        // executes td-util after pivoting and remains the behavioral runtime check.
         // The dropped-name sweep tests -e AND -L because a repacked /bin entry pointing at a
         // target the build tree does not hold is DANGLING, which -e alone reads as absent.
         .replace("@DROPPED_APPLETS@", &DROPPED_APPLETS.join(" "))
-        .replace("@UUTILS_APPLETS@", &UUTILS_APPLETS.join(" "))
         .replace("@TD_UTIL_APPLETS@", &TD_UTIL_APPLETS.join(" "))
         .replace("@TD_TXT_APPLETS@", &TD_TXT_APPLETS.join(" "))
         .replace("@TD_SH_APPLETS@", &TD_SH_APPLETS.join(" "))
@@ -8503,11 +8452,9 @@ fn try_system_recipe(admission: &allocation::Alloc, sys: &SystemDef) -> Result<R
     let recipe = Recipe::mesboot(sys.stem, "0.2")
         // This recipe's own steps run under td-sh with the post-Rust tool farm,
         //   which holds no awk (catalog's `a_farm_without_awk_runs_none`), so no
-        //   ladder output is an input; `nothing_on_the_image_is_busybox` holds the image
+        //   ladder output is an input; `image_excludes_retired_multicalls` holds the image
         //   free of BusyBox.
         // linux-x86-64: the bzImage both boot phases run.
-        // uutils: the dynamically-linked `coreutils` multicall packed as the /bin file/text
-        //   userland (#547).
         // ripgrep/fd: dynamically linked Rust search tools exposed as /bin/rg and /bin/fd.
         // Git: the source-built client plus its executable helpers; its HTTP(S) helpers
         //   are td-net's.
@@ -8556,7 +8503,7 @@ fn try_system_recipe(admission: &allocation::Alloc, sys: &SystemDef) -> Result<R
         // td-luks: static td-luks a live installer formats a
         //   device-bound volume with, and the deployment initramfs opens one.
         // post_rust_inputs adds the tool farm's providers (td-sh, td-txt,
-        // td-util, uutils, all also packed), so the farm and this list cannot
+        // td-util, all also packed), so the farm and this list cannot
         // drift apart.
         .native_inputs(&post_rust_inputs(&profile_inputs(
             sys,
@@ -13212,7 +13159,6 @@ td_login() {
             "td-jail's native-glibc libgcc {libgcc} must be in the image's runtime closure"
         );
         let expected_roots = vec![
-            "{in:uutils}".to_string(),
             "{in:ripgrep}".to_string(),
             "{in:fd}".to_string(),
             "{in:git-x86-64}".to_string(),
@@ -13236,8 +13182,7 @@ td_login() {
             steps.iter().all(|step| !matches!(
                 step,
                 Step::CopyTree { from, .. }
-                    if from.contains("uutils")
-                        || from.contains("ripgrep")
+                    if from.contains("ripgrep")
                         || from.starts_with("{in:fd}")
                         || from.contains("git-x86-64")
                         || from.contains("glibc-x86-64")
@@ -13756,9 +13701,7 @@ td_login() {
             assert!(
                 (u.uid == ADMIN_ACCOUNT.uid && u.shell == "/bin/td-admin")
                     || packed_applet.is_some_and(|a| {
-                        TD_SH_APPLETS.contains(&a)
-                            || (a == "false" && TD_UTIL_APPLETS.contains(&a))
-                            || UUTILS_APPLETS.contains(&a)
+                        TD_SH_APPLETS.contains(&a) || (a == "false" && TD_UTIL_APPLETS.contains(&a))
                     }),
                 "user '{}' login shell '{}' must be \"/bin/<applet>\" packed by a /bin farm \
                  (td-login execs it by absolute path)",
@@ -13989,11 +13932,7 @@ td_login() {
     /// greeter session ends (the in-guest power-off path). `switch_root` is the stage-1
     /// pivot applet — without it the two-stage boot cannot enter the erofs root, and
     /// `mount`/`umount` are what bring every filesystem up and let it go again. These are
-    /// all boot-critical and must stay on a STATIC multicall (no runtime closure) — busybox
-    /// for `getty` alone now, td-login for the credential pair, td-sh for the shell and
-    /// td-init for the rest since the cutovers: belt-and-braces against a farm edit that
-    /// drops one or reroutes it to dynamically-linked uutils (the shape check catches it
-    /// at build time, this catches it at test time).
+    /// all boot-critical and must stay on their designated static multicalls.
     #[test]
     fn greeter_and_pivot_applets_are_present() {
         // Split across FOUR static multicalls now, so each name is pinned to the ONE that
@@ -14031,20 +13970,12 @@ td_login() {
         }
     }
 
-    /// The /bin farms must be DISJOINT — a name in both would pack two conflicting symlinks
-    /// for one applet (last-writer-wins, non-deterministic) and blur the static-vs-dynamic
-    /// boot-safety boundary. Also pin the boot-critical names to a STATIC multicall: every
-    /// one of them runs somewhere no dynamic loader is reachable (the pre-pivot initramfs)
-    /// or where a failure has nowhere to be reported (PID 1's own sysinit), so what matters
-    /// is not which static binary serves them but that uutils never does.
-    /// Every /bin farm, name-tagged. ONE table: two tests consume it, and an eighth
-    /// farm added to only one of them would leave the other silently narrower.
+    /// Tests share the provider table so they check the same set of links.
     fn bin_farms<'a>(
         td_init: &'a [&'static str],
         applications: &'a [&'static str],
     ) -> Vec<(&'static str, &'a [&'static str])> {
         vec![
-            ("uutils", UUTILS_APPLETS),
             ("td-util", TD_UTIL_APPLETS),
             ("td-txt", TD_TXT_APPLETS),
             ("td-init", td_init),
@@ -14176,9 +14107,16 @@ td_login() {
         let applications = application_names(&SYSTEM);
         let farms = bin_farms(&td_init, &applications);
         assert_eq!(
-            farms.len(),
-            7,
-            "the open application farm must stay registered"
+            farms.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
+            [
+                "td-util",
+                "td-txt",
+                "td-init",
+                "td-login",
+                "td-sh",
+                "applications"
+            ],
+            "the image exposes the five td providers and the application farm"
         );
         for (i, (a_name, a_set)) in farms.iter().enumerate() {
             for (b_name, b_set) in farms.iter().skip(i + 1) {
@@ -14210,14 +14148,10 @@ td_login() {
                 "boot-critical applet '{a}' must be served by a STATIC binary (td-sh, \
                  td-init or td-login) - it runs where no dynamic loader is reachable"
             );
-            assert!(
-                !UUTILS_APPLETS.contains(&a),
-                "boot-critical applet '{a}' must NOT be served by dynamically-linked uutils"
-            );
         }
     }
 
-    /// A dropped name is invisible to every other check here: absent from all four farms it
+    /// A dropped name is invisible to every other check here: absent from all farms it
     /// looks exactly like a name nobody ever considered, so nothing would notice `vi` coming
     /// back as a busybox symlink or as a td-util applet. This is the assertion that makes the
     /// drop a decision rather than an omission. The last leg pins shape_check's own scan of
@@ -14518,8 +14452,6 @@ td_login() {
     /// Same discipline, same failure mode, so the same shape of test — read from each
     /// crate's own APPLETS table, not from a list restated here, since a restated one drifts.
     ///
-    /// These are invoked as `td-util <applet>` rather than `/bin/<applet>` because uutils
-    /// owns those `/bin` names and the farms are disjoint.
     #[test]
     fn scripted_multicall_applets_are_served() {
         for (token, source) in [
@@ -14824,7 +14756,7 @@ td_login() {
     ///
     /// The two `/init` scripts are stricter: each runs from its cpio, whose `/bin` holds
     /// only the handful of `slink`s `build_initramfs_spec` emits, and runs BEFORE the pivot
-    /// that makes uutils' glibc closure reachable. A `/bin/<anything-else>` there is an
+    /// that makes the real root reachable. A `/bin/<anything-else>` there is an
     /// unbootable image, even for a name the real root packs.
     #[test]
     fn direct_bin_calls_resolve_to_a_packed_name() {
@@ -14833,9 +14765,8 @@ td_login() {
         // Guard the derivation: if it stops seeing real_root_steps' symlinks it would
         // accept nothing (and red on everything) or, worse, be edited into accepting all.
         let td_init = td_init_applets();
-        for a in UUTILS_APPLETS
+        for a in TD_UTIL_APPLETS
             .iter()
-            .chain(TD_UTIL_APPLETS)
             .chain(TD_TXT_APPLETS)
             .chain(TD_SH_APPLETS)
             .chain(&td_init)
@@ -14875,7 +14806,7 @@ td_login() {
             let available = cpio_bin.as_ref().unwrap_or(&packed);
             for (idx, _) in text.match_indices(PREFIX) {
                 let before = text.get(..idx).unwrap_or("");
-                // Only the ROOT /bin. `/td/store/<hash>/bin/coreutils` is an absolute store
+                // Only the ROOT /bin. `/td/store/<hash>/bin/td-util` is an absolute store
                 // path, not a call into the farm this checks, and would resolve against the
                 // wrong universe.
                 if before.ends_with(|c: char| c.is_ascii_alphanumeric() || c == '.') {
@@ -14928,7 +14859,7 @@ td_login() {
                 TD_UTIL_APPLETS.contains(name),
                 "{name} missing from td-util"
             );
-            assert!(!UUTILS_APPLETS.contains(name), "{name} returned to uutils");
+
             let targets: Vec<_> = links
                 .iter()
                 .filter(|(n, _)| n.as_str() == *name)
@@ -14940,20 +14871,15 @@ td_login() {
                 assert_eq!(targets, ["{in:td-util}/bin/td-util"], "{name}");
             }
         }
-        for (name, target) in &links {
-            if target == "{in:uutils}/bin/coreutils" {
-                assert!(
-                    UUTILS_APPLETS.contains(&name.as_str()),
-                    "{name} has left uutils"
-                );
-            }
-        }
+        assert!(links
+            .iter()
+            .all(|(_, target)| !target.contains("uutils") && !target.ends_with("/coreutils")));
     }
 
     #[test]
     fn uname_is_static_in_the_image_and_build_farm() {
         assert!(TD_UTIL_APPLETS.contains(&"uname"));
-        assert!(!UUTILS_APPLETS.contains(&"uname"));
+
         let Step::ToolFarm { links } = post_rust_tool_farm() else {
             panic!("missing build tools");
         };
@@ -14966,43 +14892,6 @@ td_login() {
         assert_eq!(
             td_util_probe_command("uname"),
             "td_uname=$(/bin/uname -sm) && [ \"$td_uname\" = \"Linux x86_64\" ]"
-        );
-    }
-
-    /// The uutils recipe must build exactly the applets we symlink into /bin.
-    /// coreutils 0.13.0 names each applet's cargo feature after the applet, so an
-    /// applet in UUTILS_APPLETS with no matching feature would dispatch to nothing
-    /// (a dead /bin symlink), and a feature we don't symlink is dead weight in the
-    /// COMPILED graph. Selecting only these applets (vs the `feat_Tier1`/`unix`
-    /// aggregate) trims what cargo COMPILES and links — NOT the derivation's INPUT
-    /// closure: the committed Cargo.lock still pins the full resolved set
-    /// and stage_verified_vendor interns every pinned `.crate` — build-time-unused cc /
-    /// bindgen / clang-sys sources included — as authenticated input. So only the
-    /// compiled/linked graph is the smaller, cc-free one; shrinking the interned input
-    /// set too would need a committed selected-closure sub-lock. Guard the
-    /// feature↔applet coupling here.
-    #[test]
-    fn uutils_recipe_builds_exactly_the_shipped_farm() {
-        let uutils = crate::catalog::lookup("uutils")
-            .expect("uutils recipe must be registered in the catalog");
-        let feats: std::collections::BTreeSet<&str> = uutils
-            .features
-            .as_deref()
-            .unwrap_or_default()
-            .iter()
-            .map(String::as_str)
-            .collect();
-        let applets: std::collections::BTreeSet<&str> = UUTILS_APPLETS.iter().copied().collect();
-        assert_eq!(
-            feats, applets,
-            "uutils recipe features must equal UUTILS_APPLETS; drift means a dead \
-             /bin symlink or a wasted crate subtree"
-        );
-        assert_eq!(
-            uutils.no_default_features,
-            Some(true),
-            "uutils must set no_default_features so only the shipped applets build \
-             (the default `feat_common_core` pulls ~76 utilities)"
         );
     }
 
@@ -16014,7 +15903,7 @@ td_login() {
         for probe in CORE_BEHAVIOR_PROBES {
             let applet = probe.applet();
             assert!(
-                UUTILS_APPLETS.contains(&applet) != TD_UTIL_APPLETS.contains(&applet),
+                TD_UTIL_APPLETS.contains(&applet),
                 "probed applet '{applet}' is missing from /bin"
             );
             assert!(
@@ -17923,7 +17812,7 @@ td_login() {
         //
         // Scoped to the update chain rather than asked of the whole script,
         // which review called correctly: it is a bare substring test for a
-        // common English word over 10 KB that also carries the uutils, td-init,
+        // common English word over 10 KB that also carries the td-init,
         // td-util, td-txt and td-login probe farms and the configured hostname,
         // so unscoped it false-REDS on any innocent later use of the word —
         // rewording a diagnostic here would do it — and the message it fails
@@ -18465,7 +18354,7 @@ different deployment'; healthy=0; else echo {marker}; fi; fi;",
     /// because a step list is what this file intends and the tree is what the
     /// image gets; the package half holds because it is no input at all.
     #[test]
-    fn nothing_on_the_image_is_busybox() {
+    fn image_excludes_retired_multicalls() {
         for (phase, spec) in [
             (
                 "selector",
@@ -18477,8 +18366,10 @@ different deployment'; healthy=0; else echo {marker}; fi; fi;",
             ),
         ] {
             assert!(
-                !spec.contains("busybox"),
-                "the {phase} initramfs spec names busybox - the multicall is back in \
+                !spec.contains("busybox")
+                    && !spec.contains("uutils")
+                    && !spec.contains("/coreutils"),
+                "the {phase} initramfs spec names a retired multicall - the multicall is back in \
                  the boot archives. Nothing else here would have said so"
             );
         }
@@ -18524,8 +18415,10 @@ different deployment'; healthy=0; else echo {marker}; fi; fi;",
             };
             for path in paths {
                 assert!(
-                    !path.contains("busybox"),
-                    "a real-root step names busybox - the multicall left this image \
+                    !path.contains("busybox")
+                        && !path.contains("uutils")
+                        && !path.contains("/coreutils"),
+                    "a real-root step names a retired multicall - the multicall left this image \
                      with its last applet, and packing it again is a decision, not a \
                      step: {path}"
                 );
@@ -18540,7 +18433,10 @@ different deployment'; healthy=0; else echo {marker}; fi; fi;",
         // hold is DANGLING, which `-e` alone reads as absent: exactly how a
         // repacked multiplexer entry would slip through.
         let shape = shape_check(&TEST_ALLOC, &SYSTEM);
-        for leg in [r#"if [ -e "$root/bin/busybox" ] || [ -L "$root/bin/busybox" ]; then"#] {
+        for leg in [
+            r#"if [ -e "$root/bin/coreutils" ] || [ -L "$root/bin/coreutils" ]; then"#,
+            r#"if [ -e "$root/bin/busybox" ] || [ -L "$root/bin/busybox" ]; then"#,
+        ] {
             assert!(
                 shape.contains(leg),
                 "shape_check no longer proves this against the STAGED tree, and the \
@@ -18561,8 +18457,8 @@ different deployment'; healthy=0; else echo {marker}; fi; fi;",
                 .native_inputs
                 .unwrap_or_default()
                 .iter()
-                .any(|input| input == "busybox-x86-64"),
-            "system-x86-64 declares busybox again"
+                .any(|input| matches!(input.as_str(), "busybox-x86-64" | "uutils" | "coreutils")),
+            "system-x86-64 declares a retired multicall"
         );
     }
 
@@ -21084,7 +20980,6 @@ mod server_tests {
                 "td-update",
                 "td-util",
                 "tzdata",
-                "uutils",
                 "zlib-x86-64",
             ]
         );
@@ -21501,8 +21396,7 @@ mod server_tests {
                             .shell
                             .strip_prefix("/bin/")
                             .is_some_and(|a| TD_SH_APPLETS.contains(&a)
-                                || (a == "false" && TD_UTIL_APPLETS.contains(&a))
-                                || UUTILS_APPLETS.contains(&a)),
+                                || (a == "false" && TD_UTIL_APPLETS.contains(&a))),
                     "{}",
                     user.name
                 );

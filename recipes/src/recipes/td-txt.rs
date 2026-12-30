@@ -25,7 +25,7 @@ use crate::types::{Recipe, Step};
 //
 // Why mesboot-style (rustc invoked directly) rather than `Recipe::rust`, and why
 // static: identical to td-sh/td-util. `grep` and `sed` are reached from scripts
-// that run before — or instead of — the dynamic uutils glibc closure, so the
+// that run before — or instead of — the dynamic glibc closure, so the
 // replacement is a static ET_EXEC with an EMPTY runtime closure (no PT_INTERP, no
 // DT_NEEDED), which the cargo target-Rust path cannot produce (it only knows the
 // dynamic /td/store link). `+crt-static` pulls libc.a/libm.a and

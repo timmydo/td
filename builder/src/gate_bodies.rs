@@ -4629,8 +4629,8 @@ mod tests {
         assert_eq!(list.stems, vec!["a", "b", "c"]);
         assert!(list.whys.is_empty());
         // A reason a check was reached is no miss.
-        let list = split_check_list("# reach: a: uutils reads recipes/x.rs\na\n");
-        assert_eq!(list.whys, vec!["reach: a: uutils reads recipes/x.rs"]);
+        let list = split_check_list("# reach: a: fd reads recipes/x.rs\na\n");
+        assert_eq!(list.whys, vec!["reach: a: fd reads recipes/x.rs"]);
         assert!(list.misses.is_empty());
         assert_eq!(split_check_list(""), CheckList::default());
         // The evaluator's copy of the prefix is this one: a drift would take

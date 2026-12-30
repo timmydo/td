@@ -6,7 +6,7 @@
 //! `reboot`/`poweroff`/`halt` (`reboot(2)`), `switch_root` (`mount(MS_MOVE)` +
 //! `chroot(2)`), `mount`/`umount` (`mount(2)` + `umount2(2)`), `cttyhack`
 //! (`setsid(2)` + `TIOCSCTTY`), `init` (`wait4(2)`), and `hostname`
-//! (`sethostname(2)` — the `-F` flag uutils lacks). `zram-swap` turns on the
+//! (`sethostname(2)` for a name or `-F FILE`). `zram-swap` turns on the
 //! desktop's compressed swap in RAM (`swapon(2)`, at one fixed priority).
 //!
 //! `secret-line` reads one line with echo off for the selector's recovery-key
@@ -30,7 +30,7 @@
 //! below is what actually holds the surface to twelve syscalls and one asm body,
 //! because a lint level can be demoted and the compiler cannot count syscalls.
 //!
-//! Dispatch is on argv[0]'s basename, the busybox/uutils convention, so a
+//! Dispatch is on argv[0]'s basename, so a
 //! `/bin/<applet> -> td-init` symlink runs that applet — including the
 //! `/sbin/init` the kernel execs. An explicit `td-init <applet> [args]` form
 //! covers the un-symlinked case.

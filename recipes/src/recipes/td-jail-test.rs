@@ -172,7 +172,7 @@ pub fn recipe() -> Recipe {
                 .into(),
     });
     // The surrogate's runtime: static td-sh as /bin/sh and static td-util for
-    // its mv, since /td/store, where uutils' interpreter lives, is not mounted
+    // its mv, since /td/store is not mounted
     // inside the jail.
     steps.push(Step::CopyFiles {
         files: vec![

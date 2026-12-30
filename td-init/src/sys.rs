@@ -212,10 +212,8 @@ pub fn chroot(path: &CStr) -> io::Result<()> {
 
 // ── hostname(1)'s setter ────────────────────────────────────────────────────
 
-/// `sethostname(2)`. Deliberately a syscall rather than a write to
-/// `/proc/sys/kernel/hostname`: sysinit sets the hostname before `/proc` is
-/// necessarily mounted, and this is the flag gap that keeps `hostname` on
-/// busybox (uutils ships no `hostname` at all).
+/// Sysinit may set the hostname before `/proc` is mounted, so use
+/// `sethostname(2)` directly.
 pub fn sethostname(name: &[u8]) -> io::Result<()> {
     check(syscall5(
         SYS_SETHOSTNAME,

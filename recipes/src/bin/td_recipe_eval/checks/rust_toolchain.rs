@@ -12,8 +12,7 @@ pub(super) const GLIBC_STAGE: &str = "stage/td/store/glibc-2.41-x86_64";
 
 /// The userland the proof runs, each with its binary, in the order
 /// `CheckRunner::RustToolchain` declares them.
-const PROVED_USERLAND: &[(&str, &str)] =
-    &[("ripgrep", "rg"), ("fd", "fd"), ("uutils", "coreutils")];
+const PROVED_USERLAND: &[(&str, &str)] = &[("ripgrep", "rg"), ("fd", "fd")];
 
 /// The proof script's own tools, declared after `PROVED_USERLAND`: td-sh
 /// runs it, td-util serves `mkdir` and `uname` and td-txt `grep`, each a static
@@ -56,7 +55,7 @@ pub(crate) fn run(runner: &RecipeCheckRunner) -> Result<(), String> {
         .collect::<Result<Vec<_>, String>>()?;
     prove_userland(runner, &packages, &tools)?;
     println!(
-        "PASS: rust-toolchain: upstream Rust 1.101.0 rustc and Cargo, and the ripgrep, fd and uutils it built, run on td glibc under own-root /td/store with /gnu/store absent"
+        "PASS: rust-toolchain: upstream Rust 1.101.0 rustc and Cargo, and the ripgrep and fd it built, run on td glibc under own-root /td/store with /gnu/store absent"
     );
     Ok(())
 }
@@ -99,7 +98,7 @@ fn prove_userland(
     packages: &[String],
     tools: &[String],
 ) -> Result<(), String> {
-    let ([rg, fd, uutils], [sh, util, txt]) = (packages, tools) else {
+    let ([rg, fd], [sh, util, txt]) = (packages, tools) else {
         return Err(format!(
             "the product proof got {} packages and {} tools",
             packages.len(),
@@ -113,8 +112,7 @@ fn prove_userland(
             .map(|r| r.version)
             .ok_or_else(|| format!("no recipe `{stem}' for the product proof"))
     };
-    let (rg_version, fd_version, uutils_version) =
-        (version("ripgrep")?, version("fd")?, version("uutils")?);
+    let (rg_version, fd_version) = (version("ripgrep")?, version("fd")?);
     // td-sh runs it with no PATH to search: every program is named by its
     // store path, the multicalls by their applet argument. One build of
     // each product may be visible, the plan's, so its companion and
@@ -129,11 +127,9 @@ fn prove_userland(
          txt='{txt}'\n\
          rg='{rg}/bin/rg'\n\
          fd='{fd}/bin/fd'\n\
-         uutils='{uutils}/bin/coreutils'\n\
          for p in {TD_STORE_DIR}/*-ripgrep-{rg_version}; do test \"$p\" = '{rg}' || exit 89; done\n\
          for p in {TD_STORE_DIR}/*-fd-{fd_version}; do test \"$p\" = '{fd}' || exit 89; done\n\
-         for p in {TD_STORE_DIR}/*-uutils-{uutils_version}; do test \"$p\" = '{uutils}' || exit 89; done\n\
-         for b in \"$rg\" \"$fd\" \"$uutils\"; do\n\
+         for b in \"$rg\" \"$fd\"; do\n\
            package=${{b%/bin/*}}\n\
            test -f \"$package/lib/debug/bin/${{b##*/}}.debug\" || exit 93\n\
            for line in exception.0.source=glibc-x86-64 exception.1.source=gcc-runtime exception.2.source=rust-toolchain; do\n\
@@ -147,34 +143,29 @@ fn prove_userland(
          case \"$rg_out\" in *TD-414-NEEDLE*) ;; *) exit 91 ;; esac\n\
          fd_out=$(\"$fd\" '^known-needle[.]txt$' /tmp/td-userland)\n\
          case \"$fd_out\" in */known-needle.txt) ;; *) exit 92 ;; esac\n\
-         uu_out=$(\"$util\" printf '%s:%s\\n' TD UUTILS)\n\
-         test \"$uu_out\" = TD:UUTILS || exit 95\n\
+         td_out=$(\"$util\" printf '%s:%s\\n' TD UTIL)\n\
+         test \"$td_out\" = TD:UTIL || exit 95\n\
          test \"$(\"$util\" cat /tmp/td-userland/sub/known-needle.txt)\" = TD-414-NEEDLE || exit 96\n\
          test \"$(\"$util\" uname -s)\" = Linux || exit 97\n\
          rc=0; \"$util\" timeout 0.1 \"$util\" sleep 5 || rc=$?\n\
          test \"$rc\" = 124 || exit 98\n\
          lines=$(\"$util\" yes striped | \"$util\" head -n 2)\n\
          test \"$lines\" = \"$(printf '%s\\n' striped striped)\" || exit 98\n\
-         uu_id=$(\"$util\" id -u)\n\
-         case \"$uu_id\" in ''|*[!0-9]*) exit 98 ;; esac\n\
-         \"$uutils\" --list >/tmp/td-userland/uutils-list || exit 99\n\
-         rc=0; \"$txt\" grep -F -x stdbuf /tmp/td-userland/uutils-list >/dev/null || rc=$?; [ \"$rc\" = 1 ] || exit 100\n\
-         rc=0; \"$txt\" grep -F -x uname /tmp/td-userland/uutils-list >/dev/null || rc=$?; [ \"$rc\" = 1 ] || exit 101\n\
-         rc=0; \"$txt\" grep -F -x true /tmp/td-userland/uutils-list >/dev/null || rc=$?; [ \"$rc\" = 1 ] || exit 102\n\
-         rc=0; \"$txt\" grep -F -x false /tmp/td-userland/uutils-list >/dev/null || rc=$?; [ \"$rc\" = 1 ] || exit 103\n\
+         td_id=$(\"$util\" id -u)\n\
+         case \"$td_id\" in ''|*[!0-9]*) exit 98 ;; esac\n\
          printf '%s\\n' TD-USERLAND-OK\n"
     );
     let out = runner
         .store_ns_output(&[sh, "-c", &script], None)
-        .map_err(|e| format!("ripgrep/fd/uutils product proof: {e}"))?;
+        .map_err(|e| format!("ripgrep/fd product proof: {e}"))?;
     if !out.lines().any(|line| line == "TD-USERLAND-OK") {
         return Err(format!(
-            "ripgrep/fd/uutils product proof emitted no success marker: {}",
+            "ripgrep/fd product proof emitted no success marker: {}",
             out.trim()
         ));
     }
     println!(
-        "   [product] ripgrep {rg_version}, fd {fd_version} and uutils {uutils_version}, built with upstream Rust, all ran under own-root /td/store"
+        "   [product] ripgrep {rg_version} and fd {fd_version}, built with upstream Rust, ran under own-root /td/store"
     );
     Ok(())
 }
@@ -196,11 +187,9 @@ mod tests {
         super::ensure_declared(declared).unwrap();
         // A drift either way is refused, not built.
         for drifted in [
-            &["ripgrep", "fd", "uutils"][..],
-            &["ripgrep", "fd", "uutils", "td-sh", "td-txt", "td-util"],
-            &[
-                "ripgrep", "fd", "uutils", "td-sh", "td-util", "td-txt", "gawk",
-            ],
+            &["ripgrep", "fd"][..],
+            &["ripgrep", "fd", "td-sh", "td-txt", "td-util"],
+            &["ripgrep", "fd", "td-sh", "td-util", "td-txt", "gawk"],
         ] {
             let refused = super::ensure_declared(drifted).unwrap_err();
             assert!(refused.contains("change both together"), "{refused}");

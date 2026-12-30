@@ -8545,7 +8545,6 @@ mod tests {
                 "td-util",
                 "td-vm-guest",
                 "td-web",
-                "uutils",
                 "zlib-x86-64",
             ]
         );
@@ -10686,7 +10685,6 @@ chmod 755 '{}'
                 "rust-toolchain",
                 "ripgrep",
                 "fd",
-                "uutils",
                 "td-sh",
                 "td-util",
                 "td-txt"
@@ -10719,7 +10717,7 @@ chmod 755 '{}'
         assert!(free.ensure_build_allowed("system-x86-64").is_ok());
         assert_eq!(free.allowed_builds_env(), None);
         let confined = shared_test_runner(&lw).with_allowed_builds(stems);
-        assert!(confined.ensure_build_allowed("uutils").is_ok());
+        assert!(confined.ensure_build_allowed("ripgrep").is_ok());
         let refused = confined.ensure_build_allowed("system-x86-64").unwrap_err();
         assert!(refused.contains("extra_builds"), "{refused}");
         // Each build entry asks first, before any I/O this inert runner
@@ -10746,9 +10744,9 @@ chmod 755 '{}'
         // A runner confined again holds to both.
         let set = |s: &[&str]| s.iter().map(|x| (*x).to_string()).collect::<BTreeSet<_>>();
         let nested = shared_test_runner(&lw)
-            .with_allowed_builds(set(&["fd", "uutils"]))
-            .with_allowed_builds(set(&["uutils", "hello"]));
-        assert_eq!(nested.allowed_builds_env().as_deref(), Some("uutils"));
+            .with_allowed_builds(set(&["fd", "ripgrep"]))
+            .with_allowed_builds(set(&["ripgrep", "hello"]));
+        assert_eq!(nested.allowed_builds_env().as_deref(), Some("ripgrep"));
         let _ = fs::remove_dir_all(&lw);
     }
 
@@ -10759,17 +10757,17 @@ chmod 755 '{}'
     /// beside a reached entry too, so the gate runs every check.
     #[test]
     fn a_recipe_source_reaches_the_checks_of_its_readers() {
-        // uutils is in rust-toolchain's declared builds and an input of
+        // ripgrep is in rust-toolchain's declared builds and an input of
         // rust-toolchain-test.
         for scope in [
-            "recipes/src/recipes/uutils.rs",
-            "recipes/locks/uutils/Cargo.lock",
+            "recipes/src/recipes/ripgrep.rs",
+            "recipes/locks/ripgrep/Cargo.lock",
         ] {
             let reach = checks_reaching(&[scope]).expect(scope);
             for check in ["rust-toolchain-test", "rust-toolchain"] {
                 assert!(reach.contains_key(check), "{scope}: {reach:?}");
             }
-            // Below the Rust toolchain, nothing builds uutils.
+            // Below the Rust toolchain, nothing builds ripgrep.
             assert!(
                 !reach.contains_key("build-root-hello-test"),
                 "{scope}: {reach:?}"
@@ -10803,7 +10801,7 @@ chmod 755 '{}'
             "recipes/src/recipes/noto-fonts.rs",
         ] {
             assert!(checks_reaching(&[scope]).is_err(), "{scope}");
-            let beside = ["recipes/src/recipes/uutils.rs", scope];
+            let beside = ["recipes/src/recipes/ripgrep.rs", scope];
             assert!(checks_reaching(&beside).is_err(), "{scope}");
         }
     }
@@ -11310,16 +11308,16 @@ chmod 755 '{}'
                 .map(|(n, d)| ((*n).to_string(), (*d).to_string()))
                 .collect()
         };
-        let was = c(&[("check", "a"), ("recipe uutils", "b"), ("lock x", "c")]);
-        let now = c(&[("check", "a"), ("recipe uutils", "B"), ("sources fd", "d")]);
+        let was = c(&[("check", "a"), ("recipe ripgrep", "b"), ("lock x", "c")]);
+        let now = c(&[("check", "a"), ("recipe ripgrep", "B"), ("sources fd", "d")]);
         assert_ne!(verdict_key_of(&was), verdict_key_of(&now));
         assert_eq!(
             component_changes(&was, &now, 12),
-            "changed recipe uutils, new sources fd, gone lock x"
+            "changed recipe ripgrep, new sources fd, gone lock x"
         );
         assert_eq!(
             component_changes(&was, &now, 1),
-            "changed recipe uutils, and 2 more"
+            "changed recipe ripgrep, and 2 more"
         );
         let text = serialize_check_verdict_memo("k1", &was);
         assert!(parse_check_verdict_memo(&text, "k1"));
@@ -11343,7 +11341,7 @@ chmod 755 '{}'
             .unwrap();
         let said = why("k2");
         assert!(said.starts_with("since the last pass here"), "{said}");
-        assert!(said.ends_with("changed recipe uutils, new sources fd, gone lock x"));
+        assert!(said.ends_with("changed recipe ripgrep, new sources fd, gone lock x"));
         fs::write(
             runner.check_verdict_memo_path("td-sh-test", 1, "k1"),
             serialize_check_verdict_memo("k1", &[]),
@@ -11770,10 +11768,10 @@ chmod 755 '{}'
             "a recipe check runs no boot harness: {names:?}"
         );
         for name in [
-            "recipe uutils",
-            "sources uutils",
-            "lock recipes/locks/uutils/Cargo.lock",
-            "seed uutils-source",
+            "recipe ripgrep",
+            "sources ripgrep",
+            "lock recipes/locks/ripgrep/Cargo.lock",
+            "seed ripgrep-source",
             "check-body",
         ] {
             assert!(names.contains(&name), "{name}: {names:?}");
@@ -12100,19 +12098,19 @@ chmod 755 '{}'
         };
         let was = c(&[
             ("check", "1"),
-            ("recipe uutils", "2"),
+            ("recipe ripgrep", "2"),
             ("builder-engine", "3"),
             ("evaluator", "4"),
         ]);
         let engine = c(&[
             ("check", "1"),
-            ("recipe uutils", "2"),
+            ("recipe ripgrep", "2"),
             ("builder-engine", "x"),
             ("evaluator", "4"),
         ]);
         let both = c(&[
             ("check", "1"),
-            ("recipe uutils", "2"),
+            ("recipe ripgrep", "2"),
             ("builder-engine", "x"),
             ("evaluator", "y"),
         ]);
@@ -12123,14 +12121,14 @@ chmod 755 '{}'
         // Any other component beside them runs the check.
         let recipe = c(&[
             ("check", "1"),
-            ("recipe uutils", "z"),
+            ("recipe ripgrep", "z"),
             ("builder-engine", "x"),
             ("evaluator", "4"),
         ]);
         assert!(!engine_only_change(&was, &recipe));
         let script = c(&[
             ("check", "9"),
-            ("recipe uutils", "2"),
+            ("recipe ripgrep", "2"),
             ("builder-engine", "3"),
             ("evaluator", "4"),
         ]);

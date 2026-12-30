@@ -6,7 +6,7 @@ use crate::types::{CheckRunner, Recipe, RecipeCheck, Step};
 // This asserts — per repo policy that recipes test their output — that the
 // shipped td-txt binary is the self-contained STATIC ELF its /bin slots require
 // (`grep` and `sed` are reached from scripts that run before, or instead of, the
-// dynamic uutils glibc closure). It re-proves, with an independent readelf walk,
+// dynamic glibc closure). It re-proves, with an independent readelf walk,
 // what the producer's `assert_static` fail-closes on:
 //   1. td-txt is an ELF64 x86-64 *executable* (readelf: class ELF64, machine
 //      x86-64, type EXEC) — EXEC (not DYN) is the non-PIE static shape,

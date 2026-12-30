@@ -436,13 +436,6 @@ const WATCHES: &[(&str, Watch)] = &[
         },
     ),
     (
-        "uutils-source",
-        Watch::Index {
-            index: "https://index.crates.io/co/re/coreutils",
-            pattern: "\"vers\":\"{}\"",
-        },
-    ),
-    (
         "zlib-x86-64-source",
         Watch::Index {
             index: GIT_ZLIB,

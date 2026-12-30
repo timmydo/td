@@ -603,8 +603,8 @@ A recipe file, and a file under `recipes/src/recipes` only recipes
 embed, is not in that fingerprint: it keys the checks whose closure holds
 a recipe that reads it, by that recipe's source digest (its own file,
 what it embeds, and the files of the recipes whose modules it names,
-transitively), so a uutils bump re-keys only the check that builds
-uutils. A recipe file the evaluator's own code reads stays in the
+transitively). A ripgrep update therefore re-keys only the checks that
+build ripgrep. A recipe file the evaluator's own code reads stays in the
 fingerprint and re-keys every check, as fixtures and probes do. The boot
 harnesses — `checks/native_boot` and the host-command modules beside it,
 and the td-ui, td-widgets, td-font, td-coverage and td-compositor font
@@ -621,7 +621,7 @@ passes").
 
 A check that runs says why in its log, as `[memo] CHECK runs (key K):
 ...`: the key's components that changed since the pass it recorded last
-(`changed recipe uutils, changed sources uutils, changed lock ...`), or
+(`changed recipe ripgrep, changed sources ripgrep, changed lock ...`), or
 that it has none on record, or that `TD_CHECK_FULL` is set. Every check
 run, memoized or not, appends a line to
 `~/.td/build-daemon/check-history.jsonl` — outcome, wall time, key, and
@@ -1003,9 +1003,9 @@ a file a recipe embeds (a `.mk`, a patch, a fixture) reaches that recipe,
 and `recipes/locks/<dir>/` reaches the recipes whose cargo lock lies
 there; each reached recipe then reaches the recipes naming its module, in
 turn. The gate runs the checks whose closure, including the builds their
-runner declares, holds a reached recipe. So a uutils bump runs the one
-check that builds uutils, not every check above the toolchain. Anything
-else under `recipes/` — the shared modules, the evaluator, `build.rs` — is
+runner declares, holds a reached recipe. A ripgrep update therefore
+runs only the checks that build ripgrep. Anything else under `recipes/` —
+the shared modules, the evaluator, `build.rs` — is
 compiled into every recipe and runs every check. The gate prints, for
 each check it runs, `reach: CHECK: WHY`, naming the recipe and path that
 reached it, so a scope that ran more than expected explains itself. A

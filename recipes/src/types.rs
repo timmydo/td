@@ -536,9 +536,7 @@ impl CheckRunner {
             // it just made, then runs it under td-sh with td-util's mkdir
             // and td-txt's grep, none of which the toolchain's closure holds
             // (checks/rust_toolchain.rs).
-            CheckRunner::RustToolchain => {
-                &["ripgrep", "fd", "uutils", "td-sh", "td-util", "td-txt"]
-            }
+            CheckRunner::RustToolchain => &["ripgrep", "fd", "td-sh", "td-util", "td-txt"],
             // The shim, apart from the runner, whose build reads nothing of td.
             CheckRunner::TlsSuite => &["td-tls-peers"],
             CheckRunner::BuildOnly | CheckRunner::Tzdata | CheckRunner::SshInterop => &[],
@@ -1262,12 +1260,12 @@ mod tests {
     #[test]
     fn deployment_steps_emit_the_engine_dispatch_shape() {
         let closure = Step::StageRuntimeClosure {
-            roots: vec!["{in:uutils}".into()],
+            roots: vec!["{in:fd}".into()],
             dest: "{root}/real-root".into(),
         };
         assert_eq!(
             closure.to_json().to_canonical(),
-            r#"{"stageRuntimeClosure":{"dest":"{root}/real-root","roots":["{in:uutils}"]}}"#
+            r#"{"stageRuntimeClosure":{"dest":"{root}/real-root","roots":["{in:fd}"]}}"#
         );
 
         let pack = Step::PackErofs {

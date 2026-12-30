@@ -589,7 +589,6 @@ mod tests {
                 "td-tls-peers",
                 "td-web",
                 "td-x509-limbo",
-                "uutils",
             ]
         );
     }
@@ -1324,13 +1323,13 @@ mod named_dirs_tests {
         }
         for per_recipe in [
             "recipes/src/recipes/zlib-x86-64.rs",
-            "recipes/src/recipes/uutils.rs",
+            "recipes/src/recipes/ripgrep.rs",
         ] {
             assert!(!files.contains(&per_recipe), "{per_recipe} fingerprinted");
         }
         let digest = |s| recipe_source_digest(s).expect(s);
-        assert_ne!(digest("uutils"), digest("fd"));
-        assert_eq!(digest("uutils").len(), 64);
+        assert_ne!(digest("ripgrep"), digest("fd"));
+        assert_eq!(digest("ripgrep").len(), 64);
         // Every recipe has one, and none is the empty set's: each reads at
         // least its own file.
         const EMPTY: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";

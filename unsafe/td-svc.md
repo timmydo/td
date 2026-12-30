@@ -5,19 +5,14 @@ roster; read it first.
 
 The `td-svc` service supervisor, whose one `syscall2` body in
 `td-svc/src/sys.rs` carries EXACTLY ONE syscall — `kill(2)` — reached
-only from the single `send_signal` in `supervise.rs`. Shelling out to
-the uutils `/bin/kill` instead would trade an `unsafe` block for
-something worse. The supervisor's ability to stop ANYTHING would become
-a runtime dependency on a third-party multicall existing at an absolute
-path and reading `-<pgid>` as a process group rather than as a flag,
-with nothing tying the two together — dropping `kill` from the image's
-applet list would leave every `stop`, every `restart` and the whole
-ordered teardown silently unable to signal, with no build-time
-complaint. It would also cost a `fork`+`exec` per signal on the shutdown
-path and skip td-svc's own stop-path tests on any host lacking
-`/bin/kill`, so the code most needing coverage would be the code least
-often run. Deliberately NOT in that surface: `killpg(2)` (it is
-`kill(2)` with a negated argument), the `rt_sig*` family (td-svc
+only from the single `send_signal` in `supervise.rs`. Calling td-util's
+`/bin/kill` would make service shutdown depend on the applet's presence
+at that path and its parsing of `-<pgid>` as a process group. Dropping
+`kill` from the image's applet list could break `stop`, `restart` and
+ordered teardown without a build-time error. Each signal would also
+cost a `fork`+`exec` on the shutdown path. Hosts lacking `/bin/kill`
+would skip td-svc's own stop-path tests. The surface excludes `killpg(2)`
+(it is `kill(2)` with a negated argument), the `rt_sig*` family (td-svc
 installs no handlers, and DESIGN.md §5 turns on there being none),
 `getpid`/`getpgid`/`getsid` (`/proc` answers those, and I3 requires
 reading it anyway), and `waitpid` (`Child::wait`/`try_wait` cover it). A

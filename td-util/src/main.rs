@@ -1,29 +1,13 @@
 #![deny(unsafe_code)]
-//! td-util — the static, dependency-free multicall behind td's diagnostics and
-//! PRE-PIVOT userland: the applets that must run where uutils' coreutils cannot,
-//! and that need no syscall surface beyond what safe `std` already exposes.
+//! td-util serves core commands and diagnostics in the image, in both
+//! initramfs archives and during builds. Static linkage lets it run
+//! before the pivot and inside a jail without the host's store.
 //!
-//! Two kinds of caller, one reason. `clear`/`which`/`free`/`ps`/`dmesg`/`hwcheck`/`less`/`reset`
-//! are names uutils does not provide at all — `less` not quite: uutils has a pager
-//! behind a feature flag that compiles a crossterm stack in, which is a dependency
-//! this image does not take, so busybox was being carried for `more` alone.
-//! `sha256sum` and `sha512sum` use td-primitives for their digests.
-//! `cat`/`chmod`/`chown`/`ln`/`mkdir`/`printf`/`readlink`/`rm`/`sleep`/`test` it
-//! DOES provide — dynamically linked, against a runtime closure that the pre-pivot
-//! initramfs has no loader for and that the boot self-check exists to report the
-//! breakage of; `mv` too, for a jailed foreign runtime where /td/store is not
-//! mounted. Both sets need a binary that works when the closure does not, which
-//! is what this one is.
-//!
-//! uutils owns those `/bin` names (the farms are disjoint), so these are reached
-//! as `td-util <applet>` — the same explicit form the `busybox <applet>` calls
-//! they replace used.
-//!
-//! Dispatch is on argv[0]'s basename, the busybox/uutils convention, so a
+//! Dispatch is on argv[0]'s basename, so a
 //! `/bin/<applet> -> td-util` symlink runs that applet. An explicit
 //! `td-util <applet> [args]` form covers the un-symlinked case.
 //!
-//! A third kind replaces busybox in the build graph: `find`, `xargs`, `cmp`,
+//! Build tools include `find`, `xargs`, `cmp`,
 //! `diff`, `od`, `uname`, `gzip`/`gunzip`/`zcat`, `cpio` and `gen_init_cpio`, the tools recipes
 //! and the initramfs build drive. Each takes the subset those callers use and
 //! refuses the rest rather than guessing at it. `gzip` decodes with the engine's

@@ -370,7 +370,7 @@ fn vendor_warm_plan(recipe: &Recipe, dest: &str) -> Result<(Vec<String>, PathBuf
 /// The crates.io package name behind a pinned `<name>-<version>.crate`. Taken by
 /// stripping the recipe's own version rather than splitting on the last hyphen:
 /// the name may itself contain one (`fd-find`), and it need not match the recipe
-/// stem at all (`uutils` builds the `coreutils` crate).
+/// stem at all (`fd` builds the `fd-find` crate).
 fn crate_name_from_pin(file: &str, version: &str) -> Result<String, String> {
     file.strip_suffix(&format!("-{version}.crate"))
         .filter(|name| !name.is_empty())
@@ -628,19 +628,19 @@ mod tests {
             "fd-find"
         );
         assert_eq!(
-            crate_name_from_pin("coreutils-0.9.0.crate", "0.9.0").unwrap(),
-            "coreutils"
+            crate_name_from_pin("ripgrep-14.1.0.crate", "14.1.0").unwrap(),
+            "ripgrep"
         );
-        assert!(crate_name_from_pin("coreutils-0.9.0.crate", "0.9.1").is_err());
+        assert!(crate_name_from_pin("ripgrep-14.1.0.crate", "0.9.1").is_err());
         assert!(crate_name_from_pin("linux-6.6.tar.xz", "6.6").is_err());
         assert!(crate_name_from_pin("-1.0.0.crate", "1.0.0").is_err());
     }
 
     #[test]
     fn malformed_crate_pin_is_not_reinterpreted_as_a_workspace_archive() {
-        let mut recipe = td_recipe::catalog::lookup("uutils").unwrap();
+        let mut recipe = td_recipe::catalog::lookup("fd").unwrap();
         recipe.version = "wrong-version".into();
-        let error = vendor_warm_plan(&recipe, "uutils").unwrap_err();
+        let error = vendor_warm_plan(&recipe, "fd").unwrap_err();
         assert!(
             error.contains("is not `<name>-wrong-version.crate'"),
             "{error}"
@@ -654,17 +654,17 @@ mod tests {
         let root = scratch("vendor-root");
         let graph = recipe_closure(&["system-x86-64"]).unwrap();
         let jobs = cold_vendor_jobs(&root, &graph).unwrap();
-        let uutils = jobs
+        assert!(jobs
             .iter()
-            .find(|j| j.dest == "uutils")
-            .expect("the distro's uutils rung vendors from a committed lock");
+            .all(|job| job.dest != "uutils" && job.args.iter().all(|arg| arg != "coreutils")));
+        let fd = jobs
+            .iter()
+            .find(|j| j.dest == "fd")
+            .expect("the distro's fd rung vendors from a committed lock");
         // Read the version off the recipe rather than writing it down again: a
         // pin bump must not red a test about where the NAME comes from.
-        let version = td_recipe::catalog::lookup("uutils").unwrap().version;
-        assert_eq!(
-            uutils.args,
-            vec!["warm", "crate", "coreutils", &version, "uutils"]
-        );
+        let version = td_recipe::catalog::lookup("fd").unwrap().version;
+        assert_eq!(fd.args, vec!["warm", "crate", "fd-find", &version, "fd"]);
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -681,8 +681,8 @@ mod tests {
             .filter_map(|(stem, recipe)| recipe.cargo_lock.is_some().then_some(stem))
             .collect();
         assert!(
-            locked.contains(&"uutils"),
-            "uutils declares a committed lock but is not in the default graph: {locked:?}"
+            locked.contains(&"fd"),
+            "fd declares a committed lock but is not in the default graph: {locked:?}"
         );
         let lines = vendor_warm_args_for(None).unwrap();
         assert!(lines
@@ -843,13 +843,13 @@ mod tests {
     /// crates.io rung today, which is exactly why nothing would notice.
     #[test]
     fn each_warm_form_is_judged_against_the_lock_td_feed_pins_it_with() {
-        let uutils = td_recipe::catalog::lookup("uutils").unwrap();
-        let (args, lock) = vendor_warm_plan(&uutils, "uutils").unwrap();
+        let fd = td_recipe::catalog::lookup("fd").unwrap();
+        let (args, lock) = vendor_warm_plan(&fd, "fd").unwrap();
         assert_eq!(args.get(1).map(String::as_str), Some("crate"));
         assert_eq!(
             lock,
-            PathBuf::from(".td-build-cache/crate-vendor/uutils/src")
-                .join(format!("coreutils-{}", uutils.version))
+            PathBuf::from(".td-build-cache/crate-vendor/fd/src")
+                .join(format!("fd-find-{}", fd.version))
                 .join("Cargo.lock"),
             "a crates.io rung is pinned by the lock its package ships"
         );
