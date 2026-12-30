@@ -1449,6 +1449,7 @@ const TD_UTIL_APPLETS: &[&str] = &[
     "cut",
     "tr",
     "sort",
+    "fold",
 ];
 
 /// The core file/text userland, served by the uutils `coreutils` multicall (#547). Every
@@ -1461,7 +1462,7 @@ const TD_UTIL_APPLETS: &[&str] = &[
 const UUTILS_APPLETS: &[&str] = &[
     "ls", "cat", "echo", "printf", "cp", "mv", "rm", "mkdir", "rmdir", "ln", "id", "df", "du",
     "chmod", "chown", "sleep", "sync", "date", "whoami", "tty", "dd", "mktemp", "seq", "touch",
-    "mknod", "kill", "readlink", "expr", "install", "mkfifo", "timeout", "fold", "stat",
+    "mknod", "kill", "readlink", "expr", "install", "mkfifo", "timeout", "stat",
 ];
 
 enum CoreProbe {
@@ -4952,6 +4953,7 @@ fn td_util_probe_args(applet: &str) -> &'static str {
 
 fn td_util_probe_command(applet: &str) -> String {
     let whole = match applet {
+        "fold" => Some("/bin/fold -b -w 2 </dev/null"),
         "sort" => Some("/bin/sort /etc/os-release"),
         "tr" => Some("/bin/tr a b </dev/null"),
         "cut" => Some("/bin/cut -d: -f1 /etc/passwd"),
@@ -7801,7 +7803,7 @@ fn render_shape_check(sys: &SystemDef, server_absent_bin: &str) -> String {
      done; \
      uu=\"{root}/real-root{in:uutils}/bin/coreutils\"; uutgt=\"{in:uutils}/bin/coreutils\"; \
      { [ -f \"$uu\" ] && [ -x \"$uu\" ]; } || { echo 'root tree: the uutils coreutils multicall is not packed at real-root{in:uutils}/bin/coreutils - the /bin coreutils symlinks would all dangle (#547)' >&2; exit 1; }; \
-     folded=$(printf 'abcd\\n' | \"$uu\" fold -b -w 2) || exit 1; \
+     folded=$(printf 'abcd\\n' | \"$tdu\" fold -b -w 2) || exit 1; \
      [ \"$folded\" = \"$(printf 'ab\\ncd')\" ] || exit 1; \
      identity=$(\"$uu\" stat -c '%d %i %.9Z' \"$root/bin/sh\") || exit 1; \
      printf '%s\\n' \"$identity\" | grep -Eq '^[0-9]+ [0-9]+ [0-9]+\\.[0-9]{9}$' || exit 1; \
@@ -14819,12 +14821,12 @@ td_login() {
     fn static_core_commands_have_one_provider() {
         const STATIC_CORE: &[&str] = &[
             "uname", "true", "false", "link", "unlink", "basename", "dirname", "pwd", "printenv",
-            "env", "yes", "head", "tail", "wc", "tee", "uniq", "cut", "tr", "sort",
+            "env", "yes", "head", "tail", "wc", "tee", "uniq", "cut", "tr", "sort", "fold",
         ];
         let Step::ToolFarm { links } = post_rust_tool_farm() else {
             panic!("missing build tools");
         };
-        const IMAGE_ONLY: &[&str] = &["link", "unlink", "printenv", "yes"];
+        const IMAGE_ONLY: &[&str] = &["link", "unlink", "printenv", "yes", "fold"];
         for name in STATIC_CORE {
             assert!(
                 TD_UTIL_APPLETS.contains(name),

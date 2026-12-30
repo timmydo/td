@@ -161,6 +161,7 @@ const APPLETS: &[(&str, Applet)] = &[
     ("false", Applet::Bytes(truth::failure)),
     ("find", Applet::Bytes(find::run)),
     ("flock", Applet::Native(flock::run)),
+    ("fold", Applet::Bytes(filters::fold)),
     ("free", Applet::Text(free::run)),
     ("gen_init_cpio", Applet::Text(gen_init_cpio::run)),
     ("gunzip", Applet::Text(gz::gunzip)),

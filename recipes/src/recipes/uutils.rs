@@ -29,6 +29,6 @@ pub fn recipe() -> Recipe {
             "ls", "cat", "echo", "printf", "cp", "mv", "rm", "mkdir", "rmdir", "ln", "id", "df",
             "du", "chmod", "chown", "sleep", "sync", "date", "whoami", "tty", "dd", "mktemp",
             "seq", "touch", "mknod", "kill", "readlink", "expr", "install", "mkfifo", "timeout",
-            "fold", "stat",
+            "stat",
         ])
 }

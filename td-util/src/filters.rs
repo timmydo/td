@@ -913,3 +913,169 @@ pub fn sort(a: &Alloc, mut args: &[OsString]) -> Status {
         Ok(0)
     })
 }
+
+struct Folding {
+    width: usize,
+    bytes: bool,
+}
+
+impl Folding {
+    fn step(&self, col: usize, b: u8) -> usize {
+        match b {
+            8 if !self.bytes => col.saturating_sub(1),
+            13 if !self.bytes => 0,
+            9 if !self.bytes => col.saturating_add(8 - col % 8),
+            _ => col.saturating_add(1),
+        }
+    }
+
+    fn over(&self, col: usize, b: u8) -> bool {
+        (self.bytes || b != 8) && self.step(col, b) > self.width
+    }
+
+    fn stream(&self, input: &mut dyn std::io::Read, out: &mut dyn Write) -> Work {
+        let mut col = 0;
+        let mut nonempty = false;
+        text::chunks(input, |block| {
+            let mut start = 0;
+            for (i, &b) in block.iter().enumerate() {
+                if b == b'\n' {
+                    col = 0;
+                    nonempty = false;
+                    continue;
+                }
+                if nonempty && self.over(col, b) {
+                    out.write_all(block.get(start..i).unwrap_or_default())?;
+                    out.write_all(b"\n")?;
+                    start = i;
+                    col = 0;
+                }
+                nonempty = true;
+                col = self.step(col, b);
+            }
+            out.write_all(block.get(start..).unwrap_or_default())?;
+            Ok(true)
+        })
+    }
+
+    fn words(
+        &self,
+        a: &Alloc,
+        input: &mut dyn std::io::Read,
+        out: &mut dyn Write,
+        line: &mut Vec<u8>,
+    ) -> Work {
+        line.clear();
+        let mut col = 0;
+        text::chunks(input, |block| {
+            for &b in block {
+                if b == b'\n' {
+                    out.write_all(line)?;
+                    out.write_all(b"\n")?;
+                    line.clear();
+                    col = 0;
+                    continue;
+                }
+                // The suffix after a blank may still fill the next line.
+                while !line.is_empty() && self.over(col, b) {
+                    let n = line
+                        .iter()
+                        .rposition(|c| matches!(c, b' ' | b'\t'))
+                        .map_or(line.len(), |i| i + 1);
+                    out.write_all(line.get(..n).unwrap_or_default())?;
+                    out.write_all(b"\n")?;
+                    line.drain(..n);
+                    col = line.iter().fold(0, |c, &byte| self.step(c, byte));
+                }
+                allocation::push_in(a, line, b)?;
+                col = self.step(col, b);
+            }
+            Ok(true)
+        })?;
+        out.write_all(line)?;
+        Ok(())
+    }
+}
+
+pub fn fold(a: &Alloc, mut args: &[OsString]) -> Status {
+    if let Some(info) = text::info(args, "fold", "[-bs] [-w WIDTH] [FILE...]") {
+        return info;
+    }
+    text::run("fold", |out| {
+        let (mut width, mut bytes, mut words) = (80, false, false);
+        while let Some(mut flags) = option(&mut args) {
+            if flags.first().is_some_and(u8::is_ascii_digit) {
+                width = positive(flags)?;
+                continue;
+            }
+            while let Some((&f, rest)) = flags.split_first() {
+                match f {
+                    b'b' => bytes = true,
+                    b's' => words = true,
+                    b'w' => {
+                        width = positive(argument(rest, &mut args)?)?;
+                        break;
+                    }
+                    _ => return Err(Usage("usage: fold [-bs] [-w WIDTH] [FILE...]")),
+                }
+                flags = rest;
+            }
+        }
+        let fold = Folding { width, bytes };
+        let mut line = Vec::new();
+        text::files("fold", args, |_, input| {
+            if words {
+                fold.words(a, input, out, &mut line)
+            } else {
+                fold.stream(input, out)
+            }
+        })
+    })
+}
+
+#[cfg(test)]
+mod fold_tests {
+    use super::*;
+
+    #[test]
+    fn word_wrapping_recovers_from_each_failed_reservation() {
+        let wrap = Folding {
+            width: 19,
+            bytes: false,
+        };
+        let run = |a: &Alloc| -> Work {
+            let mut out = Vec::new();
+            wrap.words(
+                a,
+                &mut b"hello verylongwordhere\n".as_slice(),
+                &mut out,
+                &mut Vec::new(),
+            )?;
+            assert_eq!(out, b"hello \nverylongwordhere\n");
+            Ok(())
+        };
+        let success = (0..32).find(|&n| match run(&Alloc::new(n)) {
+            Ok(()) => true,
+            Err(err) => {
+                assert!(matches!(err, text::Error::Memory), "{err:?}");
+                false
+            }
+        });
+        assert!(success.is_some_and(|n| n > 0));
+        let unlimited = Alloc::UNLIMITED;
+        assert!(run(&unlimited).is_ok());
+    }
+
+    #[test]
+    fn plain_wrap_carries_column_between_chunks() {
+        let wrap = Folding {
+            width: 32768,
+            bytes: false,
+        };
+        let data = [b'x'; 32769];
+        let mut out = Vec::new();
+        assert!(wrap.stream(&mut data.as_slice(), &mut out).is_ok());
+        assert_eq!(out.len(), 32770);
+        assert!(out.ends_with(b"x\nx"));
+    }
+}
