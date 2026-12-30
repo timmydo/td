@@ -349,17 +349,15 @@ fn again(e: &Failure) -> bool {
     moved || unanswered(e)
 }
 
-/// Whether the database did not answer, as while the forge restarts.
+/// Whether the database did not answer, as while the forge restarts, or did
+/// nothing for want of room or time.
 pub(super) fn unanswered(e: &Failure) -> bool {
-    use td_db_client::client::{Error, Refusal};
+    use td_db_client::client::Error;
     match e {
         Failure::Io(e) => e.kind() == io::ErrorKind::WouldBlock,
         Failure::Unreached(_) => true,
-        Failure::Database(e) => matches!(
-            e,
-            Error::Send(_) | Error::Receive(_) | Error::Refused(Refusal::Busy)
-        ),
-        _ => false,
+        Failure::Database(Error::Send(_) | Error::Receive(_)) => true,
+        e => e.passing().is_some(),
     }
 }
 
@@ -1037,17 +1035,22 @@ mod tests {
 
     #[test]
     fn only_a_change_or_a_lost_answer_is_looked_at_again() {
+        use td_db_client::client::{Error, Refusal};
+        use td_db_client::wire::AbortReason;
         for e in [
             refs::Error::Stale.into(),
             Failure::ChecksPass,
             io::Error::from(io::ErrorKind::WouldBlock).into(),
             Failure::Unreached(io::ErrorKind::NotFound.into()),
+            Failure::Database(Error::Aborted(AbortReason::Space)),
+            Failure::Database(Error::Refused(Refusal::Busy)),
         ] {
             assert!(again(&e));
         }
         for e in [
             Failure::MergeUnchecked,
             Failure::CandidateMismatch,
+            Failure::Database(Error::Aborted(AbortReason::Budget)),
             io::Error::from(io::ErrorKind::BrokenPipe).into(),
         ] {
             assert!(!again(&e));

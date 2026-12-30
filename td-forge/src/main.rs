@@ -901,7 +901,10 @@ fn report(e: &Failure, err: &mut impl Write) -> io::Result<()> {
         Failure::MergeCommit => writeln!(err, "diff-commit cannot choose a parent for a merge commit"),
         Failure::PathLimit => writeln!(err, "repository path exceeds 4096 bytes or 64 components"),
         Failure::Config => writeln!(err, "set TD_FORGE_RUN to the absolute td-db run directory"),
-        Failure::Database(e) => writeln!(err, "database: {e}"),
+        Failure::Database(cause) => match e.passing() {
+            Some(why) => writeln!(err, "{why}, and nothing was changed by this; try again later"),
+            None => writeln!(err, "database: {cause}"),
+        },
         Failure::Uncertain(e) => writeln!(err, "unknown transaction outcome ({e}), inspect task for assignments or agents and agent-pushes for grants or list-keys for delegated keys or issues and issue-areas for the issue list or ref-log and show-ref for refs or check-log and job-log for checks or feedback and review-log for review decisions or reviews for agents' reviews or mirror-status and mirror-log for mirrors or builders and builder-log for capacity or main-policy, candidate-log, candidate-status and landing-log for integration before retrying"),
         Failure::CheckStarted(e) => writeln!(err, "check started but attempt delivery failed ({e}), inspect check-log and job-log before retrying"),
         Failure::CheckTransport(id) => writeln!(err, "check transport failed for job {id}, reconcile job-log before retrying"),

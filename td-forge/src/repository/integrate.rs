@@ -31,6 +31,7 @@ mod second;
 mod set_main;
 mod size;
 mod stack;
+mod stalled;
 mod standing;
 mod waiting;
 
@@ -290,7 +291,7 @@ pub(crate) fn run(
         let mut retries = standing::Retries::default();
         let mut judged = standing::Judged::default();
         let mut seen = None;
-        return schedule::repeat(command, arg(&seconds)?, || {
+        return schedule::repeat(command, None, arg(&seconds)?, || {
             if sweep.is_none() {
                 issues::begin_landed()?;
             }

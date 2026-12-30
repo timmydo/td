@@ -497,7 +497,8 @@ pub(super) fn run(
         };
         return match delay {
             Some(raw) => {
-                schedule::repeat(command, arg(&raw)?, || peer.batch(admission, None, true))
+                let pass = || peer.batch(admission, None, true);
+                schedule::repeat(command, Some(name), arg(&raw)?, pass)
             }
             None => peer.batch(admission, None, false),
         };

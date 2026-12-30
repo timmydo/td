@@ -260,12 +260,12 @@ pub(super) fn cuts_off() -> bool {
 }
 
 /// Run `f` on the name of `file` in the run directory.
-fn at<T>(file: &str, f: impl FnOnce(&Path) -> io::Result<T>) -> io::Result<T> {
+pub(super) fn at<T>(file: &str, f: impl FnOnce(&Path) -> io::Result<T>) -> io::Result<T> {
     let run = std::env::var_os(RUN).ok_or_else(invalid)?;
     f(ready::child_path(run.as_ref(), file, &mut [0; 4096])?)
 }
 
-fn write(file: &str, bytes: &[u8]) -> io::Result<()> {
+pub(super) fn write(file: &str, bytes: &[u8]) -> io::Result<()> {
     let run = File::open(std::env::var_os(RUN).ok_or_else(invalid)?)?;
     td_fs::replace_cache(&run, file.as_ref(), bytes)
 }

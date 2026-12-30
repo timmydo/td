@@ -1,9 +1,11 @@
 //! One connection to the forge role. Each lease check uses a pinned snapshot.
 use super::*;
 use std::os::unix::net::UnixStream;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use td_alloc::Budget;
-use td_db_client::client::{Client, Continuation, Error, Outcome, Transport, TransportError};
+use td_db_client::client::{
+    Client, Continuation, Error, Outcome, Refusal, Transport, TransportError,
+};
 use td_db_client::schema::Schema;
 use td_db_client::wire::{self, AbortReason, Ready, TxnHead};
 
@@ -18,6 +20,94 @@ pub(crate) fn schema_version() -> Option<u64> {
         .strip_suffix(';')?
         .parse()
         .ok()
+}
+
+/// How long one connection asks the store again, in all. A store that is
+/// full grows for the first request it refuses: its least step, 8 MiB,
+/// takes 9 s on a disk of 1 MB/s, and a checkpoint may come before it. With
+/// the 5 s of the last try this ends before the 30 s do that a gateway waits
+/// for a page.
+const ASK: Duration = Duration::from_secs(20);
+/// The first pause before asking again, doubled each time, and the longest.
+const PAUSE: (Duration, Duration) = (Duration::from_millis(50), Duration::from_secs(1));
+
+/// Why the store did nothing of a request, where that passes by itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Passing {
+    /// It has no room, and grows or waits for some.
+    Room,
+    /// It is busy, or did not come to the request in time.
+    Busy,
+}
+
+/// The one list of the answers that pass by themselves. Each says that
+/// nothing was applied; one that leaves this open is `Failure::Uncertain`.
+fn passing(e: &Error) -> Option<Passing> {
+    match e {
+        Error::Aborted(AbortReason::Space) => Some(Passing::Room),
+        Error::Aborted(AbortReason::Deadline) | Error::Refused(Refusal::Busy) => {
+            Some(Passing::Busy)
+        }
+        _ => None,
+    }
+}
+
+impl Failure {
+    pub(crate) fn passing(&self) -> Option<Passing> {
+        match self {
+            Self::Database(e) => passing(e),
+            _ => None,
+        }
+    }
+}
+
+impl Passing {
+    /// What a push is told of its branch.
+    pub(super) fn unchanged(self) -> &'static str {
+        match self {
+            Self::Room => {
+                "the forge's store has no room now, the branch was not changed; push again later"
+            }
+            Self::Busy => "the forge's store is busy, the branch was not changed; push again later",
+        }
+    }
+}
+
+impl std::fmt::Display for Passing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Room => "the forge's store has no room now",
+            Self::Busy => "the forge's store is busy",
+        })
+    }
+}
+
+/// What is left of `ASK`.
+struct Patience {
+    left: Duration,
+    pause: Duration,
+}
+
+impl Patience {
+    fn new(left: Duration) -> Self {
+        let (pause, _) = PAUSE;
+        Self { left, pause }
+    }
+
+    /// Wait before a request that was refused is sent again. False once the
+    /// time is over, which the try since `begun` counts against.
+    fn again(&mut self, begun: Instant) -> bool {
+        self.left = self.left.saturating_sub(begun.elapsed());
+        if self.left.is_zero() {
+            return false;
+        }
+        let pause = self.pause.min(self.left);
+        std::thread::sleep(pause);
+        self.left -= pause;
+        let (_, longest) = PAUSE;
+        self.pause = (self.pause * 2).min(longest);
+        true
+    }
 }
 
 struct Socket(UnixStream);
@@ -47,6 +137,7 @@ impl From<Error> for Failure {
 pub(super) struct Db<'s> {
     client: Client<'s, Socket>,
     pub ready: Ready,
+    patience: Patience,
 }
 
 pub(super) fn connect<T>(f: impl FnOnce(&mut Db<'_>) -> Result<T, Failure>) -> Result<T, Failure> {
@@ -58,15 +149,28 @@ pub(super) fn connect<T>(f: impl FnOnce(&mut Db<'_>) -> Result<T, Failure>) -> R
     if run.is_empty() || !path.is_absolute() || path.as_os_str().len() > 107 {
         return Err(Failure::Config);
     }
-    td_fs::check_server_socket(path).map_err(Failure::Unreached)?;
-    let stream = UnixStream::connect(path).map_err(Failure::Unreached)?;
-    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(30)))?;
     let budget = Budget::new(16 << 20).map_err(|_| refs::Error::Allocation)?;
     let schema = Schema::parse(SCHEMA, &budget).map_err(|_| invalid())?;
-    let mut client = Client::new(Socket(stream), &schema, &budget)?;
-    let ready = client.hello(&Sha256::digest(SCHEMA), "td-forge")?;
-    f(&mut Db { client, ready })
+    let mut patience = Patience::new(ASK);
+    let (client, ready) = loop {
+        let begun = Instant::now();
+        td_fs::check_server_socket(path).map_err(Failure::Unreached)?;
+        let stream = UnixStream::connect(path).map_err(Failure::Unreached)?;
+        stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(30)))?;
+        let mut client = Client::new(Socket(stream), &schema, &budget)?;
+        match client.hello(&Sha256::digest(SCHEMA), "td-forge") {
+            Ok(ready) => break (client, ready),
+            // With every connection in use the server closes this one.
+            Err(e) if passing(&e).is_some() && patience.again(begun) => {}
+            Err(e) => return Err(e.into()),
+        }
+    };
+    f(&mut Db {
+        client,
+        ready,
+        patience,
+    })
 }
 
 impl Db<'_> {
@@ -104,13 +208,21 @@ impl Db<'_> {
         &mut self,
         read: impl FnOnce(&mut Self) -> Result<T, Failure>,
     ) -> Result<T, Failure> {
-        self.client.begin(30000)?;
+        loop {
+            let begun = Instant::now();
+            match self.client.begin(30000) {
+                Ok(_) => break,
+                Err(e) if passing(&e).is_some() && self.patience.again(begun) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
         let result = read(self)?;
         self.client.end()?;
         Ok(result)
     }
 
-    // Only a rejected generation guard can be retried automatically.
+    /// False if a rejected generation guard applied nothing: the caller reads
+    /// again and sends another. An answer that passes is asked for again here.
     pub fn txn(&mut self, calls: &[CallIn<'_>]) -> Result<bool, Failure> {
         self.returning(calls, &mut |_| {})
     }
@@ -142,8 +254,26 @@ impl Db<'_> {
             *statement = call.statement;
         }
         let schema = self.client.schema();
-        crate::meter::transaction();
-        match timed("transaction", || self.client.txn(&head, calls)) {
+        let outcome = loop {
+            let begun = Instant::now();
+            crate::meter::transaction();
+            let outcome = timed("transaction", || self.client.txn(&head, calls));
+            let refused = match &outcome {
+                Outcome::Aborted { reason, .. } => Error::Aborted(*reason),
+                Outcome::Refused(r) => Error::Refused(*r),
+                _ => break outcome,
+            };
+            if passing(&refused).is_none() || !self.patience.again(begun) {
+                break outcome;
+            }
+            // On a connection that ended meanwhile, as when the store stops,
+            // another try would leave open what this answer settles.
+            match self.client.now() {
+                Ok(_) | Err(Error::Refused(Refusal::Busy)) => {}
+                Err(_) => return Err(refused.into()),
+            }
+        };
+        match outcome {
             Outcome::Committed { result, .. } => {
                 let statements = statements.get(..calls.len()).unwrap_or_default();
                 // The rows were checked as the reply was read.
@@ -184,5 +314,59 @@ impl Db<'_> {
             Outcome::NotSent(e) => Err(e.into()),
             Outcome::Unknown(e) => Err(Failure::Uncertain(e)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only what says that nothing was applied is asked for again.
+    #[test]
+    fn an_answer_that_leaves_the_outcome_open_does_not_pass() {
+        let room = Some(Passing::Room);
+        let busy = Some(Passing::Busy);
+        let lost = Error::Refused(Refusal::Fatal);
+        for (e, want) in [
+            (Error::Aborted(AbortReason::Space), room),
+            (Error::Aborted(AbortReason::Deadline), busy),
+            (Error::Refused(Refusal::Busy), busy),
+            // Of a request that ran, or may have.
+            (Error::Refused(Refusal::Deadline), None),
+            (lost, None),
+            (Error::Aborted(AbortReason::Budget), None),
+        ] {
+            assert_eq!(Failure::Database(e).passing(), want, "{e:?}");
+        }
+        assert_eq!(Failure::Uncertain(lost).passing(), None);
+    }
+
+    /// The pauses double up to the longest, and end with the time, which
+    /// the tries count against.
+    #[test]
+    fn asking_again_ends_with_its_time() {
+        let time = Duration::from_millis(400);
+        let mut p = Patience::new(time);
+        let start = Instant::now();
+        let mut pauses = vec![];
+        loop {
+            pauses.push(p.pause);
+            if !p.again(Instant::now()) {
+                break;
+            }
+        }
+        let ms = |n| Duration::from_millis(n);
+        assert!(
+            start.elapsed() >= ms(399) && pauses.len() <= 5,
+            "{pauses:?}"
+        );
+        assert!(pauses.starts_with(&[ms(50), ms(100)]), "{pauses:?}");
+        let mut p = Patience::new(time);
+        let long_ago = Instant::now().checked_sub(time);
+        assert!(long_ago.is_some_and(|begun| !p.again(begun)));
+        let (_, longest) = PAUSE;
+        p.pause = longest;
+        p.left = longest * 2;
+        assert!(p.again(Instant::now()) && p.pause == longest);
     }
 }

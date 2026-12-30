@@ -23,17 +23,22 @@ pub(super) fn committer<'a>(identity: &str, buf: &'a mut [u8; 1024]) -> Result<&
     Ok(who)
 }
 
+/// A `name` tells processes of one role apart.
 pub(super) fn repeat(
     role: &str,
+    name: Option<&str>,
     seconds: &str,
     mut pass: impl FnMut() -> Result<(), Failure>,
 ) -> Result<(), Failure> {
     let delay = jobs::interval(seconds)?.ok_or(Failure::Usage)?;
     let mut wait = delay;
+    let mut stalled = stalled::Service::new(role, name);
     loop {
         use io::ErrorKind::*;
-        use td_db_client::client::{Error, Refusal};
-        let error = match pass() {
+        use td_db_client::client::Error;
+        let result = pass();
+        stalled.tell(result.as_ref().err().and_then(Failure::passing));
+        let error = match result {
             Ok(()) => {
                 wait = delay;
                 std::thread::sleep(delay);
@@ -41,7 +46,9 @@ pub(super) fn repeat(
             }
             Err(e) => e,
         };
+        let lack = error.passing();
         let cause: &dyn std::fmt::Display = match &error {
+            _ if lack.is_some() => lack.as_ref().map_or(&"", |why| why),
             Failure::Io(e) | Failure::Unreached(e)
                 if matches!(
                     e.kind(),
@@ -56,9 +63,7 @@ pub(super) fn repeat(
             {
                 e
             }
-            Failure::Database(
-                e @ (Error::Send(_) | Error::Receive(_) | Error::Refused(Refusal::Busy)),
-            ) => e,
+            Failure::Database(e @ (Error::Send(_) | Error::Receive(_))) => e,
             Failure::MirrorTransport => &"mirror publication unconfirmed",
             Failure::MirrorSending => &"another process still sends to this mirror",
             _ => return Err(error),
@@ -259,12 +264,33 @@ mod tests {
             Refusal::Denied,
         ] {
             let mut passes = 0;
-            let result = repeat("queue", "1", || {
+            let result = repeat("queue", None, "1", || {
                 passes += 1;
                 assert_eq!(passes, 1);
                 Err(Failure::Database(Error::Refused(refusal)))
             });
             assert!(matches!(result, Err(Failure::Database(Error::Refused(r))) if r==refusal));
         }
+    }
+
+    #[test]
+    fn a_full_or_busy_store_ends_no_live_queue() {
+        use td_db_client::wire::AbortReason;
+        let mut answers = [
+            Error::Aborted(AbortReason::Space),
+            Error::Refused(Refusal::Busy),
+            Error::Aborted(AbortReason::Deadline),
+            Error::Aborted(AbortReason::Budget),
+        ]
+        .into_iter();
+        let result = repeat("queue", None, "1", || match answers.next() {
+            Some(e) => Err(Failure::Database(e)),
+            None => Ok(()),
+        });
+        assert!(matches!(
+            result,
+            Err(Failure::Database(Error::Aborted(AbortReason::Budget)))
+        ));
+        assert!(answers.next().is_none());
     }
 }

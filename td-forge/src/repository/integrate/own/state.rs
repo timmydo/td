@@ -207,6 +207,9 @@ pub(super) fn status(
             At(mirror.since_ms)
         )?;
     }
+    for wait in stalled::all(admission)? {
+        writeln!(out, "waits {wait:#}")?;
+    }
     writeln!(out, "update {}", restart::update())?;
     let store = crate::repository::schema_version().unwrap_or(0);
     writeln!(out, "runs {} store {store}", restart::running())?;

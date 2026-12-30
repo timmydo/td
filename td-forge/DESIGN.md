@@ -2878,6 +2878,9 @@ belongs to the line before it. Times are UTC, as in `2026-12-26T21:10Z`.
   the landings, the owner's `set-main` included, that it has not confirmed;
   `32+` is 32 or more. TIME is when main took the first of them, `-` for a
   landing by hand. It is recorded progress: nobody asks the destination;
+- `waits SERVICE room|busy since TIME tried TIME`, one line for each
+  [service](#persistent-services) that the store does nothing for now, as
+  `prepare-live` or `publish-live:NAME`;
 - `update WORD COMMIT job N since TIME`, and `restarts-by TIME` while a
   restart waits. WORD is that of root's update service (`../td-update/ADMIN.md`,
   "Restart when idle"), or `runs` once the system it installed is the running
@@ -2990,12 +2993,52 @@ Only `prepare-live` lands automatically, and only under the owner's
 restoring or replacing the store.
 
 Run immediately and sleep 1 to 3600 seconds between passes.
-After a transient connection error, busy database or unconfirmed
+After a transient connection error, a [store without room or
+time](#a-store-without-room-or-time) or an unconfirmed
 publication, back off and reread durable state. Double the delay
-up to the larger of the configured interval and sixty seconds. Exit on policy or binding mismatch, divergence, a refused rewrite,
+up to the larger of the configured interval and sixty seconds. Exit on
+policy or binding mismatch, divergence, a refused rewrite,
 an outstanding send or uncertain transaction. Supervise each
 process group independently, bound transport time and log failures.
 A restart uses the same durable queue without client-side cursors.
+
+A service whose pass the store refused for room or time writes
+`stalled-SERVICE` in the run directory, which the full store takes nothing
+from: why, and since when. It rewrites the file at each pass so refused and
+removes it at the next other one. `status` and the queue page name each
+service whose file is at most ten minutes old: one that waits tries at least
+each minute, so an older file is of a service that ended. A service with an
+interval above ten minutes is therefore not named all the time it waits.
+
+### A store without room or time
+
+`src/repository/db.rs` has the one list of the store's answers that pass by
+themselves: it has no room for a transaction, it is busy, or the
+transaction's deadline passed. Each says that nothing was applied, so the
+same request, with the same operation ID, is sent again. An answer that
+leaves the outcome open is never one of them: it stays "unknown transaction
+outcome". Before a request is sent again the connection is tried, since on
+one that has ended the next answer would leave open what this one settles.
+
+One connection asks again for 20 s in all, first after 50 ms and at most a
+second apart. A full store grows for the first request it refuses; its
+least step takes 9 s on a disk of 1 MB/s, and a checkpoint may come before
+it. The last try can take 5 s more, and a gateway waits 30 s for a page.
+
+After that:
+
+- a push names each branch as rejected: "the forge's store has no room now,
+  the branch was not changed; push again later", or that it is busy. Of
+  several branches in one push the first that waits in vain is the last that
+  waits, and the others are refused for the same reason at once. So a full
+  store holds a push 25 s at most for each branch it takes and for the one
+  it does not. The sender reads nothing until then. A busy store can also
+  hold the reads before it, which each ask for 20 s;
+- a command says the same of itself, that nothing was changed by this;
+- a page answers 507 for room and 503 for a busy store, and that this was not
+  done;
+- a [service](#persistent-services) and `check-queue` with an interval go on
+  with their next pass.
 
 ### Unattended review preparation
 
@@ -3017,7 +3060,8 @@ Use `once` with a timer or a supervisor deadline. A positive decimal
 interval from 1 through 3600 sleeps that many seconds after each
 iteration and then repeats. Bound the bridge's runtime independently
 in continuous mode. A suite mismatch, transport or storage error
-stops the process. Reconcile any outstanding jobs before replacing
+stops the process, but not a [store without room or
+time](#a-store-without-room-or-time). Reconcile any outstanding jobs before replacing
 them. A restart skips live claims. Multiple processes can share one
 protected queue.
 
@@ -5556,6 +5600,7 @@ transport binding or restore token. Link pending PRs to history.
 The queue page names each mirror that is not `current`, with its state, how
 many landings it is behind and since when, as `status` counts them. An
 update that builds main from such a destination may miss landings.
+It also names each [service](#persistent-services) that waits for the store.
 
 GET with `builders` shows each enrolled machine, its last editor,
 priority and slot limit. List idle and busy sessions. Available

@@ -312,6 +312,7 @@ impl From<Rejection> for Refusal {
     fn from(e: Rejection) -> Self {
         match e {
             Rejection::Unpack(e) if e.is_full() => Self::Ng("repository full", e),
+            Rejection::Unpack(e) if e.passing().is_some() => Self::Ng(failed(&e), e),
             Rejection::Unpack(e) => Self::Unpack(e),
             Rejection::Unrelated => Self::Ng("history meets no tip of main", Failure::StaleTip),
         }
@@ -322,8 +323,14 @@ fn published(outcome: Result<(), Failure>) -> Result<(), Refusal> {
     match outcome {
         Ok(()) => Ok(()),
         Err(e @ Failure::Uncertain(_)) => Err(Refusal::Fatal(e)),
-        Err(e) => Err(Refusal::Ng("branch update failed", e)),
+        Err(e) => Err(Refusal::Ng(failed(&e), e)),
     }
+}
+
+/// Why the branch is as it was.
+fn failed(e: &Failure) -> &'static str {
+    e.passing()
+        .map_or("branch update failed", Passing::unchanged)
 }
 
 impl AgentPush<'_> {
@@ -386,6 +393,8 @@ impl AgentPush<'_> {
         let mut first = None;
         let mut installed = false;
         let mut unpacked = true;
+        // Each branch would wait as long as the first for the same room.
+        let mut waited = None;
         for n in self.bottom_up(admission, &orders, &bytes)? {
             let order = orders.get(n).ok_or_else(invalid)?;
             let repeated = orders
@@ -393,6 +402,8 @@ impl AgentPush<'_> {
                 .is_some_and(|before| before.iter().any(|o| o.name == order.name));
             let result = if repeated {
                 Err(Refusal::Ng("named twice", Failure::BadBranch))
+            } else if let Some(lack) = waited {
+                Err(Refusal::Ng(Passing::unchanged(lack), Failure::Later))
             } else {
                 self.apply(admission, order, &bytes)
             };
@@ -408,6 +419,7 @@ impl AgentPush<'_> {
                     Some("unpacker error")
                 }
                 Err(Refusal::Ng(reason, e)) => {
+                    waited = waited.or(e.passing());
                     first.get_or_insert(e);
                     Some(reason)
                 }
@@ -949,7 +961,7 @@ fn finish(out: &mut impl Write, name: &str, outcome: Result<(), Failure>) -> Res
         Ok(()) => report(out, name, "ok", None).map_err(Failure::Committed),
         Err(e @ Failure::Uncertain(_)) => Err(e),
         Err(e) => {
-            let _ = report(out, name, "ok", Some("branch update failed"));
+            let _ = report(out, name, "ok", Some(failed(&e)));
             Err(e)
         }
     }

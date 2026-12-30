@@ -679,7 +679,7 @@ fn watch(
     let interval = interval(arg(&mode)?)?;
     let argv = program(admission, args)?;
     let mut seen = Seen::default();
-    loop {
+    let mut pass = || {
         schedule::prepare(
             admission,
             path,
@@ -695,9 +695,23 @@ fn watch(
         ] {
             claim(admission, path, &suite, None, dispatch, &mut seen, &mut out)?;
         }
-        let Some(interval) = interval else {
-            return Ok(());
-        };
+        Ok(())
+    };
+    let Some(interval) = interval else {
+        return pass();
+    };
+    let mut stalled = stalled::Service::new("check-queue", None);
+    loop {
+        let result = pass();
+        let lack = result.as_ref().err().and_then(Failure::passing);
+        stalled.tell(lack);
+        match lack {
+            Some(why) => writeln!(
+                io::stderr().lock(),
+                "td-forge: check-queue: {why}, retrying"
+            )?,
+            None => result?,
+        }
         std::thread::sleep(interval);
     }
 }

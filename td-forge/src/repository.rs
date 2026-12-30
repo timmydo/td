@@ -21,7 +21,7 @@ mod objects;
 mod receive;
 pub(super) mod ssh;
 pub(super) mod triage;
-use db::{connect, Db};
+use db::{connect, Db, Passing};
 pub(crate) use db::{schema_version, SCHEMA};
 pub(crate) use objects::room::Room;
 use objects::{Objects, Pack};

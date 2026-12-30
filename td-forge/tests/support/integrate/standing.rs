@@ -26,6 +26,8 @@ mod search;
 mod second;
 #[path = "stack.rs"]
 mod stack;
+#[path = "stalled.rs"]
+mod stalled;
 
 const POLICY: &str = "auto-land.policy";
 

@@ -443,6 +443,16 @@ fn dispatch(
             "The forge's disk is full. Look whether this was done; the operator can free space on it.",
             requested,
         ),
+        Err(e) if e.passing() == Some(Passing::Room) => respond(
+            out,
+            "507 Insufficient Storage",
+            b"The forge's store has no room now, so this was not done. Try it again later. <a href=\"?\">Queue</a>",
+        ),
+        Err(e) if e.passing().is_some() => respond(
+            out,
+            "503 Service Unavailable",
+            b"The forge's store is busy, so this was not done. Try it again later. <a href=\"?\">Queue</a>",
+        ),
         Err(Failure::ChecksPass) => history::problem(
             out,
             "409 Conflict",
@@ -839,6 +849,9 @@ fn inbox(page: &mut Page<'_, impl Reservations>, path: &Path, paired: bool) -> R
         page.markup(format_args!(
             r#"<div class="overview" id="restart">{waiting}</div>"#
         ))?;
+    }
+    for wait in stalled::all(page.admission)? {
+        page.markup(format_args!(r#"<div class="overview">{wait}</div>"#))?;
     }
     behind(page, path)?;
     capacity::full(page, path)?;
