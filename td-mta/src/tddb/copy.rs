@@ -4,6 +4,7 @@
 //! off anywhere goes on with the next one, and nothing is copied twice.
 use super::{
     change::{Calls, Id},
+    emails::Ids,
     publish::{refusal, until, upload, Content, Stop},
     service::{at_epoch, folders, id, known_sequence, sequence_within, Store},
     RoleSocket,
@@ -29,6 +30,7 @@ use td_mta_schema::{
     write::{Failure as Refused, Role, Writer},
 };
 
+mod amend;
 pub mod desk;
 mod folders;
 mod remote;
@@ -36,6 +38,7 @@ mod report;
 mod rows;
 #[cfg(test)]
 mod tests;
+use amend::Here;
 use report::{Known, Place, Report, Why};
 pub use rows::Row;
 
@@ -58,8 +61,8 @@ const PASSES: usize = 4;
 /// How often the store is told how far a copy is, at least while it moves.
 const TELL: Duration = Duration::from_secs(5);
 
-/// How many flags and folders of a message are stored in the Txn that stores
-/// it. The others are left out, and said.
+/// How many flags and folders of a message are stored or changed in one Txn.
+/// The others follow in the next.
 const TOGETHER: usize = 200;
 const _: () = assert!(8 + 2 * TOGETHER as u64 <= td_mta_schema::fit::TXN_CALLS);
 const _: () = assert!(TOGETHER as u64 <= td_mta_schema::fit::TOUCH_CALL_MAILBOXES);
@@ -121,6 +124,8 @@ pub struct Count {
     /// The messages there, and those of them that are here.
     pub there: u64,
     pub here: u64,
+    /// Those that were copied and then deleted here.
+    pub deleted: u64,
     /// Those that cannot be copied.
     pub failed: u64,
     /// The messages that are here without something that they have there,
@@ -241,7 +246,7 @@ enum Listed<'a> {
 }
 
 /// What was noted of an id there.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Noted {
     object: Id,
     state: [u8; 32],
@@ -515,11 +520,13 @@ impl Run<'_> {
             here,
             failed,
             less,
+            deleted,
             unseen,
         } = count;
         let unseen = Known(unseen);
         let head = format_args!(
             "{state}\n{there} messages there\n{here} of them are here\n\
+             {deleted} of them were deleted here\n\
              {failed} could not be copied\n\
              {unseen} more are there, and not in the list that the other server gives\n\
              {less} messages and folders are not the same here\n"
@@ -549,9 +556,9 @@ impl Run<'_> {
         Ok(())
     }
 
-    /// The state of a message here that is as it is there, as far as that can
-    /// be, or with only the first [`TOGETHER`] of its folders and flags.
-    fn wished(&self, message: &Message<'_>, most: usize) -> Result<[u8; 32], Error> {
+    /// The folders here that a message belongs in, at most `most` of them and
+    /// in order.
+    fn places(&self, message: &Message<'_>, most: usize) -> Result<BudgetVec<Id>, Error> {
         let homes = self.homes.try_borrow().map_err(|_| Error::Busy)?;
         let mut folders = BudgetVec::new(self.copy.store.budget).map_err(|_| Error::Capacity)?;
         let known = message.folders().filter_map(|id| home(&homes, id));
@@ -563,52 +570,91 @@ impl Run<'_> {
                 folders.try_push(inbox).map_err(|_| Error::Capacity)?;
             }
         }
-        stored(&mut folders, message, most)
+        folders.sort_unstable();
+        Ok(folders)
     }
 
-    /// Count a message that is here as the copy left it in `state`, and say
-    /// what of it is not as it is there.
-    fn copied(&self, message: &Message<'_>, state: [u8; 32]) -> Result<(), Error> {
-        // It is here, whether or not there is memory to compare it.
-        let is = |most| match self.wished(message, most) {
-            Err(Error::Capacity) => Ok(None),
-            wished => wished.map(|wished| Some(wished == state)),
-        };
-        let whole = is(usize::MAX)?;
-        let is_first = whole == Some(false) && is(TOGETHER)? == Some(true);
+    /// The folders here of a message there, and the state that it has in
+    /// them.
+    fn wished(&self, message: &Message<'_>) -> Result<(BudgetVec<Id>, [u8; 32]), Error> {
+        let places = self.places(message, amend::FOLDERS)?;
+        let flags = message.keywords().take(amend::FLAGS);
+        let state = copying::message_state(&places, flags).map_err(|_| Error::Capacity)?;
+        Ok((places, state))
+    }
+
+    /// Make a message that was copied what it is there now, and say what is
+    /// here then.
+    fn follow(&self, message: &Message<'_>, noted: Noted, looked: bool) -> Result<Here, Halt> {
+        // Else it would leave a folder that is only not known yet.
+        if self.is_early(message, looked)? {
+            return Ok(Here::Unsure);
+        }
+        let done = self.wished(message).map_err(Halt::from);
+        let done = done.and_then(|(places, wished)| {
+            if wished == noted.state {
+                return Ok(Here::As);
+            }
+            // A server that lists only some of its folders, or gives a
+            // message without its flags, does not say that they are gone.
+            let is_placed = message.folders().next().is_some() && !self.is_new(message)?;
+            let wish = amend::Wish {
+                folders: is_placed.then_some(&*places),
+                flags: message.has_flags().then_some(message),
+            };
+            self.patiently(|| self.amend(message.id, noted, &wish))
+        });
+        match done {
+            // It is here, whether or not there is memory to change it.
+            Err(Halt::Store(Error::Capacity)) => Ok(Here::Unsure),
+            done => done,
+        }
+    }
+
+    /// Count a message that was copied, and say what of it is not as it is
+    /// there.
+    fn copied(&self, message: &Message<'_>, is: Here) -> Result<(), Error> {
         let homes = self.homes.try_borrow().map_err(|_| Error::Busy)?;
         let mut report = self.messages.try_borrow_mut().map_err(|_| Error::Busy)?;
         let place = message.folders().find_map(|id| home(&homes, id));
         let place = Place(place.map(|(_, name)| name));
-        let mut some = whole != Some(true);
-        for less in message.less(|id| home(&homes, id).is_some()) {
-            some = true;
-            let id = message.id;
-            report.line(format_args!("message {id:?}{place} is here without {less}"));
-        }
         let id = message.id;
-        if is_first {
-            let folders = message.folders().filter(|id| home(&homes, id).is_some());
-            let (folders, flags) = (folders.count(), message.keywords().count());
-            report.line(format_args!(
-                "message {id:?}{place} is here with at most {TOGETHER} of its {folders} folders \
-                 and {flags} flags"
-            ));
-        } else if whole == Some(false) {
-            report.line(format_args!(
-                "message {id:?}{place} is not in the folders here, or has not the flags, \
-                 that it has there now"
-            ));
-        } else if whole.is_none() {
-            report.line(format_args!(
-                "message {id:?}{place} is here, and there was no memory to compare its folders \
-                 and flags"
-            ));
+        let mut some = false;
+        let mut say = |what: std::fmt::Arguments<'_>| {
+            some = true;
+            report.line(format_args!("message {id:?}{place} {what}"));
+        };
+        match is {
+            Here::As => {
+                for less in message.less(|id| home(&homes, id).is_some()) {
+                    say(format_args!("is here without {less}"));
+                }
+                let folders = message.folders().filter(|id| home(&homes, id).is_some());
+                let (folders, flags) = (folders.count(), message.keywords().count());
+                for (most, all, what) in [
+                    (amend::FOLDERS, folders, "folders"),
+                    (amend::FLAGS, flags, "flags"),
+                ] {
+                    if all > most {
+                        say(format_args!("is here with {most} of its {all} {what}"));
+                    }
+                }
+            }
+            Here::Edited => say(format_args!(
+                "is another way there, and was changed here since it was copied: it stays so"
+            )),
+            Here::Unsure => say(format_args!(
+                "is here, and there was no memory to see to its folders and flags"
+            )),
+            // The report says how many.
+            Here::Deleted => {}
         }
+        let is_here = is != Here::Deleted;
         let count = self.count.get();
         self.count.set(Count {
             there: count.there + 1,
-            here: count.here + 1,
+            here: count.here + u64::from(is_here),
+            deleted: count.deleted + u64::from(!is_here),
             less: count.less + u64::from(some),
             ..count
         });
@@ -650,9 +696,10 @@ impl Run<'_> {
         let mut count = self.count.get();
         let why = match known {
             Ok(Some((total, known))) => {
-                count.here = known.min(total);
-                count.there = total.max(count.here + count.failed);
-                let unseen = count.there - count.here - count.failed;
+                let known = known.min(total);
+                count.here = known.saturating_sub(count.deleted);
+                count.there = total.max(known + count.failed);
+                let unseen = count.there - known - count.failed;
                 count.unseen = Some(unseen);
                 self.count.set(count);
                 return Ok(unseen == 0);
@@ -732,7 +779,7 @@ impl Run<'_> {
                     &[]
                 }
             };
-            for (message, noted) in page.iter().zip(&self.known(page)?) {
+            for (message, (noted, _)) in page.iter().zip(&self.known(page)?) {
                 let size = message.size.unwrap_or(0).min(copying::MESSAGE) as u64;
                 all.there += 1;
                 bytes = bytes.saturating_add(size);
@@ -755,13 +802,36 @@ impl Run<'_> {
         }
     }
 
-    /// What was noted of each message of a page.
-    fn known(&self, page: &[Message<'_>]) -> Result<BudgetVec<Option<Noted>>, Halt> {
-        let mut ids = BudgetVec::new(self.copy.store.budget).map_err(|_| Error::Capacity)?;
+    /// What was noted of each message of a page, and whether it is still
+    /// here.
+    fn known(&self, page: &[Message<'_>]) -> Result<BudgetVec<(Option<Noted>, bool)>, Halt> {
+        let budget = self.copy.store.budget;
+        let mut ids = BudgetVec::new(budget).map_err(|_| Error::Capacity)?;
         for message in page {
             ids.try_push(message.id).map_err(|_| Error::Capacity)?;
         }
-        self.patiently(|| self.read(|db, _| self.noted(db, EMAIL, &ids)))
+        self.patiently(|| {
+            self.read(|db, last| {
+                let mut all = BudgetVec::new(budget).map_err(|_| CAPACITY)?;
+                for noted in &self.noted(db, EMAIL, &ids)? {
+                    all.try_push((*noted, false)).map_err(|_| CAPACITY)?;
+                }
+                for some in all.chunks_mut(256) {
+                    let objects = some.iter().filter_map(|(noted, _)| noted.as_ref());
+                    let objects = objects.map(|noted| &noted.object);
+                    let mut found = BudgetVec::new(budget).map_err(|_| CAPACITY)?;
+                    let asked = Ids::new(budget, 256, objects)?;
+                    asked.query(db, "emails_changed", self.copy.account, (1, 1), |row| {
+                        sequence_within(row, 1, last)?;
+                        found.try_push(id(row, 0)?).map_err(|_| CAPACITY)
+                    })?;
+                    for (noted, is_here) in some.iter_mut() {
+                        *is_here = noted.is_some_and(|noted| found.contains(&noted.object));
+                    }
+                }
+                Ok(all)
+            })
+        })
     }
 
     /// One pass over the folders and messages there.
@@ -784,19 +854,24 @@ impl Run<'_> {
             // is none. This is looked at for a whole page at once, and before
             // any message is held.
             let mut is_new = false;
-            for (message, _) in page.iter().zip(&known).filter(|(_, noted)| noted.is_none()) {
-                is_new |= self.is_new(message)?;
+            for (message, (noted, is_here)) in page.iter().zip(&known) {
+                is_new |= (noted.is_none() || *is_here) && self.is_new(message)?;
             }
             let looked = !is_new || self.look_again(source)?;
-            for (message, noted) in page.iter().zip(&known) {
+            for (message, (noted, is_here)) in page.iter().zip(&known) {
                 let size = message.size.unwrap_or(0) as u64;
                 self.bytes.set(self.bytes.get().saturating_add(size));
-                let state = match noted {
-                    Some(noted) => Ok(noted.state),
+                let noted = match noted {
+                    Some(_) if !is_here => {
+                        self.copied(message, Here::Deleted)?;
+                        self.moving()?;
+                        continue;
+                    }
+                    Some(noted) => Ok(*noted),
                     None => self.message(source, message, looked)?,
                 };
-                match state {
-                    Ok(state) => self.copied(message, state)?,
+                match noted {
+                    Ok(noted) => self.copied(message, self.follow(message, noted, looked)?)?,
                     Err(why) => self.failed(message.id, Some(message), why)?,
                 }
                 self.moving()?;
@@ -846,15 +921,15 @@ impl Run<'_> {
         }
     }
 
-    /// Copy a message that is not here, and give its state here, or why it
-    /// cannot be. `looked` says whether an id that is not in the last list is
-    /// no folder.
+    /// Copy a message that is not here, and give what is noted of it, or why
+    /// it cannot be. `looked` says whether an id that is not in the last list
+    /// is no folder.
     fn message(
         &self,
         source: &mut Source<impl Remote>,
         message: &Message<'_>,
         mut looked: bool,
-    ) -> Result<Result<[u8; 32], Why>, Halt> {
+    ) -> Result<Result<Noted, Why>, Halt> {
         use copying::Error as There;
         let mut own = [0; MAX_ANCHOR_BYTES];
         for all in [true, false] {
@@ -873,7 +948,7 @@ impl Run<'_> {
             let content = Content::of(&bytes).map_err(Halt::from);
             let put = |content| self.patiently(|| self.put(message, content, own, all));
             match content.and_then(put) {
-                Ok(Some(state)) => return Ok(Ok(state)),
+                Ok(Some(noted)) => return Ok(Ok(noted)),
                 Ok(None) => {}
                 Err(Halt::Store(Error::Capacity)) => return Ok(Err(Why::Room)),
                 Err(halt) => return Err(halt),
@@ -919,7 +994,7 @@ impl Run<'_> {
         }
     }
 
-    /// Store a message, unless it is here by now, and give its state here.
+    /// Store a message, unless it is here by now, and give what is noted of it.
     /// None says that it has no folder here, or if `all`, that one of those
     /// that were found here is not here any more. Else it goes to those that
     /// are, or to the inbox.
@@ -929,7 +1004,7 @@ impl Run<'_> {
         content: Content<'_>,
         own: Option<&str>,
         all: bool,
-    ) -> Result<Option<[u8; 32]>, Error> {
+    ) -> Result<Option<Noted>, Error> {
         let Copy { store, account, .. } = self.copy;
         let mut entropy = SystemEntropy::try_new()?;
         let job = self.job();
@@ -951,7 +1026,7 @@ impl Run<'_> {
         loop {
             let found = self.read_with(&mut db, |db, last| {
                 if let Some(noted) = self.one(db, EMAIL, message.id)? {
-                    return Ok(Found::Here(noted.state));
+                    return Ok(Found::Here(noted));
                 }
                 let thread = match message.thread {
                     Some(thread) => self.one(db, THREAD, thread)?,
@@ -987,7 +1062,7 @@ impl Run<'_> {
                 })
             })?;
             let (last, thread, mut objects) = match found {
-                Found::Here(state) => return Ok(Some(state)),
+                Found::Here(noted) => return Ok(Some(noted)),
                 Found::NoFolder => return Ok(None),
                 Found::Not {
                     last,
@@ -995,7 +1070,9 @@ impl Run<'_> {
                     objects,
                 } => (last, thread, objects),
             };
-            let state = stored(&mut objects, message, TOGETHER)?;
+            objects.sort_unstable();
+            let state = copying::message_state(&objects, message.keywords().take(TOGETHER));
+            let state = state.map_err(|_| Error::Capacity)?;
             if sent.is_none() {
                 let content = (content.bytes, &content.digest);
                 sent = Some(upload(&mut db, content, job, |_| Ok(()))?);
@@ -1034,7 +1111,8 @@ impl Run<'_> {
                 note(&mut calls, THREAD, thread, thread_id, &[0; 32], None)?;
             }
             if self.publish(&mut db, last, &calls, job)? {
-                return Ok(Some(state));
+                let object = email;
+                return Ok(Some(Noted { object, state }));
             }
         }
     }
@@ -1204,20 +1282,13 @@ fn insist<R: Remote, V>(
 
 /// What of a message is here.
 enum Found {
-    /// It is, in this state.
-    Here([u8; 32]),
+    Here(Noted),
     NoFolder,
     Not {
         last: u64,
         thread: Option<Id>,
         objects: BudgetVec<Id>,
     },
-}
-
-/// The state of a message in these folders here, with `most` of its flags.
-fn stored(folders: &mut [Id], message: &Message<'_>, most: usize) -> Result<[u8; 32], Error> {
-    folders.sort_unstable();
-    copying::message_state(folders, message.keywords().take(most)).map_err(|_| Error::Capacity)
 }
 
 /// Note what an id there is here. A message's bytes have the digest

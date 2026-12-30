@@ -78,17 +78,24 @@ fn a_message_that_is_here_needs_no_memory() {
     report.clear();
     drop(report);
     let _all = budget.charge(budget.limit() - budget.used()).unwrap();
-    run.copied(&page[0], [0; 32]).unwrap();
+    let noted = Noted {
+        object: [4; 16],
+        state: [0; 32],
+    };
+    let is = run.follow(&page[0], noted, true).unwrap();
+    assert_eq!(is, Here::Unsure);
+    run.copied(&page[0], is).unwrap();
     let expected = Count {
         there: 1,
         here: 1,
         less: 1,
         failed: 0,
+        deleted: 0,
         unseen: None,
     };
     assert_eq!(run.count(), expected);
     let text = run.messages.borrow().to_string();
-    assert!(text.contains("there was no memory to compare"), "{text}");
+    assert!(text.contains("there was no memory to see to"), "{text}");
     assert_eq!(run.tell(None, COPYING, true), Err(Error::Capacity));
     assert_eq!(run.moving(), Ok(()));
 }

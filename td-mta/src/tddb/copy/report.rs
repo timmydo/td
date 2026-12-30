@@ -69,7 +69,7 @@ impl fmt::Display for Less<'_> {
                 out,
                 "its place in the folder with the id {id:?}: there is none here for that"
             ),
-            Self::Folders => out.write_str("a folder of its own: it went to the inbox"),
+            Self::Folders => out.write_str("its folders, of which none is here"),
             Self::Time => out.write_str(
                 "its time, which was not understood: it has that of the message before it",
             ),

@@ -126,9 +126,11 @@ query mailbox_count_list(account bytes(16), first bytes(16))
 
 -- The requested emails that exist, and their changed.
 query emails_changed(account bytes(16), ids [bytes(16); 256])
-        for frontend, owner {
+        for frontend, owner, copy {
     select id, changed from emails
     where account = $account and id in $ids
+            and (caller() != 'copy' or exists(select c.account
+                from copies as c where c.account = $account and c.running))
     limit 256
 }
 
@@ -144,13 +146,15 @@ query flag_keywords(account bytes(16), ids [bytes(16); 256]) for frontend, owner
 -- Each email's memberships with their mailbox's changed, 257 at most an
 -- email so that td-mta sees one past its 256 mailboxes.
 query email_memberships(account bytes(16), ids [bytes(16); 15])
-        for frontend, owner {
+        for frontend, owner, copy {
     select e.id, m.mailbox_id, m.changed, b.changed as mailbox_changed
     from emails as e
         join memberships as m limit 257
             on m.account = e.account and m.email_id = e.id
         join mailboxes as b on b.account = m.account and b.id = m.mailbox_id
     where e.account = $account and e.id in $ids
+            and (caller() != 'copy' or exists(select c.account
+                from copies as c where c.account = $account and c.running))
     limit 15
 }
 
@@ -194,7 +198,11 @@ command publish_begin(account bytes(16), old u64,
 -- change ordinals start at 0, so this is the first call after
 -- publish_begin.
 command emails_touch(account bytes(16), next u64, emails [bytes(16); 256])
-        for frontend, owner {
+        for frontend, owner, copy {
+    require one accounts where id = $account
+            and (caller() != 'copy' or exists(select c.account
+                from copies as c where c.account = $account and c.running))
+        else missing;
     require one accounts where id = $account and sequence = $next else stale;
     for email, n in $emails {
         require one emails where account = $account and id = email
@@ -265,7 +273,11 @@ command keywords_add(account bytes(16), next u64, keyword text(255),
 -- memberships read before the deletes, bounded and fitted as
 -- keywords_add's.
 command keywords_remove(account bytes(16), next u64, keyword text(255),
-                        emails [bytes(16); 256]) for frontend, owner {
+                        emails [bytes(16); 256]) for frontend, owner, copy {
+    require one accounts where id = $account
+            and (caller() != 'copy' or exists(select c.account
+                from copies as c where c.account = $account and c.running))
+        else missing;
     require one accounts where id = $account and sequence = $next else stale;
     let held = select count(*) from memberships
         where account = $account and email_id in $emails
@@ -1287,12 +1299,14 @@ query destroy_rows(account bytes(16), ids [bytes(16); 256])
 -- so that td-mta sees an excess. Three emails keep the join below 4,096
 -- rows.
 query email_keywords(account bytes(16), ids [bytes(16); 3])
-        for frontend, owner {
+        for frontend, owner, copy {
     select e.id, k.keyword, k.changed
     from emails as e
         join keywords as k limit 1025
             on k.account = e.account and k.email_id = e.id
     where e.account = $account and e.id in $ids
+            and (caller() != 'copy' or exists(select c.account
+                from copies as c where c.account = $account and c.running))
     limit 3
 }
 
@@ -4452,4 +4466,44 @@ command copy_email(account bytes(16), next u64, email bytes(16),
     insert changes (account, sequence, operation, kind, action, object)
         values ($account, $next, 1, 2,
             case when $new_thread then 1 else 2 end, $thread);
+}
+
+-- Takes one message out of one folder, as memberships_remove does, but never
+-- out of the last one: a copy that moves it adds the other folder first.
+command copy_unfile(account bytes(16), next u64, email bytes(16),
+                    mailbox bytes(16)) for copy {
+    require one copies where account = $account and running else missing;
+    require one accounts where id = $account and sequence = $next else stale;
+    require one memberships
+        where account = $account and email_id = $email and mailbox_id = $mailbox
+        else integrity;
+    delete from memberships
+        where account = $account and email_id = $email and mailbox_id = $mailbox;
+    require one memberships where account = $account and email_id = $email
+        else integrity;
+    let mail = select thread_id,
+            not exists(select keyword from keywords as s
+                where s.account = $account and s.email_id = $email
+                    and s.keyword = '$seen')
+            and not exists(select keyword from keywords as d
+                where d.account = $account and d.email_id = $email
+                    and d.keyword = '$draft') as unread
+        from emails where account = $account and id = $email;
+    let left = update mailbox_threads set total = total - 1,
+            unread = unread - case when mail.unread then 1 else 0 end
+        where account = $account and mailbox_id = $mailbox
+            and thread_id = mail.thread_id
+        returning total, unread;
+    require one mailbox_counts
+        where account = $account and mailbox_id = $mailbox
+        else integrity;
+    update mailbox_counts set total = total - 1,
+            unread = unread - case when mail.unread then 1 else 0 end,
+            threads = threads - case when left.total = 0 then 1 else 0 end,
+            unread_threads = unread_threads
+                - case when mail.unread and left.unread = 0 then 1 else 0 end
+        where account = $account and mailbox_id = $mailbox;
+    delete from mailbox_threads
+        where account = $account and mailbox_id = $mailbox
+            and thread_id = mail.thread_id and left.total = 0;
 }

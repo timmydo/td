@@ -402,6 +402,10 @@ impl<'a> Message<'a> {
     pub fn keywords(&self) -> impl Iterator<Item = &'a str> {
         names(self.keywords).filter(|word| is_keyword(word))
     }
+    /// Whether its flags were understood.
+    pub fn has_flags(&self) -> bool {
+        self.keywords.is_some()
+    }
     /// What it is copied without, if `has` says which folders there are.
     pub fn less(&self, has: impl Fn(&str) -> bool) -> impl Iterator<Item = Less<'a>> {
         let flags = names(self.keywords).filter(|word| !is_keyword(word));

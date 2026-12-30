@@ -18,7 +18,7 @@ use std::{
 };
 
 /// The operator opens a copy of Alice's account.
-fn open(site: &Site) {
+pub(super) fn open(site: &Site) {
     open_at(site, SESSION);
 }
 
@@ -40,7 +40,12 @@ pub(super) fn open_at(site: &Site, session: &str) {
 
 /// Copy what `fake` has, through the store's socket in `run`. After `waits`
 /// the program is to end.
-fn copy_by(site: &Site, run: &Path, fake: impl Remote, waits: usize) -> Result<Count, Halt> {
+pub(super) fn copy_by(
+    site: &Site,
+    run: &Path,
+    fake: impl Remote,
+    waits: usize,
+) -> Result<Count, Halt> {
     let left = Cell::new(waits);
     let wait = |_: Duration| {
         let go_on = left.get() > 0;
@@ -88,7 +93,7 @@ pub(super) fn state(site: &Site) -> (String, u64, u64, bool) {
 }
 
 /// What the store keeps of what the last run found.
-fn report(site: &Site) -> String {
+pub(super) fn report(site: &Site) -> String {
     let mut db = connect(&site.mail, &site.run, Role::Owner, &site.budget);
     let args = [Arg::Value(Value::Bytes(ALICE.as_bytes()))];
     let read = |db: &mut Writer<'_, RoleSocket>| {
@@ -251,6 +256,7 @@ fn an_account_is_copied_with_all_that_belongs_to_it() {
         there: 4,
         here: 4,
         failed: 0,
+        deleted: 0,
         less: 0,
         unseen: Some(0),
     };
@@ -329,6 +335,7 @@ fn an_account_is_copied_with_all_that_belongs_to_it() {
         there: 5,
         here: 5,
         failed: 0,
+        deleted: 0,
         less: 0,
         unseen: Some(0),
     };
@@ -423,6 +430,7 @@ fn a_message_that_is_counted_there_and_not_listed_is_missed() {
         there: 4,
         here: 4 - unseen,
         failed: 0,
+        deleted: 0,
         less: 0,
         unseen: Some(unseen),
     };
@@ -477,6 +485,7 @@ fn what_failed_or_went_is_not_missed() {
         there: 4,
         here: 3,
         failed: 1,
+        deleted: 0,
         less: 0,
         unseen: Some(0),
     };
@@ -561,6 +570,7 @@ fn a_server_that_takes_few_at_once_is_asked_for_few() {
             there: 9,
             here: 9,
             failed: 0,
+            deleted: 0,
             less: 0,
             unseen: Some(0),
         };
@@ -597,6 +607,7 @@ fn messages_without_a_time_hide_no_others() {
                 there: 8,
                 here: 8,
                 failed: 0,
+                deleted: 0,
                 less: 3,
                 unseen: Some(0),
             };
@@ -623,6 +634,7 @@ fn a_message_whose_time_changes_there_is_copied_once() {
             there: 4,
             here: 4,
             failed: 0,
+            deleted: 0,
             less: 0,
             unseen: Some(0),
         };
@@ -657,6 +669,7 @@ fn a_message_that_cannot_be_copied_does_not_stop_the_others() {
         there: 9,
         here: 4,
         failed: 5,
+        deleted: 0,
         less: 0,
         unseen: Some(0),
     };
@@ -673,6 +686,7 @@ fn a_message_that_cannot_be_copied_does_not_stop_the_others() {
             ended,
             "9 messages there",
             "4 of them are here",
+            "0 of them were deleted here",
             "5 could not be copied",
             "0 more are there, and not in the list that the other server gives",
             "0 messages and folders are not the same here",
@@ -695,6 +709,7 @@ fn a_message_that_cannot_be_copied_does_not_stop_the_others() {
         there: 9,
         here: 7,
         failed: 2,
+        deleted: 0,
         less: 0,
         unseen: Some(0),
     };
@@ -1215,8 +1230,8 @@ fn folders_that_are_nowhere_are_looked_for_once_a_page() {
             && !report(&site).contains("no room here");
         (is_whole, lists)
     };
-    // Each pass looks once, and the first one again for each page.
-    assert_eq!(run(true, 16 << 20), (true, 2 + PAGES));
+    // Each pass looks once, and again for each page.
+    assert_eq!(run(true, 16 << 20), (true, 2 * (1 + PAGES)));
     // The least that is enough if all are in the same.
     let (mut less, mut most) = (0, 16 << 20);
     while most - less > 1 << 10 {
@@ -1252,6 +1267,7 @@ fn a_message_comes_without_what_cannot_be_stored_of_it() {
         there: 4,
         here: 4,
         failed: 0,
+        deleted: 0,
         less: 4,
         unseen: Some(0),
     };
@@ -1275,7 +1291,7 @@ fn a_message_comes_without_what_cannot_be_stored_of_it() {
             assert_eq!(one.3, time, "{id}");
         }
         let report = report(&site);
-        let mut lines: Vec<_> = report.lines().skip(6).collect();
+        let mut lines: Vec<_> = report.lines().skip(7).collect();
         lines.sort_unstable();
         let folder = "is here without its place in the folder with the id \"nowhere\": \
                       there is none here for that";
@@ -1285,7 +1301,7 @@ fn a_message_comes_without_what_cannot_be_stored_of_it() {
                 "message \"flag\" in \"Work\" is here without the flag \"Two words\", \
                  which JMAP does not allow",
                 &format!("message \"half\" in \"Work\" {folder}"),
-                "message \"lost\" is here without a folder of its own: it went to the inbox",
+                "message \"lost\" is here without its folders, of which none is here",
                 &format!("message \"lost\" {folder}"),
                 "message \"time\" in \"Eingang\" is here without its time, \
                  which was not understood: it has that of the message before it",
@@ -1308,19 +1324,40 @@ fn a_message_with_more_flags_or_folders_than_one_change_takes_is_copied() {
         .extend(many.map(|id| there(&id, &id, None, None)));
     let fake = RefCell::new(account);
     let count = copy(&site, &fake).unwrap();
+    assert_eq!((count.here, count.less), (4, 0));
+    let most = || {
+        let held = seen(&site);
+        let folders = held.iter().map(|one| one.1.len()).max();
+        (
+            folders.unwrap(),
+            held.iter().map(|one| one.2.len()).max().unwrap(),
+        )
+    };
+    assert_eq!(most(), (210, 300));
+    // No message has more here.
+    {
+        let mut fake = fake.borrow_mut();
+        fake.mail[0].keywords = (0..1100).map(|n| format!("w{n:04}")).collect();
+        let more = (210..260).map(|n| format!("f{n:03}"));
+        fake.mail[2].folders.extend(more.clone());
+        fake.folders
+            .extend(more.map(|id| there(&id, &id, None, None)));
+    }
+    open(&site);
+    let count = copy(&site, &fake).unwrap();
     assert_eq!((count.here, count.less), (4, 2));
-    let held = seen(&site);
-    assert_eq!(held.iter().map(|one| one.2.len()).max(), Some(200));
-    assert_eq!(held.iter().map(|one| one.1.len()).max(), Some(200));
+    assert_eq!(most(), (256, 1024));
     let text = report(&site);
     for (id, all) in [
-        ("m1", "1 folders and 300 flags"),
-        ("m3", "210 folders and 0"),
+        ("m1", "is here with 1024 of its 1100 flags"),
+        ("m3", "is here with 256 of its 260 folders"),
     ] {
         let line = text.lines().find(|one| one.contains(&format!("{id:?}")));
-        let part = format!("with at most 200 of its {all}");
-        assert!(line.is_some_and(|line| line.contains(&part)), "{text}");
+        assert!(line.is_some_and(|line| line.ends_with(all)), "{text}");
     }
+    open(&site);
+    assert_eq!(copy(&site, &fake), Ok(count));
+    assert_eq!(report(&site), text);
 }
 
 /// Whatever is left out of a message is named, whether the first pass
@@ -1337,7 +1374,7 @@ fn what_a_message_comes_without_is_said_whenever_it_comes() {
             ..account()
         };
         let last = account.mail.iter_mut().find(|one| one.id == "m4").unwrap();
-        last.keywords = (0..300).map(|n| format!("w{n:03}")).collect();
+        last.keywords = (0..1100).map(|n| format!("w{n:04}")).collect();
         last.keywords.push("Two words".into());
         last.folders.push("nowhere".into());
         let fake = RefCell::new(account);
@@ -1347,7 +1384,7 @@ fn what_a_message_comes_without_is_said_whenever_it_comes() {
             let text = report(&site);
             let lines: Vec<_> = text.lines().filter(|one| one.contains("\"m4\"")).collect();
             assert_eq!(lines.len(), 3, "{text}");
-            for part in ["\"Two words\"", "\"nowhere\"", "at most 200 of its"] {
+            for part in ["\"Two words\"", "\"nowhere\"", "1024 of its 1100 flags"] {
                 assert!(lines.iter().any(|line| line.contains(part)), "{text}");
             }
             assert_eq!(*first.get_or_insert_with(|| text.clone()), text, "{run}");
@@ -1381,6 +1418,11 @@ fn a_folder_or_message_deleted_here_does_not_stop_a_copy() {
     let gone = json!({"destroy": [deep["id"].clone()]});
     let gone = ask(site.service(), &site.password, "Mailbox/set", gone);
     assert!(gone["notDestroyed"].is_null(), "{gone:?}");
+    open(&site);
+    let count = copy(&site, &fake).unwrap();
+    assert_eq!((count.there, count.here, count.deleted), (4, 0, 4));
+    assert_eq!(state(&site), ("complete".into(), 4, 0, false));
+    assert!(report(&site).contains("\n4 of them were deleted here\n"));
     // An answer to the thread that is gone begins it anew, in the folder
     // that is made again.
     fake.borrow_mut().mail.push(Mail {
@@ -1389,27 +1431,10 @@ fn a_folder_or_message_deleted_here_does_not_stop_a_copy() {
         ..mail("m6", 2_000)
     });
     open(&site);
-    assert_eq!(copy(&site, &fake).unwrap().here, 5);
+    assert_eq!(copy(&site, &fake).unwrap().here, 1);
     let held = seen(&site);
     assert_eq!(held.len(), 1);
     assert_eq!(held[0].1, ["Deep"]);
-}
-
-/// Until a run also takes over what changes there, its report names it.
-#[test]
-fn a_message_that_changed_there_is_not_called_the_same() {
-    let site = Site::new();
-    open(&site);
-    let fake = RefCell::new(account());
-    assert_eq!(copy(&site, &fake).unwrap().less, 0);
-    fake.borrow_mut().mail[0].keywords.push("$flagged".into());
-    open(&site);
-    assert_eq!(copy(&site, &fake).unwrap().less, 1);
-    let line = report(&site).lines().last().unwrap().to_owned();
-    assert!(
-        line.starts_with("message \"m1\" in \"Eingang\" is not in"),
-        "{line}"
-    );
 }
 
 #[test]
@@ -1517,6 +1542,7 @@ fn a_folder_whose_new_name_is_taken_here_keeps_the_old_one() {
         there: 5,
         here: 5,
         failed: 0,
+        deleted: 0,
         less: 1,
         unseen: Some(0),
     };
@@ -1572,10 +1598,10 @@ fn a_message_is_copied_whatever_the_ids_of_its_folders_are() {
     let asked = fake.borrow().asked;
     let count = copy(&site, &fake).unwrap();
     assert_eq!((count.here, count.failed, count.less), (12, 0, 8));
-    // The unknown one is looked for once, whoever is in it: beside the
-    // session, a page and the end, twice the folders and these, the number,
-    // the receipts, and 12 bodies.
-    assert_eq!(fake.borrow().asked, asked + 1 + 2 + 2 * 3 + 2 + 12 + 1);
+    // The unknown one is looked for once in each pass, whoever is in it:
+    // beside the session, a page and the end, twice the folders, again the
+    // folders and these, the number, the receipts, and 12 bodies.
+    assert_eq!(fake.borrow().asked, asked + 1 + 2 + 2 * 4 + 2 + 12);
     for (bytes, places, ..) in seen(&site).iter().filter(|one| one.0.contains(": n")) {
         assert!(
             *places == ["Eingang"] || *places == ["Work"],
@@ -1587,21 +1613,15 @@ fn a_message_is_copied_whatever_the_ids_of_its_folders_are() {
     open(&site);
     assert_eq!(copy(&site, &fake), Ok(count));
     assert_eq!(report(&site), text);
-    // A folder that is listed late is named until the message is in it.
+    // A message comes into a folder that is listed late.
     fake.borrow_mut()
         .folders
         .push(there("unknown", "Late", None, None));
     open(&site);
-    assert_eq!(copy(&site, &fake).unwrap().less, 8);
-    let text = report(&site);
-    let late = text
-        .lines()
-        .filter(|line| line.contains(" is not in the folders here"));
-    assert_eq!(late.count(), 2, "{text}");
+    assert_eq!(copy(&site, &fake).unwrap().less, 6);
 }
 
-/// What changes there is named, and what is deleted there or was changed
-/// here stays as it is here.
+/// What is deleted there or was changed here stays as it is here.
 #[test]
 fn messages_here_stay_as_they_are_whatever_happens_to_those_there() {
     let site = Site::new();
@@ -1623,7 +1643,7 @@ fn messages_here_stay_as_they_are_whatever_happens_to_those_there() {
     assert_eq!(seen(&site), held);
     let line = report(&site).lines().last().unwrap().to_owned();
     assert!(
-        line.starts_with("message \"m1\" in \"Eingang\" is not in"),
+        line.starts_with("message \"m1\" in \"Eingang\" is another way"),
         "{line}"
     );
 }
@@ -1650,7 +1670,7 @@ fn a_message_whose_folder_has_no_room_goes_to_the_inbox() {
         let text = report(&site);
         for line in [
             "the folder \"Late\" is not here: the account has as many folders",
-            "message \"m5\" is here without a folder of its own: it went to the inbox",
+            "message \"m5\" is here without its folders, of which none is here",
             "message \"m5\" is here without its place in the folder with the id \"z\"",
         ] {
             assert!(text.contains(line), "{text}");
@@ -1750,8 +1770,7 @@ fn messages_are_in_their_folders_whatever_happens_to_these() {
             folders: Vec::new(),
             ..Fake::default()
         });
-        // Those copied, and those of them that changed there since.
-        let (mut next, mut known, mut changed) = (0, Vec::<String>::new(), Vec::new());
+        let mut next = 0;
         let mut steps = Vec::new();
         // The folders that were changed here, and how they are since.
         let mut kept = vec![as_it_is(&site, &own)];
@@ -1837,9 +1856,6 @@ fn messages_are_in_their_folders_whatever_happens_to_these() {
                         folders.remove(a % count);
                         for mail in all.iter_mut().filter(|one| one.folders.contains(&id)) {
                             mail.folders.retain(|one| *one != id);
-                            if known.contains(&mail.id) {
-                                changed.push(mail.id.clone());
-                            }
                         }
                         all.retain(|one| !one.folders.is_empty());
                     }
@@ -1855,8 +1871,7 @@ fn messages_are_in_their_folders_whatever_happens_to_these() {
             }
             let fake = fake.borrow();
             assert_eq!(count.here, fake.mail.len() as u64, "{what}");
-            known = fake.mail.iter().map(|one| one.id.clone()).collect();
-            let (held, text) = (places(&site), report(&site));
+            let held = places(&site);
             let find = |id: &str| &held.iter().find(|one| one.0 == id).unwrap().1;
             let mut homes = Vec::new();
             for one in &fake.folders {
@@ -1865,13 +1880,6 @@ fn messages_are_in_their_folders_whatever_happens_to_these() {
                 homes.push(home[0].clone());
             }
             for one in &fake.mail {
-                if changed.contains(&one.id) {
-                    assert!(
-                        text.contains(&format!("message {:?}", one.id)),
-                        "{what}\n{text}"
-                    );
-                    continue;
-                }
                 let mut expected: Vec<_> = one
                     .folders
                     .iter()

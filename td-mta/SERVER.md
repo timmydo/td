@@ -343,15 +343,15 @@ afresh.
 account only while the operator has the copy of that very account open, asks
 for that in each statement, and has one copy open at most. Whoever took it over
 could until then add folders and messages there until the store is full, rename
-and move its folders so that td-mail cannot show them, give its messages more
-flags and folders, and say false things of the copy.
+and move its folders so that td-mail cannot show them, move its messages into
+other folders and change their flags, and say false things of the copy.
 One of these outlasts the copy: a false id of the account at the other server.
 Once something was copied, every later copy of the true one ends with `another
 account than before`, and only the backup from before helps.
 They could read the names of its folders, the ids of its messages and what was
 noted of the copy.
-In no account could they read or delete a message, take one out of a folder or
-a flag from it, or take the inbox away. They would reach no password of this
+In no account could they read or delete a message, take one out of its last
+folder, or take the inbox away. They would reach no password of this
 server, key, configuration, queue or log, and could open no copy.
 `account-copy-stop` ends their reach at once, whatever they said of the copy
 and whether or not the service answers, and then the copy of another account
@@ -725,10 +725,13 @@ run compares the source with the receipts:
 - something new at the source is added;
 - a folder that changed there is changed here, if nobody changed it here
   since it was copied;
-- a message that changed there stays as it is here, and the report names it;
+- a message that was put into other folders there or got other flags does so
+  here, if nobody changed it here since it was copied;
 - a folder or message that was changed here stays as it is here, whatever it
-  is there. The report names such a folder if it is another way there;
-- a message that was deleted here is not brought back;
+  is there. The report names it if it is another way there: a folder always,
+  and a message if it changed there as well;
+- a message that was deleted here is not brought back, and the report says
+  how many those are;
 - a folder or message that was deleted there stays here;
 - what did not come from the source is never touched, so mail that already
   arrives here is safe. Only a folder with a role, such as the inbox, becomes
@@ -760,8 +763,9 @@ what is missing.
 | There | Here |
 | --- | --- |
 | A flag that JMAP does not allow | the message without it |
-| A folder that is not in the list, or that the account has no room for | the message in its other folders, else in the inbox |
-| More than 200 flags or more than 200 folders | the message with the first 200 |
+| A folder that is not in the list, or that the account has no room for | the message in its other folders, else in the inbox, until a later run finds that folder. One that was copied before stays in the folders that it has if the list lacks one of its new ones |
+| Folders or flags that are not understood | the message in the inbox or without flags. One that was copied before keeps those that it has |
+| More than 1,024 flags or more than 256 folders | the message with the first of them |
 | No time that can be read | that of the message before it |
 | No thread id | a thread of its own |
 | A folder name that is not allowed, or that two folders in one place have | another name: without what is not allowed, or with a number |

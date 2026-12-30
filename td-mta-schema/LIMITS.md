@@ -225,6 +225,7 @@ with active devices, with no limit across pages.
 | `copied_put`, `copied_drop` | 16 / 255 / 16 / 32 / 32; 16 / 255 / 256 | the same | 1 | a further call | n/a | none |
 | `copy_mailbox` | 16 / 16 / 1,024 / 16 / 64 / 5 / 2 / 2 | a folder's name (JMAP's `maxSizeMailboxName`) and role, and the look for the one that has the role | 1 | the copy reports the folder | n/a | `copy::a_role_goes_from_one_folder_to_another_in_one_change` |
 | `copy_email` | 16 / 16 / 16 / 16 / 32 / 1,004 / 3 / 2 / 3 / 2 / 2 | a Message-ID, as `thread_anchor`'s | 1 | td-mta names none | n/a | `copy::the_largest_message_is_copied` (256 folders, 240 flags) |
+| `copy_unfile` | 16 / 16 / 16 | ids, one message and one folder a call | 1 | n/a | n/a | none |
 
 ### Statements whose numbers are widths and codes
 

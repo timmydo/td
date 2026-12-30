@@ -695,12 +695,24 @@ fn all_of_the_role(next: u64) -> Vec<Call> {
         ("copied_rows", vec![acct(), u(EMAIL), source()]),
         ("copied_page", vec![acct(), u(EMAIL), s("")]),
         ("copied_objects", vec![acct(), u(EMAIL), one(0x91)]),
+        ("emails_changed", vec![acct(), one(0x91)]),
+        ("email_memberships", vec![acct(), one(0x91)]),
+        ("email_keywords", vec![acct(), one(0x91)]),
         ("copy_begin", vec![acct(), u(next), u(1), a(id(EPOCH))]),
         ("keywords_add", vec![acct(), u(next), s("late"), one(0x91)]),
         (
             "memberships_add",
             vec![acct(), u(next), a(id(ARCHIVE)), one(0x91)],
         ),
+        (
+            "keywords_remove",
+            vec![acct(), u(next), s("kept"), one(0x91)],
+        ),
+        (
+            "copy_unfile",
+            vec![acct(), u(next), a(id(0x91)), a(id(INBOX))],
+        ),
+        ("emails_touch", vec![acct(), u(next), one(0x91)]),
         ("mailboxes_touch", vec![acct(), u(next), u(50), one(INBOX)]),
         ("copied_drop", vec![acct(), u(next), u(EMAIL), source()]),
         put(next, EMAIL, "m2", id(0x91)),
@@ -884,6 +896,26 @@ fn worst_of_the_role(next: u64) -> Vec<(String, Call, Option<u16>)> {
     let into = |folder, of| ("memberships_add", vec![acct(), u(next), a(id(folder)), of]);
     add("nothing in a folder", into(ARCHIVE, none()), CHECK);
     add("a message in no folder", into(0xee, ids(&[0x91])), CHECK);
+    let off = |word: &str, of| ("keywords_remove", vec![acct(), u(next), s(word), of]);
+    add("a word that it has", off("kept", ids(&[0x91])), None);
+    add(
+        "one that it has not",
+        off("x", ids(&[0x91])),
+        Some(INTEGRITY),
+    );
+    add("a word of nothing", off("kept", none()), Some(INTEGRITY));
+    let from = |folder, of| {
+        (
+            "copy_unfile",
+            vec![acct(), u(next), a(id(of)), a(id(folder))],
+        )
+    };
+    add("the last folder", from(INBOX, 0x91), Some(INTEGRITY));
+    add("no folder of it", from(ARCHIVE, 0x91), Some(INTEGRITY));
+    add("nothing", from(INBOX, 0xee), Some(INTEGRITY));
+    let touched = |of| ("emails_touch", vec![acct(), u(next), of]);
+    add("a message", touched(ids(&[0x91])), None);
+    add("no message", touched(none()), Some(INTEGRITY));
     let touch = |at, of| ("mailboxes_touch", vec![acct(), u(next), u(at), of]);
     add("no folder", touch(0, none()), Some(INTEGRITY));
     add(
@@ -915,7 +947,7 @@ fn the_owner_is_done_with_a_copy_whatever_was_said_of_it() {
             let mail = Mail {
                 id: 0x91,
                 thread: (0x90, true),
-                keywords: &[],
+                keywords: &["kept"],
                 mailboxes: &folders,
             };
             let calls = mail.sent(10, &[put(11, EMAIL, "m1", id(0x91))]);
@@ -929,6 +961,10 @@ fn the_owner_is_done_with_a_copy_whatever_was_said_of_it() {
                 Some(code) => assert_eq!(end, End::Refused(0, code), "{what}"),
                 None => assert!(matches!(end, End::Committed(_)), "{what}: {end:?}"),
             }
+            // Every message is in a folder.
+            let filed = [acct(), A::Arr(vec![id(0x91)])];
+            let filed = m.query(e, OWNER, "email_memberships", &filed);
+            assert!(!filed.is_empty(), "{what}");
             let inboxes = [acct(), s("inbox")];
             assert_eq!(
                 m.query(e, OWNER, "role_mailboxes", &inboxes).len(),
@@ -961,6 +997,48 @@ fn the_owner_is_done_with_a_copy_whatever_was_said_of_it() {
             ok(m.txn(e, OWNER, &open_moved("there.test")));
         });
     }
+}
+
+/// Whoever runs the service's statements moves a message as they like, and
+/// it is still in some folder.
+#[test]
+fn a_copy_leaves_every_message_in_a_folder() {
+    with_world(|m, db, e, _| {
+        ok(m.txn(e, OWNER, &open("there.test", false, false)));
+        let folders = [id(ARCHIVE), id(INBOX)];
+        // Two of one conversation, one of them read, and one alone.
+        let all: [(u8, u8, bool, &[&str]); 3] = [
+            (0x91, 0x90, true, &[]),
+            (0x92, 0x90, false, &["$seen"]),
+            (0x94, 0x93, true, &[]),
+        ];
+        for (n, (one, thread, is_new, keywords)) in all.into_iter().enumerate() {
+            let mail = Mail {
+                id: one,
+                thread: (thread, is_new),
+                keywords,
+                mailboxes: &folders,
+            };
+            ok(send(m, db, e, &mail.sent(10 + n as u64, &[])));
+        }
+        let leave = |next, one, folder| {
+            let args = vec![acct(), u(next), a(id(one)), a(id(folder))];
+            ("copy_unfile", args)
+        };
+        for (n, (one, ..)) in all.into_iter().enumerate() {
+            let last = 13 + n as u64;
+            let both = [
+                begin(last),
+                leave(last + 1, one, INBOX),
+                leave(last + 1, one, ARCHIVE),
+            ];
+            assert_eq!(m.txn(e, COPY, &both), End::Refused(2, INTEGRITY));
+            ok(m.txn(e, COPY, &both[..2]));
+            assert_counted(m, e, &id(ACCOUNT), "one less in a folder");
+            let again = [begin(last + 1), leave(last + 2, one, ARCHIVE)];
+            assert_eq!(m.txn(e, COPY, &again), End::Refused(1, INTEGRITY));
+        }
+    });
 }
 
 /// Even if the store says itself that an open copy came to its end.
@@ -1018,7 +1096,7 @@ fn the_role_reaches_an_account_only_through_its_open_copy() {
         let mail = Mail {
             id: 0x91,
             thread: (0x90, true),
-            keywords: &[],
+            keywords: &["kept"],
             mailboxes: &folders,
         };
         let calls = mail.sent(10, &[put(11, EMAIL, "m1", id(0x91))]);
@@ -1045,12 +1123,16 @@ fn the_role_reaches_an_account_only_through_its_open_copy() {
         ok(m.txn(e, COPY, &seen(2, None, 1, false)));
         try_all(m, e, 12, false);
         // Nor is it the message that refuses: opened again, each is taken.
-        for call in all_of_the_role(12) {
+        for at in 0..asked.len() - OF_THE_STORE.len() {
+            ok(m.txn(e, OWNER, &open("there.test", false, false)));
+            let last = sequence(m, e);
+            let begun = begin_as(Row::read(m, e).run(), last);
+            ok(m.txn(e, COPY, &[begun]));
+            let call = all_of_the_role(last + 1).swap_remove(at);
             let (name, _) = &call;
             if is_query(name) || ["copy_begin", "copy_seen", "copy_report_put"].contains(name) {
                 continue;
             }
-            ok(m.txn(e, OWNER, &open("there.test", false, false)));
             let end = send(m, db, e, std::slice::from_ref(&call));
             assert!(matches!(end, End::Committed(_)), "{name}: {end:?}");
         }

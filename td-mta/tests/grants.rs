@@ -34,7 +34,6 @@ const SERVICES: &[(&str, &[&str])] = &[
             "change",
             "destroy",
             "drafts",
-            "emails",
             "folders",
             "sending",
             "signin",
@@ -49,7 +48,13 @@ const SERVICES: &[(&str, &[&str])] = &[
     // Copying an account from another server.
     (
         "copy",
-        &["copy", "copy/desk", "copy/folders", "copy/remote"],
+        &[
+            "copy",
+            "copy/amend",
+            "copy/desk",
+            "copy/folders",
+            "copy/remote",
+        ],
     ),
 ];
 /// The files that several roles run, and which of them run each statement
@@ -69,6 +74,7 @@ const SHARED: Shared = &[
             ("acme_slots", ""),
         ],
     ),
+    ("emails", &[("email_memberships", "frontend copy")]),
     (
         "service",
         &[

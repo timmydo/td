@@ -2733,14 +2733,14 @@ pub const STATEMENTS: &[(&str, &str)] = &[
     ("device_credential", "frontend owner"),
     ("mailbox_list", "frontend owner copy"),
     ("mailbox_count_list", "frontend owner"),
-    ("emails_changed", "frontend owner"),
+    ("emails_changed", "frontend owner copy"),
     ("flag_keywords", "frontend owner"),
-    ("email_memberships", "frontend owner"),
+    ("email_memberships", "frontend owner copy"),
     ("mailbox_rows", "frontend owner"),
     ("publish_begin", "frontend owner"),
-    ("emails_touch", "frontend owner"),
+    ("emails_touch", "frontend owner copy"),
     ("keywords_add", "frontend owner copy"),
-    ("keywords_remove", "frontend owner"),
+    ("keywords_remove", "frontend owner copy"),
     ("memberships_add", "frontend owner copy"),
     ("memberships_remove", "frontend owner"),
     ("mailboxes_touch", "frontend owner copy"),
@@ -2776,7 +2776,7 @@ pub const STATEMENTS: &[(&str, &str)] = &[
     ("attempt_row", "relay owner"),
     ("attempt_claim", "relay owner"),
     ("destroy_rows", "frontend owner"),
-    ("email_keywords", "frontend owner"),
+    ("email_keywords", "frontend owner copy"),
     ("email_anchors", "frontend owner"),
     ("email_destroy", "frontend owner"),
     ("email_destroy_wide", "frontend owner"),
@@ -2909,6 +2909,7 @@ pub const STATEMENTS: &[(&str, &str)] = &[
     ("copied_drop", "copy"),
     ("copy_mailbox", "copy"),
     ("copy_email", "copy"),
+    ("copy_unfile", "copy"),
 ];
 
 /// The commands that change the store without naming its epoch, by the
@@ -3021,11 +3022,11 @@ fn upkeep_reads_mail_and_changes_none() {
 }
 
 /// A copy reads what another server sends. Whoever takes it over adds to the
-/// account whose copy is open, and takes nothing away but what was noted of
-/// the copy. They reach no password, key or configuration, hand in nothing to
-/// be sent, and open no copy.
+/// account whose copy is open, moves its messages and changes their flags, but
+/// deletes none. They reach no password, key or configuration, hand in nothing
+/// to be sent, and open no copy.
 #[test]
-fn a_copy_adds_mail_and_does_nothing_else() {
+fn a_copy_adds_and_moves_mail_and_deletes_none() {
     let [reads, writes] = reaches("copy");
     let seen = [
         "account_usage",
@@ -3051,7 +3052,7 @@ fn a_copy_adds_mail_and_does_nothing_else() {
             && text.is_some_and(|(text, _)| text.contains("delete from"))
     });
     let deleted: Vec<_> = deleted.map(|(name, _)| *name).collect();
-    assert_eq!(deleted, ["copied_drop"]);
+    assert_eq!(deleted, ["keywords_remove", "copied_drop", "copy_unfile"]);
     let changed = [
         "account_usage",
         "accounts",
