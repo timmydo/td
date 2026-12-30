@@ -340,6 +340,17 @@ fn the_operator_copies_an_account_from_another_server() {
         service.end();
         stands(&place, "interrupted, repeat account-copy");
         assert!(calls_a_person(&place));
+        // It is still open, so nobody else's is.
+        let service = place.serve_at("copy", Some(desk.try_clone().unwrap().into()));
+        service.says("ready");
+        let (well, line) = place.told(&copy.replace("alice@", "bob@"), PASSWORD);
+        assert_eq!((well, &line["error"]), (false, &json!("busy")));
+        let help = line["help"].as_str().unwrap();
+        assert!(
+            help.contains("account-copy-stop alice@example.test"),
+            "{help}"
+        );
+        service.end();
 
         let service = scope.spawn(|| process.copy(&desk, &place.program, &trust));
         place.done(&copy, b"another\n");

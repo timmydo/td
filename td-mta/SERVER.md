@@ -339,11 +339,12 @@ searches find the wrong messages, and make mail programs read their lists
 afresh.
 
 `mta-copy` reads what another server says. The store lets its role reach an
-account only while the operator has the copy of that very account open, and
-asks for that in each statement. Whoever took it over could until then add
-folders and messages there, rename and move its folders, give its messages
-more flags and folders, and say false things of the copy. They could read the
-names of its folders, the ids of its messages and what was noted of the copy.
+account only while the operator has the copy of that very account open, asks
+for that in each statement, and has one copy open at most. Whoever took it over
+could until then add folders and messages there, rename and move its folders,
+give its messages more flags and folders, and say false things of the copy.
+They could read the names of its folders, the ids of its messages and what was
+noted of the copy.
 In no account could they read or delete a message, take one out of a folder or
 a flag from it, and they would reach no password of this server, key,
 configuration, queue or log, and could open no copy.
@@ -656,10 +657,12 @@ the new mail has to be copied back first.
 ### Running a copy
 
 The command returns as soon as the copy has begun. One account is copied at a
-time, and always from the same place. A copy first adds up the messages that
-are not here yet, and refuses to begin if the store and a backup beside it have
-no room for them. The state in `status` then says by how much the disk is too
-small for both.
+time, and always from the same place. While the copy of an account is open,
+also one that was interrupted, that of another is refused, and the answer
+names the open one: `account-copy` for it goes on, `account-copy-stop` ends
+it. A copy first adds up the messages that are not here yet, and refuses to
+begin if the store and a backup beside it have no room for them. The state in
+`status` then says by how much the disk is too small for both.
 
 While the other server or the store is away, a copy waits and asks again after
 one second to five minutes, however long that takes. `status` says

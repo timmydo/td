@@ -1,6 +1,6 @@
 //! The commands that copy an account from another server (SERVER.md,
 //! "Moving an account in").
-use super::{input, json_text, ports, Answer, Context, Refusal};
+use super::{first_address, input, json_text, ports, Answer, Context, Refusal};
 use std::{io::Write, time::Duration};
 use td_mta::tddb::{
     desk::{possible, Handed, Visit},
@@ -52,15 +52,22 @@ impl Context<'_> {
         let visit = Visit::new(&self.options.desk, PATIENCE).map_err(unreachable)?;
         let (_lock, mut owner) = self.changing()?;
         let account = self.known(&mut owner, address)?;
-        if visit.busy().is_some_and(|busy| busy != account) {
-            return Err(Refusal::new(
-                "copy",
-                "busy",
-                "another account is being copied, and only one is at a time: status shows how \
-                 far it is, and account-copy-stop ends it",
-            ));
+        let rows = owner.copies()?;
+        // One that was interrupted is open too, and nobody is busy with it.
+        let open = rows.iter().find(|row| row.running).map(|row| row.account);
+        if let Some(other) = open.or(visit.busy()).filter(|other| *other != account) {
+            let help = |other: &str| {
+                format!(
+                    "the copy of {other} is open, and only one is at a time: status shows how \
+                     far it is, account-copy {other} goes on with one that was interrupted, and \
+                     account-copy-stop {other} ends it"
+                )
+            };
+            let named = first_address(&owner.selected()?.text, other, help)?;
+            let help = named.unwrap_or_else(|| help("another account"));
+            return Err(Refusal::new("copy", "busy", help));
         }
-        if let Some(row) = owner.copied(account)? {
+        if let Some(row) = rows.iter().find(|row| row.account == account) {
             if &*row.source != session {
                 let help = format!(
                     "it was copied from {} before, and one account is copied from one place",

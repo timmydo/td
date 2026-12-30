@@ -696,6 +696,7 @@ table copies {
     moved_at time,
     primary key (account),
     foreign key (account) references accounts,
+    index copies_running (running, account),
     check (len(source) >= 1),
     check (len(login) >= 1),
     check (remote is null or len(remote) >= 1),

@@ -17,6 +17,7 @@ const POLICY: u16 = 2;
 const CONFLICT: u16 = 7;
 const MISSING: u16 = 11;
 const WRONG_EPOCH: u16 = 14;
+const BUSY: u16 = 4;
 const MAILBOX: u64 = 1;
 const THREAD: u64 = 2;
 const EMAIL: u64 = 3;
@@ -677,6 +678,11 @@ fn the_role_reaches_an_account_only_through_its_open_copy() {
         ok(m.txn(e, OWNER, &other));
         try_all(m, e, 12, false);
         assert_eq!(sequence(m, e), 12);
+        // Nor are two ever open.
+        refused(m.txn(e, OWNER, &open("there.test", false, false)), BUSY);
+        ok(m.txn(e, OWNER, &other));
+        let shut = vec![a(id(OTHER)), a(id(EPOCH))];
+        ok(m.txn(e, OWNER, &[("copy_close", shut)]));
         // The run that comes to its end by itself leaves nothing open either.
         ok(m.txn(e, OWNER, &open("there.test", false, false)));
         ok(m.txn(e, COPY, &seen(2, None, 1, false)));

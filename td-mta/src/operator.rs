@@ -784,6 +784,22 @@ fn event(text: &str) -> (&'static str, Cow<'_, str>) {
     }
 }
 
+/// What `shown` makes of the address of `account` that the configuration
+/// names first.
+fn first_address(
+    configuration: &[u8],
+    account: AccountId,
+    shown: impl Fn(&str) -> String,
+) -> Result<Option<String>, Refusal> {
+    let mut first = None;
+    edits::addresses(configuration, |address, of| {
+        if first.is_none() && of == account {
+            first = Some(shown(address));
+        }
+    })?;
+    Ok(first)
+}
+
 /// A time as people read it.
 fn date(ms: i64) -> String {
     td_civil::format_rfc3339_utc(ms.div_euclid(1000))

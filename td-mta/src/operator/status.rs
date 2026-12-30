@@ -1,7 +1,7 @@
 //! Whether the mail server is well, and what its domains need in DNS.
 use super::{
-    backup, date, edits, json_text, network_time, ports, schema_step, Answer, Context, Options,
-    Refusal, State,
+    backup, date, edits, first_address, json_text, network_time, ports, schema_step, Answer,
+    Context, Options, Refusal, State,
 };
 use std::{
     fmt::Write as _,
@@ -201,12 +201,8 @@ impl Context<'_> {
         self.services(&mut owner, now, answers, &mut report)?;
         let (mut copies, mut ill) = (String::new(), false);
         for row in &rows {
-            let mut address = String::new();
-            edits::addresses(&selected.text, |own, account| {
-                if address.is_empty() && account == row.account {
-                    address = json_text(own);
-                }
-            })?;
+            let address =
+                first_address(&selected.text, row.account, json_text)?.unwrap_or_default();
             let (state, unwell) = copying(row, busy, now);
             ill |= unwell;
             let comma = if copies.is_empty() { "" } else { "," };
@@ -238,12 +234,8 @@ impl Context<'_> {
         // One that is full takes no mail.
         let space = backup::space(self.options)?;
         if let Some(full) = owner.fullest(&selected, &self.machine, space.most)? {
-            let mut address = String::new();
-            edits::addresses(&selected.text, |own, account| {
-                if address.is_empty() && account == full.account {
-                    address = json_text(own);
-                }
-            })?;
+            let address =
+                first_address(&selected.text, full.account, json_text)?.unwrap_or_default();
             report.field("fullest_account", format_args!("\"{address}\""));
             report.field("fullest_account_percent", format_args!("{}", full.percent));
             report.attend(full.percent >= 80, "account-nearly-full");

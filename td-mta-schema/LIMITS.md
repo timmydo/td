@@ -416,7 +416,7 @@ time. Everything else here that goes by age goes by the store's own clock.
 | config_versions, config_selection | none: a text of at most 192 KiB | an operator's change | nothing | - |
 | acme_profiles | 16 sets of the certificate's names | `accept-terms` for a new one | the same command first forgets all but the one the services show | - |
 | application_logs, application_log_state | a ring of 65,536, and 600 a minute | an event | the oldest is written over; 30 days | events past 600 a minute are counted, not kept |
-| copies | one row an account, with one report | `account-copy` | nothing | - |
+| copies | one row an account, with one report; one of them open, in the store: `copy_open` | `account-copy` | nothing; the copy that is open ends, or `account-copy-stop` | the command names the account whose copy is open |
 | copied | none: a row for each folder, thread and message there | the copy | the copy, with what the other server deleted | the store grows by the row and its index, about 400 bytes a message |
 | store_identity, runtime_barrier, services | one row, one row, one a service | setting up | - | - |
 
