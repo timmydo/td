@@ -1459,7 +1459,12 @@ runs `sh -c` as the person, in their home, outside any jail, with the
 broker's whole environment as an unconfined workspace's commands have the
 conversation's (§8), so `TERM=dumb` and `TD_AGENT_TOOL` are set, no input
 and no terminal. td-agent keeps no secret of its own there: the key is
-read from its file. It is
+read from its file. The call's arguments can be 20,480 bytes, five times
+the text of the longest issue td's forge takes, and are sent whole to the
+classifier and with the next round. A program gets a long text on its
+standard input from a here-document in the command, not from a field of
+its own, so the rules, the classifier, the card and the log all have the
+one text that runs. A longer call is answered with the bound. It is
 stopped after 120
 seconds, as a conversation's command is (`shell::DEFAULT_TIMEOUT`), or
 after the `timeout_seconds` the call gives, which can be all the time

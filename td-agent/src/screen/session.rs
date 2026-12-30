@@ -113,8 +113,9 @@ const DROPPED: &str =
 
 // A provider can refuse a request whose earlier arguments are not an
 // object. The call's result says what was wrong with these.
-fn sent_arguments(arguments: &str) -> &str {
-    let whole = arguments.len() <= super::MAX_ARGUMENTS
+fn sent_arguments(call: &crate::store::Call) -> &str {
+    let arguments = call.arguments.as_str();
+    let whole = arguments.len() <= super::most_arguments(&call.name)
         && !arguments.trim().is_empty()
         && crate::tools::arguments_json(arguments).is_ok_and(|a| a.as_obj().is_some());
     if whole {
@@ -501,7 +502,7 @@ impl Progress {
                 };
                 160 + 2 * s.call.id.len()
                     + s.call.name.len()
-                    + sent_arguments(&s.call.arguments).len()
+                    + sent_arguments(&s.call).len()
                     + s.result.len()
                     + output
             })
@@ -587,7 +588,7 @@ impl Progress {
                         if n == 0 { r#","tool_calls":["# } else { "," },
                         Quoted(&step.call.id),
                         Quoted(&step.call.name),
-                        Quoted(sent_arguments(&step.call.arguments))
+                        Quoted(sent_arguments(&step.call))
                     ),
                 )
                 .ok()?;

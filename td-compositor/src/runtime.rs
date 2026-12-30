@@ -13941,7 +13941,7 @@ mod tests {
         }
         let (id, ..) = rt.take_agent_capture().unwrap();
         let ask = |rt: &mut Runtime, id: u64, command: &[u8]| {
-            let mut field = [0; td_agent_prompt::QUESTION + td_agent_prompt::WHY];
+            let mut field = [0; td_agent_prompt::COMMAND + td_agent_prompt::WHY];
             field[..command.len()].copy_from_slice(command);
             let (stream, peer) = std::os::unix::net::UnixStream::pair().unwrap();
             peer.set_read_timeout(Some(Duration::from_millis(50)))

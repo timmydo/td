@@ -1,9 +1,11 @@
 //! A command the agent wants to run as the person, shown whole. The host
 //! runs nothing itself: it only reports the key the person pressed.
-use super::{columns, Draw, Key, CARD, QUESTION};
+use super::{columns, Draw, Key, CARD};
 
 /// How long the person has to answer.
 pub const APPROVAL_SECONDS: u64 = 90;
+/// The bytes of a command, more than a display 2160 pixels high shows.
+pub const COMMAND: usize = 20480;
 /// The bytes of why the person is asked.
 pub const WHY: usize = 512;
 
@@ -47,7 +49,7 @@ impl Verdict {
 }
 
 pub struct Approval {
-    command: [u8; QUESTION],
+    command: [u8; COMMAND],
     why: [u8; WHY],
 }
 
@@ -63,7 +65,7 @@ impl Approval {
         {
             return None;
         }
-        let mut command = [0; QUESTION];
+        let mut command = [0; COMMAND];
         command.get_mut(..end)?.copy_from_slice(text);
         let mut shown = [0; WHY];
         super::display(&mut shown, why);

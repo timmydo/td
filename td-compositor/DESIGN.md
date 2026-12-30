@@ -1215,7 +1215,7 @@ Opcode 23 delivers a completed caption with its serial and 2048
 zero-padded bytes. Opcode 24 previews the same field and returns the
 liveness byte. Accept both only for a live caption request.
 Opcode 25 asks the person whether the agent may run a command as them.
-It takes the number, 2048 zero-padded command bytes and 512 bytes of why
+It takes the number, 20480 zero-padded command bytes and 512 bytes of why
 they are asked, and answers one byte: 1 to run it, 0 refused, 2 for no
 answer within 90 seconds, 3 when the command is not printable ASCII and
 newlines or the display cannot show every row of it, 4 for a background

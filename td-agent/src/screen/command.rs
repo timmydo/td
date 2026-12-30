@@ -13,7 +13,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-use td_agent_prompt::{Verdict, APPROVAL_SECONDS, QUESTION, VOICE, WHY};
+use td_agent_prompt::{Verdict, APPROVAL_SECONDS, COMMAND, QUESTION, VOICE, WHY};
 use td_alloc::Alloc;
 use td_json::Json;
 
@@ -52,7 +52,7 @@ pub(super) fn parse(args: &Json) -> Option<(&str, Option<u64>)> {
         None => None,
     };
     (args.as_obj()?.len() == 1 + usize::from(seconds.is_some())
-        && command.len() < QUESTION
+        && command.len() <= COMMAND
         && !command.contains('\0')
         && !command.trim().is_empty())
     .then_some((command, seconds))
@@ -419,8 +419,8 @@ impl Asked<'_> {
 
     /// Puts the command to the person, with why, and waits for their key.
     fn card(&self, command: &str, why: &str, active: &impl Fn() -> bool) -> Option<Verdict> {
-        let mut field = [0; QUESTION + WHY];
-        let (shown, reason) = field.split_at_mut_checked(QUESTION)?;
+        let mut field = [0; COMMAND + WHY];
+        let (shown, reason) = field.split_at_mut_checked(COMMAND)?;
         shown
             .get_mut(..command.len())?
             .copy_from_slice(command.as_bytes());
@@ -515,7 +515,7 @@ impl Asked<'_> {
                         return not_run(&"the person did not answer in time. Give them the command and say that it waits for their approval.")
                     }
                     Some(Verdict::Hidden) => {
-                        return not_run(&"the person must approve it, and it cannot be shown whole. Use fewer lines and plain ASCII without tabs, or split it.")
+                        return not_run(&"the person must approve it, and it cannot be shown whole. Use fewer lines and plain ASCII without tabs, or first write long text to a file in several commands.")
                     }
                     Some(Verdict::Unattended) => {
                         return not_run(&"the person must approve it, and nobody is at the prompt during a background goal. Report the command and why it is needed.")
@@ -654,7 +654,7 @@ mod tests {
                 let mut head = [0; 9];
                 stream.read_exact(&mut head).unwrap();
                 if head[0] == 25 {
-                    let mut field = [0; QUESTION + WHY];
+                    let mut field = [0; COMMAND + WHY];
                     stream.read_exact(&mut field).unwrap();
                     let text = |bytes: &[u8]| {
                         String::from_utf8(bytes.to_vec())
@@ -662,7 +662,7 @@ mod tests {
                             .trim_end_matches('\0')
                             .to_string()
                     };
-                    let (command, why) = field.split_at(QUESTION);
+                    let (command, why) = field.split_at(COMMAND);
                     seen.lock().unwrap().push((text(command), text(why)));
                     if let Some(verdict) = verdict {
                         stream.write_all(&[verdict.byte()]).unwrap();
@@ -1224,6 +1224,45 @@ mod tests {
         let told = told.unwrap();
         assert!(told.contains("timed out after 1000 ms"), "{told}");
         assert!(told.contains("give timeout_seconds, up to 1169"), "{told}");
+    }
+
+    #[test]
+    fn a_command_with_a_long_text_is_judged_and_shown_whole() {
+        const NAME: &str =
+            "screen::command::tests::a_command_with_a_long_text_is_judged_and_shown_whole";
+        let Some(root) = std::env::var_os("TD_TEST_COMMAND_CHILD") else {
+            return child(NAME);
+        };
+        let root = Path::new(&root);
+        let provider = allowing(root, 1);
+        let filed = |bytes: usize| {
+            let line = "It's \"wrong\" that $HOME is `long` here.\n";
+            let mut text = line.repeat(bytes / line.len() + 1);
+            text.truncate(bytes);
+            format!("wc -c <<'EOF'\n{text}\nEOF")
+        };
+        // As much as a call can carry, with what a round sets aside.
+        let models = crate::models::Models::from_provider(MODELS.as_bytes()).unwrap();
+        let room = Judge::new(&Client::default(), Mode::Auto, &models).most(0);
+        let (told, shown, _) = Case {
+            room,
+            ..plain(root)
+        }
+        .run(&filed(18_000));
+        let told = told.unwrap();
+        assert!(told.contains("Allowed by the classifier"), "{shown:?}");
+        assert!(told.contains("18001"), "{told}");
+        // The longest issue the forge takes, by the person's key.
+        let issue = filed(4096);
+        let (told, shown, _) = Case {
+            verdict: Some(Verdict::Run),
+            mode: Mode::Ask,
+            ..plain(root)
+        }
+        .run(&issue);
+        assert!(told.unwrap().contains("4097"));
+        assert_eq!(shown[0].0, issue);
+        assert_eq!(provider.requests().len(), 2);
     }
 
     #[test]

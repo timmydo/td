@@ -651,7 +651,7 @@ impl Runtime {
         }
         let size = self.desktop_dimensions();
         let Some(approval) = field
-            .split_at_checked(td_agent_prompt::QUESTION)
+            .split_at_checked(td_agent_prompt::COMMAND)
             .and_then(|(command, why)| Approval::new(command, why))
             .filter(|approval| approval.fits(size.width, size.height))
         else {

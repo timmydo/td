@@ -7,7 +7,7 @@ mod approval;
 mod apps;
 mod caption;
 mod desktop;
-pub use approval::{Approval, Verdict, APPROVAL_SECONDS, WHY};
+pub use approval::{Approval, Verdict, APPROVAL_SECONDS, COMMAND, WHY};
 pub use apps::{App, AppLayout, AppRequest, AppStep};
 pub use caption::{add_caption, peak, quiet_clip, Segments, BLOCK_BYTES};
 pub use desktop::{

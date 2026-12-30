@@ -332,6 +332,11 @@ fn a_command_is_shown_whole_or_not_offered() {
         assert_eq!(lines, 2);
     }
     assert!(!approval.fits(200, 4000));
+    // A text to file, longer than a question, shows whole where it fits.
+    let long = format!("cat <<'EOF'\n{}\nEOF", "word ".repeat(700));
+    let approval = Approval::new(long.as_bytes(), &why).unwrap();
+    assert!(approval.fits(1920, 1080));
+    assert!(!approval.fits(1024, 768));
     for bad in [
         b"".as_slice(),
         b" \n ",
@@ -341,7 +346,7 @@ fn a_command_is_shown_whole_or_not_offered() {
         b"a\tb",
         "caf\u{e9}".as_bytes(),
         "ls \u{202e}".as_bytes(),
-        &[b'x'; td_agent_prompt::QUESTION + 1],
+        &[b'x'; td_agent_prompt::COMMAND + 1],
     ] {
         assert!(Approval::new(bad, b"").is_none(), "{bad:?}");
     }

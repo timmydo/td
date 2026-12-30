@@ -1826,7 +1826,7 @@ pub(crate) fn deliver(mut stream: UnixStream, runtime: &Mutex<Runtime>) -> Resul
                     .command_time(u64::from_be_bytes(id), u32::from_be_bytes(seconds));
                 return crate::control::write_answer(&mut stream, &left.to_be_bytes(), deadline);
             }
-            let mut answer = [0; td_agent_prompt::QUESTION + td_agent_prompt::WHY];
+            let mut answer = [0; td_agent_prompt::COMMAND + td_agent_prompt::WHY];
             let size = if request == [25] {
                 answer.len()
             } else if matches!(request, [23] | [24]) {
