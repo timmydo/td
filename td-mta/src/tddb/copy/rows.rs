@@ -90,32 +90,39 @@ impl Owner<'_> {
     }
 
     /// Open a run of the copy of `account`, and end the one before it. The
-    /// answer is its number.
+    /// answer is its number, or none if something was copied from another
+    /// source, and `is_moved` does not say that this is the same one.
     pub fn open_copy(
         &mut self,
         account: AccountId,
         source: &str,
         login: &str,
-    ) -> Result<u64, Failure> {
+        is_moved: bool,
+    ) -> Result<Option<u64>, Failure> {
         let epoch = self.epoch;
         let args = [
             Value::Bytes(account.as_bytes()),
             Value::Text(source),
             Value::Text(login),
+            Value::Bool(is_moved),
             Value::Bool(false),
             Value::Bool(false),
             Value::Bytes(epoch.as_bytes()),
         ]
         .map(Arg::Value);
-        self.change(&[("copy_open", &args)])?;
+        match self.change(&[("copy_open", &args)]) {
+            Err(Failure::Superseded) => return Ok(None),
+            done => done?,
+        }
         match self.copied(account)? {
-            Some(row) if row.running => Ok(row.run),
+            Some(row) if row.running => Ok(Some(row.run)),
             // Somebody ended it again.
             _ => Err(Failure::Superseded),
         }
     }
 
     /// End the copy of `account`, whether or not its process is still there.
+    /// One that failed is over from then on too.
     pub fn close_copy(&mut self, account: AccountId) -> Result<(), Failure> {
         let epoch = self.epoch;
         let args = [account.as_bytes(), epoch.as_bytes()].map(|id| Arg::Value(Value::Bytes(id)));

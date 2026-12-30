@@ -390,9 +390,9 @@ impl From<io::Error> for Refusal {
 }
 
 const USAGE: &str = "accept-terms | smart-host-set HOST PORT USER < PASSWORD [AND CERTIFICATES] | \
-account-create ADDRESS [NAME] | account-list | account-copy ADDRESS URL USER < PASSWORD | \
-account-copy-stop ADDRESS | account-copy-report ADDRESS | device-create ADDRESS LABEL | \
-device-list ADDRESS | device-revoke ADDRESS ID | route-repair | dns | status | logs [COUNT] | \
+account-create ADDRESS [NAME] | account-list | \
+account-copy ADDRESS URL USER [--new-address] < PASSWORD | account-copy-stop ADDRESS | \
+account-copy-report ADDRESS | device-create ADDRESS LABEL | device-list ADDRESS | device-revoke ADDRESS ID | route-repair | dns | status | logs [COUNT] | \
 backup-key-set < PUBLIC-KEY | backup | restore < BACKUP";
 
 /// All of the standard input, up to `most` bytes.
@@ -456,8 +456,10 @@ fn execute(options: &Options) -> Result<Option<Answer>, Refusal> {
             context.create_account(address, name.trim_end())?
         }
         (["account-list", "", ..], _) => context.accounts()?,
-        (["account-copy", address, session, login], "") if !login.is_empty() => {
-            context.copy(address, session, login)?
+        (["account-copy", address, session, login], rest @ ("" | " --new-address"))
+            if !login.is_empty() =>
+        {
+            context.copy(address, session, login, !rest.is_empty())?
         }
         (["account-copy-stop", address, "", _], _) if !address.is_empty() => {
             context.stop_copy(address)?

@@ -79,6 +79,7 @@ mod serving;
 mod settings;
 mod signin;
 mod size;
+mod standing;
 mod step;
 mod store_server;
 mod whole;

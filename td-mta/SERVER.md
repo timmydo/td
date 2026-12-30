@@ -503,8 +503,8 @@ use them.
 | `account-create ADDRESS [NAME]` | an account with its address, its domain, the folders that td-mail files mail in and a password for td-mail |
 | `account-list` | every address and its account |
 | `device-create ADDRESS LABEL`, `device-list ADDRESS`, `device-revoke ADDRESS ID` | td-mail passwords |
-| `account-copy ADDRESS URL USER` | copy the account of USER at another server into that of ADDRESS |
-| `account-copy-stop ADDRESS` | end that copy; what is here stays |
+| `account-copy ADDRESS URL USER [--new-address]` | copy the account of USER at another server into that of ADDRESS; the option says that it is the same server as before at another URL |
+| `account-copy-stop ADDRESS` | end that copy, or be done with one that failed; what is here stays |
 | `account-copy-report ADDRESS` | what the last copy that came to its end found, as text |
 | `route-repair` | try the smart host again after it refused a password or showed a wrong certificate |
 | `dns` | the records the domains need, and whether DNS has them |
@@ -658,10 +658,18 @@ the new mail has to be copied back first.
 ### Running a copy
 
 The command returns as soon as the copy has begun. One account is copied at a
-time, and always from the same place. While the copy of an account is open,
-also one that was interrupted, that of another is refused, and the answer
-names the open one: `account-copy` for it goes on, `account-copy-stop` ends
-it. A copy first adds up the messages that are not here yet, and refuses to
+time. While the copy of an account is open, also one that was interrupted, that
+of another is refused, and the answer names the open one: `account-copy` for it
+goes on, `account-copy-stop` ends it.
+
+A wrong URL or user is corrected by the right command. Once something was
+copied, an account is copied from that server and that account there only. If
+the server got another URL, as when this one takes over its name, say so with
+`--new-address`: what is here already is not copied again. If mail of a wrong
+account was copied, nothing takes it out again as a whole: restore a backup
+from before on a new server.
+
+A copy first adds up the messages that are not here yet, and refuses to
 begin if the store and a backup beside it have no room for them. The state in
 `status` then says by how much the disk is too small for both.
 
@@ -676,9 +684,14 @@ service or the machine the command has to be given again: `status` says
 `interrupted, repeat account-copy`, and `attention` names it. The same command
 while the copy runs begins it anew with the password given last.
 
+`attention` names `account-copy` for each state that needs a person. It ends
+with `account-copy-stop`, also if the copy cannot be repeated or need not be
+better than it is.
+
 | State | What it means |
 | --- | --- |
-| `adding up what is there`, `copying`, `looking for what is left`, `waiting for the other server` | it goes on |
+| `starting`, `adding up what is there`, `copying`, `looking for what is left` | it goes on |
+| `waiting for the other server` | it goes on once that answers. If it never did, look at the URL: a name that is wrong and a server that is away look the same |
 | `complete` | all that is there is here, and the same |
 | `complete, see the report` | all messages are here, and not all is the same |
 | `not complete, see the report` | some messages could not be copied, or the other server has more than it showed: repeat the command |
@@ -689,7 +702,7 @@ while the copy runs begins it anew with the password given last.
 | `more than the store may hold` | the store ends at 256 GiB: something has to be deleted there or here first |
 | `another account than before` | the user there has another account than the one that was copied |
 | `failed` | the store did not take it: look into `/var/log/svc/mta-copy.log` |
-| `stopped` | by `account-copy-stop` |
+| `stopped` | by `account-copy-stop`, or by a restore in the middle of it: `account-copy` goes on with it |
 
 ### What a copy does
 

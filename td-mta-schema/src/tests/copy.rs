@@ -67,11 +67,19 @@ fn open(source: &str, only_new: bool, go_back: bool) -> Vec<Call> {
         acct(),
         s(source),
         s("me@there.test"),
+        flag(false),
         flag(only_new),
         flag(go_back),
         a(id(EPOCH)),
     ];
     vec![("copy_open", args)]
+}
+
+/// The same server at another address.
+fn open_moved(source: &str) -> Vec<Call> {
+    let mut calls = open(source, false, false);
+    calls[0].1[3] = flag(true);
+    calls
 }
 
 fn seen(run: u64, remote: Option<&str>, here: u64, running: bool) -> Vec<Call> {
@@ -90,6 +98,13 @@ fn seen(run: u64, remote: Option<&str>, here: u64, running: bool) -> Vec<Call> {
         a(id(EPOCH)),
     ];
     vec![("copy_seen", args)]
+}
+
+/// The run ends in this state.
+fn ended(run: u64, state: &str) -> Vec<Call> {
+    let mut calls = seen(run, None, 1, false);
+    calls[0].1[3] = s(state);
+    calls
 }
 
 fn close() -> Vec<Call> {
@@ -412,9 +427,68 @@ fn a_copy_writes_only_while_the_owner_has_it_open() {
         for running in [true, false] {
             refused(m.txn(e, COPY, &seen(1, None, 1, running)), MISSING);
         }
+        // The owner is done with one that failed, and one that came to its
+        // end stays so.
         ok(m.txn(e, OWNER, &close()));
-        assert_eq!(Row::read(m, e).state(), (false, "copying".into()));
+        assert_eq!(Row::read(m, e).state(), (false, "stopped".into()));
+        for (run, state, after) in [
+            (2, "sign-in refused", "stopped"),
+            (3, "not complete, see the report", "stopped"),
+            (4, "complete", "complete"),
+            (5, "complete, see the report", "complete, see the report"),
+        ] {
+            ok(m.txn(e, OWNER, &open("there.test", false, false)));
+            ok(m.txn(e, COPY, &ended(run, state)));
+            ok(m.txn(e, OWNER, &close()));
+            assert_eq!(Row::read(m, e).state(), (false, after.into()));
+        }
         assert_eq!(sequence(m, e), 11);
+    });
+}
+
+/// An address or a user that was a mistake is no longer in the way of the
+/// right one, as long as nothing came from there.
+#[test]
+fn nothing_holds_a_copy_to_its_source_before_something_is_copied() {
+    with_world(|m, db, e, _| {
+        let row = |m: &mut Mta<'_>, e: &Eng<'_>| {
+            let row = Row::read(m, e).0;
+            let report = m.query(e, OWNER, "copy_report", &[acct()]);
+            (row[1].clone(), row[3].clone(), report[0][0] != V::N)
+        };
+        let is = |source: &str, remote: Option<&str>, reported| {
+            let remote = remote.map_or(V::N, |one| V::S(one.into()));
+            (V::S(source.into()), remote, reported)
+        };
+        ok(m.txn(e, OWNER, &open("their.test", false, false)));
+        ok(m.txn(e, COPY, &seen(1, Some("a1"), 0, true)));
+        let blob = a(V::Blob(td_db::checksum::sha256(BODY)));
+        let report = ("copy_report_put", vec![acct(), u(1), blob, a(id(EPOCH))]);
+        ok(send(m, db, e, &[report]));
+        assert_eq!(row(m, e), is("their.test", Some("a1"), true));
+        // Another account of that server, and then another server.
+        ok(m.txn(e, OWNER, &open("their.test", false, false)));
+        assert_eq!(row(m, e), is("their.test", None, true));
+        ok(m.txn(e, COPY, &seen(2, Some("a2"), 0, true)));
+        ok(m.txn(e, OWNER, &open("there.test", false, false)));
+        assert_eq!(row(m, e), is("there.test", None, false));
+        ok(m.txn(e, COPY, &seen(3, Some("b1"), 0, true)));
+        let mut first = begin_as(3, 10);
+        ok(m.txn(e, COPY, &[first.clone(), put(11, MAILBOX, "f1", id(INBOX))]));
+
+        // From here on the ids are those of this account.
+        refused(m.txn(e, OWNER, &open("their.test", false, false)), CONFLICT);
+        ok(m.txn(e, OWNER, &open("there.test", false, false)));
+        refused(m.txn(e, COPY, &seen(4, Some("b2"), 0, true)), CONFLICT);
+        // It may move, and is the same account all the same.
+        ok(m.txn(e, OWNER, &open_moved("new.there.test")));
+        assert_eq!(row(m, e), is("new.there.test", Some("b1"), false));
+        refused(m.txn(e, COPY, &seen(5, Some("b2"), 0, true)), CONFLICT);
+        ok(m.txn(e, COPY, &seen(5, Some("b1"), 0, true)));
+        refused(m.txn(e, OWNER, &open("there.test", false, false)), CONFLICT);
+        // A run at the old address writes nothing more.
+        first.1[1] = u(11);
+        refused(m.txn(e, COPY, &[first]), MISSING);
     });
 }
 
@@ -496,6 +570,8 @@ fn past_the_switch_a_copy_takes_only_new_mail_until_told_to_go_back() {
         ok(m.txn(e, OWNER, &open("there.test", true, false)));
         ok(m.txn(e, OWNER, &open("there.test", false, true)));
         assert!(!only_new(m, e));
+        let first = begin_as(Row::read(m, e).run(), 10);
+        ok(m.txn(e, COPY, &[first, put(11, MAILBOX, "f1", id(INBOX))]));
         // Another server's ids mean other messages, whatever is asked.
         for (new, back) in [(false, false), (true, false), (false, true)] {
             refused(m.txn(e, OWNER, &open("else.test", new, back)), CONFLICT);

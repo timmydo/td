@@ -153,6 +153,8 @@ impl Old {
             Err(401)
         } else if self.away.load(Ordering::Acquire) {
             Err(503)
+        } else if path.starts_with("/other/") {
+            Err(404)
         } else {
             let ask = Ask {
                 url: &url,
@@ -356,6 +358,11 @@ fn the_operator_copies_an_account_from_another_server() {
         place.done(&copy, b"another\n");
         stands(&place, "sign-in refused");
         assert!(calls_a_person(&place));
+        // A slip in the address is not in the way of the right one.
+        let elsewhere = copy.replace("/.well-known", "/other/.well-known");
+        place.done(&elsewhere, PASSWORD);
+        stands(&place, "address not found");
+        assert!(calls_a_person(&place));
 
         // It waits as long as it takes, and the owner can end that.
         old.away.store(true, Ordering::Release);
@@ -395,13 +402,9 @@ fn the_operator_copies_an_account_from_another_server() {
         stands(&place, "sign-in refused");
         let again = place.operator(report, b"").1;
         let again = String::from_utf8(again).unwrap();
-        assert!(again.contains("to its end: sign-in refused."), "{again}");
+        assert!(again.contains("at this now: sign-in refused."), "{again}");
         assert!(again.ends_with(&text), "{again}");
-        refused(
-            &copy.replace("/.well-known", "/other/.well-known"),
-            PASSWORD,
-            "another-source",
-        );
+        refused(&elsewhere, PASSWORD, "another-source");
         control.stop();
         service.join().unwrap().unwrap();
     });

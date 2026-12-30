@@ -26,6 +26,7 @@ impl Context<'_> {
         address: &str,
         session: &str,
         login: &str,
+        is_moved: bool,
     ) -> Result<Answer, Refusal> {
         let input = input(PASSWORD)?;
         let password = std::str::from_utf8(&input).unwrap_or_default();
@@ -55,7 +56,7 @@ impl Context<'_> {
         let rows = owner.copies()?;
         // One that was interrupted is open too, and nobody is busy with it.
         let open = rows.iter().find(|row| row.running).map(|row| row.account);
-        if let Some(other) = open.or(visit.busy()).filter(|other| *other != account) {
+        if let Some(other) = open.filter(|other| *other != account) {
             let help = |other: &str| {
                 format!(
                     "the copy of {other} is open, and only one is at a time: status shows how \
@@ -67,23 +68,27 @@ impl Context<'_> {
             let help = named.unwrap_or_else(|| help("another account"));
             return Err(Refusal::new("copy", "busy", help));
         }
-        if let Some(row) = rows.iter().find(|row| row.account == account) {
-            if &*row.source != session {
-                let help = format!(
-                    "it was copied from {} before, and one account is copied from one place",
-                    &*row.source
-                );
-                return Err(Refusal::new("copy", "another-source", help));
-            }
-            if row.only_new {
-                return Err(Refusal::new(
-                    "copy",
-                    "switched",
-                    "the account has moved here, and a copy would undo what was done here since",
-                ));
-            }
+        if visit.busy().is_some_and(|other| other != account) {
+            let help = "the copy of another account was stopped and is about to end: try again \
+                        in a minute";
+            return Err(Refusal::new("copy", "busy", help));
         }
-        let run = owner.open_copy(account, session, login)?;
+        let row = rows.iter().find(|row| row.account == account);
+        if row.is_some_and(|row| row.only_new) {
+            return Err(Refusal::new(
+                "copy",
+                "switched",
+                "the account has moved here, and a copy would undo what was done here since",
+            ));
+        }
+        let Some(run) = owner.open_copy(account, session, login, is_moved)? else {
+            let help = format!(
+                "mail was copied from {} before, and that of another server would come beside \
+                 it. If it is the same server at a new address, add --new-address",
+                row.map_or("another server", |row| &*row.source)
+            );
+            return Err(Refusal::new("copy", "another-source", help));
+        };
         let handed = Handed {
             account,
             epoch: owner.epoch,
@@ -110,8 +115,11 @@ impl Context<'_> {
         // From here on it writes nothing, whether or not it hears of it.
         owner.close_copy(account)?;
         let heard = Visit::new(&self.options.desk, PATIENCE).and_then(|visit| visit.stop(account));
+        // One that came to its end before stays as it is.
+        let row = owner.copied(account)?.ok_or_else(never)?;
         Ok(format!(
-            ",\"account\":\"{account}\",\"copy\":\"stopped\",\"service_told\":{}",
+            ",\"account\":\"{account}\",\"copy\":\"{}\",\"service_told\":{}",
+            json_text(&row.state),
             heard.is_ok()
         )
         .into())
@@ -124,16 +132,14 @@ impl Context<'_> {
         let row = owner.copied(account)?.ok_or_else(never)?;
         let state = &*row.state;
         let Some(report) = owner.copy_report(account)? else {
-            let help = format!(
-                "no run has come to its end yet: {}. Status shows how far it is",
-                json_text(state)
-            );
+            let help =
+                format!("no run has come to its end yet: {state}. Status shows how far it is");
             return Err(Refusal::new("copy", "no-report", help));
         };
         if report.split(|byte| *byte == b'\n').next() != Some(state.as_bytes()) {
             writeln!(
                 out,
-                "The last run has not come to its end: {state}. The one before it said:\n"
+                "The copy is at this now: {state}. The last run that came to its end said:\n"
             )?;
         }
         out.write_all(&report)?;

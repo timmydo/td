@@ -574,6 +574,7 @@ fn a_release_closes_a_copy_that_was_open() {
             a(id(ACCOUNT)),
             s("there.test"),
             s("me"),
+            a(V::B(false)),
             a(V::B(true)),
             a(V::B(false)),
             a(id(OLD_EPOCH)),

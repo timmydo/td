@@ -32,6 +32,7 @@ pub(super) fn open_at(site: &Site, session: &str) {
         Text("me"),
         Bool(false),
         Bool(false),
+        Bool(false),
         Bytes(&site.epoch),
     ];
     call(&mut db, "copy_open", &args).unwrap();

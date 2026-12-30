@@ -102,6 +102,8 @@ copy is. When its state begins with `complete`, read what was found:
 ssh operator account-copy-report you@example.com
 ```
 
+If it says anything else for long, or `attention` names `account-copy`,
+[Running a copy](SERVER.md#running-a-copy) says what each state asks for.
 Repeat the command whenever you like: it adds what is not here yet. It also
 has to be repeated when `status` says `interrupted`, which a restart of the
 server does. [What a copy does](SERVER.md#what-a-copy-does) says what becomes of
