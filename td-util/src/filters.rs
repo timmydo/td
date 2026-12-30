@@ -2,7 +2,8 @@
 //! C locale, including for records that are not UTF-8.
 use crate::allocation::{self, Alloc};
 use crate::text::{self, Error::Usage, Status, Work};
-use std::ffi::OsString;
+use std::cmp::Ordering;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
@@ -658,6 +659,257 @@ pub fn tr(a: &Alloc, mut args: &[OsString]) -> Status {
             out.write_all(bytes.get(..n).unwrap_or_default())?;
             Ok(true)
         })?;
+        Ok(0)
+    })
+}
+
+#[derive(Default)]
+struct Sort<'a> {
+    reverse: bool,
+    unique: bool,
+    numeric: bool,
+    key_numeric: bool,
+    fold: bool,
+    blank: bool,
+    key: Option<(usize, usize)>,
+    delim: Option<u8>,
+    output: Option<&'a OsStr>,
+}
+
+fn numeric(bytes: &[u8]) -> (bool, &[u8], &[u8]) {
+    let trimmed = skip_blanks(bytes);
+    let negative = trimmed.starts_with(b"-");
+    let v = trimmed.strip_prefix(b"-").unwrap_or(trimmed);
+    let digits = |s: &[u8]| s.iter().take_while(|b| b.is_ascii_digit()).count();
+    let (integer, tail) = v.split_at(digits(v));
+    let integer = integer
+        .get(integer.iter().take_while(|&&b| b == b'0').count()..)
+        .unwrap_or_default();
+    let tail = tail.strip_prefix(b".").unwrap_or_default();
+    let fraction = tail.get(..digits(tail)).unwrap_or_default();
+    let fraction = fraction
+        .get(..fraction.len() - fraction.iter().rev().take_while(|&&b| b == b'0').count())
+        .unwrap_or_default();
+    (
+        negative && (!integer.is_empty() || !fraction.is_empty()),
+        integer,
+        fraction,
+    )
+}
+
+#[cfg(test)]
+mod sort_tests {
+    use super::*;
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn reservations_fail_before_output_is_opened() {
+        let dir = td_fs::TempDir::new("td-util-sort-reservations").unwrap();
+        let input = dir.join("input");
+        let output = dir.join("output");
+        std::fs::write(&input, b"b\na").unwrap();
+        std::fs::write(&output, b"keep").unwrap();
+        let args = [
+            "-o".into(),
+            output.as_os_str().into(),
+            input.into_os_string(),
+        ];
+        let first_success = (0..16).find(|&limit| {
+            let result = sort(&Alloc::new(limit), &args);
+            if result == Ok(0) {
+                return true;
+            }
+            assert_eq!(result, Ok(1));
+            assert_eq!(std::fs::read(&output).unwrap(), b"keep");
+            false
+        });
+        assert!(first_success.is_some_and(|n| n > 0));
+        assert_eq!(std::fs::read(&output).unwrap(), b"a\nb\n");
+        let unlimited = Alloc::UNLIMITED;
+        assert_eq!(sort(&unlimited, &args), Ok(0));
+        assert_eq!(std::fs::read(&output).unwrap(), b"a\nb\n");
+    }
+}
+
+fn is_blank(b: u8) -> bool {
+    matches!(b, b' ' | b'\t')
+}
+
+fn skip_blanks(line: &[u8]) -> &[u8] {
+    let count = line.iter().take_while(|&&b| is_blank(b)).count();
+    line.get(count..).unwrap_or_default()
+}
+
+impl Sort<'_> {
+    fn key<'l>(&self, mut line: &'l [u8]) -> &'l [u8] {
+        if let Some((first, last)) = self.key {
+            let mut start = None;
+            let mut pos = 0;
+            for index in 1..=last {
+                if index == first {
+                    start = Some(pos);
+                }
+                let rest = line.get(pos..).unwrap_or_default();
+                // An explicit separator falls between fields. Default blanks
+                // belong to the field that follows them.
+                pos += if let Some(delim) = self.delim {
+                    rest.iter().position(|&b| b == delim).unwrap_or(rest.len())
+                } else {
+                    let word = skip_blanks(rest);
+                    rest.len() - word.len() + word.iter().take_while(|&&b| !is_blank(b)).count()
+                };
+                if index == last || pos == line.len() {
+                    break;
+                }
+                pos += usize::from(self.delim.is_some());
+            }
+            line = start.and_then(|s| line.get(s..pos)).unwrap_or_default();
+        }
+        if self.blank {
+            skip_blanks(line)
+        } else {
+            line
+        }
+    }
+    fn compare(&self, l: &[u8], r: &[u8]) -> Ordering {
+        let (l, r) = (self.key(l), self.key(r));
+        if self.numeric || self.key_numeric {
+            let (neg, x, a) = numeric(l);
+            let (other, y, b) = numeric(r);
+            if neg != other {
+                return other.cmp(&neg);
+            }
+            let cmp = x
+                .len()
+                .cmp(&y.len())
+                .then_with(|| x.cmp(y))
+                .then_with(|| a.cmp(b));
+            if neg {
+                cmp.reverse()
+            } else {
+                cmp
+            }
+        } else if self.fold {
+            l.iter()
+                .map(u8::to_ascii_uppercase)
+                .cmp(r.iter().map(u8::to_ascii_uppercase))
+        } else {
+            l.cmp(r)
+        }
+    }
+}
+
+pub fn sort(a: &Alloc, mut args: &[OsString]) -> Status {
+    if let Some(info) = text::info(
+        args,
+        "sort",
+        "[-bfnruz] [-k FIELD[n][,END[n]]] [-t BYTE] [-o OUTPUT] [FILE...]",
+    ) {
+        return info;
+    }
+    text::run("sort", |out| {
+        let mut options = Sort::default();
+        let mut sep = b'\n';
+        while let Some(mut flags) = option(&mut args) {
+            while let Some((&f, rest)) = flags.split_first() {
+                match f {
+                    b'r' => options.reverse = true,
+                    b'n' => options.numeric = true,
+                    b'f' => options.fold = true,
+                    b'b' => options.blank = true,
+                    b'u' => options.unique = true,
+                    b'z' => sep = 0,
+                    b't' => {
+                        let delimiter = match argument(rest, &mut args)? {
+                            [b] => *b,
+                            b"\\0" => 0,
+                            _ => return Err(Usage("delimiter must be one byte")),
+                        };
+                        if options.delim.is_some_and(|d| d != delimiter) {
+                            return Err(Usage("conflicting field separators"));
+                        }
+                        options.delim = Some(delimiter);
+                        break;
+                    }
+                    b'o' => {
+                        let output = OsStr::from_bytes(argument(rest, &mut args)?);
+                        if options.output.is_some_and(|p| p != output) {
+                            return Err(Usage("multiple output files specified"));
+                        }
+                        options.output = Some(output);
+                        break;
+                    }
+                    b'k' => {
+                        let key = argument(rest, &mut args)?;
+                        let mut parts = key.split(|&b| b == b',');
+                        let mut field = |v: &[u8]| {
+                            if let Some(number) = v.strip_suffix(b"n") {
+                                options.key_numeric = true;
+                                positive(number)
+                            } else {
+                                positive(v)
+                            }
+                        };
+                        let first = field(parts.next().unwrap_or_default())?;
+                        let last = parts.next().map(field).transpose()?.unwrap_or(usize::MAX);
+                        if parts.next().is_some() || options.key.is_some() || last < first {
+                            return Err(Usage("unsupported sort key"));
+                        }
+                        options.key = Some((first, last));
+                        break;
+                    }
+                    _ => return Err(Usage(
+                        "usage: sort [-bfnruz] [-k FIELD[n][,END[n]]] [-t BYTE] [-o OUTPUT] [FILE...]",
+                    )),
+                }
+                flags = rest;
+            }
+        }
+        let mut lines = Vec::new();
+        let status = text::files("sort", args, |_, input| {
+            text::records(a, input, sep, |line| {
+                let index = lines.len();
+                let bytes = allocation::copy_vec(a, line_end(line, sep))?;
+                allocation::push_in(a, &mut lines, (index, bytes))?;
+                Ok(true)
+            })
+        })?;
+        if status != 0 {
+            return Ok(status);
+        }
+        lines.sort_unstable_by(|(i, l), (j, r)| {
+            let order = options.compare(l, r);
+            if !order.is_eq() {
+                // A modified key ignores global ordering flags. Ties still
+                // use the global direction unless -u keeps the first record.
+                return if options.reverse && !options.key_numeric {
+                    order.reverse()
+                } else {
+                    order
+                };
+            }
+            if options.unique {
+                i.cmp(j)
+            } else if options.reverse {
+                r.cmp(l)
+            } else {
+                l.cmp(r)
+            }
+        });
+        let mut file = options.output.map(File::create).transpose()?;
+        let target: &mut dyn Write = match &mut file {
+            Some(f) => f,
+            None => out,
+        };
+        let mut previous = None;
+        for (_, line) in &lines {
+            if options.unique && previous.is_some_and(|p| options.compare(p, line).is_eq()) {
+                continue;
+            }
+            target.write_all(line)?;
+            target.write_all(&[sep])?;
+            previous = Some(line.as_slice());
+        }
         Ok(0)
     })
 }
