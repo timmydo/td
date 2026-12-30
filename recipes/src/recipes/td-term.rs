@@ -72,4 +72,25 @@ mod tests {
             "pub const MARKER: &str = \"{TD_TERM_RUNTIME_MARKER}\";"
         )));
     }
+
+    /// What a person without a launcher file is shown to copy starts
+    /// programs the image has.
+    #[test]
+    fn the_example_launcher_entries_start_programs_the_image_ships() {
+        const SYSTEM: &str = include_str!("system-x86-64.rs");
+        let entries = include_str!("../../../td-term/src/entries.rs");
+        let (_, example) = entries.split_once("const EXAMPLE: &str").unwrap();
+        let programs: Vec<_> = example
+            .lines()
+            .map(str::trim)
+            .take_while(|line| *line != "\";")
+            .filter(|line| line.starts_with("terminal ") || line.starts_with("window "))
+            .filter_map(|line| line.split_once("= ")?.1.split(' ').next())
+            .collect();
+        assert_eq!(programs.len(), 2, "{programs:?}");
+        for program in programs {
+            let link = format!("link: \"{{root}}/real-root/bin/{program}\".into(),");
+            assert!(SYSTEM.contains(&link), "the image has no /bin/{program}");
+        }
+    }
 }

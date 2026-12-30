@@ -3,6 +3,12 @@
 #![forbid(unsafe_code)]
 
 mod app;
+mod entries;
+#[allow(
+    dead_code,
+    reason = "root and the compositor read what is written here"
+)]
+mod entry_names;
 mod job;
 mod ready;
 mod render_trial;
@@ -18,7 +24,8 @@ fn usage() -> String {
     "usage: td-term [--socket PATH] [--working-directory PATH] [--font-size POINTS] \
      [--render-test cpu|RENDER_NODE] [-e|--command|-- PROGRAM [ARG...]] | td-term -h|--help | \
      td-term run [--socket PATH] (--ready-socket|--launch-socket) PATH [--working-directory PATH] \
-     [--render-test cpu|RENDER_NODE] [--command PROGRAM [ARG...]] | td-term probe READY_SOCKET | td-term terminfo PATH | \
+     [--render-test cpu|RENDER_NODE] [--command PROGRAM [ARG...] | --entry NAME] | td-term entries [--names|--wait] | \
+     td-term hold -- PROGRAM [ARG...] | td-term probe READY_SOCKET | td-term terminfo PATH | \
      td-term selftest"
         .into()
 }
@@ -27,6 +34,10 @@ fn usage() -> String {
 /// desktop terminal.
 enum Request {
     Terminal(app::Options),
+    /// The launcher starts an entry of the person's.
+    Entry(String, app::Options),
+    Entries(fn(&session::Account) -> Result<u8, String>),
+    Hold(Vec<OsString>),
     Probe(String),
     Terminfo(String),
     Selftest,
@@ -48,7 +59,28 @@ fn request(args: &[OsString]) -> Result<Request, String> {
     };
     let one = || -> Result<String, String> { only(1)?.into_iter().next().ok_or_else(usage) };
     match verb {
-        "run" => parse_run(rest, false).map(Request::Terminal),
+        "run" => match rest {
+            // The last flag of a terminal the launcher starts for an entry of
+            // the person's; behind `--command` the words are the child's.
+            [flags @ .., flag, name]
+                if flag == "--entry" && !flags.iter().any(|word| word == "--command") =>
+            {
+                let name = name.to_str().filter(|name| entry_names::valid(name));
+                let name = td_alloc::string_in(&entries::UNLIMITED, name.ok_or_else(usage)?);
+                Ok(Request::Entry(
+                    name.map_err(|_| entries::MEMORY)?,
+                    parse_run(flags, false)?,
+                ))
+            }
+            _ => parse_run(rest, false).map(Request::Terminal),
+        },
+        "entries" => match rest {
+            [] => Ok(Request::Entries(entries::show)),
+            [flag] if flag == entries::NAMES => Ok(Request::Entries(entries::list)),
+            [flag] if flag == entries::WAIT => Ok(Request::Entries(entries::show_and_wait)),
+            _ => Err(usage()),
+        },
+        entries::HOLD => Ok(Request::Hold(owned(rest))),
         "probe" => one().map(Request::Probe),
         "terminfo" => one().map(Request::Terminfo),
         "selftest" => only(0).map(|_| Request::Selftest),
@@ -56,6 +88,10 @@ fn request(args: &[OsString]) -> Result<Request, String> {
         _ if verb.starts_with('-') => parse_run(args, true).map(Request::Terminal),
         _ => Err(usage()),
     }
+}
+
+fn owned(words: &[OsString]) -> Vec<OsString> {
+    words.to_vec()
 }
 
 /// `--command` (or, on a desktop, `-e` or `--`) ends td-term's own flags:
@@ -86,7 +122,7 @@ fn split_command(args: &[OsString], desktop: bool) -> Result<(Vec<String>, Vec<O
             program.to_string_lossy()
         ));
     }
-    Ok((flags, command.to_vec()))
+    Ok((flags, owned(command)))
 }
 
 fn utf8_args(args: &[OsString]) -> Result<Vec<String>, String> {
@@ -220,6 +256,19 @@ fn install_terminfo(path: &str) -> Result<(), String> {
 fn dispatch(args: &[OsString]) -> Result<u8, String> {
     match request(args)? {
         Request::Terminal(options) => app::run(options),
+        Request::Entry(name, mut options) => {
+            let display = options
+                .socket
+                .as_deref()
+                .ok_or("--entry requires --socket")?;
+            let Some(command) = entries::start(&app::account()?, &name, display)? else {
+                return Ok(0);
+            };
+            options.command = command;
+            app::run(options)
+        }
+        Request::Entries(answer) => answer(&app::account()?),
+        Request::Hold(words) => entries::hold(words),
         Request::Probe(socket) => ready::probe(Path::new(&socket)).map(|()| 0),
         Request::Terminfo(path) => install_terminfo(&path).map(|()| 0),
         Request::Selftest => selftest(&mut std::io::stdout()).map(|()| 0),
@@ -316,6 +365,42 @@ mod tests {
         ] {
             assert!(parse_run(&words(refused), false).is_err(), "{refused:?}");
         }
+    }
+
+    /// An entry is a name the launcher's terminal carries, alone and last.
+    #[test]
+    fn an_entry_is_one_valid_name_in_place_of_a_command() {
+        let head = ["run", "--socket", "/s", "--launch-socket", "/r"];
+        let parsed = |tail: &[&str]| request(&words(&[&head, tail].concat()));
+        let Ok(Request::Entry(name, options)) = parsed(&["--entry", "Box 2"]) else {
+            panic!("no entry");
+        };
+        assert_eq!(name, "Box 2");
+        assert!(matches!(
+            options.profile,
+            app::Profile::Td { launched: true, .. }
+        ));
+        assert!(options.command.is_empty());
+        for bad in [
+            &["--entry"][..],
+            &["--entry", ""],
+            &["--entry", "-x"],
+            &["--entry", "a\nb"],
+            &["--entry", "a", "--command", "/b"],
+            &["--entry", "a", "--entry", "b"],
+        ] {
+            assert!(parsed(bad).is_err(), "{bad:?}");
+        }
+        // Behind `--command` they are the child's.
+        let Ok(Request::Terminal(options)) = parsed(&["--command", "/b", "--entry", "a"]) else {
+            panic!("no terminal");
+        };
+        assert_eq!(options.command, ["/b", "--entry", "a"]);
+        // Only the launcher's, never a desktop's own flag.
+        assert!(!matches!(
+            request(&words(&["--entry", "a"])),
+            Ok(Request::Entry(..))
+        ));
     }
 
     /// A desktop's flags: no readiness socket, relative paths taken from

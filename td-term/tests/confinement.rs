@@ -26,6 +26,8 @@ fn names(dir: &str) -> BTreeSet<String> {
 
 const SOURCES: &[&str] = &[
     "app.rs",
+    "entries.rs",
+    "entry_names.rs",
     "render_trial.rs",
     "job.rs",
     "main.rs",

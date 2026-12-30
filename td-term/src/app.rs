@@ -2361,7 +2361,7 @@ impl Window {
 
     /// td's child: the verified account's constructed session.
     fn td_child(&self) -> Result<Launch> {
-        let account = session::current_account(Path::new(PROC_STATUS), Path::new(ETC_PASSWD))?;
+        let account = account()?;
         let command =
             session::child_command(Path::new(session::DEFAULT_SHELL), &self.options.command)?;
         let directory = self
@@ -3236,6 +3236,11 @@ fn child_display(endpoint: &Endpoint) -> Result<String> {
         .to_str()
         .map(str::to_string)
         .ok_or_else(|| "Wayland socket path is not UTF-8".into())
+}
+
+/// The account td-term runs as.
+pub fn account() -> Result<session::Account> {
+    session::current_account(Path::new(PROC_STATUS), Path::new(ETC_PASSWD))
 }
 
 /// Runs the terminal; answers its exit status: the desktop child's, or

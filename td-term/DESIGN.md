@@ -2093,3 +2093,77 @@ the remote command run with a `TERM` its host has.
 Keymaps are the compositor's: td-ui compiles the XKB text it is sent and
 refuses what its compiler does not accept (`td-ui/DESIGN.md`), and a refusal
 before the child starts ends td-term with the reason.
+
+## Own launcher entries
+
+A person adds rows of their own to td's launcher, the card on the Super key,
+in one text file, `~/.config/td-launcher`:
+
+```text
+# a new terminal window runs the command
+terminal  Box 2 Codex = td-mux connect box2 codex
+# the program opens its own window
+window    My notes    = td-editor ~/notes.md
+```
+
+Each line is a word that says how the entry starts, its name, `=` and its
+command. An empty line and one that starts with `#` say nothing. The next
+opening of the card shows a change. `td-term entries` lists what the file
+says and names each wrong line with what is wrong in it.
+
+- `terminal` opens a terminal window that runs the command in place of a
+  shell. The command leads the session on that terminal, so ssh can ask for a
+  PIN there. The window closes when the command ends well or by Ctrl-C.
+  After a failure it says how the command ended and stays until Enter, so the
+  last words can be read. Closing the window ends the command.
+- `window` starts the program with no terminal, for one that opens a window.
+  If it cannot be started, or ends with a failure, a terminal window says so
+  and stays until Enter. A logout or a plain `kill` of it is no failure.
+
+A command is split into words as on a command line: at spaces and tabs, with
+`'...'` for text as it is, `"..."` in which `\` stands before a `"` or `\`,
+`\` before any other single character, and a first `~/` for the home. **No
+shell runs it.** A sign that only a shell would act on, such as `|`, `$`, `*` or
+`;`, makes the line wrong unless it is quoted, rather than reaching the
+program as text. Whoever wants a shell writes `sh -c '...'`. The program is
+found in `/bin`, then in the person's `~/.local/bin`; a command starts in the
+home, with the environment a td-term shell has. A program with no terminal
+is told of none.
+
+A name is 1 to 64 printable ASCII characters, does not start with `-` and has
+no `=`: what the card's filter takes, so a name can be typed whole. A second
+line with a name that differs at most in case is wrong; the first keeps the
+name. A line that starts with any other word than the two above is wrong, so
+a kind that this td does not know is named and never guessed at. A wrong line
+takes nothing from the good ones.
+
+### Reading the file
+
+Only td-term reads the file, as the person, each time from the start. A
+symbolic link there is followed, to wherever the person keeps such files; what
+it names must be a regular file. A link to nothing is a file that cannot be
+read, not a missing one. A file over 1 MiB is refused whole. That is
+far past any file a person writes, and bounds what each opening of the card
+costs. No confined application can write the file: `.config` as a whole is
+never granted to one.
+
+`td-term entries --wait` is the same list in a window that stays until Enter,
+which the card opens for a wrong line. `td-term entries --names` writes the
+listing root passes to the card: `src/entry_names.rs` owns its form and the
+grammar of a name, and td-authd and td-compositor compile that same file. It
+carries the names and the number of the first wrong line, never a command. One
+listing is one message of the authority channel, which holds 62 of the longest
+names and more of shorter ones. The first line past that room and each later
+one is a wrong line that says so.
+
+`td-term run --socket PATH --launch-socket PATH --entry NAME` starts an entry.
+It reads the file again and runs what the line of exactly that name says
+now. If no good line has the name, the terminal says that it is gone, and
+names a wrong line if there is one. So a file that changes between the card's
+listing and the choice can change what a name runs, as the person wrote, but
+never runs another name's command.
+
+`td-term hold -- PROGRAM [ARG...]` is the held terminal's child, and
+`td-term hold --say TEXT` one that only says why nothing runs. It runs outside
+the program's session, so Ctrl-C reaches the program alone, and its status is
+0 once the person has read what there was.
