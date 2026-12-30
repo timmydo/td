@@ -37,7 +37,7 @@ pub(super) fn open_at(site: &Site, session: &str) {
 
 /// Copy what `fake` has, through the store's socket in `run`. After `waits`
 /// the program is to end.
-fn copy_by(site: &Site, run: &Path, fake: &RefCell<Fake>, waits: usize) -> Result<Count, Halt> {
+fn copy_by(site: &Site, run: &Path, fake: impl Remote, waits: usize) -> Result<Count, Halt> {
     let left = Cell::new(waits);
     let wait = |_: Duration| {
         let go_on = left.get() > 0;
@@ -1902,6 +1902,62 @@ fn a_server_that_takes_one_call_at_a_time_is_not_copied_from() {
     assert_eq!(copy_by(&site, &site.run, &fake, 8), refused);
     assert_eq!(state(&site).0, "takes one call at a time");
     assert!(!state(&site).3);
+}
+
+/// As the version of this server that used PostgreSQL.
+#[test]
+fn a_server_that_lists_too_few_folders_is_not_copied_from() {
+    let site = Site::new();
+    let fake = RefCell::new(Fake {
+        objects: 1,
+        errs: (1, "unknownMethod", "Mailbox/query"),
+        ..account()
+    });
+    open(&site);
+    let refused = Err(Halt::There(There::Answer("folders")));
+    assert_eq!(copy(&site, &fake), refused);
+    assert_eq!(state(&site).0, "has more folders than it lists");
+}
+
+/// It fails at each page that would hold its second message.
+struct Fails<'a>(&'a RefCell<Fake>);
+impl Remote for Fails<'_> {
+    fn ask(
+        &mut self,
+        ask: Ask<'_>,
+        take: &mut dyn FnMut(&[u8]) -> Result<(), crate::outbound_http::Error>,
+    ) -> Result<(), There> {
+        let body = std::str::from_utf8(ask.body.unwrap_or(b"{}")).unwrap();
+        let request = td_json::parse(body).unwrap();
+        let calls = &request["methodCalls"];
+        if calls[0][0] == json!("Email/query") && calls[1][0] == json!("Email/get") {
+            let number = |name: &str| calls[0][1][name].as_u64().unwrap();
+            let start = number("position");
+            if (start..start + number("limit")).contains(&1) {
+                return Err(There::Fails);
+            }
+        }
+        (&mut self.0).ask(ask, take)
+    }
+}
+
+/// It is asked four times for it, with a wait between, whenever the run goes
+/// through the list, and the report says that it failed.
+#[test]
+fn a_message_that_the_list_fails_at_is_named() {
+    let fake = RefCell::new(account());
+    for (waits, is_enough) in [(3 * 3, true), (3 * 3 - 1, false)] {
+        let site = Site::new();
+        open(&site);
+        let done = copy_by(&site, &site.run, Fails(&fake), waits);
+        assert_eq!(done.is_ok(), is_enough, "{waits} {done:?}");
+        if is_enough {
+            assert_eq!(done.unwrap().failed, 1);
+            let text = report(&site);
+            let why = "the other server fails at it each time";
+            assert!(text.contains(why), "{text}");
+        }
+    }
 }
 
 #[test]

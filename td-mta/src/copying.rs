@@ -195,10 +195,9 @@ impl Batch {
             Error::Fails | Error::Capacity | Error::Answer("message" | "length" | "json") => {
                 if self.limit > 1 {
                     self.limit /= 2;
-                } else if error == Error::Fails {
-                    source.wait()?;
+                } else if error == Error::Fails && self.fails + 1 < FAILS {
                     self.fails += 1;
-                    return Ok(self.fails < FAILS);
+                    source.wait()?;
                 } else {
                     return Ok(false);
                 }
@@ -627,6 +626,9 @@ impl<R: Remote> Source<R> {
                         // Some of them may have been taken.
                         all.text.truncate(before.0);
                         all.rows.truncate(before.1);
+                        if error == Error::Answer("method") {
+                            return Err(Error::Answer("folders"));
+                        }
                         if !batch.again(self, error)? {
                             return Err(error);
                         }
@@ -963,6 +965,7 @@ fn result<'r>(
             Some("serverUnavailable") => Error::Away,
             Some("serverFail") => Error::Fails,
             Some("requestTooLarge") => Error::Answer("length"),
+            Some("unknownMethod") => Error::Answer("method"),
             _ => Error::Answer("jmap-error"),
         });
     }

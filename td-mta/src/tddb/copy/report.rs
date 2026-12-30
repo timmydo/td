@@ -38,7 +38,9 @@ impl fmt::Display for Why {
                 "what the other server says of it is longer than the 1 MiB that is read of it"
             }
             Self::There(There::Answer("nothing")) => "it has no bytes there",
-            Self::There(There::Answer("fails")) => "the other server fails at it each time",
+            Self::There(There::Fails | There::Answer("fails")) => {
+                "the other server fails at it each time"
+            }
             Self::There(There::Answer("message")) => {
                 "the other server does not say where its bytes are"
             }

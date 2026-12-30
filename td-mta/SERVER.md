@@ -668,6 +668,7 @@ while the copy runs begins it anew with the password given last.
 | `complete, see the report` | all messages are here, and not all is the same |
 | `not complete, see the report` | some messages could not be copied, or the other server has more than it showed: repeat the command |
 | `sign-in refused`, `address not found`, `answer not understood` | what the other server said: correct the command and repeat it |
+| `has more folders than it lists` | the other server does not list more than so many folders at once, and has no way to ask for the rest: it cannot be copied from until there are fewer. The version of this server that used PostgreSQL lists 256 |
 | `takes one call at a time` | the other server wants each question in a request of its own, and a copy asks two at once: it cannot be copied from |
 | `no room: N MiB more` | the disk has to be bigger first |
 | `another account than before` | the user there has another account than the one that was copied |
@@ -698,7 +699,8 @@ drafts and sent mail are kept exactly.
 The source is asked for one thing at a time, and for at most 256 messages at
 once, or as many as it says that it takes. If it refuses that all the same,
 it is asked for fewer, one at least. The folders come all at once, or in such
-parts from a source that does not give so many.
+parts from a source that does not give so many and knows `Mailbox/query`.
+From one that does not know it, such an account is not copied.
 
 A run goes through the source's list of messages twice, as mail that is
 deleted there meanwhile moves the others. Then it compares the number of

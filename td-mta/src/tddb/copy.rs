@@ -161,6 +161,9 @@ impl Halt {
             Self::There(There::SignIn) => const { fits("sign-in refused") },
             Self::There(There::Gone) => const { fits("address not found") },
             Self::There(There::Answer("calls")) => const { fits("takes one call at a time") },
+            Self::There(There::Answer("folders")) => {
+                const { fits("has more folders than it lists") }
+            }
             Self::There(_) => const { fits("answer not understood") },
             // The epoch is checked first, and `tell` then fails as well.
             Self::Store(Error::Conflict) => const { fits("another account than before") },
