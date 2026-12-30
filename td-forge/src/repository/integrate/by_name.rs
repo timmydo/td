@@ -685,8 +685,14 @@ pub(super) fn stand(
     }
     // Nothing is approved that could not be shown.
     out.flush()?;
+    // Each would wait as long as the first for the same room.
+    let mut waited = None;
     for item in list {
         let name = short(&item.name);
+        if let Some(why) = waited {
+            writeln!(out, "{name}: not tried: {why}")?;
+            continue;
+        }
         let p = item.prepared.as_ref().ok_or_else(invalid)?;
         let mut hex = [0; 64];
         let result = schedule::hex(&mut hex, p.result)?;
@@ -701,6 +707,7 @@ pub(super) fn stand(
             }
             Err(e) => {
                 failed = true;
+                waited = e.passing();
                 unapproved(&mut out, name, &e)?;
             }
         }

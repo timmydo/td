@@ -1,13 +1,15 @@
 //! A store that is full or busy: a request waits for it, says so if it
 //! waited in vain, and ends no service.
-use super::super::review::{request, response, send, submit as posting};
+use super::super::review::{form, request, response, send, submit as posting};
 use super::*;
+use crate::inbox::integrate::review::sessions::issues::{self, Site};
 use std::collections::{BTreeSet, VecDeque};
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::process::{Output, Stdio};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use td_db_client::wire::{AbortReason, Answer, Head, Kind, BUF, HEAD};
 
 const GRANT: &str = "refs/heads/work/";
@@ -18,7 +20,7 @@ const BUSY: &str = "the forge's store is busy, the branch was not changed; push 
 
 /// What the store says instead of taking a request.
 #[derive(Clone, Copy, PartialEq)]
-enum Says {
+pub(super) enum Says {
     Room,
     Busy,
     Late,
@@ -33,6 +35,12 @@ struct Answers {
     greets: VecDeque<Says>,
     next: VecDeque<Says>,
     always: Option<Says>,
+    /// How many transactions are let through before that.
+    first: usize,
+    /// No connection is taken.
+    shut: bool,
+    /// None is after the next transaction.
+    last: bool,
     /// The transactions that were refused.
     refused: BTreeSet<Vec<u8>>,
 }
@@ -40,7 +48,12 @@ struct Answers {
 impl Answers {
     fn next(&mut self, kind: Kind, frame: &[u8]) -> Option<Says> {
         match kind {
+            Kind::Hello if self.shut => Some(Says::Full),
             Kind::Hello => self.greets.pop_front(),
+            Kind::Txn if self.first > 0 => {
+                self.first -= 1;
+                None
+            }
             Kind::Txn => {
                 let says = self.next.pop_front().or(self.always)?;
                 self.refused.insert(frame.to_vec());
@@ -49,16 +62,21 @@ impl Answers {
             _ => None,
         }
     }
+
+    /// Whether a transaction that is let through is the last request taken.
+    fn shuts(&mut self, kind: Kind) {
+        self.shut |= self.last && kind == Kind::Txn;
+    }
 }
 
 /// Stands between the forge and its store.
-struct Gate {
-    run: TempDir,
+pub(super) struct Gate {
+    pub(super) run: TempDir,
     answers: Arc<Mutex<Answers>>,
 }
 
 impl Gate {
-    fn new(f: &Fixture) -> Self {
+    pub(super) fn new(f: &Fixture) -> Self {
         let run = TempDir::new_in(f.db.run().parent().unwrap(), "gate").unwrap();
         let private = |path: &Path, mode| {
             fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
@@ -84,22 +102,36 @@ impl Gate {
         *self.answers.lock().unwrap() = answers;
     }
 
-    fn next(&self, says: &[Says]) {
+    pub(super) fn next(&self, says: &[Says]) {
         self.set(Answers {
             next: says.iter().copied().collect(),
             ..Answers::default()
         });
     }
 
-    fn always(&self, says: Says) {
+    pub(super) fn always(&self, says: Says) {
         self.set(Answers {
             always: Some(says),
             ..Answers::default()
         });
     }
 
+    fn shut_after_a_change(&self) {
+        self.set(Answers {
+            last: true,
+            ..Answers::default()
+        });
+    }
+
+    pub(super) fn shut(&self) {
+        self.set(Answers {
+            shut: true,
+            ..Answers::default()
+        });
+    }
+
     /// How many transactions were refused, each counted once.
-    fn refused(&self) -> usize {
+    pub(super) fn refused(&self) -> usize {
         let answers = self.answers.lock().unwrap();
         assert!(answers.next.is_empty() && answers.greets.is_empty());
         answers.refused.len()
@@ -148,7 +180,15 @@ fn pass(mut client: UnixStream, store: &Path, answers: &Mutex<Answers>) -> Optio
         let whole = HEAD + head.body;
         client.read_exact(frame.get_mut(HEAD..whole)?).ok()?;
         let request = frame.get(..whole)?;
-        let Some(says) = answers.lock().ok()?.next(head.kind, request) else {
+        let says = {
+            let mut answers = answers.lock().ok()?;
+            let says = answers.next(head.kind, request);
+            if says.is_none() {
+                answers.shuts(head.kind);
+            }
+            says
+        };
+        let Some(says) = says else {
             server.write_all(request).ok()?;
             continue;
         };
@@ -232,9 +272,25 @@ fn a_push_is_told_that_the_store_has_no_room_and_changes_nothing() {
     assert_eq!(gate.refused(), 1);
     assert_eq!(f.run(&["show-ref", "repo"]), refs);
 
+    // Of two the first was done: what is said of the whole push is no more
+    // than is true.
+    gate.set(Answers {
+        always: Some(Says::Room),
+        first: 1,
+        ..Answers::default()
+    });
+    let out = gate.push(&f, &[&one, &format!("HEAD:{OTHER}")]);
+    let text = said(&out);
+    assert!(!out.status.success(), "{text}");
+    assert!(text.contains("only a part of this was done"), "{text}");
+    assert!(!text.contains("nothing was changed"), "{text}");
+    assert_eq!(text.matches("[remote rejected]").count(), 1, "{text}");
+    let refs = f.run(&["show-ref", "repo"]);
+    assert_eq!(refs.matches("refs/heads/work/").count(), 1, "{refs}");
+
     // The answer is kept if the store is gone before another try.
     gate.next(&[Says::Stops]);
-    let out = gate.push(&f, &[&one]);
+    let out = gate.push(&f, &["HEAD:refs/heads/work/third"]);
     let text = said(&out);
     assert!(!out.status.success() && text.contains(BUSY), "{text}");
     assert!(!text.contains("unknown transaction outcome"), "{text}");
@@ -268,9 +324,14 @@ fn a_service_waits_for_the_store_and_goes_on() {
     let page = response(page, 200);
     assert!(page.contains("prepare-live"), "{page}");
 
-    // Another service waits, one told nothing one can read, and one
-    // ended: its last try is long ago.
-    for (name, text) in [("a", "busy 7\n"), ("b", "elsewhere\n"), ("c", "room 7\n")] {
+    // Another service waits, one told nothing one can read, one ended, its
+    // last try is long ago, and one has a name that is no mirror's.
+    for (name, text) in [
+        ("a", "busy 7\n"),
+        ("b", "elsewhere\n"),
+        ("c", "room 7\n"),
+        ("<i>", "room 7\n"),
+    ] {
         fs::write(gate.run.join(format!("stalled-publish-live:{name}")), text).unwrap();
     }
     let ended = gate.run.join("stalled-publish-live:c");
@@ -280,6 +341,12 @@ fn a_service_waits_for_the_store_and_goes_on() {
     let status = gate.status(&f);
     let waits: Vec<_> = status.lines().filter(|l| l.starts_with("waits ")).collect();
     assert_eq!(waits.len(), 2, "{status}");
+    let page = request(&f, "")
+        .env("TD_FORGE_RUN", gate.run.path())
+        .output()
+        .unwrap();
+    let page = response(page, 200);
+    assert!(page.contains("publish-live:a") && !page.contains("<i>"));
     let other = "waits publish-live:a busy since 1970-01-01T00:00Z tried ";
     assert!(waits.iter().any(|w| w.starts_with(other)), "{status}");
 
@@ -291,6 +358,166 @@ fn a_service_waits_for_the_store_and_goes_on() {
         let log = f.run(&["candidate-log", "repo", TOPIC, &pin]);
         log.lines().count() == 1
     });
+}
+
+/// The gateway gives a page up after 30 seconds.
+pub(super) const GATEWAY: Duration = Duration::from_secs(30);
+
+/// Send each form as its own request, as many at once as the forge answers,
+/// and give back what each is told.
+pub(super) fn all_at_once(site: &Site, status: u16, forms: &[&str]) -> Vec<String> {
+    let mut told = Vec::new();
+    for some in forms.chunks(4) {
+        std::thread::scope(|scope| {
+            let sent: Vec<_> = some
+                .iter()
+                .map(|form| {
+                    scope.spawn(move || {
+                        let start = Instant::now();
+                        let html = match form.strip_prefix('?') {
+                            Some(query) => site.get(query, status),
+                            None => site.post(form, status),
+                        };
+                        assert!(start.elapsed() < GATEWAY, "{form}: {:?}", start.elapsed());
+                        html
+                    })
+                })
+                .collect();
+            told.extend(sent.into_iter().map(|t| t.join().unwrap()));
+        });
+    }
+    told
+}
+
+/// Every form of `/issue` that has a text keeps it, and every other form and
+/// page there says what the store did, whether it refuses a transaction or
+/// takes no connection.
+#[test]
+#[ignore = "requires host Git"]
+fn a_form_keeps_what_was_typed_while_the_store_refuses() {
+    let (f, _, p) = unreviewed("branch");
+    opinion::review(&f, "wait", "Fix it.");
+    assert!(opinion::remarks::tell(&f, &[TOPIC, "hold"], "Not yet."));
+    let gate = Gate::new(&f);
+    let (_service, site) = issues::site_over(&f, gate.run.path());
+    let new = "new=issue&area=other&title=My+%3Ctitle&text=My+%3Cwords";
+    site.post(new, 303);
+    let page = site.get(&format!("pr={}", p.ticket), 200);
+    let revision = pin(&f).split_once(':').unwrap().0.to_owned();
+    let say = format!("say={revision}&text=My+%3Cwords&hold=on");
+    let accept = format!("{}&text=My+%3Cwords", form(&page, "accept"));
+    let edit = "edit=1001.1&area=other&title=My+%3Ctitle&text=My+%3Cwords";
+    let close = "close=1001.1&reason=My+%3Cwords";
+    let lift = format!("lift={revision}");
+    let texts = [&*say, &accept, new, edit, close];
+    let rest = [&*lift, "priority=1001.1&to=now"];
+    let before = [
+        f.run(&["issue", "repo", "1001"]),
+        f.run(&["reviews", "repo", TOPIC]),
+    ];
+    for (shut, status, why) in [
+        (
+            false,
+            507,
+            "The forge's store has no room now, so this was not done.",
+        ),
+        (
+            true,
+            503,
+            "The forge's store is busy, so this was not done.",
+        ),
+    ] {
+        if shut {
+            gate.shut();
+        } else {
+            gate.always(Says::Room);
+        }
+        let told = all_at_once(&site, status, &[&texts[..], &rest[..]].concat());
+        for (n, (html, form)) in told.iter().zip(texts.iter().chain(&rest)).enumerate() {
+            assert!(html.contains(why), "{form}: {html}");
+            assert!(!html.contains("not certain"), "{form}: {html}");
+            if n >= texts.len() {
+                continue;
+            }
+            assert!(html.contains("My &lt;words"), "{form}: {html}");
+            let (name, value) = form.split_once('=').unwrap();
+            let value = value.split_once('&').unwrap().0;
+            let again = format!(r#"name="{name}" value="{value}""#);
+            assert!(html.contains(&again), "{form}: {html}");
+            let titled = form.contains("&title=");
+            assert_eq!(html.contains(r#"value="My &lt;title""#), titled, "{html}");
+            assert_eq!(html.contains(" checked"), form.contains("hold="), "{html}");
+        }
+        if shut {
+            let pages = ["?devboxes", "?", "?issue=1001"];
+            for html in all_at_once(&site, status, &pages) {
+                assert!(html.contains("so this page cannot be shown."), "{html}");
+            }
+        }
+    }
+    gate.next(&[]);
+    let after = [
+        f.run(&["issue", "repo", "1001"]),
+        f.run(&["reviews", "repo", TOPIC]),
+    ];
+    assert_eq!(after, before);
+    for form in [&*say, edit, &accept] {
+        site.post(form, 303);
+    }
+}
+
+/// What the store took is not called undone for want of where to show it.
+#[test]
+#[ignore = "requires host Git"]
+fn a_comment_that_was_saved_is_not_said_to_be_lost() {
+    let (f, ..) = unreviewed("branch");
+    let gate = Gate::new(&f);
+    let (_service, site) = issues::site_over(&f, gate.run.path());
+    let revision = pin(&f).split_once(':').unwrap().0.to_owned();
+    gate.shut_after_a_change();
+    let start = Instant::now();
+    let html = site.post(&format!("say={revision}&text=Mine."), 303);
+    assert!(start.elapsed() < GATEWAY);
+    let to = format!("\r\nLocation: /?push={revision}#said\r\n");
+    assert!(html.contains(&to), "{html}");
+    assert!(f.run(&["reviews", "repo", TOPIC]).contains("Mine."));
+}
+
+/// The real store with every connection in use closes another at once, before
+/// it reads what that one sends.
+#[test]
+#[ignore = "requires host Git"]
+fn a_client_waits_for_a_connection() {
+    let (f, ..) = start();
+    let socket = f.db.run().join("forge/socket");
+    for _ in 0..3 {
+        // All that the fixture's role may have.
+        let held: Vec<_> = (0..8)
+            .map(|_| UnixStream::connect(&socket).unwrap())
+            .collect();
+        // It has taken them all once it refuses another.
+        wait_for(|| {
+            let mut more = UnixStream::connect(&socket).unwrap();
+            more.set_read_timeout(Some(Duration::from_millis(50)))
+                .unwrap();
+            more.read(&mut [0; HEAD]).is_ok_and(|n| n > 0)
+        });
+        let asking: Vec<_> = (0..4)
+            .map(|_| {
+                f.command(&["show-ref", "repo"])
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        std::thread::sleep(Duration::from_millis(700));
+        drop(held);
+        for child in asking {
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success(), "{}", said(&out));
+        }
+    }
 }
 
 #[test]

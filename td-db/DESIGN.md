@@ -3305,7 +3305,9 @@ roles' receipts are swept until none is left, then not looked for again
 in the generation.
 
 An acceptor hands a stream to a free slot within its role's quota or
-closes it after one `Busy` frame. A role holds at most its quota, and
+closes it after one `Busy` frame, without reading, so that the peer's
+`Hello` may fail to be sent; td-db-client then reads that frame and
+answers `Busy` as it says. A role holds at most its quota, and
 past its reserve only while the slots no role reserves are not all
 taken, so that one role's pool cannot exhaust another's; the admin
 role always has two slots of its own. A connection idle inside a

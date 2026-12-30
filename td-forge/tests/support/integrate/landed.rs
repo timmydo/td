@@ -407,6 +407,31 @@ fn a_refused_fix_keeps_what_was_typed() {
 
 #[test]
 #[ignore = "requires host Git"]
+fn a_fix_that_the_store_refuses_keeps_what_was_typed() {
+    let pile = pile();
+    propose(&pile, LOWER, "a/one.rs");
+    pile.land(LOWER);
+    let gate = stalled::Gate::new(&pile.f);
+    let (_service, site) = issues::site_over(&pile.f, gate.run.path());
+    let [entry] = entries(&site.get("landed", 200)).try_into().unwrap();
+    let send = format!("{}&text=My+%3Cwords", form(&entry, "fix"));
+    for (shut, status, why) in [(false, 507, "has no room now"), (true, 503, "is busy")] {
+        if shut {
+            gate.shut();
+        } else {
+            gate.always(stalled::Says::Room);
+        }
+        let html = stalled::all_at_once(&site, status, &[&send]).remove(0);
+        assert!(html.contains(&format!("store {why}, so this was not done.")));
+        assert!(html.contains("\nMy &lt;words</textarea>"), "{html}");
+        assert!(!html.contains("not certain"), "{html}");
+    }
+    gate.next(&[]);
+    site.post(&send, 303);
+}
+
+#[test]
+#[ignore = "requires host Git"]
 fn a_fix_finds_an_entry_that_left_the_first_page() {
     let pile = pile();
     propose(&pile, LOWER, "a/one.rs");

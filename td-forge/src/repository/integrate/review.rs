@@ -220,6 +220,49 @@ fn finish(mut out: impl Write, body: &[u8]) -> Result<(), Failure> {
     Ok(out.flush()?)
 }
 
+/// The status and the words for a request that the store refused for now, or
+/// `None` for another failure. Whatever answers a request asks this first.
+fn for_now(failure: &Failure, post: bool) -> Option<(&'static str, &'static str)> {
+    let applied = crate::repository::applied();
+    Some(match (failure.passing()?, post, applied) {
+        (Passing::Room, true, false) => (
+            "507 Insufficient Storage",
+            "The forge's store has no room now, so this was not done. Try it again later.",
+        ),
+        (Passing::Room, true, true) => (
+            "507 Insufficient Storage",
+            "The forge's store has no room now, so only a part of this was done. Look at what changed before you try it again.",
+        ),
+        (Passing::Room, false, _) => (
+            "507 Insufficient Storage",
+            "The forge's store has no room now, so this page cannot be shown. Try it again later.",
+        ),
+        (Passing::Busy, true, false) => (
+            "503 Service Unavailable",
+            "The forge's store is busy, so this was not done. Try it again later.",
+        ),
+        (Passing::Busy, true, true) => (
+            "503 Service Unavailable",
+            "The forge's store is busy, so only a part of this was done. Look at what changed before you try it again.",
+        ),
+        (Passing::Busy, false, _) => (
+            "503 Service Unavailable",
+            "The forge's store is busy, so this page cannot be shown. Try it again later.",
+        ),
+    })
+}
+
+/// Answer for a failure of what `dispatch` does not serve: as `for_now` says,
+/// or else with 500 and `other`.
+fn failed(out: impl Write, failure: &Failure, post: bool, other: &str) -> Result<(), Failure> {
+    let Some((status, why)) = for_now(failure, post) else {
+        return respond(out, "500 Internal Server Error", other.as_bytes());
+    };
+    let mut buf = [0; 512];
+    let body = format_into(&mut buf, format_args!("{why} <a href=\"/?\">Queue</a>"));
+    respond(out, status, body.map_err(|_| invalid())?.as_bytes())
+}
+
 pub(super) fn run(
     admission: &(impl Reservations + Sync),
     path: &Path,
@@ -259,7 +302,7 @@ pub(super) fn run(
     } else {
         None
     };
-    dispatch(admission, path, actor, query.to_str(), form, None, out)
+    crate::repository::page(|| dispatch(admission, path, actor, query.to_str(), form, None, out))
 }
 
 /// Finish the head the template starts: who is signed in, and a way out.
@@ -443,16 +486,14 @@ fn dispatch(
             "The forge's disk is full. Look whether this was done; the operator can free space on it.",
             requested,
         ),
-        Err(e) if e.passing() == Some(Passing::Room) => respond(
-            out,
-            "507 Insufficient Storage",
-            b"The forge's store has no room now, so this was not done. Try it again later. <a href=\"?\">Queue</a>",
-        ),
-        Err(e) if e.passing().is_some() => respond(
-            out,
-            "503 Service Unavailable",
-            b"The forge's store is busy, so this was not done. Try it again later. <a href=\"?\">Queue</a>",
-        ),
+        Err(e) if e.passing().is_some() => {
+            let (status, why) = for_now(&e, post).ok_or_else(invalid)?;
+            let to = match requested {
+                Target::Ticket(_) => requested,
+                _ => Target::Notice(why, None),
+            };
+            history::problem(out, status, why, to)
+        }
         Err(Failure::ChecksPass) => history::problem(
             out,
             "409 Conflict",

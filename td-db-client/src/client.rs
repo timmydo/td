@@ -475,10 +475,25 @@ impl<'s, T: Transport> Client<'s, T> {
             name,
         };
         let n = req.encode(&mut self.buf).map_err(Error::Request)?;
-        self.call(n, &[Kind::SchemaChanged, Kind::Barrier], |a| match a {
+        let r = self.call(n, &[Kind::SchemaChanged, Kind::Barrier], |a| match a {
             Answer::Ready(r) => Ok(r),
             a => Err(WireError::Unexpected(a.kind())),
-        })
+        });
+        match r {
+            // One that the server does not take it answers and closes
+            // without reading, maybe before this was sent.
+            Err(Error::Send(TransportError::Closed | TransportError::Failed(_)))
+                if self.receive().is_ok_and(|h| h.kind == Kind::Busy) =>
+            {
+                self.state = State::Broken;
+                Err(Error::Refused(Refusal::Busy))
+            }
+            Err(e @ Error::Send(_)) => {
+                self.answered = false;
+                Err(e)
+            }
+            r => r,
+        }
     }
 
     /// Pin a snapshot for the queries that follow, at most `max_age_ms`.

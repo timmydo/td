@@ -745,6 +745,17 @@ fn a_role_past_its_quota_is_busy_and_idle_connections_close() {
     let (h, body) = wire::split(&frame).unwrap();
     assert_eq!(h.kind, Kind::Busy);
     assert_eq!(frame.len(), HEAD + body.len());
+    // A client is told so, also if the server had closed when it asked.
+    for pause in [100, 100, 0, 0, 0, 0] {
+        let mut more = connect(&f, "app", &s, &b);
+        std::thread::sleep(Duration::from_millis(pause));
+        assert_eq!(
+            more.hello(&dg, "2").err(),
+            Some(Error::Refused(Refusal::Busy))
+        );
+        assert_eq!(more.message(), "connections");
+        assert!(more.now().is_err());
+    }
     // The admin's two slots are its own.
     let mut a1 = f.admin();
     let mut a2 = f.admin();

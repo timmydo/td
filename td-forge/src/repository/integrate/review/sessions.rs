@@ -679,7 +679,8 @@ pub(in super::super) fn listen(
             &web,
             |stream| {
                 let started = Instant::now();
-                if let Err(e) = request(stream, path, host, actor, &sessions, &consoles) {
+                let answer = || request(stream, path, host, actor, &sessions, &consoles);
+                if let Err(e) = crate::repository::page(answer) {
                     let mut err = io::stderr().lock();
                     let ms = started.elapsed().as_millis();
                     let _ = write!(err, "td-forge: review request failed after {ms} ms: ");

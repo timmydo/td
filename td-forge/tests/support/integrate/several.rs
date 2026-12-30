@@ -135,6 +135,44 @@ fn one_that_takes_no_approval_stops_no_other() {
     assert_eq!(approved(&pile), [LOWER, UPPER]);
 }
 
+/// The click is answered while the gateway still waits, says of each PR that
+/// the store had no room, and the next click does the rest.
+#[test]
+#[ignore = "requires host Git"]
+fn a_store_without_room_is_waited_for_once_a_click() {
+    let pile = pile();
+    let gate = stalled::Gate::new(&pile.f);
+    let (_service, site) = issues::site_over(&pile.f, gate.run.path());
+    let all = form(&site.get("", 200), "stand-all");
+    gate.always(stalled::Says::Room);
+    let html = stalled::all_at_once(&site, 303, &[&all]).remove(0);
+    assert_eq!(gate.refused(), 1);
+    let (_, to) = html.split_once("\r\nLocation: /?").unwrap();
+    let page = site.get(to.split_once("\r\n").unwrap().0, 200);
+    for topic in [TOP, LOWER, UPPER] {
+        let says = of(&page, topic);
+        let why = "Not approved yet: the forge's store has no room now.";
+        assert!(says.contains(why), "{says}");
+    }
+    assert!(page.contains(">Try the others again (3)<"), "{page}");
+    assert_eq!(approved(&pile), [""; 0]);
+    // The command waits for the first only, too.
+    gate.always(stalled::Says::Room);
+    let mut cmd = pile.f.command(&["land-when-ready", "repo", "--all"]);
+    let out = cmd.env("TD_FORGE_RUN", gate.run.path()).output().unwrap();
+    let said = String::from_utf8(out.stdout).unwrap();
+    assert!(!out.status.success());
+    assert_eq!(gate.refused(), 1);
+    let why = "the forge's store has no room now";
+    let not = format!("not approved: {why}, and nothing was changed by this");
+    assert_eq!(said.matches(&not).count(), 1, "{said}");
+    let not = format!("not tried: {why}\n");
+    assert_eq!(said.matches(&not).count(), 2, "{said}");
+    gate.next(&[]);
+    let (page, _) = send(&site, &form(&page, "stand-all"));
+    assert!(visible(&page).contains("3 of 3 approved"), "{page}");
+}
+
 #[test]
 #[ignore = "requires host Git"]
 fn only_the_paired_owner_s_own_form_is_taken() {

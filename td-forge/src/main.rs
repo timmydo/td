@@ -834,7 +834,11 @@ fn main() -> ExitCode {
                 let _ = usage::write(command, forwarded, &mut err);
             } else {
                 let _ = err.write_all(b"td-forge: ");
-                let _ = report(&e, &mut err);
+                let _ = match e.passing() {
+                    // As of a push, whose first branch was taken.
+                    Some(why) if repository::applied() => writeln!(err, "{why}, and only a part of this was done; look at what changed before you try it again"),
+                    _ => report(&e, &mut err),
+                };
             }
             ExitCode::FAILURE
         }

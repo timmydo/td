@@ -36,16 +36,16 @@ fn logged_at(
     options: &[&str],
     log: std::process::Stdio,
 ) -> (schedule::Service, fs::File) {
+    let mut command = f.command(&["review-scgi", "repo", host, actor, "gateway"]);
+    listening(f, command.args(options).stderr(log))
+}
+
+/// Start the handler and wait for its sockets.
+fn listening(f: &Fixture, command: &mut Command) -> (schedule::Service, fs::File) {
     let dir = f.scratch.join("gateway");
     fs::create_dir_all(&dir).unwrap();
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o2710)).unwrap();
-    let mut child = schedule::Service(
-        f.command(&["review-scgi", "repo", host, actor, "gateway"])
-            .args(options)
-            .stderr(log)
-            .spawn()
-            .unwrap(),
-    );
+    let mut child = schedule::Service(command.spawn().unwrap());
     let fd = fs::File::open(&dir).unwrap();
     wait_for(|| {
         assert!(child.0.try_wait().unwrap().is_none());

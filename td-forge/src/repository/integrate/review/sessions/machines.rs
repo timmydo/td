@@ -21,8 +21,7 @@ pub(super) fn page(
     let shown = show(&mut page, path, consoles, site);
     if let Err(failure) = &shown {
         log(Some("devboxes"), started, failure);
-        let why = b"The machines cannot be read.";
-        return respond(out, "500 Internal Server Error", why);
+        return failed(out, failure, false, "The machines cannot be read.");
     }
     page.text("</main></body></html>")?;
     respond(out, "200 OK", &page.body)

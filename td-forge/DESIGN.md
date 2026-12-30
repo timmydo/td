@@ -3024,6 +3024,8 @@ One connection asks again for 20 s in all, first after 50 ms and at most a
 second apart. A full store grows for the first request it refuses; its
 least step takes 9 s on a disk of 1 MB/s, and a checkpoint may come before
 it. The last try can take 5 s more, and a gateway waits 30 s for a page.
+A store whose connections are all in use closes the next one at once and
+says so without reading; that is asked again too.
 
 After that:
 
@@ -3034,9 +3036,14 @@ After that:
   store holds a push 25 s at most for each branch it takes and for the one
   it does not. The sender reads nothing until then. A busy store can also
   hold the reads before it, which each ask for 20 s;
-- a command says the same of itself, that nothing was changed by this;
-- a page answers 507 for room and 503 for a busy store, and that this was not
-  done;
+- a command says the same of itself, that nothing was changed by this, or
+  that only a part of it was done if the store had taken a change of it
+  before. A push says so on stderr, beside what it says of each branch;
+- a page or a form answers 507 for room and 503 for a busy store, and that
+  this was not done, or only a part of it. All connections of one page share
+  the 20 s, which begin with the page. A form at `/issue` with a text comes
+  back with it, on a page that asks the store nothing. What was saved is
+  never called lost because the page to show it could not be found;
 - a [service](#persistent-services) and `check-queue` with an interval go on
   with their next pass.
 
@@ -5512,9 +5519,10 @@ issue goes without them, since its first line names the landing.
 What was typed is never cut or lost. Whatever keeps the issue from being filed
 is answered with the form, what was typed in it, and why: `422` if it is empty,
 holds a character that is not allowed, or is over 4 KiB with the first line;
-`409` if the log does not have the landing or the list of issues is full; `503`
-if the forge could not do it just then; and `500`, with a link to the issues to
-look at first, if it is not certain whether the issue was filed. Only a form
+`409` if the log does not have the landing or the list of issues is full; `507`
+or `503` if the store has [no room or time](#a-store-without-room-or-time);
+`503` if the forge could not do it just then; and `500`, with a link to the
+issues to look at first, if it is not certain whether the issue was filed. Only a form
 that no page of the forge wrote gets `400`, and as with every form a session that
 has ended gets the sign-in page, its text unread.
 
@@ -6039,8 +6047,11 @@ The list goes to `/issue`, since `/` takes 1024 bytes, some nine PRs. 32 KiB
 hold 309 of them with SHA-1 commits and 251 with SHA-256; with more, the
 button names how many it takes, and the queue then has one for the next.
 Approvals are begun for 15 seconds, half of what the gateway waits for an
-answer, as the last one may have a large PR to keep. Those left are named as
-not approved yet, with a button for exactly them.
+answer, as the last one may have a large PR to keep or [wait for the
+store](#a-store-without-room-or-time), which ends 20 seconds after the click
+but for one last try of 5. The first that waits in vain is the last that is
+begun. Those left are named as not approved yet, and why, with a button for
+exactly them.
 
 The answer is a `303` to `/?approved=ID`, a page that names each PR, what
 came of it in words, and "Cancel" where its approval stands. A PR whose

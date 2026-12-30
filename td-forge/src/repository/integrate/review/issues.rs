@@ -420,8 +420,19 @@ fn file(
     let areas = connect(|db| Areas::read(page.admission, db))?;
     page.text(r#"<div class="row"><h1>New issue</h1><nav class="tools"><a href="/?issues=open">Issues</a></nav></div>"#)?;
     notice(page, again)?;
-    page.text(r#"<p>Something left to do. A decision or a reason belongs in a commit.</p><form method="post" action="/issue" class="comment"><input type="hidden" name="new" value="issue">"#)?;
-    fields(page, &areas, (area, None), title, text)?;
+    page.text("<p>Something left to do. A decision or a reason belongs in a commit.</p>")?;
+    filing(page, &areas, (area, None), title, text)
+}
+
+fn filing(
+    page: &mut Page<'_, impl Reservations>,
+    areas: &Areas,
+    area: (&str, Option<&str>),
+    title: &str,
+    text: &str,
+) -> Result<(), Failure> {
+    page.text(r#"<form method="post" action="/issue" class="comment"><input type="hidden" name="new" value="issue">"#)?;
+    fields(page, areas, area, title, text)?;
     Ok(page.text("<button>File issue</button></form>")?)
 }
 
@@ -565,20 +576,86 @@ fn forms(
     if !shown.is_empty() {
         page.text("<p>This is what you wrote. Saving it replaces the text above.</p>")?;
     }
-    page.markup(format_args!(
-        r#"<form method="post" action="/issue" class="comment"><input type="hidden" name="edit" value="{id}.{version}">"#
-    ))?;
-    fields(page, areas, (wrote.0, Some(area)), wrote.1, wrote.2)?;
+    let edited = (wrote.0, Some(area));
+    edit(page, areas, (id, version), edited, wrote.1, wrote.2)?;
     let (shown, reason) = match typed {
         Typed::Reason(reason) => (" open", reason),
         _ => ("", ""),
     };
     page.markup(format_args!(
-        r#"<button>Save</button></form></details><details{shown}><summary>Close</summary><form method="post" action="/issue" class="comment"><input type="hidden" name="close" value="{id}.{version}"><label>Reason<input name="reason" required maxlength="{}" value=""#,
+        "</details><details{shown}><summary>Close</summary>"
+    ))?;
+    close(page, (id, version), reason)?;
+    Ok(page.text("</details>")?)
+}
+
+fn edit(
+    page: &mut Page<'_, impl Reservations>,
+    areas: &Areas,
+    (id, version): (u64, u64),
+    area: (&str, Option<&str>),
+    title: &str,
+    description: &str,
+) -> Result<(), Failure> {
+    page.markup(format_args!(
+        r#"<form method="post" action="/issue" class="comment"><input type="hidden" name="edit" value="{id}.{version}">"#
+    ))?;
+    fields(page, areas, area, title, description)?;
+    Ok(page.text("<button>Save</button></form>")?)
+}
+
+fn close(
+    page: &mut Page<'_, impl Reservations>,
+    (id, version): (u64, u64),
+    reason: &str,
+) -> Render {
+    page.markup(format_args!(
+        r#"<form method="post" action="/issue" class="comment"><input type="hidden" name="close" value="{id}.{version}"><label>Reason<input name="reason" required maxlength="{}" value=""#,
         store::MAX_REASON
     ))?;
     page.escape(reason.as_bytes(), true)?;
-    Ok(page.text(r#""></label><button>Close issue</button></form></details>"#)?)
+    page.text(r#""></label><button>Close issue</button></form>"#)
+}
+
+/// What was typed, in its form again, after a failure of the store: this page
+/// needs nothing of it. `at` is the issue's, unless it is a new one.
+fn kept(
+    page: &mut Page<'_, impl Reservations>,
+    actor: &str,
+    failure: &Failure,
+    at: Option<(u64, u64)>,
+    typed: Typed<'_>,
+) -> Result<&'static str, Failure> {
+    page.body.clear();
+    outside(page, actor)?;
+    page.text(r#"<div class="row"><h1>"#)?;
+    match at {
+        Some((id, _)) => page.markup(format_args!(r#"<a href="/?issue={id}">#{id}</a>"#))?,
+        None => page.text("New issue")?,
+    }
+    page.text(
+        r#"</h1><nav class="tools"><a href="/?issues=open">Issues</a></nav></div><p class="cut">"#,
+    )?;
+    let (status, why) = for_now(failure, true).unwrap_or((
+        "500 Internal Server Error",
+        "It is not certain that this was saved. Look at the issues before you send it again.",
+    ));
+    page.text(why)?;
+    page.text("</p>")?;
+    // The one that was chosen is all that is known of the list.
+    let areas = Areas(Vec::new());
+    match (typed, at) {
+        (Typed::Text { area, title, text }, None) => {
+            filing(page, &areas, (area, Some(area)), title, text)?
+        }
+        (Typed::Text { area, title, text }, Some(at)) => {
+            edit(page, &areas, at, (area, Some(area)), title, text)?
+        }
+        (Typed::Reason(reason), Some(at)) => close(page, at, reason)?,
+        _ => return Err(invalid().into()),
+    }
+    page.text("</main></body></html>")?;
+    Ok(status)
 }
 
 /// The open issues a landing of this PR closes.
@@ -720,9 +797,10 @@ fn apply(
     body: &str,
     mut free: &mut [u8],
 ) -> Result<Result<u64, &'static str>, Failure> {
+    let started = std::time::Instant::now();
     let (kind, rest) = split(body, "=")?;
     let mut typed = Typed::Nothing;
-    let id;
+    let issue;
     let result = match kind {
         "new" | "edit" => {
             let (value, rest) = split(rest, "&area=")?;
@@ -737,7 +815,7 @@ fn apply(
                 ("edit", value) => Some(at(value)?),
                 _ => return Err(Failure::Usage),
             };
-            id = named.map(|(number, _)| number);
+            issue = named;
             let area = store::area(area).map_err(|_| Failure::Usage)?;
             Draft::new(title, text)
                 .map_err(Failure::Issue)
@@ -751,13 +829,13 @@ fn apply(
         "priority" => {
             let (value, word) = split(rest, "&to=")?;
             let at = at(value)?;
-            id = Some(at.0);
+            issue = Some(at);
             store::set_priority(at, word, actor).map(|()| at.0)
         }
         "close" => {
             let (value, raw) = split(rest, "&reason=")?;
             let at = at(value)?;
-            id = Some(at.0);
+            issue = Some(at);
             let reason = field(&mut free, raw)?;
             typed = Typed::Reason(reason);
             store::reason(reason)
@@ -767,26 +845,42 @@ fn apply(
         }
         "release" => {
             let number = store::whole(rest)?;
-            id = Some(number);
+            issue = Some((number, 0));
             store::release(number, None, store::By::person(actor)).map(|()| number)
         }
         "reopen" => {
             let at = at(rest)?;
-            id = Some(at.0);
+            issue = Some(at);
             store::reopen(at, actor).map(|()| at.0)
         }
         _ => return Err(Failure::Usage),
     };
+    let keep = |page: &mut Page<'_, _>, failure: Failure| {
+        if matches!(typed, Typed::Nothing)
+            || matches!(
+                failure,
+                Failure::Usage | Failure::Issue(_) | Failure::IssueFiled(_)
+            )
+        {
+            return Err(failure);
+        }
+        log(Some("issue form"), started, &failure);
+        Ok(Err(kept(page, actor, &failure, issue, typed)?))
+    };
     let refused = match result {
+        Ok(number) => return Ok(Ok(number)),
         Err(Failure::Issue(refused)) if refused != Refused::Missing => refused,
-        result => return result.map(Ok),
+        Err(failure) => return keep(page, failure),
     };
     outside(page, actor)?;
     let again = Again { refused, typed };
-    match (id, typed) {
-        (Some(id), _) => one(page, id, Some(&again))?,
-        (None, Typed::Text { area, title, text }) => file(page, area, title, text, Some(&again))?,
+    let shown = match (issue, typed) {
+        (Some((id, _)), _) => one(page, id, Some(&again)),
+        (None, Typed::Text { area, title, text }) => file(page, area, title, text, Some(&again)),
         (None, _) => return Err(Failure::Usage),
+    };
+    if let Err(failure) = shown {
+        return keep(page, failure);
     }
     page.text("</main></body></html>")?;
     Ok(Err(match refused {
@@ -820,11 +914,8 @@ pub(super) fn submit(out: impl Write, actor: &str, body: &str) -> Result<(), Fai
         ),
         Err(failure) => {
             log(Some("issue form"), started, &failure);
-            respond(
-                out,
-                "500 Internal Server Error",
-                b"The change could not be confirmed. <a href=\"/?issues=open\">Look at the issues</a> before sending it again.",
-            )
+            let other = "It is not certain that this was saved. <a href=\"/?issues=open\">Look at the issues</a> before you send it again.";
+            failed(out, &failure, true, other)
         }
     }
 }

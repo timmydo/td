@@ -1,5 +1,6 @@
 //! One connection to the forge role. Each lease check uses a pinned snapshot.
 use super::*;
+use std::cell::Cell;
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 use td_alloc::Budget;
@@ -22,11 +23,11 @@ pub(crate) fn schema_version() -> Option<u64> {
         .ok()
 }
 
-/// How long one connection asks the store again, in all. A store that is
-/// full grows for the first request it refuses: its least step, 8 MiB,
-/// takes 9 s on a disk of 1 MB/s, and a checkpoint may come before it. With
-/// the 5 s of the last try this ends before the 30 s do that a gateway waits
-/// for a page.
+/// How long one page, or one connection of anything else, asks the store
+/// again in all. A store that is full grows for the first request it refuses:
+/// its least step, 8 MiB, takes 9 s on a disk of 1 MB/s, and a checkpoint may
+/// come before it. With the 5 s of the last try this ends before the 30 s do
+/// that a gateway waits for a page.
 const ASK: Duration = Duration::from_secs(20);
 /// The first pause before asking again, doubled each time, and the longest.
 const PAUSE: (Duration, Duration) = (Duration::from_millis(50), Duration::from_secs(1));
@@ -83,21 +84,82 @@ impl std::fmt::Display for Passing {
 }
 
 /// What is left of `ASK`.
+#[derive(Clone, Copy)]
 struct Patience {
     left: Duration,
     pause: Duration,
+    /// Asking ends here too, whatever else took the time.
+    until: Option<Instant>,
+}
+
+thread_local! {
+    /// The request that this thread serves now.
+    static REQUEST: Cell<Request> = const { Cell::new(Request { patience: None, applied: false }) };
+}
+
+#[derive(Clone, Copy)]
+struct Request {
+    /// Of all the connections of a page. Of anything else each has its own.
+    patience: Option<Patience>,
+    /// A transaction of it was applied.
+    applied: bool,
+}
+
+/// Answer one request of a browser with `f` and what it calls on this
+/// thread. Its gateway waits for the whole of it, so that asking ends `ASK`
+/// after its start, whatever else it did.
+pub(crate) fn page<T>(f: impl FnOnce() -> T) -> T {
+    struct Before(Request);
+    impl Drop for Before {
+        fn drop(&mut self) {
+            REQUEST.set(self.0);
+        }
+    }
+    let mut patience = Patience::new(ASK);
+    patience.until = Instant::now().checked_add(ASK);
+    let _before = Before(REQUEST.get());
+    REQUEST.set(Request {
+        patience: Some(patience),
+        applied: false,
+    });
+    f()
+}
+
+/// Whether the store applied a transaction of this page, or of this command,
+/// so that one it refused later leaves it done in part.
+pub(crate) fn applied() -> bool {
+    REQUEST.get().applied
 }
 
 impl Patience {
     fn new(left: Duration) -> Self {
         let (pause, _) = PAUSE;
-        Self { left, pause }
+        Self {
+            left,
+            pause,
+            until: None,
+        }
+    }
+
+    /// [`Self::wait`], with the patience of the page if this is one.
+    fn again(&mut self, begun: Instant) -> bool {
+        let mut request = REQUEST.get();
+        let Some(patience) = &mut request.patience else {
+            return self.wait(begun);
+        };
+        let again = patience.wait(begun);
+        REQUEST.set(request);
+        again
     }
 
     /// Wait before a request that was refused is sent again. False once the
     /// time is over, which the try since `begun` counts against.
-    fn again(&mut self, begun: Instant) -> bool {
+    fn wait(&mut self, begun: Instant) -> bool {
         self.left = self.left.saturating_sub(begun.elapsed());
+        if let Some(until) = self.until {
+            let left = until.saturating_duration_since(Instant::now());
+            self.left = self.left.min(left);
+        }
         if self.left.is_zero() {
             return false;
         }
@@ -151,6 +213,7 @@ pub(super) fn connect<T>(f: impl FnOnce(&mut Db<'_>) -> Result<T, Failure>) -> R
     }
     let budget = Budget::new(16 << 20).map_err(|_| refs::Error::Allocation)?;
     let schema = Schema::parse(SCHEMA, &budget).map_err(|_| invalid())?;
+    let digest = Sha256::digest(SCHEMA);
     let mut patience = Patience::new(ASK);
     let (client, ready) = loop {
         let begun = Instant::now();
@@ -159,7 +222,7 @@ pub(super) fn connect<T>(f: impl FnOnce(&mut Db<'_>) -> Result<T, Failure>) -> R
         stream.set_read_timeout(Some(Duration::from_secs(30)))?;
         stream.set_write_timeout(Some(Duration::from_secs(30)))?;
         let mut client = Client::new(Socket(stream), &schema, &budget)?;
-        match client.hello(&Sha256::digest(SCHEMA), "td-forge") {
+        match client.hello(&digest, "td-forge") {
             Ok(ready) => break (client, ready),
             // With every connection in use the server closes this one.
             Err(e) if passing(&e).is_some() && patience.again(begun) => {}
@@ -275,6 +338,10 @@ impl Db<'_> {
         };
         match outcome {
             Outcome::Committed { result, .. } => {
+                REQUEST.set(Request {
+                    applied: true,
+                    ..REQUEST.get()
+                });
                 let statements = statements.get(..calls.len()).unwrap_or_default();
                 // The rows were checked as the reply was read.
                 wire::results(schema, statements, result, &mut |_, r| row(r))
@@ -351,7 +418,7 @@ mod tests {
         let mut pauses = vec![];
         loop {
             pauses.push(p.pause);
-            if !p.again(Instant::now()) {
+            if !p.wait(Instant::now()) {
                 break;
             }
         }
@@ -363,10 +430,37 @@ mod tests {
         assert!(pauses.starts_with(&[ms(50), ms(100)]), "{pauses:?}");
         let mut p = Patience::new(time);
         let long_ago = Instant::now().checked_sub(time);
-        assert!(long_ago.is_some_and(|begun| !p.again(begun)));
+        assert!(long_ago.is_some_and(|begun| !p.wait(begun)));
         let (_, longest) = PAUSE;
         p.pause = longest;
         p.left = longest * 2;
-        assert!(p.again(Instant::now()) && p.pause == longest);
+        assert!(p.wait(Instant::now()) && p.pause == longest);
+        // A page's ends with the page's own, however much is left.
+        p.until = Some(Instant::now());
+        assert!(!p.wait(Instant::now()));
+    }
+
+    /// The connections of one page share its time, and what one of them
+    /// changed is known to the end of it and no longer.
+    #[test]
+    fn a_pages_connections_ask_together() {
+        let now = Instant::now;
+        let gone = || now().checked_sub(ASK).unwrap_or_else(now);
+        page(|| {
+            assert!(Patience::new(ASK).again(now()));
+            assert!(!Patience::new(ASK).again(gone()));
+            assert!(!Patience::new(ASK).again(now()));
+            assert!(!applied());
+            REQUEST.set(Request {
+                applied: true,
+                ..REQUEST.get()
+            });
+            assert!(page(|| Patience::new(ASK).again(now()) && !applied()));
+            assert!(applied());
+        });
+        assert!(!applied());
+        // Outside of one each has its own.
+        assert!(!Patience::new(ASK).again(gone()));
+        assert!(Patience::new(ASK).again(now()));
     }
 }

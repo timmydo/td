@@ -430,6 +430,11 @@ fn again(
     }
     page.text(r#"<p class="cut">"#)?;
     let status = match failure {
+        _ if failure.passing().is_some() => {
+            let (status, why) = for_now(failure, true).ok_or_else(invalid)?;
+            page.text(why)?;
+            status
+        }
         Failure::Issue(refused) => {
             match refused {
                 Refused::Title => page.text("Not saved: say what should be different.")?,

@@ -44,6 +44,14 @@ pub(in super::super::super) fn site(f: &Fixture) -> (schedule::Service, Site) {
     (service, Site { fd, token })
 }
 
+/// The same with its store at `run`.
+pub(in super::super::super) fn site_over(f: &Fixture, run: &Path) -> (schedule::Service, Site) {
+    let mut command = f.command(&["review-scgi", "repo", HOST, USER, "gateway"]);
+    let (service, fd) = listening(f, command.env("TD_FORGE_RUN", run));
+    let token = pair(f, &fd);
+    (service, Site { fd, token })
+}
+
 fn part(all: &[u64], of: std::ops::Range<usize>) -> &[u64] {
     all.get(of).unwrap()
 }

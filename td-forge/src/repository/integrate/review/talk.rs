@@ -410,9 +410,10 @@ fn place(db: &mut Db<'_>, topic: &str, revision: u64) -> Result<After, Failure> 
 /// The push that a form was for is not the open one any more.
 const PASSED: &str = "409 Conflict";
 
-/// A form that was refused, as it was sent.
+/// A form that was refused or failed, as it was sent.
 struct Sent<'a> {
-    topic: &'a str,
+    /// Unknown if the store did not say.
+    topic: Option<&'a str>,
     /// The push that it was written for.
     revision: u64,
     /// The branch's push now, if it takes comments.
@@ -434,14 +435,21 @@ fn again(
 ) -> Result<(), Failure> {
     issues::outside(page, actor)?;
     page.text(r#"<div class="row"><h1>"#)?;
-    branch(page, sent.topic)?;
+    match sent.topic {
+        Some(topic) => branch(page, topic)?,
+        None => page.text("Comment")?,
+    }
     page.markup(format_args!(
-        r#"</h1></div><p class="overview" role="alert"><strong>Not saved: {why}</strong>"#
+        r#"</h1></div><p class="overview" role="alert"><strong>{why}</strong>"#
     ))?;
-    let look = |now: &u64| *now != sent.revision || sent.accept.is_some();
-    if let Some(now) = sent.now.filter(look) {
+    if let Some(now) = sent.now {
+        let which = if now != sent.revision || sent.accept.is_some() {
+            "newest "
+        } else {
+            ""
+        };
         page.markup(format_args!(
-            r#" <a href="/?push={now}">Look at the newest push</a>"#
+            r#" <a href="/?push={now}">Look at the {which}push</a>"#
         ))?;
     }
     page.text("</p>")?;
@@ -467,24 +475,31 @@ pub(super) fn takes(body: &str) -> bool {
         .any(|field| body.starts_with(field))
 }
 
+/// Where to go once the form is done. A failure to find the PR must not say
+/// that nothing was saved.
+fn saved(topic: &str, revision: u64) -> After {
+    connect(|db| place(db, topic, revision)).unwrap_or(After::SaidOf(revision))
+}
+
 fn apply(
     page: &mut Page<'_, impl Reservations>,
     path: &Path,
     actor: &str,
     body: &str,
 ) -> Result<Result<After, &'static str>, Failure> {
+    let started = std::time::Instant::now();
     let admission = page.admission;
     if let Some(value) = body.strip_prefix("lift=") {
         let revision = revision_number(value)?;
         let name = connect(|db| topic(admission, db, revision))?;
         remarks::lift(admission, path, By::Owner(actor), &name, Some(revision))?;
-        return Ok(Ok(connect(|db| place(db, &name, revision))?));
+        return Ok(Ok(saved(&name, revision)));
     }
     if let Some(value) = body.strip_prefix("unaccept=") {
         let revision = revision_number(value)?;
         let name = connect(|db| topic(admission, db, revision))?;
         opinion::accept::take_back(path, actor, &name, Some(revision))?;
-        return Ok(Ok(connect(|db| place(db, &name, revision))?));
+        return Ok(Ok(saved(&name, revision)));
     }
     let (value, accepts) = match body.strip_prefix("accept=") {
         Some(value) => (value, true),
@@ -507,50 +522,78 @@ fn apply(
     let len = crate::repository::issues::unix_lines(typed);
     let typed = buf.get(..len).ok_or_else(invalid)?;
     let text = std::str::from_utf8(typed).map_err(|_| Failure::Usage)?;
-    let name = connect(|db| topic(admission, db, revision))?;
+    // The form as it was, with what was typed. It needs nothing of the store.
+    let kept = |page: &mut Page<'_, _>, topic: Option<&str>, failure: Failure| {
+        if matches!(failure, Failure::Usage | Failure::MissingCandidate) {
+            return Err(failure);
+        }
+        log(Some("comment form"), started, &failure);
+        let (status, why) = for_now(&failure, true).unwrap_or((
+            "500 Internal Server Error",
+            "It is not certain that this was saved. Look at the push before you send it again.",
+        ));
+        let sent = Sent {
+            topic,
+            revision,
+            now: Some(revision),
+            told: false,
+            text,
+            hold,
+            accept: accept.as_ref(),
+        };
+        again(page, actor, why, &sent)?;
+        Ok(Err(status))
+    };
+    let name = match connect(|db| topic(admission, db, revision)) {
+        Ok(name) => name,
+        Err(e) => return kept(page, None, e),
+    };
     let (mut why, status) = match opinion::said(admission, typed) {
         Ok(said) if said.is_empty() => (
             if accepts {
-                "it needs a reason."
+                "Not saved: it needs a reason."
             } else {
-                "a comment needs a text."
+                "Not saved: a comment needs a text."
             },
             "422 Unprocessable Content",
         ),
         Err(Failure::Refs(refs::Error::Limit)) => (
-            "a comment holds at most 64 KiB of text.",
+            "Not saved: a comment holds at most 64 KiB of text.",
             "422 Unprocessable Content",
         ),
-        Err(e) => return Err(e),
+        Err(e) => return kept(page, Some(&name), e),
         Ok(said) if accept.is_some() => {
-            let page = accept.as_ref().map(|a| (a.reviews, a.ticket));
-            let seen = opinion::accept::Seen { revision, page };
+            let shown = accept.as_ref().map(|a| (a.reviews, a.ticket));
+            let seen = opinion::accept::Seen {
+                revision,
+                page: shown,
+            };
             match opinion::accept::accept(admission, path, actor, (&name, seen), &said) {
-                Ok(()) => return Ok(Ok(connect(|db| place(db, &name, revision))?)),
+                Ok(()) => return Ok(Ok(saved(&name, revision))),
                 Err(Failure::Refs(refs::Error::Stale) | Failure::Review(_)) => (
-                    "the push, its commits or its reviews changed since you read them. Look at the PR again.",
+                    "Not saved: the push, its commits or its reviews changed since you read them. Look at the PR again.",
                     PASSED,
                 ),
-                Err(e) => return Err(e),
+                Err(e) => return kept(page, Some(&name), e),
             }
         }
         Ok(said) => {
             let by = By::Owner(actor);
             match remarks::post(admission, path, by, (&name, Some(revision)), hold, &said) {
-                Ok((at, _)) => return Ok(Ok(connect(|db| place(db, &name, at.revision))?)),
+                Ok((at, _)) => return Ok(Ok(saved(&name, at.revision))),
                 Err(Failure::Refs(refs::Error::Stale)) => (
-                    "the branch was pushed again while you wrote. Read the new push, then send this again if it still holds.",
+                    "Not saved: the branch was pushed again while you wrote. Read the new push, then send this again if it still holds.",
                     PASSED,
                 ),
                 Err(Failure::Review(_)) => (
-                    "the PR is over: it landed, or its branch was deleted.",
+                    "Not saved: the PR is over: it landed, or its branch was deleted.",
                     PASSED,
                 ),
-                Err(e) => return Err(e),
+                Err(e) => return kept(page, Some(&name), e),
             }
         }
     };
-    let (now, other) = connect(|db| {
+    let read = connect(|db| {
         db.snapshot(|db| {
             let now = remarks::newest_open(db, &name)?;
             let began = match now {
@@ -559,13 +602,17 @@ fn apply(
             };
             Ok((now, began > revision))
         })
-    })?;
+    });
+    let (now, other) = match read {
+        Ok(read) => read,
+        Err(e) => return kept(page, Some(&name), e),
+    };
     let told = status == PASSED;
     if other && told && !accepts {
-        why = "the PR you wrote for is over, and its branch has a new one. Read that, then send this again if it belongs there.";
+        why = "Not saved: the PR you wrote for is over, and its branch has a new one. Read that, then send this again if it belongs there.";
     }
     let sent = Sent {
-        topic: &name,
+        topic: Some(&name),
         revision,
         now,
         told,
@@ -602,11 +649,8 @@ pub(super) fn submit(out: impl Write, path: &Path, actor: &str, body: &str) -> R
         ),
         Err(failure) => {
             log(Some("comment form"), started, &failure);
-            respond(
-                out,
-                "500 Internal Server Error",
-                b"The comment could not be confirmed. <a href=\"/?\">Look at the PR</a> before sending it again.",
-            )
+            let other = "It is not certain that this was done. <a href=\"/?\">Look at the PR</a> before you send it again.";
+            failed(out, &failure, true, other)
         }
     }
 }

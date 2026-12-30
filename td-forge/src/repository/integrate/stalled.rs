@@ -14,7 +14,19 @@ const FILE: &str = "stalled-";
 const FRESH: Duration = Duration::from_secs(600);
 const LIMIT: u64 = 64;
 
+/// The services that say so. That of a mirror has its name after a colon.
+const ROLES: &[&str] = &["check-queue", "prepare-live"];
+const MIRROR: &str = "publish-live:";
+
 type Name = SmallText<96>;
+
+/// Whether a file is of one of them: the names are written as they are.
+fn known(service: &str) -> bool {
+    match service.strip_prefix(MIRROR) {
+        Some(name) => mirror::check_name(name).is_ok(),
+        None => ROLES.contains(&service),
+    }
+}
 
 fn word(why: Passing) -> &'static str {
     match why {
@@ -94,7 +106,7 @@ pub(super) fn all(admission: &impl Reservations) -> Result<Vec<Wait>, Failure> {
         let entry = entry?;
         let file = entry.file_name();
         let service = file.to_str().and_then(|file| file.strip_prefix(FILE));
-        let Some(service) = service.and_then(Name::copy) else {
+        let Some(service) = service.filter(|s| known(s)).and_then(Name::copy) else {
             continue;
         };
         // It may go meanwhile.
@@ -156,6 +168,25 @@ mod tests {
             "room 7 8\n",
         ] {
             assert_eq!(parse(text), None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_service_has_a_name_that_can_be_written_anywhere() {
+        for name in ["prepare-live", "check-queue", "publish-live:primary"] {
+            assert!(known(name), "{name}");
+        }
+        for name in [
+            "",
+            "publish-live",
+            "publish-live:",
+            "publish-live:<b>",
+            "publish-live:a b",
+            "publish-live:a\nupdate",
+            "<b>",
+            "other",
+        ] {
+            assert!(!known(name), "{name}");
         }
     }
 

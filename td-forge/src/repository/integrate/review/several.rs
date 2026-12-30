@@ -6,7 +6,9 @@ use std::time::{Duration, Instant};
 /// Starts the form's body.
 pub(super) const NAME: &str = "stand-all";
 /// How long approvals are started for one click. The gateway waits 30 seconds
-/// for the answer, and the last one may take some of them.
+/// for the answer. The last approval can use the 15 that are left: a store
+/// that refuses it is asked until 20 are over, and that last time answers
+/// within 5.
 const TIME: Duration = Duration::from_secs(15);
 /// The longest word, two SHA-256 IDs and what parts them.
 const LINE: usize = 16 + 2 * 64 + 3;
@@ -24,6 +26,10 @@ enum Came {
     /// It is not the one shown any more, as after a restore.
     Changed,
     Indexing,
+    /// The store has no room for this one, or for one before it.
+    Room,
+    /// As `Room`, of a store that is busy.
+    Busy,
     Failed,
     /// `TIME` was over.
     Later,
@@ -39,6 +45,8 @@ impl Came {
         ("closed", Self::Closed),
         ("changed", Self::Changed),
         ("indexing", Self::Indexing),
+        ("room", Self::Room),
+        ("busy", Self::Busy),
         ("failed", Self::Failed),
         ("later", Self::Later),
     ];
@@ -59,6 +67,8 @@ impl Came {
             Self::Closed => Refused::Closed.why(),
             Self::Changed => "Not approved: the forge no longer has it as the queue showed it. Look at the queue again.",
             Self::Indexing => "Not approved yet: the forge was indexing the repository, which takes some minutes.",
+            Self::Room => "Not approved yet: the forge's store has no room now.",
+            Self::Busy => "Not approved yet: the forge's store was busy.",
             Self::Failed => "Not approved: the forge could not do it, and its log says why.",
             Self::Later => "Not approved yet: there were too many for one answer.",
         }
@@ -70,7 +80,12 @@ impl Came {
 
     /// Whether the same request may go through later.
     fn open(self) -> bool {
-        matches!(self, Self::Indexing | Self::Failed | Self::Later)
+        self.waits() || matches!(self, Self::Indexing | Self::Failed | Self::Later)
+    }
+
+    /// Whether the store refused it for now, as it would the next one.
+    fn waits(self) -> bool {
+        matches!(self, Self::Room | Self::Busy)
     }
 }
 
@@ -174,7 +189,11 @@ fn approve(
         Err(Failure::Indexing) => Came::Indexing,
         Err(e) => {
             log(Some("land all when ready"), Instant::now(), &e);
-            Came::Failed
+            match e.passing() {
+                Some(Passing::Room) => Came::Room,
+                Some(Passing::Busy) => Came::Busy,
+                None => Came::Failed,
+            }
         }
     }
 }
@@ -201,12 +220,14 @@ fn run(path: &Path, actor: &str, value: &str) -> Result<Id, Failure> {
     let started = Instant::now();
     let list = parse(admission, value)?;
     let mut kept = Vec::new();
+    let mut waited = None;
     for (ticket, result) in &list {
-        let came = if started.elapsed() < TIME {
-            approve(admission, path, actor, ticket, result)
-        } else {
-            Came::Later
+        let came = match waited {
+            Some(came) => came,
+            None if started.elapsed() < TIME => approve(admission, path, actor, ticket, result),
+            None => Came::Later,
         };
+        waited = Some(came).filter(|came| came.waits());
         let mut line = [0; LINE];
         let line = format_into(
             &mut line,
@@ -235,11 +256,9 @@ pub(super) fn submit(
         Err(Failure::Usage) => respond(out, "400 Bad Request", b"Invalid review request."),
         Err(e) => {
             log(Some("land all when ready"), started, &e);
-            respond(
-                out,
-                "500 Internal Server Error",
-                b"What was approved could not be listed. <a href=\"/\">The queue</a> shows it.",
-            )
+            let other =
+                "What was approved could not be listed. <a href=\"/\">The queue</a> shows it.";
+            failed(out, &e, true, other)
         }
     }
 }
