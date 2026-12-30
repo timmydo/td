@@ -223,7 +223,7 @@ with active devices, with no limit across pages.
 | `copy_begin` | 16 / 16 / 18,446,744,073,709,550,590 | sequence headroom as publish_begin | 2 | Capacity at sequence exhaustion: the copy ends | nothing | none |
 | `copied_rows`, `copied_page`, `copied_objects` | 16 / 255 / 256 / 256; 16 / 255 / 256; 16 / 16 / 256 / 256 | ids of the other server, 255 bytes (JMAP's own limit for an id), and 256 a call or page | 1 | the next call or page | n/a | none |
 | `copied_put`, `copied_drop` | 16 / 255 / 16 / 32 / 32; 16 / 255 / 256 | the same | 1 | a further call | n/a | none |
-| `copy_mailbox` | 16 / 16 / 1,024 / 16 / 64 / 2 | a folder's name (JMAP's `maxSizeMailboxName`) and role | 1 | the copy reports the folder | n/a | none |
+| `copy_mailbox` | 16 / 16 / 1,024 / 16 / 64 / 5 / 2 / 2 | a folder's name (JMAP's `maxSizeMailboxName`) and role, and the look for the one that has the role | 1 | the copy reports the folder | n/a | `copy::a_role_goes_from_one_folder_to_another_in_one_change` |
 | `copy_email` | 16 / 16 / 16 / 16 / 32 / 1,004 / 3 / 2 / 3 / 2 / 2 | a Message-ID, as `thread_anchor`'s | 1 | td-mta names none | n/a | `copy::the_largest_message_is_copied` (256 folders, 240 flags) |
 
 ### Statements whose numbers are widths and codes
@@ -446,6 +446,7 @@ the page and goes on with the next.
 | submission_cancel | 1,001 / 1,001 / 4 | the same; the last is as `notice_publish`'s |
 | notice_publish | 4 | two queued messages of one body, each an entry and a row, of which one is enough |
 | account_folder | 257 | the few folders that a new account has so far |
+| copy_mailbox | 5 | two folders of one role, each an entry and a row, and the end: td-mta gives no role to a second one |
 | keywords_add | 1,280 | 1,024 memberships, which the statement has counted before, and the ends of its 256 messages |
 | keywords_remove | 1,280 | the same |
 | attempts_reclaim | 128 | the 64 attempts it is given, and their ends |

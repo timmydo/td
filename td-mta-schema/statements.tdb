@@ -4338,8 +4338,9 @@ command copied_drop(account bytes(16), next u64, kind u8,
 -- One folder as it is there, made here or changed to it, after copy_begin.
 -- td-mta decides in the snapshot which folder here it is, by copied_rows, the
 -- role or the parent and name, and holds that no two have one role or place
--- and that none lies in itself. `operation` counts those of one Txn: a folder
--- takes a role in the one in which another loses it.
+-- and that none lies in itself. A folder that gets a role takes it from the
+-- one that had it, whose change comes behind its own. The inbox keeps its role
+-- until another takes it, so no account is ever without one or has two.
 command copy_mailbox(account bytes(16), next u64, operation u32,
                      mailbox bytes(16), made bool, name text(1024),
                      parent bytes(16)?, role text(64)?, sort_order u32,
@@ -4353,6 +4354,19 @@ command copy_mailbox(account bytes(16), next u64, operation u32,
     require none changes using changes_identity
         where account = $account and kind = 1 and object = $mailbox and $made
         else conflict;
+    require none mailboxes
+        where account = $account and id = $mailbox and role = 'inbox'
+            and ($role is null or $role != 'inbox')
+        else conflict;
+    let losers = select id from mailboxes using mailboxes_role
+        where account = $account and role = $role and id != $mailbox
+        limit 1 scan 5;
+    for l in losers {
+        update mailboxes set role = null, changed = $next
+            where account = $account and id = l.id;
+        insert changes (account, sequence, operation, kind, action, object)
+            values ($account, $next, $operation + 1, 1, 2, l.id);
+    }
     let fresh = select id from accounts where id = $account and $made;
     for f in fresh {
         insert mailboxes (account, id, name, parent_id, role, sort_order,

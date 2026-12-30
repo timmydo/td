@@ -616,11 +616,11 @@ fn a_copy_that_stands_still_shows_since_when() {
 fn a_role_goes_from_one_folder_to_another_in_one_change() {
     with_world(|m, _, e, _| {
         ok(m.txn(e, OWNER, &open("there.test", false, false)));
-        let folder = |operation, mailbox, made: bool, name: &str, role: Option<&str>| {
+        let folder = |next, mailbox, made: bool, name: &str, role: Option<&str>| {
             let args = vec![
                 acct(),
-                u(11),
-                u(operation),
+                u(next),
+                u(0),
                 a(id(mailbox)),
                 flag(made),
                 s(name),
@@ -631,11 +631,15 @@ fn a_role_goes_from_one_folder_to_another_in_one_change() {
             ];
             ("copy_mailbox", args)
         };
-        let calls = [
-            begin(10),
-            folder(0, INBOX, false, "Old", None),
-            folder(1, 0x60, true, "Inbox", Some("inbox")),
-        ];
+        // The inbox is that until another takes its place.
+        for role in [None, Some("archive")] {
+            let end = m.txn(e, COPY, &[begin(10), folder(11, INBOX, false, "Old", role)]);
+            assert_eq!(end, End::Refused(1, CONFLICT));
+        }
+        let calls = [begin(10), folder(11, 0x60, true, "Inbox", Some("inbox"))];
+        ok(m.txn(e, COPY, &calls));
+        // One that has the role keeps it, and nobody loses one.
+        let calls = [begin(11), folder(12, 0x60, false, "In", Some("inbox"))];
         ok(m.txn(e, COPY, &calls));
         let mut role = |mailbox| {
             let row = &m.query(e, FRONTEND, "mailbox_list", &[acct(), a(id(mailbox))])[0];
@@ -645,7 +649,9 @@ fn a_role_goes_from_one_folder_to_another_in_one_change() {
         assert_eq!(role(INBOX), V::N);
         let changes = m.query(e, OWNER, "x_changes", &[acct(), u(11)]);
         let change = |action, mailbox| vec![V::U(1), V::U(action), id(mailbox)];
-        assert_eq!(changes, [change(2, INBOX), change(1, 0x60)]);
+        assert_eq!(changes, [change(1, 0x60), change(2, INBOX)]);
+        let changes = m.query(e, OWNER, "x_changes", &[acct(), u(12)]);
+        assert_eq!(changes, [change(2, 0x60)]);
     });
 }
 

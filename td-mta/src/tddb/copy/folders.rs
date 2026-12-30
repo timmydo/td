@@ -697,23 +697,20 @@ impl Run<'_> {
         }
         let mut db = store.connect(Role::Copy, job, &mut entropy)?;
         let mut calls = Calls::new(store.budget, None)?;
-        // The role goes from the one to the other at once.
-        let bare = change.bare.as_ref().map(|(_, bare)| (bare, false));
-        let new = bare.into_iter().chain([(&change.is, old.is_none())]);
-        for (operation, (one, is_new)) in new.enumerate() {
-            let parent = one.parent.as_ref();
-            let values = [
-                Value::Uint(operation as u64),
-                Value::Bytes(&one.id),
-                Value::Bool(is_new),
-                Value::Text(&one.name),
-                parent.map_or(Value::Null, |id| Value::Bytes(id)),
-                one.role.as_deref().map_or(Value::Null, Value::Text),
-                Value::Uint(one.order.into()),
-                Value::Bool(one.subscribed),
-            ];
-            calls.add("copy_mailbox", &values)?;
-        }
+        let one = &change.is;
+        let parent = one.parent.as_ref();
+        // It takes its role from the one that has it.
+        let values = [
+            Value::Uint(0),
+            Value::Bytes(&one.id),
+            Value::Bool(old.is_none()),
+            Value::Text(&one.name),
+            parent.map_or(Value::Null, |id| Value::Bytes(id)),
+            one.role.as_deref().map_or(Value::Null, Value::Text),
+            Value::Uint(one.order.into()),
+            Value::Bool(one.subscribed),
+        ];
+        calls.add("copy_mailbox", &values)?;
         // It was another one there, whose place this one takes.
         if let Some(Of::Gone(gone, _)) = old.map(|old| &old.of) {
             calls.item(Value::Text(gone))?;
