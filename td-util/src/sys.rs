@@ -16,6 +16,7 @@ const SYS_FCNTL: usize = 72;
 const SYS_FLOCK: usize = 73;
 const SYS_IOCTL: usize = 16;
 const SYS_FSTATFS: usize = 138;
+const SYS_KILL: usize = 62;
 const SYS_MKNOD: usize = 133;
 const SYS_SYNC: usize = 162;
 const SYS_SYNCFS: usize = 306;
@@ -201,6 +202,10 @@ pub fn make_device(
             device as usize,
         )
     })
+}
+
+pub fn send_signal(pid: i32, signal: u8) -> io::Result<()> {
+    check(syscall3(SYS_KILL, pid as usize, signal as usize, 0))
 }
 
 #[cfg(test)]

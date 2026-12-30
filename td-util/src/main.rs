@@ -187,6 +187,7 @@ const APPLETS: &[(&str, Applet)] = &[
     ("hwcheck", Applet::Text(hwcheck::run)),
     ("id", Applet::Bytes(identity::id)),
     ("install", Applet::Bytes(fileops::install)),
+    ("kill", Applet::Bytes(system::kill)),
     ("less", Applet::Text(less::run)),
     ("link", Applet::Bytes(links::link)),
     ("ln", Applet::Bytes(fileops::ln)),
@@ -502,6 +503,7 @@ mod confinement {
         ("SYS_FLOCK", "73"),
         ("SYS_FSTATFS", "138"),
         ("SYS_IOCTL", "16"),
+        ("SYS_KILL", "62"),
         ("SYS_MKNOD", "133"),
         ("SYS_SYNC", "162"),
         ("SYS_SYNCFS", "306"),
@@ -534,6 +536,7 @@ mod confinement {
         "sync_mount",
         "make_fifo",
         "make_device",
+        "send_signal",
     ];
 
     /// Neighbours of the three that are deliberately NOT in the surface, each
@@ -1062,6 +1065,7 @@ mod confinement {
                 "SYS_IOCTL",
                 "SYS_IOCTL",
                 "SYS_IOCTL",
+                "SYS_KILL",
                 "SYS_MKNOD",
                 "SYS_MKNOD",
                 "SYS_SYNC",
@@ -1173,6 +1177,7 @@ mod confinement {
             "(SYS_FLOCK,fdasusize,flags,0)",
             "(SYS_FSTATFS,file.as_raw_fd()asusize,words.as_mut_ptr()asusize,0,)",
             "(SYS_IOCTL,dst.as_raw_fd()asusize,FICLONE,src.as_raw_fd()asusize,)",
+            "(SYS_KILL,pidasusize,signalasusize,0)",
             "(SYS_MKNOD,path.as_ptr()asusize,S_IFIFO|(modeasusize&0o777),0,)",
             "(SYS_MKNOD,path.as_ptr()asusize,kindasusize|(modeasusize&0o777),deviceasusize,)",
             "(SYS_UMASK,0,0,0)",
@@ -1303,7 +1308,9 @@ mod confinement {
                 "termios_get" | "termios_set" | "window_size" => &["term.rs"],
                 "reflink" => &["fileops.rs"],
                 "filesystem" => &["system.rs", "filelist.rs"],
-                "sync_all" | "sync_mount" | "make_fifo" | "make_device" => &["system.rs"],
+                "sync_all" | "sync_mount" | "make_fifo" | "make_device" | "send_signal" => {
+                    &["system.rs"]
+                }
                 _ => &[],
             };
             assert!(!callers.is_empty(), "unregistered wrapper {wrapper}");

@@ -155,3 +155,6 @@ restores the returned mask before checking the creation result, even
 on failure. No other thread or child may run in that interval. Tests
 exercise explicit creation only through separate processes. The
 confinement tests pin the mask pair, helper body and both call sites.
+
+The system module calls kill (62) with a signed process or group
+ID and a checked signal, including zero for a permission check.

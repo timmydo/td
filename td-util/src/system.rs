@@ -904,3 +904,200 @@ mod mknod_tests {
         }
     }
 }
+
+const SIGNALS: &[&str] = &[
+    "0", "HUP", "INT", "QUIT", "ILL", "TRAP", "ABRT", "BUS", "FPE", "KILL", "USR1", "SEGV", "USR2",
+    "PIPE", "ALRM", "TERM", "STKFLT", "CHLD", "CONT", "STOP", "TSTP", "TTIN", "TTOU", "URG",
+    "XCPU", "XFSZ", "VTALRM", "PROF", "WINCH", "IO", "PWR", "SYS",
+];
+
+fn signal_number(s: &str) -> Option<u8> {
+    if let Ok(n @ 0..=64) = s.parse::<u8>() {
+        return Some(n);
+    }
+    let name = if s.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("SIG")) {
+        s.get(3..).unwrap_or_default()
+    } else {
+        s
+    };
+    if name.eq_ignore_ascii_case("POLL") {
+        return Some(29);
+    }
+    if name.eq_ignore_ascii_case("EXIT") {
+        return Some(0);
+    }
+    if let (Some(prefix), Some(offset)) = (name.get(..5), name.get(5..)) {
+        if prefix.eq_ignore_ascii_case("RTMIN") {
+            let delta = if offset.is_empty() {
+                0
+            } else {
+                offset.strip_prefix('+')?.parse::<u8>().ok()?
+            };
+            return (delta <= 30).then(|| 34 + delta);
+        }
+        if prefix.eq_ignore_ascii_case("RTMAX") {
+            let delta = if offset.is_empty() {
+                0
+            } else {
+                offset.strip_prefix('-')?.parse::<u8>().ok()?
+            };
+            return (delta <= 30).then(|| 64 - delta);
+        }
+    }
+    SIGNALS
+        .iter()
+        .position(|v| v.eq_ignore_ascii_case(name))
+        .map(|n| n as u8)
+}
+
+fn signal(a: &Alloc, s: &str) -> Result<u8, String> {
+    signal_number(s).ok_or_else(|| invalid(a, format_args!("unknown signal {s}")))
+}
+
+fn process_argument<'a>(a: &Alloc, value: &'a OsStr) -> Result<&'a str, String> {
+    text::plain(value).map_err(|e| invalid(a, e))
+}
+
+pub fn kill(a: &Alloc, args: &[OsString]) -> Status {
+    match kill_command(a, args) {
+        Err(e) if e.is_empty() => Ok(1),
+        result => result,
+    }
+}
+
+fn list_name(out: &mut dyn Write, n: u8) -> text::Work {
+    match n {
+        34 => writeln!(out, "RTMIN")?,
+        35..=49 => writeln!(out, "RTMIN+{}", n - 34)?,
+        50..=63 => writeln!(out, "RTMAX-{}", 64 - n)?,
+        64 => writeln!(out, "RTMAX")?,
+        _ => writeln!(
+            out,
+            "{}",
+            SIGNALS
+                .get(usize::from(n))
+                .ok_or(text::Error::Usage("unknown signal"))?
+        )?,
+    }
+    Ok(())
+}
+
+fn list_signals(out: &mut dyn Write, mut args: &[OsString]) -> text::Work<u8> {
+    if let Some((dash, rest)) = args.split_first() {
+        if dash == "--" {
+            args = rest;
+        }
+    }
+    if args.is_empty() {
+        for n in (1..=31).chain(34..=64) {
+            write!(out, "{n} ")?;
+            list_name(out, n)?;
+        }
+    }
+    for arg in args {
+        let value = text::plain(arg)?;
+        if let Ok(n) = value.parse::<u8>() {
+            list_name(out, if n > 128 { n - 128 } else { n })?;
+        } else {
+            let number = signal_number(value).ok_or(text::Error::Usage("unknown signal"))?;
+            writeln!(out, "{number}")?;
+        }
+    }
+    Ok(0)
+}
+
+fn kill_command(a: &Alloc, mut args: &[OsString]) -> Status {
+    if let Some(info) = crate::text::info(
+        args,
+        "kill",
+        "[-s SIGNAL | -n NUMBER | -SIGNAL] [--] PID... | -l | -L | -t",
+    ) {
+        return info;
+    }
+    let mut sig = 15;
+    if let Some((option, rest)) = args.split_first() {
+        match process_argument(a, option)? {
+            "-l" | "-L" | "-t" | "--list" | "--table" => {
+                return text::run("kill", |out| list_signals(out, rest));
+            }
+            "-s" | "-n" | "--signal" => {
+                let (s, rest) = rest
+                    .split_first()
+                    .ok_or_else(|| invalid(a, "missing signal"))?;
+                sig = signal(a, process_argument(a, s)?)?;
+                args = rest;
+            }
+            "--" => {}
+            other if other.starts_with('-') => {
+                let direct = other.strip_prefix('-').unwrap_or_default();
+                // Prefer a complete signal name, including -stop and -sigterm.
+                sig = match signal_number(direct) {
+                    Some(n) => n,
+                    None => signal(
+                        a,
+                        other
+                            .strip_prefix("--signal=")
+                            .or_else(|| other.strip_prefix("-s"))
+                            .or_else(|| other.strip_prefix("-n"))
+                            .unwrap_or(direct),
+                    )?,
+                };
+                args = rest;
+            }
+            _ => {}
+        }
+    }
+    if let Some((dash, rest)) = args.split_first() {
+        if dash == "--" {
+            args = rest;
+        }
+    }
+    if args.is_empty() {
+        return Err(invalid(a, "usage: kill [-SIGNAL] [--] PID..."));
+    }
+    let pid = |arg: &OsString| {
+        process_argument(a, arg)?
+            .parse::<i32>()
+            .map_err(|_| invalid(a, "invalid process ID"))
+    };
+    for arg in args {
+        pid(arg)?;
+    }
+    let mut status = 0;
+    for arg in args {
+        let target = pid(arg)?;
+        if let Err(e) = sys::send_signal(target, sig) {
+            let _ = writeln!(io::stderr().lock(), "kill: {target}: {e}");
+            status = 1;
+        }
+    }
+    Ok(status)
+}
+
+#[cfg(test)]
+mod kill_tests {
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+    use super::*;
+    static HEAP: Alloc = Alloc::UNLIMITED;
+
+    #[test]
+    fn invalid_arguments_handle_refusal_without_an_empty_diagnostic() {
+        let a = Alloc::new(0);
+        let bad = OsStr::from_bytes(b"\xff").to_owned();
+        assert_eq!(kill(&a, &["-0".into(), bad]), Ok(1));
+        assert_eq!(kill(&a, &["-l".into(), "unknown".into()]), Ok(1));
+        assert_eq!(kill(&a, &["-0".into(), "1oops".into()]), Ok(1));
+    }
+
+    #[test]
+    fn probes_check_signal_names_and_pids() {
+        assert_eq!(signal(&HEAP, "sigterm"), Ok(15));
+        assert_eq!(signal(&HEAP, "KILL"), Ok(9));
+        assert!(signal(&HEAP, "65").is_err());
+        assert_eq!(
+            kill(&HEAP, &["-0".into(), std::process::id().to_string().into()]),
+            Ok(0)
+        );
+        assert!(kill(&HEAP, &["-0".into(), "1oops".into()]).is_err());
+    }
+}
