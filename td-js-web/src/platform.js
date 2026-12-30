@@ -572,8 +572,8 @@
         constant(obj,"DOM_KEY_LOCATION_NUMPAD",3);
     }
 
-    function hostUI(type,key,code,flags,clientY,pageX,pageY,button,buttons,deltaX,deltaY) {
-        if(type==="scroll")return new Event(type,{__proto__:null,bubbles:true});
+    function hostUI(type,key,code,flags,clientY,pageX,pageY,button,buttons,deltaX,deltaY,target) {
+        if(type==="scroll")return new Event(type,{__proto__:null,bubbles:target===root});
         const options={__proto__:null,bubbles:true,cancelable:true,composed:true,view:window,
             shiftKey:!!(flags&1),ctrlKey:!!(flags&2),altKey:!!(flags&4),metaKey:!!(flags&8)};
         if(type==="keydown" || type==="keyup") {
@@ -1834,9 +1834,30 @@
                 return new DOMRect(x,field(1),field(2),field(3));
             }
         };
+        const elementScrolling={
+            scrollTo(){scrollArgs(arguments,"boxTo",receiver(this));},
+            scrollBy(){scrollArgs(arguments,"boxBy",receiver(this));}
+        };
+        for(const name of ["scroll","scrollTo","scrollBy"]) {
+            define(Element.prototype,name,{enumerable:true,configurable:true,writable:true,
+                value:name==="scrollBy"?elementScrolling.scrollBy:elementScrolling.scrollTo});
+        }
+        for(const [name,index,mask] of [["scrollLeft",19,1],["scrollTop",20,2]]) {
+            define(Element.prototype,name,{configurable:true,enumerable:true,
+                get(){
+                    native("geometry",receiver(this));
+                    return field(index);
+                },
+                set(value){
+                    const id=receiver(this), px=+value;
+                    native("window","boxTo",px,px,mask,id);
+                }
+            });
+        }
         define(Element.prototype,"getBoundingClientRect",{enumerable:true,configurable:true,
             writable:true,value:methods.getBoundingClientRect});
-        for(const [name,index] of [["offsetWidth",2],["offsetHeight",3],["clientWidth",4],["clientHeight",5]]) {
+        for(const [name,index] of [["offsetWidth",2],["offsetHeight",3],["clientWidth",4],["clientHeight",5],
+            ["scrollWidth",17],["scrollHeight",18]]) {
             define(Element.prototype,name,{configurable:true,enumerable:true,get(){
                 native("geometry",receiver(this));
                 return round(field(index))+0;
@@ -2876,6 +2897,9 @@
     // The window owns motion. A request leaves this turn's snapshot intact.
     function scrollPage(self,args,kind) {
         if((self??window)!==window)throw new BadReceiver("Expected a window");
+        scrollArgs(args,kind);
+    }
+    function scrollArgs(args,kind,id) {
         let x,y;
         if(args.length>1) {
             x=+args[0];
@@ -2891,7 +2915,7 @@
             if(top!==undefined)y=+top;
         }
         if(x!==undefined || y!==undefined)
-            native("window",kind,x??0,y??0,(x===undefined?0:1)|(y===undefined?0:2));
+            native("window",kind,x??0,y??0,(x===undefined?0:1)|(y===undefined?0:2),id);
     }
     function scrollBehavior(options) {
         const behavior=options.behavior;
@@ -3424,7 +3448,7 @@
         // Form activation still runs without a listener for the click.
         if(type==="click" && !uiCounts.click)return forms.click(id,null,payload);
         const event=uiBits[type]
-            ?hostUI(type,payload,code,flags,signature,pageX,pageY,button,buttons,deltaX,deltaY)
+            ?hostUI(type,payload,code,flags,signature,pageX,pageY,button,buttons,deltaX,deltaY,id)
             :new Event(type,{__proto__:null,bubbles:type!=="error" && type!=="load",composed:type==="input"});
         if(type==="input") constant(event,"data",typeof payload==="string"?payload:null);
         if(type==="click")return forms.click(id,event,payload);

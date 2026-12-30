@@ -20,6 +20,35 @@ pub enum FocusRequest {
     Blur(NodeId),
 }
 
+/// The last absolute assignment and any subsequent relative movements
+/// on one axis, or a displacement from the displayed offset.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ScrollAxis {
+    To(f64),
+    By(f64),
+}
+
+impl ScrollAxis {
+    fn update(self, amount: Option<f64>, absolute: bool) -> Self {
+        let Some(n) = amount else { return self };
+        if absolute {
+            return Self::To(n);
+        }
+        let add = |old: f64| (old + n).clamp(f64::MIN, f64::MAX);
+        match self {
+            Self::To(old) => Self::To(add(old)),
+            Self::By(old) => Self::By(add(old)),
+        }
+    }
+
+    pub fn delta(self, current: f64) -> f64 {
+        match self {
+            Self::To(n) => n - current,
+            Self::By(n) => n,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ScrollRequest {
     /// Preserve the current position for an omitted axis.
@@ -27,6 +56,7 @@ pub enum ScrollRequest {
     By(f64, f64),
     /// The second argument selects top instead of bottom alignment.
     IntoView(NodeId, bool),
+    Element(NodeId, ScrollAxis, ScrollAxis),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -90,15 +120,31 @@ impl Dom {
                 state.y
             })));
         }
-        let absolute = is(b"to");
-        if absolute || is(b"by") {
+        let element = is(b"boxTo") || is(b"boxBy");
+        if element && !host.has_geometry() {
+            return Err(BindingError::Type("Geometry unavailable"));
+        }
+        let absolute = is(b"to") || is(b"boxTo");
+        if absolute || is(b"by") || element {
             let x = finite(call.number(2)?);
             let y = finite(call.number(3)?);
             let mask = call.number(4)?;
             let x = matches!(mask, 1.0 | 3.0).then_some(x);
             let y = matches!(mask, 2.0 | 3.0).then_some(y);
             if x.is_some() || y.is_some() {
-                self.window.scroll = Some(if absolute {
+                self.window.scroll = Some(if element {
+                    let id = self.resolve(call.number(5)?)?;
+                    if !self.attached_element(host, call, id)?
+                        || !self.controls.accepts_key(self.tree.document(), id)
+                    {
+                        return Ok(Reply::Undefined);
+                    }
+                    let (left, top) = match self.window.scroll {
+                        Some(ScrollRequest::Element(old, left, top)) if old == id => (left, top),
+                        _ => (ScrollAxis::By(0.), ScrollAxis::By(0.)),
+                    };
+                    ScrollRequest::Element(id, left.update(x, absolute), top.update(y, absolute))
+                } else if absolute {
                     ScrollRequest::To(x, y)
                 } else {
                     ScrollRequest::By(x.unwrap_or_default(), y.unwrap_or_default())

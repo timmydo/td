@@ -79,6 +79,9 @@ impl Port {
             scroller,
             outer,
             total: Projected::PAGE,
+            moved_prev: NONE,
+            moved_next: NONE,
+            notice: None,
             child: NONE,
             next,
             x: 0.0,
@@ -156,6 +159,10 @@ struct Port {
     scroller: u32,
     outer: Space,
     total: Projected,
+    // The nonzero offsets, and the ports changed since the last poll.
+    moved_prev: u32,
+    moved_next: u32,
+    notice: Option<u32>,
     child: u32,
     next: u32,
     x: f64,
@@ -165,6 +172,8 @@ struct Port {
 pub(super) struct Scrolls {
     pub(super) extent: Rect,
     revision: u64,
+    moved: u32,
+    changed: u32,
     first: u32,
     page: (f64, f64),
     density: f64,
@@ -392,6 +401,29 @@ impl Scrolls {
         let changed = before != (p.x, p.y);
         if changed {
             self.revision = self.revision.wrapping_add(1);
+            // Restore is not a new movement. The port index already
+            // fits in a u32 because it came from the projection tree.
+            if relative && p.notice.is_none() {
+                p.notice = Some(core::mem::replace(&mut self.changed, index as u32));
+            }
+            if before == (0., 0.) {
+                p.moved_next = self.moved;
+                if let Some(head) = self.ports.get_mut(self.moved as usize) {
+                    head.moved_prev = index as u32;
+                }
+                self.moved = index as u32;
+            } else if (p.x, p.y) == (0., 0.) {
+                let prev = core::mem::replace(&mut p.moved_prev, NONE);
+                let next = core::mem::replace(&mut p.moved_next, NONE);
+                if let Some(left) = self.ports.get_mut(prev as usize) {
+                    left.moved_next = next;
+                } else {
+                    self.moved = next;
+                }
+                if let Some(right) = self.ports.get_mut(next as usize) {
+                    right.moved_prev = prev;
+                }
+            }
         }
         changed
     }
@@ -488,6 +520,8 @@ impl Scrolls {
         let mut result = Self {
             extent: Rect::default(),
             revision: 0,
+            moved: NONE,
+            changed: NONE,
             page: (0., 0.),
             first,
             density: laid.want.density(),
@@ -561,10 +595,9 @@ impl Laid {
     pub fn box_positions(&self, memory: &Budget) -> Result<BudgetVec<BoxPosition>, BudgetError> {
         let mut saved = BudgetVec::new(memory)?;
         if let Some(scroll) = &self.scroll {
-            for p in &scroll.ports {
-                if p.x == 0.0 && p.y == 0.0 {
-                    continue;
-                }
+            let mut index = scroll.moved;
+            while let Some(p) = scroll.ports.get(index as usize) {
+                index = p.moved_next;
                 if let Some(g) = p.range().and_then(|r| self.geometry(r.geometry)) {
                     saved.try_push(BoxPosition {
                         node: g.node,
@@ -576,6 +609,36 @@ impl Laid {
             }
         }
         Ok(saved)
+    }
+
+    /// A real element's own offsets and scroll range in CSS px.
+    pub fn element_scroll(&self, node: NodeId) -> Option<(BoxPosition, ScrollRange)> {
+        let scroll = self.scroll.as_ref()?;
+        let port = scroll.ports.get(scroll.own(self.geometry_of(node)?)?)?;
+        Some((
+            BoxPosition {
+                node,
+                pseudo: None,
+                x: port.x,
+                y: port.y,
+            },
+            port.range()?,
+        ))
+    }
+
+    /// One notification per moved element until drained. Generated
+    /// boxes have no corresponding DOM target.
+    pub fn take_element_scroll(&mut self) -> Option<NodeId> {
+        loop {
+            let scroll = self.scroll.as_mut()?;
+            let port = scroll.ports.get_mut(scroll.changed as usize)?;
+            scroll.changed = port.notice.take()?;
+            let at = port.range()?.geometry;
+            let g = self.geometry(at)?;
+            if g.pseudo.is_none() {
+                return Some(g.node);
+            }
+        }
     }
 
     pub(crate) fn horizontal_offset(&self, at: u32) -> f64 {

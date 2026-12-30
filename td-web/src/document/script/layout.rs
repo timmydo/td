@@ -14,6 +14,8 @@ pub(in crate::document) struct Layout<'a> {
     fonts: Option<&'a FontData>,
     want: Want,
     scroll: (f64, f64),
+    offsets: &'a [td_page::page::BoxPosition],
+    scrolled: Option<Laid>,
     previous: Option<&'a Tree>,
     refit: Option<&'a BudgetShared<Laid>>,
     pictures: Option<&'a td_page::inline::Set>,
@@ -38,6 +40,8 @@ impl<'a> Layout<'a> {
             fonts,
             want,
             scroll: (0.0, 0.0),
+            offsets: &[],
+            scrolled: None,
             previous: None,
             refit: None,
             pictures: None,
@@ -51,6 +55,7 @@ impl<'a> Layout<'a> {
 
     pub(super) fn for_task(task: &'a Task) -> Self {
         Self {
+            offsets: task.offsets.as_deref().unwrap_or_default(),
             previous: Some(&task.previous),
             retained: task.retained,
             refit: task.refit.as_ref().map(|(old, _)| old),
@@ -232,6 +237,7 @@ impl Clock<'_> {
         let version = view.version();
         if version.is_none() || layout.version != version {
             layout.version = None;
+            layout.scrolled = None;
             layout.cached = None;
             layout.publishable = None;
             layout.cached = Some(layout.build(view, call, self.stopped)?);
@@ -400,7 +406,31 @@ impl PageHost for Clock<'_> {
     ) -> Result<Geometry, Termination> {
         let scroll = self.layout.as_ref().ok_or(td_js::Fault::Corrupt)?.scroll;
         let stopped = self.stopped;
-        let laid = self.measure(view, call)?;
+        self.measure(view, call)?;
+        let layout = self.layout.as_mut().ok_or(td_js::Fault::Corrupt)?;
+        if layout.scrolled.is_none() {
+            let source = layout.cached.as_deref().ok_or(td_js::Fault::Corrupt)?;
+            call.charge(
+                u32::try_from(
+                    source
+                        .layout
+                        .boxes
+                        .len()
+                        .saturating_add(source.lines().len())
+                        .saturating_add(layout.offsets.len()),
+                )
+                .unwrap_or(u32::MAX),
+            );
+            let mut shown = source
+                .with_box_scrolling(layout.page, layout.offsets, Some(stopped))
+                .map_err(|why| match why {
+                    td_layout::Error::Cancelled => Termination::Cancelled,
+                    _ => Termination::OutOfMemory,
+                })?;
+            shown.scroll_viewport(scroll);
+            layout.scrolled = Some(shown);
+        }
+        let laid = layout.scrolled.as_ref().ok_or(td_js::Fault::Corrupt)?;
         let mut visit = || {
             call.charge(1);
             check(stopped)
@@ -424,6 +454,12 @@ impl PageHost for Clock<'_> {
             viewport_height: laid.want.height,
             ..Geometry::default()
         };
+        if let Some((position, range)) = laid.element_scroll(node) {
+            result.scroll_left = position.x;
+            result.scroll_top = position.y;
+            result.scroll_width = range.port.width + range.x.unwrap_or_default();
+            result.scroll_height = range.port.height + range.y.unwrap_or_default();
+        }
         let (mut l, mut t, mut r, mut b) = (
             result.x,
             result.y,

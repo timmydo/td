@@ -1289,7 +1289,7 @@ impl Session {
         let document = target == dom.tree.root();
         let admitted = match kind {
             Click | KeyDown | KeyUp => false,
-            Scroll => document,
+            Scroll => document || dom.controls.accepts_key(self.page.document(), target),
             // A queued focus change can outlive a public input type.
             Focus | Blur | FocusIn | FocusOut => {
                 !document && dom.controls.accepts_key(self.page.document(), target)

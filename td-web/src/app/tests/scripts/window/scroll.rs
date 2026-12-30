@@ -1,6 +1,73 @@
 use super::*;
 
 #[test]
+fn element_scroll_clamps_moves_and_reports_each_target() {
+    let (mut app, _) = visit(
+        true,
+        200,
+        HTML,
+        r#"<!doctype html>
+        <body style="margin:0"><div id=q style="overflow:auto;width:80px;height:40px">
+        <div id=c style="width:180px;height:200px"></div></div><p id=t>.</p>
+        <script>
+        const q=document.getElementById('q'),t=document.getElementById('t');
+        const c=document.getElementById('c');
+        let steps=0,captures=0;
+        document.addEventListener('scroll',()=>captures++,true);
+        window.onscroll=()=>{t.textContent+='page'};
+        q.onscroll=e=>{
+            if(e.target!==q||!e.isTrusted||e.bubbles||e.cancelable||e.composed)throw 1;
+            const rect=c.getBoundingClientRect();
+            t.textContent+=':'+captures+','+Math.round(q.scrollLeft)+','+
+                Math.round(q.scrollTop)+','+Math.round(rect.top);
+            if(++steps===1){
+                q.scrollLeft=13;
+                q.scrollTop=27;
+            }else if(steps===2){
+                q.scrollBy({left:-90,top:10});
+                document.createElement('div').scrollTo(2,3);
+            }else q.scrollTo(q.scrollLeft,q.scrollTop);
+        };
+        t.textContent+=':'+q.scrollWidth+','+q.scrollHeight;
+        q.scrollTo(900,800);
+        </script>"#,
+    );
+    done(&mut app);
+    assert_eq!(
+        page_text(&app).trim(),
+        ".:180,200:1,100,160,-160:2,13,27,-27:3,0,37,-37"
+    );
+    assert_eq!((app.current.view.x, app.current.view.y), (0, 0));
+}
+
+#[test]
+fn element_scroll_remeasures_edits_and_ignores_private_controls() {
+    let (mut app, _) = visit(
+        true,
+        200,
+        HTML,
+        r#"<!doctype html><body style="margin:0">
+        <div id=a style="overflow:auto;width:80px;height:40px"><div style="height:100px"></div></div>
+        <div id=q style="overflow:auto;width:80px;height:40px"><div id=c style="height:200px"></div></div>
+        <p id=t>.</p><input id=p type=password><textarea id=m></textarea><select id=s></select>
+        <script>
+        const get=id=>document.getElementById(id),t=get('t'),a=get('a'),q=get('q'),c=get('c');
+        document.addEventListener('scroll',e=>{
+            t.textContent+=':'+e.target.id+','+a.scrollTop+','+q.scrollTop+','+q.scrollHeight;
+            c.style.height='250px';
+            t.textContent+=','+q.scrollHeight+','+Math.round(c.getBoundingClientRect().top);
+        },true);
+        a.scrollTop=52;
+        q.scrollTop=30;
+        q.scrollBy(0,10);
+        for(const name of ['p','m','s'])get(name).scrollTop=90;
+        </script>"#,
+    );
+    done(&mut app);
+    assert_eq!(page_text(&app).trim(), ".:q,0,40,200,250,0");
+}
+
+#[test]
 fn a_zero_sized_block_is_still_a_scroll_target() {
     for (style, moved) in [("width:0;height:0", true), ("display:none", false)] {
         let (mut app, _) = visit(

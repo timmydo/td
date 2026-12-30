@@ -61,7 +61,7 @@ mod window;
 pub(super) use edits::edit_queue_full;
 use edits::{Edit, Edits};
 use keys::Keys;
-pub(super) use ui::Ui;
+pub(super) use ui::{Ui, MAX_WAITING};
 
 pub(super) fn admit(reply: &Reply, budget: &td_alloc::Budget, mut grant: Grant) -> Option<Grant> {
     if reply.status != 200 {
@@ -323,6 +323,7 @@ impl App {
             (
                 self.current.view.frame(&self.pane()).scroll(),
                 self.window_state(),
+                self.current.inner.shown.as_ref(),
             ),
             Event::Click(
                 match click.action {
@@ -462,7 +463,15 @@ impl App {
         if !script.watch.active {
             return None;
         }
-        script.observation_wait(self.want(), self.current.view.frame(&self.pane()).scroll())
+        script.observation_wait(
+            self.want(),
+            self.current.view.frame(&self.pane()).scroll(),
+            self.current
+                .inner
+                .shown
+                .as_ref()
+                .map_or(0, Laid::scroll_revision),
+        )
     }
 
     fn image_ready(&self) -> bool {
@@ -612,7 +621,11 @@ impl App {
             page,
             (self.current.pictures.as_ref(), self.current.fonts.as_ref()),
             self.want(),
-            (scroll, self.window_state()),
+            (
+                scroll,
+                self.window_state(),
+                self.current.inner.shown.as_ref(),
+            ),
             event,
         ) {
             if let Some(relayout) = self.current.relayout.take() {

@@ -4,7 +4,7 @@ use super::{keys, App, Cow, Event, Follow, NodeId};
 use td_alloc::BudgetVec;
 use td_js_web::{UiEvent as Data, UiInterest, UiKind as Kind};
 
-const MAX_WAITING: usize = 64;
+pub(in crate::app) const MAX_WAITING: usize = 64;
 
 #[derive(Clone, Copy)]
 struct Notice {
@@ -92,7 +92,11 @@ impl App {
         }
         let notice = Notice { target, kind, data };
         let queued = queue.as_mut().is_some_and(|queue| {
-            if kind == Kind::Scroll && queue.iter().any(|n| n.kind == Kind::Scroll) {
+            if kind == Kind::Scroll
+                && queue
+                    .iter()
+                    .any(|n| n.kind == Kind::Scroll && n.target == target)
+            {
                 return true;
             }
             if matches!(kind, Kind::MouseMove | Kind::PointerMove) {
@@ -111,9 +115,13 @@ impl App {
             queue.len() < MAX_WAITING && queue.try_push(notice).is_ok()
         });
         if !queued {
-            self.message = Some(Cow::Borrowed("page busy: some input events omitted"));
-            self.redraw = true;
+            self.notice_omitted();
         }
+    }
+
+    fn notice_omitted(&mut self) {
+        self.message = Some(Cow::Borrowed("page busy: some input events omitted"));
+        self.redraw = true;
     }
 
     pub(super) fn next_notice(&mut self, before: &mut usize) -> Option<Event> {
@@ -143,6 +151,14 @@ impl App {
         if !self.accepts_ui() {
             self.current.ui.down = keys::Down::default();
             return;
+        }
+        if self.current.laid().is_some() {
+            if std::mem::take(&mut self.current.inner.omitted) && self.listens(Scroll) {
+                self.notice_omitted();
+            }
+            while let Some(id) = self.current.inner.take_element_scroll() {
+                self.notice(id, Scroll, Data::default());
+            }
         }
         let Some(page) = self.current.doc.page() else {
             return;

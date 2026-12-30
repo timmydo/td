@@ -7,6 +7,7 @@ struct Layout {
     style: Option<td_css::ComputedStyle>,
     versions: Vec<LayoutVersion>,
     fail: bool,
+    disable_geometry: bool,
 }
 impl Host for Layout {
     fn allow_compile_strings(&self) -> bool {
@@ -79,7 +80,7 @@ impl PageHost for Layout {
     }
 
     fn has_geometry(&self) -> bool {
-        true
+        !self.disable_geometry
     }
     fn viewport(&self) -> Option<td_css::conditions::Environment> {
         self.viewport
@@ -133,6 +134,7 @@ impl PageHost for Layout {
             viewport_width: 15.0,
             viewport_height: 50.0,
             visible: Some([-2., 3.5, width - 2., height + 3.5]),
+            ..Geometry::default()
         })
     }
 }
@@ -275,6 +277,70 @@ fn a_fully_visible_fractional_target_stays_at_threshold_one() {
 }
 
 #[test]
+fn element_scroll_rechecks_geometry_and_refuses_private_targets() {
+    let mut host = Layout::default();
+    let (mut store, mut session) = with_storage(
+        &mut host,
+        r#"<div id=q></div><textarea id=m></textarea><select id=s></select><input type=password id=p>
+        <script>
+        const q=document.getElementById('q');
+        document.addEventListener('scroll',e=>{
+            if(e.target!==q) throw 1;
+            for(const method of ['scrollTo','scrollBy']){
+                let refused=false;
+                try{q[method](0,50)}catch(e){refused=e instanceof TypeError}
+                if(!refused)throw 2;
+            }
+            q.textContent='checked';
+        },true);
+        </script>"#,
+    ).unwrap();
+    let memory = Budget::new(4 << 20).unwrap();
+    let doc = session.snapshot(&memory).unwrap();
+    host.disable_geometry = true;
+    for name in ["p", "s", "m", "q"] {
+        session
+            .ui_event(
+                &mut store,
+                &mut host,
+                by_id(&doc, name),
+                UiKind::Scroll,
+                UiEvent::default(),
+            )
+            .unwrap();
+    }
+    assert!(session.take_window_requests().scroll.is_none());
+    assert_eq!(session.errors(), 0);
+    assert_eq!(
+        first(&session.snapshot(&memory).unwrap(), by_id(&doc, "q")),
+        "checked"
+    );
+}
+
+#[test]
+fn element_scroll_uses_the_host_and_checks_its_receiver() {
+    let mut host = Layout::default();
+    let s = start(
+        &mut host,
+        r#"<div id=q></div><script>
+        const q=document.getElementById('q');
+        if(q.scrollWidth!==10||q.scrollHeight!==8||q.scrollTop!==0||q.scrollLeft!==0) throw 1;
+        if(q.scroll!==q.scrollTo||q.scrollTo({top:4})!==undefined)throw 2;
+        if(q.scrollTop!==0) throw 3;
+        for(const action of [()=>q.scrollTo.call({},1,2),()=>q.scrollBy(3),
+            ()=>q.scrollTo({behavior:'bad'}),
+            ()=>Object.getOwnPropertyDescriptor(Element.prototype,'scrollLeft').set.call({},3)]){
+            let bad=false;
+            try{action()}catch(e){bad=e instanceof TypeError}
+            if(!bad)throw 4;
+        }
+    </script>"#,
+    )
+    .unwrap();
+    assert_eq!(s.errors(), 0);
+}
+
+#[test]
 fn synchronous_measurements_observe_edits_without_publishing() {
     let mut h = Layout::default();
     let mut session=start(&mut h,r#"<input id=x><script>
@@ -314,7 +380,8 @@ fn measurement_requires_host_opt_in_and_propagates_stop() {
     let mut p = page("<p></p>", false);
     run(
         &mut p,
-        "if('getComputedStyle' in globalThis || 'getBoundingClientRect' in document.body || 'DOMRect' in globalThis) throw 1",
+        "if('getComputedStyle' in globalThis || 'getBoundingClientRect' in document.body || 'DOMRect' in globalThis ||
+        'scrollTo' in document.body || 'scrollBy' in document.body || 'scrollTop' in document.body) throw 1",
     );
     let mut h = Layout {
         fail: true,

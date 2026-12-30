@@ -10,6 +10,23 @@ impl App {
         };
         let px = |css: f64| (css * pane.density()).round() as i64;
         let (dx, dy) = match request {
+            ScrollRequest::Element(node, left, top) => {
+                let Some(laid) = self.current.inner.shown.as_mut() else {
+                    return;
+                };
+                let Some((position, range)) = laid.element_scroll(node) else {
+                    return;
+                };
+                if laid.scroll_box(
+                    range.geometry,
+                    left.delta(position.x),
+                    top.delta(position.y),
+                ) {
+                    self.refresh_hover();
+                    self.redraw = true;
+                }
+                return;
+            }
             ScrollRequest::To(x, y) => (
                 x.map_or(0, |x| px(x).saturating_sub(view.x)),
                 y.map_or(0, |y| px(y).saturating_sub(view.y)),

@@ -383,6 +383,13 @@ visits. A target inside an interrupting block finds its own pieces
 in the inner flow. Resolve motion and fixed layers in the requesting
 view. This lookup moves no inner box.
 
+Each port links to its neighbours with nonzero offsets. Saving
+positions visits just those boxes. A second list holds at most one
+pending scroll notification per moved port. `take_element_scroll`
+drains it, skipping generated boxes. Restoring positions queues no
+event. `element_scroll` looks up the element's own offsets and range
+by its full node identity.
+
 `box_positions` remembers moved boxes only. Supply it on a replacement
 layout of the same document. Restore by node with its generation and
 pseudo-element, clamping to the new range. For a search hit or other

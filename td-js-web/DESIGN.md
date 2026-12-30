@@ -1943,8 +1943,8 @@ for resource errors.
 
 PageHost supplies a WindowState for the task. It defaults to no public
 focus and zero root offsets. Storage forwards this view unchanged.
-Only the current document's public focus and root scroll positions are
-available. No private editor, browser controls or history enter this
+The window state contains only the current document's public focus
+and root scroll positions. No private editor, browser controls or history enter this
 view. Reading document.activeElement checks the live identity,
 connection and public key policy. Without an eligible enabled element
 it returns body, then documentElement, then null.
@@ -1960,6 +1960,16 @@ in place. Nonfinite coordinates become zero. Element.scrollIntoView
 accepts top or bottom alignment. False or a block value of end selects
 the bottom. The other block alignments use the top. This subset
 addresses the page root only, without animation or inline alignment.
+
+With geometry enabled, Element.scrollLeft and scrollTop expose the
+box offsets in the task's snapshot. scrollWidth and scrollHeight
+round the scrollable dimensions, at least the client dimensions.
+The two setters and scroll, scrollTo and scrollBy target a connected
+element by full identity. A new target replaces the pending scroll.
+On the same box, keep the last assignment and add subsequent relative
+moves on each axis separately. The window clamps the final request.
+The scroll event on an element does not bubble. Document scrolls
+continue to bubble to the window.
 
 A request leaves the current view unchanged. One pending focus change
 and one pending scroll replace earlier requests of the same kind.
@@ -2222,8 +2232,8 @@ Only successful publication clears that dirty flag.
 A PageHost can opt in at setup to Element.getBoundingClientRect,
 offsetWidth, offsetHeight, clientWidth and clientHeight. The binding
 requests one viewport-relative box per read, in CSS pixels. The
-rectangle is an independent mutable DOMRect. The four dimensions
-round to integers. Both offset properties currently live on Element.
+rectangle is an independent mutable DOMRect. The size properties
+round to integers. Element scroll offsets retain subpixel precision. Both offset properties currently live on Element.
 A host without measurements installs none of these APIs.
 
 The host receives a LayoutSource with read-only access to live control

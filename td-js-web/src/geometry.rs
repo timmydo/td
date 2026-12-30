@@ -13,6 +13,11 @@ pub struct Geometry {
     pub height: f64,
     pub client_width: f64,
     pub client_height: f64,
+    /// Scrollable padding box and current CSS offsets.
+    pub scroll_width: f64,
+    pub scroll_height: f64,
+    pub scroll_left: f64,
+    pub scroll_top: f64,
     /// Content box relative to the padding edge.
     pub content_x: f64,
     pub content_y: f64,

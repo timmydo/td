@@ -1099,6 +1099,10 @@ impl Host for Environment<'_> {
                 14.0 => g.visible.map_or(0.0, |[_, y, _, _]| y),
                 15.0 => g.visible.map_or(0.0, |[_, _, r, _]| r),
                 16.0 => g.visible.map_or(0.0, |[_, _, _, b]| b),
+                17.0 => g.client_width.max(g.scroll_width),
+                18.0 => g.client_height.max(g.scroll_height),
+                19.0 => g.scroll_left,
+                20.0 => g.scroll_top,
                 _ => return Err(Termination::Fault(Fault::Corrupt).into()),
             }));
         }

@@ -10,6 +10,8 @@ pub(super) struct Inner {
     pub(super) wheel: Wheel,
     pub(super) shown: Option<Laid>,
     held: Option<Saved>,
+    changed: Option<td_alloc::BudgetVec<NodeId>>,
+    pub(super) omitted: bool,
     save_failed: bool,
     pub(super) refused: bool,
 }
@@ -38,7 +40,26 @@ impl Inner {
             Ok(held) => self.held = held,
             Err(_) => self.save_failed = true,
         }
+        // Only a layout replacement needs storage outside the ports.
+        while let Some(id) = self.shown.as_mut().and_then(Laid::take_element_scroll) {
+            if self.changed.is_none() {
+                self.changed = td_alloc::BudgetVec::new(memory).ok();
+            }
+            if !self.changed.as_mut().is_some_and(|ids| {
+                ids.contains(&id) || ids.len() < script::MAX_WAITING && ids.try_push(id).is_ok()
+            }) {
+                self.omitted = true;
+                break;
+            }
+        }
         self.shown = None;
+    }
+
+    pub(super) fn take_element_scroll(&mut self) -> Option<NodeId> {
+        self.changed
+            .as_mut()
+            .and_then(|ids| ids.pop())
+            .or_else(|| self.shown.as_mut()?.take_element_scroll())
     }
 
     pub(super) fn install(&mut self, page: &pipeline::Page, saved: Option<Saved>, window: &Budget) {

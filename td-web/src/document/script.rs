@@ -231,7 +231,7 @@ pub struct Watch {
     pub active: bool,
     pub last: bool,
     pub images: bool,
-    sampled: Option<(Want, (f64, f64))>,
+    sampled: Option<(Want, (f64, f64), u64)>,
     earliest: u64,
 }
 
@@ -578,6 +578,8 @@ impl Pending {
 
 pub struct Task {
     window: td_js_web::WindowState,
+    offsets: Option<td_alloc::BudgetVec<td_page::page::BoxPosition>>,
+    inner_revision: u64,
     retained: usize,
     watch: Watch,
     refit: Option<(BudgetShared<td_page::page::Laid>, u64)>,
@@ -644,9 +646,14 @@ impl Script {
             .map(|deadline| deadline.saturating_sub(elapsed(self.epoch)))
     }
 
-    pub fn observation_wait(&self, want: Want, scroll: (f64, f64)) -> Option<u64> {
+    pub fn observation_wait(
+        &self,
+        want: Want,
+        scroll: (f64, f64),
+        inner_revision: u64,
+    ) -> Option<u64> {
         let watch = self.watch;
-        (watch.active && watch.sampled != Some((want, scroll)))
+        (watch.active && watch.sampled != Some((want, scroll, inner_revision)))
             .then(|| watch.earliest.saturating_sub(elapsed(self.epoch)))
     }
 
@@ -697,7 +704,11 @@ impl Script {
             Option<&crate::fonts::Fonts>,
         ),
         want: Want,
-        (scroll, window): ((f64, f64), td_js_web::WindowState),
+        (scroll, window, shown): (
+            (f64, f64),
+            td_js_web::WindowState,
+            Option<&td_page::page::Laid>,
+        ),
         event: Event,
     ) -> Option<Pending> {
         let cancel = BudgetShared::new(&page.budget, AtomicBool::new(false)).ok()?;
@@ -705,6 +716,11 @@ impl Script {
         let images = images.filter(|p| p.for_layout());
         let task = Task {
             window,
+            inner_revision: shown.map_or(0, td_page::page::Laid::scroll_revision),
+            offsets: shown
+                .map(|view| view.box_positions(&page.budget))
+                .transpose()
+                .ok()?,
             track_icons: self.images.is_some(),
             retained: page.laid.as_ref().map_or_else(
                 || page.tree.document().charged_bytes(),
@@ -952,7 +968,7 @@ impl Task {
             watch.last = matches!(self.event, Event::Observe);
             watch.images = session.observes_images();
             if watch.last {
-                watch.sampled = Some((self.want, self.scroll));
+                watch.sampled = Some((self.want, self.scroll, self.inner_revision));
                 watch.earliest = elapsed(self.epoch).saturating_add(16);
             }
             if pending != Some(false) || dirty {

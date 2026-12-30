@@ -142,6 +142,54 @@ mod cases {
     }
 
     #[test]
+    fn element_scroll_skips_generated_boxes() {
+        let mut page = page(
+            "<style>div::before {content:'wide text';display:block;width:8px;height:4px;overflow:auto}</style><div></div>",
+        );
+        let at = page
+            .painted()
+            .iter()
+            .copied()
+            .find(|&at| page.geometry(at).unwrap().pseudo.is_some())
+            .unwrap();
+        assert!(page.scroll_box(at, 0., 10.));
+        assert!(page.take_element_scroll().is_none());
+    }
+
+    #[test]
+    fn element_scroll_keeps_only_moved_offsets_and_drains_changes_once() {
+        let mut page = page(
+            "<style>div{height:20px;overflow:auto}p{height:200px}</style>
+            <div id=a><p></p></div><div id=b><p></p></div><div id=c><p></p></div>",
+        );
+        let [a, b, c] = ["a", "b", "c"].map(|id| page.tree().target(id).unwrap());
+        let budget = Budget::new(1 << 20).unwrap();
+        for id in ["a", "b", "c", "a"] {
+            move_box(&mut page, id, 0., 12.);
+        }
+        let mut changed = Vec::new();
+        while let Some(id) = page.take_element_scroll() {
+            changed.push(id);
+        }
+        assert_eq!(changed.len(), 3);
+        assert!([a, b, c].iter().all(|id| changed.contains(id)));
+        assert_eq!(page.element_scroll(a).unwrap().0.y, 24.);
+        for (id, left) in [("b", 2), ("c", 1), ("a", 0)] {
+            move_box(&mut page, id, 0., -200.);
+            let saved = page.box_positions(&budget).unwrap();
+            assert_eq!(saved.len(), left);
+            let restored = page.with_box_scrolling(&budget, &saved, None).unwrap();
+            assert_eq!(restored.box_positions(&budget).unwrap().len(), left);
+            assert_eq!(
+                restored.element_scroll(a).unwrap().0.y,
+                if left == 0 { 0. } else { 24. }
+            );
+        }
+        move_box(&mut page, "a", 0., 10.);
+        assert_eq!(page.box_positions(&budget).unwrap()[0].y, 10.);
+    }
+
+    #[test]
     fn sticky_bottom_is_visible_before_the_port_scrolls() {
         let page = page(
             "<body style=margin:0><div style='height:84px;overflow:scroll'>\

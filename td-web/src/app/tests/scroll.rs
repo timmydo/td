@@ -256,6 +256,70 @@ fn same_document_back_restores_the_visible_inner_line() {
 }
 
 #[test]
+fn element_scroll_follows_the_wheel_without_a_page_scroll() {
+    let mut app = scripted(&format!(
+        r#"{BOX}<p id=out>.</p><script>
+      const q=document.getElementById('box'),out=document.getElementById('out');
+      q.addEventListener('scroll',()=>out.textContent='box:'+Math.round(q.scrollTop));
+      window.onscroll=()=>out.textContent='page';
+    </script>"#
+    ));
+    hover(&mut app);
+    wheel(&mut app, 10, 0);
+    wait(&mut app, |app| {
+        app.current.task.is_none() && app.current.relayout.is_none() && !app.current.again
+    });
+    assert!(page_text(&app).contains("box:60"), "{}", page_text(&app));
+    assert_eq!(app.current.view.y, 0);
+}
+
+#[test]
+fn element_scroll_waits_for_focus_and_survives_a_suspended_layout() {
+    let mut results = Vec::new();
+    for (blur, suspend) in [(true, false), (false, true), (true, true)] {
+        let mut app = scripted(&format!(
+            r#"{BOX}{}<p id=out>.</p><script>
+            const q=document.getElementById('box'),out=document.getElementById('out');
+            let moves=0;
+            q.addEventListener('scroll',()=>out.textContent='box:'+Math.round(q.scrollTop)+'/'+(++moves));
+            </script>"#,
+            "<p>paragraph</p>".repeat(200)
+        ));
+        wait(&mut app, |app| {
+            app.current.task.is_none() && app.current.relayout.is_none() && !app.current.again
+        });
+        if blur {
+            app.input(Input::Focus(false), &mut Board::default());
+        }
+        let node = by_id(&app, "box");
+        let shown = app.current.inner.shown.as_mut().unwrap();
+        let at = shown.geometry_of(node).unwrap();
+        assert!(shown.scroll_box(at, 0., 60.));
+        if suspend {
+            let root = app.renderer.budget();
+            let pressure = root
+                .charge(root.limit() - root.used() - (64 << 10))
+                .unwrap();
+            app.surface = surface(500);
+            app.relayout();
+            assert!(app.current.relayout.as_ref().unwrap().let_go);
+            drop(pressure);
+            relaid(&mut app);
+        }
+        if blur {
+            app.poll(0);
+            assert!(!page_text(&app).contains("box:"));
+            app.input(Input::Focus(true), &mut Board::default());
+        }
+        wait(&mut app, |app| {
+            app.current.task.is_none() && app.current.relayout.is_none() && !app.current.again
+        });
+        results.push(page_text(&app).contains("box:60/1"));
+    }
+    assert_eq!(results, [true, true, true]);
+}
+
+#[test]
 fn wheel_scrolls_the_pointed_box_before_the_page() {
     let mut app = example(BOX);
     hover(&mut app);

@@ -3228,7 +3228,10 @@ use the same observation tasks as box observers.
 
 Layout observations (td-js-web/DESIGN.md, "Layout observers") run
 on the render thread after registration and on publication, host
-relayout or a change to the current scroll or viewport. The window
+relayout or a change to the current scroll or viewport. A sample
+records the root position and the inner view's movement revision
+taken with the task's offsets. Moving a box therefore wakes an
+observer even without a scroll listener or a DOM edit. The window
 coalesces these requests with at least 16 ms between successive
 deliveries. When both are ready, observations alternate with other
 script work. The same foreground and input gates apply as for timers.
@@ -3630,9 +3633,15 @@ the visible page offset changes, including during the glide. Focus, blur,
 focusin and focusout follow public controls and focused links, with no
 private target or related target. The window holds at most 64 waiting
 pointer, wheel, focus and scroll events per document. Consecutive moves
-on one target combine, as do pending scroll notifications. A full
+on one target combine, as do scroll notifications per target. A full
 queue omits further notifications with a notice. The renderer checks
 attachment and interest again on delivery.
+
+While input delivery waits, each moved box retains a change flag.
+Before a layout is discarded, the window saves only the distinct
+changed node IDs, up to the same 64-target limit. This record stays
+with the document until a layout is present and input is accepted.
+Overflow or refusal reports the same omission as a full input queue.
 
 A script can request focus on a public text or search field, checkbox
 or link in the displayed focus ring. A blur request must name the
@@ -3667,6 +3676,20 @@ more than 16,384 candidates. Align a wide target at the left and
 leave pinned targets in place. A laid block of zero width and
 height still supplies a position. Neither request moves a nested
 scrolling box. Scrolling by the person never waits for a script.
+
+
+For an inner scrolling box the page can request a position with
+scrollLeft, scrollTop, scrollTo or scroll, and a displacement with
+scrollBy. Only that element's own range moves. No remaining distance
+passes to an ancestor. The same task, focus and input guards apply
+as for root requests. Moving a box queues a non-bubbling scroll
+event on its element for a later task. A task sees the offsets at
+dispatch. Its first geometry read builds a private scrolling view
+of the measurement, carrying nonzero offsets by node generation.
+This keeps client rectangles and scroll dimensions in the same
+coordinates. Editing the document invalidates that view with the
+measurement. Private editor contents and cursor positions stay in
+the window.
 
 On a scripted page, the document or a focused link can receive
 `keydown` and `keyup` for printable characters, arrows, PageUp, PageDown,

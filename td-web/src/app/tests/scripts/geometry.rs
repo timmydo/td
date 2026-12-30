@@ -222,6 +222,32 @@ fn observed(app: &mut App, expected: &str) {
 }
 
 #[test]
+fn element_scroll_wakes_intersections_without_a_dom_edit() {
+    let (mut app, _) = visit(
+        true,
+        200,
+        HTML,
+        r#"<!doctype html><body style="margin:0">
+        <div id=q style="overflow:auto;width:100px;height:40px">
+        <div style="height:100px"></div><div id=x style="width:20px;height:20px"></div></div>
+        <p id=t>.</p>
+        <script>
+        const x=document.getElementById('x'),t=document.getElementById('t');
+        new IntersectionObserver(([e])=>{t.textContent+=e.isIntersecting?'in':'out'}).observe(x);
+        </script>"#,
+    );
+    observed(&mut app, "out");
+    for (delta, log) in [(100., "outin"), (-100., "outinout")] {
+        let node = by_id(&app, "q");
+        let shown = app.current.inner.shown.as_mut().unwrap();
+        let at = shown.geometry_of(node).unwrap();
+        assert!(shown.scroll_box(at, 0., delta));
+        observed(&mut app, log);
+        assert_eq!(app.current.view.y, 0);
+    }
+}
+
+#[test]
 fn resize_observations_follow_layout_and_reentrant_style_changes() {
     let (mut app, _) = visit(
         true,
