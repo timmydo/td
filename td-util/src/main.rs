@@ -40,6 +40,7 @@ mod cat;
 mod cmp;
 mod cpio;
 mod environment;
+mod filelist;
 mod filters;
 mod identity;
 mod links;
@@ -182,6 +183,7 @@ const APPLETS: &[(&str, Applet)] = &[
     ("less", Applet::Text(less::run)),
     ("link", Applet::Bytes(links::link)),
     ("ln", Applet::Bytes(fileops::ln)),
+    ("ls", Applet::Bytes(filelist::ls)),
     ("mkdir", Applet::Bytes(fileops::mkdir)),
     ("mktemp", Applet::Bytes(fileops::mktemp)),
     ("mv", Applet::Bytes(fileops::mv)),
@@ -709,6 +711,7 @@ mod confinement {
                 "dmesg.rs",
                 "environment.rs",
                 "fileattr.rs",
+                "filelist.rs",
                 "fileops.rs",
                 "filters.rs",
                 "find.rs",
