@@ -8,10 +8,9 @@ use std::{
     env,
     ffi::OsString,
     fs,
-    io::{self, Read, Write},
+    io::{self, Write},
     os::unix::process::ExitStatusExt,
     process::{Command, ExitCode},
-    time::{Duration, Instant},
 };
 use td_alloc::Reservations;
 use td_mux_core::link::{Target, SCHEME};
@@ -28,8 +27,6 @@ const PATH_BYTES: usize = 4096;
 const INTERRUPTED: u8 = 130;
 /// A failed login shell's word for a program that is not there.
 const NOT_FOUND: u8 = 127;
-/// Enter typed before the message was on screen closes nothing.
-const TO_READ: Duration = Duration::from_millis(500);
 
 /// Runs it to its end. The status is ssh's, or 1 if none was started.
 pub fn main(admission: &impl Reservations, words: impl Iterator<Item = OsString>) -> ExitCode {
@@ -51,23 +48,13 @@ pub fn main(admission: &impl Reservations, words: impl Iterator<Item = OsString>
     };
     if hold {
         let _ = write!(io::stderr(), "Press Enter to close this window. ");
-        read_enter(Instant::now());
+        td_pty::await_enter(&mut io::stdin());
     }
     ExitCode::from(status)
 }
 
 fn say(what: std::fmt::Arguments<'_>) {
     let _ = writeln!(io::stderr(), "td-mux: {what}");
-}
-
-fn read_enter(asked: Instant) {
-    let mut byte = [0];
-    while matches!(io::stdin().read(&mut byte), Ok(1)) {
-        // An ssh that a signal ended can leave the terminal raw, where Enter is CR.
-        if matches!(byte, [b'\n' | b'\r']) && asked.elapsed() >= TO_READ {
-            break;
-        }
-    }
 }
 
 /// ssh's status, or None once the person was told why there was no ssh.

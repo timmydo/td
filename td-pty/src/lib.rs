@@ -33,6 +33,7 @@ use std::sync::mpsc::{sync_channel, Receiver};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 /// `O_NOCTTY` — the child claims the terminal as it starts (`spawn`). This
 /// process must not acquire it by opening the master or the peer.
@@ -269,6 +270,23 @@ pub fn spawn<K: AsRef<OsStr>, V: AsRef<OsStr>>(
             directory.display()
         )
     })
+}
+
+/// Enter typed before the message was on screen closes nothing.
+const TO_READ: Duration = Duration::from_millis(500);
+
+/// Waits for the Enter that closes a window kept open so that a program's
+/// last words can be read, or for the end of `input`.
+pub fn await_enter(input: &mut impl Read) {
+    let asked = Instant::now();
+    let mut byte = [0];
+    while matches!(input.read(&mut byte), Ok(1)) {
+        // A program that a signal ended can leave the terminal raw, where
+        // Enter is CR.
+        if matches!(byte, [b'\n' | b'\r']) && asked.elapsed() >= TO_READ {
+            break;
+        }
+    }
 }
 
 /// A channel of td-term/DESIGN.md §2's output length, for tests that drive a
