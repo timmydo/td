@@ -39,6 +39,7 @@
 mod cat;
 mod cmp;
 mod cpio;
+mod environment;
 mod links;
 mod pathnames;
 // The engine's CRC, td-inflate's inflater and encoder and the rest of ENGINE
@@ -166,6 +167,7 @@ const APPLETS: &[(&str, Applet)] = &[
     ("mkdir", Applet::Text(fileops::mkdir)),
     ("mv", Applet::Text(fileops::mv)),
     ("od", Applet::Text(od::run)),
+    ("printenv", Applet::Bytes(environment::printenv)),
     ("printf", Applet::Text(printf::run)),
     ("ps", Applet::Text(ps::run)),
     ("pwd", Applet::Bytes(pathnames::pwd)),
@@ -613,6 +615,7 @@ mod confinement {
                 "cpio.rs",
                 "diff.rs",
                 "dmesg.rs",
+                "environment.rs",
                 "fileattr.rs",
                 "fileops.rs",
                 "find.rs",
