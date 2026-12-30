@@ -41,3 +41,16 @@ pub fn link(a: &Alloc, args: &[OsString]) -> Result<u8, String> {
     })?;
     Ok(0)
 }
+
+pub fn unlink(a: &Alloc, args: &[OsString]) -> Result<u8, String> {
+    const USAGE: &str = "Usage: unlink FILE\nRemove a single directory entry.\n";
+    let Some(args) = operands(a, args, USAGE, "unlink (td-util) 0.1.0\n")? else {
+        return Ok(0);
+    };
+    let [path] = args else {
+        return Err(string_in(a, USAGE.trim_end()).unwrap_or_default());
+    };
+    std::fs::remove_file(path)
+        .map_err(|e| format_in(a, format_args!("{}: {e}", path.display())).unwrap_or_default())?;
+    Ok(0)
+}

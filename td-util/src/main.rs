@@ -181,6 +181,7 @@ const APPLETS: &[(&str, Applet)] = &[
     ("test", Applet::Text(test::run)),
     ("true", Applet::Bytes(truth::run)),
     ("uname", Applet::Text(uname::run)),
+    ("unlink", Applet::Bytes(links::unlink)),
     ("which", Applet::Text(which::run)),
     ("xargs", Applet::Text(xargs::run)),
     ("zcat", Applet::Text(gz::zcat)),

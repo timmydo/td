@@ -1434,6 +1434,7 @@ const TD_UTIL_APPLETS: &[&str] = &[
     "true",
     "false",
     "link",
+    "unlink",
 ];
 
 /// The core file/text userland, served by the uutils `coreutils` multicall (#547). Every
@@ -1447,8 +1448,8 @@ const UUTILS_APPLETS: &[&str] = &[
     "ls", "cat", "echo", "printf", "pwd", "cp", "mv", "rm", "mkdir", "rmdir", "ln", "id", "env",
     "df", "du", "chmod", "chown", "sleep", "sync", "wc", "head", "tail", "sort", "date", "whoami",
     "tty", "dd", "mktemp", "seq", "touch", "mknod", "kill", "readlink", "basename", "dirname",
-    "printenv", "unlink", "cut", "tr", "expr", "tee", "uniq", "install", "mkfifo", "timeout",
-    "yes", "fold", "stat",
+    "printenv", "cut", "tr", "expr", "tee", "uniq", "install", "mkfifo", "timeout", "yes", "fold",
+    "stat",
 ];
 
 enum CoreProbe {
@@ -4930,7 +4931,7 @@ fn td_util_probe_args(applet: &str) -> &'static str {
         "diff" => " /etc/os-release /etc/os-release",
         "flock" => " -n -s /etc/os-release /bin/true",
         // A health probe has no terminal to reset.
-        "reset" | "tar" | "link" => " --help",
+        "reset" | "tar" | "link" | "unlink" => " --help",
         "which" => " sh",
         "less" => " /etc/os-release",
         _ => "",
