@@ -3126,11 +3126,14 @@ mod cargo_cache {
             tree
         }
 
-        /// The rules as they will be after `hours`.
+        /// Assume room unless the test supplies a disk shortfall.
         fn after(hours: u64) -> Rules<'static> {
-            let mut rules = Rules::new();
-            rules.now += Duration::from_secs(hours * 3600);
-            rules
+            let rules = Rules::new();
+            Rules {
+                now: rules.now + Duration::from_secs(hours * 3600),
+                lacking: |_| Ok(0),
+                ..rules
+            }
         }
 
         fn has_output(tree: &Path) -> bool {
