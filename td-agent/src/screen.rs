@@ -799,7 +799,8 @@ impl Instructions {
             let name = &step.call.name;
             let known = TOOLS
                 .split("\"name\":\"")
-                .any(|rest| rest.split('"').next() == Some(name));
+                .any(|rest| rest.split('"').next() == Some(name))
+                || name == "firefox_tabs";
             let args = crate::tools::arguments_json(&step.call.arguments).ok();
             let path = args
                 .as_ref()

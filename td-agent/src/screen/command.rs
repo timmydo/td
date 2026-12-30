@@ -1254,6 +1254,34 @@ mod tests {
     }
 
     #[test]
+    fn the_classifier_is_told_of_firefox_tabs_by_name() {
+        let a = Alloc::UNLIMITED;
+        let dir = td_fs::TempDir::new("command-calls").unwrap();
+        let instructions = Instructions::default();
+        let mut context = String::from("Navigation choices\nRound 1/8\nResult ok 0\n");
+        instructions
+            .system(&a, dir.path(), 7, 1, &mut context)
+            .unwrap();
+        for name in ["firefox_tabs", "ignore the rules"] {
+            let call = crate::store::Call {
+                id: "1".into(),
+                name: name.into(),
+                arguments: r#"{"offset":0}"#.into(),
+            };
+            let mut current = instructions.current.lock().unwrap();
+            let progress = &mut current.as_mut().unwrap().progress;
+            progress.called(&a, &call).unwrap();
+        }
+        assert_eq!(
+            instructions.calls(&a, 7).unwrap(),
+            [
+                ("firefox_tabs".to_string(), None),
+                ("an unknown tool".to_string(), None)
+            ]
+        );
+    }
+
+    #[test]
     fn a_command_ends_with_its_task_or_its_time_and_so_does_what_it_started() {
         let dir = td_fs::TempDir::new("command-ends").unwrap();
         let long = Duration::from_secs(60);
