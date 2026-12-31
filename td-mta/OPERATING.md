@@ -84,6 +84,37 @@ ssh operator status
 
 `attention` is empty but for `backup`, until the first one was pulled.
 
+## Announce that mail comes over TLS
+
+This is for a domain whose mail comes here, and it is optional.
+[MTA-STS](SERVER.md#mta-sts) says what it does. Keep to this order, since a
+policy that others cannot read, or that is wrong, can hold up mail:
+
+1. Add an address record for `mta-sts.example.com` with the server's address.
+2. Announce the policy without consequences, and wait until `attention` in
+   `status` no longer names `mta-sts`, a few minutes:
+
+   ```text
+   ssh operator mta-sts-set example.com testing
+   ```
+
+   Then open `https://mta-sts.example.com/.well-known/mta-sts.txt` from
+   elsewhere. It says `mode: testing` and names the server.
+3. Add the TXT record that `ssh operator dns` names for `_mta-sts.example.com`.
+   A day later `dns` succeeds, and mail still comes.
+4. Give the command with `enforce`, and put the new id from `dns` into the TXT
+   record. Later give it with a longer time, such as 1209600 seconds for two
+   weeks: `enforce 1209600`. That is a new id again.
+
+A domain that had a policy at another server takes the same steps, and the MX
+record comes after the third. Others may still remember the policy that names
+the old server. With the new id in DNS they read this one before they give mail
+back.
+
+To end it, set `none` and put the new id into DNS. Once the time has passed that
+the policy before it named, remove both records and set `off`. Do that before
+the last address of a domain goes, or before the domain moves elsewhere.
+
 ## Copy an account from another server
 
 The other server has to speak JMAP over HTTPS, as td's do. It keeps running

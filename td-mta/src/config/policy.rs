@@ -28,6 +28,11 @@ impl Mode {
             Self::None => "none",
         }
     }
+    pub fn parse(name: &str) -> Option<Self> {
+        [Self::Off, Self::Testing, Self::Enforce, Self::None]
+            .into_iter()
+            .find(|mode| mode.name() == name)
+    }
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Code {

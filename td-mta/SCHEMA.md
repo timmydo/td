@@ -214,16 +214,19 @@ and retained but has no published effect until policy is enabled.
 The canonical policy bytes are four ASCII lines in this order, each ending in
 LF: `version: STSv1`, `mode: MODE`, `mx: LOWERCASE-MX-HOST`, and `max_age:
 SECONDS`. Integers use shortest decimal spelling. This profile emits the MX
-line even for `none`. M18 derives the TXT `id` as the lowercase hex of the
+line even for `none`. The TXT `id` is the lowercase hex of the
 first 16 bytes of SHA-256 over those exact bytes (32 characters). The provider
 computes the digest; no separate operator ID setting or full policy buffer is
 needed. Identical policy bytes retain the ID across reload/restart; changed
 policy bytes derive a new ID. The ID is a cache version, not an authentication
-proof. `dns-plan` emits `v=STSv1; id=ID;` only for enabled publication.
-Publish the matching HTTPS policy before updating its DNS TXT record; tools
-report this required order and never edit DNS. Mode `off` emits neither a
-policy nor a TXT record. M18 tests literal body/ID fixtures, unchanged IDs and
-changes to every policy field before enabling these outputs.
+proof. The `dns` command shows `v=STSv1; id=ID;` only for enabled publication.
+Publish the matching HTTPS policy before updating its DNS TXT record; no
+command edits DNS. Mode `off` emits neither a policy nor a TXT record.
+
+The text that the operator commands select has no `mta_sts_certificate`. The
+web service adds that line and the ACME profile of each policy host whose
+certificate it can show when it loads the text, and leaves the other policies
+out (SERVER.md, "MTA-STS").
 
 ## 4. Sending identities
 
@@ -535,7 +538,7 @@ plaintext compatibility in v1; no additional direct plaintext-toggle field
 exists. HTTP-01 serves challenges only and answers everything else 404; it never
 accepts credentials or JMAP writes. HTTPS serves the configured JMAP
 origin and its aliases, with checked SNI/certificate
-selection. MTA-STS policy serving is not implemented.
+selection.
 
 Every HTTPS listener's primary certificate covers the JMAP origin hostname,
 and its port matches that origin. Enabling MTA-STS requires origin port 443;

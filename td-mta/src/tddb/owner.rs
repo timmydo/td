@@ -4,17 +4,18 @@
 use super::{
     publish::{refusal, until, upload, Content, Stop},
     service::{at_epoch, epoch, id, selection, Store},
-    settings::{parse, people, prepare, secret, text, Kind, Secret, Unready, SECRET},
+    settings::{asked, parse_with, people, prepare, secret, text, Kind, Secret, Unready, SECRET},
     view::successor,
     RoleSocket,
 };
 use crate::{
-    account_configuration::has,
+    account_configuration::{self as edits, has},
     config::{material, materialize::ResolvedProfile, profile::Roles, storage::BuildError},
     device_credentials::operation::{prepare_creation, Creation},
     format::row::INITIAL_INBOX,
     ids::{AccountId, DeviceId, MaterialVersion, StoreEpoch},
     machine::Machine,
+    mta_sts::{self, Policy},
     ports::Error,
 };
 use std::time::Instant;
@@ -39,6 +40,10 @@ const NO_ACCOUNT: &str = "\n[account \"00000000000000000000000000000000\"]\nuser
 account = \"00000000000000000000000000000000\"\n\
 [identity \"00000000000000000000000000000000\"]\n\
 account = \"00000000000000000000000000000000\"\nemail = \"none@none.invalid\"\n";
+
+/// How many domains can announce a policy. The store has room for sixteen
+/// certificates, and one is the server's own.
+pub const MAX_POLICIES: usize = 15;
 
 /// How long a device is shown after it was revoked. Its row goes with the
 /// next one made after that.
@@ -334,7 +339,7 @@ impl<'a> Owner<'a> {
             ("account_folder", &folder(4, drafts, "Drafts", "drafts")),
             ("account_folder", &folder(5, sent, "Sent", "sent")),
         ];
-        self.publish(old, text, machine, Some(new.account), &calls)
+        self.publish(old, text, machine, Some(new.account), &calls, false)
     }
 
     /// Load `text` as the services will, with the secrets it names. The
@@ -350,15 +355,21 @@ impl<'a> Owner<'a> {
             Failure::Text(format_in(budget, why).unwrap_or_default())
         };
         let whole = complete(budget, text)?;
-        let loaded = parse(budget, &whole, machine).map_err(|error| match error {
-            BuildError::Input(error) => refused(format_args!("{error}")),
-            error => refused(format_args!("{error}")),
-        })?;
+        let mut named = |domain: &str| {
+            let asked = machine.policy(budget, domain);
+            let asked = asked.map_err(|_| edits::Error::Capacity)?;
+            Ok(Some(asked.certificate))
+        };
+        let loaded =
+            parse_with(budget, &whole, machine, &mut named).map_err(|error| match error {
+                BuildError::Input(error) => refused(format_args!("{error}")),
+                error => refused(format_args!("{error}")),
+            })?;
         let has = has(text).map_err(|_| Error::Invalid)?;
         let roles = Roles::from_bits(Roles::JMAP | Roles::RELAY).ok_or(Error::Invalid)?;
         // What was asked for last, and whether the store has it.
         let mut asked = None;
-        let loaded = prepare(budget, loaded, roles, None, &mut |path, kind| {
+        let loaded = prepare(budget, loaded, roles, &[], &mut |path, kind| {
             if !has.smart_host {
                 return Secret::copy(budget, b"none");
             }
@@ -416,18 +427,21 @@ impl<'a> Owner<'a> {
         text: &[u8],
         machine: &Machine,
     ) -> Result<(), Failure> {
-        self.publish(old, text, machine, None, &[])
+        self.publish(old, text, machine, None, &[], false)
     }
 
     /// Select a configuration together with the changes that it needs, of
-    /// which one makes the account `new`.
-    fn publish(
+    /// which one makes the account `new`, and with the states of the
+    /// certificates that it needs: that of the server itself only if the
+    /// operator `accepts` the terms of its authority.
+    pub(super) fn publish(
         &mut self,
         old: &Selected,
         text: &[u8],
         machine: &Machine,
         new: Option<AccountId>,
         first: &[(&'static str, &[Arg<'_>])],
+        accepts: bool,
     ) -> Result<(), Failure> {
         // The generation alone may be the same in a store that was restored.
         if old.epoch != self.epoch {
@@ -435,6 +449,11 @@ impl<'a> Owner<'a> {
         }
         let budget = self.store.budget;
         let configuration = self.check(text, machine, new)?;
+        let asked = asked(budget, text, machine).map_err(|_| Error::Invalid)?;
+        if asked.len() > MAX_POLICIES {
+            return Err(Error::Capacity.into());
+        }
+        let claims = self.claims(machine, &asked, accepts)?;
         let outbound = configuration.candidate().outbound();
         let relay = outbound.map_err(|_| Error::Corrupt)?;
         let relay = relay.relay().map_err(|_| Error::Corrupt)?;
@@ -473,19 +492,24 @@ impl<'a> Owner<'a> {
             .map(Arg::Value),
         )])?;
         let new = Value::Uint(old.generation.checked_add(1).ok_or(Error::Capacity)?);
-        let certificate = [Value::Text(&machine.certificate)];
-        let shown = |login| {
-            [
+        // The web service shows those of the policies too.
+        let mut certificates = [Value::Text(&machine.certificate); MAX_POLICIES + 1];
+        for (slot, asked) in certificates.iter_mut().skip(1).zip(&asked) {
+            *slot = Value::Text(&asked.certificate);
+        }
+        let shown = |login, count| {
+            Ok::<_, Error>([
                 Arg::Value(version),
                 Arg::Value(Value::Text(login)),
-                Arg::Array(&certificate),
-            ]
+                Arg::Array(certificates.get(..count).ok_or(Error::Capacity)?),
+            ])
         };
         let old = Value::Uint(old.generation);
         let publish = [old, version, digest, epoch].map(Arg::Value);
         let clear = [new, version, epoch].map(Arg::Value);
         let prune = [Arg::Value(epoch)];
-        let (web, receive) = (shown("td_mta_frontend"), shown("td_mta_receive"));
+        let web = shown("td_mta_frontend", asked.len() + 1)?;
+        let receive = shown("td_mta_receive", 1)?;
         let sends = [
             Arg::Value(version),
             Arg::Value(Value::Text("td_mta_relay")),
@@ -500,13 +524,45 @@ impl<'a> Owner<'a> {
             ("material_bindings_add", &sends),
             ("materials_prune", &prune),
         ];
-        for call in first.iter().chain(&selection) {
+        let forget = [Value::Text(&machine.certificate), epoch].map(Arg::Value);
+        let mut made = Vec::new();
+        for claim in claims.iter().flatten() {
+            td_alloc::push_in(budget, &mut made, claim.args(epoch)).map_err(|_| Error::Capacity)?;
+        }
+        // Those that no service shows any more go first, and leave room.
+        let forget: Option<(_, &[_])> = claims.is_some().then_some(("acme_forget", &forget));
+        let made = made.iter().map(|args| ("acme_claim", args.as_slice()));
+        for call in first
+            .iter()
+            .chain(&selection)
+            .copied()
+            .chain(forget)
+            .chain(made)
+        {
             // A call takes no empty list.
             if used > 0 || call.0 != "material_bindings_add" {
-                td_alloc::push_in(budget, &mut calls, *call).map_err(|_| Error::Capacity)?;
+                td_alloc::push_in(budget, &mut calls, call).map_err(|_| Error::Capacity)?;
             }
         }
         self.change(&calls)
+    }
+
+    /// The policies that the domains in `text` announce, as the web service
+    /// answers them.
+    pub fn policies(&self, text: &[u8], machine: &Machine) -> Result<Vec<Policy>, Failure> {
+        let budget = self.store.budget;
+        let whole = complete(budget, text)?;
+        let mut named = |domain: &str| {
+            let asked = machine.policy(budget, domain);
+            let asked = asked.map_err(|_| edits::Error::Capacity)?;
+            Ok(Some(asked.certificate))
+        };
+        let loaded = parse_with(budget, &whole, machine, &mut named).map_err(|_| Error::Corrupt)?;
+        let policies = loaded.candidate().with_graph(|records, text| {
+            let view = records.view(text).map_err(|_| Error::Corrupt)?;
+            mta_sts::policies(budget, view)
+        });
+        Ok(policies.map_err(|_| Error::Corrupt)??)
     }
 
     /// Let a new device sign in to `account`. Its password is not stored.

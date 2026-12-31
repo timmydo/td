@@ -9,7 +9,6 @@ use super::{
 };
 use crate::{
     account_configuration::{self as edits, Edit, SmartHost},
-    acme::challenge::Current,
     ids::BootId,
     machine::{Listening, Machine},
 };
@@ -119,17 +118,13 @@ fn every_process_goes_on_with_a_store_that_was_restored() {
     let text = edits::edit(&text, &created).unwrap();
     owner.create_account(&old, &text, &machine, &new).unwrap();
     owner.accept_terms(&machine).unwrap();
-    let challenge = RwLock::new(Current {
-        names: machine.acme.names.clone(),
-        token: String::new(),
-        authorization: String::new(),
-        expires: Instant::now(),
-    });
+    let challenge = RwLock::new(Vec::new());
     let time = dir.path().join("time");
     hear(&time, 0);
     let issuance = Issuance {
         store,
-        machine: &machine,
+        certificate: &machine.certificate,
+        acme: &machine.acme,
         time: &time,
         challenge: &challenge,
         boot: BootId::from_bytes([7; 16]),

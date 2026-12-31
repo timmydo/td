@@ -1,7 +1,7 @@
 # Production allocation debt: path, operation, count. See td-alloc/DESIGN.md.
 td-mta/src/account_configuration.rs	allocating-conversion	6
-td-mta/src/account_configuration.rs	direct-reservation	3
-td-mta/src/account_configuration.rs	unchecked-growth-or-clone	3
+td-mta/src/account_configuration.rs	direct-reservation	4
+td-mta/src/account_configuration.rs	unchecked-growth-or-clone	4
 td-mta/src/admission/logical.rs	unchecked-growth-or-clone	3
 td-mta/src/admission/quota.rs	unchecked-growth-or-clone	2
 td-mta/src/application_log.rs	allocating-constructor	1
@@ -125,10 +125,10 @@ td-mta/src/https_api.rs	unchecked-growth-or-clone	1
 td-mta/src/https_download.rs	unchecked-growth-or-clone	1
 td-mta/src/https_download_part.rs	direct-reservation	1
 td-mta/src/https_download_part.rs	unchecked-growth-or-clone	1
-td-mta/src/https_tests.rs	allocating-conversion	31
-td-mta/src/https_tests.rs	allocation-macro	39
+td-mta/src/https_tests.rs	allocating-conversion	32
+td-mta/src/https_tests.rs	allocation-macro	41
 td-mta/src/https_tests.rs	heap-owner	3
-td-mta/src/https_tests.rs	unchecked-growth-or-clone	17
+td-mta/src/https_tests.rs	unchecked-growth-or-clone	18
 td-mta/src/https_upload.rs	unchecked-growth-or-clone	1
 td-mta/src/identity_catalog.rs	direct-reservation	3
 td-mta/src/identity_catalog.rs	unchecked-growth-or-clone	5
@@ -396,8 +396,8 @@ td-mta/src/tls_policy_starttls_tests.rs	heap-owner	2
 td-mta/src/tls_policy_starttls_tests.rs	unchecked-growth-or-clone	9
 td-mta/src/tls_policy_tests.rs	allocating-conversion	23
 td-mta/src/tls_policy_tests.rs	allocation-macro	11
-td-mta/src/tls_policy_tests.rs	heap-owner	2
-td-mta/src/tls_policy_tests.rs	unchecked-growth-or-clone	39
+td-mta/src/tls_policy_tests.rs	heap-owner	5
+td-mta/src/tls_policy_tests.rs	unchecked-growth-or-clone	40
 td-mta/src/tls_stack_tests.rs	allocating-conversion	1
 td-mta/src/transmitted_copy_tests.rs	allocating-conversion	3
 td-mta/src/transmitted_copy_tests.rs	allocation-macro	1

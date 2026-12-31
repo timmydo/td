@@ -19,7 +19,7 @@ use crate::{
     https_upload,
     ids::{AccountId, BootId},
     machine::Machine,
-    network_time,
+    mta_sts, network_time,
     observability::{self, Kind as Event},
     ownership::SlotState,
     ports::{Clock, Deadline, Error},
@@ -353,6 +353,7 @@ impl Process<'_> {
                 handshakes: &HandshakePool::new(limits.tls_handshakes)?,
                 authentication: &sign_in,
                 origins: &origins,
+                mta_sts: &mta_sts::policies(budget, view)?,
                 resources,
                 timeouts: plans.timeouts(),
                 clock: clock.clone(),
@@ -412,7 +413,7 @@ impl Process<'_> {
         })
     }
 
-    /// Get the certificate and renew it, asked for on port 80 by its
+    /// Get the certificates and renew them, asked for on port 80 by their
     /// authority. `executable` is this program, which looks up addresses in
     /// a process of its own.
     pub fn certify(&self, listener: TcpListener, executable: &Path) -> Result<(), Error> {
@@ -420,22 +421,7 @@ impl Process<'_> {
         SystemEntropy::try_new()?.fill(&mut boot)?;
         let boot = BootId::from_bytes(boot);
         let trust = TrustStore::public_roots().map_err(|_| Error::Crypto)?;
-        let mut names = Vec::new();
-        for name in &self.machine.acme.names {
-            let name = td_alloc::string_in(self.store.budget, name);
-            push_in(
-                self.store.budget,
-                &mut names,
-                name.map_err(|_| Error::Capacity)?,
-            )
-            .map_err(|_| Error::Capacity)?;
-        }
-        let current = RwLock::new(Current {
-            names,
-            token: String::new(),
-            authorization: String::new(),
-            expires: Instant::now(),
-        });
+        let current = RwLock::new(Vec::<Current>::new());
         struct Answering<'c>(&'c challenge::Control);
         impl Drop for Answering<'_> {
             fn drop(&mut self) {
@@ -451,21 +437,24 @@ impl Process<'_> {
             });
             let work = Issuance {
                 store: self.store,
-                machine: self.machine,
+                certificate: &self.machine.certificate,
+                acme: &self.machine.acme,
                 time: self.time,
                 challenge: &current,
                 boot,
             };
             let mut last = None;
+            let mut turn = None;
+            let exchange = || AcmeHttps {
+                executable,
+                directory: &self.machine.acme.directory,
+                trust: &trust,
+                deadline: Instant::now() + ATTEMPT_DURATION,
+            };
             while !self.stop.stop_requested() && !answering.stopped() {
                 let mut step = Ok(Step::Wait);
                 if network_time::usable(self.time) {
-                    step = work.step(&mut AcmeHttps {
-                        executable,
-                        directory: &self.machine.acme.directory,
-                        trust: &trust,
-                        deadline: Instant::now() + ATTEMPT_DURATION,
-                    });
+                    step = work.step(&mut exchange());
                 }
                 // Under a clock that is wrong a step writes nothing.
                 let said = if network_time::usable(self.time) {
@@ -479,6 +468,12 @@ impl Process<'_> {
                 if last != Some(said) {
                     (self.say)(said);
                     last = Some(said);
+                }
+                // The server's own comes first, and theirs change nothing
+                // about what is said of it.
+                let served = matches!(step, Ok(Step::Wait | Step::Certified(_) | Step::Failed(_)));
+                if served && network_time::usable(self.time) {
+                    step = work.policy(&mut turn, &mut exchange());
                 }
                 self.stop.pause(match step {
                     Ok(Step::Progress) => Duration::ZERO,
@@ -601,7 +596,7 @@ impl Process<'_> {
                 let until = Instant::now() + VISIT;
                 let configuration = under.configuration;
                 // A store that does not answer has nothing newer to offer.
-                if let Ok(true) = configuration.superseded(self.store, role, self.machine, until) {
+                if let Ok(true) = configuration.superseded(self.store, role, until) {
                     return;
                 }
                 looked = Instant::now();

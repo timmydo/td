@@ -1,10 +1,10 @@
-//! The certificate the services show: agreeing to its authority's terms,
-//! and getting and renewing it. ACME.md, "One attempt", says what an attempt
-//! may write and what it reports.
+//! The certificates the services show: agreeing to their authority's terms,
+//! and getting and renewing them. ACME.md, "One attempt", says what an
+//! attempt may write and what it reports.
 use super::{
     owner::{Failure, Owner},
     publish::{refusal, until, upload, Content, Stop, SETTLE},
-    service::{at_epoch, client_error, epoch, uint, Store},
+    service::{at_epoch, capacity, client_error, epoch, uint, Store},
     RoleSocket,
 };
 use crate::{
@@ -12,10 +12,10 @@ use crate::{
         self,
         challenge::Current,
         http::Exchange,
-        order::{self, Persistence, State},
+        order::{self, Persistence, Settings, State},
     },
     ids::{BootId, StoreEpoch},
-    machine::Machine,
+    machine::{Asked, Machine},
     network_time,
     observability::{Context, Event, Kind},
     ports::Error,
@@ -25,6 +25,7 @@ use std::{
     sync::{PoisonError, RwLock},
     time::{Duration, Instant},
 };
+use td_alloc::{push_in, string_in, Budget};
 use td_crypto::SystemEntropy;
 use td_db_client::wire::{Arg, CallIn};
 use td_db_types::Value;
@@ -86,9 +87,9 @@ impl Known {
 
 fn known(
     db: &mut Writer<'_, RoleSocket>,
-    machine: &Machine,
+    certificate: &str,
 ) -> Result<Option<Known>, snapshot::Error> {
-    let args = [Arg::Value(Value::Text(&machine.certificate))];
+    let args = [Arg::Value(Value::Text(certificate))];
     singleton(db, "acme_profile", &args, |row| {
         let Some(Value::Bytes(state)) = row.get(5) else {
             return Err(snapshot::Error::Integrity);
@@ -101,66 +102,135 @@ fn known(
     })
 }
 
+/// The slots of the certificates in the store, by their names.
+fn slots(
+    db: &mut Writer<'_, RoleSocket>,
+    budget: &Budget,
+) -> Result<Vec<(u32, String)>, snapshot::Error> {
+    let mut slots = Vec::new();
+    snapshot::known(db, "acme_slots", &[], (16, 1), |row| {
+        let slot = u32::try_from(uint(row, 0)?).ok().filter(|slot| *slot < 16);
+        let (Some(slot), Some(Value::Text(name))) = (slot, row.get(1)) else {
+            return Err(snapshot::Error::Integrity);
+        };
+        let name = string_in(budget, name).map_err(capacity)?;
+        push_in(budget, &mut slots, (slot, name)).map_err(capacity)
+    })?;
+    Ok(slots)
+}
+
+/// The state of a certificate that is still to be asked for.
+pub(super) struct Claim<'c> {
+    certificate: &'c str,
+    settings: [u8; 32],
+    initial: Vec<u8>,
+    slot: u32,
+}
+impl Claim<'_> {
+    pub(super) fn args<'v>(&'v self, epoch: Value<'v>) -> [Arg<'v>; 7] {
+        [
+            Value::Text(self.certificate),
+            Value::Bytes(&self.settings),
+            Value::Bytes(WORKER),
+            Value::Bytes(&self.initial),
+            Value::Uint(u64::from(self.slot)),
+            Value::Null,
+            epoch,
+        ]
+        .map(Arg::Value)
+    }
+}
+
 impl Owner<'_> {
     /// Agree to the terms of the machine's certificate authority, which is
     /// asked for nothing before. The configuration is selected again so that
-    /// the services may read the certificate. Of those before it only the one
-    /// they show now stays.
+    /// the services may read the certificate. Those before it go.
     pub fn accept_terms(&mut self, machine: &Machine) -> Result<(), Failure> {
-        let epoch = self.epoch;
-        let epoch = Value::Bytes(epoch.as_bytes());
-        let own = [Value::Text(&machine.certificate), epoch].map(Arg::Value);
-        self.change(&[("acme_forget", &own)])?;
-        let (known, used) = self.read(|db| {
-            let mut used = 0u16;
-            snapshot::known(db, "acme_slots", &[], (16, 1), |row| {
-                let slot = u32::try_from(uint(row, 0)?).ok();
-                let slot = slot.and_then(|slot| 1u16.checked_shl(slot));
-                used |= slot.ok_or(snapshot::Error::Integrity)?;
-                Ok(())
-            })?;
-            Ok((known(db, machine)?.is_some(), used))
-        })?;
-        if !known {
-            if used == u16::MAX {
-                return Err(Error::Capacity.into());
-            }
-            let settings = machine.acme.identity().map_err(|_| Error::Invalid)?;
-            let initial = State::initial().map_err(|_| Error::Crypto)?.encode();
-            self.change(&[(
-                "acme_claim",
-                &[
-                    Value::Text(&machine.certificate),
-                    Value::Bytes(&settings),
-                    Value::Bytes(WORKER),
-                    Value::Bytes(&initial),
-                    Value::Uint(u64::from(used.trailing_ones())),
-                    Value::Null,
-                    epoch,
-                ]
-                .map(Arg::Value),
-            )])?;
-        }
         let selected = self.selected()?;
-        self.select(&selected, &selected.text, machine)
+        self.publish(&selected, &selected.text, machine, None, &[], true)
     }
 
-    /// None if nobody agreed to the terms.
-    pub fn certificate(&mut self, machine: &Machine) -> Result<Option<Certificate>, Error> {
-        let known = self.read(|db| known(db, machine))?;
+    /// The states that are missing for the certificate of the server itself
+    /// and for the `policies`, once no others are kept. None while nobody has
+    /// agreed to the terms, if nobody `accepts` them now either.
+    pub(super) fn claims<'c>(
+        &mut self,
+        machine: &'c Machine,
+        policies: &'c [Asked],
+        accepts: bool,
+    ) -> Result<Option<Vec<Claim<'c>>>, Failure> {
+        let budget = self.store.budget;
+        let (slots, own) = self.read(|db| {
+            let own = match known(db, &machine.certificate) {
+                // One that cannot be read is no reason to change nothing else.
+                Err(snapshot::Error::Integrity) => None,
+                own => own?,
+            };
+            Ok((slots(db, budget)?, own))
+        })?;
+        let slot = |name: &str| slots.iter().find(|(_, own)| own == name).map(|own| own.0);
+        if slot(&machine.certificate).is_none() && !accepts {
+            return Ok(None);
+        }
+        let all = || {
+            let own = (machine.certificate.as_str(), &machine.acme);
+            let policies = policies.iter();
+            std::iter::once(own).chain(policies.map(|one| (one.certificate.as_str(), &one.acme)))
+        };
+        let mut used = all()
+            .filter_map(|(name, _)| slot(name))
+            .fold(0u32, |used, slot| used | 1 << slot);
+        // The authority knows the server by one account.
+        let mut account = own.map(|own| own.state);
+        let mut claims = Vec::new();
+        for (certificate, acme) in all().filter(|(name, _)| slot(name).is_none()) {
+            let mut state = State::initial().map_err(|_| Error::Crypto)?;
+            let own = |text: &str| string_in(budget, text).map_err(|_| Error::Capacity);
+            if certificate != machine.certificate {
+                state.name = own(acme.names.first().ok_or(Error::Invalid)?)?;
+                if let Some(account) = &account {
+                    state.account_key = own(&account.account_key)?;
+                    state.account = own(&account.account)?;
+                }
+            }
+            let slot = used.trailing_ones();
+            if slot >= 16 {
+                return Err(Error::Capacity.into());
+            }
+            used |= 1 << slot;
+            let claim = Claim {
+                certificate,
+                settings: acme.identity().map_err(|_| Error::Invalid)?,
+                initial: state.encode(),
+                slot,
+            };
+            push_in(budget, &mut claims, claim).map_err(|_| Error::Capacity)?;
+            account.get_or_insert(state);
+        }
+        Ok(Some(claims))
+    }
+
+    /// How the certificate of this name stands. None if nobody agreed to the
+    /// terms for it.
+    pub fn certificate(&mut self, name: &str) -> Result<Option<Certificate>, Error> {
+        let known = self.read(|db| known(db, name))?;
         Ok(known.map(|known| known.certificate()))
     }
 }
 
-/// The process that has port 80.
+/// The process that has port 80, at work on one certificate.
+#[derive(Clone, Copy)]
 pub struct Issuance<'a> {
     pub store: Store<'a>,
-    pub machine: &'a Machine,
+    /// The certificate's name in the store, and what it is asked for.
+    pub certificate: &'a str,
+    pub acme: &'a Settings,
     /// Where the time service says what it heard. The authority may answer
     /// slowly, so each write looks at it.
     pub time: &'a Path,
-    /// What the authority finds on port 80 when it asks.
-    pub challenge: &'a RwLock<Current>,
+    /// What the authority finds on port 80 when it asks, for each
+    /// certificate that is being asked for.
+    pub challenge: &'a RwLock<Vec<Current>>,
     /// What tells this process from every other in the log.
     pub boot: BootId,
 }
@@ -174,7 +244,7 @@ impl<'a> Issuance<'a> {
         let Some(epoch) = epoch(&mut db)? else {
             return Ok(None);
         };
-        let Some(known) = at_epoch(&mut db, epoch, |db| known(db, self.machine))? else {
+        let Some(known) = at_epoch(&mut db, epoch, |db| known(db, self.certificate))? else {
             return Ok(None);
         };
         let now = db.now().map_err(client_error)?;
@@ -190,7 +260,7 @@ impl<'a> Issuance<'a> {
 
     /// Take the right to change what was found.
     fn claim(&self, found: &Found) -> Result<Held<'_, 'a>, Error> {
-        let settings = self.machine.acme.identity().map_err(|_| Error::Invalid)?;
+        let settings = self.acme.identity().map_err(|_| Error::Invalid)?;
         let mut held = Held {
             work: self,
             epoch: found.epoch,
@@ -198,7 +268,7 @@ impl<'a> Issuance<'a> {
             certified: false,
         };
         let args = [
-            Value::Text(&self.machine.certificate),
+            Value::Text(self.certificate),
             Value::Bytes(&settings),
             Value::Bytes(WORKER),
             Value::Bytes(b""),
@@ -238,33 +308,137 @@ impl<'a> Issuance<'a> {
     /// error says that the store did not take what became of it: it is due
     /// again.
     pub fn step(&self, exchange: &mut impl Exchange) -> Result<Step, Error> {
+        let (epoch, step) = self.quiet(exchange)?;
+        if let Some(epoch) = epoch {
+            let _ = self.note(epoch, step);
+        }
+        Ok(step)
+    }
+
+    /// The same without a word in the store's log, which names no host.
+    fn quiet(&self, exchange: &mut impl Exchange) -> Result<(Option<StoreEpoch>, Step), Error> {
         let result = self.look().and_then(|found| {
             let Some(found) = found else {
-                return Ok(Step::Terms);
+                return Ok((None, Step::Terms));
             };
             let epoch = found.epoch;
-            let step = self.attempt(found, exchange)?;
-            let _ = self.note(epoch, step);
-            Ok(step)
+            Ok((Some(epoch), self.attempt(found, exchange)?))
         });
         if result.is_err() {
-            if let Ok(mut current) = self.challenge.write() {
-                current.expires = Instant::now();
+            let all = self.challenge.write();
+            let mut all = all.unwrap_or_else(PoisonError::into_inner);
+            if let Some(own) = all.iter_mut().find(|one| one.names == self.acme.names) {
+                own.expires = Instant::now();
             }
         }
         result
     }
 
+    /// Take a step for the policy of a domain, if one is due: they take turns
+    /// by their places in the store, of which `last` had the one before. The
+    /// server's own certificate has nothing to do with it, whatever happens
+    /// to theirs.
+    pub fn policy(
+        &self,
+        last: &mut Option<u32>,
+        exchange: &mut impl Exchange,
+    ) -> Result<Step, Error> {
+        let all = self.policies()?;
+        let own = |one: &Current| {
+            let mut policies = all.iter().map(|policy| &policy.asked.acme.names);
+            one.names == self.acme.names || policies.any(|names| *names == one.names)
+        };
+        self.challenge
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(own);
+        let mut due: Option<(u32, bool, Issuance<'_>)> = None;
+        for policy in &all {
+            let work = Issuance {
+                certificate: &policy.asked.certificate,
+                acme: &policy.asked.acme,
+                ..*self
+            };
+            // The authority may still ask for what is not due.
+            if let Some(answer) = &policy.answer {
+                let [token, authorization] = answer;
+                work.answer(work.answers(token, authorization)?);
+            }
+            // The first after the last one, or else the first.
+            let after = last.is_none_or(|last| policy.slot > last);
+            if policy.due && due.as_ref().is_none_or(|due| after && !due.1) {
+                due = Some((policy.slot, after, work));
+            }
+        }
+        let Some((slot, _, work)) = due else {
+            return Ok(Step::Wait);
+        };
+        *last = Some(slot);
+        work.quiet(exchange).map(|(_, step)| step)
+    }
+
+    /// The certificates in the store that are asked for as this machine asks,
+    /// each for the host that its state names. A state that cannot be read
+    /// is nobody else's trouble.
+    fn policies(&self) -> Result<Vec<Policy>, Error> {
+        let budget = self.store.budget;
+        let end = Instant::now() + VISIT;
+        let mut entropy = SystemEntropy::try_new()?;
+        let mut db = self.store.connect(Role::Acme, end, &mut entropy)?;
+        let Some(epoch) = epoch(&mut db)? else {
+            return Ok(Vec::new());
+        };
+        let found = at_epoch(&mut db, epoch, |db| {
+            let mut found = Vec::new();
+            for (slot, name) in slots(db, budget)? {
+                if name == self.certificate {
+                    continue;
+                }
+                let known = match known(db, &name) {
+                    Err(snapshot::Error::Integrity) => None,
+                    known => known?,
+                };
+                if let Some(known) = known.filter(|known| !known.state.name.is_empty()) {
+                    push_in(budget, &mut found, (slot, name, known.state)).map_err(capacity)?;
+                }
+            }
+            Ok(found)
+        })?;
+        let now = db.now().map_err(client_error)?;
+        let mut policies = Vec::new();
+        for (slot, name, state) in found {
+            let asked = match Asked::new(budget, self.acme, &state.name) {
+                Err(Error::Invalid) => continue,
+                asked => asked?,
+            };
+            if asked.certificate != name {
+                continue;
+            }
+            let own = |text: &str| string_in(budget, text).map_err(|_| Error::Capacity);
+            let policy = Policy {
+                slot,
+                asked,
+                due: now >= state.next_ms,
+                answer: match state.token.is_empty() {
+                    true => None,
+                    false => Some([own(&state.token)?, own(&state.key_authorization)?]),
+                },
+            };
+            push_in(budget, &mut policies, policy).map_err(|_| Error::Capacity)?;
+        }
+        Ok(policies)
+    }
+
     fn attempt(&self, found: Found, exchange: &mut impl Exchange) -> Result<Step, Error> {
-        self.answer(self.answers(&found.known.state)?);
+        let state = &found.known.state;
+        self.answer(self.answers(&state.token, &state.key_authorization)?);
         let now = found.now;
         if now < found.known.state.next_ms {
             return Ok(Step::Wait);
         }
         let mut held = self.claim(&found)?;
         let mut state = found.known.state;
-        let settings = &self.machine.acme;
-        let Err(error) = order::advance(settings, &mut state, exchange, &mut held, now) else {
+        let Err(error) = order::advance(self.acme, &mut state, exchange, &mut held, now) else {
             return Ok(match held.certified {
                 true => Step::Certified(state.expires_ms),
                 false if state.next_ms <= now => Step::Progress,
@@ -295,21 +469,51 @@ impl<'a> Issuance<'a> {
         Ok(Step::Failed(error))
     }
 
-    /// The token and the answer to it that `state` holds.
-    fn answers(&self, state: &State) -> Result<[String; 2], Error> {
-        let own =
-            |text: &str| td_alloc::string_in(self.store.budget, text).map_err(|_| Error::Capacity);
-        Ok([own(&state.token)?, own(&state.key_authorization)?])
+    /// What the authority is to find for a token. There is a place for it
+    /// from then on.
+    fn answers(&self, token: &str, authorization: &str) -> Result<[String; 2], Error> {
+        let budget = self.store.budget;
+        let own = |text: &str| string_in(budget, text).map_err(|_| Error::Capacity);
+        let answers = [own(token)?, own(authorization)?];
+        let mut all = self
+            .challenge
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !all.iter().any(|one| one.names == self.acme.names) {
+            let mut names = Vec::new();
+            for name in &self.acme.names {
+                push_in(budget, &mut names, own(name)?).map_err(|_| Error::Capacity)?;
+            }
+            let place = Current {
+                names,
+                token: String::new(),
+                authorization: String::new(),
+                expires: Instant::now(),
+            };
+            push_in(budget, &mut *all, place).map_err(|_| Error::Capacity)?;
+        }
+        Ok(answers)
     }
 
     /// Answer the authority with these.
     fn answer(&self, [token, authorization]: [String; 2]) {
-        let current = self.challenge.write();
-        let mut current = current.unwrap_or_else(PoisonError::into_inner);
-        current.token = token;
-        current.authorization = authorization;
-        current.expires = Instant::now() + ANSWER;
+        let all = self.challenge.write();
+        let mut all = all.unwrap_or_else(PoisonError::into_inner);
+        if let Some(own) = all.iter_mut().find(|one| one.names == self.acme.names) {
+            own.token = token;
+            own.authorization = authorization;
+            own.expires = Instant::now() + ANSWER;
+        }
     }
+}
+
+/// The certificate for the host of a policy, as the worker finds it.
+struct Policy {
+    slot: u32,
+    asked: Asked,
+    due: bool,
+    /// The token of an order under way, and what the authority wants to see.
+    answer: Option<[String; 2]>,
 }
 
 /// What a step starts from.
@@ -384,7 +588,7 @@ impl Held<'_, '_> {
     fn keep(&mut self, state: &State, certificate: Option<(&[u8], &[u8])>) -> Result<(), Error> {
         let bytes = state.encode();
         let args = [
-            Value::Text(&self.work.machine.certificate),
+            Value::Text(self.work.certificate),
             Value::Bytes(WORKER),
             Value::Uint(self.revision),
             Value::Bytes(&bytes),
@@ -394,7 +598,7 @@ impl Held<'_, '_> {
             None => "acme_save",
         };
         // What can fail comes before the change.
-        let answers = self.work.answers(state)?;
+        let answers = self.work.answers(&state.token, &state.key_authorization)?;
         self.write(name, &args, certificate)?;
         self.certified |= certificate.is_some();
         self.work.answer(answers);

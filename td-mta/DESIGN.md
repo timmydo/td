@@ -20,9 +20,8 @@ and explicit uncertainty, without outbound bounces.
 [CONFORMANCE.md](CONFORMANCE.md)
 states supported client flows and qualification limits. The v1 release still
 requires section 15's evidence; functioning receive/JMAP service is not a
-claim that every target feature below is implemented. Gateway receiving,
-and MTA-STS policy serving are specified
-below but not implemented.
+claim that every target feature below is implemented. Gateway receiving is
+specified below but not implemented.
 
 Copying an account from an external server belongs to [MIGRATION.md](MIGRATION.md).
 [FORMAT.md](FORMAT.md) owns transient application encodings, [WIRE.md](WIRE.md)
@@ -1015,13 +1014,16 @@ from the native ACME worker (ACME.md); other requests receive 404. It
 never accepts credentials or JMAP writes. URLs in JMAP discovery are generated
 from configured origins, never an untrusted Host header.
 
-Support serving a static MTA-STS policy from the configured
-`mta-sts.DOMAIN` HTTPS names, with its `_mta-sts` TXT record. Start in testing
-mode, then allow the operator to select enforcement after certificate/DNS
-validation. This is policy publication for senders that support MTA-STS,
+Serve a static MTA-STS policy at `mta-sts.DOMAIN` for each domain that has one,
+to everybody and without a sign-in: `GET /.well-known/mta-sts.txt` with the
+policy's bytes as `text/plain`, 404 for any other path and 405 for any other
+method. No other host has that page, and a policy host has nothing else. The
+operator starts in testing mode and can select enforcement once the host has a
+certificate. This is policy publication for senders that support MTA-STS,
 not outbound MX lookup or a claim that all inbound sessions use TLS.
-The policy route is not implemented; the HTTPS listener
-only presents a configured `mta-sts.DOMAIN` certificate identity.
+A policy host has a certificate of its own. While it has none that can be shown
+the web service leaves that policy out, and nothing else changes; the
+configuration itself never names a certificate that is not there.
 
 One direct SMTP listener may serve additional explicit MX hostnames through
 `server_name_aliases` (CONFIG.md and SCHEMA.md). Graph validation treats

@@ -13,7 +13,6 @@ use crate::{
         order::State,
     },
     ids::BootId,
-    machine::Machine,
     tls_test::{certificate, certificate_fixture::certificate_names, pem},
 };
 use std::sync::RwLock;
@@ -28,9 +27,8 @@ const BOOT: BootId = BootId::from_bytes([7; 16]);
 /// An authority that checks nothing but what it reads on port 80. It learns
 /// the certificate's key from the store, which must have it by then.
 pub(super) struct Authority<'a> {
-    store: Store<'a>,
-    machine: &'a Machine,
-    challenge: &'a RwLock<Current>,
+    /// Whom it certifies.
+    work: Issuance<'a>,
     status: &'static str,
     orders: u32,
     /// Who signed the last certificate.
@@ -70,9 +68,7 @@ impl TimeService {
 impl<'a> Authority<'a> {
     pub fn new(work: &Issuance<'a>) -> Self {
         Self {
-            store: work.store,
-            machine: work.machine,
-            challenge: work.challenge,
+            work: *work,
             status: "",
             orders: 0,
             root: Vec::new(),
@@ -107,10 +103,10 @@ impl<'a> Authority<'a> {
             schema,
             run,
             budget,
-        } = self.store;
+        } = self.work.store;
         let mut db = connect(schema, run, Role::Acme, budget);
         let mut state = None;
-        let name = [Arg::Value(Value::Text(&self.machine.certificate))];
+        let name = [Arg::Value(Value::Text(self.work.certificate))];
         rows(&mut db, "acme_profile", &name, |row| {
             let Some(Value::Bytes(bytes)) = row.get(5) else {
                 panic!("a state");
@@ -128,7 +124,7 @@ impl<'a> Authority<'a> {
         let root = Provider.load_p256(&document[..length]).unwrap();
         let key = self.state().certificate_key.clone();
         let key = Provider.load_p256_pem(key.as_bytes()).unwrap();
-        let names = [self.machine.acme.names[0].as_str()];
+        let names = [self.work.acme.names[0].as_str()];
         let own = certificate_names(&key, &root, false, 2, &names, false);
         self.root = pem("CERTIFICATE", &certificate(&root, &root, true));
         [pem("CERTIFICATE", &own), self.root.clone()].concat()
@@ -137,7 +133,7 @@ impl<'a> Authority<'a> {
     fn order(&self) -> Json {
         let name = ObjectBuilder::new()
             .set("type", "dns")
-            .set("value", self.machine.acme.names[0].as_str());
+            .set("value", self.work.acme.names[0].as_str());
         ObjectBuilder::new()
             .set("status", self.status)
             .set("identifiers", Json::Arr(vec![name.build()]))
@@ -165,7 +161,7 @@ impl Exchange for Authority<'_> {
             clock.hear(ahead);
         }
         if std::mem::take(&mut self.restored) {
-            super::renew_epoch(self.store, &[]);
+            super::renew_epoch(self.work.store, &[]);
         }
         if let Some(at) = &mut self.given_up {
             std::thread::sleep(Duration::from_millis(200));
@@ -211,7 +207,9 @@ impl Exchange for Authority<'_> {
                     .build()
             }
             "/challenge" => {
-                let current = self.challenge.read().unwrap();
+                let all = self.work.challenge.read().unwrap();
+                let own = |one: &&Current| one.names == self.work.acme.names;
+                let current = all.iter().find(own).unwrap();
                 assert!(current.expires > Instant::now());
                 assert_eq!(current.token, TOKEN);
                 assert_eq!(current.authorization, self.state().key_authorization);
@@ -235,15 +233,6 @@ impl Exchange for Authority<'_> {
     }
 }
 
-fn nothing(machine: &Machine) -> Current {
-    Current {
-        names: machine.acme.names.clone(),
-        token: String::new(),
-        authorization: String::new(),
-        expires: Instant::now(),
-    }
-}
-
 #[test]
 fn a_certificate_is_asked_for_once_however_many_answers_are_lost() {
     let _configuration = crate::config::preimage::tests::lock();
@@ -262,18 +251,19 @@ fn a_certificate_is_asked_for_once_however_many_answers_are_lost() {
     let mut certify = |name: &str, relay: &Relay| {
         let machine = machine(&budget, name);
         owner.accept_terms(&machine).unwrap();
-        let challenge = RwLock::new(nothing(&machine));
+        let challenge = RwLock::new(Vec::new());
         let run = relay.run();
         let work = Issuance {
             store: Store { run: &run, ..store },
-            machine: &machine,
+            certificate: &machine.certificate,
+            acme: &machine.acme,
             time: &clock.status,
             challenge: &challenge,
             boot: BOOT,
         };
         let mut authority = Authority::new(&work);
         authority.certify(&work);
-        let known = owner.certificate(&machine).unwrap().unwrap();
+        let known = owner.certificate(&machine.certificate).unwrap().unwrap();
         assert_eq!((known.generation, known.failures), (1, 0));
         assert_eq!(authority.orders, 1);
     };
@@ -321,11 +311,12 @@ fn a_clock_that_goes_wrong_during_a_step_writes_nothing() {
     let machine = machine(&budget, "mx.example.test");
     let mut owner = Owner::open(store, soon(), true).unwrap();
     owner.accept_terms(&machine).unwrap();
-    let challenge = RwLock::new(nothing(&machine));
+    let challenge = RwLock::new(Vec::new());
     let clock = TimeService::new();
     let work = Issuance {
         store,
-        machine: &machine,
+        certificate: &machine.certificate,
+        acme: &machine.acme,
         time: &clock.status,
         challenge: &challenge,
         boot: BOOT,
@@ -341,7 +332,7 @@ fn a_clock_that_goes_wrong_during_a_step_writes_nothing() {
 
     clock.hear(0);
     authority.certify(&work);
-    let known = owner.certificate(&machine).unwrap().unwrap();
+    let known = owner.certificate(&machine.certificate).unwrap().unwrap();
     assert_eq!((known.generation, known.failures), (1, 0));
 }
 
@@ -364,11 +355,12 @@ fn an_attempt_writes_nothing_into_a_store_restored_meanwhile() {
     let mut owner = Owner::open(store, soon(), true).unwrap();
     owner.accept_terms(&machine).unwrap();
     drop(owner);
-    let challenge = RwLock::new(nothing(&machine));
+    let challenge = RwLock::new(Vec::new());
     let clock = TimeService::new();
     let work = Issuance {
         store,
-        machine: &machine,
+        certificate: &machine.certificate,
+        acme: &machine.acme,
         time: &clock.status,
         challenge: &challenge,
         boot: BOOT,
@@ -405,11 +397,12 @@ fn a_certificate_is_asked_for_once_its_terms_are_accepted() {
         budget: &budget,
     };
     let machine = machine(&budget, "mx.example.test");
-    let challenge = RwLock::new(nothing(&machine));
+    let challenge = RwLock::new(Vec::new());
     let clock = TimeService::new();
     let work = Issuance {
         store,
-        machine: &machine,
+        certificate: &machine.certificate,
+        acme: &machine.acme,
         time: &clock.status,
         challenge: &challenge,
         boot: BOOT,
@@ -420,16 +413,16 @@ fn a_certificate_is_asked_for_once_its_terms_are_accepted() {
     let mut owner = Owner::open(store, soon(), true).unwrap();
     assert_eq!(work.step(&mut authority), Ok(Step::Terms));
     assert_eq!(work.stored(), Ok(None));
-    assert_eq!(owner.certificate(&machine), Ok(None));
+    assert_eq!(owner.certificate(&machine.certificate), Ok(None));
 
     owner.accept_terms(&machine).unwrap();
     owner.accept_terms(&machine).unwrap();
-    let mut known = owner.certificate(&machine).unwrap().unwrap();
+    let mut known = owner.certificate(&machine.certificate).unwrap().unwrap();
     assert_eq!((known.generation, known.failures), (0, 0));
 
     // The account, the order, the answer on port 80, the certificate.
     authority.certify(&work);
-    known = owner.certificate(&machine).unwrap().unwrap();
+    known = owner.certificate(&machine.certificate).unwrap().unwrap();
     assert_eq!((known.generation, known.failures), (1, 0));
     let now = RuntimeClock::new().sample().unwrap().utc_ms;
     assert!(now < known.next_ms && known.next_ms < known.expires_ms);
@@ -443,10 +436,11 @@ fn a_certificate_is_asked_for_once_its_terms_are_accepted() {
     // An authority that refuses is asked again when it says, not before.
     let other = super::settings::machine(&budget, "mail.example.test");
     let work = Issuance {
-        machine: &other,
+        certificate: &other.certificate,
+        acme: &other.acme,
         ..work
     };
-    authority.machine = &other;
+    authority.work = work;
     owner.accept_terms(&other).unwrap();
     authority.busy = Some(429);
     let refused = work.step(&mut authority).unwrap();
@@ -462,7 +456,7 @@ fn a_certificate_is_asked_for_once_its_terms_are_accepted() {
     let kept = |owner: &mut Owner<'_>, since| owner.logged_since(since, 10).unwrap().len();
     assert_eq!(kept(&mut owner, told[0].at), 1);
     assert_eq!(kept(&mut owner, told[0].at + 1), 0);
-    let known = owner.certificate(&other).unwrap().unwrap();
+    let known = owner.certificate(&other.certificate).unwrap().unwrap();
     assert_eq!((known.generation, known.failures), (0, 1));
     assert!(known.next_ms > now + 3_500_000);
     assert_eq!(work.step(&mut authority), Ok(Step::Wait));
@@ -471,15 +465,16 @@ fn a_certificate_is_asked_for_once_its_terms_are_accepted() {
     // One that does not answer is left alone for a minute after that.
     let third = super::settings::machine(&budget, "smtp.example.test");
     let work = Issuance {
-        machine: &third,
+        certificate: &third.certificate,
+        acme: &third.acme,
         ..work
     };
-    authority.machine = &third;
+    authority.work = work;
     owner.accept_terms(&third).unwrap();
     authority.given_up = Some(0);
     let failed = work.step(&mut authority);
     assert_eq!(failed, Ok(Step::Failed(acme::Error::Deadline)));
-    let known = owner.certificate(&third).unwrap().unwrap();
+    let known = owner.certificate(&third.certificate).unwrap().unwrap();
     let pause = known.next_ms - authority.given_up.unwrap();
     assert!((60_000..90_000).contains(&pause), "{pause}");
 }
@@ -507,9 +502,7 @@ fn the_server_can_change_its_name_as_often_as_it_likes() {
     }
     let kept: Vec<_> = names
         .iter()
-        .map(|name| owner.certificate(name).unwrap().is_some())
+        .map(|name| owner.certificate(&name.certificate).unwrap().is_some())
         .collect();
-    // The services show the last but one until they have seen the change.
-    assert_eq!(kept.iter().position(|kept| *kept), Some(18));
-    assert!(kept[19]);
+    assert_eq!(kept.iter().position(|kept| *kept), Some(19));
 }

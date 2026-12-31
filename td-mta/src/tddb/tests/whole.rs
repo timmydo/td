@@ -9,7 +9,6 @@ use super::{
     *,
 };
 use crate::{
-    acme::challenge::Current,
     config::preimage,
     machine::{Listening, Machine},
     ports::{IoProgress, Transport},
@@ -147,6 +146,13 @@ impl World {
             match (name, kind) {
                 (b"\x0asmart-host\x04test\x00" | b"\x02mx\x07example\x04test\x00", 1) => {
                     data.extend_from_slice(&Ipv4Addr::LOCALHOST.octets());
+                }
+                (b"\x07mta-sts\x07example\x04test\x00", 1) => {
+                    data.extend_from_slice(&Ipv4Addr::LOCALHOST.octets());
+                }
+                (b"\x08_mta-sts\x07example\x04test\x00", 16) => {
+                    data.push(ANNOUNCED.len() as u8);
+                    data.extend_from_slice(ANNOUNCED);
                 }
                 (b"\x07example\x04test\x00", 15) => {
                     data.extend_from_slice(b"\x00\x0a\x02mx\xc0\x0c");
@@ -505,16 +511,12 @@ impl Place {
     /// Get the certificate as the ACME service does, and who vouches for it.
     pub fn certified(&self, store: Store<'_>, machine: &Machine) -> Vec<u8> {
         self.done("accept-terms", b"");
-        let challenge = RwLock::new(Current {
-            names: machine.acme.names.clone(),
-            token: String::new(),
-            authorization: String::new(),
-            expires: Instant::now(),
-        });
+        let challenge = RwLock::new(Vec::new());
         let time = self.file("time");
         let issuance = Issuance {
             store,
-            machine,
+            certificate: &machine.certificate,
+            acme: &machine.acme,
             time: &time,
             challenge: &challenge,
             boot: crate::ids::BootId::from_bytes([7; 16]),
@@ -972,6 +974,8 @@ fn attention(place: &Place, acme: Option<Store<'_>>) -> Vec<String> {
     names.collect()
 }
 
+/// What the first policy of `example.test` has as its record.
+const ANNOUNCED: &[u8] = b"v=STSv1; id=6119af465d45f083c78a1115cd0f3a13;";
 const SERVICES: [&str; 4] = ["receive", "web", "relay", "upkeep"];
 const PEOPLE: [&str; 2] = ["alice@example.test", "bob@example.test"];
 /// Another one of the first of them, in a domain of its own.
@@ -1071,6 +1075,18 @@ fn a_message_comes_in_and_its_answer_goes_out() {
         let root = place.certified(store, &machine);
         receive.says("ready");
         web.says("ready");
+        // A policy whose host has no certificate yet disturbs neither.
+        place.done("mta-sts-set example.test testing", b"");
+        let shown = place.told("dns", b"").1["records"].to_string();
+        let announced = std::str::from_utf8(ANNOUNCED).unwrap();
+        let record = format!("\"value\":\"{announced}\",\"found\":true");
+        assert!(shown.contains(&record), "{shown}");
+        place.done("mta-sts-set example.test testing 60", b"");
+        let line = place.told("dns", b"").1.to_string();
+        assert!(line.contains("\"found\":\"another policy\""), "{line}");
+        let named = attention(&place, Some(store));
+        assert!(named.iter().any(|name| name == "mta-sts"), "{named:?}");
+        place.done("mta-sts-set example.test off", b"");
         let well = |name: &str| {
             let line = place.told("status", b"").1;
             line["services"][name] == json!("ready")
@@ -1437,6 +1453,59 @@ fn status_tells_of_a_wrong_clock_while_there_is_no_store() {
         let (well, line) = place.told(command, b"");
         assert_eq!((well, &line["stage"]), (false, &json!("store")), "{line}");
     }
+}
+
+#[test]
+fn a_policy_is_set_only_where_it_can_be_served() {
+    let place = Place::new((Ipv4Addr::LOCALHOST, 53).into());
+    place.hear(0);
+    place.done("account-create a@example.test", b"");
+    let refused = |command: &str| {
+        let (well, line) = place.told(command, b"");
+        assert!(!well, "{command}: {line}");
+        let word = |name: &str| line[name].as_str().unwrap_or_default().to_owned();
+        (word("error"), word("help"))
+    };
+    let set = |rest: &str| format!("mta-sts-set {rest}");
+    let status = || {
+        let line = place.told("status", b"").1;
+        let all = line["attention"].as_array().unwrap();
+        let named = all.iter().any(|one| *one == json!("mta-sts"));
+        (line.get("mta_sts").cloned(), named)
+    };
+    let (error, help) = refused(&set("example.test testing"));
+    assert_eq!(error, "terms");
+    assert!(help.contains("accept-terms"), "{help}");
+    place.done("accept-terms", b"");
+    for (rest, error) in [
+        ("other.test testing", "missing"),
+        ("example.test on", "mode"),
+        ("example.test testing 31557601", "age"),
+        ("example.test testing soon", "age"),
+        // Nobody could read it.
+        ("example.test enforce", "not-served"),
+    ] {
+        assert_eq!(refused(&set(rest)).0, error, "{rest}");
+    }
+    assert_eq!(status(), (None, false));
+    let id = |rest: &str| {
+        let line = place.done(&set(rest), b"");
+        line["id"].as_str().map(str::to_owned)
+    };
+    let first = id("example.test testing").unwrap();
+    assert!(ANNOUNCED.ends_with(format!("id={first};").as_bytes()));
+    assert_eq!(id("example.test testing").unwrap(), first);
+    let longer = id("example.test testing 172800").unwrap();
+    assert_ne!(longer, first);
+    let line = place.done(&set("EXAMPLE.test none"), b"");
+    let policy = "https://mta-sts.example.test/.well-known/mta-sts.txt";
+    assert_eq!(line["policy"], json!(policy));
+    let expected = json!([
+        {"domain": "example.test", "mode": "none", "certificate_failures": 0}
+    ]);
+    assert_eq!(status(), (Some(expected), true));
+    assert_eq!(id("example.test off"), None);
+    assert_eq!(status(), (None, false));
 }
 
 #[test]

@@ -5,8 +5,9 @@ HTTP-01 responder with a local checkpoint for each SCGI origin. This
 document is about the mail server's use of them;
 [SERVER.md](SERVER.md), "Certificates", says what the operator sees of it.
 
-`td-mta serve acme` is the one worker that gets and renews the certificate,
-for the one host name of the machine. It uses td's own protocol engine and
+`td-mta serve acme` is the one worker that gets and renews certificates: the
+server's own, for the one host name of the machine, and one for each host that
+serves an MTA-STS policy. It uses td's own protocol engine and
 crypto provider; no shell or other program takes part. It takes the listener
 on port 80 from its launcher and answers only HTTP-01 challenges on it. DNS-01,
 wildcard identifiers, external account binding, private CA directories and
@@ -18,7 +19,11 @@ state in the store, with a key for the account at the authority and one for the
 certificate. The schema lets nobody else make one. It also selects the current
 configuration again, so that the services may read the certificate. The worker
 goes on from that state. What to ask for, and whom, it takes from the machine's
-settings, not from the configuration in the store. There is no self-signed
+settings, not from the configuration in the store. A policy host's state names
+the host itself: every command that selects a configuration makes the states of
+its policies and forgets those that no policy needs, in the same transaction.
+The worker's role may list the states' names and never reads the
+configuration. All states use one account at the authority. There is no self-signed
 fallback: the receiver and the web service wait until there is a certificate.
 
 `status` reports the certificate's remaining days and how many attempts failed
@@ -28,10 +33,21 @@ text of the authority. The
 worker ends in order on SIGTERM after its bounded active
 step and closes the challenge listener.
 
+### Several certificates
+
+Each round is one attempt for the server's own certificate. Only when that one
+has nothing due, or has just ended in a certificate or a failure, one attempt
+for a policy host follows, each in its turn. Every order keeps its own answer on
+port 80 until its lease ends, under its own host, so orders that are under way
+at once do not disturb each other. What the worker says of itself and what it
+logs is about the server's own certificate; a policy host's failures are counted
+in its state, and `status` shows them there.
+
 ## Bounds and recovery
 
-The store keeps one state for each certificate that the machine's settings ever
-asked for, at most sixteen: at most 32 KiB of
+The store keeps at most sixteen states: the server's own and those of fifteen
+policy hosts. Accepting the terms for another name, contact or authority
+forgets the server's certificate before. A state has at most 32 KiB of
 private pending state, 64 KiB of active chain and 1 KiB of active key. The
 pending state
 includes account and certificate keys, account/order URLs, one current challenge,

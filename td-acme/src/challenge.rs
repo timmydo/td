@@ -20,6 +20,23 @@ pub struct Current {
     pub authorization: String,
     pub expires: Instant,
 }
+/// What an authority may ask for: the answer of one order, or of several.
+pub trait Answers {
+    fn find(&self, host: &str, token: &str, now: Instant) -> Option<&str>;
+}
+impl Answers for Current {
+    fn find(&self, host: &str, token: &str, now: Instant) -> Option<&str> {
+        let known = now < self.expires && !self.token.is_empty() && self.token == token;
+        let own = |name: &String| name.eq_ignore_ascii_case(host);
+        (known && !self.authorization.is_empty() && self.names.iter().any(own))
+            .then_some(self.authorization.as_str())
+    }
+}
+impl Answers for Vec<Current> {
+    fn find(&self, host: &str, token: &str, now: Instant) -> Option<&str> {
+        self.iter().find_map(|one| one.find(host, token, now))
+    }
+}
 const PEER_SLOTS: usize = 8;
 const LIFETIME: Duration = Duration::from_secs(5);
 const ACCEPT_RETRY: Duration = Duration::from_millis(10);
@@ -43,7 +60,7 @@ impl Control {
 
 pub fn run(
     listener: TcpListener,
-    current: &RwLock<Current>,
+    current: &RwLock<impl Answers>,
     control: &Control,
 ) -> Result<(), Error> {
     serve(Listener(listener), current, control)
@@ -51,7 +68,7 @@ pub fn run(
 
 pub fn serve(
     listener: Listener,
-    current: &RwLock<Current>,
+    current: &RwLock<impl Answers>,
     control: &Control,
 ) -> Result<(), Error> {
     listener.nonblocking().map_err(|_| Error::Transport)?;
@@ -173,7 +190,7 @@ impl Slot {
     }
 
     /// Perform at most one nonblocking transfer. False releases the slot.
-    fn step(&mut self, current: &RwLock<Current>, now: Instant) -> Result<bool, Error> {
+    fn step(&mut self, current: &RwLock<impl Answers>, now: Instant) -> Result<bool, Error> {
         if now.duration_since(self.opened) >= LIFETIME {
             return Ok(false);
         }
@@ -212,10 +229,14 @@ impl Slot {
         Ok(true)
     }
 
-    fn start_response(&mut self, current: &RwLock<Current>, now: Instant) -> Result<bool, Error> {
+    fn start_response(
+        &mut self,
+        current: &RwLock<impl Answers>,
+        now: Instant,
+    ) -> Result<bool, Error> {
         let received = self.bytes.get(..self.length).ok_or(Error::Invalid)?;
         let current = current.read().map_err(|_| Error::Conflict)?;
-        let body = answer(received, &current, Instant::now()).unwrap_or_default();
+        let body = answer(received, &*current, Instant::now()).unwrap_or_default();
         let status = if body.is_empty() {
             "404 Not Found"
         } else {
@@ -250,20 +271,10 @@ impl Slot {
         }
     }
 }
-fn answer<'a>(request: &[u8], current: &'a Current, now: Instant) -> Option<&'a str> {
-    if now >= current.expires || current.token.is_empty() || current.authorization.is_empty() {
-        return None;
-    }
+fn answer<'a>(request: &[u8], current: &'a impl Answers, now: Instant) -> Option<&'a str> {
     let (host, target) = request_fields(request)?;
-    if target.strip_prefix("/.well-known/acme-challenge/")? != current.token
-        || !current
-            .names
-            .iter()
-            .any(|name| name.eq_ignore_ascii_case(host))
-    {
-        return None;
-    }
-    Some(&current.authorization)
+    let token = target.strip_prefix("/.well-known/acme-challenge/")?;
+    current.find(host, token, now)
 }
 
 pub fn request_fields(request: &[u8]) -> Option<(&str, &str)> {
@@ -518,5 +529,36 @@ mod tests {
         assert_eq!(answer(good, &current, now), Some("abc.key"));
         assert!(answer(good, &current, current.expires).is_none());
         for bad in ["GET /.well-known/acme-challenge/abc?x HTTP/1.1\r\nHost: mail.example.test\r\n\r\n","GET /.well-known/acme-challenge/abc HTTP/1.1\r\nHost: evil.test\r\n\r\n","GET /.well-known/acme-challenge/abc HTTP/1.1\r\nHost: mail.example.test\r\nHost: mail.example.test\r\n\r\n"] {assert!(answer(bad.as_bytes(),&current,now).is_none());}
+    }
+
+    #[test]
+    fn each_of_several_orders_has_its_own_name_token_and_end() {
+        let now = Instant::now();
+        let order = |name: &str, token: &str, seconds| Current {
+            names: vec![name.into()],
+            token: token.into(),
+            authorization: format!("{token}.key"),
+            expires: now + Duration::from_secs(seconds),
+        };
+        let all = vec![
+            order("mail.example.test", "abc", 1),
+            order("mta-sts.example.test", "def", 2),
+            order("mta-sts.other.test", "", 2),
+        ];
+        assert_eq!(all.find("mail.example.test", "abc", now), Some("abc.key"));
+        assert_eq!(
+            all.find("MTA-STS.example.test", "def", now),
+            Some("def.key")
+        );
+        let later = now + Duration::from_secs(1);
+        assert_eq!(all.find("mail.example.test", "abc", later), None);
+        assert!(all.find("mta-sts.example.test", "def", later).is_some());
+        for (name, token) in [
+            ("mail.example.test", "def"),
+            ("mta-sts.example.test", "abc"),
+            ("mta-sts.other.test", ""),
+        ] {
+            assert_eq!(all.find(name, token, now), None, "{name}");
+        }
     }
 }

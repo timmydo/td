@@ -5,7 +5,7 @@ use super::{
     RoleSocket,
 };
 use crate::{
-    account_configuration,
+    account_configuration as edits,
     clock::{RuntimeClock, TlsClockSource},
     config::{
         dispatch,
@@ -22,8 +22,8 @@ use crate::{
     identity_catalog::Catalog,
     ids::{AccountId, IdentityId, MaterialVersion, StoreEpoch},
     jmap_session::{Concurrency, Session},
-    machine::Machine,
-    ports::Error,
+    machine::{Asked, Machine},
+    ports::{Clock, Error},
     route::Route,
     tls_policy::{MaterialKind, TlsPolicies},
 };
@@ -32,8 +32,8 @@ use std::{
     sync::Arc,
     time::Instant,
 };
-use td_alloc::{format_into, push_in, Budget, Buffer};
-use td_crypto::{ClockHandle, Provider, SystemEntropy};
+use td_alloc::{format_into, push_in, string_in, Budget, Buffer};
+use td_crypto::{ClockHandle, Provider, ServerIdentity, SystemEntropy};
 use td_db_client::wire::{Arg, Row};
 use td_db_types::Value;
 use td_mta_schema::{
@@ -121,12 +121,21 @@ impl Read for Secret {
     }
 }
 
-/// The certificate the store holds for the services, and its key.
+/// A certificate the store holds for the services, and its key.
 pub(super) struct Certificate {
     generation: u64,
     settings: [u8; 32],
     chain: Buffer<u8>,
     key: Secret,
+}
+impl Certificate {
+    /// Whether clients take it for the host that it was `asked` for.
+    fn serves(&self, asked: &Asked, now: u64) -> bool {
+        let names = asked.acme.names.first().map(String::as_str);
+        asked.acme.identity() == Ok(self.settings)
+            && ServerIdentity::from_pem(&self.chain, &self.key.bytes, names.as_slice(), Some(now))
+                .is_ok()
+    }
 }
 
 /// A configuration as one service uses it.
@@ -137,16 +146,38 @@ pub struct Configuration {
     route: Route,
     resolved: ResolvedProfile,
     policies: GenerationLease<TlsPolicies>,
-    /// The number of the certificate in use, for a service that shows one.
-    certificate: Option<u64>,
+    /// The certificates that the store had for the service, with the number
+    /// of each: also one that it cannot show.
+    certificates: Vec<(String, u64)>,
 }
 
-/// The selected configuration as every service begins to read it.
+/// The certificates that a service shows, and those that the store has.
+#[derive(Default)]
+struct Shown {
+    own: Vec<Certificate>,
+    found: Vec<(String, u64)>,
+}
+impl Shown {
+    /// Note a certificate that the store has, whether it is of use or not.
+    fn note(&mut self, budget: &Budget, name: String, own: &Certificate) -> Result<(), Error> {
+        push_in(budget, &mut self.found, (name, own.generation)).map_err(|_| Error::Capacity)
+    }
+
+    fn show(&mut self, budget: &Budget, own: Certificate) -> Result<(), Error> {
+        push_in(budget, &mut self.own, own).map_err(|_| Error::Capacity)
+    }
+}
+
+/// The selected configuration as every service begins to read it. The one
+/// that serves the policies of the domains leaves those out for which there
+/// is no certificate, and looks for them again when there is another. The
+/// others have nothing to do with policies.
 fn begun<'a>(
     store: Store<'a>,
     db: &mut Writer<'_, RoleSocket>,
     machine: &Machine,
-) -> Result<(Service<'a>, Loaded), Unready> {
+    policies: bool,
+) -> Result<(Service<'a>, Loaded, Shown), Unready> {
     let epoch = epoch(db)?.ok_or(Unready::Setup)?;
     let found = at_epoch(db, epoch, |db| {
         let Some(selection) = selection(db)? else {
@@ -156,18 +187,65 @@ fn begun<'a>(
         Ok(Some((selection, text)))
     })?;
     let (selection, text) = found.ok_or(Unready::Setup)?;
-    let has = account_configuration::has(&text).map_err(|_| Unready::Configuration)?;
+    let has = edits::has(&text).map_err(|_| Unready::Configuration)?;
     if !(has.smart_host && has.account) {
         return Err(Unready::Setup);
     }
-    let loaded = parse(store.budget, &text, machine).map_err(|_| Unready::Configuration)?;
-    let service = Service {
+    let mut service = Service {
         store,
         epoch,
         selection,
-        quotas: Quotas::of(loaded.candidate().resources().admission()),
+        quotas: Quotas::default(),
     };
-    Ok((service, loaded))
+    let budget = store.budget;
+    let mut shown = Shown::default();
+    let mut served = Vec::new();
+    if policies {
+        let now = RuntimeClock::new().sample()?.utc_ms.max(0).unsigned_abs() / 1000;
+        for asked in asked(budget, &text, machine).map_err(|error| match error {
+            edits::Error::Capacity => Unready::Store(Error::Capacity),
+            _ => Unready::Configuration,
+        })? {
+            let Some(own) = service.certificate(db, &asked.certificate)? else {
+                continue;
+            };
+            let serves = own.serves(&asked, now);
+            let name = string_in(budget, &asked.certificate).map_err(|_| Error::Capacity)?;
+            shown.note(budget, name, &own)?;
+            if serves {
+                shown.show(budget, own)?;
+                push_in(budget, &mut served, asked.certificate).map_err(|_| Error::Capacity)?;
+            }
+        }
+    }
+    let loaded = parse_with(budget, &text, machine, &mut |domain| {
+        let asked = policy(budget, machine, domain)?;
+        Ok(Some(asked.certificate).filter(|name| served.contains(name)))
+    })
+    .map_err(|_| Unready::Configuration)?;
+    service.quotas = Quotas::of(loaded.candidate().resources().admission());
+    Ok((service, loaded, shown))
+}
+
+fn policy(budget: &Budget, machine: &Machine, domain: &str) -> Result<Asked, edits::Error> {
+    machine.policy(budget, domain).map_err(|error| match error {
+        Error::Capacity => edits::Error::Capacity,
+        _ => edits::Error::Invalid,
+    })
+}
+
+/// The certificates that the policies in `text` need.
+pub(super) fn asked(
+    budget: &Budget,
+    text: &[u8],
+    machine: &Machine,
+) -> Result<Vec<Asked>, edits::Error> {
+    let mut all = Vec::new();
+    edits::mta_sts(text, |domain, _| {
+        let asked = policy(budget, machine, domain)?;
+        push_in(budget, &mut all, asked).map_err(|_| edits::Error::Capacity)
+    })?;
+    Ok(all)
 }
 
 /// Serve under the selected configuration without reading it.
@@ -189,13 +267,13 @@ pub(super) fn selected<'a>(
 }
 
 /// What a service makes of a configuration, with the secrets that `secret`
-/// finds and the certificate `own` if it shows one. [`Owner::select`]
+/// finds and the certificates `own` if it shows any. [`Owner::select`]
 /// refuses what this does.
 pub(super) fn prepare(
     budget: &Budget,
     loaded: Loaded,
     roles: Roles,
-    mut own: Option<Certificate>,
+    own: &[Certificate],
     secret: &mut dyn FnMut(&str, Kind) -> Result<Secret, Error>,
 ) -> Result<(ResolvedProfile, GenerationLease<TlsPolicies>), Unready> {
     let mut scratch =
@@ -219,16 +297,16 @@ pub(super) fn prepare(
         &resolved,
         Arc::new(ClockHandle::new(clock)),
         |request| {
-            let found = match (request.kind(), own.as_mut()) {
+            let settings = request.managed_settings();
+            let shown = own.iter().find(|own| Some(own.settings) == settings);
+            let found = match (request.kind(), shown) {
                 (MaterialKind::RelayCa, _) => {
                     let path = request.path().ok_or(Error::Invalid)?;
                     secret(path, Kind::Authority)
                 }
-                (_, Some(own)) if request.managed_settings() != Some(own.settings) => {
-                    Err(Error::Tls)
-                }
                 (MaterialKind::Chain, Some(own)) => Secret::copy(budget, &own.chain),
                 (MaterialKind::Key, Some(own)) => Secret::copy(budget, &own.key.bytes),
+                (_, None) if !own.is_empty() => Err(Error::Tls),
                 _ => Err(Error::Invalid),
             };
             found.inspect_err(|error| failed = Some(*error))
@@ -334,21 +412,26 @@ impl Configuration {
         let roles = Roles::from_bits(roles).ok_or(Error::Invalid)?;
         let mut entropy = SystemEntropy::try_new().map_err(Error::from)?;
         let mut db = store.connect(role, until, &mut entropy)?;
-        let (service, loaded) = begun(store, &mut db, machine)?;
+        let (service, loaded, mut shown) = begun(store, &mut db, machine, roles.jmap())?;
         let relay = loaded.candidate().outbound();
         let relay = relay.ok().and_then(|outbound| outbound.relay().ok());
         let relay = relay.ok_or(Unready::Configuration)?;
         let route = Route::from_relay(store.budget, "smart-host", relay)
             .map_err(|_| Unready::Configuration)?;
-        let mut own = None;
         if !roles.relay() {
             let found = service.certificate(&mut db, &machine.certificate)?;
-            own = Some(found.ok_or(Unready::Certificate)?);
+            let own = found.ok_or(Unready::Certificate)?;
+            let name = string_in(store.budget, &machine.certificate);
+            shown.note(store.budget, name.map_err(|_| Error::Capacity)?, &own)?;
+            shown.show(store.budget, own)?;
         }
-        let certificate = own.as_ref().map(|own| own.generation);
-        let (resolved, policies) = prepare(store.budget, loaded, roles, own, &mut |path, kind| {
-            service.secret(&mut db, path, kind)
-        })?;
+        let (resolved, policies) = prepare(
+            store.budget,
+            loaded,
+            roles,
+            &shown.own,
+            &mut |path, kind| service.secret(&mut db, path, kind),
+        )?;
         Ok(Self {
             epoch: service.epoch,
             selection: service.selection,
@@ -356,7 +439,7 @@ impl Configuration {
             route,
             resolved,
             policies,
-            certificate,
+            certificates: shown.found,
         })
     }
 
@@ -379,31 +462,28 @@ impl Configuration {
     }
 
     /// Whether the store has another configuration or certificate by now.
-    pub fn superseded(
-        &self,
-        store: Store<'_>,
-        role: Role,
-        machine: &Machine,
-        until: Instant,
-    ) -> Result<bool, Error> {
+    pub fn superseded(&self, store: Store<'_>, role: Role, until: Instant) -> Result<bool, Error> {
         let mut entropy = SystemEntropy::try_new()?;
         let mut db = store.connect(role, until, &mut entropy)?;
         if self.service(store).superseded(&mut db)? {
             return Ok(true);
         }
-        let certificate = self.certificate;
-        if certificate.is_none() {
+        if self.certificates.is_empty() {
             return Ok(false);
         }
         at_epoch(&mut db, self.epoch, |db| {
-            let mut newest = None;
+            let (mut same, mut other) = (0usize, false);
             snapshot::rows(db, "service_certificate_generations", &[], |row| {
-                if row.get(0) == Some(Value::Text(&machine.certificate)) {
-                    newest = Some(uint(row, 1)?);
-                }
+                let (name, generation) = (row.get(0), uint(row, 1)?);
+                let known = self
+                    .certificates
+                    .iter()
+                    .any(|(own, shown)| name == Some(Value::Text(own)) && *shown == generation);
+                same += usize::from(known);
+                other |= !known;
                 Ok(())
             })?;
-            Ok(newest != certificate)
+            Ok(other || same != self.certificates.len())
         })
     }
 }
@@ -463,19 +543,37 @@ impl Quotas {
     }
 }
 
-/// Read a configuration's text together with what the machine adds to it.
+/// Read a configuration's text together with what the machine adds to it, for
+/// a purpose that no domain's policy matters to.
 #[allow(clippy::result_large_err)]
 pub(super) fn parse(
     budget: &Budget,
     text: &[u8],
     machine: &Machine,
 ) -> Result<Loaded, BuildError<stream::Error<dispatch::Error>>> {
+    parse_with(budget, text, machine, &mut |_| Ok(None))
+}
+
+/// As [`parse`], with the policies of the domains for which `certificate`
+/// names one.
+#[allow(clippy::result_large_err)]
+pub(super) fn parse_with(
+    budget: &Budget,
+    text: &[u8],
+    machine: &Machine,
+    certificate: &mut dyn FnMut(&str) -> Result<Option<String>, edits::Error>,
+) -> Result<Loaded, BuildError<stream::Error<dispatch::Error>>> {
     let capacity = || BuildError::Input(stream::Error::Capacity);
+    let served = match edits::with_mta_sts(text, |domain, _| certificate(domain)) {
+        Err(edits::Error::Capacity) => return Err(capacity()),
+        served => served.ok(),
+    };
+    let text = served.as_deref().unwrap_or(text);
     let storage = Storage::try_new().map_err(|_| capacity())?;
     let scratch = Buffer::filled(budget, stream::SCRATCH_BYTES, 0);
     let mut scratch = scratch.map_err(|_| capacity())?;
     // What this cannot read, the parser refuses with the reason.
-    let accounts = account_configuration::accounts(text).unwrap_or_default();
+    let accounts = edits::accounts(text).unwrap_or_default();
     let mut line = [0; 64];
     let postmaster = match accounts.first() {
         Some(first) => format_into(

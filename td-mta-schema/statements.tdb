@@ -3495,8 +3495,9 @@ command notice_publish(account bytes(16), next u64, submission bytes(16),
 -- ---- ACME: the acme role's, and the owner's -----------------------------
 
 -- The slots in use, at most 16: td-mta takes the first free one for a
--- profile without a row. Accepting the terms makes one, the acme role never.
-query acme_slots() for owner {
+-- profile without a row. Accepting the terms makes one, and so does a policy
+-- for its host; the acme role never. It lists them to see to each.
+query acme_slots() for acme, owner {
     select slot, profile from acme_profiles order by key limit 16
 }
 

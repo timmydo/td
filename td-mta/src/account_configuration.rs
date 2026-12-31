@@ -1,6 +1,7 @@
 //! Bounded operator edits of immutable configuration sources, before validation.
 use crate::{
     config::{
+        policy::Mode,
         routing,
         syntax::{self, Statement, Value},
         values,
@@ -574,6 +575,112 @@ pub fn unused_domain(source: &[u8], name: &str) -> Result<Option<Range<usize>>, 
     Ok(found.filter(|_| !used))
 }
 
+/// Show every domain that announces an MTA-STS policy, and its mode.
+pub fn mta_sts(
+    source: &[u8],
+    mut show: impl FnMut(&str, &str) -> Result<(), Error>,
+) -> Result<(), Error> {
+    with_mta_sts(source, |domain, mode| show(domain, mode).map(|()| None)).map(|_| ())
+}
+
+/// The configuration in which each domain's policy has the certificate that
+/// `certificate` names for it. A policy without one is left out, and nothing
+/// else.
+pub fn with_mta_sts(
+    source: &[u8],
+    mut certificate: impl FnMut(&str, &str) -> Result<Option<String>, Error>,
+) -> Result<Vec<u8>, Error> {
+    let (mut out, mut names) = (Vec::new(), Vec::new());
+    let mut domain = String::new();
+    walk(source, |line, statement| {
+        match statement {
+            Statement::Section { name, label, .. } => {
+                domain.clear();
+                if let (true, Some(label)) = (name == "domain", label) {
+                    domain
+                        .try_reserve(label.len())
+                        .map_err(|_| Error::Capacity)?;
+                    domain.push_str(label);
+                }
+            }
+            Statement::Assignment {
+                key: "mta_sts",
+                value: Value::Text(mode),
+                ..
+            } if !domain.is_empty() && mode != Mode::Off.name() => {
+                let Some(name) = certificate(&domain, mode)? else {
+                    return Ok(());
+                };
+                append(&mut out, line)?;
+                if !line.ends_with(b"\n") {
+                    append(&mut out, b"\n")?;
+                }
+                field(&mut out, b"mta_sts_certificate", &name)?;
+                section(&mut names, b"certificate", &name)?;
+                return field(&mut names, b"mode", "acme");
+            }
+            _ => {}
+        }
+        append(&mut out, line)
+    })?;
+    if !names.is_empty() && !out.ends_with(b"\n") {
+        append(&mut out, b"\n")?;
+    }
+    append(&mut out, &names)?;
+    Ok(out)
+}
+
+/// Let `domain` announce a policy of this mode, or none if it is off. Without
+/// `max_age` it stays as it is.
+pub fn set_mta_sts(
+    source: &[u8],
+    domain: &str,
+    mode: Mode,
+    max_age: Option<u32>,
+) -> Result<Vec<u8>, Error> {
+    let (mut out, mut inside, mut found) = (Vec::new(), false, false);
+    walk(source, |line, statement| {
+        match statement {
+            Statement::Section { name, label, .. } => {
+                inside = name == "domain"
+                    && label.is_some_and(|label| label.eq_ignore_ascii_case(domain));
+                if inside {
+                    found = true;
+                    append(&mut out, line)?;
+                    if !line.ends_with(b"\n") {
+                        append(&mut out, b"\n")?;
+                    }
+                    if mode == Mode::Off {
+                        return Ok(());
+                    }
+                    field(&mut out, b"mta_sts", mode.name())?;
+                    let Some(age) = max_age else {
+                        return Ok(());
+                    };
+                    let mut line = [0; 48];
+                    let line = td_alloc::format_into(
+                        &mut line,
+                        format_args!("mta_sts_max_age_seconds = {age}\n"),
+                    );
+                    return append(&mut out, line.map_err(|_| Error::Capacity)?.as_bytes());
+                }
+            }
+            Statement::Assignment { key: "mta_sts", .. } if inside => return Ok(()),
+            Statement::Assignment {
+                key: "mta_sts_max_age_seconds",
+                ..
+            } if inside && (mode == Mode::Off || max_age.is_some()) => return Ok(()),
+            _ => {}
+        }
+        append(&mut out, line)
+    })?;
+    if found {
+        Ok(out)
+    } else {
+        Err(Error::Missing)
+    }
+}
+
 /// The server that takes all outgoing mail, and the names of its secrets.
 #[derive(Clone, Copy)]
 pub struct SmartHost<'a> {
@@ -721,6 +828,60 @@ mod tests {
             .unwrap()
             .ends_with("[domain \"other.test\"]\n"));
         assert_eq!(domain("no domain"), Err(Error::Invalid));
+    }
+    #[test]
+    fn a_policy_is_set_changed_and_taken_away_and_nothing_else_is() {
+        let text = source();
+        let set = |text: &[u8], mode, age| set_mta_sts(text, "EXAMPLE.test", mode, age).unwrap();
+        let one = set(text.as_bytes(), Mode::Testing, Some(3600));
+        let lines = "[domain \"example.test\"]\nmta_sts = \"testing\"\n\
+                     mta_sts_max_age_seconds = 3600\n[alias";
+        assert!(std::str::from_utf8(&one).unwrap().contains(lines));
+        assert_eq!(set(&one, Mode::Testing, None), one);
+        assert_eq!(set(&one, Mode::Testing, Some(3600)), one);
+        let two = set(&one, Mode::Enforce, None);
+        let lines = lines.replace("testing", "enforce");
+        assert!(std::str::from_utf8(&two).unwrap().contains(&lines));
+        assert_eq!(set(&two, Mode::Off, None), text.as_bytes());
+        let other = set_mta_sts(&one, "other.test", Mode::Testing, None);
+        assert_eq!(other, Err(Error::Missing));
+        let last = b"[domain \"example.test\"]";
+        assert_eq!(
+            set(last, Mode::None, None),
+            b"[domain \"example.test\"]\nmta_sts = \"none\"\n"
+        );
+    }
+    #[test]
+    fn a_policy_without_a_certificate_leaves_only_itself_out() {
+        let text = domain(source().as_bytes(), "other.test").unwrap();
+        let named = |text: &[u8], known: &[&str]| {
+            let mut asked = Vec::new();
+            let text = with_mta_sts(text, |domain, _| {
+                asked.push(domain.to_owned());
+                Ok(known
+                    .contains(&domain)
+                    .then(|| format!("c-{}", asked.len())))
+            });
+            (String::from_utf8(text.unwrap()).unwrap(), asked)
+        };
+        assert_eq!(named(&text, &[]).0.as_bytes(), text);
+        let one = set_mta_sts(&text, "example.test", Mode::Testing, None).unwrap();
+        let both = set_mta_sts(&one, "other.test", Mode::Enforce, Some(1)).unwrap();
+        let (none, asked) = named(&both, &[]);
+        assert_eq!(asked, ["example.test", "other.test"]);
+        assert!(!none.contains("mta_sts =") && !none.contains("[certificate"));
+        assert!(none.contains("[domain \"other.test\"]\nmta_sts_max_age_seconds = 1\n"));
+        let (other, _) = named(&both, &["other.test"]);
+        assert_eq!(other.matches("mta_sts = ").count(), 1);
+        assert!(other.contains("mta_sts = \"enforce\"\nmta_sts_certificate = \"c-2\"\n"));
+        assert!(other.ends_with("\n[certificate \"c-2\"]\nmode = \"acme\"\n"));
+        let mut seen = Vec::new();
+        mta_sts(&both, |domain, mode| {
+            seen.push(format!("{domain} {mode}"));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(seen, ["example.test testing", "other.test enforce"]);
     }
     #[test]
     fn a_smart_host_replaces_the_one_before() {

@@ -391,8 +391,7 @@ fn an_empty_store_gets_a_configuration_step_by_step() {
     let web = load(Role::Frontend).unwrap();
 
     // Each service notices what concerns it.
-    let superseded =
-        |loaded: &Configuration, role| loaded.superseded(store, role, &machine, soon()).unwrap();
+    let superseded = |loaded: &Configuration, role| loaded.superseded(store, role, soon()).unwrap();
     assert!(!superseded(&relay, Role::Relay));
     assert!(!superseded(&web, Role::Frontend));
     certify(store, &machine, None, Some(3));

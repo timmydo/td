@@ -58,7 +58,7 @@ impl Store<'_> {
         })?;
         let loaded = parse(budget, &whole, machine).map_err(|_| Refused::Configuration)?;
         let roles = Roles::from_bits(Roles::RELAY).ok_or(here(Error::Invalid))?;
-        let (resolved, policies) = prepare(budget, loaded, roles, None, &mut |_, kind| {
+        let (resolved, policies) = prepare(budget, loaded, roles, &[], &mut |_, kind| {
             let bytes = match kind {
                 Kind::Password => Some(password),
                 Kind::Authority => authority,

@@ -219,7 +219,9 @@ again what they could not deliver.
 - Sending from a further address of an account. What it sends has the address
   that it was created with.
 - Filters, forwarding, catch-all addresses and vacation replies.
-- A gateway in front of the server, and MTA-STS.
+- A gateway in front of the server.
+- Looking at the MTA-STS policies of others: the smart host delivers, and it is
+  the one to do that. The [policies of the domains here](#mta-sts) are served.
 - Deleting an account.
 - Converting the store of the release before this one.
 
@@ -384,7 +386,7 @@ group of its account. A role's runtime directory is private to it.
 | --- | --- | --- |
 | in | TCP 25 | mail from other servers |
 | in | TCP 80 | HTTP-01 challenges only |
-| in | TCP 443 | JMAP |
+| in | TCP 443 | JMAP, and the MTA-STS policies |
 | in | TCP 22 | operator, administrator and backup keys |
 | out | TCP 465 or 587 | the smart host |
 | out | TCP 443, port 53, UDP 123 | the certificate authority and updates, DNS, the time |
@@ -441,6 +443,7 @@ and where it says so more memory or disk.
 | Words of a message that can be searched | the first 8 MiB of its text | the index | the rest is not found, and the answer to a search says that it was not complete | |
 | Accounts | 16 | memory | the command says so | |
 | Addresses of all accounts, and domains that they are in | 4,096, and 256 | memory | the command says so and what makes room; mail to the others comes as before | `account-list` |
+| Domains with an MTA-STS policy | 15 | the 16 certificates that the store has room for | `mta-sts-set` says so; mail to the other domains comes as before, without a policy | `mta_sts` in `status` |
 | Lines in the report of an account's copy | 8 MiB each for messages, for folders and for deletions, some 60,000 lines | memory | the report says how many more there are; its numbers count all of them | |
 | Devices of an account | 256 that are not revoked | | the command says so | `device-list` |
 
@@ -492,7 +495,9 @@ No command and no restart is needed for any of them.
 
 The certificate names the host name in `mail` and nothing else. All served
 domains name that one host in their MX records, and clients use it in the
-JMAP address, so moving a domain in needs no new certificate.
+JMAP address, so moving a domain in needs no new certificate. Only a domain
+with an [MTA-STS policy](#mta-sts) gets one of its own, for the host that
+serves the policy.
 
 The server contacts no certificate authority until the operator accepts its
 terms once with `accept-terms`, and again if the host name, the contact or the
@@ -502,12 +507,46 @@ asks for nothing twice. It renews about halfway through the certificate's life
 and tries again after a failure, at first after a minute and later after up to
 six hours, or when the authority says. The other services use a new certificate
 within 30 seconds. The name can change as often as it has to: accepting the
-terms for a new one forgets every certificate but the one shown until then.
+terms for a new one forgets the certificate of the one before.
 
 The server accepts no mail and serves no client before it has a certificate. A
 failed renewal keeps the current certificate, notes the reason in the
 application log, and shows in `status`. After expiry the server refuses mail
 temporarily.
+
+### MTA-STS
+
+A domain can tell other servers to deliver its mail only over TLS and only to
+this server's name, so that nobody between them can turn that off (RFC 8461).
+They read that in two places: a TXT record at `_mta-sts.DOMAIN` says that there
+is a policy, and `https://mta-sts.DOMAIN/.well-known/mta-sts.txt` has it. This
+server serves that page, for the domains that `mta-sts-set` names. Without the
+command a domain has no policy, and its mail comes as before.
+
+The policy names this server as the only one, the mode, and for how many
+seconds others remember it: a day, unless the command says otherwise, and at
+most a year. The modes:
+
+| Mode | What other servers do when TLS or the name is wrong |
+| --- | --- |
+| `testing` | deliver all the same, and report it to whoever asked for reports |
+| `enforce` | keep the mail and try again, and give it back in the end |
+| `none` | deliver: the policy is taken back |
+| `off` | the server serves no policy any more |
+
+Each policy host has its own certificate, which `mta-acme` gets as it gets the
+server's: from the same authority under the same terms, once the name leads
+here. The server's own always comes first, and one that a policy host cannot
+get changes nothing for mail and td-mail: only that policy is not served.
+`status` has the days left and the failed attempts of each under `mta_sts`; the
+log is about the server's own only. While attempts fail the next one waits
+longer, up to six hours. After its DNS was put right, `off` and the mode again
+let it begin at once.
+
+The id in the TXT record is made from the policy, so it changes exactly when
+the policy does, and other servers then read the page again. `dns` shows it, and
+whether DNS has it. [OPERATING.md](OPERATING.md#announce-that-mail-comes-over-tls)
+has the order of the steps.
 
 ### Operator commands
 
@@ -531,6 +570,7 @@ use them.
 | `account-copy ADDRESS URL USER --back-to-copying` | take that back, and copy as before |
 | `account-copy-stop ADDRESS` | end that copy, or be done with one that failed; what is here stays |
 | `account-copy-report ADDRESS` | what the last copy that came to its end found, as text |
+| `mta-sts-set DOMAIN testing\|enforce\|none\|off [SECONDS]` | the domain's [MTA-STS policy](#mta-sts), and for how long others remember it |
 | `route-repair` | try the smart host again after it refused a password or showed a wrong certificate |
 | `dns` | the records the domains need, and whether DNS has them |
 | `status`, `logs [COUNT]` | health and the application log |
@@ -646,6 +686,7 @@ ssh NAME@HOST /bin/cat /var/log/svc/mta-web.log
 | `no-smart-host`, `no-account`, `terms-not-accepted` | the setup is not finished |
 | `no-certificate` | `logs` has the reason; port 80 must be reachable from anywhere |
 | `certificate-renewal` | the certificate ends within two weeks: as before |
+| `mta-sts` | a policy host has no certificate, or one that ends within two weeks: `mta_sts` says which. Its name must lead to this server, which `dns` shows; [MTA-STS](#mta-sts) says how it begins anew |
 | `unsent-mail` | a message waits for more than four hours: `logs` says why |
 | `route-repair` | `smart-host-set` with the right password, or `route-repair` |
 | `machine-clock` | nothing works before the clock is known, ten minutes after a start at most. If it stays, the clock runs ahead or is more than a day off: put the clock of the machine's host right, then restart the machine. While the store is not open, `status` says only this, and `no-network-time` if the time service heard none |

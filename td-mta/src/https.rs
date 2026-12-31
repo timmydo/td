@@ -10,6 +10,7 @@ use crate::{
     http_request::{self, HeadReader, HEAD_BYTES, QUANTUM},
     https_upload,
     limits::ResourcePlan,
+    mta_sts,
     ports::{
         Clock, Deadline, Error, FlushProgress, Handshake, IoProgress, Tick, TlsPolicyId,
         TlsTransport, Transport,
@@ -459,6 +460,8 @@ pub struct Https<'a> {
     pub handshakes: &'a HandshakePool,
     pub authentication: &'a dyn http_auth::Authenticator,
     pub origins: &'a [Origin<'a>],
+    /// Each is served under its own name, to everybody.
+    pub mta_sts: &'a [mta_sts::Policy],
     pub resources: &'a ResourcePlan,
     pub timeouts: &'a TimeoutPlan,
     pub clock: Arc<dyn Clock>,
@@ -488,6 +491,29 @@ impl Https<'_> {
                     .backend_origin(*backend)
                     .is_ok_and(|value| value.same_origin(*origin))
         })
+    }
+    /// The policy that the host serves which a request names, and the answer
+    /// to the request.
+    fn mta_sts(&self, head: &http_request::Head<'_>) -> Option<(u16, &mta_sts::Policy)> {
+        let authority = match head.target_origin {
+            Some(target) => target.strip_prefix("https://")?,
+            None => head.host,
+        };
+        let policy = self.mta_sts.iter().find(|policy| {
+            policy
+                .origin()
+                .is_some_and(|origin| http_auth::same_authority(origin, authority))
+        })?;
+        let status = if head.target != mta_sts::PATH {
+            404
+        } else if head.method != "GET" {
+            405
+        } else if head.framing != http_request::Framing::Length(0) || head.expect_continue {
+            400
+        } else {
+            200
+        };
+        Some((status, policy))
     }
     fn request_origin(&self, head: &http_request::Head<'_>) -> Result<usize, u16> {
         let (authority, scheme) = if let Some(target) = head.target_origin {
@@ -1478,6 +1504,14 @@ impl Https<'_> {
             }
             Phase::Authorize => {
                 let head = client.head.head().map_err(|_| Error::Invalid)?;
+                if let Some((status, policy)) = self.mta_sts(&head) {
+                    let body = match status {
+                        200 => policy.body.as_bytes(),
+                        _ => &[],
+                    };
+                    self.respond_body(client, status, time.utc_ms, body)?;
+                    return Ok(true);
+                }
                 let selection = self.request_origin(&head);
                 if let Ok(index) = selection {
                     client.origin = index;
@@ -2189,8 +2223,13 @@ impl Https<'_> {
                 .head
                 .head()
                 .is_ok_and(|head| head.target == "/.well-known/jmap");
+        let policy = client
+            .head
+            .head()
+            .is_ok_and(|head| head.target == mta_sts::PATH);
         let get = client.head.head().is_ok_and(|head| {
-            head.target.starts_with("/jmap/download/")
+            policy
+                || head.target.starts_with("/jmap/download/")
                 || head.target.starts_with("/jmap/events?")
                 || head.target == "/.well-known/jmap"
         });
@@ -2241,6 +2280,8 @@ impl Https<'_> {
         if !body.is_empty() {
             client.response.extend_from_slice(if status == 429 {
                 b"Content-Type: application/problem+json\r\n"
+            } else if policy {
+                b"Content-Type: text/plain\r\n"
             } else {
                 b"Content-Type: application/json\r\n"
             });

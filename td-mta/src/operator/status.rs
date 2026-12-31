@@ -16,7 +16,7 @@ use td_mta::{
     ids::AccountId,
     tddb::{
         desk::{Away, Visit},
-        records, CopyRow, Mx, Owner, Sign,
+        records, Announced, CopyRow, Mx, Owner, Sign,
     },
 };
 
@@ -190,7 +190,7 @@ impl Context<'_> {
         report.attend(!has.account, "no-account");
 
         let now = owner.now()?;
-        let certificate = owner.certificate(&self.machine)?;
+        let certificate = owner.certificate(&self.machine.certificate)?;
         report.attend(certificate.is_none(), "terms-not-accepted");
         if let Some(own) = certificate {
             let days = own.expires_ms.saturating_sub(now).div_euclid(DAY_MS);
@@ -204,6 +204,38 @@ impl Context<'_> {
             // nobody tried.
             report.attend(has && days < 14, "certificate-renewal");
         }
+
+        let (mut policies, mut lacking) = (String::new(), false);
+        edits::mta_sts(&selected.text, |domain, mode| {
+            let comma = if policies.is_empty() { "" } else { "," };
+            let _ = write!(
+                policies,
+                "{comma}{{\"domain\":\"{}\",\"mode\":\"{}\"",
+                json_text(domain),
+                json_text(mode)
+            );
+            // Such a name is refused when a policy is set.
+            let own = self.machine.policy(self.store.budget, domain);
+            let own = own.map(|asked| owner.certificate(&asked.certificate));
+            let own = own.and_then(|own| own).map_err(|_| edits::Error::Missing)?;
+            let (days, failures) = match own {
+                Some(own) if own.generation > 0 => {
+                    let left = own.expires_ms.saturating_sub(now);
+                    (Some(left.div_euclid(DAY_MS)), own.failures)
+                }
+                own => (None, own.map_or(0, |own| own.failures)),
+            };
+            lacking |= days.is_none_or(|days| days < 14);
+            if let Some(days) = days {
+                let _ = write!(policies, ",\"certificate_days\":{days}");
+            }
+            let _ = write!(policies, ",\"certificate_failures\":{failures}}}");
+            Ok(())
+        })?;
+        if !policies.is_empty() {
+            report.field("mta_sts", format_args!("[{policies}]"));
+        }
+        report.attend(lacking, "mta-sts");
 
         // Nobody else hands in an account during the visit, so what the desk
         // says and the rows are of one time.
@@ -348,19 +380,27 @@ impl Context<'_> {
     pub(super) fn dns(&self) -> Result<Answer, Refusal> {
         let host = self.machine.acme.names.first();
         let host = host.ok_or(ports::Error::Corrupt)?;
-        let text = self.owner()?.selected()?.text;
+        let mut owner = self.owner()?;
+        let text = owner.selected()?.text;
+        let policies = owner.policies(&text, &self.machine)?;
+        drop(owner);
         let mut domains = Vec::new();
         edits::domains(&text, |domain| domains.push(domain.to_owned()))?;
-        let found = records(&self.machine, host, &domains, Duration::from_secs(20))?;
+        let time = Duration::from_secs(20);
+        let found = records(&self.machine, host, &domains, &policies, time)?;
         let mut well = !found.addresses.is_empty();
-        let mut addresses = String::new();
-        for address in &found.addresses {
-            let comma = if addresses.is_empty() { "" } else { "," };
-            let _ = write!(addresses, "{comma}\"{address}\"");
-        }
+        let addresses = |all: &[std::net::IpAddr]| {
+            let mut text = String::new();
+            for address in all {
+                let comma = if text.is_empty() { "" } else { "," };
+                let _ = write!(text, "{comma}\"{address}\"");
+            }
+            text
+        };
         let mut fields = format!(
             ",\"records\":[{{\"name\":\"{host}\",\"type\":\"A\",\
-             \"value\":\"the public address of this server\",\"found\":[{addresses}]}}"
+             \"value\":\"the public address of this server\",\"found\":[{}]}}",
+            addresses(&found.addresses)
         );
         for (domain, mx) in domains.iter().zip(&found.domains) {
             let state = match mx {
@@ -373,6 +413,25 @@ impl Context<'_> {
                 ",{{\"name\":\"{}\",\"type\":\"MX\",\"value\":\"10 {host}.\",\"found\":{state}}}",
                 json_text(domain)
             ));
+        }
+        for (policy, (there, announced)) in policies.iter().zip(&found.policies) {
+            let state = match announced {
+                Announced::This => "true",
+                Announced::Another => "\"another policy\"",
+                Announced::None => "false",
+            };
+            let here = |address| found.addresses.contains(address);
+            well &= *announced == Announced::This && !there.is_empty() && there.iter().all(here);
+            let domain = json_text(&policy.domain);
+            let _ = write!(
+                fields,
+                ",{{\"name\":\"mta-sts.{domain}\",\"type\":\"A\",\
+                 \"value\":\"the public address of this server\",\"found\":[{}]}}\
+                 ,{{\"name\":\"_mta-sts.{domain}\",\"type\":\"TXT\",\
+                 \"value\":\"v=STSv1; id={};\",\"found\":{state}}}",
+                addresses(there),
+                policy.id
+            );
         }
         fields.push(']');
         Ok(Answer { fields, well })

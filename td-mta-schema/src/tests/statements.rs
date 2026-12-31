@@ -2864,7 +2864,7 @@ pub const STATEMENTS: &[(&str, &str)] = &[
     ("notice_candidates", "relay owner"),
     ("notice_recipients", "relay owner"),
     ("notice_publish", "relay owner"),
-    ("acme_slots", "owner"),
+    ("acme_slots", "acme owner"),
     ("acme_profile", "acme owner"),
     ("acme_claim", "acme owner"),
     ("acme_save", "acme owner"),

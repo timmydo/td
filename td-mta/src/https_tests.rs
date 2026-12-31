@@ -260,6 +260,7 @@ fn https_enforces_auth_origin_framing_revocation_and_idle_deadlines() {
                 handshakes: &handshakes,
                 authentication: &authentication,
                 origins: &[Origin::parse(&origin_text).unwrap()],
+                mta_sts: &[],
                 resources: &resource,
                 timeouts: &timeouts,
                 clock: clock.clone(),
@@ -648,6 +649,7 @@ fn stopped_upload_receipt(late: Option<bool>) {
                 handshakes: &handshakes,
                 authentication: &devices,
                 origins: &[Origin::parse(&origin_text).unwrap()],
+                mta_sts: &[],
                 resources: &resource,
                 timeouts: &timeouts,
                 clock: clock.clone(),
@@ -813,6 +815,7 @@ fn download_failures_release_shared_slot_and_shutdown_joins_streaming() {
                 handshakes: &handshakes,
                 authentication: &devices,
                 origins: &[Origin::parse(&origin_text).unwrap()],
+                mta_sts: &[],
                 resources: &resource,
                 timeouts: &timeouts,
                 clock: clock.clone(),
@@ -1182,7 +1185,7 @@ fn account_and_allowed_origin_select_private_session_and_backend() {
         let row = (0..rows.len()).filter_map(|i| rows.listener(i).unwrap()).find(|r| r.kind == Kind::Https).unwrap();
         let listeners = [BoundListener::new(socket, row, &lease).unwrap()];
         let server = Https { backends: &[&first, &second, &first_alias, &second_alias], listeners: &listeners, policies: &lease,
-            handshakes: &handshakes, authentication: &Accounts, origins: &[Origin::parse(&origin_text).unwrap(), Origin::parse(&alias_text).unwrap()],
+            handshakes: &handshakes, authentication: &Accounts, origins: &[Origin::parse(&origin_text).unwrap(), Origin::parse(&alias_text).unwrap()], mta_sts: &[],
             resources: &resource, timeouts: &timeouts, clock: clock.clone(), ready: &|| ready.store(true, Ordering::Release) };
         std::thread::scope(|scope| {
             let worker = scope.spawn(|| server.run(&control));
@@ -1300,6 +1303,132 @@ fn account_and_allowed_origin_select_private_session_and_backend() {
             worker.join().unwrap().unwrap();
         });
     }).unwrap();
+}
+
+#[test]
+fn a_policy_is_served_to_everybody_under_its_own_name_and_path_only() {
+    use crate::{config::policy::Mode, mta_sts::Policy};
+    struct Nobody;
+    impl http_auth::Authenticator for Nobody {
+        fn authenticate(
+            &self,
+            _: &str,
+            _: &[u8],
+            _: Deadline,
+        ) -> Result<Option<http_auth::Principal>, Error> {
+            Ok(None)
+        }
+    }
+    let _serial = serial();
+    let material = Material::new();
+    let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = socket.local_addr().unwrap();
+    let origin_text = local_origin(address);
+    let source = local_source(address, &origin_text);
+    let lease = material.published(&source);
+    let resolved = resolved(&source);
+    let resource = Limits::default().plan().unwrap();
+    let admission = DiskLimits::default()
+        .plan(&resource, WorkLimits::default(), ViewMode::OnlineBackground)
+        .unwrap();
+    let timeouts = NetworkLimits::default().plan(&admission).unwrap();
+    let clock = now();
+    let handshakes = HandshakePool::new(2).unwrap();
+    let budget = td_alloc::Budget::new(1 << 20).unwrap();
+    let policy =
+        |domain, mode, age| Policy::new(&budget, domain, mode, "mx.example.test", age).unwrap();
+    let policies = [
+        policy("one.test", Mode::Testing, 86400),
+        policy("two.test", Mode::Enforce, 60),
+    ];
+    let ready = AtomicBool::new(false);
+    let control = Control::default();
+    resolved
+        .candidate()
+        .with_graph(|records, graph| {
+            let rows = records.view(graph).unwrap().listeners().unwrap();
+            let row = (0..rows.len())
+                .filter_map(|index| rows.listener(index).unwrap())
+                .find(|row| row.kind == Kind::Https)
+                .unwrap();
+            let listeners = [BoundListener::new(socket, row, &lease).unwrap()];
+            let server = Https {
+                backends: &[],
+                listeners: &listeners,
+                policies: &lease,
+                handshakes: &handshakes,
+                authentication: &Nobody,
+                origins: &[Origin::parse(&origin_text).unwrap()],
+                mta_sts: &policies,
+                resources: &resource,
+                timeouts: &timeouts,
+                clock: clock.clone(),
+                ready: &|| ready.store(true, Ordering::Release),
+            };
+            std::thread::scope(|scope| {
+                let worker = scope.spawn(|| server.run(&control));
+                let stop = Stop(&control);
+                wait(|| ready.load(Ordering::Acquire));
+                let ask = |line: &str, host: &str, more: &str| {
+                    let mut peer = client(address, &lease, &clock);
+                    let head = format!("{line} HTTP/1.1\r\nHost: {host}\r\n{more}\r\n");
+                    send(&mut peer, head.as_bytes());
+                    full_reply(&mut peer)
+                };
+                let get = "GET /.well-known/mta-sts.txt";
+                for host in ["mta-sts.one.test", "MTA-STS.one.test:443"] {
+                    let (status, head, body) = ask(get, host, "");
+                    assert_eq!(status, 200);
+                    let plain = "Content-Type: text/plain";
+                    assert!(head.lines().any(|line| line == plain), "{head}");
+                    assert_eq!(
+                        body,
+                        "version: STSv1\nmode: testing\nmx: mx.example.test\nmax_age: 86400\n"
+                    );
+                }
+                let (status, _, body) = ask(get, "mta-sts.two.test", "");
+                assert_eq!((status, body.as_str()), (200, policies[1].body.as_str()));
+                assert!(body.contains("\nmode: enforce\n"));
+                let here = format!("localhost:{}", address.port());
+                for (line, host, more, expected) in [
+                    // No other host, and not the one of td-mail.
+                    (get, "mta-sts.three.test", "", 421),
+                    (get, "one.test", "", 421),
+                    (get, "mta-sts.one.test:444", "", 421),
+                    (get, here.as_str(), "", 401),
+                    // No other path or method.
+                    ("GET /", "mta-sts.one.test", "", 404),
+                    (
+                        "GET /.well-known/mta-sts.txt?a",
+                        "mta-sts.one.test",
+                        "",
+                        404,
+                    ),
+                    ("GET /.well-known/jmap", "mta-sts.one.test", "", 404),
+                    (
+                        "POST /jmap/api",
+                        "mta-sts.one.test",
+                        "Content-Length: 0\r\n",
+                        404,
+                    ),
+                    (
+                        "POST /.well-known/mta-sts.txt",
+                        "mta-sts.one.test",
+                        "Content-Length: 0\r\n",
+                        405,
+                    ),
+                ] {
+                    let (status, head, body) = ask(line, host, more);
+                    assert_eq!(status, expected, "{line} {host}");
+                    assert_eq!(body, "", "{line} {host}");
+                    let allowed = head.lines().any(|line| line == "Allow: GET");
+                    assert_eq!(allowed, status == 405, "{head}");
+                }
+                drop(stop);
+                worker.join().unwrap().unwrap();
+            });
+        })
+        .unwrap();
 }
 
 #[test]
@@ -1424,7 +1553,7 @@ fn exercise_body_pool(transfers: u64) {
         let server = Https {
             backends: &[&backend], listeners: &listeners, policies: &lease,
             handshakes: &handshakes, authentication: &devices,
-            origins: &[Origin::parse(&origin_text).unwrap()], resources: &resource,
+            origins: &[Origin::parse(&origin_text).unwrap()], mta_sts: &[], resources: &resource,
             timeouts: &timeouts, clock: clock.clone(), ready: &|| ready.store(true, Ordering::Release),
         };
         std::thread::scope(|scope| {
@@ -1603,7 +1732,7 @@ fn push_budget(streams_first: bool) {
         let server = Https {
             backends: &[&backend], listeners: &listeners, policies: &lease,
             handshakes: &handshakes, authentication: &authentication,
-            origins: &[Origin::parse(&origin_text).unwrap()], resources: &resource,
+            origins: &[Origin::parse(&origin_text).unwrap()], mta_sts: &[], resources: &resource,
             timeouts: &timeouts, clock: clock.clone(), ready: &|| ready.store(true, Ordering::Release),
         };
         std::thread::scope(|scope| {

@@ -15,13 +15,14 @@ use td_mta::{
     account_configuration::{self as edits, Edit, Full, SmartHost},
     config::{
         identities::MAX_ACCOUNTS,
+        policy::{Mode, MAX_AGE},
         routing::{MAX_ALIASES, MAX_DOMAINS},
     },
     ids::{AccountId, DeviceId, IdentityId},
     machine::{Listening, Machine},
-    network_time, ports,
+    mta_sts, network_time, ports,
     schema_step::{self, Database, Place, State},
-    tddb::{self, MailSchema, Owner, Store},
+    tddb::{self, MailSchema, Owner, Store, MAX_POLICIES},
 };
 
 mod backup;
@@ -412,7 +413,8 @@ account-copy ADDRESS URL USER [--new-address] [--trash NUMBER] < PASSWORD | \
 account-copy ADDRESS URL USER --only-new [--new-address] [--without NUMBER] < PASSWORD | \
 account-copy ADDRESS URL USER --back-to-copying [--new-address] [--trash NUMBER] < PASSWORD | \
 account-copy-stop ADDRESS | \
-account-copy-report ADDRESS | device-create ADDRESS LABEL | device-list ADDRESS | device-revoke ADDRESS ID | route-repair | dns | status | logs [COUNT] | \
+account-copy-report ADDRESS | device-create ADDRESS LABEL | device-list ADDRESS | device-revoke ADDRESS ID | \
+mta-sts-set DOMAIN testing|enforce|none|off [SECONDS] | route-repair | dns | status | logs [COUNT] | \
 backup-key-set < PUBLIC-KEY | backup | restore < BACKUP";
 
 /// All of the standard input, up to `most` bytes.
@@ -501,6 +503,9 @@ fn execute(options: &Options) -> Result<Option<Answer>, Refusal> {
         (["device-list", address, "", _], _) if !address.is_empty() => context.devices(address)?,
         (["device-revoke", address, id, ""], _) if !id.is_empty() => {
             context.revoke_device(address, id)?
+        }
+        (["mta-sts-set", domain, mode, age], "") if !mode.is_empty() => {
+            context.set_policy(domain, mode, age)?
         }
         (["route-repair", "", ..], _) => context.repair()?,
         (["dns", "", ..], _) => context.dns()?,
@@ -891,6 +896,108 @@ impl<'a> Context<'a> {
         let account = self.known(&mut owner, address)?;
         let revoked = owner.revoke_device(account, id)?;
         Ok(format!(",\"revoked\":{revoked}").into())
+    }
+
+    /// Announce to the servers that send to `domain` how safely they can.
+    fn set_policy(&self, domain: &str, mode: &str, age: &str) -> Result<Answer, Refusal> {
+        let mode = Mode::parse(mode).ok_or_else(|| {
+            Refusal::new("arguments", "mode", "it is testing, enforce, none or off")
+        })?;
+        let age = match age {
+            "" => None,
+            age => {
+                let age = age.parse().ok().filter(|age| u64::from(*age) <= MAX_AGE);
+                Some(age.ok_or_else(|| {
+                    Refusal::new(
+                        "arguments",
+                        "age",
+                        "seconds, and at most a year of 31557600",
+                    )
+                })?)
+            }
+        };
+        let (_lock, mut owner) = self.changing()?;
+        let old = owner.selected()?;
+        let text = edits::set_mta_sts(&old.text, domain, mode, age).map_err(|error| {
+            let mut why = Refusal::from(error);
+            if error == edits::Error::Missing {
+                why.help = "no address here is in this domain: account-list shows all".into();
+            }
+            why
+        })?;
+        if mode != Mode::Off {
+            self.may_announce(&mut owner, &old.text, domain, mode)?;
+        }
+        owner.select(&old, &text, &self.machine)?;
+        let policies = owner.policies(&text, &self.machine)?;
+        let mut policies = policies.iter();
+        let shown = policies.find(|policy| policy.domain.eq_ignore_ascii_case(domain));
+        let shown = match shown {
+            Some(policy) => self.worded(format_args!(
+                ",\"policy\":\"https://{}{}{}\",\"id\":\"{}\"",
+                mta_sts::HOST,
+                json_text(&policy.domain),
+                mta_sts::PATH,
+                policy.id
+            ))?,
+            None => String::new(),
+        };
+        let fields = self.worded(format_args!(
+            ",\"domain\":\"{}\",\"mode\":\"{}\"{shown}",
+            json_text(domain),
+            mode.name()
+        ))?;
+        Ok(fields.into())
+    }
+
+    /// Whether `domain` can have a policy of this mode.
+    fn may_announce(
+        &self,
+        owner: &mut Owner<'_>,
+        configuration: &[u8],
+        domain: &str,
+        mode: Mode,
+    ) -> Result<(), Refusal> {
+        if owner.certificate(&self.machine.certificate)?.is_none() {
+            return Err(Refusal::new(
+                "configuration",
+                "terms",
+                "a policy is served with a certificate of its own: accept-terms comes first",
+            ));
+        }
+        let (mut others, mut before) = (0, None);
+        edits::mta_sts(configuration, |other, mode| {
+            if other.eq_ignore_ascii_case(domain) {
+                before = Mode::parse(mode);
+            } else {
+                others += 1;
+            }
+            Ok(())
+        })?;
+        if others >= MAX_POLICIES {
+            return Err(Refusal::new(
+                "configuration",
+                "policies",
+                self.worded(format_args!(
+                    "{MAX_POLICIES} domains have a policy, the most that can: off takes one away"
+                ))?,
+            ));
+        }
+        // Mail would stay away for as long as the policy is remembered.
+        if mode == Mode::Enforce && before != Some(Mode::Enforce) {
+            let now = owner.now()?;
+            let asked = self.machine.policy(self.store.budget, domain)?;
+            let own = owner.certificate(&asked.certificate)?;
+            if !own.is_some_and(|own| own.generation > 0 && now < own.expires_ms) {
+                return Err(Refusal::new(
+                    "configuration",
+                    "not-served",
+                    "there is no certificate for this policy yet: set testing first, and \
+                     enforce once status no longer names mta-sts and dns finds its records",
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn repair(&self) -> Result<Answer, Refusal> {

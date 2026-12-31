@@ -857,13 +857,8 @@ fn apply_context(
             targets.policy.account(id, c.at).map_err(Error::from_policy)
         }
         Section::Domain => {
-            let mode = match c.text("mta_sts")?.unwrap_or("off") {
-                "off" => policy::Mode::Off,
-                "testing" => policy::Mode::Testing,
-                "enforce" => policy::Mode::Enforce,
-                "none" => policy::Mode::None,
-                _ => return Err(c.value_error("mta_sts")),
-            };
+            let mode = policy::Mode::parse(c.text("mta_sts")?.unwrap_or("off"))
+                .ok_or_else(|| c.value_error("mta_sts"))?;
             targets
                 .policy
                 .domain(

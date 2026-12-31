@@ -94,6 +94,7 @@ pub mod jmap_session;
 pub mod limits;
 pub mod machine;
 pub mod mailbox_response;
+pub mod mta_sts;
 pub mod network_time;
 pub use td_mime::attribute as mime_attribute;
 pub use td_mime::base64 as mime_base64;

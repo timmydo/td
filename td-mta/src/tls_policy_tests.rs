@@ -703,19 +703,45 @@ fn exchange(
     server: &str,
     source: Arc<SwitchClock>,
 ) -> Result<(), Error> {
+    let relay = TlsPolicies::relay(lease)?;
+    let client = TlsPolicies::resolve(lease, relay)?.session()?;
+    exchange_with(client, lease, server, source)
+}
+
+/// Whether a client that trusts `root` is shown a certificate for `name`.
+pub(crate) fn shows(
+    lease: &GenerationLease<TlsPolicies>,
+    server: &str,
+    root: &[u8],
+    name: &str,
+) -> bool {
+    let clock = Arc::new(crate::clock::RuntimeClock::new());
+    let time = crate::clock::TlsClockSource::new(clock.clone());
+    let trust = TrustStore::from_pem(root).unwrap();
+    let time = Arc::new(ClockHandle::new(time));
+    let config = ClientConfig::new(&trust, time, TlsProtocol::Http1).unwrap();
+    let client = TlsSession::client(Arc::new(config), name).unwrap();
+    exchange_with(client, lease, server, clock).is_ok()
+}
+
+fn exchange_with(
+    client: TlsSession,
+    lease: &GenerationLease<TlsPolicies>,
+    server: &str,
+    source: Arc<dyn Clock>,
+) -> Result<(), Error> {
     use crate::{ports::Deadline, tls_io::TlsIo, transport::TcpTransport};
     use std::net::{TcpListener, TcpStream};
-    let relay = TlsPolicies::relay(lease)?;
     let server = TlsPolicies::listener(lease, server)?;
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let left = TcpStream::connect(listener.local_addr()?)?;
     let (right, _) = listener.accept()?;
-    let deadline = Deadline::after(Tick(0), 1000)?;
-    let wrap = |stream, id| {
+    let deadline = Deadline::after(source.monotonic()?, 60_000)?;
+    let wrap = |stream, session| {
         let (input, output) = buffers();
         TlsIo::new(
             TcpTransport::from_stream(stream).unwrap(),
-            TlsPolicies::resolve(lease, id).unwrap().session().unwrap(),
+            session,
             source.clone(),
             deadline,
             deadline,
@@ -724,8 +750,8 @@ fn exchange(
         )
         .unwrap()
     };
-    let mut client = wrap(left, relay);
-    let mut server = wrap(right, server);
+    let mut client = wrap(left, client);
+    let mut server = wrap(right, TlsPolicies::resolve(lease, server)?.session()?);
     for _ in 0..100_000 {
         let c = client.handshake()?;
         let s = server.handshake()?;

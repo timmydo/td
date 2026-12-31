@@ -7,10 +7,11 @@ use crate::{
         outbound::{resolver_address, MAX_RESOLVERS},
         values,
     },
+    mta_sts,
     ports::Error,
 };
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use td_alloc::{format_into, push_in, string_in, write_fmt_in, Budget};
+use td_alloc::{format_in, format_into, push_in, string_in, write_fmt_in, Budget};
 
 /// Where the two listening services listen.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -54,6 +55,42 @@ pub struct Machine {
     text: String,
 }
 
+/// A certificate for one host of its own, and what it is asked for.
+pub struct Asked {
+    pub certificate: String,
+    pub acme: Settings,
+}
+
+impl Asked {
+    /// Ask for `host` whom these settings ask, and in the same name.
+    pub fn new(budget: &Budget, settings: &Settings, host: &str) -> Result<Self, Error> {
+        let own = |text| string_in(budget, text).map_err(|_| Error::Capacity);
+        let mut host = own(host)?;
+        host.make_ascii_lowercase();
+        let mut names = Vec::new();
+        push_in(budget, &mut names, host).map_err(|_| Error::Capacity)?;
+        let acme = Settings {
+            directory: own(&settings.directory)?,
+            contact: own(&settings.contact)?,
+            names,
+        };
+        Ok(Self {
+            certificate: certificate(budget, &acme)?,
+            acme,
+        })
+    }
+}
+
+/// The name in the store of the certificate that these settings ask for.
+fn certificate(budget: &Budget, acme: &Settings) -> Result<String, Error> {
+    let identity = acme.identity().map_err(|_| Error::Invalid)?;
+    let mut name = string_in(budget, "c").map_err(|_| Error::Capacity)?;
+    for byte in identity.iter().take(16) {
+        write_fmt_in(budget, &mut name, format_args!("{byte:02x}")).map_err(|_| Error::Capacity)?;
+    }
+    Ok(name)
+}
+
 impl Machine {
     /// `line` holds the host name, the contact address and the directory
     /// URL of the certificate authority. `resolvers` is a resolv.conf.
@@ -78,15 +115,11 @@ impl Machine {
             contact: own(contact)?,
             names,
         };
-        let identity = acme.identity().map_err(|_| Error::Invalid)?;
+        let certificate = certificate(budget, &acme)?;
         let mut text = String::new();
         let write = |text: &mut String, part: std::fmt::Arguments<'_>| {
             write_fmt_in(budget, text, part).map_err(|_| Error::Capacity)
         };
-        let mut certificate = own("c")?;
-        for byte in identity.iter().take(16) {
-            write(&mut certificate, format_args!("{byte:02x}"))?;
-        }
         let mut add = |part: std::fmt::Arguments<'_>| write(&mut text, part);
         let Listening { smtp, https } = listening;
         let (directory, contact) = (Quoted(directory), Quoted(contact));
@@ -138,6 +171,14 @@ impl Machine {
         })
     }
 
+    /// The certificate for the host that serves the policy of `domain`. It is
+    /// one of its own, so that a name that DNS does not have here stops no
+    /// other.
+    pub fn policy(&self, budget: &Budget, domain: &str) -> Result<Asked, Error> {
+        let host = format_in(budget, format_args!("{}{domain}", mta_sts::HOST));
+        Asked::new(budget, &self.acme, &host.map_err(|_| Error::Capacity)?)
+    }
+
     /// The part of a configuration that this is.
     pub fn text(&self) -> &str {
         &self.text
@@ -187,6 +228,20 @@ mod tests {
         ] {
             assert!(machine(line, resolvers).is_err(), "{line}");
         }
+    }
+
+    #[test]
+    fn a_policy_host_has_a_certificate_of_its_own() {
+        let budget = Budget::new(1 << 20).unwrap();
+        let machine = machine(LINE, "nameserver 192.0.2.1\n").unwrap();
+        let own = |domain| machine.policy(&budget, domain).unwrap();
+        let one = own("Example.test");
+        assert_eq!(one.acme.names, ["mta-sts.example.test"]);
+        assert_eq!(one.certificate, own("example.test").certificate);
+        assert_ne!(one.certificate, machine.certificate);
+        assert_ne!(one.certificate, own("other.test").certificate);
+        let again = Asked::new(&budget, &machine.acme, "mail.example.test").unwrap();
+        assert_eq!(again.certificate, machine.certificate);
     }
 
     #[test]

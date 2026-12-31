@@ -418,7 +418,7 @@ time. Everything else here that goes by age goes by the store's own clock.
 | devices | 256 that may be used, an account: `device_create` | `device-create` | `device-revoke`; the row goes with the next one made after 30 days | the command says so |
 | config_materials, material_bindings, certificate_bindings | none: what one configuration names | a password or certificate set | the next selection | - |
 | config_versions, config_selection | none: the texts of the last 32 selections, at most 192 KiB each | an operator's change | the next selection, 64 at a time | - |
-| acme_profiles | 16 sets of the certificate's names | `accept-terms` for a new one | the same command first forgets all but the one the services show | - |
+| acme_profiles | 16: the server's certificate and those of 15 hosts that serve a policy | `accept-terms` for a new name, `mta-sts-set` for one more domain | `accept-terms` and every change of the configuration first forget those that nothing needs; `mta-sts-set DOMAIN off` makes room | - |
 | application_logs, application_log_state | a ring of 65,536, and 600 a minute | an event | the oldest is written over; 30 days | events past 600 a minute are counted, not kept |
 | copies | one row an account, with one report; one of them open, in the store: `copy_open` | `account-copy` | nothing; the copy that is open ends, or `account-copy-stop` | the command names the account whose copy is open |
 | copied | none: a row for each folder, thread and message there | the copy | one of a folder whose place another took; else none | the store grows by the row and its index, about 400 bytes a message |

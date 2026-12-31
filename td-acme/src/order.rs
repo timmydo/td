@@ -51,6 +51,9 @@ impl Settings {
 
 /// Secrets deliberately have no Debug implementation; database storage is private.
 pub struct State {
+    /// The host that the certificate is for, if whoever keeps the state would
+    /// not know it otherwise.
+    pub name: String,
     pub account_key: String,
     pub account: String,
     pub order: String,
@@ -90,6 +93,7 @@ fn generate_key() -> Result<String, Error> {
 impl State {
     pub fn initial() -> Result<Self, Error> {
         Ok(Self {
+            name: String::new(),
             account_key: generate_key()?,
             account: String::new(),
             order: String::new(),
@@ -105,7 +109,11 @@ impl State {
         })
     }
     pub fn encode(&self) -> Vec<u8> {
-        ObjectBuilder::new()
+        let mut state = ObjectBuilder::new();
+        if !self.name.is_empty() {
+            state = state.set("name", self.name.as_str());
+        }
+        state
             .set("account_key", self.account_key.as_str())
             .set("account", self.account.as_str())
             .set("order", self.order.as_str())
@@ -134,6 +142,10 @@ impl State {
                 .ok_or(Error::Invalid)
         };
         let state = Self {
+            name: match json.get("name") {
+                Some(_) => text("name")?,
+                None => String::new(),
+            },
             account_key: text("account_key")?,
             account: text("account")?,
             order: text("order")?,
