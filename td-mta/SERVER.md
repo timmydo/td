@@ -613,6 +613,15 @@ not start for longer: it says what it waits for. `status` calls a service
 time before, until it has run for ten minutes. It then ends again and again,
 which updates, reboots and changed settings do not explain.
 
+The files in `/var/log/svc` are not for `operator`, which runs the server's own
+commands only. The machine's login reads them, the `--user` that
+[its image](#the-image) was built for, and can change nothing there. The name
+of the file is that of the service, as in `mta-web.log` or `mta-relay.log`:
+
+```text
+ssh NAME@HOST /bin/cat /var/log/svc/mta-web.log
+```
+
 | `attention` | What to do |
 | --- | --- |
 | `no-smart-host`, `no-account`, `terms-not-accepted` | the setup is not finished |
@@ -624,8 +633,8 @@ which updates, reboots and changed settings do not explain.
 | `no-network-time` | mail comes and goes, but what cannot be sent is never given up; `network_time_last_heard` says since when; see the time service |
 | `account-nearly-full` | an account has used four fifths of what it may hold, and a full one takes no mail: delete mail there, and empty its Trash |
 | `store-clock-ahead` | the store has seen a time that is still to come, so nothing refused is tried again before then |
-| `services` | a service is silent, unreachable, does not get past its start, starts again and again, or cannot reach the store: `services` says which one, and its file in `/var/log/svc` why |
-| `configuration-refused` | a service cannot use the configuration: its file in `/var/log/svc` says why, and the operator command that set it can set it again |
+| `services` | a service is silent, unreachable, does not get past its start, starts again and again, or cannot reach the store: `services` says which one, and [its file](#monitoring) in `/var/log/svc` why |
+| `configuration-refused` | a service cannot use the configuration: [its file](#monitoring) in `/var/log/svc` says why, and the operator command that set it can set it again |
 | `store-nearly-full` | four fifths of the store are used, or the disk has less room than a backup needs |
 | `backup` | the last backup is older than a day and a half, or there is none |
 | `account-copy` | the copy of an account needs a person, or nothing of it has moved for an hour: `copies` has its state, and [Running a copy](#running-a-copy) says what each means |
@@ -718,7 +727,7 @@ better than it is.
 | `no room: N MiB more` | the disk has to be bigger by so much first |
 | `more than the store may hold` | the store ends at 256 GiB: something has to be deleted there or here first |
 | `another account than before` | the user there has another account than the one that was copied |
-| `failed` | the store did not take it: look into `/var/log/svc/mta-copy.log` |
+| `failed` | the store did not take it: look into [`/var/log/svc/mta-copy.log`](#monitoring) |
 | `stopped` | by `account-copy-stop`, or by a restore in the middle of it: `account-copy` goes on with it |
 
 ### The switch
