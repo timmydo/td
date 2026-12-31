@@ -30,8 +30,8 @@ use crate::lineage::{
 use crate::message;
 use crate::policy;
 use crate::registry::{
-    Bus, DescriptorCharge, Descriptors, Outbox, Overflow, PortalActivation, PortalRequested,
-    QueuedFrame, Rejected, Released, Routing,
+    Bus, Credentials, DescriptorCharge, Descriptors, Outbox, Overflow, PortalActivation,
+    PortalRequested, QueuedFrame, Rejected, Released, Routing,
 };
 use crate::sys::{self, PeerCredential};
 use crate::wire::{WireError, Writer};
@@ -305,7 +305,7 @@ impl FreightCharge {
 fn charge_under_pressure(
     mut refusal: DescriptorRefusal,
     mut take: impl FnMut() -> Result<FreightCharge, DescriptorRefusal>,
-    mut relieve: impl FnMut() -> Option<String>,
+    mut relieve: impl FnMut() -> Option<()>,
 ) -> (Result<FreightCharge, DescriptorRefusal>, usize) {
     let mut relieved = 0usize;
     loop {
@@ -819,6 +819,8 @@ pub enum Ended {
     NoInboxMemory,
     /// The broker cannot safely relay the call without tracking its reply.
     NoPendingMemory,
+    /// A requested name list or credential snapshot could not be stored.
+    NoQueryMemory,
     /// This peer's match request could not be stored.
     NoMatchMemory,
     /// An ownership change or handover notice could not be stored.
@@ -1730,8 +1732,7 @@ impl<'a> Connection<'a> {
                 if !self.takes(message, "")? {
                     return Ok(());
                 }
-                let guid = self.guid.to_string();
-                self.answer(message, "s", move |writer| writer.string(&guid))
+                self.answer(message, "s", |writer| writer.string(self.guid))
             }
             "ListNames" if here && on(BUS_NAME) => {
                 if !self.takes(message, "")? {
@@ -1740,12 +1741,16 @@ impl<'a> Connection<'a> {
                 // One lock, not two: a connection joining or a name
                 // changing hands between two acquisitions would produce a
                 // list that never described the bus at any instant.
-                let mut names = vec![BUS_NAME.to_string()];
-                names.extend(self.bus.all_names());
-                names.retain(|name| self.may_see(name));
-                self.answer(message, "as", move |writer| {
+                let names = self
+                    .bus
+                    .all_names(&self.admission)
+                    .map_err(|_| Ended::NoQueryMemory)?;
+                self.answer(message, "as", |writer| {
                     writer.array("s", |inner| {
-                        for name in &names {
+                        for name in std::iter::once(BUS_NAME)
+                            .chain(names.iter())
+                            .filter(|name| self.may_see(name))
+                        {
                             inner.string(name)?;
                         }
                         Ok(())
@@ -1771,8 +1776,8 @@ impl<'a> Connection<'a> {
                 let Some(asked) = self.start_service_arguments(message)? else {
                     return Ok(());
                 };
-                let running = self.may_see(&asked)
-                    && (asked == BUS_NAME || self.bus.owner_of(&asked).is_some());
+                let running = self.may_see(asked)
+                    && (asked == BUS_NAME || self.bus.owner_of(asked).is_some());
                 if running {
                     self.answer(message, "u", |writer| {
                         writer.uint32(2);
@@ -1790,8 +1795,8 @@ impl<'a> Connection<'a> {
                 let Some(asked) = self.bus_name_argument(message)? else {
                     return Ok(());
                 };
-                let held = self.may_see(&asked)
-                    && (asked == BUS_NAME || self.bus.owner_of(&asked).is_some());
+                let held = self.may_see(asked)
+                    && (asked == BUS_NAME || self.bus.owner_of(asked).is_some());
                 self.answer(message, "b", move |writer| {
                     writer.bool(held);
                     Ok(())
@@ -1814,22 +1819,17 @@ impl<'a> Connection<'a> {
                 // lookup leaves the refusal's TIMING dependent on the fact
                 // the refusal exists to withhold — and a draft of this arm
                 // resolved first and filtered the result.
-                let owner = if !self.may_see(&asked) {
-                    None
-                } else if asked == BUS_NAME {
-                    Some(asked.clone())
-                } else {
-                    self.bus.owner_of(&asked)
-                };
-                if let Some(owner) = owner {
-                    self.answer(message, "s", move |writer| writer.string(&owner))
-                } else {
-                    self.refuse(
-                        message,
-                        "org.freedesktop.DBus.Error.NameHasNoOwner",
-                        "no such connection on this bus",
-                    )
+                if !self.may_see(asked) {
+                    return self.no_such_owner(message);
                 }
+                if asked == BUS_NAME {
+                    return self.answer(message, "s", |writer| writer.string(BUS_NAME));
+                }
+                let owner = self.bus.owner_of(asked);
+                let Some(unique) = owner.as_ref().and_then(|owner| owner.as_str()) else {
+                    return self.no_such_owner(message);
+                };
+                self.answer(message, "s", |writer| writer.string(unique))
             }
             // What the kernel says about whoever is behind a name. td's
             // confinement story rests on this being the broker's answer rather
@@ -1840,7 +1840,7 @@ impl<'a> Connection<'a> {
                 let Some(asked) = self.bus_name_argument(message)? else {
                     return Ok(());
                 };
-                match self.credentials_for(&asked) {
+                match self.credentials_for(asked) {
                     // A uid of 0 is root, not "unknown", so this needs no
                     // guard where the pid below does.
                     Some((uid, _)) => self.answer(message, "u", move |writer| {
@@ -1854,7 +1854,7 @@ impl<'a> Connection<'a> {
                 let Some(asked) = self.bus_name_argument(message)? else {
                     return Ok(());
                 };
-                match self.credentials_for(&asked) {
+                match self.credentials_for(asked) {
                     None => self.no_such_owner(message),
                     Some((_, pid)) => match self.pid_to_tell(pid) {
                         Some(pid) => self.answer(message, "u", move |writer| {
@@ -1884,8 +1884,8 @@ impl<'a> Connection<'a> {
                 // whose pid was not knowable, and the second refused the whole
                 // call and threw away a uid the kernel HAD reported. An entry
                 // that is absent says "not known"; a zero says "pid zero".
-                match self.about(&asked) {
-                    Some((uid, pid, app_id)) => {
+                match self.about(asked)? {
+                    Some(Credentials { uid, pid, app_id }) => {
                         let pid = self.pid_to_tell(pid);
                         self.answer(message, "a{sv}", move |writer| {
                             writer.array("{sv}", |array| {
@@ -2028,7 +2028,7 @@ impl<'a> Connection<'a> {
         // visible name would hand one instance the uid and pid of another the
         // moment two windows shared a grant — reached through a widening that
         // was about names rather than about peers.
-        let name = &self.askable(name)?;
+        let name = self.askable(name)?;
         if name == BUS_NAME {
             // The bus is this process. Reading `/proc/self` rather than calling
             // `getuid` keeps the roster at three syscalls, for the reason
@@ -2070,20 +2070,27 @@ impl<'a> Connection<'a> {
     /// Two lookups would let the name change hands between them and report
     /// one peer's uid and pid beside another peer's application id, which is
     /// the claim `td.AppId` exists to make truthfully.
-    fn about(&self, name: &str) -> Option<(u32, i32, Option<String>)> {
+    fn about(&self, name: &str) -> Result<Option<Credentials>, Ended> {
         // The same narrower gate as `credentials_for`, and for a reason of
         // its own on top: this one also answers `td.AppId`, which names the
         // APPLICATION behind a peer. Telling one sandbox which application
         // holds a name it merely shares a grant with is the disclosure this
         // whole filter exists to prevent.
-        let name = &self.askable(name)?;
+        let Some(name) = self.askable(name) else {
+            return Ok(None);
+        };
         if name == BUS_NAME {
             // The broker has no application id of its own; its uid and pid
             // come from the same place `credentials_for` reads them.
-            let (uid, pid) = self.credentials_for(name)?;
-            return Some((uid, pid, None));
+            return Ok(self.credentials_for(name).map(|(uid, pid)| Credentials {
+                uid,
+                pid,
+                app_id: None,
+            }));
         }
-        self.bus.about(name)
+        self.bus
+            .about(&self.admission, name)
+            .map_err(|_| Ended::NoQueryMemory)
     }
 
     /// Whether this caller may learn that `name` exists.
@@ -2129,13 +2136,13 @@ impl<'a> Connection<'a> {
     /// was admitted for holding it a moment ago. Answering by the caller's
     /// own unique name cannot do that whatever happens in the gap, because
     /// the caller is the peer it describes.
-    fn askable(&self, name: &str) -> Option<String> {
+    fn askable<'n>(&'n self, name: &'n str) -> Option<&'n str> {
         if self.may_ask_credentials(name) {
-            return Some(name.to_string());
+            return Some(name);
         }
         let unique = self.unique.as_deref()?;
-        let mine = self.bus.owner_of(name).as_deref() == Some(unique);
-        mine.then(|| unique.to_string())
+        let owner = self.bus.owner_of(name)?;
+        (owner.as_str()? == unique).then_some(unique)
     }
 
     /// This connection's unique name.
@@ -2224,10 +2231,10 @@ impl<'a> Connection<'a> {
     /// comment said it did not do. It is also not a lookup of the empty
     /// string, which would be answered truthfully and uselessly with "nobody
     /// owns that".
-    fn bus_name_argument(
+    fn bus_name_argument<'msg>(
         &mut self,
-        message: &message::Message<'_>,
-    ) -> Result<Option<String>, Ended> {
+        message: &message::Message<'msg>,
+    ) -> Result<Option<&'msg str>, Ended> {
         if !self.takes(message, "s")? {
             return Ok(None);
         }
@@ -2237,7 +2244,7 @@ impl<'a> Connection<'a> {
             // cannot be owned by anyone, so answering "nobody owns it" is true
             // and unhelpful — it reads as a fact about the bus rather than
             // about the question.
-            Some(text) if crate::name::valid_bus_name(text) => Ok(Some(text.to_string())),
+            Some(text) if crate::name::valid_bus_name(text) => Ok(Some(text)),
             _ => {
                 self.refuse(
                     message,
@@ -2251,10 +2258,10 @@ impl<'a> Connection<'a> {
 
     /// `StartServiceByName(s name, u flags)`, validated for td's no-activation
     /// compatibility answer.
-    fn start_service_arguments(
+    fn start_service_arguments<'msg>(
         &mut self,
-        message: &message::Message<'_>,
-    ) -> Result<Option<String>, Ended> {
+        message: &message::Message<'msg>,
+    ) -> Result<Option<&'msg str>, Ended> {
         if !self.takes(message, "su")? {
             return Ok(None);
         }
@@ -2277,7 +2284,7 @@ impl<'a> Connection<'a> {
             )?;
             return Ok(None);
         }
-        Ok(Some(name.to_string()))
+        Ok(Some(name))
     }
 
     /// `AddMatch` and `RemoveMatch`, including the per-connection count and
@@ -2938,7 +2945,7 @@ impl<'a> Connection<'a> {
 
     /// A method return to whoever sent `message`, with a body this bus writes.
     fn answer<F>(
-        &mut self,
+        &self,
         message: &message::Message<'_>,
         signature: &str,
         fill: F,
@@ -2946,14 +2953,11 @@ impl<'a> Connection<'a> {
     where
         F: FnOnce(&mut Writer) -> Result<(), WireError>,
     {
-        // Cloned so the builder borrows a local: `destination` holds a
-        // reference for as long as the builder lives, and `take_serial` needs
-        // `&mut self` in the middle of it.
-        let mine = self.named()?.to_string();
+        let mine = self.named()?;
         let serial = self.take_serial();
         let mut builder = message::Builder::method_return(message.endian, message.serial)
             .sender(BUS_NAME)
-            .destination(&mine)
+            .destination(mine)
             .serial(serial);
         if !signature.is_empty() {
             builder = builder
@@ -3542,12 +3546,12 @@ impl<'a> Connection<'a> {
         name: &str,
         why: &str,
     ) -> Result<(), Ended> {
-        let mine = self.named()?.to_string();
+        let mine = self.named()?;
         let serial = self.take_serial();
         let reply = message::Builder::error(message.endian, name, message.serial)
             .serial(serial)
             .sender(BUS_NAME)
-            .destination(&mine)
+            .destination(mine)
             .body("s", |writer| writer.string(why))
             .map_err(|error| Ended::Failed(format!("refusal body: {error}")))?
             .encode()
@@ -3588,7 +3592,10 @@ impl<'a> Connection<'a> {
                 let relieved = self.bus.relieve_largest();
                 eprintln!(
                     "td-busd: the bus is {bytes} bytes behind; disconnected {}",
-                    relieved.as_deref().unwrap_or("nobody")
+                    relieved
+                        .as_ref()
+                        .and_then(|name| name.as_str())
+                        .unwrap_or("nobody")
                 );
                 outbox.push_frame(frame)
             }
@@ -3607,7 +3614,7 @@ impl<'a> Connection<'a> {
     }
 
     /// Queue a frame this broker generated for its own peer.
-    fn queue_own(&mut self, frame: Vec<u8>) -> Result<(), Ended> {
+    fn queue_own(&self, frame: Vec<u8>) -> Result<(), Ended> {
         match self.deliver(&Arc::clone(&self.outbox), frame) {
             Ok(()) => Ok(()),
             Err(Overflow::Closed) => Err(Ended::PeerLeft),
@@ -6362,6 +6369,40 @@ mod tests {
             Ended::Refused(why) => assert!(why.contains("Hello twice"), "{why}"),
             other => panic!("a second Hello gave {other:?}"),
         }
+    }
+
+    #[test]
+    fn refused_name_snapshot_preserves_the_directory_and_serves_a_retry() {
+        let bus = Bus::new();
+        let quota = Quota::new();
+        let instances = Instances::new();
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let mut caller =
+            Connection::accept(server, Guid::new(GUID).unwrap(), &quota, &bus, &instances).unwrap();
+        begin_fd_handshake(&mut caller, &mut client);
+        let hello = bus_call("Hello", 1);
+        caller
+            .say_hello(&message::decode(&hello, 0).unwrap().0, true)
+            .unwrap();
+        let unique = caller.named().unwrap().to_string();
+        let name = "org.example.Snapshot";
+        bus.request_name(&unique, name, 0).unwrap();
+        let frames = caller.outbox.frames_pending();
+        let request = bus_call("ListNames", 2);
+        let (list, _) = message::decode(&request, 0).unwrap();
+
+        // Admit the index, then refuse the names it describes.
+        caller.admission = Alloc::new(1);
+        assert!(matches!(
+            caller.bus_method(&list, true),
+            Err(Ended::NoQueryMemory)
+        ));
+        assert_eq!(caller.outbox.frames_pending(), frames);
+        assert!(bus.holds(&unique, name));
+
+        caller.admission = Alloc::new(2);
+        caller.bus_method(&list, true).unwrap();
+        assert_eq!(caller.outbox.frames_pending(), frames + 1);
     }
 
     /// The bus answers for itself: who is here, who owns a name, and what this
@@ -13654,7 +13695,7 @@ mod tests {
             },
             || {
                 reliefs = reliefs.saturating_add(1);
-                Some(":1.7".to_string())
+                Some(())
             },
         );
         assert!(
@@ -13686,7 +13727,7 @@ mod tests {
         let (outcome, relieved) = charge_under_pressure(
             over(),
             || attempts.next().expect("the script ran out"),
-            || Some(":1.7".to_string()),
+            || Some(()),
         );
         assert!(
             outcome.is_ok(),

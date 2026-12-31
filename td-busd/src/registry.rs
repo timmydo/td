@@ -867,7 +867,7 @@ impl Subscriber {
 const UNIQUE_NAME_BYTES: usize = 3 + 10;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
-struct PeerName {
+pub struct PeerName {
     bytes: [u8; UNIQUE_NAME_BYTES],
     len: u8,
 }
@@ -884,13 +884,35 @@ impl PeerName {
         })
     }
 
-    fn as_str(&self) -> Option<&str> {
+    pub fn as_str(&self) -> Option<&str> {
         std::str::from_utf8(self.bytes.get(..usize::from(self.len))?).ok()
     }
 
     fn matches(&self, name: &str) -> bool {
         usize::from(self.len) == name.len() && self.bytes.get(..name.len()) == Some(name.as_bytes())
     }
+}
+
+/// One directory snapshot, with one span per name in wire order.
+/// The text stays packed while the unique-name spans are sorted.
+#[derive(Default)]
+pub struct NameSnapshot {
+    spans: Vec<(usize, usize)>,
+    text: String,
+}
+
+impl NameSnapshot {
+    pub fn iter(&self) -> impl Iterator<Item = &str> {
+        self.spans
+            .iter()
+            .filter_map(|&(start, end)| self.text.get(start..end))
+    }
+}
+
+pub struct Credentials {
+    pub uid: u32,
+    pub pid: i32,
+    pub app_id: Option<String>,
 }
 
 /// One call that has been routed and not yet answered.
@@ -2124,9 +2146,9 @@ impl Bus {
 
     /// The unique name behind a destination: itself if it is one, the
     /// holder's if it is a well-known name somebody holds.
-    pub fn owner_of(&self, name: &str) -> Option<String> {
+    pub fn owner_of(&self, name: &str) -> Option<PeerName> {
         let directory = self.directory.lock().ok()?;
-        Self::resolve(&directory, name).map(str::to_string)
+        PeerName::copy(Self::resolve(&directory, name)?)
     }
 
     fn resolve<'a>(directory: &'a Directory, name: &str) -> Option<&'a str> {
@@ -2188,24 +2210,50 @@ impl Bus {
     /// Two acquisitions would let a connection join, leave or hand a name on
     /// between them, and answer with a list that described the bus at no
     /// instant — a well-known name whose holder's unique name is missing, say.
-    pub fn all_names(&self) -> Vec<String> {
+    pub fn all_names(&self, storage: &Alloc) -> Result<NameSnapshot, allocation::Error> {
+        let mut names = NameSnapshot::default();
         let Ok(directory) = self.directory.lock() else {
-            return Vec::new();
+            return Ok(names);
         };
-        let mut names: Vec<String> = directory
-            .peers
-            .iter()
-            .map(|peer| peer.unique.clone())
-            .collect();
-        names.sort_by_key(|name| unique_index(name).unwrap_or(u32::MAX));
-        names.extend(
+        let entries = || {
             directory
-                .owned
+                .peers
                 .iter()
-                .filter(|owned| !owned.queue.is_empty())
-                .map(|owned| owned.name.clone()),
-        );
-        names
+                .map(|peer| peer.unique.as_str())
+                .chain(
+                    directory
+                        .owned
+                        .iter()
+                        .filter(|owned| !owned.queue.is_empty())
+                        .map(|owned| owned.name.as_str()),
+                )
+        };
+        let bytes = entries()
+            .try_fold(0usize, |total, name| total.checked_add(name.len()))
+            .ok_or(allocation::Error)?;
+        let count = directory
+            .peers
+            .len()
+            .checked_add(directory.owned.len())
+            .ok_or(allocation::Error)?;
+        allocation::reserve_vec_exact(storage, &mut names.spans, count)?;
+        allocation::reserve_string_in(storage, &mut names.text, bytes)?;
+        for name in entries() {
+            let start = names.text.len();
+            allocation::push_str_in(storage, &mut names.text, name)?;
+            allocation::push_in(storage, &mut names.spans, (start, names.text.len()))?;
+        }
+        let peers = directory.peers.len();
+        drop(directory);
+        let unique = names.spans.get_mut(..peers).ok_or(allocation::Error)?;
+        unique.sort_unstable_by_key(|&(start, end)| {
+            names
+                .text
+                .get(start..end)
+                .and_then(unique_index)
+                .unwrap_or(u32::MAX)
+        });
+        Ok(names)
     }
 
     /// How many connections want `name`, its holder included.
@@ -2290,20 +2338,33 @@ impl Bus {
     /// and `td.AppId` means "the broker established that this connection is
     /// this application", which is exactly the claim a mixed answer would
     /// make falsely.
-    pub fn about(&self, name: &str) -> Option<(u32, i32, Option<String>)> {
-        let directory = self.directory.lock().ok()?;
-        let unique = Self::resolve(&directory, name)?;
+    pub fn about(
+        &self,
+        storage: &Alloc,
+        name: &str,
+    ) -> Result<Option<Credentials>, allocation::Error> {
+        let Ok(directory) = self.directory.lock() else {
+            return Ok(None);
+        };
+        let Some(unique) = Self::resolve(&directory, name) else {
+            return Ok(None);
+        };
         directory
             .peers
             .iter()
             .find(|peer| peer.unique == unique)
             .map(|peer| {
-                (
-                    peer.uid,
-                    peer.pid,
-                    peer.identity.app_id().map(str::to_string),
-                )
+                Ok(Credentials {
+                    uid: peer.uid,
+                    pid: peer.pid,
+                    app_id: peer
+                        .identity
+                        .app_id()
+                        .map(|id| allocation::string_in(storage, id))
+                        .transpose()?,
+                })
             })
+            .transpose()
     }
 
     /// Every unique name currently on the bus, in the order they joined.
@@ -2328,7 +2389,7 @@ impl Bus {
     /// Disconnect whoever is holding the most, which is what applications/bus.md asks for when
     /// the BUS's ceiling is reached: refusing everyone would punish the peers
     /// a policy failure elsewhere has already inconvenienced.
-    pub fn relieve_largest(&self) -> Option<String> {
+    pub fn relieve_largest(&self) -> Option<PeerName> {
         // The victim is chosen under the directory lock and dealt with
         // WITHOUT it. `close_and_settle` waits, briefly, for the victim's
         // writer; doing that with the directory held would stop every route,
@@ -2354,18 +2415,18 @@ impl Bus {
             if worst.outbox.pending() == 0 {
                 return None;
             }
-            (worst.unique.clone(), Arc::clone(&worst.outbox))
+            (PeerName::copy(&worst.unique), Arc::clone(&worst.outbox))
         };
         outbox.close_and_settle(SETTLE);
-        Some(name)
+        name
     }
 
     /// Relieve the connection holding the most descriptor attachments when
     /// the broker-wide open-descriptor budget is full. Without this analogue
     /// of the byte remedy, stalled recipient writers spend the budget and the
     /// next unrelated sender is the connection refused for it.
-    pub fn relieve_largest_descriptors(&self) -> Option<String> {
-        let (name, outbox) = {
+    pub fn relieve_largest_descriptors(&self) -> Option<()> {
+        let outbox = {
             let directory = self.directory.lock().ok()?;
             let worst = directory
                 .peers
@@ -2374,10 +2435,10 @@ impl Bus {
             if worst.outbox.pending_descriptors() == 0 {
                 return None;
             }
-            (worst.unique.clone(), Arc::clone(&worst.outbox))
+            Arc::clone(&worst.outbox)
         };
         outbox.close_and_settle(SETTLE);
-        Some(name)
+        Some(())
     }
 
     #[cfg(test)]
@@ -2625,6 +2686,56 @@ mod tests {
         assert!(bus.route(&cancelled).is_none());
         assert!(bus.route(&replacement).is_some());
         assert_eq!(bus.directory.lock().unwrap().reserved, 0);
+    }
+
+    #[test]
+    fn snapshots_keep_join_order_and_names_across_a_release() {
+        let bus = Bus::new();
+        bus.directory.lock().unwrap().next = 8;
+        let mut sockets = Vec::new();
+        for pid in 5000..5003 {
+            let (client, server) = pair();
+            let outbox = bus.outbox_for(server, fresh_share());
+            bus.join(&outbox, 1000, pid).unwrap();
+            sockets.push(client);
+        }
+        // Leaving swaps :1.10 ahead of :1.9 in the directory.
+        let _ = bus.leave(":1.8");
+        let service = "org.example.Visible";
+        bus.request_name(":1.10", service, 0).unwrap();
+        let names = bus.all_names(&Alloc::new(2)).unwrap();
+        bus.release_name(":1.10", service).unwrap();
+        assert_eq!(names.iter().collect::<Vec<_>>(), [":1.9", ":1.10", service]);
+        assert_eq!(
+            bus.all_names(&Alloc::new(2))
+                .unwrap()
+                .iter()
+                .collect::<Vec<_>>(),
+            [":1.9", ":1.10"]
+        );
+    }
+
+    #[test]
+    fn refused_application_id_copy_keeps_the_original_credentials() {
+        let bus = Bus::new();
+        let (_client, server) = pair();
+        let outbox = bus.outbox_for(server, fresh_share());
+        let identity = Identity::Jailed {
+            app_id: "org.example.Application".into(),
+            instance: "example".into(),
+            owned: Vec::new(),
+        };
+        let storage = Alloc::UNLIMITED;
+        let (name, pending) = bus
+            .reserve(&storage, &outbox, 1000, 4000, &identity)
+            .unwrap();
+        pending.publish().unwrap();
+        assert!(bus.about(&Alloc::new(0), &name).is_err());
+        let data = bus.about(&Alloc::new(1), &name).unwrap().unwrap();
+        assert_eq!(
+            (data.uid, data.pid, data.app_id.as_deref()),
+            (1000, 4000, Some("org.example.Application"))
+        );
     }
 
     #[test]
@@ -3121,8 +3232,8 @@ mod tests {
         let before = bus.queued_bytes();
         let relieved = bus.relieve_largest().expect("somebody was relieved");
         assert_eq!(
-            relieved,
-            names.get(1).cloned().unwrap_or_default(),
+            relieved.as_str(),
+            names.get(1).map(String::as_str),
             "the wrong connection was relieved"
         );
         assert!(

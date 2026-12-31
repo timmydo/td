@@ -305,6 +305,13 @@ fn serve_one(
                     use std::io::Write;
                     let _ = writeln!(std::io::stderr().lock(), "td-busd: dropped {who}: {why}");
                 }
+                transport::Ended::NoQueryMemory => {
+                    use std::io::Write;
+                    let _ = writeln!(
+                        std::io::stderr().lock(),
+                        "td-busd: dropped {who} for lack of directory query storage"
+                    );
+                }
                 transport::Ended::NoMatchMemory => {
                     use std::io::Write;
                     let _ = writeln!(
@@ -1090,7 +1097,7 @@ mod tests {
     #[test]
     fn a_holder_is_told_about_itself_and_not_about_the_name() {
         let transport = strip_comments(source("transport"));
-        let Some(from) = transport.find("fn askable(") else {
+        let Some(from) = transport.find("fn askable<'n>(") else {
             panic!(
                 "askable is gone, so the holder exemption moved somewhere \
                     this test does not watch"
@@ -1102,7 +1109,11 @@ mod tests {
         };
         let body = body.get(..span).unwrap_or("");
         assert!(
-            body.contains("mine.then(|| unique.to_string())"),
+            body.contains("let unique = self.unique.as_deref()?;")
+                && body.contains("let owner = self.bus.owner_of(name)?;")
+                && body
+                    .trim_end()
+                    .ends_with("(owner.as_str()? == unique).then_some(unique)"),
             "the holder exemption answers about a name rather than about the \
              caller, so the peer it describes is whoever holds that name when \
              the second lookup runs: {body}"

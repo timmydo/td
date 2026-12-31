@@ -1537,6 +1537,12 @@ answer about whoever is behind the name. The destination a caller wrote is
 not rewritten on the way — a name is how the caller addressed it and the
 `SENDER` is the broker's word about who answered.
 
+The broker snapshots unique and well-known names for `ListNames`
+under one lock. It checks storage for the name spans and their text
+before copying. A failed snapshot or application ID copy ends just the
+requesting connection with a static diagnostic. It publishes no partial
+directory or credentials.
+
 A call is recorded against the connection the broker RESOLVED rather
 than the name the caller wrote, so a reply from the holder still claims its
 record and a holder's departure still sweeps the calls made to its name.
