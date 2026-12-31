@@ -100,6 +100,78 @@ impl CachedIndex {
         *checksum = hash(Format::Sha256, data).as_bytes().try_into().ok()?;
         Some(self.bytes)
     }
+
+    /// The index of an earlier state of this snapshot, for a caller who
+    /// knows that the earlier pack's entries are the first ones of this
+    /// pack, byte for byte. Each state is its tip, header and size.
+    /// None if this index is not `now`'s, or `then` ends inside an entry
+    /// or holds another number of them, or its tip is no commit among
+    /// them.
+    ///
+    /// The count of links stays this snapshot's: which of them the later
+    /// objects brought is not recorded, and the count only bounds the
+    /// memory that a complete verification takes, from above.
+    pub fn cut_back(
+        &self,
+        admission: &impl Reservations,
+        now: (Id, &[u8; 12], usize),
+        then: (Id, &[u8; 12], usize),
+        digest: [u8; 32],
+        hash: impl Fn(Format, &[u8]) -> Id,
+    ) -> Result<Option<Self>, Error> {
+        let width = now.0.as_bytes().len();
+        let state = |(tip, prefix, size): (Id, &[u8; 12], usize)| {
+            let count = u32::from_be_bytes(*prefix.last_chunk()?) as usize;
+            let end = size.checked_sub(width)?;
+            (tip.as_bytes().len() == width).then_some((tip, count, end))
+        };
+        let (Some((tip, count, end)), Some((old, kept, cut))) = (state(now), state(then)) else {
+            return Ok(None);
+        };
+        let Ok(view) = View::open(tip, count, end, &self.digest, &self.bytes, &hash) else {
+            return Ok(None);
+        };
+        let Some((order, later)) = view.order.split_at_checked(kept) else {
+            return Ok(None);
+        };
+        let place = |rank: &[u8; 4]| u32::from_be_bytes(*rank) as usize;
+        let next = match later.first() {
+            Some(rank) => view.record(place(rank))?.offset,
+            None => end,
+        };
+        // No reader takes an index whose tip is not in it.
+        let inside = |r: Record| r.kind == Kind::Commit && r.offset < cut;
+        if next != cut || !view.find(old).is_ok_and(inside) {
+            return Ok(None);
+        }
+        let size = HEADER + width + kept * (width + 9) + CHECKSUM;
+        let mut bytes = with_capacity_in(admission, size)?;
+        let mut add = |part: &[u8]| extend_from_slice_in(admission, &mut bytes, part);
+        add(MAGIC)?;
+        add(&digest)?;
+        add(old.as_bytes())?;
+        add(&(view.limits.links as u32).to_be_bytes())?;
+        // Both orders stay as they are; the ranks close the gaps.
+        let mut ranks = td_alloc::filled_vec(admission, count, u32::MAX)?;
+        let mut left = 0;
+        for (raw, rank) in view.records.chunks_exact(width + 5).zip(&mut ranks) {
+            if view.parse(raw)?.offset < cut {
+                add(raw)?;
+                *rank = left;
+                left += 1;
+            }
+        }
+        if left as usize != kept {
+            return Ok(None);
+        }
+        for rank in order {
+            let rank = ranks.get(place(rank)).ok_or(Error::Index)?;
+            add(&rank.to_be_bytes())?;
+        }
+        let checksum = hash(Format::Sha256, &bytes);
+        extend_from_slice_in(admission, &mut bytes, checksum.as_bytes())?;
+        Ok(Some(Self { digest, bytes }))
+    }
 }
 
 // The trusted cache can be searched in place after checking its
@@ -484,6 +556,85 @@ mod tests {
                 let short = sealed(old.get(..len).unwrap());
                 assert_eq!(short.take_over(tip, mix), None, "{len} bytes");
             }
+        }
+    }
+
+    #[test]
+    fn an_earlier_index_is_the_start_of_a_later_one() {
+        let a = Alloc::UNLIMITED;
+        let sum = |data: &[u8]| mix(Format::Sha256, data).as_bytes().try_into().unwrap();
+        let object = |n: u8, offset| Object {
+            id: Id::Sha1([n; 20]),
+            kind: if n == 9 { Kind::Blob } else { Kind::Commit },
+            offset,
+            size: 0,
+            depth: 0,
+            crc: 0,
+        };
+        let header = |count: u8| {
+            let mut prefix = *b"PACK\0\0\0\x02\0\0\0\0";
+            *prefix.last_mut().unwrap() = count;
+            prefix
+        };
+        let limits = Limits { links: 7 };
+        let encoded = |tip, objects, digest| {
+            let index = Tip::collect_index(&a, tip, limits, objects).unwrap();
+            index.encode(&a, &digest, sum).unwrap()
+        };
+        // IDs and offsets interleave, so that both orders have gaps.
+        let old = || vec![object(3, 30), object(5, 12), object(9, 21)];
+        let all = [
+            object(1, 60),
+            object(3, 30),
+            object(5, 12),
+            object(6, 40),
+            object(9, 21),
+        ];
+        let (new, tip) = (Id::Sha1([6; 20]), Id::Sha1([3; 20]));
+        let later = CachedIndex {
+            digest: [8; 32],
+            bytes: encoded(new, all.into(), [8; 32]),
+        };
+        // 20 bytes of trailer follow the entries.
+        let now = (new, header(5), 90);
+        type State = (Id, [u8; 12], usize);
+        let cut = |x: State, y: State| {
+            let (now, then) = ((x.0, &x.1, x.2), (y.0, &y.1, y.2));
+            later.cut_back(&a, now, then, [9; 32], mix).unwrap()
+        };
+        let earlier = cut(now, (tip, header(3), 60)).unwrap();
+        assert_eq!(earlier.digest, [9; 32]);
+        assert!(earlier.bytes == encoded(tip, old(), [9; 32]));
+        let same = cut(now, (new, header(5), 90)).unwrap();
+        assert!(
+            same.bytes.get(40..later.bytes.len() - 32)
+                == later.bytes.get(40..later.bytes.len() - 32)
+        );
+        for (why, now, then) in [
+            ("inside an entry", now, (tip, header(3), 61)),
+            ("a later entry", now, (tip, header(3), 80)),
+            ("fewer entries", now, (tip, header(2), 60)),
+            ("more entries", now, (tip, header(6), 90)),
+            ("all, but shorter", now, (new, header(5), 89)),
+            ("no pack", now, (tip, header(3), 19)),
+            ("a later tip", now, (new, header(3), 60)),
+            ("no such tip", now, (Id::Sha1([4; 20]), header(3), 60)),
+            ("not a commit", now, (Id::Sha1([9; 20]), header(3), 60)),
+            ("another format", now, (Id::Sha256([3; 32]), header(3), 60)),
+            ("not this tip", (tip, now.1, now.2), (tip, header(3), 60)),
+            ("not this count", (new, header(4), 90), (tip, header(3), 60)),
+        ] {
+            assert!(cut(now, then).is_none(), "{why}");
+        }
+        for at in 0..later.bytes.len() {
+            let mut damaged = CachedIndex {
+                digest: later.digest,
+                bytes: later.bytes.clone(),
+            };
+            *damaged.bytes.get_mut(at).unwrap() ^= 1;
+            let (now, then) = ((new, &header(5), 90), (tip, &header(3), 60));
+            let cut = damaged.cut_back(&a, now, then, [9; 32], mix);
+            assert!(cut.unwrap().is_none(), "byte {at}");
         }
     }
 

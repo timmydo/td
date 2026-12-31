@@ -651,8 +651,16 @@ impl AgentPush<'_> {
                 Ok(thin.lacks(&mut |id| old.contains(id), Some(r.head.id))?.1)
             })?;
             if forward {
-                let installed =
-                    self.complete(admission, thin, &r.head, &r.name, t, target, tip, trace)?;
+                let installed = self.complete(
+                    admission,
+                    thin,
+                    (&r.head, &r.name),
+                    None,
+                    t,
+                    target,
+                    tip,
+                    trace,
+                )?;
                 return Ok((Base::Current(t), installed));
             }
         }
@@ -667,16 +675,28 @@ impl AgentPush<'_> {
             .ok_or(Rejection::Unrelated)?;
         if Some(at) == self.main_at {
             let installed = self.complete(
-                admission, thin, &main.head, &main.name, 0, target, tip, trace,
+                admission,
+                thin,
+                (&main.head, &main.name),
+                None,
+                0,
+                target,
+                tip,
+                trace,
             )?;
             return Ok((Base::Current(0), installed));
         }
         let (head, at) = self.past(admission, at)?;
+        // Main's index holds that of its past state. Only without it is the
+        // whole state verified again.
+        let index = self
+            .objects
+            .cut_back(admission, &main.name, &main.head, &head)?;
         let installed = self.complete(
             admission,
             thin,
-            &head,
-            integrate::MAIN,
+            (&head, integrate::MAIN),
+            index.as_ref(),
             usize::MAX,
             target,
             tip,
@@ -721,24 +741,24 @@ impl AgentPush<'_> {
         &self,
         admission: &A,
         mut thin: pack::Thin<'_, A>,
-        base: &Head,
-        base_ref: &str,
+        (base, base_ref): (&Head, &str),
+        index: Option<&pack::CachedIndex>,
         skip: usize,
         target: Option<usize>,
         tip: Tip<'_>,
         trace: &mut Trace,
     ) -> Result<objects::Installed, Rejection> {
         let mut completed = Vec::new();
-        self.inspect(admission, base, base_ref, |reader| {
+        self.inspect_by(admission, (base, base_ref), index, |reader| {
             thin.resolve(reader, &hash)?;
             let mut in_base = |id| reader.contains(id);
             self.borrow(admission, &mut thin, &mut in_base, skip, target)?;
             Ok(thin.finish(&mut in_base, &hash, &mut completed)?)
         })?;
         trace.completed = Some(completed.len());
-        let installed = self
-            .objects
-            .receive_pack(admission, Some(base), base_ref, tip, &completed);
+        let installed =
+            self.objects
+                .receive_on(admission, (base, base_ref, index), tip, &completed);
         if let Err(Failure::Pack(pack::Error::Exceeds(_))) = installed {
             trace.base = self.objects.stored_size(base).ok();
         }
@@ -844,10 +864,20 @@ impl AgentPush<'_> {
         name: &str,
         f: impl FnOnce(&mut pack::Reader<'_, A, fn(Format, &[u8]) -> Id>) -> Result<T, Failure>,
     ) -> Result<T, Failure> {
+        self.inspect_by(admission, (head, name), None, f)
+    }
+
+    fn inspect_by<A: Reservations, T>(
+        &self,
+        admission: &A,
+        (head, name): (&Head, &str),
+        index: Option<&pack::CachedIndex>,
+        f: impl FnOnce(&mut pack::Reader<'_, A, fn(Format, &[u8]) -> Id>) -> Result<T, Failure>,
+    ) -> Result<T, Failure> {
         let mut buf = [0; 64];
         let id = format_into(&mut buf, format_args!("{}", head.id)).map_err(|_| invalid())?;
         let tip = Tip::from_ref(self.format, id, name).ok_or_else(invalid)?;
-        self.objects.inspect(admission, head, tip, f)
+        self.objects.inspect_by(admission, head, index, tip, f)
     }
 }
 

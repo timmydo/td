@@ -20,6 +20,7 @@ use sending::Channel;
 
 mod checkpoint;
 mod generated;
+mod past;
 pub(crate) mod room;
 mod segments;
 mod sending;
@@ -960,12 +961,31 @@ impl Objects {
         tip: td_git::Tip<'_>,
         inspect: impl FnOnce(&mut pack::Reader<'_, A, fn(Format, &[u8]) -> Id>) -> Result<T, Failure>,
     ) -> Result<T, Failure> {
+        self.inspect_by(admission, head, None, tip, inspect)
+    }
+
+    /// `inspect` by the index `known`, if it is this snapshot's.
+    pub(super) fn inspect_by<A: Reservations, T>(
+        &self,
+        admission: &A,
+        head: &Head,
+        known: Option<&pack::CachedIndex>,
+        tip: td_git::Tip<'_>,
+        inspect: impl FnOnce(&mut pack::Reader<'_, A, fn(Format, &[u8]) -> Id>) -> Result<T, Failure>,
+    ) -> Result<T, Failure> {
         let (snapshot, size) = timed("pin-inspect", || {
             self.pin(admission, head, pack::MAX_SNAPSHOT)
         })?;
         let hash: fn(Format, &[u8]) -> Id = hash;
         let prefix = snapshot.prefix;
         let read = |offset, dst: &mut [u8]| snapshot.read_at(offset, dst);
+        if let Some(known) = known.filter(|k| k.digest == snapshot.binding) {
+            if let Some(mut reader) = timed("indexed-reader", || {
+                tip.indexed_reader(admission, &prefix, size as usize, known, &read, hash)
+            })? {
+                return inspect(&mut reader);
+            }
+        }
         let mut lock = None;
         loop {
             if let Some(cache) = self.cache(admission, head, tip.reference(), &snapshot)? {
@@ -1250,10 +1270,23 @@ impl Objects {
                 index: None,
             });
         };
+        self.receive_on(admission, (base, base_ref, None), tip, incoming)
+    }
+
+    /// `receive_pack` onto a base and its name, by the index given with
+    /// them, if it is the base's.
+    pub(super) fn receive_on(
+        &self,
+        admission: &(impl Reservations + Sync),
+        (base, base_ref, known): (&Head, &str, Option<&pack::CachedIndex>),
+        tip: td_git::Tip<'_>,
+        incoming: &[u8],
+    ) -> Result<Installed, Failure> {
         self.stack_on(
             admission,
             base,
             base_ref,
+            known,
             tip,
             incoming,
             base.parts.len() == MAX_INCREMENTS,
@@ -1274,7 +1307,8 @@ impl Objects {
     ) -> Result<(Id, Pack), Failure> {
         // Main grows only when this lands, and is judged then.
         let any = |_| Ok(());
-        let installed = self.stack_on(admission, base, base_ref, tip, incoming, false, any)?;
+        let installed =
+            self.stack_on(admission, base, base_ref, None, tip, incoming, false, any)?;
         if let Some(index) = installed.index {
             let _ = self.save_index(Slot::Unlanded(tip.reference()), &index);
         }
@@ -1342,6 +1376,7 @@ impl Objects {
         admission: &(impl Reservations + Sync),
         base: &Head,
         base_ref: &str,
+        known: Option<&pack::CachedIndex>,
         tip: td_git::Tip<'_>,
         incoming: &[u8],
         checkpoint: bool,
@@ -1355,14 +1390,23 @@ impl Objects {
             self.pin(admission, base, update.base_limit())
         })?;
         let mut lock = None;
+        let mut known = known.filter(|k| k.digest == snapshot.binding);
         let index = loop {
-            let fast = match self.cache(admission, base, base_ref, &snapshot)? {
+            let stored;
+            let cache = match known.take() {
+                None => {
+                    stored = self.cache(admission, base, base_ref, &snapshot)?;
+                    stored.as_ref()
+                }
+                given => given,
+            };
+            let fast = match cache {
                 Some(cache) => timed("extend-indexed", || {
                     update.extend_index(
                         admission,
                         base.id,
                         (&snapshot.prefix, size as usize),
-                        &cache,
+                        cache,
                         &|at, dst| snapshot.read_at(at, dst),
                         hash,
                     )

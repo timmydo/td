@@ -889,6 +889,20 @@ the file size as a big-endian u64, the 12-byte header and the raw
 Git trailer. Check these lengths and framing bytes on open. A hit
 does not authenticate unread entry bytes against storage decay.
 
+Main's file covers its current state only, while a branch can start at a
+[past one](#where-a-branch-meets-main). The entries of that state are the
+first ones of main's pack, so cut its index out of main's, in memory:
+keep the objects whose entries lie before the end of the past pack. Do so
+only if both have the same root and the past increments are the first of
+main's, by digest and in order, and if the length and the entry count that
+the past packs themselves give meet the start of an entry in main's index.
+The result carries the past state's own binding, tip and checksum. Without
+main's index, or in any doubt, the past state is a miss like any other.
+The count of links stays main's: it is not known which of them came later,
+and an upper bound is what the
+[estimate of memory](#how-large-main-may-grow) needs. So such a branch is
+judged as large as one on the current main.
+
 Version 4 begins with `tdgit`, two zero bytes and byte 4. Store the
 final binding, the branch tip in its Git format and the links its
 graph uses as a big-endian u32: the only total an advance carries.
@@ -7075,6 +7089,9 @@ format. The scenarios and what each limit allows:
   to a branch made since and to one whose index was lost: no
   complete verification, at most 200 objects verified, 64 KiB inflated
   and 256 KiB rebuilt, which covers the new objects' delta chains.
+- A new branch at main as it was one and more landings ago, back to the
+  import that began it, and a forced push there: the bounds of a push on
+  the current main.
 - A preparation after main moves by one landing, warm and after one
   cold pass: no complete verification and the warm read bounds of at
   most 200 objects verified, 256 KiB inflated and 512 KiB rebuilt.

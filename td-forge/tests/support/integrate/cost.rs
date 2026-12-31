@@ -297,16 +297,13 @@ fn ssh(f: &Fixture, args: &[&str]) -> Work {
 /// Start `work/NAME` at main with one new file and push it.
 fn branch(f: &Fixture, name: &str) -> (String, Work) {
     ssh(f, &["-C", "client", "fetch", "-q", "origin"]);
+    branch_at(f, name, "origin/main")
+}
+
+/// Start `work/NAME` at the commit `at` with one new file and push it.
+fn branch_at(f: &Fixture, name: &str, at: &str) -> (String, Work) {
     let branch = format!("work/{name}");
-    f.git(&[
-        "-C",
-        "client",
-        "checkout",
-        "-q",
-        "-b",
-        &branch,
-        "origin/main",
-    ]);
+    f.git(&["-C", "client", "checkout", "-q", "-b", &branch, at]);
     let tip = commit(f, name);
     (tip, push(f))
 }
@@ -658,6 +655,41 @@ fn one_commit_pushes_cost_their_objects() {
     earlier.small_advance("then a branch from before the loss", push(&f));
     earlier.finish();
     bounds.finish();
+    limits.finish();
+}
+
+/// A new branch at the commit `at` and then a rewrite of it cost their
+/// objects and leave a sound snapshot.
+fn start_and_rewrite(f: &Fixture, limits: &mut Limits, name: &str, at: &str) {
+    let (_, w) = branch_at(f, name, at);
+    limits.small_advance(&format!("{name}: a new branch"), w);
+    f.git(&["-C", "client", "commit", "-q", "--amend", "-m", "rewritten"]);
+    let force = ["-C", "client", "push", "-q", "--force", "origin", "HEAD"];
+    limits.small_advance(&format!("{name}: a forced push"), ssh(f, &force));
+    let tip = f.git(&["-C", "client", "rev-parse", "HEAD"]);
+    f.run(&["fsck", "repo", &format!("refs/heads/work/{name}"), &tip]);
+}
+
+/// A branch that starts at a main of some landings ago, or is rewritten
+/// there, costs what one at the current main does.
+#[test]
+#[ignore = "requires host Git"]
+fn pushes_on_a_past_main_cost_their_objects() {
+    let f = forge();
+    let mut states = vec![main_tip(&f)];
+    for n in 0..4 {
+        let name = format!("n{n}");
+        let (tip, _) = branch(&f, &name);
+        states.push(land(&f, &name, &tip, states.last().unwrap()));
+    }
+    let mut limits = Limits::new("push-on-past-main");
+    let old = states.iter().rev();
+    for (at, name) in old.zip(["current", "one-old", "two-old", "three-old"]) {
+        start_and_rewrite(&f, &mut limits, name, at);
+    }
+    // The state that the first import left is one pack.
+    let first = format!("{}~", states.first().unwrap());
+    start_and_rewrite(&f, &mut limits, "oldest", &first);
     limits.finish();
 }
 
