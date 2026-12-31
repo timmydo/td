@@ -130,7 +130,12 @@ fn volume(head: &[u8], system: &str, out: &mut Words) -> Result<bool, fmt::Error
     let block = part(at, probe::BTRFS_SUPER);
     if let Some(header) = Header::read(block) {
         match probe::btrfs(block) {
-            Ok(Some((_, _, 1))) if header.label == system.as_bytes() => write!(out, "td system")?,
+            // td boots a volume with crc32c only.
+            Ok(Some((_, _, 1)))
+                if header.checksum_type == 0 && header.label == system.as_bytes() =>
+            {
+                write!(out, "td system")?
+            }
             Ok(Some((_, _, 1))) => write!(out, "Btrfs{}", Label(header.label))?,
             Ok(Some((_, _, count))) => write!(
                 out,
@@ -341,6 +346,28 @@ mod tests {
             put(&mut disk, (32 << 10) + 1, b"BEA01");
             put(&mut disk, (32 << 10) + spacing + 1, b"NSR03");
             assert_eq!(named(&disk, &[]).1, "disc image (UDF)");
+        }
+    }
+
+    #[test]
+    fn a_volume_with_xxhash64_is_no_td_system() {
+        for (count, label, words) in [
+            (1, &b"td-system"[..], "Btrfs, label \"td-system\""),
+            (
+                2,
+                b"raid",
+                "Btrfs, part of a RAID of 2 disks, label \"raid\"",
+            ),
+        ] {
+            let mut disk = vec![0; SIZE];
+            btrfs(&mut disk, 0, count, label);
+            let block = &mut disk[probe::BTRFS_OFFSET as usize..][..probe::BTRFS_SUPER];
+            block[196] = 1;
+            let sum = td_btrfs_format::xxhash64::checksum(&block[32..]);
+            block[..8].copy_from_slice(&sum.to_le_bytes());
+            assert_eq!(named(&disk, &[]), (Found::Named, words.into()));
+            disk[probe::BTRFS_OFFSET as usize + 700] ^= 1;
+            assert_eq!(named(&disk, &[]).1, "Btrfs td cannot read");
         }
     }
 

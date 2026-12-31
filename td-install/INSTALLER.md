@@ -2358,9 +2358,11 @@ and in the server console's list. The words are the service's:
   `td system, encrypted`, `encrypted (LUKS)`, ext4, XFS, swap, exFAT, a disc
   image, a member of a Linux RAID or volume group, or BitLocker. "RAID" is
   any Btrfs over several disks; its superblock does not tell the profile
-  of its data. A Btrfs superblock that fails its checksum or uses another
-  is `Btrfs td cannot read`. Words over 160 bytes end in the number of
-  partitions left out.
+  of its data. td boots only a volume with crc32c checksums, so one with
+  xxhash64 and td's label is named as any Btrfs. A Btrfs superblock that
+  fails its checksum, or has another kind than these two, is `Btrfs td
+  cannot read`. Words over 160 bytes end in the number of partitions left
+  out.
 - `something td does not know`: anything else.
 - `could not be read; it may hold data`: any read failed, or the disk was
   taken since it was admitted. The disk stays listed and the cause goes to
