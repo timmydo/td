@@ -2571,6 +2571,13 @@ grows without bound under a crash-looping service and this lives in RAM.
 Rewriting also makes it self-cleaning, so no exit path has to remember to
 remove an entry — a stale one is filtered on the way back in.
 
+The writer borrows names from carried orphans and live services and
+streams each line directly to the staging file through a fixed stack
+buffer without allocating heap memory. If writing or renaming fails, the
+staging file is removed, the previous record survives, and the next
+spawn rewrites the whole snapshot. A failed write keeps a gated launch's
+start gate closed.
+
 Three things about what is in a line:
 
 - **`starttime` is what makes this safe.** A pid alone is a promise the

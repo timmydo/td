@@ -56,15 +56,16 @@
 //! somebody already holds.
 
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 
 /// Where the record lives. `/run` is tmpfs, so a fresh boot starts with no
 /// file and nothing to evict — which is the ordinary case, not a special one.
 pub const STATE: &str = "/run/td-svc/started";
 
 /// One service a previous supervisor started.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Entry {
+#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(test, derive(Clone))]
+pub struct Entry<Name = String> {
     pub pid: i32,
     /// Field 22 of `/proc/<pid>/stat`: set at fork, never changes. Without it
     /// this file is a list of numbers the kernel may have reissued.
@@ -72,17 +73,63 @@ pub struct Entry {
     /// The terminal the instance ACTUALLY got, or 0 for none. Recorded because
     /// it cannot be recovered: see the module header.
     pub tty: i32,
-    pub name: String,
+    pub name: Name,
 }
 
-/// Render the record. `name` last and unquoted: the table refuses any name
-/// outside `[A-Za-z0-9_-]`, so it can hold neither a space nor a newline.
-pub fn render(entries: &[Entry]) -> String {
-    let mut out = String::new();
-    for e in entries {
-        out.push_str(&format!("{} {} {} {}\n", e.pid, e.starttime, e.tty, e.name));
+impl Entry {
+    pub fn borrowed(&self) -> Entry<&str> {
+        Entry {
+            pid: self.pid,
+            starttime: self.starttime,
+            tty: self.tty,
+            name: &self.name,
+        }
     }
-    out
+}
+
+/// Stream formatted record lines through a fixed stack buffer without heap
+/// allocation. `name` is last and unquoted: the table refuses any name
+/// outside `[A-Za-z0-9_-]`, so it can hold neither a space nor a newline.
+fn write_entries<'a>(
+    writer: &mut impl Write,
+    entries: impl Iterator<Item = Entry<&'a str>>,
+) -> io::Result<()> {
+    let mut buf = [0u8; 4096];
+    let mut used: usize = 0;
+    for e in entries {
+        let mut prefix = [0u8; 64];
+        let head = td_alloc::format_into(
+            &mut prefix,
+            format_args!("{} {} {} ", e.pid, e.starttime, e.tty),
+        )
+        .map_err(|_| io::ErrorKind::InvalidData)?;
+        let line_len = head.len().saturating_add(e.name.len()).saturating_add(1);
+        if used > 0 && used.saturating_add(line_len) > buf.len() {
+            if let Some(chunk) = buf.get(..used) {
+                writer.write_all(chunk)?;
+            }
+            used = 0;
+        }
+        if line_len <= buf.len() {
+            for part in [head.as_bytes(), e.name.as_bytes(), b"\n"] {
+                let end = used + part.len();
+                if let Some(dst) = buf.get_mut(used..end) {
+                    dst.copy_from_slice(part);
+                }
+                used = end;
+            }
+        } else {
+            writer.write_all(head.as_bytes())?;
+            writer.write_all(e.name.as_bytes())?;
+            writer.write_all(b"\n")?;
+        }
+    }
+    if used > 0 {
+        if let Some(chunk) = buf.get(..used) {
+            writer.write_all(chunk)?;
+        }
+    }
+    Ok(())
 }
 
 /// Parse the record, returning what was understood and a complaint per line
@@ -138,24 +185,36 @@ pub fn parse(source: &str, text: &str) -> (Vec<Entry>, Vec<String>) {
 /// Write the record, atomically. Same staging-then-rename shape as the
 /// shutdown marker: a reader must see the whole previous record or the whole
 /// new one, never a half-written line that parses into a pid.
-pub fn write(path: &str, entries: &[Entry]) -> io::Result<()> {
-    let staging = format!("{path}.new");
+pub fn write_borrowed<'a>(
+    path: &str,
+    entries: impl Iterator<Item = Entry<&'a str>>,
+) -> io::Result<()> {
+    let mut scratch = [0; 4096];
+    let staging = td_alloc::format_into(&mut scratch, format_args!("{path}.new"))
+        .map_err(|_| io::ErrorKind::InvalidInput)?;
     if let Some(dir) = std::path::Path::new(path).parent().and_then(|d| d.to_str()) {
         // NOT `create_dir_all`, which is `0777 & ~umask` and td-svc inherits
         // PID 1's umask. Eviction writes here before the control socket is
         // bound, so this is the first creator and sets the mode for both.
         crate::control::ensure_dir(dir)?;
     }
-    fs::write(&staging, render(entries))?;
-    // A failed rename would otherwise leave the staging file behind on a
-    // filesystem the supervisor has already shown it cannot write.
-    match fs::rename(&staging, path) {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            let _ = fs::remove_file(&staging);
-            Err(e)
-        }
+    let mut file = fs::File::create(staging)?;
+    if let Err(e) = write_entries(&mut file, entries) {
+        drop(file);
+        let _ = fs::remove_file(staging);
+        return Err(e);
     }
+    drop(file);
+    if let Err(e) = fs::rename(staging, path) {
+        let _ = fs::remove_file(staging);
+        return Err(e);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub fn write(path: &str, entries: &[Entry]) -> io::Result<()> {
+    write_borrowed(path, entries.iter().map(Entry::borrowed))
 }
 
 /// Read the record. A missing file is not an error — it is the ordinary case.
@@ -185,6 +244,56 @@ pub fn read(path: &str) -> (Vec<Entry>, Vec<String>) {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    fn render(entries: &[Entry]) -> String {
+        let mut bytes = Vec::new();
+        write_entries(&mut bytes, entries.iter().map(Entry::borrowed)).unwrap();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn streaming_writer_spans_buffers_handles_long_names_and_cleans_up_staging() {
+        let mut entries = Vec::new();
+        for i in 0..300 {
+            entries.push(entry(i + 1, 1000 + i as u64, 0, "service-name-padding"));
+        }
+        let long_name = "x".repeat(5000);
+        entries.push(entry(999, 9999, 7, &long_name));
+        let rendered = render(&entries);
+        let (parsed, problems) = parse(STATE, &rendered);
+        assert!(problems.is_empty());
+        assert_eq!(parsed, entries);
+
+        struct FailAfter(usize);
+        impl Write for FailAfter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                if self.0 == 0 {
+                    return Err(io::Error::new(io::ErrorKind::WriteZero, "disk full"));
+                }
+                let take = self.0.min(buf.len());
+                self.0 -= take;
+                Ok(take)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        assert!(write_entries(&mut FailAfter(16), entries.iter().map(Entry::borrowed)).is_err());
+
+        let dir = td_fs::TempDir::new("td-svc-evict-cleanup").unwrap();
+        let target = dir.path().join("started");
+        fs::create_dir(&target).unwrap();
+        let target_str = target.to_str().unwrap();
+        assert!(write_borrowed(
+            target_str,
+            [entry(1, 2, 0, "a")].iter().map(Entry::borrowed)
+        )
+        .is_err());
+        assert!(
+            !dir.path().join("started.new").exists(),
+            "staging file was left behind after failed rename"
+        );
+    }
 
     fn entry(pid: i32, starttime: u64, tty: i32, name: &str) -> Entry {
         Entry {

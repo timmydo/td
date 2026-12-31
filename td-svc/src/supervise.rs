@@ -2780,20 +2780,20 @@ impl Runtime {
     ///
     /// Best effort. A supervisor that cannot write this still supervises — what
     /// is lost is its successor's ability to clean up after it, which is not
-    /// worth refusing to run a machine over. Paired launches require success
+    /// worth refusing to run a machine over. Gated launches require success
     /// before releasing their coordinator's start gate.
     fn persist_started(&self) -> bool {
-        let mut entries: Vec<crate::evict::Entry> = self.unevicted.clone();
-        entries.extend(self.services.iter().filter_map(|service| {
+        let carried = self.unevicted.iter().map(crate::evict::Entry::borrowed);
+        let live = self.services.iter().filter_map(|service| {
             Some(crate::evict::Entry {
                 pid: service.pid?,
                 starttime: service.starttime?,
                 tty: service.tty_dev.unwrap_or(0),
-                name: service.unit.name.clone(),
+                name: service.unit.name.as_str(),
             })
-        }));
-        if let Err(e) = crate::evict::write(&self.started_path, &entries) {
-            log(&format!(
+        });
+        if let Err(e) = crate::evict::write_borrowed(&self.started_path, carried.chain(live)) {
+            crate::logs::log_fmt(format_args!(
                 "cannot record what is running in {}: {e}; a replacement \
                  supervisor will not know to evict it",
                 self.started_path
@@ -8198,6 +8198,37 @@ mod tests {
             "the refusal did not survive a pass of start_eligible"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_snapshot_write_preserves_the_record_and_the_next_spawn_retries() {
+        let dir = td_fs::TempDir::new("td-svc-started").unwrap();
+        let mut rt = runtime("[a]\ntype=daemon\nexec=/x\n[b]\ntype=daemon\nexec=/x\n");
+        let record = dir.path().join("started");
+        let staging = dir.path().join("started.new");
+        rt.started_path = record.to_str().unwrap().into();
+        rt.carry_forward(crate::evict::Entry {
+            pid: 410,
+            starttime: 100,
+            tty: 7,
+            name: "carried".into(),
+        });
+        let service = rt.lookup_mut("a").unwrap();
+        service.pid = Some(420);
+        service.starttime = Some(101);
+        rt.lookup_mut("b").unwrap().pid = Some(430);
+        let previous = "400 99 0 previous\n";
+        let expected = "410 100 7 carried\n420 101 0 a\n";
+        std::fs::write(&record, previous).unwrap();
+        // Blocking the staging path makes creation fail before touching the
+        // existing record; clearing the obstruction lets the next write land.
+        std::fs::create_dir(&staging).unwrap();
+        assert!(!rt.persist_started());
+        assert_eq!(std::fs::read_to_string(&record).unwrap(), previous);
+        std::fs::remove_dir(&staging).unwrap();
+        assert!(rt.persist_started());
+        assert!(!staging.exists());
+        assert_eq!(std::fs::read_to_string(&record).unwrap(), expected);
     }
 
     /// What is running is recorded, and what cannot be verified is not.
