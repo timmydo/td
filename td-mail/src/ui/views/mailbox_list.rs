@@ -6,7 +6,7 @@ use crate::ui::input::{Key, Menu};
 use crate::ui::views::email_list::{CachedEmailListState, EmailListView};
 use crate::ui::views::retention_preview::RetentionPreviewView;
 use crate::ui::views::{
-    format_system_time, strip_newlines, Body, Entry, Row, Scene, View, ViewAction,
+    folder_path, format_system_time, Body, Entry, Row, Scene, View, ViewAction,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc;
@@ -578,9 +578,7 @@ impl MailboxListView {
 
     /// How the folder is shown: behind those around it.
     fn path(&self, mailbox: &Mailbox) -> String {
-        let storage = td_alloc::Alloc::UNLIMITED;
-        let path = mailbox.path(&self.mailboxes, &storage);
-        strip_newlines(&path.unwrap_or_default())
+        folder_path(mailbox, &self.mailboxes)
     }
 
     /// What is being changed, and the folder.

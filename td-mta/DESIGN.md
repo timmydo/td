@@ -2415,9 +2415,9 @@ authentication. The Core API
 runs on the bounded HTTPS body worker.
 ADMISSION.md owns its request/response lifetime and quota contract; STORAGE.md
 owns the request-spool lock and cold cleanup. Mail reads, read/star
-assignments, mailbox moves, Email creation and deletion, and root-folder
-creation and empty-folder deletion are exposed for td-mail. The account permits those writes; POLICY.md
-specifies its Mailbox rights.
+assignments, mailbox moves, Email creation and deletion, and the creation and
+change of folders and the deletion of empty ones are exposed for td-mail. The
+account permits those writes; POLICY.md specifies its Mailbox rights.
 For an EventSource stream the
 authentication worker observes the authorized account's state in a bounded
 database transaction. The network thread sends a passive snapshot. Idle

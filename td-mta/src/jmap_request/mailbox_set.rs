@@ -519,6 +519,7 @@ impl Worker<'_, '_, '_, '_, '_> {
         }
         Ok(valid.then_some(all))
     }
+    /// None if it is no string.
     fn mailbox_name(&mut self, item: &Item) -> Result<Option<td_alloc::BudgetString>, Error> {
         const ENCODED: usize = crate::format::row::MAX_MAILBOX_NAME * 6 + 2;
         if item.kind != scan::Kind::String {
@@ -529,8 +530,14 @@ impl Worker<'_, '_, '_, '_, '_> {
             .end
             .checked_sub(item.range.start)
             .ok_or(Error::State)?;
+        // One that is too long is as little a name as the empty one.
+        let budget = self.budget;
+        let none = || {
+            let empty = td_alloc::BudgetString::new(budget);
+            empty.map(Some).map_err(|_| Error::ResponseCapacity)
+        };
         if length > ENCODED as u64 {
-            return Ok(None);
+            return none();
         }
         let mut bytes = [0; ENCODED];
         let input = bytes.get_mut(..length as usize).ok_or(Error::State)?;
@@ -551,7 +558,7 @@ impl Worker<'_, '_, '_, '_, '_> {
         .map_err(|_| Error::State)?;
         let value = document.root().as_string_bytes().ok_or(Error::State)?;
         if value.len() > crate::format::row::MAX_MAILBOX_NAME {
-            return Ok(None);
+            return none();
         }
         let value = std::str::from_utf8(value).map_err(|_| Error::State)?;
         let mut name = td_alloc::BudgetString::with_capacity(self.budget, value.len())

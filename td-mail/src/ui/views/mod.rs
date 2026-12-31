@@ -803,6 +803,16 @@ pub fn wrap_text(text: &str, columns: usize) -> String {
     out
 }
 
+/// How a folder is shown, on one line: behind those around it, as two in
+/// different places may have one name.
+pub fn folder_path(
+    folder: &crate::jmap::types::Mailbox,
+    all: &[crate::jmap::types::Mailbox],
+) -> String {
+    let path = folder.path(all, &td_alloc::Alloc::UNLIMITED);
+    strip_newlines(&path.unwrap_or_default())
+}
+
 /// `s` on one line: a newline or a tab is a space.
 pub fn strip_newlines(s: &str) -> String {
     s.chars()

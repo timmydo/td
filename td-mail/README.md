@@ -1225,8 +1225,8 @@ and result policy.
 
 Mailbox creation requires a matching Mailbox/set account and call ID, an
 explicit created.newMailbox.id, and no refusal for that creation key before
-it reports success. td-mta supports the name-only root folders this client
-emits; Archive and Trash can be created through the client and selected by
+it reports success. A new folder is made at the top level, from where it can be
+moved; Archive and Trash can be created through the client and selected by
 their configured names. A duplicate name is reported as a refusal. Creation
 is an online operation, not a durable queued assignment.
 

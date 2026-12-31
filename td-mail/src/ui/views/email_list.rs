@@ -8,7 +8,7 @@ use crate::ui::views::email_view::{EmailNavEntry, EmailView};
 use crate::ui::views::rules_preview::RulesPreviewView;
 use crate::ui::views::thread_view::ThreadView;
 use crate::ui::views::{
-    format_system_time, strip_newlines, Body, Entry, Row, Scene, View, ViewAction,
+    folder_path, format_system_time, strip_newlines, Body, Entry, Row, Scene, View, ViewAction,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc;
@@ -392,10 +392,7 @@ impl EmailListView {
                     label: self
                         .mailboxes
                         .get(index)
-                        .and_then(|mailbox| {
-                            let storage = td_alloc::Alloc::UNLIMITED;
-                            mailbox.path(&self.mailboxes, &storage).ok()
-                        })
+                        .map(|mailbox| folder_path(mailbox, &self.mailboxes))
                         .unwrap_or_default(),
                     ..Row::default()
                 }),
@@ -2502,6 +2499,8 @@ mod tests {
     #[test]
     fn moving_lists_the_mailboxes_and_a_press_picks_one() {
         let (mut view, _cmd_rx) = make_view();
+        view.mailboxes[2].name = "Tra\nsh".to_string();
+        view.mailboxes[2].parent_id = Some("mbox-archive".to_string());
         view.handle_key(Key::Char('m'), 10);
         view.handle_key(Key::Click(2), 10);
 
@@ -2514,7 +2513,7 @@ mod tests {
                 .iter()
                 .map(|row| row.label.clone())
                 .collect::<Vec<_>>(),
-            vec!["Inbox", "Archive", "Trash"]
+            vec!["Inbox", "Archive", "Archive/Tra sh"]
         );
         match &scene.body {
             Body::List { selected, .. } => assert_eq!(*selected, 2),

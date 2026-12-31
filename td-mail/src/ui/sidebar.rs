@@ -8,7 +8,7 @@
 //! wheel moves the rows shown and leaves the selection where it was.
 
 use super::views::mailbox_list::MailboxListView;
-use super::views::Row;
+use super::views::{folder_path, Row};
 use crate::jmap::types::Mailbox;
 use td_ui::chrome::List;
 
@@ -256,10 +256,8 @@ impl Sidebar {
                 let Some(folder) = folders.iter().find(|f| f.id == id) else {
                     return Row::default();
                 };
-                let storage = td_alloc::Alloc::UNLIMITED;
-                let path = folder.path(folders, &storage).unwrap_or_default();
                 Row {
-                    label: format!("  {}", path.replace(['\n', '\r'], " ")),
+                    label: format!("  {}", folder_path(folder, folders)),
                     meta: count(folder.unread_emails),
                     marked: folder.unread_emails > 0,
                 }

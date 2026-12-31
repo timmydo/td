@@ -159,13 +159,13 @@ fn a_folder_is_changed() {
     done(&work, json!({"parentId": null, "name": "Work"}));
     done(&other, json!({"parentId": play.as_str()}));
 
-    for name in ["", "bad\u{7}", "e\u{301}"] {
+    // Too long as it is, and too long to be read.
+    let (long, longer) = ("n".repeat(1025), "n".repeat(10_000));
+    for name in ["", "bad\u{7}", "e\u{301}", &long, &longer] {
         refused(&work, json!({"name": name}), bad("name"));
     }
-    let long = "n".repeat(1025);
     let odd = json!({"type": "invalidProperties"});
     for wished in [
-        json!({"name": long}),
         json!({"name": null}),
         json!({"role": "archive"}),
         json!({"sortOrder": -1}),

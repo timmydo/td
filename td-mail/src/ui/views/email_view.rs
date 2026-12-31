@@ -6,7 +6,7 @@ use crate::ui::input::Key;
 use crate::ui::page::{Content, Held, Paged};
 use crate::ui::pictures::{Answered, Pictures, Redraw};
 use crate::ui::views::{
-    strip_newlines, text_scroll, wrap_text, Body, Row, Scene, Scroll, View, ViewAction,
+    folder_path, strip_newlines, text_scroll, wrap_text, Body, Row, Scene, Scroll, View, ViewAction,
 };
 use std::collections::HashMap;
 use std::sync::mpsc;
@@ -969,7 +969,7 @@ impl EmailView {
                     label: self
                         .mailboxes
                         .get(index)
-                        .map(|mailbox| strip_newlines(&mailbox.name))
+                        .map(|mailbox| folder_path(mailbox, &self.mailboxes))
                         .unwrap_or_default(),
                     meta: String::new(),
                     marked: false,
@@ -3224,6 +3224,32 @@ mod tests {
         assert!(!view.url_picking, "the press left the picker");
         assert_eq!(view.url_cursor, 1);
         assert_eq!(view.status_message.as_deref(), Some("Opening [2]..."));
+    }
+
+    #[test]
+    fn the_folder_picker_tells_two_of_one_name_apart() {
+        let (mut view, _rx) = loaded_view("plain body");
+        let folder = |id: &str, name: &str, parent: Option<&str>| Mailbox {
+            id: id.to_string(),
+            name: name.to_string(),
+            parent_id: parent.map(str::to_string),
+            role: None,
+            total_emails: 0,
+            unread_emails: 0,
+            sort_order: 0,
+        };
+        view.mailboxes = vec![
+            folder("1", "Work", None),
+            folder("2", "Receipts", Some("1")),
+            folder("3", "Own\n", None),
+            folder("4", "Receipts", Some("3")),
+        ];
+        view.handle_key(Key::Char('m'), 20);
+        let Body::List { total, row, .. } = view.scene().body else {
+            panic!("the folders are a list");
+        };
+        let shown: Vec<_> = (0..total).map(|index| row(index).label).collect();
+        assert_eq!(shown, ["Work", "Work/Receipts", "Own ", "Own /Receipts"]);
     }
 
     #[test]
