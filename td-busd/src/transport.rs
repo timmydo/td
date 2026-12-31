@@ -4323,43 +4323,43 @@ const MAX_PROBE_FRAME: usize = message::HEADER_LEN
     + 4
     + MAX_PROBE_NAMES * (4 + crate::name::MAX_NAME_LEN + 1 + 3);
 
-pub(crate) fn probe_read_exact(
+fn probe_read_exact(
+    stream: &mut UnixStream,
+    deadline: std::time::Instant,
+    bytes: &mut [u8],
+    what: &str,
+) -> Result<(), String> {
+    read_exact_until(stream, deadline, bytes).map_err(|error| match error.kind() {
+        io::ErrorKind::TimedOut => {
+            format!("read {what}: the bus identity probe exceeded its deadline")
+        }
+        io::ErrorKind::UnexpectedEof => format!("read {what}: the bus closed the connection"),
+        _ => format!("read {what}: {error}"),
+    })
+}
+
+pub(crate) fn read_exact_until(
     stream: &mut UnixStream,
     deadline: std::time::Instant,
     mut bytes: &mut [u8],
-    what: &str,
-) -> Result<(), String> {
+) -> io::Result<()> {
     use std::io::Read;
-
     while !bytes.is_empty() {
         let left = deadline.saturating_duration_since(std::time::Instant::now());
         if left.is_zero() {
-            return Err(format!(
-                "read {what}: the bus identity probe exceeded its deadline"
-            ));
+            return Err(io::ErrorKind::TimedOut.into());
         }
-        stream
-            .set_read_timeout(Some(left))
-            .map_err(|error| format!("set identity-probe read timeout: {error}"))?;
+        stream.set_read_timeout(Some(left))?;
         let count = match stream.read(bytes) {
-            Ok(0) => return Err(format!("read {what}: the bus closed the connection")),
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
             Ok(count) => count,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-                ) =>
-            {
-                return Err(format!(
-                    "read {what}: the bus identity probe exceeded its deadline"
-                ));
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                return Err(io::ErrorKind::TimedOut.into());
             }
-            Err(error) => return Err(format!("read {what}: {error}")),
+            Err(error) => return Err(error),
         };
-        bytes = bytes
-            .get_mut(count..)
-            .ok_or_else(|| format!("read {what}: byte count escaped the destination"))?;
+        bytes = bytes.get_mut(count..).ok_or(io::ErrorKind::InvalidData)?;
     }
     Ok(())
 }
@@ -4507,26 +4507,36 @@ fn probe_list_names_reply(
 }
 
 #[derive(Debug, Eq, PartialEq)]
-pub(crate) struct ProbeCredentials {
+pub(crate) struct ProbeCredentials<'a> {
     pub(crate) uid: u32,
     pid: Option<u32>,
-    pub(crate) app_id: Option<String>,
+    pub(crate) app_id: Option<&'a str>,
 }
 
-pub(crate) fn probe_credentials_reply(
-    frame: &[u8],
+fn probe_credentials_reply<'a>(
+    frame: &'a [u8],
     serial: u32,
     destination: &str,
-) -> Result<Option<ProbeCredentials>, String> {
+) -> Result<Option<ProbeCredentials<'a>>, String> {
     let (reply, used) = message::decode(frame, 0)
         .map_err(|error| format!("decode GetConnectionCredentials reply: {error}"))?;
-    if used != frame.len()
-        || reply.fields.sender != Some(BUS_NAME)
+    if used != frame.len() {
+        return Err("GetConnectionCredentials reply has trailing bytes".into());
+    }
+    Ok(credentials_reply(&reply, serial, destination)?)
+}
+
+pub(crate) fn credentials_reply<'a>(
+    reply: &message::Message<'a>,
+    serial: u32,
+    destination: &str,
+) -> Result<Option<ProbeCredentials<'a>>, &'static str> {
+    if reply.fields.sender != Some(BUS_NAME)
         || reply.fields.reply_serial != Some(serial)
         || reply.fields.destination != Some(destination)
         || reply.fields.unix_fds.unwrap_or(0) != 0
     {
-        return Err("GetConnectionCredentials reply has the wrong reply shape".into());
+        return Err("GetConnectionCredentials reply has the wrong reply shape");
     }
     if reply.kind == message::MessageType::Error
         && reply.fields.error_name == Some("org.freedesktop.DBus.Error.NameHasNoOwner")
@@ -4538,82 +4548,78 @@ pub(crate) fn probe_credentials_reply(
         return Ok(None);
     }
     let Some(entries) = reply.args().first().and_then(crate::wire::Value::as_seq) else {
-        return Err("GetConnectionCredentials reply has the wrong reply shape".into());
+        return Err("GetConnectionCredentials reply has the wrong reply shape");
     };
     if reply.kind != message::MessageType::MethodReturn
         || reply.fields.signature != Some("a{sv}")
         || reply.args().len() != 1
         || entries.signature() != "{sv}"
     {
-        return Err("GetConnectionCredentials reply has the wrong reply shape".into());
+        return Err("GetConnectionCredentials reply has the wrong reply shape");
     }
-    let entries = entries
-        .values(3)
-        .map_err(|error| format!("read GetConnectionCredentials reply: {error}"))?;
+    // At most the uid, pid and application id, each once.
+    let mut values = [crate::wire::Value::Byte(0); 3];
+    let mut slots = values.iter_mut();
+    entries
+        .walk(3, |entry| {
+            if let Some(slot) = slots.next() {
+                *slot = entry;
+            }
+            true
+        })
+        .map_err(|_| "GetConnectionCredentials has malformed or excess entries")?;
+    let count = 3 - slots.len();
     let mut uid = None;
     let mut pid = None;
     let mut app_id = None;
-    for entry in &entries {
+    for entry in values.iter().take(count) {
         let Some(pair) = entry.as_seq() else {
-            return Err("GetConnectionCredentials reply has a malformed entry".into());
+            return Err("GetConnectionCredentials reply has a malformed entry");
         };
-        let pair = pair
-            .values(2)
-            .map_err(|error| format!("read credential entry: {error}"))?;
-        let Some(key) = pair.first().and_then(crate::wire::Value::as_str) else {
-            return Err("GetConnectionCredentials reply has a non-string key".into());
-        };
-        let Some(variant) = pair.get(1).and_then(crate::wire::Value::as_seq) else {
-            return Err("GetConnectionCredentials reply has a non-variant value".into());
-        };
-        let held = variant
-            .values(1)
-            .map_err(|error| format!("read credential value: {error}"))?;
-        let Some(value) = held.first() else {
-            return Err("GetConnectionCredentials reply has an empty variant".into());
-        };
+        let [key, variant] = pair.fixed().map_err(|_| "malformed credential entry")?;
+        let key = key.as_str().ok_or("credential key is not a string")?;
+        let variant = variant
+            .as_seq()
+            .ok_or("credential value is not a variant")?;
+        let [value] = variant.fixed().map_err(|_| "malformed credential value")?;
         match key {
             "UnixUserID" if variant.signature() == "u" => {
                 let Some(value) = value.as_u32() else {
-                    return Err("GetConnectionCredentials has a mistyped UnixUserID".into());
+                    return Err("GetConnectionCredentials has a mistyped UnixUserID");
                 };
                 if uid.replace(value).is_some() {
-                    return Err("GetConnectionCredentials repeats UnixUserID".into());
+                    return Err("GetConnectionCredentials repeats UnixUserID");
                 }
             }
             "ProcessID" if variant.signature() == "u" => {
                 let Some(value) = value.as_u32() else {
-                    return Err("GetConnectionCredentials has a mistyped ProcessID".into());
+                    return Err("GetConnectionCredentials has a mistyped ProcessID");
                 };
                 if value == 0 {
-                    return Err("GetConnectionCredentials has a zero ProcessID".into());
+                    return Err("GetConnectionCredentials has a zero ProcessID");
                 }
                 if pid.replace(value).is_some() {
-                    return Err("GetConnectionCredentials repeats ProcessID".into());
+                    return Err("GetConnectionCredentials repeats ProcessID");
                 }
             }
             "td.AppId" if variant.signature() == "s" => {
                 let Some(value) = value.as_str() else {
-                    return Err("GetConnectionCredentials has a mistyped td.AppId".into());
+                    return Err("GetConnectionCredentials has a mistyped td.AppId");
                 };
                 if !valid_application_id(value) {
-                    return Err("GetConnectionCredentials has an invalid td.AppId".into());
+                    return Err("GetConnectionCredentials has an invalid td.AppId");
                 }
-                if app_id.replace(value.to_string()).is_some() {
-                    return Err("GetConnectionCredentials repeats td.AppId".into());
+                if app_id.replace(value).is_some() {
+                    return Err("GetConnectionCredentials repeats td.AppId");
                 }
             }
             "UnixUserID" | "ProcessID" | "td.AppId" => {
-                return Err(format!("GetConnectionCredentials has a mistyped {key}"));
+                return Err("GetConnectionCredentials has a mistyped field");
             }
-            _ => {
-                return Err(format!(
-                    "GetConnectionCredentials has an unknown key {key:?}"
-                ))
-            }
+            _ => return Err("GetConnectionCredentials has an unknown key"),
         }
     }
-    let uid = uid.ok_or_else(|| "GetConnectionCredentials omitted UnixUserID".to_string())?;
+    let uid = uid.ok_or("GetConnectionCredentials omitted UnixUserID")?;
     Ok(Some(ProbeCredentials { uid, pid, app_id }))
 }
 
@@ -4623,7 +4629,7 @@ fn probe_application_connection(
     uid: u32,
     app_id: &str,
 ) -> Result<Option<(String, u32)>, String> {
-    if credentials.app_id.as_deref() != Some(app_id) {
+    if credentials.app_id != Some(app_id) {
         return Ok(None);
     }
     if credentials.uid != uid {
@@ -4735,9 +4741,8 @@ fn probe_application_within(
         .encode()
         .map_err(|error| format!("encode application-probe call: {error}"))?;
         probe_call(&mut stream, deadline, &credentials)?;
-        let Some(credentials) =
-            probe_credentials_reply(&probe_frame(&mut stream, deadline)?, serial, &hello)?
-        else {
+        let frame = probe_frame(&mut stream, deadline)?;
+        let Some(credentials) = probe_credentials_reply(&frame, serial, &hello)? else {
             serial = serial
                 .checked_add(1)
                 .ok_or_else(|| "application-probe serial overflow".to_string())?;
@@ -6658,7 +6663,7 @@ mod tests {
                 Some(std::process::id())
             };
             assert_eq!(parsed.pid, pid_told, "as {expected:?}");
-            assert_eq!(parsed.app_id.as_deref(), expected);
+            assert_eq!(parsed.app_id, expected);
             let entries = reply
                 .args()
                 .first()
@@ -14397,14 +14402,14 @@ mod tests {
             let credentials = ProbeCredentials {
                 uid,
                 pid: Some(42),
-                app_id: Some("firefox".into()),
+                app_id: Some("firefox"),
             };
             assert!(probe_application_connection(":1.42", &credentials, 65536, "firefox").is_err());
         }
         let credentials = ProbeCredentials {
             uid: 65536,
             pid: Some(42),
-            app_id: Some("firefox".into()),
+            app_id: Some("firefox"),
         };
         assert_eq!(
             probe_application_connection(":1.42", &credentials, 65536, "firefox").unwrap(),
@@ -14529,7 +14534,8 @@ mod tests {
             .expect_err("a zero process id was admitted");
         assert!(error.contains("zero ProcessID"), "{error}");
 
-        let credentials = probe_credentials_reply(&reply(None), 3, ":1.70")
+        let frame = reply(None);
+        let credentials = probe_credentials_reply(&frame, 3, ":1.70")
             .expect("parse missing process id")
             .expect("connection is live");
         let error = probe_application_connection(":1.42", &credentials, this_uid(), "firefox")

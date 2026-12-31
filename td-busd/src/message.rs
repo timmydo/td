@@ -226,6 +226,29 @@ impl fmt::Display for MessageError {
     }
 }
 
+// A Cow over Value<'a> would make Message invariant in 'a. Callers
+// can borrow a message for less than the lifetime of its backing frame.
+#[derive(Clone, Debug)]
+enum Arguments<'a> {
+    Owned(Vec<Value<'a>>),
+    Borrowed(&'a [Value<'a>]),
+}
+
+impl<'a> Arguments<'a> {
+    fn values(&self) -> &[Value<'a>] {
+        match self {
+            Self::Owned(values) => values,
+            Self::Borrowed(values) => values,
+        }
+    }
+}
+
+impl PartialEq for Arguments<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.values() == other.values()
+    }
+}
+
 /// A decoded message. Its body arguments are decoded with it, because the body
 /// has to be walked to know it matches its signature at all — which is a
 /// disconnect, not a lazy error.
@@ -236,7 +259,7 @@ pub struct Message<'a> {
     pub flags: u8,
     pub serial: u32,
     pub fields: Fields<'a>,
-    args: Vec<Value<'a>>,
+    args: Arguments<'a>,
     /// The body exactly as it arrived, still in this message's own byte order.
     ///
     /// A broker forwards a body rather than reading it, and the only faithful
@@ -258,7 +281,7 @@ pub struct Message<'a> {
 
 impl<'a> Message<'a> {
     pub fn args(&self) -> &[Value<'a>] {
-        &self.args
+        self.args.values()
     }
 
     /// What a CLIENT may not send, as opposed to what is malformed.
@@ -400,15 +423,37 @@ pub(crate) fn rejected_call(header: &[u8]) -> Result<Option<(&str, u32)>, Messag
 /// two are compared, and a disagreement disconnects the sender.
 pub fn decode(bytes: &[u8], received_fds: u32) -> Result<(Message<'_>, usize), MessageError> {
     decode_with(bytes, received_fds, |body, signature, endian, limits| {
-        Ok(wire::read_body(body, signature, endian, limits)?)
+        Ok(Arguments::Owned(wire::read_body(
+            body, signature, endian, limits,
+        )?))
     })
 }
 
-fn decode_with<'a>(
+/// Keep decoded arguments in caller storage. A short slice exposes no message.
+pub(crate) fn decode_into<'a: 's, 's>(
     bytes: &'a [u8],
     received_fds: u32,
-    arguments: impl FnOnce(&'a [u8], &'a str, Endian, Limits) -> Result<Vec<Value<'a>>, MessageError>,
-) -> Result<(Message<'a>, usize), MessageError> {
+    slots: &'s mut [Value<'a>],
+) -> Result<(Message<'s>, usize), MessageError> {
+    decode_with(bytes, received_fds, |body, signature, endian, limits| {
+        let mut used = 0;
+        wire::walk_body(body, signature, endian, limits, |value| {
+            let slot = slots.get_mut(used).ok_or(MessageError::NoStorage)?;
+            *slot = value;
+            used += 1;
+            Ok::<(), MessageError>(())
+        })?;
+        Ok(Arguments::Borrowed(
+            slots.get(..used).ok_or(MessageError::NoStorage)?,
+        ))
+    })
+}
+
+fn decode_with<'a: 's, 's>(
+    bytes: &'a [u8],
+    received_fds: u32,
+    arguments: impl FnOnce(&'a [u8], &'a str, Endian, Limits) -> Result<Arguments<'s>, MessageError>,
+) -> Result<(Message<'s>, usize), MessageError> {
     let total = frame_len(bytes)?.ok_or(MessageError::ShortHeader)?;
     if bytes.len() < total {
         return Err(MessageError::Truncated);
@@ -529,7 +574,7 @@ pub(crate) fn decode_in<'a>(
         wire::walk_body(body, signature, endian, limits, |value| {
             append(&mut args, value)
         })?;
-        Ok(args)
+        Ok(Arguments::Owned(args))
     })
 }
 

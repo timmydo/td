@@ -329,6 +329,13 @@ only the three stdio pipes and a session handle. Only that connection
 can close the handle. Disconnect or loss of the bus ends the session.
 The proxy periodically checks the owner's unique name with the bus
 in case the disconnect signal was lost.
+
+Before publishing the service, the proxy reserves a reusable body
+and frame for its fixed replies and queries. A startup refusal names
+the missing storage. It decodes arguments into caller slots, one per
+possible signature byte, and borrows credentials from that message.
+A short argument buffer refuses the call with `NoMemory` and leaves
+the session available for another call.
 No browser-chosen executable, filesystem path or descriptor enters
 the launch. The broker process never spawns the host. See the
 [setup and limitations](../td-agent/firefox/README.md).
