@@ -615,12 +615,13 @@ so a peer that connects and never writes holds its slot until it leaves.
 That is bounded rather than open-ended — the per-instance share above means one
 app can hold only its own quarter, not the bus — but the slot is held
 indefinitely, and the bound that should replace "indefinitely" is a
-deadline on completing the handshake. Second, `inbox` and `frame` retain
-their high-water capacity per connection, so peers each sending one
-near-maximum message pin their size in memory charged to `td-busd` rather
-than to the app cgroup; the descriptor budget above is the pattern a byte
-budget would follow. Third, the generic host/test socket is umask-wide
-between `bind` and the `chmod` that makes it 0600. A private 0700 parent
+deadline on completing the handshake. Second, the inbox retains its
+high-water capacity per connection. The broker dispatches directly
+from this buffer, but peers each sending one near-maximum message can
+still pin that much memory in the broker's cgroup. A bus-wide byte
+budget could follow the descriptor model. Third, the generic host/test
+socket is umask-wide between `bind` and the `chmod` that makes it
+0600. A private 0700 parent
 covers that window. The stock session socket deliberately permits every
 UID to connect and applies its kernel-UID guard before reading protocol
 bytes; it does not depend on a private socket mode.
@@ -650,9 +651,14 @@ no readiness API, so multiplexing would buy a FOURTH rostered syscall for
 a concurrency the session bus does not have; `td-busd` serves one
 connection per thread and blocks in `recvmsg`.
 
-Descriptors are adopted first, queued as freight, and claimed by the
-message whose `UNIX_FDS` says so, with a bound on how many may sit
-unclaimed. The `h`-index bounds check is in the codec: `wire.rs` refuses
+Each receive adopts descriptors into fixed slots sized for everything
+that fits the kernel control buffer. The broker reserves room for the
+bytes and for any new descriptors before charging the bus and the
+sender's share. A storage refusal drops the new descriptors, preserves
+the earlier fragment and its charges, and ends only that connection.
+The broker logs the reason without allocating a diagnostic. A complete
+message claims the accumulated freight according to its `UNIX_FDS`.
+The `h`-index bounds check is in the codec. `wire.rs` refuses
 an index at or past the count `decode` was given, so a body value naming a
 descriptor that did not arrive is a decode failure rather than a lookup.
 The broker preserves the `UNIX_FDS` header, transfers descriptor ownership

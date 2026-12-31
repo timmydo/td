@@ -346,7 +346,14 @@ fn check_pidfd_answer(number: i32, length: u32) -> io::Result<()> {
 /// them — already owned.
 pub struct Received {
     pub count: usize,
-    pub fds: Vec<OwnedFd>,
+    pub fd_count: usize,
+    fds: [Option<OwnedFd>; MAX_FDS],
+}
+
+impl Received {
+    pub fn into_fds(self) -> impl Iterator<Item = OwnedFd> {
+        self.fds.into_iter().take(self.fd_count).flatten()
+    }
 }
 
 /// Read bytes and any descriptors accompanying them.
@@ -392,11 +399,18 @@ pub fn receive(stream: &UnixStream, bytes: &mut [u8]) -> io::Result<Received> {
         }
     };
     let used = message.control_len.min(control.0.len());
-    let fds: Vec<OwnedFd> = harvest(control.0.get(..used).unwrap_or(&[]))
-        .into_iter()
-        .map(adopt)
-        .collect();
-    if message.flags & MSG_CTRUNC != 0 {
+    // Even a single header filling CONTROL_CAPACITY can carry at most
+    // MAX_FDS. Adopt everything before considering any refusal.
+    let mut fds = [const { None }; MAX_FDS];
+    let mut fd_count = 0usize;
+    harvest(control.0.get(..used).unwrap_or(&[]), |number| {
+        let owned = adopt(number);
+        if let Some(slot) = fds.get_mut(fd_count) {
+            *slot = Some(owned);
+        }
+        fd_count = fd_count.saturating_add(1);
+    });
+    if message.flags & MSG_CTRUNC != 0 || fd_count > MAX_FDS {
         // `fds` holds what fit and drops it here. What did not fit the kernel
         // closed itself, and neither half is the problem: the message is now a
         // lie about what accompanies it, and an `h` index into that is how a
@@ -406,14 +420,17 @@ pub fn receive(stream: &UnixStream, bytes: &mut [u8]) -> io::Result<Received> {
             "ancillary descriptor data was truncated",
         ));
     }
-    Ok(Received { count, fds })
+    Ok(Received {
+        count,
+        fd_count,
+        fds,
+    })
 }
 
-/// Walk the control buffer and return every `SCM_RIGHTS` descriptor number in
-/// it. Nothing here adopts: the caller does, immediately, so that the adoption
-/// is one function the confinement test can name.
-fn harvest(control: &[u8]) -> Vec<RawFd> {
-    let mut found = Vec::new();
+/// Visit every `SCM_RIGHTS` descriptor in the control buffer. The caller
+/// adopts each one immediately so that the confinement test can pin the
+/// single adoption site.
+fn harvest(control: &[u8], mut visit: impl FnMut(RawFd)) {
     let mut at = 0usize;
     while at + CMSG_HEADER <= control.len() {
         let len = match control
@@ -447,7 +464,7 @@ fn harvest(control: &[u8]) -> Vec<RawFd> {
             while offset + 4 <= end {
                 if let Some(bytes) = control.get(offset..offset + 4) {
                     if let Ok(four) = bytes.try_into() {
-                        found.push(RawFd::from_ne_bytes(four));
+                        visit(RawFd::from_ne_bytes(four));
                     }
                 }
                 offset += 4;
@@ -460,7 +477,6 @@ fn harvest(control: &[u8]) -> Vec<RawFd> {
             None => break,
         }
     }
-    found
 }
 
 /// Write bytes, attaching descriptors if any are given. Returns how many bytes
@@ -544,6 +560,12 @@ mod tests {
     use std::os::fd::AsFd;
     use std::path::Path;
 
+    fn harvested(control: &[u8]) -> Vec<RawFd> {
+        let mut numbers = Vec::new();
+        harvest(control, |fd| numbers.push(fd));
+        numbers
+    }
+
     #[test]
     fn a_peer_credential_is_this_process() {
         let (a, _b) = UnixStream::pair().expect("socketpair");
@@ -571,7 +593,7 @@ mod tests {
         let mut buffer = [0u8; 16];
         let got = receive(&b, &mut buffer).expect("recvmsg");
         assert_eq!(got.count, 5);
-        assert!(got.fds.is_empty(), "descriptors arrived uninvited");
+        assert_eq!(got.fd_count, 0, "descriptors arrived uninvited");
         assert_eq!(&buffer[..5], b"hello");
     }
 
@@ -585,11 +607,11 @@ mod tests {
         let mut buffer = [0u8; 8];
         let got = receive(&b, &mut buffer).expect("recvmsg");
         assert_eq!(got.count, 1);
-        assert_eq!(got.fds.len(), 1, "the descriptor did not arrive");
+        assert_eq!(got.fd_count, 1, "the descriptor did not arrive");
 
         // It is a live descriptor, not a number: write through the copy the
         // kernel installed and read it out of the original's partner.
-        let mut arrived = UnixStream::from(got.fds.into_iter().next().expect("one fd"));
+        let mut arrived = UnixStream::from(got.into_fds().next().expect("one fd"));
         arrived.write_all(b"through").expect("write");
         let mut echo = [0u8; 7];
         near.read_exact(&mut echo).expect("read");
@@ -606,13 +628,23 @@ mod tests {
         send(&a, b"four", &numbers).expect("sendmsg");
         let mut buffer = [0u8; 8];
         let got = receive(&b, &mut buffer).expect("recvmsg");
-        assert_eq!(got.fds.len(), 4);
+        assert_eq!(got.fd_count, 4);
         // Distinct numbers: the kernel installs four descriptors, not one
         // repeated, and a harvest that mis-strides would report otherwise.
-        let mut seen: Vec<RawFd> = got.fds.iter().map(|fd| fd.as_raw_fd()).collect();
+        let mut seen: Vec<RawFd> = got.fds.iter().flatten().map(AsRawFd::as_raw_fd).collect();
         seen.sort_unstable();
         seen.dedup();
         assert_eq!(seen.len(), 4, "the harvest folded descriptors together");
+    }
+
+    #[test]
+    fn a_full_control_buffer_preserves_every_descriptor() {
+        let (sender, receiver) = UnixStream::pair().unwrap();
+        let numbers = [sender.as_raw_fd(); MAX_FDS];
+        send(&sender, b"x", &numbers).unwrap();
+        let received = receive(&receiver, &mut [0]).unwrap();
+        assert_eq!(received.fd_count, MAX_FDS);
+        assert_eq!(received.into_fds().count(), MAX_FDS);
     }
 
     #[test]
@@ -635,14 +667,14 @@ mod tests {
     #[test]
     fn the_harvest_stops_where_the_kernel_stopped() {
         assert_eq!(CONTROL_CAPACITY, CMSG_HEADER + MAX_FDS * 4);
-        assert!(harvest(&[]).is_empty());
+        assert!(harvested(&[]).is_empty());
         // A header claiming more than the slice holds yields nothing rather
         // than reading past it.
         let mut lying = [0u8; CMSG_HEADER];
         lying[..8].copy_from_slice(&(CMSG_HEADER + 4).to_ne_bytes());
         lying[8..12].copy_from_slice(&SOL_SOCKET.to_ne_bytes());
         lying[12..16].copy_from_slice(&SCM_RIGHTS.to_ne_bytes());
-        assert!(harvest(&lying).is_empty(), "walked past the buffer");
+        assert!(harvested(&lying).is_empty(), "walked past the buffer");
         // A length that overflows the walk's own arithmetic. The enormous
         // header is the SECOND one, because the first draft of this fixture
         // put it first — where `at` is 0, `0 + usize::MAX` does not overflow,
@@ -660,13 +692,13 @@ mod tests {
         overflowing[28..32].copy_from_slice(&SCM_RIGHTS.to_ne_bytes());
         overflowing[32..36].copy_from_slice(&9i32.to_ne_bytes());
         assert!(
-            harvest(&overflowing).is_empty(),
+            harvested(&overflowing).is_empty(),
             "a cmsg length that overflows the walk was mined anyway"
         );
         // A length below the header is refused rather than looped on.
         let mut short = [0u8; CMSG_HEADER];
         short[..8].copy_from_slice(&4usize.to_ne_bytes());
-        assert!(harvest(&short).is_empty());
+        assert!(harvested(&short).is_empty());
         // A header whose claimed length puts descriptor payload PAST the end
         // of the slice. Clamping the length to what is there instead of
         // refusing would mine the bytes that happen to be present and hand
@@ -677,7 +709,7 @@ mod tests {
         overrun[12..16].copy_from_slice(&SCM_RIGHTS.to_ne_bytes());
         overrun[16..20].copy_from_slice(&7i32.to_ne_bytes());
         assert!(
-            harvest(&overrun).is_empty(),
+            harvested(&overrun).is_empty(),
             "a descriptor was mined from a cmsg that overruns the buffer"
         );
     }
@@ -854,7 +886,13 @@ mod tests {
         send(&b, b"x", &[spare.as_raw_fd()]).expect("send a descriptor");
         let mut buffer = [0u8; 16];
         let received = receive(&a, &mut buffer).expect("receive");
-        let fd = received.fds.first().expect("one descriptor").as_raw_fd();
+        let fd = received
+            .fds
+            .iter()
+            .flatten()
+            .next()
+            .expect("one descriptor")
+            .as_raw_fd();
         let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{fd}")).expect("fdinfo");
         let flags = info
             .lines()
@@ -878,7 +916,7 @@ mod tests {
         other[12..16].copy_from_slice(&2i32.to_ne_bytes()); // SCM_CREDENTIALS
         other[16..20].copy_from_slice(&7i32.to_ne_bytes());
         assert!(
-            harvest(&other).is_empty(),
+            harvested(&other).is_empty(),
             "a non-SCM_RIGHTS cmsg was mined"
         );
     }

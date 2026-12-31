@@ -21,6 +21,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::allocation::{self, Alloc};
 use crate::auth::{Guid, Handshake, PeerIdentity, GUID_LEN};
 use crate::bus_client;
 use crate::lineage::{
@@ -786,11 +787,7 @@ pub struct Connection<'a> {
     /// before `Hello` disconnects, so `None` here is a peer that has not
     /// earned the right to send anything else.
     unique: Option<String>,
-    /// The serial of the NEXT message this side sends. The specification
-    /// requires a sender's serials to be unique per connection, and a broker
-    /// that answered every call with serial 1 would be telling a client that
-    /// every reply is the same message. It starts at 1 because zero is not a
-    /// legal serial.
+    admission: Alloc,
     /// Bytes read and not yet consumed — by the handshake before BEGIN, by the
     /// framer after it.
     inbox: Vec<u8>,
@@ -806,16 +803,8 @@ pub struct Connection<'a> {
     /// The key's freight counter, looked up once at accept; every later
     /// charge is against it, so a descriptor-bearing read scans no table.
     freight_share: Arc<std::sync::atomic::AtomicUsize>,
-    /// One read's bytes, reused. `[0u8; READ_CHUNK]` as a local zeroes eight
-    /// kilobytes of stack on EVERY read — the per-read hot loop, and a larger
-    /// cost than the per-message allocation below that was fixed first.
-    chunk: Vec<u8>,
-    /// One message's bytes, reused. Framing used to `drain(..len).collect()`
-    /// into a fresh `Vec` per message, which puts an allocation in the one
-    /// loop on this connection that runs per message rather than per
-    /// connection. It is swapped out to satisfy the borrow checker and swapped
-    /// back with its capacity, so a busy connection allocates once.
-    frame: Vec<u8>,
+    /// One read's bytes, reused to avoid zeroing the buffer on every read.
+    chunk: [u8; READ_CHUNK],
 }
 
 /// Why a connection ended. Every one of these closes the socket; they differ in
@@ -826,6 +815,8 @@ pub enum Ended {
     PeerLeft,
     /// A waiting peer cannot be answered without more queue storage.
     NoMemory,
+    /// This peer's incoming message could not be buffered.
+    NoInboxMemory,
     /// The peer broke the protocol. applications/bus.md's rule is that every auth error and
     /// every malformed message ends the connection.
     Refused(String),
@@ -1024,7 +1015,8 @@ impl<'a> Connection<'a> {
             identity: identified.identity,
             outbox,
             unique: None,
-            chunk: vec![0u8; READ_CHUNK],
+            admission: Alloc::UNLIMITED,
+            chunk: [0; READ_CHUNK],
             inbox: Vec::new(),
             freight: Vec::new(),
             freight_charge: quota
@@ -1032,7 +1024,6 @@ impl<'a> Connection<'a> {
                 .map_err(|refusal| io::Error::other(refusal.to_string()))?,
             freight_share: shares.freight,
             key,
-            frame: Vec::new(),
         })
     }
 
@@ -1215,6 +1206,8 @@ impl<'a> Connection<'a> {
                 "{unclaimed} descriptors queued and unclaimed"
             )));
         }
+        allocation::reserve_vec(&self.admission, &mut self.freight, arrived)
+            .map_err(|_| Ended::NoInboxMemory)?;
         // Charged BEFORE they join the queue, so a refusal drops them here
         // rather than leaving the bus's count and this connection's disagreeing.
         let charge = match self
@@ -1258,7 +1251,6 @@ impl<'a> Connection<'a> {
     /// One read, and everything that read makes possible. `Ok(false)` means the
     /// peer closed its end.
     fn pump(&mut self) -> Result<bool, Ended> {
-        let mut chunk = std::mem::take(&mut self.chunk);
         // A Linux stream's ancillary data is a barrier: one `recvmsg` may
         // return bytes sent before the control-bearing write together with
         // that write and its descriptors. D-Bus requires those descriptors
@@ -1279,13 +1271,12 @@ impl<'a> Connection<'a> {
                 // turning the receive window into an accidental whole chunk.
                 Err(_) => 1,
             }
-            .clamp(1, chunk.len())
+            .clamp(1, self.chunk.len())
         };
-        let read = match chunk.get_mut(..limit) {
+        let read = match self.chunk.get_mut(..limit) {
             Some(window) => sys::receive(self.outbox.stream(), window),
             None => Err(io::Error::other("the receive window exceeds its buffer")),
         };
-        self.chunk = chunk;
         let received = read.map_err(|error| {
             // `InvalidData` is this layer's word for "the peer sent something
             // the protocol does not allow" — a truncated control buffer is
@@ -1314,29 +1305,40 @@ impl<'a> Connection<'a> {
         // The descriptors are already owned by `received`, so this refusal
         // CLOSES them on the way out: the ordering rule holds through this
         // path exactly as it does through a truncated control buffer.
-        if !received.fds.is_empty() && (!self.shake.unix_fd() || !self.shake.begun()) {
+        if received.fd_count != 0 && (!self.shake.unix_fd() || !self.shake.begun()) {
             return Err(Ended::Refused(format!(
                 "{} descriptors arrived before BEGIN or without AGREE_UNIX_FD",
-                received.fds.len()
+                received.fd_count
             )));
         }
         // Descriptors are queued the moment they arrive, already owned. They
         // are claimed later by the message whose UNIX_FDS says so — which may
         // be in this read or a later one, since the kernel attaches them to
         // whichever write carried them and a peer may split a message anywhere.
-        let arrived = received.fds.len();
-        // A read with no descriptors charges nothing: its key's counters were
-        // kept at accept, so no read scans the share table, and a zero charge
-        // would be two pointless atomics.
-        if arrived != 0 {
-            self.charge_arrivals(arrived)?;
-        }
-        self.freight.extend(received.fds);
-        // Disjoint fields, so this borrows `inbox` mutably and `chunk`
-        // immutably without a copy in between.
+        // Reserve both buffers before charging or appending either part.
         let read = received.count.min(self.chunk.len());
-        self.inbox
-            .extend_from_slice(self.chunk.get(..read).unwrap_or(&[]));
+        allocation::reserve_vec(&self.admission, &mut self.inbox, read)
+            .map_err(|_| Ended::NoInboxMemory)?;
+        if received.fd_count != 0 {
+            self.charge_arrivals(received.fd_count)?;
+            for fd in received.into_fds() {
+                allocation::push_in(&self.admission, &mut self.freight, fd)
+                    .map_err(|_| Ended::NoInboxMemory)?;
+            }
+        }
+        // The reservation above covers this resize. Copy a whole chunk
+        // instead of pushing individual bytes in the receive loop.
+        let start = self.inbox.len();
+        let end = start.checked_add(read).ok_or(Ended::NoInboxMemory)?;
+        allocation::resize_in(&self.admission, &mut self.inbox, end, 0)
+            .map_err(|_| Ended::NoInboxMemory)?;
+        if let (Some(target), Some(source)) =
+            (self.inbox.get_mut(start..end), self.chunk.get(..read))
+        {
+            target.copy_from_slice(source);
+        } else {
+            return Err(Ended::NoInboxMemory);
+        }
         if !self.shake.begun() {
             self.advance_handshake()?;
         }
@@ -1387,17 +1389,16 @@ impl<'a> Connection<'a> {
                     return Err(Ended::Refused(format!("frame: {error}")));
                 }
             };
-            if self.inbox.len() < length {
+            // Dispatch from the inbox itself. Restore its storage even if
+            // the message is refused, without retaining a second full frame.
+            let mut inbox = std::mem::take(&mut self.inbox);
+            let Some(frame) = inbox.get(..length) else {
+                self.inbox = inbox;
                 return Ok(());
-            }
-            let mut frame = std::mem::take(&mut self.frame);
-            frame.clear();
-            frame.extend(self.inbox.drain(..length));
-            let dispatched = self.dispatch(&frame);
-            // Back before the `?`, so a refused message still returns the
-            // buffer rather than leaving the connection to allocate a new one
-            // for a message it will never read.
-            self.frame = frame;
+            };
+            let dispatched = self.dispatch(frame);
+            inbox.drain(..length);
+            self.inbox = inbox;
             dispatched?;
         }
     }
@@ -1425,7 +1426,7 @@ impl<'a> Connection<'a> {
             drop(charge);
             None
         } else {
-            let claimed: Vec<OwnedFd> = self.freight.drain(..wanted).collect();
+            let claimed = std::mem::take(&mut self.freight);
             Some(
                 Descriptors::new(claimed, charge)
                     .map_err(|why| Ended::Failed(format!("descriptor ownership: {why}")))?,
@@ -5158,7 +5159,7 @@ mod tests {
                 assert_ne!(received.count, 0, "the bus closed without answering");
                 self.held
                     .extend_from_slice(chunk.get(..received.count).unwrap_or(&[]));
-                freight.extend(received.fds);
+                freight.extend(received.into_fds());
             }
             assert!(
                 freight.is_empty(),
@@ -7553,6 +7554,93 @@ mod tests {
             before,
             "a refused Register opened a registration anyway"
         );
+    }
+
+    #[test]
+    fn refused_receive_growth_preserves_prior_bytes_and_descriptor_charges() {
+        use std::sync::atomic::Ordering;
+        for refuse_bytes in [true, false] {
+            let quota = Quota::new();
+            let bus = Bus::new();
+            let instances = Instances::new();
+            let (mut client, server) = UnixStream::pair().unwrap();
+            let mut connection =
+                Connection::accept(server, Guid::new(GUID).unwrap(), &quota, &bus, &instances)
+                    .unwrap();
+            begin_fd_handshake(&mut connection, &mut client);
+            connection.admission = crate::allocation::Alloc::new(1);
+            // Grow one buffer while the other has exactly one slot.
+            connection.inbox = Vec::with_capacity(usize::from(refuse_bytes));
+            connection.freight = Vec::with_capacity(usize::from(!refuse_bytes));
+            let share = Arc::clone(&connection.freight_share);
+            let first = fs::File::open("/dev/null").unwrap();
+            assert_eq!(sys::send(&client, b"l", &[first.as_raw_fd()]).unwrap(), 1);
+            assert!(connection.pump().unwrap());
+            let (mut witness, second) = UnixStream::pair().unwrap();
+            witness.set_nonblocking(true).unwrap();
+            assert_eq!(sys::send(&client, &[1], &[second.as_raw_fd()]).unwrap(), 1);
+            drop(second);
+            let result = connection.pump();
+            assert!(matches!(result, Err(Ended::NoInboxMemory)), "{result:?}");
+            assert_eq!(witness.read(&mut [0]).unwrap(), 0);
+            assert_eq!(connection.inbox, b"l");
+            assert_eq!(connection.freight.len(), 1);
+            assert_eq!(share.load(Ordering::Acquire), 1);
+            assert_eq!(quota.queued_fds.load(Ordering::Acquire), 1);
+            drop(connection);
+            assert_eq!(share.load(Ordering::Acquire), 0);
+            assert_eq!(quota.queued_fds.load(Ordering::Acquire), 0);
+
+            let (mut client, server) = UnixStream::pair().unwrap();
+            let mut next =
+                Connection::accept(server, Guid::new(GUID).unwrap(), &quota, &bus, &instances)
+                    .unwrap();
+            begin_fd_handshake(&mut next, &mut client);
+            client.write_all(&bus_call("Hello", 1)).unwrap();
+            while next.unique.is_none() {
+                assert!(next.pump().unwrap());
+            }
+            assert!(next.outbox.frames_pending() > 0);
+        }
+    }
+
+    #[test]
+    fn a_first_fragment_needs_both_reservations_before_either_charge() {
+        use std::sync::atomic::Ordering;
+        let quota = Quota::new();
+        let bus = Bus::new();
+        let instances = Instances::new();
+        for attempts in 0..=2 {
+            let (mut client, server) = UnixStream::pair().unwrap();
+            let mut connection =
+                Connection::accept(server, Guid::new(GUID).unwrap(), &quota, &bus, &instances)
+                    .unwrap();
+            begin_fd_handshake(&mut connection, &mut client);
+            connection.inbox = Vec::new();
+            connection.admission = crate::allocation::Alloc::new(attempts);
+            let (mut witness, attached) = UnixStream::pair().unwrap();
+            witness.set_nonblocking(true).unwrap();
+            assert_eq!(
+                sys::send(&client, b"l", &[attached.as_raw_fd()]).unwrap(),
+                1
+            );
+            drop(attached);
+            let result = connection.pump();
+            let charged = usize::from(attempts == 2);
+            if charged == 0 {
+                assert!(matches!(result, Err(Ended::NoInboxMemory)), "{result:?}");
+                assert_eq!(witness.read(&mut [0]).unwrap(), 0);
+            } else {
+                assert!(result.unwrap());
+            }
+            assert_eq!(connection.inbox.len(), charged);
+            assert_eq!(connection.freight.len(), charged);
+            assert_eq!(connection.freight_share.load(Ordering::Acquire), charged);
+            assert_eq!(quota.queued_fds.load(Ordering::Acquire), charged);
+            drop(connection);
+            assert_eq!(quota.queued_fds.load(Ordering::Acquire), 0);
+            assert_eq!(witness.read(&mut [0]).unwrap(), 0);
+        }
     }
 
     #[test]

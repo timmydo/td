@@ -298,6 +298,13 @@ fn serve_one(
             );
             match ended {
                 transport::Ended::PeerLeft => {}
+                transport::Ended::NoInboxMemory => {
+                    use std::io::Write;
+                    let _ = writeln!(
+                        std::io::stderr().lock(),
+                        "td-busd: dropped {who} for lack of receive storage"
+                    );
+                }
                 transport::Ended::NoMemory => {
                     use std::io::Write;
                     let _ = writeln!(
