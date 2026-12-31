@@ -529,7 +529,6 @@ const _: () = assert!(MAX_WEB_LINK == 8192);
 mod tests {
     use super::*;
     use std::io::Read;
-    use std::os::unix::fs::PermissionsExt;
     use std::sync::mpsc;
     use std::time::Duration;
     use td_fs::TempDir;
@@ -923,9 +922,8 @@ mod tests {
     fn program(home: &Path, script: &str) {
         let bin = home.join(".local/bin");
         std::fs::create_dir_all(&bin).unwrap();
-        let program = bin.join("td-entry-probe");
-        std::fs::write(&program, format!("#!/bin/sh\n{script}\n")).unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let script = format!("#!/bin/sh\n{script}\n");
+        entry_web::tests::program(&bin.join("td-entry-probe"), &script);
     }
 
     #[test]

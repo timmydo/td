@@ -197,6 +197,22 @@ pub mod tests {
     const HAND: &str = "open --with web https://e.example/a?b=c&d='$(id)'#e";
     const LONG: Duration = Duration::from_secs(60);
 
+    /// Makes `script` the program at `path`. A shell writes it: a descriptor
+    /// that this process has open for writing is copied into each child that
+    /// another test's thread is starting, and until that child runs its own
+    /// program Linux refuses to run this one (ETXTBSY).
+    pub fn program(path: &Path, script: &str) {
+        let written = Command::new("/bin/sh")
+            .args(["-c", "printf %s \"$2\" > \"$1\"", "sh"])
+            .arg(path)
+            .arg(script)
+            .status()
+            .unwrap();
+        assert!(written.success(), "{written}: {}", path.display());
+        let mode = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(path, mode).unwrap();
+    }
+
     /// A compositor that gives `answers` in turn, and a td-open that does as
     /// `opener` says, `$n` counting its calls from 1. Both write what they
     /// were asked into `log`.
@@ -211,9 +227,7 @@ pub mod tests {
              echo \"open $*\" >> '{at}/log'\n{opener}\n",
             at = at.display()
         );
-        std::fs::write(bin.join("td-open"), script).unwrap();
-        let mode = std::fs::Permissions::from_mode(0o755);
-        std::fs::set_permissions(bin.join("td-open"), mode).unwrap();
+        program(&bin.join("td-open"), &script);
         let table = format!("mail\t/nowhere\nweb\t{}/web\nwebs\t/x\n", at.display());
         std::fs::write(at.join("registry"), table).unwrap();
         let listener = UnixListener::bind(at.join("control")).unwrap();

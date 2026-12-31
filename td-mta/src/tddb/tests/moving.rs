@@ -700,11 +700,14 @@ fn a_service_that_is_killed_while_mail_comes_stores_nothing_twice() {
         let begun = || {
             let _ = std::fs::remove_file(file("desk"));
             let desk = UnixListener::bind(file("desk")).unwrap();
-            let mut service = Command::new(std::env::current_exe().unwrap());
-            service.args(["--exact", &name]);
-            service.env(FILES, files.path()).env(RUN, &site.run);
-            service.stdin(OwnedFd::from(desk)).stdout(Stdio::null());
-            let service = Killed(service.spawn().unwrap());
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command.args(["--exact", &name, "--nocapture"]);
+            command.env(FILES, files.path()).env(RUN, &site.run);
+            command.stdin(OwnedFd::from(desk)).stdout(Stdio::null());
+            let service = Killed(command.spawn().unwrap());
+            // Now the service alone holds the desk, and a visitor hears at
+            // once if it has ended.
+            drop(command);
             let visit = Visit::new(&file("desk"), PATIENCE).unwrap();
             assert_eq!(visit.busy(), None);
             open_at(&site, &session);

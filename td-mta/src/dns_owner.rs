@@ -11,6 +11,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     num::NonZeroU64,
     sync::Arc,
+    time::Duration,
 };
 use td_mime::work::{Charge, Meter};
 
@@ -76,6 +77,9 @@ pub struct Configured<'a, E> {
     server_count: usize,
     cache: &'a mut Cache,
     packet: &'a mut [u8],
+    /// [`IDLE`], but longer in tests whose server is a thread that a loaded
+    /// machine may start late.
+    idle: Duration,
 }
 impl<'a, E: Entropy> Configured<'a, E> {
     pub fn new(
@@ -141,6 +145,7 @@ impl<'a, E: Entropy> Configured<'a, E> {
             server_count,
             cache,
             packet,
+            idle: IDLE,
         })
     }
     fn now(&self, deadline: Deadline) -> Result<Tick, Error> {
@@ -204,7 +209,7 @@ impl<E: Entropy> Resolver for Configured<'_, E> {
                     deadline,
                     meter: &mut meter,
                     remaining_aliases: MAX_ALIASES,
-                    idle: IDLE,
+                    idle: self.idle,
                 };
                 let resolution = dns_lookup::lookup(
                     configured,
@@ -254,7 +259,9 @@ const _: () = assert!(std::mem::size_of::<Cache>() <= 2048);
 mod tests {
     use super::*;
     use crate::config::{syntax::Location, text};
-    use std::{cell::Cell, net::UdpSocket, num::NonZeroU32, rc::Rc, thread, time::Duration};
+    use std::{cell::Cell, net::UdpSocket, num::NonZeroU32, rc::Rc, thread};
+    const WAIT_MS: u64 = 30_000;
+    const WAIT: Duration = Duration::from_millis(WAIT_MS);
     #[derive(Clone)]
     struct Random {
         count: Rc<Cell<u16>>,
@@ -357,40 +364,40 @@ mod tests {
             let cacheable = ttl != 0 && (both || soa);
             let queries = if cacheable { 2 } else { 4 };
             let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-            socket
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .unwrap();
+            socket.set_read_timeout(Some(WAIT)).unwrap();
             let endpoint = socket.local_addr().unwrap();
-            thread::scope(|scope| {
-                scope.spawn(|| {
-                    for _ in 0..queries {
-                        let mut bytes = [0; 512];
-                        let (size, peer) = socket.recv_from(&mut bytes).unwrap();
-                        let mut response = answer(&bytes[..size], ttl);
-                        if bytes[size - 3] == missing {
-                            response.truncate(size);
-                            response[7] = 0;
-                            if soa {
-                                response[9] = 1;
-                                // SOA for test., with compressed names and MINIMUM 40s.
-                                response.extend_from_slice(b"\xc0\x12\x00\x06\x00\x01");
-                                response.extend_from_slice(&60u32.to_be_bytes());
-                                response.extend_from_slice(b"\x00\x18\xc0\x0c\xc0\x0c");
-                                response.extend_from_slice(&[0; 16]);
-                                response.extend_from_slice(&40u32.to_be_bytes());
+            // Not before the fixture's lock is held, which other tests hold too:
+            // the server waits only so long.
+            fixture(endpoint, |out, cert| {
+                thread::scope(|scope| {
+                    scope.spawn(|| {
+                        for _ in 0..queries {
+                            let mut bytes = [0; 512];
+                            let (size, peer) = socket.recv_from(&mut bytes).unwrap();
+                            let mut response = answer(&bytes[..size], ttl);
+                            if bytes[size - 3] == missing {
+                                response.truncate(size);
+                                response[7] = 0;
+                                if soa {
+                                    response[9] = 1;
+                                    // SOA for test., with compressed names and MINIMUM 40s.
+                                    response.extend_from_slice(b"\xc0\x12\x00\x06\x00\x01");
+                                    response.extend_from_slice(&60u32.to_be_bytes());
+                                    response.extend_from_slice(b"\x00\x18\xc0\x0c\xc0\x0c");
+                                    response.extend_from_slice(&[0; 16]);
+                                    response.extend_from_slice(&40u32.to_be_bytes());
+                                }
                             }
+                            socket.send_to(&response, peer).unwrap();
                         }
-                        socket.send_to(&response, peer).unwrap();
-                    }
-                });
-                fixture(endpoint, |out, cert| {
+                    });
                     let clock = Arc::new(RuntimeClock::new());
                     let mut cache = Cache::default();
                     let entropy = random();
                     let count = entropy.count.clone();
                     let mut packet = vec![0; PACKET_BYTES];
                     let deadline =
-                        Deadline::after(clock.sample().unwrap().monotonic, 2000).unwrap();
+                        Deadline::after(clock.sample().unwrap().monotonic, WAIT_MS).unwrap();
                     let sentinel = IpAddr::from([203, 0, 113, 9]);
                     let mut output = [sentinel; MAX_ADDRESSES];
                     let mut expiry = None;
@@ -405,7 +412,7 @@ mod tests {
                             &mut cache,
                         )
                         .unwrap();
-
+                        owner.idle = WAIT;
                         let result = owner.resolve(host, deadline, &mut output).unwrap();
                         assert_eq!(result.count, if both { 2 } else { 1 });
                         assert_eq!(output[0].is_ipv4(), missing != 1);
