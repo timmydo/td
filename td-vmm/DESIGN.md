@@ -598,7 +598,7 @@ capability, operational, runtime and doorbell registers with 64-bit
 addressing, four device slots, one interrupter with a single event ring
 segment and one USB 2.0 root port described by a supported protocol
 capability. Byte and word reads of a register return its part. The device
-is attached from power-on. Starting the controller reports the
+is in the port from power-on. Starting the controller reports the
 connection; a port reset enables the port in U0 and resets the device.
 The worker runs the command or transfer ring on each doorbell,
 up to 256 commands or 64 transfer descriptors of at most 512 TRBs a ring;
@@ -633,6 +633,16 @@ read-only image or an unknown command fails with sense data; the failed
 command moves no data, and a data-out phase is consumed and discarded. A
 transfer direction that disagrees with the command is a phase error that
 moves no data.
+
+`--usb-stick IMAGE SOCKET` attaches a writable image as the same device
+beside any other medium, also on a direct kernel boot; it does not go with
+`--usb-ro`. The private datagram socket accepts `detach` and `attach`,
+which pull the device out of the port and put it back. Each sets the
+port's connect change and raises its event. While the port is empty a bus
+reset and a doorbell do nothing and Address Device fails with a transaction
+error, so an open transfer stays unanswered until the driver, told of the
+change, stops its endpoint. The same image put back is a new device to the
+guest, with a new disk sequence number.
 
 ## Sound
 

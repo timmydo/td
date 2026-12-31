@@ -36,6 +36,10 @@ const CSC: u32 = 1 << 17;
 const PRC: u32 = 1 << 21;
 const PLC: u32 = 1 << 22;
 const CHANGES: u32 = 0x00fe_0000;
+/// The port with its device: connected, powered and polling.
+const PLUGGED: u32 = CCS | PP | CSC | 7 << 5 | HIGH_SPEED;
+/// The powered port without one, looking for a receiver.
+const EMPTY: u32 = PP | 5 << 5;
 const WAKE: u32 = 7 << 25;
 // TRB types.
 const NORMAL: u32 = 1;
@@ -54,6 +58,7 @@ const IOC: u32 = 1 << 5;
 const IDT: u32 = 1 << 6;
 // Completion codes.
 const SUCCESS: u32 = 1;
+const TRANSACTION: u32 = 4;
 const TRB_ERROR: u32 = 5;
 const STALL: u32 = 6;
 const NO_SLOTS: u32 = 9;
@@ -107,6 +112,8 @@ struct Slot {
 
 pub(super) struct Controller {
     device: Storage,
+    /// Whether the device is in the port.
+    plugged: bool,
     low_end: usize,
     command: u16,
     bar: u32,
@@ -212,6 +219,7 @@ impl Controller {
     pub(super) fn new(device: Storage, low_end: usize, bar: u32) -> Self {
         let mut controller = Self {
             device,
+            plugged: true,
             low_end,
             command: 0,
             bar,
@@ -257,8 +265,26 @@ impl Controller {
         self.producer = true;
         self.slots = [Slot::default(); SLOTS];
         self.device.reset();
-        // The device is attached: connected, powered and polling.
-        self.portsc = CCS | PP | CSC | 7 << 5 | HIGH_SPEED;
+        self.portsc = if self.plugged { PLUGGED } else { EMPTY };
+    }
+
+    /// Put the device in the port or pull it out. A pulled device's open
+    /// transfers stay unanswered until the driver, told of the change,
+    /// stops their endpoints.
+    pub(super) fn plug(&mut self, present: bool, mem: &File) -> io::Result<()> {
+        if self.plugged == present {
+            return Ok(());
+        }
+        self.plugged = present;
+        self.device.reset();
+        let kept = self.portsc & (WAKE | CHANGES);
+        let state = if present { PLUGGED } else { EMPTY };
+        self.portsc = state | kept | CSC;
+        // As in `port_write`, only a newly set change bit raises an event.
+        if kept & CSC == 0 {
+            self.port_event(mem)?;
+        }
+        Ok(())
     }
 
     pub(super) fn interrupt(&self) -> bool {
@@ -475,11 +501,11 @@ impl Controller {
             self.portsc &= !PED;
         }
         self.portsc = (self.portsc & !WAKE) | value & WAKE;
-        if value & PR != 0 {
+        if value & PR != 0 && self.plugged {
             // A bus reset enables the port in U0 at high speed.
             self.device.reset();
             self.portsc = (self.portsc & !PLS) | PED | PRC;
-        } else if value & LWS != 0 {
+        } else if value & LWS != 0 && self.plugged {
             let before = self.portsc & PLS;
             let after = value & PLS;
             self.portsc = (self.portsc & !PLS) | after;
@@ -654,6 +680,10 @@ impl Controller {
         let Some(output) = self.output(mem, ram, id)? else {
             return Ok((PARAMETER, id));
         };
+        // Address Device speaks to the device.
+        if command.kind() == 11 && !self.plugged {
+            return Ok((TRANSACTION, id));
+        }
         let code = match command.kind() {
             11 => self.address(mem, ram, id, output, command.param & !0xf, flag)?,
             12 => self.configure(mem, ram, id, output, command.param & !0xf, flag)?,
@@ -830,6 +860,9 @@ impl Controller {
     }
 
     fn transfers(&mut self, id: usize, dci: usize, mem: &File) -> io::Result<()> {
+        if !self.plugged {
+            return Ok(());
+        }
         let ram = mem.metadata()?.len();
         for _ in 0..64 {
             let Some(endpoint) = self
@@ -1253,6 +1286,40 @@ mod tests {
             assert_eq!(done.status >> 24, SUCCESS);
             Ok(rig)
         }
+    }
+
+    /// A pull is told to the driver once, answers nothing until it stops the
+    /// endpoint, and refuses an address; the device plugged in again resets
+    /// and transfers as a new one.
+    #[test]
+    fn a_pulled_device_disconnects_and_returns_as_a_new_one() -> io::Result<()> {
+        let mut rig = Rig::configured()?;
+        rig.write(PORT as u64, PP | CHANGES)?;
+        let mem = rig.mem.try_clone()?;
+        rig.hc.plug(true, &mem)?;
+        assert!(rig.event()?.is_none(), "it was in already");
+        rig.hc.plug(false, &mem)?;
+        assert_eq!(rig.event()?.map(|e| e.kind()), Some(PORT_EVENT));
+        assert_eq!(rig.read(PORT as u64)? & (CCS | PED | CSC), CSC);
+        rig.queue(4, BUFFER, 31, NORMAL << 10 | IOC)?;
+        rig.write(0x2004, 4)?;
+        assert!(rig.event()?.is_none(), "a pulled device answered");
+        let stopped = rig.command(0, 15 << 10 | 4 << 16 | 1 << 24)?;
+        assert_eq!(stopped.status >> 24, SUCCESS);
+        rig.write(PORT as u64, PP | CSC | PR)?;
+        assert_eq!(rig.read(PORT as u64)? & (CCS | PED | PRC), 0);
+        let absent = rig.command(INPUT, 11 << 10 | 1 << 24)?;
+        assert_eq!(absent.status >> 24, TRANSACTION);
+        // A controller reset keeps the port empty.
+        rig.hc.plug(true, &mem)?;
+        assert_eq!(rig.event()?.map(|e| e.kind()), Some(PORT_EVENT));
+        assert_eq!(rig.read(PORT as u64)? & (CCS | PED | CSC), CCS | CSC);
+        rig.write(PORT as u64, PP | CSC | PR)?;
+        assert_eq!(rig.read(PORT as u64)? & (CCS | PED), CCS | PED);
+        rig.hc.plug(false, &mem)?;
+        rig.write(0x40, RESET)?;
+        assert_eq!(rig.read(PORT as u64)? & (CCS | CSC), 0);
+        Ok(())
     }
 
     #[test]

@@ -602,6 +602,11 @@ pub(super) fn execute(
         .as_ref()
         .map(crate::input_endpoint)
         .transpose()?;
+    let usb_socket = endpoints
+        .usb_port
+        .as_ref()
+        .map(crate::input_endpoint)
+        .transpose()?;
     let has_sound = bus.sound.iter().any(Option::is_some);
     // Firmware boots always have the platform; a direct boot has it, and
     // its ACPI tables in reserved RAM, when asked.
@@ -682,6 +687,15 @@ pub(super) fn execute(
             std::thread::Builder::new().spawn_scoped(scope, || {
                 if let Err(e) = shared.hotplug(socket, &vm) {
                     eprintln!("td-vmm: PCIe hotplug: {e}");
+                    std::process::exit(1);
+                }
+            })?;
+        }
+        if let Some(socket) = usb_socket {
+            let mem = &ram.1;
+            std::thread::Builder::new().spawn_scoped(scope, || {
+                if let Err(e) = shared.usb_port(socket, &vm, mem) {
+                    eprintln!("td-vmm: USB port: {e}");
                     std::process::exit(1);
                 }
             })?;
@@ -909,6 +923,48 @@ impl SharedBus {
             }
             if before != bus.slot_irq() {
                 set_irq(vm, bus.slot_irq())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `attach` and `detach` move the USB stick. A sender that needs to know
+    /// watches the guest, as with the sound slot.
+    fn usb_port(
+        &self,
+        socket: std::os::unix::net::UnixDatagram,
+        vm: &File,
+        mem: &File,
+    ) -> io::Result<()> {
+        use std::sync::atomic::Ordering;
+        let mut buf = [0; 16];
+        while !self.stopped.load(Ordering::Acquire) {
+            let present = match crate::receive_input(&socket, &mut buf)? {
+                b"attach" => true,
+                b"detach" => false,
+                _ => continue,
+            };
+            let mut bus = self.lock()?;
+            loop {
+                let before = bus.sources();
+                if bus.plug_stick(present, mem)? {
+                    let after = bus.sources();
+                    if (before == 0) != (after == 0) {
+                        set_irq(vm, bus.irq())?;
+                    } else if crate::virtio::reedge(before, after) {
+                        set_irq(vm, [u32::from(crate::virtio::IRQ), 0])?;
+                        set_irq(vm, bus.irq())?;
+                    }
+                    break;
+                }
+                if self.stopped.load(Ordering::Acquire) {
+                    break;
+                }
+                bus = self
+                    .storage_changed
+                    .wait_timeout(bus, crate::INPUT_WAIT)
+                    .map_err(|_| invalid("USB port lock poisoned"))?
+                    .0;
             }
         }
         Ok(())

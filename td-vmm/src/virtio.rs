@@ -5,6 +5,8 @@ pub(super) const QUEUE: u16 = 128;
 const BAR_SIZE: u16 = 64;
 /// Every PCI INTx pin shares this line; the ACPI routing table names it.
 pub(super) const IRQ: u8 = 11;
+/// The USB host controller's memory BAR.
+const USB_BAR: u32 = 0xe001_0000;
 pub(super) enum Medium {
     Disk(Block),
     InstallSource(Block),
@@ -401,7 +403,7 @@ impl Bus {
             Some(Medium::Usb(disk)) => Some(crate::xhci::Controller::new(
                 crate::usb_storage::Storage::new(disk),
                 low_end,
-                0xe001_0000,
+                USB_BAR,
             )),
             _ => None,
         };
@@ -464,6 +466,34 @@ impl Bus {
                 Ok(())
             }
             _ => Err(invalid("--data-disk-rw does not go with --net")),
+        }
+    }
+
+    /// A writable USB stick beside the other media, which `plug_stick` pulls
+    /// and puts back.
+    pub(super) fn usb_stick(&mut self, disk: Block, low_end: usize) -> io::Result<()> {
+        match self.storage.last_mut() {
+            Some(slot) if slot.device.is_none() => {
+                slot.device = Some(Storage::Usb(crate::xhci::Controller::new(
+                    crate::usb_storage::Storage::new(disk),
+                    low_end,
+                    USB_BAR,
+                )));
+                Ok(())
+            }
+            _ => Err(invalid("--usb-stick does not go with --usb-ro")),
+        }
+    }
+
+    /// Pull the stick or put it back; false while the worker holds its
+    /// controller, when the caller waits and asks again.
+    pub(super) fn plug_stick(&mut self, present: bool, mem: &File) -> io::Result<bool> {
+        match self.storage.last_mut() {
+            Some(ControllerSlot {
+                device: Some(Storage::Usb(controller)),
+                posted: None,
+            }) => controller.plug(present, mem).map(|()| true),
+            _ => Ok(false),
         }
     }
 

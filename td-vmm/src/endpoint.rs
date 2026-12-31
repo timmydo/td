@@ -49,6 +49,7 @@ pub(super) struct Endpoints<'a> {
     pub(super) keyboard: Option<Endpoint<'a>>,
     pub(super) serial_input: Option<Endpoint<'a>>,
     pub(super) hotplug: Option<Endpoint<'a>>,
+    pub(super) usb_port: Option<Endpoint<'a>>,
     pub(super) pointer: Option<Endpoint<'a>>,
     pub(super) vm_port: Option<Endpoint<'a>>,
     pub(super) forward_ssh: Option<Endpoint<'a>>,
