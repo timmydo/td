@@ -203,7 +203,7 @@ impl fmt::Display for MessageError {
             Self::ReservedLocalName => {
                 f.write_str("a client may not address the bus's own local path or interface")
             }
-            Self::NoStorage => f.write_str("insufficient storage for the encoded frame"),
+            Self::NoStorage => f.write_str("insufficient storage for the message"),
             Self::BodyTooLarge => f.write_str("the body is over the ceiling"),
             Self::HeaderFieldsTooLarge => f.write_str("the header fields are over the ceiling"),
             Self::Truncated => f.write_str("the message is shorter than its header declares"),
@@ -382,6 +382,16 @@ pub(crate) fn rejected_call(header: &[u8]) -> Result<Option<(&str, u32)>, Messag
 /// parameter rather than a field because the count on the wire is a CLAIM: the
 /// two are compared, and a disagreement disconnects the sender.
 pub fn decode(bytes: &[u8], received_fds: u32) -> Result<(Message<'_>, usize), MessageError> {
+    decode_with(bytes, received_fds, |body, signature, endian, limits| {
+        Ok(wire::read_body(body, signature, endian, limits)?)
+    })
+}
+
+fn decode_with<'a>(
+    bytes: &'a [u8],
+    received_fds: u32,
+    arguments: impl FnOnce(&'a [u8], &'a str, Endian, Limits) -> Result<Vec<Value<'a>>, MessageError>,
+) -> Result<(Message<'a>, usize), MessageError> {
     let total = frame_len(bytes)?.ok_or(MessageError::ShortHeader)?;
     if bytes.len() < total {
         return Err(MessageError::Truncated);
@@ -442,7 +452,7 @@ pub fn decode(bytes: &[u8], received_fds: u32) -> Result<(Message<'_>, usize), M
     check_names(&fields)?;
     check_mandatory(kind, &fields)?;
 
-    let args = wire::read_body(body, signature, endian, limits)?;
+    let args = arguments(body, signature, endian, limits)?;
 
     Ok((
         Message {
@@ -468,11 +478,9 @@ impl<'a> Message<'a> {
 
 /// `decode` plus the checks that apply to a message arriving FROM A CLIENT.
 ///
-/// The transport should reach for this rather than for `decode`: both of
-/// `check_from_client`'s refusals are identity ones — a spoofed SENDER, a
-/// forged local signal — and a caller that forgets the second call gets them
-/// silently, with no compile error. `decode` stays public because the broker
-/// decodes its OWN messages too, and those legitimately carry both.
+/// Both client entry points reject a spoofed SENDER and a forged local
+/// signal. The broker's own messages can legitimately carry both, so
+/// plain `decode` stays available to their consumers.
 pub fn decode_from_client(
     bytes: &[u8],
     received_fds: u32,
@@ -482,67 +490,87 @@ pub fn decode_from_client(
     Ok((message, consumed))
 }
 
+/// Decode for broker dispatch under the receiving connection's allowance.
+pub(crate) fn decode_from_client_in<'a>(
+    bytes: &'a [u8],
+    received_fds: u32,
+    mut append: impl FnMut(&mut Vec<Value<'a>>, Value<'a>) -> Result<(), MessageError>,
+) -> Result<(Message<'a>, usize), MessageError> {
+    let (message, consumed) =
+        decode_with(bytes, received_fds, |body, signature, endian, limits| {
+            let mut args = Vec::new();
+            wire::walk_body(body, signature, endian, limits, |value| {
+                append(&mut args, value)
+            })?;
+            Ok(args)
+        })?;
+    message.check_from_client()?;
+    Ok((message, consumed))
+}
+
 fn read_fields<'a>(entries: &wire::Seq<'a>) -> Result<Fields<'a>, MessageError> {
     let mut fields = Fields::default();
     let mut seen = [false; 256];
-    for entry in entries.values(wire::MAX_CONTAINER_ELEMENTS)? {
-        let pair = entry
-            .as_seq()
-            .ok_or(MessageError::Wire(WireError::BadSignature))?
-            .values(2)?;
-        let code = match pair.first() {
-            Some(Value::Byte(code)) => *code,
-            _ => return Err(MessageError::Wire(WireError::BadSignature)),
-        };
-        let variant = pair
-            .get(1)
-            .and_then(Value::as_seq)
-            .ok_or(MessageError::Wire(WireError::BadSignature))?;
-        let inner = variant
-            .values(1)?
-            .first()
-            .copied()
-            .ok_or(MessageError::Wire(WireError::BadSignature))?;
-        // Code 0 is INVALID rather than unknown, so it is refused rather than
-        // ignored: it is the one code the specification says cannot appear.
-        if code == 0 {
-            return Err(MessageError::InvalidFieldCode);
-        }
-        let slot = seen
-            .get_mut(usize::from(code))
-            .ok_or(MessageError::InvalidFieldCode)?;
-        if *slot {
-            return Err(MessageError::DuplicateField(code));
-        }
-        *slot = true;
-        // Unknown codes are ignored, but only AFTER their variant has been
-        // parsed above: skipping one by length would trust bytes nothing read.
-        let Some(field) = FieldCode::from_code(code) else {
-            continue;
-        };
-        if variant.signature() != field.signature() {
-            return Err(MessageError::FieldTypeMismatch(code));
-        }
-        match field {
-            FieldCode::Path => fields.path = inner.as_str(),
-            FieldCode::Interface => fields.interface = inner.as_str(),
-            FieldCode::Member => fields.member = inner.as_str(),
-            FieldCode::ErrorName => fields.error_name = inner.as_str(),
-            FieldCode::Destination => fields.destination = inner.as_str(),
-            FieldCode::Sender => fields.sender = inner.as_str(),
-            FieldCode::Signature => fields.signature = inner.as_str(),
-            FieldCode::ReplySerial => {
-                // Zero is refused as a message serial, so a reply naming it
-                // names a call no peer can ever have made.
-                if inner.as_u32() == Some(0) {
-                    return Err(MessageError::ZeroReplySerial);
-                }
-                fields.reply_serial = inner.as_u32();
-            }
-            FieldCode::UnixFds => fields.unix_fds = inner.as_u32(),
-        }
-    }
+    let mut result = Ok(());
+    entries.walk(wire::MAX_CONTAINER_ELEMENTS, |entry| {
+        result = read_field(entry, &mut fields, &mut seen);
+        result.is_ok()
+    })?;
+    result?;
     Ok(fields)
+}
+
+fn read_field<'a>(
+    entry: Value<'a>,
+    fields: &mut Fields<'a>,
+    seen: &mut [bool; 256],
+) -> Result<(), MessageError> {
+    let Value::Struct(pair) = entry else {
+        return Err(WireError::BadSignature.into());
+    };
+    let [Value::Byte(code), Value::Variant(variant)] = pair.fixed()? else {
+        return Err(WireError::BadSignature.into());
+    };
+    let [inner] = variant.fixed()?;
+    // Code 0 is INVALID rather than unknown, so it is refused rather than
+    // ignored: it is the one code the specification says cannot appear.
+    if code == 0 {
+        return Err(MessageError::InvalidFieldCode);
+    }
+    let slot = seen
+        .get_mut(usize::from(code))
+        .ok_or(MessageError::InvalidFieldCode)?;
+    if *slot {
+        return Err(MessageError::DuplicateField(code));
+    }
+    *slot = true;
+    // Unknown codes are ignored, but only AFTER their variant has been
+    // parsed above: skipping one by length would trust bytes nothing read.
+    let Some(field) = FieldCode::from_code(code) else {
+        return Ok(());
+    };
+    if variant.signature() != field.signature() {
+        return Err(MessageError::FieldTypeMismatch(code));
+    }
+    match field {
+        FieldCode::Path => fields.path = inner.as_str(),
+        FieldCode::Interface => fields.interface = inner.as_str(),
+        FieldCode::Member => fields.member = inner.as_str(),
+        FieldCode::ErrorName => fields.error_name = inner.as_str(),
+        FieldCode::Destination => fields.destination = inner.as_str(),
+        FieldCode::Sender => fields.sender = inner.as_str(),
+        FieldCode::Signature => fields.signature = inner.as_str(),
+        FieldCode::ReplySerial => {
+            // Zero is refused as a message serial, so a reply naming it
+            // names a call no peer can ever have made.
+            if inner.as_u32() == Some(0) {
+                return Err(MessageError::ZeroReplySerial);
+            }
+            fields.reply_serial = inner.as_u32();
+        }
+        FieldCode::UnixFds => fields.unix_fds = inner.as_u32(),
+    }
+    Ok(())
 }
 
 /// The object path was validated by the `o` decode itself; these are the four

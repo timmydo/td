@@ -595,6 +595,22 @@ impl<'a> Seq<'a> {
         Ok(out)
     }
 
+    /// Decode a statically shaped container without allocating a list.
+    pub(crate) fn fixed<const N: usize>(&self) -> Result<[Value<'a>; N], WireError> {
+        let mut values = [Value::Byte(0); N];
+        let mut slots = values.iter_mut();
+        self.walk(N, |value| {
+            if let Some(slot) = slots.next() {
+                *slot = value;
+            }
+            true
+        })?;
+        if slots.len() != 0 {
+            return Err(WireError::BadSignature);
+        }
+        Ok(values)
+    }
+
     /// Visit at most `limit` values. A false return stops the walk early.
     pub(crate) fn walk<F>(&self, limit: usize, mut visit: F) -> Result<(), WireError>
     where
@@ -899,7 +915,10 @@ pub fn read_body<'a>(
     limits: Limits,
 ) -> Result<Vec<Value<'a>>, WireError> {
     let mut out = Vec::new();
-    walk_body(bytes, signature, endian, limits, |value| out.push(value))?;
+    walk_body(bytes, signature, endian, limits, |value| {
+        out.push(value);
+        Ok::<(), WireError>(())
+    })?;
     Ok(out)
 }
 
@@ -910,27 +929,27 @@ pub fn validate_body(
     endian: Endian,
     limits: Limits,
 ) -> Result<(), WireError> {
-    walk_body(bytes, signature, endian, limits, |_| {})
+    walk_body(bytes, signature, endian, limits, |_| Ok(()))
 }
 
-fn walk_body<'a>(
+pub(crate) fn walk_body<'a, E: From<WireError>>(
     bytes: &'a [u8],
     signature: &'a str,
     endian: Endian,
     limits: Limits,
-    mut visit: impl FnMut(Value<'a>),
-) -> Result<(), WireError> {
+    mut visit: impl FnMut(Value<'a>) -> Result<(), E>,
+) -> Result<(), E> {
     validate_signature(signature)?;
     let mut reader = Reader::new(bytes, endian);
     let mut sig = signature.as_bytes();
     while !sig.is_empty() {
         let mut depth = Depth::default();
         let (value, used) = read_one(&mut reader, sig, &mut depth, &limits)?;
-        visit(value);
+        visit(value)?;
         sig = sig.get(used..).ok_or(WireError::BadSignature)?;
     }
     if !reader.is_empty() {
-        return Err(WireError::TrailingBytes);
+        return Err(WireError::TrailingBytes.into());
     }
     Ok(())
 }
@@ -1480,6 +1499,9 @@ mod tests {
             .and_then(Value::as_seq)
             .expect("an array value");
         assert_eq!(seq.values(4), Ok(vec![Value::Uint32(1), Value::Uint32(2)]));
+        assert_eq!(seq.fixed(), Ok([Value::Uint32(1), Value::Uint32(2)]));
+        assert_eq!(seq.fixed::<1>(), Err(WireError::TooManyElements));
+        assert_eq!(seq.fixed::<3>(), Err(WireError::BadSignature));
     }
 
     /// `render` is a diagnostic: a blob past the cap is elided rather than

@@ -171,6 +171,11 @@ SIGNATURE, UNIX_FDS — then the body at 8-byte alignment. **A
 client-supplied `SENDER` is rejected**; the broker inserts the
 authenticated unique name.
 
+The broker walks header fields in place. Each field's pair and its
+variant use fixed slots. Incoming top-level arguments borrow the frame
+and the broker checks storage before extending their list. Failure
+ends the sending connection before dispatch or descriptor transfer.
+
 The signature grammar covers `y b n q i u x t d s o g h a( ) a{ } v`.
 Alignment: 1 for `y`/`g`/**`v`**; 2 for `n`/`q`; 4 for `b i u h s o` and
 **`a` (the array's own u32 length prefix)**; 8 for `x t d`, structs and

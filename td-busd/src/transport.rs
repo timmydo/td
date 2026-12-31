@@ -1462,18 +1462,19 @@ impl<'a> Connection<'a> {
         Ok(true)
     }
 
+    fn protocol_error(&self, reason: std::fmt::Arguments<'_>) -> Ended {
+        allocation::format_in(&self.admission, reason)
+            .map(Ended::Refused)
+            .unwrap_or(Ended::NoInboxMemory)
+    }
+
     fn advance_handshake(&mut self) -> Result<(), Ended> {
         let fed =
             self.shake
                 .feed_in(&self.admission, &self.inbox)
                 .map_err(|error| match error {
                     crate::auth::AuthError::NoMemory => Ended::NoInboxMemory,
-                    other => allocation::format_in(
-                        &self.admission,
-                        format_args!("authentication: {other:?}"),
-                    )
-                    .map(Ended::Refused)
-                    .unwrap_or(Ended::NoInboxMemory),
+                    other => self.protocol_error(format_args!("authentication: {other:?}")),
                 })?;
         if !fed.reply.is_empty() {
             self.queue_own(fed.reply)?;
@@ -1491,7 +1492,7 @@ impl<'a> Connection<'a> {
                 Ok(Some(length)) => length,
                 Ok(None) => return Ok(()),
                 Err(error) => {
-                    return Err(Ended::Refused(format!("frame: {error}")));
+                    return Err(self.protocol_error(format_args!("frame: {error}")));
                 }
             };
             // Dispatch from the inbox itself. Restore its storage even if
@@ -1515,10 +1516,16 @@ impl<'a> Connection<'a> {
     /// adjacent message.
     fn dispatch(&mut self, frame: &[u8]) -> Result<(), Ended> {
         let available = u32::try_from(self.freight.len()).unwrap_or(u32::MAX);
-        let (message, _) = message::decode_from_client(frame, available)
-            .map_err(|error| Ended::Refused(format!("message: {error}")))?;
+        let (message, _) = message::decode_from_client_in(frame, available, |args, value| {
+            allocation::push_in(&self.admission, args, value)
+                .map_err(|_| message::MessageError::NoStorage)
+        })
+        .map_err(|error| match error {
+            message::MessageError::NoStorage => Ended::NoInboxMemory,
+            other => self.protocol_error(format_args!("message: {other}")),
+        })?;
         let wanted = usize::try_from(message.fields.unix_fds.unwrap_or(0)).unwrap_or(0);
-        // Equality was established by `decode_from_client`, and every charge
+        // Equality was established by `decode_from_client_in`, and every charge
         // was absorbed before its fd joined `freight`. Failure here therefore
         // names an internal ownership invariant rather than a second peer
         // input check.
@@ -1580,7 +1587,7 @@ impl<'a> Connection<'a> {
                 Some(member) => member,
                 None => "a message",
             };
-            return Err(Ended::Refused(format!("{what} before Hello")));
+            return Err(self.protocol_error(format_args!("{what} before Hello")));
         }
 
         // What may be answered at all. Replying to a signal, a method return
@@ -6508,6 +6515,113 @@ mod tests {
             Ended::Refused(why) => assert!(why.contains("Hello twice"), "{why}"),
             other => panic!("a second Hello gave {other:?}"),
         }
+    }
+
+    #[test]
+    fn refused_argument_growth_keeps_descriptors_and_allows_the_next_sender() {
+        use std::sync::atomic::Ordering;
+
+        let quota = Quota::new();
+        let bus = Bus::new();
+        let instances = Instances::new();
+        let (_other, server) = UnixStream::pair().unwrap();
+        let recipient = bus.outbox_for(server, fresh_share());
+        recipient.set_unix_fd(true);
+        let callee = bus.join(&recipient, this_uid(), 9101).unwrap();
+        let call = message::Builder::method_call(
+            crate::wire::Endian::Little,
+            "/org/example/Thing",
+            Some("org.example.Thing"),
+            "Take",
+        )
+        .destination(&callee)
+        .serial(7)
+        .unix_fds(1)
+        .body("huuuuuuu", |writer| {
+            writer.unix_fd(0);
+            for n in 1..8 {
+                writer.uint32(n);
+            }
+            Ok(())
+        })
+        .unwrap()
+        .encode()
+        .unwrap();
+
+        for refused in [true, false] {
+            let (mut client, server) = UnixStream::pair().unwrap();
+            let mut sender =
+                Connection::accept(server, Guid::new(GUID).unwrap(), &quota, &bus, &instances)
+                    .unwrap();
+            begin_fd_handshake(&mut sender, &mut client);
+            sender.dispatch(&bus_call("Hello", 1)).unwrap();
+            let share = Arc::clone(&sender.freight_share);
+            let (mut witness, attached) = UnixStream::pair().unwrap();
+            witness.set_nonblocking(true).unwrap();
+            assert_eq!(
+                sys::send(&client, &call, &[attached.as_raw_fd()]).unwrap(),
+                call.len()
+            );
+            drop(attached);
+            // The receive buffers fit. Only the first argument vector
+            // reservation fits when we refuse this sender.
+            sender.inbox = Vec::with_capacity(call.len());
+            sender.freight = Vec::with_capacity(1);
+            if refused {
+                sender.admission = Alloc::new(1);
+            }
+            let result = loop {
+                match sender.pump() {
+                    Ok(true) if !sender.inbox.is_empty() => continue,
+                    result => break result,
+                }
+            };
+            if refused {
+                assert_eq!(recipient.frames_pending(), 0, "{result:?}");
+                assert!(matches!(result, Err(Ended::NoInboxMemory)), "{result:?}");
+                assert_eq!(sender.freight.len(), 1);
+                assert_eq!(share.load(Ordering::Acquire), 1);
+                assert_eq!(quota.queued_fds.load(Ordering::Acquire), 1);
+                assert_eq!(bus.pending_replies(), 0);
+            } else {
+                assert!(result.unwrap());
+                assert_eq!(recipient.frames_pending(), 1);
+                let frame = recipient.take().unwrap();
+                let (forwarded, _) = message::decode(&frame.bytes, 1).unwrap();
+                assert_eq!(forwarded.fields.sender, sender.unique.as_deref());
+                assert_eq!(forwarded.args().len(), 8);
+                assert!(frame.descriptors.is_some());
+                let size = frame.bytes.len();
+                drop(frame);
+                recipient.finished(size, 1);
+            }
+            drop(sender);
+            assert_eq!(quota.queued_fds.load(Ordering::Acquire), 0);
+            assert_eq!(share.load(Ordering::Acquire), 0);
+            assert_eq!(witness.read(&mut [0]).unwrap(), 0);
+        }
+        recipient.close();
+    }
+
+    #[test]
+    fn malformed_frames_obey_the_receive_allowance() {
+        let quota = Quota::new();
+        let bus = Bus::new();
+        let instances = Instances::new();
+        let (_client, server) = UnixStream::pair().unwrap();
+        let mut sender =
+            Connection::accept(server, Guid::new(GUID).unwrap(), &quota, &bus, &instances).unwrap();
+        sender.admission = Alloc::new(0);
+        sender.inbox = vec![0; message::HEADER_LEN];
+        assert!(matches!(
+            sender.advance_messages(),
+            Err(Ended::NoInboxMemory)
+        ));
+        let hello = bus_call("Hello", 1);
+        assert!(matches!(
+            sender.dispatch(&hello[..message::HEADER_LEN]),
+            Err(Ended::NoInboxMemory)
+        ));
     }
 
     #[test]
