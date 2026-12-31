@@ -574,7 +574,7 @@ mod tests {
             "512000000000",
             "sector: 512 bytes",
             "Media: fixed",
-            "Fast\\u{20}Disk",
+            "Fast Disk",
             "WWID: value: ",
             "alice",
             "tdhost",

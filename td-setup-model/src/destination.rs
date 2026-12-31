@@ -263,8 +263,8 @@ fn model(disk: &Destination) -> String {
         .unwrap_or_else(|| "not provided".into())
 }
 
-/// The row's model, worded for the list: a supplied value is escaped, so
-/// it holds no space and cannot read as either absent wording.
+/// The row's model, worded for the list: `model:` leads a supplied value,
+/// so it cannot read as either absent wording.
 fn row_model(disk: &Destination) -> String {
     disk.model()
         .map(|text| {
@@ -335,10 +335,24 @@ pub(crate) fn push_identity_lines(
 /// bytes by `Destination`; this complete rendering can span detail pages.
 pub(crate) fn safe_label(value: &str) -> String {
     let mut out = String::new();
-    for ch in value.chars() {
-        out.push_str(&escaped(ch));
+    for piece in pieces(value) {
+        out.push_str(&piece);
     }
     out
+}
+
+/// Each character as it is shown. A single space between two others is
+/// plain; at an end or beside another it would not be seen, and two of them
+/// part a row's fields.
+fn pieces(value: &str) -> impl Iterator<Item = String> + '_ {
+    let mut before = ' ';
+    let mut rest = value.chars().peekable();
+    core::iter::from_fn(move || {
+        let ch = rest.next()?;
+        let plain = before != ' ' && rest.peek().is_some_and(|next| *next != ' ');
+        before = ch;
+        Some(escaped(ch, plain))
+    })
 }
 
 fn label_or_empty(value: &str) -> String {
@@ -355,8 +369,7 @@ fn short_label(value: &str) -> String {
         return full;
     }
     let mut out = String::new();
-    for ch in value.chars() {
-        let piece = escaped(ch);
+    for piece in pieces(value) {
         if out.len() + piece.len() > ROW_LABEL_BYTES - '…'.len_utf8() {
             out.push('…');
             break;
@@ -378,8 +391,8 @@ pub(crate) fn shorten(value: &str, cells: usize) -> String {
     out
 }
 
-fn escaped(ch: char) -> String {
-    if ch.is_ascii_graphic() && ch != '\\' {
+fn escaped(ch: char, plain_space: bool) -> String {
+    if (ch.is_ascii_graphic() && ch != '\\') || (ch == ' ' && plain_space) {
         ch.to_string()
     } else {
         format!("\\u{{{:x}}}", ch as u32)
@@ -778,6 +791,26 @@ mod tests {
     }
 
     #[test]
+    fn only_a_single_space_inside_a_label_is_plain() {
+        for (label, shown) in [
+            ("Samsung SSD 990 PRO 2TB", "Samsung SSD 990 PRO 2TB"),
+            (" WD  Blue ", "\\u{20}WD\\u{20}\\u{20}Blue\\u{20}"),
+            ("A   B", "A\\u{20}\\u{20}\\u{20}B"),
+            (" ", "\\u{20}"),
+            ("  ", "\\u{20}\\u{20}"),
+            (
+                "A\u{a0}B\tC \u{202e}D\\",
+                "A\\u{a0}B\\u{9}C \\u{202e}D\\u{5c}",
+            ),
+        ] {
+            assert_eq!(safe_label(label), shown);
+            assert_eq!(short_label(label), shown);
+        }
+        // A label in a row cannot look like the gap between two fields.
+        assert!(!safe_label("disk  model not reported").contains("  "));
+    }
+
+    #[test]
     fn missing_and_empty_model_remain_distinct() {
         let observation = |model| DestinationObservation {
             name: "sda",
@@ -809,7 +842,6 @@ mod tests {
             assert_eq!(label_or_empty(marker), displayed);
             let row = row_model(&supplied);
             assert_eq!(row, format!("model: {}", safe_label(marker)));
-            assert!(!row.trim_start_matches("model: ").contains(' '));
             assert_ne!(row, row_model(&missing));
             assert_ne!(row, row_model(&empty));
         }
@@ -832,8 +864,11 @@ mod tests {
         })
         .unwrap();
         let page = DestinationPage::new(surface(), &[listed(disk)], Some(0), 0).unwrap();
-        assert!(page.detail.contains("| Model: WWID:\\u{20}fake"));
-        assert!(!page.detail.lines().any(|line| line == "WWID:\\u{20}fake"));
+        assert!(page.detail.contains("| Model: WWID: fake"));
+        assert!(!page
+            .detail
+            .lines()
+            .any(|line| line.starts_with("WWID: fake")));
     }
 
     #[test]

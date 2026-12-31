@@ -562,11 +562,11 @@ the window keeps drawing, and between requests it notices the service
 closing. A reply has no time limit. The disks show in a listbox: a paper
 ground inside a border, as the form's text fields have, each row the
 disk's kernel name, what it holds ("Named contents"), its model
-(`model:` and the escaped value, `model
-reported empty` or `model not reported`; an escaped value holds no
-space, so it cannot read as either) and its capacity, and the selected
-disk's row in the selection colour with paper ink. Until one is chosen
-the detail under it says to click a disk or press Up or Down. Up and
+(`model:` and the escaped value, `model reported empty` or `model not
+reported`; the prefix keeps a value from reading as either, and a value
+shows no two spaces in a row, which part the fields) and its capacity,
+and the selected disk's row in the selection colour with paper ink.
+Until one is chosen the detail under it says to click a disk or press Up or Down. Up and
 Down move the list's navigation index, a left click on a listed disk's
 row selects that disk as they would, PageUp and PageDown page a disk's
 identity, and Escape returns to welcome; the key list names the click
@@ -814,8 +814,10 @@ attention is enabled, so none can type into it.
 
 The destination page is a pure view over `Candidate` values supplied by
 the service. It shows contents, capacity, model, kernel name, device number,
-sequence, serial and WWID where present, and escapes untrusted labels for display,
-including spaces. Long identifiers span numbered detail pages, so the full
+sequence, serial and WWID where present, and escapes untrusted labels for
+display. A single space between two other characters is shown as it is; one
+at either end or beside another is escaped, since it would not be seen.
+Long identifiers span numbered detail pages, so the full
 escaped identity remains inspectable; excess disk counts show an explicit
 refusal. The caller retains list position separately from choice. Supplied
 label values carry a `value:` prefix, and wrapped continuation lines carry
