@@ -302,6 +302,23 @@ fn endian_of(bytes: &[u8]) -> Result<Endian, MessageError> {
     Endian::from_byte(byte).ok_or(MessageError::BadEndianness(byte))
 }
 
+/// Number a validated broker signal for one recipient without encoding
+/// the same header fields and body again.
+pub(crate) fn set_serial(frame: &mut [u8], serial: u32) -> Result<(), MessageError> {
+    if serial == 0 {
+        return Err(MessageError::ZeroSerial);
+    }
+    let bytes = match endian_of(frame)? {
+        Endian::Little => serial.to_le_bytes(),
+        Endian::Big => serial.to_be_bytes(),
+    };
+    frame
+        .get_mut(8..12)
+        .ok_or(MessageError::ShortHeader)?
+        .copy_from_slice(&bytes);
+    Ok(())
+}
+
 /// The total length of the message whose fixed header begins `bytes`, or `None`
 /// when fewer than `HEADER_LEN` bytes have arrived.
 ///
@@ -494,18 +511,26 @@ pub fn decode_from_client(
 pub(crate) fn decode_from_client_in<'a>(
     bytes: &'a [u8],
     received_fds: u32,
-    mut append: impl FnMut(&mut Vec<Value<'a>>, Value<'a>) -> Result<(), MessageError>,
+    append: impl FnMut(&mut Vec<Value<'a>>, Value<'a>) -> Result<(), MessageError>,
 ) -> Result<(Message<'a>, usize), MessageError> {
-    let (message, consumed) =
-        decode_with(bytes, received_fds, |body, signature, endian, limits| {
-            let mut args = Vec::new();
-            wire::walk_body(body, signature, endian, limits, |value| {
-                append(&mut args, value)
-            })?;
-            Ok(args)
-        })?;
+    let (message, consumed) = decode_in(bytes, received_fds, append)?;
     message.check_from_client()?;
     Ok((message, consumed))
+}
+
+/// Also used to match the broker's own signals, which carry a sender.
+pub(crate) fn decode_in<'a>(
+    bytes: &'a [u8],
+    received_fds: u32,
+    mut append: impl FnMut(&mut Vec<Value<'a>>, Value<'a>) -> Result<(), MessageError>,
+) -> Result<(Message<'a>, usize), MessageError> {
+    decode_with(bytes, received_fds, |body, signature, endian, limits| {
+        let mut args = Vec::new();
+        wire::walk_body(body, signature, endian, limits, |value| {
+            append(&mut args, value)
+        })?;
+        Ok(args)
+    })
 }
 
 fn read_fields<'a>(entries: &wire::Seq<'a>) -> Result<Fields<'a>, MessageError> {
@@ -936,6 +961,25 @@ fn write_fields(writer: &mut Writer, fields: &Fields<'_>) -> Result<(), WireErro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subscriber_serial_is_the_only_change_to_a_signal() {
+        for endian in [Endian::Little, Endian::Big] {
+            let signal = |serial| {
+                Builder::signal(endian, "/org/example", "org.example", "New")
+                    .serial(serial)
+                    .body("s", |writer| writer.string("example"))
+                    .unwrap()
+                    .encode()
+                    .unwrap()
+            };
+            let mut frame = signal(1);
+            assert_eq!(set_serial(&mut frame, 0), Err(MessageError::ZeroSerial));
+            assert_eq!(frame, signal(1));
+            set_serial(&mut frame, 0x01020304).unwrap();
+            assert_eq!(frame, signal(0x01020304));
+        }
+    }
 
     #[test]
     fn short_body_storage_refuses_even_infallible_scalar_writes() {

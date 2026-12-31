@@ -961,11 +961,8 @@ impl Drop for Connection<'_> {
         // Off the directory before anything else: a name that outlived its
         // connection would route a message to a socket nobody is reading.
         if let Some(unique) = self.unique.take() {
-            // applications/bus.md: a caller whose callee disconnects mid-call otherwise waits
-            // for ever, which is the "left waiting on a serial" failure it
-            // argues against everywhere else. Best effort, because this is
-            // `Drop` and there is nowhere to report to: a caller that cannot
-            // be told is a caller that was already leaving.
+            // Once the pending entry is gone, either answer its caller
+            // or wake it for shutdown if the error cannot be allocated.
             // Serialized with every other ownership change, so a peer's
             // `NameLost` and the next holder's `NameAcquired` cannot
             // interleave with a third transition's.
@@ -995,29 +992,18 @@ impl Drop for Connection<'_> {
                 // `org.freedesktop.DBus` carrying the same serial — and that
                 // caller's ordinary broker replies are numbered from the same
                 // place, so the collision does not need two departures.
-                let serial = call.outbox.take_serial();
-                let built = message::Builder::error(
+                let error = message::Builder::error(
                     crate::wire::Endian::Little,
                     "org.freedesktop.DBus.Error.NoReply",
                     call.serial,
                 )
                 .sender(BUS_NAME)
-                .destination(caller)
-                .serial(serial)
-                .body("s", |writer| {
-                    writer.string("the peer this call was sent to disconnected")
-                });
-                if let Ok(frame) = built
-                    .map_err(|_| ())
-                    .and_then(|built| built.encode().map_err(|_| ()))
-                {
-                    // Through `deliver`, so applications/bus.md's bus remedy runs here too. A
-                    // draft pushed straight to the outbox, which is the same
-                    // mistake `deliver` is documented against: during a mass
-                    // disconnect a full bus would bin every `NoReply` in
-                    // silence and never relieve the peer responsible.
-                    self.deliver_answer(&call.outbox, frame);
-                }
+                .destination(caller);
+                self.deliver_answer(
+                    &call.outbox,
+                    error,
+                    "the peer this call was sent to disconnected",
+                );
             }
         }
         self.outbox.close();
@@ -3209,28 +3195,18 @@ impl<'a> Connection<'a> {
             let Some(outbox) = self.bus.route(unique) else {
                 continue;
             };
-            let serial = outbox.take_serial();
-            let built =
+            let builder =
                 message::Builder::signal(crate::wire::Endian::Little, BUS_PATH, BUS_NAME, member)
                     .sender(BUS_NAME)
-                    .destination(unique)
-                    .serial(serial)
-                    .body("s", |writer| writer.string(name));
-            let Ok(frame) = built
-                .map_err(|_| ())
-                .and_then(|built| built.encode().map_err(|_| ()))
-            else {
-                eprintln!(
-                    "td-busd: cannot build {member} for {unique}: {} is unsayable",
-                    name
-                );
-                continue;
-            };
-            if self.deliver(&outbox, frame).is_err() {
-                eprintln!(
-                    "td-busd: {unique} did not get {member} for {}; \
-                     its view of what it owns is now behind this bus's",
-                    name
+                    .destination(unique);
+            if self
+                .text_notice(&outbox, builder, name)
+                .is_none_or(|frame| self.deliver(&outbox, frame).is_err())
+            {
+                use io::Write;
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "td-busd: {unique} missed {member} for {name}"
                 );
             }
         }
@@ -3239,31 +3215,45 @@ impl<'a> Connection<'a> {
 
     /// The subscribed, per-recipient-filtered form of an ownership change.
     fn announce_owner_change(&self, name: &str, old_owner: &str, new_owner: &str) {
-        let candidate = message::Builder::signal(
+        use io::Write;
+
+        let builder = message::Builder::signal(
             crate::wire::Endian::Little,
             BUS_PATH,
             BUS_NAME,
             "NameOwnerChanged",
         )
-        .sender(BUS_NAME)
-        .serial(1)
-        .body("sss", |writer| {
-            writer.string(name)?;
-            writer.string(old_owner)?;
-            writer.string(new_owner)
-        });
-        let Ok(candidate) = candidate else {
-            eprintln!("td-busd: cannot build NameOwnerChanged for {}", name);
+        .sender(BUS_NAME);
+        let fields = [name, old_owner, new_owner];
+        let bytes = fields
+            .iter()
+            .fold(0, |end, text| string_end(end, text.len()));
+        let candidate = PreparedFrame::reserve(&self.admission, builder, "sss", bytes)
+            .ok()
+            .and_then(|prepared| {
+                prepared
+                    .encode(1, |writer| {
+                        for text in fields {
+                            writer.string(text)?;
+                        }
+                        Ok(())
+                    })
+                    .ok()
+            });
+        let Some(mut candidate) = candidate else {
+            let _ = writeln!(
+                io::stderr().lock(),
+                "td-busd: cannot prepare NameOwnerChanged for {name}"
+            );
             return;
         };
-        let Ok(candidate) = candidate.encode() else {
-            eprintln!("td-busd: cannot encode NameOwnerChanged for {}", name);
-            return;
-        };
-        let Ok((decoded, _)) = message::decode(&candidate, 0) else {
-            eprintln!(
-                "td-busd: cannot decode its own NameOwnerChanged for {}",
-                name
+        let Ok((decoded, _)) = message::decode_in(&candidate, 0, |args, value| {
+            allocation::push_in(&self.admission, args, value)
+                .map_err(|_| message::MessageError::NoStorage)
+        }) else {
+            let _ = writeln!(
+                io::stderr().lock(),
+                "td-busd: cannot read NameOwnerChanged for {name}"
             );
             return;
         };
@@ -3271,38 +3261,35 @@ impl<'a> Connection<'a> {
             .bus
             .subscribers(&self.admission, &decoded, BUS_NAME, Some(name))
         else {
-            use std::io::Write;
             let _ = writeln!(
-                std::io::stderr().lock(),
+                io::stderr().lock(),
                 "td-busd: no memory to select NameOwnerChanged recipients for {name}"
             );
             return;
         };
-        for subscriber in subscribers {
-            let built = message::Builder::signal(
-                crate::wire::Endian::Little,
-                BUS_PATH,
-                BUS_NAME,
-                "NameOwnerChanged",
-            )
-            .sender(BUS_NAME)
-            .serial(subscriber.outbox.take_serial())
-            .body("sss", |writer| {
-                writer.string(name)?;
-                writer.string(old_owner)?;
-                writer.string(new_owner)
-            });
-            let Ok(built) = built else {
+        // Only the recipient's serial varies. The final subscriber takes
+        // the original even if one of the preceding copies was refused.
+        let mut recipients = subscribers.into_iter();
+        while let Some(subscriber) = recipients.next() {
+            let mut frame = if recipients.len() == 0 {
+                std::mem::take(&mut candidate)
+            } else if let Ok(copy) = allocation::copy_vec(&self.admission, &candidate) {
+                copy
+            } else {
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "td-busd: no storage for NameOwnerChanged for {}",
+                    subscriber.unique()
+                );
                 continue;
             };
-            let Ok(frame) = built.encode() else {
-                continue;
-            };
-            if self.deliver(&subscriber.outbox, frame).is_err() {
-                eprintln!(
-                    "td-busd: {} missed NameOwnerChanged for {}",
-                    subscriber.unique(),
-                    name
+            if message::set_serial(&mut frame, subscriber.outbox.take_serial()).is_err()
+                || self.deliver(&subscriber.outbox, frame).is_err()
+            {
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "td-busd: {} missed NameOwnerChanged for {name}",
+                    subscriber.unique()
                 );
             }
         }
@@ -3525,7 +3512,6 @@ impl<'a> Connection<'a> {
                 // silent drop here would strand the caller permanently: the
                 // callee's later departure would no longer find a pending
                 // call to sweep. Answer the original call from the broker.
-                let text = "this caller did not negotiate UNIX_FD passing";
                 let error = message::Builder::error(
                     message.endian,
                     "org.freedesktop.DBus.Error.NotSupported",
@@ -3533,27 +3519,11 @@ impl<'a> Connection<'a> {
                 )
                 .sender(BUS_NAME)
                 .destination(destination);
-                let frame =
-                    PreparedFrame::reserve(&self.admission, error, "s", string_end(0, text.len()))
-                        .ok()
-                        .and_then(|prepared| {
-                            prepared
-                                .encode(outbox.take_serial(), |writer| writer.string(text))
-                                .ok()
-                        });
-                // A caller whose own output queue is unavailable cannot read
-                // this answer. It is not a fault in the replying peer and
-                // must not disconnect that peer instead.
-                if let Some(frame) = frame {
-                    self.deliver_answer(&outbox, frame);
-                } else {
-                    use io::Write;
-                    let _ = writeln!(
-                        io::stderr().lock(),
-                        "td-busd: cannot prepare a pending call error for the waiting caller"
-                    );
-                    outbox.end_wait();
-                }
+                self.deliver_answer(
+                    &outbox,
+                    error,
+                    "this caller did not negotiate UNIX_FD passing",
+                );
                 return Ok(());
             }
             return if wants_reply {
@@ -3789,7 +3759,32 @@ impl<'a> Connection<'a> {
         self.send_reply(Some(reply), |writer| writer.string(why))
     }
 
-    fn deliver_answer(&self, outbox: &Arc<Outbox>, frame: Vec<u8>) {
+    fn text_notice(
+        &self,
+        outbox: &Outbox,
+        builder: message::Builder<'_>,
+        text: &str,
+    ) -> Option<Vec<u8>> {
+        let prepared =
+            PreparedFrame::reserve(&self.admission, builder, "s", string_end(0, text.len()))
+                .ok()?;
+        prepared
+            .encode(outbox.take_serial(), |writer| writer.string(text))
+            .ok()
+    }
+
+    /// The pending call has already been removed. If the broker cannot
+    /// allocate its answer, the caller must not wait for another reply.
+    fn deliver_answer(&self, outbox: &Arc<Outbox>, builder: message::Builder<'_>, text: &str) {
+        let Some(frame) = self.text_notice(outbox, builder, text) else {
+            use io::Write;
+            let _ = writeln!(
+                io::stderr().lock(),
+                "td-busd: cannot prepare a pending call error for the waiting caller"
+            );
+            outbox.end_wait();
+            return;
+        };
         if let Err(Overflow::NoMemory) = self.deliver(outbox, frame) {
             outbox.end_wait();
         }
@@ -7421,6 +7416,147 @@ mod tests {
         let frame = recipient.frame();
         let (signal, _) = message::decode(&frame, 0).expect("decode visible broadcast");
         assert_eq!(signal.fields.sender, Some(sender_name.as_str()));
+    }
+
+    #[test]
+    fn refused_notice_storage_skips_only_the_missed_notifications() {
+        let bus = Bus::new();
+        let quota = Quota::new();
+        let instances = Instances::new();
+        let (_client, server) = UnixStream::pair().unwrap();
+        let mut origin =
+            Connection::accept(server, Guid::new(GUID).unwrap(), &quota, &bus, &instances).unwrap();
+        let name = "org.example.Notice";
+        let rule = "type='signal',member='NameOwnerChanged',arg0='org.example.Notice'";
+        let mut listeners = Vec::new();
+        for n in 0..3 {
+            let (peer, server) = UnixStream::pair().unwrap();
+            let recipient = bus.outbox_for(server, fresh_share());
+            let unique = bus.join(&recipient, this_uid(), 9100 + n).unwrap();
+            bus.add_match(
+                &unique,
+                rule.len(),
+                crate::match_rule::Rule::parse(rule).unwrap(),
+            )
+            .unwrap();
+            for _ in 0..n {
+                recipient.take_serial();
+            }
+            listeners.push((peer, recipient));
+        }
+        // Room for the signal body and frame, no room to decode its
+        // arguments for matching. Nothing reaches any recipient.
+        origin.admission = Alloc::new(2);
+        origin.announce_owner_change(name, "", ":1.7");
+        assert!(listeners
+            .iter()
+            .all(|(_, outbox)| outbox.frames_pending() == 0));
+
+        // Admit argument storage, recipients and just the first copy.
+        // The final recipient can take the original signal.
+        origin.admission = Alloc::new(5);
+        origin.announce_owner_change(name, ":1.7", ":1.8");
+        for (index, (_, outbox)) in listeners.iter().enumerate() {
+            if index == 1 {
+                assert_eq!(outbox.frames_pending(), 0);
+                continue;
+            }
+            assert_eq!(outbox.frames_pending(), 1);
+            let frame = outbox.take().unwrap();
+            let (signal, _) = message::decode(&frame.bytes, 0).unwrap();
+            assert_eq!(signal.serial, index as u32 + 1);
+            assert_eq!(signal.fields.sender, Some(BUS_NAME));
+            assert_eq!(signal.args().last().unwrap().as_str(), Some(":1.8"));
+            outbox.finished(frame.bytes.len(), 0);
+        }
+        origin.admission = Alloc::UNLIMITED;
+        origin.announce_owner_change(name, ":1.8", "");
+        for (_, outbox) in listeners {
+            assert_eq!(outbox.frames_pending(), 1);
+            outbox.close();
+        }
+    }
+
+    #[test]
+    fn refused_notice_storage_does_not_undo_a_handover() {
+        let bus = Bus::new();
+        let quota = Quota::new();
+        let instances = Instances::new();
+        let (_client, server) = UnixStream::pair().unwrap();
+        let mut owner =
+            Connection::accept(server, Guid::new(GUID).unwrap(), &quota, &bus, &instances).unwrap();
+        let first = bus.join(&owner.outbox, this_uid(), 9100).unwrap();
+        owner.unique = Some(first.clone());
+        let (_other, server) = UnixStream::pair().unwrap();
+        let next = bus.outbox_for(server, fresh_share());
+        let second = bus.join(&next, this_uid(), 9101).unwrap();
+        let name = "org.example.HandedOver";
+        bus.request_name(&first, name, 0).unwrap();
+        bus.request_name(&second, name, 0).unwrap();
+        owner.admission = Alloc::new(1);
+        drop(owner);
+        assert!(bus.holds(&second, name));
+        assert_eq!(next.frames_pending(), 0);
+        next.push(vec![1]).unwrap();
+        next.close();
+    }
+
+    #[test]
+    fn refused_notice_storage_wakes_only_the_waiting_caller() {
+        for reply_with_fd in [false, true] {
+            let bus = Bus::new();
+            let quota = Quota::new();
+            let instances = Instances::new();
+            let (_client, server) = UnixStream::pair().unwrap();
+            let mut caller =
+                Connection::accept(server, Guid::new(GUID).unwrap(), &quota, &bus, &instances)
+                    .unwrap();
+            let first = bus.join(&caller.outbox, this_uid(), 9100).unwrap();
+            caller.unique = Some(first.clone());
+            let (_client2, server) = UnixStream::pair().unwrap();
+            let mut callee =
+                Connection::accept(server, Guid::new(GUID).unwrap(), &quota, &bus, &instances)
+                    .unwrap();
+            let second = bus.join(&callee.outbox, this_uid(), 9101).unwrap();
+            callee.unique = Some(second.clone());
+            caller.dispatch(&peer_call(&second, 7, "question")).unwrap();
+            assert_eq!(bus.pending_replies(), 1);
+            caller.outbox.push(vec![42]).unwrap();
+            if reply_with_fd {
+                let (charge, _) = quota.take_fds(&callee.key, 1).unwrap().into_halves();
+                let descriptors =
+                    Descriptors::new(vec![fs::File::open("/dev/null").unwrap().into()], charge)
+                        .unwrap();
+                let frame = descriptor_return(&first, 7, 8);
+                let (reply, _) = message::decode(&frame, 1).unwrap();
+                callee.admission = Alloc::new(1);
+                callee
+                    .route(&reply, &first, false, Some(descriptors))
+                    .unwrap();
+                assert!(bus.route(&second).is_some());
+            } else {
+                // Three reservations for the unique-name announcement,
+                // then only the body of the NoReply error.
+                callee.admission = Alloc::new(4);
+                drop(callee);
+            }
+            assert_eq!(bus.pending_replies(), 0);
+            assert_eq!(caller.outbox.frames_pending(), 1);
+            assert!(matches!(
+                caller.outbox.push(vec![1]).unwrap_err().why,
+                Overflow::Closed
+            ));
+            assert_eq!(caller.outbox.take().unwrap().bytes, [42]);
+            caller.outbox.finished(1, 0);
+
+            let (_client3, server) = UnixStream::pair().unwrap();
+            let mut next =
+                Connection::accept(server, Guid::new(GUID).unwrap(), &quota, &bus, &instances)
+                    .unwrap();
+            next.unique = Some(bus.join(&next.outbox, this_uid(), 9102).unwrap());
+            next.dispatch(&bus_call("GetId", 9)).unwrap();
+            assert_eq!(next.outbox.frames_pending(), 1);
+        }
     }
 
     #[test]

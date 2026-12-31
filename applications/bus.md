@@ -1492,10 +1492,12 @@ stays connected and never answers; the residual paragraph below says so.
 A departing connection leaves the directory and sweeps its outstanding
 calls under one lock. The broker tries to send each waiting caller
 `org.freedesktop.DBus.Error.NoReply` with the original serial. The
-sweep keeps other calls in place. If storage for a `NoReply` notice
-is refused, the broker logs the failure and wakes that caller for
-shutdown so it cannot wait indefinitely. A failed reservation for
-an ownership announcement is logged too. The name still passes to
+sweep keeps other calls in place. If the broker cannot reserve the
+body, frame or queue slot for a `NoReply` notice, it logs the failure
+and wakes the caller for shutdown while preserving earlier messages
+for delivery. The same rule applies to a `NotSupported` reply when
+the caller did not negotiate descriptor passing. A failed reservation
+for an ownership announcement is logged too. The name still passes to
 the next claimant or is released.
 
 The integrity half, which is the more serious one. Without tracking
@@ -1607,6 +1609,8 @@ condition: reaching it means a peer's view of the bus and the bus's view of
 it have parted. `NameOwnerChanged` is the subscribed broadcast form of the
 same news. It is filtered per recipient by the subject name,
 which is the subscription-shaped version of the `see` question.
+The broker encodes the signal once, checks storage for the arguments
+used in matching and numbers each copy on the recipient's stream.
 
 Match rules are installed and charged only after all parser and
 connection storage is available. A failed reservation while adding or
