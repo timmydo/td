@@ -519,8 +519,12 @@ On trusted live media the wizard's final review is the human confirmation.
 Return or the confirmation button starts the exact reviewed plan; no separate
 secure attention screen is used. The review must have been painted for at
 least 500 ms, with the same plan nonce, before keyboard or pointer confirmation.
-Return does not repeat. This prevents accidental early input, but does not
-claim a secure-input boundary: the trusted wizard and its ordinary input are
+Return does not repeat. A disk that does not look empty ("Named contents")
+takes a second confirmation: the first only says so under the warnings and
+renames the button `Erase disk`, and the second counts once that has been
+painted for the same 500 ms. A blank disk and a reinstallation take one. This
+prevents accidental early input, but does not claim a secure-input boundary:
+the trusted wizard and its ordinary input are
 part of the installer authority. The live compositor omits the remote desktop
 listener so SSH access cannot operate the wizard. Installed-system
 elevation is unchanged.
@@ -1437,7 +1441,9 @@ encrypted`) above the basis, worded as findings (`Probes: usable TPM 2.0
 found` or `not found`, `keyboard console found` or `not found`), and its
 evidence line names both (`storage=device-bound|unencrypted
 tpm=found|missing console=found|missing`) and the disclosure set
-(`disclosure=device-bound|chosen|no-tpm|no-console|no-tpm-no-console`).
+(`disclosure=device-bound|chosen|no-tpm|no-console|no-tpm-no-console`),
+and for a disk that does not look empty `erase=ask`, then `erase=again`
+once the first confirmation was given.
 
 The person chooses on the review, where the storage is disclosed, not on
 a form of its own. A fresh review naming device-bound storage says on

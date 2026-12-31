@@ -85,7 +85,7 @@ struct Window {
     /// the turn-loop time that page was first shown. Buttons are hit only
     /// as shown, and not before `SETTLE` has passed.
     shown: Option<(Page, Steps, u64)>,
-    shown_review: Option<[u8; 32]>,
+    shown_review: Option<([u8; 32], bool)>,
     /// None discards the rest of a refused wheel frame.
     wheel: Option<pointer::Wheel>,
 }
@@ -210,7 +210,10 @@ const TIME_ZONE_KEYS: &[(&str, &str)] = &[
 ];
 const REVIEW_KEYS: &[(&str, &str)] = &[
     ("PageUp/PageDown", "page through the review's details"),
-    ("Return", "confirm this review and start installation"),
+    (
+        "Return",
+        "confirm this review and start installation; twice for a disk that does not look empty",
+    ),
     (
         "u",
         "where offered, review the same installation without encryption",
@@ -276,6 +279,8 @@ const POWER_UNAVAILABLE: &str =
 const REVIEWING: &str = "Asking the installer service for a review\u{2026}";
 /// Shown on review while execute is with the service.
 const SEEKING: &str = "Starting the confirmed installation\u{2026}";
+/// Answers the first Return on the review of a disk that does not look empty.
+const LOOK: &str = "This disk does not look empty. Press Return once more to erase it.";
 /// Shown once the key is said kept, while that is with the service.
 const ACKNOWLEDGING: &str = "Telling the installer service the key is kept\u{2026}";
 /// How often the service's state is asked for while consent is sought or
@@ -322,6 +327,8 @@ struct Wizard {
     /// is withdrawn; while it is set a lost connection is an unknown
     /// outcome, never merely an unavailable service.
     executing: Option<[u8; 32]>,
+    /// Whether the review's first Return named what the disk holds.
+    looked: bool,
     /// What became of the last execute, shown on review.
     review_notice: Option<&'static str>,
     /// Whether the service's state is due to be asked for.
@@ -375,6 +382,7 @@ impl Wizard {
             execute: None,
             executing: None,
             review_notice: None,
+            looked: false,
             poll_due: false,
             withdrawing: None,
             completed: None,
@@ -484,7 +492,10 @@ impl Wizard {
                 };
             }
             (Page::Review, "Return") => {
-                if self.execute.is_none() && self.executing.is_none() {
+                if self.questions() && !self.looked {
+                    self.looked = true;
+                    self.review_notice = Some(LOOK);
+                } else if self.execute.is_none() && self.executing.is_none() {
                     self.execute = self.plan.clone();
                     self.review_notice = Some(SEEKING);
                 }
@@ -665,6 +676,8 @@ impl Wizard {
                 next: Some((
                     if self.preserve {
                         "Reinstall"
+                    } else if self.looked {
+                        "Erase disk"
                     } else {
                         "Install"
                     },
@@ -727,6 +740,17 @@ impl Wizard {
                     .find(|listed| listed.disk == *plan.destination())
             })
             .map_or(&Contents::Unknown, |listed| &listed.contents)
+    }
+
+    /// Whether the review erases a disk that does not look empty, which its
+    /// first Return only points out.
+    fn questions(&self) -> bool {
+        !self.preserve && self.plan.is_some() && *self.contents() != Contents::Empty
+    }
+
+    /// The review, and whether what the disk holds was pointed out.
+    fn reviewed(&self) -> Option<([u8; 32], bool)> {
+        self.plan.as_ref().map(|plan| (*plan.nonce(), self.looked))
     }
 
     /// Whether the shown review offers the other storage, `unencrypted`
@@ -874,6 +898,7 @@ impl Wizard {
                     self.unlock_send = false;
                     self.notice = None;
                     self.plan = Some(plan);
+                    self.looked = false;
                     self.review_page = 0;
                     self.page = Page::Review;
                 } else {
@@ -1207,6 +1232,10 @@ impl Wizard {
                         "disclosure",
                         crate::review::Disclosure::of(plan.storage(), basis).tag(),
                     );
+                    if self.questions() {
+                        let looked = if self.looked { "again" } else { "ask" };
+                        field(&mut state, "erase", looked);
+                    }
                 }
             }
             Page::Progress(Progress::Consent) => state.push_str("consent"),
@@ -1672,11 +1701,7 @@ impl Window {
     /// time it was first shown.
     fn presented(&mut self, page: bool) {
         let wizard = &self.front.wizard;
-        let review = wizard
-            .plan
-            .as_ref()
-            .filter(|_| wizard.page == Page::Review)
-            .map(|plan| *plan.nonce());
+        let review = wizard.reviewed().filter(|_| wizard.page == Page::Review);
         let since = match &self.shown {
             Some((shown, _, since)) if *shown == wizard.page && review == self.shown_review => {
                 *since
@@ -1688,9 +1713,9 @@ impl Window {
     }
 
     fn review_confirmable(&self) -> bool {
-        let nonce = self.front.wizard.plan.as_ref().map(|plan| *plan.nonce());
-        nonce.is_some()
-            && nonce == self.shown_review
+        let shown = self.front.wizard.reviewed();
+        shown.is_some()
+            && shown == self.shown_review
             && self.shown.as_ref().is_some_and(|(page, _, since)| {
                 *page == Page::Review && self.clock.saturating_sub(*since) >= SETTLE
             })
@@ -4171,7 +4196,7 @@ mod tests {
         assert!(!window.review_confirmable());
         window.clock += 1;
         assert!(window.review_confirmable());
-        window.shown_review = Some([0xff; 32]);
+        window.shown_review = Some(([0xff; 32], false));
         assert!(!window.review_confirmable());
         window.presented(true);
         assert!(!window.review_confirmable());
@@ -4179,6 +4204,67 @@ mod tests {
         assert!(window.review_confirmable());
     }
 
+    /// The first Return on a disk that does not look empty says so, and the
+    /// second erases it only once that has been shown as long as a review.
+    #[test]
+    fn a_disk_that_does_not_look_empty_is_erased_by_a_second_return() {
+        for (contents, preserve, asks) in [
+            (Contents::Empty, false, false),
+            (Contents::Unknown, false, true),
+            (Contents::Unread, false, true),
+            (Contents::named("Btrfs").unwrap(), false, true),
+            (Contents::named("td system").unwrap(), true, false),
+        ] {
+            let mut wizard = filled();
+            wizard.key("Return");
+            let plan = reviewed(&wizard);
+            wizard.proposal = None;
+            wizard.sent(Asked::Review);
+            wizard.answered(Ok(Answer::Reviewed(plan.clone())));
+            wizard.preserve = preserve;
+            wizard.disks.get_mut(1).unwrap().contents = contents;
+            assert_eq!(wizard.state().ends_with(" erase=ask"), asks);
+            wizard.key("Return");
+            assert_eq!(wizard.execute.is_none(), asks);
+            if !asks {
+                continue;
+            }
+            assert_eq!(wizard.review_notice, Some(LOOK));
+            assert!(wizard.state().ends_with(" erase=again"));
+            assert_eq!(wizard.steps().next, Some(("Erase disk", true)));
+
+            let (mut window, _peer) = window();
+            window.front.wizard = wizard;
+            window.presented(true);
+            window.clock += SETTLE;
+            assert!(window.review_confirmable());
+            // Another review of the same disk asks again.
+            window.front.wizard.key("Escape");
+            let mut wizard = std::mem::replace(&mut window.front.wizard, Wizard::new());
+            wizard.withdraw = None;
+            wizard.awaited = true;
+            wizard.sent(Asked::Review);
+            wizard.answered(Ok(Answer::Reviewed(plan)));
+            assert_eq!(wizard.page, Page::Review);
+            assert!(!wizard.looked);
+            window.front.wizard = wizard;
+            window.presented(true);
+            window.clock += SETTLE;
+            window.chord("Return".into()).unwrap();
+            assert!(window.front.wizard.looked);
+            // A double tap's second press, before the frame or right after.
+            for _ in 0..2 {
+                window.chord("Return".into()).unwrap();
+                assert!(window.front.wizard.execute.is_none());
+                assert_eq!(window.front.wizard.page, Page::Review);
+                window.presented(true);
+            }
+            window.clock += SETTLE;
+            assert!(window.review_confirmable());
+            window.front.wizard.key("Return");
+            assert!(window.front.wizard.execute.is_some());
+        }
+    }
     #[test]
     fn the_key_is_said_kept_only_once_its_step_has_settled() {
         let (mut window, _peer) = window();
