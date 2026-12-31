@@ -4,6 +4,7 @@ use crate::message::{self, Builder, Message, MessageType};
 use crate::transport::{self, BUS_NAME, BUS_PATH};
 use crate::wire::{Endian::Little, Value};
 use crate::{app_policy, name, session};
+use std::borrow::Cow;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
@@ -28,9 +29,14 @@ fn bus(member: &'static str) -> Builder<'static> {
     Builder::method_call(Little, BUS_PATH, Some(BUS_NAME), member).destination(BUS_NAME)
 }
 
-fn send(stream: &UnixStream, serial: u32, reply: Builder<'_>, fds: &[RawFd]) -> Result<(), String> {
+fn send(
+    stream: &UnixStream,
+    serial: u32,
+    reply: Builder<'_>,
+    fds: &[RawFd],
+) -> Result<(), Cow<'static, str>> {
     let bytes = reply.serial(serial).encode().map_err(|_| ENCODE)?;
-    transport::write_frame(stream, &bytes, fds)
+    transport::write_frame(stream, &bytes, fds).map_err(|error| Cow::Borrowed(error.reason()))
 }
 
 pub(crate) struct Registration {
@@ -39,7 +45,10 @@ pub(crate) struct Registration {
     serial: u32,
 }
 
-pub(crate) fn register(stream: &mut UnixStream, deadline: Instant) -> Result<Registration, String> {
+pub(crate) fn register(
+    stream: &mut UnixStream,
+    deadline: Instant,
+) -> Result<Registration, Cow<'static, str>> {
     send(stream, 1, bus("Hello"), &[])?;
     let unique = transport::probe_string_reply(
         &transport::probe_frame(stream, deadline)?,
@@ -132,7 +141,7 @@ impl Address {
         std::str::from_utf8(self.name.get(..self.len).unwrap_or_default()).unwrap_or_default()
     }
 
-    fn handle<'a>(&self, storage: &'a mut [u8; 64]) -> Result<&'a str, String> {
+    fn handle<'a>(&self, storage: &'a mut [u8; 64]) -> Result<&'a str, Cow<'static, str>> {
         let mut out = storage.as_mut_slice();
         write!(out, "{PATH}/s{}", self.query).map_err(|_| ENCODE)?;
         let left = out.len();
@@ -179,7 +188,7 @@ fn refuse(
     sender: &str,
     call: u32,
     reason: &str,
-) -> Result<(), String> {
+) -> Result<(), Cow<'static, str>> {
     send(
         stream,
         serial,
@@ -195,7 +204,7 @@ impl Session {
         serial: u32,
         address: Address,
         spawn: fn() -> io::Result<Child>,
-    ) -> Result<(), String> {
+    ) -> Result<(), Cow<'static, str>> {
         let Ok(host) = spawn() else {
             return refuse(
                 stream,
@@ -265,7 +274,12 @@ impl Session {
         }
     }
 
-    fn call(&mut self, stream: &UnixStream, serial: u32, m: &Message<'_>) -> Result<(), String> {
+    fn call(
+        &mut self,
+        stream: &UnixStream,
+        serial: u32,
+        m: &Message<'_>,
+    ) -> Result<(), Cow<'static, str>> {
         let Some(sender) = m.fields.sender.filter(|s| name::valid_unique_name(s)) else {
             return Ok(());
         };
@@ -348,7 +362,7 @@ fn incoming<'a>(
     stream: &UnixStream,
     serial: u32,
     frame: &'a [u8],
-) -> Result<Option<Message<'a>>, String> {
+) -> Result<Option<Message<'a>>, Cow<'static, str>> {
     if let Ok((m, _)) = message::decode(frame, 0) {
         return Ok(Some(m));
     }
@@ -364,7 +378,7 @@ fn receive<'a>(
     stream: &mut UnixStream,
     buf: &'a mut [u8],
     timeout: Option<Duration>,
-) -> Result<Option<&'a [u8]>, String> {
+) -> Result<Option<&'a [u8]>, Cow<'static, str>> {
     stream.set_read_timeout(timeout).map_err(|_| READ)?;
     let header = buf.get_mut(..message::HEADER_LEN).ok_or(READ)?;
     match stream.read_exact(header.get_mut(..1).ok_or(READ)?) {
@@ -414,7 +428,7 @@ pub(crate) fn serve_connected(
     registration: Registration,
     firefox_uid: impl Fn() -> Option<u32>,
     spawn: fn() -> io::Result<Child>,
-) -> Result<String, String> {
+) -> Result<String, Cow<'static, str>> {
     let Registration {
         unique,
         mut state,
@@ -503,7 +517,7 @@ pub(crate) fn serve_connected(
     }
 }
 
-pub(crate) fn serve(uid: u32) -> Result<String, String> {
+pub(crate) fn serve(uid: u32) -> Result<String, Cow<'static, str>> {
     if uid != session::HUMAN_UID {
         return Err("Firefox proxy requires the primary user".into());
     }

@@ -178,19 +178,11 @@ fn raw_errno(value: isize) -> Option<io::Error> {
     Some(io::Error::from_raw_os_error(raw))
 }
 
-fn errno_result(value: isize, operation: &str) -> io::Result<usize> {
+fn errno_result(value: isize) -> io::Result<usize> {
     if let Some(error) = raw_errno(value) {
-        return Err(io::Error::new(
-            error.kind(),
-            format!("{operation}: {error}"),
-        ));
+        return Err(error);
     }
-    usize::try_from(value).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("{operation}: invalid result {value}"),
-        )
-    })
+    usize::try_from(value).map_err(|_| io::ErrorKind::InvalidData.into())
 }
 
 /// What the kernel says the peer is. `pid` is what applications/bus.md keys a jail instance on;
@@ -209,17 +201,14 @@ pub struct PeerCredential {
 pub fn peer_credential(stream: &UnixStream) -> io::Result<PeerCredential> {
     let mut ucred = [0i32; UCRED_WORDS];
     let mut length = u32::try_from(std::mem::size_of_val(&ucred)).unwrap_or(0);
-    errno_result(
-        syscall5(
-            SYS_GETSOCKOPT,
-            stream.as_raw_fd() as usize,
-            SOL_SOCKET as usize,
-            SO_PEERCRED as usize,
-            ucred.as_mut_ptr() as usize,
-            (&mut length as *mut u32) as usize,
-        ),
-        "getsockopt(SO_PEERCRED)",
-    )?;
+    errno_result(syscall5(
+        SYS_GETSOCKOPT,
+        stream.as_raw_fd() as usize,
+        SOL_SOCKET as usize,
+        SO_PEERCRED as usize,
+        ucred.as_mut_ptr() as usize,
+        (&mut length as *mut u32) as usize,
+    ))?;
     decode_ucred(&ucred, length)
 }
 
@@ -233,10 +222,7 @@ pub fn peer_credential(stream: &UnixStream) -> io::Result<PeerCredential> {
 /// `root`.
 fn decode_ucred(ucred: &[i32; UCRED_WORDS], length: u32) -> io::Result<PeerCredential> {
     if usize::try_from(length).unwrap_or(0) != std::mem::size_of_val(ucred) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("getsockopt(SO_PEERCRED): kernel returned {length} bytes"),
-        ));
+        return Err(io::ErrorKind::InvalidData.into());
     }
     let word = |index: usize| ucred.get(index).copied().unwrap_or(0);
     Ok(PeerCredential {
@@ -293,17 +279,14 @@ fn decode_ucred(ucred: &[i32; UCRED_WORDS], length: u32) -> io::Result<PeerCrede
 pub fn peer_pidfd(stream: &UnixStream) -> io::Result<OwnedFd> {
     let mut number: i32 = -1;
     let mut length = u32::try_from(std::mem::size_of_val(&number)).unwrap_or(0);
-    errno_result(
-        syscall5(
-            SYS_GETSOCKOPT,
-            stream.as_raw_fd() as usize,
-            SOL_SOCKET as usize,
-            SO_PEERPIDFD as usize,
-            (&mut number as *mut i32) as usize,
-            (&mut length as *mut u32) as usize,
-        ),
-        "getsockopt(SO_PEERPIDFD)",
-    )?;
+    errno_result(syscall5(
+        SYS_GETSOCKOPT,
+        stream.as_raw_fd() as usize,
+        SOL_SOCKET as usize,
+        SO_PEERPIDFD as usize,
+        (&mut number as *mut i32) as usize,
+        (&mut length as *mut u32) as usize,
+    ))?;
     // Judged first, adopted after — see the inversion above. The whole
     // judgement is one call so that it is one thing to test and one thing to
     // keep ahead of the adoption; a second condition spelled out here would be
@@ -327,17 +310,8 @@ pub fn peer_pidfd(stream: &UnixStream) -> io::Result<OwnedFd> {
 /// the length is: `adopt` must never see it, and a condition inlined into
 /// `peer_pidfd` would be one no test could reach.
 fn check_pidfd_answer(number: i32, length: u32) -> io::Result<()> {
-    if usize::try_from(length).unwrap_or(0) != std::mem::size_of_val(&number) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("getsockopt(SO_PEERPIDFD): kernel returned {length} bytes"),
-        ));
-    }
-    if number < 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("getsockopt(SO_PEERPIDFD): kernel returned descriptor {number}"),
-        ));
+    if usize::try_from(length).unwrap_or(0) != std::mem::size_of_val(&number) || number < 0 {
+        return Err(io::ErrorKind::InvalidData.into());
     }
     Ok(())
 }
@@ -366,10 +340,7 @@ impl Received {
 /// `Drop`s do the rest.
 pub fn receive(stream: &UnixStream, bytes: &mut [u8]) -> io::Result<Received> {
     if bytes.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "receive buffer is empty",
-        ));
+        return Err(io::ErrorKind::InvalidInput.into());
     }
     let mut control = ControlBuffer([0u8; CONTROL_CAPACITY]);
     let mut iov = IoVec {
@@ -395,7 +366,7 @@ pub fn receive(stream: &UnixStream, bytes: &mut [u8]) -> io::Result<Received> {
             0,
         );
         if result != ERRNO_EINTR {
-            break errno_result(result, "recvmsg")?;
+            break errno_result(result)?;
         }
     };
     let used = message.control_len.min(control.0.len());
@@ -415,10 +386,7 @@ pub fn receive(stream: &UnixStream, bytes: &mut [u8]) -> io::Result<Received> {
         // closed itself, and neither half is the problem: the message is now a
         // lie about what accompanies it, and an `h` index into that is how a
         // caller gets a descriptor from somebody else's message.
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "ancillary descriptor data was truncated",
-        ));
+        return Err(io::ErrorKind::InvalidData.into());
     }
     Ok(Received {
         count,
@@ -484,17 +452,8 @@ fn harvest(control: &[u8], mut visit: impl FnMut(RawFd)) {
 /// caller resuming a partial write must not attach the descriptors again, and
 /// `transport.rs` is where that rule lives.
 pub fn send(stream: &UnixStream, bytes: &[u8], fds: &[RawFd]) -> io::Result<usize> {
-    if bytes.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "refusing to send an empty frame",
-        ));
-    }
-    if fds.len() > MAX_FDS {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("refusing to send {} descriptors at once", fds.len()),
-        ));
+    if bytes.is_empty() || fds.len() > MAX_FDS {
+        return Err(io::ErrorKind::InvalidInput.into());
     }
     let mut control = ControlBuffer([0u8; CONTROL_CAPACITY]);
     let payload = fds.len() * 4;
@@ -548,7 +507,7 @@ pub fn send(stream: &UnixStream, bytes: &[u8], fds: &[RawFd]) -> io::Result<usiz
             0,
         );
         if result != ERRNO_EINTR {
-            return errno_result(result, "sendmsg");
+            return errno_result(result);
         }
     }
 }

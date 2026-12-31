@@ -1004,12 +1004,24 @@ pub enum Diagnostic {
     Bus(usize),
 }
 
+fn write_io_error(
+    out: &mut std::fmt::Formatter<'_>,
+    operation: &str,
+    error: &io::Error,
+) -> std::fmt::Result {
+    if let Some(errno) = error.raw_os_error() {
+        write!(out, "{operation}: {} (os error {errno})", error.kind())
+    } else {
+        write!(out, "{operation}: {error}")
+    }
+}
+
 impl std::fmt::Display for Diagnostic {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Fixed(text) => out.write_str(text),
             Self::BeforeHello(name) => write!(out, "{name} before Hello"),
-            Self::Io(operation, error) => write!(out, "{operation}: {error}"),
+            Self::Io(operation, error) => write_io_error(out, operation, error),
             Self::Authentication(error) => write!(out, "authentication: {error:?}"),
             Self::Codec(part, error) => write!(out, "{part}: {error}"),
             Self::Unclaimed(count) => write!(out, "{count} descriptors queued and unclaimed"),
@@ -1176,7 +1188,7 @@ impl<'a> Connection<'a> {
                     instances.unknown(format_args!("peer authentication identity failed: {kind}"))
                 }
             },
-            Err(why) => Self::unidentifiable(instances, &why),
+            Err(why) => Self::unidentifiable(instances, why),
         };
         Ok(IdentifiedPeer {
             credential,
@@ -1373,8 +1385,9 @@ impl<'a> Connection<'a> {
     /// branch through the real call, and a mutation of it to `Unconfined` —
     /// which is the whole failure this design exists to prevent — survived the
     /// entire suite before the seam was here.
-    fn unidentifiable(instances: &Instances, why: &io::Error) -> Identity {
-        instances.unknown(format_args!("the peer's pidfd could not be taken: {why}"))
+    fn unidentifiable(instances: &Instances, why: io::Error) -> Identity {
+        let error = Diagnostic::Io("getsockopt(SO_PEERPIDFD)", why);
+        instances.unknown(format_args!("the peer's pidfd could not be taken: {error}"))
     }
 
     pub fn credential(&self) -> PeerCredential {
@@ -1416,7 +1429,8 @@ impl<'a> Connection<'a> {
                 if let Err(why) = outcome {
                     // The peer is unreachable. Closing is what tells everyone
                     // queuing to it to stop, and what wakes the reader.
-                    eprintln!("td-busd: {why}");
+                    use io::Write;
+                    let _ = writeln!(io::stderr().lock(), "td-busd: {why}");
                     writing.close();
                     return;
                 }
@@ -1544,9 +1558,11 @@ impl<'a> Connection<'a> {
             // as `Failed` it would read as our fault in the one log an
             // operator has, which is how an attack goes down as a glitch.
             if error.kind() == io::ErrorKind::InvalidData {
-                Ended::Refused(Diagnostic::Io("read", error))
+                Ended::Refused(Diagnostic::Fixed(
+                    "read: ancillary descriptor data was truncated",
+                ))
             } else {
-                Ended::Failed(Diagnostic::Io("read", error))
+                Ended::Failed(Diagnostic::Io("read: recvmsg", error))
             }
         })?;
         if received.count == 0 {
@@ -4091,29 +4107,62 @@ fn usable_pid(pid: i32) -> Option<u32> {
     u32::try_from(pid).ok()
 }
 
+#[derive(Debug)]
+pub(crate) enum WriteError {
+    Empty(usize),
+    NoProgress,
+    Io(io::Error),
+}
+
+impl WriteError {
+    pub(crate) fn reason(&self) -> &'static str {
+        match self {
+            Self::Empty(_) => "refusing to write an empty frame",
+            Self::NoProgress => "write made no progress",
+            Self::Io(error) if error.kind() == io::ErrorKind::BrokenPipe => {
+                "peer closed while being written to"
+            }
+            Self::Io(_) => "cannot write a bus frame",
+        }
+    }
+}
+
+impl std::fmt::Display for WriteError {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Empty(count) => write!(out, "{} carrying {count} descriptors", self.reason()),
+            Self::Io(error) if error.kind() != io::ErrorKind::BrokenPipe => {
+                write_io_error(out, "write: sendmsg", error)
+            }
+            _ => out.write_str(self.reason()),
+        }
+    }
+}
+
 /// Write a whole frame, attaching descriptors to the FIRST write only: a
 /// partial `sendmsg` that re-attached them would deliver each one twice.
 ///
 /// Free rather than a method on `Connection` because the writer thread outlives
 /// every borrow of one: the reader owns the `Connection`, the writer owns only
 /// a `SharedOutbox` and the socket it hands over.
-pub(crate) fn write_frame(stream: &UnixStream, bytes: &[u8], fds: &[RawFd]) -> Result<(), String> {
+pub(crate) fn write_frame(
+    stream: &UnixStream,
+    bytes: &[u8],
+    fds: &[RawFd],
+) -> Result<(), WriteError> {
     if bytes.is_empty() {
         // The loop below is `while sent < bytes.len()`, so an empty frame
         // returns `Ok(())` without one `sendmsg` — and any descriptors handed
         // with it are dropped having gone nowhere. No caller does this today;
         // the guard is here so that none can start.
-        return Err(format!(
-            "refusing to write an empty frame carrying {} descriptors",
-            fds.len()
-        ));
+        return Err(WriteError::Empty(fds.len()));
     }
     let mut sent = 0usize;
     let mut attach = fds;
     while sent < bytes.len() {
         let rest = bytes.get(sent..).unwrap_or(&[]);
         match sys::send(stream, rest, attach) {
-            Ok(0) => return Err("write made no progress".into()),
+            Ok(0) => return Err(WriteError::NoProgress),
             Ok(count) => {
                 sent = sent.saturating_add(count);
                 attach = &[];
@@ -4124,10 +4173,7 @@ pub(crate) fn write_frame(stream: &UnixStream, bytes: &[u8], fds: &[RawFd]) -> R
             // safety check, which `dispatch`'s own comment two hundred lines
             // above warns against, and which the red-check could not catch
             // because reverting it changes nothing.
-            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {
-                return Err("peer closed while being written to".into())
-            }
-            Err(error) => return Err(format!("write: {error}")),
+            Err(error) => return Err(WriteError::Io(error)),
         }
     }
     Ok(())
@@ -6840,6 +6886,58 @@ mod tests {
             assert_eq!(witness.read(&mut [0]).unwrap(), 0);
         }
         recipient.close();
+    }
+
+    #[test]
+    fn exhausted_receive_storage_keeps_errno_and_the_next_connection_works() {
+        use crate::allocation::Reservations;
+
+        let bus = Bus::new();
+        let quota = Quota::new();
+        let instances = Instances::new();
+        let guid = Guid::new(GUID).unwrap();
+        let (mut client, server) = UnixStream::pair().unwrap();
+        server.set_nonblocking(true).unwrap();
+        let mut first = Connection::accept(server, guid, &quota, &bus, &instances).unwrap();
+        first.admission = Alloc::new(1);
+        client.write_all(&[0]).unwrap();
+        assert!(first.pump().unwrap());
+        assert!(first.admission.admit_allocation().is_err());
+        match first.pump() {
+            Err(Ended::Failed(Diagnostic::Io(_, error))) => {
+                assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+                assert!(error.raw_os_error().is_some(), "{error:?}");
+            }
+            other => panic!("unexpected receive result {other:?}"),
+        }
+        drop(first);
+        assert!(bus.names().is_empty());
+
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let mut next = Connection::accept(server, guid, &quota, &bus, &instances).unwrap();
+        begin_fd_handshake(&mut next, &mut client);
+        next.dispatch(&bus_call("Hello", 1)).unwrap();
+        assert_eq!(next.unique.as_deref(), Some(":1.1"));
+    }
+
+    #[test]
+    fn a_broken_writer_preserves_errno_and_the_next_frame_arrives() {
+        let (peer, writer) = UnixStream::pair().unwrap();
+        drop(peer);
+        let error = sys::send(&writer, b"frame", &[]).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        assert!(error.raw_os_error().is_some(), "{error:?}");
+        let failure = write_frame(&writer, b"frame", &[]).unwrap_err();
+        assert!(
+            matches!(&failure, WriteError::Io(io) if io.raw_os_error() == error.raw_os_error())
+        );
+        assert_eq!(failure.to_string(), "peer closed while being written to");
+
+        let (mut peer, writer) = UnixStream::pair().unwrap();
+        write_frame(&writer, b"frame", &[]).unwrap();
+        let mut bytes = [0; 5];
+        peer.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"frame");
     }
 
     #[test]
@@ -10639,7 +10737,10 @@ mod tests {
         free: UnixStream,
         uid: Option<u32>,
         miss_disconnect: bool,
-    ) -> (ProxyStop, thread::JoinHandle<Result<String, String>>) {
+    ) -> (
+        ProxyStop,
+        thread::JoinHandle<Result<String, std::borrow::Cow<'static, str>>>,
+    ) {
         let wait = std::time::Duration::from_secs(10);
         let (mut connection, deadline, _) = authenticate_connected(
             free,
@@ -12906,8 +13007,14 @@ mod tests {
     fn a_kernel_that_gives_no_pidfd_leaves_the_peer_unidentified() {
         // ENOPROTOOPT, which is what the option's absence looks like.
         let refusal = io::Error::from_raw_os_error(92);
-        match Connection::unidentifiable(&Instances::new(), &refusal) {
-            Identity::Unknown(why) => assert!(why.contains("pidfd"), "{why}"),
+        match Connection::unidentifiable(&Instances::new(), refusal) {
+            Identity::Unknown(why) => {
+                assert!(why.contains("pidfd"), "{why}");
+                assert!(
+                    why.contains("SO_PEERPIDFD") && why.contains("os error 92"),
+                    "{why}"
+                );
+            }
             other => panic!("a missing pidfd resolved {other:?}"),
         }
     }
@@ -12945,7 +13052,7 @@ mod tests {
             // A kernel that refuses outright for a reaped peer is the other
             // denial, and accept maps it to the same answer.
             let refused =
-                Connection::unidentifiable(&Instances::new(), &io::Error::from_raw_os_error(3));
+                Connection::unidentifiable(&Instances::new(), io::Error::from_raw_os_error(3));
             assert!(matches!(refused, Identity::Unknown(_)));
             return;
         };

@@ -669,7 +669,10 @@ that fits the kernel control buffer. The broker reserves room for the
 bytes and for any new descriptors before charging the bus and the
 sender's share. A storage refusal drops the new descriptors, preserves
 the earlier fragment and its charges, and ends only that connection.
-The broker logs the reason without allocating a diagnostic. The
+The broker logs the reason without allocating a diagnostic. Socket
+errors carry the kernel error number until logging. Truncated ancillary
+data still closes all received descriptors before the reader reports a
+protocol refusal. A failed writer closes only its own queue. The
 reader retains quota counts and the admission key directly on refusal,
 so a full share can still be identified after the last reservation.
 An unexpected method before Hello keeps its name only if a checked

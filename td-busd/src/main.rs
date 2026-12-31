@@ -107,6 +107,12 @@ fn current_uid() -> Result<u32, String> {
     Ok(std::os::unix::fs::MetadataExt::uid(&entry))
 }
 
+fn report_io_error(operation: &'static str, error: std::io::Error) {
+    use std::io::Write;
+    let why = transport::Diagnostic::Io(operation, error);
+    let _ = writeln!(std::io::stderr().lock(), "td-busd: {why}");
+}
+
 fn report_admission_refusal(quota: &transport::Quota, pid: i32, why: impl std::fmt::Display) {
     let refusals = quota.admission_refused();
     if refusals == 1 || refusals.is_multiple_of(REFUSALS_PER_LINE) {
@@ -191,9 +197,9 @@ fn serve_bound(
             // no new client can reach however long it spins.
             Err(error) => {
                 failures += 1;
-                eprintln!("td-busd: accept: {error}");
+                report_io_error("accept", error);
                 if failures >= MAX_ACCEPT_FAILURES {
-                    return Err(format!("accept failed {failures} times running: {error}").into());
+                    return Err("too many consecutive accept failures".into());
                 }
                 thread::sleep(ACCEPT_BACKOFF);
                 continue;
@@ -206,7 +212,7 @@ fn serve_bound(
         let credential = match transport::peer_of(&stream) {
             Ok(credential) => credential,
             Err(error) => {
-                eprintln!("td-busd: cannot identify a peer: {error}");
+                report_io_error("cannot identify a peer: getsockopt(SO_PEERCRED)", error);
                 continue;
             }
         };
@@ -237,7 +243,7 @@ fn serve_bound(
             let identified = match transport::Connection::identify(&stream, &registered) {
                 Ok(identified) => identified,
                 Err(error) => {
-                    eprintln!("td-busd: cannot identify a peer: {error}");
+                    report_io_error("cannot identify a peer: getsockopt(SO_PEERCRED)", error);
                     return;
                 }
             };
@@ -269,7 +275,7 @@ fn serve_bound(
             // `Scope::spawn` PANICS here rather than returning, and this binary
             // is built `panic=abort` — so the obvious spelling takes the whole
             // bus down at exactly the moment it is under most pressure.
-            eprintln!("td-busd: cannot serve a peer: {error}");
+            report_io_error("cannot serve a peer", error);
         }
     }
     Err("the listener stopped accepting".into())
@@ -408,7 +414,7 @@ fn dispatch(args: &[String]) -> Result<String, Cow<'static, str>> {
             _ => Err(format!("run needs --socket PATH\n{}", usage())),
         },
         Some("run-session") if args.len() == 1 => return run(Path::new(session::SOCKET), true),
-        Some("firefox-tabs") if args.len() == 1 => tabs::serve(current_uid()?),
+        Some("firefox-tabs") if args.len() == 1 => return tabs::serve(current_uid()?),
         Some("run-session") => Err(format!("run-session takes no arguments\n{}", usage())),
         Some("probe") if args.len() == 2 => {
             let path = Path::new(args.get(1).map(String::as_str).unwrap_or(""));
@@ -861,7 +867,7 @@ mod tests {
     fn the_accept_path_refuses_a_peer_it_cannot_identify() {
         let transport = strip_comments(source("transport"));
         assert!(
-            transport.contains("Err(why) => Self::unidentifiable(instances, &why),"),
+            transport.contains("Err(why) => Self::unidentifiable(instances, why),"),
             "accept no longer routes a missing pidfd to unidentifiable"
         );
         // And the answer it must never reach appears nowhere in the module.
