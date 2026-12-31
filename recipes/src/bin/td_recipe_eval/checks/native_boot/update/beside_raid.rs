@@ -3,7 +3,8 @@
 //! survive. The wizard lists all three disks and only the chosen one is
 //! written; the installed system starts beside the other two, and
 //! `td-disks add`, approved on the screen, mounts them now and at every
-//! start (td-disks/DESIGN.md, "Mounting").
+//! start (td-disks/DESIGN.md, "Mounting"). One RAID is on whole disks and
+//! has xxhash64 checksums, the other is in partitions and has crc32c.
 
 mod raid1;
 
@@ -14,7 +15,7 @@ use super::{
 };
 use crate::check_runner::RecipeCheckRunner;
 use crate::sha256::{to_base16, Sha256};
-use raid1::Layout;
+use raid1::{Layout, Sums};
 use std::fs;
 use std::os::unix::fs::{DirBuilderExt, FileExt};
 use std::path::{Path, PathBuf};
@@ -32,9 +33,10 @@ const SETTLE: Duration = Duration::from_secs(120);
 /// The volume prompt's twelve rows with the time line, centred.
 const TOP: usize = 144;
 
-/// Files as the old system's first user left them.
+/// Files as the old system's first user left them. The checksums of all
+/// their sectors must fit one leaf, at eight bytes each.
 fn files(dir: &Path) -> Result<()> {
-    let photos: Vec<u8> = (0..3u32 << 20).flat_map(u32::to_le_bytes).collect();
+    let photos: Vec<u8> = (0..3u32 << 19).flat_map(u32::to_le_bytes).collect();
     fs::create_dir_all(dir.join("photos"))
         .and_then(|()| fs::write(dir.join("letter.txt"), format!("{LETTER}\n")))
         .and_then(|()| fs::write(dir.join("photos/all.bin"), photos))
@@ -162,14 +164,17 @@ fn mounted(guest: &mut Guest) -> Result<bool> {
     }
 }
 
-/// The old files are there with the bytes they had, and are the user's.
-fn readable(guest: &mut Guest, photos: &str) -> Result<()> {
+/// The old files are there with the bytes they had, and are the user's, on
+/// a filesystem whose checksums the kernel says are these.
+fn readable(guest: &mut Guest, photos: &str, sums: Sums) -> Result<()> {
+    let sums = sums.name();
     guest.command(&format!(
-        "test \"$(cat /mnt/{NAME}/letter.txt)\" = '{LETTER}' && \
+        "grep -q '^{sums} ' /sys/fs/btrfs/{UUID}/checksum && \
+         test \"$(cat /mnt/{NAME}/letter.txt)\" = '{LETTER}' && \
          test \"$(stat -c %u:%g:%a /mnt/{NAME}/letter.txt)\" = 1000:1000:644 && \
          test \"$(sha256sum < /mnt/{NAME}/photos/all.bin | cut -c1-64)\" = {photos}"
     ))?;
-    println!("[{CHECK}] the RAID's old files are readable with their bytes");
+    println!("[{CHECK}] the RAID's old files are readable with their bytes and {sums} checksums");
     Ok(())
 }
 
@@ -250,21 +255,22 @@ fn add(guest: &mut Guest, capture: &Path) -> Result<()> {
     guest.key(&["esc"])
 }
 
-/// The whole check for members that lie on their disks as `layout` says.
+/// The whole check for members that lie on their disks as `layout` says and
+/// have checksums in `sums`.
 fn check(
     runner: &RecipeCheckRunner,
     vmm: &Path,
     release: &live::Release,
     mkfs: &Path,
     dir: &Path,
-    layout: Layout,
+    (layout, sums): (Layout, Sums),
 ) -> Result<()> {
-    println!("[{CHECK}] {layout:?} disks");
+    println!("[{CHECK}] {layout:?} disks, {} checksums", sums.name());
     let old = dir.join("old");
     files(&old)?;
     let photos = crate::sha256::sha256_file(&old.join("photos/all.bin"))
         .map_err(|e| format!("hash the photos: {e}"))?;
-    let disks = raid1::make(mkfs, UUID, &old, dir, layout)?;
+    let disks = raid1::make(mkfs, UUID, &old, dir, layout, sums)?;
     let [first, second] = disks.as_slice() else {
         return Err("a RAID1 has two disks".into());
     };
@@ -304,7 +310,7 @@ fn check(
         return Err("the added RAID is not mounted".into());
     }
     status(&mut guest)?;
-    readable(&mut guest, &photos)?;
+    readable(&mut guest, &photos, sums)?;
     guest.command(&format!("echo '{ADDED}' > /mnt/{NAME}/new.txt && sync"))?;
     guest.finish_release()?;
 
@@ -315,7 +321,7 @@ fn check(
         return Err("the RAID is not mounted after a start".into());
     }
     status(&mut guest)?;
-    readable(&mut guest, &photos)?;
+    readable(&mut guest, &photos, sums)?;
     guest.command(&format!("test \"$(cat /mnt/{NAME}/new.txt)\" = '{ADDED}'"))?;
     println!("[{CHECK}] the RAID came back by itself with what was written to it");
     guest.finish_release()?;
@@ -345,16 +351,20 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<()> {
         dir: boot::create_scratch_dir(runner.scratch_dir(), &SEQ)?,
     };
     let release = live::release(runner, &scratch.dir)?;
-    for layout in [Layout::Whole, Layout::Partitioned] {
+    for (layout, sums) in [
+        (Layout::Whole, Sums::Xxhash64),
+        (Layout::Partitioned, Sums::Crc32c),
+    ] {
         let dir = scratch.dir.join(format!("{layout:?}"));
         fs::create_dir(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
-        check(runner, vmm, &release, &mkfs, &dir, layout)?;
+        check(runner, vmm, &release, &mkfs, &dir, (layout, sums))?;
         fs::remove_dir_all(&dir).map_err(|e| format!("remove {}: {e}", dir.display()))?;
     }
     println!(
         "[{CHECK}] PASS (KVM): td was installed from a USB stick beside a two-disk Btrfs \
          RAID1 without a write to it; the added RAID was mounted after one approval and \
-         again by itself with its disks exchanged; without one disk the system started"
+         again by itself with its disks exchanged; without one disk the system started; \
+         with crc32c and with xxhash64 checksums"
     );
     Ok(())
 }

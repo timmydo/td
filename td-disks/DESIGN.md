@@ -21,7 +21,7 @@ The same model identifies ext4 and Btrfs from bytes, filters devices
 and checks membership using caller scratch for up to 4096 IDs. Only
 the IDs are sorted, so mount arguments keep discovery order. The
 model uses td-btrfs-format for the shared superblock header, field
-reads and CRC32C. The formatter itself is a test dependency. Boot
+reads, CRC32C and XXH64. The formatter itself is a test dependency. Boot
 shares the model's disk name parser and separately admits RAM disks.
 
 ## What a volume is
@@ -30,9 +30,9 @@ An extra volume is a Btrfs or ext4 filesystem, named by its filesystem
 UUID and given a short name, its mount point under `/mnt`.
 
 - Btrfs is identified by its primary superblock at 64 KiB, by identity
-  alone: the magic, the recorded offset 64 KiB, its crc32c checksum
-  (another checksum type is refused and reported) and a device item
-  naming the same filesystem (its `metadata_uuid` under
+  alone: the magic, the recorded offset 64 KiB, its crc32c or xxhash64
+  checksum (sha256 and blake2b are refused and reported by name) and a
+  device item naming the same filesystem (its `metadata_uuid` under
   `INCOMPAT_METADATA_UUID`). Its `fsid` is the UUID every member of a
   multi-device filesystem shares; `devid` and `num_devices` say which
   member this is, and devid 0, a running replace's target, is refused.

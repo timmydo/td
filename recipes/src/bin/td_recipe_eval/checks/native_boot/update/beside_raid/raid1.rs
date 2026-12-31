@@ -5,8 +5,10 @@
 //! on it. This turns such an image into two members: the second starts as a
 //! copy of the first, so both hold every byte of each block group's first
 //! copy at one offset, and the trees that say where things are then name
-//! that offset on both members. The guest's kernel, which refuses a device,
-//! a chunk or a device extent that does not fit the others, is the judge.
+//! that offset on both members. td-btrfs knows crc32c only, so another
+//! checksum is put into every tree block, every data checksum and the
+//! superblocks. The guest's kernel, which refuses a device, a chunk or a
+//! device extent that does not fit the others, is the judge.
 
 use std::fs::{self, File, OpenOptions};
 use std::os::unix::fs::FileExt;
@@ -28,6 +30,8 @@ const NODE: usize = 16384;
 const HEADER: usize = 101;
 const ITEM: usize = 25;
 const SUPER: usize = 4096;
+/// What one checksum of data covers.
+const DATA: usize = 4096;
 /// The superblock's copies that a device of `BYTES` holds.
 const SUPERS: &[u64] = &[64 << 10, 64 << 20];
 const SYSTEM_CHUNKS: usize = 811;
@@ -35,8 +39,10 @@ const BACKUP_ROOT: usize = SYSTEM_CHUNKS + 2048;
 
 const DEV_TREE: u64 = 4;
 const FS_TREE: u64 = 5;
+const CSUM_TREE: u64 = 7;
 const BLOCK_GROUP_TREE: u64 = 11;
 const INODE_ITEM: u8 = 1;
+const EXTENT_CSUM: u8 = 128;
 const ROOT_ITEM: u8 = 132;
 const BLOCK_GROUP: u8 = 192;
 const DEV_EXTENT: u8 = 204;
@@ -58,7 +64,92 @@ pub(super) enum Layout {
     Partitioned,
 }
 
-/// CRC-32C, which seals every block.
+/// What the filesystem's blocks and data are sealed with.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Sums {
+    Crc32c,
+    Xxhash64,
+}
+
+impl Sums {
+    /// The kernel's name for it.
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Crc32c => "crc32c",
+            Self::Xxhash64 => "xxhash64",
+        }
+    }
+
+    fn kind(self) -> u16 {
+        match self {
+            Self::Crc32c => 0,
+            Self::Xxhash64 => 1,
+        }
+    }
+
+    /// As the first bytes of a block's checksum field, zeros behind it.
+    fn of(self, bytes: &[u8]) -> [u8; 8] {
+        match self {
+            Self::Crc32c => u64::from(crc32c(bytes)),
+            Self::Xxhash64 => xxhash64(bytes),
+        }
+        .to_le_bytes()
+    }
+}
+
+/// XXH64 with seed 0.
+fn xxhash64(bytes: &[u8]) -> u64 {
+    const P: [u64; 5] = [
+        0x9e37_79b1_85eb_ca87,
+        0xc2b2_ae3d_27d4_eb4f,
+        0x1656_67b1_9e37_79f9,
+        0x85eb_ca77_c2b2_ae63,
+        0x27d4_eb2f_1656_67c5,
+    ];
+    let [p1, p2, p3, p4, p5] = P;
+    let round = |lane: u64, word: u64| {
+        let lane = lane.wrapping_add(word.wrapping_mul(p2));
+        lane.rotate_left(31).wrapping_mul(p1)
+    };
+    let mix = |hash: u64, part: u64, bits: u32, by: u64, plus: u64| {
+        let hash = (hash ^ part).rotate_left(bits);
+        hash.wrapping_mul(by).wrapping_add(plus)
+    };
+    let (stripes, rest) = bytes.as_chunks::<32>();
+    let mut hash = p5;
+    if !stripes.is_empty() {
+        let mut lanes = [p1.wrapping_add(p2), p2, 0, p1.wrapping_neg()];
+        for stripe in stripes {
+            for (lane, word) in lanes.iter_mut().zip(stripe.as_chunks().0) {
+                *lane = round(*lane, u64::from_le_bytes(*word));
+            }
+        }
+        let turned = lanes.iter().zip([1, 7, 12, 18]);
+        hash = turned.fold(0, |sum: u64, (lane, bits)| {
+            sum.wrapping_add(lane.rotate_left(bits))
+        });
+        for lane in lanes {
+            hash = mix(hash, round(0, lane), 0, p1, p4);
+        }
+    }
+    hash = hash.wrapping_add(bytes.len() as u64);
+    let (words, rest) = rest.as_chunks();
+    for word in words {
+        hash = mix(hash, round(0, u64::from_le_bytes(*word)), 27, p1, p4);
+    }
+    let (halves, rest) = rest.as_chunks();
+    for half in halves {
+        let half = u64::from(u32::from_le_bytes(*half));
+        hash = mix(hash, half.wrapping_mul(p1), 23, p2, p3);
+    }
+    for byte in rest {
+        hash = mix(hash, u64::from(*byte).wrapping_mul(p5), 11, p1, 0);
+    }
+    hash = (hash ^ (hash >> 33)).wrapping_mul(p2);
+    hash = (hash ^ (hash >> 29)).wrapping_mul(p3);
+    hash ^ (hash >> 32)
+}
+
 fn crc32c(bytes: &[u8]) -> u32 {
     !bytes.iter().fold(!0, |crc: u32, byte| {
         (0..8).fold(crc ^ u32::from(*byte), |crc, _| {
@@ -67,10 +158,15 @@ fn crc32c(bytes: &[u8]) -> u32 {
     })
 }
 
-fn seal(block: &mut [u8]) -> Result<()> {
-    let sum = crc32c(block.get(32..).ok_or("a short block")?);
+fn seal(block: &mut [u8], sums: Sums) -> Result<()> {
+    let sum = sums.of(block.get(32..).ok_or("a short block")?);
     put(block, 0, &[0; 32])?;
-    put(block, 0, &sum.to_le_bytes())
+    put(block, 0, &sum)
+}
+
+fn read_at(file: &File, bytes: &mut [u8], at: u64) -> Result<()> {
+    file.read_exact_at(bytes, at)
+        .map_err(|e| format!("read the filesystem at {at}: {e}"))
 }
 
 fn field<const N: usize>(bytes: &[u8], at: usize) -> Result<[u8; N]> {
@@ -111,10 +207,9 @@ struct Leaf {
 impl Leaf {
     fn read(file: &File, at: u64) -> Result<Self> {
         let mut block = vec![0; NODE];
-        file.read_exact_at(&mut block, at)
-            .map_err(|e| format!("read a tree: {e}"))?;
+        read_at(file, &mut block, at)?;
         let mut sealed = block.clone();
-        seal(&mut sealed)?;
+        seal(&mut sealed, Sums::Crc32c)?;
         let header: [u8; HEADER] = field(&block, 0)?;
         if sealed != block || header.last() != Some(&0) {
             return Err(format!("no leaf of a tree at {at}"));
@@ -134,7 +229,7 @@ impl Leaf {
         Ok(Self { header, items })
     }
 
-    fn block(&mut self) -> Result<Vec<u8>> {
+    fn block(&mut self, sums: Sums) -> Result<Vec<u8>> {
         self.items.sort_by_key(|(key, _)| *key);
         let mut block = vec![0; NODE];
         put(&mut block, 0, &self.header)?;
@@ -153,16 +248,8 @@ impl Leaf {
             put(&mut block, at + 21, &(data.len() as u32).to_le_bytes())?;
             put(&mut block, end, data)?;
         }
-        seal(&mut block)?;
+        seal(&mut block, sums)?;
         Ok(block)
-    }
-
-    fn root(&self, tree: u64) -> Result<u64> {
-        self.items
-            .iter()
-            .find(|((object, kind, _), _)| (*object, *kind) == (tree, ROOT_ITEM))
-            .ok_or_else(|| format!("no tree {tree}"))
-            .and_then(|(_, item)| long(item, 176))
     }
 }
 
@@ -207,14 +294,62 @@ fn own(files: &mut Leaf) -> Result<()> {
     Ok(())
 }
 
+/// Give every data sector its xxhash64 for td-btrfs's crc32c. `read` fills
+/// its buffer from a logical address.
+fn resum(tree: &mut Leaf, read: impl Fn(u64, &mut [u8]) -> Result<()>) -> Result<()> {
+    for ((_, kind, logical), item) in &mut tree.items {
+        (*kind == EXTENT_CSUM)
+            .then_some(())
+            .ok_or("the checksum tree holds something else")?;
+        let mut told = vec![0; item.len() * 2];
+        let sums = item.as_chunks::<4>().0.iter().zip(told.as_chunks_mut().0);
+        for (at, (old, new)) in (*logical..).step_by(DATA).zip(sums) {
+            let mut sector = [0; DATA];
+            read(at, &mut sector)?;
+            (crc32c(&sector).to_le_bytes() == *old)
+                .then_some(())
+                .ok_or("a data sector fails its checksum")?;
+            *new = xxhash64(&sector).to_le_bytes();
+        }
+        *item = told;
+    }
+    Ok(())
+}
+
+/// Give the second member the device extents of the first, without the
+/// second copies that the one device held.
+fn extents(tree: &mut Leaf, groups: &[Group]) {
+    tree.items.retain(|((_, kind, offset), _)| {
+        *kind != DEV_EXTENT || groups.iter().any(|group| group.offset == *offset)
+    });
+    let twins: Vec<_> = tree
+        .items
+        .iter()
+        .filter_map(|((object, kind, offset), item)| match *kind {
+            DEV_EXTENT => Some(((2, DEV_EXTENT, *offset), item.clone())),
+            PERSISTENT => Some(((*object, PERSISTENT, 2), item.clone())),
+            _ => None,
+        })
+        .collect();
+    tree.items.extend(twins);
+}
+
+fn profiles(tree: &mut Leaf) -> Result<()> {
+    for ((_, kind, _), item) in &mut tree.items {
+        if *kind == BLOCK_GROUP {
+            let flags = long(item, 16)? & !DUP | RAID1;
+            put(item, 16, &flags.to_le_bytes())?;
+        }
+    }
+    Ok(())
+}
+
 /// Make the two members out of a filesystem on `first` and its copy.
-fn split(first: &File, second: &File) -> Result<()> {
+fn split(first: &File, second: &File, sums: Sums) -> Result<()> {
     let mut block = vec![0; SUPER];
-    first
-        .read_exact_at(&mut block, 64 << 10)
-        .map_err(|e| format!("read the superblock: {e}"))?;
+    read_at(first, &mut block, 64 << 10)?;
     let mut sealed = block.clone();
-    seal(&mut sealed)?;
+    seal(&mut sealed, Sums::Crc32c)?;
     if sealed != block || long(&block, 136)? != 1 || long(&block, 112)? != BYTES {
         return Err("not the filesystem that was made".into());
     }
@@ -263,42 +398,32 @@ fn split(first: &File, second: &File) -> Result<()> {
     chunks.items.retain(|((_, kind, _), _)| *kind != DEV_ITEM);
     chunks.items.push(((1, DEV_ITEM, 1), device.clone()));
     chunks.items.push(((1, DEV_ITEM, 2), other.clone()));
-    let mut blocks = vec![(at, chunks.block()?)];
+    let chunks = (at, chunks.block(sums)?);
+    let at = place(&groups, long(&block, 80)?)?;
+    let mut roots = Leaf::read(first, at)?;
+    let mut blocks = vec![chunks, (at, roots.block(sums)?)];
 
-    let roots = Leaf::read(first, place(&groups, long(&block, 80)?)?)?;
-    let at = place(&groups, roots.root(DEV_TREE)?)?;
-    let mut devices = Leaf::read(first, at)?;
-    // Without the second copies that the one device held.
-    devices.items.retain(|((_, kind, offset), _)| {
-        *kind != DEV_EXTENT || groups.iter().any(|group| group.offset == *offset)
-    });
-    let twins: Vec<_> = devices
-        .items
-        .iter()
-        .filter_map(|((object, kind, offset), item)| match *kind {
-            DEV_EXTENT => Some(((2, DEV_EXTENT, *offset), item.clone())),
-            PERSISTENT => Some(((*object, PERSISTENT, 2), item.clone())),
-            _ => None,
-        })
-        .collect();
-    devices.items.extend(twins);
-    blocks.push((at, devices.block()?));
-
-    let at = place(&groups, roots.root(BLOCK_GROUP_TREE)?)?;
-    let mut usage = Leaf::read(first, at)?;
-    for ((_, kind, _), item) in &mut usage.items {
-        if *kind == BLOCK_GROUP {
-            let flags = long(item, 16)? & !DUP | RAID1;
-            put(item, 16, &flags.to_le_bytes())?;
+    for ((tree, kind, _), item) in &roots.items {
+        if *kind != ROOT_ITEM {
+            continue;
         }
+        let at = place(&groups, long(item, 176)?)?;
+        let mut leaf = Leaf::read(first, at)?;
+        match *tree {
+            DEV_TREE => extents(&mut leaf, &groups),
+            BLOCK_GROUP_TREE => profiles(&mut leaf)?,
+            FS_TREE => own(&mut leaf)?,
+            CSUM_TREE if matches!(sums, Sums::Xxhash64) => {
+                resum(&mut leaf, |logical, sector| {
+                    read_at(first, sector, place(&groups, logical)?)
+                })?;
+            }
+            _ => {}
+        }
+        blocks.push((at, leaf.block(sums)?));
     }
-    let usage = (at, usage.block()?);
 
-    let at = place(&groups, roots.root(FS_TREE)?)?;
-    let mut files = Leaf::read(first, at)?;
-    own(&mut files)?;
-    let files = (at, files.block()?);
-
+    put(&mut block, 196, &sums.kind().to_le_bytes())?;
     for (at, count) in [(112, 2 * BYTES), (136, 2)] {
         put(&mut block, at, &count.to_le_bytes())?;
     }
@@ -310,13 +435,13 @@ fn split(first: &File, second: &File) -> Result<()> {
             file.write_all_at(bytes, at)
                 .map_err(|e| format!("write a member: {e}"))
         };
-        for (at, leaf) in blocks.iter().chain([&usage, &files]) {
+        for (at, leaf) in &blocks {
             write(leaf, *at)?;
         }
         put(&mut block, 201, &device)?;
         for at in SUPERS {
             put(&mut block, 48, &at.to_le_bytes())?;
-            seal(&mut block)?;
+            seal(&mut block, sums)?;
             write(&block, *at)?;
         }
         file.sync_all().map_err(|e| format!("sync a member: {e}"))?;
@@ -367,6 +492,7 @@ pub(super) fn make(
     files: &Path,
     dir: &Path,
     layout: Layout,
+    sums: Sums,
 ) -> Result<Vec<PathBuf>> {
     let members = [dir.join("member-1.img"), dir.join("member-2.img")];
     let [first, second] = &members;
@@ -395,7 +521,7 @@ pub(super) fn make(
             .open(path)
             .map_err(|e| format!("open {}: {e}", path.display()))
     };
-    split(&open(first)?, &open(second)?)?;
+    split(&open(first)?, &open(second)?, sums)?;
     match layout {
         Layout::Whole => {
             for member in &members {
@@ -424,8 +550,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn blocks_are_sealed_with_crc32c() {
+    fn both_checksums_match_published_values() {
         assert_eq!(crc32c(b"123456789"), 0xe306_9283);
+        // xxHash's XSUM_XXH64_testdata over the buffer its sanity test fills.
+        let mut state = 0x9e37_79b1u64;
+        let data: Vec<u8> = (0..4064)
+            .map(|_| {
+                let byte = (state >> 56) as u8;
+                state = state.wrapping_mul(0x9e37_79b1_85eb_ca8d);
+                byte
+            })
+            .collect();
+        for (length, sum) in [(14, 0x8282_dcc4_994e_35c8), (4064, 0x2d35_94f5_da50_cb02)] {
+            assert_eq!(xxhash64(data.get(..length).unwrap()), sum);
+        }
+    }
+
+    #[test]
+    fn data_checksums_are_made_anew_from_the_data() {
+        let read = |at: u64, sector: &mut [u8]| {
+            sector.fill((at >> 12) as u8);
+            Ok(())
+        };
+        let old = |first: u8| [first, first + 1].map(|byte| crc32c(&[byte; DATA]).to_le_bytes());
+        let mut tree = Leaf {
+            header: [0; HEADER],
+            items: vec![((0, EXTENT_CSUM, 7 << 12), old(7).as_flattened().into())],
+        };
+        resum(&mut tree, read).unwrap();
+        let new = [7u8, 8].map(|byte| xxhash64(&[byte; DATA]).to_le_bytes());
+        let new = new.as_flattened().into();
+        assert_eq!(tree.items, [((0, EXTENT_CSUM, 7 << 12), new)]);
+        tree.items = vec![((0, EXTENT_CSUM, 6 << 12), old(7).as_flattened().into())];
+        assert!(resum(&mut tree, read).is_err());
     }
 
     #[test]
@@ -439,7 +596,7 @@ mod tests {
             items: vec![((2, 1, 0), vec![7; 9]), ((1, 9, 5), vec![3; 40])],
         };
         let path = dir.path().join("leaf");
-        fs::write(&path, leaf.block().unwrap()).unwrap();
+        fs::write(&path, leaf.block(Sums::Crc32c).unwrap()).unwrap();
         let read = Leaf::read(&File::open(&path).unwrap(), 0).unwrap();
         assert_eq!(
             read.items,

@@ -1,9 +1,9 @@
 //! Identify filesystems from caller-supplied bytes and check membership.
 use crate::setting::{Kind, Uuid};
-use td_btrfs_format::format;
 pub use td_btrfs_format::format::{SUPER_OFFSET as BTRFS_OFFSET, SUPER_SIZE as BTRFS_SUPER};
 use td_btrfs_format::identity::Header;
 pub use td_btrfs_format::Error;
+use td_btrfs_format::{format, xxhash64};
 
 pub const EXT4_OFFSET: u64 = 1024;
 pub const EXT4_BYTES: usize = 1024;
@@ -36,8 +36,9 @@ pub fn ext4(block: &[u8]) -> Option<Uuid> {
 
 /// A Btrfs member's filesystem UUID, devid and device count, from the
 /// primary superblock. Identity only: the magic, the recorded offset, the
-/// crc32c checksum and the device item's filesystem, never td-btrfs's
-/// mkfs geometry or feature set, since whether it mounts is the kernel's.
+/// crc32c or xxhash64 checksum and the device item's filesystem, never
+/// td-btrfs's mkfs geometry or feature set, since whether it mounts is the
+/// kernel's.
 pub fn btrfs(block: &[u8]) -> Result<Option<(Uuid, u64, u64)>, Error> {
     let Some(header) = Header::read(block) else {
         return Ok(None);
@@ -45,10 +46,15 @@ pub fn btrfs(block: &[u8]) -> Result<Option<(Uuid, u64, u64)>, Error> {
     if header.offset != BTRFS_OFFSET {
         return Err(Error::Invalid("Btrfs superblock records another offset"));
     }
-    if header.checksum_type != 0 {
-        return Err(Error::ChecksumType(header.checksum_type));
-    }
-    if !header.checksum_valid() {
+    let valid = match header.checksum_type {
+        0 => header.checksum_valid(),
+        1 => {
+            let payload = block.get(32..).unwrap_or_default();
+            format::get64(block, 0)? == xxhash64::checksum(payload)
+        }
+        kind => return Err(Error::ChecksumType(kind)),
+    };
+    if !valid {
         return Err(Error::Invalid("Btrfs superblock fails its checksum"));
     }
     let fsid = header.fsid;
@@ -207,9 +213,34 @@ mod tests {
         let sum = td_btrfs_format::crc32c::checksum(&moved[32..]);
         moved[0..4].copy_from_slice(&sum.to_le_bytes());
         assert!(btrfs(&moved).is_err(), "a mirror copy is not the primary");
-        let mut xxhash = foreign(fsid, 1, 1, 0, fsid);
-        xxhash[196] = 1;
-        assert!(btrfs(&xxhash).is_err(), "only crc32c is verified");
         assert_eq!(btrfs(&vec![0u8; BTRFS_SUPER]).unwrap(), None, "no magic");
+    }
+
+    #[test]
+    fn a_superblock_is_verified_by_the_checksum_it_names() {
+        let fsid = [0x11; 16];
+        let crc32c = foreign(fsid, 2, 2, 0, fsid);
+        let mut xxhash = crc32c.clone();
+        xxhash[196] = 1;
+        let failed = Err(Error::Invalid("Btrfs superblock fails its checksum"));
+        assert_eq!(btrfs(&xxhash), failed, "sealed with crc32c");
+        let sum = td_btrfs_format::xxhash64::checksum(&xxhash[32..]);
+        xxhash[..8].copy_from_slice(&sum.to_le_bytes());
+        assert_eq!(btrfs(&xxhash), Ok(Some((Uuid(fsid), 2, 2))));
+        // The kernel compares no more of the field than the checksum has.
+        xxhash[8..32].fill(0xff);
+        assert_eq!(btrfs(&xxhash), Ok(Some((Uuid(fsid), 2, 2))));
+        for at in [0, 7, 32, 700, BTRFS_SUPER - 1] {
+            xxhash[at] ^= 1;
+            assert_eq!(btrfs(&xxhash), failed, "{at}");
+            xxhash[at] ^= 1;
+        }
+        xxhash[196] = 0;
+        assert_eq!(btrfs(&xxhash), failed, "sealed with xxhash64");
+        for kind in [2, 3, 0x101] {
+            let mut other = crc32c.clone();
+            other[196..198].copy_from_slice(&u16::to_le_bytes(kind));
+            assert_eq!(btrfs(&other), Err(Error::ChecksumType(kind)));
+        }
     }
 }

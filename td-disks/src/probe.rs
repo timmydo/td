@@ -224,10 +224,13 @@ mod tests {
         );
         let mut block = vec![0u8; BTRFS_SUPER];
         file.read_exact_at(&mut block, BTRFS_OFFSET).unwrap();
-        block[196] = 1;
+        block[196] = 2;
         let error = btrfs(&block).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-        assert_eq!(error.to_string(), "Btrfs checksum type 1 is not crc32c");
+        assert_eq!(
+            error.to_string(),
+            "Btrfs checksum type 2 (sha256) is not supported"
+        );
         block[196] = 0;
         block[200] ^= 1;
         assert!(btrfs(&block).is_err(), "a checksum failure is refused");

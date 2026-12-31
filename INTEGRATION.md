@@ -266,9 +266,11 @@ prompt that is read for the volume's name and UUID, must mount it with the
 old files' bytes; a file written there must be back after a restart with
 the disks exchanged, without another approval; and with one disk away the
 system must start, mount nothing and say so. It does this for a filesystem
-on whole disks and for one in partitions. The filesystem is one of
-td-btrfs's that the check turns into two members, since td-btrfs makes no
-RAID; the guest's kernel accepts or refuses it. Run it directly with
+on whole disks with xxhash64 checksums and for one in partitions with
+crc32c. The filesystem is one of td-btrfs's that the check turns into two
+members and seals anew, in every tree block, data checksum and superblock,
+since td-btrfs makes no RAID and only crc32c; the guest's kernel accepts or
+refuses it. Run it directly with
 `td-recipe-eval native-install-beside-raid /absolute/path/to/td-vmm`.
 The `native-admin-update` step tests signed updates over guest loopback,
 with the real admin daemon, SSH server, physical approval and automatic
