@@ -12,36 +12,25 @@ use std::io;
 const PROC: &str = "/proc";
 
 /// Numeric procfs paths never need dynamically allocated storage.
-fn open_path(args: std::fmt::Arguments<'_>) -> Option<std::fs::File> {
-    use std::io::Write;
-    let mut path = [0u8; 64];
-    let mut writer = io::Cursor::new(path.as_mut_slice());
-    writer.write_fmt(args).ok()?;
-    let size = usize::try_from(writer.position()).ok()?;
-    std::fs::File::open(std::str::from_utf8(path.get(..size)?).ok()?).ok()
+fn open_path(args: std::fmt::Arguments<'_>) -> io::Result<std::fs::File> {
+    let mut path = [0; 256];
+    let path = td_alloc::format_into(&mut path, args).map_err(|_| io::ErrorKind::InvalidInput)?;
+    std::fs::File::open(path)
 }
 
 pub fn directory(pid: i32) -> Option<std::fs::File> {
-    (pid > 1).then(|| open_path(format_args!("/proc/{pid}")))?
+    (pid > 1).then(|| open_path(format_args!("/proc/{pid}")).ok())?
 }
 
 fn parent(directory: &std::fs::File) -> Option<i32> {
-    use std::{io::Read, os::fd::AsRawFd};
-    let mut stat = open_path(format_args!("/proc/self/fd/{}/stat", directory.as_raw_fd()))?;
-    // Read the whole bounded stat, including a comm with spaces or ')'.
-    let mut data = [0u8; 2048];
-    let mut filled = 0;
-    loop {
-        let tail = data.get_mut(filled..).filter(|tail| !tail.is_empty())?;
-        let n = stat.read(tail).ok()?;
-        if n == 0 {
-            break;
-        }
-        filled += n;
-    }
-    let stat = data.get(..filled)?;
-    parent_pid(stat)
+    use std::os::fd::AsRawFd;
+    let stat = open_path(format_args!("/proc/self/fd/{}/stat", directory.as_raw_fd())).ok()?;
+    parent_pid(crate::oom::read_whole(stat, &mut [0; STAT_BYTES]).ok()?)
 }
+
+// Include the whole comm, even one containing spaces or ')'. An overlong
+// record must not turn a prefix into a valid identity.
+const STAT_BYTES: usize = 2048;
 
 /// Each parent is pinned before the child's parent is checked again.
 pub fn includes(leader: &std::fs::File, pid: i32, inode: u64) -> bool {
@@ -105,86 +94,114 @@ fn is_gone(e: &io::Error) -> bool {
 /// Read one process's stat. `Ok(None)` means the process is gone, which is a
 /// normal answer; any other failure is an error, never an absence.
 pub fn stat_of(pid: i32) -> io::Result<Option<Stat>> {
-    let path = format!("{PROC}/{pid}/stat");
-    match std::fs::read_to_string(&path) {
-        Ok(text) => match parse_stat(&text) {
-            Some(stat) => Ok(Some(stat)),
-            // A stat we cannot parse is NOT "gone": reporting it as absent
-            // would be the fail-open shape I3 exists to forbid.
-            None => Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("{path}: unparseable"),
-            )),
-        },
+    stat_at(PROC, pid)
+}
+
+fn stat_at(proc_root: &str, pid: i32) -> io::Result<Option<Stat>> {
+    let mut data = [0; STAT_BYTES];
+    match open_path(format_args!("{proc_root}/{pid}/stat"))
+        .and_then(|stat| crate::oom::read_whole(stat, &mut data))
+    {
+        Ok(bytes) => std::str::from_utf8(bytes)
+            .ok()
+            .and_then(parse_stat)
+            .map(Some)
+            .ok_or_else(|| io::ErrorKind::InvalidData.into()),
         Err(e) if is_gone(&e) => Ok(None),
         Err(e) => Err(e),
     }
 }
 
-/// Every numeric entry under `/proc`, i.e. every live pid.
-fn pids() -> io::Result<Vec<i32>> {
-    let mut out = Vec::new();
-    for entry in std::fs::read_dir(PROC)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
-        if let Ok(pid) = name.parse::<i32>() {
-            out.push(pid);
-        }
-    }
-    out.sort_unstable();
-    Ok(out)
-}
-
-/// What one scan of `/proc` found, and what it could not read.
+/// Liveness summary returned by [`members`]: how many matching processes were
+/// found, and whether any unreadable entry prevented proving emptiness.
 ///
-/// The two are reported separately because the scan's callers want opposite
-/// things from a failure. *Signalling* wants best effort: one unreadable
-/// stranger must not stop td-svc TERMing the eight processes it read.
-/// *Liveness* (I4, "is this containment empty?") must fail closed: a scan that
+/// Liveness (I4, "is this containment empty?") must fail closed: a scan that
 /// silently dropped what it could not read would report empty while a service
-/// was still running, and the teardown would unmount underneath it. Collapsing
-/// either into the other gives one of those two answers wrongly.
+/// was still running, and the teardown would unmount underneath it.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Scan {
-    pub pids: Vec<i32>,
-    /// One per `/proc` entry that could not be classified. Non-empty means the
-    /// scan is INCOMPLETE, whatever `pids` holds.
-    pub errors: Vec<String>,
+    pub count: usize,
+    pub incomplete: bool,
 }
 
 impl Scan {
-    /// Is the containment provably empty? Only when nothing was found AND
-    /// nothing was unreadable — an incomplete scan proves nothing.
     pub fn proven_empty(&self) -> bool {
-        self.pids.is_empty() && self.errors.is_empty()
+        self.count == 0 && !self.incomplete
     }
 }
 
-/// Every pid inside a containment.
-///
-/// `self_pid` is excluded: td-svc must never signal itself, and a service it
-/// did not `setsid()` shares td-svc's own session — so a `Session` query that
-/// happened to name it would otherwise return the supervisor.
-///
-/// Failing to list `/proc` at all is still an `Err`: there is no partial answer
-/// to report, and an empty one would be a lie.
+/// Stop sweeps and liveness queries need only counts.
 pub fn members(mode: Containment, self_pid: i32) -> io::Result<Scan> {
+    scan(PROC, mode, self_pid, None)
+}
+
+/// Append all matching targets in numeric order to caller-supplied `pids`,
+/// leaving `pids` at its original length if directory reading or storage
+/// admission fails.
+pub fn targets(
+    mode: Containment,
+    self_pid: i32,
+    alloc: &td_alloc::Alloc,
+    pids: &mut Vec<i32>,
+) -> io::Result<()> {
+    targets_at(PROC, mode, self_pid, alloc, pids)
+}
+
+fn targets_at(
+    proc_root: &str,
+    mode: Containment,
+    self_pid: i32,
+    alloc: &td_alloc::Alloc,
+    pids: &mut Vec<i32>,
+) -> io::Result<()> {
+    let start = pids.len();
+    if let Err(error) = scan(proc_root, mode, self_pid, Some((alloc, pids))) {
+        pids.truncate(start);
+        return Err(error);
+    }
+    if let Some(added) = pids.get_mut(start..) {
+        added.sort_unstable();
+    }
+    Ok(())
+}
+
+/// Exclude the supervisor even when the service shares its session.
+/// Failure to list the directory invalidates the entire result.
+fn scan(
+    proc_root: &str,
+    mode: Containment,
+    self_pid: i32,
+    mut targets: Option<(&td_alloc::Alloc, &mut Vec<i32>)>,
+) -> io::Result<Scan> {
     let mut scan = Scan::default();
-    for pid in pids()? {
+    for entry in std::fs::read_dir(proc_root)? {
+        let Some(pid) = entry?
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<i32>().ok())
+        else {
+            continue;
+        };
         if pid == self_pid {
             continue;
         }
-        match stat_of(pid) {
-            // A process that exits mid-scan is not an error — it is the answer
-            // we wanted.
-            Ok(None) => {}
-            Ok(Some(stat)) => {
-                if matches(mode, pid, &stat) {
-                    scan.pids.push(pid);
+        match stat_at(proc_root, pid) {
+            Ok(Some(stat)) if matches(mode, pid, &stat) => {
+                if let Some((alloc, pids)) = &mut targets {
+                    td_alloc::push_in(*alloc, pids, pid).map_err(|_| io::ErrorKind::OutOfMemory)?;
+                }
+                scan.count += 1;
+            }
+            // A process exiting mid-scan has gone.
+            Ok(_) => {}
+            Err(e) => {
+                scan.incomplete = true;
+                if targets.is_some() {
+                    crate::logs::log_fmt(format_args!(
+                        "scanning to signal {mode:?}: {proc_root}/{pid}: {e}"
+                    ));
                 }
             }
-            Err(e) => scan.errors.push(format!("{PROC}/{pid}: {e}")),
         }
     }
     Ok(scan)
@@ -201,6 +218,114 @@ pub fn is_same_process(pid: i32, starttime: u64) -> io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fake_tree(size: i32) -> td_fs::TempDir {
+        let dir = td_fs::TempDir::new("td-svc-proc-scan").unwrap();
+        for pid in 2..2 + size {
+            let process = dir.path().join(pid.to_string());
+            std::fs::create_dir(&process).unwrap();
+            std::fs::write(
+                process.join("stat"),
+                format!("{pid} (a ) b) S 1 2 3 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 123\n"),
+            )
+            .unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn a_refused_target_scan_releases_its_prefix_and_retries() {
+        let dir = fake_tree(34);
+        let proc_root = dir.path().to_str().unwrap();
+        let mode = Containment::Session(3);
+        let expected = (3..36).collect::<Vec<i32>>();
+        let mut expected_with_prefix = vec![99, 100];
+        expected_with_prefix.extend_from_slice(&expected);
+        for allowance in 0..=34 {
+            let mut pids = vec![99, 100];
+            match targets_at(
+                proc_root,
+                mode,
+                2,
+                &td_alloc::Alloc::new(allowance),
+                &mut pids,
+            ) {
+                Ok(()) => {
+                    assert!(
+                        allowance > 1,
+                        "expected refusal even after collecting some targets"
+                    );
+                    assert_eq!(pids, expected_with_prefix);
+                    return;
+                }
+                Err(error) => {
+                    assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
+                    assert_eq!(pids, [99, 100]);
+                }
+            }
+            let unlimited = td_alloc::Alloc::UNLIMITED;
+            let mut retry = Vec::new();
+            targets_at(proc_root, mode, 2, &unlimited, &mut retry).unwrap();
+            assert_eq!(retry, expected);
+        }
+        panic!("could not collect all targets");
+    }
+
+    #[test]
+    fn an_unreadable_stranger_blocks_emptiness_but_allows_known_targets() {
+        let dir = fake_tree(3);
+        let proc_root = dir.path().to_str().unwrap();
+        let path = dir.path().join("4/stat");
+        let base = std::fs::read(&path).unwrap();
+        let mut exact_limit = base.clone();
+        exact_limit.resize(STAT_BYTES, b' ');
+        let mut overlong = base.clone();
+        overlong.resize(STAT_BYTES + 1, b' ');
+        let admission = td_alloc::Alloc::UNLIMITED;
+        for bad in [exact_limit, overlong, vec![0xff], b"malformed".to_vec()] {
+            std::fs::write(&path, bad).unwrap();
+            let mode = Containment::Session(3);
+            let partial = scan(proc_root, mode, 2, None).unwrap();
+            assert!(partial.incomplete);
+            assert_eq!(partial.count, 1);
+            let mut found = Vec::new();
+            targets_at(proc_root, mode, 2, &admission, &mut found).unwrap();
+            assert_eq!(found, [3]);
+            assert!(!scan(proc_root, Containment::Group(9), 2, None)
+                .unwrap()
+                .proven_empty());
+        }
+        let mut max_valid = base;
+        max_valid.resize(STAT_BYTES - 1, b' ');
+        std::fs::write(&path, max_valid).unwrap();
+        let complete = scan(proc_root, Containment::Session(3), 2, None).unwrap();
+        assert!(!complete.incomplete);
+        assert_eq!(complete.count, 2);
+        let mut found = Vec::new();
+        targets_at(
+            proc_root,
+            Containment::Session(3),
+            2,
+            &admission,
+            &mut found,
+        )
+        .unwrap();
+        assert_eq!(found, [3, 4]);
+        std::fs::remove_file(path).unwrap();
+        assert!(scan(proc_root, Containment::Group(9), 2, None)
+            .unwrap()
+            .proven_empty());
+        let mut absent = vec![7];
+        assert!(targets_at(
+            &format!("{proc_root}/absent"),
+            Containment::Session(3),
+            2,
+            &admission,
+            &mut absent,
+        )
+        .is_err());
+        assert_eq!(absent, [7]);
+    }
 
     /// ESRCH is how `/proc` reports a process that exited between the open and
     /// the read. std gives errno 3 no named `ErrorKind`, so a `NotFound`-only

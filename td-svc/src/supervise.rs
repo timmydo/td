@@ -622,7 +622,7 @@ fn without_reaped_leader(scope: Option<Containment>) -> Option<Containment> {
 fn occupancy(scan: Result<&procfs::Scan, &io::Error>) -> usize {
     match scan {
         Ok(scan) if scan.proven_empty() => 0,
-        Ok(scan) => scan.pids.len().max(1),
+        Ok(scan) => scan.count.max(1),
         Err(_) => 1,
     }
 }
@@ -962,6 +962,28 @@ fn attach_tty(cmd: &mut Command, unit: &Unit, report: bool) -> Attached {
 struct Attached {
     said: Vec<String>,
     device: Option<i32>,
+}
+
+#[derive(Debug)]
+enum SignalError {
+    ContainsSelf(i32, Containment),
+    Enumerate(Containment, io::Error),
+    Send(String),
+}
+
+impl std::fmt::Display for SignalError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ContainsSelf(signal, mode) => write!(
+                f,
+                "refusing to send {signal} to {mode:?}: td-svc is inside it"
+            ),
+            Self::Enumerate(mode, error) => {
+                write!(f, "cannot enumerate {mode:?} to signal it: {error}")
+            }
+            Self::Send(why) => f.write_str(why),
+        }
+    }
 }
 
 /// Send one signal to one target. `target` is a pid, or `-<pgid>` for a group.
@@ -2037,7 +2059,7 @@ impl Runtime {
         // running. Keep it, and leave a deadline behind: the comment on the
         // `/proc` error path promised a retry that nothing was scheduling.
         if let Err(why) = sent {
-            log(&format!("{name}: {why}; keeping its identity to retry"));
+            crate::logs::log_fmt(format_args!("{name}: {why}; keeping its identity to retry"));
             if service.kill_at.is_none() {
                 service.kill_at = Instant::now().checked_add(service.unit.stop_timeout);
             }
@@ -2066,48 +2088,34 @@ impl Runtime {
     /// down the supervisor and everything it supervises. `containment()` is
     /// written never to produce one; this refuses to send it anyway, because
     /// the cost of the two being out of step once is the machine.
-    fn signal(&self, mode: Containment, signal: i32) -> Result<(), String> {
+    fn signal(&self, mode: Containment, signal: i32) -> Result<(), SignalError> {
         if self.contains_self(mode) {
-            let why = format!("refusing to send {signal} to {mode:?}: td-svc is inside it");
-            log(&why);
+            let why = SignalError::ContainsSelf(signal, mode);
+            crate::logs::log_fmt(format_args!("{why}"));
             return Err(why);
         }
         match mode {
-            Containment::Process(pid) => send_signal(pid, signal)?,
-            // The kernel's own spelling for "everyone in that group". No argv
-            // between here and it, so nothing can read the minus as a flag.
-            Containment::Group(pgid) => send_signal(-pgid, signal)?,
-            // Neither a session nor a terminal has a kill(2) target; the
-            // members are enumerated and signalled individually — the
-            // `killall5` shape.
+            Containment::Process(pid) => send_signal(pid, signal).map_err(SignalError::Send)?,
+            // The kernel's own spelling for "everyone in that group".
+            Containment::Group(pgid) => send_signal(-pgid, signal).map_err(SignalError::Send)?,
+            // Neither a session nor a terminal has a kill(2) target.
             Containment::Session(_) | Containment::Console { .. } => {
-                match procfs::members(mode, self.self_pid) {
-                    Ok(scan) => {
-                        // Best effort, deliberately: one unreadable stranger
-                        // must not stop td-svc signalling the ones it read.
-                        // (Liveness is the opposite — see procfs::Scan.)
-                        for e in &scan.errors {
-                            log(&format!("scanning to signal {mode:?}: {e}"));
-                        }
-                        // Best effort per member, but a signal that is
-                        // REFUSED is not a per-member problem — it means
-                        // nothing was signalled at all, and the caller must
-                        // not treat the escalation as done.
-                        let mut failed = None;
-                        for pid in scan.pids {
-                            if let Err(why) = send_signal(pid, signal) {
-                                failed = Some(why);
-                            }
-                        }
-                        if let Some(why) = failed {
-                            return Err(why);
-                        }
+                let admission = td_alloc::Alloc::UNLIMITED;
+                let mut pids = Vec::new();
+                procfs::targets(mode, self.self_pid, &admission, &mut pids).map_err(|e| {
+                    let why = SignalError::Enumerate(mode, e);
+                    crate::logs::log_fmt(format_args!("{why}"));
+                    why
+                })?;
+                // Attempt every target. A failed send keeps escalation armed.
+                let mut failed = None;
+                for pid in pids {
+                    if let Err(why) = send_signal(pid, signal) {
+                        failed = Some(why);
                     }
-                    Err(e) => {
-                        let why = format!("cannot enumerate {mode:?} to signal it: {e}");
-                        log(&why);
-                        return Err(why);
-                    }
+                }
+                if let Some(why) = failed {
+                    return Err(SignalError::Send(why));
                 }
             }
         }
@@ -3052,7 +3060,7 @@ impl Runtime {
         } else {
             Containment::Group(entry.pid)
         };
-        let found = procfs::members(mode, self.self_pid).is_ok_and(|scan| !scan.pids.is_empty());
+        let found = procfs::members(mode, self.self_pid).is_ok_and(|scan| scan.count != 0);
         found.then_some(mode)
     }
 
@@ -4430,9 +4438,18 @@ mod tests {
         let leader = live_running("/bin/sh -c 'read x'; :", 0);
         let bystander = live_group_leader();
         let deadline = Instant::now() + Duration::from_secs(5);
+        let mut group = Vec::new();
         let pid = loop {
-            let group = procfs::members(Containment::Group(leader.pid), leader.pid).unwrap();
-            if let Some(pid) = group.pids.first().copied() {
+            let admission = td_alloc::Alloc::UNLIMITED;
+            group.clear();
+            procfs::targets(
+                Containment::Group(leader.pid),
+                leader.pid,
+                &admission,
+                &mut group,
+            )
+            .unwrap();
+            if let Some(pid) = group.first().copied() {
                 break pid;
             }
             assert!(Instant::now() < deadline, "no child for the test unit");
@@ -7574,8 +7591,8 @@ mod tests {
         );
         assert!(
             !scan_is_empty(procfs::Scan {
-                pids: Vec::new(),
-                errors: vec!["/proc/7: boom".to_string()],
+                count: 0,
+                incomplete: true,
             }),
             "an unreadable scan was read as evicted"
         );
@@ -8670,8 +8687,8 @@ mod tests {
         // A scan that found nothing but could not read everything is not
         // empty either.
         let partial = procfs::Scan {
-            pids: Vec::new(),
-            errors: vec!["/proc/9: EACCES".to_string()],
+            count: 0,
+            incomplete: true,
         };
         assert_eq!(
             occupancy(Ok(&partial)),
@@ -8681,10 +8698,7 @@ mod tests {
 
         // And the control case, or the two above could pass by always
         // answering 1.
-        let empty = procfs::Scan {
-            pids: Vec::new(),
-            errors: Vec::new(),
-        };
+        let empty = procfs::Scan::default();
         assert_eq!(occupancy(Ok(&empty)), 0);
 
         // End to end: a scope that is provably empty completes the stop.

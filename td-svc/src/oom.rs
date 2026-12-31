@@ -228,7 +228,7 @@ fn say(args: std::fmt::Arguments<'_>) {
 }
 
 /// The last byte is a probe. Never parse the prefix of a longer file.
-fn read_whole(mut reader: impl Read, bytes: &mut [u8]) -> io::Result<&[u8]> {
+pub(crate) fn read_whole(mut reader: impl Read, bytes: &mut [u8]) -> io::Result<&[u8]> {
     let mut used = 0;
     while let Some(tail) = bytes.get_mut(used..).filter(|s| !s.is_empty()) {
         match reader.read(tail) {

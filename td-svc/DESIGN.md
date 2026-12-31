@@ -970,7 +970,18 @@ TERMing the processes it did find. Liveness is **I4**, and must fail
 closed: a scan that dropped what it could not read would report the
 containment empty while a service was still running.
 
+The scan walks the directory once. Liveness retains a count and an
+incomplete flag. Signalling reports unreadable entries as it goes and
+collects matching PIDs in checked storage. It signals them in numeric
+order only after the directory walk completes. A directory error or
+refused reservation discards all targets and leaves escalation eligible
+for retry. Stable Rust supplies one owned directory entry name at a time.
+
 ### `/proc/<pid>/stat` parsing
+
+Numeric paths and stat records use fixed scratch buffers. A stat must
+reach EOF before filling 2048 bytes, including for pinned parent reads.
+A truncated record cannot prove identity or absence.
 
 `comm` is parenthesised and may contain spaces *and* `)`. Fields are found
 by splitting after the **last** `)`. One parser serves three callers —
