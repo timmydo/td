@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use crate::allocation::{self, Alloc};
 use crate::lineage::{Caller, Identity, Named, Procfs};
 use crate::match_rule::{Rule, MAX_RULES_PER_CONNECTION, MAX_RULE_TEXT_PER_CONNECTION};
-use crate::transport::MAX_MESSAGE;
+use crate::transport::{MAX_CONNECTIONS, MAX_MESSAGE};
 use crate::{message, policy};
 
 /// The most bytes one connection may have waiting to be written.
@@ -934,11 +934,6 @@ pub struct NameSnapshot {
 }
 
 impl NameSnapshot {
-    pub(crate) fn retain(&mut self, mut keep: impl FnMut(&str) -> bool) {
-        self.spans
-            .retain(|&(start, end)| self.text.get(start..end).is_some_and(&mut keep));
-    }
-
     pub fn iter(&self) -> impl Iterator<Item = &str> {
         self.spans
             .iter()
@@ -2269,45 +2264,70 @@ impl Bus {
         Self::permitted_by(&directory, identity, own, target, policy::may_talk)
     }
 
-    /// Every name on this bus, unique and well-known, under ONE lock.
-    ///
-    /// Two acquisitions would let a connection join, leave or hand a name on
-    /// between them, and answer with a list that described the bus at no
-    /// instant — a well-known name whose holder's unique name is missing, say.
-    pub fn all_names(&self, storage: &Alloc) -> Result<NameSnapshot, allocation::Error> {
+    /// Filter both the names and the aliases they grant under the same
+    /// lock. A handover must not mix two different sets of permissions.
+    pub fn visible_names(
+        &self,
+        storage: &Alloc,
+        identity: &Identity,
+        own: Option<&str>,
+    ) -> Result<NameSnapshot, allocation::Error> {
         let mut names = NameSnapshot::default();
         let Ok(directory) = self.directory.lock() else {
             return Ok(names);
         };
-        let entries = || {
+        let services = || {
+            directory.owned.iter().filter_map(|service| {
+                let primary = service.queue.first()?;
+                policy::may_see(identity, own, &service.name)
+                    .then_some((service.name.as_str(), primary))
+            })
+        };
+
+        // One flag per live peer, in directory order. Only
+        // the primary holder of an admitted service inherits its grant.
+        let mut visible = [false; MAX_CONNECTIONS];
+        let visible = visible
+            .get_mut(..directory.peers.len())
+            .ok_or(allocation::Error)?;
+        for (slot, peer) in visible.iter_mut().zip(&directory.peers) {
+            *slot = policy::may_see(identity, own, &peer.unique);
+        }
+        let mut count = 0usize;
+        let mut bytes = 0usize;
+        for (name, primary) in services() {
+            count = count.checked_add(1).ok_or(allocation::Error)?;
+            bytes = bytes.checked_add(name.len()).ok_or(allocation::Error)?;
+            if !matches!(identity, Identity::Unconfined) {
+                if let Some((slot, _)) = visible
+                    .iter_mut()
+                    .zip(&directory.peers)
+                    .find(|(_, peer)| primary.unique.matches(&peer.unique))
+                {
+                    *slot = true;
+                }
+            }
+        }
+        let unique = || {
             directory
                 .peers
                 .iter()
-                .map(|peer| peer.unique.as_str())
-                .chain(
-                    directory
-                        .owned
-                        .iter()
-                        .filter(|owned| !owned.queue.is_empty())
-                        .map(|owned| owned.name.as_str()),
-                )
+                .zip(visible.iter())
+                .filter_map(|(peer, &seen)| seen.then_some(peer.unique.as_str()))
         };
-        let bytes = entries()
-            .try_fold(0usize, |total, name| total.checked_add(name.len()))
-            .ok_or(allocation::Error)?;
-        let count = directory
-            .peers
-            .len()
-            .checked_add(directory.owned.len())
-            .ok_or(allocation::Error)?;
+        let mut peers = 0usize;
+        for name in unique() {
+            peers += 1;
+            bytes = bytes.checked_add(name.len()).ok_or(allocation::Error)?;
+        }
+        let count = count.checked_add(peers).ok_or(allocation::Error)?;
         allocation::reserve_vec_exact(storage, &mut names.spans, count)?;
         allocation::reserve_string_in(storage, &mut names.text, bytes)?;
-        for name in entries() {
+        for name in unique().chain(services().map(|(name, _)| name)) {
             let start = names.text.len();
             allocation::push_str_in(storage, &mut names.text, name)?;
             allocation::push_in(storage, &mut names.spans, (start, names.text.len()))?;
         }
-        let peers = directory.peers.len();
         drop(directory);
         let unique = names.spans.get_mut(..peers).ok_or(allocation::Error)?;
         unique.sort_unstable_by_key(|&(start, end)| {
@@ -2813,6 +2833,49 @@ mod tests {
     }
 
     #[test]
+    fn a_filtered_snapshot_never_copies_hidden_names_or_old_holders() {
+        let bus = Bus::new();
+        bus.directory.lock().unwrap().next = 9;
+        let mut sockets = Vec::new();
+        for pid in 5000..5004 {
+            let (client, server) = pair();
+            let outbox = bus.outbox_for(server, fresh_share());
+            bus.join(&outbox, 1000, pid).unwrap();
+            sockets.push(client);
+        }
+        let grant = "org.example.Visible";
+        let service = "org.example.Visible.One";
+        let secret = "org.example.Private";
+        bus.request_name(":1.10", service, 0).unwrap();
+        bus.request_name(":1.11", service, 0).unwrap();
+        bus.request_name(":1.12", secret, 0).unwrap();
+        let caller = Identity::Jailed {
+            app_id: "fixture".into(),
+            instance: "window".into(),
+            owned: vec![format!("{grant}.*")],
+        };
+        let snapshot = |attempts| bus.visible_names(&Alloc::new(attempts), &caller, Some(":1.9"));
+        for attempts in 0..2 {
+            assert!(snapshot(attempts).is_err());
+            assert!(bus.holds(":1.10", service));
+        }
+        let before = snapshot(2).unwrap();
+        bus.release_name(":1.10", service).unwrap();
+        let after = snapshot(2).unwrap();
+        for (names, owner) in [(before, ":1.10"), (after, ":1.11")] {
+            assert_eq!(names.iter().collect::<Vec<_>>(), [":1.9", owner, service]);
+            assert_eq!(names.text.len(), ":1.9".len() + owner.len() + service.len());
+            assert!(!names.text.contains(secret));
+        }
+        assert!(bus
+            .visible_names(&Alloc::new(0), &Identity::Launcher, None)
+            .unwrap()
+            .iter()
+            .next()
+            .is_none());
+    }
+
+    #[test]
     fn snapshots_keep_join_order_and_names_across_a_release() {
         let bus = Bus::new();
         bus.directory.lock().unwrap().next = 8;
@@ -2827,11 +2890,13 @@ mod tests {
         let _ = bus.leave(":1.8");
         let service = "org.example.Visible";
         bus.request_name(":1.10", service, 0).unwrap();
-        let names = bus.all_names(&Alloc::new(2)).unwrap();
+        let names = bus
+            .visible_names(&Alloc::new(2), &Identity::Unconfined, None)
+            .unwrap();
         bus.release_name(":1.10", service).unwrap();
         assert_eq!(names.iter().collect::<Vec<_>>(), [":1.9", ":1.10", service]);
         assert_eq!(
-            bus.all_names(&Alloc::new(2))
+            bus.visible_names(&Alloc::new(2), &Identity::Unconfined, None)
                 .unwrap()
                 .iter()
                 .collect::<Vec<_>>(),

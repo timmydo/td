@@ -2005,17 +2005,12 @@ impl<'a> Connection<'a> {
                 if !self.takes(message, "")? {
                     return Ok(());
                 }
-                // One lock, not two: a connection joining or a name
-                // changing hands between two acquisitions would produce a
-                // list that never described the bus at any instant.
-                let mut names = self
+                let names = self
                     .bus
-                    .all_names(&self.admission)
+                    .visible_names(&self.admission, &self.identity, self.unique.as_deref())
                     .map_err(|_| Ended::NoQueryMemory)?;
-                // Decide visibility once. A name's holder can change before
-                // encoding, and hidden names must not inflate the queued buffer.
-                names.retain(|name| self.may_see(name));
-                let visible = self.may_see(BUS_NAME).then_some(BUS_NAME);
+                let visible = policy::may_see(&self.identity, self.unique.as_deref(), BUS_NAME)
+                    .then_some(BUS_NAME);
                 let listed = || visible.into_iter().chain(names.iter());
                 let bytes = listed().fold(4, |end, name| string_end(end, name.len()));
                 self.answer(message, "as", bytes, |writer| {
@@ -2396,9 +2391,8 @@ impl<'a> Connection<'a> {
 
     /// Whether this caller may learn that `name` exists.
     ///
-    /// Every answer the broker gives about a name goes through here, so a
-    /// name a caller may not see is absent in the same way whichever way it
-    /// asks.
+    /// ListNames applies the same rule while it holds the directory
+    /// lock for the complete snapshot.
     fn may_see(&self, name: &str) -> bool {
         self.bus
             .may_see(&self.identity, self.unique.as_deref(), name)
@@ -7121,6 +7115,50 @@ mod tests {
     }
 
     #[test]
+    fn refused_credential_answer_keeps_the_callers_id_for_a_retry() {
+        let bus = Bus::new();
+        let quota = Quota::new();
+        let instances = Instances::new();
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let mut caller =
+            Connection::accept(server, Guid::new(GUID).unwrap(), &quota, &bus, &instances).unwrap();
+        begin_fd_handshake(&mut caller, &mut client);
+        caller.identity = Identity::Jailed {
+            app_id: "fixture".into(),
+            instance: "window".into(),
+            owned: Vec::new(),
+        };
+        let hello = bus_call("Hello", 1);
+        caller
+            .say_hello(&message::decode(&hello, 0).unwrap().0, true)
+            .unwrap();
+        let unique = caller.named().unwrap().to_string();
+        while caller.outbox.frames_pending() != 0 {
+            let frame = caller.outbox.take().unwrap();
+            caller.outbox.finished(frame.bytes.len(), 0);
+        }
+        let bytes = name_query("GetConnectionCredentials", &unique, 2);
+        let (request, _) = message::decode(&bytes, 0).unwrap();
+        caller.admission = Alloc::new(0);
+        assert!(matches!(
+            caller.bus_method(&request, true),
+            Err(Ended::NoQueryMemory)
+        ));
+        assert_eq!(caller.outbox.frames_pending(), 0);
+
+        caller.admission = Alloc::UNLIMITED;
+        caller.bus_method(&request, true).unwrap();
+        assert_eq!(caller.outbox.frames_pending(), 1);
+        let frame = caller.outbox.take().unwrap();
+        let (reply, _) = message::decode(&frame.bytes, 0).unwrap();
+        assert_eq!(reply.kind, message::MessageType::MethodReturn);
+        assert_eq!(reply.fields.reply_serial, Some(2));
+        let credentials = credentials_reply(&reply, 2, &unique).unwrap().unwrap();
+        assert_eq!(credentials.app_id, Some("fixture"));
+        caller.outbox.finished(frame.bytes.len(), 0);
+    }
+
+    #[test]
     fn refused_name_snapshot_preserves_the_directory_and_serves_a_retry() {
         let bus = Bus::new();
         let quota = Quota::new();
@@ -7140,18 +7178,20 @@ mod tests {
         let request = bus_call("ListNames", 2);
         let (list, _) = message::decode(&request, 0).unwrap();
 
-        // Admit the index, then refuse the names it describes.
-        caller.admission = Alloc::new(1);
-        assert!(matches!(
-            caller.bus_method(&list, true),
-            Err(Ended::NoQueryMemory)
-        ));
-        assert_eq!(caller.outbox.frames_pending(), frames);
-        assert!(bus.holds(&unique, name));
+        for permitted in 0..2 {
+            caller.admission = Alloc::new(permitted);
+            assert!(matches!(
+                caller.bus_method(&list, true),
+                Err(Ended::NoQueryMemory)
+            ));
+            assert_eq!(caller.outbox.frames_pending(), frames);
+            assert!(bus.holds(&unique, name));
+        }
 
         caller.admission = Alloc::new(4);
         caller.bus_method(&list, true).unwrap();
         assert_eq!(caller.outbox.frames_pending(), frames + 1);
+        caller.admission = Alloc::UNLIMITED;
     }
 
     /// The bus answers for itself: who is here, who owns a name, and what this

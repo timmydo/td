@@ -1630,9 +1630,10 @@ answer about whoever is behind the name. The destination a caller wrote is
 not rewritten on the way — a name is how the caller addressed it and the
 `SENDER` is the broker's word about who answered.
 
-The broker snapshots unique and well-known names for `ListNames`
-under one lock. It checks storage for the name spans and their text
-before copying. A failed snapshot or application ID copy ends just the
+For `ListNames` the broker selects visible unique and well-known
+names under one directory lock, including the current primary holder
+of each visible service. It checks storage for just those spans and
+their text before copying. A failed snapshot or application ID copy ends just the
 requesting connection with a static diagnostic. It publishes no partial
 directory or credentials.
 
