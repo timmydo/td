@@ -819,6 +819,8 @@ pub enum Ended {
     NoInboxMemory,
     /// The broker cannot safely relay the call without tracking its reply.
     NoPendingMemory,
+    /// This peer's match request could not be stored.
+    NoMatchMemory,
     /// An ownership change or handover notice could not be stored.
     NoNameMemory,
     /// The peer could not be registered for Hello.
@@ -2297,7 +2299,8 @@ impl<'a> Connection<'a> {
                 wants_reply,
             );
         };
-        let rule = match crate::match_rule::Rule::parse(text) {
+        let rule = match crate::match_rule::Rule::parse_in(&self.admission, text) {
+            Err(crate::match_rule::RuleError::NoMemory) => return Err(Ended::NoMatchMemory),
             Ok(rule) => rule,
             Err(crate::match_rule::RuleError::TooLong) => {
                 return self.refuse_if_wanted(
@@ -2307,22 +2310,26 @@ impl<'a> Connection<'a> {
                     wants_reply,
                 );
             }
+            Err(_) if !wants_reply => return Ok(()),
             Err(error) => {
+                let why = allocation::format_in(&self.admission, format_args!("{error}"))
+                    .map_err(|_| Ended::NoMatchMemory)?;
                 return self.refuse_if_wanted(
                     message,
                     "org.freedesktop.DBus.Error.MatchRuleInvalid",
-                    &error.to_string(),
+                    &why,
                     wants_reply,
                 );
             }
         };
-        let unique = self.named()?.to_string();
+        let unique = self.named()?;
         let changed = if add {
-            self.bus.add_match(&unique, text.len(), rule)
+            self.bus.add_match(unique, text.len(), rule)
         } else {
-            self.bus.remove_match(&unique, &rule)
+            self.bus.remove_match(unique, &rule)
         };
         match changed {
+            Err(crate::registry::MatchChange::NoMemory) => Err(Ended::NoMatchMemory),
             Ok(()) if wants_reply => self.answer(message, "", |_| Ok(())),
             Ok(()) => Ok(()),
             Err(crate::registry::MatchChange::NotFound) => self.refuse_if_wanted(
@@ -3049,7 +3056,18 @@ impl<'a> Connection<'a> {
             );
             return;
         };
-        for subscriber in self.bus.subscribers(&decoded, BUS_NAME, Some(name)) {
+        let Ok(subscribers) = self
+            .bus
+            .subscribers(&self.admission, &decoded, BUS_NAME, Some(name))
+        else {
+            use std::io::Write;
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "td-busd: no memory to select NameOwnerChanged recipients for {name}"
+            );
+            return;
+        };
+        for subscriber in subscribers {
             let built = message::Builder::signal(
                 crate::wire::Endian::Little,
                 BUS_PATH,
@@ -3072,7 +3090,8 @@ impl<'a> Connection<'a> {
             if self.deliver(&subscriber.outbox, frame).is_err() {
                 eprintln!(
                     "td-busd: {} missed NameOwnerChanged for {}",
-                    subscriber.unique, name
+                    subscriber.unique(),
+                    name
                 );
             }
         }
@@ -3087,26 +3106,51 @@ impl<'a> Connection<'a> {
         if !policy::may_signal(&self.identity) {
             return Ok(());
         }
-        let sender = self.named()?.to_string();
-        let Ok(forwarded) = self.restamp(message, &sender) else {
+        let sender = self.named()?;
+        let Ok(mut forwarded) = self.restamp(message, sender) else {
             // A legal incoming header can sit too close to the field ceiling
             // for the authenticated SENDER the broker must add. A signal has
             // no error-reply channel, so that relay limit drops it rather than
             // disconnecting a peer for input the decoder accepted.
             return Ok(());
         };
-        for subscriber in self.bus.subscribers(message, &sender, None) {
-            if descriptors.is_some() && !subscriber.outbox.accepts_unix_fd() {
-                continue;
-            }
-            // A recipient that exhausted its queue did not choose when this
-            // broadcast fired. Its loss is expected backpressure, not a line
-            // per subsequent signal in the broker journal.
+        let Ok(subscribers) = self.bus.subscribers(&self.admission, message, sender, None) else {
+            use std::io::Write;
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "td-busd: no memory to select broadcast recipients"
+            );
+            return Ok(());
+        };
+        let mut recipients = subscribers
+            .into_iter()
+            .filter(|subscriber| descriptors.is_none() || subscriber.outbox.accepts_unix_fd())
+            .peekable();
+        let mut missed = 0usize;
+        while let Some(subscriber) = recipients.next() {
+            // Only an earlier recipient needs a new copy. The last can
+            // take the original frame even when storage runs out.
+            let bytes = if recipients.peek().is_none() {
+                std::mem::take(&mut forwarded)
+            } else {
+                let Ok(bytes) = allocation::copy_vec(&self.admission, &forwarded) else {
+                    missed = missed.saturating_add(1);
+                    continue;
+                };
+                bytes
+            };
             let frame = match descriptors.as_ref() {
-                Some(descriptors) => QueuedFrame::carrying(forwarded.clone(), descriptors.clone()),
-                None => QueuedFrame::plain(forwarded.clone()),
+                Some(descriptors) => QueuedFrame::carrying(bytes, descriptors.clone()),
+                None => QueuedFrame::plain(bytes),
             };
             let _ = self.deliver_frame(&subscriber.outbox, frame);
+        }
+        if missed != 0 {
+            use std::io::Write;
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "td-busd: no storage for {missed} broadcast copies"
+            );
         }
         Ok(())
     }
@@ -6604,6 +6648,139 @@ mod tests {
             Some("org.freedesktop.DBus.Error.NotSupported")
         );
         assert_eq!(reply.fields.reply_serial, Some(3));
+    }
+
+    #[test]
+    fn unwanted_match_errors_cost_no_diagnostic_and_the_connection_recovers() {
+        let bus = Bus::new();
+        let quota = Quota::new();
+        let instances = Instances::new();
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let mut caller =
+            Connection::accept(server, Guid::new(GUID).unwrap(), &quota, &bus, &instances).unwrap();
+        begin_fd_handshake(&mut caller, &mut client);
+        let hello = bus_call("Hello", 1);
+        caller
+            .say_hello(&message::decode(&hello, 0).unwrap().0, true)
+            .unwrap();
+        let frames = caller.outbox.frames_pending();
+
+        for (method, add) in [("AddMatch", true), ("RemoveMatch", false)] {
+            let bad = match_call(method, "missing-equals", 2);
+            let (msg, _) = message::decode(&bad, 0).unwrap();
+            caller.admission = Alloc::new(0);
+            caller.change_match(&msg, add, false).unwrap();
+            assert!(matches!(
+                caller.change_match(&msg, add, true),
+                Err(Ended::NoMatchMemory)
+            ));
+            assert_eq!(caller.outbox.frames_pending(), frames);
+        }
+        let request = match_call("AddMatch", "type='signal',member='Changed'", 3);
+        let (msg, _) = message::decode(&request, 0).unwrap();
+        caller.admission = Alloc::new(2);
+        assert!(matches!(
+            caller.change_match(&msg, true, false),
+            Err(Ended::NoMatchMemory)
+        ));
+        assert_eq!(caller.outbox.frames_pending(), frames);
+        caller.admission = Alloc::UNLIMITED;
+        caller.change_match(&msg, true, true).unwrap();
+        assert_eq!(caller.outbox.frames_pending(), frames + 1);
+    }
+
+    #[test]
+    fn refused_subscriber_storage_preserves_rules_and_the_next_signal() {
+        let quota = Quota::new();
+        let instances = Instances::new();
+        let bus = Bus::new();
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let mut sender =
+            Connection::accept(server, Guid::new(GUID).unwrap(), &quota, &bus, &instances).unwrap();
+        begin_fd_handshake(&mut sender, &mut client);
+        let hello = bus_call("Hello", 1);
+        sender
+            .say_hello(&message::decode(&hello, 0).unwrap().0, true)
+            .unwrap();
+        let source = "org.example.Emitter";
+        bus.request_name(sender.named().unwrap(), source, 0)
+            .unwrap();
+        let rule = "type='signal',sender='org.example.Emitter'";
+        let mut listeners = Vec::new();
+        for pid in 5100..5106 {
+            let (peer, server) = UnixStream::pair().unwrap();
+            let recipient = bus.outbox_for(server, fresh_share());
+            let unique = bus.join(&recipient, this_uid(), pid).unwrap();
+            bus.add_match(
+                &unique,
+                rule.len(),
+                crate::match_rule::Rule::parse(rule).unwrap(),
+            )
+            .unwrap();
+            listeners.push((peer, recipient));
+        }
+        let bytes = broadcast_signal(2, "first");
+        let (signal, _) = message::decode(&bytes, 0).unwrap();
+        // The sender's alias and two expansions of the recipient
+        // list must all succeed before anybody sees the signal.
+        for n in 0..3 {
+            sender.admission = Alloc::new(n);
+            sender.broadcast(&signal, None).unwrap();
+            assert!(bus.holds(sender.named().unwrap(), source));
+            assert!(listeners
+                .iter()
+                .all(|(_, recipient)| recipient.frames_pending() == 0));
+        }
+        // Each further reservation supplies another copy. The last
+        // recipient always gets the original.
+        for copies in 0..listeners.len() {
+            let counts: Vec<_> = listeners.iter().map(|(_, r)| r.frames_pending()).collect();
+            sender.admission = Alloc::new(3 + copies);
+            sender.broadcast(&signal, None).unwrap();
+            for (i, ((_, recipient), count)) in listeners.iter().zip(counts).enumerate() {
+                let delivered = i < copies || i + 1 == listeners.len();
+                assert_eq!(recipient.frames_pending(), count + usize::from(delivered));
+            }
+        }
+        sender.admission = Alloc::UNLIMITED;
+        sender.broadcast(&signal, None).unwrap();
+        for (i, (_, recipient)) in listeners.iter().enumerate() {
+            let prior = if i + 1 == listeners.len() {
+                listeners.len()
+            } else {
+                listeners.len() - 1 - i
+            };
+            assert_eq!(recipient.frames_pending(), prior + 1);
+        }
+        for (_, recipient) in listeners {
+            recipient.close();
+        }
+    }
+
+    #[test]
+    fn refused_match_storage_ends_only_the_requester() {
+        let (bus, mut peers) = bus_of(3);
+        let (mut refused, _) = Peer::arrive(peers.pop().unwrap());
+        let (mut next, _) = Peer::arrive(peers.pop().unwrap());
+        let (mut sender, _) = Peer::arrive(peers.pop().unwrap());
+        let rule = "type='signal',member='Changed'";
+        bus.allow_directory_growth(0);
+        refused.send(&match_call("AddMatch", rule, 2));
+        refused.expect_disconnect();
+
+        bus.allow_directory_growth(8);
+        next.send(&match_call("AddMatch", rule, 2));
+        let answer = next.frame();
+        assert_eq!(
+            message::decode(&answer, 0).unwrap().0.fields.reply_serial,
+            Some(2)
+        );
+        sender.send(&broadcast_signal(2, "after"));
+        let signal = next.frame();
+        assert_eq!(
+            message::decode(&signal, 0).unwrap().0.fields.member,
+            Some("Changed")
+        );
     }
 
     #[test]

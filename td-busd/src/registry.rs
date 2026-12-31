@@ -842,6 +842,7 @@ struct RuleEntry {
 /// Why an installed match rule could not be changed.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum MatchChange {
+    NoMemory,
     NoSuchPeer,
     TooMany,
     TooMuchText,
@@ -851,11 +852,17 @@ pub enum MatchChange {
 /// One recipient selected for a broadcast. There is at most one entry per
 /// connection even when several of its rules match.
 pub struct Subscriber {
-    pub unique: String,
+    unique: PeerName,
     pub outbox: Arc<Outbox>,
 }
 
-// The only names stored in Pending are assigned in Bus::reserve:
+impl Subscriber {
+    pub fn unique(&self) -> &str {
+        self.unique.as_str().unwrap_or("<invalid peer>")
+    }
+}
+
+// The broker assigns every peer's unique name in Bus::reserve:
 // ":1." and at most ten decimal digits of a u32.
 const UNIQUE_NAME_BYTES: usize = 3 + 10;
 
@@ -875,6 +882,10 @@ impl PeerName {
             bytes,
             len: u8::try_from(name.len()).ok()?,
         })
+    }
+
+    fn as_str(&self) -> Option<&str> {
+        std::str::from_utf8(self.bytes.get(..usize::from(self.len))?).ok()
     }
 
     fn matches(&self, name: &str) -> bool {
@@ -1082,7 +1093,7 @@ pub struct Abandoned {
 
 impl Abandoned {
     pub fn caller(&self) -> Option<&str> {
-        std::str::from_utf8(self.caller.bytes.get(..usize::from(self.caller.len))?).ok()
+        self.caller.as_str()
     }
 }
 
@@ -1424,8 +1435,8 @@ impl Bus {
         rule: Rule,
     ) -> Result<(), MatchChange> {
         let mut directory = self.directory.lock().map_err(|_| MatchChange::NoSuchPeer)?;
-        let peer = directory
-            .peers
+        let Directory { peers, storage, .. } = &mut *directory;
+        let peer = peers
             .iter_mut()
             .find(|peer| peer.unique == unique)
             .ok_or(MatchChange::NoSuchPeer)?;
@@ -1435,11 +1446,16 @@ impl Bus {
         if peer.match_bytes.saturating_add(text_bytes) > MAX_RULE_TEXT_PER_CONNECTION {
             return Err(MatchChange::TooMuchText);
         }
+        allocation::push_in(
+            storage,
+            &mut peer.matches,
+            RuleEntry {
+                rule,
+                bytes: text_bytes,
+            },
+        )
+        .map_err(|_| MatchChange::NoMemory)?;
         peer.match_bytes = peer.match_bytes.saturating_add(text_bytes);
-        peer.matches.push(RuleEntry {
-            rule,
-            bytes: text_bytes,
-        });
         Ok(())
     }
 
@@ -1471,32 +1487,30 @@ impl Bus {
     /// describes rather than the universally-visible broker name.
     pub fn subscribers(
         &self,
+        storage: &Alloc,
         broadcast: &message::Message<'_>,
         sender: &str,
         subject: Option<&str>,
-    ) -> Vec<Subscriber> {
+    ) -> Result<Vec<Subscriber>, allocation::Error> {
         if broadcast.kind != message::MessageType::Signal || broadcast.fields.destination.is_some()
         {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let Ok(directory) = self.directory.lock() else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
-        let source_names: Vec<&str> = if subject.is_none() {
-            directory
-                .owned
-                .iter()
-                .filter_map(|owned| {
-                    owned
-                        .queue
-                        .first()
-                        .filter(|claim| claim.unique == sender)
-                        .map(|_| owned.name.as_str())
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let mut source_names = Vec::new();
+        if subject.is_none() {
+            for owned in &directory.owned {
+                if owned
+                    .queue
+                    .first()
+                    .is_some_and(|claim| claim.unique == sender)
+                {
+                    allocation::push_in(storage, &mut source_names, owned.name.as_str())?;
+                }
+            }
+        }
         let mut selected = Vec::new();
         for peer in &directory.peers {
             let visible = if let Some(name) = subject {
@@ -1517,13 +1531,14 @@ impl Bus {
                 })
             });
             if matched {
-                selected.push(Subscriber {
-                    unique: peer.unique.clone(),
+                let subscriber = Subscriber {
+                    unique: PeerName::copy(&peer.unique).ok_or(allocation::Error)?,
                     outbox: Arc::clone(&peer.outbox),
-                });
+                };
+                allocation::push_in(storage, &mut selected, subscriber)?;
             }
         }
-        selected
+        Ok(selected)
     }
 
     /// Resolve `name` and record `caller`'s call to it as ONE act.
@@ -2388,6 +2403,34 @@ mod tests {
     /// A key share nothing else draws on.
     fn fresh_share() -> Arc<AtomicUsize> {
         Arc::new(AtomicUsize::new(0))
+    }
+
+    #[test]
+    fn refused_match_growth_preserves_previous_rules_and_their_charge() {
+        let bus = Bus::new();
+        let (_peer, server) = pair();
+        let outbox = bus.outbox_for(server, fresh_share());
+        let name = bus.join(&outbox, 1000, 5011).unwrap();
+        let text = "type='signal'";
+        let add = || bus.add_match(&name, text.len(), Rule::parse(text).unwrap());
+        bus.allow_directory_growth(1);
+        add().unwrap();
+        let capacity = bus.directory.lock().unwrap().peers[0].matches.capacity();
+        for _ in 1..capacity {
+            add().unwrap();
+        }
+        assert_eq!(add(), Err(MatchChange::NoMemory));
+        let check = || {
+            let directory = bus.directory.lock().unwrap();
+            let peer = &directory.peers[0];
+            assert_eq!(peer.matches.len(), capacity);
+            assert_eq!(peer.match_bytes, capacity * text.len());
+        };
+        check();
+        bus.remove_match(&name, &Rule::parse(text).unwrap())
+            .unwrap();
+        add().unwrap();
+        check();
     }
 
     #[test]

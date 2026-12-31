@@ -9,13 +9,14 @@
 
 use std::fmt;
 
+use crate::allocation::{self, Alloc};
 use crate::message::{Message, MessageType};
 use crate::name;
 
 pub const MAX_RULES_PER_CONNECTION: usize = 256;
 pub const MAX_RULE_TEXT_PER_CONNECTION: usize = 64 * 1024;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq)]
 pub struct Rule {
     kind: Option<MessageType>,
     sender: Option<String>,
@@ -27,7 +28,7 @@ pub struct Rule {
     args: Vec<Arg>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq)]
 struct Arg {
     index: usize,
     kind: ArgKind,
@@ -42,22 +43,30 @@ enum ArgKind {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum RuleError {
+pub enum RuleError<'a> {
+    NoMemory,
     Empty,
     TooLong,
     MissingEquals,
     EmptyKey,
     UnterminatedQuote,
     TrailingComma,
-    UnknownKey(String),
-    DuplicateKey(String),
-    BadValue(String),
+    UnknownKey(&'a str),
+    DuplicateKey(&'a str),
+    BadValue(&'a str),
     Eavesdropping,
 }
 
-impl fmt::Display for RuleError {
+impl From<allocation::Error> for RuleError<'_> {
+    fn from(_: allocation::Error) -> Self {
+        Self::NoMemory
+    }
+}
+
+impl fmt::Display for RuleError<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::NoMemory => f.write_str("no storage for a match rule"),
             Self::Empty => f.write_str("a match rule is empty"),
             Self::TooLong => f.write_str("a match rule exceeds the text ceiling"),
             Self::MissingEquals => f.write_str("a match-rule term has no '='"),
@@ -73,14 +82,20 @@ impl fmt::Display for RuleError {
 }
 
 impl Rule {
-    pub fn parse(text: &str) -> Result<Self, RuleError> {
+    #[cfg(test)]
+    pub fn parse(text: &str) -> Result<Self, RuleError<'_>> {
+        let storage = Alloc::UNLIMITED;
+        Self::parse_in(&storage, text)
+    }
+
+    pub fn parse_in<'a>(storage: &Alloc, text: &'a str) -> Result<Self, RuleError<'a>> {
         if text.trim().is_empty() {
             return Err(RuleError::Empty);
         }
         if text.len() > MAX_RULE_TEXT_PER_CONNECTION {
             return Err(RuleError::TooLong);
         }
-        let terms = terms(text)?;
+        let terms = terms(storage, text)?;
         let mut rule = Self {
             kind: None,
             sender: None,
@@ -91,13 +106,13 @@ impl Rule {
             destination: None,
             args: Vec::new(),
         };
-        let mut seen = Vec::<String>::new();
+        let mut seen = Vec::new();
         for (key, value) in terms {
-            if seen.iter().any(|prior| prior == &key) {
+            if seen.contains(&key) {
                 return Err(RuleError::DuplicateKey(key));
             }
-            seen.push(key.clone());
-            match key.as_str() {
+            allocation::push_in(storage, &mut seen, key)?;
+            match key {
                 "type" => {
                     rule.kind = Some(match value.as_str() {
                         "method_call" => MessageType::MethodCall,
@@ -122,12 +137,12 @@ impl Rule {
                 "eavesdrop" if value == "true" => return Err(RuleError::Eavesdropping),
                 "eavesdrop" if value == "false" => {}
                 _ => {
-                    if let Some((index, kind)) = argument_key(&key) {
+                    if let Some((index, kind)) = argument_key(key) {
                         if kind == ArgKind::Namespace && !valid_name_namespace(&value) {
                             return Err(RuleError::BadValue(key));
                         }
-                        rule.args.push(Arg { index, kind, value });
-                    } else if is_known_key(&key) {
+                        allocation::push_in(storage, &mut rule.args, Arg { index, kind, value })?;
+                    } else if is_known_key(key) {
                         return Err(RuleError::BadValue(key));
                     } else {
                         return Err(RuleError::UnknownKey(key));
@@ -136,9 +151,9 @@ impl Rule {
             }
         }
         if rule.path.is_some() && rule.path_namespace.is_some() {
-            return Err(RuleError::BadValue("path_namespace".into()));
+            return Err(RuleError::BadValue("path_namespace"));
         }
-        rule.args.sort_by_key(|arg| (arg.index, arg.kind));
+        rule.args.sort_unstable_by_key(|arg| (arg.index, arg.kind));
         Ok(rule)
     }
 
@@ -267,7 +282,7 @@ fn valid_name_namespace(namespace: &str) -> bool {
         })
 }
 
-fn terms(text: &str) -> Result<Vec<(String, String)>, RuleError> {
+fn terms<'a>(storage: &Alloc, text: &'a str) -> Result<Vec<(&'a str, String)>, RuleError<'a>> {
     let mut out = Vec::new();
     let mut at = 0usize;
     while at < text.len() {
@@ -293,8 +308,7 @@ fn terms(text: &str) -> Result<Vec<(String, String)>, RuleError> {
         let key = text
             .get(key_start..at)
             .ok_or(RuleError::MissingEquals)?
-            .trim()
-            .to_string();
+            .trim();
         if key.is_empty() {
             return Err(RuleError::EmptyKey);
         }
@@ -306,7 +320,9 @@ fn terms(text: &str) -> Result<Vec<(String, String)>, RuleError> {
         {
             at = at.saturating_add(1);
         }
-        let mut value = Vec::<(char, bool)>::new();
+        let mut value = String::new();
+        // Last complete UTF-8 character that survives trimming unquoted space.
+        let mut keep = 0;
         let mut quoted = false;
         loop {
             let Some(byte) = text.as_bytes().get(at).copied() else {
@@ -325,7 +341,8 @@ fn terms(text: &str) -> Result<Vec<(String, String)>, RuleError> {
             }
             if !quoted && byte == b'\\' && text.as_bytes().get(at.saturating_add(1)) == Some(&b'\'')
             {
-                value.push(('\'', false));
+                allocation::push_str_in(storage, &mut value, "'")?;
+                keep = value.len();
                 at = at.saturating_add(2);
                 continue;
             }
@@ -333,28 +350,17 @@ fn terms(text: &str) -> Result<Vec<(String, String)>, RuleError> {
             let Some(character) = rest.chars().next() else {
                 return Err(RuleError::UnterminatedQuote);
             };
-            value.push((character, quoted));
+            let space = !quoted && character.is_whitespace();
+            if !space || !value.is_empty() {
+                allocation::push_str_in(storage, &mut value, character.encode_utf8(&mut [0; 4]))?;
+                if !space {
+                    keep = value.len();
+                }
+            }
             at = at.saturating_add(character.len_utf8());
         }
-        let leading = value
-            .iter()
-            .take_while(|(character, was_quoted)| !was_quoted && character.is_whitespace())
-            .count();
-        let trailing = value
-            .iter()
-            .rev()
-            .take_while(|(character, was_quoted)| !was_quoted && character.is_whitespace())
-            .count();
-        let keep = value.len().saturating_sub(leading).saturating_sub(trailing);
-        out.push((
-            key,
-            value
-                .into_iter()
-                .skip(leading)
-                .take(keep)
-                .map(|(character, _)| character)
-                .collect(),
-        ));
+        value.truncate(keep);
+        allocation::push_in(storage, &mut out, (key, value))?;
         if at == text.len() {
             break;
         }
@@ -374,6 +380,29 @@ mod tests {
 
     fn signal<'a>(bytes: &'a [u8]) -> message::Message<'a> {
         message::decode(bytes, 0).expect("decode the test signal").0
+    }
+
+    #[test]
+    fn refused_rule_parsing_leaves_no_partial_rule_and_allows_a_retry() {
+        let text =
+            "type='signal',arg0=\u{3000}'β  '\u{3000},arg1='x y',arg2=12345678\\'z,arg3=a,arg4=b";
+        let expected = Rule::parse(text).unwrap();
+        assert_eq!(expected.args[0].value, "β  ");
+        assert_eq!(expected.args[1].value, "x y");
+        assert_eq!(expected.args[2].value, "12345678'z");
+        let mut finished = false;
+        for n in 0..=text.len() {
+            match Rule::parse_in(&Alloc::new(n), text) {
+                Err(RuleError::NoMemory) => assert_eq!(Rule::parse(text).unwrap(), expected),
+                result => {
+                    assert!(n > 2);
+                    assert_eq!(result.unwrap(), expected);
+                    finished = true;
+                    break;
+                }
+            }
+        }
+        assert!(finished);
     }
 
     #[test]
