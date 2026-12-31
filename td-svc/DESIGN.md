@@ -972,6 +972,21 @@ main loop over an mpsc channel.**
   if an observer group exists and one more for activation if the table
   declares a primary activation unit (§8).
 
+The event channel reserves three entries per initial unit (one exit,
+one probe timeout and one later readiness notification) plus one
+sentinel and three control endpoints, up to 1024 entries. This bounds
+the standard library's infallible startup allocation. It is the next
+power of two that accommodates a fourfold expansion of the desktop
+roster in `system-x86-64.rs`. It fits the full burst for 340 units.
+Smaller tables pay only for their own burst.
+
+Larger tables still load in full. Their workers can wait for the loop
+to make room after releasing the resource they waited for, just as
+overlapping generations or a larger table after reload can. Control
+threads use a nonblocking send and return a retryable error when the
+queue is full. No exit or probe event is discarded to admit a control
+request.
+
 The main loop is the sole owner of all supervision state, so there is no
 state mutex and nothing to hold across a blocking call: threads block, then
 send. It blocks in `recv_timeout` with the timeout set to the nearest
@@ -1256,6 +1271,27 @@ block `write_all` once the reply outgrew the socket buffer. The client's
 own wait is bounded too. An operator reaching for this socket is usually
 doing so BECAUSE something is wrong, and a control tool that hangs then is
 the least useful thing it could do.
+
+A request line including its newline fits a 4096-byte read buffer.
+Only a complete UTF-8 line that the endpoint permits reaches the queue.
+Each request owns a td-alloc budget for the request text, a single
+reply slot and the reply text. The slot wakes just that listener and
+lives until both sides release it. A reply after the listener times out
+cannot reach a later client. Neither side holds the slot lock while
+running a command, formatting a reply or using the socket.
+
+The client and server both enforce the client's 1 MiB reply limit.
+A larger answer gets an explicit error, so a partial status listing
+cannot pass for a complete one. Ask for `status NAME` to see one
+unit. The budget allows the previous and replacement allocations
+during growth, including capacity doubling, and space for the request
+and slot. The loop and client admit room for an acknowledgement before
+acting, allowing a full request-sized name and 256 bytes for the fixed
+wording and numeric fields. A successful reload can name many retiring
+units, so the client reserves the full reply size and the supervisor
+builds that reply before applying the table. If storage is refused,
+the socket reports `error: control storage unavailable`. The loop
+keeps serving subsequent requests.
 
 Each bound is pinned by a test that can tell it apart from the others,
 which is harder than it sounds: a client that half-closes is refused by the

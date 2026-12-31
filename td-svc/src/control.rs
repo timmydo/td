@@ -16,12 +16,14 @@
 //! A table with primary activation units also admits `activate NAME` for
 //! the primary group on its own endpoint (DESIGN.md §8).
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::{SyncSender as Sender, TrySendError};
+use std::sync::{Condvar, Mutex};
 use std::time::Duration;
+use td_alloc::{Budget, BudgetShared, BudgetString};
 
 use crate::supervise::{log, Event};
 
@@ -85,12 +87,12 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The longest reply a client will read. Bounded for the same reason the
 /// request is: a client must not be a way to exhaust memory either.
-const MAX_REPLY: u64 = 1 << 20;
+const MAX_REPLY: usize = 1 << 20;
 
 /// The longest request accepted. Every verb is a word and a service name; a
 /// megabyte of it is not a request, and `read_line` on an unbounded stream is
 /// an unbounded allocation inside PID 1's only supervisor.
-const MAX_REQUEST: u64 = 4096;
+pub const MAX_REQUEST: usize = 4096;
 
 /// Remove a socket left by a supervisor that DIED — and only that.
 ///
@@ -225,16 +227,30 @@ pub(crate) fn share_dir(dir: &Path, mode: u32, gid: u32) -> std::io::Result<()> 
     handle.set_permissions(std::fs::Permissions::from_mode(mode))
 }
 
+/// Never parse a prefix of an input whose storage was refused.
+pub(crate) fn read_text(mut reader: impl Read, buf: &mut Vec<u8>) -> std::io::Result<&str> {
+    let admission = td_alloc::Alloc::UNLIMITED;
+    let mut chunk = [0; 8192];
+    buf.clear();
+    loop {
+        let n = match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        let bytes = chunk.get(..n).ok_or(std::io::ErrorKind::InvalidData)?;
+        td_alloc::extend_from_slice_in(&admission, buf, bytes)
+            .map_err(|_| std::io::ErrorKind::OutOfMemory)?;
+    }
+    std::str::from_utf8(buf).map_err(|_| std::io::ErrorKind::InvalidData.into())
+}
+
 /// The gid of `OBSERVER_GROUP` in `/etc/group`, if the image defines one
 /// other than root's.
 pub fn observer_group() -> Option<u32> {
-    let mut text = String::new();
-    std::fs::File::open("/etc/group")
-        .ok()?
-        .take(MAX_GROUP_FILE)
-        .read_to_string(&mut text)
-        .ok()?;
-    group_gid(&text, OBSERVER_GROUP)
+    let file = std::fs::File::open("/etc/group").ok()?.take(MAX_GROUP_FILE);
+    group_gid(read_text(file, &mut Vec::new()).ok()?, OBSERVER_GROUP)
 }
 
 fn group_gid(text: &str, name: &str) -> Option<u32> {
@@ -275,7 +291,10 @@ pub fn dir_is_trusted(dir: &str) -> bool {
 /// it, and td-svc already depends on `/proc` for everything else it knows
 /// about processes (I3).
 pub(crate) fn nix_getuid() -> u32 {
-    let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
+    let mut buf = Vec::new();
+    let Ok(status) =
+        std::fs::File::open("/proc/self/status").and_then(|file| read_text(file, &mut buf))
+    else {
         // Unreadable /proc: assume nothing matches, so a pre-existing directory
         // is refused rather than adopted.
         return u32::MAX;
@@ -297,94 +316,193 @@ fn activation_only(request: &str) -> bool {
     })
 }
 
-/// Read a line, enforce this endpoint's allowlist, ask the loop, reply.
-///
-/// A read or write error ends this connection and nothing else. The supervisor
-/// must not fail because a client hung up mid-request.
-pub(crate) fn serve(stream: UnixStream, tx: &Sender<Event>, endpoint: Endpoint) {
-    // Only root's requests may cause console diagnostics.
-    let quiet = endpoint != Endpoint::Control;
-    let note = |message: &str| {
-        if !quiet {
-            log(message);
+const ACK_SPACE: usize = MAX_REQUEST + 256;
+pub const UNAVAILABLE: &str = "error: control storage unavailable\n";
+const TIMEOUT: &str = "error: supervisor did not answer in time\n";
+const BUSY: &str = "error: supervisor event queue full; retry the request\n";
+// Room for the request and reply slot, and the old and replacement
+// layouts of a reply growing to the protocol limit.
+pub const STORAGE: usize = 3 * MAX_REPLY + 2 * MAX_REQUEST;
+pub type Reply = Result<BudgetString, &'static str>;
+
+/// Reserve space for a successful action before it can change state.
+/// Each acknowledgement is a name from the request and under 256
+/// bytes of fixed wording and numbers. Reload prepares its reply first.
+struct Output {
+    text: BudgetString,
+    too_long: bool,
+}
+
+impl std::fmt::Write for Output {
+    fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        if text.len() > MAX_REPLY.saturating_sub(self.text.len()) {
+            self.too_long = true;
+            return Err(std::fmt::Error);
         }
+        self.text.try_push_str(text).map_err(|_| std::fmt::Error)
+    }
+}
+
+pub fn answer(runtime: &mut crate::supervise::Runtime, request: &str, budget: &Budget) -> Reply {
+    let mut out = Output {
+        text: td_alloc::BudgetString::with_capacity(budget, ACK_SPACE).map_err(|_| UNAVAILABLE)?,
+        too_long: false,
     };
-    let Ok(write_half) = stream.try_clone() else {
-        note("control: cannot duplicate a client connection");
-        return;
+    match runtime.control_into(request, &mut out) {
+        Ok(()) => Ok(out.text),
+        Err(_) if out.too_long => {
+            Err("error: reply exceeds 1 MiB; for status ask for a single unit\n")
+        }
+        Err(_) => Err(UNAVAILABLE),
+    }
+}
+
+/// A request owns one slot until both the listener and the loop let go.
+/// A late reply cannot become the next client's answer.
+#[derive(Default)]
+struct Slot {
+    result: Mutex<Option<Reply>>,
+    ready: Condvar,
+}
+
+impl Slot {
+    fn wait(&self) -> Reply {
+        let result = self
+            .result
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (mut result, _) = self
+            .ready
+            .wait_timeout_while(result, REPLY_TIMEOUT, |r| r.is_none())
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        result.take().unwrap_or(Err(TIMEOUT))
+    }
+}
+
+pub struct Responder {
+    slot: BudgetShared<Slot>,
+    sent: bool,
+}
+
+impl Responder {
+    pub fn budget(&self) -> &Budget {
+        self.slot.budget()
+    }
+
+    fn deliver(&self, reply: Reply) {
+        let mut result = self
+            .slot
+            .result
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *result = Some(reply);
+        self.slot.ready.notify_one();
+    }
+
+    pub fn send(mut self, reply: Reply) {
+        self.deliver(reply);
+        self.sent = true;
+    }
+}
+
+impl Drop for Responder {
+    fn drop(&mut self) {
+        if !self.sent {
+            self.deliver(Err(TIMEOUT));
+        }
+    }
+}
+
+fn submit(tx: &Sender<Event>, request: &str, budget: &Budget) -> Reply {
+    let request = BudgetString::copy(budget, request).map_err(|_| UNAVAILABLE)?;
+    let slot = BudgetShared::new(budget, Slot::default()).map_err(|_| UNAVAILABLE)?;
+    let reply = Responder {
+        slot: slot.try_clone().map_err(|_| UNAVAILABLE)?,
+        sent: false,
     };
+    match tx.try_send(Event::Control { request, reply }) {
+        Ok(()) => slot.wait(),
+        Err(TrySendError::Disconnected(_)) => Err("error: supervisor is not accepting requests\n"),
+        Err(TrySendError::Full(_)) => Err(BUSY),
+    }
+}
+
+fn read_request<'a>(
+    stream: &mut impl Read,
+    buf: &'a mut [u8],
+) -> Result<Option<&'a str>, &'static str> {
+    const READ: &str = "error: could not read the request\n";
+    const INCOMPLETE: &str = "error: request too long or incomplete\n";
+    let mut used = 0;
+    while let Some(tail) = buf.get_mut(used..).filter(|tail| !tail.is_empty()) {
+        let count = match stream.read(tail) {
+            Ok(0) if used == 0 => return Ok(None),
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return Err(READ),
+        };
+        let bytes = tail.get(..count).ok_or(READ)?;
+        if let Some(end) = bytes.iter().position(|&b| b == b'\n') {
+            let line = std::str::from_utf8(buf.get(..used + end).ok_or(READ)?).map_err(|_| READ)?;
+            return Ok(Some(line.trim()));
+        }
+        used += count;
+    }
+    Err(INCOMPLETE)
+}
+
+/// Read a line, enforce this endpoint's allowlist, ask the loop, reply.
+pub(crate) fn serve(stream: UnixStream, tx: &Sender<Event>, endpoint: Endpoint) {
+    serve_in(stream, tx, endpoint, Budget::new(STORAGE));
+}
+
+fn serve_in(
+    mut stream: UnixStream,
+    tx: &Sender<Event>,
+    endpoint: Endpoint,
+    budget: Result<Budget, td_alloc::BudgetError>,
+) {
+    let quiet = endpoint != Endpoint::Control;
     if let Err(e) = stream.set_read_timeout(Some(READ_TIMEOUT)) {
-        note(&format!("control: cannot bound a client read: {e}"));
+        if !quiet {
+            crate::logs::log_fmt(format_args!("control: cannot bound a client read: {e}"));
+        }
         return;
     }
-    let mut reader = BufReader::new(stream.take(MAX_REQUEST));
-    let mut line = String::new();
-    match reader.read_line(&mut line) {
-        Ok(0) => return,
-        Ok(_) => {}
-        Err(e) => {
-            note(&format!("control: reading a request: {e}"));
-            respond(write_half, "error: could not read the request\n", quiet);
+    let mut line = [0; MAX_REQUEST];
+    let request = match read_request(&mut stream, &mut line) {
+        Ok(Some(request)) => request,
+        Ok(None) => return,
+        Err(why) => {
+            respond(stream, why, quiet);
             return;
         }
-    }
-    if !line.ends_with('\n') {
-        // The cap was hit, or the client half-closed mid-line. Either way this
-        // is not a request, and truncating it into one could run a DIFFERENT
-        // verb than the client sent.
-        respond(write_half, "error: request too long or incomplete\n", quiet);
+    };
+    if endpoint == Endpoint::Activate && !activation_only(request) {
+        respond(stream, "error: expected activate NAME\n", quiet);
         return;
     }
-    let (reply_tx, reply_rx): (Sender<String>, Receiver<String>) = std::sync::mpsc::channel();
-    let request = line.trim().to_string();
-    if endpoint == Endpoint::Activate && !activation_only(&request) {
-        respond(write_half, "error: expected activate NAME\n", quiet);
+    if endpoint == Endpoint::Status && !status_only(request) {
+        respond(stream, "error: this socket answers status only\n", quiet);
         return;
     }
-    if endpoint == Endpoint::Status && !status_only(&request) {
-        respond(
-            write_half,
-            "error: this socket answers status only\n",
-            quiet,
-        );
+    let Ok(budget) = budget else {
+        respond(stream, UNAVAILABLE, quiet);
         return;
-    }
-    let power = !quiet && matches!(request.as_str(), "reboot" | "poweroff" | "halt");
+    };
+    let power = !quiet && matches!(request, "reboot" | "poweroff" | "halt");
     if power {
         crate::logs::record(format_args!("control: received {request}"));
     }
-    if tx
-        .send(Event::Control {
-            request,
-            reply: reply_tx,
-        })
-        .is_err()
-    {
-        // The main loop is gone. Nothing can answer, and saying so beats
-        // leaving the client on a socket that will never speak.
-        let reply = "error: supervisor is not accepting requests\n";
-        if power {
-            crate::logs::record(format_args!("control: {}", reply.trim_end()));
-        }
-        respond(write_half, reply, quiet);
-        return;
+    let result = submit(tx, request, &budget);
+    let reply = result.as_deref().unwrap_or_else(|reason| reason);
+    if !quiet && reply == TIMEOUT {
+        log("control: supervisor did not answer in time");
+    } else if power && reply != UNAVAILABLE {
+        crate::logs::record(format_args!("control: {}", reply.trim_end()));
     }
-    match reply_rx.recv_timeout(REPLY_TIMEOUT) {
-        Ok(reply) => {
-            if power {
-                crate::logs::record(format_args!("control: {}", reply.trim_end()));
-            }
-            respond(write_half, &reply, quiet)
-        }
-        Err(_) => {
-            note("control: supervisor did not answer in time");
-            respond(
-                write_half,
-                "error: supervisor did not answer in time\n",
-                quiet,
-            )
-        }
-    }
+    respond(stream, reply, quiet);
 }
 
 fn respond(mut stream: UnixStream, reply: &str, quiet: bool) {
@@ -393,14 +511,50 @@ fn respond(mut stream: UnixStream, reply: &str, quiet: bool) {
     // the socket buffer, and connections are served one at a time — so this is
     // the same argument as READ_TIMEOUT, at the other end of the exchange.
     if let Err(e) = stream.set_write_timeout(Some(WRITE_TIMEOUT)) {
-        log(&format!("control: cannot bound a client write: {e}"));
+        if !quiet {
+            crate::logs::log_fmt(format_args!("control: cannot bound a client write: {e}"));
+        }
         return;
     }
     if let Err(e) = stream.write_all(reply.as_bytes()) {
         if !quiet {
-            log(&format!("control: writing a reply: {e}"));
+            crate::logs::log_fmt(format_args!("control: writing a reply: {e}"));
         }
     }
+}
+
+/// The client owns its reply until it has written it out.
+#[derive(Debug)]
+pub enum ClientError {
+    Connect(&'static str, std::io::Error),
+    Io(std::io::Error),
+    Refused(&'static str),
+}
+
+impl std::fmt::Display for ClientError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Connect(path, e) => write!(f, "{path}: {e}; is td-svc running?"),
+            Self::Io(e) => write!(f, "control socket: {e}"),
+            Self::Refused(why) => f.write_str(why),
+        }
+    }
+}
+
+pub fn request_line<'a>(words: &[String], buf: &'a mut [u8]) -> Option<&'a str> {
+    let mut rest = &mut *buf;
+    for (i, word) in words.iter().enumerate() {
+        if i != 0 {
+            rest.write_all(b" ").ok()?;
+        }
+        rest.write_all(word.as_bytes()).ok()?;
+    }
+    // Leave room for the terminating newline in the wire limit.
+    let spare = rest.len();
+    if spare == 0 {
+        return None;
+    }
+    std::str::from_utf8(buf.get(..buf.len() - spare)?).ok()
 }
 
 /// Use only the primary endpoint for activation. Other requests ask
@@ -409,39 +563,53 @@ fn respond(mut stream: UnixStream, reply: &str, quiet: bool) {
 /// `td-svc status`. A failed connect names the supervisor, since the
 /// overwhelmingly likely cause is that none is running, and an operator
 /// reading a bare ENOENT would go looking for a missing file.
-pub fn ask_any(request: &str) -> Result<String, String> {
+pub fn ask_any<'a>(
+    request: &str,
+    reply: &'a mut td_alloc::BudgetVec<u8>,
+) -> Result<&'a str, ClientError> {
     let path = if request.split_whitespace().next() == Some("activate") {
         ACTIVATE_PATH
     } else {
         PATH
     };
     match UnixStream::connect(path) {
-        Ok(stream) => exchange(stream, path, request),
+        Ok(stream) => exchange(stream, request, reply),
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && status_only(request) => {
             // One who is no observer either is told about the control socket.
             match UnixStream::connect(STATUS_PATH) {
-                Ok(stream) => exchange(stream, STATUS_PATH, request),
+                Ok(stream) => exchange(stream, request, reply),
                 Err(status)
                     if matches!(
                         status.kind(),
                         std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
                     ) =>
                 {
-                    Err(format!("{PATH}: {e}; is td-svc running?"))
+                    Err(ClientError::Connect(PATH, e))
                 }
-                Err(status) => Err(format!("{STATUS_PATH}: {status}; is td-svc running?")),
+                Err(status) => Err(ClientError::Connect(STATUS_PATH, status)),
             }
         }
-        Err(e) => Err(format!("{path}: {e}; is td-svc running?")),
+        Err(e) => Err(ClientError::Connect(path, e)),
     }
 }
 
-/// One request to the socket at `path`, for the tests here and in main.rs.
 #[cfg(test)]
-pub(crate) fn ask(path: &str, request: &str) -> Result<String, String> {
-    let stream =
-        UnixStream::connect(path).map_err(|e| format!("{path}: {e}; is td-svc running?"))?;
-    exchange(stream, path, request)
+pub(crate) use tests::ask;
+
+/// Only reload can acknowledge a state change with a list of units.
+fn receive_capacity(request: &str) -> usize {
+    if request.split_whitespace().next() == Some("reload") {
+        MAX_REPLY
+    } else {
+        ACK_SPACE
+    }
+}
+
+pub fn receive_buffer(
+    budget: &Budget,
+    request: &str,
+) -> Result<td_alloc::BudgetVec<u8>, td_alloc::BudgetError> {
+    td_alloc::BudgetVec::with_capacity(budget, receive_capacity(request))
 }
 
 /// Send one request, read the whole reply.
@@ -450,25 +618,41 @@ pub(crate) fn ask(path: &str, request: &str) -> Result<String, String> {
 /// LINE, so a client that holds the connection open would be answered anyway,
 /// but half-closing means the read below cannot block on a peer that has
 /// nothing more to say.
-fn exchange(mut stream: UnixStream, path: &str, request: &str) -> Result<String, String> {
-    stream
-        .write_all(format!("{request}\n").as_bytes())
-        .map_err(|e| format!("{path}: sending the request: {e}"))?;
-    stream
-        .shutdown(std::net::Shutdown::Write)
-        .map_err(|e| format!("{path}: {e}"))?;
-    // The server's own wait is bounded, but nothing bounds a server that
-    // accepted and then stopped writing. A control tool that hangs when the
-    // supervisor is wedged is the least useful thing it could do.
-    stream
-        .set_read_timeout(Some(REPLY_TIMEOUT))
-        .map_err(|e| format!("{path}: {e}"))?;
-    let mut reply = String::new();
-    Read::by_ref(&mut stream)
-        .take(MAX_REPLY)
-        .read_to_string(&mut reply)
-        .map_err(|e| format!("{path}: reading the reply: {e}"))?;
-    Ok(reply)
+fn exchange<'a>(
+    mut stream: UnixStream,
+    request: &str,
+    reply: &'a mut td_alloc::BudgetVec<u8>,
+) -> Result<&'a str, ClientError> {
+    use ClientError::{Io, Refused};
+    reply.clear();
+    // Admit the receive buffer before issuing a command that may take effect.
+    if reply.capacity() < receive_capacity(request) {
+        return Err(Refused("control storage unavailable"));
+    }
+    stream.write_all(request.as_bytes()).map_err(Io)?;
+    stream.write_all(b"\n").map_err(Io)?;
+    stream.shutdown(std::net::Shutdown::Write).map_err(Io)?;
+    stream.set_read_timeout(Some(REPLY_TIMEOUT)).map_err(Io)?;
+    let mut buf = [0; 8192];
+    loop {
+        let n = match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(Io(e)),
+        };
+        if n > MAX_REPLY.saturating_sub(reply.len()) {
+            return Err(Refused("control reply exceeds 1 MiB"));
+        }
+        let bytes = buf.get(..n).ok_or(Refused("invalid control read"))?;
+        reply
+            .try_extend_from_slice(bytes)
+            .map_err(|_| Refused("control storage unavailable"))?;
+    }
+    if reply.is_empty() {
+        return Err(Refused("supervisor closed without answering"));
+    }
+    std::str::from_utf8(reply).map_err(|_| Refused("invalid UTF-8 in control reply"))
 }
 
 /// Accept and serve until the listener dies. Split from `spawn` so a test can
@@ -480,7 +664,7 @@ fn serve_forever(listener: UnixListener, tx: &Sender<Event>, endpoint: Endpoint)
         match stream {
             Ok(stream) => serve(stream, tx, endpoint),
             // One refused connection is not a reason to stop accepting.
-            Err(e) => log(&format!("control: accept: {e}")),
+            Err(e) => crate::logs::log_fmt(format_args!("control: accept: {e}")),
         }
     }
 }
@@ -560,10 +744,34 @@ fn start(
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::unreachable)]
+    #![allow(
+        clippy::unwrap_used,
+        clippy::indexing_slicing,
+        clippy::unreachable,
+        clippy::panic
+    )]
     use super::*;
-    use std::io::Read;
-    use std::sync::mpsc::channel;
+    use std::io::{BufRead, BufReader};
+
+    /// One request to the socket at `path`, for the tests here and in main.rs.
+    pub(crate) fn ask(path: &str, request: &str) -> Result<String, String> {
+        let stream =
+            UnixStream::connect(path).map_err(|e| format!("{path}: {e}; is td-svc running?"))?;
+        let budget = Budget::new(STORAGE).map_err(|e| e.to_string())?;
+        let mut reply = receive_buffer(&budget, request).map_err(|e| e.to_string())?;
+        exchange(stream, request, &mut reply)
+            .map(str::to_owned)
+            .map_err(|e| e.to_string())
+    }
+
+    fn channel<T>() -> (Sender<T>, std::sync::mpsc::Receiver<T>) {
+        std::sync::mpsc::sync_channel(1)
+    }
+
+    fn answer_test(reply: Responder, text: &str) {
+        let text = BudgetString::copy(reply.budget(), text).unwrap();
+        reply.send(Ok(text));
+    }
 
     #[test]
     fn the_observer_group_is_read_by_name_and_never_root() {
@@ -635,7 +843,7 @@ mod tests {
                 panic!("expected a control request")
             };
             assert_eq!(request, "activate test_worker-1");
-            reply.send(ACTIVATED.into()).unwrap();
+            answer_test(reply, ACTIVATED);
             assert_eq!(client.join().unwrap().unwrap(), ACTIVATED);
             server.join().unwrap();
         });
@@ -658,9 +866,7 @@ mod tests {
         match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
             Event::Control { request, reply } => {
                 assert_eq!(request, "status sshd");
-                reply
-                    .send("sshd running pid=1 failures=0\n".into())
-                    .unwrap();
+                answer_test(reply, "sshd running pid=1 failures=0\n");
             }
             _ => unreachable!("the status request did not reach the loop"),
         }
@@ -916,7 +1122,7 @@ mod tests {
 
         let mut client = UnixStream::connect(&path).unwrap();
         // Well past the cap, and no newline anywhere in it.
-        let flood = vec![b'x'; usize::try_from(MAX_REQUEST).unwrap() * 2];
+        let flood = vec![b'x'; MAX_REQUEST * 2];
         // The peer stops reading at the cap, so a short write is the expected
         // outcome rather than a failure of the test.
         let _ = client.write_all(&flood);
@@ -954,6 +1160,241 @@ mod tests {
         let _ = std::fs::remove_file(&dir);
     }
 
+    #[test]
+    fn the_reply_limit_is_exact_on_both_ends() {
+        use std::fmt::Write as _;
+        let budget = Budget::new(STORAGE).unwrap();
+        let chunk = "a".repeat(8192);
+        let mut out = Output {
+            text: BudgetString::with_capacity(&budget, ACK_SPACE).unwrap(),
+            too_long: false,
+        };
+        for _ in 0..MAX_REPLY / chunk.len() {
+            out.write_str(&chunk).unwrap();
+        }
+        assert_eq!(out.text.len(), MAX_REPLY);
+        assert!(!out.too_long);
+        assert!(out.write_str("x").is_err());
+        assert!(out.too_long);
+        assert_eq!(out.text.len(), MAX_REPLY);
+        drop(out);
+        assert_eq!(budget.used(), Budget::metadata_bytes());
+
+        let mut bytes = receive_buffer(&budget, "status").unwrap();
+        for extra in [true, false] {
+            let (client, mut server) = UnixStream::pair().unwrap();
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let mut line = [0; MAX_REQUEST];
+                    assert_eq!(
+                        read_request(&mut server, &mut line).unwrap(),
+                        Some("status")
+                    );
+                    for _ in 0..MAX_REPLY / chunk.len() {
+                        server.write_all(chunk.as_bytes()).unwrap();
+                    }
+                    if extra {
+                        server.write_all(b"x").unwrap();
+                    }
+                    server.shutdown(std::net::Shutdown::Write).unwrap();
+                });
+                let result = exchange(client, "status", &mut bytes);
+                if extra {
+                    assert!(matches!(
+                        result,
+                        Err(ClientError::Refused("control reply exceeds 1 MiB"))
+                    ));
+                } else {
+                    assert_eq!(result.unwrap().len(), MAX_REPLY);
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn a_partial_status_is_discarded_and_the_next_request_gets_every_line() {
+        let table = (0..192)
+            .map(|n| format!("[worker{n}]\ntype=oneshot\nexec=/bin/true\n"))
+            .collect::<String>();
+        let (units, problems) = crate::table::parse(&table);
+        assert!(problems.is_empty());
+        let (mut runtime, _) = crate::supervise::Runtime::new(units, "/unused");
+        let short = Budget::with_reservation_limit(STORAGE, 1).unwrap();
+        assert_eq!(
+            answer(&mut runtime, "status", &short).unwrap_err(),
+            UNAVAILABLE
+        );
+        assert_eq!(short.used(), Budget::metadata_bytes());
+        let all = answer(&mut runtime, "status", &Budget::new(STORAGE).unwrap()).unwrap();
+        assert_eq!(all.lines().count(), 192);
+        assert!(all.starts_with("worker0 down pid=- failures=0\n"));
+        assert!(all.ends_with("worker191 down pid=- failures=0\n"));
+    }
+
+    #[test]
+    fn a_large_boot_table_cannot_inflate_the_event_queue() {
+        let table = (0..384)
+            .map(|n| format!("[worker{n}]\ntype=oneshot\nexec=/bin/true\n"))
+            .collect::<String>();
+        let (units, problems) = crate::table::parse(&table);
+        assert!(problems.is_empty());
+        let (mut runtime, complaints) = crate::supervise::Runtime::new(units, "/unused");
+        assert!(complaints.is_empty());
+        let tx = runtime.events();
+        let exit = |generation| Event::Exited {
+            generation,
+            name: "worker0".into(),
+            code: Some(0),
+        };
+        for generation in 0..1024 {
+            tx.try_send(exit(generation)).unwrap();
+        }
+        let Err(std::sync::mpsc::TrySendError::Full(pending)) = tx.try_send(exit(1024)) else {
+            panic!("table grew the event queue past 1024 entries");
+        };
+        let budget = Budget::new(STORAGE).unwrap();
+        assert_eq!(submit(&tx, "stop worker0", &budget).unwrap_err(), BUSY);
+        assert_eq!(budget.used(), Budget::metadata_bytes());
+        let timeout = Duration::from_secs(5);
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| tx.send(pending));
+            for expected in 0..=1024 {
+                assert!(matches!(runtime.next_event(timeout),
+                    Some(Event::Exited { generation, .. }) if generation==expected));
+            }
+            waiter.join().unwrap().unwrap();
+            let client = scope.spawn(|| submit(&tx, "status", &budget));
+            let event = runtime.next_event(timeout).unwrap();
+            runtime.dispatch(event);
+            let all = client.join().unwrap().unwrap();
+            assert_eq!(all.lines().count(), 384);
+            assert!(all.starts_with("worker0 down pid=- failures=0\n"));
+        });
+        assert_eq!(budget.used(), Budget::metadata_bytes());
+    }
+
+    #[test]
+    fn a_full_event_queue_refuses_control_without_displacing_an_exit() {
+        let (tx, rx) = channel();
+        let budget = Budget::new(STORAGE).unwrap();
+        tx.try_send(Event::Exited {
+            name: "alpha".into(),
+            generation: 1,
+            code: Some(0),
+        })
+        .unwrap();
+        assert_eq!(submit(&tx, "stop alpha", &budget).unwrap_err(), BUSY);
+        assert_eq!(budget.used(), Budget::metadata_bytes());
+        assert!(matches!(rx.try_recv(), Ok(Event::Exited { .. })));
+        std::thread::scope(|scope| {
+            let client = scope.spawn(|| submit(&tx, "status", &budget));
+            let Event::Control { request, reply } =
+                rx.recv_timeout(Duration::from_secs(5)).unwrap()
+            else {
+                panic!("expected status")
+            };
+            assert_eq!(request, "status");
+            answer_test(reply, "no units\n");
+            assert_eq!(client.join().unwrap().unwrap(), "no units\n");
+        });
+        assert_eq!(budget.used(), Budget::metadata_bytes());
+    }
+
+    #[test]
+    fn the_client_refuses_a_partial_reply_when_the_next_read_wont_fit() {
+        let short = Budget::with_reservation_limit(STORAGE, 1).unwrap();
+        let mut bytes = receive_buffer(&short, "status").unwrap();
+        let (client, mut server) = UnixStream::pair().unwrap();
+        server.write_all(&[b'x'; ACK_SPACE + 1]).unwrap();
+        server.shutdown(std::net::Shutdown::Write).unwrap();
+        assert!(matches!(
+            exchange(client, "status", &mut bytes),
+            Err(ClientError::Refused("control storage unavailable"))
+        ));
+        let (client, mut server) = UnixStream::pair().unwrap();
+        server.write_all(b"next\n").unwrap();
+        server.shutdown(std::net::Shutdown::Write).unwrap();
+        assert_eq!(exchange(client, "status", &mut bytes).unwrap(), "next\n");
+    }
+
+    #[test]
+    fn a_client_secures_reply_storage_before_sending_a_command() {
+        let short = Budget::with_reservation_limit(STORAGE, 0).unwrap();
+        assert!(receive_buffer(&short, "reboot").is_err());
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let mut empty = td_alloc::BudgetVec::new(&short).unwrap();
+        assert!(exchange(client, "reboot", &mut empty).is_err());
+        assert_eq!(server.read(&mut [0]).unwrap(), 0);
+        let (client, mut server) = UnixStream::pair().unwrap();
+        server.write_all(b"complete\n").unwrap();
+        server.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut bytes = receive_buffer(&Budget::new(STORAGE).unwrap(), "status").unwrap();
+        assert_eq!(
+            exchange(client, "status", &mut bytes).unwrap(),
+            "complete\n"
+        );
+    }
+
+    #[test]
+    fn request_framing_includes_the_newline_and_checks_only_the_first_line() {
+        let mut buf = [0; MAX_REQUEST];
+        let mut exact = vec![b'a'; MAX_REQUEST];
+        exact[MAX_REQUEST - 1] = b'\n';
+        assert_eq!(
+            read_request(&mut &exact[..], &mut buf)
+                .unwrap()
+                .unwrap()
+                .len(),
+            MAX_REQUEST - 1
+        );
+        assert_eq!(
+            read_request(&mut &b" status \n\xff"[..], &mut buf).unwrap(),
+            Some("status")
+        );
+        assert!(read_request(&mut &b"\xff\n"[..], &mut buf).is_err());
+        assert_eq!(read_request(&mut &b""[..], &mut buf).unwrap(), None);
+        assert!(request_line(&["x".repeat(MAX_REQUEST)], &mut buf).is_none());
+    }
+
+    #[test]
+    fn control_storage_refusal_does_not_run_the_command_or_poison_the_next_reply() {
+        use crate::supervise::Runtime;
+        let (units, problems) = crate::table::parse("[alpha]\ntype=oneshot\nexec=/bin/true\n");
+        assert!(problems.is_empty(), "{problems:?}");
+        let (mut runtime, _) = Runtime::new(units, "/unused");
+        for (attempts, request, expected) in [
+            (0, "stop alpha", UNAVAILABLE),
+            (1, "stop alpha", "error: control storage unavailable\n"),
+            (2, "stop alpha", "error: control storage unavailable\n"),
+            (3, "status alpha", "alpha down pid=- failures=0\n"),
+            (3, "stop alpha", "alpha: was not running; marked stopped\n"),
+            (
+                usize::MAX,
+                "status alpha",
+                "alpha stopped pid=- failures=0\n",
+            ),
+        ] {
+            let (mut client, stream) = UnixStream::pair().unwrap();
+            writeln!(client, "{request}").unwrap();
+            let tx = runtime.events();
+            let worker = std::thread::spawn(move || {
+                let budget = Budget::with_reservation_limit(STORAGE, attempts).unwrap();
+                serve_in(stream, &tx, Endpoint::Control, Ok(budget));
+            });
+            let start = std::time::Instant::now();
+            while !worker.is_finished() {
+                assert!(start.elapsed() < REPLY_TIMEOUT * 2);
+                if let Some(event) = runtime.next_event(Duration::from_millis(10)) {
+                    runtime.dispatch(event);
+                }
+            }
+            worker.join().unwrap();
+            let mut text = String::new();
+            client.read_to_string(&mut text).unwrap();
+            assert_eq!(text, expected);
+        }
+    }
+
     /// A request reaches the main loop and its reply reaches the client. The
     /// point is the round trip through the channel, not the verb.
     #[test]
@@ -974,9 +1415,7 @@ mod tests {
             unreachable!("expected a control event")
         };
         assert_eq!(request, "status");
-        reply
-            .send("greeter ready pid=42 failures=0\n".into())
-            .unwrap();
+        answer_test(reply, "greeter ready pid=42 failures=0\n");
 
         let mut got = String::new();
         BufReader::new(client).read_line(&mut got).unwrap();

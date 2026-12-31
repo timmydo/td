@@ -49,7 +49,7 @@ pub(crate) fn emit(text: &str) -> Result<(), String> {
     match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
-        Err(e) => Err(e.to_string()),
+        Err(e) => Err(said(format_args!("{e}"))),
     }
 }
 
@@ -123,9 +123,9 @@ enum Route<'a> {
     /// A request for the RUNNING supervisor, sent over the control socket.
     /// The verb and its argument travel verbatim — this process parses only
     /// enough to know it is not `check`/`run`, so the one authority on what a
-    /// request means stays `Runtime::control`.
+    /// request means stays `Runtime::control_into`.
     Ctl {
-        request: String,
+        words: &'a [String],
     },
     Usage(String),
 }
@@ -191,9 +191,7 @@ fn route(args: &mut [String]) -> Route<'_> {
                 return Route::Usage(format!("{verb}: unexpected option '{arg}'"));
             }
         }
-        return Route::Ctl {
-            request: args.join(" "),
-        };
+        return Route::Ctl { words: args };
     }
     let mut path = DEFAULT_PATH.to_string();
     let mut press = None;
@@ -350,27 +348,43 @@ fn main() -> ExitCode {
             emit_err(&format!("td-svc: {why}\n"));
             ExitCode::FAILURE
         }
-        Route::Ctl { request } => match control::ask_any(&request) {
-            Ok(reply) => {
-                if let Err(e) = emit(&reply) {
-                    emit_err(&format!("td-svc: {e}\n"));
-                    return ExitCode::FAILURE;
+        Route::Ctl { words } => {
+            let mut line = [0; control::MAX_REQUEST];
+            let Some(request) = control::request_line(words, &mut line) else {
+                emit_err("td-svc: control request exceeds 4096 bytes with newline\n");
+                return ExitCode::FAILURE;
+            };
+            let Ok(mut bytes) = td_alloc::Budget::new(control::STORAGE)
+                .and_then(|budget| control::receive_buffer(&budget, request))
+            else {
+                emit_err(control::UNAVAILABLE);
+                return ExitCode::FAILURE;
+            };
+            match control::ask_any(request, &mut bytes) {
+                Ok(reply) => {
+                    if let Err(e) = emit(reply) {
+                        emit_err("td-svc: ");
+                        emit_err(&e);
+                        emit_err("\n");
+                        return ExitCode::FAILURE;
+                    }
+                    if reply.starts_with("error:")
+                        || (request.starts_with("activate") && reply != control::ACTIVATED)
+                    {
+                        ExitCode::FAILURE
+                    } else {
+                        ExitCode::SUCCESS
+                    }
                 }
-                // The supervisor reports a refusal in the text, so the exit
-                // status has to reflect it or a script cannot tell.
-                if reply.starts_with("error:")
-                    || (request.starts_with("activate") && reply != control::ACTIVATED)
-                {
+                Err(e) => {
+                    emit_err(
+                        td_alloc::format_into(&mut [0; 512], format_args!("td-svc: {e}\n"))
+                            .unwrap_or("td-svc: control request failed\n"),
+                    );
                     ExitCode::FAILURE
-                } else {
-                    ExitCode::SUCCESS
                 }
             }
-            Err(e) => {
-                emit_err(&format!("td-svc: {e}\n"));
-                ExitCode::FAILURE
-            }
-        },
+        }
         Route::Run { path, press } => {
             let observer = control::observer_group();
             if let Some(gid) = observer {
@@ -538,12 +552,12 @@ mod tests {
             (vec!["halt"], "halt"),
         ] {
             let mut args: Vec<String> = argv.iter().map(|a| (*a).to_string()).collect();
+            let Route::Ctl { words } = route(&mut args) else {
+                panic!("{argv:?} did not route to the control socket");
+            };
             assert_eq!(
-                route(&mut args),
-                Route::Ctl {
-                    request: expect.to_string()
-                },
-                "{argv:?} did not route to the control socket"
+                control::request_line(words, &mut [0; control::MAX_REQUEST]),
+                Some(expect)
             );
         }
         // And EVERY verb, so adding one to CTL_VERBS without routing it — or
@@ -552,12 +566,9 @@ mod tests {
         // could no longer end a boot.
         for verb in CTL_VERBS {
             let mut args = vec![verb.to_string()];
-            assert_eq!(
-                route(&mut args),
-                Route::Ctl {
-                    request: verb.to_string()
-                },
-                "{verb} is a control verb but did not route to the socket"
+            assert!(
+                matches!(route(&mut args), Route::Ctl { .. }),
+                "{verb} did not route to the socket"
             );
         }
     }

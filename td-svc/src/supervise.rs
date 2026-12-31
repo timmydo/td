@@ -18,7 +18,7 @@ use crate::table::{Condition, Kind, Stop, Unit};
 use std::io;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender as Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use td_svc_model::process::classify;
@@ -95,8 +95,38 @@ const EVICT_SETTLE: Duration = Duration::from_secs(2);
 /// applet. It is what actually syncs and unmounts.
 const SHUTDOWN_SCRIPT: &str = "/etc/shutdown";
 
-fn unknown(name: &str) -> String {
-    format!("error: no such service {name:?}\n")
+fn unknown(out: &mut impl std::fmt::Write, name: &str) -> std::fmt::Result {
+    writeln!(out, "error: no such service {name:?}")
+}
+
+/// Internal stop and shutdown callers need the diagnostic, even when
+/// preparing a socket reply is impossible.
+struct LocalNote<'a> {
+    buf: &'a mut [u8],
+    used: usize,
+}
+
+impl std::fmt::Write for LocalNote<'_> {
+    fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        let mut tail = self.buf.get_mut(self.used..).ok_or(std::fmt::Error)?;
+        std::io::Write::write_all(&mut tail, text.as_bytes()).map_err(|_| std::fmt::Error)?;
+        self.used += text.len();
+        Ok(())
+    }
+}
+
+fn local_note(buf: &mut [u8], render: impl FnOnce(&mut LocalNote<'_>) -> std::fmt::Result) -> &str {
+    let mut note = LocalNote { buf, used: 0 };
+    if render(&mut note).is_err() {
+        // A long acknowledgement must not turn a successful TERM
+        // into a refusal and make shutdown skip the grace period.
+        return if note.buf.starts_with(b"error: ") {
+            "error: internal diagnostic too long"
+        } else {
+            "internal acknowledgement too long"
+        };
+    }
+    std::str::from_utf8(note.buf.get(..note.used).unwrap_or_default()).unwrap_or_default()
 }
 
 /// `O_NOCTTY` — opening a terminal must never make it td-svc's own by side
@@ -471,7 +501,9 @@ fn packed_device(rdev: u64) -> Option<i32> {
 /// either the whole word or no file at all, never half of one. The directory
 /// is `control::DIR`, which `bind` already created at `0700`.
 fn write_marker(path: &str, power: Power) -> io::Result<()> {
-    let staging = format!("{path}.new");
+    let mut scratch = [0; 4096];
+    let staging = td_alloc::format_into(&mut scratch, format_args!("{path}.new"))
+        .map_err(|_| io::ErrorKind::InvalidInput)?;
     if let Some(dir) = std::path::Path::new(path).parent() {
         // `bind` normally made this, but a td-svc whose socket failed to bind
         // still has to be able to shut the machine down. An existing DIRECTORY
@@ -480,8 +512,11 @@ fn write_marker(path: &str, power: Power) -> io::Result<()> {
         // than rediscovering as a confusing failure of the write below.
         std::fs::create_dir_all(dir)?;
     }
-    std::fs::write(&staging, format!("{}\n", power.as_str()))?;
-    std::fs::rename(&staging, path)
+    let mut bytes = [0; "poweroff\n".len()];
+    let word = td_alloc::format_into(&mut bytes, format_args!("{}\n", power.as_str()))
+        .map_err(|_| io::ErrorKind::InvalidInput)?;
+    std::fs::write(staging, word)?;
+    std::fs::rename(staging, path)
 }
 
 /// What a marker left by an earlier instance says, if there is one.
@@ -642,15 +677,17 @@ fn containment_of(entry: &crate::evict::Entry) -> Containment {
     }
 }
 
+// One exit, two probe outcomes per unit, a sentinel and three control
+// endpoints. The cap fits over four times the desktop roster (§5).
+fn event_slots(initial_units: usize) -> usize {
+    initial_units.saturating_mul(3).saturating_add(4).min(1024)
+}
+
 pub enum Event {
-    /// A control-socket request, with the channel its reply goes back on.
-    ///
-    /// The reply travels as a message rather than a shared buffer for the same
-    /// reason everything else does: the main loop owns the state and answers on
-    /// its own thread, so there is nothing to lock.
+    /// The request and reply slot share a budget until both ends let go.
     Control {
-        request: String,
-        reply: Sender<String>,
+        request: td_alloc::BudgetString,
+        reply: crate::control::Responder,
     },
     Exited {
         name: String,
@@ -1163,7 +1200,7 @@ impl Runtime {
             .iter()
             .filter_map(|name| services.iter().position(|s| &s.unit.name == name))
             .collect();
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = std::sync::mpsc::sync_channel(event_slots(services.len()));
         let self_pid = std::process::id() as i32;
         let own = match procfs::stat_of(self_pid) {
             Ok(stat) => stat,
@@ -2214,27 +2251,38 @@ impl Runtime {
     /// table is no longer declared, so it is stopped; it stays visible in
     /// `status` until it is down, rather than disappearing while its process
     /// is still alive.
-    fn control_reload(&mut self) -> String {
-        let path = self.table_path.clone();
-        let text = match std::fs::read_to_string(&path) {
+    fn control_reload_into(&mut self, out: &mut impl std::fmt::Write) -> std::fmt::Result {
+        let path = &self.table_path;
+        let mut buf = Vec::new();
+        let text = match std::fs::File::open(path)
+            .and_then(|file| crate::control::read_text(file, &mut buf))
+        {
             Ok(text) => text,
+            Err(e) if e.kind() == io::ErrorKind::OutOfMemory => return Err(std::fmt::Error),
             Err(e) => {
-                return format!("error: reload: cannot read {path}: {e}; kept the running table\n")
+                return writeln!(
+                    out,
+                    "error: reload: cannot read {path}: {e}; kept the running table"
+                )
             }
         };
-        let (units, problems) = crate::table::parse(&text);
+        let (units, problems) = crate::table::parse(text);
         if !problems.is_empty() {
-            return format!(
-                "error: reload: {path} has {} problem(s); kept the running table\n{}",
-                problems.len(),
-                problems
-                    .iter()
-                    .map(|p| format!("  {p}\n"))
-                    .collect::<String>()
-            );
+            writeln!(
+                out,
+                "error: reload: {path} has {} problem(s); kept the running table",
+                problems.len()
+            )?;
+            for problem in &problems {
+                writeln!(out, "  {problem}")?;
+            }
+            return Ok(());
         }
         if units.is_empty() {
-            return format!("error: reload: {path} declares no units; kept the running table\n");
+            return writeln!(
+                out,
+                "error: reload: {path} declares no units; kept the running table"
+            );
         }
         // The primary endpoint and the meaning of an acknowledged recheck
         // belong to this supervisor lifetime.
@@ -2247,18 +2295,47 @@ impl Runtime {
                 .iter()
                 .any(|s| s.unit.activate_primary && !units.contains(&s.unit))
         {
-            return "error: reload: changing activate=primary units requires a supervisor restart\n".into();
+            return out.write_str(
+                "error: reload: changing activate=primary units requires a supervisor restart\n",
+            );
         }
         let plan = order::plan(&units);
         let complaints = plan.complaints();
         if !complaints.is_empty() {
-            return format!(
-                "error: reload: {path} does not resolve; kept the running table\n{}",
-                complaints
-                    .iter()
-                    .map(|c| format!("  {c}\n"))
-                    .collect::<String>()
-            );
+            writeln!(
+                out,
+                "error: reload: {path} does not resolve; kept the running table"
+            )?;
+            for complaint in &complaints {
+                writeln!(out, "  {complaint}")?;
+            }
+            return Ok(());
+        }
+
+        // Nothing in the acknowledgement may need storage after commit.
+        let admission = td_alloc::Alloc::UNLIMITED;
+        let mut retired = Vec::new();
+        for service in self.services.iter().filter(|service| {
+            service.is_up() && !units.iter().any(|unit| unit.name == service.unit.name)
+        }) {
+            let name =
+                td_alloc::string_in(&admission, &service.unit.name).map_err(|_| std::fmt::Error)?;
+            td_alloc::push_in(&admission, &mut retired, name).map_err(|_| std::fmt::Error)?;
+        }
+        writeln!(out, "reloaded {path}")?;
+        if !retired.is_empty() {
+            write!(
+                out,
+                "  stopping {} unit(s) no longer declared: ",
+                retired.len()
+            )?;
+            for (i, name) in retired.iter().enumerate() {
+                if i > 0 {
+                    out.write_str(", ")?;
+                }
+                out.write_str(name)?;
+            }
+            out.write_str("\n")?;
         }
 
         // Committed. First drop any retired unit whose stop has since finished:
@@ -2277,7 +2354,6 @@ impl Runtime {
         // Carry each surviving unit's RUNTIME state across, keyed by
         // name, and swap in its new definition.
         let mut kept: Vec<Service> = Vec::new();
-        let mut retired: Vec<String> = Vec::new();
         for unit in units {
             let existing = self.services.iter().position(|s| s.unit.name == unit.name);
             let mut service = match existing {
@@ -2326,11 +2402,13 @@ impl Runtime {
             // A `stop=leaf` unit whose crashed leader left its leaf occupied is
             // still up: its retiring stop is what ends the leaf.
             if !service.is_up() {
-                log(&format!("{}: no longer in the table", service.unit.name));
+                crate::logs::log_fmt(format_args!(
+                    "{}: no longer in the table",
+                    service.unit.name
+                ));
                 release_capture(&service);
                 continue;
             }
-            retired.push(service.unit.name.clone());
             service.retired = true;
             kept.push(service);
         }
@@ -2351,25 +2429,18 @@ impl Runtime {
             {
                 continue;
             }
-            let reply = self.control_stop(name, false);
+            let mut note = [0; 4096];
+            let reply = local_note(&mut note, |out| self.control_stop_into(name, false, out));
             if let Some(why) = reply.strip_prefix("error: ") {
-                log(&format!(
+                crate::logs::log_fmt(format_args!(
                     "{name}: no longer declared, and {}",
                     why.trim_end()
                 ));
             } else {
-                log(&format!("{name}: no longer in the table; stopping it"));
+                crate::logs::log_fmt(format_args!("{name}: no longer in the table; stopping it"));
             }
         }
-        let mut reply = format!("reloaded {path}\n");
-        if !retired.is_empty() {
-            reply.push_str(&format!(
-                "  stopping {} unit(s) no longer declared: {}\n",
-                retired.len(),
-                retired.join(", ")
-            ));
-        }
-        reply
+        Ok(())
     }
 
     /// Begin the transition, or report that one is already under way.
@@ -2381,14 +2452,33 @@ impl Runtime {
     /// marker that cannot be written is therefore fatal to the REQUEST, not
     /// something to proceed past — better a machine that stays up and says so
     /// than one torn down with no record that it was deliberate.
-    fn begin_shutdown(&mut self, power: Power) -> String {
+    fn begin_shutdown_into(
+        &mut self,
+        power: Power,
+        out: &mut impl std::fmt::Write,
+    ) -> std::fmt::Result {
         if let Some(existing) = &self.shutdown {
             // Not an error. Two presses, or a greeter and a park handshake
             // racing, are the ordinary way this arrives twice.
-            return format!(
-                "shutdown already in progress ({})\n",
+            return writeln!(
+                out,
+                "shutdown already in progress ({})",
                 existing.power.as_str()
             );
+        }
+        // Do not publish the marker until the whole walk is available.
+        let admission = td_alloc::Alloc::UNLIMITED;
+        let Ok(mut walk) = td_alloc::copy_vec(&admission, &self.order) else {
+            return out.write_str(crate::control::UNAVAILABLE);
+        };
+        for (index, service) in self.services.iter().enumerate() {
+            if service.retired
+                && service.is_up()
+                && !walk.contains(&index)
+                && td_alloc::push_in(&admission, &mut walk, index).is_err()
+            {
+                return out.write_str(crate::control::UNAVAILABLE);
+            }
         }
         crate::logs::record(format_args!("{}: writing shutdown marker", power.as_str()));
         if let Err(e) = write_marker(&self.marker_path, power) {
@@ -2397,29 +2487,20 @@ impl Runtime {
                 power.as_str()
             ));
             let path = &self.marker_path;
-            return format!(
+            return writeln!(
+                out,
                 "error: cannot record the shutdown in {path}: {e}; \
-                 nothing has been stopped\n"
+                 nothing has been stopped"
             );
         }
-        log(&format!("{}: stopping every service", power.as_str()));
-        let mut walk = self.order.clone();
-        for index in 0..self.services.len() {
-            let undeclared = self
-                .services
-                .get(index)
-                .is_some_and(|s| s.retired && s.is_up());
-            if undeclared && !walk.contains(&index) {
-                walk.push(index);
-            }
-        }
+        crate::logs::log_fmt(format_args!("{}: stopping every service", power.as_str()));
         self.shutdown = Some(Shutdown {
             power,
             walk,
             cursor: 0,
             current: None,
         });
-        format!("{} requested\n", power.as_str())
+        writeln!(out, "{} requested", power.as_str())
     }
 
     /// Drive the teardown one step. Called once per loop pass.
@@ -2469,7 +2550,8 @@ impl Runtime {
                 continue;
             };
             crate::logs::record(format_args!("{}: stopping {name}", power.as_str()));
-            let reply = self.control_stop(&name, false);
+            let mut note = [0; 4096];
+            let reply = local_note(&mut note, |out| self.control_stop_into(&name, false, out));
             if let Some(why) = reply.strip_prefix("error: ") {
                 // A stop that could not be sent is not a reason to wait out a
                 // deadline for it.
@@ -3092,7 +3174,10 @@ impl Runtime {
             // or one holding the sentinel's uid, can send SIGINT to the sentinel,
             // so this names what was OBSERVED, not a key nobody saw.
             log("shutdown requested via the ctrl-alt-del sentinel");
-            let reply = self.begin_shutdown(Power::Reboot);
+            let mut note = [0; 4096];
+            let reply = local_note(&mut note, |out| {
+                self.begin_shutdown_into(Power::Reboot, out)
+            });
             if let Some(why) = reply.strip_prefix("error: ") {
                 log(&format!("ctrl-alt-del: {}", why.trim_end()));
                 // The press was heard and refused, so the machine is still up —
@@ -3197,6 +3282,36 @@ impl Runtime {
         self.lookup(unit).is_none().then_some(unit.as_str())
     }
 
+    #[cfg(test)]
+    fn control(&mut self, request: &str) -> String {
+        let mut out = String::new();
+        let _ = self.control_into(request, &mut out);
+        out
+    }
+
+    #[cfg(test)]
+    fn control_start(&mut self, name: &str) -> String {
+        self.control(&format!("start {name}"))
+    }
+
+    #[cfg(test)]
+    fn control_stop(&mut self, name: &str, then_start: bool) -> String {
+        let verb = if then_start { "restart" } else { "stop" };
+        self.control(&format!("{verb} {name}"))
+    }
+
+    #[cfg(test)]
+    fn begin_shutdown(&mut self, power: Power) -> String {
+        self.control(power.as_str())
+    }
+
+    #[cfg(test)]
+    fn status_line(&self, index: usize) -> String {
+        let mut out = String::new();
+        let _ = self.status_line_into(index, &mut out);
+        out
+    }
+
     /// A sender for the event channel, so the control thread can reach the loop.
     pub fn events(&self) -> Sender<Event> {
         self.tx.clone()
@@ -3209,10 +3324,14 @@ impl Runtime {
     /// a complete answer: a request that changed nothing says so rather than
     /// returning an empty success, because "stopped" and "was not running" are
     /// different facts to whoever asked.
-    pub fn control(&mut self, request: &str) -> String {
+    pub(crate) fn control_into(
+        &mut self,
+        request: &str,
+        out: &mut impl std::fmt::Write,
+    ) -> std::fmt::Result {
         let mut words = request.split_whitespace();
         let Some(verb) = words.next() else {
-            return "error: empty request\n".to_string();
+            return out.write_str("error: empty request\n");
         };
         let target = words.next();
         if verb == "stop-instance" {
@@ -3222,27 +3341,27 @@ impl Runtime {
                 words.next().and_then(|i| i.parse().ok()),
                 words.next(),
             ) else {
-                return "error: stop-instance needs NAME MEMBER-PID PROC-INODE\n".into();
+                return out.write_str("error: stop-instance needs NAME MEMBER-PID PROC-INODE\n");
             };
             let leader = self.lookup(name).and_then(|s| s.process_directory.as_ref());
             if !leader.is_some_and(|leader| procfs::includes(leader, pid, inode)) {
-                return "error: application instance is no longer running\n".into();
+                return out.write_str("error: application instance is no longer running\n");
             }
             if let Some(service) = self.lookup_mut(name).filter(|service| service.stopping) {
                 service.start_after_stop = false;
                 service.pair_resume = None;
-                return "stop already requested\n".into();
+                return out.write_str("stop already requested\n");
             }
-            return self.control_stop(name, false);
+            return self.control_stop_into(name, false, out);
         }
         if words.next().is_some() {
-            return format!("error: {verb}: too many arguments\n");
+            return writeln!(out, "error: {verb}: too many arguments");
         }
         match (verb, target) {
-            ("status", None) => self.status(),
+            ("status", None) => self.status_into(out),
             ("status", Some(name)) => match self.index_of(name) {
-                Some(index) => self.status_line(index),
-                None => unknown(name),
+                Some(index) => self.status_line_into(index, out),
+                None => unknown(out, name),
             },
             // Refused once a transition is under way. Starting a service
             // against an `/etc/shutdown` that is unmounting underneath it is
@@ -3252,28 +3371,25 @@ impl Runtime {
             // doing, and answering "a shutdown is in progress" would send
             // whoever typed it looking for a state that is not the problem.
             ("reload" | "reboot" | "poweroff" | "halt", Some(extra)) => {
-                format!("error: {verb}: takes no argument (got {extra:?})\n")
+                writeln!(out, "error: {verb}: takes no argument (got {extra:?})")
             }
             ("start" | "stop" | "restart" | "activate", None) => {
-                format!("error: {verb}: needs a service name\n")
+                writeln!(out, "error: {verb}: needs a service name")
             }
             ("start" | "restart" | "reload" | "activate", _) if self.shutdown.is_some() => {
-                format!("error: {verb}: refused, a shutdown is in progress\n")
+                writeln!(out, "error: {verb}: refused, a shutdown is in progress")
             }
-            ("start", Some(name)) => self.control_start(name),
-            ("activate", Some(name)) => {
-                let admission = td_alloc::Alloc::UNLIMITED;
-                td_alloc::string_in(&admission, self.activate(name)).unwrap_or_default()
-            }
-            ("stop", Some(name)) => self.control_stop(name, false),
-            ("restart", Some(name)) => self.control_stop(name, true),
-            ("reload", None) => self.control_reload(),
+            ("start", Some(name)) => self.control_start_into(name, out),
+            ("activate", Some(name)) => out.write_str(self.activate(name)),
+            ("stop", Some(name)) => self.control_stop_into(name, false, out),
+            ("restart", Some(name)) => self.control_stop_into(name, true, out),
+            ("reload", None) => self.control_reload_into(out),
             ("reboot" | "poweroff" | "halt", None) => match Power::parse(verb) {
-                Some(power) => self.begin_shutdown(power),
+                Some(power) => self.begin_shutdown_into(power, out),
                 // Unreachable: the arm's own pattern is the list `parse` takes.
-                None => format!("error: unknown request {verb:?}\n{CONTROL_USAGE}"),
+                None => write!(out, "error: unknown request {verb:?}\n{CONTROL_USAGE}"),
             },
-            _ => format!("error: unknown request {verb:?}\n{CONTROL_USAGE}"),
+            _ => write!(out, "error: unknown request {verb:?}\n{CONTROL_USAGE}"),
         }
     }
 
@@ -3281,28 +3397,24 @@ impl Runtime {
         self.services.iter().position(|s| s.unit.name == name)
     }
 
-    fn status(&self) -> String {
-        // One allocation for the whole reply rather than one per line: this is
-        // not hot, but the shape is the one the rest of the loop uses.
-        let mut out = String::with_capacity(self.services.len().saturating_mul(48));
+    fn status_into(&self, out: &mut impl std::fmt::Write) -> std::fmt::Result {
+        if self.services.is_empty() {
+            return out.write_str("no units\n");
+        }
         for index in 0..self.services.len() {
-            out.push_str(&self.status_line(index));
+            self.status_line_into(index, out)?;
         }
-        if out.is_empty() {
-            // A supervisor with no units is the failure §10 describes; saying
-            // "OK" with an empty list would read as a healthy idle machine.
-            return "no units\n".to_string();
-        }
-        out
+        Ok(())
     }
 
-    fn status_line(&self, index: usize) -> String {
+    fn status_line_into(&self, index: usize, out: &mut impl std::fmt::Write) -> std::fmt::Result {
         let Some(service) = self.services.get(index) else {
-            return String::new();
+            return Ok(());
         };
+        let mut digits = [0; 11];
         let pid = match service.pid {
-            Some(pid) => pid.to_string(),
-            None => "-".to_string(),
+            Some(pid) => td_alloc::format_into(&mut digits, format_args!("{pid}"))?,
+            None => "-",
         };
         // A stop in flight outranks the phase. The phase deliberately does not
         // move until the stop COMPLETES (claiming otherwise is the fail-open
@@ -3327,8 +3439,9 @@ impl Runtime {
         } else {
             ""
         };
-        format!(
-            "{} {} pid={} failures={}{unproven}\n",
+        writeln!(
+            out,
+            "{} {} pid={} failures={}{unproven}",
             service.unit.name, state, pid, service.fast_failures
         )
     }
@@ -3378,12 +3491,16 @@ impl Runtime {
         crate::control::ACTIVATED
     }
 
-    fn control_start(&mut self, name: &str) -> String {
+    fn control_start_into(
+        &mut self,
+        name: &str,
+        out: &mut impl std::fmt::Write,
+    ) -> std::fmt::Result {
         let Some(index) = self.index_of(name) else {
-            return unknown(name);
+            return unknown(out, name);
         };
         let Some(service) = self.services.get_mut(index) else {
-            return unknown(name);
+            return unknown(out, name);
         };
         use backoff::Start;
         match backoff::explicit_start(
@@ -3393,23 +3510,28 @@ impl Runtime {
             service.pid.is_some(),
         ) {
             Start::Retired => {
-                return format!(
-                    "error: {name}: no longer in the table; reload after declaring it again\n"
+                return writeln!(
+                    out,
+                    "error: {name}: no longer in the table; reload after declaring it again"
                 );
             }
             Start::Unordered => {
-                return format!(
+                return writeln!(
+                    out,
                     "error: {name}: the plan could not order it (a dependency cycle, or a \
                         unit downstream of one), so nothing would start it; fix the table and \
-                        restart the supervisor\n"
+                        restart the supervisor"
                 );
             }
             Start::AfterStop => {
                 service.start_after_stop = true;
                 service.pair_resume = None;
-                return format!("{name}: stop in progress; will start again once it exits\n");
+                return writeln!(
+                    out,
+                    "{name}: stop in progress; will start again once it exits"
+                );
             }
-            Start::Running => return format!("{name}: already running\n"),
+            Start::Running => return writeln!(out, "{name}: already running"),
             Start::Reset => {}
         }
         // Clearing the failure count is the point of an explicit start: an
@@ -3424,7 +3546,7 @@ impl Runtime {
         // is checked again when the requested start is due.
         service.skipped = false;
         service.skip_decided = true;
-        format!("{name}: starting\n")
+        writeln!(out, "{name}: starting")
     }
 
     /// `stop`, and `restart` — the same sequence with an intent recorded.
@@ -3434,12 +3556,17 @@ impl Runtime {
     /// phase changes when the process actually exits. Reporting "stopped" here
     /// would be claiming a death that has not happened — the fail-open shape
     /// I4 exists to forbid — so the reply says what was sent.
-    fn control_stop(&mut self, name: &str, then_start: bool) -> String {
+    fn control_stop_into(
+        &mut self,
+        name: &str,
+        then_start: bool,
+        out: &mut impl std::fmt::Write,
+    ) -> std::fmt::Result {
         let Some(index) = self.index_of(name) else {
-            return unknown(name);
+            return unknown(out, name);
         };
         let Some(service) = self.services.get(index) else {
-            return unknown(name);
+            return unknown(out, name);
         };
         let verb = if then_start { "restart" } else { "stop" };
         let Some(pid) = service.pid else {
@@ -3450,13 +3577,14 @@ impl Runtime {
             // sweep them, and report a stop that had not happened.
             if service.stopping {
                 let Some(service) = self.services.get_mut(index) else {
-                    return unknown(name);
+                    return unknown(out, name);
                 };
                 service.start_after_stop = then_start;
                 service.pair_resume = None;
-                return format!(
+                return writeln!(
+                    out,
                     "{name}: {verb} requested; a stop is already in progress and its \
-                     containment is not empty yet\n"
+                     containment is not empty yet"
                 );
             }
             // A `stop=leaf` unit's leader is not a stop's whole scope: a leader
@@ -3465,7 +3593,7 @@ impl Runtime {
             // rest at the KILL deadline.
             if service.leaf_may_hold() {
                 let Some(service) = self.services.get_mut(index) else {
-                    return unknown(name);
+                    return unknown(out, name);
                 };
                 service.stopping = true;
                 service.start_after_stop = then_start;
@@ -3479,18 +3607,19 @@ impl Runtime {
                 service.attach_leaf();
                 let termed = self.term_leaf(index);
                 self.finish_stop(index);
-                return format!(
+                return writeln!(
+                    out,
                     "{name}: {verb} requested; its leader is not running, TERM sent to \
-                     {termed} process(es) in its leaf\n"
+                     {termed} process(es) in its leaf"
                 );
             }
             // Nothing to signal. A `restart` still has to honour its intent, or
             // restarting a crashed daemon would quietly leave it down.
             if then_start {
-                return self.control_start(name);
+                return self.control_start_into(name, out);
             }
             let Some(service) = self.services.get_mut(index) else {
-                return unknown(name);
+                return unknown(out, name);
             };
             // Clear any stop already in flight. Without this a `restart` whose
             // TERM had gone out, followed by a `stop` before the exit arrived,
@@ -3503,7 +3632,7 @@ impl Runtime {
             service.kill_at = None;
             service.phase = Phase::Stopped;
             service.retry_at = None;
-            return format!("{name}: was not running; marked stopped\n");
+            return writeln!(out, "{name}: was not running; marked stopped");
         };
 
         // The same identity check the delayed KILL makes, for the same reason
@@ -3517,29 +3646,34 @@ impl Runtime {
             Some(starttime) => match procfs::is_same_process(pid, starttime) {
                 Ok(true) => {}
                 Ok(false) => {
-                    return format!(
+                    return writeln!(
+                        out,
                         "error: {name}: pid {pid} is no longer the process we started; \
-                         nothing signalled\n"
+                         nothing signalled"
                     )
                 }
                 Err(e) => {
-                    return format!("error: {name}: cannot confirm pid {pid} from /proc: {e}\n")
+                    return writeln!(
+                        out,
+                        "error: {name}: cannot confirm pid {pid} from /proc: {e}"
+                    )
                 }
             },
             None => {
-                return format!(
-                    "error: {name}: no recorded start time for pid {pid}; nothing signalled\n"
+                return writeln!(
+                    out,
+                    "error: {name}: no recorded start time for pid {pid}; nothing signalled"
                 )
             }
         }
 
         let containment = match service.containment() {
             Ok(Some(mode)) => mode,
-            Ok(None) => return format!("{name}: {verb} requested; nothing to signal\n"),
+            Ok(None) => return writeln!(out, "{name}: {verb} requested; nothing to signal"),
             // Reported as an error, and NOTHING is recorded: marking the unit
             // stopping here would arm a KILL for a containment we never derived
             // and tell the client it worked.
-            Err(e) => return format!("error: {name}: cannot read /proc to stop it: {e}\n"),
+            Err(e) => return writeln!(out, "error: {name}: cannot read /proc to stop it: {e}"),
         };
 
         // Signal FIRST, and only record the stop if it actually went out. An
@@ -3547,10 +3681,10 @@ impl Runtime {
         // refused or unenumerable containment still replied without an `error:`
         // prefix — and the CLI exited 0 on a service that was never signalled.
         if let Err(why) = self.signal(containment, crate::sys::SIGTERM) {
-            return format!("error: {name}: {why}\n");
+            return writeln!(out, "error: {name}: {why}");
         }
         let Some(service) = self.services.get_mut(index) else {
-            return unknown(name);
+            return unknown(out, name);
         };
         service.stopping = true;
         service.start_after_stop = then_start;
@@ -3571,7 +3705,10 @@ impl Runtime {
         // Sessions that left the group get the same TERM, so they can end
         // cleanly inside the grace rather than meet `cgroup.kill` at its end.
         self.term_leaf(index);
-        format!("{name}: {verb} requested; TERM sent to {containment:?}\n")
+        writeln!(
+            out,
+            "{name}: {verb} requested; TERM sent to {containment:?}"
+        )
     }
 
     /// TERM every member a `stop=leaf` stop's attached leaf lists, and say
@@ -3840,10 +3977,10 @@ impl Runtime {
         // answer to. Running it through that check would drop every request
         // whose verb did not happen to name a current generation.
         if let Event::Control { request, reply } = event {
-            let answer = self.control(&request);
+            let answer = crate::control::answer(self, &request, reply.budget());
             // A client that hung up before the answer is not an error: the
             // request still ran, which is what it asked for.
-            let _ = reply.send(answer);
+            reply.send(answer);
             return;
         }
         // Also before the check, and for the same reason: the sentinel is not a
@@ -3987,7 +4124,30 @@ fn probe_once(unit: &Unit, cancel: &AtomicBool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_internal_reply_preserves_the_stop_outcome() {
+        use std::fmt::Write;
+        let mut buf = [0; 16];
+        assert!(
+            !local_note(&mut buf, |out| out.write_str("unit: stop requested"))
+                .starts_with("error: ")
+        );
+        assert!(
+            local_note(&mut buf, |out| out.write_str("error: nothing signalled"))
+                .starts_with("error: ")
+        );
+    }
+
     use crate::table::parse;
+
+    #[test]
+    fn event_capacity_preserves_small_bursts_and_stops_growing() {
+        assert_eq!(event_slots(0), 4);
+        assert_eq!(event_slots(74), 226);
+        assert_eq!(event_slots(340), 1024);
+        assert_eq!(event_slots(usize::MAX), 1024);
+    }
 
     fn runtime(text: &str) -> Runtime {
         let (units, problems) = parse(text);
@@ -6318,7 +6478,7 @@ mod tests {
                 reply
             })
         };
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
         drop(rx);
         assert!(request(tx, false, "halt")
             .join()

@@ -176,12 +176,24 @@ fn watch(mut device: impl Read, mut press: impl FnMut()) {
 
 fn request_poweroff() {
     crate::emit_err("td-svc power-button: pressed; requesting poweroff\n");
-    match crate::control::ask_any("poweroff") {
-        Ok(reply) => crate::emit_err(&said(format_args!(
-            "td-svc power-button: {}\n",
-            reply.trim_end()
-        ))),
-        Err(error) => crate::emit_err(&said(format_args!("td-svc power-button: {error}\n"))),
+    let Ok(mut bytes) = td_alloc::Budget::new(crate::control::STORAGE)
+        .and_then(|budget| crate::control::receive_buffer(&budget, "poweroff"))
+    else {
+        crate::emit_err(crate::control::UNAVAILABLE);
+        return;
+    };
+    match crate::control::ask_any("poweroff", &mut bytes) {
+        Ok(reply) => {
+            crate::emit_err("td-svc power-button: ");
+            crate::emit_err(reply);
+        }
+        Err(error) => crate::emit_err(
+            td_alloc::format_into(
+                &mut [0; 512],
+                format_args!("td-svc power-button: {error}\n"),
+            )
+            .unwrap_or("td-svc power-button: request failed\n"),
+        ),
     }
 }
 
