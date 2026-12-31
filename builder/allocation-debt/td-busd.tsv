@@ -2,10 +2,7 @@
 td-busd/src/app_policy.rs	allocating-conversion	8
 td-busd/src/app_policy.rs	allocation-macro	6
 td-busd/src/app_policy.rs	unchecked-growth-or-clone	8
-td-busd/src/auth.rs	allocating-constructor	1
-td-busd/src/auth.rs	allocating-conversion	4
-td-busd/src/auth.rs	heap-owner	1
-td-busd/src/auth.rs	unchecked-growth-or-clone	5
+td-busd/src/auth.rs	unchecked-growth-or-clone	1
 td-busd/src/bus_client.rs	allocating-conversion	4
 td-busd/src/bus_client.rs	allocation-macro	3
 td-busd/src/corpus.rs	allocating-conversion	13
@@ -26,7 +23,7 @@ td-busd/src/session.rs	allocation-macro	3
 td-busd/src/sys.rs	allocation-macro	6
 td-busd/src/transport.rs	allocating-constructor	1
 td-busd/src/transport.rs	allocating-conversion	26
-td-busd/src/transport.rs	allocation-macro	86
+td-busd/src/transport.rs	allocation-macro	85
 td-busd/src/transport.rs	heap-owner	3
 td-busd/src/transport.rs	unchecked-growth-or-clone	10
 td-busd/src/wire.rs	allocation-macro	13

@@ -1463,10 +1463,18 @@ impl<'a> Connection<'a> {
     }
 
     fn advance_handshake(&mut self) -> Result<(), Ended> {
-        let fed = self
-            .shake
-            .feed(&self.inbox)
-            .map_err(|error| Ended::Refused(format!("authentication: {error:?}")))?;
+        let fed =
+            self.shake
+                .feed_in(&self.admission, &self.inbox)
+                .map_err(|error| match error {
+                    crate::auth::AuthError::NoMemory => Ended::NoInboxMemory,
+                    other => allocation::format_in(
+                        &self.admission,
+                        format_args!("authentication: {other:?}"),
+                    )
+                    .map(Ended::Refused)
+                    .unwrap_or(Ended::NoInboxMemory),
+                })?;
         if !fed.reply.is_empty() {
             self.queue_own(fed.reply)?;
         }
@@ -8151,6 +8159,97 @@ mod tests {
             assert_eq!(quota.queued_fds.load(Ordering::Acquire), 0);
             assert_eq!(witness.read(&mut [0]).unwrap(), 0);
         }
+    }
+
+    #[test]
+    fn refused_handshake_storage_and_error_formatting_disconnect_only_this_peer() {
+        let quota = Quota::new();
+        let bus = Bus::new();
+        let instances = Instances::new();
+        let opening = format!(
+            "\0AUTH EXTERNAL {}\r\nNEGOTIATE_UNIX_FD\r\nBEGIN\r\n",
+            uid_hex()
+        );
+        let mut succeeded_at = None;
+        for attempts in 0..=16 {
+            let (mut client, server) = UnixStream::pair().unwrap();
+            let mut connection =
+                Connection::accept(server, Guid::new(GUID).unwrap(), &quota, &bus, &instances)
+                    .unwrap();
+            // Pre-size inbox so refusals come from Handshake::feed_in itself.
+            connection.inbox = Vec::with_capacity(opening.len());
+            connection.admission = crate::allocation::Alloc::new(attempts);
+            client.write_all(opening.as_bytes()).unwrap();
+            let mut ended = None;
+            while !connection.shake.begun() {
+                match connection.pump() {
+                    Ok(true) => {}
+                    other => {
+                        ended = Some(other);
+                        break;
+                    }
+                }
+            }
+            match ended {
+                Some(Err(Ended::NoInboxMemory)) => {
+                    assert_eq!(connection.shake.uid(), None);
+                    assert!(!connection.shake.unix_fd());
+                    assert!(!connection.shake.begun());
+                    if attempts == 0 {
+                        assert_eq!(connection.outbox.frames_pending(), 0);
+                    } else {
+                        assert!(connection.outbox.frames_pending() <= 1);
+                    }
+                    drop(connection);
+                    match client.read(&mut [0]) {
+                        Ok(0) => {}
+                        Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {}
+                        other => panic!("expected closed peer socket, got {other:?}"),
+                    }
+                }
+                None => {
+                    assert!(connection.shake.begun());
+                    assert!(connection.shake.unix_fd());
+                    assert_eq!(connection.shake.uid(), Some(this_uid()));
+                    succeeded_at = Some(attempts);
+                    break;
+                }
+                other => panic!("unexpected pump result at {attempts}: {other:?}"),
+            }
+        }
+        assert!(
+            succeeded_at.is_some_and(|needed| needed >= 2),
+            "expected handshake refusals before success, got {succeeded_at:?}"
+        );
+
+        // A protocol error during handshake with zero allowance falls back to
+        // NoInboxMemory instead of allocating a formatted reason.
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let mut connection =
+            Connection::accept(server, Guid::new(GUID).unwrap(), &quota, &bus, &instances).unwrap();
+        connection.inbox = Vec::with_capacity(16);
+        connection.admission = crate::allocation::Alloc::new(0);
+        client.write_all(b"X").unwrap();
+        let result = connection.pump();
+        assert!(matches!(result, Err(Ended::NoInboxMemory)), "{result:?}");
+        assert_eq!(connection.outbox.frames_pending(), 0);
+        drop(connection);
+        match client.read(&mut [0]) {
+            Ok(0) => {}
+            Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {}
+            other => panic!("expected closed peer socket, got {other:?}"),
+        }
+
+        // A fresh peer on the same broker still authenticates and joins.
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let mut next =
+            Connection::accept(server, Guid::new(GUID).unwrap(), &quota, &bus, &instances).unwrap();
+        begin_fd_handshake(&mut next, &mut client);
+        client.write_all(&bus_call("Hello", 1)).unwrap();
+        while next.unique.is_none() {
+            assert!(next.pump().unwrap());
+        }
+        assert!(next.outbox.frames_pending() > 0);
     }
 
     #[test]

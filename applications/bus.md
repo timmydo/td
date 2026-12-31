@@ -151,6 +151,12 @@ arguments to the command" and requires the sender to "continue as if the
 command causing the `ERROR` had never been received". `REJECTED` there
 would end an attempt no one made.
 
+The broker reserves line and response storage as each buffer grows.
+Decoded identity bytes fit in half the existing line limit. A storage
+failure latches like a malformed line, discards the current response
+and clears the handshake's UID and descriptor negotiation. It closes
+only this connection.
+
 The jail's first registration connection claims its outside UID before
 unsharing. Its completion connection is made after installing the user
 namespace map and claims its inside UID. Both authenticate to the same

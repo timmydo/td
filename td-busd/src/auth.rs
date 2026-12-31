@@ -38,6 +38,7 @@
 //!   parameter, which keeps `getsockopt` and the rest of UNSAFE.md, td-busd out
 //!   of this module.
 
+use crate::allocation;
 use std::fmt;
 
 /// applications/bus.md's caps. A line is bounded as it ACCUMULATES rather than once it is
@@ -202,6 +203,7 @@ impl PeerIdentity {
 /// every server state.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AuthError {
+    NoMemory,
     MissingNulPrefix(u8),
     LineTooLong,
     TooManyCommands,
@@ -223,6 +225,7 @@ impl fmt::Display for AuthError {
             Self::MissingNulPrefix(byte) => {
                 write!(f, "a connection must open with a NUL, not {byte:#x}")
             }
+            Self::NoMemory => f.write_str("authentication storage unavailable"),
             Self::LineTooLong => write!(f, "an auth line ran past {MAX_LINE} bytes"),
             Self::TooManyCommands => write!(f, "more than {MAX_COMMANDS} auth commands"),
             Self::BareNewline => f.write_str("an auth line ended LF without CR"),
@@ -261,6 +264,30 @@ enum Phase {
     Ready,
     /// BEGIN seen. Everything after this is messages.
     Begun,
+}
+
+enum Answer {
+    Fixed(&'static [u8]),
+    Accepted,
+}
+
+impl Answer {
+    fn append(
+        self,
+        guid: Guid<'_>,
+        storage: &allocation::Alloc,
+        reply: &mut Vec<u8>,
+    ) -> Result<(), allocation::Error> {
+        match self {
+            Self::Fixed(bytes) => allocation::extend_from_slice_in(storage, reply, bytes),
+            Self::Accepted => {
+                allocation::reserve_vec(storage, reply, GUID_LEN + 5)?;
+                allocation::extend_from_slice_in(storage, reply, b"OK ")?;
+                allocation::extend_from_slice_in(storage, reply, guid.as_str().as_bytes())?;
+                allocation::extend_from_slice_in(storage, reply, b"\r\n")
+            }
+        }
+    }
 }
 
 pub struct Handshake<'a> {
@@ -318,6 +345,12 @@ impl<'a> Handshake<'a> {
     /// connection, but it is worth saying: otherwise a transport author
     /// rediscovers it while explaining a client that was never told why.
     pub fn feed(&mut self, bytes: &[u8]) -> Result<Fed, AuthError> {
+        let storage = allocation::Alloc::UNLIMITED;
+        self.feed_in(&storage, bytes)
+    }
+
+    /// Feed bytes off the socket, charging line and reply growth to `storage`.
+    pub fn feed_in(&mut self, storage: &allocation::Alloc, bytes: &[u8]) -> Result<Fed, AuthError> {
         // Every error here ends the connection, so it LATCHES: a transport that
         // logs and keeps reading must not be able to splice a violated line
         // back into a legal one. Without this, `AUTH EXTERNAL 3130` + bare LF
@@ -326,15 +359,18 @@ impl<'a> Handshake<'a> {
         if let Some(failed) = self.failed {
             return Err(failed);
         }
-        let fed = self.scan(bytes);
+        let fed = self.scan(storage, bytes);
         if let Err(failed) = fed {
             self.failed = Some(failed);
-            self.pending.clear();
+            self.pending = Vec::new();
+            if failed == AuthError::NoMemory {
+                self.reset_attempt();
+            }
         }
         fed
     }
 
-    fn scan(&mut self, bytes: &[u8]) -> Result<Fed, AuthError> {
+    fn scan(&mut self, storage: &allocation::Alloc, bytes: &[u8]) -> Result<Fed, AuthError> {
         if self.phase == Phase::Begun {
             return Err(AuthError::AfterBegin);
         }
@@ -367,8 +403,15 @@ impl<'a> Handshake<'a> {
                         return Err(AuthError::BareNewline);
                     }
                     self.pending.pop();
-                    let line = std::mem::take(&mut self.pending);
-                    reply.extend_from_slice(&self.command(&line)?);
+                    let mut line = std::mem::take(&mut self.pending);
+                    let answer = self.command(&line)?;
+                    answer
+                        .append(self.guid, storage, &mut reply)
+                        .map_err(|_| AuthError::NoMemory)?;
+                    if !self.begun() {
+                        line.clear();
+                        self.pending = line;
+                    }
                 }
                 // A CR is legal only as the first half of CRLF, and it came
                 // first, so it is the violation to name.
@@ -382,7 +425,8 @@ impl<'a> Handshake<'a> {
                     if self.pending.len() >= MAX_LINE && byte != b'\r' {
                         return Err(AuthError::LineTooLong);
                     }
-                    self.pending.push(byte);
+                    allocation::push_in(storage, &mut self.pending, byte)
+                        .map_err(|_| AuthError::NoMemory)?;
                 }
             }
         }
@@ -392,7 +436,7 @@ impl<'a> Handshake<'a> {
         })
     }
 
-    fn command(&mut self, line: &[u8]) -> Result<Vec<u8>, AuthError> {
+    fn command(&mut self, line: &[u8]) -> Result<Answer, AuthError> {
         self.commands = self
             .commands
             .checked_add(1)
@@ -432,13 +476,13 @@ impl<'a> Handshake<'a> {
                     return Err(AuthError::BeginWithArgument);
                 }
                 self.phase = Phase::Begun;
-                Ok(Vec::new())
+                Ok(Answer::Fixed(b""))
             }
             b"AUTH" if self.phase == Phase::Auth => Ok(self.auth(rest)),
             b"DATA" if self.phase == Phase::Data => Ok(self.data(rest)),
             b"NEGOTIATE_UNIX_FD" if self.phase == Phase::Ready && rest.is_empty() => {
                 self.unix_fd = true;
-                Ok(b"AGREE_UNIX_FD\r\n".to_vec())
+                Ok(Answer::Fixed(b"AGREE_UNIX_FD\r\n"))
             }
             // The peer's ERROR says it did not understand us and CANCEL
             // abandons an attempt in progress. Both are answered REJECTED and
@@ -462,7 +506,7 @@ impl<'a> Handshake<'a> {
         }
     }
 
-    fn auth(&mut self, rest: &[u8]) -> Vec<u8> {
+    fn auth(&mut self, rest: &[u8]) -> Answer {
         let (mechanism, identity) = split_word(rest);
         // A bare AUTH is the peer asking which mechanisms exist.
         if mechanism.is_empty() {
@@ -477,12 +521,12 @@ impl<'a> Handshake<'a> {
         if identity.is_empty() {
             // sd-bus's spelling: an empty EXTERNAL opens the DATA exchange.
             self.phase = Phase::Data;
-            return b"DATA\r\n".to_vec();
+            return Answer::Fixed(b"DATA\r\n");
         }
         self.settle(identity)
     }
 
-    fn data(&mut self, rest: &[u8]) -> Vec<u8> {
+    fn data(&mut self, rest: &[u8]) -> Answer {
         // An empty DATA in EXTERNAL means "whoever the credential says I am",
         // which is the case the exchange exists for. It reaches the same
         // `accept` as a stated identity does, so a peer cannot pick which uid
@@ -494,7 +538,7 @@ impl<'a> Handshake<'a> {
     }
 
     /// Decode a hex-encoded identity and check that it resolves.
-    fn settle(&mut self, hex: &[u8]) -> Vec<u8> {
+    fn settle(&mut self, hex: &[u8]) -> Answer {
         // Unreadable hex is a syntax error one layer ABOVE the mechanism: no
         // identity was claimed, so none was refused. The specification's ERROR
         // Command puts it exactly here — ERROR is for a peer that "did not
@@ -519,7 +563,8 @@ impl<'a> Handshake<'a> {
         // on anything but REJECTED, and answers `REJECTED EXTERNAL` by finding
         // it has no mechanism left to try and disconnecting too. Both
         // spellings end the connection.
-        let Some(decoded) = unhex(hex) else {
+        let mut scratch = [0; MAX_LINE / 2];
+        let Some(decoded) = unhex(hex, &mut scratch) else {
             return error();
         };
         // The decoded bytes are the identity as TEXT — "1000", not 1000 — and
@@ -528,7 +573,7 @@ impl<'a> Handshake<'a> {
         // carries one. It does not canonicalise — "01000" still authenticates
         // — which is harmless because the claim is compared as a number and
         // then discarded.
-        let Some(text) = std::str::from_utf8(&decoded)
+        let Some(text) = std::str::from_utf8(decoded)
             .ok()
             .filter(|text| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()))
         else {
@@ -546,7 +591,7 @@ impl<'a> Handshake<'a> {
     /// Record what the connection is charged to. The claim has bought
     /// admission and is deliberately not kept: `credential` is what the kernel
     /// reported, and it is the answer whichever spelling got here.
-    fn accept(&mut self) -> Vec<u8> {
+    fn accept(&mut self) -> Answer {
         self.uid = Some(self.identity.credential());
         // Entering `Ready` carries no capability in, as leaving it carries none
         // out. That holds today because `unix_fd` is only ever set in `Ready`
@@ -554,10 +599,7 @@ impl<'a> Handshake<'a> {
         // exactly what a later edit breaks. Here it is a property of `accept`.
         self.unix_fd = false;
         self.phase = Phase::Ready;
-        let mut reply = Vec::from("OK ");
-        reply.extend_from_slice(self.guid.as_str().as_bytes());
-        reply.extend_from_slice(b"\r\n");
-        reply
+        Answer::Accepted
     }
 
     /// Unwind to where AUTH is expected. The descriptor capability goes with
@@ -570,20 +612,20 @@ impl<'a> Handshake<'a> {
         self.unix_fd = false;
     }
 
-    fn reject_identity(&mut self) -> Vec<u8> {
+    fn reject_identity(&mut self) -> Answer {
         self.reset_attempt();
         rejected()
     }
 }
 
 /// The mechanisms this broker serves, which is the one applications/bus.md names.
-fn rejected() -> Vec<u8> {
-    b"REJECTED EXTERNAL\r\n".to_vec()
+fn rejected() -> Answer {
+    Answer::Fixed(b"REJECTED EXTERNAL\r\n")
 }
 
 /// The server's `ERROR`: this command was not understood, and nothing moved.
-fn error() -> Vec<u8> {
-    b"ERROR\r\n".to_vec()
+fn error() -> Answer {
+    Answer::Fixed(b"ERROR\r\n")
 }
 
 /// Split off the first space-delimited word, returning it and the remainder
@@ -612,15 +654,15 @@ fn hex_nibble(byte: u8) -> Option<u8> {
 
 /// Decode an even-length hex string. `None` for anything else, which is what
 /// makes a malformed identity a refusal rather than a partial decode.
-fn unhex(text: &[u8]) -> Option<Vec<u8>> {
+fn unhex<'a>(text: &[u8], scratch: &'a mut [u8]) -> Option<&'a [u8]> {
     if text.is_empty() || !text.len().is_multiple_of(2) {
         return None;
     }
-    let mut out = Vec::with_capacity(text.len() / 2);
-    for pair in text.chunks(2) {
+    let out = scratch.get_mut(..text.len() / 2)?;
+    for (slot, pair) in out.iter_mut().zip(text.chunks(2)) {
         let high = hex_nibble(*pair.first()?)?;
         let low = hex_nibble(*pair.get(1)?)?;
-        out.push(high.wrapping_mul(16).wrapping_add(low));
+        *slot = high.wrapping_mul(16).wrapping_add(low);
     }
     Some(out)
 }
@@ -642,6 +684,94 @@ mod tests {
     fn feed(shake: &mut Handshake<'_>, bytes: &[u8]) -> String {
         let fed = shake.feed(bytes).expect("the handshake accepted the bytes");
         String::from_utf8(fed.reply).expect("replies are ASCII")
+    }
+
+    #[test]
+    fn denied_line_storage_latches_before_authentication() {
+        let mut shake = handshake();
+        let none = allocation::Alloc::new(0);
+        assert_eq!(shake.feed_in(&none, b"\0AUTH"), Err(AuthError::NoMemory));
+        assert_eq!(
+            shake.feed_in(&none, b" EXTERNAL 31303030\r\nBEGIN\r\n"),
+            Err(AuthError::NoMemory)
+        );
+        assert_eq!(shake.uid(), None);
+        assert!(!shake.begun());
+    }
+
+    #[test]
+    fn denied_reply_storage_discards_identity_and_descriptor_permission() {
+        let none = allocation::Alloc::new(0);
+        let mut shake = handshake();
+        assert!(shake
+            .feed(b"\0AUTH EXTERNAL 31303030\r")
+            .unwrap()
+            .reply
+            .is_empty());
+        assert_eq!(shake.feed_in(&none, b"\n"), Err(AuthError::NoMemory));
+        assert_eq!(shake.uid(), None);
+        assert!(!shake.unix_fd());
+        assert_eq!(shake.feed_in(&none, b"BEGIN\r\n"), Err(AuthError::NoMemory));
+
+        let mut fresh = handshake();
+        fresh
+            .feed(b"\0AUTH EXTERNAL 31303030\r\nNEGOTIATE_UNIX_FD\r")
+            .unwrap();
+        assert_eq!(
+            fresh.feed_in(&none, b"\nBEGIN\r\n"),
+            Err(AuthError::NoMemory)
+        );
+        assert_eq!(fresh.uid(), None);
+        assert!(!fresh.unix_fd());
+        assert!(!fresh.begun());
+        let mut next = handshake();
+        next.feed(b"\0AUTH EXTERNAL 31303030\r\nNEGOTIATE_UNIX_FD\r\nBEGIN\r\n")
+            .unwrap();
+        assert_eq!(next.uid(), Some(1000));
+        assert!(next.unix_fd());
+        assert!(next.begun());
+    }
+
+    #[test]
+    fn stepping_handshake_storage_refuses_until_complete() {
+        let transcript = b"\0AUTH EXTERNAL 31303030\r\nNEGOTIATE_UNIX_FD\r\nBEGIN\r\n";
+        let mut succeeded_at = None;
+        for attempts in 0..=16 {
+            let storage = allocation::Alloc::new(attempts);
+            let mut shake = handshake();
+            match shake.feed_in(&storage, transcript) {
+                Err(AuthError::NoMemory) => {
+                    assert_eq!(shake.uid(), None);
+                    assert!(!shake.unix_fd());
+                    assert!(!shake.begun());
+                    assert_eq!(shake.feed(b"BEGIN\r\n"), Err(AuthError::NoMemory));
+                }
+                Ok(fed) => {
+                    assert!(shake.begun());
+                    assert_eq!(shake.uid(), Some(1000));
+                    assert!(shake.unix_fd());
+                    assert_eq!(fed.consumed, transcript.len());
+                    assert_eq!(
+                        String::from_utf8(fed.reply).unwrap(),
+                        format!("OK {GUID}\r\nAGREE_UNIX_FD\r\n")
+                    );
+                    succeeded_at = Some(attempts);
+                    break;
+                }
+                Err(other) => panic!("unexpected auth error: {other:?}"),
+            }
+        }
+        assert!(
+            succeeded_at.is_some_and(|needed| needed >= 2),
+            "expected at least line and reply growth refusals, got {succeeded_at:?}"
+        );
+
+        let mut fresh = handshake();
+        let unlimited = allocation::Alloc::UNLIMITED;
+        fresh.feed_in(&unlimited, transcript).unwrap();
+        assert!(fresh.begun());
+        assert!(fresh.unix_fd());
+        assert_eq!(fresh.uid(), Some(1000));
     }
 
     #[test]
