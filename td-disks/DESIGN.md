@@ -65,9 +65,13 @@ longest request fits the settings intake's 79-byte payload.
 and one `NAME UUID KIND MODE` line per volume, at most 16, no name or
 UUID twice. KIND is `btrfs` or `ext4`; MODE is `data`
 (`nodev,nosuid,noexec`) or `exec` (`nodev,nosuid`). It is written only
-under the exclusive `/var/lib/td/volumes/lock`, by whole-file durable
+under the exclusive `/run/td-disks/lock`, by whole-file durable
 replacement (`td-fs::replace`), mode 0644. The lock is unlocked before
-its file closes (`td-fs::HeldLock`). A table that is not a bounded
+its file closes (`td-fs::HeldLock`). A mount or unmount that td-disks
+started has the lock file as its standard input, so it keeps the lock
+until it ends even if td-disks ends first; the lock is not under `/var`
+because a mount that outlasts a shutdown's stop of the services would keep
+that from being unmounted. A table that is not a bounded
 regular file owned by root and writable only by it, or that holds any
 line td-disks would not write, refuses: boot then mounts nothing and
 the status says why. `/var/lib/td` and the state directory must be
@@ -89,17 +93,60 @@ After the owner's commit td-authd runs only `/bin/td-disks apply
 add|remove ...` with the same words.
 
 `apply` takes the lock and rechecks the change against the table and the
-attached devices. An add mounts the volume first and saves the table
-only once it is mounted (and unmounts it again if the save fails). A
-remove unmounts first, refusing while the volume is busy, then saves.
-A refusal leaves both the table and the mounts as they were. Only the
-changed row is mounted or unmounted; the status is then republished
-without touching the other rows.
+attached devices. It decides before it does anything, and then mounts or
+unmounts at most that one volume, saves the table and publishes the status:
 
-td-authd allows `apply` sixty seconds and then kills it. A kill after
-the mount and before the save can leave the volume mounted but not in
-the table, and its `/bin/mount` child may still finish; the next boot
-then does not mount it, and status shows the table as it is.
+| Change | In time | The command fails | It still runs at 45 s | The table cannot be saved |
+|---|---|---|---|---|
+| `add`, new | mounted, saved | nothing changed | saved, row `mounting` | unmounted again; one that still mounts goes on |
+| `add`, new, but mounted as asked | saved | – | – | stays mounted |
+| the same `add` again, not mounted | mounted | row `not mounted: WHY` | row `mounting` | – |
+| the same `add` again, mounted as asked | nothing to do | – | – | – |
+| `add` with a taken name, or of a volume or filesystem in use | refused | – | – | – |
+| `remove`, mounted | unmounted, removed | stays mounted | removed, the unmount goes on | unmounted, row `not mounted` |
+| `remove`, not mounted | removed | – | – | row stays |
+| `remove`, unknown | refused | – | – | – |
+
+A dash is a case that does not arise, since that change runs no command or
+saves no table; it goes as in time. If the disks took longer than 45
+seconds to say what they hold, every change is refused before anything is
+done.
+
+Every refusal is a note in the status with its reason, and `td-disks add`
+and `remove` print it. The rows stay as the status had them. Only the same
+`add` again, which tried the row's own volume, also puts the reason there:
+`not mounted: WHY`, or `mounted, but not as asked: WHY`. A change that was
+declined, or that found the lock taken, does and publishes nothing.
+
+An add for whose name something is mounted already is accepted only if
+that is the filesystem asked for, by kind and UUID, with every member
+attached, and in the mode asked for. A filesystem that is mounted anywhere
+else is refused, with the place.
+
+The kernel ends no mount early: the time it takes grows with the
+filesystem, most of all without a block group tree and after a crash, and
+killing `/bin/mount` meanwhile only loses its answer. So `apply` never
+stops one. td-authd ends `apply` after sixty seconds, and a person waits at
+the prompt, so `apply` waits until forty-five at the latest. A mount or
+unmount that still runs then goes on by itself, and the change is saved.
+The answer is a success; for an add the status says `mounting`, and so does
+`td-disks add`. No other change is admitted until it ends.
+
+If anything else ends `apply` in between, the change is not saved, and the
+mount may still finish. The volume is then mounted but not in the table,
+so the next boot does not mount it. The same `add` again, once the mount
+has ended, finds it mounted and saves it. An unmount may finish likewise:
+the row stays, so the next boot mounts the volume again, and the same
+`remove` again removes it. The table is not saved before the mount because
+a filesystem that crashes the kernel would then do so at every boot.
+
+A mount that fails after the answer leaves its row. The status then says
+`mounting` until the next boot or the next `apply`: the same `add` again
+tries the mount again and says how it fails, and `remove` forgets the
+volume. The same `add` never writes the table, which has the row, and a
+failure leaves the row there. An unmount that fails after the answer leaves
+the volume mounted until the next boot, or until the same `add` and then
+`remove`.
 
 The unprivileged CLI cannot open block devices, so it names the kind
 itself; `apply` refuses an add whose kind does not match what is
@@ -108,7 +155,7 @@ attached.
 ## Mounting
 
 The `[volumes]` oneshot runs `td-disks mount-all` after td-firstboot.
-Nothing requires it, and it never waits for a disk. It mounts a 64 KiB
+Nothing waits for it, and it never waits for a disk. It mounts a 64 KiB
 `nodev,nosuid,noexec` tmpfs over the image's empty, read-only `/mnt`
 once, then for each row finds every attached member with that UUID and
 kind. A row mounts only when its members are the whole filesystem (one
@@ -119,9 +166,19 @@ and no member of that filesystem is mounted anywhere already, which
 also keeps the td volume itself from being mounted again. It runs the
 image's `/bin/mount` (td-init's applet, so no new syscall surface) with
 the row's flags and, for Btrfs, `device=/dev/X` for each member so a
-multi-device filesystem assembles without a scan ioctl. An absent,
-incomplete or refused volume is reported and skipped; the oneshot exits
-non-zero when any row did not mount.
+multi-device filesystem assembles without a scan ioctl. It passes no
+`space_cache` option, so a Btrfs keeps the kind of free space cache it
+has. An absent, incomplete or refused volume is reported and skipped; the
+oneshot exits non-zero when any row did not mount.
+
+The rows mount side by side, so a slow one holds up no other, and the
+status is published at the start and as each one ends. mount-all waits
+thirty minutes for each. A Btrfs without a block group tree reads about
+one block for every GiB in use, some 10 ms each on a hard disk: 100 TB
+take some seventeen minutes, and replaying a log comes on top. After that
+time the oneshot fails and says so, and the mount goes on. A shutdown
+waits for a mount no longer than for any service; the filesystem is then
+as after a power cut, which Btrfs and ext4 recover from.
 
 Files keep their on-disk owners: a disk written under another system's
 UIDs shows those UIDs. td does not map them.
@@ -478,10 +535,12 @@ as it can be read, with the person's approval.
 ## Status
 
 `mount-all` and `apply` publish `/run/td-disks/status` (mode 0644):
-each row with its outcome, every Btrfs and ext4 member found with its
-UUID (and devid of count), and a note for each device that could not be
-read. `td-disks status` prints it for anyone, so the owner can find a
-disk's UUID without privilege.
+each row with its outcome, or `mounting`, every Btrfs and ext4 member found
+with its UUID (and devid of count), and a note for each device that could
+not be read. `td-disks status` prints it for anyone, so the owner can find
+a disk's UUID without privilege. A row that the file has as `mounting` or
+as mounted is told by the kernel's mount table: `mounted` if it is there
+now, and `not mounted` if a mounted one is gone.
 
 ## Not in this increment
 

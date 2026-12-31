@@ -267,7 +267,10 @@ old files' bytes; a file written there must be back after a restart with
 the disks exchanged, without another approval; and with one disk away the
 system must start, mount nothing and say so. It does this for a filesystem
 on whole disks with xxhash64 checksums and for one in partitions with
-crc32c. The filesystem is one of td-btrfs's that the check turns into two
+crc32c. The first is as an older system made it, without the trees of
+block groups and free space: the kernel must mount it with `space_cache`,
+write a cache file for a block group and mount it so again. The
+filesystem is one of td-btrfs's that the check turns into two
 members and seals anew, in every tree block, data checksum and superblock,
 since td-btrfs makes no RAID and only crc32c; the guest's kernel accepts or
 refuses it. Run it directly with

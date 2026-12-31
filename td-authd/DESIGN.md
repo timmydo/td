@@ -5297,10 +5297,13 @@ owners and that any disk carrying the UUID mounts; a remove states that
 a busy volume is refused. Commitment is consumed first, clears the
 common backoff, and starts only `/bin/td-disks apply add|remove ...` with the change's
 own words, under the same cleared environment and bounded stdout as the
-time helper but a sixty-second Inspection deadline, since mounting a
-large multi-device filesystem can outlast ten. A failed or timed-out
-helper never retries; `td-disks/DESIGN.md` owns the table, the recheck
-against attached devices, the mount and what a timeout leaves. The
+time helper but a sixty-second Inspection deadline. The helper answers
+within forty-five seconds: with success once the change is saved, also
+while a large filesystem still mounts, which then goes on by itself. It
+starts nothing after that time, so a helper ended by the deadline changed
+nothing. A failed or timed-out helper never retries;
+`td-disks/DESIGN.md` owns the table, the recheck against attached
+devices and the mount. The
 attention screen's lifetime still runs from selection, so a review that
 took most of it can end before the helper does: the change completes,
 but its completion notice may not be shown, and `td-disks status` says

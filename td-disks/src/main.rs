@@ -162,15 +162,27 @@ fn claim(name: &str, sequence: &str, write: bool) -> Result<raw::Disk, raw::Stop
 fn request(change: &Change) -> Result<(), String> {
     let mut args = vec!["volume".to_string()];
     args.extend(change.words());
+    let places = Places::system();
+    let before = runtime::published(&places);
     let status = std::process::Command::new("/bin/td-authd")
         .args(&args)
         .status()
         .map_err(|e| e.to_string())?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err("volume change did not complete".into())
+    let name = change.name();
+    let told = runtime::status(&places).unwrap_or_default();
+    if !status.success() {
+        // A change that was declined, or found the lock taken, tells nothing.
+        let why = runtime::refusal(&told, name).filter(|_| runtime::published(&places) != before);
+        return Err(why.unwrap_or("volume change did not complete").into());
     }
+    if runtime::still_mounting(&told, name) {
+        let _ = writeln!(
+            std::io::stdout(),
+            "{name} is saved and still mounts, which can take minutes on a large disk; \
+             td-disks status says when it is there"
+        );
+    }
+    Ok(())
 }
 
 fn media_request(request: &str) -> Result<(), String> {

@@ -3,8 +3,9 @@
 //! survive. The wizard lists all three disks and only the chosen one is
 //! written; the installed system starts beside the other two, and
 //! `td-disks add`, approved on the screen, mounts them now and at every
-//! start (td-disks/DESIGN.md, "Mounting"). One RAID is on whole disks and
-//! has xxhash64 checksums, the other is in partitions and has crc32c.
+//! start (td-disks/DESIGN.md, "Mounting"). One RAID is on whole disks, has
+//! xxhash64 checksums and is as an older system made it, with its free space
+//! in cache files; the other is in partitions and has crc32c.
 
 mod raid1;
 
@@ -15,7 +16,7 @@ use super::{
 };
 use crate::check_runner::RecipeCheckRunner;
 use crate::sha256::{to_base16, Sha256};
-use raid1::{Layout, Sums};
+use raid1::{Layout, Space, Sums};
 use std::fs;
 use std::os::unix::fs::{DirBuilderExt, FileExt};
 use std::path::{Path, PathBuf};
@@ -121,11 +122,14 @@ fn start<'a>(
     Ok(guest)
 }
 
-/// Wait for the report `mount-all` publishes once it is through every row.
+/// Wait until the report `mount-all` publishes has no row that still mounts.
 fn volumes_settled(guest: &mut Guest) -> Result<()> {
     let end = Instant::now() + SETTLE;
     loop {
-        let lines = guest.command("test -e /run/td-disks/status; echo TD-VOLUMES=$?")?;
+        let lines = guest.command(
+            "test -e /run/td-disks/status && \
+             ! grep -q ': mounting$' /run/td-disks/status; echo TD-VOLUMES=$?",
+        )?;
         if lines
             .iter()
             .any(|line| boot::reports_marker(line, "TD-VOLUMES=0"))
@@ -133,7 +137,7 @@ fn volumes_settled(guest: &mut Guest) -> Result<()> {
             return Ok(());
         }
         if Instant::now() >= end {
-            return Err("the volumes' start published no status".into());
+            return Err("the volumes' start did not end".into());
         }
         thread::sleep(Duration::from_secs(1));
     }
@@ -255,22 +259,45 @@ fn add(guest: &mut Guest, capture: &Path) -> Result<()> {
     guest.key(&["esc"])
 }
 
-/// The whole check for members that lie on their disks as `layout` says and
-/// have checksums in `sums`.
+/// The kernel keeps the free space where it was. For cache files, write
+/// enough for a block group of over 100 MiB, as smaller ones get none, and
+/// then once more: a cache is written in the second commit after its group.
+fn keeps_space(guest: &mut Guest, space: Space) -> Result<()> {
+    match space {
+        Space::Tree => guest
+            .command("grep ' /mnt/raid btrfs ' /proc/mounts | grep -q ',space_cache=v2,'")
+            .map(drop),
+        Space::Cache => guest
+            .command(
+                "grep ' /mnt/raid btrfs ' /proc/mounts | grep -q ',space_cache,' && \
+                 (for n in 1 2 3; do \
+                 head -c 33554432 /dev/zero > /mnt/raid/fill-$n && sync || exit 1; done)",
+            )
+            .map(drop),
+    }?;
+    println!("[{CHECK}] the RAID is mounted with its free space in a {space:?}");
+    Ok(())
+}
+
+/// The whole check for members that lie on their disks as `layout` says,
+/// have checksums in `sums` and their free space in `space`.
 fn check(
     runner: &RecipeCheckRunner,
     vmm: &Path,
     release: &live::Release,
     mkfs: &Path,
     dir: &Path,
-    (layout, sums): (Layout, Sums),
+    (layout, sums, space): (Layout, Sums, Space),
 ) -> Result<()> {
-    println!("[{CHECK}] {layout:?} disks, {} checksums", sums.name());
+    println!(
+        "[{CHECK}] {layout:?} disks, {} checksums, free space in a {space:?}",
+        sums.name()
+    );
     let old = dir.join("old");
     files(&old)?;
     let photos = crate::sha256::sha256_file(&old.join("photos/all.bin"))
         .map_err(|e| format!("hash the photos: {e}"))?;
-    let disks = raid1::make(mkfs, UUID, &old, dir, layout, sums)?;
+    let disks = raid1::make(mkfs, UUID, &old, dir, layout, (sums, space))?;
     let [first, second] = disks.as_slice() else {
         return Err("a RAID1 has two disks".into());
     };
@@ -312,7 +339,17 @@ fn check(
     status(&mut guest)?;
     readable(&mut guest, &photos, sums)?;
     guest.command(&format!("echo '{ADDED}' > /mnt/{NAME}/new.txt && sync"))?;
+    keeps_space(&mut guest, space)?;
     guest.finish_release()?;
+    if space == Space::Cache {
+        for disk in &disks {
+            let count = raid1::cached(disk, sums)?;
+            if count == 0 {
+                return Err("the kernel wrote no free space cache".into());
+            }
+            println!("[{CHECK}] {count} block groups have a free space cache in a file");
+        }
+    }
 
     // The disks may have changed places, and so their names.
     let mut guest = start(runner, vmm, &mut options, &[second, first], 2)?;
@@ -322,7 +359,13 @@ fn check(
     }
     status(&mut guest)?;
     readable(&mut guest, &photos, sums)?;
+    keeps_space(&mut guest, space)?;
     guest.command(&format!("test \"$(cat /mnt/{NAME}/new.txt)\" = '{ADDED}'"))?;
+    // The same add again takes what is mounted for what it asks.
+    add(&mut guest, &capture)?;
+    if !mounted(&mut guest)? {
+        return Err("the RAID is not mounted after the same add again".into());
+    }
     println!("[{CHECK}] the RAID came back by itself with what was written to it");
     guest.finish_release()?;
 
@@ -351,26 +394,44 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<()> {
         dir: boot::create_scratch_dir(runner.scratch_dir(), &SEQ)?,
     };
     let release = live::release(runner, &scratch.dir)?;
-    for (layout, sums) in [
-        (Layout::Whole, Sums::Xxhash64),
-        (Layout::Partitioned, Sums::Crc32c),
+    for (layout, sums, space) in [
+        (Layout::Whole, Sums::Xxhash64, Space::Cache),
+        (Layout::Partitioned, Sums::Crc32c, Space::Tree),
     ] {
         let dir = scratch.dir.join(format!("{layout:?}"));
         fs::create_dir(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
-        check(runner, vmm, &release, &mkfs, &dir, (layout, sums))?;
+        check(runner, vmm, &release, &mkfs, &dir, (layout, sums, space))?;
         fs::remove_dir_all(&dir).map_err(|e| format!("remove {}: {e}", dir.display()))?;
     }
     println!(
         "[{CHECK}] PASS (KVM): td was installed from a USB stick beside a two-disk Btrfs \
          RAID1 without a write to it; the added RAID was mounted after one approval and \
          again by itself with its disks exchanged; without one disk the system started; \
-         with crc32c and with xxhash64 checksums"
+         with crc32c, and with xxhash64 checksums and its free space in cache files"
     );
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    /// td-disks answers before td-authd ends it, and gives up on a slow
+    /// volume before td-svc ends it.
+    #[test]
+    fn each_wait_is_inside_the_one_around_it() {
+        let runtime = include_str!("../../../../../../../td-disks/src/runtime.rs");
+        assert!(runtime.contains("const ANSWER: Duration = Duration::from_secs(45);"));
+        assert!(runtime.contains("const BOOT: Duration = Duration::from_secs(30 * 60);"));
+        assert!(
+            include_str!("../../../../../../../td-authd/src/set_hostname.rs")
+                .contains("const VOLUME_APPLY: Duration = Duration::from_secs(60);")
+        );
+        let system = include_str!("../../../../../recipes/system-x86-64.rs");
+        assert!(system.contains(
+            "exec=/bin/td-disks mount-all\\n\\\n         \
+             after=td-firstboot\\n\\\n         timeout=2400\\n"
+        ));
+    }
+
     /// The prompt's rows are those td-disks describes a change with.
     #[test]
     fn the_prompt_is_read_for_its_volume() {

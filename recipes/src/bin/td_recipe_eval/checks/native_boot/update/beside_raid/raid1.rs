@@ -7,13 +7,16 @@
 //! copy at one offset, and the trees that say where things are then name
 //! that offset on both members. td-btrfs knows crc32c only, so another
 //! checksum is put into every tree block, every data checksum and the
-//! superblocks. The guest's kernel, which refuses a device, a chunk or a
-//! device extent that does not fit the others, is the judge.
+//! superblocks. An older system's filesystem has neither the tree of block
+//! groups nor that of free space; both are taken out again. The guest's
+//! kernel, which refuses a device, a chunk or a device extent that does not
+//! fit the others, is the judge.
 
 use std::fs::{self, File, OpenOptions};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use td_engine::allocation::{self, Alloc};
 use td_engine::gpt;
 
 type Result<T> = std::result::Result<T, String>;
@@ -36,14 +39,22 @@ const DATA: usize = 4096;
 const SUPERS: &[u64] = &[64 << 10, 64 << 20];
 const SYSTEM_CHUNKS: usize = 811;
 const BACKUP_ROOT: usize = SYSTEM_CHUNKS + 2048;
+/// The generation of the free space cache in files, zero without one.
+const CACHE_GENERATION: usize = 555;
+const NO_HOLES: u64 = 1 << 9;
 
+const EXTENT_TREE: u64 = 2;
 const DEV_TREE: u64 = 4;
 const FS_TREE: u64 = 5;
 const CSUM_TREE: u64 = 7;
+const FREE_SPACE_TREE: u64 = 10;
 const BLOCK_GROUP_TREE: u64 = 11;
+/// The object of the root tree's items that name each cached block group.
+const CACHES: u64 = 11u64.wrapping_neg();
 const INODE_ITEM: u8 = 1;
 const EXTENT_CSUM: u8 = 128;
 const ROOT_ITEM: u8 = 132;
+const METADATA_ITEM: u8 = 169;
 const BLOCK_GROUP: u8 = 192;
 const DEV_EXTENT: u8 = 204;
 const DEV_ITEM: u8 = 216;
@@ -62,6 +73,16 @@ pub(super) enum Layout {
     Whole,
     /// Each in its disk's one partition.
     Partitioned,
+}
+
+/// Where the filesystem says what is free.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Space {
+    /// In a tree, with the block groups in one of their own.
+    Tree,
+    /// In a cache file for each block group, which the first kernel that
+    /// writes to it makes; the block groups are among the extents.
+    Cache,
 }
 
 /// What the filesystem's blocks and data are sealed with.
@@ -205,11 +226,11 @@ struct Leaf {
 }
 
 impl Leaf {
-    fn read(file: &File, at: u64) -> Result<Self> {
+    fn read(file: &File, at: u64, sums: Sums) -> Result<Self> {
         let mut block = vec![0; NODE];
         read_at(file, &mut block, at)?;
         let mut sealed = block.clone();
-        seal(&mut sealed, Sums::Crc32c)?;
+        seal(&mut sealed, sums)?;
         let header: [u8; HEADER] = field(&block, 0)?;
         if sealed != block || header.last() != Some(&0) {
             return Err(format!("no leaf of a tree at {at}"));
@@ -348,8 +369,109 @@ fn profiles(tree: &mut Leaf) -> Result<()> {
     Ok(())
 }
 
+/// A tree by its number, with where its one leaf is for the trees.
+type Tree = (u64, u64, Leaf);
+
+/// Take the trees of block groups and of free space out, as if the
+/// filesystem were made before there were any.
+fn age(trees: &mut Vec<Tree>, roots: &mut Leaf, block: &mut [u8]) -> Result<()> {
+    let newer = |tree: u64| matches!(tree, FREE_SPACE_TREE | BLOCK_GROUP_TREE);
+    roots
+        .items
+        .retain(|((tree, kind, _), _)| *kind != ROOT_ITEM || !newer(*tree));
+    let mut take = |tree: u64| {
+        let index = trees.iter().position(|(number, ..)| *number == tree);
+        index
+            .map(|index| trees.remove(index))
+            .ok_or("no tree of block groups or none of free space")
+    };
+    let (_, space, _) = take(FREE_SPACE_TREE)?;
+    let (_, place, Leaf { items: groups, .. }) = take(BLOCK_GROUP_TREE)?;
+    let mut groups = groups;
+    let freed = [space, place];
+    for ((start, _, length), item) in &mut groups {
+        let gone = freed.iter().filter(|at| {
+            at.checked_sub(*start)
+                .is_some_and(|within| within < *length)
+        });
+        let used = (long(item, 0)?.checked_sub(gone.count() as u64 * NODE as u64))
+            .ok_or("a block group holds more than it uses")?;
+        put(item, 0, &used.to_le_bytes())?;
+    }
+    let (.., extents) = trees
+        .iter_mut()
+        .find(|(number, ..)| *number == EXTENT_TREE)
+        .ok_or("no tree of extents")?;
+    let before = extents.items.len();
+    extents
+        .items
+        .retain(|((at, kind, _), _)| *kind != METADATA_ITEM || !freed.contains(at));
+    if extents.items.len() + freed.len() != before {
+        return Err("a tree's block is no extent".into());
+    }
+    for group in groups {
+        allocation::push_in(&Alloc::UNLIMITED, &mut extents.items, group)
+            .map_err(|_| String::new())?;
+    }
+    let used = long(block, 120)?.saturating_sub(freed.len() as u64 * NODE as u64);
+    let features = long(block, 188)? & !NO_HOLES;
+    let generation = long(block, 72)?;
+    for (at, value) in [
+        (120, used),
+        (180, 0),
+        (188, features),
+        (CACHE_GENERATION, generation),
+    ] {
+        put(block, at, &value.to_le_bytes())?;
+    }
+    Ok(())
+}
+
+/// How many block groups have their free space in a cache file on this
+/// member, by its superblock and its root tree.
+pub(super) fn cached(member: &Path, sums: Sums) -> Result<usize> {
+    let file = File::open(member).map_err(|_| "a member does not open")?;
+    let mut block = [0; SUPER];
+    read_at(&file, &mut block, 64 << 10)?;
+    if long(&block, 180)? != 0 || long(&block, CACHE_GENERATION)? != long(&block, 72)? {
+        return Err("the filesystem does not keep its free space in files".into());
+    }
+    let device = long(&block, 201)?;
+    // Where a chunk with this item has `logical` on this member.
+    let place = |start: u64, item: &[u8], logical: u64| -> Result<Option<u64>> {
+        let within = logical.checked_sub(start);
+        let Some(within) = within.filter(|within| long(item, 0).is_ok_and(|all| *within < all))
+        else {
+            return Ok(None);
+        };
+        for at in [48, 80] {
+            if long(item, at)? == device {
+                return Ok(Some(long(item, at + 8)? + within));
+            }
+        }
+        Err("a chunk is not on both members".into())
+    };
+    let (_, _, start) = key(&block, SYSTEM_CHUNKS)?;
+    let system = block.get(SYSTEM_CHUNKS + 17..).ok_or("no system chunk")?;
+    let at = place(start, system, long(&block, 88)?)?.ok_or("the chunk tree is elsewhere")?;
+    let root = long(&block, 80)?;
+    for ((_, kind, start), item) in &Leaf::read(&file, at, sums)?.items {
+        if *kind != CHUNK {
+            continue;
+        }
+        if let Some(at) = place(*start, item, root)? {
+            let roots = Leaf::read(&file, at, sums)?;
+            let caches = roots.items.iter();
+            return Ok(caches
+                .filter(|((object, kind, _), _)| (*object, *kind) == (CACHES, 0))
+                .count());
+        }
+    }
+    Err("no chunk holds the root tree".into())
+}
+
 /// Make the two members out of a filesystem on `first` and its copy.
-fn split(first: &File, second: &File, sums: Sums) -> Result<()> {
+fn split(first: &File, second: &File, sums: Sums, space: Space) -> Result<()> {
     let mut block = vec![0; SUPER];
     read_at(first, &mut block, 64 << 10)?;
     let mut sealed = block.clone();
@@ -381,7 +503,7 @@ fn split(first: &File, second: &File, sums: Sums) -> Result<()> {
             .ok_or_else(|| format!("no block group holds {logical}"))
     };
     let at = place(&[group], long(&block, 88)?)?;
-    let mut chunks = Leaf::read(first, at)?;
+    let mut chunks = Leaf::read(first, at, Sums::Crc32c)?;
     let mut groups = Vec::new();
     for ((_, kind, offset), item) in &mut chunks.items {
         if *kind == CHUNK {
@@ -404,18 +526,26 @@ fn split(first: &File, second: &File, sums: Sums) -> Result<()> {
     chunks.items.push(((1, DEV_ITEM, 2), other.clone()));
     let chunks = (at, chunks.block(sums)?);
     let at = place(&groups, long(&block, 80)?)?;
-    let mut roots = Leaf::read(first, at)?;
+    let mut roots = Leaf::read(first, at, Sums::Crc32c)?;
+    let mut trees: Vec<Tree> = Vec::new();
+    for ((tree, kind, _), item) in &roots.items {
+        if *kind == ROOT_ITEM {
+            let logical = long(item, 176)?;
+            let leaf = Leaf::read(first, place(&groups, logical)?, Sums::Crc32c)?;
+            allocation::push_in(&Alloc::UNLIMITED, &mut trees, (*tree, logical, leaf))
+                .map_err(|_| String::new())?;
+        }
+    }
+    if space == Space::Cache {
+        age(&mut trees, &mut roots, &mut block)?;
+    }
     let mut blocks = vec![chunks, (at, roots.block(sums)?)];
 
-    for ((tree, kind, _), item) in &roots.items {
-        if *kind != ROOT_ITEM {
-            continue;
-        }
-        let at = place(&groups, long(item, 176)?)?;
-        let mut leaf = Leaf::read(first, at)?;
-        match *tree {
+    for (tree, logical, mut leaf) in trees {
+        let at = place(&groups, logical)?;
+        match tree {
             DEV_TREE => extents(&mut leaf, &groups),
-            BLOCK_GROUP_TREE => profiles(&mut leaf)?,
+            EXTENT_TREE | BLOCK_GROUP_TREE => profiles(&mut leaf)?,
             FS_TREE => own(&mut leaf)?,
             CSUM_TREE if matches!(sums, Sums::Xxhash64) => {
                 resum(&mut leaf, |logical, sector| {
@@ -496,7 +626,7 @@ pub(super) fn make(
     files: &Path,
     dir: &Path,
     layout: Layout,
-    sums: Sums,
+    (sums, space): (Sums, Space),
 ) -> Result<Vec<PathBuf>> {
     let members = [dir.join("member-1.img"), dir.join("member-2.img")];
     let [first, second] = &members;
@@ -525,7 +655,7 @@ pub(super) fn make(
             .open(path)
             .map_err(|e| format!("open {}: {e}", path.display()))
     };
-    split(&open(first)?, &open(second)?, sums)?;
+    split(&open(first)?, &open(second)?, sums, space)?;
     match layout {
         Layout::Whole => {
             for member in &members {
@@ -605,11 +735,69 @@ mod tests {
         };
         let path = dir.path().join("leaf");
         fs::write(&path, leaf.block(Sums::Crc32c).unwrap()).unwrap();
-        let read = Leaf::read(&File::open(&path).unwrap(), 0).unwrap();
+        let read = Leaf::read(&File::open(&path).unwrap(), 0, Sums::Crc32c).unwrap();
         assert_eq!(
             read.items,
             [((1, 9, 5), vec![3; 40]), ((2, 1, 0), vec![7; 9])]
         );
+    }
+
+    #[test]
+    fn an_older_filesystem_has_its_block_groups_among_the_extents() {
+        let node = NODE as u64;
+        let leaf = |items| Leaf {
+            header: [0; HEADER],
+            items,
+        };
+        let group = |used: u64| [used.to_le_bytes(), [0; 8], [0; 8]].concat();
+        let root = |tree| ((tree, ROOT_ITEM, 0), vec![0; 4]);
+        let mut trees = vec![
+            (
+                EXTENT_TREE,
+                0,
+                leaf(vec![
+                    ((0, METADATA_ITEM, 0), vec![1]),
+                    ((node, METADATA_ITEM, 0), vec![2]),
+                    ((2 * node, METADATA_ITEM, 0), vec![3]),
+                ]),
+            ),
+            (FREE_SPACE_TREE, node, leaf(vec![((0, 198, 9), vec![])])),
+            (
+                BLOCK_GROUP_TREE,
+                2 * node,
+                leaf(vec![
+                    ((0, BLOCK_GROUP, 8 * node), group(3 * node)),
+                    ((8 * node, BLOCK_GROUP, 8 * node), group(5)),
+                ]),
+            ),
+        ];
+        let mut roots = leaf([2, 10, 11].map(root).into());
+        let mut block = vec![0; SUPER];
+        for (at, value) in [(72, 7), (120, 3 * node + 5), (180, 11), (188, 0x361)] {
+            put(&mut block, at, &u64::to_le_bytes(value)).unwrap();
+        }
+        age(&mut trees, &mut roots, &mut block).unwrap();
+        let [(EXTENT_TREE, 0, extents)] = trees.as_slice() else {
+            panic!("other trees are left");
+        };
+        assert_eq!(
+            extents.items,
+            [
+                ((0, METADATA_ITEM, 0), vec![1]),
+                ((0, BLOCK_GROUP, 8 * node), group(node)),
+                ((8 * node, BLOCK_GROUP, 8 * node), group(5)),
+            ]
+        );
+        assert_eq!(roots.items, [root(EXTENT_TREE)]);
+        for (at, value) in [
+            (120, node + 5),
+            (180, 0),
+            (188, 0x161),
+            (CACHE_GENERATION, 7),
+        ] {
+            assert_eq!(long(&block, at).unwrap(), value, "{at}");
+        }
+        assert!(age(&mut trees, &mut roots, &mut block).is_err());
     }
 
     /// Whoever ran the check, and under whatever umask.

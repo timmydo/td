@@ -14,13 +14,22 @@ pub use td_disks_model::{setting, table};
 use std::io::{self, Read};
 use td_disks_model::table::Mounts;
 
-/// Read and decode in the caller's storage. No partially read table can
-/// establish that a disk is unused.
+/// Read and decode in the caller's storage.
 fn read_mounts(
+    path: &std::path::Path,
+    bytes: Vec<u8>,
+    a: &impl td_alloc::Reservations,
+) -> io::Result<Mounts> {
+    Mounts::parse(mount_text(path, bytes, a)?).ok_or_else(|| io::ErrorKind::InvalidData.into())
+}
+
+/// The whole table as the kernel writes it: no partially read one can
+/// establish that a disk is unused.
+fn mount_text(
     path: &std::path::Path,
     mut bytes: Vec<u8>,
     a: &impl td_alloc::Reservations,
-) -> io::Result<Mounts> {
+) -> io::Result<String> {
     const MAX: usize = 1 << 20;
     let mut file = std::fs::File::open(path)?.take(MAX as u64 + 1);
     bytes.clear();
@@ -39,8 +48,7 @@ fn read_mounts(
         td_alloc::extend_from_slice_in(a, &mut bytes, part)
             .map_err(|_| io::ErrorKind::OutOfMemory)?;
     }
-    let text = String::from_utf8(bytes).map_err(|_| io::ErrorKind::InvalidData)?;
-    Mounts::parse(text).ok_or_else(|| io::ErrorKind::InvalidData.into())
+    String::from_utf8(bytes).map_err(|_| io::ErrorKind::InvalidData.into())
 }
 
 fn mounts(path: &std::path::Path, bytes: Vec<u8>) -> Result<Mounts, String> {

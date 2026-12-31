@@ -2714,12 +2714,14 @@ fn build_desktop_td_svc_conf() -> String {
          console=yes\n\
          \n\
          # Extra volumes (td-disks/DESIGN.md): never waits for a disk, and\n\
-         # nothing requires it, so an absent volume costs the boot nothing.\n\
+         # nothing waits for it, so an absent or slow volume costs the boot\n\
+         # nothing. td-disks gives each volume thirty minutes and says why;\n\
+         # the rest of timeout= is for reading what the disks hold.\n\
          [volumes]\n\
          type=oneshot\n\
          exec=/bin/td-disks mount-all\n\
          after=td-firstboot\n\
-         timeout=120\n\
+         timeout=2400\n\
          log=/var/log/svc/volumes.log\n\
          \n\
          # Removable media (td-disks/DESIGN.md): root owns every mount and\n\

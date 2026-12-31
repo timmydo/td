@@ -100,7 +100,8 @@ const ADMITTED: u8 = 2;
 const SAVED: &str = "/var/lib/td/hostname";
 /// How long presentation and commit may take after selection.
 const CONSENT: Duration = Duration::from_secs(120);
-/// How long `td-disks apply` may take to mount or unmount one volume.
+/// `td-disks apply` answers within forty-five seconds, whether or not its
+/// mount is done, and starts none later: ended here, it changed nothing.
 const VOLUME_APPLY: Duration = Duration::from_secs(60);
 /// How long `td-disks approve-write` may take to reach the waiting writer.
 /// The write itself is not waited for.
@@ -1025,7 +1026,7 @@ impl Change {
             self.backoff.approved()?;
             let mut command = Command::new("/bin/td-disks");
             command.arg("apply").args(change.words());
-            // Mounting a large or multi-device filesystem can take a while.
+            // A mount that takes longer goes on by itself.
             self.helper = Some(Inspection::printing(command, 511, VOLUME_APPLY)?);
             self.result = None;
             return Ok(());
