@@ -814,3 +814,32 @@ fn a_review_counts_once_its_commits_are_pushed_again() {
     assert_eq!(still(&f, TOPIC, &old).as_deref(), Some("running\n"));
     assert!(posted(&f, "critic", &taken, ""));
 }
+
+/// `rest` ends what the reviewer does not name and takes nothing.
+#[test]
+#[ignore = "requires host Git"]
+fn a_reviewer_that_rests_keeps_only_what_it_names() {
+    let (f, base) = world("branch", RULES);
+    f.run(AUTO);
+    let topics = [0, 1, 2].map(|n| beside(&f, &base, n));
+    f.run(PREPARE);
+    let stand = || topics.each_ref().map(|t| stands_of(&f, t));
+    let one = take(&f, "critic").unwrap();
+    take_beside(&f, "critic", &[&one]).unwrap();
+    assert_eq!(stand(), ["reviewing", "reviewing", "wanted"]);
+    let [topic, tip, _] = &one;
+    let rest = |names: &str| {
+        let out = ask(
+            &f,
+            "critic",
+            &format!("review-next td.git rest{names}"),
+            b"",
+        );
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(out.stdout, b"none\n");
+    };
+    rest(&format!(" {topic} {tip}"));
+    assert_eq!(stand(), ["reviewing", "wanted", "wanted"]);
+    rest("");
+    assert_eq!(stand(), ["wanted", "wanted", "wanted"]);
+}

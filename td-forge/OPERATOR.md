@@ -1657,10 +1657,18 @@ td-forge reviewer enable
 [Watch and stop it](#run-the-worker-and-the-reviewer-on-a-devbox) with
 the check worker. Reviews it had taken when it was cut off are offered
 again after 45 minutes, or at once when it serves again. Its log says why
-a review failed. If the CLI asks to sign in, do so outside the program,
-whose service keeps running, and ask for the review again. After an
+a review failed. After an
 update of the machine, build `td-builder` again if the log or `check`
 says that the CLI did not start in the sandbox.
+
+After the CLI failed on two different pushes in a row the reviewer takes no
+more work, and the forge's **Devboxes** page says **Needs you** beside it
+([why](DESIGN.md#when-the-reviewer-needs-you)). `td-forge reviewer status`
+there shows what the CLI said last. Mostly its login ran out: start the CLI
+yourself, sign in, and run `td-forge reviewer enable`. The service need not
+be stopped for that. For a reviewer in a td-sandbox, sign in with
+`td-sandbox shell reviewer` and run `enable` outside. Ask again for a review
+that shows as failed.
 
 To have it give several reviews at once, up to four, under the same key,
 [stop it](#run-the-worker-and-the-reviewer-on-a-devbox), which lets the

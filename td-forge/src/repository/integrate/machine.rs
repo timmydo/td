@@ -47,6 +47,9 @@ pub(super) struct Report<'a> {
     pub memory: Option<(u64, u64)>,
     /// Free and in all, in GiB.
     pub disk: Option<(u64, u64)>,
+    /// Its reviewer gives no reviews until a person acts: DESIGN.md, "When
+    /// the reviewer needs you".
+    pub paused: Option<()>,
     /// The largest build folders, in MiB and by branch.
     folders: [Option<(u64, &'a str)>; FOLDERS],
     /// Their lines, if td-mux could be asked.
@@ -75,6 +78,7 @@ impl<'a> Report<'a> {
                 "load" => once(&mut report.load, load(value)?)?,
                 "memory" => once(&mut report.memory, part(value)?)?,
                 "disk" => once(&mut report.disk, part(value)?)?,
+                "reviews" => once(&mut report.paused, (value == "paused").then_some(())?)?,
                 "build-folders" => {
                     let found = folder(value)?;
                     if let Some(slot) = report.folders.iter_mut().find(|f| f.is_none()) {
@@ -171,12 +175,14 @@ fn add(
 }
 
 /// Writes the report of this machine and of the account that runs this, with
-/// the disk that `dir` is on and the build `folders`. What cannot be told is
-/// left out, and what a program had not said when all this is `over`.
+/// the disk that `dir` is on, the build `folders` and whether its reviewer is
+/// `paused`. What cannot be told is left out, and what a program had not said
+/// when all this is `over`.
 fn gather<'a>(
     name: Option<&str>,
     dir: &Path,
     folders: &ready::Largest,
+    paused: bool,
     over: impl Fn() -> bool,
     buf: &'a mut [u8; LIMIT],
 ) -> Result<&'a str, Failure> {
@@ -210,6 +216,9 @@ fn gather<'a>(
     if let Ok((free, all)) = ready::disk(dir) {
         let (free, all) = (free >> 30, all >> 30);
         add(&mut out, |out| writeln!(out, "disk {free} {all}"));
+    }
+    if paused {
+        add(&mut out, |out| writeln!(out, "reviews paused"));
     }
     for folder in folders.iter().flatten() {
         let (mib, name) = (folder.mib, folder.name.as_str());
@@ -288,6 +297,7 @@ pub(super) fn sent(mut child: Child, text: &str, over: impl Fn() -> bool) -> boo
 pub(super) fn keep_telling(
     name: Option<&str>,
     dir: &Path,
+    paused: impl Fn() -> bool,
     tell: impl Fn(&str) -> bool,
     over: impl Fn() -> bool,
 ) {
@@ -295,7 +305,7 @@ pub(super) fn keep_telling(
     let mut told = true;
     while !over() {
         let mut buf = [0; LIMIT];
-        let text = gather(name, dir, &ready::largest(), &over, &mut buf);
+        let text = gather(name, dir, &ready::largest(), paused(), &over, &mut buf);
         // It may lack what there was no time for.
         if over() {
             break;
@@ -356,6 +366,7 @@ pub(crate) fn run(
         name.as_deref(),
         Path::new(&dir),
         &folders,
+        false,
         || false,
         &mut buf,
     )?;
@@ -527,7 +538,7 @@ mod tests {
             true
         };
         let over = || asked.replace(asked.get() + 1) > 0;
-        keep_telling(Some("box"), Path::new("."), tell, over);
+        keep_telling(Some("box"), Path::new("."), || false, tell, over);
         assert!(!told.get() && asked.get() > 1);
     }
 
@@ -549,11 +560,21 @@ mod tests {
         {
             *slot = folder;
         }
-        let text = gather(Some("box"), Path::new("."), &folders, || false, &mut buf)
-            .ok()
-            .unwrap();
+        let text = gather(
+            Some("box"),
+            Path::new("."),
+            &folders,
+            true,
+            || false,
+            &mut buf,
+        )
+        .ok()
+        .unwrap();
         let report = Report::parse(text).unwrap();
         assert_eq!(report.name, Some("box"));
+        assert_eq!(report.paused, Some(()));
+        assert!(Report::parse("reviews paused\nreviews paused\n").is_none());
+        assert!(Report::parse("reviews other\n").is_none());
         let folders: Vec<_> = report.folders().collect();
         assert_eq!(folders, [(900, "work/big"), (7, "small")]);
         assert!(report.load.is_some() && report.memory.is_some() && report.disk.is_some());

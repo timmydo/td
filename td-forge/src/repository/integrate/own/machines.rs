@@ -88,6 +88,12 @@ impl Key {
         self.live || self.fresh(now)
     }
 
+    /// Whether it said of late that it gives no reviews until a person acts.
+    pub(in super::super) fn needs_you(&self, now: u64) -> bool {
+        let paused = |report: Report<'_>| report.paused.is_some();
+        self.kind == Kind::Reviewer && self.fresh(now) && self.report().is_some_and(paused)
+    }
+
     /// In milliseconds, 0 for never.
     pub(in super::super) fn last_ms(&self) -> u64 {
         self.seen_ms.max(self.told_ms())
@@ -311,6 +317,7 @@ pub(in super::super) fn print(
     )?;
     writeln!(out, "# key role name state last-seen running")?;
     writeln!(out, "# no-room free-gb needed-gb")?;
+    writeln!(out, "# needs-you, of a reviewer that paused")?;
     writeln!(
         out,
         "# report time host account system load cores memory-free memory-mib disk-free disk-gib"
@@ -335,6 +342,9 @@ pub(in super::super) fn print(
             )?;
             if let Some(short) = &key.short {
                 writeln!(out, "no-room {} {}", short.free, short.needed)?;
+            }
+            if key.needs_you(now) {
+                writeln!(out, "needs-you")?;
             }
             let Some(r) = key.report() else {
                 continue;

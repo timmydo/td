@@ -1103,3 +1103,242 @@ fn it_is_not_turned_on_while_it_ends() {
     assert_eq!(broken, 2, "{text}");
     boxes.good(&["enable"]);
 }
+
+/// A branch of its own on main. Its commit is a second younger than any
+/// other's, so it is known from theirs.
+fn apart(f: &Fixture, base: &str, n: usize) -> String {
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    wanted::beside(f, base, n)
+}
+
+/// An account whose service directory is set up and on, with a CLI that
+/// gives no verdict while `broken` is there.
+fn signed_out(f: &Fixture) -> Account {
+    let cli = "[ ! -e \"$HOME/.agy/broken\" ] || { echo 'Sign in again.' >&2; exit 1; }\n\
+               echo Fine.; echo VERDICT approve";
+    let account = Account::new(f, cli);
+    let home = account.home.path();
+    fs::create_dir(home.join(".config")).unwrap();
+    fs::rename(home.join("reviewer"), home.join(".config/td-reviewer")).unwrap();
+    fs::write(home.join(".agy/broken"), "").unwrap();
+    account
+}
+
+/// The service of `account`, its log in the home.
+fn service(account: &Account) -> Serving {
+    let home = account.home.path();
+    let log = fs::File::create(home.join("log")).unwrap();
+    let child = own(home, &home.join("bin"), &["serve"]).stderr(log).spawn();
+    Serving(child.unwrap())
+}
+
+/// A CLI that has to sign in again fails on every push. After two of them the
+/// program takes no more, posts nothing, says that it needs a person, also
+/// after a restart, and goes on once that person was there.
+#[test]
+#[ignore = "requires host Git"]
+fn after_two_different_pushes_in_a_row_it_needs_a_person() {
+    let (f, base) = world("branch", RULES);
+    f.run(AUTO);
+    let topics = [0, 1, 2].map(|n| apart(&f, &base, n));
+    f.run(PREPARE);
+    let account = signed_out(&f);
+    let home = account.home.path();
+    let status = || said(&mut own(home, &home.join("bin"), &["status"])).1;
+    let machines = || f.run(&["machines", "repo"]);
+    let begun = || {
+        let log = fs::read_to_string(home.join("log")).unwrap();
+        log.matches("reviewer: begins ").count()
+    };
+    let stand = || topics.each_ref().map(|t| wanted::stands_of(&f, t));
+    let first = service(&account);
+    until("its word", || status().contains("on, but it needs you"));
+    let told = status();
+    assert!(told.contains("\npaused: 20"), "{told}");
+    assert!(told.contains("the CLI's end: Sign in again."), "{told}");
+    until("its forge", || !stand().contains(&"reviewing".to_owned()));
+    let tried = begun();
+    // Neither counts as reviewed, and the third was not taken.
+    let after = stand();
+    assert!(!after.contains(&"none".to_owned()), "{after:?}");
+    for topic in &topics {
+        let said = f.run(&["reviews", "repo", topic]);
+        assert_eq!(said.lines().count(), 1, "{said}");
+    }
+    until("the page's word", || machines().contains("\nneeds-you\n"));
+    std::thread::sleep(std::time::Duration::from_secs(5));
+    assert_eq!(begun(), tried);
+    // By now the forge says that nobody asks for the others.
+    until("no reviewer", || {
+        stand() == ["failed", "offline", "offline"]
+    });
+    // Starting it again changes nothing.
+    drop(first);
+    let _second = service(&account);
+    let log = || fs::read_to_string(home.join("log")).unwrap();
+    until("its word again", || log().contains("needs you"));
+    std::thread::sleep(std::time::Duration::from_secs(5));
+    assert_eq!(begun(), 0);
+    // It goes on while it runs, and forgets what was.
+    fs::remove_file(home.join(".agy/broken")).unwrap();
+    let (good, text) = said(&mut own(home, &home.join("bin"), &["enable"]));
+    assert!(good, "{text}");
+    let [.., third] = &topics;
+    let given = format!("reviewer: approve {third} ");
+    until("a review", || log().contains(&given));
+    let told = status();
+    assert!(told.starts_with("reviewer: on, running\n"), "{told}");
+    assert!(!told.contains("paused"), "{told}");
+    assert!(!home.join(".config/td-reviewer/failing").exists());
+}
+
+/// What shares a commit is one push for this: pushed again after an amend or
+/// a rebase, or stacked on the one that failed.
+#[test]
+#[ignore = "requires host Git"]
+fn one_bad_commit_alone_never_stops_it() {
+    let (f, base) = world("branch", RULES);
+    f.run(AUTO);
+    let account = signed_out(&f);
+    let home = account.home.path();
+    let dir = home.join(".config/td-reviewer");
+    let once = || {
+        let mut cmd = own(home, &home.join("bin"), &["serve"]);
+        said(cmd.arg(&dir).arg("once"))
+    };
+    let fails = |topic: &str| {
+        f.run(PREPARE);
+        let (good, text) = once();
+        assert!(!good, "{text}");
+        assert!(text.contains(&format!("failed {topic} ")), "{text}");
+    };
+    let paused = || dir.join("paused").exists();
+    let bad = apart(&f, &base, 0);
+    fails(&bad);
+    assert!(dir.join("failing").exists() && !paused());
+    fails(&bad);
+    // The same commit, amended.
+    f.git(&["branch", "my-again", "my-beside-0"]);
+    f.git(&["checkout", "-q", "my-again"]);
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let again = "refs/heads/work/again";
+    f.git(&["commit", "-q", "--amend", "-m", "said better"]);
+    f.run(&["fork-ref", "repo", MAIN, &base, again]);
+    let receive = format!(r#"--receive-pack="$TD_FORGE_TEST" receive-pack {again}"#);
+    let url = format!("file://{}/repo", f.scratch.path().display());
+    let to = format!("HEAD:{again}");
+    git_run(f.scratch.path(), &["push", &receive, &url, &to], f.db.run());
+    fails(again);
+    fails(again);
+    // Another commit on top of it.
+    f.git(&["branch", "my-upper", "my-beside-0"]);
+    let upper = "refs/heads/work/upper";
+    group::push_on(&f, &base, upper, "b/y.rs", "other\n");
+    fails(upper);
+    fails(upper);
+    assert!(!paused());
+    // A verdict in between starts the count anew.
+    fs::remove_file(home.join(".agy/broken")).unwrap();
+    apart(&f, &base, 1);
+    f.run(PREPARE);
+    let (good, text) = once();
+    assert!(good && text.contains("approve "), "{text}");
+    assert!(!dir.join("failing").exists());
+    fs::write(home.join(".agy/broken"), "").unwrap();
+    let last = apart(&f, &base, 2);
+    fails(&last);
+    assert!(dir.join("failing").exists() && !paused());
+    // The next one is another push in a row.
+    fails(&last);
+    fails(&apart(&f, &base, 3));
+    assert!(paused());
+}
+
+/// Failures of the forge, the network or Git are no failures of the CLI.
+#[test]
+#[ignore = "requires host Git"]
+fn only_the_cli_counts_for_a_pause() {
+    let (f, base) = world("branch", RULES);
+    f.run(AUTO);
+    for n in [0, 1] {
+        apart(&f, &base, n);
+    }
+    f.run(PREPARE);
+    let account = signed_out(&f);
+    let home = account.home.path();
+    fs::remove_file(home.join(".agy/broken")).unwrap();
+    let dir = home.join(".config/td-reviewer");
+    let ssh = home.join("bin/ssh");
+    let text = fs::read_to_string(&ssh).unwrap();
+    let text = text.strip_prefix("#!/bin/sh\n").unwrap();
+    let refusal = "for last; do :; done\ncase $last in review-bundle*) exit 1;; esac\n";
+    script(&ssh, &format!("{refusal}{text}"));
+    for _ in 0..3 {
+        let mut cmd = own(home, &home.join("bin"), &["serve"]);
+        let (good, text) = said(cmd.arg(&dir).arg("once"));
+        assert!(!good && text.contains("did not give the commits"), "{text}");
+    }
+    assert!(!dir.join("failing").exists() && !dir.join("paused").exists());
+}
+
+/// The first failure is kept over a file that has no commits, as one that
+/// lost its text with the machine's power, so that the second one counts.
+#[test]
+#[ignore = "requires host Git"]
+fn an_empty_record_of_failures_starts_anew() {
+    let (f, base) = world("branch", RULES);
+    f.run(AUTO);
+    let account = signed_out(&f);
+    let home = account.home.path();
+    let dir = home.join(".config/td-reviewer");
+    fs::write(dir.join("failing"), "").unwrap();
+    for n in [0, 1] {
+        assert!(!dir.join("paused").exists());
+        let topic = apart(&f, &base, n);
+        f.run(PREPARE);
+        // Both its tries, so that the next one is offered after it.
+        for _ in 0..2 {
+            let mut cmd = own(home, &home.join("bin"), &["serve"]);
+            let (good, text) = said(cmd.arg(&dir).arg("once"));
+            assert!(
+                !good && text.contains(&format!("failed {topic} ")),
+                "{text}"
+            );
+        }
+    }
+    assert!(dir.join("paused").exists());
+}
+
+/// A forge that answers again while no work is taken is no longer said to be
+/// away.
+#[test]
+#[ignore = "requires host Git"]
+fn a_forge_that_is_back_is_seen_in_a_pause_too() {
+    let (f, _) = wanted();
+    let account = signed_out(&f);
+    let home = account.home.path();
+    let dir = home.join(".config/td-reviewer");
+    script(
+        &home.join("bin/agy"),
+        "echo x > \"$HOME/.agy/begun\"\n\
+         while [ ! -e \"$HOME/.agy/go\" ]; do sleep 0.1; done\nexit 1",
+    );
+    let conf = fs::read_to_string(dir.join("reviewer.conf")).unwrap();
+    let conf = conf.replace("timeout 60", "timeout 300\nparallel 2");
+    fs::write(dir.join("reviewer.conf"), conf).unwrap();
+    // Another push failed before.
+    fs::write(dir.join("failing"), "1 other@example.test\n").unwrap();
+    let _serving = service(&account);
+    until("a run", || home.join(".agy/begun").exists());
+    let (ssh, gone) = (home.join("bin/ssh"), home.join("bin/ssh.gone"));
+    fs::rename(&ssh, &gone).unwrap();
+    script(&ssh, "exit 255\n");
+    let status = || said(&mut own(home, &home.join("bin"), &["status"])).1;
+    until("no forge", || status().contains("cannot ask for work"));
+    fs::write(home.join(".agy/go"), "").unwrap();
+    until("the pause", || status().contains("it needs you"));
+    assert!(status().contains("cannot ask for work"), "{}", status());
+    fs::rename(&gone, &ssh).unwrap();
+    until("the forge", || !status().contains("cannot ask for work"));
+    assert!(status().contains("it needs you"), "{}", status());
+}

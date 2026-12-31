@@ -24,6 +24,13 @@ const CONF: &str = "reviewer.conf";
 const REVIEWED_LAST: &str = "last-review";
 const FAILED_LAST: &str = "last-failure";
 const UNASKED: &str = "unasked";
+/// The commits of the first push that the CLI failed on since it last gave a
+/// verdict.
+const FAILING: &str = "failing";
+/// There while no work is taken until a person acts, and says why.
+const PAUSED: &str = "paused";
+/// Room for a push's commits, some 1500. More are compared with none.
+const COMMITS: usize = 64 << 10;
 const NOTE: usize = 10 << 10;
 /// What the forge lets a request for work wait, below its limit.
 const WAIT: &str = "40";
@@ -210,6 +217,8 @@ struct Reviewer<'a> {
     home: &'a Path,
     /// Held to bring the copy of main up to date.
     base: Mutex<()>,
+    /// Held to count a failure of the CLI.
+    failures: Mutex<()>,
 }
 
 fn home() -> Result<PathBuf, Failure> {
@@ -336,6 +345,8 @@ struct Run<'scope> {
 /// it said ended if it failed.
 struct Spent {
     peak: u64,
+    /// It gave no verdict, and nobody stopped it.
+    failed: bool,
     end: [u8; 1 << 10],
     used: usize,
 }
@@ -344,6 +355,7 @@ impl Default for Spent {
     fn default() -> Self {
         Self {
             peak: 0,
+            failed: false,
             end: [0; 1 << 10],
             used: 0,
         }
@@ -351,7 +363,8 @@ impl Default for Spent {
 }
 
 impl Spent {
-    fn end(&mut self, text: &[u8]) {
+    fn failed(&mut self, text: &[u8]) {
+        self.failed = true;
         let text = text.trim_ascii();
         let last = text.get(text.len().saturating_sub(self.end.len())..);
         let last = last.unwrap_or_default();
@@ -446,6 +459,10 @@ impl Reviewer<'_> {
     }
 
     fn git(&self, dir: &Path, args: &[&str]) -> Result<(), Failure> {
+        self.git_into(dir, args, Stdio::null())
+    }
+
+    fn git_into(&self, dir: &Path, args: &[&str], out: Stdio) -> Result<(), Failure> {
         let mut ssh = [0; 1024];
         let mut words = io::Cursor::new(ssh.as_mut_slice());
         write!(words, "ssh -i {}", self.config.key)?;
@@ -466,7 +483,7 @@ impl Reviewer<'_> {
             .args(["-c", "core.hooksPath=/dev/null"])
             .args(args)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(out)
             .status()?;
         if !done.success() {
             return Err(wrong("Git could not make the checkout"));
@@ -708,7 +725,6 @@ impl Reviewer<'_> {
         result.map(drop)
     }
 
-    /// The verdict posted, or none if the push needs no review any more.
     fn attempt(
         &self,
         admission: &impl Reservations,
@@ -721,24 +737,45 @@ impl Reviewer<'_> {
         let job = ready::child_path(work.path(), "job", &mut buf)?;
         fs::create_dir(job)?;
         self.check_out(work.path(), job, offer)?;
+        // Before the CLI can write there.
+        let mut buf = [0; 4096];
+        let own = ready::child_path(work.path(), "commits", &mut buf)?;
+        self.commits(job, File::create_new(own)?)?;
+        let result = self.judge(admission, work.path(), offer, spent);
+        if spent.failed {
+            if let Err(e) = self.failed(admission, own, offer) {
+                report(Some(&offer.topic), e);
+            }
+        }
+        // It is given, whatever stays of it here.
+        if let (Ok(_), Err(e)) = (&result, work.cleanup()) {
+            report(Some(&offer.topic), e.into());
+        }
+        result
+    }
+
+    /// The verdict posted on the checkout in `work`, or none if the push
+    /// needs no review any more.
+    fn judge(
+        &self,
+        admission: &impl Reservations,
+        work: &Path,
+        offer: &Offer,
+        spent: &mut Spent,
+    ) -> Result<Option<&'static str>, Failure> {
         let mut reply = td_alloc::filled_vec(admission, sandbox::REPLY + 1, 0u8)
             .map_err(|_| refs::Error::Allocation)?;
         let mut wanted = Inquiry::new(ASK, |answer| self.ask(offer, answer));
-        let used = self.run(
-            admission,
-            work.path(),
-            offer,
-            &mut reply,
-            spent,
-            &mut || wanted.ended(),
-        )?;
+        let used = self.run(admission, work, offer, &mut reply, spent, &mut || {
+            wanted.ended()
+        })?;
         let Some(used) = used else {
             return Ok(None);
         };
         let reply = reply.get(..used).ok_or_else(invalid)?;
         let Some((text, verdict)) = verdict(reply) else {
             let end = reply.get(used.saturating_sub(512)..).unwrap_or(reply);
-            spent.end(end);
+            spent.failed(end);
             eprintln!(
                 "td-forge reviewer: {}: it ended: {}",
                 offer.topic.escape_debug(),
@@ -748,12 +785,85 @@ impl Reviewer<'_> {
                 "the reply has no text and last line `VERDICT approve|comment|wait`",
             ));
         };
-        let taken = self.post(offer, text, verdict)?;
-        // It is given, whatever stays of it here.
-        if let Err(e) = work.cleanup() {
-            report(Some(&offer.topic), e.into());
+        if let Err(e) = self.works() {
+            report(Some(&offer.topic), e);
         }
-        Ok(taken.then_some(verdict))
+        Ok(self.post(offer, text, verdict)?.then_some(verdict))
+    }
+
+    /// The commits under review into `out`, a line for each that stays the
+    /// same when the commit is amended, rebased or merged by the forge.
+    fn commits(&self, job: &Path, out: File) -> Result<(), Failure> {
+        let mut buf = [0; 4096];
+        let repo = ready::child_path(job, "repo", &mut buf)?;
+        let range = "refs/heads/main..refs/heads/review";
+        self.git_into(repo, &["log", "--format=%at %ae", range], out.into())
+    }
+
+    /// The CLI gave a verdict, so it works.
+    fn works(&self) -> Result<(), Failure> {
+        let _turn = self.failures.lock().unwrap_or_else(PoisonError::into_inner);
+        forget(self.dir, FAILING)?;
+        Ok(forget(self.dir, PAUSED)?)
+    }
+
+    /// Pause if the CLI failed on another push before, and gave no verdict
+    /// since. One that shares a commit is no other: it was pushed again or is
+    /// stacked on it, and the fault may be in that commit.
+    fn failed(
+        &self,
+        admission: &impl Reservations,
+        commits: &Path,
+        offer: &Offer,
+    ) -> Result<(), Failure> {
+        let _turn = self.failures.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.paused() {
+            return Ok(());
+        }
+        let room =
+            || td_alloc::filled_vec(admission, COMMITS, 0u8).map_err(|_| refs::Error::Allocation);
+        let (mut now, mut buf) = (room()?, [0; 4096]);
+        let now = match crate::memory::read_text(File::open(commits)?, &mut now) {
+            // Too many, or an author that is no text.
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => return Ok(()),
+            now => now?,
+        };
+        if now.is_empty() {
+            return Ok(());
+        }
+        let mut before = room()?;
+        let before = match File::open(self.path(FAILING, &mut buf)?) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => "",
+            // One that lost its text with the machine's power counts as none.
+            first => crate::memory::read_text(first?, &mut before).unwrap_or_default(),
+        };
+        if before.is_empty() {
+            let dir = directory(self.dir)?;
+            return Ok(td_fs::replace_cache(
+                &dir,
+                FAILING.as_ref(),
+                now.as_bytes(),
+            )?);
+        }
+        let shared = before.lines().any(|line| now.lines().any(|l| l == line));
+        if shared {
+            return Ok(());
+        }
+        self.note(
+            PAUSED,
+            format_args!(
+                "its CLI gave no verdict on two different pushes in a row, last on {}",
+                offer.topic.escape_debug()
+            ),
+        );
+        // The count starts anew once a person ends the pause.
+        Ok(forget(self.dir, FAILING)?)
+    }
+
+    fn paused(&self) -> bool {
+        let mut buf = [0; 4096];
+        let there = self.path(PAUSED, &mut buf).and_then(|p| p.try_exists());
+        there.unwrap_or(false)
     }
 
     /// Where a `state` directory really is: in the home, and not all of it
@@ -851,7 +961,7 @@ impl Reviewer<'_> {
                 })
                 .is_ok_and(|child| machine::sent(child, text, over))
         };
-        machine::keep_telling(machine, self.dir, tell, over);
+        machine::keep_telling(machine, self.dir, || self.paused(), tell, over);
     }
 
     fn serve_in<'scope>(
@@ -863,6 +973,7 @@ impl Reviewer<'_> {
         let mut runs = [const { None::<Run<'_>> }; RUNS];
         let mut idle = None::<Idle<'_>>;
         let mut pause = Duration::ZERO;
+        let mut resting = None::<Resting>;
         // What an earlier run could not ask says nothing of this one.
         self.asked(Ok(()));
         loop {
@@ -872,6 +983,19 @@ impl Reviewer<'_> {
             }
             for slot in &mut runs {
                 slot.take_if(|run| run.thread.is_finished());
+            }
+            if self.paused() {
+                let resting = resting.get_or_insert_with(Resting::begin);
+                let answers = resting.tell(&runs, || self.next(admission, "rest", &runs).map(drop));
+                if answers && !pause.is_zero() {
+                    self.asked(Ok(()));
+                    pause = Duration::ZERO;
+                }
+                std::thread::sleep(Duration::from_secs(1));
+                continue;
+            }
+            if resting.take().is_some() {
+                eprintln!("td-forge reviewer: takes work again");
             }
             if runs.iter().flatten().count() >= self.config.parallel {
                 std::thread::sleep(Duration::from_secs(1));
@@ -914,7 +1038,7 @@ impl Reviewer<'_> {
                         self.asked(Err(&e));
                         report(None, e);
                     }
-                    pause = (pause * 2).clamp(Duration::from_secs(5), Duration::from_secs(60));
+                    pause = later(pause);
                     pause
                 }
             };
@@ -939,11 +1063,71 @@ impl Reviewer<'_> {
                 };
                 if let Err(e) = self.review(admission, &offer) {
                     report(Some(&offer.topic), e);
-                    rest(conf, REST);
+                    if !self.paused() {
+                        rest(conf, REST);
+                    }
                 }
             })?;
         Ok(Idle { hand, thread })
     }
+}
+
+/// The time in which no work is taken. The forge is told which reviews still
+/// run, so that it shows no other push as under review.
+struct Resting {
+    /// How many ran when it was last told.
+    told: Option<usize>,
+    /// Not before this it is tried again, after so long.
+    next: Instant,
+    wait: Duration,
+}
+
+impl Resting {
+    fn begin() -> Self {
+        eprintln!(
+            "td-forge reviewer: takes no work and needs you: its CLI gave no verdict on two \
+             different pushes in a row. Mend that, then run `td-forge reviewer enable` or delete \
+             the file `{PAUSED}` of its directory"
+        );
+        Self {
+            told: None,
+            next: Instant::now(),
+            wait: Duration::ZERO,
+        }
+    }
+
+    /// `tell` the forge once for each time a review ended. It takes the
+    /// names of all but one. Whether it was told now.
+    fn tell(
+        &mut self,
+        runs: &[Option<Run<'_>>],
+        tell: impl FnOnce() -> Result<(), Failure>,
+    ) -> bool {
+        let count = runs.iter().flatten().count();
+        if count >= RUNS || self.told == Some(count) || Instant::now() < self.next {
+            return false;
+        }
+        match tell() {
+            Ok(()) => {
+                self.told = Some(count);
+                self.wait = Duration::ZERO;
+                true
+            }
+            Err(e) => {
+                if self.wait.is_zero() {
+                    report(None, e);
+                }
+                self.wait = later(self.wait);
+                self.next = Instant::now() + self.wait;
+                false
+            }
+        }
+    }
+}
+
+/// The next wait for a forge that did not answer after `wait`.
+fn later(wait: Duration) -> Duration {
+    (wait * 2).clamp(Duration::from_secs(5), Duration::from_secs(60))
 }
 
 fn forget(dir: &Path, name: &str) -> io::Result<()> {
@@ -1083,6 +1267,7 @@ fn with_setup(
         dir,
         home,
         base: Mutex::new(()),
+        failures: Mutex::new(()),
     })
 }
 

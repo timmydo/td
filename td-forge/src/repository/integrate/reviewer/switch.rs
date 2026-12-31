@@ -160,6 +160,9 @@ fn enable(home: &Path, dir: &Path, name: Option<&str>) -> Result<(), Failure> {
         }
         None => {
             check_setup(home, dir)?;
+            // The person has seen to it. One that runs goes on by itself.
+            forget(dir, FAILING)?;
+            forget(dir, PAUSED)?;
             if SETUP.stands(dir)? != Stands::On {
                 SETUP.turn(dir, true)?;
             }
@@ -212,6 +215,7 @@ fn disable(dir: &Path) -> Result<(), Failure> {
 
 /// What the program last wrote of itself, each under its own words.
 const NOTES: &[(&str, &str)] = &[
+    ("paused", PAUSED),
     ("last review", REVIEWED_LAST),
     ("last failure", FAILED_LAST),
     ("cannot ask for work since", UNASKED),
@@ -233,9 +237,12 @@ fn status(home: &Path, dir: &Path) -> Result<(), Failure> {
         };
     }
     let runs = managed::active(&directory(dir)?)?;
+    let paused = ready::child_path(dir, PAUSED, &mut [0; 4096])?.try_exists()?;
     println!(
         "reviewer: {}",
         match (SETUP.stands(dir)?, runs) {
+            (Stands::On, _) if paused =>
+                "on, but it needs you: mend its CLI, then `td-forge reviewer enable`",
             (Stands::On, true) => "on, running",
             (Stands::On, false) => "on, not running",
             (_, true) => "off, ending its last reviews",

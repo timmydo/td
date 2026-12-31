@@ -277,7 +277,7 @@ impl Reviewer<'_> {
         }
         if let Some(why) = why {
             let note = kept.get(..noted?).ok_or_else(invalid)?;
-            spent.end(note);
+            spent.failed(note);
             eprintln!(
                 "td-forge reviewer: {}: its errors ended: {}",
                 offer.topic.escape_debug(),

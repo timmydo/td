@@ -675,7 +675,8 @@ fn asks(db: &mut Db<'_>, reviewer: &str, live: &[Option<(&str, &str)>]) -> Resul
 /// that is asked for and take it. The names are of the reviews that this
 /// reviewer still runs. Asking ends every other that it had taken, so a run
 /// that failed, an offer that was lost and a program that started again
-/// need no report. `test` takes and ends nothing.
+/// need no report. `rest` in place of SECONDS ends them and takes none.
+/// `test` takes and ends nothing.
 pub(in crate::repository) fn next<'a>(
     admission: &impl Reservations,
     path: &Path,
@@ -698,6 +699,7 @@ pub(in crate::repository) fn next<'a>(
     }
     let wait = match word {
         "test" if live == [None; RUNS - 1] => None,
+        "rest" => Some(0),
         _ => Some(previous_number(word)?),
     };
     if wait.is_some_and(|n| n > LONGEST_WAIT) {
@@ -731,6 +733,10 @@ pub(in crate::repository) fn next<'a>(
         known(db)?;
         asks(db, reviewer, &live)
     })?;
+    if word == "rest" {
+        writeln!(out, "none")?;
+        return Ok(out.flush()?);
+    }
     let end = Instant::now() + Duration::from_secs(wait);
     let mut races = 0;
     let mut aside = Vec::new();

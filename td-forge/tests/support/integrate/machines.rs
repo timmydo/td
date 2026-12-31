@@ -530,3 +530,29 @@ fn the_page_is_the_owner_s_and_says_what_is_not_set_up() {
     let asked = review::response(review::request(&f, "devboxes").output().unwrap(), 400);
     assert!(!asked.contains("Devboxes"), "{asked}");
 }
+
+/// A reviewer that takes no work says so on the page, for as long as that is
+/// news. Another key cannot say it.
+#[test]
+#[ignore = "requires host Git"]
+fn a_reviewer_that_paused_needs_the_owner() {
+    let f = known();
+    let (_service, site) = site(&f);
+    let text = "machine box2\nreviews paused\nsessions 0\n";
+    assert!(reviewer(&f, text) && builder(&f, "box", text));
+    let said = told(&f);
+    assert_eq!(said.matches("needs-you").count(), 1, "{said}");
+    assert!(
+        said.contains("key reviewer critic online 0\nneeds-you\n"),
+        "{said}"
+    );
+    let page = devboxes(&site);
+    assert_eq!(page.matches("Needs you").count(), 1, "{page}");
+    assert!(page.contains("badge needs\">Needs you"), "{page}");
+    assert!(page.contains("td-forge reviewer enable"), "{page}");
+    age(&f, "reviewer-critic", 300);
+    assert!(!told(&f).contains("needs-you"));
+    assert!(!devboxes(&site).contains("Needs you"));
+    assert!(reviewer(&f, "machine box2\nsessions 0\n"));
+    assert!(!devboxes(&site).contains("Needs you"));
+}

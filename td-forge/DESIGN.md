@@ -2322,6 +2322,7 @@ system COMMIT
 load AVERAGE CORES
 memory FREE TOTAL
 disk FREE TOTAL
+reviews paused
 build-folders SIZE BRANCH
 sessions N
 session NAME attached|detached|unavailable
@@ -2331,7 +2332,9 @@ session NAME attached|detached|unavailable
 the one the program runs as, whose td-mux sessions follow, and `system` the
 commit of the td system that runs. The load is the average of the last
 minute, memory is in MiB and the disk, in GiB, the one that checks or reviews
-are built on, or DIR's. A `build-folders` line, of which at most ten come,
+are built on, or DIR's. `reviews paused` comes from a reviewer that
+[needs a person](#when-the-reviewer-needs-you), and the page then says
+**Needs you**. A `build-folders` line, of which at most ten come,
 says how many MiB the Cargo `target` folders of a branch take in a clone that
 the worker [clears](#room-on-the-disk). What the machine cannot tell is left
 out: without a `sessions` line td-mux did not answer within ten seconds, or
@@ -2412,7 +2415,8 @@ them it has.
 `machines` prints, for each row, `machine NAME --machine|label`, then for
 each of its keys `key builder|reviewer|agent NAME online|away LAST-SEEN
 RUNNING`, for a builder without [room](#room-on-the-disk) `no-room FREE NEEDED`
-in GiB, `report TIME HOST ACCOUNT SYSTEM LOAD CORES MEMORY-FREE MEMORY
+in GiB, for a reviewer that [needs a person](#when-the-reviewer-needs-you)
+`needs-you`, `report TIME HOST ACCOUNT SYSTEM LOAD CORES MEMORY-FREE MEMORY
 DISK-FREE DISK`, `build-folders MIB BRANCH` for each of the largest, and a
 `session NAME STATE` for each session. RUNNING is the
 number of checks or reviews the forge has given it.
@@ -4223,7 +4227,8 @@ passed without work. Otherwise it gives the oldest request whose push is
 prepared on the current main, or on a PR that is, as `wanted BRANCH TIP MAIN RESULT BYTES` and
 BYTES of prompt. While it waits it looks every five seconds, and it takes
 nothing once the session's input ends, so a reviewer that left is given
-none. `test` in place of SECONDS records nothing and answers `none`.
+none. `rest` in place of SECONDS takes none either, but ends what is not named,
+as any question does. `test` records nothing. Both answer `none`.
 A request that cannot be served, whatever the error, holds up no other: it
 is passed over until the reviewer asks again, and standard error, so the
 reviewer's log, names the push and the error.
@@ -4465,6 +4470,37 @@ before a `sandbox.off`.
 td-sandbox's network is `off` or `host`. The reviewer needs `host`, and so
 [what that leaves open](#the-reviewer), the home network and this
 machine's own services among it, stays open in a sandbox too.
+
+#### When the reviewer needs you
+
+A CLI whose login ran out fails on every push it is given, and each push has
+only two tries before its review shows as failed. So the program takes no
+more work once its CLI gave no verdict on two different pushes in a row, and
+waits for a person.
+
+- Only the CLI counts: the command failed, did not end in time, or its reply
+  is too long or has no verdict. A checkout that failed, a forge that did not
+  answer or take the review, and a run that was stopped change nothing.
+- Pushes that share a commit are not different, so one bad commit alone never
+  stops the reviewer: not when its branch is pushed again, amended or rebased,
+  and not when others are stacked on it. A commit is known again by its author
+  and author's time, which these keep. A push with more commits than 64 KiB
+  hold in that form, about 1500, is compared with none.
+- Any verdict starts the count anew.
+
+Meanwhile the reviews that run go on, and a verdict from one of them ends the
+pause. The forge is told with `review-next PROJECT rest` which ones run, so no
+push shows as under review that is not. No review is posted for a push the CLI
+failed on, and the pause itself counts no try. The program's report has
+`reviews paused`, for which the devboxes page says **Needs you** and
+`machines` has the line `needs-you`; `reviewer status` and the log say it too.
+A forge that does not know `rest` refuses it, and shows the last push as under
+review until its 45 minutes end.
+
+`reviewer enable` ends the pause and forgets the failures, whether the
+reviewer runs or not. A restart ends neither. For a DIR served by hand,
+deleting its file `paused` does the same. The file `failing` has the commits
+of the first push that failed, and goes when the pause begins.
 
 ### Comments on a PR
 
