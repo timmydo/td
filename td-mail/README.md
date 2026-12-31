@@ -1076,12 +1076,12 @@ is not as long as the server says all count as unexplained.
 
 What it says holds for the mail that was there all the while that the servers
 were asked for their lists. Mail that comes or goes meanwhile moves the others,
-but hides none of them: each part of a list begins a quarter before the end of
-the one before, and has to hold a message of it. If more than that went between
-the two, if the list more than doubled, or if it is not as long as the server
-says, it is read once more from its start. After three times the command ends,
-or reports how many messages are not listed. A message that comes meanwhile is
-for the next comparison.
+but hides none of them: each part of a list begins before the end of the one
+before, by a quarter of what the server gave last, and has to hold a message of
+it. If more than that went between the two, if the list more than doubled, or if
+it is not as long as the server says, it is read once more from its start. After
+three times the command ends, or reports how many messages are not listed. A
+message that comes meanwhile is for the next comparison.
 
 With `--read-all` every message is loaded from both servers, one at a time
 from each. That is twice the size of the account, and one request for each

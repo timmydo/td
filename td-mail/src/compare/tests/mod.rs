@@ -34,6 +34,8 @@ struct Fake {
     more: u64,
     /// What each time has behind its seconds.
     fraction: Option<&'static str>,
+    /// The most that it gives of a page, by how often it was asked.
+    gives: fn(usize) -> usize,
 }
 
 type Change = Box<dyn FnOnce(&mut Vec<Mail>) + Send>;
@@ -72,6 +74,7 @@ fn fake(all: &[&str], mail: &[Mail]) -> Fake {
         flaps: None,
         more: 0,
         fraction: None,
+        gives: |_| usize::MAX,
     }
 }
 
@@ -128,7 +131,7 @@ impl Server for Fake {
         let limit = if self.odd && position % 2 == 1 {
             0
         } else {
-            limit
+            limit.min((self.gives)(asked))
         };
         let part: Vec<_> = mail.iter().skip(position as usize).take(limit).collect();
         let ids: Vec<_> = part.iter().map(|mail| json!(mail.0)).collect();
@@ -351,6 +354,43 @@ fn a_folder_is_known_by_role_name_number_or_its_mail() {
         .is_some());
 }
 
+/// Of several messages with one time and size each says where a folder is, and
+/// no more of them than it has.
+#[test]
+fn a_folder_is_known_by_all_messages_that_are_alike() {
+    let old = &["a A", "n Name"];
+    let new = &["1 A", "2 Other"];
+    let ids = ["1", "2", "3", "4", "5"];
+    for other in 0..ids.len() {
+        let mail = |[a, n]: [&'static str; 2]| {
+            let mut at = 0..;
+            ids.map(|id| {
+                let inside = if at.next() == Some(other) { n } else { a };
+                (id, 1, "x", inside, "")
+            })
+        };
+        let old = fake(old, &mail(["a", "n"]));
+        let new = fake(new, &mail(["1", "2"]));
+        let (clean, text) = of(old, new, false, None);
+        assert_eq!(clean, Some(true), "{other}: {text}");
+        has(&text, "same, Name at old");
+    }
+
+    let new = &["1 Many", "2 Other"];
+    let mail = [("1", 1, "x", "n", ""), ("2", 2, "yy", "n", "")];
+    let same = [
+        ("1", 1, "x", "2", ""),
+        ("2", 2, "yy", "2", ""),
+        ("3", 1, "x", "1", ""),
+        ("4", 1, "x", "1", ""),
+        ("5", 1, "x", "1", ""),
+    ];
+    let (_, text) = of(fake(old, &mail), fake(new, &same), false, None);
+    has(&text, "same, Name at old");
+    // The other folder there, and three messages.
+    has(&text, "4 differences are unexplained");
+}
+
 /// Mail that goes moves the rest of the list, and what comes hides it from
 /// the numbers.
 #[test]
@@ -431,6 +471,34 @@ fn a_list_that_changes_while_it_is_read_hides_no_message() {
     assert_eq!(of(odd, fake(NEW, &here()), false, None).0, None);
 }
 
+/// The pages of a server that gives less than is asked for overlap by what it
+/// gives.
+#[test]
+fn a_server_may_give_smaller_pages() {
+    let ids = "a b c d e f g h i j k l m n o p q r s t".split(' ');
+    let mail: Vec<Mail> = ids.map(|id| (id, 1, "one", "i", "")).collect();
+    let gives: [(fn(usize) -> usize, usize); 6] = [
+        (|_| 11, 2),
+        (|_| 10, 3),
+        (|_| 5, 5),
+        (|_| 2, 19),
+        // As many as lie over the page before, and less than that.
+        (|asked| if asked == 1 { 15 } else { 3 }, 5),
+        (|asked| if asked == 1 { 15 } else { 2 }, 7),
+    ];
+    for (at, (gives, pages)) in gives.into_iter().enumerate() {
+        let server = Fake {
+            most: 40,
+            gives,
+            ..fake(OLD, &mail)
+        };
+        let stop = AtomicBool::new(false);
+        let account = read::account("old", &server, None, &|_| {}, &stop).unwrap();
+        assert_eq!((account.messages.len(), account.said), (20, 20), "{at}");
+        assert_eq!(server.limits.lock().unwrap().len(), pages, "{at}");
+    }
+}
+
 /// Whatever a server answers, the questions end, and what is no list is not
 /// taken for one.
 #[test]
@@ -475,6 +543,7 @@ fn a_folder_that_is_not_listed_is_unexplained() {
         assert_eq!(clean, Some(false), "{text}");
         has(&text, "folder not listed: 2026-12-30T10:00:01Z");
         has(&text, "in a folder that is not listed");
+        has(&text, "4 messages are the same");
         has(&text, &format!("{more} differences are unexplained"));
     }
 }
@@ -734,6 +803,35 @@ fn a_message_that_does_not_come_or_is_not_listed_is_unexplained() {
     assert_eq!(clean, Some(false));
     has(&text, "old says that it has 7 messages and listed 5");
     has(&text, "2 differences are unexplained");
+
+    // However many a server says that it has, they do not come to none.
+    let ends = "18446744073709551615 differences are unexplained: each has a line above.\n";
+    let (mut old, mut new) = (fake(OLD, &there()), fake(NEW, &here()));
+    (old.more, new.more) = (1 << 63, 1 << 63);
+    let (clean, text) = of(old, new, false, None);
+    assert!(clean == Some(false) && text.ends_with(ends), "{text}");
+    let mut old = fake(&["i Inbox inbox", "w Work"], &[]);
+    old.more = u64::MAX;
+    let (clean, text) = of(old, fake(&["1 Inbox inbox"], &[]), false, None);
+    assert!(clean == Some(false) && text.ends_with(ends), "{text}");
+}
+
+/// An id that would not be one word of one line is read again each time.
+#[test]
+fn an_odd_id_is_not_noted() {
+    let directory = crate::testing::tempdir().unwrap();
+    let open = || notes::Notes::open(directory.path(), "one", "a").unwrap();
+    let mut notes = open();
+    let line = format!("x\nb {}", "11".repeat(32));
+    for id in [line.as_str(), "c d", "e\t", "f\r", "", "g\u{85}", "h"] {
+        notes.add(id, &[7; 32]).unwrap();
+    }
+    drop(notes);
+    let notes = open();
+    for id in ["x", "b", "c", "e", "e\t", "f", "f\r", "", "g\u{85}"] {
+        assert_eq!(notes.get(id), None, "{id:?}");
+    }
+    assert_eq!(notes.get("h"), Some([7; 32]));
 }
 
 #[test]

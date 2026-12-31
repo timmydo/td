@@ -192,14 +192,16 @@ impl<'a> Partners<'a> {
         if lies.is_empty() {
             return Ok(());
         }
-        lies.sort_unstable_by_key(|(at, _)| *at);
+        lies.sort_unstable_by(|(a, one), (b, other)| (a, key(one)).cmp(&(b, key(other))));
         let mut here = td_alloc::with_capacity_in(&ALLOC, new.messages.len()).map_err(full)?;
         for message in &new.messages {
             td_alloc::push_in(&ALLOC, &mut here, message).map_err(full)?;
         }
         here.sort_unstable_by(|a, b| key(a).cmp(&key(b)));
         // How many of the messages of one folder there are in each here.
-        let mut counts = td_alloc::filled_vec(&ALLOC, new.folders.len(), 0u32).map_err(full)?;
+        let mut counts = td_alloc::filled_vec(&ALLOC, new.folders.len(), 0usize).map_err(full)?;
+        // The same of those that are alike.
+        let mut alike = td_alloc::filled_vec(&ALLOC, new.folders.len(), 0usize).map_err(full)?;
         for lies in lies.chunk_by(|a, b| a.0 == b.0) {
             let Some((at, _)) = lies.first() else {
                 continue;
@@ -209,12 +211,29 @@ impl<'a> Partners<'a> {
                 continue;
             }
             counts.fill(0);
-            for (_, message) in lies {
-                let same = here.binary_search_by(|here| key(here).cmp(&key(message)));
-                let same = same.ok().and_then(|same| here.get(same));
-                for other in same.iter().flat_map(|same| &same.folders) {
-                    if let Some(count) = counts.get_mut(*other) {
-                        *count = count.saturating_add(1);
+            for lies in lies.chunk_by(|a, b| key(a.1) == key(b.1)) {
+                let Some((_, message)) = lies.first() else {
+                    continue;
+                };
+                let first = here.partition_point(|here| key(here) < key(message));
+                let same = here.get(first..).unwrap_or_default();
+                let inside = || {
+                    let same = same.iter();
+                    let same = same.take_while(|here| key(here) == key(message));
+                    same.flat_map(|same| &same.folders)
+                };
+                for other in inside() {
+                    if let (Some(count), Some(alike)) =
+                        (counts.get_mut(*other), alike.get_mut(*other))
+                    {
+                        // No more than there are to be found.
+                        *count += usize::from(*alike < lies.len());
+                        *alike += 1;
+                    }
+                }
+                for other in inside() {
+                    if let Some(alike) = alike.get_mut(*other) {
+                        *alike = 0;
                     }
                 }
             }
@@ -295,6 +314,12 @@ struct Mail<'a> {
 }
 
 impl Mail<'_> {
+    /// Whether it is in a folder that is not listed: two such compare as
+    /// equal, and nobody knows whether they are.
+    fn nowhere(&self) -> bool {
+        self.folders.contains(&NOWHERE)
+    }
+
     fn time(&self, other: &Self) -> Ordering {
         let key = |mail: &Self| mail.message.size;
         (self.message.received.cmp(&other.message.received)).then(key(self).cmp(&key(other)))
@@ -556,26 +581,25 @@ pub(super) fn write(
         after,
         unexplained,
     } = messages(&lines, [&there, &here], switched, out)?;
-    let mut unexplained = unexplained + lost;
+    // What a server says may be any number.
+    let mut unexplained = unexplained.saturating_add(lost);
     for (account, mails) in [(old, &there), (new, &here)] {
         let listed = account.messages.len() as u64;
         let name = account.name;
         let said = account.said;
         if said != listed {
-            unexplained += said.abs_diff(listed);
+            unexplained = unexplained.saturating_add(said.abs_diff(listed));
             writeln!(
                 out,
                 "{name} says that it has {said} messages and listed {listed}"
             )?;
         }
-        // Two of them compare as equal, and nobody knows whether they are.
-        let nowhere = |mail: &&Mail<'_>| mail.folders.contains(&NOWHERE);
-        for mail in mails.iter().filter(nowhere) {
-            unexplained += 1;
+        for mail in mails.iter().filter(|mail| mail.nowhere()) {
+            unexplained = unexplained.saturating_add(1);
             lines.one("folder not listed", account, mail, out)?;
         }
         let unread = account.unread();
-        unexplained += unread as u64;
+        unexplained = unexplained.saturating_add(unread as u64);
         if unread > 0 {
             for mail in mails.iter().filter(|mail| mail.message.sum.is_none()) {
                 lines.one("not read", account, mail, out)?;
@@ -647,7 +671,7 @@ fn messages(
     // Of two that were not read nobody knows whether they are the same.
     let unread = |mail: &Mail<'_>| read && mail.message.sum.is_none();
     let left = pairs(left, Mail::whole, |old, _| {
-        found.same += u64::from(!unread(old));
+        found.same += u64::from(!unread(old) && !old.nowhere());
         Ok(())
     })?;
     let left = pairs(left, Mail::bytes, |old, new| {

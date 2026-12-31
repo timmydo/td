@@ -2844,6 +2844,7 @@ fn two_accounts_are_compared() {
             .arg(format!("--config={}", config.display()))
             .env("XDG_RUNTIME_DIR", fetch.runtime_dir())
             .env("XDG_STATE_HOME", home.path())
+            .env("XDG_CACHE_HOME", home.path())
             .output()
             .unwrap();
         let text = String::from_utf8(done.stdout).unwrap();
@@ -2867,10 +2868,13 @@ fn two_accounts_are_compared() {
     );
     assert!(text.ends_with("2 differences are unexplained: each has a line above.\n"));
 
-    let (status, text) = compare(&["third"]);
-    assert_eq!(status, Some(1));
-    assert!(
-        text.starts_with("Usage: td-mail --compare OLD NEW"),
-        "{text}"
-    );
+    // What else is asked for with it is not done first.
+    for more in ["third", "--clear-cache", "--clear-log"] {
+        let (status, text) = compare(&[more]);
+        assert_eq!(status, Some(1));
+        assert!(
+            text.starts_with("Usage: td-mail --compare OLD NEW"),
+            "{more}: {text}"
+        );
+    }
 }

@@ -102,7 +102,12 @@ impl Notes {
         self.known.get(at.ok()?).map(|(_, sum)| *sum)
     }
 
+    /// An id that is not one word would change what the file says of others:
+    /// such a message is read again each time.
     pub fn add(&mut self, id: &str, sum: &Sum) -> io::Result<()> {
+        if id.is_empty() || !id.bytes().all(|byte| byte.is_ascii_graphic()) {
+            return Ok(());
+        }
         let line =
             td_alloc::format_in(&ALLOC, format_args!("{id} {}\n", Hex(sum))).map_err(full)?;
         self.file.write_all(line.as_bytes())

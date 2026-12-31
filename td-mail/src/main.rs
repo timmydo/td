@@ -960,6 +960,15 @@ fn run() -> io::Result<()> {
         return out.flush();
     }
 
+    // It refuses what does not belong to it, so before anything else is done.
+    let comparison = match compare::Request::parse(&args).transpose() {
+        Ok(comparison) => comparison,
+        Err(usage) => {
+            diagnostic!("{usage}");
+            std::process::exit(1);
+        }
+    };
+
     if args.iter().any(|a| a == "--fetch-unix-endpoints") {
         let result = fetch_unix_endpoints(&args);
         if let Err(error) = result {
@@ -1010,14 +1019,6 @@ fn run() -> io::Result<()> {
     if args.iter().any(|a| a == "--help-config") {
         return print_help_config();
     }
-
-    let comparison = match compare::Request::parse(&args).transpose() {
-        Ok(comparison) => comparison,
-        Err(usage) => {
-            diagnostic!("{usage}");
-            std::process::exit(1);
-        }
-    };
 
     // A comparison would log a line for each message, twice.
     if comparison.is_none() {

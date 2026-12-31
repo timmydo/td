@@ -165,6 +165,8 @@ impl Asking<'_> {
         // One that is known, and one behind it.
         let most = server.page_limit().max(2);
         let mut limit = most;
+        // How many the last page gave, which may be fewer.
+        let mut given = most;
         let places = Places::new(folders)?;
         let mut messages: Vec<Message> = Vec::new();
         // Where the last piece ended, and where the last one has to.
@@ -179,7 +181,9 @@ impl Asking<'_> {
                 return Ok(Pass::Stopped);
             }
             // So many may go between two pages without a gap.
-            let position = end.saturating_sub((limit as u64 / 4).max(1));
+            let quarter = |of: usize| (of / 4).max(1);
+            let over = quarter(limit.min(given));
+            let position = end.saturating_sub(over as u64);
             let (query, got) = match self.patiently(|| server.page(position, limit)) {
                 Err(Trouble::Refused(text)) if limit > 2 => {
                     limit = (limit / 2).max(2);
@@ -208,6 +212,11 @@ impl Asking<'_> {
             let again = ids.iter().filter(known).count();
             if again == 0 && position > 0 {
                 return Ok(Pass::Changed);
+            }
+            given = ids.len();
+            // It gives no more than lie over the page before: fewer may.
+            if again == given && given < limit && quarter(given) < over && end < said {
+                continue;
             }
             let list = got.get("list").and_then(Json::as_array);
             let list = list.ok_or_else(|| odd("no list of messages"))?;
