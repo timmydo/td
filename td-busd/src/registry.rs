@@ -855,6 +855,33 @@ pub struct Subscriber {
     pub outbox: Arc<Outbox>,
 }
 
+// The only names stored in Pending are assigned in Bus::reserve:
+// ":1." and at most ten decimal digits of a u32.
+const UNIQUE_NAME_BYTES: usize = 3 + 10;
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct PeerName {
+    bytes: [u8; UNIQUE_NAME_BYTES],
+    len: u8,
+}
+
+impl PeerName {
+    fn copy(name: &str) -> Option<Self> {
+        let mut bytes = [0; UNIQUE_NAME_BYTES];
+        bytes
+            .get_mut(..name.len())?
+            .copy_from_slice(name.as_bytes());
+        Some(Self {
+            bytes,
+            len: u8::try_from(name.len()).ok()?,
+        })
+    }
+
+    fn matches(&self, name: &str) -> bool {
+        usize::from(self.len) == name.len() && self.bytes.get(..name.len()) == Some(name.as_bytes())
+    }
+}
+
 /// One call that has been routed and not yet answered.
 ///
 /// applications/bus.md asks for this table for two reasons and the second is the sharper one.
@@ -870,10 +897,10 @@ pub struct Subscriber {
 struct Pending {
     /// Who is waiting, and the serial it is waiting on. The pair is the
     /// identity of the call: serials are unique per connection, not globally.
-    caller: String,
+    caller: PeerName,
     serial: u32,
     /// Who was asked, and therefore the only connection whose answer counts.
-    callee: String,
+    callee: PeerName,
 }
 
 /// The most well-known names one connection may hold or queue for.
@@ -1005,6 +1032,8 @@ struct Owned {
 pub enum Routing {
     /// Nothing on this bus answers to that name.
     Absent,
+    /// No storage for this call. Nothing was recorded or forwarded.
+    NoMemory,
     /// The caller already holds `MAX_PENDING_REPLIES` unanswered calls.
     TooMany,
     /// The caller already has a call outstanding on that serial.
@@ -1016,6 +1045,8 @@ pub enum Routing {
 
 /// What a departing connection left behind.
 pub struct Departure {
+    /// Announce the departing peer's unique name by reference.
+    pub unique_lost: bool,
     /// Calls routed to it that will now never be answered.
     pub abandoned: Vec<Abandoned>,
     /// Well-known names it was holding, and whoever has them now.
@@ -1025,8 +1056,14 @@ pub struct Departure {
 /// A call left unanswered because the peer it was routed to has gone.
 pub struct Abandoned {
     pub outbox: Arc<Outbox>,
-    pub caller: String,
+    caller: PeerName,
     pub serial: u32,
+}
+
+impl Abandoned {
+    pub fn caller(&self) -> Option<&str> {
+        std::str::from_utf8(self.caller.bytes.get(..usize::from(self.caller.len))?).ok()
+    }
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -1090,6 +1127,7 @@ struct Directory {
     /// Pending Hello replies with their own vacant slots in peers.
     reserved: usize,
     peers: Vec<Registered>,
+    call_storage: Alloc,
     /// Under the SAME lock as `peers`, deliberately. A departing connection
     /// has to leave the directory and sweep its outstanding calls as one act:
     /// with two locks a caller could be handed a `NoReply` for a callee that
@@ -1151,6 +1189,7 @@ impl Bus {
                 next: 1,
                 reserved: 0,
                 peers: Vec::new(),
+                call_storage: Alloc::UNLIMITED,
                 pending: Vec::new(),
                 owned: Vec::new(),
                 portal: None,
@@ -1304,8 +1343,7 @@ impl Bus {
             .next
             .checked_add(1)
             .ok_or(RegistrationError::Exhausted)?;
-        // The prefix and ten decimal digits cover every u32.
-        let mut storage = [0; 3 + 10];
+        let mut storage = [0; UNIQUE_NAME_BYTES];
         let name = allocation::format_into(&mut storage, format_args!(":1.{}", directory.next))
             .map_err(|_| RegistrationError::Exhausted)?;
         let unique = allocation::string_in(admission, name)?;
@@ -1472,13 +1510,8 @@ impl Bus {
     /// table exists to remove, so the lookup and the record share the lock
     /// that `leave` also takes.
     ///
-    /// The callee is recorded as the unique name this lookup RESOLVED, never
-    /// as the name the caller wrote. Today the two are the same string
-    /// because only a unique name routes. When a well-known name can be
-    /// owned they are not, and recording the written name would test a
-    /// reply from the owner against a name the owner does not answer to:
-    /// every genuine reply dropped, and every one of those calls leaked past
-    /// `leave`, which looks for the departing peer's unique name.
+    /// Record the resolved unique name so only the original callee
+    /// may reply, even if the well-known name changes hands.
     ///
     /// Refused rather than trimmed at the bound: dropping an OLD entry to
     /// make room would silently un-track a call that is still outstanding, so
@@ -1509,12 +1542,15 @@ impl Bus {
         let Some(unique) = Self::resolve(&directory, name) else {
             return Routing::Absent;
         };
-        let Some((outbox, callee)) = directory
+        let Some(outbox) = directory
             .peers
             .iter()
             .find(|peer| peer.unique == unique)
-            .map(|peer| (Arc::clone(&peer.outbox), peer.unique.clone()))
+            .map(|peer| Arc::clone(&peer.outbox))
         else {
+            return Routing::Absent;
+        };
+        let (Some(caller), Some(callee)) = (PeerName::copy(caller), PeerName::copy(unique)) else {
             return Routing::Absent;
         };
         let mut held = 0_usize;
@@ -1530,11 +1566,20 @@ impl Bus {
         if held >= MAX_PENDING_REPLIES {
             return Routing::TooMany;
         }
-        directory.pending.push(Pending {
-            caller: caller.to_string(),
+
+        let call = Pending {
+            caller,
             serial,
             callee,
-        });
+        };
+        let Directory {
+            pending,
+            call_storage,
+            ..
+        } = &mut *directory;
+        if allocation::push_in(call_storage, pending, call).is_err() {
+            return Routing::NoMemory;
+        }
         Routing::Ready(outbox)
     }
 
@@ -1552,7 +1597,7 @@ impl Bus {
             if let Some(at) = directory
                 .pending
                 .iter()
-                .position(|call| call.caller == caller && call.serial == serial)
+                .position(|call| call.serial == serial && call.caller.matches(caller))
             {
                 directory.pending.swap_remove(at);
             }
@@ -1570,7 +1615,7 @@ impl Bus {
             return false;
         };
         let found = directory.pending.iter().position(|call| {
-            call.caller == to && call.serial == reply_serial && call.callee == replier
+            call.serial == reply_serial && call.caller.matches(to) && call.callee.matches(replier)
         });
         match found {
             Some(at) => {
@@ -1598,52 +1643,76 @@ impl Bus {
     pub fn leave(&self, unique: &str) -> Departure {
         let mut abandoned = Vec::new();
         let mut handovers = Vec::new();
+        let mut unique_lost = false;
+        let mut unreported = 0usize;
+        let mut missed = 0usize;
         if let Ok(mut directory) = self.directory.lock() {
-            handovers = Self::abandon_names(&mut directory, unique);
+            (handovers, missed) = Self::abandon_names(&mut directory, unique);
             if let Some(at) = directory
                 .peers
                 .iter()
                 .position(|peer| peer.unique == unique)
             {
                 directory.peers.swap_remove(at);
-                handovers.push(Handover {
-                    name: unique.to_string(),
-                    lost: Some(unique.to_string()),
-                    gained: None,
-                });
+                unique_lost = true;
             }
-            // Both directions in one pass under the one lock. The list is
-            // taken out first so the peer lookup below can borrow the
-            // directory while this walks what used to be in it.
-            let outstanding = std::mem::take(&mut directory.pending);
-            let mut kept = Vec::with_capacity(outstanding.len());
-            for call in outstanding {
-                if call.caller == unique {
-                    continue;
+            // Retain the other peers' records and their capacity in place.
+            let Directory {
+                pending,
+                peers,
+                call_storage,
+                ..
+            } = &mut *directory;
+            pending.retain(|call| {
+                if call.caller.matches(unique) {
+                    return false;
                 }
-                if call.callee != unique {
-                    kept.push(call);
-                    continue;
+                if !call.callee.matches(unique) {
+                    return true;
                 }
-                let outbox = directory
-                    .peers
-                    .iter()
-                    .find(|peer| peer.unique == call.caller)
-                    .map(|peer| Arc::clone(&peer.outbox));
-                if let Some(outbox) = outbox {
-                    abandoned.push(Abandoned {
-                        outbox,
+                if let Some(peer) = peers.iter().find(|peer| call.caller.matches(&peer.unique)) {
+                    let notice = Abandoned {
+                        outbox: Arc::clone(&peer.outbox),
                         caller: call.caller,
                         serial: call.serial,
-                    });
+                    };
+                    if allocation::push_in(call_storage, &mut abandoned, notice).is_err() {
+                        // The pending entry must go even if its NoReply
+                        // cannot be queued. Wake only that waiting caller.
+                        peer.outbox.end_wait();
+                        unreported = unreported.saturating_add(1);
+                    }
                 }
-            }
-            directory.pending = kept;
+                false
+            });
+        }
+        if missed != 0 {
+            use std::io::Write;
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "td-busd: no memory for {missed} name changes on departure of {unique}"
+            );
+        }
+        if unreported != 0 {
+            use std::io::Write;
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "td-busd: no memory for {unreported} abandoned call notices"
+            );
         }
         Departure {
+            unique_lost,
             abandoned,
             handovers,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn allow_call_growth(&self, attempts: usize) {
+        self.directory
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .call_storage = Alloc::new(attempts);
     }
 
     #[cfg(test)]
@@ -1946,62 +2015,77 @@ impl Bus {
     ///
     /// Called under the directory lock by `leave`, so a departing connection
     /// stops routing and stops owning as one act.
-    fn abandon_names(directory: &mut Directory, unique: &str) -> Vec<Handover> {
+    fn abandon_names(directory: &mut Directory, unique: &str) -> (Vec<Handover>, usize) {
+        let mut missed = 0usize;
         let mut handovers = Vec::new();
-        let mut emptied = Vec::new();
-        for (at, owned) in directory.owned.iter_mut().enumerate() {
+        for owned in &mut directory.owned {
             let Some(mine) = owned.queue.iter().position(|claim| claim.unique == unique) else {
                 continue;
             };
-            owned.queue.remove(mine);
+            let removed = owned.queue.remove(mine);
             if mine != 0 {
                 continue;
             }
-            handovers.push(Handover {
-                name: owned.name.clone(),
-                lost: Some(unique.to_string()),
-                gained: owned.queue.first().map(|next| next.unique.clone()),
-            });
-            if owned.queue.is_empty() {
-                emptied.push(at);
+            let admission = &directory.call_storage;
+            let handover = match owned.queue.first() {
+                None => Ok(Handover {
+                    name: std::mem::take(&mut owned.name),
+                    lost: Some(removed.unique),
+                    gained: None,
+                }),
+                Some(next) => allocation::string_in(admission, &owned.name).and_then(|name| {
+                    Ok(Handover {
+                        name,
+                        lost: Some(removed.unique),
+                        gained: Some(allocation::string_in(admission, &next.unique)?),
+                    })
+                }),
+            };
+            if handover
+                .and_then(|change| allocation::push_in(admission, &mut handovers, change))
+                .is_err()
+            {
+                missed = missed.saturating_add(1);
             }
         }
-        // Back to front, so an index taken above still names the same entry.
-        // Descending, so an index taken above still names the same entry:
-        // `swap_remove` moves the LAST element into the hole, and the last
-        // element always has a higher index than anything left to remove.
-        emptied.sort_unstable();
-        for at in emptied.into_iter().rev() {
-            directory.owned.swap_remove(at);
+        // Descend so swapping the last name cannot skip an empty queue.
+        for at in (0..directory.owned.len()).rev() {
+            if directory
+                .owned
+                .get(at)
+                .is_some_and(|owned| owned.queue.is_empty())
+            {
+                directory.owned.swap_remove(at);
+            }
         }
-        handovers
+        (handovers, missed)
     }
 
     /// The connection holding `name`, if it is a well-known one somebody
     /// holds.
-    fn holder(directory: &Directory, name: &str) -> Option<String> {
+    fn holder<'a>(directory: &'a Directory, name: &str) -> Option<&'a str> {
         directory
             .owned
             .iter()
             .find(|owned| owned.name == name)
             .and_then(|owned| owned.queue.first())
-            .map(|claim| claim.unique.clone())
+            .map(|claim| claim.unique.as_str())
     }
 
     /// The unique name behind a destination: itself if it is one, the
     /// holder's if it is a well-known name somebody holds.
     pub fn owner_of(&self, name: &str) -> Option<String> {
         let directory = self.directory.lock().ok()?;
-        Self::resolve(&directory, name)
+        Self::resolve(&directory, name).map(str::to_string)
     }
 
-    fn resolve(directory: &Directory, name: &str) -> Option<String> {
+    fn resolve<'a>(directory: &'a Directory, name: &str) -> Option<&'a str> {
         if name.starts_with(':') {
             return directory
                 .peers
                 .iter()
                 .find(|peer| peer.unique == name)
-                .map(|peer| peer.unique.clone());
+                .map(|peer| peer.unique.as_str());
         }
         Self::holder(directory, name)
     }
@@ -2096,7 +2180,7 @@ impl Bus {
         let Ok(directory) = self.directory.lock() else {
             return false;
         };
-        Self::holder(&directory, name).as_deref() == Some(unique)
+        Self::holder(&directory, name) == Some(unique)
     }
 
     /// The outbox a message addressed to `name` should go to.
@@ -2269,6 +2353,92 @@ mod tests {
     /// A key share nothing else draws on.
     fn fresh_share() -> Arc<AtomicUsize> {
         Arc::new(AtomicUsize::new(0))
+    }
+
+    #[test]
+    fn refused_pending_growth_keeps_earlier_replies_and_serves_the_next_call() {
+        let bus = Bus::new();
+        // Exercise the two longest unique names the broker can issue.
+        bus.directory.lock().unwrap().next = u32::MAX - 2;
+        let (_client, server) = pair();
+        let caller = bus.outbox_for(server, fresh_share());
+        let caller_name = bus.join(&caller, 1000, 4100).unwrap();
+        let (_peer, server) = pair();
+        let target = bus.outbox_for(server, fresh_share());
+        let callee = bus.join(&target, 1000, 4101).unwrap();
+        let record = |serial| {
+            bus.route_expecting(
+                &callee,
+                &caller_name,
+                serial,
+                &Identity::Unconfined,
+                Some(&caller_name),
+            )
+        };
+        bus.allow_call_growth(1);
+        assert!(matches!(record(1), Routing::Ready(_)));
+        let capacity = bus.directory.lock().unwrap().pending.capacity();
+        for serial in 2..=capacity as u32 {
+            assert!(matches!(record(serial), Routing::Ready(_)));
+        }
+        // The first reservation filled the table and spent the allowance.
+        let serial = capacity as u32 + 1;
+        assert!(matches!(record(serial), Routing::NoMemory));
+        assert_eq!(bus.pending_replies(), capacity);
+        assert!(!bus.claim_reply(&callee, &caller_name, serial));
+        assert!(!bus.claim_reply(&callee, &format!("{caller_name}0"), 1));
+        assert!(bus.claim_reply(&callee, &caller_name, 1));
+        assert!(matches!(record(serial), Routing::Ready(_)));
+        assert!(bus.claim_reply(&callee, &caller_name, serial));
+        for earlier in 2..=capacity as u32 {
+            bus.forget_reply(&caller_name, earlier);
+        }
+        assert_eq!(bus.pending_replies(), 0);
+    }
+
+    #[test]
+    fn refused_departure_notices_preserve_other_calls_and_name_ownership() {
+        let bus = Bus::new();
+        let join = |pid| {
+            let (client, server) = pair();
+            let outbox = bus.outbox_for(server, fresh_share());
+            let name = bus.join(&outbox, 1000, pid).unwrap();
+            (client, outbox, name)
+        };
+        let (_a, caller, waiting) = join(4200);
+        let (_b, _callee, leaving) = join(4201);
+        let (_c, next, other) = join(4202);
+        let service = "org.example.Service";
+        assert_eq!(
+            bus.request_name(&leaving, service, 0).0,
+            Requested::PrimaryOwner
+        );
+        assert_eq!(bus.request_name(&other, service, 0).0, Requested::InQueue);
+        let record = |from: &str, to: &str, serial| {
+            assert!(matches!(
+                bus.route_expecting(to, from, serial, &Identity::Unconfined, Some(from)),
+                Routing::Ready(_)
+            ));
+        };
+        record(&waiting, service, 1);
+        record(&leaving, &other, 2);
+        record(&other, &waiting, 3);
+        bus.allow_call_growth(0);
+        let departure = bus.leave(&leaving);
+        assert!(departure.unique_lost);
+        assert!(departure.handovers.is_empty());
+        assert!(departure.abandoned.is_empty());
+        assert!(bus.route(&leaving).is_none());
+        assert!(bus.holds(&other, service));
+        assert!(matches!(
+            caller.push(vec![1]).unwrap_err().why,
+            Overflow::Closed
+        ));
+        assert_eq!(bus.pending_replies(), 1);
+        assert!(bus.claim_reply(&waiting, &other, 3));
+        assert_eq!(bus.pending_replies(), 0);
+        next.push(vec![1]).unwrap();
+        next.close();
     }
 
     #[test]

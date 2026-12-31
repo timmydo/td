@@ -817,6 +817,8 @@ pub enum Ended {
     NoMemory,
     /// This peer's incoming message could not be buffered.
     NoInboxMemory,
+    /// The broker cannot safely relay the call without tracking its reply.
+    NoPendingMemory,
     /// The peer could not be registered for Hello.
     Registration(crate::registry::RegistrationError),
     /// The peer broke the protocol. applications/bus.md's rule is that every auth error and
@@ -849,8 +851,15 @@ impl Drop for Connection<'_> {
             for handover in &departure.handovers {
                 self.announce(handover);
             }
+            if departure.unique_lost {
+                self.announce_change(&unique, Some(&unique), None);
+            }
             drop(ordering);
             for call in departure.abandoned {
+                let Some(caller) = call.caller() else {
+                    call.outbox.end_wait();
+                    continue;
+                };
                 // Numbered from the CALLER's stream, not this one. The sender
                 // stamped below is the broker, which is one sender across the
                 // whole bus, so two peers departing at the same counter value
@@ -865,7 +874,7 @@ impl Drop for Connection<'_> {
                     call.serial,
                 )
                 .sender(BUS_NAME)
-                .destination(&call.caller)
+                .destination(caller)
                 .serial(serial)
                 .body("s", |writer| {
                     writer.string("the peer this call was sent to disconnected")
@@ -3207,6 +3216,7 @@ impl<'a> Connection<'a> {
             ) {
                 Routing::Ready(outbox) => Some(outbox),
                 Routing::Absent => None,
+                Routing::NoMemory => return Err(Ended::NoPendingMemory),
                 Routing::TooMany => {
                     return self.refuse(
                         message,
@@ -7541,6 +7551,32 @@ mod tests {
             before,
             "a refused Register opened a registration anyway"
         );
+    }
+
+    #[test]
+    fn pending_refusal_sends_nothing_and_the_next_peer_can_call() {
+        let (bus, mut clients) = bus_of(2);
+        let (mut first, _) = Peer::arrive(clients.pop().unwrap());
+        let (mut second, _) = Peer::arrive(clients.pop().unwrap());
+        let (_client, server) = UnixStream::pair().unwrap();
+        let recipient = bus.outbox_for(server, fresh_share());
+        let name = bus.join(&recipient, this_uid(), 9100).unwrap();
+        bus.allow_call_growth(0);
+        first.send(&peer_call(&name, 2, "refused"));
+        first.expect_disconnect();
+        assert_eq!(recipient.frames_pending(), 0);
+        assert_eq!(bus.pending_replies(), 0);
+        bus.allow_call_growth(1);
+        second.send(&peer_call(&name, 2, "accepted"));
+        second.send(&bus_call("GetId", 3));
+        let answer = second.frame();
+        assert_eq!(
+            message::decode(&answer, 0).unwrap().0.fields.reply_serial,
+            Some(3)
+        );
+        assert_eq!(recipient.frames_pending(), 1);
+        assert_eq!(bus.pending_replies(), 1);
+        recipient.close();
     }
 
     #[test]

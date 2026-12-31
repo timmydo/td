@@ -21,11 +21,10 @@ td-busd/src/main.rs	heap-owner	4
 td-busd/src/match_rule.rs	allocating-conversion	2
 td-busd/src/match_rule.rs	unchecked-growth-or-clone	7
 td-busd/src/message.rs	unchecked-growth-or-clone	1
-td-busd/src/registry.rs	allocating-constructor	1
-td-busd/src/registry.rs	allocating-conversion	22
+td-busd/src/registry.rs	allocating-conversion	18
 td-busd/src/registry.rs	allocation-macro	3
 td-busd/src/registry.rs	heap-owner	3
-td-busd/src/registry.rs	unchecked-growth-or-clone	36
+td-busd/src/registry.rs	unchecked-growth-or-clone	25
 td-busd/src/session.rs	allocation-macro	3
 td-busd/src/sys.rs	allocation-macro	6
 td-busd/src/transport.rs	allocating-constructor	2

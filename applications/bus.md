@@ -1448,12 +1448,14 @@ one apiece.
 half is closed for a callee that DISCONNECTS and open for a callee that
 stays connected and never answers; the residual paragraph below says so.
 
-The availability half: a departing connection leaves the directory and
-sweeps its outstanding calls as ONE act under the one lock, and every
-caller waiting on it is sent `org.freedesktop.DBus.Error.NoReply`
-carrying the serial it was waiting on. That is best effort, because it
-happens in `Drop` and there is nowhere left to report a failure to; a
-caller that cannot be reached is one that was already leaving.
+A departing connection leaves the directory and sweeps its outstanding
+calls under one lock. The broker tries to send each waiting caller
+`org.freedesktop.DBus.Error.NoReply` with the original serial. The
+sweep keeps other calls in place. If storage for a `NoReply` notice
+is refused, the broker logs the failure and wakes that caller for
+shutdown so it cannot wait indefinitely. A failed reservation for
+an ownership announcement is logged too. The name still passes to
+the next claimant or is released.
 
 The integrity half, which is the more serious one. Without tracking
 which call is outstanding to whom, any peer could send a `METHOD_RETURN`
@@ -1727,6 +1729,13 @@ its sweep runs over a table that does not mention this call yet, the
 record lands behind the sweep, and the caller waits for ever on a
 connection that has gone — with the entry holding its share of the bound
 until the caller itself departs.
+
+The broker stores the caller and resolved destination inline in each
+record. Both are broker-issued unique names of the form `:1.<u32>`.
+If the broker cannot grow the table under the directory lock,
+it closes the calling connection with a static diagnostic before
+forwarding anything. Earlier records are intact until the usual
+disconnect sweep.
 
 The record is written BEFORE the message is queued, because the callee's
 reader is a different thread and may answer the moment the frame lands in

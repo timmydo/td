@@ -305,6 +305,13 @@ fn serve_one(
                     use std::io::Write;
                     let _ = writeln!(std::io::stderr().lock(), "td-busd: dropped {who}: {why}");
                 }
+                transport::Ended::NoPendingMemory => {
+                    use std::io::Write;
+                    let _ = writeln!(
+                        std::io::stderr().lock(),
+                        "td-busd: dropped {who} for lack of pending call storage"
+                    );
+                }
                 transport::Ended::NoInboxMemory => {
                     use std::io::Write;
                     let _ = writeln!(
