@@ -27,7 +27,9 @@ use crate::installation_protocol::{
 pub(crate) trait Host {
     /// Held until the review ends; dropping it releases the disk.
     type Claim;
-    fn candidates(&mut self) -> Result<Candidates, Refusal>;
+    /// The eligible disks, and what each holds only where `contents` asks
+    /// for it: that is read from every one of them.
+    fn candidates(&mut self, contents: bool) -> Result<Candidates, Refusal>;
     /// The catalog `check_settings` admits time zones from.
     fn timezones(&mut self) -> Result<Zones, Refusal>;
     fn check_settings(&mut self, settings: &Settings) -> Result<(), Refusal>;
@@ -220,7 +222,7 @@ impl<H: Host, E: Execute<H::Claim>> Service<H, E> {
                 Err(refusal) => Reply::Refused(refusal),
             },
             Request::Status => Reply::Status(self.state()),
-            Request::Destinations => match self.host.candidates() {
+            Request::Destinations => match self.host.candidates(true) {
                 Ok(candidates) => Reply::Destinations(candidates),
                 Err(refusal) => Reply::Refused(refusal),
             },
@@ -373,7 +375,7 @@ impl<H: Host, E: Execute<H::Claim>> Service<H, E> {
         // The installer's destination only selects: it must equal the
         // service's own observation, labels included, and that observation
         // is what the review carries.
-        let destination = match self.host.candidates() {
+        let destination = match self.host.candidates(false) {
             Ok(candidates) => match candidates.as_slice().iter().find(|c| c.disk == destination) {
                 Some(observed) => observed.disk.clone(),
                 None => return Ok(Err(Refusal::DestinationChanged)),
@@ -1337,8 +1339,11 @@ mod tests {
     }
     impl Host for Fake {
         type Claim = Claim;
-        fn candidates(&mut self) -> Result<Candidates, Refusal> {
+        fn candidates(&mut self, contents: bool) -> Result<Candidates, Refusal> {
             self.call("candidates");
+            if contents {
+                self.call("contents");
+            }
             Candidates::new(self.disks.iter().cloned().map(listed).collect())
                 .map_err(|_| Refusal::DiscoveryFailed)
         }
@@ -1475,6 +1480,19 @@ mod tests {
             Reply::Refused(Refusal::StaleReview)
         );
         assert_eq!(live(&service), 1);
+    }
+
+    /// What the disks hold is for the list; a proposal, whose calls the
+    /// tests below state, does not read them all again.
+    #[test]
+    fn only_the_list_reads_what_the_disks_hold() {
+        let mut service = Service::new(Fake::new());
+        let reply = service.answer(Request::Destinations).unwrap();
+        assert!(matches!(reply, Reply::Destinations(_)));
+        assert_eq!(
+            service.host.log.lock().unwrap().calls,
+            ["candidates", "contents"]
+        );
     }
 
     #[test]

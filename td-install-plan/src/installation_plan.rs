@@ -144,6 +144,10 @@ impl Destination {
     }
 }
 
+/// Words that `Contents::named` admitted.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Named(String);
+
 /// What a disk was seen to hold when it was listed: words for a person,
 /// never identity, eligibility or authority.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -155,13 +159,13 @@ pub enum Contents {
     /// The disk could not be read.
     Unread,
     /// Named in the service's own words, which may quote a cleaned label.
-    Named(String),
+    Named(Named),
 }
 
 impl Contents {
     pub fn named(words: &str) -> Result<Self, String> {
         text(words, CONTENTS_BYTES)?;
-        Ok(Self::Named(words.into()))
+        Ok(Self::Named(Named(words.into())))
     }
 
     pub fn words(&self) -> &str {
@@ -169,7 +173,7 @@ impl Contents {
             Self::Empty => "looks empty",
             Self::Unknown => "something td does not know",
             Self::Unread => "could not be read; it may hold data",
-            Self::Named(words) => words,
+            Self::Named(Named(words)) => words,
         }
     }
 
@@ -238,7 +242,7 @@ impl Candidates {
         for candidate in &self.disks {
             let contents = &candidate.contents;
             put_destination_with(&mut out, &candidate.disk, &[contents.code()]);
-            if let Contents::Named(words) = contents {
+            if let Contents::Named(Named(words)) = contents {
                 put(&mut out, words);
             }
         }

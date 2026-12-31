@@ -644,9 +644,17 @@ pub fn backing_disk(dev: u64) -> io::Result<String> {
     )
 }
 
-/// The same discovery as `candidate_record`, as a value.
-pub fn candidates() -> io::Result<installation_plan::Candidates> {
-    observe_candidates(|| collect(Path::new("/sys/class/block")), probe, contents)
+/// The same discovery as `candidate_record`, as a value; without `named`
+/// no disk is read for what it holds, and none is said to be known.
+pub fn candidates(named: bool) -> io::Result<installation_plan::Candidates> {
+    observe_candidates(
+        || collect(Path::new("/sys/class/block")),
+        probe,
+        |device, devices| match named {
+            true => contents(device, devices),
+            false => installation_plan::Contents::Unread,
+        },
+    )
 }
 
 pub fn run(root: &Path, output: &mut impl Write) -> io::Result<()> {

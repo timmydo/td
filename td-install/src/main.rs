@@ -1062,6 +1062,7 @@ impl installation_service::Host for LiveHost {
 
     fn candidates(
         &mut self,
+        contents: bool,
     ) -> Result<installation_plan::Candidates, installation_protocol::Refusal> {
         use installation_protocol::Refusal;
         use std::os::unix::fs::MetadataExt;
@@ -1076,8 +1077,8 @@ impl installation_service::Host for LiveHost {
                     format!("the source's disk: {error}"),
                 )
             })?;
-        let candidates =
-            inventory::candidates().map_err(|error| refuse(Refusal::DiscoveryFailed, error))?;
+        let candidates = inventory::candidates(contents)
+            .map_err(|error| refuse(Refusal::DiscoveryFailed, error))?;
         excluding(candidates, &source).map_err(|error| refuse(Refusal::DiscoveryFailed, error))
     }
 
@@ -12052,7 +12053,7 @@ mod tests {
             booted: execution.booted.clone(),
             basis: installation_plan::Basis::default(),
         };
-        assert_eq!(host.candidates(), Err(Refusal::DiscoveryFailed));
+        assert_eq!(host.candidates(true), Err(Refusal::DiscoveryFailed));
     }
 
     /// The source's disk leaves the candidates and nothing else does.

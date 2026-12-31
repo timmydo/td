@@ -164,7 +164,10 @@ fn volume(head: &[u8], system: &str, out: &mut Words) -> Result<bool, fmt::Error
             "disc image{}",
             Label(label.unwrap_or_default().as_bytes())
         )?;
-    } else if media::udf(part(32 << 10, 32 << 10), 2048) {
+    } else if [2048, 4096]
+        .iter()
+        .any(|spacing| media::udf(part(32 << 10, 32 << 10), *spacing))
+    {
         write!(out, "disc image (UDF)")?;
     } else {
         return Ok(false);
@@ -174,8 +177,8 @@ fn volume(head: &[u8], system: &str, out: &mut Words) -> Result<bool, fmt::Error
 
 /// What the disk of `capacity` bytes holds, with the kernel's partitions as
 /// their count and each one's start and length in bytes. `read` fills its
-/// buffer from an offset, and
-/// its error is the answer; `scratch` is any storage of at least `HEAD`.
+/// buffer from an offset, and its error is the answer; `scratch` is any
+/// storage of at least `HEAD`.
 pub fn disk<E>(
     capacity: u64,
     (count, partitions): (usize, impl Iterator<Item = (u64, u64)>),
@@ -201,7 +204,7 @@ pub fn disk<E>(
             if count == 1 { "" } else { "s" }
         );
         out.limit = WORDS - REST;
-        for (index, (start, length)) in partitions.enumerate() {
+        for (index, (start, length)) in partitions.take(count).enumerate() {
             head(start, length, scratch)?;
             let used = out.used;
             let named = (|| {
@@ -333,6 +336,12 @@ mod tests {
         assert_eq!(named(&disk, &[]).1, "td system, encrypted");
         put(&mut disk, 24, b"vault\0ttt");
         assert_eq!(named(&disk, &[]).1, "encrypted (LUKS), label \"vault\"");
+        for spacing in [2048, 4096] {
+            let mut disk = vec![0; SIZE];
+            put(&mut disk, (32 << 10) + 1, b"BEA01");
+            put(&mut disk, (32 << 10) + spacing + 1, b"NSR03");
+            assert_eq!(named(&disk, &[]).1, "disc image (UDF)");
+        }
     }
 
     #[test]

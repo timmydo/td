@@ -30,7 +30,8 @@ the fingerprints under each role before authorizing installation.
 Boot the ISO on the destination machine and use the local boot console
 (serial at 115200 baud on the stock server). Enter the kernel name of
 an eligible disk, whose `contents` line says what it holds, and choose a
-hostname and time zone. Review the disk
+hostname and time zone. Review the disk identity and capacity, deployment ID,
+storage mode and SSH fingerprints.
 Typing `ERASE`, the displayed disk name and the fresh review code authorizes
 a fresh whole-disk installation. Return or a different answer cancels.
 The service excludes the boot medium and rechecks its retained destination
@@ -2376,7 +2377,8 @@ anything but printable ASCII; the wire admits printable ASCII alone.
 Contents are read after the disk is admitted, under a second read-only
 claim like the probe's. They are no part of a disk's identity: neither a
 proposal nor a claim compares them, and the review repeats what the list
-said. They describe the disk for a person and admit or exclude nothing.
+said. A proposal does not read them again. They describe the disk for a
+person and admit or exclude nothing.
 
 ## Plan observation
 
