@@ -170,12 +170,31 @@ pub struct EmailDestroyCompletion {
 
 pub use crate::mailbox_mutation::MAX_CREATES as MAX_MAILBOX_CREATES;
 
+/// Where a folder is to go.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MailboxPlace {
+    Top,
+    In(MailboxId),
+    /// Into one that this server never gave out.
+    Nowhere,
+}
+
+/// A folder to make.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NewMailbox<'a> {
+    /// Empty if what was asked for may not be.
+    pub name: &'a str,
+    pub place: MailboxPlace,
+    pub order: u32,
+    pub subscribed: bool,
+}
+
 #[derive(Clone, Copy)]
 pub struct MailboxCreateRequest<'a> {
     pub account: AccountId,
     pub device: DeviceId,
     pub expected: Option<(StoreEpoch, Sequence)>,
-    pub names: &'a [&'a str],
+    pub folders: &'a [NewMailbox<'a>],
     pub deadline: Deadline,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -183,6 +202,7 @@ pub enum MailboxCreateResult {
     Created(MailboxId),
     OverQuota,
     InvalidName,
+    InvalidParent,
     AlreadyExists,
 }
 #[derive(Debug)]
@@ -237,6 +257,43 @@ pub struct MailboxDeleteCompletion {
     pub admission_stopped: bool,
 }
 
+/// What is to be another way of a folder.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct MailboxEdit<'a> {
+    pub name: Option<&'a str>,
+    pub place: Option<MailboxPlace>,
+    pub order: Option<u32>,
+    pub subscribed: Option<bool>,
+}
+#[derive(Clone, Copy)]
+pub struct MailboxEditRequest<'a> {
+    pub account: AccountId,
+    pub device: DeviceId,
+    pub expected: Option<(StoreEpoch, Sequence)>,
+    pub mailbox: Option<MailboxId>,
+    /// None if what was asked for may not be.
+    pub edit: Option<MailboxEdit<'a>>,
+    pub deadline: Deadline,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MailboxEditResult {
+    /// It is as asked, and may have been before.
+    Updated,
+    NotFound,
+    Invalid,
+    InvalidName,
+    InvalidParent,
+    AlreadyExists,
+}
+#[derive(Debug)]
+#[must_use = "preserve the durable result even when admission has stopped"]
+pub struct MailboxEditCompletion {
+    pub before_epoch: StoreEpoch,
+    pub before_sequence: Sequence,
+    pub outcome: Result<Sequence, CommitError>,
+    pub result: MailboxEditResult,
+}
+
 impl MailboxResults {
     pub(crate) fn creations(
         rows: &[crate::mailbox_mutation::ResultEntry],
@@ -247,6 +304,7 @@ impl MailboxResults {
                 ResultEntry::Created(id) => MailboxCreateResult::Created(id),
                 ResultEntry::OverQuota => MailboxCreateResult::OverQuota,
                 ResultEntry::InvalidName => MailboxCreateResult::InvalidName,
+                ResultEntry::InvalidParent => MailboxCreateResult::InvalidParent,
                 ResultEntry::AlreadyExists => MailboxCreateResult::AlreadyExists,
             })
         })

@@ -84,6 +84,177 @@ fn folders_are_made_and_removed() {
     assert_eq!(folders(&site)["list"].as_array().unwrap().len(), 2);
 }
 
+/// A folder is renamed, moved and put in another place in the order, and
+/// made in another one.
+#[test]
+fn a_folder_is_changed() {
+    let site = Site::new();
+    let set = |args| ask(site.service(), &site.password, "Mailbox/set", args);
+    let (work, play) = (folder(&site, "Work"), folder(&site, "Play"));
+    let one = |id: &str| {
+        let list = folders(&site);
+        let list = list["list"].as_array().unwrap();
+        list.iter()
+            .find(|one| one["id"] == json!(id))
+            .unwrap()
+            .clone()
+    };
+    let edit = |id: &str, edit: Json| set(json!({"update": {id: edit}}));
+    let done = |id: &str, wished: Json| {
+        let answer = edit(id, wished);
+        assert_eq!(answer["updated"], json!({id: null}), "{answer}");
+        assert!(answer["notUpdated"].is_null());
+        answer
+    };
+    let refused = |id: &str, wished: Json, error: Json| {
+        let before = folders(&site);
+        let answer = edit(id, wished);
+        assert!(answer["updated"].is_null(), "{answer}");
+        assert_eq!(answer["notUpdated"], json!({id: error}));
+        assert_eq!(answer["oldState"], answer["newState"]);
+        assert_eq!(folders(&site), before);
+    };
+    let bad = |property: &str| json!({"type": "invalidProperties", "properties": [property]});
+
+    for right in ["mayRename", "mayCreateChild"] {
+        assert_eq!(one(&inbox())["myRights"][right], json!(true));
+    }
+    let since = folders(&site)["state"].clone();
+    let answer = done(&work, json!({"name": "Labour"}));
+    assert_eq!(answer["oldState"], since);
+    assert_ne!(answer["newState"], since);
+    assert_eq!(one(&work)["name"], json!("Labour"));
+    // Whoever else reads the account hears of it.
+    let args = json!({"sinceState": since});
+    let heard = ask(site.service(), &site.phone, "Mailbox/changes", args);
+    assert_eq!(heard["updated"], json!([work.as_str()]));
+    // Nothing to do changes nothing.
+    let same = done(&work, json!({"name": "Labour", "parentId": null}));
+    assert_eq!(same["oldState"], same["newState"]);
+    let nothing = done(&work, json!({}));
+    assert_eq!(nothing["oldState"], nothing["newState"]);
+
+    done(
+        &work,
+        json!({"parentId": play.as_str(), "sortOrder": 7, "isSubscribed": false}),
+    );
+    let now = one(&work);
+    assert_eq!(now["parentId"], json!(play.as_str()));
+    assert_eq!(now["sortOrder"], json!(7));
+    assert_eq!(now["isSubscribed"], json!(false));
+    assert_eq!(now["name"], json!("Labour"));
+
+    // Not into itself, nor into one that lies in it.
+    for outer in [&play, &work] {
+        refused(&play, json!({"parentId": outer.as_str()}), bad("parentId"));
+    }
+    for nowhere in ["zz", &local(MailboxId::from_bytes([77; 16]))] {
+        refused(&play, json!({"parentId": nowhere}), bad("parentId"));
+    }
+    // No two in one place have one name, however they come there.
+    let other = folder(&site, "Labour");
+    refused(&other, json!({"parentId": play.as_str()}), bad("name"));
+    refused(&work, json!({"parentId": null}), bad("name"));
+    refused(&other, json!({"name": "Inbox"}), bad("name"));
+    done(&work, json!({"parentId": null, "name": "Work"}));
+    done(&other, json!({"parentId": play.as_str()}));
+
+    for name in ["", "bad\u{7}", "e\u{301}"] {
+        refused(&work, json!({"name": name}), bad("name"));
+    }
+    let long = "n".repeat(1025);
+    let odd = json!({"type": "invalidProperties"});
+    for wished in [
+        json!({"name": long}),
+        json!({"name": null}),
+        json!({"role": "archive"}),
+        json!({"sortOrder": -1}),
+        json!({"sortOrder": 2_147_483_648u64}),
+        json!({"sortOrder": 1.5}),
+        json!({"isSubscribed": 1}),
+        json!({"parentId": 7}),
+        json!(null),
+    ] {
+        refused(&work, wished, odd.clone());
+    }
+    let missing = json!({"type": "notFound"});
+    refused("zz", json!({"name": "More"}), missing.clone());
+    let gone = local(MailboxId::from_bytes([77; 16]));
+    refused(&gone, json!({"name": "More"}), missing);
+
+    // One at a time, and nothing else beside it.
+    let two = json!({"update": {work.as_str(): {"name": "A"}, play.as_str(): {"name": "B"}}});
+    assert_eq!(set(two)["type"], json!("requestTooLarge"));
+    let both = json!({"update": {work.as_str(): {"name": "A"}}, "create": {"c": {"name": "C"}}});
+    assert_eq!(set(both)["type"], json!("invalidArguments"));
+    let old = json!({"ifInState": since, "update": {work.as_str(): {"name": "A"}}});
+    assert_eq!(set(old)["type"], json!("stateMismatch"));
+
+    // The inbox stays the inbox, whatever it is called and wherever it is.
+    done(&inbox(), json!({"name": "Post", "parentId": work.as_str()}));
+    deliver(site.service(), &["alice@example.test"], MESSAGE);
+    assert_eq!(one(&inbox())["role"], json!("inbox"));
+    assert_eq!(one(&inbox())["totalEmails"], json!(1));
+
+    let made = set(json!({"create": {
+        "a": {"name": "Deep", "parentId": work.as_str(), "sortOrder": 3, "isSubscribed": false},
+        "b": {"name": "Deep", "parentId": work.as_str()},
+        "c": {"name": "Post", "parentId": work.as_str()},
+        "d": {"name": "Deep"},
+        "e": {"name": "Deep", "parentId": gone.as_str()},
+        "f": {"name": "Deep", "role": "archive"},
+        "g": {"name": "Deep", "parentId": "x".repeat(257)},
+        "h": {"name": "Deep", "parentId": "x".repeat(5_000)},
+    }}));
+    let deep = one(made["created"]["a"]["id"].as_str().unwrap());
+    assert_eq!(deep["parentId"], json!(work.as_str()));
+    assert_eq!(deep["sortOrder"], json!(3));
+    assert_eq!(deep["isSubscribed"], json!(false));
+    assert!(made["created"]["d"]["id"].as_str().is_some());
+    let not = &made["notCreated"];
+    assert_eq!(not["b"], bad("name"));
+    assert_eq!(not["c"], bad("name"));
+    for wrong in ["e", "g", "h"] {
+        assert_eq!(not[wrong], bad("parentId"), "{wrong}");
+    }
+    assert_eq!(not["f"], odd);
+}
+
+/// Two devices that move two folders into each other at once do not both do
+/// so, nor give one name to two.
+#[test]
+fn two_devices_change_folders_in_turn() {
+    let site = Site::new();
+    let (one, two) = (folder(&site, "One"), folder(&site, "Two"));
+    for round in 0..8 {
+        for (a, b) in [
+            (
+                json!({one.as_str(): {"parentId": two.as_str()}}),
+                json!({two.as_str(): {"parentId": one.as_str()}}),
+            ),
+            (
+                json!({one.as_str(): {"name": format!("Same {round}")}}),
+                json!({two.as_str(): {"name": format!("Same {round}")}}),
+            ),
+        ] {
+            let edit = |password: &DevicePassword, update: &Json| {
+                let args = json!({"update": update.clone()});
+                ask(site.service(), password, "Mailbox/set", args)
+            };
+            let top = json!({"parentId": null});
+            for id in [&one, &two] {
+                edit(&site.phone, &json!({id.as_str(): top.clone()}));
+            }
+            let answers = std::thread::scope(|scope| {
+                let other = scope.spawn(|| edit(&site.phone, &b));
+                [edit(&site.password, &a), other.join().unwrap()]
+            });
+            let done = |answer: &&Json| !answer["updated"].is_null();
+            assert_eq!(answers.iter().filter(done).count(), 1, "{answers:?}");
+        }
+    }
+}
+
 #[test]
 fn an_account_may_have_more_folders_than_one_page_lists() {
     let mut site = Site::with(limited(&[
@@ -167,7 +338,7 @@ fn folders_whose_names_are_too_long_together_are_refused() {
     use crate::{
         admission::work::{Charge, Meter},
         jmap_request::dispatch::MailboxMutator,
-        store_fs::{MailboxCreateRequest, UploadError},
+        store_fs::{MailboxCreateRequest, MailboxPlace, NewMailbox, UploadError},
     };
     let site = Site::new();
     let device = Presented::parse(site.password.expose()).unwrap();
@@ -183,12 +354,18 @@ fn folders_whose_names_are_too_long_together_are_refused() {
     let make = |count: usize| {
         let name = |number| format!("{number:04}{}", "n".repeat(1020));
         let names: Vec<_> = (0..count).map(name).collect();
-        let names: Vec<_> = names.iter().map(String::as_str).collect();
+        let folder = |name: &'_ String| NewMailbox {
+            name: name.clone().leak(),
+            place: MailboxPlace::Top,
+            order: 0,
+            subscribed: true,
+        };
+        let folders: Vec<_> = names.iter().map(folder).collect();
         let request = MailboxCreateRequest {
             account: ALICE,
             device: device.id(),
             expected: None,
-            names: &names,
+            folders: &folders,
             deadline,
         };
         let much = Charge {
@@ -331,6 +508,9 @@ fn store_folder(db: &mut Writer<'_, RoleSocket>, phone: DeviceId, id: [u8; 16], 
         Value::Uint(0),
         Value::Bytes(&id),
         Value::Text(name),
+        Value::Null,
+        Value::Uint(0),
+        Value::Bool(true),
     ];
     let make = make.map(Arg::Value);
     let call = |name, args| CallIn {

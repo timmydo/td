@@ -1871,36 +1871,38 @@ pub(super) enum Edit<'a> {
     Plain,
 }
 
-/// Change a folder here behind the back of the copy, which has to be open.
-/// No client can do that yet, so this does it in the store. Says whether it
-/// may be so and was another way.
+/// Change a folder here as td-mail does. Says whether it may be so and was
+/// another way.
 pub(super) fn edit(site: &Site, id: &str, what: &Edit<'_>) -> bool {
-    let get = json!({"ids": null});
-    let list = ask(site.service(), &site.password, "Mailbox/get", get);
-    let list = list["list"].as_array().unwrap();
-    let of = |id: &str| list.iter().find(|one| one["id"] == json!(id)).unwrap();
-    let old = of(id);
-    let (mut name, mut outer) = (old["name"].as_str().unwrap(), old["parentId"].as_str());
-    let mut order = old["sortOrder"].as_u64().unwrap();
-    let mut role = old["role"].as_str();
-    match what {
-        Edit::Name(new) => name = new,
-        Edit::Outer(new) => outer = *new,
-        Edit::Order(new) => order = *new,
-        Edit::Plain => role = None,
-    }
-    let is_in = |one: &Json| one["parentId"].as_str() == outer && one["name"] == json!(name);
-    let around = |id: &&str| of(id)["parentId"].as_str();
-    if list.iter().any(is_in) && !matches!(what, Edit::Order(_) | Edit::Plain)
-        || std::iter::successors(outer, around).any(|one| one == id)
-    {
-        return false;
-    }
+    let change = match what {
+        Edit::Name(name) => json!({"name": *name}),
+        Edit::Outer(outer) => json!({"parentId": *outer}),
+        Edit::Order(order) => json!({"sortOrder": *order}),
+        Edit::Plain => {
+            lose_role(site, id);
+            return true;
+        }
+    };
+    let args = json!({"update": {id: change}});
+    let done = ask(site.service(), &site.password, "Mailbox/set", args);
+    let is_refused = done["updated"].is_null();
+    let error = &done["notUpdated"][id]["type"];
+    assert!(
+        !is_refused || *error == json!("invalidProperties"),
+        "{done}"
+    );
+    !is_refused && done["oldState"] != done["newState"]
+}
+
+/// Take a folder's role away behind the back of the copy, which has to be
+/// open. No client can do that, so this does it in the store.
+fn lose_role(site: &Site, id: &str) {
+    let old = as_it_is(site, id);
     let bytes = |id: &str| -> [u8; 16] {
         let digit = |at: usize| u8::from_str_radix(&id[1 + 2 * at..3 + 2 * at], 16).unwrap();
         std::array::from_fn(digit)
     };
-    let (id, outer) = (bytes(id), outer.map(bytes));
+    let (id, outer) = (bytes(id), old["parentId"].as_str().map(bytes));
     let mut db = connect(&site.mail, &site.run, Role::Copy, &site.budget);
     let last = td_mta_schema::snapshot::service(&mut db, 5000, &site.epoch, |db| {
         super::super::service::sequence(db, ALICE)
@@ -1913,10 +1915,10 @@ pub(super) fn edit(site: &Site, id: &str, what: &Edit<'_>) -> bool {
         Value::Uint(0),
         Value::Bytes(&id),
         Value::Bool(false),
-        Value::Text(name),
+        Value::Text(old["name"].as_str().unwrap()),
         outer.as_ref().map_or(Value::Null, |id| Value::Bytes(id)),
-        role.map_or(Value::Null, Value::Text),
-        Value::Uint(order),
+        Value::Null,
+        Value::Uint(old["sortOrder"].as_u64().unwrap()),
         Value::Bool(true),
     ]
     .map(Arg::Value);
@@ -1940,7 +1942,6 @@ pub(super) fn edit(site: &Site, id: &str, what: &Edit<'_>) -> bool {
         db.publish(&calls, |_| 5000, |_, _| ()).is_ok()
     });
     assert!(done, "no copy is open");
-    true
 }
 
 pub(super) fn as_it_is(site: &Site, id: &str) -> Json {

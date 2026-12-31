@@ -212,6 +212,9 @@ pub fn setup(owner: &mut Conn<'_>, front: &mut Conn<'_>, sh: &Shared) -> Result<
                     u(i as u64 - 1),
                     by(&gen::mailbox(i)),
                     s(name),
+                    null(),
+                    u(0),
+                    b(true),
                 ],
             );
         }

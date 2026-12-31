@@ -251,9 +251,13 @@ PROFILE is a directory of public inputs, never secrets:
 
 Updates are the server's ordinary ones, `td-admin update-from-source` and a
 reboot. The services start only on a store with the version of the schema that
-they were built for. The next section says how a store gets there. A test holds
-the schema's text, so that nobody changes it without a new version once a store
-with mail has it.
+they were built for. The next section says how a store gets there.
+
+A store takes only the very text that it was made with, comments included, and
+a test holds the digest of that text. **From the first server on, a trial
+server too, every change of the text takes the next version number, and the way
+of the next section is tried with it.** Only while no server holds a store may
+version 3 change as it is.
 
 ### A new version of the store
 

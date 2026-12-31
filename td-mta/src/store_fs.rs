@@ -12,6 +12,7 @@ mod mutations;
 pub use mutations::*;
 #[path = "store_fs/response_retention.rs"]
 mod response_retention;
+pub(crate) use response_retention::MutationOutput;
 pub use response_retention::{ResponseCoordinator, ResponseError, ResponseRetention};
 
 #[path = "store_fs/pinned.rs"]

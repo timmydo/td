@@ -867,33 +867,45 @@ single-destination update is the narrower td-mail call profile. Empty/multiple d
 mailboxIds path patches are outside this td-mail call profile and return
 invalidProperties. No move rewrites bodies or changes thread identity. For this td-mail-only
 profile, maySetKeywords advertises starring; it does not promise arbitrary
-keyword editing as the general RFC right would. mayDelete is true for roleless
-folders; mayCreateChild, mayRename and maySubmit are false. The Session reports isReadOnly false.
+keyword editing as the general RFC right would. mayCreateChild and mayRename are
+true for every folder and mayDelete for roleless ones; maySubmit is false. The
+Session reports isReadOnly false.
 The permanent Inbox remains the reception target. Enabling future client
 mutations requires implementing their methods and updating these rights with
 matching tests; account ownership alone does not advertise unimplemented
 operations. Mailbox/get reports rights from the same snapshot as its object.
 
-## 9. td-mail folder creation and deletion
+## 9. Folder creation, change and deletion
 
-Mailbox/set accepts create objects containing only name. Names must be
-nonempty NFC UTF-8 of at most 1024 bytes, without control characters or
-Unicode noncharacters. Exact root-name duplicates return invalidProperties
-for name; comparisons are case-sensitive. Invalid objects have no effects on
-other accepted creations. Created folders are subscribed, have no parent or
-role, and sortOrder zero. Root creation is advertised by the Session's
-mayCreateTopLevelMailbox; mayCreateChild and mayRename remain false.
+Mailbox/set accepts name, parentId, sortOrder and isSubscribed, in a create
+object and in an update. Names must be nonempty NFC UTF-8 of at most 1024
+bytes, without control characters or Unicode noncharacters. No two folders with
+one parent, or without one, have the same name: the second returns
+invalidProperties for name; comparisons are case-sensitive. A parentId that
+names no folder returns invalidProperties for parentId, and so does one that
+would put a folder into itself or into one that lies in it. Any other property,
+and a value of another kind, returns invalidProperties without a list. Invalid
+objects have no effects on other accepted creations. A created folder has no
+role; unless the object says otherwise it is subscribed and has no parent and
+sortOrder zero. The Session's mayCreateTopLevelMailbox advertises creation.
 mayDelete is true for roleless folders when the folder mutation endpoint is
 active; current contents and children may still prevent deletion.
 The client's configured archive/trash names select these ordinary folders.
+
+An update changes one folder of any role, also the Inbox: a role goes with the
+folder, whatever its name and place, and is not changed itself. An update that
+leaves the folder as it was succeeds and makes no new state. The place in the
+hierarchy and the name are decided on the state that the change is made to, so
+two clients cannot together make a circle or a second folder of one name.
 
 The active profile supports optional Mailbox ifInState and bounded create
 batches. Empty/null update and destroy are harmless. A pure singleton destroy
 may delete an empty roleless leaf. A protected role returns forbidden,
 children return mailboxHasChild, and memberships return mailboxHasEmail;
 absent local IDs and valid foreign-format IDs return notFound. Invalid ID
-syntax refuses before effects. Mixed create/destroy, multiple destroy IDs,
-nonempty update, parent/role editing and onDestroyRemoveEmails=true remain
+syntax refuses before effects. An update of more than one folder returns
+requestTooLarge. Mixed create/update/destroy, multiple destroy IDs,
+role editing and onDestroyRemoveEmails=true remain
 unsupported. Explicit onDestroyRemoveEmails=false is accepted. Creation
 references across calls are not part of td-mail's create flow; clients read
 returned IDs or list mailboxes. A duplicate name is a refusal, not a second

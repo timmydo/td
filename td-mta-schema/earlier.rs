@@ -41,6 +41,7 @@ const DECLARATIONS: &[&str] = &[
     "command copy_mailbox(",
     "command copy_email(",
     "command copy_unfile(",
+    "command mailbox_edit(",
     "query email_page_asc(",
     "query email_page_asc_in(",
     "query email_total(",

@@ -1,4 +1,4 @@
-//! Root-folder name validation shared by storage publication adapters.
+//! Folder name validation shared by storage publication adapters.
 use crate::{admission::work::Meter, ports};
 /// Whether a name may have this character.
 pub(crate) fn plain(value: char) -> bool {

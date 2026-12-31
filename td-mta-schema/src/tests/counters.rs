@@ -700,7 +700,15 @@ fn step(
             let mailbox = fresh_id(made, 0xB0);
             let calls = vec![(
                 "mailbox_create",
-                vec![acct(), u(0), a(mailbox), s("Folder")],
+                vec![
+                    acct(),
+                    u(0),
+                    a(mailbox),
+                    s("Folder"),
+                    null(),
+                    u(0),
+                    A::V(V::B(true)),
+                ],
             )];
             committed(publish(m, e, calls), "mailbox create");
             Some("mailbox create")

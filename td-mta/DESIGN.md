@@ -2431,8 +2431,8 @@ transaction, and known commit outcomes survive later accounting
 refusal. Pure Email/set destruction removes messages and last-owner bodies.
 Structured Email creation follows section 10.5.
 
-Authenticated Mailbox/set accepts the root-folder name-only create objects
-td-mail emits. The creation transaction
+Authenticated Mailbox/set accepts create objects with a name, a parent, a sort
+order and a subscription. The creation transaction
 owns validation, uniqueness, IDs, authorization and commit outcomes. The
 adapter prepays the entire response before calling it, preserves
 per-object refusals and exposes mayCreateTopLevelMailbox.
@@ -2442,9 +2442,12 @@ the old state and all name errors. Singleton deletion uses the same kind of
 transaction and deletes only empty roleless
 leaves, with one Mailbox tombstone and sequence increment. Role, child and
 membership refusals leave state unchanged. The endpoint advertises
-mayDelete for roleless folders and confirms only known commits. Hierarchy
-creation, rename and role mutation are refused; POLICY.md owns the request
-restrictions.
+mayDelete for roleless folders and confirms only known commits. A change of one
+folder's name, parent, sort order or subscription is one more such transaction:
+it reads the folders of the account in the snapshot that its sequence guards, so
+no circle and no second folder of one name can come of two at once, and it
+writes one row and one update of the Mailbox history. Role mutation is refused;
+POLICY.md owns the request restrictions.
 
 ### 10.5 Structured draft creation
 

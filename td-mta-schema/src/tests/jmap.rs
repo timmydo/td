@@ -1722,6 +1722,11 @@ fn refused_at(m: &Mta<'_>, call: u16, code: &str) -> End {
 
 // ---- Mailbox/set: folder creation -----------------------------------------------
 
+/// Where a folder is and how, behind its name in a call: at the top.
+fn top() -> [A; 3] {
+    [null(), u(0), A::V(V::B(true))]
+}
+
 /// One result of a creation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Made {
@@ -1792,10 +1797,9 @@ fn plan_create(
         vec![begin(acct, old)]
     };
     for (n, (name, x)) in made.iter().enumerate() {
-        calls.push((
-            "mailbox_create",
-            vec![a(id(acct)), u(next), u(n as u64), a((*x).clone()), s(name)],
-        ));
+        let mut args = vec![a(id(acct)), u(next), u(n as u64), a((*x).clone()), s(name)];
+        args.extend(top());
+        calls.push(("mailbox_create", args));
     }
     (results, next, calls)
 }
@@ -1904,14 +1908,47 @@ fn folders_are_created_in_order() {
         assert_eq!(results, [Made::Invalid, Made::Exists]);
         assert_eq!(next, 11);
         assert!(calls.is_empty());
+        // A change's Txn: mailbox_edit. The folder goes into another one,
+        // and nothing else of the account is touched.
+        let before = state(m, e, ACCOUNT);
+        let edit = vec![
+            a(id(ACCOUNT)),
+            u(12),
+            a(id(0x61)),
+            s("Labour"),
+            a(id(ARCHIVE)),
+            u(7),
+            A::V(V::B(false)),
+        ];
+        ok(m.txn(e, FRONTEND, &[begin(ACCOUNT, 11), ("mailbox_edit", edit)]));
+        let mut want = before.clone();
+        let rows = want.get_mut("d2_mailboxes").unwrap();
+        let row = rows.iter_mut().find(|row| row[0] == id(0x61)).unwrap();
+        *row = vec![
+            id(0x61),
+            txt("Labour"),
+            id(ARCHIVE),
+            V::N,
+            V::U(7),
+            V::B(false),
+            V::U(12),
+        ];
+        add(
+            &mut want,
+            "dump_changes",
+            2,
+            vec![V::U(12), V::U(0), V::U(1), V::U(2), id(0x61)],
+        );
+        want.get_mut("d2_account").unwrap()[0][0] = V::U(12);
+        assert_eq!(state(m, e, ACCOUNT), want);
         // A deletion's Txn: mailbox_destroy.
         let before = state(m, e, ACCOUNT);
         ok(m.txn(
             e,
             FRONTEND,
             &[
-                begin(ACCOUNT, 11),
-                ("mailbox_destroy", vec![a(id(ACCOUNT)), u(12), a(id(EMPTY))]),
+                begin(ACCOUNT, 12),
+                ("mailbox_destroy", vec![a(id(ACCOUNT)), u(13), a(id(EMPTY))]),
             ],
         ));
         let mut want = before.clone();
@@ -1922,9 +1959,9 @@ fn folders_are_created_in_order() {
             &mut want,
             "dump_changes",
             2,
-            vec![V::U(12), V::U(0), V::U(1), V::U(3), id(EMPTY)],
+            vec![V::U(13), V::U(0), V::U(1), V::U(3), id(EMPTY)],
         );
-        want.get_mut("d2_account").unwrap()[0][0] = V::U(12);
+        want.get_mut("d2_account").unwrap()[0][0] = V::U(13);
         assert_eq!(state(m, e, ACCOUNT), want);
     });
 }
@@ -1933,10 +1970,14 @@ fn folders_are_created_in_order() {
 fn a_folder_creation_s_guards_refuse_and_apply_nothing() {
     with_clock(64, |m, _, e, _| {
         let create = |next: u64, n: u64, x: V, name: &str| {
-            (
-                "mailbox_create",
-                vec![a(id(ACCOUNT)), u(next), u(n), a(x), s(name)],
-            )
+            let mut args = vec![a(id(ACCOUNT)), u(next), u(n), a(x), s(name)];
+            args.extend(top());
+            ("mailbox_create", args)
+        };
+        let edit = |next: u64, x: V, parent: A| {
+            let mut args = vec![a(id(ACCOUNT)), u(next), a(x), s("Other"), parent];
+            args.extend(top().into_iter().skip(1));
+            ("mailbox_edit", args)
         };
         // A kind 1 tombstone and a kind 3 one, by s2_change.
         ok(m.txn(
@@ -2012,6 +2053,26 @@ fn a_folder_creation_s_guards_refuse_and_apply_nothing() {
                 ],
                 refused_at(m, 3, "capacity"),
             ),
+            (
+                "a change of a folder that is not there",
+                vec![begin(ACCOUNT, 10), edit(11, id(0x70), null())],
+                refused_at(m, 1, "integrity"),
+            ),
+            (
+                "a change without publish_begin",
+                vec![edit(11, id(EMPTY), null())],
+                refused_at(m, 0, "stale"),
+            ),
+            (
+                "a move into a folder that is not there",
+                vec![begin(ACCOUNT, 10), edit(11, id(EMPTY), a(id(0x70)))],
+                End::Refused(1, 0),
+            ),
+            (
+                "a move into itself",
+                vec![begin(ACCOUNT, 10), edit(11, id(EMPTY), a(id(EMPTY)))],
+                End::Refused(1, 0),
+            ),
         ];
         for (what, calls, want) in cases {
             assert_eq!(m.txn(e, FRONTEND, &calls), want, "{what}");
@@ -2033,7 +2094,8 @@ fn a_folder_creation_s_guards_refuse_and_apply_nothing() {
             let old = m.query(e, FRONTEND, "account_state", &[a(id(3))])[0][0].u();
             let mut calls = vec![begin(3, old)];
             for (n, (name, x)) in batch.iter().enumerate() {
-                let args = vec![a(id(3)), u(old + 1), u(n as u64), a(x.clone()), s(name)];
+                let mut args = vec![a(id(3)), u(old + 1), u(n as u64), a(x.clone()), s(name)];
+                args.extend(top());
                 calls.push(("mailbox_create", args));
             }
             ok(m.txn(e, FRONTEND, &calls));
@@ -2049,7 +2111,8 @@ fn a_folder_creation_s_guards_refuse_and_apply_nothing() {
         folder_account(m, e, 4, 0);
         let least = || V::By(vec![0; 16]);
         let old = m.query(e, FRONTEND, "account_state", &[a(id(4))])[0][0].u();
-        let args = vec![a(id(4)), u(old + 1), u(0), a(least()), s("Least")];
+        let mut args = vec![a(id(4)), u(old + 1), u(0), a(least()), s("Least")];
+        args.extend(top());
         ok(m.txn(e, FRONTEND, &[begin(4, old), ("mailbox_create", args)]));
         assert_eq!(listed(m, e, 4), [(least(), "Least".into(), None)]);
         let rows = m.query(e, OWNER, "receive_mailbox_names", &[a(id(4)), a(id(0))]);

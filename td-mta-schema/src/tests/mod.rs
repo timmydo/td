@@ -45,15 +45,16 @@ fn schema_parses_and_plans() {
     assert_eq!(s.tables().len(), 40);
 }
 
-/// A store serves only the text it was made with, comments included. Before
-/// another digest goes here, the stores that exist need a migration.
+/// A store serves only the text it was made with, comments included. From the
+/// first server on, a trial one too, another digest here comes with the next
+/// version number and a migration (td-mta/SERVER.md, "The image").
 #[test]
 fn the_schema_is_the_one_of_the_stores_that_exist() {
     let digest = td_db::checksum::sha256(SCHEMA.as_bytes());
     let digest: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
     assert_eq!(
         digest,
-        "2e29da352c8468e3b09c47aadb790905f8d2a9000a05cf835bd426e42b1d4261"
+        "7f7f1621cebe7f16a2521e3a7ea803c0ff548b5c466cd1836ef8cd632e87df51"
     );
 }
 

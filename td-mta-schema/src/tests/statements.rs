@@ -2820,6 +2820,7 @@ pub const STATEMENTS: &[(&str, &str)] = &[
     ("submission_page_desc_tie", "frontend owner"),
     ("filing_keywords", "frontend owner"),
     ("mailbox_create", "frontend owner"),
+    ("mailbox_edit", "frontend owner"),
     ("draft_attachments", "frontend owner"),
     ("draft_create", "frontend owner"),
     // The outbound queue.

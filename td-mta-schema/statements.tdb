@@ -2009,20 +2009,22 @@ query filing_keywords(account bytes(16), email bytes(16))
     limit 2
 }
 
--- Creates one top-level folder, a call each, since an id and a name pair
--- only as a call; after publish_begin, or after account_create with the
--- new account's folders. An id in use, by a mailbox or a mailbox's
--- change, is `capacity`. The ordinals run on without a gap: each call's
--- predecessor must have created a folder at this sequence, and the
--- primary key refuses a repeat.
+-- Creates one folder, a call each, since an id and a name pair only as a
+-- call; after publish_begin, or after account_create with the new
+-- account's folders. An id in use, by a mailbox or a mailbox's change, is
+-- `capacity`. The ordinals run on without a gap: each call's predecessor
+-- must have created a folder at this sequence, and the primary key
+-- refuses a repeat.
 --
 -- No guard here holds the name or the number of folders. td-mta decides
 -- both in the snapshot from mailbox_list (InvalidName, AlreadyExists for
--- a top-level name there or earlier in the batch, OverQuota); the
--- sequence holds that list at commit, since every mailbox write advances
--- it. receive creates no folder here: receive_deliver's Junk is its own.
+-- a name in the same parent there or earlier in the batch, OverQuota,
+-- InvalidParent); the sequence holds that list at commit, since every
+-- mailbox write advances it. A parent that is not there fails its foreign
+-- key. receive creates no folder here: receive_deliver's Junk is its own.
 command mailbox_create(account bytes(16), next u64, ordinal u32,
-                       mailbox bytes(16), name text(1024))
+                       mailbox bytes(16), name text(1024),
+                       parent bytes(16)?, sort_order u32, subscribed bool)
         for frontend, owner {
     require one accounts where id = $account and sequence = $next else stale;
     require one accounts
@@ -2039,9 +2041,29 @@ command mailbox_create(account bytes(16), next u64, ordinal u32,
         else capacity;
     insert mailboxes (account, id, name, parent_id, role, sort_order,
             subscribed, changed)
-        values ($account, $mailbox, $name, null, null, 0, true, $next);
+        values ($account, $mailbox, $name, $parent, null, $sort_order,
+            $subscribed, $next);
     insert changes (account, sequence, operation, kind, action, object)
         values ($account, $next, $ordinal, 1, 1, $mailbox);
+}
+
+-- Changes one folder to what is given, all but its role, after
+-- publish_begin. td-mta decides in the snapshot from mailbox_list that no
+-- other folder in the parent has the name, and that the folder does not lie
+-- in itself; the sequence holds that at commit, as for mailbox_create.
+command mailbox_edit(account bytes(16), next u64, mailbox bytes(16),
+                     name text(1024), parent bytes(16)?, sort_order u32,
+                     subscribed bool)
+        for frontend, owner {
+    require one accounts where id = $account and sequence = $next else stale;
+    require one mailboxes where account = $account and id = $mailbox
+        else integrity;
+    update mailboxes set name = $name, parent_id = $parent,
+            sort_order = $sort_order, subscribed = $subscribed,
+            changed = $next
+        where account = $account and id = $mailbox;
+    insert changes (account, sequence, operation, kind, action, object)
+        values ($account, $next, 0, 1, 2, $mailbox);
 }
 
 -- Holds a draft's attachments at the commit's clock, where a lease may

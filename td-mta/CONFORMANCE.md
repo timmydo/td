@@ -20,9 +20,9 @@ Session discovery, bounded Core and Mail read batches, upload/download, the
 single-account Blob/copy outcome and PushSubscription policy are active.
 Email/set read/unread, star patches and single-destination mailbox replacement
 and permanent deletion are active. Structured text/attachment creation and
-Submission are active for the supported sending flow. The creation profile is
-name-only root folders. Singleton deletion removes empty roleless leaves;
-hierarchy creation and rename remain absent.
+Submission are active for the supported sending flow. Folders are created,
+renamed, moved, ordered and subscribed, one folder a call for a change.
+Singleton deletion removes empty roleless leaves; a role is never set.
 The active text-search profile covers root From/To/Cc/Bcc/Subject headers,
 filenames and text MIME parts, using the shared HTML extraction policy.
 Identity-encoded message/rfc822 attachments, as produced by td-mail's

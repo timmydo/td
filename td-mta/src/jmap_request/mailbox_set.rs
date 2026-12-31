@@ -1,4 +1,5 @@
-//! Folder creation and singleton deletion for td-mail; output is prepaid.
+//! Folder creation, and the change or deletion of one folder a call, for
+//! td-mail; output is prepaid.
 use super::{
     email_set::failure,
     push::{Children, Item, Name},
@@ -9,8 +10,9 @@ use crate::{
     bounded::TextBuffer,
     store_fs::{
         MailboxCreateCompletion, MailboxCreateRequest, MailboxCreateResult,
-        MailboxDeleteCompletion, MailboxDeleteRequest, MailboxDeleteResult, UploadError,
-        MAX_MAILBOX_CREATES,
+        MailboxDeleteCompletion, MailboxDeleteRequest, MailboxDeleteResult, MailboxEdit,
+        MailboxEditCompletion, MailboxEditRequest, MailboxEditResult, MailboxPlace, MutationOutput,
+        NewMailbox, UploadError, MAX_MAILBOX_CREATES,
     },
     sync::{DataState, DataType},
     wire,
@@ -24,6 +26,11 @@ pub trait MailboxMutator {
         request: MailboxCreateRequest<'_>,
         meter: &mut Meter,
     ) -> Result<MailboxCreateCompletion, UploadError>;
+    fn edit_mailbox(
+        &self,
+        request: MailboxEditRequest<'_>,
+        meter: &mut Meter,
+    ) -> Result<MailboxEditCompletion, UploadError>;
     fn delete_mailbox(
         &self,
         request: MailboxDeleteRequest,
@@ -33,9 +40,30 @@ pub trait MailboxMutator {
 
 struct Creation {
     key: Name,
-    name: td_alloc::BudgetString,
+    /// None if what was asked for may not be.
+    folder: Option<Properties>,
     slot: usize,
 }
+
+/// What a client says of a folder.
+#[derive(Default)]
+struct Properties {
+    name: Option<td_alloc::BudgetString>,
+    place: Option<MailboxPlace>,
+    order: Option<u32>,
+    subscribed: Option<bool>,
+}
+
+/// The last place in the order that a folder may have, as RFC 8621 has it.
+const ORDER: u32 = (1 << 31) - 1;
+
+/// The state before and behind a change.
+type States = (
+    crate::ids::StoreEpoch,
+    crate::format::Sequence,
+    crate::format::Sequence,
+);
+type Expected = Option<(crate::ids::StoreEpoch, crate::format::Sequence)>;
 impl Worker<'_, '_, '_, '_, '_> {
     pub(super) fn mailbox_set(
         &mut self,
@@ -45,6 +73,7 @@ impl Worker<'_, '_, '_, '_, '_> {
         let (mutator, device) = self.mailboxes.ok_or(Error::UnknownMethod)?;
         let mut fields = Children::new(arguments, scan::Kind::Object)?;
         let (mut account, mut create, mut expected, mut destroy) = (None, None, None, None);
+        let mut update = None;
         while let Some(item) = fields.next(self)? {
             match item.key.bytes() {
                 b"accountId" => account = Some(self.push_string(&item)?),
@@ -55,13 +84,8 @@ impl Worker<'_, '_, '_, '_, '_> {
                 b"destroy" if item.kind == scan::Kind::Array => destroy = Some(item.range),
                 b"update" if item.kind == scan::Kind::Null => (),
                 b"update" => {
-                    if item.kind != scan::Kind::Object
-                        || Children::new(item.range, scan::Kind::Object)?
-                            .next(self)?
-                            .is_some()
-                    {
-                        return Err(Error::InvalidArguments);
-                    }
+                    let mut folders = Children::new(item.range, scan::Kind::Object)?;
+                    update = folders.next(self)?.map(|first| (first, folders));
                 }
                 b"onDestroyRemoveEmails" if !self.query_boolean(&item)? => (),
                 _ => return Err(Error::InvalidArguments),
@@ -95,31 +119,12 @@ impl Worker<'_, '_, '_, '_, '_> {
                     return Err(Error::RequestTooLarge);
                 }
                 item.key.id()?;
-                let mut name = td_alloc::BudgetString::new(self.budget)
-                    .map_err(|_| Error::ResponseCapacity)?;
-                let mut valid = item.kind == scan::Kind::Object;
-                if valid {
-                    let mut properties = Children::new(item.range, scan::Kind::Object)?;
-                    while let Some(property) = properties.next(self)? {
-                        if property.key.bytes() == b"name" {
-                            match self.mailbox_name(&property)? {
-                                Some(value) => name = value,
-                                None => valid = false,
-                            }
-                        } else {
-                            valid = false;
-                        }
-                    }
-                }
-                if !valid {
-                    name.clear();
-                }
-                // Empty is the native invalid-name marker, never a created folder.
+                let folder = self.mailbox_properties(item.kind, item.range)?;
                 creates
                     .try_push(Creation {
                         slot: 0,
                         key: item.key,
-                        name,
+                        folder,
                     })
                     .map_err(|_| Error::ResponseCapacity)?;
             }
@@ -129,11 +134,17 @@ impl Worker<'_, '_, '_, '_, '_> {
                 .next(self)?
                 .is_some()
             {
-                if !creates.is_empty() {
+                if !creates.is_empty() || update.is_some() {
                     return Err(Error::InvalidArguments);
                 }
                 return self.mailbox_destroy(range, account, expected, maximum);
             }
+        }
+        if let Some(folders) = update {
+            if !creates.is_empty() {
+                return Err(Error::InvalidArguments);
+            }
+            return self.mailbox_update(folders, account, expected, maximum);
         }
         let mut bound = 256 + account.bytes().len() + 2 * DataState::WIRE_BYTES;
         for create in creates.iter() {
@@ -155,12 +166,21 @@ impl Worker<'_, '_, '_, '_, '_> {
         }
         let mut output = td_alloc::Buffer::filled(self.budget, bound, 0u8)
             .map_err(|_| Error::ResponseCapacity)?;
-        let mut names = td_alloc::BudgetVec::with_capacity(self.budget, creates.len())
+        let mut folders = td_alloc::BudgetVec::with_capacity(self.budget, creates.len())
             .map_err(|_| Error::ResponseCapacity)?;
         for create in creates.iter() {
-            names
-                .try_push(create.name.as_str())
-                .map_err(|_| Error::ResponseCapacity)?;
+            let folder = create.folder.as_ref();
+            // Without a name it is none that may be.
+            let name = folder.and_then(|folder| folder.name.as_deref());
+            let new = NewMailbox {
+                name: name.unwrap_or_default(),
+                place: folder
+                    .and_then(|folder| folder.place)
+                    .unwrap_or(MailboxPlace::Top),
+                order: folder.and_then(|folder| folder.order).unwrap_or(0),
+                subscribed: folder.and_then(|folder| folder.subscribed).unwrap_or(true),
+            };
+            folders.try_push(new).map_err(|_| Error::ResponseCapacity)?;
         }
         let reserved = self
             .retention
@@ -170,7 +190,7 @@ impl Worker<'_, '_, '_, '_, '_> {
             account: self.account,
             device,
             expected,
-            names: &names,
+            folders: &folders,
             deadline: self.execution,
         };
         let complete = self
@@ -235,6 +255,9 @@ impl Worker<'_, '_, '_, '_, '_> {
                     MailboxCreateResult::AlreadyExists => {
                         r#"{"type":"invalidProperties","properties":["name"]}"#
                     }
+                    MailboxCreateResult::InvalidParent => {
+                        r#"{"type":"invalidProperties","properties":["parentId"]}"#
+                    }
                 };
                 out.append(error).map_err(|_| Error::State)?;
             }
@@ -255,7 +278,7 @@ impl Worker<'_, '_, '_, '_, '_> {
         &mut self,
         range: Range<u64>,
         account: Name,
-        expected: Option<(crate::ids::StoreEpoch, crate::format::Sequence)>,
+        expected: Expected,
         maximum: usize,
     ) -> Result<Range<u64>, Error> {
         let (mutator, device) = self.mailboxes.ok_or(Error::UnknownMethod)?;
@@ -303,34 +326,198 @@ impl Worker<'_, '_, '_, '_, '_> {
                 return Err(Error::ServerPartialFail)
             }
         };
-        (|| {
-            let result = complete.result.ok_or(Error::State)?;
-            let old = DataState { account: self.account, epoch: complete.before_epoch,
-                kind: DataType::Mailbox, sequence: complete.before_sequence };
-            let new = DataState { sequence, ..old };
-            let mut before = [0; DataState::WIRE_BYTES];
-            let mut after = [0; DataState::WIRE_BYTES];
-            let old = old.encode(&mut before).map_err(|_| Error::State)?;
-            let new = new.encode(&mut after).map_err(|_| Error::State)?;
-            let account = std::str::from_utf8(account.bytes()).map_err(|_| Error::State)?;
-            let id = std::str::from_utf8(id.bytes()).map_err(|_| Error::State)?;
-            let mut out = TextBuffer::new(&mut output);
-            out.format(format_args!("{{\"accountId\":\"{account}\",\"oldState\":\"{old}\",\"newState\":\"{new}\",\"created\":null,\"notCreated\":null,\"updated\":null,\"notUpdated\":null")).map_err(|_| Error::State)?;
-            if result == MailboxDeleteResult::Destroyed {
-                out.format(format_args!(",\"destroyed\":[\"{id}\"],\"notDestroyed\":null}}")).map_err(|_| Error::State)?;
-            } else {
-                let kind = match result {
-                    MailboxDeleteResult::NotFound => "notFound",
-                    MailboxDeleteResult::Forbidden => "forbidden",
-                    MailboxDeleteResult::HasChild => "mailboxHasChild",
-                    MailboxDeleteResult::HasEmail => "mailboxHasEmail",
-                    MailboxDeleteResult::Destroyed => return Err(Error::State),
-                };
-                out.format(format_args!(",\"destroyed\":null,\"notDestroyed\":{{\"{id}\":{{\"type\":\"{kind}\"}}}}}}")).map_err(|_| Error::State)?;
+        // What is done stays so, and an answer that cannot be written says that.
+        let result = complete.result.ok_or(Error::ServerPartialFail)?;
+        let id = std::str::from_utf8(id.bytes()).map_err(|_| Error::ServerPartialFail)?;
+        let kind = match result {
+            MailboxDeleteResult::Destroyed => None,
+            MailboxDeleteResult::NotFound => Some("notFound"),
+            MailboxDeleteResult::Forbidden => Some("forbidden"),
+            MailboxDeleteResult::HasChild => Some("mailboxHasChild"),
+            MailboxDeleteResult::HasEmail => Some("mailboxHasEmail"),
+        };
+        let states = (complete.before_epoch, complete.before_sequence, sequence);
+        let rest = "\"updated\":null,\"notUpdated\":null,\"destroyed\":";
+        let room = (&mut *output, reserved);
+        match kind {
+            None => self.mailbox_answer(
+                room,
+                &account,
+                states,
+                format_args!("{rest}[\"{id}\"],\"notDestroyed\":null"),
+            ),
+            Some(kind) => self.mailbox_answer(
+                room,
+                &account,
+                states,
+                format_args!("{rest}null,\"notDestroyed\":{{\"{id}\":{{\"type\":\"{kind}\"}}}}"),
+            ),
+        }
+    }
+
+    fn mailbox_update(
+        &mut self,
+        (first, mut others): (Item, Children),
+        account: Name,
+        expected: Expected,
+        maximum: usize,
+    ) -> Result<Range<u64>, Error> {
+        let (mutator, device) = self.mailboxes.ok_or(Error::UnknownMethod)?;
+        // A client that is told so asks for one at a time.
+        if maximum == 0 || others.next(self)?.is_some() {
+            return Err(Error::RequestTooLarge);
+        }
+        let mailbox = first.key.wire_id()?.local();
+        let properties = self.mailbox_properties(first.kind, first.range)?;
+        let id = first.key;
+        let bound = 512 + account.bytes().len() + id.bytes().len() + 2 * DataState::WIRE_BYTES;
+        if bound as u64 > self.available()? {
+            return Err(Error::ResponseCapacity);
+        }
+        let mut output = td_alloc::Buffer::filled(self.budget, bound, 0u8)
+            .map_err(|_| Error::ResponseCapacity)?;
+        let reserved = self
+            .retention
+            .reserve_mutation_output(bound)
+            .map_err(Error::Storage)?;
+        let edit = properties.as_ref().map(|properties| MailboxEdit {
+            name: properties.name.as_deref(),
+            place: properties.place,
+            order: properties.order,
+            subscribed: properties.subscribed,
+        });
+        let request = MailboxEditRequest {
+            account: self.account,
+            device,
+            expected,
+            mailbox,
+            edit,
+            deadline: self.execution,
+        };
+        let complete = self
+            .retention
+            .with_mutation_meter(self.execution, |meter| mutator.edit_mailbox(request, meter))
+            .map_err(|error| failure(error, expected.is_some(), 1))?;
+        let sequence = match complete.outcome {
+            Ok(sequence) => sequence,
+            Err(crate::store_fs::CommitError::Rejected(error)) => {
+                return Err(failure(error.into(), expected.is_some(), 1))
             }
-            let length = out.len();
-            self.retention.finish_mutation_output(reserved, output.get(..length).ok_or(Error::State)?).map_err(Error::Storage)
-        })().map_err(|error| if matches!(error, Error::State) { Error::ServerPartialFail } else { error })
+            Err(crate::store_fs::CommitError::Indeterminate(_)) => {
+                return Err(Error::ServerPartialFail)
+            }
+        };
+        let id = std::str::from_utf8(id.bytes()).map_err(|_| Error::ServerPartialFail)?;
+        let states = (complete.before_epoch, complete.before_sequence, sequence);
+        let error = match complete.result {
+            MailboxEditResult::Updated => None,
+            MailboxEditResult::NotFound => Some(r#"{"type":"notFound"}"#),
+            MailboxEditResult::Invalid => Some(r#"{"type":"invalidProperties"}"#),
+            MailboxEditResult::InvalidName | MailboxEditResult::AlreadyExists => {
+                Some(r#"{"type":"invalidProperties","properties":["name"]}"#)
+            }
+            MailboxEditResult::InvalidParent => {
+                Some(r#"{"type":"invalidProperties","properties":["parentId"]}"#)
+            }
+        };
+        let rest = "\"destroyed\":null,\"notDestroyed\":null,\"updated\":";
+        let room = (&mut *output, reserved);
+        match error {
+            None => self.mailbox_answer(
+                room,
+                &account,
+                states,
+                format_args!("{rest}{{\"{id}\":null}},\"notUpdated\":null"),
+            ),
+            Some(error) => self.mailbox_answer(
+                room,
+                &account,
+                states,
+                format_args!("{rest}null,\"notUpdated\":{{\"{id}\":{error}}}"),
+            ),
+        }
+    }
+
+    /// The answer to a call that made no folder, whose change is known.
+    fn mailbox_answer(
+        &mut self,
+        (output, reserved): (&mut [u8], MutationOutput),
+        account: &Name,
+        (epoch, before, after): States,
+        rest: std::fmt::Arguments<'_>,
+    ) -> Result<Range<u64>, Error> {
+        let old = DataState {
+            account: self.account,
+            epoch,
+            kind: DataType::Mailbox,
+            sequence: before,
+        };
+        let new = DataState {
+            sequence: after,
+            ..old
+        };
+        let mut write = || {
+            let (mut before, mut after) = ([0; DataState::WIRE_BYTES], [0; DataState::WIRE_BYTES]);
+            let old = old.encode(&mut before).ok()?;
+            let new = new.encode(&mut after).ok()?;
+            let account = std::str::from_utf8(account.bytes()).ok()?;
+            let mut out = TextBuffer::new(&mut *output);
+            out.format(format_args!(
+                "{{\"accountId\":\"{account}\",\"oldState\":\"{old}\",\"newState\":\"{new}\",\
+                 \"created\":null,\"notCreated\":null,{rest}}}"
+            ))
+            .ok()?;
+            Some(out.len())
+        };
+        let answer = write().and_then(|length| output.get(..length));
+        let answer = answer.ok_or(Error::ServerPartialFail)?;
+        self.retention
+            .finish_mutation_output(reserved, answer)
+            .map_err(Error::Storage)
+    }
+
+    /// What a client says of a folder; none if not all of it may be said.
+    fn mailbox_properties(
+        &mut self,
+        kind: scan::Kind,
+        range: Range<u64>,
+    ) -> Result<Option<Properties>, Error> {
+        if kind != scan::Kind::Object {
+            return Ok(None);
+        }
+        let mut all = Properties::default();
+        let mut fields = Children::new(range, scan::Kind::Object)?;
+        let mut valid = true;
+        while let Some(field) = fields.next(self)? {
+            match (field.key.bytes(), field.kind) {
+                (b"name", _) => {
+                    all.name = self.mailbox_name(&field)?;
+                    valid &= all.name.is_some();
+                }
+                (b"parentId", scan::Kind::Null) => all.place = Some(MailboxPlace::Top),
+                (b"parentId", scan::Kind::String) => {
+                    // No folder has an id that is none, or too long for one.
+                    let id = match self.push_string(&field) {
+                        Err(Error::InvalidArguments) => None,
+                        id => id?.wire_id().ok().and_then(|id| id.local()),
+                    };
+                    all.place = Some(id.map_or(MailboxPlace::Nowhere, MailboxPlace::In));
+                }
+                (b"sortOrder", scan::Kind::Number) => match self.query_integer(&field) {
+                    Ok(order) => {
+                        all.order = u32::try_from(order).ok().filter(|order| *order <= ORDER);
+                        valid &= all.order.is_some();
+                    }
+                    Err(Error::InvalidArguments) => valid = false,
+                    Err(error) => return Err(error),
+                },
+                (b"isSubscribed", scan::Kind::Boolean) => {
+                    all.subscribed = Some(self.query_boolean(&field)?);
+                }
+                _ => valid = false,
+            }
+        }
+        Ok(valid.then_some(all))
     }
     fn mailbox_name(&mut self, item: &Item) -> Result<Option<td_alloc::BudgetString>, Error> {
         const ENCODED: usize = crate::format::row::MAX_MAILBOX_NAME * 6 + 2;
@@ -419,7 +606,8 @@ mod tests {
             request: MailboxCreateRequest<'_>,
             _: &mut Meter,
         ) -> Result<MailboxCreateCompletion, UploadError> {
-            assert_eq!(request.names, ["New", "", "New"]);
+            let names = request.folders.iter().map(|folder| folder.name);
+            assert!(names.eq(["New", "", "New"]));
             self.calls.fetch_add(1, Ordering::Relaxed);
             Ok(MailboxCreateCompletion {
                 before_epoch: StoreEpoch::from_bytes([4; 16]),
@@ -432,6 +620,14 @@ mod tests {
                 ])?,
                 admission_stopped: false,
             })
+        }
+        fn edit_mailbox(
+            &self,
+            _: MailboxEditRequest<'_>,
+            _: &mut Meter,
+        ) -> Result<MailboxEditCompletion, UploadError> {
+            // Else than in the store it never comes to pass here.
+            Err(ports::Error::Corrupt.into())
         }
         fn delete_mailbox(
             &self,
