@@ -522,9 +522,12 @@ fn receive(
 /// is its last block.
 fn table_end(head: &[u8]) -> Option<u64> {
     // An image is made for one block size, whatever the disk's is.
+    // A header names its own block, so other bytes hardly pass for one.
     for block in [512, 2048, 4096] {
         let header = head.get(block..).and_then(|rest| rest.get(..40));
-        if let Some(header) = header.filter(|header| header.starts_with(b"EFI PART")) {
+        if let Some(header) = header.filter(|header| {
+            header.starts_with(b"EFI PART") && header.get(24..32) == Some(&1u64.to_le_bytes())
+        }) {
             let last = header.get(32..40)?.try_into().ok()?;
             return u64::from_le_bytes(last)
                 .checked_add(1)?
@@ -649,6 +652,11 @@ pub fn send(
             break Ok(());
         }
         total += held as u64;
+        if let Some(size) = source.size.filter(|size| total > *size) {
+            break Err(Some(told(format_args!(
+                "the image has more than {size} bytes"
+            ))));
+        }
         if piece(&to, blocks.first(held)).is_err() {
             // The child has said why, or is gone.
             break Err(None);

@@ -408,8 +408,9 @@ partition, or for the whole disk when it has none, it is the type and
 label that `media-identify` finds, `unknown` or `unreadable`; without any,
 `nothing td knows`. Root maps the label as for a mount point, so it is one
 word without a space or a semicolon, whatever the worker answers. A
-list that is longer than the prompt's row ends in `more`. So a disk that
-holds a LUKS or Btrfs volume says `unknown`.
+list that is longer than the prompt's row ends in `more`. So a LUKS or Btrfs
+volume in a partition says `unknown`, and one on the whole disk `nothing td
+knows`.
 
 **The image** is a stream whose length nobody need know. What shows
 before the question is refused before it: an empty image, one longer than
@@ -444,6 +445,7 @@ behind the image stays as it was: a write is not an erasure.
 |---|---|---|
 | no, or no answer in the intake's time | nothing was written | |
 | the image is longer than the disk | refused, if its length shows | an error at the disk's end |
+| the image is longer than `--size` | refused, if its first 1 MiB or its length shows it | an error at the first step past it |
 | the image ends early | refused, if its length shows and `--size` is another | an error, if its GPT, `--size` or a broken input shows it; an image with neither GPT nor `--size` cannot show it |
 | the image stalls | the question waits for its first 1 MiB | the write waits as long as the caller does |
 | the disk is pulled out or exchanged | the request ends | an error |

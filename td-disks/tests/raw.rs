@@ -467,6 +467,7 @@ fn a_write_that_ends_early_leaves_no_table_and_says_so() {
     // An image whose own table is for more than what came.
     let mut table = pattern(STEP + 512);
     table[512..520].copy_from_slice(b"EFI PART");
+    table[536..544].copy_from_slice(&1u64.to_le_bytes());
     table[544..552].copy_from_slice(&(STEP as u64 / 512 + 1).to_le_bytes());
     let stick = Stick::new(&pattern(2 * STEP));
     let (sent, served) = stick.write(image(&table));
@@ -478,6 +479,11 @@ fn a_write_that_ends_early_leaves_no_table_and_says_so() {
         ))
     );
     assert!(matches!(served, Err(Stop::Short(..))) && gone(&stick));
+    // The same bytes in a header that names another block are no table.
+    let mut other = table.clone();
+    other[536] = 2;
+    let (sent, _) = Stick::new(&pattern(2 * STEP)).write(image(&other));
+    assert!(sent.is_ok());
     // Its size, when the person gives it, decides instead.
     let size = Some(table.len() as u64);
     let stick = Stick::new(&pattern(2 * STEP));
@@ -499,6 +505,30 @@ fn a_write_that_ends_early_leaves_no_table_and_says_so() {
         ))
     );
     assert!(matches!(served, Err(Stop::Caller)) && gone(&stick));
+}
+
+/// A pipe that goes on past `--size` is left at the first step that shows
+/// it: nothing behind the size's own step is written.
+#[test]
+fn an_image_longer_than_its_size_is_not_written_on() {
+    let old = pattern(4 * STEP);
+    let stick = Stick::new(&old);
+    let (sent, served) = stick.write(Source {
+        input: io::repeat(0x5a),
+        length: None,
+        size: Some(2 * STEP as u64),
+    });
+    assert_eq!(
+        sent,
+        Err(format!(
+            "the image has more than {} bytes. {AGAIN}",
+            2 * STEP
+        ))
+    );
+    assert!(matches!(served, Err(Stop::Caller)));
+    let bytes = stick.bytes();
+    assert!(bytes[..STEP].iter().all(|b| *b == 0));
+    assert!(bytes[2 * STEP..] == old[2 * STEP..]);
 }
 
 /// A write that the caller gives up is told by what the child says of the
