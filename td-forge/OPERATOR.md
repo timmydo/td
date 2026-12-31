@@ -10,6 +10,10 @@ not take over SSH with `unrecognized operator request`. To select a
 particular operator key, use
 `ssh -o IdentitiesOnly=yes -i ~/.ssh/forge-key td-git@review.example.org main-policy`.
 
+How one agent session keeps the line moving for the owner, and how its
+work and a machine's move to another machine, is in
+[COORDINATING.md](COORDINATING.md).
+
 ## Build a td forge disk
 
 Skip this section for the portable Linux commands below. On td use
