@@ -1345,6 +1345,16 @@ per-connection ceiling tells the SENDER `LimitsExceeded`; reaching the
 bus ceiling disconnects the largest consumer and logs it as the distinct
 broker-level diagnostic.
 
+The outbox reserves a slot before taking a recipient descriptor share
+or charging the bus for bytes. If growth fails, the sender still owns
+the frame and every earlier frame stays queued. The broker logs the
+storage failure without building a wire error or evicting the largest
+consumer. A signal or a call requesting no reply can be dropped. If a
+call needs an answer, the broker removes the pending record and ends
+the waiting caller's connection. The same caller is woken for shutdown
+if the answer itself cannot be queued after its record was consumed.
+The usual bounded flush gives earlier frames a chance to go out.
+
 **Reaching the per-connection ceiling does NOT disconnect the
 recipient.** The sender chooses when it fires: the ceiling is one whole
 maximum message, so two maximum messages back to back exceed it BY

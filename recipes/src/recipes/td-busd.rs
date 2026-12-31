@@ -3,6 +3,7 @@ use crate::types::{Recipe, Step};
 
 const MAIN_RS: &str = include_str!("../../../td-busd/src/main.rs");
 const MODULES: &[(&str, &str)] = &[
+    ("allocation", include_str!("../../../td-alloc/src/lib.rs")),
     (
         "app_policy",
         include_str!("../../../td-busd/src/app_policy.rs"),
@@ -66,7 +67,11 @@ fn declared_modules() -> Vec<&'static str> {
 pub fn recipe() -> Recipe {
     let rustc = "{in:rust-toolchain}/bin/rustc";
 
+    let [directory, facade, compile_facade] = crate::shared::direct_td_std(rustc);
     let mut steps = vec![
+        directory,
+        facade,
+        compile_facade,
         Step::WriteFile {
             path: "{src}/org.tdlinux.tabs.json".into(),
             content: include_str!("../../../td-busd/src/org.tdlinux.tabs.json").into(),
@@ -93,6 +98,8 @@ pub fn recipe() -> Recipe {
             "{src}",
             rustc,
             &[
+                "--extern",
+                "td_std={root}/libtd_std.rlib",
                 "--edition",
                 "2021",
                 "--cfg",

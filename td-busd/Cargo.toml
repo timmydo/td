@@ -9,6 +9,9 @@ license = "MIT"
 [package.metadata.td-gate]
 clippy-all-targets = true
 
+[dependencies]
+td-std = { path = "../td-std" }
+
 # The source-pinning tests strip comments through td-source-scan.
 # Dev-only: the recipe compiles src/main.rs with a direct rustc and no
 # `--test`, so the shipped binary never sees it.

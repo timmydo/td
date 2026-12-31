@@ -116,8 +116,10 @@ pub struct Rejected {
 pub enum Overflow {
     /// This connection is gone; nothing more will be written to it.
     Closed,
-    /// This connection's own ceiling. It is disconnected for it. Both
-    /// numbers are carried because either can be what fired: a draft reported
+    /// A queue slot could not be reserved. This says nothing about quota.
+    NoMemory,
+    /// This recipient's own ceiling. Refuse delivery and leave it connected.
+    /// Carry all counts to identify the cause. A draft reported
     /// every refusal as a byte overflow, so a flood of 4096 tiny frames was
     /// diagnosed as "bytes behind" with a byte count far under the ceiling.
     Connection {
@@ -298,6 +300,7 @@ impl QueuedFrame {
 }
 
 struct Queue {
+    admission: crate::allocation::Alloc,
     frames: VecDeque<QueuedFrame>,
     /// Bytes sitting in `frames`.
     bytes: usize,
@@ -331,6 +334,18 @@ struct Queue {
 }
 
 impl Queue {
+    // The writer cannot see the vacant slot while we hold the queue lock.
+    // Keep the real frame with the sender until every charge has succeeded.
+    fn reserve_frame(&mut self) -> Result<&mut QueuedFrame, Overflow> {
+        crate::allocation::push_back(
+            &self.admission,
+            &mut self.frames,
+            QueuedFrame::plain(Vec::new()),
+        )
+        .map_err(|_| Overflow::NoMemory)?;
+        self.frames.back_mut().ok_or(Overflow::NoMemory)
+    }
+
     /// Everything this connection is holding, queued or in flight.
     fn held(&self) -> usize {
         self.bytes.saturating_add(self.in_flight)
@@ -393,6 +408,7 @@ impl Outbox {
         Self {
             stream,
             queue: Mutex::new(Queue {
+                admission: crate::allocation::Alloc::UNLIMITED,
                 frames: VecDeque::new(),
                 bytes: 0,
                 in_flight: 0,
@@ -477,6 +493,26 @@ impl Outbox {
                 frame,
             });
         }
+        let slot = match queue.reserve_frame() {
+            Ok(slot) => slot,
+            Err(why) => return Err(Rejected { why, frame }),
+        };
+        match self.charge_frame(size, fds) {
+            Ok(share) => frame.share = share,
+            Err(why) => {
+                queue.frames.pop_back();
+                return Err(Rejected { why, frame });
+            }
+        }
+        *slot = frame;
+        queue.bytes = queue.bytes.saturating_add(size);
+        queue.fds = queue.fds.saturating_add(fds);
+        drop(queue);
+        self.ready.notify_one();
+        Ok(())
+    }
+
+    fn charge_frame(&self, size: usize, fds: usize) -> Result<Option<DescriptorCharge>, Overflow> {
         // The recipient KEY's descriptor share, with no empty-queue exception
         // either: every connection of a key holds nothing at some moment, so
         // the exception applied here would multiply it by them. A key
@@ -485,15 +521,10 @@ impl Outbox {
         let share = if fds == 0 {
             None
         } else {
-            match DescriptorCharge::take(&self.share, fds, MAX_QUEUED_FDS_PER_KEY) {
-                Ok(charge) => Some(charge),
-                Err(held) => {
-                    return Err(Rejected {
-                        why: Overflow::Share(held),
-                        frame,
-                    })
-                }
-            }
+            Some(
+                DescriptorCharge::take(&self.share, fds, MAX_QUEUED_FDS_PER_KEY)
+                    .map_err(Overflow::Share)?,
+            )
         };
         // The bus's budget, taken before the frame joins the queue so the two
         // counts cannot disagree. A refusal below drops `share` on the way
@@ -512,10 +543,7 @@ impl Outbox {
         loop {
             let wanted = held.saturating_add(size);
             if wanted > MAX_OUTGOING_BYTES_TOTAL {
-                return Err(Rejected {
-                    why: Overflow::Bus(held),
-                    frame,
-                });
+                return Err(Overflow::Bus(held));
             }
             match self.total.compare_exchange_weak(
                 held,
@@ -523,17 +551,10 @@ impl Outbox {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => break,
+                Ok(_) => return Ok(share),
                 Err(seen) => held = seen,
             }
         }
-        queue.bytes = queue.bytes.saturating_add(size);
-        queue.fds = queue.fds.saturating_add(fds);
-        frame.share = share;
-        queue.frames.push_back(frame);
-        drop(queue);
-        self.ready.notify_one();
-        Ok(())
     }
 
     /// How many bytes this connection is holding, queued or in flight. Used
@@ -553,6 +574,14 @@ impl Outbox {
             .lock()
             .map(|queue| queue.frames.len())
             .unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn allow_growth(&self, attempts: usize) {
+        self.queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .admission = crate::allocation::Alloc::new(attempts);
     }
 
     /// The queue's lock, for a test to hold as a barrier at the hand-off.
@@ -701,6 +730,13 @@ impl Outbox {
             }
             queue = held;
         }
+    }
+
+    /// A reply whose pending record was consumed could not be queued.
+    /// Wake the reader so serve can flush earlier frames before closing.
+    pub fn end_wait(&self) {
+        self.seal();
+        let _ = self.stream.shutdown(Shutdown::Read);
     }
 
     /// Stop accepting new frames, but keep and write what is already queued.
@@ -2390,6 +2426,64 @@ mod tests {
         }
     }
 
+    #[test]
+    fn refused_growth_returns_the_frame_and_leaves_the_bus_serving() {
+        let bus = Bus::new();
+        let share = fresh_share();
+        let (_client, server) = pair();
+        let outbox = bus.outbox_for(server, Arc::clone(&share));
+        outbox.allow_growth(0);
+        let first = outbox.push(vec![0]).unwrap_err();
+        assert!(matches!(first.why, Overflow::NoMemory));
+        assert_eq!(outbox.frames_pending(), 0);
+        assert_eq!(bus.queued_bytes(), 0);
+        outbox.allow_growth(1);
+        outbox.push_frame(first.frame).unwrap();
+        let capacity = outbox.queue.lock().unwrap().frames.capacity();
+        for n in 1..capacity {
+            outbox
+                .push_frame(QueuedFrame::plain(vec![n as u8]))
+                .unwrap();
+        }
+        let received = Arc::new(AtomicUsize::new(1));
+        let descriptors = Descriptors::new(
+            vec![std::fs::File::open("/dev/null").unwrap().into()],
+            DescriptorCharge::new(Arc::clone(&received), 1),
+        )
+        .unwrap();
+        let raw = descriptors.raw()[0];
+        let frame = QueuedFrame::carrying(vec![42], descriptors);
+        let payload = frame.bytes.as_ptr();
+        let rejected = outbox.push_frame(frame).unwrap_err();
+        assert!(matches!(rejected.why, Overflow::NoMemory));
+        assert_eq!(rejected.frame.bytes.as_ptr(), payload);
+        assert_eq!(rejected.frame.descriptors.as_ref().unwrap().raw(), &[raw]);
+        assert_eq!(received.load(Ordering::Acquire), 1);
+        assert_eq!(outbox.frames_pending(), capacity);
+        assert_eq!(outbox.pending(), capacity);
+        assert_eq!(bus.queued_bytes(), capacity);
+        assert_eq!(outbox.pending_descriptors(), 0);
+        assert_eq!(share.load(Ordering::Acquire), 0);
+
+        let (_peer, server) = pair();
+        let next = bus.outbox_for(server, Arc::clone(&share));
+        next.push_frame(rejected.frame).unwrap();
+        assert_eq!(share.load(Ordering::Acquire), 1);
+        let written = next.take().unwrap();
+        assert_eq!(written.bytes, [42]);
+        drop(written);
+        next.finished(1, 1);
+        assert_eq!(received.load(Ordering::Acquire), 0);
+        assert_eq!(share.load(Ordering::Acquire), 0);
+        for n in 0..capacity {
+            assert_eq!(outbox.take().unwrap().bytes, [n as u8]);
+            outbox.finished(1, 0);
+        }
+        outbox.push_frame(QueuedFrame::plain(vec![43])).unwrap();
+        outbox.close();
+        assert_eq!(bus.queued_bytes(), 0);
+    }
+
     /// One frame carrying one descriptor, charged to a bus counter that is
     /// not under test.
     fn one_attachment() -> QueuedFrame {
@@ -2431,6 +2525,7 @@ mod tests {
                 }) => assert_eq!(held, MAX_QUEUED_FDS_PER_KEY),
                 other => panic!("the key's share did not refuse: {other:?}"),
             }
+            assert_eq!(outbox.frames_pending(), MAX_QUEUED_FDS_PER_KEY / 2);
         }
         // A refused frame charged nothing.
         assert_eq!(share.load(Ordering::Acquire), MAX_QUEUED_FDS_PER_KEY);
@@ -2496,7 +2591,10 @@ mod tests {
         for outbox in &boxes {
             match outbox.offer(vec![0u8; MAX_OUTGOING_BYTES]) {
                 Ok(()) => {}
-                Err(Overflow::Bus(_)) => refused += 1,
+                Err(Overflow::Bus(_)) => {
+                    assert_eq!(outbox.frames_pending(), 0);
+                    refused += 1;
+                }
                 other => panic!("refused for the wrong reason: {other:?}"),
             }
         }

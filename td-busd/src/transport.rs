@@ -824,6 +824,8 @@ pub struct Connection<'a> {
 pub enum Ended {
     /// The peer closed its end. The ordinary case.
     PeerLeft,
+    /// A waiting peer cannot be answered without more queue storage.
+    NoMemory,
     /// The peer broke the protocol. applications/bus.md's rule is that every auth error and
     /// every malformed message ends the connection.
     Refused(String),
@@ -884,7 +886,7 @@ impl Drop for Connection<'_> {
                     // mistake `deliver` is documented against: during a mass
                     // disconnect a full bus would bin every `NoReply` in
                     // silence and never relieve the peer responsible.
-                    let _ = self.deliver(&call.outbox, frame);
+                    self.deliver_answer(&call.outbox, frame);
                 }
             }
         }
@@ -3277,7 +3279,7 @@ impl<'a> Connection<'a> {
                 // A caller whose own output queue is unavailable cannot read
                 // this answer. It is not a fault in the replying peer and
                 // must not disconnect that peer instead.
-                let _ = self.deliver(&outbox, error);
+                self.deliver_answer(&outbox, error);
                 return Ok(());
             }
             return if wants_reply {
@@ -3326,6 +3328,19 @@ impl<'a> Connection<'a> {
         };
         match self.deliver_frame(&outbox, frame) {
             Ok(()) => Ok(()),
+            Err(Overflow::NoMemory) => {
+                self.forget(recorded, message.serial);
+                // Encoding an error reply would itself need memory. End only
+                // the caller that would otherwise wait indefinitely.
+                if wants_reply {
+                    return Err(Ended::NoMemory);
+                }
+                if reply.is_some() {
+                    // claim_reply has consumed this caller's pending entry.
+                    outbox.end_wait();
+                }
+                Ok(())
+            }
             // The recipient's queue is full, and the SENDER is told. The
             // recipient is NOT disconnected: it did not choose when this
             // fired. See `registry::MAX_OUTGOING_BYTES` — two maximum messages
@@ -3488,6 +3503,12 @@ impl<'a> Connection<'a> {
         self.queue_own(reply)
     }
 
+    fn deliver_answer(&self, outbox: &Arc<Outbox>, frame: Vec<u8>) {
+        if let Err(Overflow::NoMemory) = self.deliver(outbox, frame) {
+            outbox.end_wait();
+        }
+    }
+
     /// Append a frame to an outbox, applying applications/bus.md's remedy if the BUS is full.
     ///
     /// The remedy belongs wherever the condition is seen, not only on the
@@ -3507,25 +3528,30 @@ impl<'a> Connection<'a> {
     /// Append bytes and any descriptor ownership to an outbox, applying the
     /// same bus-level remedy as a broker-originated plain frame.
     fn deliver_frame(&self, outbox: &Arc<Outbox>, frame: QueuedFrame) -> Result<(), Overflow> {
-        let rejected = match outbox.push_frame(frame) {
-            Ok(()) => return Ok(()),
-            Err(rejected) => rejected,
+        let result = match outbox.push_frame(frame) {
+            Err(Rejected {
+                why: Overflow::Bus(bytes),
+                frame,
+            }) => {
+                let relieved = self.bus.relieve_largest();
+                eprintln!(
+                    "td-busd: the bus is {bytes} bytes behind; disconnected {}",
+                    relieved.as_deref().unwrap_or("nobody")
+                );
+                outbox.push_frame(frame)
+            }
+            result => result,
         };
-        let Rejected {
-            why: Overflow::Bus(bytes),
-            frame,
-        } = rejected
-        else {
-            return Err(rejected.why);
-        };
-        // applications/bus.md: a broker-level condition, logged apart from an ordinary refusal
-        // because reaching it means a policy elsewhere is wrong.
-        let relieved = self.bus.relieve_largest();
-        eprintln!(
-            "td-busd: the bus is {bytes} bytes behind; disconnected {}",
-            relieved.as_deref().unwrap_or("nobody")
-        );
-        outbox.push_frame(frame).map_err(|again| again.why)
+        result.map_err(|rejected| {
+            if matches!(rejected.why, Overflow::NoMemory) {
+                use io::Write;
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "td-busd: no memory for an outbound queue slot"
+                );
+            }
+            rejected.why
+        })
     }
 
     /// Queue a frame this broker generated for its own peer.
@@ -3533,6 +3559,7 @@ impl<'a> Connection<'a> {
         match self.deliver(&Arc::clone(&self.outbox), frame) {
             Ok(()) => Ok(()),
             Err(Overflow::Closed) => Err(Ended::PeerLeft),
+            Err(Overflow::NoMemory) => Err(Ended::NoMemory),
             Err(Overflow::Connection { bytes, frames, fds }) => Err(Ended::Refused(format!(
                 "{bytes} bytes in {frames} frames with {fds} descriptor attachments queued and unread"
             ))),
@@ -7526,6 +7553,74 @@ mod tests {
             before,
             "a refused Register opened a registration anyway"
         );
+    }
+
+    #[test]
+    fn refused_queue_growth_ends_only_the_waiting_caller() {
+        let (bus, mut clients) = bus_of(2);
+        let (mut first, _) = Peer::arrive(clients.pop().unwrap());
+        let (mut second, _) = Peer::arrive(clients.pop().unwrap());
+        let (_client, server) = UnixStream::pair().unwrap();
+        let recipient = bus.outbox_for(server, fresh_share());
+        recipient.allow_growth(0);
+        let name = bus.join(&recipient, this_uid(), 9100).unwrap();
+
+        first.send(&unanswerable_call(&name, 2));
+        first.send(&bus_call("GetId", 3));
+        let frame = first.frame();
+        assert_eq!(
+            message::decode(&frame, 0).unwrap().0.fields.reply_serial,
+            Some(3)
+        );
+        first.send(&peer_call(&name, 4, "a question"));
+        first.expect_disconnect();
+        assert_eq!(bus.pending_replies(), 0);
+        assert_eq!(recipient.frames_pending(), 0);
+
+        recipient.allow_growth(1);
+        second.send(&unanswerable_call(&name, 5));
+        second.send(&bus_call("GetId", 6));
+        let frame = second.frame();
+        assert_eq!(
+            message::decode(&frame, 0).unwrap().0.fields.reply_serial,
+            Some(6)
+        );
+        assert_eq!(recipient.frames_pending(), 1);
+        recipient.close();
+    }
+
+    #[test]
+    fn a_reply_with_no_queue_slot_wakes_its_caller_and_spares_the_replier() {
+        let (bus, mut clients) = bus_of(1);
+        let (mut replier, callee) = Peer::arrive(clients.pop().unwrap());
+        let (_client, server) = UnixStream::pair().unwrap();
+        let quota = Quota::new();
+        let instances = Instances::new();
+        let mut connection =
+            Connection::accept(server, Guid::new(GUID).unwrap(), &quota, &bus, &instances).unwrap();
+        let caller = Arc::clone(&connection.outbox);
+        caller.allow_growth(0);
+        let name = bus.join(&caller, this_uid(), 9100).unwrap();
+        connection.unique = Some(name.clone());
+        let bytes = peer_call(&callee, 5, "a question");
+        let (call, _) = message::decode(&bytes, 0).unwrap();
+        connection.route(&call, &callee, true, None).unwrap();
+        let forwarded = replier.frame();
+        assert_eq!(message::decode(&forwarded, 0).unwrap().0.serial, 5);
+        replier.send(&reply_to(&name, 5, 2));
+        replier.send(&bus_call("GetId", 3));
+        let frame = replier.frame();
+        assert_eq!(
+            message::decode(&frame, 0).unwrap().0.fields.reply_serial,
+            Some(3)
+        );
+        assert_eq!(bus.pending_replies(), 0);
+        caller.stream().set_nonblocking(true).unwrap();
+        assert_eq!(caller.stream().read(&mut [0]).unwrap(), 0);
+        assert!(matches!(
+            caller.push(vec![1]).unwrap_err().why,
+            Overflow::Closed
+        ));
     }
 
     /// A reply reaches the caller that asked for it.

@@ -30,6 +30,9 @@
 //! registration methods still do their work, because the flag withdraws the
 //! answer and not the request.
 
+#[allow(dead_code, reason = "only the shared deque helper is needed")]
+#[cfg_attr(not(feature = "target-recipe"), path = "../../td-alloc/src/lib.rs")]
+mod allocation;
 #[allow(
     dead_code,
     reason = "the shared application policy's other includers read the parts the broker does not"
@@ -287,7 +290,7 @@ fn serve_one(
             // anything it said about itself, and by the uid the connection was
             // actually CHARGED to, which is `None` for one refused before
             // BEGIN.
-            let who = format!(
+            let who = format_args!(
                 "pid {} uid {} (authenticated {:?})",
                 peer.pid,
                 peer.uid,
@@ -295,6 +298,13 @@ fn serve_one(
             );
             match ended {
                 transport::Ended::PeerLeft => {}
+                transport::Ended::NoMemory => {
+                    use std::io::Write;
+                    let _ = writeln!(
+                        std::io::stderr().lock(),
+                        "td-busd: dropped {who} for lack of queue space"
+                    );
+                }
                 transport::Ended::Refused(why) => eprintln!("td-busd: refused {who}: {why}"),
                 transport::Ended::Failed(why) => eprintln!("td-busd: dropped {who}: {why}"),
             }
@@ -353,6 +363,7 @@ fn main() {
 
 #[cfg(test)]
 const SOURCES: &[(&str, &str)] = &[
+    ("allocation", include_str!("../../td-alloc/src/lib.rs")),
     ("app_policy", include_str!("app_policy.rs")),
     ("main", include_str!("main.rs")),
     ("auth", include_str!("auth.rs")),

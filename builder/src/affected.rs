@@ -427,6 +427,7 @@ const TARGET_STATIC_RECIPES: &[(&str, &str)] = &[
     ("td-btrfs-format/src", "recipes/src/recipes/td-btrfs.rs"),
     ("td-std/src", "recipes/src/recipes/td-btrfs.rs"),
     ("td-busd/src", "recipes/src/recipes/td-busd.rs"),
+    ("td-std/src", "recipes/src/recipes/td-busd.rs"),
     ("td-compositor/src", "recipes/src/recipes/td-compositor.rs"),
     (
         "td-dmabuf-probe/src",
