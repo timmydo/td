@@ -228,8 +228,11 @@ pub(crate) fn share_dir(dir: &Path, mode: u32, gid: u32) -> std::io::Result<()> 
 }
 
 /// Never parse a prefix of an input whose storage was refused.
-pub(crate) fn read_text(mut reader: impl Read, buf: &mut Vec<u8>) -> std::io::Result<&str> {
-    let admission = td_alloc::Alloc::UNLIMITED;
+pub(crate) fn read_text<'a>(
+    mut reader: impl Read,
+    buf: &'a mut Vec<u8>,
+    admission: &td_alloc::Alloc,
+) -> std::io::Result<&'a str> {
     let mut chunk = [0; 8192];
     buf.clear();
     loop {
@@ -240,8 +243,17 @@ pub(crate) fn read_text(mut reader: impl Read, buf: &mut Vec<u8>) -> std::io::Re
             Err(e) => return Err(e),
         };
         let bytes = chunk.get(..n).ok_or(std::io::ErrorKind::InvalidData)?;
-        td_alloc::extend_from_slice_in(&admission, buf, bytes)
+        // Keep geometric growth and copy the whole chunk at once.
+        let start = buf.len();
+        let end = start
+            .checked_add(n)
+            .ok_or(std::io::ErrorKind::OutOfMemory)?;
+        td_alloc::reserve_vec(admission, buf, n)
+            .and_then(|()| td_alloc::resize_in(admission, buf, end, 0))
             .map_err(|_| std::io::ErrorKind::OutOfMemory)?;
+        buf.get_mut(start..end)
+            .ok_or(std::io::ErrorKind::InvalidData)?
+            .copy_from_slice(bytes);
     }
     std::str::from_utf8(buf).map_err(|_| std::io::ErrorKind::InvalidData.into())
 }
@@ -249,8 +261,12 @@ pub(crate) fn read_text(mut reader: impl Read, buf: &mut Vec<u8>) -> std::io::Re
 /// The gid of `OBSERVER_GROUP` in `/etc/group`, if the image defines one
 /// other than root's.
 pub fn observer_group() -> Option<u32> {
+    let admission = td_alloc::Alloc::UNLIMITED;
     let file = std::fs::File::open("/etc/group").ok()?.take(MAX_GROUP_FILE);
-    group_gid(read_text(file, &mut Vec::new()).ok()?, OBSERVER_GROUP)
+    group_gid(
+        read_text(file, &mut Vec::new(), &admission).ok()?,
+        OBSERVER_GROUP,
+    )
 }
 
 fn group_gid(text: &str, name: &str) -> Option<u32> {
@@ -292,8 +308,9 @@ pub fn dir_is_trusted(dir: &str) -> bool {
 /// about processes (I3).
 pub(crate) fn nix_getuid() -> u32 {
     let mut buf = Vec::new();
-    let Ok(status) =
-        std::fs::File::open("/proc/self/status").and_then(|file| read_text(file, &mut buf))
+    let admission = td_alloc::Alloc::UNLIMITED;
+    let Ok(status) = std::fs::File::open("/proc/self/status")
+        .and_then(|file| read_text(file, &mut buf, &admission))
     else {
         // Unreadable /proc: assume nothing matches, so a pre-existing directory
         // is refused rather than adopted.

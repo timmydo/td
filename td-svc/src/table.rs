@@ -6,6 +6,8 @@
 //! table is meant to be fatal, and the image build runs it.
 
 use std::time::Duration;
+use td_alloc::{push_in, string_in, Alloc, Error};
+use td_svc_model::values::Invalid;
 
 pub use td_svc_model::backoff::{Kind, Restart};
 
@@ -110,6 +112,60 @@ impl Unit {
     }
 }
 
+pub type Parsed = (Vec<Unit>, Vec<String>);
+
+/// Syntax errors belong to the table. Failure to finish building it
+/// (including any of its diagnostics) invalidates the entire read.
+pub fn read(path: &str, admission: &Alloc) -> std::io::Result<Parsed> {
+    let mut buf = Vec::new();
+    let file = std::fs::File::open(path)?;
+    let text = crate::control::read_text(file, &mut buf, admission)?;
+    parse_in(text, admission).map_err(|_| std::io::ErrorKind::OutOfMemory.into())
+}
+
+#[derive(Debug)]
+enum Rejected<'a> {
+    Storage,
+    Message(&'static str),
+    Scalar(Invalid<'a>),
+    Unknown(&'static str, &'a str, &'static str),
+}
+
+impl From<Error> for Rejected<'_> {
+    fn from(_: Error) -> Self {
+        Self::Storage
+    }
+}
+
+impl From<&'static str> for Rejected<'_> {
+    fn from(reason: &'static str) -> Self {
+        Self::Message(reason)
+    }
+}
+
+struct Problems<'a> {
+    admission: &'a Alloc,
+    messages: Vec<String>,
+}
+
+impl Problems<'_> {
+    fn record(&mut self, args: std::fmt::Arguments<'_>) -> Result<(), Error> {
+        let text = td_alloc::format_in(self.admission, args).map_err(|_| Error)?;
+        push_in(self.admission, &mut self.messages, text)
+    }
+
+    fn rejected(&mut self, line: usize, reason: Rejected<'_>) -> Result<(), Error> {
+        match reason {
+            Rejected::Storage => Err(Error),
+            Rejected::Message(why) => self.record(format_args!("line {line}: {why}")),
+            Rejected::Scalar(why) => self.record(format_args!("line {line}: {why}")),
+            Rejected::Unknown(what, value, valid) => {
+                self.record(format_args!("line {line}: unknown {what} '{value}'{valid}"))
+            }
+        }
+    }
+}
+
 /// Split a command into argv. Whitespace separates; single quotes, double
 /// quotes and backslash group.
 ///
@@ -122,28 +178,34 @@ impl Unit {
 /// folding the copy into one is its own reviewed change. Drift between the
 /// two is a real hazard and is covered by a test that runs the same cases
 /// through both spellings.
-pub fn split_argv(text: &str) -> Result<Vec<String>, String> {
+fn split_argv_in(text: &str, admission: &Alloc) -> Result<Vec<String>, Rejected<'static>> {
+    let append = |word: &mut String, c: char| {
+        td_alloc::push_str_in(admission, word, c.encode_utf8(&mut [0; 4]))
+    };
     let mut out: Vec<String> = Vec::new();
     let mut word = String::new();
     let mut started = false;
     let mut chars = text.chars();
-    while let Some(c) = chars.next() {
+    loop {
+        let rest = chars.as_str();
+        let Some(c) = chars.next() else {
+            break;
+        };
         match c {
             ' ' | '\t' => {
                 if started {
-                    out.push(std::mem::take(&mut word));
+                    push_in(admission, &mut out, std::mem::take(&mut word))?;
                     started = false;
                 }
             }
             '\'' => {
                 started = true;
-                loop {
-                    match chars.next() {
-                        Some('\'') => break,
-                        Some(q) => word.push(q),
-                        None => return Err("unterminated single quote".into()),
-                    }
-                }
+                let (quoted, tail) = chars
+                    .as_str()
+                    .split_once('\'')
+                    .ok_or("unterminated single quote")?;
+                td_alloc::push_str_in(admission, &mut word, quoted)?;
+                chars = tail.chars();
             }
             '"' => {
                 started = true;
@@ -153,14 +215,14 @@ pub fn split_argv(text: &str) -> Result<Vec<String>, String> {
                         // POSIX: inside double quotes a backslash escapes only
                         // these four; before anything else it stays literal.
                         Some('\\') => match chars.next() {
-                            Some(e) if matches!(e, '"' | '\\' | '$' | '`') => word.push(e),
+                            Some(e) if matches!(e, '"' | '\\' | '$' | '`') => append(&mut word, e)?,
                             Some(e) => {
-                                word.push('\\');
-                                word.push(e);
+                                append(&mut word, '\\')?;
+                                append(&mut word, e)?;
                             }
                             None => return Err("trailing backslash".into()),
                         },
-                        Some(q) => word.push(q),
+                        Some(q) => append(&mut word, q)?,
                         None => return Err("unterminated double quote".into()),
                     }
                 }
@@ -168,37 +230,47 @@ pub fn split_argv(text: &str) -> Result<Vec<String>, String> {
             '\\' => {
                 started = true;
                 match chars.next() {
-                    Some(e) => word.push(e),
+                    Some(e) => append(&mut word, e)?,
                     None => return Err("trailing backslash".into()),
                 }
             }
-            other => {
+            _ => {
                 started = true;
-                word.push(other);
+                // Copy a plain span at once. Its first delimiter is
+                // ASCII, hence always a UTF-8 boundary.
+                let end = rest
+                    .bytes()
+                    .position(|b| matches!(b, b' ' | b'\t' | b'\'' | b'"' | b'\\'))
+                    .unwrap_or(rest.len());
+                let (plain, tail) = rest.split_at_checked(end).ok_or("invalid command word")?;
+                td_alloc::push_str_in(admission, &mut word, plain)?;
+                chars = tail.chars();
             }
         }
     }
     if started {
-        out.push(word);
+        push_in(admission, &mut out, word)?;
     }
     Ok(out)
 }
 
-fn parse_list(value: &str) -> Vec<String> {
-    value
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .collect()
+fn parse_list(value: &str, admission: &Alloc) -> Result<Vec<String>, Error> {
+    let mut out = Vec::new();
+    for name in value.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        push_in(admission, &mut out, string_in(admission, name)?)?;
+    }
+    Ok(out)
 }
 
 /// Parse the table. Returns every unit it understood and every complaint it
 /// has; the two are independent, and a caller that wants to be strict checks
 /// the complaints rather than the unit count.
-pub fn parse(text: &str) -> (Vec<Unit>, Vec<String>) {
+fn parse_in(text: &str, admission: &Alloc) -> Result<Parsed, Error> {
     let mut units: Vec<Unit> = Vec::new();
-    let mut problems: Vec<String> = Vec::new();
+    let mut problems = Problems {
+        admission,
+        messages: Vec::new(),
+    };
     let mut current: Option<Unit> = None;
     let mut stanza = Stanza::default();
     // Set when a [section] header was REJECTED. Its key lines are then swallowed
@@ -218,23 +290,23 @@ pub fn parse(text: &str) -> (Vec<Unit>, Vec<String>) {
             // following key silently rewrote the unit above it — the complaint
             // was logged and the wrong unit ran anyway.
             if let Some(unit) = current.take() {
-                finish(unit, stanza, &mut units, &mut problems);
+                finish(unit, stanza, &mut units, &mut problems)?;
             }
             stanza = Stanza::default();
             orphaned = true;
             let Some(name) = rest.strip_suffix(']') else {
-                problems.push(format!("line {number}: unterminated [section]"));
+                problems.record(format_args!("line {number}: unterminated [section]"))?;
                 continue;
             };
             let name = name.trim();
             if name.is_empty() {
-                problems.push(format!("line {number}: empty unit name"));
+                problems.record(format_args!("line {number}: empty unit name"))?;
                 continue;
             }
             if !name_syntax(name) {
-                problems.push(format!(
+                problems.record(format_args!(
                     "line {number}: unit name '{name}' must be [A-Za-z0-9_-]"
-                ));
+                ))?;
                 continue;
             }
             // `.` is not in that class, and dropping it is what makes a unit
@@ -252,10 +324,10 @@ pub fn parse(text: &str) -> (Vec<Unit>, Vec<String>) {
             // the path, so narrowing the class later cannot silently un-refuse
             // a traversal.
             if !is_safe_component(name) || name.len() > MAX_LEAF_NAME {
-                problems.push(format!(
+                problems.record(format_args!(
                     "line {number}: unit name '{name}' cannot name a cgroup \
                      directory, and a unit's leaf is named after it"
-                ));
+                ))?;
                 continue;
             }
             // A leading `-` is refused HERE rather than left to the CLI, which
@@ -263,26 +335,26 @@ pub fn parse(text: &str) -> (Vec<Unit>, Vec<String>) {
             // run and then be impossible to name: no `status`, `start`, `stop`
             // or `restart` could ever address it.
             if name.starts_with('-') {
-                problems.push(format!(
+                problems.record(format_args!(
                     "line {number}: unit name '{name}' may not begin with '-'; the \
                      control client would read it as an option and the unit could \
                      never be named"
-                ));
+                ))?;
                 continue;
             }
             if units.iter().any(|u| u.name == name) {
-                problems.push(format!("line {number}: duplicate unit '{name}'"));
+                problems.record(format_args!("line {number}: duplicate unit '{name}'"))?;
                 continue;
             }
             orphaned = false;
             current = Some(Unit {
-                name: name.to_string(),
+                name: string_in(admission, name)?,
                 ..Unit::default()
             });
             continue;
         }
         let Some((key, value)) = line.split_once('=') else {
-            problems.push(format!("line {number}: expected key=value or [unit]"));
+            problems.record(format_args!("line {number}: expected key=value or [unit]"))?;
             // Fails the stanza, exactly as a rejected key does. A line the
             // parser cannot read is a line whose INTENT is unknown, and
             // admitting the unit without it silently drops that intent —
@@ -296,12 +368,12 @@ pub fn parse(text: &str) -> (Vec<Unit>, Vec<String>) {
         let (key, value) = (key.trim(), value.trim());
         let Some(unit) = current.as_mut() else {
             if !orphaned {
-                problems.push(format!("line {number}: '{key}' before any [unit]"));
+                problems.record(format_args!("line {number}: '{key}' before any [unit]"))?;
             }
             continue;
         };
-        if let Err(e) = apply(unit, key, value, &mut stanza) {
-            problems.push(format!("line {number}: {e}"));
+        if let Err(reason) = apply(unit, key, value, &mut stanza, admission) {
+            problems.rejected(number, reason)?;
             // A rejected key fails the WHOLE stanza rather than leaving the unit
             // admitted with that key's default. The default is never harmless: a
             // refused `type=` ran the unit as the wrong kind, and a refused
@@ -310,40 +382,32 @@ pub fn parse(text: &str) -> (Vec<Unit>, Vec<String>) {
         }
     }
     if let Some(unit) = current.take() {
-        finish(unit, stanza, &mut units, &mut problems);
+        finish(unit, stanza, &mut units, &mut problems)?;
     }
     // Two units sharing one `log=` is the exact race §7 forbids for restarts,
     // reached across units instead: two sinks, two writer threads, two size
     // counters and two rotators on one file — both rename, and one reopens a
     // file the other has already moved. Refused where duplicate unit names
     // already are, because this needs the whole table to see.
-    let mut seen: Vec<(&str, &str)> = Vec::new();
-    let mut clashes: Vec<String> = Vec::new();
-    for unit in &units {
-        let Some(path) = unit.log.as_deref() else {
-            continue;
-        };
-        let prior = seen
-            .iter()
-            .position(|(p, _)| *p == path)
-            .and_then(|i| seen.get(i))
-            .map(|(_, first)| *first);
-        match prior {
-            Some(first) => clashes.push(format!(
-                "{}: log={path} is already used by '{first}'; two writers on one \
-                 file rotate it out from under each other",
-                unit.name
-            )),
-            None => seen.push((path, &unit.name)),
+    let mut index = 0;
+    while let Some(unit) = units.get(index) {
+        if let Some(path) = &unit.log {
+            let prior = units
+                .get(..index)
+                .and_then(|earlier| earlier.iter().find(|u| u.log.as_ref() == Some(path)));
+            if let Some(first) = prior {
+                problems.record(format_args!(
+                    "{}: log={path} is already used by '{}'; two writers on one \
+                     file rotate it out from under each other",
+                    unit.name, first.name
+                ))?;
+                units.remove(index);
+                continue;
+            }
         }
+        index += 1;
     }
-    if !clashes.is_empty() {
-        let named: Vec<&str> = clashes.iter().filter_map(|c| c.split(':').next()).collect();
-        units.retain(|u| !named.iter().any(|n| *n == u.name));
-        problems.extend(clashes);
-    }
-
-    (units, problems)
+    Ok((units, problems.messages))
 }
 
 /// What a stanza's key lines established, carried to the checks that can only
@@ -356,8 +420,13 @@ struct Stanza {
     had_error: bool,
 }
 
-fn apply(unit: &mut Unit, key: &str, value: &str, stanza: &mut Stanza) -> Result<(), String> {
-    let diagnostic = |err| format!("{err}");
+fn apply<'a>(
+    unit: &mut Unit,
+    key: &'a str,
+    value: &'a str,
+    stanza: &mut Stanza,
+    admission: &Alloc,
+) -> Result<(), Rejected<'a>> {
     match key {
         "type" => {
             // Set only on success. Marking it seen first would admit a unit
@@ -366,30 +435,32 @@ fn apply(unit: &mut Unit, key: &str, value: &str, stanza: &mut Stanza) -> Result
             unit.kind = match value {
                 "oneshot" => Kind::Oneshot,
                 "daemon" => Kind::Daemon,
-                other => return Err(format!("unknown type '{other}' (oneshot, daemon)")),
+                other => return Err(Rejected::Unknown("type", other, " (oneshot, daemon)")),
             };
             stanza.saw_type = true;
         }
-        "exec" => unit.argv = split_argv(value)?,
+        "exec" => unit.argv = split_argv_in(value, admission)?,
         "pair-exec" => {
             if unit.pair_argv.is_some() {
                 return Err("duplicate pair-exec=".into());
             }
-            let argv = split_argv(value)?;
+            let argv = split_argv_in(value, admission)?;
             crate::pair::validate_command(&argv)?;
             unit.pair_argv = Some(argv);
         }
-        "ready" => unit.ready = split_argv(value)?,
-        "after" => unit.after = parse_list(value),
-        "requires" => unit.requires = parse_list(value),
+        "ready" => unit.ready = split_argv_in(value, admission)?,
+        "after" => unit.after = parse_list(value, admission)?,
+        "requires" => unit.requires = parse_list(value, admission)?,
         "restart" => {
             unit.restart = match value {
                 "always" => Restart::Always,
                 "on-failure" => Restart::OnFailure,
                 "never" => Restart::Never,
                 other => {
-                    return Err(format!(
-                        "unknown restart '{other}' (always, on-failure, never)"
+                    return Err(Rejected::Unknown(
+                        "restart",
+                        other,
+                        " (always, on-failure, never)",
                     ))
                 }
             };
@@ -401,7 +472,7 @@ fn apply(unit: &mut Unit, key: &str, value: &str, stanza: &mut Stanza) -> Result
                 // where the only symptom is a console that never appears.
                 return Err("tty= needs a terminal".into());
             }
-            unit.tty = Some(value.to_string());
+            unit.tty = Some(string_in(admission, value)?);
         }
         "log" => {
             // An absolute path, because the value names a file the supervisor
@@ -413,14 +484,14 @@ fn apply(unit: &mut Unit, key: &str, value: &str, stanza: &mut Stanza) -> Result
                         .into(),
                 );
             }
-            unit.log = Some(value.to_string());
+            unit.log = Some(string_in(admission, value)?);
         }
         "cgroup" => {
             unit.cgroup = match value {
                 "service" => Cgroup::Service,
                 "session" => Cgroup::Session,
                 other => {
-                    return Err(format!("unknown cgroup '{other}' (service, session)"));
+                    return Err(Rejected::Unknown("cgroup", other, " (service, session)"));
                 }
             };
         }
@@ -428,33 +499,33 @@ fn apply(unit: &mut Unit, key: &str, value: &str, stanza: &mut Stanza) -> Result
             unit.stop = match value {
                 "group" => Stop::Group,
                 "leaf" => Stop::Leaf,
-                other => return Err(format!("unknown stop '{other}' (group, leaf)")),
+                other => return Err(Rejected::Unknown("stop", other, " (group, leaf)")),
             };
             stanza.saw_stop = true;
         }
-        "memory-max" => unit.limits.memory_max = Some(parse_bytes(value).map_err(diagnostic)?),
-        "pids-max" => unit.limits.pids_max = Some(parse_count(value).map_err(diagnostic)?),
-        "cpu-weight" => unit.limits.cpu_weight = Some(parse_weight(value).map_err(diagnostic)?),
-        "console" => unit.console = parse_bool(value).map_err(diagnostic)?,
-        "timeout" => unit.timeout = Some(parse_duration(value).map_err(diagnostic)?),
-        "ready-timeout" => unit.ready_timeout = parse_duration(value).map_err(diagnostic)?,
-        "stop-timeout" => unit.stop_timeout = parse_duration(value).map_err(diagnostic)?,
+        "memory-max" => {
+            unit.limits.memory_max = Some(parse_bytes(value).map_err(Rejected::Scalar)?)
+        }
+        "pids-max" => unit.limits.pids_max = Some(parse_count(value).map_err(Rejected::Scalar)?),
+        "cpu-weight" => {
+            unit.limits.cpu_weight = Some(parse_weight(value).map_err(Rejected::Scalar)?)
+        }
+        "console" => unit.console = parse_bool(value).map_err(Rejected::Scalar)?,
+        "timeout" => unit.timeout = Some(parse_duration(value).map_err(Rejected::Scalar)?),
+        "ready-timeout" => unit.ready_timeout = parse_duration(value).map_err(Rejected::Scalar)?,
+        "stop-timeout" => unit.stop_timeout = parse_duration(value).map_err(Rejected::Scalar)?,
         "unless-exists" | "condition-path" => {
             // Absolute for the reason `log=` is: td-svc's directory is PID 1's.
             if unit.condition.is_some() || !value.starts_with('/') || value.contains('\0') {
                 return Err("use one absolute path for unless-exists= or condition-path=".into());
             }
             unit.condition = Some(if key == "unless-exists" {
-                Condition::UnlessExists(value.to_string())
+                Condition::UnlessExists(string_in(admission, value)?)
             } else {
                 if !value.split('/').skip(1).all(is_safe_component) {
                     return Err("condition-path= needs a canonical absolute file path".into());
                 }
-                let admission = td_alloc::Alloc::UNLIMITED;
-                Condition::Configuration(
-                    td_alloc::string_in(&admission, value)
-                        .map_err(|_| "condition-path= too large")?,
-                )
+                Condition::Configuration(string_in(admission, value)?)
             });
         }
         "activate" => {
@@ -463,38 +534,43 @@ fn apply(unit: &mut Unit, key: &str, value: &str, stanza: &mut Stanza) -> Result
             }
             unit.activate_primary = true;
         }
-        other => return Err(format!("unknown key '{other}'")),
+        other => return Err(Rejected::Unknown("key", other, "")),
     }
     Ok(())
 }
 
 /// Per-unit checks that need the whole stanza, run as it closes.
-fn finish(unit: Unit, stanza: Stanza, units: &mut Vec<Unit>, problems: &mut Vec<String>) {
-    let name = unit.name.clone();
+fn finish(
+    unit: Unit,
+    stanza: Stanza,
+    units: &mut Vec<Unit>,
+    problems: &mut Problems<'_>,
+) -> Result<(), Error> {
+    let name = &unit.name;
     let mut ok = !stanza.had_error;
     if !stanza.saw_type {
-        problems.push(format!("{name}: no type= (oneshot or daemon)"));
+        problems.record(format_args!("{name}: no type= (oneshot or daemon)"))?;
         ok = false;
     }
     if unit.argv.is_empty() {
-        problems.push(format!("{name}: no exec="));
+        problems.record(format_args!("{name}: no exec="))?;
         ok = false;
     }
     if unit.pair_argv.is_some() {
         if unit.kind != Kind::Daemon || unit.is_console() || unit.cgroup != Cgroup::Service {
-            problems.push(format!(
+            problems.record(format_args!(
                 "{name}: pair-exec= requires type=daemon, cgroup=service, and no tty="
-            ));
+            ))?;
             ok = false;
         }
         if unit.ready.is_empty() {
-            problems.push(format!(
+            problems.record(format_args!(
                 "{name}: pair-exec= needs a ready= probe of both daemons"
-            ));
+            ))?;
             ok = false;
         }
         if let Err(why) = crate::pair::validate_command(&unit.argv) {
-            problems.push(format!("{name}: paired exec: {why}"));
+            problems.record(format_args!("{name}: paired exec: {why}"))?;
             ok = false;
         }
     }
@@ -503,23 +579,23 @@ fn finish(unit: Unit, stanza: Stanza, units: &mut Vec<Unit>, problems: &mut Vec<
     // already stops through its leaf whatever it declares, so any `stop=` on
     // one would be accepted and ignored.
     if unit.stop == Stop::Leaf && (unit.cgroup != Cgroup::Service || unit.is_console()) {
-        problems.push(format!(
+        problems.record(format_args!(
             "{name}: stop=leaf requires cgroup=service and no tty="
-        ));
+        ))?;
         ok = false;
     }
     if unit.pair_argv.is_some() && stanza.saw_stop {
-        problems.push(format!(
+        problems.record(format_args!(
             "{name}: stop= is refused on a pair-exec= unit, which already stops its leaf"
-        ));
+        ))?;
         ok = false;
     }
     // DESIGN.md I5. `requires` is what makes a unit skippable, and a console
     // that can be skipped is a machine that cannot be repaired from itself.
     if unit.is_console() && !unit.requires.is_empty() {
-        problems.push(format!(
+        problems.record(format_args!(
             "{name}: a console unit (tty=) may not declare requires= — the console is never skippable"
-        ));
+        ))?;
         ok = false;
     }
     let primary_command = matches!(unit.argv.as_slice(), [login, action, separator, program, ..]
@@ -542,7 +618,7 @@ fn finish(unit: Unit, stanza: Stanza, units: &mut Vec<Unit>, problems: &mut Vec<
         None
     };
     if let Some(why) = conflict {
-        problems.push(format!("{name}: {why}"));
+        problems.record(format_args!("{name}: {why}"))?;
         ok = false;
     }
     // DESIGN.md §3: nothing is accepted-and-ignored. A `cgroup=session` unit's
@@ -550,41 +626,41 @@ fn finish(unit: Unit, stanza: Stanza, units: &mut Vec<Unit>, problems: &mut Vec<
     // limit written into a leaf td-svc made would bound nothing at all. The
     // pair is refused rather than the limit silently dropped.
     if unit.cgroup == Cgroup::Session && !unit.limits.is_empty() {
-        problems.push(format!(
+        problems.record(format_args!(
             "{name}: cgroup=session and a limit are mutually exclusive — this unit's \
              processes are accounted in the session leaf, which this unit does not own"
-        ));
+        ))?;
         ok = false;
     }
     // DESIGN.md §7. A captured stream is a PIPE, and a pipe is not a terminal:
     // the shell behind a getty would lose job control, and the greeter would
     // come up subtly broken rather than obviously so.
     if unit.is_console() && unit.log.is_some() {
-        problems.push(format!(
+        problems.record(format_args!(
             "{name}: tty= and log= are mutually exclusive — a captured stream is a pipe, \
              and job control needs a terminal"
-        ));
+        ))?;
         ok = false;
     }
     // Without capture there is no line to copy, and a service that inherits
     // td-svc's stderr already reaches the console. Accepting this would be the
     // accepted-and-ignored key the table forbids.
     if unit.console && unit.log.is_none() {
-        problems.push(format!(
+        problems.record(format_args!(
             "{name}: console= needs log=; there is nothing to copy"
-        ));
+        ))?;
         ok = false;
     }
     // A unit cannot require itself: that is a cycle stated in one line, and
     // the graph would report it as one without saying which key caused it.
-    if unit.after.contains(&name) || unit.requires.contains(&name) {
-        problems.push(format!("{name}: depends on itself"));
+    if unit.after.contains(name) || unit.requires.contains(name) {
+        problems.record(format_args!("{name}: depends on itself"))?;
         ok = false;
     }
     if unit.kind == Kind::Oneshot && !unit.ready.is_empty() {
-        problems.push(format!(
+        problems.record(format_args!(
             "{name}: ready= applies to daemons; a oneshot is ready when it exits 0"
-        ));
+        ))?;
         ok = false;
     }
     // A oneshot is never restarted — it runs to completion and its exit status
@@ -592,22 +668,23 @@ fn finish(unit: Unit, stanza: Stanza, units: &mut Vec<Unit>, problems: &mut Vec<
     // nothing, which reads in the table as a guarantee the supervisor does not
     // make.
     if unit.kind == Kind::Oneshot && stanza.saw_restart {
-        problems.push(format!(
+        problems.record(format_args!(
             "{name}: restart= applies to daemons; a oneshot runs once"
-        ));
+        ))?;
         ok = false;
     }
     if unit.kind == Kind::Daemon && unit.timeout.is_some() {
-        problems.push(format!(
+        problems.record(format_args!(
             "{name}: timeout= applies to oneshots; a daemon uses ready-timeout="
-        ));
+        ))?;
         ok = false;
     }
     let mut unit = unit;
     apply_defaults(&mut unit);
     if ok {
-        units.push(unit);
+        push_in(problems.admission, units, unit)?;
     }
+    Ok(())
 }
 
 /// Fill in what the table left unsaid. Separate from validation because these
@@ -619,8 +696,46 @@ fn apply_defaults(unit: &mut Unit) {
 }
 
 #[cfg(test)]
+pub fn parse(text: &str) -> Parsed {
+    let admission = Alloc::UNLIMITED;
+    parse_in(text, &admission).unwrap()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    fn split_argv(text: &str) -> Result<Vec<String>, Rejected<'static>> {
+        let admission = Alloc::UNLIMITED;
+        split_argv_in(text, &admission)
+    }
+
+    #[test]
+    fn refused_diagnostics_never_publish_a_partial_table() {
+        let text = "[console]\ntype=daemon\nexec=/bin/sh\ntty=tty1\n\
+                  [pair]\ntype=daemon\nexec=/a 'héllo'\npair-exec=/b \"two words\"\n\
+                  ready=/probe\nafter=one,two\nrequires=three\nunless-exists=/skip\nlog=/var/log/a\n\
+                  [clash]\ntype=daemon\nexec=/clash\nlog=/var/log/a\n\
+                  [bad]\ntype=bogus\nexec=/x 'unterminated\npids-max=invalid\n";
+        let expected = parse(text);
+        assert_eq!(expected.0.len(), 2);
+        assert!(expected.1.iter().any(|line| line.contains("already used")));
+        assert!(expected.1.iter().any(|line| line.contains("unterminated")));
+        let mut complete = false;
+        for attempts in 0..256 {
+            match parse_in(text, &Alloc::new(attempts)) {
+                Err(Error) => continue,
+                Ok(parsed) => {
+                    assert!(attempts > 0);
+                    assert_eq!(parsed, expected);
+                    complete = true;
+                    break;
+                }
+            }
+        }
+        assert!(complete);
+        assert_eq!(parse(text), expected);
+    }
 
     #[test]
     fn paired_daemons_are_one_unit_with_two_literal_commands() {

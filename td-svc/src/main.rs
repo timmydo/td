@@ -238,12 +238,21 @@ fn route(args: &mut [String]) -> Route<'_> {
     }
 }
 
-/// Read and parse a table, folding a read failure into the same complaint list
-/// as a parse failure so callers have one thing to check.
-fn load(path: &str) -> (Vec<table::Unit>, Vec<String>) {
-    match std::fs::read_to_string(path) {
-        Ok(text) => table::parse(&text),
-        Err(e) => (Vec::new(), vec![format!("{path}: {e}")]),
+const TABLE_STORAGE: &str = "td-svc: insufficient storage for the unit table\n";
+
+/// Ordinary I/O errors join the complaints. Storage refusal must not
+/// itself need a complaint allocation.
+fn load(path: &str, admission: &td_alloc::Alloc) -> Result<table::Parsed, td_alloc::Error> {
+    match table::read(path, admission) {
+        Ok(parsed) => Ok(parsed),
+        Err(e) if e.kind() == std::io::ErrorKind::OutOfMemory => Err(td_alloc::Error),
+        Err(e) => {
+            let mut problems = Vec::new();
+            let detail = td_alloc::format_in(admission, format_args!("{path}: {e}"))
+                .map_err(|_| td_alloc::Error)?;
+            td_alloc::push_in(admission, &mut problems, detail)?;
+            Ok((Vec::new(), problems))
+        }
     }
 }
 
@@ -251,22 +260,28 @@ fn load(path: &str) -> (Vec<table::Unit>, Vec<String>) {
 ///
 /// Complaints come first deliberately — read through a pipe, a report that
 /// ended with them would put the important part where `head` cannot see it.
-fn report(units: &[table::Unit], problems: &[String]) -> (String, bool) {
+fn report(
+    units: &[table::Unit],
+    problems: &[String],
+    admission: &td_alloc::Alloc,
+) -> Result<(String, bool), td_alloc::Error> {
     let plan = order::plan(units);
     let mut out = String::new();
     let mut clean = true;
     for problem in problems.iter().chain(plan.complaints().iter()) {
-        out.push_str(&format!("td-svc: {problem}\n"));
+        td_alloc::write_fmt_in(admission, &mut out, format_args!("td-svc: {problem}\n"))
+            .map_err(|_| td_alloc::Error)?;
         clean = false;
     }
     if plan.order.is_empty() {
-        out.push_str("(no startable units)\n");
+        td_alloc::push_str_in(admission, &mut out, "(no startable units)\n")?;
     } else {
         for (n, name) in plan.order.iter().enumerate() {
-            out.push_str(&format!("{}. {name}\n", n + 1));
+            td_alloc::write_fmt_in(admission, &mut out, format_args!("{}. {name}\n", n + 1))
+                .map_err(|_| td_alloc::Error)?;
         }
     }
-    (out, clean)
+    Ok((out, clean))
 }
 
 /// Collect argv without `std::env::args()`, which PANICS on an argument that is
@@ -298,8 +313,13 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
         Route::Check { path } => {
-            let (units, problems) = load(&path);
-            let (text, clean) = report(&units, &problems);
+            let admission = td_alloc::Alloc::UNLIMITED;
+            let Ok((text, clean)) = load(&path, &admission)
+                .and_then(|(units, problems)| report(&units, &problems, &admission))
+            else {
+                emit_err(TABLE_STORAGE);
+                return ExitCode::FAILURE;
+            };
             if let Err(e) = emit(&text) {
                 emit_err(&format!("td-svc: {e}\n"));
                 return ExitCode::FAILURE;
@@ -403,7 +423,11 @@ fn main() -> ExitCode {
             if let Err(error) = cgroup::prepare_system() {
                 logs::log_fmt(format_args!("service cgroup parent unavailable: {error}"));
             }
-            let (units, problems) = load(&path);
+            let admission = td_alloc::Alloc::UNLIMITED;
+            let (units, problems) = load(&path, &admission).unwrap_or_else(|_| {
+                emit_err(TABLE_STORAGE);
+                (Vec::new(), Vec::new())
+            });
             for problem in &problems {
                 supervise::log(problem);
             }
@@ -670,7 +694,8 @@ mod tests {
         let (units, problems) = table::parse(
             "[b]\ntype=oneshot\nexec=/bin/true\nafter=a\n[a]\ntype=oneshot\nexec=/bin/true\n",
         );
-        let (text, clean) = report(&units, &problems);
+        let admission = td_alloc::Alloc::UNLIMITED;
+        let (text, clean) = report(&units, &problems, &admission).unwrap();
         assert!(clean);
         assert!(text.contains("1. a"), "{text}");
         assert!(text.contains("2. b"), "{text}");
@@ -682,7 +707,8 @@ mod tests {
     fn a_table_with_any_complaint_is_not_clean() {
         let (units, problems) =
             table::parse("[a]\ntype=oneshot\nexec=/bin/true\n[b]\ntype=bogus\nexec=/x\n");
-        let (text, clean) = report(&units, &problems);
+        let admission = td_alloc::Alloc::UNLIMITED;
+        let (text, clean) = report(&units, &problems, &admission).unwrap();
         assert!(!clean);
         assert!(text.contains("unknown type"));
         // ...and the good unit is still reported, so the operator sees both.
@@ -692,18 +718,45 @@ mod tests {
     #[test]
     fn complaints_precede_the_order_so_a_piped_report_shows_them() {
         let (units, problems) = table::parse("[a]\ntype=oneshot\nexec=/x\nafter=ghost\n");
-        let (text, _) = report(&units, &problems);
+        let admission = td_alloc::Alloc::UNLIMITED;
+        let (text, _) = report(&units, &problems, &admission).unwrap();
         let complaint = text.match_indices("unknown unit").next().unwrap().0;
         let order = text.match_indices("no startable units").next().unwrap().0;
         assert!(complaint < order);
     }
 
     #[test]
-    fn an_unreadable_table_is_a_complaint_not_a_panic() {
-        let (units, problems) = load("/nonexistent/td-svc.conf");
+    fn table_io_and_check_report_refusals_never_return_partial_text() {
+        let dir = td_fs::TempDir::new("td-svc-table-report").unwrap();
+        let path = dir.path().join("absent");
+        let path = path.to_str().unwrap();
+        assert_eq!(load(path, &td_alloc::Alloc::new(0)), Err(td_alloc::Error));
+        let admission = td_alloc::Alloc::UNLIMITED;
+        let (units, problems) = load(path, &admission).unwrap();
         assert!(units.is_empty());
         assert_eq!(problems.len(), 1);
-        let (_, clean) = report(&units, &problems);
+        let (units, problems) = table::parse("[a]\ntype=daemon\nexec=/run\n[bad]\ntype=unknown\n");
+        let expected = report(&units, &problems, &admission).unwrap();
+        let mut complete = false;
+        for attempts in 0..64 {
+            if let Ok(result) = report(&units, &problems, &td_alloc::Alloc::new(attempts)) {
+                assert!(attempts > 0);
+                assert_eq!(result, expected);
+                complete = true;
+                break;
+            }
+        }
+        assert!(complete);
+        assert_eq!(report(&units, &problems, &admission).unwrap(), expected);
+    }
+
+    #[test]
+    fn an_unreadable_table_is_a_complaint_not_a_panic() {
+        let admission = td_alloc::Alloc::UNLIMITED;
+        let (units, problems) = load("/nonexistent/td-svc.conf", &admission).unwrap();
+        assert!(units.is_empty());
+        assert_eq!(problems.len(), 1);
+        let (_, clean) = report(&units, &problems, &admission).unwrap();
         assert!(!clean);
     }
 }

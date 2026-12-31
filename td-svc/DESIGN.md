@@ -433,6 +433,21 @@ Parsing collects diagnostics rather than aborting, exactly as
 `parse_inittab` does: a machine that refuses to boot over one bad stanza
 cannot be repaired from its own console.
 
+A storage failure is different from a syntax error. Boot, `check` and
+`reload` read through EOF and admit the input buffer, unit fields,
+argument and dependency lists, units and diagnostics through one
+`td-alloc` reservation context. The context permits any number of
+attempts in production. There is no fixed byte limit on a table.
+A refusal discards the entire parse, even if the input prefix held
+complete stanzas or only a diagnostic needed more space.
+
+At boot that leaves an empty table and the warning behaviour in §10.
+`check` fails with a fixed diagnostic if reading, parsing or building
+the report runs out of storage. A reload reports the storage error
+through the control socket (§8) and leaves the current services and
+order untouched. Dependency planning and replacement of live services
+have separate storage needs and can still allocate infallibly.
+
 `td-svc check -f FILE` prints the resolved start order and every complaint,
 exiting non-zero on any complaint. The image build runs it, so a bad table
 reds the build rather than the boot.

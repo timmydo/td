@@ -2251,13 +2251,14 @@ impl Runtime {
     /// table is no longer declared, so it is stopped; it stays visible in
     /// `status` until it is down, rather than disappearing while its process
     /// is still alive.
-    fn control_reload_into(&mut self, out: &mut impl std::fmt::Write) -> std::fmt::Result {
+    fn control_reload_into(
+        &mut self,
+        out: &mut impl std::fmt::Write,
+        admission: &td_alloc::Alloc,
+    ) -> std::fmt::Result {
         let path = &self.table_path;
-        let mut buf = Vec::new();
-        let text = match std::fs::File::open(path)
-            .and_then(|file| crate::control::read_text(file, &mut buf))
-        {
-            Ok(text) => text,
+        let (units, problems) = match crate::table::read(path, admission) {
+            Ok(parsed) => parsed,
             Err(e) if e.kind() == io::ErrorKind::OutOfMemory => return Err(std::fmt::Error),
             Err(e) => {
                 return writeln!(
@@ -2266,7 +2267,6 @@ impl Runtime {
                 )
             }
         };
-        let (units, problems) = crate::table::parse(text);
         if !problems.is_empty() {
             writeln!(
                 out,
@@ -2313,14 +2313,13 @@ impl Runtime {
         }
 
         // Nothing in the acknowledgement may need storage after commit.
-        let admission = td_alloc::Alloc::UNLIMITED;
         let mut retired = Vec::new();
         for service in self.services.iter().filter(|service| {
             service.is_up() && !units.iter().any(|unit| unit.name == service.unit.name)
         }) {
             let name =
-                td_alloc::string_in(&admission, &service.unit.name).map_err(|_| std::fmt::Error)?;
-            td_alloc::push_in(&admission, &mut retired, name).map_err(|_| std::fmt::Error)?;
+                td_alloc::string_in(admission, &service.unit.name).map_err(|_| std::fmt::Error)?;
+            td_alloc::push_in(admission, &mut retired, name).map_err(|_| std::fmt::Error)?;
         }
         writeln!(out, "reloaded {path}")?;
         if !retired.is_empty() {
@@ -3383,7 +3382,10 @@ impl Runtime {
             ("activate", Some(name)) => out.write_str(self.activate(name)),
             ("stop", Some(name)) => self.control_stop_into(name, false, out),
             ("restart", Some(name)) => self.control_stop_into(name, true, out),
-            ("reload", None) => self.control_reload_into(out),
+            ("reload", None) => {
+                let admission = td_alloc::Alloc::UNLIMITED;
+                self.control_reload_into(out, &admission)
+            }
             ("reboot" | "poweroff" | "halt", None) => match Power::parse(verb) {
                 Some(power) => self.begin_shutdown_into(power, out),
                 // Unreachable: the arm's own pattern is the list `parse` takes.
@@ -6299,6 +6301,43 @@ mod tests {
         let mut rt = Runtime::new(units, &path).0;
         rt.table_path = path;
         (rt, dir)
+    }
+
+    #[test]
+    fn refused_table_storage_keeps_runtime_and_serves_next_request() {
+        let dir = td_fs::TempDir::new("td-svc-table").unwrap();
+        let mut rt = runtime("[a]\ntype=daemon\nexec=/old\n");
+        rt.table_path = dir.path().join("units").to_str().unwrap().to_string();
+        rt.lookup_mut("a").unwrap().generation = 42;
+        let before = rt.control("status");
+        // The first reader chunk alone is a valid table that drops a.
+        let replacement = format!(
+            "[b]\ntype=oneshot\nexec=/x\ncondition-path=/etc/example\n#{}\n\
+             [a]\ntype=daemon\nexec=/new 'one word'\nafter=b\nlog=/a\n",
+            "x".repeat(9000)
+        );
+        std::fs::write(&rt.table_path, replacement).unwrap();
+        let mut reply = String::new();
+        let mut succeeded = false;
+        for attempts in 0..128 {
+            let result = rt.control_reload_into(&mut reply, &td_alloc::Alloc::new(attempts));
+            if result.is_ok() {
+                assert!(attempts > 2, "reload ignored storage admission");
+                assert!(reply.starts_with("reloaded "), "{reply}");
+                succeeded = true;
+                break;
+            }
+            assert!(reply.is_empty());
+            assert_eq!(rt.control("status"), before);
+            let previous = rt.lookup("a").unwrap();
+            assert_eq!(previous.unit.argv, ["/old"]);
+            assert_eq!(previous.generation, 42);
+            assert!(rt.lookup("b").is_none());
+        }
+        assert!(succeeded);
+        assert_eq!(rt.lookup("a").unwrap().unit.argv, ["/new", "one word"]);
+        assert!(rt.lookup("b").is_some());
+        assert!(rt.control("reload").starts_with("reloaded "));
     }
 
     /// `reload` is transactional: any diagnostic keeps the running table.
