@@ -522,11 +522,12 @@ fn lock_selection(cache: &Path, generation: u64, owner: u32) -> io::Result<Optio
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
 
     const APP: &str = "app/org.example.Fixture/x86_64/stable";
     const APP_COMMIT: &str = "bd44a62300000000000000000000000000000000000000000000000000000000";
@@ -537,6 +538,18 @@ mod tests {
 
     fn uid() -> u32 {
         fs::metadata("/proc/self").unwrap().uid()
+    }
+
+    /// Wait until `file`'s lock is free, and take it. A child that another
+    /// test's thread is starting shares every description this process had
+    /// open, and so a lock just dropped, until it runs its own program.
+    pub(crate) fn lock_once_free(file: &File) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while let Err(error) = file.try_lock() {
+            assert!(matches!(error, fs::TryLockError::WouldBlock), "{error}");
+            assert!(Instant::now() < deadline, "the lock is still held");
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     fn admitted(exact_ref: &str, commit: &str, timestamp: u64) -> flathub_app::Admitted {
@@ -605,7 +618,7 @@ mod tests {
             Err(std::fs::TryLockError::WouldBlock)
         ));
         drop(held);
-        other.try_lock().unwrap();
+        lock_once_free(&other);
         drop(other);
         for bad in [
             text.replace(&format!("validator={version}"), "validator=1"),
@@ -764,7 +777,7 @@ mod tests {
             Err(fs::TryLockError::WouldBlock)
         ));
         drop(held);
-        probe.try_lock().unwrap();
+        lock_once_free(&probe);
         drop(probe);
 
         // A selection another account could write is nothing to launch.

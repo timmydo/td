@@ -3854,7 +3854,7 @@ mod tests {
             Err(fs::TryLockError::WouldBlock)
         ));
         drop(held);
-        probe.try_lock().unwrap();
+        crate::flathub::tests::lock_once_free(&probe);
     }
 
     /// With a runtime, nothing the spec names may lie where the runtime
