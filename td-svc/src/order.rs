@@ -1,143 +1,121 @@
-//! Start ordering: a topological plan over `after=` edges, with cycles and
-//! their downstream reported rather than silently started or silently dropped.
+//! Start ordering over both after= and requires= edges.
 
 use crate::table::Unit;
+use td_alloc::{push_in, with_capacity_in, Alloc, Error};
 use td_svc_model::ordering::{resolve, Node, State};
 
-/// Why a unit is not in the start order.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Skip {
-    /// This unit is part of a dependency cycle.
-    InCycle,
-    /// This unit depends, transitively, on a cycle or on an unknown unit.
-    Blocked(String),
-    /// Names a unit that does not exist.
-    Unknown(String),
-    /// A console unit whose dependencies are unsatisfiable. It is started
-    /// ANYWAY (DESIGN.md I5) — this records why its ordering was ignored.
-    ConsoleForced(Box<Skip>),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Plan {
-    /// Startable units, dependencies first. Ties break in declaration order so
-    /// a table always produces the same plan — `check` prints this, and a plan
-    /// that reshuffled between runs would make the output useless for review.
-    pub order: Vec<String>,
-    /// Units excluded, with the reason, in declaration order.
-    pub skipped: Vec<(String, Skip)>,
+    /// Declaration indices, directly usable by the supervisor.
+    pub order: Vec<usize>,
+    /// Unresolved units and their diagnostics. A forced console also
+    /// appears at the end of the order (DESIGN.md I5).
+    pub skipped: Vec<usize>,
+    pub complaints: Vec<String>,
 }
 
-impl Plan {
-    /// One line per skipped unit, for `check` and the boot log.
-    pub fn complaints(&self) -> Vec<String> {
-        self.skipped
-            .iter()
-            .map(|(name, why)| match why {
-                Skip::InCycle => format!("{name}: in a dependency cycle"),
-                Skip::Blocked(on) => format!("{name}: blocked by '{on}'"),
-                Skip::Unknown(dep) => format!("{name}: depends on unknown unit '{dep}'"),
-                Skip::ConsoleForced(why) => {
-                    let inner = match why.as_ref() {
-                        Skip::InCycle => "is in a dependency cycle".to_string(),
-                        Skip::Blocked(on) => format!("is blocked by '{on}'"),
-                        Skip::Unknown(dep) => format!("names unknown unit '{dep}'"),
-                        Skip::ConsoleForced(_) => "is unstartable".to_string(),
-                    };
-                    format!(
-                        "{name}: {inner}, but it provides a console — starting it anyway, \
-                         last, with its ordering ignored"
-                    )
-                }
-            })
-            .collect()
-    }
+#[derive(Default)]
+struct Edges<'a> {
+    dependents: Vec<usize>,
+    missing: Option<&'a str>,
 }
 
-/// Build the start plan.
-///
-/// Kahn's algorithm gives the order. What it leaves behind — the residual —
-/// is NOT simply "the cycle": it holds cycle members AND everything
-/// downstream of them. Starting the residual, or reporting all of it as a
-/// cycle, are both wrong, so each residual node is asked whether it can reach
-/// itself. The graphs here are a dozen nodes; the clarity is worth more than
-/// the asymptotics of Tarjan.
-pub fn plan(units: &[Unit]) -> Plan {
-    let index = |name: &str| units.iter().position(|u| u.name == name);
+/// Build the graph and its diagnostics before publishing either.
+pub fn plan(units: &[Unit], admission: &Alloc) -> Result<Plan, Error> {
+    let mut edges = with_capacity_in(admission, units.len())?;
+    for _ in units {
+        push_in(admission, &mut edges, Edges::default())?;
+    }
 
-    // Dependencies that name nothing are their own failure, distinct from a
-    // cycle: the unit is unstartable but nothing is wrong with the graph.
-    let mut skipped: Vec<(String, Skip)> = Vec::new();
-    let mut unusable: Vec<bool> = vec![false; units.len()];
-    for (i, unit) in units.iter().enumerate() {
+    // Resolve each dependency once. A unit naming a missing prerequisite
+    // has no incoming edges, even if some other prerequisites exist.
+    let mut incoming = Vec::new();
+    'unit: for (i, unit) in units.iter().enumerate() {
+        incoming.clear();
         for dep in deps_of(unit) {
-            if index(dep).is_none() {
-                if let Some(slot) = unusable.get_mut(i) {
-                    *slot = true;
-                }
-                skipped.push((unit.name.clone(), Skip::Unknown(dep.clone())));
-                break;
-            }
+            let Some(index) = units.iter().position(|u| &u.name == dep) else {
+                edges.get_mut(i).ok_or(Error)?.missing = Some(dep);
+                continue 'unit;
+            };
+            push_in(admission, &mut incoming, index)?;
+        }
+        for &index in &incoming {
+            push_in(
+                admission,
+                &mut edges.get_mut(index).ok_or(Error)?.dependents,
+                i,
+            )?;
         }
     }
 
-    // edges[d] = units that must start after d.
-    let mut edges: Vec<Vec<usize>> = vec![Vec::new(); units.len()];
-    for (i, unit) in units.iter().enumerate() {
-        if unusable.get(i).copied().unwrap_or(false) {
-            continue;
-        }
-        for dep in deps_of(unit) {
-            let Some(d) = index(dep) else { continue };
-            // A missing prerequisite never releases its outgoing edges.
-            if let Some(e) = edges.get_mut(d) {
-                e.push(i);
-            }
-        }
+    let mut nodes = with_capacity_in(admission, units.len())?;
+    for edge in &edges {
+        push_in(
+            admission,
+            &mut nodes,
+            Node::new(&edge.dependents, edge.missing.is_some()),
+        )?;
     }
-
-    let mut nodes: Vec<_> = edges
-        .iter()
-        .zip(unusable)
-        .map(|(outgoing, missing)| Node::new(outgoing, missing))
-        .collect();
-    let mut order = Vec::new();
+    let mut order = with_capacity_in(admission, units.len())?;
+    let mut result = Ok(());
     resolve(&mut nodes, |i| {
-        if let Some(unit) = units.get(i) {
-            order.push(unit.name.clone());
+        if result.is_ok() {
+            result = push_in(admission, &mut order, i);
         }
     });
-    for (i, (unit, node)) in units.iter().zip(&nodes).enumerate() {
-        let why = match node.state() {
-            State::Missing | State::Placed => continue,
-            State::InCycle => Skip::InCycle,
-            State::Blocked => Skip::Blocked(blocker(i, units, &nodes).into()),
-        };
-        skipped.push((unit.name.clone(), why));
-    }
-    skipped.sort_by_key(|(name, _)| index(name).unwrap_or(usize::MAX));
+    result?;
 
-    // DESIGN.md I5: a unit that provides a console is never skippable — not by
-    // `requires=`, and not by the graph either. A typo in an unrelated stanza,
-    // or a cycle two hops upstream, would otherwise leave a running machine
-    // with no way to repair it, which this codebase treats as the worst
-    // outcome. Such a unit starts LAST, so whatever ordering IS satisfiable
-    // still happens first, and its complaint survives to say so.
-    let mut forced: Vec<(String, Skip)> = Vec::new();
-    skipped.retain(|(name, why)| {
-        let is_console = units.iter().any(|u| &u.name == name && u.is_console());
-        if is_console {
-            forced.push((name.clone(), Skip::ConsoleForced(Box::new(why.clone()))));
-            return false;
+    // Preserve complaint order without sorting or copying unit names.
+    // Consoles report their own reason last and still start.
+    let mut skipped = Vec::new();
+    let mut complaints = Vec::new();
+    for console in [false, true] {
+        for (i, (unit, node)) in units.iter().zip(&nodes).enumerate() {
+            if unit.is_console() != console {
+                continue;
+            }
+            let line = |reason: std::fmt::Arguments<'_>| {
+                let name = &unit.name;
+                if console {
+                    td_alloc::format_in(
+                        admission,
+                        format_args!(
+                            "{name}: {reason}, but it provides a console — starting it anyway, \
+                             last, with its ordering ignored"
+                        ),
+                    )
+                } else {
+                    td_alloc::format_in(admission, format_args!("{name}: {reason}"))
+                }
+            };
+            let diagnostic = match node.state() {
+                State::Placed => continue,
+                State::InCycle if console => line(format_args!("is in a dependency cycle")),
+                State::InCycle => line(format_args!("in a dependency cycle")),
+                State::Blocked => {
+                    let on = blocker(i, units, &nodes);
+                    let prefix = if console { "is " } else { "" };
+                    line(format_args!("{prefix}blocked by '{on}'"))
+                }
+                State::Missing => {
+                    let dep = edges.get(i).and_then(|edge| edge.missing).ok_or(Error)?;
+                    let action = if console { "names" } else { "depends on" };
+                    line(format_args!("{action} unknown unit '{dep}'"))
+                }
+            }
+            .map_err(|_| Error)?;
+            push_in(admission, &mut skipped, i)?;
+            push_in(admission, &mut complaints, diagnostic)?;
+            if console {
+                push_in(admission, &mut order, i)?;
+            }
         }
-        true
-    });
-    for (name, why) in forced {
-        order.push(name.clone());
-        skipped.push((name, why));
     }
-
-    Plan { order, skipped }
+    Ok(Plan {
+        order,
+        skipped,
+        complaints,
+    })
 }
 
 /// Everything a unit must start after. `requires=` is a strict dependency, so
@@ -169,6 +147,11 @@ mod tests {
     use super::*;
     use crate::table::{Kind, Unit};
 
+    fn plan(units: &[Unit]) -> Plan {
+        let admission = Alloc::UNLIMITED;
+        super::plan(units, &admission).unwrap()
+    }
+
     fn unit(name: &str, after: &[&str]) -> Unit {
         Unit {
             name: name.into(),
@@ -180,9 +163,38 @@ mod tests {
     }
 
     #[test]
+    fn refused_diagnostics_never_publish_a_partial_order() {
+        let units = [
+            console("tty", &["absent"]),
+            unit("a", &["b"]),
+            unit("b", &["a"]),
+            unit("downstream", &["b"]),
+            unit("up", &[]),
+        ];
+        let full = plan(&units);
+        assert_eq!(full.order, [4, 0]);
+        assert_eq!(full.skipped, [1, 2, 3, 0]);
+        assert_eq!(full.complaints.last().unwrap(), "tty: names unknown unit 'absent', but it provides a console — starting it anyway, last, with its ordering ignored");
+        let mut complete = false;
+        for attempts in 0..128 {
+            match super::plan(&units, &Alloc::new(attempts)) {
+                Err(Error) => continue,
+                Ok(result) => {
+                    assert!(attempts > 0);
+                    assert_eq!(result, full);
+                    complete = true;
+                    break;
+                }
+            }
+        }
+        assert!(complete);
+        assert_eq!(plan(&units), full);
+    }
+
+    #[test]
     fn independent_units_keep_declaration_order() {
         let p = plan(&[unit("a", &[]), unit("b", &[]), unit("c", &[])]);
-        assert_eq!(p.order, ["a", "b", "c"]);
+        assert_eq!(p.order, [0, 1, 2]);
         assert!(p.skipped.is_empty());
     }
 
@@ -193,13 +205,13 @@ mod tests {
             unit("netup", &["rootcheck"]),
             unit("rootcheck", &[]),
         ]);
-        assert_eq!(p.order, ["rootcheck", "netup", "sshd"]);
+        assert_eq!(p.order, [2, 1, 0]);
     }
 
     /// The image's real chain, which the cutover has to preserve.
     #[test]
     fn the_shipped_boot_chain_orders_correctly() {
-        let p = plan(&[
+        let units = [
             unit("hostname", &[]),
             unit("td-firstboot", &[]),
             unit("rootcheck", &["td-firstboot"]),
@@ -207,9 +219,10 @@ mod tests {
             unit("bootsuccess", &["netup"]),
             unit("sshd", &["netup", "td-firstboot"]),
             unit("greeter", &["netup"]),
-        ]);
+        ];
+        let p = plan(&units);
         assert!(p.skipped.is_empty());
-        let at = |n: &str| p.order.iter().position(|x| x == n).unwrap();
+        let at = |n: &str| p.order.iter().position(|&x| units[x].name == n).unwrap();
         assert!(at("td-firstboot") < at("rootcheck"));
         assert!(at("rootcheck") < at("netup"));
         assert!(at("netup") < at("sshd"));
@@ -227,29 +240,35 @@ mod tests {
             unit("downstream", &["a"]),
             unit("fine", &[]),
         ]);
-        assert_eq!(p.order, ["fine"]);
-        assert_eq!(p.skipped[0], ("a".into(), Skip::InCycle));
-        assert_eq!(p.skipped[1], ("b".into(), Skip::InCycle));
+        assert_eq!(p.order, [3]);
+        assert_eq!(p.skipped, [0, 1, 2]);
         assert_eq!(
-            p.skipped[2],
-            ("downstream".into(), Skip::Blocked("a".into()))
+            p.complaints,
+            [
+                "a: in a dependency cycle",
+                "b: in a dependency cycle",
+                "downstream: blocked by 'a'"
+            ]
         );
     }
 
     #[test]
     fn a_self_dependency_is_a_cycle() {
         let p = plan(&[unit("a", &["a"]), unit("b", &[])]);
-        assert_eq!(p.order, ["b"]);
-        assert_eq!(p.skipped, [("a".into(), Skip::InCycle)]);
+        assert_eq!(p.order, [1]);
+        assert_eq!(p.skipped, [0]);
+        assert_eq!(p.complaints, ["a: in a dependency cycle"]);
     }
 
     #[test]
     fn an_unknown_dependency_names_itself_and_blocks_only_its_dependents() {
         let p = plan(&[unit("a", &["nope"]), unit("b", &["a"]), unit("c", &[])]);
-        assert_eq!(p.order, ["c"]);
-        assert_eq!(p.skipped[0], ("a".into(), Skip::Unknown("nope".into())));
-        assert_eq!(p.skipped[1], ("b".into(), Skip::Blocked("a".into())));
-        assert!(p.complaints()[0].contains("unknown unit 'nope'"));
+        assert_eq!(p.order, [2]);
+        assert_eq!(p.skipped, [0, 1]);
+        assert_eq!(
+            p.complaints,
+            ["a: depends on unknown unit 'nope'", "b: blocked by 'a'"]
+        );
     }
 
     /// Determinism: the same table must always yield the same plan, or the
@@ -268,7 +287,7 @@ mod tests {
         }
         // Declaration order is the tie-break, applied on every pass: once `m`
         // releases `z`, `z` (declared first) precedes both `a` and `q`.
-        assert_eq!(first.order, ["m", "z", "a", "q"]);
+        assert_eq!(first.order, [1, 0, 2, 3]);
     }
 
     fn console(name: &str, after: &[&str]) -> Unit {
@@ -287,10 +306,9 @@ mod tests {
             unit("netup", &["nosuchunit"]),
             console("greeter", &["netup"]),
         ]);
-        assert!(p.order.contains(&"greeter".to_string()), "{p:?}");
-        assert!(!p.order.contains(&"netup".to_string()));
+        assert_eq!(p.order, [1]);
         assert!(p
-            .complaints()
+            .complaints
             .iter()
             .any(|c| c.contains("greeter") && c.contains("starting it anyway")));
     }
@@ -303,14 +321,14 @@ mod tests {
             unit("b", &["a"]),
             console("greeter", &["a"]),
         ]);
-        assert!(p.order.contains(&"greeter".to_string()), "{p:?}");
+        assert_eq!(p.order, [2]);
     }
 
     /// A console unit in a cycle ITSELF still starts — I5 has no exceptions.
     #[test]
     fn a_console_unit_inside_a_cycle_still_starts() {
         let p = plan(&[console("greeter", &["x"]), unit("x", &["greeter"])]);
-        assert!(p.order.contains(&"greeter".to_string()), "{p:?}");
+        assert_eq!(p.order, [0]);
     }
 
     /// It starts LAST, so whatever ordering IS satisfiable happens first.
@@ -321,7 +339,7 @@ mod tests {
             unit("a", &[]),
             unit("b", &["a"]),
         ]);
-        assert_eq!(p.order, ["a", "b", "greeter"]);
+        assert_eq!(p.order, [1, 2, 0]);
     }
 
     /// `requires=` is a dependency, so it ORDERS as well as gating. Reading only
@@ -331,7 +349,7 @@ mod tests {
         let mut svc = unit("svc", &[]);
         svc.requires = vec!["dep".into()];
         let p = plan(&[svc, unit("dep", &[])]);
-        assert_eq!(p.order, ["dep", "svc"]);
+        assert_eq!(p.order, [1, 0]);
     }
 
     #[test]
@@ -340,7 +358,8 @@ mod tests {
         svc.requires = vec!["ghost".into()];
         let p = plan(&[svc]);
         assert!(p.order.is_empty());
-        assert_eq!(p.skipped, [("svc".into(), Skip::Unknown("ghost".into()))]);
+        assert_eq!(p.skipped, [0]);
+        assert_eq!(p.complaints, ["svc: depends on unknown unit 'ghost'"]);
     }
 
     #[test]

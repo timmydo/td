@@ -445,14 +445,30 @@ At boot that leaves an empty table and the warning behaviour in §10.
 `check` fails with a fixed diagnostic if reading, parsing or building
 the report runs out of storage. A reload reports the storage error
 through the control socket (§8) and leaves the current services and
-order untouched. Dependency planning and replacement of live services
-have separate storage needs and can still allocate infallibly.
+order untouched. Planning follows the same refusal rule in `check` and
+`reload`. The runtime channel, paths and replacement of live services
+can still allocate infallibly.
 
 `td-svc check -f FILE` prints the resolved start order and every complaint,
 exiting non-zero on any complaint. The image build runs it, so a bad table
 reds the build rather than the boot.
 
 ### Ordering
+
+The planner admits graph storage, the declaration indices of ordered
+and skipped units, and the complete list of diagnostics through
+`td-alloc`. It publishes all three results together. The supervisor
+keeps the indices directly. Newly declared services occupy their
+declaration slots and any retired services follow them.
+
+At boot the supervisor first reserves service records and the order of
+the `tty=` units. If even those reservations fail, it reports the
+failure and takes the empty-table path in §10. If graph construction
+or a diagnostic then runs out of storage, it discards the plan, logs
+a fixed warning and starts only the consoles, in declaration order
+with their dependencies ignored (**I5**). Other services start in
+the failed state until an operator supplies a usable plan and starts
+them. Shutdown still takes priority (**I6**).
 
 A strict dependency that fails settles the dependent as failed too.
 An ordinary failure or capped hold skips it permanently until an
@@ -1833,9 +1849,9 @@ count.
 
 The build-time guards cover the *generated* table (`td-svc check` runs over
 it during the image build, and the recipe derives the inittab's `-f`, the
-generated file, and that check from one constant), so reaching this state
-takes a corrupted erofs. It is still the worst outcome in this document, so
-until a later landing fails the boot here too td-svc at least keeps
+generated file, and that check from one constant). A damaged erofs or a
+storage refusal while reading the table or preparing the initial service
+records (§3) can still leave the supervisor without units. td-svc keeps
 *saying* so, on a slow throttle rather than once: a supervisor with no
 units repeats that fact every `SILENT_TABLE_COMPLAINT` and names the file
 to go look at. Repeating is not recovering. The fix is td-init's answer

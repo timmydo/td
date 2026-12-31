@@ -15,15 +15,11 @@ td-svc/src/main.rs	allocating-conversion	1
 td-svc/src/main.rs	allocation-macro	16
 td-svc/src/main.rs	unchecked-growth-or-clone	2
 td-svc/src/oom.rs	allocating-conversion	1
-td-svc/src/order.rs	allocating-conversion	4
-td-svc/src/order.rs	allocation-macro	8
-td-svc/src/order.rs	heap-owner	1
-td-svc/src/order.rs	unchecked-growth-or-clone	15
 td-svc/src/pair.rs	allocating-conversion	1
 td-svc/src/pair.rs	allocation-macro	7
 td-svc/src/procfs.rs	allocation-macro	3
 td-svc/src/procfs.rs	unchecked-growth-or-clone	3
-td-svc/src/supervise.rs	allocating-conversion	21
+td-svc/src/supervise.rs	allocating-conversion	19
 td-svc/src/supervise.rs	allocation-macro	85
 td-svc/src/supervise.rs	heap-owner	2
-td-svc/src/supervise.rs	unchecked-growth-or-clone	38
+td-svc/src/supervise.rs	unchecked-growth-or-clone	37

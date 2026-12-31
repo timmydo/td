@@ -1172,34 +1172,63 @@ fn configured(path: &str, root: &str, owner: u32) -> io::Result<bool> {
     Ok(true)
 }
 
+/// Keep room for the service records and the console order before
+/// spending storage on graph construction or diagnostics.
+#[derive(Default)]
+struct BootServices {
+    services: Vec<Service>,
+    order: Vec<usize>,
+    complaints: Vec<String>,
+}
+
+impl BootServices {
+    fn prepare(units: Vec<Unit>, admission: &td_alloc::Alloc) -> Result<Self, td_alloc::Error> {
+        let mut services = td_alloc::with_capacity_in(admission, units.len())?;
+        let mut consoles = Vec::new();
+        for (index, unit) in units.iter().enumerate() {
+            if unit.is_console() {
+                td_alloc::push_in(admission, &mut consoles, index)?;
+            }
+        }
+        let (order, skipped, complaints) = match order::plan(&units, admission) {
+            Ok(plan) => (plan.order, Some(plan.skipped), plan.complaints),
+            Err(_) => {
+                crate::emit_err(
+                    "td-svc: insufficient storage for dependency order, only consoles may start\n",
+                );
+                (consoles, None, Vec::new())
+            }
+        };
+        for (index, unit) in units.into_iter().enumerate() {
+            let mut service = Service::new(unit);
+            if skipped.as_ref().is_none_or(|list| list.contains(&index)) {
+                if service.unit.is_console() {
+                    service.forced = true;
+                } else {
+                    service.phase = Phase::Failed;
+                }
+            }
+            td_alloc::push_in(admission, &mut services, service)?;
+        }
+        Ok(Self {
+            services,
+            order,
+            complaints,
+        })
+    }
+}
+
 impl Runtime {
     pub fn new(units: Vec<Unit>, table_path: &str) -> (Runtime, Vec<String>) {
-        let plan = order::plan(&units);
-        let complaints = plan.complaints();
-        // A unit is pre-failed only if it is skipped AND absent from the order.
-        // A console unit is in BOTH — `skipped` records why its ordering could
-        // not be honoured, while the order still starts it (DESIGN.md I5) — so
-        // keying on `skipped` alone would mark the console failed and never
-        // start it, reintroducing the hole the forcing exists to close.
-        let mut services: Vec<Service> = Vec::new();
-        for unit in units {
-            let mut service = Service::new(unit);
-            let name = &service.unit.name;
-            let skipped = plan.skipped.iter().any(|(n, _)| n == name);
-            let ordered = plan.order.iter().any(|n| n == name);
-            if skipped && !ordered {
-                service.phase = Phase::Failed;
-            }
-            // In BOTH is the forced console: skipped records why its ordering
-            // could not be honoured, the order starts it anyway.
-            service.forced = skipped && ordered;
-            services.push(service);
-        }
-        let order = plan
-            .order
-            .iter()
-            .filter_map(|name| services.iter().position(|s| &s.unit.name == name))
-            .collect();
+        let admission = td_alloc::Alloc::UNLIMITED;
+        let BootServices {
+            services,
+            order,
+            complaints,
+        } = BootServices::prepare(units, &admission).unwrap_or_else(|_| {
+            crate::emit_err("td-svc: insufficient storage for initial services\n");
+            BootServices::default()
+        });
         let (tx, rx) = std::sync::mpsc::sync_channel(event_slots(services.len()));
         let self_pid = std::process::id() as i32;
         let own = match procfs::stat_of(self_pid) {
@@ -1234,6 +1263,10 @@ impl Runtime {
             },
             complaints,
         )
+    }
+
+    pub fn activation_enabled(&self) -> bool {
+        self.services.iter().any(|s| s.unit.activate_primary)
     }
 
     // Named `lookup`, and written with `position` rather than the obvious
@@ -2299,14 +2332,13 @@ impl Runtime {
                 "error: reload: changing activate=primary units requires a supervisor restart\n",
             );
         }
-        let plan = order::plan(&units);
-        let complaints = plan.complaints();
-        if !complaints.is_empty() {
+        let plan = order::plan(&units, admission).map_err(|_| std::fmt::Error)?;
+        if !plan.complaints.is_empty() {
             writeln!(
                 out,
                 "error: reload: {path} does not resolve; kept the running table"
             )?;
-            for complaint in &complaints {
+            for complaint in &plan.complaints {
                 writeln!(out, "  {complaint}")?;
             }
             return Ok(());
@@ -2380,13 +2412,8 @@ impl Runtime {
                 }
                 None => Service::new(unit),
             };
-            let name = &service.unit.name;
-            let skipped = plan.skipped.iter().any(|(n, _)| n == name);
-            let ordered = plan.order.iter().any(|n| n == name);
-            if skipped && !ordered && service.pid.is_none() {
-                service.phase = Phase::Failed;
-            }
-            service.forced = skipped && ordered;
+            // Reload rejects any complaint, including a forced console.
+            service.forced = false;
             kept.push(service);
         }
         // Whatever is left in `self.services` is no longer declared. One that
@@ -2412,11 +2439,9 @@ impl Runtime {
             kept.push(service);
         }
         self.services = kept;
-        self.order = plan
-            .order
-            .iter()
-            .filter_map(|name| self.services.iter().position(|s| &s.unit.name == name))
-            .collect();
+        // New definitions keep declaration order. Only retired services
+        // follow them, so the planned indices already name these slots.
+        self.order = plan.order;
         for name in &retired {
             // Only stop what is not already stopping. Re-issuing it would reset
             // `kill_at`, so a script reloading once a second would hold the
@@ -6301,6 +6326,83 @@ mod tests {
         let mut rt = Runtime::new(units, &path).0;
         rt.table_path = path;
         (rt, dir)
+    }
+
+    #[test]
+    fn boot_reserves_console_order_before_graph_storage() {
+        let (units, errors) = parse(
+            "[a]\ntype=oneshot\nexec=/x\n\
+                                 [console]\ntype=daemon\ntty=tty1\nexec=/shell\nafter=a\n",
+        );
+        assert!(errors.is_empty());
+        assert!(BootServices::prepare(units.clone(), &td_alloc::Alloc::new(0)).is_err());
+        // The service vector and the console order fit. No graph does.
+        let fallback = BootServices::prepare(units.clone(), &td_alloc::Alloc::new(2)).unwrap();
+        assert_eq!(fallback.order, [1]);
+        assert_eq!(fallback.services[0].phase, Phase::Failed);
+        assert_eq!(fallback.services[1].phase, Phase::Down);
+        assert!(fallback.services[1].forced);
+        let admission = td_alloc::Alloc::UNLIMITED;
+        let full = BootServices::prepare(units, &admission).unwrap();
+        assert_eq!(full.order, [0, 1]);
+        assert!(!full.services[1].forced);
+    }
+
+    #[test]
+    fn refused_dependency_plan_never_changes_the_running_table() {
+        let dir = td_fs::TempDir::new("td-svc-order").unwrap();
+        let mut rt = runtime("[keep]\ntype=oneshot\nexec=/old\n");
+        rt.table_path = dir.path().join("table").to_str().unwrap().to_string();
+        rt.lookup_mut("keep").unwrap().generation = 7;
+        let before = rt.control("status");
+        let invalid = "[cycle]\ntype=daemon\nexec=/a\nafter=other\n\
+                     [other]\ntype=daemon\nexec=/b\nafter=cycle\n\
+                     [console]\ntype=daemon\nexec=/tty\ntty=tty1\nafter=cycle\n\
+                     [missing]\ntype=oneshot\nexec=/x\nrequires=ghost\n";
+        let good = "[keep]\ntype=oneshot\nexec=/new\nafter=first\n\
+                  [first]\ntype=oneshot\nexec=/first\n";
+        for (text, valid) in [(invalid, false), (good, true)] {
+            std::fs::write(&rt.table_path, text).unwrap();
+            let parsed = (0..256)
+                .position(|n| crate::table::read(&rt.table_path, &td_alloc::Alloc::new(n)).is_ok())
+                .unwrap();
+            let mut complete = false;
+            for n in parsed..parsed + 128 {
+                let mut reply = String::new();
+                let result = rt.control_reload_into(&mut reply, &td_alloc::Alloc::new(n));
+                assert!(
+                    n > parsed || result.is_err(),
+                    "reload ignored exhausted planning storage"
+                );
+                if result.is_ok() {
+                    complete = true;
+                    if valid {
+                        assert!(reply.starts_with("reloaded "), "{reply}");
+                        break;
+                    }
+                    assert!(
+                        reply.contains("in a dependency cycle")
+                            && reply.contains("starting it anyway")
+                            && reply.contains("unknown unit 'ghost'"),
+                        "{reply}"
+                    );
+                } else {
+                    assert!(reply.is_empty(), "{reply}");
+                }
+                assert_eq!(rt.control("status"), before);
+                assert_eq!(rt.order, [0]);
+                let keep = rt.lookup("keep").unwrap();
+                assert_eq!(keep.generation, 7);
+                assert_eq!(keep.unit.argv, ["/old"]);
+                if complete {
+                    break;
+                }
+            }
+            assert!(complete);
+        }
+        assert_eq!(rt.order, [1, 0]);
+        assert_eq!(rt.lookup("keep").unwrap().unit.argv, ["/new"]);
+        assert!(rt.control("reload").starts_with("reloaded "));
     }
 
     #[test]

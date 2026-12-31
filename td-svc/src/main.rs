@@ -265,10 +265,10 @@ fn report(
     problems: &[String],
     admission: &td_alloc::Alloc,
 ) -> Result<(String, bool), td_alloc::Error> {
-    let plan = order::plan(units);
+    let plan = order::plan(units, admission)?;
     let mut out = String::new();
     let mut clean = true;
-    for problem in problems.iter().chain(plan.complaints().iter()) {
+    for problem in problems.iter().chain(plan.complaints.iter()) {
         td_alloc::write_fmt_in(admission, &mut out, format_args!("td-svc: {problem}\n"))
             .map_err(|_| td_alloc::Error)?;
         clean = false;
@@ -276,7 +276,8 @@ fn report(
     if plan.order.is_empty() {
         td_alloc::push_str_in(admission, &mut out, "(no startable units)\n")?;
     } else {
-        for (n, name) in plan.order.iter().enumerate() {
+        for (n, &index) in plan.order.iter().enumerate() {
+            let name = &units.get(index).ok_or(td_alloc::Error)?.name;
             td_alloc::write_fmt_in(admission, &mut out, format_args!("{}. {name}\n", n + 1))
                 .map_err(|_| td_alloc::Error)?;
         }
@@ -428,10 +429,9 @@ fn main() -> ExitCode {
                 emit_err(TABLE_STORAGE);
                 (Vec::new(), Vec::new())
             });
-            for problem in &problems {
-                supervise::log(problem);
+            for problem in problems {
+                supervise::log(&problem);
             }
-            let activation = units.iter().any(|unit| unit.activate_primary);
             let (mut runtime, complaints) = supervise::Runtime::new(units, &path);
             runtime.set_press(press);
             if let Some(unit) = runtime.attention_unit_undeclared() {
@@ -440,14 +440,14 @@ fn main() -> ExitCode {
                 ));
             }
             control::spawn(runtime.events());
-            if activation {
+            if runtime.activation_enabled() {
                 control::spawn_activation(runtime.events());
             }
             if let Some(gid) = observer {
                 control::spawn_status(runtime.events(), gid);
             }
-            for complaint in &complaints {
-                supervise::log(complaint);
+            for complaint in complaints {
+                supervise::log(&complaint);
             }
             runtime.run()
         }
