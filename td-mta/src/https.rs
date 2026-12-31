@@ -496,7 +496,10 @@ impl Https<'_> {
     /// to the request.
     fn mta_sts(&self, head: &http_request::Head<'_>) -> Option<(u16, &mta_sts::Policy)> {
         let authority = match head.target_origin {
-            Some(target) => target.strip_prefix("https://")?,
+            Some(target) => {
+                let (scheme, authority) = target.split_once("://")?;
+                scheme.eq_ignore_ascii_case("https").then_some(authority)?
+            }
             None => head.host,
         };
         let policy = self.mta_sts.iter().find(|policy| {

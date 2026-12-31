@@ -205,8 +205,8 @@ impl Context<'_> {
             report.attend(has && days < 14, "certificate-renewal");
         }
 
-        let (mut policies, mut lacking) = (String::new(), false);
-        edits::mta_sts(&selected.text, |domain, mode| {
+        let (mut policies, mut lacking, mut failed) = (String::new(), false, None);
+        let whole = edits::mta_sts(&selected.text, |domain, mode| {
             let comma = if policies.is_empty() { "" } else { "," };
             let _ = write!(
                 policies,
@@ -214,10 +214,12 @@ impl Context<'_> {
                 json_text(domain),
                 json_text(mode)
             );
-            // Such a name is refused when a policy is set.
             let own = self.machine.policy(self.store.budget, domain);
-            let own = own.map(|asked| owner.certificate(&asked.certificate));
-            let own = own.and_then(|own| own).map_err(|_| edits::Error::Missing)?;
+            let own = own.and_then(|asked| owner.certificate(&asked.certificate));
+            let own = own.map_err(|error| {
+                failed = Some(error);
+                edits::Error::Missing
+            })?;
             let (days, failures) = match own {
                 Some(own) if own.generation > 0 => {
                     let left = own.expires_ms.saturating_sub(now);
@@ -231,7 +233,10 @@ impl Context<'_> {
             }
             let _ = write!(policies, ",\"certificate_failures\":{failures}}}");
             Ok(())
-        })?;
+        });
+        // It is the store that failed, and not the configuration.
+        failed.map_or(Ok(()), Err)?;
+        whole?;
         if !policies.is_empty() {
             report.field("mta_sts", format_args!("[{policies}]"));
         }

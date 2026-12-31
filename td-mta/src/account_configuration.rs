@@ -9,6 +9,7 @@ use crate::{
     ids::{AccountId, IdentityId},
 };
 use std::{num::NonZeroU32, ops::Range};
+use td_alloc::SmallText;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
@@ -575,12 +576,41 @@ pub fn unused_domain(source: &[u8], name: &str) -> Result<Option<Range<usize>>, 
     Ok(found.filter(|_| !used))
 }
 
+/// Give every line, and with it the domain and its mode if the line announces
+/// an MTA-STS policy.
+fn policy_lines(
+    source: &[u8],
+    mut each: impl FnMut(&[u8], Option<(&str, &str)>) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let mut domain: SmallText<{ values::MAX_DOMAIN_BYTES }> = SmallText::new();
+    walk(source, |line, statement| {
+        match statement {
+            Statement::Section { name, label, .. } => {
+                let label = label.filter(|_| name == "domain").unwrap_or_default();
+                domain = SmallText::copy(label).ok_or(Error::Invalid)?;
+            }
+            Statement::Assignment {
+                key: "mta_sts",
+                value: Value::Text(mode),
+                ..
+            } if !domain.as_str().is_empty() && mode != Mode::Off.name() => {
+                return each(line, Some((domain.as_str(), mode)));
+            }
+            _ => {}
+        }
+        each(line, None)
+    })
+}
+
 /// Show every domain that announces an MTA-STS policy, and its mode.
 pub fn mta_sts(
     source: &[u8],
     mut show: impl FnMut(&str, &str) -> Result<(), Error>,
 ) -> Result<(), Error> {
-    with_mta_sts(source, |domain, mode| show(domain, mode).map(|()| None)).map(|_| ())
+    policy_lines(source, |_, policy| match policy {
+        Some((domain, mode)) => show(domain, mode),
+        None => Ok(()),
+    })
 }
 
 /// The configuration in which each domain's policy has the certificate that
@@ -591,37 +621,20 @@ pub fn with_mta_sts(
     mut certificate: impl FnMut(&str, &str) -> Result<Option<String>, Error>,
 ) -> Result<Vec<u8>, Error> {
     let (mut out, mut names) = (Vec::new(), Vec::new());
-    let mut domain = String::new();
-    walk(source, |line, statement| {
-        match statement {
-            Statement::Section { name, label, .. } => {
-                domain.clear();
-                if let (true, Some(label)) = (name == "domain", label) {
-                    domain
-                        .try_reserve(label.len())
-                        .map_err(|_| Error::Capacity)?;
-                    domain.push_str(label);
-                }
-            }
-            Statement::Assignment {
-                key: "mta_sts",
-                value: Value::Text(mode),
-                ..
-            } if !domain.is_empty() && mode != Mode::Off.name() => {
-                let Some(name) = certificate(&domain, mode)? else {
-                    return Ok(());
-                };
-                append(&mut out, line)?;
-                if !line.ends_with(b"\n") {
-                    append(&mut out, b"\n")?;
-                }
-                field(&mut out, b"mta_sts_certificate", &name)?;
-                section(&mut names, b"certificate", &name)?;
-                return field(&mut names, b"mode", "acme");
-            }
-            _ => {}
+    policy_lines(source, |line, policy| {
+        let Some((domain, mode)) = policy else {
+            return append(&mut out, line);
+        };
+        let Some(name) = certificate(domain, mode)? else {
+            return Ok(());
+        };
+        append(&mut out, line)?;
+        if !line.ends_with(b"\n") {
+            append(&mut out, b"\n")?;
         }
-        append(&mut out, line)
+        field(&mut out, b"mta_sts_certificate", &name)?;
+        section(&mut names, b"certificate", &name)?;
+        field(&mut names, b"mode", "acme")
     })?;
     if !names.is_empty() && !out.ends_with(b"\n") {
         append(&mut out, b"\n")?;

@@ -24,7 +24,7 @@ use crate::{
 use std::{collections::BTreeMap, sync::RwLock};
 use td_crypto::P256_PKCS8_CAPACITY;
 use td_json::ObjectBuilder;
-use td_mta_schema::snapshot::rows;
+use td_mta_schema::snapshot::{self, rows};
 
 const HERE: &str = "https://ca.example.test";
 const OWN: &str = "mx.example.test";
@@ -64,50 +64,50 @@ fn unwrapped(text: &str) -> Vec<u8> {
     out
 }
 
-impl Authority<'_> {
-    /// The states in the store by the host of each, the server's by none.
-    fn states(&self) -> BTreeMap<String, State> {
-        let Store {
-            schema,
-            run,
-            budget,
-        } = self.store;
-        let mut db = connect(schema, run, Role::Acme, budget);
-        let mut names = Vec::new();
-        rows(&mut db, "acme_slots", &[], |row| {
-            let Some(Value::Text(name)) = row.get(1) else {
-                panic!("a name");
-            };
-            names.push(name.to_owned());
-            Ok(())
-        })
+/// The states in the store by the host of each, the server's by none.
+fn states(store: Store<'_>) -> BTreeMap<String, State> {
+    let Store {
+        schema,
+        run,
+        budget,
+    } = store;
+    let mut db = connect(schema, run, Role::Acme, budget);
+    let mut names = Vec::new();
+    snapshot::known(&mut db, "acme_slots", &[], (16, 1), |row| {
+        let Some(Value::Text(name)) = row.get(1) else {
+            panic!("a name");
+        };
+        names.push(name.to_owned());
+        Ok(())
+    })
+    .unwrap();
+    let mut states = BTreeMap::new();
+    for name in names {
+        rows(
+            &mut db,
+            "acme_profile",
+            &[Arg::Value(Value::Text(&name))],
+            |row| {
+                let Some(Value::Bytes(bytes)) = row.get(5) else {
+                    panic!("a state");
+                };
+                let state = State::decode(bytes).unwrap();
+                states.insert(state.name.clone(), state);
+                Ok(())
+            },
+        )
         .unwrap();
-        let mut states = BTreeMap::new();
-        for name in names {
-            rows(
-                &mut db,
-                "acme_profile",
-                &[Arg::Value(Value::Text(&name))],
-                |row| {
-                    let Some(Value::Bytes(bytes)) = row.get(5) else {
-                        panic!("a state");
-                    };
-                    let state = State::decode(bytes).unwrap();
-                    states.insert(state.name.clone(), state);
-                    Ok(())
-                },
-            )
-            .unwrap();
-        }
-        states
     }
+    states
+}
 
+impl Authority<'_> {
     fn chain(&mut self, host: &str) -> Vec<u8> {
         let mut document = [0; P256_PKCS8_CAPACITY];
         let length = Provider.generate_p256(&mut document).unwrap();
         let root = Provider.load_p256(&document[..length]).unwrap();
-        let states = self.states();
-        let state = &states[if host == OWN { "" } else { host }];
+        let all = states(self.store);
+        let state = &all[if host == OWN { "" } else { host }];
         let key = Provider
             .load_p256_pem(state.certificate_key.as_bytes())
             .unwrap();
@@ -197,7 +197,7 @@ impl Exchange for Authority<'_> {
                     let found = all.find(host, &token(host), Instant::now());
                     let ready = found.is_some() && !self.elsewhere.contains(&host);
                     drop(all);
-                    let known = self.states()[if host == OWN { "" } else { host }]
+                    let known = states(self.store)[if host == OWN { "" } else { host }]
                         .token
                         .is_empty();
                     if !known {
@@ -326,10 +326,10 @@ fn a_policy_that_gets_no_certificate_touches_nothing_else() {
     begun.sort();
     assert_eq!(begun, ["mta-sts.bad.test", "mta-sts.good.test", OWN]);
     // The authority knows one account, and what is said is of the server.
-    let states = authority.states();
-    let keys = states.values().map(|state| &state.account_key);
+    let all = states(store);
+    let keys = all.values().map(|state| &state.account_key);
     assert!(keys.clone().all(|key| Some(key) == keys.clone().next()));
-    assert_eq!(states.len(), 3);
+    assert_eq!(all.len(), 3);
     assert_eq!(Said::of(work.stored().unwrap()), Said::Ready);
     let told = owner.logged(10).unwrap();
     assert_eq!(told.len(), 1);
@@ -391,11 +391,11 @@ fn a_policy_that_gets_no_certificate_touches_nothing_else() {
     assert_eq!(known(machines), (1, 0));
     assert_eq!(work.step(&mut authority), Ok(Step::Wait));
     assert_eq!(authority.begun.len(), 3);
-    assert_eq!(authority.states().len(), 1);
+    assert_eq!(states(store).len(), 1);
 }
 
-/// A certificate that the services get without an authority.
-fn publish(store: Store<'_>, certificate: &str, host: &str) {
+/// A certificate for sixty days that the services get without an authority.
+pub(super) fn publish(store: Store<'_>, certificate: &str, host: &str) {
     let [_, chain, key] = issued(host);
     let mut db = connect(store.schema, store.run, Role::Owner, store.budget);
     let epoch = crate::tddb::service::epoch(&mut db).unwrap().unwrap();
@@ -418,6 +418,9 @@ fn publish(store: Store<'_>, certificate: &str, host: &str) {
     )
     .unwrap();
     let (revision, holder, state) = row.unwrap();
+    let mut state = State::decode(&state).unwrap();
+    state.expires_ms = db.now().unwrap() + 60 * 86_400_000;
+    let state = state.encode();
     let mut hash = Provider.sha256().unwrap();
     hash.update(&chain).unwrap();
     let sum = hash.finish().unwrap();
@@ -516,9 +519,13 @@ fn a_store_full_of_policies_still_lets_the_server_change_its_name() {
             .count()
     };
     assert_eq!(there(&mut owner, &first), MAX_POLICIES + 1);
-    // Another contact is another name for each of them.
+    let account = states(store)[""].account_key.clone();
     let second = machine(&budget, "mail.example.test");
     owner.accept_terms(&second).unwrap();
     assert_eq!(there(&mut owner, &second), MAX_POLICIES + 1);
     assert_eq!(owner.certificate(&first.certificate), Ok(None));
+    // The authority still knows one account.
+    let states = states(store);
+    assert_eq!(states.len(), MAX_POLICIES + 1);
+    assert!(states.values().all(|state| state.account_key == account));
 }

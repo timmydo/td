@@ -472,7 +472,9 @@ impl Process<'_> {
                 // The server's own comes first, and theirs change nothing
                 // about what is said of it.
                 let served = matches!(step, Ok(Step::Wait | Step::Certified(_) | Step::Failed(_)));
-                if served && network_time::usable(self.time) {
+                // A step may take long, and so may the one before it have.
+                let ending = self.stop.stop_requested() || answering.stopped();
+                if served && !ending && network_time::usable(self.time) {
                     step = work.policy(&mut turn, &mut exchange());
                 }
                 self.stop.pause(match step {

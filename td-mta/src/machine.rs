@@ -4,6 +4,7 @@
 use crate::{
     acme::order::Settings,
     config::{
+        endpoint::Origin,
         outbound::{resolver_address, MAX_RESOLVERS},
         values,
     },
@@ -173,10 +174,12 @@ impl Machine {
 
     /// The certificate for the host that serves the policy of `domain`. It is
     /// one of its own, so that a name that DNS does not have here stops no
-    /// other.
+    /// other. A host that no client could ask for is invalid.
     pub fn policy(&self, budget: &Budget, domain: &str) -> Result<Asked, Error> {
-        let host = format_in(budget, format_args!("{}{domain}", mta_sts::HOST));
-        Asked::new(budget, &self.acme, &host.map_err(|_| Error::Capacity)?)
+        let url = format_in(budget, format_args!("https://{}{domain}", mta_sts::HOST));
+        let url = url.map_err(|_| Error::Capacity)?;
+        let origin = Origin::parse_jmap(&url).map_err(|_| Error::Invalid)?;
+        Asked::new(budget, &self.acme, origin.host())
     }
 
     /// The part of a configuration that this is.
@@ -242,6 +245,16 @@ mod tests {
         assert_ne!(one.certificate, own("other.test").certificate);
         let again = Asked::new(&budget, &machine.acme, "mail.example.test").unwrap();
         assert_eq!(again.certificate, machine.certificate);
+        // What the server would not answer for gets no certificate either.
+        let long = format!("{}.test", ["a"; 116].join("."));
+        assert_eq!(long.len(), 236);
+        for domain in ["example.0x1f", &long] {
+            assert_eq!(values::dns_name(domain), Ok(()));
+            let refused = machine
+                .policy(&budget, domain)
+                .map(|asked| asked.acme.names);
+            assert_eq!(refused, Err(Error::Invalid), "{domain}");
+        }
     }
 
     #[test]

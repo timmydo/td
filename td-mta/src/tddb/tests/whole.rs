@@ -4,6 +4,7 @@
 use super::{
     super::{Issuance, Owner},
     certificate::Authority,
+    policies::publish,
     settings::{issued, soon, LINE},
     store_server::Store as Server,
     *,
@@ -1543,6 +1544,54 @@ fn a_policy_is_set_only_where_it_can_be_served() {
     assert_eq!(status(), (Some(expected), true));
     assert_eq!(id("example.test off"), None);
     assert_eq!(status(), (None, false));
+}
+
+#[test]
+fn a_policy_with_a_certificate_is_enforced_and_fifteen_domains_have_one() {
+    let budget = budget();
+    let mail = MailSchema::load(&budget).unwrap();
+    let place = Place::new((Ipv4Addr::LOCALHOST, 53).into());
+    place.hear(0);
+    let run = place.server.run();
+    let store = Store {
+        schema: &mail,
+        run: &run,
+        budget: &budget,
+    };
+    place.done("account-create a@example.test", b"");
+    place.done("accept-terms", b"");
+    place.done("mta-sts-set example.test testing", b"");
+    let asked = place.machine(&budget).policy(&budget, "example.test");
+    publish(store, &asked.unwrap().certificate, "mta-sts.example.test");
+    place.done("mta-sts-set example.test enforce", b"");
+    let line = place.told("status", b"").1;
+    let policy = &line["mta_sts"][0];
+    assert_eq!(policy["mode"], json!("enforce"), "{line}");
+    let days = policy["certificate_days"].as_i64().unwrap();
+    assert!((58..=60).contains(&days), "{line}");
+    let named = line["attention"].as_array().unwrap();
+    assert!(!named.contains(&json!("mta-sts")), "{line}");
+
+    // A domain that could have no page gets no policy.
+    let add = |domain: &str| {
+        let command = format!("address-add a@example.test a@{domain}");
+        place.done(&command, b"");
+        place.told(&format!("mta-sts-set {domain} testing"), b"")
+    };
+    let (well, line) = add("example.0x1f");
+    assert_eq!((well, &line["error"]), (false, &json!("domain")), "{line}");
+    for number in 2..=15 {
+        let (well, line) = add(&format!("d{number}.test"));
+        assert!(well, "{line}");
+    }
+    let (well, line) = add("d16.test");
+    assert_eq!((well, &line["error"]), (false, &json!("policies")));
+    let help = line["help"].as_str().unwrap();
+    assert!(help.starts_with("15 domains have a policy"), "{help}");
+    // One that has a policy can still change it, and off makes room.
+    place.done("mta-sts-set d15.test testing 60", b"");
+    place.done("mta-sts-set d15.test off", b"");
+    place.done("mta-sts-set d16.test testing", b"");
 }
 
 #[test]

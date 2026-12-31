@@ -958,6 +958,16 @@ impl<'a> Context<'a> {
         domain: &str,
         mode: Mode,
     ) -> Result<(), Refusal> {
+        let asked =
+            match self.machine.policy(self.store.budget, domain) {
+                Err(ports::Error::Invalid) => return Err(Refusal::new(
+                    "arguments",
+                    "domain",
+                    "with mta-sts. before it, it is no name that others can ask for: it is too \
+                     long, or it ends in a number",
+                )),
+                asked => asked?,
+            };
         if owner.certificate(&self.machine.certificate)?.is_none() {
             return Err(Refusal::new(
                 "configuration",
@@ -986,7 +996,6 @@ impl<'a> Context<'a> {
         // Mail would stay away for as long as the policy is remembered.
         if mode == Mode::Enforce && before != Some(Mode::Enforce) {
             let now = owner.now()?;
-            let asked = self.machine.policy(self.store.budget, domain)?;
             let own = owner.certificate(&asked.certificate)?;
             if !own.is_some_and(|own| own.generation > 0 && now < own.expires_ms) {
                 return Err(Refusal::new(

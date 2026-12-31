@@ -23,7 +23,8 @@ settings, not from the configuration in the store. A policy host's state names
 the host itself: every command that selects a configuration makes the states of
 its policies and forgets those that no policy needs, in the same transaction.
 The worker's role may list the states' names and never reads the
-configuration. All states use one account at the authority. There is no self-signed
+configuration. All states use one account at the authority, also after the
+machine's name changed. There is no self-signed
 fallback: the receiver and the web service wait until there is a certificate.
 
 `status` reports the certificate's remaining days and how many attempts failed

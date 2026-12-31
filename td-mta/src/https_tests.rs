@@ -1390,12 +1390,17 @@ fn a_policy_is_served_to_everybody_under_its_own_name_and_path_only() {
                 assert_eq!((status, body.as_str()), (200, policies[1].body.as_str()));
                 assert!(body.contains("\nmode: enforce\n"));
                 let here = format!("localhost:{}", address.port());
+                let whole =
+                    |scheme| format!("GET {scheme}://mta-sts.one.test/.well-known/mta-sts.txt");
                 for (line, host, more, expected) in [
                     // No other host, and not the one of td-mail.
                     (get, "mta-sts.three.test", "", 421),
                     (get, "one.test", "", 421),
                     (get, "mta-sts.one.test:444", "", 421),
                     (get, here.as_str(), "", 401),
+                    // A whole address in the request, whose scheme has no case.
+                    (whole("HTTPS").as_str(), "mta-sts.one.test", "", 200),
+                    (whole("http").as_str(), "mta-sts.one.test", "", 421),
                     // No other path or method.
                     ("GET /", "mta-sts.one.test", "", 404),
                     (
@@ -1420,7 +1425,7 @@ fn a_policy_is_served_to_everybody_under_its_own_name_and_path_only() {
                 ] {
                     let (status, head, body) = ask(line, host, more);
                     assert_eq!(status, expected, "{line} {host}");
-                    assert_eq!(body, "", "{line} {host}");
+                    assert_eq!(body.is_empty(), status != 200, "{line} {host}");
                     let allowed = head.lines().any(|line| line == "Allow: GET");
                     assert_eq!(allowed, status == 405, "{head}");
                 }

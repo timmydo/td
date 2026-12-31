@@ -521,7 +521,8 @@ this server's name, so that nobody between them can turn that off (RFC 8461).
 They read that in two places: a TXT record at `_mta-sts.DOMAIN` says that there
 is a policy, and `https://mta-sts.DOMAIN/.well-known/mta-sts.txt` has it. This
 server serves that page, for the domains that `mta-sts-set` names. Without the
-command a domain has no policy, and its mail comes as before.
+command a domain has no policy, and its mail comes as before. `mta-sts-set`
+refuses a domain that is too long for the page's address or ends in a number.
 
 The policy names this server as the only one, the mode, and for how many
 seconds others remember it: a day, unless the command says otherwise, and at

@@ -160,38 +160,44 @@ impl Owner<'_> {
         accepts: bool,
     ) -> Result<Option<Vec<Claim<'c>>>, Failure> {
         let budget = self.store.budget;
-        let (slots, own) = self.read(|db| {
-            let own = match known(db, &machine.certificate) {
-                // One that cannot be read is no reason to change nothing else.
-                Err(snapshot::Error::Integrity) => None,
-                own => own?,
-            };
-            Ok((slots(db, budget)?, own))
-        })?;
-        let slot = |name: &str| slots.iter().find(|(_, own)| own == name).map(|own| own.0);
-        if slot(&machine.certificate).is_none() && !accepts {
-            return Ok(None);
-        }
         let all = || {
             let own = (machine.certificate.as_str(), &machine.acme);
             let policies = policies.iter();
             std::iter::once(own).chain(policies.map(|one| (one.certificate.as_str(), &one.acme)))
         };
+        // The authority knows the server by one account, also after the
+        // server's name changed, which only the policies then have.
+        let (slots, mut account) = self.read(|db| {
+            let mut account = None;
+            for (name, _) in all() {
+                account = match known(db, name) {
+                    // One that cannot be read is no reason to change nothing else.
+                    Err(snapshot::Error::Integrity) => None,
+                    own => own?.map(|own| own.state),
+                };
+                if account.is_some() {
+                    break;
+                }
+            }
+            Ok((slots(db, budget)?, account))
+        })?;
+        let slot = |name: &str| slots.iter().find(|(_, own)| own == name).map(|own| own.0);
+        if slot(&machine.certificate).is_none() && !accepts {
+            return Ok(None);
+        }
         let mut used = all()
             .filter_map(|(name, _)| slot(name))
             .fold(0u32, |used, slot| used | 1 << slot);
-        // The authority knows the server by one account.
-        let mut account = own.map(|own| own.state);
         let mut claims = Vec::new();
         for (certificate, acme) in all().filter(|(name, _)| slot(name).is_none()) {
             let mut state = State::initial().map_err(|_| Error::Crypto)?;
             let own = |text: &str| string_in(budget, text).map_err(|_| Error::Capacity);
             if certificate != machine.certificate {
                 state.name = own(acme.names.first().ok_or(Error::Invalid)?)?;
-                if let Some(account) = &account {
-                    state.account_key = own(&account.account_key)?;
-                    state.account = own(&account.account)?;
-                }
+            }
+            if let Some(account) = &account {
+                state.account_key = own(&account.account_key)?;
+                state.account = own(&account.account)?;
             }
             let slot = used.trailing_ones();
             if slot >= 16 {
