@@ -136,6 +136,14 @@ fn same_alias(a: &str, b: &str) -> Result<bool, Error> {
     )
 }
 
+/// Whether mail to it is for whoever sees to the server (RFC 5321, section
+/// 4.5.1).
+pub fn is_postmaster(address: &str) -> Result<bool, Error> {
+    let mut key = [0; crate::format::row::MAX_ADDRESS];
+    let key = routing::address_key(address, &mut key).map_err(|_| Error::Invalid)?;
+    Ok(key.starts_with(b"postmaster\0"))
+}
+
 /// Only account headers are inspected here; complete validation follows editing.
 pub fn accounts(source: &[u8]) -> Result<Vec<AccountId>, Error> {
     let mut ids = Vec::new();

@@ -2,9 +2,9 @@
 //! in, td-mail reads and answers it, and the smart host takes the answer.
 //! What is outside of the machine stands in this process.
 use super::{
-    super::Issuance,
+    super::{Issuance, Owner},
     certificate::Authority,
-    settings::{issued, LINE},
+    settings::{issued, soon, LINE},
     store_server::Store as Server,
     *,
 };
@@ -1201,6 +1201,55 @@ fn an_account_that_got_no_password_is_told_of() {
         }
     }
     panic!("no account");
+}
+
+/// None of these is a fault, and each has a way on.
+#[test]
+fn a_refused_command_says_what_to_do() {
+    let place = Place::new((Ipv4Addr::LOCALHOST, 53).into());
+    place.hear(0);
+    let refused = |command: &str, error: &str, way: &str| {
+        let (well, line) = place.told(command, b"");
+        assert_eq!((well, &line["error"]), (false, &json!(error)), "{line}");
+        assert!(line["help"].as_str().unwrap().contains(way), "{line}");
+    };
+    place.done("account-create a@example.test", b"");
+    // It has an address already, also in another domain.
+    for address in [
+        "postmaster@example.test",
+        "Postmaster@other.test",
+        "\"post\\master\"@example.test",
+    ] {
+        let create = format!("account-create {address}");
+        refused(&create, "postmaster", "goes to a@example.test, the account");
+    }
+    refused("account-create a..b@example.test", "invalid", "NAME@DOMAIN");
+    refused("device-list nobody", "invalid", "NAME@DOMAIN");
+    let long = format!("device-create a@example.test {}", "x".repeat(129));
+    refused(&long, "label", "128 bytes");
+
+    let budget = budget();
+    let schema = MailSchema::load(&budget).unwrap();
+    let store = Store {
+        schema: &schema,
+        run: &place.server.run(),
+        budget: &budget,
+    };
+    let known = place.done("account-list", b"");
+    let account = known["accounts"][0]["account"].as_str().unwrap();
+    let account = AccountId::parse(account).unwrap();
+    let mut owner = Owner::open(store, soon(), true).unwrap();
+    for _ in 1..256 {
+        owner.create_device(account, "laptop").unwrap();
+    }
+    drop(owner);
+    let more = "device-create a@example.test more";
+    refused(more, "devices", "device-revoke");
+
+    for other in 1..16 {
+        place.done(&format!("account-create a{other}@example.test"), b"");
+    }
+    refused("account-create b@example.test", "accounts", "16 accounts");
 }
 
 /// The store's server waits for the clock too, so `status` has to say why

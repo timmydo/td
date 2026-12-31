@@ -13,6 +13,7 @@ use std::{
 };
 use td_mta::{
     account_configuration::{self as edits, Edit, SmartHost},
+    config::identities::MAX_ACCOUNTS,
     ids::{AccountId, DeviceId, IdentityId},
     machine::{Listening, Machine},
     network_time, ports,
@@ -239,9 +240,17 @@ impl From<Failure> for Refusal {
 impl From<ports::Error> for Refusal {
     fn from(error: ports::Error) -> Self {
         let mut why = Self::from(adapter("store", error));
-        if error == ports::Error::Schema {
-            why.help = "the store has another version than this system: status says more".into();
-        }
+        let help = match error {
+            ports::Error::Schema => {
+                "the store has another version than this system: status says more"
+            }
+            ports::Error::Busy | ports::Error::Deadline => {
+                "the store did not do it in time: repeat the command, and look at status if \
+                 that ends the same"
+            }
+            _ => "",
+        };
+        why.help = help.into();
         why
     }
 }
@@ -373,14 +382,18 @@ impl From<tddb::Failure> for Refusal {
 }
 impl From<edits::Error> for Refusal {
     fn from(error: edits::Error) -> Self {
-        let code = match error {
-            edits::Error::Syntax => "syntax",
-            edits::Error::Capacity => "capacity",
-            edits::Error::Missing => "missing",
-            edits::Error::Conflict => "conflict",
-            edits::Error::Invalid => "invalid",
+        let (code, help) = match error {
+            edits::Error::Syntax => ("syntax", "what is stored cannot be read"),
+            edits::Error::Capacity => ("capacity", "it is as long as it may be"),
+            edits::Error::Missing => ("missing", "it lacks what this needs"),
+            edits::Error::Conflict => ("conflict", "it has this already"),
+            edits::Error::Invalid => (
+                "invalid",
+                "what was given cannot be used: an address is NAME@DOMAIN, in the letters, \
+                 digits and signs of ASCII",
+            ),
         };
-        Self::new("configuration", code, "")
+        Self::new("configuration", code, help)
     }
 }
 impl From<io::Error> for Refusal {
@@ -624,6 +637,21 @@ impl<'a> Context<'a> {
                 "the address has an account: device-create makes another password",
             ));
         }
+        let accounts = edits::accounts(&old.text)?;
+        let first = accounts.first();
+        if let (Some(first), true) = (first, edits::is_postmaster(address)?) {
+            return Err(self.postmaster(&old.text, *first)?);
+        }
+        if accounts.len() == MAX_ACCOUNTS {
+            return Err(Refusal::new(
+                "configuration",
+                "accounts",
+                self.worded(format_args!(
+                    "the server has {MAX_ACCOUNTS} accounts, the most it can have: a system \
+                     built with a larger number takes more"
+                ))?,
+            ));
+        }
         let new = owner.new_account()?;
         let account = new.account;
         let text = edits::domain(&old.text, domain)?;
@@ -644,6 +672,22 @@ impl<'a> Context<'a> {
                             device-create ADDRESS LABEL makes one";
                 Refusal::new(refusal.stage, refusal.code, help)
             })
+    }
+
+    /// Why nobody gets that address: `first` has the mail to it already.
+    fn postmaster(&self, configuration: &[u8], first: AccountId) -> Result<Refusal, Refusal> {
+        let help = first_address(configuration, first, |first| {
+            self.worded(format_args!(
+                "mail to postmaster goes to {first}, the account that was created first, at \
+                 every domain that has an address here: nothing has to be made for it"
+            ))
+        })?;
+        let help = help.ok_or(edits::Error::Missing)??;
+        Ok(Refusal::new("configuration", "postmaster", help))
+    }
+
+    fn worded(&self, text: std::fmt::Arguments<'_>) -> Result<String, Refusal> {
+        td_alloc::format_in(self.store.budget, text).map_err(|_| ports::Error::Capacity.into())
     }
 
     fn accounts(&self) -> Result<Answer, Refusal> {
@@ -694,7 +738,22 @@ impl<'a> Context<'a> {
         username: &str,
         label: &str,
     ) -> Result<Answer, Refusal> {
-        let new = owner.create_device(account, label)?;
+        let new = owner
+            .create_device(account, label)
+            .map_err(|error| match error {
+                tddb::Failure::Store(ports::Error::Quota) => Refusal::new(
+                    "store",
+                    "devices",
+                    "the account has 256 passwords in use, the most it can have: device-list \
+                     shows them, and device-revoke ends one",
+                ),
+                tddb::Failure::Store(ports::Error::Invalid) => Refusal::new(
+                    "arguments",
+                    "label",
+                    "a label has at most 128 bytes and no control characters",
+                ),
+                error => error.into(),
+            })?;
         let password = std::str::from_utf8(new.password()).map_err(|_| ports::Error::Corrupt)?;
         let host = self.machine.acme.names.first().map_or("", String::as_str);
         Ok(format!(
@@ -791,11 +850,11 @@ fn event(text: &str) -> (&'static str, Cow<'_, str>) {
 
 /// What `shown` makes of the address of `account` that the configuration
 /// names first.
-fn first_address(
+fn first_address<T>(
     configuration: &[u8],
     account: AccountId,
-    shown: impl Fn(&str) -> String,
-) -> Result<Option<String>, Refusal> {
+    shown: impl Fn(&str) -> T,
+) -> Result<Option<T>, Refusal> {
     let mut first = None;
     edits::addresses(configuration, |address, of| {
         if first.is_none() && of == account {
