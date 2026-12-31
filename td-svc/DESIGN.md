@@ -2611,6 +2611,28 @@ workload delegation (`td-user-*`, `td-app-*`, `td-workload-*`,
   A process with an `oom_score_adj` of -1000 is passed over, though
   nothing in td sets one there today.
 
+The watcher streams complete pid lines from `cgroup.procs`, with room
+for 32 bytes per decimal pid and no limit on the number of lines. It
+reuses one buffer for polling and discovery. A 4 KiB read covers the
+few flags in `cgroup.events` and the single number in
+`memory.swap.current`. The larger tables of kernel counters, including
+`memory.stat`, and individual procfs records get 64 KiB each. Every
+read probes for EOF. An oversized record counts as unreadable, so a
+prefix can never decide a kill.
+
+The caller supplies storage for the scan. Paths under construction
+use fixed buffers. The watcher admits growth of the leaf and victim
+vectors, retained paths, process names and lossy status text through
+`td-alloc`. It ranks in place, breaking ties by discovery order.
+
+A refused reservation or a reported out-of-memory error during discovery
+cancels the entire ranking before any kill. A failed enumeration of the
+delegation root also cancels the scan. The watcher drops the candidates,
+keeps vector capacity for reuse, reports the failure and waits the usual
+settling interval before sampling again. Standard library directory
+iteration and path handling can still allocate internally, as can the
+post-selection signal and cgroup operations.
+
 The largest goes first. No victim holding under 1% of `MemTotal` is
 killed: memory held where the watcher does not look must not cost every
 small workload in turn. A kill that fails moves on to the next candidate.

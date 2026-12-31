@@ -30,7 +30,8 @@
 //! td-svc are, are never scanned.
 
 use std::fs;
-use std::io::{self, BufRead, BufReader, Read};
+use std::io::{self, Read, Write};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -54,14 +55,14 @@ const WORKLOADS: &[&str] = &["td-user-", "td-app-", "td-workload-", "td-runtimes
 const SESSION_LEAF: &str = "session";
 /// How deep under a delegation a leaf is looked for.
 const DEPTH: usize = 4;
-const CONTROL_BYTES: u64 = 4096;
-const STAT_BYTES: u64 = 64 * 1024;
-const PROC_BYTES: u64 = 64 * 1024;
+const CONTROL_BYTES: usize = 4096;
+const PROC_BYTES: usize = 64 * 1024;
 
 /// A populated leaf and what it holds.
 #[derive(Debug, PartialEq)]
 struct Leaf {
     path: PathBuf,
+    order: usize,
     bytes: u64,
 }
 
@@ -95,7 +96,7 @@ struct Process {
 #[derive(Debug, PartialEq)]
 enum Victim {
     Leaf(Leaf),
-    Process { leaf: PathBuf, process: Process },
+    Process { leaf: Leaf, process: Process },
 }
 
 impl Victim {
@@ -109,7 +110,10 @@ impl Victim {
 
 /// Largest first; equal holdings keep the order found.
 fn rank(victims: &mut [Victim]) {
-    victims.sort_by_key(|victim| std::cmp::Reverse(victim.bytes()));
+    victims.sort_unstable_by_key(|victim| {
+        let (Victim::Leaf(leaf) | Victim::Process { leaf, .. }) = victim;
+        (std::cmp::Reverse(victim.bytes()), leaf.order)
+    });
 }
 
 /// What the watcher has said and must not repeat every second.
@@ -122,14 +126,14 @@ struct Said {
 }
 
 pub(crate) fn run() -> Result<(), String> {
-    say(&format!(
+    say(format_args!(
         "watching; kills at {FLOOR_PERCENT}% available memory and free swap, or \
          {PRESSURE_PERCENT}% full memory pressure for {}s under {SCARCE_PERCENT}% available",
         PRESSURE_FOR.as_secs()
     ));
     // The kernel's own OOM killer must not take the watcher first.
     if let Err(e) = fs::write("/proc/self/oom_score_adj", "-1000") {
-        say(&format!(
+        say(format_args!(
             "/proc/self/oom_score_adj: {e}; the kernel may kill this watcher"
         ));
     }
@@ -137,14 +141,12 @@ pub(crate) fn run() -> Result<(), String> {
     let mut trigger = Trigger::default();
     let mut said = Said::default();
     let mut futile = 0u32;
-    // Both files are read once a second for the watcher's life, into these.
-    let mut meminfo = String::with_capacity(4096);
-    let mut pressure = String::with_capacity(256);
+    let mut scratch = Discovery::new();
     loop {
         // A read that fails under pressure is retried, never fatal: this
         // is the moment the watcher exists for.
-        let memory = match read_into(MEMINFO, &mut meminfo) {
-            Ok(()) => parse_meminfo(&meminfo).ok_or(None),
+        let memory = match read_text(Path::new(MEMINFO), &mut scratch.bytes) {
+            Ok(text) => parse_meminfo(text).ok_or(None),
             Err(e) => Err(Some(e)),
         };
         let memory = match memory {
@@ -152,8 +154,8 @@ pub(crate) fn run() -> Result<(), String> {
             Err(why) => {
                 if !said.meminfo {
                     match why {
-                        Some(e) => say(&format!("{MEMINFO}: {e}; retrying")),
-                        None => say(&format!("{MEMINFO} is unparseable; retrying")),
+                        Some(e) => say(format_args!("{MEMINFO}: {e}; retrying")),
+                        None => say(format_args!("{MEMINFO} is unparseable; retrying")),
                     }
                     said.meminfo = true;
                 }
@@ -165,17 +167,17 @@ pub(crate) fn run() -> Result<(), String> {
             continue;
         };
         said.meminfo = false;
-        let full = match read_into(PRESSURE, &mut pressure) {
-            Ok(()) => {
+        let full = match read_text(Path::new(PRESSURE), &mut scratch.bytes) {
+            Ok(pressure) => {
                 if said.pressure {
-                    say(&format!("{PRESSURE} reads again"));
+                    say(format_args!("{PRESSURE} reads again"));
                     said.pressure = false;
                 }
-                full_avg10(&pressure)
+                full_avg10(pressure)
             }
             Err(e) => {
                 if !said.pressure {
-                    say(&format!("{PRESSURE}: {e}; acting on the floor alone"));
+                    say(format_args!("{PRESSURE}: {e}; acting on the floor alone"));
                     said.pressure = true;
                 }
                 None
@@ -186,12 +188,25 @@ pub(crate) fn run() -> Result<(), String> {
         match seen {
             Seen::Act(reason) => {
                 if futile >= FUTILE && !said.futile {
-                    say(&format!(
+                    say(format_args!(
                         "{futile} actions without memory recovering; slowing down"
                     ));
                     said.futile = true;
                 }
-                act(&reason, &memory, &mut said);
+                let admission = td_alloc::Alloc::UNLIMITED;
+                if let Err(e) = with_victims(
+                    Path::new(cgroup::ROOT),
+                    Path::new("/proc"),
+                    &admission,
+                    &mut scratch,
+                    |victims| act(&reason, &memory, &mut said, victims),
+                ) {
+                    if e.kind() == io::ErrorKind::OutOfMemory {
+                        crate::emit_err("td-svc oom-watch: insufficient storage for workload scan, no action taken\n");
+                    } else {
+                        say(format_args!("reading workloads: {e}"));
+                    }
+                }
                 thread::sleep(settle(futile));
             }
             Seen::Scarce | Seen::Building => thread::sleep(POLL),
@@ -204,79 +219,84 @@ pub(crate) fn run() -> Result<(), String> {
     }
 }
 
-fn say(text: &str) {
-    crate::emit_err(&format!("td-svc {VERB}: {text}\n"));
+fn say(args: std::fmt::Arguments<'_>) {
+    let mut line = [0; 8192];
+    crate::emit_err(
+        td_alloc::format_into(&mut line, format_args!("td-svc {VERB}: {args}\n"))
+            .unwrap_or("td-svc oom-watch: diagnostic too long\n"),
+    );
 }
 
-/// `path` into `buffer`, replacing what it held, bounded.
-fn read_into(path: &str, buffer: &mut String) -> io::Result<()> {
-    buffer.clear();
-    fs::File::open(path)?
-        .take(PROC_BYTES)
-        .read_to_string(buffer)
-        .map(|_| ())
+/// The last byte is a probe. Never parse the prefix of a longer file.
+fn read_whole(mut reader: impl Read, bytes: &mut [u8]) -> io::Result<&[u8]> {
+    let mut used = 0;
+    while let Some(tail) = bytes.get_mut(used..).filter(|s| !s.is_empty()) {
+        match reader.read(tail) {
+            Ok(0) => {
+                return bytes
+                    .get(..used)
+                    .ok_or_else(|| io::ErrorKind::InvalidData.into())
+            }
+            Ok(n) => used = used.saturating_add(n),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::ErrorKind::InvalidData.into())
 }
 
-fn act(reason: &Reason, memory: &Memory, said: &mut Said) {
+fn read_text<'a>(path: &Path, bytes: &'a mut [u8]) -> io::Result<&'a str> {
+    let raw = read_whole(fs::File::open(path)?, bytes)?;
+    std::str::from_utf8(raw).map_err(|_| io::ErrorKind::InvalidData.into())
+}
+
+impl std::fmt::Display for Victim {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Leaf(leaf) => write!(
+                out,
+                "the cgroup {} ({} MiB)",
+                leaf.path.display(),
+                leaf.bytes >> 20
+            ),
+            Self::Process { leaf, process } => write!(
+                out,
+                "{} [{}] ({} MiB) of {}",
+                process.name,
+                process.pid,
+                process.bytes >> 20,
+                leaf.path.display()
+            ),
+        }
+    }
+}
+
+fn act(reason: &Reason, memory: &Memory, said: &mut Said, victims: &[Victim]) {
+    let mut text = [0; 128];
     let why = match reason {
-        Reason::Floor => format!("available memory and free swap under {FLOOR_PERCENT}%"),
-        Reason::Pressure(full) => format!(
-            "full memory pressure {full}% for {}s with under {SCARCE_PERCENT}% available",
-            PRESSURE_FOR.as_secs()
+        Reason::Floor => td_alloc::format_into(
+            &mut text,
+            format_args!("available memory and free swap under {FLOOR_PERCENT}%"),
         ),
-    };
-    let mut leaves = Vec::new();
-    let mut skipped = 0;
-    if let Err(e) = workload_leaves(Path::new(cgroup::ROOT), &mut leaves, &mut skipped) {
-        say(&format!("reading workloads: {e}"));
+        Reason::Pressure(full) => td_alloc::format_into(
+            &mut text,
+            format_args!(
+                "full memory pressure {full}% for {}s with under {SCARCE_PERCENT}% available",
+                PRESSURE_FOR.as_secs()
+            ),
+        ),
     }
-    if skipped > 0 {
-        say(&format!(
-            "{skipped} workload cgroups could not be read and were passed over"
-        ));
-    }
-    let mut victims = Vec::with_capacity(leaves.len());
-    for leaf in leaves {
-        if !leaf.is_shared() {
-            victims.push(Victim::Leaf(leaf));
-            continue;
-        }
-        let mut unread = 0;
-        match largest_process(&leaf.path, &mut unread) {
-            Ok(Some(process)) => victims.push(Victim::Process {
-                leaf: leaf.path,
-                process,
-            }),
-            Ok(None) => {}
-            Err(e) => say(&format!("reading {}: {e}", leaf.path.display())),
-        }
-        if unread > 0 {
-            say(&format!("{unread} shared processes could not be read"));
-        }
-    }
-    rank(&mut victims);
+    .unwrap_or("memory pressure");
     let floor = min_victim(memory);
     for victim in victims.iter().take_while(|victim| victim.bytes() >= floor) {
-        let (done, what) = match victim {
-            Victim::Leaf(leaf) => (
-                cgroup::write_control(&leaf.path.join("cgroup.kill"), "1")
-                    .map_err(|e| e.to_string()),
-                format!(
-                    "the cgroup {} ({} MiB)",
-                    leaf.path.display(),
-                    leaf.bytes >> 20
-                ),
-            ),
-            Victim::Process { leaf, process } => (
-                kill(process),
-                format!(
-                    "{} [{}] ({} MiB) of {}",
-                    process.name,
-                    process.pid,
-                    process.bytes >> 20,
-                    leaf.display()
-                ),
-            ),
+        let done = match victim {
+            Victim::Leaf(leaf) => {
+                let mut path = [0; 4096];
+                child(&leaf.path, "cgroup.kill".as_ref(), &mut path)
+                    .and_then(|file| cgroup::write_control(file, "1"))
+                    .map_err(|e| crate::logs::said(format_args!("{e}")))
+            }
+            Victim::Process { process, .. } => kill(process),
         };
         match done {
             Ok(()) => {
@@ -284,21 +304,21 @@ fn act(reason: &Reason, memory: &Memory, said: &mut Said) {
                     Victim::Leaf(_) => "killed",
                     Victim::Process { .. } => "sent SIGKILL to",
                 };
-                say(&format!("{why}; {verb} {what}"));
+                say(format_args!("{why}; {verb} {victim}"));
                 said.nothing = false;
                 return;
             }
             // Its memory is already freed: settle rather than kill another.
             Err(e) if e == EXITED => {
-                say(&format!("{why}; {what} exited before the signal"));
+                say(format_args!("{why}; {victim} exited before the signal"));
                 said.nothing = false;
                 return;
             }
-            Err(e) => say(&format!("could not kill {what}: {e}")),
+            Err(e) => say(format_args!("could not kill {victim}: {e}")),
         }
     }
     if !said.nothing {
-        say(&format!(
+        say(format_args!(
             "{why}; nothing it may kill holds {} MiB or more",
             floor >> 20
         ));
@@ -306,161 +326,328 @@ fn act(reason: &Reason, memory: &Memory, said: &mut Said) {
     }
 }
 
-/// Every populated leaf under a workload delegation.
-///
-/// A cgroup that cannot be read, most often one that went away while the
-/// scan ran, and a subtree deeper than `DEPTH`, are counted in `skipped`
-/// and passed over: under memory pressure workloads come and go, and one
-/// of them must not stop the rest from being judged.
-fn workload_leaves(root: &Path, out: &mut Vec<Leaf>, skipped: &mut u32) -> io::Result<()> {
-    for entry in fs::read_dir(root)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
-        };
-        if entry.file_type()?.is_dir() && WORKLOADS.iter().any(|w| name.starts_with(w)) {
-            leaves(&entry.path(), DEPTH, out, skipped);
+struct Discovery {
+    bytes: [u8; PROC_BYTES + 1],
+    leaves: Vec<Leaf>,
+    victims: Vec<Victim>,
+}
+
+impl Discovery {
+    fn new() -> Self {
+        Self {
+            bytes: [0; PROC_BYTES + 1],
+            leaves: Vec::new(),
+            victims: Vec::new(),
         }
+    }
+}
+
+fn storage(_: td_alloc::Error) -> io::Error {
+    io::ErrorKind::OutOfMemory.into()
+}
+
+/// Publish only a complete ranking. The vectors may keep spare capacity,
+/// but a failed scan must retain neither its candidates nor their names.
+fn with_victims(
+    root: &Path,
+    proc_root: &Path,
+    admission: &td_alloc::Alloc,
+    scratch: &mut Discovery,
+    visit: impl FnOnce(&[Victim]),
+) -> io::Result<()> {
+    let result = discover(root, proc_root, admission, scratch);
+    if result.is_ok() {
+        rank(&mut scratch.victims);
+        visit(&scratch.victims);
+    }
+    scratch.leaves.clear();
+    scratch.victims.clear();
+    result
+}
+
+fn discover(
+    root: &Path,
+    proc_root: &Path,
+    admission: &td_alloc::Alloc,
+    scratch: &mut Discovery,
+) -> io::Result<()> {
+    let mut walk = Walk {
+        admission,
+        out: &mut scratch.leaves,
+        bytes: &mut scratch.bytes,
+        skipped: 0,
+    };
+    walk.workload_leaves(root)?;
+    if walk.skipped > 0 {
+        say(format_args!(
+            "{} workload cgroups could not be read and were passed over",
+            walk.skipped
+        ));
+    }
+    for leaf in scratch.leaves.drain(..) {
+        let victim = if leaf.is_shared() {
+            let mut unread = 0;
+            let found = largest_process(
+                root,
+                &leaf.path,
+                admission,
+                &mut Proc {
+                    root: proc_root,
+                    bytes: &mut scratch.bytes,
+                },
+                &mut unread,
+            );
+            if unread > 0 {
+                say(format_args!("{unread} shared processes could not be read"));
+            }
+            match found {
+                Ok(Some(process)) => Victim::Process { leaf, process },
+                Ok(None) => continue,
+                Err(e) if e.kind() == io::ErrorKind::OutOfMemory => return Err(e),
+                Err(e) => {
+                    say(format_args!("reading {}: {e}", leaf.path.display()));
+                    continue;
+                }
+            }
+        } else {
+            Victim::Leaf(leaf)
+        };
+        td_alloc::push_in(admission, &mut scratch.victims, victim).map_err(storage)?;
     }
     Ok(())
 }
 
-fn leaves(dir: &Path, depth: usize, out: &mut Vec<Leaf>, skipped: &mut u32) {
-    if let Err(_unreadable) = leaf(dir, depth, out, skipped) {
-        *skipped = skipped.saturating_add(1);
+/// Build the exact Unix path in caller storage. Linux includes the
+/// trailing NUL in its 4096-byte path limit.
+fn child<'a>(dir: &Path, name: &std::ffi::OsStr, buf: &'a mut [u8]) -> io::Result<&'a Path> {
+    let len = buf.len();
+    let mut tail = &mut *buf;
+    tail.write_all(dir.as_os_str().as_bytes())?;
+    tail.write_all(b"/")?;
+    tail.write_all(name.as_bytes())?;
+    let used = len - tail.len();
+    let bytes = buf.get(..used).ok_or(io::ErrorKind::InvalidInput)?;
+    Ok(Path::new(std::ffi::OsStr::from_bytes(bytes)))
+}
+
+struct Walk<'a> {
+    admission: &'a td_alloc::Alloc,
+    out: &'a mut Vec<Leaf>,
+    bytes: &'a mut [u8],
+    skipped: u32,
+}
+
+impl Walk<'_> {
+    fn workload_leaves(&mut self, root: &Path) -> io::Result<()> {
+        let mut path = [0; 4096];
+        for entry in fs::read_dir(root)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if name
+                .to_str()
+                .is_some_and(|s| WORKLOADS.iter().any(|w| s.starts_with(w)))
+                && entry.file_type()?.is_dir()
+            {
+                self.leaves(child(root, &name, &mut path)?, DEPTH)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn leaves(&mut self, dir: &Path, depth: usize) -> io::Result<()> {
+        if let Err(e) = self.leaf(dir, depth) {
+            if e.kind() == io::ErrorKind::OutOfMemory {
+                return Err(e);
+            }
+            self.skipped = self.skipped.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    fn leaf(&mut self, dir: &Path, depth: usize) -> io::Result<()> {
+        let mut path = [0; 4096];
+        let mut children = false;
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                children = true;
+                match depth.checked_sub(1) {
+                    Some(below) => {
+                        self.leaves(child(dir, &entry.file_name(), &mut path)?, below)?
+                    }
+                    None => self.skipped = self.skipped.saturating_add(1),
+                }
+            }
+        }
+        if children {
+            return Ok(());
+        }
+        let controls = self
+            .bytes
+            .get_mut(..CONTROL_BYTES + 1)
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        let events = read_text(child(dir, "cgroup.events".as_ref(), &mut path)?, controls)?;
+        if !populated_leaf(events) {
+            return Ok(());
+        }
+        let swapped = match read_text(
+            child(dir, "memory.swap.current".as_ref(), &mut path)?,
+            controls,
+        ) {
+            Ok(text) => text
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| io::ErrorKind::InvalidData)?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
+            Err(e) => return Err(e),
+        };
+        let stat = read_text(child(dir, "memory.stat".as_ref(), &mut path)?, self.bytes)?;
+        let held = stat_held(stat).ok_or(io::ErrorKind::InvalidData)?;
+        let name =
+            td_alloc::copy_vec(self.admission, dir.as_os_str().as_bytes()).map_err(storage)?;
+        let leaf = Leaf {
+            path: PathBuf::from(std::ffi::OsString::from_vec(name)),
+            bytes: held.saturating_add(swapped),
+            order: self.out.len(),
+        };
+        td_alloc::push_in(self.admission, self.out, leaf).map_err(storage)
     }
 }
 
-fn leaf(dir: &Path, depth: usize, out: &mut Vec<Leaf>, skipped: &mut u32) -> io::Result<()> {
-    let mut children = false;
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        if entry.file_type()?.is_dir() {
-            children = true;
-            match depth.checked_sub(1) {
-                Some(below) => leaves(&entry.path(), below, out, skipped),
-                None => *skipped = skipped.saturating_add(1),
+/// Accept only complete pid lines. The 32-byte scratch is
+/// ample for a decimal i32. A long line must never supply a suffix pid.
+fn each_pid(mut reader: impl Read, mut visit: impl FnMut(i32) -> io::Result<()>) -> io::Result<()> {
+    let mut input = [0; 8192];
+    let mut line = [0; 32];
+    let mut used = 0;
+    loop {
+        let count = match reader.read(&mut input) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+            Ok(0) if used == 0 => return Ok(()),
+            Ok(0) => return Err(io::ErrorKind::InvalidData.into()),
+            Ok(n) => n,
+        };
+        for &byte in input.get(..count).ok_or(io::ErrorKind::InvalidData)? {
+            if byte == b'\n' {
+                let raw = line.get(..used).ok_or(io::ErrorKind::InvalidData)?;
+                let text = std::str::from_utf8(raw).map_err(|_| io::ErrorKind::InvalidData)?;
+                if let Some(pid) = candidate_pid(text) {
+                    visit(pid)?;
+                }
+                used = 0;
+            } else {
+                *line.get_mut(used).ok_or(io::ErrorKind::InvalidData)? = byte;
+                used += 1;
             }
         }
     }
-    if children {
-        return Ok(());
-    }
-    if !populated(dir)? {
-        return Ok(());
-    }
-    let stat = cgroup::read_bounded(&dir.join("memory.stat"), STAT_BYTES)?;
-    let held = stat_held(&stat).ok_or_else(|| io::Error::other("memory.stat has no anon"))?;
-    // A kernel without swap has no such file, and nothing swapped.
-    let swapped = match cgroup::read_bounded(&dir.join("memory.swap.current"), CONTROL_BYTES) {
-        Ok(text) => text
-            .trim()
-            .parse::<u64>()
-            .map_err(|e| io::Error::other(format!("memory.swap.current: {e}")))?,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
-        Err(e) => return Err(e),
-    };
-    out.push(Leaf {
-        path: dir.to_path_buf(),
-        bytes: held.saturating_add(swapped),
-    });
-    Ok(())
 }
 
-/// Whether the leaf holds a process, from `cgroup.events`, which no
-/// number of processes makes long.
-fn populated(dir: &Path) -> io::Result<bool> {
-    let events = cgroup::read_bounded(&dir.join("cgroup.events"), CONTROL_BYTES)?;
-    Ok(populated_leaf(&events))
-}
-
-/// The largest process of a shared leaf, streaming its pid list so no
-/// length makes the leaf unreadable. A process that is gone, unreadable,
-/// pid 1, or exempt by an `oom_score_adj` of -1000 is not a candidate;
-/// one that could not be read is counted in `unread`.
-fn largest_process(leaf: &Path, unread: &mut u32) -> io::Result<Option<Process>> {
+fn largest_process(
+    root: &Path,
+    leaf: &Path,
+    admission: &td_alloc::Alloc,
+    files: &mut Proc<'_>,
+    unread: &mut u32,
+) -> io::Result<Option<Process>> {
     let relative = leaf
-        .strip_prefix(cgroup::ROOT)
-        .map_err(|_| io::Error::other("a leaf outside the cgroup root"))?;
-    let membership = format!("0::/{}", relative.display());
+        .strip_prefix(root)
+        .ok()
+        .and_then(Path::to_str)
+        .ok_or(io::ErrorKind::InvalidData)?;
+    let mut name = [0; 4096 + 4];
+    let membership = td_alloc::format_into(&mut name, format_args!("0::/{relative}"))
+        .map_err(|_| io::ErrorKind::InvalidData)?;
     let mut largest: Option<Process> = None;
-    let mut reader = BufReader::new(fs::File::open(leaf.join("cgroup.procs"))?);
-    let mut line = String::with_capacity(16);
-    loop {
-        line.clear();
-        if reader.by_ref().take(32).read_line(&mut line)? == 0 {
-            break;
-        }
-        let Some(pid) = candidate_pid(&line) else {
-            continue;
-        };
-        match process(pid, &membership) {
+    let file = fs::File::open(child(leaf, "cgroup.procs".as_ref(), &mut [0; 4096])?)?;
+    each_pid(file, |pid| {
+        match process(pid, membership, admission, files) {
             Ok(Some(found)) => {
                 if largest.as_ref().is_none_or(|held| found.bytes > held.bytes) {
                     largest = Some(found);
                 }
             }
             Ok(None) => {}
-            Err(_unreadable) => *unread = unread.saturating_add(1),
+            Err(e) if gone(&e) => {}
+            Err(e) if e.kind() == io::ErrorKind::OutOfMemory => return Err(e),
+            Err(_) => *unread = unread.saturating_add(1),
         }
-    }
+        Ok(())
+    })?;
     Ok(largest)
 }
 
-/// One process's holding, read between two reads of its start time so
-/// every figure, its leaf among them, is that process's: `None` when it is
-/// gone, exempt, no longer in the leaf, or a different process by the end.
-/// The leaf is read rather than trusted from the list: a listed pid that
-/// exited and was reused elsewhere must not be judged as the leaf's.
-fn process(pid: i32, membership: &str) -> io::Result<Option<Process>> {
-    let Some(before) = procfs::stat_of(pid)? else {
-        return Ok(None);
-    };
-    let read = |file| match read_proc(pid, file) {
-        Ok(text) => Ok(Some(text)),
-        Err(e) if gone(&e) => Ok(None),
-        Err(e) => Err(e),
-    };
-    let Some(cgroup) = read("cgroup")? else {
-        return Ok(None);
-    };
-    if !in_leaf(&cgroup, membership) {
+/// One process's holding, bracketed by start time reads.
+fn process(
+    pid: i32,
+    membership: &str,
+    admission: &td_alloc::Alloc,
+    files: &mut Proc<'_>,
+) -> io::Result<Option<Process>> {
+    let before = files.start_time(pid)?;
+    if !in_leaf(files.text(pid, "cgroup")?, membership) {
         return Ok(None);
     }
-    let (Some(adj), Some(status)) = (read("oom_score_adj")?, read("status")?) else {
-        return Ok(None);
-    };
-    if !procfs::is_same_process(pid, before.starttime)? {
+    if files.text(pid, "oom_score_adj")?.trim() == "-1000" {
         return Ok(None);
     }
-    if adj.trim() == "-1000" {
-        return Ok(None);
-    }
-    let Some((bytes, name)) = parse_status(&status) else {
+    let raw = files.read(pid, "status")?;
+    let mut lossy = String::new();
+    let status = if let Ok(valid) = std::str::from_utf8(raw) {
+        valid
+    } else {
+        for chunk in raw.utf8_chunks() {
+            td_alloc::push_str_in(admission, &mut lossy, chunk.valid()).map_err(storage)?;
+            if !chunk.invalid().is_empty() {
+                td_alloc::push_str_in(admission, &mut lossy, "\u{fffd}").map_err(storage)?;
+            }
+        }
+        &lossy
+    };
+    let Some((held, name)) = parse_status(status) else {
         return Ok(None);
     };
+    let name = td_alloc::string_in(admission, name).map_err(storage)?;
+    if files.start_time(pid)? != before {
+        return Ok(None);
+    }
     Ok(Some(Process {
         pid,
-        starttime: before.starttime,
-        name: name.to_string(),
-        bytes,
+        starttime: before,
+        name,
+        bytes: held,
     }))
+}
+
+struct Proc<'a> {
+    root: &'a Path,
+    bytes: &'a mut [u8],
+}
+
+impl Proc<'_> {
+    fn start_time(&mut self, pid: i32) -> io::Result<u64> {
+        td_svc_model::process::parse_stat(self.text(pid, "stat")?)
+            .map(|stat| stat.starttime)
+            .ok_or_else(|| io::ErrorKind::InvalidData.into())
+    }
+
+    fn text(&mut self, pid: i32, file: &str) -> io::Result<&str> {
+        std::str::from_utf8(self.read(pid, file)?).map_err(|_| io::ErrorKind::InvalidData.into())
+    }
+
+    fn read(&mut self, pid: i32, file: &str) -> io::Result<&[u8]> {
+        let mut name = [0; 64];
+        let name = td_alloc::format_into(&mut name, format_args!("{pid}/{file}"))
+            .map_err(|_| io::ErrorKind::InvalidInput)?;
+        let file = fs::File::open(child(self.root, name.as_ref(), &mut [0; 4096])?)?;
+        read_whole(file, self.bytes)
+    }
 }
 
 /// ENOENT from the open or ESRCH from the read: the process exited.
 fn gone(e: &io::Error) -> bool {
     e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(3)
-}
-
-/// A `/proc/PID` file as text; a name the kernel gives in other bytes than
-/// UTF-8 is shown lossily rather than lost.
-fn read_proc(pid: i32, file: &str) -> io::Result<String> {
-    let mut bytes = Vec::new();
-    fs::File::open(format!("/proc/{pid}/{file}"))?
-        .take(PROC_BYTES)
-        .read_to_end(&mut bytes)?;
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 const EXITED: &str = "it exited before the signal";
@@ -482,17 +669,187 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
 
+    fn workload_tree(count: u64) -> td_fs::TempDir {
+        let root = td_fs::TempDir::new("td-svc-oom-discovery").unwrap();
+        for index in 1..=count {
+            let dir = root
+                .path()
+                .join("td-user-1000")
+                .join(format!("jail-{index}"));
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("cgroup.events"), "populated 1\n").unwrap();
+            fs::write(dir.join("memory.stat"), format!("anon {index}\nshmem 0\n")).unwrap();
+            fs::write(dir.join("memory.swap.current"), "0\n").unwrap();
+        }
+        root
+    }
+
+    #[test]
+    fn refused_discovery_never_acts_on_a_partial_ranking_and_can_retry() {
+        let tree = workload_tree(5);
+        for attempts in [2, 5] {
+            let mut scratch = Discovery::new();
+            if attempts == 5 {
+                // Five paths fit, then adding the fifth victim fails
+                // after four have already been transferred.
+                scratch.leaves = Vec::with_capacity(5);
+                scratch.victims = Vec::with_capacity(4);
+            }
+            let mut acted = Vec::new();
+            let mut act = |victims: &[Victim]| {
+                acted.push(victims.iter().map(Victim::bytes).collect::<Vec<_>>());
+            };
+            let refused = with_victims(
+                tree.path(),
+                tree.path(),
+                &td_alloc::Alloc::new(attempts),
+                &mut scratch,
+                &mut act,
+            );
+            assert_eq!(refused.unwrap_err().kind(), io::ErrorKind::OutOfMemory);
+            assert!(scratch.leaves.is_empty() && scratch.victims.is_empty());
+            let retry = td_alloc::Alloc::UNLIMITED;
+            with_victims(tree.path(), tree.path(), &retry, &mut scratch, act).unwrap();
+            assert_eq!(acted, [vec![5, 4, 3, 2, 1]]);
+        }
+    }
+
+    #[test]
+    fn shared_process_refusal_abandons_the_whole_scan() {
+        let tree = workload_tree(1);
+        let dir = tree.path().join("td-user-1000/session");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("cgroup.events"), "populated 1\n").unwrap();
+        fs::write(dir.join("memory.stat"), "anon 100000\n").unwrap();
+        fs::write(dir.join("cgroup.procs"), "1\n7\n8\n").unwrap();
+        for (pid, adj) in [(7, "0"), (8, "-1000")] {
+            let dir = tree.path().join(pid.to_string());
+            fs::create_dir(&dir).unwrap();
+            fs::write(
+                dir.join("stat"),
+                format!("{pid} (worker) S 1 5 6 0 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22\n"),
+            )
+            .unwrap();
+            fs::write(dir.join("cgroup"), "0::/td-user-1000/session\n").unwrap();
+            fs::write(dir.join("oom_score_adj"), adj).unwrap();
+            let status: &[u8] = if pid == 7 {
+                b"Name:\tworker\xff\nRssAnon:\t2 kB\n"
+            } else {
+                b"Name:\texempt\nRssAnon:\t900 kB\n"
+            };
+            fs::write(dir.join("status"), status).unwrap();
+        }
+        // Fail each growing reservation in turn, including the lossy
+        // status conversion and the owned name.
+        let check = |victims: &[Victim]| {
+            assert_eq!(victims.len(), 2);
+            assert!(matches!(
+                victims.first(),
+                Some(Victim::Process { process, .. })
+                    if process.pid == 7
+                        && process.name == "worker\u{fffd}"
+                        && process.bytes == 2048
+            ));
+        };
+        let mut completed = false;
+        for attempts in 0..32 {
+            let mut scratch = Discovery::new();
+            let mut published = false;
+            let result = with_victims(
+                tree.path(),
+                tree.path(),
+                &td_alloc::Alloc::new(attempts),
+                &mut scratch,
+                |victims| {
+                    published = true;
+                    check(victims);
+                },
+            );
+            assert!(scratch.leaves.is_empty() && scratch.victims.is_empty());
+            match result {
+                Ok(()) => {
+                    assert!(published && attempts > 1);
+                    completed = true;
+                    break;
+                }
+                Err(error) => {
+                    assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
+                    assert!(!published);
+                }
+            }
+            let retry = td_alloc::Alloc::UNLIMITED;
+            with_victims(tree.path(), tree.path(), &retry, &mut scratch, |victims| {
+                published = true;
+                check(victims);
+            })
+            .unwrap();
+            assert!(published);
+        }
+        assert!(completed, "no complete scan");
+    }
+
+    #[test]
+    fn file_reads_never_accept_a_long_or_failed_prefix() {
+        struct Failed;
+        impl Read for Failed {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::OutOfMemory.into())
+            }
+        }
+        let mut buf = [0; 8];
+        let prefix = &b"anon 1\n"[..];
+        assert_eq!(read_whole(prefix, &mut buf).unwrap(), prefix);
+        assert_eq!(
+            read_whole(&b"anon 1\n2"[..], &mut buf).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            read_whole(prefix.chain(Failed), &mut buf)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::OutOfMemory
+        );
+    }
+
+    #[test]
+    fn pids_can_span_reads_but_must_have_complete_lines() {
+        let mut pids = Vec::new();
+        let mut visit = |pid| {
+            pids.push(pid);
+            Ok(())
+        };
+        each_pid((&b"1\n4"[..]).chain(&b"2\n"[..]), &mut visit).unwrap();
+        assert!(each_pid(&b"17"[..], &mut visit).is_err());
+        assert!(each_pid(&b"000000000000000000000000000000007\n"[..], &mut visit).is_err());
+        assert_eq!(pids, [42]);
+    }
+
+    #[test]
+    fn ties_keep_discovery_order() {
+        let leaf = |order| {
+            Victim::Leaf(Leaf {
+                order,
+                path: PathBuf::new(),
+                bytes: 3,
+            })
+        };
+        let mut victims = [leaf(1), leaf(0)];
+        rank(&mut victims);
+        assert_eq!(victims, [leaf(0), leaf(1)]);
+    }
+
     #[test]
     fn victims_rank_by_what_their_kill_frees() {
         let leaf = |path: &str, bytes| Leaf {
             path: PathBuf::from(path),
+            order: 0,
             bytes,
         };
         // A session's largest process ranks by itself, not by its leaf.
         let mut victims = vec![
             Victim::Leaf(leaf("/c/td-app-1/7", 10)),
             Victim::Process {
-                leaf: PathBuf::from("/c/td-user-1000/session"),
+                leaf: leaf("/c/td-user-1000/session", 300),
                 process: Process {
                     pid: 7,
                     starttime: 1,
@@ -546,9 +903,14 @@ mod tests {
         // Deeper than the walk goes: counted, not judged.
         make("td-app-7/a/b/c/d/e", "16\n", 1, 0);
         let mut out = Vec::new();
-        let mut skipped = 0;
-        workload_leaves(base, &mut out, &mut skipped).unwrap();
-        assert_eq!(skipped, 2);
+        let mut walk = Walk {
+            admission: &td_alloc::Alloc::new(100),
+            out: &mut out,
+            skipped: 0,
+            bytes: &mut [0; PROC_BYTES + 1],
+        };
+        walk.workload_leaves(base).unwrap();
+        assert_eq!(walk.skipped, 2);
         out.sort_by_key(|leaf| std::cmp::Reverse(leaf.bytes));
         let found: Vec<(String, u64)> = out
             .iter()
