@@ -1025,6 +1025,77 @@ that policy when reconnecting. A cache write failure is logged; a missing or
 recreated cache has no retained policy. The server remains authoritative.
 Use a separate configured account name/cache for each server of one mailbox.
 
+## Comparing two accounts
+
+`td-mail --compare OLD NEW` says whether all mail of the configured account
+OLD is in the account NEW, and the same: after mail was moved to another
+server, for one. It asks both servers as td-mail always does, changes nothing
+at either, opens no window and needs no display.
+
+```text
+td-net launch /path/to/td-mail --compare old new --read-all --config=/path/to/config.toml
+```
+
+It compares each message's received time, size, folders and flags, and with
+`--read-all` also every byte, by the SHA-256 of the message as each server
+gives it out. Two messages are taken for the same one by their time and size,
+so without `--read-all` nothing is said of what is in them. Times are compared
+to the millisecond, as td-mta keeps no more of them: `.123456` of a second at
+one server and `.123` at the other is the same.
+
+The first lines show each folder with the number of its messages at both
+servers and a digest of all that is compared of them. The digests are the same
+only if all of that is. A line says `not all read` if a server did not give
+some message of the folder. A folder at NEW is taken for the one at OLD that has
+its role, else its name in the same place, also with a number behind it, else
+for the one whose messages lie in it; if the names differ, the line has both.
+
+Then each message that is not the same has a line:
+
+| Line | Meaning | Explained |
+| --- | --- | --- |
+| `missing` | it is at OLD and not at NEW | no |
+| `other bytes` | not the same bytes, with the same time and size | no |
+| `other folders or flags` | both are given | no |
+| `deleted` | it is at NEW only, in the Trash and nowhere else: a copy puts there what was deleted at OLD | yes |
+| `only here` | it is at NEW only, elsewhere | with `--switched` |
+| `changed` | other folders or flags | with `--switched` |
+
+`--switched` says that NEW is in use already. From then on mail arrives there
+and is moved and read there, and what changes at OLD is not taken over. The
+command cannot tell such a change from a fault. So compare once without it at
+the time of the switch, when nobody uses either account, and see that nothing
+is unexplained. A message that is `missing` is never explained, also if
+somebody deleted it at NEW for good.
+
+The last line says whether anything is unexplained, and so does the exit
+status: 0 if nothing is, 2 if something is, and 1 if the comparison did not
+come to its end. A message that a server does not give to read, one in a folder
+that its server does not list, a folder that has none at NEW, and a list that
+is not as long as the server says all count as unexplained.
+
+What it says holds for the mail that was there all the while that the servers
+were asked for their lists. Mail that comes or goes meanwhile moves the others,
+but hides none of them: each part of a list begins a quarter before the end of
+the one before, and has to hold a message of it. If more than that went between
+the two, if the list more than doubled, or if it is not as long as the server
+says, it is read once more from its start. After three times the command ends,
+or reports how many messages are not listed. A message that comes meanwhile is
+for the next comparison.
+
+With `--read-all` every message is loaded from both servers, one at a time
+from each. That is twice the size of the account, and one request for each
+message: for 10 GB over a home line better run it on a td machine near the
+servers, such as a cloud devbox. There, build td-mail and `net` as above, and
+write a configuration of its own with both accounts. On a machine without `sh`
+the passwords come from a `password_file` each, which is deleted afterwards.
+
+If a server or the line is away, the command asks again for nine minutes and
+then ends, saying how many messages are read. A message whose reading makes the
+server go away four times over is given up, and the next one is read. The same command goes on there:
+the digest of each message that was read is kept under
+`$XDG_STATE_HOME/td-mail/compare` until a comparison has read all.
+
 ## Memory
 
 td's jail lets td-mail grow to 352 MiB before it throttles it

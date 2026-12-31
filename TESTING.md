@@ -392,9 +392,11 @@ theirs on the disk, since a restore runs its server beside the store. One test
 runs the whole server: every service as its own process, a store, `td-mail`
 from the same checkout (`TD_MTA_TEST_MAIL_CLIENT`) as the client, and DNS, the
 certificate authority, td-fetchd and the smart host as stand-ins inside the
-test. A change of `td-mail` itself selects td-mta's tests for it; a change of
-what `td-mail` is made of does not. The mail server's other tests run against
-its native TLS peer, protocol transcripts and the statements' text.
+test. Another copies an account from a made-up server and has `td-mail`
+compare both. A change of `td-mail` itself selects td-mta's tests for it; a
+change of what `td-mail` is made of does not. The mail server's other tests
+run against its native TLS peer, protocol transcripts and the statements'
+text.
 
 The wrapper fixes glibc's `MALLOC_MMAP_THRESHOLD_` at its starting value of
 128 KiB for td-mta's tests. Otherwise the threshold follows the largest block

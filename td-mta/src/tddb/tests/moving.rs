@@ -5,7 +5,7 @@ use super::{
         serve::{Process, Said},
     },
     copying::{account, copy, folders, open_at, seen, state, store_run},
-    settings::{issued, LINE},
+    settings::{issued, smart_host, LINE},
     whole::{agree, hear, program, time, Line, Place},
     *,
 };
@@ -196,7 +196,7 @@ impl Old {
             return None;
         }
         send(line, &answer);
-        Some(())
+        (field("connection").as_deref() != Some("close")).then_some(())
     }
 }
 
@@ -490,6 +490,137 @@ fn the_operator_copies_an_account_from_another_server() {
         control.stop();
         service.join().unwrap().unwrap();
     });
+}
+
+/// td-mail asks both servers itself, and finds what the copy did and what it
+/// did not.
+#[test]
+fn td_mail_finds_the_same_account_at_both_servers() {
+    let budget = budget();
+    let schema = MailSchema::load(&budget).unwrap();
+    let nowhere = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let place = Place::with(td_mta_schema::SCHEMA, nowhere.local_addr().unwrap());
+    place.hear(0);
+    let run = place.server.run();
+    let machine = place.machine(&budget);
+    let store = Store {
+        schema: &schema,
+        run: &run,
+        budget: &budget,
+    };
+    let in_folders = |id: &str, received, folders: &[&str], flags: &[&str]| Mail {
+        folders: folders.iter().map(|name| name.to_string()).collect(),
+        keywords: flags.iter().map(|name| name.to_string()).collect(),
+        ..mail(id, received)
+    };
+    let [authority, chain, key] = issued("localhost");
+    let fake = Fake {
+        folders: vec![
+            there("in", "Eingang", None, Some("inbox")),
+            there("work", "Work", None, None),
+            there("sub", "Sub", Some("work"), None),
+            there("bin", "Trash", None, None),
+        ],
+        mail: vec![
+            in_folders("m1", 1_000, &["in"], &["$seen", "$flagged", "own"]),
+            in_folders("m2", 2_000, &["work", "sub"], &[]),
+            in_folders("m3", 2_000, &["bin"], &[]),
+            in_folders("m4", 4_321, &["sub"], &["$draft"]),
+            Mail {
+                folders: vec!["bin".into(), "in".into()],
+                ..long("m5", 5_000)
+            },
+        ],
+        ..Fake::default()
+    };
+    let old = Old::new(&chain, &key, fake);
+    let trust = TrustStore::from_pem(&authority).unwrap();
+    let address = "alice@example.test";
+    let made = place.done(&format!("account-create {address}"), b"");
+    smart_host(store, &machine);
+    let copy = format!("account-copy {address} {} me", old.session());
+    let web = place.serve("web");
+    web.says("waiting-for-certificate");
+    let (time, control) = (place.file("time"), Control::default());
+    let vouches = place.certified(store, &machine);
+    web.says("ready");
+
+    let desk = UnixListener::bind(place.file("desk")).unwrap();
+    let process = Process {
+        store,
+        machine: &machine,
+        look: Duration::from_millis(100),
+        time: &time,
+        stop: &control,
+        say: &|_: Said| {},
+    };
+    let at = old.listener.local_addr().unwrap();
+    let (socket, fetch) = place.fetch_both(&vouches, ("localhost".into(), at, authority));
+    thread::scope(|scope| {
+        let _over = Over(&old, &control);
+        scope.spawn(|| old.serve());
+        scope.spawn(|| fetch.serve(&socket, &old.over));
+        let service = scope.spawn(|| process.copy(&desk, &place.program, &trust));
+        let sessions = [old.session(), place.session()];
+        let compare = |words: &[&str]| {
+            let password = std::str::from_utf8(PASSWORD).unwrap().trim();
+            let there = [&sessions[0], "me", password];
+            let here = [&sessions[1], address, made["password"].as_str().unwrap()];
+            place.compare([there, here], words)
+        };
+        let has = |text: &str, line: &str| assert!(text.contains(line), "no {line:?} in {text}");
+        let (status, text) = compare(&[]);
+        assert_eq!(status, Some(2), "{text}");
+        // Three folders too have none here yet.
+        has(&text, "\n8 differences are unexplained");
+
+        place.done(&copy, PASSWORD);
+        // Which says that the other Trash has another name here.
+        let done = "complete, see the report";
+        stands(&place, done);
+        let (status, text) = compare(&["--read-all"]);
+        assert_eq!(status, Some(0), "{text}");
+        has(&text, "same, Trash at old\n");
+        has(
+            &text,
+            "\n5 messages are the same in time, size, folders, flags and every byte\n",
+        );
+        assert!(
+            text.ends_with("all 5 messages of old are at new.\n"),
+            "{text}"
+        );
+
+        // What the next run is to bring is named until it did.
+        {
+            let mut fake = old.fake.lock().unwrap();
+            fake.mail.retain(|mail| mail.id != "m4");
+            fake.mail.push(mail("m6", 6_000));
+            let first = fake.mail.iter_mut().find(|mail| mail.id == "m1").unwrap();
+            (first.folders, first.keywords) = (vec!["sub".into()], Vec::new());
+        }
+        let (status, text) = compare(&["--read-all"]);
+        assert_eq!(status, Some(2), "{text}");
+        for line in [
+            "\nother folders or flags: 1970-01-01T00:00:01Z",
+            "\nmissing: 1970-01-01T00:00:06Z",
+            "\nonly here: 1970-01-01T00:00:04.321Z",
+            "\n3 differences are unexplained",
+        ] {
+            has(&text, line);
+        }
+        place.done(&copy, PASSWORD);
+        stands(&place, done);
+        let (status, text) = compare(&["--read-all"]);
+        assert_eq!(status, Some(0), "{text}");
+        has(&text, "\ndeleted: 1970-01-01T00:00:04.321Z");
+        has(
+            &text,
+            "\n1 messages were deleted at old and lie in the Trash at new",
+        );
+        control.stop();
+        service.join().unwrap().unwrap();
+    });
+    web.end();
 }
 
 /// The service, when the next test starts it: the program itself trusts only

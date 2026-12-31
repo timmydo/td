@@ -464,11 +464,70 @@ impl Place {
         std::fs::create_dir(&socket).unwrap();
         let socket = UnixListener::bind(socket.join("socket")).unwrap();
         socket.set_nonblocking(true).unwrap();
-        let fetch = Fetch {
-            at: self.address("web"),
-            trust: trust.to_vec(),
-        };
+        let at = self.address("web");
+        let fetch = Fetch(vec![(HOST.into(), at, trust.to_vec())]);
         (socket, fetch)
+    }
+
+    /// The same for one who has mail at another server too.
+    pub fn fetch_both(&self, trust: &[u8], other: At) -> (UnixListener, Fetch) {
+        let (socket, mut fetch) = self.fetch(trust);
+        fetch.0.push(other);
+        (socket, fetch)
+    }
+
+    /// What `td-mail --compare` says of two accounts, each a session, a user
+    /// and a password, and its status.
+    pub fn compare(&self, accounts: [[&str; 3]; 2], words: &[&str]) -> (Option<i32>, String) {
+        let home = self.file("home");
+        let config = home.join("both.toml");
+        let account = |(name, [session, user, password]): (&str, [&str; 3])| {
+            format!(
+                "[account.{name}]\nwell_known_url = \"{session}\"\nusername = \"{user}\"\n\
+                 password_command = \"echo '{password}'\"\n"
+            )
+        };
+        let text = ["old", "new"].into_iter().zip(accounts).map(account);
+        std::fs::write(&config, text.collect::<String>()).unwrap();
+        let program = std::env::var_os("TD_MTA_TEST_MAIL_CLIENT");
+        let done = Command::new(program.expect("run through crypto-cargo test"))
+            .args(["--compare", "old", "new"])
+            .arg(format!("--config={}", config.display()))
+            .args(words)
+            .env("XDG_RUNTIME_DIR", &home)
+            .env("XDG_STATE_HOME", home.join("state"))
+            .output()
+            .unwrap();
+        let said = [done.stderr, done.stdout].concat();
+        (done.status.code(), String::from_utf8(said).unwrap())
+    }
+
+    /// Get the certificate as the ACME service does, and who vouches for it.
+    pub fn certified(&self, store: Store<'_>, machine: &Machine) -> Vec<u8> {
+        self.done("accept-terms", b"");
+        let challenge = RwLock::new(Current {
+            names: machine.acme.names.clone(),
+            token: String::new(),
+            authorization: String::new(),
+            expires: Instant::now(),
+        });
+        let time = self.file("time");
+        let issuance = Issuance {
+            store,
+            machine,
+            time: &time,
+            challenge: &challenge,
+            boot: crate::ids::BootId::from_bytes([7; 16]),
+        };
+        let mut authority = Authority::new(&issuance);
+        authority.certify(&issuance);
+        authority.root
+    }
+
+    /// The session of an account here.
+    pub fn session(&self) -> String {
+        let port = self.address("web").port();
+        format!("https://{HOST}:{port}/.well-known/jmap")
     }
 
     pub fn file(&self, name: &str) -> PathBuf {
@@ -600,20 +659,22 @@ impl Drop for Service {
     }
 }
 
+/// A server's name, where it is, and who vouches for it.
+pub(super) type At = (String, SocketAddr, Vec<u8>);
+
 /// What td-fetchd does for td-mail: requests from a socket, over TLS.
-struct Fetch {
-    at: SocketAddr,
-    trust: Vec<u8>,
-}
+pub(super) struct Fetch(Vec<At>);
 
 impl Fetch {
-    fn serve(&self, listener: &UnixListener, over: &AtomicBool) {
-        while !over.load(Ordering::Acquire) {
-            match listener.accept() {
-                Ok((stream, _)) => self.one(stream),
-                Err(_) => thread::sleep(Duration::from_millis(5)),
+    pub fn serve(&self, listener: &UnixListener, over: &AtomicBool) {
+        thread::scope(|scope| {
+            while !over.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((stream, _)) => drop(scope.spawn(|| self.one(stream))),
+                    Err(_) => thread::sleep(Duration::from_millis(5)),
+                }
             }
-        }
+        });
     }
 
     fn one(&self, stream: UnixStream) {
@@ -640,19 +701,23 @@ impl Fetch {
         }
         let mut body = vec![0; length];
         input.read_exact(&mut body).unwrap();
-        let origin = format!("https://{HOST}:{}", self.at.port());
-        let path = url.strip_prefix(&origin).unwrap();
+        let mut known = self.0.iter();
+        let found = known.find_map(|(host, at, trust)| {
+            let path = url.strip_prefix(&format!("https://{host}:{}", at.port()))?;
+            Some((host, at, trust, path))
+        });
+        let (host, at, trust, path) = found.unwrap();
         let config = ClientConfig::new(
-            &TrustStore::from_pem(&self.trust).unwrap(),
+            &TrustStore::from_pem(trust).unwrap(),
             time(),
             TlsProtocol::Http1,
         );
-        let session = TlsSession::client(Arc::new(config.unwrap()), HOST).unwrap();
-        let mut line = agree(TcpStream::connect(self.at).unwrap(), session).unwrap();
+        let session = TlsSession::client(Arc::new(config.unwrap()), host).unwrap();
+        let mut line = agree(TcpStream::connect(at).unwrap(), session).unwrap();
         let head = format!(
-            "{method} {path} HTTP/1.1\r\nHost: {HOST}:{}\r\nConnection: close\r\n\
+            "{method} {path} HTTP/1.1\r\nHost: {host}:{}\r\nConnection: close\r\n\
              Content-Length: {length}\r\n{headers}\r\n",
-            self.at.port()
+            at.port()
         );
         send(&mut line, head.as_bytes());
         send(&mut line, &body);
@@ -1003,23 +1068,7 @@ fn a_message_comes_in_and_its_answer_goes_out() {
         for service in [&receive, &web] {
             service.says("waiting-for-certificate");
         }
-        place.done("accept-terms", b"");
-        let challenge = RwLock::new(Current {
-            names: machine.acme.names.clone(),
-            token: String::new(),
-            authorization: String::new(),
-            expires: Instant::now(),
-        });
-        let time = place.file("time");
-        let issuance = Issuance {
-            store,
-            machine: &machine,
-            time: &time,
-            challenge: &challenge,
-            boot: crate::ids::BootId::from_bytes([7; 16]),
-        };
-        let mut authority = Authority::new(&issuance);
-        authority.certify(&issuance);
+        let root = place.certified(store, &machine);
         receive.says("ready");
         web.says("ready");
         let well = |name: &str| {
@@ -1049,7 +1098,7 @@ fn a_message_comes_in_and_its_answer_goes_out() {
         }
 
         let over = &world.over;
-        let (socket, fetch) = place.fetch(&authority.root);
+        let (socket, fetch) = place.fetch(&root);
         scope.spawn(move || fetch.serve(&socket, over));
         let mut readers: Vec<_> = PEOPLE
             .iter()
@@ -1207,7 +1256,7 @@ fn a_message_comes_in_and_its_answer_goes_out() {
         for service in &services {
             service.says("ready");
         }
-        let (socket, fetch) = place.fetch(&authority.root);
+        let (socket, fetch) = place.fetch(&root);
         scope.spawn(move || fetch.serve(&socket, over));
         for address in PEOPLE {
             let made = place.done(&format!("device-create {address} new laptop"), b"");

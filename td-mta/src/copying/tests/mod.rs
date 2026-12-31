@@ -171,7 +171,9 @@ impl Fake {
             let stated =
                 format!("\"capabilities\":{{\"urn:ietf:params:jmap:core\":{{{stated}}}}},");
             return Ok(format!(
-                "{{{stated}\"primaryAccounts\":{{\"urn:ietf:params:jmap:mail\":{account}}},\
+                "{{{stated}\"username\":\"me\",\"accounts\":{{{account}:{{\"name\":\"\",\"isPersonal\":true,\
+                 \"isReadOnly\":false,\"accountCapabilities\":{{}}}}}},\
+                 \"primaryAccounts\":{{\"urn:ietf:params:jmap:mail\":{account}}},\
                  \"apiUrl\":\"{API}\",\"downloadUrl\":\"https://old.test/jmap/download/\
                  {{accountId}}/{{blobId}}/{{name}}?type={{type}}\"}}"
             )
@@ -282,9 +284,10 @@ impl Fake {
         };
         let listed = self.mail.iter().filter(is_in);
         let all = listed.clone().count().to_string();
+        let position = first[1]["position"].as_u64().unwrap();
         let listed: Vec<_> = listed
             .filter(is_shown)
-            .skip(first[1]["position"].as_u64().unwrap() as usize)
+            .skip(position as usize)
             .take(self.most.min(first[1]["limit"].as_u64().unwrap() as usize))
             .collect();
         let ids: Vec<_> = listed.iter().map(|one| Text(&one.id).to_string()).collect();
@@ -293,7 +296,8 @@ impl Fake {
             false => String::new(),
         };
         let ids = ids.join(",");
-        let query = format!("{{\"accountId\":\"one\",{total}\"ids\":[{ids}]}}");
+        let query =
+            format!("{{\"accountId\":\"one\",{total}\"position\":{position},\"ids\":[{ids}]}}");
         if request["methodCalls"][1].is_null() {
             let answer = format!("{{\"methodResponses\":[[\"Email/query\",{query},\"q\"]]}}");
             return Ok(answer.into_bytes());

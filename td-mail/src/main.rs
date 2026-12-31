@@ -18,6 +18,7 @@ mod attach;
 mod backend;
 mod cache;
 mod cli;
+mod compare;
 mod compose;
 mod config;
 mod jmap;
@@ -945,6 +946,10 @@ fn run() -> io::Result<()> {
         )?;
         writeln!(
             out,
+            "  --compare OLD NEW [--read-all] [--switched]\n                   Say whether all mail of account OLD is in account NEW"
+        )?;
+        writeln!(
+            out,
             "  --help-cli       Print CLI mode protocol documentation"
         )?;
         writeln!(
@@ -1006,7 +1011,18 @@ fn run() -> io::Result<()> {
         return print_help_config();
     }
 
-    log::init();
+    let comparison = match compare::Request::parse(&args).transpose() {
+        Ok(comparison) => comparison,
+        Err(usage) => {
+            diagnostic!("{usage}");
+            std::process::exit(1);
+        }
+    };
+
+    // A comparison would log a line for each message, twice.
+    if comparison.is_none() {
+        log::init();
+    }
     log_info!("[Main] td-mail starting");
 
     let config_path = args
@@ -1030,6 +1046,10 @@ fn run() -> io::Result<()> {
             std::process::exit(1);
         }
     };
+
+    if let Some(request) = comparison {
+        std::process::exit(compare::run(&request, &config));
+    }
 
     // Load rules (optional — missing file = no rules)
     let rules_path = args

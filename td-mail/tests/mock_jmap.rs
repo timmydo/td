@@ -48,6 +48,7 @@ impl EmailRecord {
         json!({
             "id": self.id,
             "blobId": format!("blob-raw-{}", self.id),
+            "size": raw_message(&self.id).len(),
             "threadId": self.thread_id,
             "from": [{"name": self.from_name, "email": self.from_email}],
             "to": [{"name": "Test User", "email": "test@example.com"}],
@@ -69,6 +70,17 @@ impl EmailRecord {
             "attachments": self.attachments.clone()
         })
     }
+}
+
+/// A raw RFC822 message for the spam classifier to tokenize.
+fn raw_message(id: &str) -> String {
+    format!(
+        "From: sender-{id}@example.com\r\n\
+         To: test@example.com\r\n\
+         Subject: raw message for {id}\r\n\
+         \r\n\
+         This is the raw body of {id} with words to tokenize.\r\n"
+    )
 }
 
 struct MockState {
@@ -1199,17 +1211,8 @@ impl MockJmapServer {
             let fake_pdf_content = b"%PDF-1.4 fake test content for blob-att-001";
             ("200 OK".to_string(), fake_pdf_content.to_vec())
         } else if let Some(email_id) = blob_id.strip_prefix("blob-raw-") {
-            // Synthesize a raw RFC822 message for the spam classifier to tokenize.
-            let raw = format!(
-                "From: sender-{id}@example.com\r\n\
-                 To: test@example.com\r\n\
-                 Subject: raw message for {id}\r\n\
-                 \r\n\
-                 This is the raw body of {id} with words to tokenize.\r\n",
-                id = email_id
-            );
             {
-                let mut bytes = raw.into_bytes();
+                let mut bytes = raw_message(email_id).into_bytes();
                 if state
                     .lock()
                     .unwrap()
@@ -1294,7 +1297,15 @@ impl MockJmapServer {
                 _ => continue,
             };
             let method_name = arr[0].as_str().unwrap_or("");
-            let args = &arr[1];
+            // The ids that the call before found (RFC 8620 section 3.7).
+            let mut args = arr[1].clone();
+            if let (Value::Obj(fields), Some(last)) = (&mut args, responses.last()) {
+                for (name, value) in fields.iter_mut().filter(|(name, _)| name == "#ids") {
+                    let last: &Value = last;
+                    (*name, *value) = ("ids".into(), last[1]["ids"].clone());
+                }
+            }
+            let args = &args;
             let call_id = arr[2].as_str().unwrap_or("0");
 
             let response = match method_name {

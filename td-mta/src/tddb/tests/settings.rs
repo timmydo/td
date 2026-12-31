@@ -39,6 +39,24 @@ pub(super) fn issued(name: &str) -> [Vec<u8>; 3] {
     [authority, chain, pem("PRIVATE KEY", leaf)]
 }
 
+/// Set a smart host that nobody asks whether it is there.
+pub(super) fn smart_host(store: Store<'_>, machine: &Machine) {
+    let mut owner = Owner::open(store, soon(), true).unwrap();
+    let password = owner.password(b"secret").unwrap();
+    let [authority, ..] = issued("smart-host.test");
+    let authority = owner.authority(&authority).unwrap();
+    let host = SmartHost {
+        host: "smart-host.test",
+        port: 587,
+        username: "example",
+        password: &password,
+        authority: Some(&authority),
+    };
+    let old = owner.selected().unwrap();
+    let text = edits::smart_host(&old.text, &host).unwrap();
+    owner.select(&old, &text, machine).unwrap();
+}
+
 /// Give the store a certificate, as the ACME service does.
 fn certify(store: Store<'_>, machine: &Machine, slot: Option<u64>, revision: Option<u64>) {
     use Value::{Blob, Bytes, Null, Text, Uint};

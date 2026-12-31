@@ -2820,3 +2820,57 @@ fn a_search_that_is_answered_in_steps_is_asked_for_until_the_page_is_there() {
     }));
     assert!(stuck.to_string().contains("Wrong place"), "{stuck}");
 }
+
+/// Two servers behind one fetch service, as td-mail itself asks them.
+#[test]
+fn two_accounts_are_compared() {
+    let (old, new) = (MockJmapServer::start(), MockJmapServer::start());
+    let runtime = testing::tempdir().unwrap();
+    let fetch = MockFetchSocket::start(runtime.path());
+    let home = testing::tempdir().unwrap();
+    let config = home.path().join("config.toml");
+    let account = |name: &str, server: &MockJmapServer| {
+        format!(
+            "[account.{name}]\nwell_known_url = \"{}/.well-known/jmap\"\n\
+             username = \"test@example.com\"\npassword_command = \"echo test\"\n",
+            server.url()
+        )
+    };
+    std::fs::write(&config, account("old", &old) + &account("new", &new)).unwrap();
+    let compare = |more: &[&str]| {
+        let done = Command::new(env!("CARGO_BIN_EXE_td-mail"))
+            .args(["--compare", "old", "new"])
+            .args(more)
+            .arg(format!("--config={}", config.display()))
+            .env("XDG_RUNTIME_DIR", fetch.runtime_dir())
+            .env("XDG_STATE_HOME", home.path())
+            .output()
+            .unwrap();
+        let text = String::from_utf8(done.stdout).unwrap();
+        let said = String::from_utf8(done.stderr).unwrap();
+        (done.status.code(), format!("{text}{said}"))
+    };
+
+    let (status, text) = compare(&["--read-all"]);
+    assert_eq!(status, Some(0), "{text}");
+    assert!(text.contains("5 messages are the same in time, size, folders, flags and every byte"));
+    assert!(text.ends_with("Nothing is unexplained: all 5 messages of old are at new.\n"));
+
+    new.move_test_email("email-001", "mbox-archive");
+    new.delete_email("email-005");
+    let (status, text) = compare(&[]);
+    assert_eq!(status, Some(2), "{text}");
+    assert!(text.contains("missing: 2025-11-01T08:00:00Z"), "{text}");
+    assert!(
+        text.contains("other folders or flags: 2025-01-15T10:30:00Z"),
+        "{text}"
+    );
+    assert!(text.ends_with("2 differences are unexplained: each has a line above.\n"));
+
+    let (status, text) = compare(&["third"]);
+    assert_eq!(status, Some(1));
+    assert!(
+        text.starts_with("Usage: td-mail --compare OLD NEW"),
+        "{text}"
+    );
+}

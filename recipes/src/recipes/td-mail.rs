@@ -8,7 +8,8 @@ use crate::types::Recipe;
 /// a message's HTML as a page, and td-charset, td-css, td-dom, td-layout,
 /// td-svg and td-url, which it does that with, td-picture and its
 /// decoders for a message's own pictures (with engine and td-inflate,
-/// whose sources td-png names), td's other shared crates it
+/// whose sources td-png names), td-primitives for the digests of a
+/// comparison, td's other shared crates it
 /// names staged beside
 /// it, the `td-mail-source` seed pinned by the compiled seed-digest
 /// table, and the crate's committed lock naming itself and those crates.
@@ -41,6 +42,7 @@ pub fn recipe() -> Recipe {
             "td-gif",
             "td-jpeg",
             "td-png",
+            "td-primitives",
             "td-webp",
             "engine",
             "td-inflate",
@@ -131,6 +133,7 @@ mod tests {
                 "td-picture",
                 "td-pixels",
                 "td-png",
+                "td-primitives",
                 "td-regex",
                 "td-std",
                 "td-svg",
@@ -159,6 +162,7 @@ mod tests {
             "td-page",
             "td-picture",
             "td-png",
+            "td-primitives",
             "td-regex",
             "td-test-compositor",
             "td-toml",

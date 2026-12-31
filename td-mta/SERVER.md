@@ -688,10 +688,14 @@ running and is never written to.
    is `https://HOST/.well-known/jmap`, the user there, and the password that
    td-mail uses for it on standard input. The server copies folders and
    messages in the background. `status` shows how far it is.
-3. Check the account in td-mail beside the old one.
+3. Compare both accounts with `td-mail --compare OLD NEW --read-all`
+   (`td-mail/README.md`, "Comparing two accounts"), and look at the new one in
+   td-mail. The comparison asks the two servers alone and knows nothing of the
+   copy, so it also finds what the copy would not know that it did wrong.
 4. Lower the DNS lifetime a day ahead and run `account-copy` again. When that
-   has come to its end, run it with [`--only-new`](#the-switch), and point the
-   domain's MX at this server and td-mail at the new account.
+   has come to its end, compare them again. Then run it with
+   [`--only-new`](#the-switch), and point the domain's MX at this server and
+   td-mail at the new account.
 5. Repeat `account-copy` with `--only-new` until it copies nothing and the old
    records' lifetime has passed. The old server accepts mail until then, so
    nothing is refused on either side.
@@ -720,7 +724,10 @@ begin if the store and a backup beside it have no room for them. The state in
 While the other server or the store is away, a copy waits and asks again after
 one second to five minutes, however long that takes. `status` says
 `waiting for the other server`, and `attention` names `account-copy` if nothing
-has moved for an hour.
+has moved for an hour. The version of this server that used PostgreSQL answers
+three requests at a time and refuses a fourth. If td-mail is used there while
+the copy runs, one of the copy's is refused now and then, which costs it that
+second and nothing else.
 
 Nothing of a copy is lost if it is cut off, and `account-copy` goes on with
 what is missing. The password is kept nowhere, so after a restart of the

@@ -454,6 +454,11 @@ pub enum JmapError {
     Memory,
     PictureOrigin,
     Http(String),
+    /// The server answered with this status.
+    Status {
+        status: u16,
+        what: String,
+    },
     Parse(String),
     Api(String),
     /// No fetch service to carry the request. Its own text is the whole
@@ -470,7 +475,9 @@ impl std::fmt::Display for JmapError {
         match self {
             JmapError::PictureOrigin => f.write_str("picture is outside the account origin"),
             JmapError::Memory => f.write_str("mail account allocation refused"),
-            JmapError::Http(e) => write!(f, "HTTP error: {}", e),
+            JmapError::Http(e) | JmapError::Status { what: e, .. } => {
+                write!(f, "HTTP error: {}", e)
+            }
             JmapError::Parse(e) => write!(f, "Parse error: {}", e),
             JmapError::Api(e) => write!(f, "API error: {}", e),
             JmapError::NoFetchService(e) => write!(f, "{}", e),
@@ -841,10 +848,10 @@ impl JmapClient {
         })?;
         if response.status >= 400 {
             log_error!("[JMAP] API call failed: status code {}", response.status);
-            return Err(JmapError::Http(format!(
-                "{}: status code {}",
-                self.api_url, response.status
-            )));
+            return Err(JmapError::Status {
+                status: response.status,
+                what: format!("{}: status code {}", self.api_url, response.status),
+            });
         }
         let response_text = String::from_utf8(response.body)
             .map_err(|e| JmapError::Parse(format!("Failed to read response: {}", e)))?;
@@ -887,6 +894,61 @@ impl JmapClient {
         }
 
         Err(JmapError::Api("Unexpected response".to_string()))
+    }
+
+    pub(crate) fn objects_in_get(&self) -> usize {
+        self.max_objects_in_get
+    }
+
+    /// At most `limit` messages from `position` on in the list of all, the
+    /// oldest first: what `Email/query` said, and what `Email/get` says of the
+    /// messages that it named.
+    pub(crate) fn list_messages(
+        &self,
+        position: u64,
+        limit: usize,
+    ) -> Result<(Json, Json), JmapError> {
+        const USING: &[&str] = &["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"];
+        let admission = td_alloc::Alloc::UNLIMITED;
+        let own = |text| td_alloc::string_in(&admission, text).map_err(|_| JmapError::Memory);
+        let query = json!({
+            "accountId": self.account_id,
+            "sort": [{ "property": "receivedAt", "isAscending": true }],
+            "position": position,
+            "limit": limit,
+            "calculateTotal": true
+        });
+        let get = json!({
+            "accountId": self.account_id,
+            "#ids": { "resultOf": "0", "name": "Email/query", "path": "/ids" },
+            "properties": ["id", "blobId", "mailboxIds", "keywords", "size", "receivedAt"]
+        });
+        let mut method_calls = Vec::new();
+        for call in [
+            MethodCall("Email/query", query, own("0")?),
+            MethodCall("Email/get", get, own("1")?),
+        ] {
+            td_alloc::push_in(&admission, &mut method_calls, call)
+                .map_err(|_| JmapError::Memory)?;
+        }
+        let response = self.call(JmapRequest {
+            using: td_alloc::copy_vec(&admission, USING).map_err(|_| JmapError::Memory)?,
+            method_calls,
+        })?;
+        let mut answers = response.method_responses.into_iter();
+        let mut next = |method: &str| {
+            let missing = || own("Missing response for a list").map(JmapError::Api);
+            let answer = match answers.next() {
+                Some(answer) => answer,
+                None => return Err(missing()?),
+            };
+            if answer.0 == method {
+                Ok(answer.1)
+            } else {
+                Err(Self::method_error(method, &answer))
+            }
+        };
+        Ok((next("Email/query")?, next("Email/get")?))
     }
 
     pub fn create_mailbox(&self, name: &str) -> Result<String, JmapError> {
@@ -2515,7 +2577,10 @@ impl JmapClient {
                 return Err(Self::left_the_origin(status, &url, &current_url));
             }
             if status >= 400 {
-                return Err(JmapError::Http(format!("HTTP {} error", status)));
+                return Err(JmapError::Status {
+                    status,
+                    what: format!("HTTP {} error", status),
+                });
             }
 
             log_info!("[JMAP] Blob downloaded, {} bytes", fetched.body.len());
