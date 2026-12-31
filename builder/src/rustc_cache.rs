@@ -1034,6 +1034,13 @@ exit 0
 
     impl Fixture {
         fn new(tag: &str, text: &str) -> Self {
+            let fixture = Self::without_sources(tag);
+            fixture.source("one", text);
+            fixture.source("two", text);
+            fixture
+        }
+
+        fn without_sources(tag: &str) -> Self {
             let dir = crate::test_temp::TempDir::new(tag).unwrap();
             fs::create_dir(dir.join("bin")).unwrap();
             fs::create_dir(dir.join("lib")).unwrap();
@@ -1050,15 +1057,16 @@ exit 0
                 .create(dir.join("cache"))
                 .unwrap();
             let rustc = rustc.to_str().unwrap().to_string();
-            let fixture = Self { dir, rustc };
-            fixture.source("one", text);
-            fixture.source("two", text);
-            fixture
+            Self { dir, rustc }
         }
 
         fn source(&self, root: &str, text: &str) {
             let path = self.dir.join(root).join("dep/src/lib.rs");
             fs::write(path, format!("{text}\n")).unwrap();
+            Self::settle_sources();
+        }
+
+        fn settle_sources() {
             // Past the margin that tells a settled file from a changing one.
             std::thread::sleep(Duration::from_millis(150));
         }
@@ -1119,7 +1127,7 @@ exit 0
     /// known, or each preflight compiles every library again.
     #[test]
     fn a_library_as_this_machines_cargo_compiles_it_is_kept() {
-        let f = Fixture::new("rustc-cache-real", "text");
+        let f = Fixture::without_sources("rustc-cache-real");
         let root = f.dir.join("one");
         for (name, uses, rest) in [
             (
@@ -1144,6 +1152,8 @@ exit 0
             )
             .unwrap();
         }
+        // A fast Cargo can finish before the new sources have settled.
+        Fixture::settle_sources();
         // One this process wrote could be busy when Cargo runs it: a sibling
         // test's child holds the descriptor until it runs its own program.
         let wrapper = f.dir.join("wrapper");
