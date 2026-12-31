@@ -219,7 +219,7 @@ pub struct Stat {
 
 /// What one `/proc/<pid>/stat` read established.
 ///
-/// Three values rather than an `Option`, because the difference between them
+/// Separate outcomes matter because the difference between them
 /// is a privilege boundary. A review found the two-valued version fails open:
 /// `Option` collapses "this pid does not exist" into "this read did not
 /// work", the reap treats the second as the first, and one transient `EMFILE`
@@ -239,14 +239,15 @@ pub enum Reading {
     /// The read failed some other way, or the line did not parse. Nothing
     /// follows about the process, so nothing may be concluded about it.
     Unreadable,
+    /// Keep the record and report the storage failure without formatting.
+    NoMemory,
 }
 
 /// What a pidfd names, read now.
 ///
 /// A pidfd is not a pid. It names a `struct pid`, and the kernel reports a
-/// NUMBER for it only while that struct is still allocated to a process. These
-/// are the three things `/proc/self/fdinfo/<fd>` can say, and the difference
-/// between the last two is a privilege boundary in the same way `Reading`'s is.
+/// NUMBER for it only while that struct is still allocated to a process.
+/// A read failure cannot prove that a process has been reaped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Named {
     /// The pidfd names this pid and the process has not been reaped, so the
@@ -257,6 +258,8 @@ pub enum Named {
     Reaped,
     /// The read failed, or the line did not parse. Nothing follows.
     Unreadable,
+    /// The record could not be buffered.
+    NoMemory,
 }
 
 /// Where the walk reads process state from.
@@ -277,6 +280,16 @@ pub trait Procfs {
     /// the first of these reads and the last, and a fake that could stage one
     /// side and not the other could not stage the race at all.
     fn named_by(&self, pidfd: RawFd) -> Named;
+
+    // Synthetic tables answer without reading a file. Real reads
+    // charge any overflow to the operation that needs the answer.
+    fn stat_in(&self, pid: i32, _storage: &allocation::Alloc) -> Reading {
+        self.stat(pid)
+    }
+
+    fn named_by_in(&self, pidfd: RawFd, _storage: &allocation::Alloc) -> Named {
+        self.named_by(pidfd)
+    }
 }
 
 /// `/proc/<pid>/stat`, parsed the only way it can safely be parsed.
@@ -289,14 +302,92 @@ pub trait Procfs {
 /// after which the remaining fields are positional and safe.
 pub struct RealProcfs;
 
+/// Read through short reads until EOF or the caller's buffer is full.
+pub(crate) fn fill(buf: &mut [u8], read: &mut impl std::io::Read) -> std::io::Result<usize> {
+    use std::io::ErrorKind;
+    let mut used = 0;
+    while let Some(rest) = buf.get_mut(used..) {
+        if rest.is_empty() {
+            break;
+        }
+        match read.read(rest) {
+            Ok(0) => break,
+            Ok(n) if n <= rest.len() => used += n,
+            Ok(_) => return Err(ErrorKind::InvalidData.into()),
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(used)
+}
+
 impl Procfs for RealProcfs {
     fn stat(&self, pid: i32) -> Reading {
-        stat_of(std::path::Path::new(&format!("/proc/{pid}/stat")))
+        let storage = allocation::Alloc::UNLIMITED;
+        self.stat_in(pid, &storage)
     }
 
     fn named_by(&self, pidfd: RawFd) -> Named {
-        named_by(std::path::Path::new(&format!("/proc/self/fdinfo/{pidfd}")))
+        let storage = allocation::Alloc::UNLIMITED;
+        self.named_by_in(pidfd, &storage)
     }
+
+    fn stat_in(&self, pid: i32, storage: &allocation::Alloc) -> Reading {
+        let mut path = [0; PROC_PATH];
+        match allocation::format_into(&mut path, format_args!("/proc/{pid}/stat")) {
+            Ok(path) => stat_of(std::path::Path::new(path), storage),
+            Err(_) => Reading::Unreadable,
+        }
+    }
+
+    fn named_by_in(&self, pidfd: RawFd, storage: &allocation::Alloc) -> Named {
+        let mut path = [0; PROC_PATH];
+        match allocation::format_into(&mut path, format_args!("/proc/self/fdinfo/{pidfd}")) {
+            Ok(path) => named_by(std::path::Path::new(path), storage),
+            Err(_) => Named::Unreadable,
+        }
+    }
+}
+
+// The longer path has the fdinfo prefix and at most eleven signed i32 bytes.
+const PROC_PATH: usize = b"/proc/self/fdinfo/".len() + 11;
+
+// Neither a comm nor a Pid: line is authoritative until EOF. Keep
+// ordinary records on the stack and reserve overflow in chunks.
+fn record<T>(
+    path: &std::path::Path,
+    storage: &allocation::Alloc,
+    parse: impl FnOnce(&[u8]) -> T,
+) -> Result<T, std::io::ErrorKind> {
+    use std::io::ErrorKind;
+    let mut file = std::fs::File::open(path).map_err(|e| e.kind())?;
+    let mut first = [0; 512];
+    let n = fill(&mut first, &mut file).map_err(|e| e.kind())?;
+    let prefix = first.get(..n).ok_or(ErrorKind::InvalidData)?;
+    if n < first.len() {
+        return Ok(parse(prefix));
+    }
+    let mut more = [0; 512];
+    let mut bytes = Vec::new();
+    loop {
+        let n = fill(&mut more, &mut file).map_err(|e| e.kind())?;
+        if n == 0 {
+            break;
+        }
+        if bytes.is_empty() {
+            allocation::reserve_vec(storage, &mut bytes, first.len() + more.len())
+                .map_err(|_| ErrorKind::OutOfMemory)?;
+            allocation::extend_from_slice_in(storage, &mut bytes, prefix)
+                .map_err(|_| ErrorKind::OutOfMemory)?;
+        }
+        let tail = more.get(..n).ok_or(ErrorKind::InvalidData)?;
+        allocation::extend_from_slice_in(storage, &mut bytes, tail)
+            .map_err(|_| ErrorKind::OutOfMemory)?;
+        if n < more.len() {
+            break;
+        }
+    }
+    Ok(parse(if bytes.is_empty() { prefix } else { &bytes }))
 }
 
 /// One pidfd's `fdinfo`, read and parsed. Split from the impl for the reason
@@ -307,15 +398,20 @@ impl Procfs for RealProcfs {
 /// makes the two comparable at all. `NSpid:` is deliberately not consulted: it
 /// is the pid inside the process's OWN namespace, which for a jailed peer is 1.
 ///
-/// A failed read is `Unreadable` and never `Reaped`. This descriptor is one
+/// A failed read never establishes `Reaped`. This descriptor is one
 /// this process holds, so its `fdinfo` entry exists; anything that stops it
 /// being read is the broker's problem and says nothing about the peer. Getting
 /// that backwards would turn one `EMFILE` into a denial that reads like a
 /// reaped peer.
-fn named_by(path: &std::path::Path) -> Named {
-    let Ok(raw) = std::fs::read(path) else {
-        return Named::Unreadable;
-    };
+fn named_by(path: &std::path::Path, storage: &allocation::Alloc) -> Named {
+    match record(path, storage, parse_pidfd) {
+        Ok(answer) => answer,
+        Err(std::io::ErrorKind::OutOfMemory) => Named::NoMemory,
+        Err(_) => Named::Unreadable,
+    }
+}
+
+fn parse_pidfd(raw: &[u8]) -> Named {
     let mut answer = None;
     for line in raw.split(|byte| *byte == b'\n') {
         // A PREFIX match. `NSpid:` would not match a substring search either
@@ -356,16 +452,13 @@ fn named_by(path: &std::path::Path) -> Named {
 /// The read is BYTES, not a string. `comm` is not required to be UTF-8 — the
 /// same `prctl(PR_SET_NAME)` that can put a `)` in it can put a stray 0x80 in
 /// it — so reading this file as text lets any process make its own `/proc`
-/// entry unreadable to the broker. That is not a parse failure the walk
-/// shrugs off: `is_still_there` reads "unreadable" as "gone", and an instance
-/// wrongly reaped is one whose descendants stop being recognised. Everything
-/// after the last `)` is the kernel's own ASCII, so that part converts.
-fn stat_of(path: &std::path::Path) -> Reading {
-    match std::fs::read(path) {
-        Ok(raw) => match parse_stat(&raw) {
-            Some(stat) => Reading::Of(stat),
-            None => Reading::Unreadable,
-        },
+/// entry unreadable to the broker. Only the fields after the last
+/// `)` have to be ASCII.
+fn stat_of(path: &std::path::Path, storage: &allocation::Alloc) -> Reading {
+    match record(path, storage, parse_stat) {
+        Ok(Some(stat)) => Reading::Of(stat),
+        Ok(None) => Reading::Unreadable,
+        Err(std::io::ErrorKind::OutOfMemory) => Reading::NoMemory,
         // `/proc/<pid>/stat` answers `ENOENT` for a pid that does not exist,
         // and a zombie still has an entry — so this really is "the process
         // has ended", and it is the ONLY error that says so. Anything else,
@@ -375,7 +468,7 @@ fn stat_of(path: &std::path::Path) -> Reading {
         // read, which surfaces as `ESRCH` rather than `ENOENT`. That lands
         // here as `Unreadable`, which costs one refusal and one more pass
         // before the record is reaped.
-        Err(why) if why.kind() == std::io::ErrorKind::NotFound => Reading::Gone,
+        Err(std::io::ErrorKind::NotFound) => Reading::Gone,
         Err(_) => Reading::Unreadable,
     }
 }
@@ -929,7 +1022,8 @@ impl Instances {
         // read can block, and one unreadable process must not stall every
         // other accept. Reading first also means a transient failure does not
         // consume the token.
-        let stat = match procfs.stat(pid) {
+        let stat = match procfs.stat_in(pid, &self.storage) {
+            Reading::NoMemory => return Err(GrantError::NoMemory),
             Reading::Of(stat) => stat,
             Reading::Gone => return Err(GrantError::Gone(pid)),
             Reading::Unreadable => return Err(GrantError::Unreadable(pid)),
@@ -1120,7 +1214,8 @@ impl Instances {
     /// `resolve` with the clock supplied, so the expiry rule can be asserted
     /// rather than waited for.
     fn resolve_at(&self, procfs: &dyn Procfs, peer: RawFd, now: Instant) -> Identity {
-        let pid = match procfs.named_by(peer) {
+        let pid = match procfs.named_by_in(peer, &self.storage) {
+            Named::NoMemory => return SnapshotError::NoMemory.into_unknown(),
             Named::Pid(pid) => pid,
             // Not `Unconfined`, and the difference matters: a reaped peer is
             // precisely the process whose pid may already belong to somebody
@@ -1175,7 +1270,8 @@ impl Instances {
         // a recycled pid attributes one application's connection to another,
         // which is a smaller privilege move than reaching `Unconfined` and is
         // still a wrong one.
-        match procfs.named_by(peer) {
+        match procfs.named_by_in(peer, &self.storage) {
+            Named::NoMemory => SnapshotError::NoMemory.into_unknown(),
             Named::Pid(again) if again == pid => identity,
             _ => Identity::unknown(
                 &self.storage,
@@ -1203,7 +1299,8 @@ impl Instances {
         let mut reaped = Vec::new();
         let mut unsure = None;
         for instance in live.iter() {
-            match standing_of(procfs, instance) {
+            match standing_of(&self.storage, procfs, instance) {
+                Standing::NoMemory => return Err(SnapshotError::NoMemory),
                 Standing::There => {}
                 Standing::Gone => {
                     allocation::push_in(
@@ -1318,7 +1415,8 @@ fn resolve_against(
                 format_args!("the lineage of pid {pid} repeats pid {cursor}"),
             );
         }
-        let stat = match procfs.stat(cursor) {
+        let stat = match procfs.stat_in(cursor, storage) {
+            Reading::NoMemory => return SnapshotError::NoMemory.into_unknown(),
             Reading::Of(stat) => stat,
             // Both deny. The walk has no use for the distinction — a lineage
             // it cannot read is a lineage it cannot vouch for either way — and
@@ -1441,7 +1539,8 @@ fn chain_is_broken(
     chain: &[Hop],
 ) -> Option<Identity> {
     for hop in chain {
-        match procfs.stat(hop.pid) {
+        match procfs.stat_in(hop.pid, storage) {
+            Reading::NoMemory => return Some(SnapshotError::NoMemory.into_unknown()),
             Reading::Of(now) if now.starttime == hop.starttime => {}
             Reading::Of(now) => {
                 return Some(Identity::unknown(
@@ -1511,10 +1610,12 @@ enum Standing {
     /// The broker could not tell. Nothing may be concluded and nothing may be
     /// dropped; see `Reading`.
     Unsure,
+    NoMemory,
 }
 
-fn standing_of(procfs: &dyn Procfs, instance: &Instance) -> Standing {
-    match procfs.stat(instance.pid) {
+fn standing_of(storage: &allocation::Alloc, procfs: &dyn Procfs, instance: &Instance) -> Standing {
+    match procfs.stat_in(instance.pid, storage) {
+        Reading::NoMemory => Standing::NoMemory,
         Reading::Of(now) if now.starttime == instance.starttime => Standing::There,
         Reading::Of(_) => Standing::Gone,
         Reading::Gone => Standing::Gone,
@@ -1535,7 +1636,8 @@ fn unaccounted_instance(
     live: &[Instance],
 ) -> Option<Identity> {
     for instance in live {
-        match standing_of(procfs, instance) {
+        match standing_of(storage, procfs, instance) {
+            Standing::NoMemory => return Some(SnapshotError::NoMemory.into_unknown()),
             Standing::There => {}
             Standing::Gone => {
                 return Some(Identity::unknown(
@@ -2169,13 +2271,7 @@ mod tests {
         assert_eq!(parse_stat(b"1 (short) S 0"), None);
     }
 
-    /// A `comm` that is not UTF-8 must not make a process unreadable.
-    ///
-    /// Any process can set its own name to arbitrary bytes, and the broker
-    /// reads "unreadable" as "gone" — which reaps a live instance and stops
-    /// its descendants being recognised. The check has to go through the file
-    /// read rather than through `parse_stat` alone, because the read is where
-    /// the conversion would happen.
+    /// The file read must preserve arbitrary bytes in a process name.
     #[test]
     fn a_stat_file_whose_comm_is_not_utf8_still_parses() {
         let mut raw = b"42 (ev".to_vec();
@@ -2184,13 +2280,12 @@ mod tests {
             b"l) S 7 42 42 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 \
               4242 0 0 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0",
         );
-        let mut path = std::env::temp_dir();
-        path.push(format!("td-busd-stat-{}", std::process::id()));
-        if std::fs::write(&path, &raw).is_err() {
-            return;
-        }
-        let parsed = stat_of(&path);
-        let _ = std::fs::remove_file(&path);
+        let dir = crate::test_temp::TempDir::new("td-busd-stat").unwrap();
+        let path = dir.path().join("stat");
+        std::fs::write(&path, &raw).unwrap();
+        let storage = allocation::Alloc::new(0);
+        let parsed = stat_of(&path, &storage);
+        std::fs::remove_file(&path).unwrap();
         assert_eq!(
             parsed,
             Reading::Of(Stat {
@@ -2201,7 +2296,7 @@ mod tests {
         );
         // And a path that is not there is GONE rather than merely unreadable,
         // which is the distinction the reap rests on.
-        assert_eq!(stat_of(&path), Reading::Gone);
+        assert_eq!(stat_of(&path, &storage), Reading::Gone);
     }
 
     /// An instance the broker could not READ is not an instance it has been
@@ -2658,6 +2753,105 @@ mod tests {
         );
     }
 
+    #[test]
+    fn procfs_fill_retries_interruptions_and_stops_at_eof_or_capacity() {
+        struct Short(&'static [u8], bool);
+        impl std::io::Read for Short {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                self.1 = !self.1;
+                if self.1 {
+                    return Err(std::io::ErrorKind::Interrupted.into());
+                }
+                self.0.read(&mut out[..1])
+            }
+        }
+        let mut source = Short(b"12345", false);
+        let mut out = [0; 3];
+        assert_eq!(fill(&mut out, &mut source).unwrap(), 3);
+        assert_eq!(&out, b"123");
+        assert_eq!(fill(&mut out, &mut source).unwrap(), 2);
+        assert_eq!(&out[..2], b"45");
+    }
+
+    #[test]
+    fn refused_procfs_growth_preserves_the_token_and_live_authority() {
+        struct Files<'a> {
+            stat: &'a std::path::Path,
+            fdinfo: &'a std::path::Path,
+        }
+
+        impl Procfs for Files<'_> {
+            fn stat(&self, _: i32) -> Reading {
+                let storage = allocation::Alloc::UNLIMITED;
+                stat_of(self.stat, &storage)
+            }
+            fn stat_in(&self, _: i32, storage: &allocation::Alloc) -> Reading {
+                stat_of(self.stat, storage)
+            }
+
+            fn named_by(&self, _: RawFd) -> Named {
+                let storage = allocation::Alloc::UNLIMITED;
+                named_by(self.fdinfo, &storage)
+            }
+            fn named_by_in(&self, _: RawFd, storage: &allocation::Alloc) -> Named {
+                named_by(self.fdinfo, storage)
+            }
+        }
+
+        let dir = crate::test_temp::TempDir::new("td-busd-procfs").unwrap();
+        let files = Files {
+            stat: &dir.path().join("stat"),
+            fdinfo: &dir.path().join("fdinfo"),
+        };
+        let stat = format!(
+            "100 ({}) S 900 42 42 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 95\n",
+            "x)".repeat(4096)
+        );
+        std::fs::write(files.stat, &stat).unwrap();
+        std::fs::write(files.fdinfo, "Pid:\t100\n").unwrap();
+        let mut instances = Instances::new();
+        let caller = Caller {
+            pid: 900,
+            starttime: 90,
+        };
+        let token = instances
+            .open(&files, registration("one", "org.td.One"), 1000, caller)
+            .unwrap();
+        instances.storage = allocation::Alloc::new(1);
+        assert!(matches!(
+            instances.complete(&files, &token, 100, 1000, caller),
+            Err(GrantError::NoMemory)
+        ));
+        assert_eq!(instances.pending_count(), 1);
+        assert_eq!(instances.live_count(), 0);
+        instances.storage = allocation::Alloc::UNLIMITED;
+        instances
+            .complete(&files, &token, 100, 1000, caller)
+            .unwrap();
+        assert_eq!(instances.resolve(&files, 100).app_id(), Some("org.td.One"));
+
+        // Refuse a second reservation in the stat read after the live
+        // snapshot (table, instance name, application name).
+        instances.storage = allocation::Alloc::new(4);
+        assert_eq!(
+            instances.resolve(&files, 100),
+            SnapshotError::NoMemory.into_unknown()
+        );
+        assert_eq!(instances.live_count(), 1);
+        let long = format!("Pid:\t100\nExtra: {}\n", "x".repeat(4096));
+        std::fs::write(files.fdinfo, &long).unwrap();
+        instances.storage = allocation::Alloc::new(1);
+        assert_eq!(
+            instances.resolve(&files, 100),
+            SnapshotError::NoMemory.into_unknown()
+        );
+        assert_eq!(instances.live_count(), 1);
+        instances.storage = allocation::Alloc::UNLIMITED;
+        assert_eq!(instances.resolve(&files, 100).app_id(), Some("org.td.One"));
+        std::fs::write(files.fdinfo, format!("{long}Pid:\t-1\n")).unwrap();
+        assert_eq!(files.named_by(0), Named::Unreadable);
+    }
+
     /// The parse runs against the real kernel too, because a hand-written
     /// fixture only proves the parser agrees with the author's reading of
     /// `proc(5)`.
@@ -2682,46 +2876,47 @@ mod tests {
     /// module allowed to take a pidfd.
     #[test]
     fn a_pidfd_names_its_process_until_that_process_is_reaped() {
-        let mut path = std::env::temp_dir();
-        path.push(format!("td-busd-fdinfo-{}", std::process::id()));
+        let dir = crate::test_temp::TempDir::new("td-busd-fdinfo").unwrap();
+        let path = dir.path().join("fdinfo");
+        let storage = allocation::Alloc::new(0);
         let write = |body: &str| std::fs::write(&path, body).is_ok();
 
         // A live pidfd, laid out the way the kernel lays one out. `NSpid` is
         // the line most likely to be mistaken for the answer: it is the pid
         // inside the process's OWN namespace, which for a jailed peer is 1,
         // and reading it would make every jail look like init.
-        if !write("pos:\t0\nflags:\t02000002\nmnt_id:\t16\nino:\t9\nPid:\t4242\nNSpid:\t1\n") {
-            return;
-        }
-        assert_eq!(named_by(&path), Named::Pid(4242));
+        assert!(write(
+            "pos:\t0\nflags:\t02000002\nmnt_id:\t16\nino:\t9\nPid:\t4242\nNSpid:\t1\n"
+        ));
+        assert_eq!(named_by(&path, &storage), Named::Pid(4242));
 
         // Reaped, and `-1` is the only thing that licenses that answer.
         assert!(write("pos:\t0\nPid:\t-1\nNSpid:\t-1\n"));
-        assert_eq!(named_by(&path), Named::Reaped);
+        assert_eq!(named_by(&path, &storage), Named::Reaped);
 
         // Neither. An `fdinfo` with no `Pid:` line is what EVERY descriptor
         // that is not a pidfd looks like, and it must not read as a process.
         assert!(write("pos:\t0\nflags:\t02000002\nmnt_id:\t16\nino:\t9\n"));
-        assert_eq!(named_by(&path), Named::Unreadable);
+        assert_eq!(named_by(&path, &storage), Named::Unreadable);
 
         // A `Pid:` that is not a number, and one that is a number no process
         // has. Zero is what `SO_PEERCRED` answers for a peer outside the
         // reader's namespace, so it is a value this code sees in practice.
         assert!(write("Pid:\tnonsense\n"));
-        assert_eq!(named_by(&path), Named::Unreadable);
+        assert_eq!(named_by(&path, &storage), Named::Unreadable);
         assert!(write("Pid:\t0\n"));
-        assert_eq!(named_by(&path), Named::Unreadable);
+        assert_eq!(named_by(&path, &storage), Named::Unreadable);
 
         // TWO `Pid:` lines is a file this parser does not understand, and
         // taking the first would read `400` and ignore the `-1` under it.
         assert!(write("Pid:\t400\nNSpid:\t400\nPid:\t-1\n"));
-        assert_eq!(named_by(&path), Named::Unreadable);
+        assert_eq!(named_by(&path, &storage), Named::Unreadable);
 
-        let _ = std::fs::remove_file(&path);
+        std::fs::remove_file(&path).unwrap();
         // A descriptor whose `fdinfo` cannot be read says NOTHING about the
         // peer, and in particular does not say it was reaped — which would
         // turn one `EMFILE` into a denial that reads like an attack.
-        assert_eq!(named_by(&path), Named::Unreadable);
+        assert_eq!(named_by(&path, &storage), Named::Unreadable);
     }
 
     /// And against the live kernel, for the half a fixture cannot prove: an

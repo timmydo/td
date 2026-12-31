@@ -1104,6 +1104,13 @@ from the snapshot into the connection. Failure to store the snapshot,
 reap decisions or ancestry chain yields an unknown identity. The
 broker applies reap decisions only after recording the full set.
 
+The broker builds procfs paths in space for the fixed prefix and the
+full signed pid or descriptor number. It reads each stat and pidfd
+record to EOF before parsing. Ordinary records fit on the stack.
+Longer ones use checked growth, with no size cutoff. Refusal of that
+storage denies the lookup or registration. It cannot prove a process
+is gone, reap its registration or consume a pending token.
+
 The broker writes each registration token into the caller's fixed
 buffer and retains it inline in the pending entry. It reserves that
 entry before publication and a live entry before consuming the token.
