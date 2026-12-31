@@ -823,12 +823,24 @@ fn an_odd_id_is_not_noted() {
     let open = || notes::Notes::open(directory.path(), "one", "a").unwrap();
     let mut notes = open();
     let line = format!("x\nb {}", "11".repeat(32));
-    for id in [line.as_str(), "c d", "e\t", "f\r", "", "g\u{85}", "h"] {
+    // With another line end behind it the digest is a whole line, and so
+    // would be the one of the message `b`.
+    let whole = format!("{line}\ni");
+    for id in [
+        line.as_str(),
+        &whole,
+        "c d",
+        "e\t",
+        "f\r",
+        "",
+        "g\u{85}",
+        "h",
+    ] {
         notes.add(id, &[7; 32]).unwrap();
     }
     drop(notes);
     let notes = open();
-    for id in ["x", "b", "c", "e", "e\t", "f", "f\r", "", "g\u{85}"] {
+    for id in ["x", "b", "i", "c", "e", "e\t", "f", "f\r", "", "g\u{85}"] {
         assert_eq!(notes.get(id), None, "{id:?}");
     }
     assert_eq!(notes.get("h"), Some([7; 32]));

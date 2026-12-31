@@ -2869,6 +2869,12 @@ fn two_accounts_are_compared() {
     assert!(text.ends_with("2 differences are unexplained: each has a line above.\n"));
 
     // What else is asked for with it is not done first.
+    let cache = home.path().join("td-mail/old.tdkv");
+    let log = home.path().join("td-mail/td-mail.log");
+    std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+    for file in [&cache, &log] {
+        std::fs::write(file, "kept").unwrap();
+    }
     for more in ["third", "--clear-cache", "--clear-log"] {
         let (status, text) = compare(&[more]);
         assert_eq!(status, Some(1));
@@ -2876,5 +2882,8 @@ fn two_accounts_are_compared() {
             text.starts_with("Usage: td-mail --compare OLD NEW"),
             "{more}: {text}"
         );
+        for file in [&cache, &log] {
+            assert_eq!(std::fs::read(file).unwrap(), b"kept", "{more}");
+        }
     }
 }
