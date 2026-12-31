@@ -1069,11 +1069,21 @@ Drain threads must never block the service, which rules out writing straight
 through a shared writer — a stalled write backs up into the pipe and blocks
 the service before any error surfaces. A service that stops making progress
 because its LOG is slow is a worse failure than losing the log. Drains feed a
-bounded per-service queue emptied by one writer thread; when the queue is
-full, lines are **dropped and counted**, with a `... N lines dropped` marker
-written where the gap actually is. `td-svc-model/src/logs.rs` limits the
-queue to 1024 lines and 1 MiB after UTF-8 conversion. It also selects line
-boundaries and when to rotate. The writer owns the files and queue.
+bounded per-service queue emptied by one writer thread. A full queue
+or a refused reservation **drops and counts** the affected line. A
+`... N lines dropped` marker is written where the gap actually is.
+`td-svc-model/src/logs.rs` limits the queue to 1024 lines and 1 MiB
+after UTF-8 conversion. It also selects line boundaries and when to
+rotate. The writer owns the files and queue.
+
+Each capture shares a td-alloc budget across two batches. Each holds
+UTF-8 text and an index of line ends with the count dropped before each
+line. If the index cannot grow, the text rolls back to the previous end.
+The writer swaps in its empty batch under the lock, then writes outside
+the lock, including any trailing drop count. The budget allows both
+batches and a replacement during growth, with room for doubled text
+capacity and 1024 index entries each. Only actual reservations are
+charged. The drop marker uses stack storage.
 
 **One writer per SERVICE, not per instance.** A restarting daemon would
 otherwise acquire a second writer with its own handle on the same path, and
@@ -1107,7 +1117,10 @@ printing a binary blob would end its own capture, and it has no length bound,
 so a service printing without newlines would allocate until the machine died.
 Invalid bytes are replaced. A read without a newline ends a line if the
 accumulated bytes reach or exceed 8 KiB. A read with a newline ends it at
-that newline even if the line crosses the threshold. The file is opened
+that newline even if the line crosses the threshold. Each drain uses
+fixed stack buffers for one 8 KiB read, the line spanning that read and
+its prefix (16 KiB), and lossy UTF-8 conversion (48 KiB if every byte
+needs replacement). The file is opened
 0600 and a directory `log=` names is created 0700, for the reason the
 control socket and the eviction record already state: td-svc inherits PID 1's
 umask, which PID 1 never sets, so `create_dir_all`'s `0777 & ~umask` would
@@ -1161,7 +1174,9 @@ scroll the console with the message that explains it. Once is what the reader
 needs, and the log's own absence is the rest of the evidence.
 
 `console=yes` copies each line to `/dev/console`, prefixed with the service
-name so a console carrying several services can be read. Each copy is ONE
+name so a console carrying several services can be read. If the copy
+buffer cannot grow, a fixed notice goes to the console and the original
+line still goes to the file. Each copy is ONE
 `write_all` of one buffer: `writeln!` issues a write per format fragment, and
 two copying services would interleave mid-line, defeating the prefix that makes
 a shared console readable. The shipped sshd sets it — capture alone would take

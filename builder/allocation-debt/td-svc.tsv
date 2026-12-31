@@ -9,11 +9,9 @@ td-svc/src/control.rs	allocation-macro	21
 td-svc/src/evict.rs	allocating-conversion	1
 td-svc/src/evict.rs	allocation-macro	8
 td-svc/src/evict.rs	unchecked-growth-or-clone	4
-td-svc/src/logs.rs	allocating-constructor	3
-td-svc/src/logs.rs	allocating-conversion	5
-td-svc/src/logs.rs	allocation-macro	10
+td-svc/src/logs.rs	allocating-conversion	3
 td-svc/src/logs.rs	heap-owner	1
-td-svc/src/logs.rs	unchecked-growth-or-clone	9
+td-svc/src/logs.rs	unchecked-growth-or-clone	3
 td-svc/src/main.rs	allocating-conversion	3
 td-svc/src/main.rs	allocation-macro	22
 td-svc/src/main.rs	unchecked-growth-or-clone	5
@@ -31,7 +29,7 @@ td-svc/src/procfs.rs	allocation-macro	3
 td-svc/src/procfs.rs	unchecked-growth-or-clone	3
 td-svc/src/supervise.rs	allocating-constructor	1
 td-svc/src/supervise.rs	allocating-conversion	28
-td-svc/src/supervise.rs	allocation-macro	124
+td-svc/src/supervise.rs	allocation-macro	123
 td-svc/src/supervise.rs	heap-owner	2
 td-svc/src/supervise.rs	unchecked-growth-or-clone	45
 td-svc/src/table.rs	allocating-conversion	6

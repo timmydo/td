@@ -9,8 +9,8 @@
 //!
 //! So the reader and the writer are separated by a bounded queue. Two drain
 //! threads (stdout and stderr) push lines into it; one writer thread empties
-//! it. When the queue is full, lines are **dropped and counted** rather than
-//! blocking the drain, and the count is reported into the log as
+//! it. A full queue or refused reservation **drops and counts** the line.
+//! The count is reported into the log as
 //! `... N lines dropped` once there is room again — a gap that says so beats
 //! both a silent gap and a wedged service.
 //!
@@ -46,9 +46,8 @@
 //! What is abandoned still holds its fd, which is what the marker tripwire is
 //! for.
 
-use std::collections::VecDeque;
 use std::fs;
-use std::io::{self, BufRead, Write};
+use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -60,9 +59,8 @@ pub(crate) fn said(args: std::fmt::Arguments<'_>) -> String {
     td_alloc::format_in(&ADMISSION, args).unwrap_or_default()
 }
 
-#[cfg(test)]
-use td_svc_model::logs::CAPACITY_BYTES;
-use td_svc_model::logs::{self, CAPACITY, GENERATIONS, MAX_BYTES, MAX_LINE};
+use td_alloc::{Budget, BudgetError, BudgetString, BudgetVec};
+use td_svc_model::logs::{self, CAPACITY, CAPACITY_BYTES, GENERATIONS, MAX_BYTES, MAX_LINE};
 
 /// Log files can carry anything a service prints, including material that was
 /// only ever meant for root. td-svc inherits PID 1's umask, which PID 1 never
@@ -216,14 +214,76 @@ fn share_file(file: &fs::File, gid: u32) -> io::Result<()> {
 /// directories are safe.
 const O_NOFOLLOW: i32 = 0o400000;
 
+struct LineEnd {
+    offset: usize,
+    dropped_before: u64,
+}
+
+// Two batches plus the replacement while one grows. Amortized text
+// capacity can reach twice the byte limit, line counts double to CAPACITY.
+const LOG_STORAGE: usize =
+    Budget::metadata_bytes() + 3 * (2 * CAPACITY_BYTES + CAPACITY * std::mem::size_of::<LineEnd>());
+
+struct Batch {
+    text: BudgetString,
+    lines: BudgetVec<LineEnd>,
+}
+
+impl Batch {
+    fn new(budget: &Budget) -> Result<Self, BudgetError> {
+        Ok(Self {
+            text: BudgetString::new(budget)?,
+            lines: BudgetVec::new(budget)?,
+        })
+    }
+
+    fn append(&mut self, line: &str, dropped_before: u64) -> Option<()> {
+        let before = self.text.len();
+        let offset = logs::queued_bytes(self.lines.len(), before, line.len())?;
+        self.text.try_push_str(line).ok()?;
+        if self
+            .lines
+            .try_push(LineEnd {
+                offset,
+                dropped_before,
+            })
+            .is_err()
+        {
+            self.text.truncate(before);
+            return None;
+        }
+        Some(())
+    }
+
+    fn write_to(&mut self, output: &mut impl FnMut(&str)) {
+        let mut start = 0;
+        for end in self.lines.as_slice() {
+            report_drops(output, end.dropped_before);
+            if let Some(line) = self.text.get(start..end.offset) {
+                output(line);
+            }
+            start = end.offset;
+        }
+        self.text.clear();
+        self.lines.clear();
+    }
+}
+
+fn report_drops(output: &mut impl FnMut(&str), count: u64) {
+    if count > 0 {
+        // A u64 needs at most 20 decimal digits.
+        let mut buf = [0; "...  lines dropped".len() + 20];
+        output(
+            td_alloc::format_into(&mut buf, format_args!("... {count} lines dropped"))
+                .unwrap_or("... lines dropped"),
+        );
+    }
+}
+
 /// The queue between a service's drains and its writer.
-#[derive(Default)]
 struct Queue {
-    lines: VecDeque<String>,
-    /// Sum of `lines`' lengths, kept rather than recomputed: this is read on
-    /// every push, which is the one path that must not become O(queue).
-    bytes: usize,
-    /// Lines refused because the queue was full, not yet reported.
+    batch: Batch,
+    /// Refused since the last accepted line.
     dropped: u64,
     /// Set at shutdown: finish what is queued, then close and stop.
     stopping: bool,
@@ -256,42 +316,52 @@ pub struct Capture {
 }
 
 impl Capture {
+    fn new(name: String, budget: &Budget) -> Result<Self, BudgetError> {
+        Ok(Self {
+            queue: Mutex::new(Queue {
+                batch: Batch::new(budget)?,
+                dropped: 0,
+                stopping: false,
+                #[cfg(test)]
+                busy: false,
+            }),
+            wake: Condvar::new(),
+            closed: AtomicBool::new(false),
+            name,
+        })
+    }
+
     fn message(&self, msg: std::fmt::Arguments<'_>) {
-        self.enqueue(td_alloc::format_in(&ADMISSION, msg).ok());
+        self.enqueue(td_alloc::format_in(&ADMISSION, msg).ok().as_deref());
     }
 
-    /// Queue one line, or count it as dropped.
-    ///
-    /// Never blocks and never fails: the caller is a drain thread, and the
-    /// entire design exists so that this call cannot back up into the service.
-    pub fn push(&self, line: String) {
-        self.enqueue(Some(line));
+    fn raw(&self, bytes: &[u8], scratch: &mut [u8]) {
+        let line = std::str::from_utf8(bytes)
+            .ok()
+            .or_else(|| lossy_line(bytes, scratch));
+        self.enqueue(line);
     }
 
-    fn enqueue(&self, line: Option<String>) {
+    /// Queue one line or count it as dropped, without waiting for the sink.
+    fn enqueue(&self, line: Option<&str>) {
         let mut queue = lock(&self.queue);
         if queue.stopping {
             // The file is closing or closed. Counting these would produce a
             // "lines dropped" marker nothing will ever write.
             return;
         }
-        let accepted = line.is_some_and(|line| {
-            let Some(bytes) = logs::queued_bytes(queue.lines.len(), queue.bytes, line.len()) else {
-                return false;
-            };
-            if td_alloc::push_back(&ADMISSION, &mut queue.lines, line).is_err() {
-                return false;
-            }
-            queue.bytes = bytes;
-            true
-        });
-        if !accepted {
-            queue.dropped = queue.dropped.saturating_add(1);
-            if queue.lines.is_empty() {
+        let dropped = queue.dropped;
+        if line
+            .and_then(|line| queue.batch.append(line, dropped))
+            .is_none()
+        {
+            queue.dropped = dropped.saturating_add(1);
+            if queue.batch.lines.is_empty() {
                 self.wake.notify_all();
             }
             return;
         }
+        queue.dropped = 0;
         drop(queue);
         self.wake.notify_all();
     }
@@ -324,7 +394,7 @@ impl Capture {
         let (_queue, waited) = self
             .wake
             .wait_timeout_while(lock(&self.queue), Duration::from_secs(120), |q| {
-                !q.lines.is_empty() || q.dropped > 0 || q.busy
+                !q.batch.lines.is_empty() || q.dropped > 0 || q.busy
             })
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         assert!(!waited.timed_out(), "the log writer never went idle");
@@ -345,7 +415,7 @@ pub fn retire(capture: &Arc<Capture>) {
 /// Poisoning means some thread panicked while holding this, and td-svc's rules
 /// forbid panicking — but `unwrap` here would turn a bug anywhere in a drain
 /// into a dead supervisor, which is strictly worse than carrying on with a
-/// queue whose invariants are simply "a `VecDeque` and two counters".
+/// queue whose invariants are simply "a batch and a drop count".
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     match mutex.lock() {
         Ok(guard) => guard,
@@ -364,6 +434,7 @@ pub struct Sink {
     /// `console=yes`: a copy of every line, prefixed with the service name so a
     /// console carrying several services can be read.
     console: Option<fs::File>,
+    console_copy: String,
     name: String,
     /// Set once the sink has said it cannot write. See `complain`.
     complained: bool,
@@ -378,14 +449,14 @@ impl Sink {
         sink
     }
 
-    fn report(&self, message: &str) {
+    fn report(&self, message: std::fmt::Arguments<'_>) {
         // Never feed a failing writer its own diagnostics.
         if self.supervisor {
             if let Some(outputs) = DIAGNOSTICS.get() {
-                outputs.console(format_args!("{message}"));
+                outputs.console(message);
             }
         } else {
-            crate::supervise::log(message);
+            log_fmt(message);
         }
     }
 
@@ -398,6 +469,7 @@ impl Sink {
             file: None,
             size: 0,
             console,
+            console_copy: String::new(),
             name: name.to_string(),
             complained: false,
             group: shared_group(SHARED_ROOT, path, OBSERVER.get().copied()),
@@ -431,7 +503,7 @@ impl Sink {
                 // Sharing failing costs the observer the log, not the log.
                 if let Some(gid) = self.group {
                     if let Err(e) = share_dir(dir, gid) {
-                        self.report(&format!(
+                        self.report(format_args!(
                             "{}: cannot share {}: {e}",
                             self.name,
                             dir.display()
@@ -451,7 +523,10 @@ impl Sink {
                 .open(&self.path)?;
             if let Some(gid) = self.group {
                 if let Err(e) = share_file(&file, gid) {
-                    self.report(&format!("{}: cannot share {}: {e}", self.name, self.path));
+                    self.report(format_args!(
+                        "{}: cannot share {}: {e}",
+                        self.name, self.path
+                    ));
                 }
             }
             self.size = file.metadata().map(|m| m.len()).unwrap_or(0);
@@ -478,29 +553,57 @@ impl Sink {
             let _ = fs::remove_file(&self.path);
             return;
         }
-        let _ = fs::remove_file(format!("{}.{}", self.path, self.generations));
+        // Linux paths, including the trailing NUL, fit in PATH_MAX.
+        let mut from = [0; 4096];
+        let mut to = [0; 4096];
+        let Ok(oldest) =
+            td_alloc::format_into(&mut to, format_args!("{}.{}", self.path, self.generations))
+        else {
+            return;
+        };
+        let _ = fs::remove_file(oldest);
         for generation in (1..self.generations).rev() {
-            let _ = fs::rename(
-                format!("{}.{generation}", self.path),
-                format!("{}.{}", self.path, generation.saturating_add(1)),
-            );
+            let Ok(src) =
+                td_alloc::format_into(&mut from, format_args!("{}.{generation}", self.path))
+            else {
+                return;
+            };
+            let Ok(dst) =
+                td_alloc::format_into(&mut to, format_args!("{}.{}", self.path, generation + 1))
+            else {
+                return;
+            };
+            let _ = fs::rename(src, dst);
         }
-        let _ = fs::rename(&self.path, format!("{}.1", self.path));
+        if let Ok(first) = td_alloc::format_into(&mut to, format_args!("{}.1", self.path)) {
+            let _ = fs::rename(&self.path, first);
+        }
     }
 
     /// Append one line, rotating first if it would not fit.
     fn write_line(&mut self, line: &str) {
+        self.write_line_in(line, &ADMISSION);
+    }
+
+    fn write_line_in(&mut self, line: &str, admission: &td_alloc::Alloc) {
         if let Some(console) = self.console.as_mut() {
             // ONE `write_all` of one buffer. `writeln!` issues a `write(2)` per
             // format fragment, and two `console=yes` services would interleave
             // mid-line — defeating the very prefix that makes a shared console
             // readable.
-            let mut copy = String::with_capacity(self.name.len().saturating_add(line.len() + 3));
-            copy.push_str(&self.name);
-            copy.push_str(": ");
-            copy.push_str(line);
-            copy.push('\n');
-            let _ = console.write_all(copy.as_bytes());
+            self.console_copy.clear();
+            let bytes = if td_alloc::write_fmt_in(
+                admission,
+                &mut self.console_copy,
+                format_args!("{}: {line}\n", self.name),
+            )
+            .is_ok()
+            {
+                self.console_copy.as_bytes()
+            } else {
+                b"td-svc: no memory for console copy\n"
+            };
+            let _ = console.write_all(bytes);
         }
         let wanted = line.len().saturating_add(1) as u64;
         // Opened FIRST, because `size` is only known once the existing file has
@@ -537,7 +640,7 @@ impl Sink {
             return;
         }
         self.complained = true;
-        self.report(&format!(
+        self.report(format_args!(
             "{}: cannot write {}; its output is being discarded",
             self.name, self.path
         ));
@@ -581,23 +684,20 @@ impl Drop for Sink {
 }
 
 fn start_writer(name: &str, output: impl FnMut(&str) + Send + 'static) -> Option<Arc<Capture>> {
-    let capture = Arc::new(Capture {
-        queue: Mutex::new(Queue::default()),
-        wake: Condvar::new(),
-        closed: AtomicBool::new(false),
-        name: name.to_string(),
-    });
+    let budget = Budget::new(LOG_STORAGE).ok()?;
+    let batch = Batch::new(&budget).ok()?;
+    let capture =
+        Arc::new(Capture::new(td_alloc::string_in(&ADMISSION, name).ok()?, &budget).ok()?);
     let mine = Arc::clone(&capture);
-    let label = format!("{name}-log");
-    let started = crate::supervise::spawn_thread(&label, move || writer(&mine, output));
+    let label = td_alloc::format_in(&ADMISSION, format_args!("{name}-log")).ok()?;
+    let started = crate::supervise::spawn_thread(&label, move || writer(&mine, batch, output));
     started.then_some(capture)
 }
 
 /// Empty the queue into the sink until asked to stop.
-fn writer(capture: &Arc<Capture>, mut output: impl FnMut(&str)) {
-    let mut batch: Vec<String> = Vec::with_capacity(CAPACITY);
+fn writer(capture: &Arc<Capture>, mut batch: Batch, mut output: impl FnMut(&str)) {
     loop {
-        let mut dropped: u64 = 0;
+        let dropped;
         let stopping;
         {
             let mut queue = lock(&capture.queue);
@@ -606,23 +706,16 @@ fn writer(capture: &Arc<Capture>, mut output: impl FnMut(&str)) {
             let mut queue = capture
                 .wake
                 .wait_while(queue, |q| {
-                    q.lines.is_empty() && q.dropped == 0 && !q.stopping
+                    q.batch.lines.is_empty() && q.dropped == 0 && !q.stopping
                 })
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            batch.extend(queue.lines.drain(..));
-            queue.bytes = 0;
-            dropped = dropped.saturating_add(queue.dropped);
-            queue.dropped = 0;
+            std::mem::swap(&mut batch, &mut queue.batch);
+            dropped = std::mem::take(&mut queue.dropped);
             stopping = queue.stopping;
             set_busy(&mut queue, &capture.wake, true);
         }
-        for line in batch.drain(..) {
-            output(&line);
-        }
-        if dropped > 0 {
-            // AFTER the batch, so the marker sits where the gap actually is.
-            output(&format!("... {dropped} lines dropped"));
-        }
+        batch.write_to(&mut output);
+        report_drops(&mut output, dropped);
         if stopping {
             break;
         }
@@ -636,32 +729,17 @@ fn writer(capture: &Arc<Capture>, mut output: impl FnMut(&str)) {
     set_busy(&mut lock(&capture.queue), &capture.wake, false);
 }
 
-/// Read one line, without trusting the producer to frame it.
-///
-/// `read_line` is not usable here for two reasons: it fails on output that is
-/// not UTF-8 (a service printing a binary blob would end its own capture), and
-/// it has no length bound (a service printing without newlines would allocate
-/// until the machine died). Invalid bytes are replaced and overlong lines are
-/// split.
-fn next_line(reader: &mut impl BufRead, buf: &mut Vec<u8>) -> io::Result<bool> {
-    buf.clear();
-    loop {
-        let available = match reader.fill_buf() {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        };
-        if available.is_empty() {
-            return Ok(!buf.is_empty());
-        }
-        let chunk = logs::chunk(buf.len(), available);
-        buf.extend_from_slice(chunk.data);
-        let (consumed, complete) = (chunk.consumed, chunk.complete);
-        reader.consume(consumed);
-        if complete {
-            return Ok(true);
+fn lossy_line<'a>(bytes: &[u8], buf: &'a mut [u8]) -> Option<&'a str> {
+    let len = buf.len();
+    let mut out = &mut *buf;
+    for part in bytes.utf8_chunks() {
+        out.write_all(part.valid().as_bytes()).ok()?;
+        if !part.invalid().is_empty() {
+            out.write_all("\u{fffd}".as_bytes()).ok()?;
         }
     }
+    let written = len - out.len();
+    std::str::from_utf8(buf.get(..written)?).ok()
 }
 
 /// Drain one stream into a capture until EOF.
@@ -670,23 +748,59 @@ fn next_line(reader: &mut impl BufRead, buf: &mut Vec<u8>) -> io::Result<bool> {
 /// blocked after the service itself has exited, and the supervisor must not
 /// wait on a process it does not supervise.
 pub fn drain(name: &str, stream: impl io::Read + Send + 'static, capture: Arc<Capture>) {
-    let label = format!("{name}-drain");
+    let label = td_alloc::format_in(&ADMISSION, format_args!("{name}-drain")).unwrap_or_default();
     // A drain that cannot START drops the stream it was handed, closing the
     // read end — so the service's next write takes SIGPIPE and dies, rather
     // than blocking forever on a pipe nobody empties. That is the better of
     // the two failures still available once the pipe exists; the case where
     // NO writer could be started never gets a pipe at all.
-    let _ = crate::supervise::spawn_thread(&label, move || {
-        let mut reader = io::BufReader::new(stream);
-        let mut buf = Vec::with_capacity(MAX_LINE);
-        loop {
-            match next_line(&mut reader, &mut buf) {
-                Ok(true) => capture.push(String::from_utf8_lossy(&buf).into_owned()),
-                Ok(false) => return,
-                Err(_) => return,
+    let _ = crate::supervise::spawn_thread(&label, move || drain_lines(stream, &capture));
+}
+
+fn drain_lines(mut stream: impl io::Read, capture: &Capture) {
+    let mut input = [0; MAX_LINE];
+    // The read that crosses MAX_LINE still belongs to the current line.
+    let mut line = [0; MAX_LINE * 2];
+    // At worst every byte becomes the three-byte replacement.
+    let mut scratch = [0; MAX_LINE * 6];
+    let mut used = 0;
+    loop {
+        let count = match stream.read(&mut input) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return,
+            Ok(0) => {
+                if let Some(tail) = line.get(..used).filter(|tail| !tail.is_empty()) {
+                    capture.raw(tail, &mut scratch);
+                }
+                return;
             }
+            Ok(count) => count,
+        };
+        let Some(mut available) = input.get(..count) else {
+            return;
+        };
+        while !available.is_empty() {
+            let chunk = logs::chunk(used, available);
+            if used == 0 && chunk.complete {
+                capture.raw(chunk.data, &mut scratch);
+            } else {
+                let end = used + chunk.data.len();
+                let Some(dest) = line.get_mut(used..end) else {
+                    return;
+                };
+                dest.copy_from_slice(chunk.data);
+                used = end;
+                if chunk.complete {
+                    let Some(ready) = line.get(..used) else {
+                        return;
+                    };
+                    capture.raw(ready, &mut scratch);
+                    used = 0;
+                }
+            }
+            available = available.get(chunk.consumed..).unwrap_or_default();
         }
-    });
+    }
 }
 
 /// Close every capture's file, waiting up to `within` for the writers.
@@ -719,14 +833,9 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
 
-    fn scratch(tag: &str) -> String {
-        let dir = format!(
-            "{}/td-svc-logs-{}-{tag}",
-            std::env::temp_dir().display(),
-            std::process::id()
-        );
-        let _ = fs::create_dir_all(&dir);
-        dir
+    fn test_capture(name: &str) -> Arc<Capture> {
+        let budget = Budget::new(LOG_STORAGE).unwrap();
+        Arc::new(Capture::new(name.into(), &budget).unwrap())
     }
 
     fn read(path: &str) -> String {
@@ -790,15 +899,13 @@ mod tests {
         let dir = td_fs::TempDir::new("td-svc-log-stop").unwrap();
         let path = dir.path().join("a.log");
         let sink = || Sink::new("a", path.to_str().unwrap(), None);
-        let capture = Arc::new(Capture {
-            queue: Mutex::new(Queue::default()),
-            wake: Condvar::new(),
-            closed: AtomicBool::new(false),
-            name: "a".to_string(),
-        });
+        let budget = Budget::new(LOG_STORAGE).unwrap();
+        let capture = Arc::new(Capture::new("a".into(), &budget).unwrap());
         capture.stop();
         let mut file = sink();
-        writer(&capture, move |line| file.write_line(line));
+        writer(&capture, Batch::new(&budget).unwrap(), move |line| {
+            file.write_line(line)
+        });
         assert!(capture.is_closed());
         let idle = start("a", sink()).unwrap();
         assert!(close_all(&[idle], Duration::from_secs(5)).is_empty());
@@ -866,7 +973,7 @@ mod tests {
                 "first\nsecond\n... 1 lines dropped\n",
             ),
         ] {
-            capture.push(line);
+            capture.enqueue(Some(&line));
             let start = Instant::now();
             while read(path) != expected && start.elapsed() < Duration::from_secs(5) {
                 std::thread::sleep(Duration::from_millis(10));
@@ -878,29 +985,132 @@ mod tests {
         assert_eq!(read(path), "first\nsecond\n... 1 lines dropped\n");
     }
 
+    #[test]
+    fn a_refused_log_line_keeps_its_neighbors_and_the_drain_recovers() {
+        let budget = Budget::new(LOG_STORAGE).unwrap();
+        let capture = Arc::new(Capture::new("a".into(), &budget).unwrap());
+        drain_lines(&b"before\n"[..], &capture);
+        let pressure = budget.charge(budget.limit() - budget.used() - 3).unwrap();
+        drain_lines(&b"bad\xff\nok\n"[..], &capture);
+        assert_eq!(lock(&capture.queue).batch.text.len(), "beforeok".len());
+        drop(pressure);
+        drain_lines(&b"after\n"[..], &capture);
+        capture.stop();
+        let mut written = Vec::new();
+        writer(&capture, Batch::new(&budget).unwrap(), |line| {
+            written.push(line.to_owned())
+        });
+        assert_eq!(written, ["before", "... 1 lines dropped", "ok", "after"]);
+    }
+
+    #[test]
+    fn a_refused_index_leaves_the_drop_marker_before_the_next_line() {
+        let budget = Budget::new(LOG_STORAGE).unwrap();
+        let capture = Arc::new(Capture::new("a".into(), &budget).unwrap());
+        capture.enqueue(Some("before"));
+        let capacity = lock(&capture.queue).batch.lines.capacity();
+        for _ in 1..capacity {
+            capture.enqueue(Some("before"));
+        }
+        // Allow even a complete text replacement, but no larger index.
+        let text_bytes = capacity * "before".len() + "missing".len();
+        let pressure = budget
+            .charge(budget.limit() - budget.used() - text_bytes)
+            .unwrap();
+        capture.enqueue(Some("missing"));
+        {
+            let queue = lock(&capture.queue);
+            assert_eq!(queue.batch.lines.len(), capacity);
+            assert_eq!(queue.batch.text.as_str(), "before".repeat(capacity));
+            assert_eq!(queue.dropped, 1);
+        }
+        drop(pressure);
+        capture.enqueue(Some("after"));
+        capture.stop();
+        let mut written = Vec::new();
+        writer(&capture, Batch::new(&budget).unwrap(), |line| {
+            written.push(line.to_owned())
+        });
+        let mut expected = vec!["before"; capacity];
+        expected.extend(["... 1 lines dropped", "after"]);
+        assert_eq!(written, expected);
+    }
+
+    #[test]
+    fn a_refused_console_copy_still_writes_the_file_and_recovers() {
+        let dir = td_fs::TempDir::new("td-svc-log-copy").unwrap();
+        let path = dir.join("a.log");
+        let console = dir.join("console");
+        let mut sink = Sink::new(
+            "a",
+            path.to_str().unwrap(),
+            Some(fs::File::create(&console).unwrap()),
+        );
+        sink.write_line_in("first", &td_alloc::Alloc::new(0));
+        sink.write_line("next");
+        sink.close();
+        assert_eq!(fs::read_to_string(path).unwrap(), "first\nnext\n");
+        assert_eq!(
+            fs::read_to_string(console).unwrap(),
+            "td-svc: no memory for console copy\na: next\n"
+        );
+    }
+
+    #[test]
+    fn every_byte_can_need_replacement_across_the_split() {
+        use std::io::Read;
+        let capture = test_capture("binary");
+        let first = vec![0xff; MAX_LINE - 1];
+        let second = vec![0xff; MAX_LINE];
+        drain_lines(first.as_slice().chain(second.as_slice()), &capture);
+        let queue = lock(&capture.queue);
+        assert_eq!(queue.dropped, 0);
+        assert_eq!(queue.batch.lines.len(), 1);
+        assert_eq!(
+            queue.batch.text.as_str(),
+            "\u{fffd}".repeat(MAX_LINE * 2 - 1)
+        );
+    }
+
+    #[test]
+    fn a_refused_line_index_rolls_back_its_text() {
+        for attempts in 0..=2 {
+            let budget = Budget::with_reservation_limit(LOG_STORAGE, attempts).unwrap();
+            let capture = Arc::new(Capture::new("a".into(), &budget).unwrap());
+            drain_lines(&b"line\n"[..], &capture);
+            let queue = lock(&capture.queue);
+            if attempts < 2 {
+                assert!(queue.batch.lines.is_empty());
+                assert!(queue.batch.text.is_empty());
+                assert_eq!(queue.dropped, 1);
+            } else {
+                assert_eq!(queue.batch.text.as_str(), "line");
+                assert_eq!(queue.batch.lines.len(), 1);
+                assert_eq!(queue.dropped, 0);
+            }
+        }
+    }
+
     /// A full queue drops lines and SAYS so. A silent gap is indistinguishable
     /// from a service that went quiet, which is the fact the log is being read
     /// to establish.
     #[test]
     fn a_full_queue_drops_lines_and_reports_how_many() {
-        let dir = scratch("drop");
         // Built by hand, with no writer running, so the queue is provably full
         // rather than merely raced into being full.
-        let capture = Arc::new(Capture {
-            queue: Mutex::new(Queue::default()),
-            wake: Condvar::new(),
-            closed: AtomicBool::new(false),
-            name: "a".to_string(),
-        });
+        let capture = test_capture("a");
         for i in 0..CAPACITY + 25 {
-            capture.push(format!("line {i}"));
+            capture.enqueue(Some(&format!("line {i}")));
         }
         {
             let queue = lock(&capture.queue);
-            assert_eq!(queue.lines.len(), CAPACITY, "the queue grew past its bound");
+            assert_eq!(
+                queue.batch.lines.len(),
+                CAPACITY,
+                "the queue grew past its bound"
+            );
             assert_eq!(queue.dropped, 25, "the overflow was not counted");
         }
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// The queue is bounded in BYTES as well as lines.
@@ -911,25 +1121,20 @@ mod tests {
     /// this bound claims to prevent.
     #[test]
     fn a_queue_full_of_long_lines_is_bounded_by_bytes_not_by_count() {
-        let capture = Arc::new(Capture {
-            queue: Mutex::new(Queue::default()),
-            wake: Condvar::new(),
-            closed: AtomicBool::new(false),
-            name: "a".to_string(),
-        });
+        let capture = test_capture("a");
         let long = "x".repeat(64 * 1024);
         for _ in 0..64 {
-            capture.push(long.clone());
+            capture.enqueue(Some(&long));
         }
         let queue = lock(&capture.queue);
         assert!(
-            queue.lines.len() < CAPACITY,
+            queue.batch.lines.len() < CAPACITY,
             "the line count alone would have admitted all of these"
         );
         assert!(
-            queue.bytes <= CAPACITY_BYTES,
+            queue.batch.text.len() <= CAPACITY_BYTES,
             "the queue holds {} bytes, past its {CAPACITY_BYTES} budget",
-            queue.bytes
+            queue.batch.text.len()
         );
         assert!(queue.dropped > 0, "nothing was reported as dropped");
     }
@@ -937,28 +1142,29 @@ mod tests {
     /// The drop marker is written into the log itself.
     #[test]
     fn the_drop_marker_lands_in_the_log() {
-        let dir = scratch("marker");
-        let path = format!("{dir}/a.log");
-        let capture = start("a", Sink::new("a", &path, None)).unwrap();
+        let dir = td_fs::TempDir::new("td-svc-log-marker").unwrap();
+        let path = dir.path().join("a.log");
+        let path = path.to_str().unwrap();
+        let capture = start("a", Sink::new("a", path, None)).unwrap();
         {
             let mut queue = lock(&capture.queue);
             queue.dropped = 7;
         }
-        capture.push("after".to_string());
+        capture.enqueue(Some("after"));
         let left = close_all(&[Arc::clone(&capture)], Duration::from_secs(5));
         assert!(left.is_empty(), "{left:?}");
-        let text = read(&path);
+        let text = read(path);
         assert!(
             text.contains("... 7 lines dropped"),
             "the gap was silent: {text:?}"
         );
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// Rotation caps the live file and keeps N generations, oldest discarded.
     #[test]
     fn the_log_rotates_and_keeps_a_bounded_number_of_generations() {
-        let dir = scratch("rotate");
+        let tree = td_fs::TempDir::new("td-svc-log-rotate").unwrap();
+        let dir = tree.path().display();
         let path = format!("{dir}/a.log");
         let mut sink = Sink::new("a", &path, None);
         sink.max_bytes = 16;
@@ -984,7 +1190,6 @@ mod tests {
             !std::path::Path::new(&format!("{path}.3")).exists(),
             "generations grew past the bound; /var fills up again"
         );
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// A supervisor restarting onto an ALREADY-FULL log rotates it, rather
@@ -996,7 +1201,8 @@ mod tests {
     /// stay over the ceiling for the life of the boot.
     #[test]
     fn a_log_that_is_already_full_rotates_on_the_first_line_after_a_restart() {
-        let dir = scratch("persisted");
+        let tree = td_fs::TempDir::new("td-svc-log-persisted").unwrap();
+        let dir = tree.path().display();
         let path = format!("{dir}/a.log");
         let _ = fs::write(&path, "x".repeat(64));
 
@@ -1016,14 +1222,14 @@ mod tests {
             "new",
             "the new line did not land in a fresh live file"
         );
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// A line longer than the whole budget is still recorded rather than
     /// rotating the file away forever trying to make room for it.
     #[test]
     fn a_line_bigger_than_the_budget_is_still_written() {
-        let dir = scratch("huge");
+        let tree = td_fs::TempDir::new("td-svc-log-huge").unwrap();
+        let dir = tree.path().display();
         let path = format!("{dir}/a.log");
         let mut sink = Sink::new("a", &path, None);
         sink.max_bytes = 8;
@@ -1031,33 +1237,45 @@ mod tests {
         sink.write_line(&"x".repeat(64));
         sink.close();
         assert_eq!(read(&path).trim_end().len(), 64, "the long line was lost");
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// Output that is not UTF-8 does not end the capture, and an unframed
     /// stream is split rather than buffered without bound.
     #[test]
     fn a_drain_survives_binary_output_and_bounds_an_unframed_line() {
-        let mut reader = io::BufReader::new(&b"ok\n\xff\xfe\n"[..]);
-        let mut buf = Vec::new();
-        assert!(next_line(&mut reader, &mut buf).unwrap());
-        assert_eq!(String::from_utf8_lossy(&buf), "ok");
-        assert!(next_line(&mut reader, &mut buf).unwrap());
-        assert_eq!(String::from_utf8_lossy(&buf), "\u{fffd}\u{fffd}");
-        assert!(
-            !next_line(&mut reader, &mut buf).unwrap(),
-            "EOF not reported"
-        );
-
-        let unframed = vec![b'z'; MAX_LINE * 2];
-        let mut reader = io::BufReader::new(&unframed[..]);
-        assert!(next_line(&mut reader, &mut buf).unwrap());
+        let capture = test_capture("a");
+        drain_lines(&b"ok\n\xff\xfe\n\npartial"[..], &capture);
+        drain_lines(&vec![b'z'; MAX_LINE * 2][..], &capture);
+        let mut output = Vec::new();
+        lock(&capture.queue)
+            .batch
+            .write_to(&mut |s| output.push(s.to_owned()));
         assert_eq!(
-            buf.len(),
-            MAX_LINE,
-            "an unframed stream was buffered past the bound"
+            output,
+            [
+                "ok",
+                "\u{fffd}\u{fffd}",
+                "",
+                "partial",
+                &"z".repeat(MAX_LINE),
+                &"z".repeat(MAX_LINE)
+            ]
         );
-        let _ = &reader;
+    }
+
+    #[test]
+    fn split_reads_keep_utf8_and_finish_at_the_newline_across_the_threshold() {
+        use std::io::Read;
+        let prefix = "x".repeat(MAX_LINE - 2);
+        let first = format!("{prefix}€\nafter");
+        let (left, right) = first.as_bytes().split_at(MAX_LINE - 1);
+        let capture = test_capture("a");
+        drain_lines(left.chain(right), &capture);
+        let mut output = Vec::new();
+        lock(&capture.queue)
+            .batch
+            .write_to(&mut |s| output.push(s.to_owned()));
+        assert_eq!(output, [format!("{prefix}€"), "after".to_owned()]);
     }
 
     /// Does this process still hold a descriptor on that path?
@@ -1080,14 +1298,14 @@ mod tests {
     /// service output appended to a file of somebody else's choosing.
     #[test]
     fn a_log_path_that_is_a_symlink_is_not_followed() {
-        let dir = scratch("symlink");
+        let tree = td_fs::TempDir::new("td-svc-log-symlink").unwrap();
+        let dir = tree.path().display();
         let target = format!("{dir}/target");
         let link = format!("{dir}/a.log");
         let _ = fs::write(&target, "");
         let _ = fs::remove_file(&link);
         if std::os::unix::fs::symlink(&target, &link).is_err() {
             eprintln!("note: cannot create a symlink here; skipping");
-            let _ = fs::remove_dir_all(&dir);
             return;
         }
         let mut sink = Sink::new("a", &link, None);
@@ -1098,7 +1316,6 @@ mod tests {
             "",
             "output was appended through a symlink to a file td-svc does not own"
         );
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// The shutdown close really releases the file.
@@ -1110,15 +1327,16 @@ mod tests {
     /// SAID it was done.
     #[test]
     fn closing_releases_the_descriptor_umount_would_trip_on() {
-        let dir = scratch("fd");
-        let path = format!("{dir}/a.log");
-        let capture = start("a", Sink::new("a", &path, None)).unwrap();
-        capture.push("something".to_string());
+        let dir = td_fs::TempDir::new("td-svc-log-fd").unwrap();
+        let path = dir.path().join("a.log");
+        let path = path.to_str().unwrap();
+        let capture = start("a", Sink::new("a", path, None)).unwrap();
+        capture.enqueue(Some("something"));
         // Waited for, so the assertion below is about the CLOSE rather than
         // racing the open.
         let mut opened = false;
         for _ in 0..500 {
-            if holds_open(&path) {
+            if holds_open(path) {
                 opened = true;
                 break;
             }
@@ -1134,28 +1352,21 @@ mod tests {
                 "the writer never opened the log at all"
             );
             eprintln!("note: cannot see /proc/self/fd here; skipping");
-            let _ = fs::remove_dir_all(&dir);
             return;
         }
         let left = close_all(&[Arc::clone(&capture)], Duration::from_secs(5));
         assert!(left.is_empty(), "the writer did not close: {left:?}");
         assert!(
-            !holds_open(&path),
+            !holds_open(path),
             "the log descriptor outlived the close; umount /var would fail EBUSY"
         );
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// `close_all` names what it could not close, because that set is exactly
     /// what makes `umount /var` fail.
     #[test]
     fn close_all_reports_a_writer_it_could_not_close() {
-        let stuck = Arc::new(Capture {
-            queue: Mutex::new(Queue::default()),
-            wake: Condvar::new(),
-            closed: AtomicBool::new(false),
-            name: "stuck".to_string(),
-        });
+        let stuck = test_capture("stuck");
         let left = close_all(&[Arc::clone(&stuck)], Duration::from_millis(50));
         assert_eq!(
             left,
@@ -1168,16 +1379,14 @@ mod tests {
     /// marker no writer is left to write.
     #[test]
     fn a_line_arriving_after_the_close_is_not_counted_as_dropped() {
-        let capture = Arc::new(Capture {
-            queue: Mutex::new(Queue::default()),
-            wake: Condvar::new(),
-            closed: AtomicBool::new(false),
-            name: "a".to_string(),
-        });
+        let capture = test_capture("a");
         capture.stop();
-        capture.push("late".to_string());
+        capture.enqueue(Some("late"));
         let queue = lock(&capture.queue);
-        assert!(queue.lines.is_empty(), "a line was queued after the close");
+        assert!(
+            queue.batch.lines.is_empty(),
+            "a line was queued after the close"
+        );
         assert_eq!(queue.dropped, 0, "a marker was armed with no writer left");
     }
 }

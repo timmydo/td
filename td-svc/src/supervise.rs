@@ -2699,7 +2699,7 @@ impl Runtime {
                 Some(capture) => service.log = Some(capture),
                 None => {
                     if report {
-                        log(&format!(
+                        crate::logs::log_fmt(format_args!(
                             "{}: no writer thread for {path}; running it without capture",
                             unit.name
                         ));
