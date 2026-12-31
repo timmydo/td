@@ -139,6 +139,14 @@ pub enum Overflow {
     Bus(usize),
 }
 
+pub(crate) type DescriptorCounter = allocation::BudgetShared<AtomicUsize>;
+
+#[derive(Debug)]
+pub(crate) enum ChargeError {
+    Full(usize),
+    NoMemory,
+}
+
 /// One charge against one descriptor counter: the broker's open-descriptor
 /// budget, or an admission key's share of it.
 ///
@@ -152,12 +160,12 @@ pub enum Overflow {
 /// share bounds is what that key's connections are keeping open.
 #[derive(Debug)]
 pub(crate) struct DescriptorCharge {
-    counter: Arc<AtomicUsize>,
+    counter: DescriptorCounter,
     count: usize,
 }
 
 impl DescriptorCharge {
-    pub(crate) fn new(counter: Arc<AtomicUsize>, count: usize) -> Self {
+    pub(crate) fn new(counter: DescriptorCounter, count: usize) -> Self {
         Self { counter, count }
     }
 
@@ -166,18 +174,19 @@ impl DescriptorCharge {
     /// overshoots and backs off is briefly visible to another thread as a
     /// full counter, which refuses a peer that should have been taken.
     pub(crate) fn take(
-        counter: &Arc<AtomicUsize>,
+        counter: &DescriptorCounter,
         count: usize,
         ceiling: usize,
-    ) -> Result<Self, usize> {
+    ) -> Result<Self, ChargeError> {
+        let counter = counter.try_clone().map_err(|_| ChargeError::NoMemory)?;
         let mut held = counter.load(Ordering::Acquire);
         loop {
             let wanted = held.saturating_add(count);
             if wanted > ceiling {
-                return Err(held);
+                return Err(ChargeError::Full(held));
             }
             match counter.compare_exchange_weak(held, wanted, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => return Ok(Self::new(Arc::clone(counter), count)),
+                Ok(_) => return Ok(Self::new(counter, count)),
                 Err(seen) => held = seen,
             }
         }
@@ -189,7 +198,7 @@ impl DescriptorCharge {
 
     /// Whether `other` was charged against this charge's counter.
     pub(crate) fn same_counter(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.counter, &other.counter)
+        DescriptorCounter::ptr_eq(&self.counter, &other.counter)
     }
 
     /// Merge `other` into this charge. The caller has checked
@@ -206,8 +215,9 @@ impl DescriptorCharge {
         if count > self.count {
             return None;
         }
+        let counter = self.counter.try_clone().ok()?;
         self.count = self.count.saturating_sub(count);
-        Some(Self::new(Arc::clone(&self.counter), count))
+        Some(Self::new(counter, count))
     }
 }
 
@@ -395,7 +405,7 @@ pub struct Outbox {
     /// The admission key's descriptor share this connection draws on when a
     /// frame with attachments is queued to it, shared with every other
     /// connection of the same key.
-    share: Arc<AtomicUsize>,
+    share: DescriptorCounter,
     /// The serial the broker stamps on the next message it ORIGINATES to this
     /// connection.
     ///
@@ -421,7 +431,7 @@ pub(crate) struct QueueHold<'a> {
 }
 
 impl Outbox {
-    fn new(stream: UnixStream, total: Arc<AtomicUsize>, share: Arc<AtomicUsize>) -> Self {
+    fn new(stream: UnixStream, total: Arc<AtomicUsize>, share: DescriptorCounter) -> Self {
         Self {
             stream,
             queue: Mutex::new(Queue {
@@ -539,8 +549,12 @@ impl Outbox {
             None
         } else {
             Some(
-                DescriptorCharge::take(&self.share, fds, MAX_QUEUED_FDS_PER_KEY)
-                    .map_err(Overflow::Share)?,
+                DescriptorCharge::take(&self.share, fds, MAX_QUEUED_FDS_PER_KEY).map_err(
+                    |error| match error {
+                        ChargeError::Full(held) => Overflow::Share(held),
+                        ChargeError::NoMemory => Overflow::NoMemory,
+                    },
+                )?,
             )
         };
         // The bus's budget, taken before the frame joins the queue so the two
@@ -1409,7 +1423,7 @@ impl Bus {
         &self,
         owners: &allocation::Budget,
         stream: UnixStream,
-        share: Arc<AtomicUsize>,
+        share: DescriptorCounter,
     ) -> Result<SharedOutbox, allocation::BudgetError> {
         SharedOutbox::new(
             owners,
@@ -2520,7 +2534,7 @@ mod tests {
         pub(crate) fn outbox_for(
             &self,
             stream: UnixStream,
-            share: Arc<AtomicUsize>,
+            share: DescriptorCounter,
         ) -> SharedOutbox {
             let owners = allocation::Budget::new(usize::MAX).unwrap();
             self.try_outbox_for(&owners, stream, share).unwrap()
@@ -2532,8 +2546,13 @@ mod tests {
     }
 
     /// A key share nothing else draws on.
-    fn fresh_share() -> Arc<AtomicUsize> {
-        Arc::new(AtomicUsize::new(0))
+    fn fresh_share() -> DescriptorCounter {
+        counter(0)
+    }
+
+    fn counter(count: usize) -> DescriptorCounter {
+        let storage = allocation::Budget::new(usize::MAX).unwrap();
+        DescriptorCounter::new(&storage, AtomicUsize::new(count)).unwrap()
     }
 
     #[test]
@@ -3070,7 +3089,7 @@ mod tests {
 
     #[test]
     fn descriptor_storage_counts_capacity_until_the_last_recipient() {
-        let total = Arc::new(AtomicUsize::new(0));
+        let total = fresh_share();
         let make = |storage: &allocation::Budget, capacity| {
             let mut fds = Vec::with_capacity(capacity);
             fds.push(std::fs::File::open("/dev/null").unwrap().into());
@@ -3105,7 +3124,7 @@ mod tests {
 
     #[test]
     fn descriptor_owner_must_fit_the_writer_and_release_its_charge() {
-        let total = Arc::new(AtomicUsize::new(0));
+        let total = fresh_share();
         let mut numbers = [0; MAX_OUTGOING_FDS];
         for count in [MAX_OUTGOING_FDS + 1, MAX_OUTGOING_FDS, 1] {
             let (mut witness, attached) = pair();
@@ -3148,7 +3167,7 @@ mod tests {
         for which in 0..MAX_OUTGOING_FDS {
             let file = std::fs::File::open("/dev/null").expect("/dev/null");
             let fd: OwnedFd = file.into();
-            let total = Arc::new(AtomicUsize::new(1));
+            let total = counter(1);
             let descriptors = Descriptors::new(
                 &allocation::Budget::new(usize::MAX).unwrap(),
                 vec![fd],
@@ -3164,7 +3183,7 @@ mod tests {
         let descriptors = Descriptors::new(
             &allocation::Budget::new(usize::MAX).unwrap(),
             vec![fd],
-            DescriptorCharge::new(Arc::new(AtomicUsize::new(1)), 1),
+            DescriptorCharge::new(counter(1), 1),
         )
         .expect("one descriptor and one charge");
         match outbox.push_frame(QueuedFrame::carrying(vec![0], descriptors)) {
@@ -3185,7 +3204,7 @@ mod tests {
         let bus = Bus::new();
         let share = fresh_share();
         let (_client, server) = pair();
-        let outbox = bus.outbox_for(server, Arc::clone(&share));
+        let outbox = bus.outbox_for(server, share.try_clone().unwrap());
         outbox.allow_growth(0);
         let first = outbox.push(vec![0]).unwrap_err();
         assert!(matches!(first.why, Overflow::NoMemory));
@@ -3199,11 +3218,11 @@ mod tests {
                 .push_frame(QueuedFrame::plain(vec![n as u8]))
                 .unwrap();
         }
-        let received = Arc::new(AtomicUsize::new(1));
+        let received = counter(1);
         let descriptors = Descriptors::new(
             &allocation::Budget::new(usize::MAX).unwrap(),
             vec![std::fs::File::open("/dev/null").unwrap().into()],
-            DescriptorCharge::new(Arc::clone(&received), 1),
+            DescriptorCharge::new(received.try_clone().unwrap(), 1),
         )
         .unwrap();
         let mut numbers = [0; MAX_OUTGOING_FDS];
@@ -3230,7 +3249,7 @@ mod tests {
         assert_eq!(share.load(Ordering::Acquire), 0);
 
         let (_peer, server) = pair();
-        let next = bus.outbox_for(server, Arc::clone(&share));
+        let next = bus.outbox_for(server, share.try_clone().unwrap());
         next.push_frame(rejected.frame).unwrap();
         assert_eq!(share.load(Ordering::Acquire), 1);
         let written = next.take().unwrap();
@@ -3256,7 +3275,7 @@ mod tests {
         let descriptors = Descriptors::new(
             &allocation::Budget::new(usize::MAX).unwrap(),
             vec![fd],
-            DescriptorCharge::new(Arc::new(AtomicUsize::new(1)), 1),
+            DescriptorCharge::new(counter(1), 1),
         )
         .expect("one descriptor and one charge");
         QueuedFrame::carrying(vec![0], descriptors)
@@ -3273,8 +3292,8 @@ mod tests {
         let share = fresh_share();
         let (_first_client, first_server) = pair();
         let (_second_client, second_server) = pair();
-        let first = bus.outbox_for(first_server, Arc::clone(&share));
-        let second = bus.outbox_for(second_server, Arc::clone(&share));
+        let first = bus.outbox_for(first_server, share.try_clone().unwrap());
+        let second = bus.outbox_for(second_server, share.try_clone().unwrap());
         for which in 0..MAX_QUEUED_FDS_PER_KEY {
             let outbox = if which % 2 == 0 { &first } else { &second };
             if let Err(rejected) = outbox.push_frame(one_attachment()) {

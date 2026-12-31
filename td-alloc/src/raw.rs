@@ -177,6 +177,10 @@ impl<T> Shared<T> {
         &self.inner().value
     }
 
+    pub(super) fn is_sole_owner(&self) -> bool {
+        self.inner().references.load(Ordering::Acquire) == 1
+    }
+
     pub(super) fn try_clone(&self) -> Result<Self, BudgetError> {
         self.inner()
             .references

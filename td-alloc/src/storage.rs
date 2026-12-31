@@ -591,6 +591,11 @@ impl<T> BudgetShared<T> {
         core::ptr::eq(left.deref(), right.deref())
     }
 
+    /// A snapshot only. Another thread borrowing this handle can clone it.
+    pub fn is_sole_owner(&self) -> bool {
+        self.0.is_sole_owner()
+    }
+
     pub fn new(budget: &Budget, value: T) -> Result<Self, BudgetError> {
         Self::with_retained_bytes(budget, value, 0)
     }

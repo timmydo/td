@@ -30,8 +30,9 @@ use crate::lineage::{
 use crate::message;
 use crate::policy;
 use crate::registry::{
-    Bus, Credentials, DescriptorCharge, DescriptorError, Descriptors, Outbox, Overflow,
-    PortalActivation, PortalRequested, QueuedFrame, Rejected, Released, Routing, SharedOutbox,
+    Bus, ChargeError, Credentials, DescriptorCharge, DescriptorCounter, DescriptorError,
+    Descriptors, Outbox, Overflow, PortalActivation, PortalRequested, QueuedFrame, Rejected,
+    Released, Routing, SharedOutbox,
 };
 use crate::sys::{self, PeerCredential};
 use crate::wire::{WireError, Writer};
@@ -172,11 +173,11 @@ const MAX_QUEUED_FDS: usize = sys::MAX_FDS;
 /// cannot see the peer that opens many connections, which is the shape of
 /// every abuse applications/bus.md describes here.
 pub struct Quota {
-    storage: Alloc,
+    storage: allocation::Budget,
     /// One stable slot per live reservation or connection.
     live: std::sync::Mutex<Vec<Option<LiveAdmission>>>,
     /// Descriptors queued and unclaimed across every connection.
-    queued_fds: Arc<std::sync::atomic::AtomicUsize>,
+    queued_fds: DescriptorCounter,
     /// The same, per admission key and in two counts: what each key's
     /// connections hold as unclaimed freight, and what is queued to them.
     /// Two counts rather than one because different hands fill them: what
@@ -210,10 +211,18 @@ struct KeyedDescriptors {
 /// they have sent and the broker has not yet handed to every recipient,
 /// `queued` for what is queued to them. Each is bounded at
 /// `MAX_QUEUED_FDS_PER_INSTANCE`.
-#[derive(Clone)]
 pub(crate) struct KeyShares {
-    freight: Arc<std::sync::atomic::AtomicUsize>,
-    queued: Arc<std::sync::atomic::AtomicUsize>,
+    freight: DescriptorCounter,
+    queued: DescriptorCounter,
+}
+
+impl KeyShares {
+    fn try_clone(&self) -> Result<Self, allocation::Error> {
+        Ok(Self {
+            freight: self.freight.try_clone().map_err(|_| allocation::Error)?,
+            queued: self.queued.try_clone().map_err(|_| allocation::Error)?,
+        })
+    }
 }
 
 /// Why unclaimed freight was not charged. The receive path treats the two
@@ -222,6 +231,7 @@ pub(crate) struct KeyShares {
 /// disconnecting a holder.
 #[derive(Debug)]
 pub enum DescriptorRefusal {
+    NoMemory,
     OverShare { key: AdmissionKey, wanted: usize },
     OverBus { wanted: usize },
 }
@@ -229,6 +239,7 @@ pub enum DescriptorRefusal {
 impl std::fmt::Display for DescriptorRefusal {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::NoMemory => formatter.write_str("cannot share descriptor counter"),
             Self::OverShare { key, wanted } => write!(
                 formatter,
                 "{wanted} descriptors held as freight by {key}, over its share of {MAX_QUEUED_FDS_PER_INSTANCE}"
@@ -315,8 +326,8 @@ fn charge_under_pressure(
         relieved = relieved.saturating_add(1);
         match take() {
             Ok(charge) => return (Ok(charge), relieved),
-            Err(again @ DescriptorRefusal::OverShare { .. }) => return (Err(again), relieved),
-            Err(again) => refusal = again,
+            Err(again @ DescriptorRefusal::OverBus { .. }) => refusal = again,
+            Err(again) => return (Err(again), relieved),
         }
     }
 }
@@ -598,14 +609,23 @@ impl Reservation {
 }
 
 impl Quota {
-    pub fn new() -> Self {
-        Self {
-            storage: Alloc::UNLIMITED,
+    pub fn start(storage: allocation::Budget) -> Result<Self, &'static str> {
+        let queued_fds = DescriptorCounter::new(&storage, std::sync::atomic::AtomicUsize::new(0))
+            .map_err(|_| "no storage for the bus descriptor counter")?;
+        Ok(Self {
+            storage,
             live: std::sync::Mutex::new(Vec::new()),
             shares: std::sync::Mutex::new(Vec::new()),
-            queued_fds: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            queued_fds,
             refused: std::sync::atomic::AtomicUsize::new(0),
-        }
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new() -> Self {
+        let admission = Alloc::UNLIMITED;
+        let storage = allocation::Budget::root_in(&admission, usize::MAX, usize::MAX).unwrap();
+        Self::start(storage).unwrap()
     }
 
     /// Reserve a global place before doing a lineage walk. The provisional
@@ -684,21 +704,27 @@ impl Quota {
     /// keeps its key's from accept, so its reads look nothing up.
     fn charge_freight(
         &self,
-        freight: &Arc<std::sync::atomic::AtomicUsize>,
+        freight: &DescriptorCounter,
         key: &AdmissionKey,
         count: usize,
     ) -> Result<FreightCharge, DescriptorRefusal> {
         let share = DescriptorCharge::take(freight, count, MAX_QUEUED_FDS_PER_INSTANCE).map_err(
-            |held| DescriptorRefusal::OverShare {
-                key: *key,
-                wanted: held.saturating_add(count),
+            |error| match error {
+                ChargeError::Full(held) => DescriptorRefusal::OverShare {
+                    key: *key,
+                    wanted: held.saturating_add(count),
+                },
+                ChargeError::NoMemory => DescriptorRefusal::NoMemory,
             },
         )?;
         // The share was taken first, so a refusal here drops it on the way
         // out and a refusal charges nothing anywhere.
         let bus = DescriptorCharge::take(&self.queued_fds, count, MAX_QUEUED_FDS_TOTAL).map_err(
-            |held| DescriptorRefusal::OverBus {
-                wanted: held.saturating_add(count),
+            |error| match error {
+                ChargeError::Full(held) => DescriptorRefusal::OverBus {
+                    wanted: held.saturating_add(count),
+                },
+                ChargeError::NoMemory => DescriptorRefusal::NoMemory,
             },
         )?;
         Ok(FreightCharge { bus, share })
@@ -714,23 +740,26 @@ impl Quota {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         shares.retain(|entry| {
-            Arc::strong_count(&entry.shares.freight) > 1
-                || Arc::strong_count(&entry.shares.queued) > 1
+            !entry.shares.freight.is_sole_owner() || !entry.shares.queued.is_sole_owner()
         });
         if let Some(entry) = shares.iter().find(|entry| &entry.key == key) {
-            return Ok(entry.shares.clone());
+            return entry.shares.try_clone();
         }
         allocation::reserve_vec(&self.storage, &mut shares, 1)?;
+        let counter = || {
+            DescriptorCounter::new(&self.storage, std::sync::atomic::AtomicUsize::new(0))
+                .map_err(|_| allocation::Error)
+        };
         let made = KeyShares {
-            freight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            queued: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            freight: counter()?,
+            queued: counter()?,
         };
         allocation::push_in(
             &self.storage,
             &mut shares,
             KeyedDescriptors {
                 key: *key,
-                shares: made.clone(),
+                shares: made.try_clone()?,
             },
         )?;
         Ok(made)
@@ -904,7 +933,7 @@ pub struct Connection<'a> {
     freight_charge: FreightCharge,
     /// The key's freight counter, looked up once at accept; every later
     /// charge is against it, so a descriptor-bearing read scans no table.
-    freight_share: Arc<std::sync::atomic::AtomicUsize>,
+    freight_share: DescriptorCounter,
     /// One read's bytes, reused to avoid zeroing the buffer on every read.
     chunk: [u8; READ_CHUNK],
 }
@@ -1249,7 +1278,7 @@ impl<'a> Connection<'a> {
             freight: Vec::new(),
             freight_charge: quota
                 .charge_freight(&shares.freight, &key, 0)
-                .map_err(|refusal| io::Error::other(refusal.to_string()))?,
+                .map_err(|_| io::ErrorKind::OutOfMemory)?,
             freight_share: shares.freight,
             key,
         })
@@ -1443,10 +1472,10 @@ impl<'a> Connection<'a> {
             // An instance over its own share is refused and nobody else
             // pays: the pressure is its own, and relieving a holder would
             // make another peer's connection the price of it.
-            Err(refusal @ DescriptorRefusal::OverShare { .. }) => {
+            Err(refusal @ (DescriptorRefusal::OverShare { .. } | DescriptorRefusal::NoMemory)) => {
                 return Err(Ended::Refused(Diagnostic::Descriptors(refusal)));
             }
-            Err(refusal) => {
+            Err(refusal @ DescriptorRefusal::OverBus { .. }) => {
                 let (charge, relieved) = charge_under_pressure(
                     refusal,
                     || {
@@ -1464,7 +1493,7 @@ impl<'a> Connection<'a> {
             }
         };
         // `charge_freight` above and the zero charge installed by `accept`
-        // both draw on the counters this connection kept. A different Arc
+        // both draw on the counters this connection kept. A different owner
         // means an internal ownership invariant was broken; it is not peer
         // input.
         self.freight_charge.absorb(charge).map_err(|_| {
@@ -4702,7 +4731,7 @@ fn probe_application_within(
 /// handshake were covered by host-side tests and by nothing the target build
 /// ever ran. A codec that round-trips on a machine whose broker cannot bind is
 /// not the thing the recipe means to be asserting.
-pub fn loopback(uid: u32) -> Result<String, String> {
+pub fn loopback(uid: u32, quota: Quota) -> Result<String, String> {
     // Unique per CALL, not per process. Keyed on the pid alone, two concurrent
     // selftests share a path: the second `bind` finds the first still
     // listening, refuses, and its probe never connects — leaving the accept
@@ -4714,14 +4743,14 @@ pub fn loopback(uid: u32) -> Result<String, String> {
     let dir = std::env::temp_dir().join(format!("td-busd-selftest-{}-{nth}", std::process::id()));
     fs::create_dir_all(&dir).map_err(|error| format!("cannot make {}: {error}", dir.display()))?;
     let path = dir.join("bus");
-    let outcome = loopback_at(&path, uid);
+    let outcome = loopback_at(&path, uid, quota);
     // Best effort: a selftest that passed and then failed to tidy up has still
     // answered the question it was asked.
     fs::remove_dir_all(&dir).ok();
     outcome
 }
 
-fn loopback_at(path: &Path, uid: u32) -> Result<String, String> {
+fn loopback_at(path: &Path, uid: u32, quota: Quota) -> Result<String, String> {
     let bound =
         bind(path).map_err(|error| format!("cannot listen on {}: {error}", path.display()))?;
     let mut bytes = [0; GUID_LEN];
@@ -4738,7 +4767,6 @@ fn loopback_at(path: &Path, uid: u32) -> Result<String, String> {
         .listener()
         .set_nonblocking(true)
         .map_err(|error| format!("cannot poll the listener: {error}"))?;
-    let quota = Quota::new();
     std::thread::scope(|scope| {
         // `Builder::spawn_scoped`, not `scope.spawn`: the latter PANICS when
         // the OS refuses a thread, and this binary is built `panic=abort`, so
@@ -5750,8 +5778,9 @@ mod tests {
     }
 
     /// A key share nothing else draws on, for a test outbox.
-    fn fresh_share() -> Arc<std::sync::atomic::AtomicUsize> {
-        Arc::new(std::sync::atomic::AtomicUsize::new(0))
+    fn fresh_share() -> DescriptorCounter {
+        let storage = allocation::Budget::new(usize::MAX).unwrap();
+        DescriptorCounter::new(&storage, std::sync::atomic::AtomicUsize::new(0)).unwrap()
     }
 
     fn descriptor_signal(serial: u32) -> Vec<u8> {
@@ -6758,7 +6787,7 @@ mod tests {
                     .unwrap();
             begin_fd_handshake(&mut sender, &mut client);
             sender.dispatch(&bus_call("Hello", 1)).unwrap();
-            let share = Arc::clone(&sender.freight_share);
+            let share = sender.freight_share.try_clone().unwrap();
             let (mut witness, attached) = UnixStream::pair().unwrap();
             witness.set_nonblocking(true).unwrap();
             assert_eq!(
@@ -8765,7 +8794,7 @@ mod tests {
             // Grow one buffer while the other has exactly one slot.
             connection.inbox = Vec::with_capacity(usize::from(refuse_bytes));
             connection.freight = Vec::with_capacity(usize::from(!refuse_bytes));
-            let share = Arc::clone(&connection.freight_share);
+            let share = connection.freight_share.try_clone().unwrap();
             let first = fs::File::open("/dev/null").unwrap();
             assert_eq!(sys::send(&client, b"l", &[first.as_raw_fd()]).unwrap(), 1);
             assert!(connection.pump().unwrap());
@@ -14669,7 +14698,7 @@ mod tests {
     #[test]
     fn refused_admission_from_empty_tables_closes_only_that_socket() {
         let mut quota = Arc::new(Quota {
-            storage: Alloc::new(0),
+            storage: allocation::Budget::with_reservation_limit(usize::MAX, 0).unwrap(),
             ..Quota::new()
         });
         assert!(matches!(
@@ -14696,7 +14725,8 @@ mod tests {
 
         // Only the live table can grow. Reuse its slot for a second
         // refusal and count the two failures together.
-        Arc::get_mut(&mut quota).unwrap().storage = Alloc::new(1);
+        Arc::get_mut(&mut quota).unwrap().storage =
+            allocation::Budget::with_reservation_limit(usize::MAX, 1).unwrap();
         for expected in 1..=2 {
             let (mut client, server) = UnixStream::pair().unwrap();
             client.shutdown(std::net::Shutdown::Write).unwrap();
@@ -14722,7 +14752,7 @@ mod tests {
             );
             assert!(quota.live.lock().unwrap().is_empty());
         }
-        Arc::get_mut(&mut quota).unwrap().storage = Alloc::UNLIMITED;
+        Arc::get_mut(&mut quota).unwrap().storage = allocation::Budget::new(usize::MAX).unwrap();
         let (client, server) = UnixStream::pair().unwrap();
         let identified = Connection::identify(&server, &instances).unwrap();
         let admitted = quota
@@ -14745,11 +14775,95 @@ mod tests {
     }
 
     #[test]
+    fn counter_refusal_ends_only_the_new_connection() {
+        assert!(allocation::Budget::root_in(&Alloc::new(0), usize::MAX, usize::MAX).is_err());
+        let refused = allocation::Budget::with_reservation_limit(usize::MAX, 0).unwrap();
+        assert!(matches!(
+            Quota::start(refused),
+            Err("no storage for the bus descriptor counter")
+        ));
+        let admitted = allocation::Budget::with_reservation_limit(usize::MAX, 1).unwrap();
+        assert!(Quota::start(admitted).is_ok());
+        let mut quota = Quota::new();
+        let instances = Instances::new();
+        let bus = Bus::new();
+        let guid = Guid::new(GUID).unwrap();
+        // Connection budget, table, first counter. Refuse its partner.
+        quota.storage = allocation::Budget::with_reservation_limit(usize::MAX, 3).unwrap();
+        let baseline = quota.storage.used();
+        let (mut client, server) = UnixStream::pair().unwrap();
+        client.set_nonblocking(true).unwrap();
+        assert!(matches!(
+            Connection::accept(server, guid, &quota, &bus, &instances),
+            Err(error) if error.kind() == io::ErrorKind::OutOfMemory
+        ));
+        assert_eq!(client.read(&mut [0]).unwrap(), 0);
+        assert!(quota.shares.lock().unwrap().is_empty());
+        assert!(quota.storage.is_spent());
+        assert_eq!(quota.storage.used(), baseline);
+        assert!(bus.names().is_empty());
+
+        quota.storage = allocation::Budget::with_reservation_limit(usize::MAX, 3).unwrap();
+        let (_client, server) = UnixStream::pair().unwrap();
+        let mut next = Connection::accept(server, guid, &quota, &bus, &instances).unwrap();
+        next.dispatch(&bus_call("Hello", 1)).unwrap();
+        assert_eq!(next.unique.as_deref(), Some(":1.1"));
+        assert_eq!(next.outbox.frames_pending(), 2);
+        assert!(quota.storage.is_spent());
+    }
+
+    #[test]
+    fn a_counter_refusal_stops_descriptor_pressure_relief() {
+        let (outcome, relieved) = charge_under_pressure(
+            DescriptorRefusal::OverBus {
+                wanted: MAX_QUEUED_FDS_TOTAL + 1,
+            },
+            || Err(DescriptorRefusal::NoMemory),
+            || Some(()),
+        );
+        assert!(matches!(outcome, Err(DescriptorRefusal::NoMemory)));
+        assert_eq!(relieved, 1);
+    }
+
+    #[test]
+    fn refused_second_counter_preserves_existing_charges_and_retries() {
+        use std::sync::atomic::Ordering;
+        let mut quota = Quota::new();
+        let first = AdmissionKey::Process(1);
+        let next = AdmissionKey::Process(2);
+        let held = quota.take_fds(&first, 1).unwrap();
+        let shares = quota.try_share_of(&first).unwrap();
+        let spare = quota.shares.lock().unwrap().capacity() - 1;
+        // Admit a table resize if needed and just the freight counter.
+        quota.storage =
+            allocation::Budget::with_reservation_limit(usize::MAX, usize::from(spare == 0) + 1)
+                .unwrap();
+        let baseline = quota.storage.used();
+        assert!(quota.try_share_of(&next).is_err());
+        assert_eq!(quota.storage.used(), baseline);
+        assert!(quota.storage.is_spent());
+        assert_eq!(quota.shares.lock().unwrap().len(), 1);
+        assert_eq!(quota.queued_fds.load(Ordering::Acquire), 1);
+        let same = quota.try_share_of(&first).unwrap();
+        assert_eq!(same.freight.load(Ordering::Acquire), 1);
+        assert_eq!(same.queued.load(Ordering::Acquire), 0);
+        drop(shares);
+        drop(same);
+        quota.storage = allocation::Budget::with_reservation_limit(usize::MAX, 2).unwrap();
+        let retried = quota.try_share_of(&next).unwrap();
+        assert_eq!(retried.freight.load(Ordering::Acquire), 0);
+        assert_eq!(quota.shares.lock().unwrap().len(), 2);
+        drop(held);
+        let charge = quota.take_fds(&next, 1).unwrap();
+        assert_eq!(quota.shares.lock().unwrap().len(), 1);
+        assert_eq!(retried.freight.load(Ordering::Acquire), 1);
+        drop(charge);
+        assert_eq!(quota.queued_fds.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
     fn refused_descriptor_share_growth_keeps_charges_and_reuses_a_slot() {
-        let quota = Quota {
-            storage: Alloc::new(1),
-            ..Quota::new()
-        };
+        let mut quota = Quota::new();
         let first = AdmissionKey::Process(1);
         let shares = quota.try_share_of(&first).unwrap();
         let charge = quota.charge_freight(&shares.freight, &first, 1).unwrap();
@@ -14759,18 +14873,23 @@ mod tests {
             held.push(quota.try_share_of(&AdmissionKey::Process(pid)).unwrap());
         }
         let next = AdmissionKey::Process(6001);
+        quota.storage = allocation::Budget::with_reservation_limit(usize::MAX, 0).unwrap();
         assert!(quota.try_share_of(&next).is_err());
         assert_eq!(
             quota.queued_fds.load(std::sync::atomic::Ordering::Acquire),
             1
         );
-        assert!(Arc::ptr_eq(
+        assert!(DescriptorCounter::ptr_eq(
             &shares.freight,
             &quota.try_share_of(&first).unwrap().freight
         ));
         drop(held.pop());
+        quota.storage = allocation::Budget::with_reservation_limit(usize::MAX, 2).unwrap();
         let resumed = quota.try_share_of(&next).unwrap();
-        assert!(!Arc::ptr_eq(&resumed.freight, &shares.freight));
+        assert!(!DescriptorCounter::ptr_eq(
+            &resumed.freight,
+            &shares.freight
+        ));
         drop(charge);
         assert_eq!(
             quota.queued_fds.load(std::sync::atomic::Ordering::Acquire),
@@ -14781,7 +14900,7 @@ mod tests {
     #[test]
     fn refused_admission_growth_keeps_previous_places_and_reuses_a_vacancy() {
         let quota = Arc::new(Quota {
-            storage: Alloc::new(1),
+            storage: allocation::Budget::with_reservation_limit(usize::MAX, 1).unwrap(),
             ..Quota::new()
         });
         let mut places = vec![quota.try_reserve(5001).unwrap()];
@@ -15045,9 +15164,8 @@ mod tests {
         let shares = quota.shares.lock().expect("the share table");
         assert_eq!(shares.len(), 1, "keys nothing holds were kept");
         assert!(
-            shares
-                .iter()
-                .all(|entry| entry.key == greedy && Arc::ptr_eq(&entry.shares.freight, &kept)),
+            shares.iter().all(|entry| entry.key == greedy
+                && DescriptorCounter::ptr_eq(&entry.shares.freight, &kept)),
             "the key still held is not the one the table kept"
         );
         assert_eq!(
@@ -15112,7 +15230,7 @@ mod tests {
             "the descriptor budget was not full"
         );
         // Every underlying batch is shared by two recipients. Relieving only
-        // one largest queue drops one Arc clone and returns no global charge;
+        // one largest queue drops one handle and returns no global charge;
         // the retry must continue until the sibling is gone too.
         let mut relieved = 0usize;
         while quota.take_fds(&probe, 1).is_err() {
@@ -15325,7 +15443,7 @@ mod tests {
         let (_client, server) = UnixStream::pair().unwrap();
         let mut sender = Connection::accept(server, guid, &quota, &bus, &instances).unwrap();
         let key = sender.key;
-        let share = Arc::clone(&sender.freight_share);
+        let share = sender.freight_share.try_clone().unwrap();
         let held = quota.take_fds(&key, MAX_QUEUED_FDS_PER_INSTANCE).unwrap();
 
         sender.admission = Alloc::new(0);
@@ -15753,7 +15871,7 @@ mod tests {
             "what the sibling holds was charged to the key's freight"
         );
         assert!(
-            !Arc::ptr_eq(&shares.freight, &shares.queued),
+            !DescriptorCounter::ptr_eq(&shares.freight, &shares.queued),
             "a key's two counts are one counter"
         );
         drop((sibling, spare));
@@ -15797,7 +15915,7 @@ mod tests {
         let other = instance_key("other");
         let queued = quota.try_share_of(&other).unwrap().queued;
         let (_reader, server) = UnixStream::pair().expect("socketpair");
-        let outbox = bus.outbox_for(server, Arc::clone(&queued));
+        let outbox = bus.outbox_for(server, queued.try_clone().unwrap());
         outbox.set_unix_fd(true);
         let name = bus
             .join(&outbox, this_uid(), 7500)

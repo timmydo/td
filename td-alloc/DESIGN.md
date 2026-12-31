@@ -442,6 +442,10 @@ which has no other retained charge. Final destruction frees the control block be
 the value and returning its charge. There is no weak pointer, mutable access,
 infallible Clone, or raw ownership conversion. Send/Sync require T: Send + Sync.
 ptr_eq compares retained shared values without exposing ownership.
+`is_sole_owner` reports a snapshot of the strong count. A table can
+retire an entry when its handle is the sole owner and the table lock
+excludes concurrent borrowing of that handle. This test grants no
+mutable access and cannot exclude a clone through an existing borrow.
 
 BudgetMap stores ordered key/value pairs in one BudgetVec. Lookup is binary;
 insertion shifts a suffix, so bulk untrusted indexes should append and sort

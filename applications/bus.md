@@ -712,6 +712,14 @@ descriptor-bearing `sendmsg` calls pipelined without waiting are an end-to-end
 regression, beside cases that put the descriptor only in the following frame
 or add an undeclared descriptor to this one.
 
+Admission reserves the key table slot and both descriptor counters
+before publishing a new key. Failure releases any partial pair and
+closes only the new connection. The table retires a pair on a later
+lookup when, under its lock, neither counter has any other holder.
+An outbox, a connection or a charge keeps the pair alive. A failure
+to share a counter during a retry ends pressure relief without
+evicting another holder.
+
 The broker-wide 256-descriptor budget includes outbound queues, since
 ownership follows a forwarded frame. If stalled recipient writers fill it,
 the receive path disconnects the connection holding the most queued

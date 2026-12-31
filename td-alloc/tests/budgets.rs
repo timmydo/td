@@ -360,6 +360,22 @@ fn tight_budget_arena_growth_uses_one_allocation_instead_of_exact_steps() {
 }
 
 #[test]
+fn a_shared_handle_observes_the_last_other_owner_leaving() {
+    let budget = Budget::with_reservation_limit(4096, 1).unwrap();
+    let owner = td_alloc::BudgetShared::new(&budget, 42).unwrap();
+    assert!(owner.is_sole_owner());
+    let other = owner.try_clone().unwrap();
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            assert!(!other.is_sole_owner());
+            assert!(!other.try_clone().unwrap().is_sole_owner());
+        });
+    });
+    assert!(owner.is_sole_owner());
+    assert!(budget.is_spent());
+}
+
+#[test]
 fn shared_retained_bytes_follow_the_last_handle() {
     use td_alloc::BudgetShared;
     let budget = Budget::new(4096).unwrap();

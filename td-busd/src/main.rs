@@ -76,6 +76,7 @@ mod wire;
 )]
 mod workload_accounts;
 
+use std::borrow::Cow;
 use std::env;
 use std::path::Path;
 use std::process;
@@ -120,7 +121,7 @@ fn report_admission_refusal(quota: &transport::Quota, pid: i32, why: impl std::f
 /// Bind the bus and serve it. Never returns while the listener is good: a
 /// broker that exited zero having served nothing would satisfy its supervision
 /// unit and leave every portal call hanging.
-fn run(socket: &Path, session: bool) -> Result<String, String> {
+fn run(socket: &Path, session: bool) -> Result<String, Cow<'static, str>> {
     let profile = if session {
         session::check(current_uid()?)?;
         Some(session::load_policy()?)
@@ -139,7 +140,7 @@ fn run(socket: &Path, session: bool) -> Result<String, String> {
 fn serve_bound(
     bound: transport::Bound,
     profile: Option<app_policy::Policy>,
-) -> Result<String, String> {
+) -> Result<String, Cow<'static, str>> {
     let mut guid_text = [0; auth::GUID_LEN];
     let text = transport::guid_text(&mut guid_text)
         .map_err(|error| format!("cannot make a guid: {error}"))?;
@@ -151,7 +152,10 @@ fn serve_bound(
     // The quota is shared with every connection thread and outlives this
     // function's frame, so it is an `Arc` rather than a borrow. Each worker
     // takes its own fixed-size copy of the bus GUID.
-    let quota = Arc::new(transport::Quota::new());
+    let admission = allocation::Alloc::UNLIMITED;
+    let storage = allocation::Budget::root_in(&admission, usize::MAX, usize::MAX)
+        .map_err(|_| "no storage for admission")?;
+    let quota = Arc::new(transport::Quota::start(storage)?);
     let bus = Arc::new(registry::Bus::new());
     // Every jail instance this broker knows. Shared with every connection
     // thread: the registration methods write it and every accept reads it.
@@ -189,7 +193,7 @@ fn serve_bound(
                 failures += 1;
                 eprintln!("td-busd: accept: {error}");
                 if failures >= MAX_ACCEPT_FAILURES {
-                    return Err(format!("accept failed {failures} times running: {error}"));
+                    return Err(format!("accept failed {failures} times running: {error}").into());
                 }
                 thread::sleep(ACCEPT_BACKOFF);
                 continue;
@@ -382,22 +386,28 @@ fn serve_one(
     }
 }
 
-fn dispatch(args: &[String]) -> Result<String, String> {
-    match args.first().map(String::as_str) {
+fn dispatch(args: &[String]) -> Result<String, Cow<'static, str>> {
+    let result = match args.first().map(String::as_str) {
         Some("selftest") if args.len() == 1 => {
             let codec = corpus::selftest()?;
-            let socket = transport::loopback(current_uid()?)?;
+            let admission = allocation::Alloc::UNLIMITED;
+            let storage = allocation::Budget::root_in(&admission, usize::MAX, usize::MAX)
+                .map_err(|_| "no storage for admission")?;
+            let quota = transport::Quota::start(storage)?;
+            let socket = transport::loopback(current_uid()?, quota)?;
             Ok(format!("{codec}\n{socket}"))
         }
         Some("selftest") => Err(format!("selftest takes no arguments\n{}", usage())),
         Some("run") => match args.get(1).map(String::as_str) {
-            Some("--socket") if args.len() == 3 => run(
-                Path::new(args.get(2).map(String::as_str).unwrap_or("")),
-                false,
-            ),
+            Some("--socket") if args.len() == 3 => {
+                return run(
+                    Path::new(args.get(2).map(String::as_str).unwrap_or("")),
+                    false,
+                )
+            }
             _ => Err(format!("run needs --socket PATH\n{}", usage())),
         },
-        Some("run-session") if args.len() == 1 => run(Path::new(session::SOCKET), true),
+        Some("run-session") if args.len() == 1 => return run(Path::new(session::SOCKET), true),
         Some("firefox-tabs") if args.len() == 1 => tabs::serve(current_uid()?),
         Some("run-session") => Err(format!("run-session takes no arguments\n{}", usage())),
         Some("probe") if args.len() == 2 => {
@@ -416,7 +426,8 @@ fn dispatch(args: &[String]) -> Result<String, String> {
         )),
         Some(other) => Err(format!("unrecognised subcommand '{other}'\n{}", usage())),
         None => Err(usage()),
-    }
+    };
+    result.map_err(Cow::Owned)
 }
 
 fn main() {
