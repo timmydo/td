@@ -188,6 +188,10 @@ impl Data<'_> {
             };
             let args = runtime::mount_args(&row, &members, self.at).ok_or("no member")?;
             let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            let _ = writeln!(
+                io::stdout(),
+                "td-disks: mounting the data disk, which takes long after a power cut"
+            );
             runtime::run(&places.mount, &args)?;
         }
         let at = self.directory()?;

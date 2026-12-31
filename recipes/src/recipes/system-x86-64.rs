@@ -2289,13 +2289,15 @@ restart=on-failure
 log=/var/log/svc/time.log
 
 # Mounts the disk of the store, and formats one that is blank. Without it
-# the units below are skipped until the next boot.
+# the units below are skipped until the next boot. A mount is slow after a
+# power cut or on a large disk, and the next boot would begin it anew, so
+# this gives it the longest time that td-svc takes.
 [mta-disk]
 type=oneshot
 exec=/bin/td-disks server-data 9c1f3b52-6f0e-4d7c-8a51-2d3f6b7e9a04 /var/home/td-mta 970
 after=hostname,td-firstboot,rootcheck,netup
 requires=td-firstboot
-timeout=180
+timeout=3600
 log=/var/log/svc/mta-disk.log
 
 [mta-db]
@@ -21626,6 +21628,7 @@ mod server_tests {
                 .map(|(_, keys)| keys)
                 .unwrap()
         };
+        assert_eq!(value(unit("mta-disk"), "timeout"), Some("3600"));
         assert_eq!(value(unit("mta-db"), "requires"), Some("mta-disk"));
         assert_eq!(value(unit("mta-db"), "after"), Some("mta-disk"));
         // Its probe changes an old store once the system is well.

@@ -215,6 +215,13 @@ directory and the numeric identity that owns it.
   anything on it is never written, and several blank ones are refused, since
   any of them could be meant.
 
+A mount has no limit of its own: the kernel ends none early, and one that
+replays a log or reads a large disk takes its time. The unit's `timeout=` is
+the only limit, and it must be long: when it runs out, everything that needs
+the disk stays down until the next start, which begins the same mount anew.
+The mail server's has an hour, the most that td-svc takes. `mounting` in the
+unit's log says that it began.
+
 A disk that needs longer than ten seconds after the others can still come
 after a blank one was formatted. It is not written then either: two disks now
 have the UUID, and the next start refuses both.

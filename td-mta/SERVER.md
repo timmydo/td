@@ -400,9 +400,12 @@ never used: Azure blocks it for most subscriptions, and the firewall denies it.
 The store is `/var/home/td-mta/mail.store`, on the data disk, which is mounted
 at `/var/home/td-mta`. The first boot formats a data disk that is wholly blank.
 A disk that holds anything else is mounted if it carries this server's
-filesystem and refused otherwise, never formatted. Without its data disk the
-server starts no mail service, so it cannot take mail into an empty store on
-the system disk.
+filesystem and refused otherwise, never formatted. Mounting it takes seconds,
+and longer after a power cut or when the disk is large. The server waits for
+it up to an hour, and no mail service runs before: other servers send again
+later. `/var/log/svc/mta-disk.log` says that it is mounting. Without its data
+disk the server starts no mail service, so it cannot take mail into an empty
+store on the system disk.
 
 The store is created at 256 MiB and grows as mail comes, up to 256 GiB, so its
 disk is what ends it. Give the data disk at least twice the room of the mail:
