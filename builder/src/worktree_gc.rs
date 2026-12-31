@@ -3196,6 +3196,11 @@ mod cargo_cache {
             let (used, folder) = (git_change(&admin).unwrap(), last_change(&admin).unwrap());
             status();
             assert_eq!(git_change(&admin).unwrap(), used);
+            // Not every version of Git locks an index it has no need to write.
+            let lock = admin.join("index.lock");
+            fs::write(&lock, []).unwrap();
+            fs::remove_file(&lock).unwrap();
+            assert_eq!(git_change(&admin).unwrap(), used);
             assert!(last_change(&admin).unwrap() > folder, "a lock was there");
 
             // The same, long after the last use.
