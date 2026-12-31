@@ -35,11 +35,13 @@ pub enum Admission {
 }
 
 /// One declared application at the uid it runs as.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Rule {
+/// Only the uid comes from the replaceable ledger. The borrowed fields
+/// belong to the immutable deployment and outlive the ledger lock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rule<'a> {
     pub uid: u32,
-    pub application: String,
-    pub owned: Vec<String>,
+    pub application: &'a str,
+    pub owned: &'a [String],
 }
 
 /// The account a declared application runs as.
@@ -69,6 +71,16 @@ pub struct Declaration {
     pub application: String,
     pub class: Class,
     pub owned: Vec<String>,
+}
+
+impl Declaration {
+    fn at_uid(&self, uid: u32) -> Rule<'_> {
+        Rule {
+            uid,
+            application: &self.application,
+            owned: &self.owned,
+        }
+    }
 }
 
 /// The image's `/etc/td-bus-applications.tsv`: a header naming the session
@@ -300,31 +312,21 @@ impl Policy {
         )?
     }
 
-    pub fn for_uid(&self, uid: u32) -> Option<Rule> {
-        let row = self.declaration_for_uid(uid)?;
-        Some(Rule {
-            uid,
-            application: row.application.as_str().into(),
-            owned: row.owned.clone(),
-        })
+    pub fn for_uid(&self, uid: u32) -> Option<Rule<'_>> {
+        Some(self.declaration_for_uid(uid)?.at_uid(uid))
     }
 
     /// The declared application `name` at the uid it runs as.
-    pub fn for_name(&self, name: &str) -> Option<Rule> {
+    pub fn for_name(&self, name: &str) -> Option<Rule<'_>> {
         let row = self.declarations.row(name)?;
-        let uid = self.account(name)?;
-        Some(Rule {
-            uid,
-            application: name.into(),
-            owned: row.owned.clone(),
-        })
+        let uid = self.resolve(|ledger| ledger.uid_of(Kind::Application, name), true)?;
+        Some(row.at_uid(uid))
     }
 
     /// The ledger account of the declared application `name`, whatever its
     /// class: the uid its private home, cgroup and credential records name.
     pub fn account(&self, name: &str) -> Option<u32> {
-        self.declarations.row(name)?;
-        self.resolve(|ledger| ledger.uid_of(Kind::Application, name), true)
+        self.for_name(name).map(|rule| rule.uid)
     }
 
     /// `find` on the ledger copy; a miss may re-read the published ledger.
@@ -572,6 +574,23 @@ mod tests {
 
     fn policy(declared: &str) -> Policy {
         Policy::from_tables(declared, LEDGER).unwrap()
+    }
+
+    #[test]
+    fn both_lookups_borrow_the_declared_name_and_grants() {
+        let policy = policy(DECLARED);
+        let row = policy.declarations().row("firefox").unwrap();
+        let query = String::from("firefox");
+        let by_name = policy.for_name(&query).unwrap();
+        drop(query);
+        let by_uid = policy.for_uid(65536).unwrap();
+        assert_eq!(by_name, by_uid);
+        for rule in [by_name, by_uid] {
+            assert_eq!(rule.uid, 65536);
+            assert_eq!(rule.owned, ["org.mozilla.firefox"]);
+            assert_eq!(rule.owned.as_ptr(), row.owned.as_ptr());
+            assert_eq!(rule.application.as_ptr(), row.application.as_ptr());
+        }
     }
 
     #[test]

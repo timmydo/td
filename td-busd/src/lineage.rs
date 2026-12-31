@@ -732,7 +732,7 @@ impl Instances {
                 ref app_id,
                 ref owned,
                 ..
-            } if app_id == &rule.application && owned == &rule.owned => identity,
+            } if app_id == rule.application && owned == rule.owned => identity,
             Identity::Unknown(_) => identity,
             Identity::Jailed { .. } | Identity::Launcher => {
                 Identity::Unknown("jail lineage disagrees with the kernel application UID".into())
@@ -1727,7 +1727,7 @@ mod tests {
             "td-accounts-v1\napplication\tfirefox\t65536\napplication\tmail\t65537\n",
         )
         .unwrap();
-        let instances = Instances::for_session(policy);
+        let mut instances = Instances::for_session(policy);
         for (uid, app, grants) in [
             (65537, "firefox", vec!["org.mozilla.firefox".into()]),
             (0, "firefox", vec!["org.mozilla.firefox".into()]),
@@ -1743,9 +1743,23 @@ mod tests {
             assert!(instances.granted("one").is_none());
         }
         let request =
-            registration_with("one", "firefox", vec![], vec!["org.mozilla.firefox".into()]);
+            || registration_with("one", "firefox", vec![], vec!["org.mozilla.firefox".into()]);
+        // Refuse the pending slot; the token reply uses caller stack storage.
+        instances.storage = allocation::Alloc::new(0);
+        assert!(matches!(
+            instances.open_into(
+                &table,
+                request(),
+                65536,
+                table.caller(900),
+                &mut [0; crate::auth::GUID_LEN],
+            ),
+            Err(GrantError::NoMemory)
+        ));
+        assert_eq!(instances.pending_count(), 0);
+        instances.storage = allocation::Alloc::UNLIMITED;
         let token = instances
-            .open(&table, request, 65536, table.caller(900))
+            .open(&table, request(), 65536, table.caller(900))
             .unwrap();
         instances
             .complete(&table, &token, 100, 65536, table.caller(900))

@@ -1,7 +1,7 @@
 # Production allocation debt: path, operation, count. See td-alloc/DESIGN.md.
 td-busd/src/app_policy.rs	allocating-conversion	8
 td-busd/src/app_policy.rs	allocation-macro	6
-td-busd/src/app_policy.rs	unchecked-growth-or-clone	8
+td-busd/src/app_policy.rs	unchecked-growth-or-clone	6
 td-busd/src/auth.rs	unchecked-growth-or-clone	1
 td-busd/src/bus_client.rs	allocating-conversion	4
 td-busd/src/bus_client.rs	allocation-macro	3
