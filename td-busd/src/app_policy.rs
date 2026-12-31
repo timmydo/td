@@ -383,16 +383,16 @@ impl Policy {
         app: &str,
         services: &[String],
         owned: &[String],
-    ) -> Result<(), String> {
-        let rule = self
-            .for_name(app)
-            .ok_or("application is absent from deployment policy")?;
+    ) -> Result<(), &'static str> {
+        const ABSENT: &str = "application is absent from deployment policy";
+        let rule = self.declarations.row(app).ok_or(ABSENT)?;
+        let account = self.account(app).ok_or(ABSENT)?;
         // Only the assigned kernel identity may register the installed name.
-        if uid != rule.uid {
-            return Err("kernel UID does not own this application identity".into());
+        if uid != account {
+            return Err("kernel UID does not own this application identity");
         }
         if !services.is_empty() || owned != rule.owned {
-            return Err("registration differs from the immutable application grants".into());
+            return Err("registration differs from the immutable application grants");
         }
         Ok(())
     }

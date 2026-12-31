@@ -1081,6 +1081,14 @@ pending instance descends from the pid that opened it. The registrant
 itself is excluded, or the broker would deny the connection whose next
 message is `Complete`.
 
+The broker writes each registration token into the caller's fixed
+buffer and retains it inline in the pending entry. It reserves that
+entry before publication and a live entry before consuming the token.
+If either reservation fails, that connection closes. A pending
+registration remains available to the same proved caller until the
+usual deadline. Ordinary refusals use no registry storage. The broker
+formats the reason into a fixed buffer only when a reply was requested.
+
 The deadline is swept by `Register` and by `Complete` as well as by
 `resolve`. Without that a token older than the deadline completes
 whenever no `resolve` happened to sweep it first, which makes the

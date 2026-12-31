@@ -25,7 +25,7 @@ use crate::allocation::{self, Alloc};
 use crate::auth::{Guid, Handshake, PeerIdentity, GUID_LEN};
 use crate::bus_client;
 use crate::lineage::{
-    Caller, Identity, Instances, Named, Procfs, Reading, RealProcfs, Registration, Stat,
+    Caller, GrantError, Identity, Instances, Named, Procfs, Reading, RealProcfs, Registration, Stat,
 };
 use crate::message;
 use crate::policy;
@@ -2036,17 +2036,19 @@ impl<'a> Connection<'a> {
                 wants_reply,
             );
         };
-        match self
-            .instances
-            .open(&RealProcfs, registration, self.credential.uid, registrant)
-        {
-            Ok(token) if wants_reply => {
-                self.answer(message, "s", move |writer| writer.string(&token))
-            }
+        let mut reply = [0; GUID_LEN];
+        match self.instances.open_into(
+            &RealProcfs,
+            registration,
+            self.credential.uid,
+            registrant,
+            &mut reply,
+        ) {
+            Ok(token) if wants_reply => self.answer(message, "s", |writer| writer.string(token)),
             // A registrant that asked for no reply has still registered; it
             // simply cannot use what it did not wait for.
             Ok(_) => Ok(()),
-            Err(why) => self.refuse_if_wanted(message, "td.Jail1.Error.Refused", &why, wants_reply),
+            Err(why) => self.refuse_registration(message, why, wants_reply),
         }
     }
 
@@ -2086,8 +2088,28 @@ impl<'a> Connection<'a> {
         {
             Ok(()) if wants_reply => self.answer(message, "", |_| Ok(())),
             Ok(()) => Ok(()),
-            Err(why) => self.refuse_if_wanted(message, "td.Jail1.Error.Refused", &why, wants_reply),
+            Err(why) => self.refuse_registration(message, why, wants_reply),
         }
+    }
+
+    fn refuse_registration(
+        &mut self,
+        message: &message::Message<'_>,
+        why: GrantError,
+        wants_reply: bool,
+    ) -> Result<(), Ended> {
+        if matches!(why, GrantError::NoMemory) {
+            return Err(Ended::NoGrantMemory);
+        }
+        if !wants_reply {
+            return Ok(());
+        }
+        // A refusal includes at most one validated instance name or
+        // two decimal process or user IDs.
+        let mut text = [0; MAX_INSTANCE_NAME + 128];
+        let reason = allocation::format_into(&mut text, format_args!("{why}"))
+            .unwrap_or("registration refused");
+        self.refuse(message, "td.Jail1.Error.Refused", reason)
     }
 
     /// The kernel's word on whoever owns `name`, or `None` for a name that is
@@ -6062,6 +6084,20 @@ mod tests {
         let _ = std::io::stdin().read_to_end(&mut ignored);
     }
 
+    fn waiting_child() -> std::io::Result<std::process::Child> {
+        std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "transport::tests::a_child_that_waits_for_its_parent",
+                "--nocapture",
+            ])
+            .env("TD_BUSD_TEST_CHILD", "1")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+    }
+
     /// Phase two, completed for real, over the wire.
     ///
     /// The registry's rule is that a registrant may bind its own CHILD, so a
@@ -6073,21 +6109,7 @@ mod tests {
     /// a broker that refused every completion would pass the wire suite.
     #[test]
     fn a_registration_completes_over_the_bus_for_a_real_child() {
-        let Ok(executable) = std::env::current_exe() else {
-            return;
-        };
-        let child = std::process::Command::new(executable)
-            .args([
-                "--exact",
-                "transport::tests::a_child_that_waits_for_its_parent",
-                "--nocapture",
-            ])
-            .env("TD_BUSD_TEST_CHILD", "1")
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
-        let Ok(mut child) = child else {
+        let Ok(mut child) = waiting_child() else {
             return;
         };
         let held = child.stdin.take();
@@ -10366,6 +10388,83 @@ mod tests {
         let frame = app.frame();
         let (arrived, _) = message::decode(&frame, 0).expect("decode the call");
         assert_eq!(arrived.fields.destination, Some(remote));
+    }
+
+    #[test]
+    fn registration_storage_failure_closes_only_for_missing_slots() {
+        if !pidfd_available() {
+            return;
+        }
+        let bus = Bus::new();
+        let quota = Quota::new();
+        let frame = register_call("fixture", "org.td.One", 2);
+        let (request, _) = message::decode(&frame, 0).unwrap();
+        for permits in [0, 1] {
+            let instances = Instances::with_storage(permits);
+            let (_client, server) = UnixStream::pair().unwrap();
+            let mut caller =
+                Connection::accept(server, Guid::new(GUID).unwrap(), &quota, &bus, &instances)
+                    .unwrap();
+            caller.unique = Some(":1.1".to_string());
+            if permits == 0 {
+                assert!(matches!(
+                    caller.jail_register(&request, true),
+                    Err(Ended::NoGrantMemory)
+                ));
+                assert_eq!(caller.outbox.frames_pending(), 0);
+                assert_eq!(instances.pending_count(), 0);
+                continue;
+            }
+            caller.jail_register(&request, true).unwrap();
+            let answer = caller.outbox.take().unwrap();
+            caller.outbox.finished(answer.bytes.len(), 0);
+            let (reply, _) = message::decode(&answer.bytes, 0).unwrap();
+            let token = reply
+                .args()
+                .first()
+                .and_then(crate::wire::Value::as_str)
+                .unwrap();
+            assert_eq!(token.len(), GUID_LEN);
+            // A duplicate and a missing pid are ordinary refusals even
+            // when the pending entry used the last registry allowance.
+            caller.jail_register(&request, false).unwrap();
+            assert_eq!(caller.outbox.frames_pending(), 0);
+            caller.jail_register(&request, true).unwrap();
+            let refused = caller.outbox.take().unwrap();
+            assert_eq!(
+                error_of(&refused.bytes).as_deref(),
+                Some("td.Jail1.Error.Refused")
+            );
+            caller.outbox.finished(refused.bytes.len(), 0);
+            let complete = |pid| {
+                jail_call("Complete", 3, "su", |writer| {
+                    writer.string(token)?;
+                    writer.uint32(pid);
+                    Ok(())
+                })
+            };
+            let missing = complete(0);
+            let (missing, _) = message::decode(&missing, 0).unwrap();
+            caller.jail_complete(&missing, false).unwrap();
+            assert_eq!(caller.outbox.frames_pending(), 0);
+            let mut child = waiting_child().unwrap();
+            let frame = complete(child.id());
+            let (request, _) = message::decode(&frame, 0).unwrap();
+            let result = caller.jail_complete(&request, true);
+            child.wait().unwrap();
+            assert!(matches!(result, Err(Ended::NoGrantMemory)));
+            assert_eq!(caller.outbox.frames_pending(), 0);
+            assert_eq!(instances.pending_count(), 1);
+        }
+
+        let instances = Instances::with_storage(1);
+        let (_client, server) = UnixStream::pair().unwrap();
+        let mut caller =
+            Connection::accept(server, Guid::new(GUID).unwrap(), &quota, &bus, &instances).unwrap();
+        caller.unique = Some(":1.1".to_string());
+        caller.jail_register(&request, false).unwrap();
+        assert_eq!(instances.pending_count(), 1);
+        assert_eq!(caller.outbox.frames_pending(), 0);
     }
 
     #[test]

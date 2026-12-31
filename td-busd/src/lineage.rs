@@ -77,6 +77,7 @@
 //! read and the walk, and the walk's own re-read of hop zero would then find
 //! the impostor's start time unchanged and pass.
 
+use crate::allocation;
 use std::collections::BTreeSet;
 use std::os::fd::RawFd;
 use std::sync::Mutex;
@@ -134,10 +135,7 @@ pub enum Identity {
 impl Identity {
     /// Carry the decision made at accept into the peer directory, including
     /// all grants. A partial copy must never become a new policy decision.
-    pub(crate) fn copy_in(
-        &self,
-        admission: &crate::allocation::Alloc,
-    ) -> Result<Self, crate::allocation::Error> {
+    pub(crate) fn copy_in(&self, admission: &allocation::Alloc) -> Result<Self, allocation::Error> {
         use crate::allocation::{push_in, string_in, with_capacity_in};
         Ok(match self {
             Self::Launcher => Self::Launcher,
@@ -414,7 +412,7 @@ pub struct Instance {
 
 /// What phase one is told about an instance.
 ///
-/// A struct rather than four more parameters on `open`, and the reason is the
+/// A struct rather than four more parameters on `open_into`, and the reason is the
 /// pair of `Vec<String>` fields: as positional arguments they are adjacent and
 /// interchangeable, so a caller that swapped them would compile — and the
 /// mistake it makes, granting an instance ownership of the names it meant to
@@ -471,7 +469,7 @@ pub const PENDING_LIFETIME: Duration = Duration::from_secs(60);
 /// nothing.
 #[derive(Debug, Clone)]
 struct Pending {
-    token: String,
+    token: [u8; crate::auth::GUID_LEN],
     instance: String,
     app_id: String,
     services: Vec<String>,
@@ -510,6 +508,73 @@ struct Pending {
     registrant: Caller,
 }
 
+#[derive(Debug)]
+pub enum GrantError {
+    NoMemory,
+    Refused(&'static str),
+    ServicesFull,
+    GrantsFull,
+    InstancesFull,
+    Duplicate(String),
+    Gone(i32),
+    Unreadable(i32),
+    UidChanged(u32, u32),
+    PidChanged(i32, i32),
+    RegistrantEnded(i32),
+    NotChild(i32),
+    AlreadyBound(i32),
+    Randomness(std::io::ErrorKind),
+}
+
+impl From<allocation::Error> for GrantError {
+    fn from(_: allocation::Error) -> Self {
+        Self::NoMemory
+    }
+}
+
+impl From<&'static str> for GrantError {
+    fn from(reason: &'static str) -> Self {
+        Self::Refused(reason)
+    }
+}
+
+impl std::fmt::Display for GrantError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoMemory => f.write_str("jail registration storage unavailable"),
+            Self::Refused(reason) => f.write_str(reason),
+            Self::ServicesFull => write!(
+                f,
+                "an instance may predeclare at most {MAX_SERVICES} service names"
+            ),
+            Self::GrantsFull => write!(
+                f,
+                "an instance may be granted at most {MAX_OWNED_NAMES} well-known names"
+            ),
+            Self::InstancesFull => write!(f, "already tracking {MAX_INSTANCES} instances"),
+            Self::Duplicate(instance) => write!(f, "instance \"{instance}\" is already registered"),
+            Self::Gone(pid) => write!(f, "pid {pid} does not exist"),
+            Self::Unreadable(pid) => write!(f, "pid {pid} has no readable /proc entry"),
+            Self::UidChanged(from, to) => write!(
+                f,
+                "registration was opened by uid {from} and completed by uid {to}"
+            ),
+            Self::PidChanged(from, to) => write!(
+                f,
+                "registration was opened by pid {from} and completed by pid {to}"
+            ),
+            Self::RegistrantEnded(pid) => write!(
+                f,
+                "the process that opened this registration at pid {pid} has ended, \
+                and that pid now belongs to something else"
+            ),
+            Self::NotChild(pid) => write!(f, "pid {pid} is not a child of the registering process"),
+            Self::AlreadyBound(pid) => write!(f, "pid {pid} is already bound to an instance"),
+            Self::Randomness(kind) => write!(f, "no randomness for a registration token: {kind}"),
+        }
+    }
+}
+
 /// Every instance the broker knows, pending and complete.
 ///
 /// Registration is two-phase because the pid does not exist when the instance
@@ -521,6 +586,7 @@ struct Pending {
 /// yet contain the instance — it fails closed, as applications/bus.md requires, rather than
 /// being queued.
 pub struct Instances {
+    storage: allocation::Alloc,
     inner: Mutex<State>,
     policy: Option<crate::app_policy::Policy>,
 }
@@ -570,13 +636,23 @@ impl Default for Instances {
 impl Instances {
     pub fn new() -> Self {
         Self {
+            storage: allocation::Alloc::UNLIMITED,
             inner: Mutex::new(State::default()),
             policy: None,
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_storage(permits: usize) -> Self {
+        Self {
+            storage: allocation::Alloc::new(permits),
+            ..Self::new()
+        }
+    }
+
     pub fn for_session(policy: crate::app_policy::Policy) -> Self {
         Self {
+            storage: allocation::Alloc::UNLIMITED,
             inner: Mutex::new(State::default()),
             policy: Some(policy),
         }
@@ -625,26 +701,41 @@ impl Instances {
     /// because its pid is what `Complete` was going to carry. A live jail with
     /// no registration on record is exactly the `Unconfined` answer applications/portals.md exists
     /// to prevent. See `fresh_token`.
+    pub fn open_into<'a>(
+        &self,
+        procfs: &dyn Procfs,
+        registration: Registration,
+        uid: u32,
+        registrant: Caller,
+        reply: &'a mut [u8; crate::auth::GUID_LEN],
+    ) -> Result<&'a str, GrantError> {
+        self.open_at(procfs, registration, uid, registrant, Instant::now(), reply)
+    }
+
+    // Tests keep several receipts alive across independent requests.
+    #[cfg(test)]
     pub fn open(
         &self,
         procfs: &dyn Procfs,
         registration: Registration,
         uid: u32,
         registrant: Caller,
-    ) -> Result<String, String> {
-        self.open_at(procfs, registration, uid, registrant, Instant::now())
+    ) -> Result<String, GrantError> {
+        let mut reply = [0; crate::auth::GUID_LEN];
+        self.open_into(procfs, registration, uid, registrant, &mut reply)
+            .map(str::to_owned)
     }
 
-    /// `open` with the clock supplied, so the sweep it performs can be
-    /// asserted rather than waited for.
-    fn open_at(
+    /// Supply the clock so the sweep can be asserted without waiting.
+    fn open_at<'a>(
         &self,
         procfs: &dyn Procfs,
         registration: Registration,
         uid: u32,
         registrant: Caller,
         now: Instant,
-    ) -> Result<String, String> {
+        reply: &'a mut [u8; crate::auth::GUID_LEN],
+    ) -> Result<&'a str, GrantError> {
         if let Some(policy) = &self.policy {
             policy.registration(
                 uid,
@@ -660,18 +751,18 @@ impl Instances {
             owned,
         } = registration;
         if services.len() > MAX_SERVICES {
-            return Err(format!(
-                "an instance may predeclare at most {MAX_SERVICES} service names"
-            ));
+            return Err(GrantError::ServicesFull);
         }
         if owned.len() > MAX_OWNED_NAMES {
-            return Err(format!(
-                "an instance may be granted at most {MAX_OWNED_NAMES} well-known names"
-            ));
+            return Err(GrantError::GrantsFull);
         }
         // Read outside the lock: it touches a device file, and the registry is
         // on the accept path.
-        let token = fresh_token()?;
+        let reply = fresh_token(reply)?;
+        let token = reply
+            .as_bytes()
+            .try_into()
+            .map_err(|_| "wrong registration token length")?;
         // BOTH sides of the ceiling are swept, not just the pending one. A
         // draft swept only pendings, and a review pointed out that leaves the
         // identical ratchet in the neighbouring collection: an instance whose
@@ -683,31 +774,35 @@ impl Instances {
         let mut state = self
             .inner
             .lock()
-            .map_err(|_| "the instance registry is poisoned".to_string())?;
+            .map_err(|_| "the instance registry is poisoned")?;
         // Registrations that were abandoned do not get to hold slots. Without
         // this the ceiling is a one-way ratchet: `resolve` is the only other
         // sweep, so 64 half-finished registrations refuse every launch until
         // some connection happens to arrive.
         sweep_pending(&mut state, now);
         if state.pending.len() + state.live.len() >= MAX_INSTANCES {
-            return Err(format!("already tracking {MAX_INSTANCES} instances"));
+            return Err(GrantError::InstancesFull);
         }
         if state.pending.iter().any(|p| p.instance == instance)
             || state.live.iter().any(|i| i.instance == instance)
         {
-            return Err(format!("instance {instance:?} is already registered"));
+            return Err(GrantError::Duplicate(instance));
         }
-        state.pending.push(Pending {
-            token: token.clone(),
-            instance,
-            app_id,
-            services,
-            owned,
-            uid,
-            opened: now,
-            registrant,
-        });
-        Ok(token)
+        allocation::push_in(
+            &self.storage,
+            &mut state.pending,
+            Pending {
+                token,
+                instance,
+                app_id,
+                services,
+                owned,
+                uid,
+                opened: now,
+                registrant,
+            },
+        )?;
+        Ok(reply)
     }
 
     /// Phase two: bind a pid to the instance the token opened.
@@ -755,7 +850,7 @@ impl Instances {
         pid: i32,
         uid: u32,
         completer: Caller,
-    ) -> Result<(), String> {
+    ) -> Result<(), GrantError> {
         self.complete_at(procfs, token, pid, uid, completer, Instant::now())
     }
 
@@ -770,7 +865,7 @@ impl Instances {
         uid: u32,
         completer: Caller,
         now: Instant,
-    ) -> Result<(), String> {
+    ) -> Result<(), GrantError> {
         // No `pid <= 0` guard. The wire converts from `u32`, so only zero can
         // arrive, and `/proc/0/stat` answers `ENOENT` like any other absent
         // pid — the read below refuses it with a reason rather than a special
@@ -783,27 +878,28 @@ impl Instances {
         // consume the token.
         let stat = match procfs.stat(pid) {
             Reading::Of(stat) => stat,
-            Reading::Gone => return Err(format!("pid {pid} does not exist")),
-            Reading::Unreadable => return Err(format!("pid {pid} has no readable /proc entry")),
+            Reading::Gone => return Err(GrantError::Gone(pid)),
+            Reading::Unreadable => return Err(GrantError::Unreadable(pid)),
         };
         let mut state = self
             .inner
             .lock()
-            .map_err(|_| "the instance registry is poisoned".to_string())?;
+            .map_err(|_| "the instance registry is poisoned")?;
         // A token that stood too long is gone before it is looked up, rather
         // than surviving until some connection happens to sweep.
         sweep_pending(&mut state, now);
-        let Some(at) = state.pending.iter().position(|p| p.token == token) else {
-            return Err("no registration is open under that token".to_string());
+        let Some(at) = state
+            .pending
+            .iter()
+            .position(|p| p.token == token.as_bytes())
+        else {
+            return Err("no registration is open under that token".into());
         };
         let Some(pending) = state.pending.get(at) else {
-            return Err("no registration is open under that token".to_string());
+            return Err("no registration is open under that token".into());
         };
         if pending.uid != uid {
-            return Err(format!(
-                "registration was opened by uid {} and completed by uid {uid}",
-                pending.uid
-            ));
+            return Err(GrantError::UidChanged(pending.uid, uid));
         }
         // The process, not the connection — see this method's doc comment.
         //
@@ -822,17 +918,13 @@ impl Instances {
         // would then complete somebody else's token -- and every test at the
         // time differed in both. The cross-product case is pinned below.
         if pending.registrant.pid != completer.pid {
-            return Err(format!(
-                "registration was opened by pid {} and completed by pid {}",
-                pending.registrant.pid, completer.pid
+            return Err(GrantError::PidChanged(
+                pending.registrant.pid,
+                completer.pid,
             ));
         }
         if pending.registrant.starttime != completer.starttime {
-            return Err(format!(
-                "the process that opened this registration at pid {} has ended, \
-                 and that pid now belongs to something else",
-                pending.registrant.pid
-            ));
+            return Err(GrantError::RegistrantEnded(pending.registrant.pid));
         }
         // A child of the COMPLETER, which the two checks above have just
         // established is the process that opened. The child's own pid stays a
@@ -843,24 +935,27 @@ impl Instances {
         // mislabelling a process it already owns, which is applications/bus.md's v1 exposure,
         // rather than reaching one it does not.
         if stat.ppid != completer.pid {
-            return Err(format!(
-                "pid {pid} is not a child of the registering process"
-            ));
+            return Err(GrantError::NotChild(pid));
         }
         if state.live.iter().any(|i| i.pid == pid) {
-            return Err(format!("pid {pid} is already bound to an instance"));
+            return Err(GrantError::AlreadyBound(pid));
         }
-        // Consumed on completion, so a second attempt to bind a pid to this
-        // instance finds no token rather than replacing the record.
+        // Reserve before consuming the token. Under this lock the following
+        // push uses the reserved slot without asking for another allowance.
+        allocation::reserve_vec(&self.storage, &mut state.live, 1)?;
         let pending = state.pending.swap_remove(at);
-        state.live.push(Instance {
-            instance: pending.instance,
-            app_id: pending.app_id,
-            pid,
-            starttime: stat.starttime,
-            services: pending.services,
-            owned: pending.owned,
-        });
+        allocation::push_in(
+            &self.storage,
+            &mut state.live,
+            Instance {
+                instance: pending.instance,
+                app_id: pending.app_id,
+                pid,
+                starttime: stat.starttime,
+                services: pending.services,
+                owned: pending.owned,
+            },
+        )?;
         Ok(())
     }
 
@@ -1112,20 +1207,14 @@ fn sweep_pending(state: &mut State, now: Instant) {
 /// A fresh one-shot registration token: 16 bytes of `/dev/urandom`, hex.
 ///
 /// A draft used a monotone counter and the instance name. That is derivable —
-/// a peer's own registrations tell it the counter, and `open`'s two distinct
-/// refusals are a name oracle — and `open` says why a derivable token is not
+/// a peer's own registrations tell it the counter, and `open_into`'s two distinct
+/// refusals are a name oracle — and `open_into` says why a derivable token is not
 /// merely untidy.
 ///
 /// An unreadable `/dev/urandom` refuses the registration rather than falling
 /// back, because every fallback is a predictable token.
-fn fresh_token() -> Result<String, String> {
-    use std::io::Read;
-    let mut file = std::fs::File::open("/dev/urandom")
-        .map_err(|why| format!("no randomness for a registration token: {why}"))?;
-    let mut bytes = [0u8; 16];
-    file.read_exact(&mut bytes)
-        .map_err(|why| format!("no randomness for a registration token: {why}"))?;
-    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+fn fresh_token(token: &mut [u8; crate::auth::GUID_LEN]) -> Result<&str, GrantError> {
+    crate::transport::guid_text(token).map_err(|why| GrantError::Randomness(why.kind()))
 }
 
 /// One hop of the walk, as it was seen on the way up.
@@ -1629,6 +1718,76 @@ mod tests {
     }
 
     #[test]
+    fn refused_open_storage_leaves_no_pending_token() {
+        let table = Table::with(&[(900, 1, 90), (100, 900, 95)]);
+        let caller = table.caller(900);
+        let mut instances = Instances::new();
+        let request = || {
+            registration_with(
+                "one",
+                "org.td.One",
+                Vec::new(),
+                vec!["org.example.Exact".into()],
+            )
+        };
+
+        instances.storage = allocation::Alloc::new(0);
+        assert!(matches!(
+            instances.open(&table, request(), 1000, caller),
+            Err(GrantError::NoMemory)
+        ));
+        assert_eq!(instances.pending_count(), 0);
+
+        instances.storage = allocation::Alloc::new(1);
+        assert!(instances.open(&table, request(), 1000, caller).is_ok());
+        let why = instances.open(&table, request(), 1000, caller).unwrap_err();
+        assert_eq!(why.to_string(), "instance \"one\" is already registered");
+        assert_eq!(instances.pending_count(), 1);
+    }
+
+    #[test]
+    fn refused_complete_storage_preserves_the_pending_token() {
+        let table = Table::with(&[(900, 1, 90), (100, 900, 95)]);
+        let caller = table.caller(900);
+        let mut instances = Instances::new();
+        let request = || {
+            registration_with(
+                "one",
+                "org.td.One",
+                Vec::new(),
+                vec!["org.example.Exact".into()],
+            )
+        };
+
+        instances.storage = allocation::Alloc::new(1);
+        let token = instances.open(&table, request(), 1000, caller).unwrap();
+        assert!(matches!(
+            instances.complete(&table, &token, 100, 1000, caller),
+            Err(GrantError::NoMemory)
+        ));
+        assert_eq!(instances.pending_count(), 1);
+        assert_eq!(instances.live_count(), 0);
+
+        instances.storage = allocation::Alloc::UNLIMITED;
+        instances
+            .complete(&table, &token, 100, 1000, caller)
+            .unwrap();
+        assert_eq!(instances.pending_count(), 0);
+        assert_eq!(instances.live_count(), 1);
+        assert_eq!(
+            instances.resolve(&table, 100),
+            Identity::Jailed {
+                instance: "one".into(),
+                app_id: "org.td.One".into(),
+                owned: vec!["org.example.Exact".into()],
+            }
+        );
+        assert!(instances
+            .complete(&table, &token, 100, 1000, caller)
+            .is_err());
+    }
+
+    #[test]
     fn a_descendant_of_a_registered_stage_two_is_that_instance() {
         // 1 <- 100 (stage 2) <- 200 (the app) <- 300 (a child of the app)
         let table = Table::with(&[(1, 0, 1), (100, 1, 10), (200, 100, 20), (300, 200, 30)]);
@@ -1982,7 +2141,7 @@ mod tests {
         let clash = instances
             .complete(&table, &second, 100, 1000, table.caller(900))
             .expect_err("two instances bound the same pid");
-        assert!(clash.contains("already bound"), "{clash}");
+        assert!(clash.to_string().contains("already bound"), "{clash}");
     }
 
     /// The walk is bounded. A `/proc` deep enough to exhaust it is refused
@@ -2068,7 +2227,7 @@ mod tests {
             let error = instances
                 .complete(&table, &token, stranger, 1000, table.caller(900))
                 .expect_err("a stranger's pid completed the registration");
-            assert!(error.contains("not a child"), "{error}");
+            assert!(error.to_string().contains("not a child"), "{error}");
         }
         // The token survives every refusal, or a failed attempt would be a way
         // to deny somebody else's launch.
@@ -2097,7 +2256,10 @@ mod tests {
         let error = instances
             .complete(&table, &token, 100, 1000, table.caller(901))
             .expect_err("another connection completed the registration");
-        assert!(error.contains("completed by pid 901"), "{error}");
+        assert!(
+            error.to_string().contains("completed by pid 901"),
+            "{error}"
+        );
     }
 
     /// The registrant's pid was handed on between the two phases, and the
@@ -2135,7 +2297,10 @@ mod tests {
         let error = instances
             .complete(&table, &token, 100, 1000, table.caller(900))
             .expect_err("a stranger wearing the registrant's pid completed it");
-        assert!(error.contains("now belongs to something else"), "{error}");
+        assert!(
+            error.to_string().contains("now belongs to something else"),
+            "{error}"
+        );
 
         // The registration is not consumed by the refusal. It belongs to a
         // process that has ended, so it expires on its own clock rather than
@@ -2169,7 +2334,10 @@ mod tests {
         let error = instances
             .complete(&table, &token, 100, 1000, table.caller(901))
             .expect_err("a same-aged stranger completed the registration");
-        assert!(error.contains("completed by pid 901"), "{error}");
+        assert!(
+            error.to_string().contains("completed by pid 901"),
+            "{error}"
+        );
         assert_eq!(instances.pending_count(), 1, "the token was consumed");
     }
 
@@ -2203,7 +2371,10 @@ mod tests {
             let error = instances
                 .complete(&table, &token, 100, 1000, table.caller(900))
                 .expect_err("a process of another age completed the registration");
-            assert!(error.contains("now belongs to something else"), "{error}");
+            assert!(
+                error.to_string().contains("now belongs to something else"),
+                "{error}"
+            );
         }
     }
 
@@ -2230,14 +2401,17 @@ mod tests {
         let error = instances
             .complete_at(&table, &token, 100, 1000, table.caller(900), later)
             .expect_err("an expired registration completed");
-        assert!(error.contains("no registration is open"), "{error}");
+        assert!(
+            error.to_string().contains("no registration is open"),
+            "{error}"
+        );
         assert_eq!(instances.live_count(), 0);
     }
 
     /// The token is a secret, not a serial number.
     ///
     /// A draft used a counter and the instance name, which a peer can derive:
-    /// its own registrations tell it the counter and `open`'s two distinct
+    /// its own registrations tell it the counter and `open_into`'s two distinct
     /// refusals are a name oracle. Guessing one lets an attacker CONSUME
     /// somebody else's in-flight registration, after which the real stage 1
     /// fails — with stage 2 already spawned and no record of it.
@@ -2673,7 +2847,7 @@ mod tests {
         let error = instances
             .complete(&table, &token, 700, 1000, table.caller(900))
             .expect_err("a pid with no /proc entry must not complete");
-        assert!(error.contains("does not exist"), "{error}");
+        assert!(error.to_string().contains("does not exist"), "{error}");
 
         // And a pid the broker merely could not READ does not complete
         // either: the record's start time would have to be invented.
@@ -2681,7 +2855,10 @@ mod tests {
         let error = instances
             .complete(&table, &token, 100, 1000, table.caller(900))
             .expect_err("an unreadable pid must not complete");
-        assert!(error.contains("no readable /proc entry"), "{error}");
+        assert!(
+            error.to_string().contains("no readable /proc entry"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -2913,6 +3090,7 @@ mod tests {
                 1000,
                 table.caller(900),
                 later,
+                &mut [0; crate::auth::GUID_LEN],
             )
             .expect("the abandoned registrations no longer hold their slots");
         assert_eq!(instances.pending_count(), 1);

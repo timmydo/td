@@ -11,9 +11,9 @@ td-busd/src/bus_client.rs	allocation-macro	3
 td-busd/src/corpus.rs	allocating-conversion	13
 td-busd/src/corpus.rs	allocation-macro	94
 td-busd/src/corpus.rs	unchecked-growth-or-clone	12
-td-busd/src/lineage.rs	allocating-conversion	13
-td-busd/src/lineage.rs	allocation-macro	31
-td-busd/src/lineage.rs	unchecked-growth-or-clone	14
+td-busd/src/lineage.rs	allocating-conversion	8
+td-busd/src/lineage.rs	allocation-macro	17
+td-busd/src/lineage.rs	unchecked-growth-or-clone	11
 td-busd/src/main.rs	allocating-conversion	1
 td-busd/src/main.rs	allocation-macro	12
 td-busd/src/main.rs	direct-reservation	1
