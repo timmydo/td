@@ -435,44 +435,72 @@ pub struct IdentifiedPeer {
     authentication: PeerIdentity,
 }
 
-enum PeerUidMap {
+enum PeerUidMap<'a> {
     SameNamespace,
-    Extent(Vec<u8>),
+    Extent(&'a [u8]),
+}
+
+#[derive(Debug)]
+enum MapError {
+    Read(io::ErrorKind),
+    Invalid(&'static str),
+}
+
+impl From<io::Error> for MapError {
+    fn from(error: io::Error) -> Self {
+        Self::Read(error.kind())
+    }
+}
+
+type MapStorage = [u8; crate::auth::MAX_UID_MAP_BYTES + 1];
+
+fn read_map_bytes(bytes: &mut MapStorage, mut input: impl io::Read) -> io::Result<&[u8]> {
+    let used = crate::lineage::fill(bytes, &mut input)?;
+    bytes
+        .get(..used)
+        .ok_or_else(|| io::ErrorKind::InvalidData.into())
+}
+
+fn peer_extent(bytes: &[u8]) -> Result<PeerUidMap<'_>, MapError> {
+    if bytes.len() > crate::auth::MAX_UID_MAP_BYTES {
+        return Err(MapError::Invalid("the peer UID map is too long"));
+    }
+    Ok(PeerUidMap::Extent(bytes))
 }
 
 /// A same-namespace UID map reports its parent column. In a remapped broker,
 /// prove namespace equality before interpreting that column as broker UIDs.
-fn read_peer_uid_map(pid: i32) -> io::Result<PeerUidMap> {
-    use std::io::Read;
-    fn bounded(path: &str) -> io::Result<Vec<u8>> {
-        let mut bytes = Vec::new();
-        fs::File::open(path)?
-            .take(crate::auth::MAX_UID_MAP_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)?;
-        Ok(bytes)
+fn read_peer_uid_map(pid: i32, bytes: &mut MapStorage) -> Result<PeerUidMap<'_>, MapError> {
+    // An oversized broker map still requires the namespace comparison.
+    let identity = crate::auth::broker_uid_map_is_identity(read_map_bytes(
+        bytes,
+        fs::File::open("/proc/self/uid_map")?,
+    )?);
+    fn load(pid: i32, bytes: &mut MapStorage) -> io::Result<&[u8]> {
+        let mut path = [0; b"/proc/-2147483648/uid_map".len()];
+        let path = allocation::format_into(&mut path, format_args!("/proc/{pid}/uid_map"))
+            .map_err(|_| io::ErrorKind::InvalidInput)?;
+        read_map_bytes(bytes, fs::File::open(path)?)
     }
-    if !crate::auth::broker_uid_map_is_identity(&bounded("/proc/self/uid_map")?) {
-        let own = fs::File::open("/proc/self/ns/user")?;
-        let path = format!("/proc/{pid}/ns/user");
-        let peer = fs::File::open(&path)?;
-        return read_namespace_map(
-            &own,
-            &peer,
-            || bounded(&format!("/proc/{pid}/uid_map")),
-            || fs::metadata(&path),
-        );
+    if identity {
+        return peer_extent(load(pid, bytes)?);
     }
-    bounded(&format!("/proc/{pid}/uid_map")).map(PeerUidMap::Extent)
+    let own = fs::File::open("/proc/self/ns/user")?;
+    let mut path = [0; b"/proc/-2147483648/ns/user".len()];
+    let path = allocation::format_into(&mut path, format_args!("/proc/{pid}/ns/user"))
+        .map_err(|_| MapError::Invalid("the peer namespace path is too long"))?;
+    let peer = fs::File::open(path)?;
+    read_namespace_map(&own, &peer, || load(pid, bytes), || fs::metadata(path))
 }
 
 /// Keep namespace objects alive while sampling. A peer may enter a child
 /// namespace without changing its process pin; that is a different mapping.
-fn read_namespace_map(
+fn read_namespace_map<'m>(
     own: &fs::File,
     peer: &fs::File,
-    read_map: impl FnOnce() -> io::Result<Vec<u8>>,
+    read_map: impl FnOnce() -> io::Result<&'m [u8]>,
     current: impl FnOnce() -> io::Result<fs::Metadata>,
-) -> io::Result<PeerUidMap> {
+) -> Result<PeerUidMap<'m>, MapError> {
     let own = own.metadata()?;
     let before = peer.metadata()?;
     let identity = |metadata: &fs::Metadata| (metadata.dev(), metadata.ino());
@@ -480,16 +508,15 @@ fn read_namespace_map(
         PeerUidMap::SameNamespace
     } else {
         let bytes = read_map()?;
-        if crate::auth::broker_uid_map_is_identity(&bytes) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
+        if crate::auth::broker_uid_map_is_identity(bytes) {
+            return Err(MapError::Invalid(
                 "a remapped broker requires a count-one peer UID map",
             ));
         }
-        PeerUidMap::Extent(bytes)
+        peer_extent(bytes)?
     };
     if identity(&before) != identity(&current()?) {
-        return Err(io::Error::other(
+        return Err(MapError::Invalid(
             "peer user namespace changed during admission",
         ));
     }
@@ -1015,13 +1042,16 @@ impl Drop for Connection<'_> {
 impl<'a> Connection<'a> {
     /// Resolve the peer once, before admission as well as authentication.
     pub fn identify(stream: &UnixStream, instances: &Instances) -> io::Result<IdentifiedPeer> {
-        Self::identify_with_map(stream, instances, read_peer_uid_map)
+        let mut storage = [0; crate::auth::MAX_UID_MAP_BYTES + 1];
+        Self::identify_with_map(stream, instances, |pid| {
+            read_peer_uid_map(pid, &mut storage)
+        })
     }
 
-    fn identify_with_map(
+    fn identify_with_map<'m>(
         stream: &UnixStream,
         instances: &Instances,
-        read_map: impl FnOnce(i32) -> io::Result<PeerUidMap>,
+        read_map: impl FnOnce(i32) -> Result<PeerUidMap<'m>, MapError>,
     ) -> io::Result<IdentifiedPeer> {
         let credential = sys::peer_credential(stream)?;
         // Before the handshake, because this is the kernel's account of the
@@ -1059,8 +1089,14 @@ impl<'a> Connection<'a> {
                     authentication = resolved;
                     instances.resolve(&RealProcfs, pidfd.as_raw_fd())
                 }
-                Err(error) => {
-                    instances.unknown(format_args!("peer authentication identity failed: {error}"))
+                Err(MapError::Invalid(reason)) => {
+                    Identity::Unknown(std::borrow::Cow::Borrowed(reason))
+                }
+                Err(MapError::Read(io::ErrorKind::OutOfMemory)) => {
+                    Identity::Unknown(std::borrow::Cow::Borrowed("no memory for the peer UID map"))
+                }
+                Err(MapError::Read(kind)) => {
+                    instances.unknown(format_args!("peer authentication identity failed: {kind}"))
                 }
             },
             Err(why) => Self::unidentifiable(instances, &why),
@@ -1074,13 +1110,13 @@ impl<'a> Connection<'a> {
 
     /// Bracket the UID-map read with the same process pin used for lineage.
     /// The map selects only the EXTERNAL claim; it grants no application role.
-    fn peer_authentication(
+    fn peer_authentication<'m>(
         procfs: &dyn Procfs,
         pidfd: RawFd,
         credential: PeerCredential,
-        read_map: impl FnOnce(i32) -> io::Result<PeerUidMap>,
-    ) -> io::Result<PeerIdentity> {
-        let invalid = || io::Error::other("the peer process pin could not be established");
+        read_map: impl FnOnce(i32) -> Result<PeerUidMap<'m>, MapError>,
+    ) -> Result<PeerIdentity, MapError> {
+        let invalid = || MapError::Invalid("the peer process pin could not be established");
         let Named::Pid(pid) = procfs.named_by(pidfd) else {
             return Err(invalid());
         };
@@ -1089,13 +1125,11 @@ impl<'a> Connection<'a> {
         }
         let identity = match read_map(pid)? {
             PeerUidMap::SameNamespace => PeerIdentity::unmapped(credential.uid),
-            PeerUidMap::Extent(map) => PeerIdentity::from_uid_map(credential.uid, &map)
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "the peer UID map is malformed, unsupported or lacks UID coverage",
-                    )
-                })?,
+            PeerUidMap::Extent(map) => {
+                PeerIdentity::from_uid_map(credential.uid, map).ok_or(MapError::Invalid(
+                    "the peer UID map is malformed, unsupported or lacks UID coverage",
+                ))?
+            }
         };
         if procfs.named_by(pidfd) != Named::Pid(pid) {
             return Err(invalid());
@@ -12888,6 +12922,63 @@ mod tests {
     }
 
     #[test]
+    fn the_namespace_reader_refuses_a_full_map_plus_one_byte_then_recovers() {
+        let own = fs::File::open("/proc/self/ns/mnt").unwrap();
+        let peer = fs::File::open("/proc/self/ns/user").unwrap();
+        let mut bytes = [b' '; crate::auth::MAX_UID_MAP_BYTES + 1];
+        let extent = b"1000 65537 1\n";
+        let full = crate::auth::MAX_UID_MAP_BYTES;
+        bytes[full - extent.len()..full].copy_from_slice(extent);
+        let read =
+            |limit| read_namespace_map(&own, &peer, || Ok(&bytes[..limit]), || peer.metadata());
+        assert!(read(full + 1).is_err());
+        let PeerUidMap::Extent(map) = read(full).unwrap() else {
+            panic!("expected distinct namespaces");
+        };
+        assert!(PeerIdentity::from_uid_map(65537, map)
+            .unwrap()
+            .resolves(1000));
+    }
+
+    #[test]
+    fn uid_map_read_failure_discards_a_valid_prefix_before_the_next_peer() {
+        struct FailedTail;
+        impl io::Read for FailedTail {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::OutOfMemory.into())
+            }
+        }
+
+        let instances = Instances::new();
+        let mut storage = [0; crate::auth::MAX_UID_MAP_BYTES + 1];
+        let (_client, server) = UnixStream::pair().unwrap();
+        let uid = sys::peer_credential(&server).unwrap().uid;
+        let tail = format!("{uid} 1\n");
+        let map = format!("1000 {tail}");
+        let refused = Connection::identify_with_map(&server, &instances, |_| {
+            let source = io::Read::chain(map.as_bytes(), FailedTail);
+            peer_extent(read_map_bytes(&mut storage, source)?)
+        })
+        .unwrap();
+        assert!(matches!(
+            refused.identity,
+            Identity::Unknown(std::borrow::Cow::Borrowed(_))
+        ));
+        assert_eq!(refused.admission_key(), AdmissionKey::Unknown);
+        assert_eq!(&storage[..map.len()], map.as_bytes());
+
+        let (_next, server) = UnixStream::pair().unwrap();
+        let mapped = Connection::identify_with_map(&server, &instances, |_| {
+            let source = io::Read::chain(&b"42 "[..], tail.as_bytes());
+            peer_extent(read_map_bytes(&mut storage, source)?)
+        })
+        .unwrap();
+        assert!(!mapped.identity.is_unknown());
+        assert!(mapped.authentication.resolves(42));
+        assert_eq!(mapped.credential.uid, uid);
+    }
+
+    #[test]
     fn remapped_broker_refuses_namespace_changes_on_both_read_paths() {
         let peer = fs::File::open("/proc/self/ns/user").unwrap();
         let other = fs::File::open("/proc/self/ns/mnt").unwrap();
@@ -12896,17 +12987,14 @@ mod tests {
             other.metadata().unwrap().ino()
         );
         for own in [&peer, &other] {
+            assert!(
+                read_namespace_map(own, &peer, || Ok(b"1000 65537 1\n"), || other.metadata(),)
+                    .is_err()
+            );
             assert!(read_namespace_map(
                 own,
                 &peer,
-                || Ok(b"1000 65537 1\n".to_vec()),
-                || other.metadata(),
-            )
-            .is_err());
-            assert!(read_namespace_map(
-                own,
-                &peer,
-                || Ok(b"1000 65537 1\n".to_vec()),
+                || Ok(b"1000 65537 1\n"),
                 || Err(io::Error::from(io::ErrorKind::PermissionDenied)),
             )
             .is_err());
@@ -12924,7 +13012,7 @@ mod tests {
         assert!(read_namespace_map(
             &other,
             &peer,
-            || Ok(b"0 0 4294967295\n".to_vec()),
+            || Ok(b"0 0 4294967295\n"),
             || peer.metadata(),
         )
         .is_err());
@@ -12932,7 +13020,7 @@ mod tests {
             read_namespace_map(
                 &other,
                 &peer,
-                || Ok(b"1000 65537 1\n".to_vec()),
+                || Ok(b"1000 65537 1\n"),
                 || peer.metadata(),
             ).unwrap(),
             PeerUidMap::Extent(bytes) if bytes == b"1000 65537 1\n"
@@ -12949,7 +13037,7 @@ mod tests {
         };
         let identity = Connection::peer_authentication(&process, 4, credential, |pid| {
             assert_eq!(pid, 71);
-            Ok(PeerUidMap::Extent(b"1000 65537 1\n".to_vec()))
+            Ok(PeerUidMap::Extent(b"1000 65537 1\n"))
         })
         .unwrap();
         assert!(identity.resolves(1000));
@@ -12989,7 +13077,7 @@ mod tests {
             assert!(
                 Connection::peer_authentication(&process, 4, credential, |_| {
                     process.read.set(true);
-                    Ok(PeerUidMap::Extent(b"1000 65537 1\n".to_vec()))
+                    Ok(PeerUidMap::Extent(b"1000 65537 1\n"))
                 })
                 .is_err()
             );
@@ -13005,13 +13093,13 @@ mod tests {
         let process = Staged::new(Named::Pid(71), a_stat(1));
         assert!(
             Connection::peer_authentication(&process, 4, credential, |_| {
-                Err(io::Error::from(io::ErrorKind::PermissionDenied))
+                Err(io::Error::from(io::ErrorKind::PermissionDenied).into())
             })
             .is_err()
         );
         assert!(
             Connection::peer_authentication(&process, 4, credential, |_| {
-                Ok(PeerUidMap::Extent(b"1000 65538 1\n".to_vec()))
+                Ok(PeerUidMap::Extent(b"1000 65538 1\n"))
             })
             .is_err()
         );
@@ -13022,21 +13110,20 @@ mod tests {
         let (_client, server) = UnixStream::pair().unwrap();
         let instances = Instances::new();
         let refused = Connection::identify_with_map(&server, &instances, |_| {
-            Err(io::Error::from(io::ErrorKind::PermissionDenied))
+            Err(io::Error::from(io::ErrorKind::PermissionDenied).into())
         })
         .unwrap();
         assert!(matches!(refused.identity, Identity::Unknown(_)));
         assert_eq!(refused.admission_key(), AdmissionKey::Unknown);
         let malformed = Connection::identify_with_map(&server, &instances, |_| {
-            Ok(PeerUidMap::Extent(b"not a UID map\n".to_vec()))
+            Ok(PeerUidMap::Extent(b"not a UID map\n"))
         })
         .unwrap();
         assert!(matches!(malformed.identity, Identity::Unknown(_)));
         let credential = sys::peer_credential(&server).unwrap();
+        let map = format!("1000 {} 1\n", credential.uid);
         let mapped = Connection::identify_with_map(&server, &instances, |_| {
-            Ok(PeerUidMap::Extent(
-                format!("1000 {} 1\n", credential.uid).into_bytes(),
-            ))
+            Ok(PeerUidMap::Extent(map.as_bytes()))
         })
         .unwrap();
         assert!(!mapped.identity.is_unknown());

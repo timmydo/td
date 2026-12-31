@@ -100,9 +100,11 @@ the independent lineage check, and accounting and connection credentials keep
 the external kernel UID. The map grants no application or service role.
 
 The supported map is one nonempty extent, either the full identity map or the
-single-entry map td-jail creates. Reads are bounded to 128 bytes plus one
-oversize sentinel; malformed records, multiple extents, overflow, missing UID
-coverage and unreadable or reaped peers all withhold identity. Linux renders a
+single-entry map td-jail creates. The broker reuses a fixed buffer of
+128 bytes plus an oversize sentinel for its own and the peer's map.
+It discards the prefix on read failure. Oversized or malformed peer
+records, multiple extents, overflow, missing UID coverage and unreadable
+or reaped peers all withhold identity. Linux renders a
 same-namespace map relative to that namespace's parent. With a full identity
 map of its own, the broker can interpret that column directly; this is the
 stock image path and needs no cross-UID namespace-link access. A remapped
