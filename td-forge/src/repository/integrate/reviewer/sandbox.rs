@@ -153,7 +153,7 @@ impl Reviewer<'_> {
             meta.uid(),
             meta.gid()
         )?;
-        let (name, program) = self.config.program(&self.home)?;
+        let (name, program) = self.config.program(self.home)?;
         let mut cmd = Command::new(self.config.builder);
         cmd.current_dir(job)
             .env_clear()
@@ -190,18 +190,17 @@ impl Reviewer<'_> {
     }
 
     /// Run the command on the checkout in `work/job`. Its reply's length, or
-    /// none if `ended` stopped it. `peak` is the most memory it was seen to
-    /// hold, in KiB.
+    /// none if `ended` stopped it.
     pub(super) fn run(
         &self,
         admission: &impl Reservations,
         work: &Path,
         offer: &Offer,
         reply: &mut [u8],
-        peak: &mut u64,
+        spent: &mut Spent,
         ended: &mut dyn FnMut() -> bool,
     ) -> Result<Option<usize>, Failure> {
-        let (name, _) = self.config.program(&self.home)?;
+        let (name, _) = self.config.program(self.home)?;
         let mut cmd = self.sandbox(work)?;
         cmd.arg(name);
         for word in self.config.command.split_ascii_whitespace().skip(1) {
@@ -257,7 +256,7 @@ impl Reviewer<'_> {
                     Ok(None) => {
                         if looked.is_none_or(|at| at.elapsed() >= LOOK) {
                             let held = memory(admission, &mut processes, child.id());
-                            *peak = (*peak).max(held.unwrap_or(0));
+                            spent.peak = spent.peak.max(held.unwrap_or(0));
                             looked = Some(Instant::now());
                         }
                         std::thread::sleep(Duration::from_millis(100));
@@ -278,6 +277,7 @@ impl Reviewer<'_> {
         }
         if let Some(why) = why {
             let note = kept.get(..noted?).ok_or_else(invalid)?;
+            spent.end(note);
             eprintln!(
                 "td-forge reviewer: {}: its errors ended: {}",
                 offer.topic.escape_debug(),
@@ -299,7 +299,7 @@ impl Reviewer<'_> {
         let done = self
             .sandbox(work.path())?
             .arg(PROBE)
-            .arg(self.config.program(&self.home)?.0)
+            .arg(self.config.program(self.home)?.0)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .status()?;

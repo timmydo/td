@@ -1099,18 +1099,18 @@ image's own `td-forge` for all of this.
 Set the worker up as [above](#enable-a-desktop-worker) from the terminal:
 `td-forge worker setup`, then `td-forge worker enable`, which starts it.
 Set the reviewer up as in
-[Serve reviews from a devbox](#serve-reviews-from-a-devbox), then start it:
+[Serve reviews from a devbox](#serve-reviews-from-a-devbox), then turn it on:
 
 ```sh
-td-svc activate forge-reviewer
+td-forge reviewer enable
 ```
 
 Watch them with
 
 ```sh
 td-svc status forge-worker
-td-svc status forge-reviewer
 td-forge worker status
+td-forge reviewer status
 tail /var/log/svc/forge-worker.log /var/log/svc/forge-reviewer.log
 ```
 
@@ -1122,15 +1122,11 @@ a person acts, and the log says which and why.
 
 Stop the worker with `td-forge worker disable`, which lets a running
 check finish, and start it again with `td-forge worker enable`. Stop the
-reviewer by moving its configuration away; it ends after the reviews it is
-giving, or within about a minute:
-
-```sh
-mv ~/.config/td-reviewer/reviewer.conf ~/.config/td-reviewer/reviewer.off
-```
-
-Move it back and activate the unit to start it again. To change the
-configuration, stop the reviewer first and wait for `skipped`. Both stay stopped across reboots.
+reviewer with `td-forge reviewer disable`; it ends after the reviews it is
+giving, or within about a minute. `td-forge reviewer enable` starts it again.
+To change its configuration, disable it, wait until `status` says `off` and
+edit `reviewer.conf.off` in `~/.config/td-reviewer`. Both stay stopped across
+reboots.
 
 A copy you start by hand beside a unit does no harm. If yours was first,
 the unit waits and takes over when yours ends; otherwise yours waits
@@ -1655,7 +1651,7 @@ and after each boot:
 
 ```sh
 td-forge reviewer serve ~/.config/td-reviewer once
-td-svc activate forge-reviewer
+td-forge reviewer enable
 ```
 
 [Watch and stop it](#run-the-worker-and-the-reviewer-on-a-devbox) with
@@ -1668,8 +1664,8 @@ says that the CLI did not start in the sandbox.
 
 To have it give several reviews at once, up to four, under the same key,
 [stop it](#run-the-worker-and-the-reviewer-on-a-devbox), which lets the
-reviews that run finish, add this line to its configuration, move that back
-and activate the unit:
+reviews that run finish, add this line to `reviewer.conf.off` and turn it on
+again:
 
 ```text
 parallel 2
@@ -1686,6 +1682,56 @@ the CLI's login and its limits, and its `state` directories.
 On another Linux machine build `td-forge` from main too, and run
 `td-forge reviewer serve ~/.config/td-reviewer` under a supervisor of
 your own.
+
+### Serve reviews from a desktop
+
+The td desktop gives reviews from a td-sandbox of its own
+([The reviewer as a service](DESIGN.md#the-reviewer-as-a-service)). The key,
+the CLI and its login stay in that sandbox's home, and none of your
+directories is shared with it. Read
+[what the sandbox leaves open](DESIGN.md#the-reviewer) first: the CLI can
+send its own login, and the reviewer's network is this machine's own.
+
+Make the sandbox, and bring a `td-builder` in that was
+[built from main](#serve-reviews-from-a-devbox):
+
+```sh
+td-sandbox create reviewer
+td-sandbox runtime reviewer native-glibc
+td-sandbox network reviewer host
+td-sandbox run reviewer -- sh -c 'cat > ~/td-builder; chmod 755 ~/td-builder' \
+    < ~/src/td/target/release/td-builder
+td-sandbox shell reviewer
+```
+
+In that shell:
+
+1. Install the CLI in `~/.local/bin` and start it once to sign in. It shows a
+   link: open it in your browser outside the sandbox.
+2. Make a key as [on a devbox](#serve-reviews-from-a-devbox), give it to the
+   forge as `reviewer NAME`, and pin the forge's host key in
+   `~/.ssh/known_hosts`.
+3. Write `~/.config/td-reviewer/reviewer.conf` as there, with
+   `builder /HOME/td-builder` and HOME as `echo $HOME` prints it here.
+4. Run `td-forge reviewer check ~/.config/td-reviewer`, and once
+   `td-forge reviewer serve ~/.config/td-reviewer once`.
+
+Leave the shell and turn it on:
+
+```sh
+td-forge reviewer enable --sandbox reviewer
+td-forge reviewer status
+```
+
+It now runs after each start of the machine, before anyone logs in, until
+`td-forge reviewer disable`. A later `enable` needs no name.
+
+After an update of the machine, copy a new `td-builder` in if the log or
+`check` says that the CLI did not start in the sandbox. To change the
+configuration, disable the reviewer, wait until `status` says `off`, edit
+`~/.config/td-reviewer/reviewer.conf.off` in the sandbox and enable it. To
+give a devbox's reviewer back its setup without a sandbox, delete
+`~/.config/td-reviewer/sandbox.off` of your own home.
 
 ## Approve and land
 

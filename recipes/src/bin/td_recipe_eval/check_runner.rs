@@ -958,7 +958,7 @@ pub fn native_boot_cli(
                     "uutils",
                     "td-btrfs",
                 ],
-                crate::checks::native_boot::native_server::devbox,
+                crate::checks::native_boot::native_server::run_devbox,
             ),
             "native-boot-mail" => (
                 &[
@@ -1003,6 +1003,15 @@ pub fn native_boot_cli(
             "native-boot-audio" => (
                 &["system-x86-64", "td-btrfs", "td-jail-seccomp-probe"],
                 crate::checks::native_boot::run_audio,
+            ),
+            "native-boot-reviewer" => (
+                &[
+                    "system-x86-64",
+                    "td-btrfs",
+                    "td-jail-seccomp-probe",
+                    "uutils",
+                ],
+                crate::checks::native_boot::reviewer::run,
             ),
             "native-boot-dmabuf" => (
                 &[

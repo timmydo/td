@@ -24,6 +24,7 @@ pub(crate) mod native_server;
 mod nocloud;
 pub(crate) mod recovery_screen;
 mod release_delivery;
+pub(crate) mod reviewer;
 pub(crate) mod secret;
 pub(crate) mod serial_shell;
 pub(crate) mod server;
@@ -3681,7 +3682,13 @@ fn validate_dmabuf_console(console: &str) -> Result<usize, String> {
 /// (applications/hardware-rendering.md, "Testing").
 pub(crate) fn run_dmabuf(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> {
     let probe = build_td_dmabuf_probe(runner)?;
-    let (bzimage, init_cpio, disk, _btrfs) = build_persistent_system_staging(runner, Some(&probe))?;
+    let (bzimage, init_cpio, disk, _btrfs) = build_persistent_system_staging(
+        runner,
+        TestProbes {
+            dmabuf: Some(&probe),
+            ..TestProbes::NONE
+        },
+    )?;
     let tokens = format!(
         "{AUTOTEST_CMDLINE_TOKEN} {} {VGEM_DMABUF_CMDLINE_TOKEN}",
         autotest_wait_token(boot_timeout())
@@ -4421,13 +4428,13 @@ fn build_system_stem(
 fn build_persistent_system(
     runner: &RecipeCheckRunner,
 ) -> Result<(PathBuf, PathBuf, PathBuf, PathBuf), String> {
-    build_persistent_system_staging(runner, None)
+    build_persistent_system_staging(runner, TestProbes::NONE)
 }
 
-/// The same, the volume also staging `dmabuf_probe` when given.
+/// The same, the volume also staging these.
 fn build_persistent_system_staging(
     runner: &RecipeCheckRunner,
-    dmabuf_probe: Option<&Path>,
+    staged: TestProbes<'_>,
 ) -> Result<(PathBuf, PathBuf, PathBuf, PathBuf), String> {
     let (bzimage, selector, deployment) = build_system(runner)?;
     let (mkfs, btrfs) = build_btrfs_tools(runner)?;
@@ -4446,7 +4453,7 @@ fn build_persistent_system_staging(
         &identity,
         TestProbes {
             seccomp: Some(&seccomp_probe),
-            dmabuf: dmabuf_probe,
+            ..staged
         },
         VolumePurpose::Fixture,
         None,
@@ -4620,24 +4627,27 @@ struct VolumeFixture {
 pub(crate) struct TestProbes<'a> {
     pub(crate) seccomp: Option<&'a Path>,
     pub(crate) dmabuf: Option<&'a Path>,
+    /// What the reviewer check runs in the guest.
+    pub(crate) reviewer: Option<&'a reviewer::Staged>,
 }
 
 impl<'a> TestProbes<'a> {
     pub(crate) const NONE: TestProbes<'static> = TestProbes {
         seccomp: None,
         dmabuf: None,
+        reviewer: None,
     };
 
     pub(crate) fn seccomp(probe: &'a Path) -> TestProbes<'a> {
         TestProbes {
             seccomp: Some(probe),
-            dmabuf: None,
+            ..TestProbes::NONE
         }
     }
 
     /// Each probe given, with where the volume seed stages it and what it
     /// is called in a diagnostic.
-    fn each(self) -> impl Iterator<Item = (&'a Path, &'static str, &'static str)> {
+    fn each(self) -> impl Iterator<Item = (&'a Path, &'a str, &'static str)> {
         [
             (
                 self.seccomp,
@@ -4648,6 +4658,7 @@ impl<'a> TestProbes<'a> {
         ]
         .into_iter()
         .filter_map(|(probe, target, name)| probe.map(|probe| (probe, target, name)))
+        .chain(self.reviewer.into_iter().flat_map(reviewer::Staged::each))
     }
 }
 
@@ -11695,6 +11706,7 @@ mod tests {
         let probes = TestProbes {
             seccomp: Some(&seccomp),
             dmabuf: Some(&dmabuf),
+            ..TestProbes::NONE
         };
         for (probe, target, name) in probes.each() {
             stage_test_probe(&seed, probe, target, name).unwrap();
@@ -11770,6 +11782,7 @@ mod tests {
         let both = TestProbes {
             seccomp: Some(&probe),
             dmabuf: Some(&dmabuf),
+            ..TestProbes::NONE
         };
         assert_eq!(
             persistent_fixture_payload_bytes(&deployment, 3, both).unwrap(),

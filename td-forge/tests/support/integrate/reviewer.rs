@@ -750,3 +750,356 @@ fn a_reviewer_reports_its_machine_and_reviews_where_it_cannot() {
         assert!(child.wait().unwrap().success(), "{}", said());
     }
 }
+
+/// What the account `home` says and does without naming a directory.
+fn own(home: &Path, bin: &Path, args: &[&str]) -> Command {
+    let mut cmd = Command::new(SERVER);
+    cmd.arg("reviewer")
+        .args(args)
+        .env("PATH", format!("{}:/bin:/usr/bin", bin.display()))
+        .env("HOME", home)
+        .stdin(Stdio::null());
+    cmd
+}
+
+fn said(cmd: &mut Command) -> (bool, String) {
+    let out = cmd.output().unwrap();
+    let mut said = String::from_utf8(out.stdout).unwrap();
+    said.push_str(std::str::from_utf8(&out.stderr).unwrap());
+    (out.status.success(), said)
+}
+
+/// A person turns the service on and off, here and in a sandbox, whose home
+/// is another and where td-sandbox runs the same program.
+#[test]
+#[ignore = "requires host Git"]
+fn a_person_turns_it_on_and_off_and_sees_how_it_is() {
+    for boxed in [false, true] {
+        let (f, _) = wanted();
+        let account = Account::new(&f, "echo Fine.; echo VERDICT approve");
+        let home = account.home.path();
+        let bin = home.join("bin");
+        let person = match boxed {
+            true => home.join("person"),
+            false => home.to_path_buf(),
+        };
+        fs::create_dir_all(&person).unwrap();
+        let ask = |args: &[&str]| said(&mut own(&person, &bin, args));
+        let runs = home.join("sandboxed");
+        script(
+            &bin.join("td-sandbox"),
+            &format!(
+                "echo \"$*\" >> {runs}\n\
+                 [ \"$1 $2 $3 $4 $5\" = 'run rev-1 -- /bin/td-forge reviewer' ] || exit 9\n\
+                 shift 5\nexport HOME={home}\nexec {SERVER} reviewer \"$@\"\n",
+                runs = runs.display(),
+                home = home.display(),
+            ),
+        );
+        assert_eq!(ask(&["status"]), (true, "reviewer: not set up\n".into()));
+        let on: &[&str] = match boxed {
+            true => &["enable", "--sandbox", "rev-1"],
+            false => &["enable"],
+        };
+        // Nothing to turn on, and so nothing that a start would serve.
+        let (good, text) = ask(on);
+        assert!(!good && text.contains("no reviewer.conf"), "{text}");
+        assert_eq!(ask(&["serve"]), (true, String::new()));
+        for bad in ["-x", "a/b", "a b", ""] {
+            let (good, text) = ask(&["enable", "--sandbox", bad]);
+            assert!(!good && text.contains("no name"), "{bad}: {text}");
+        }
+        let dir = home.join(".config/td-reviewer");
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)
+            .unwrap();
+        // One that cannot work is refused, and stays off.
+        let conf = dir.join("reviewer.conf.off");
+        fs::write(&conf, "forge x\n").unwrap();
+        let (good, text) = ask(on);
+        assert!(!good && text.contains("all needed"), "{text}");
+        assert_eq!(ask(&["serve"]), (true, String::new()));
+        fs::copy(home.join("reviewer/reviewer.conf"), &conf).unwrap();
+        let (good, text) = ask(on);
+        assert!(good && text.starts_with("on"), "{text}");
+        let whole = |state: &str, word: &str| {
+            let first = if boxed {
+                format!("sandbox rev-1: {word}\n")
+            } else {
+                String::new()
+            };
+            format!("{first}reviewer: {state}\n")
+        };
+        assert_eq!(ask(&["status"]), (true, whole("on, not running", "on")));
+        // Another one beside it is refused.
+        let (good, text) = ask(&["enable", "--sandbox", "other"]);
+        assert!(!good && text.contains("disable it first"), "{text}");
+        let log = home.join("log");
+        let mut child = own(&person, &bin, &["serve", "--machine", "box2"])
+            .stderr(fs::File::create(&log).unwrap())
+            .spawn()
+            .unwrap();
+        until("a review", || {
+            fs::read_to_string(&log)
+                .unwrap()
+                .contains("reviewer: approve ")
+        });
+        let tip = f.git(&["rev-parse", "HEAD"]);
+        let (good, text) = ask(&["status"]);
+        let begins = whole("on, running", "on") + "last review: 20";
+        assert!(good && text.starts_with(&begins), "{text}");
+        let review = format!(" UTC approve {TOPIC} {tip} after ");
+        assert!(text.contains(&review), "{text}");
+        let (good, text) = ask(&["disable"]);
+        assert!(good && text.starts_with("off"), "{text}");
+        assert!(child.wait().unwrap().success());
+        let (_, text) = ask(&["status"]);
+        assert!(text.starts_with(&whole("off", "off")), "{text}");
+        assert_eq!(ask(&["serve"]), (true, String::new()));
+        // It comes back as it was, by its name alone.
+        assert!(ask(&["enable"]).0);
+        assert!(ask(&["status"]).1.contains("on, not running"));
+        assert_eq!(runs.exists(), boxed);
+        if boxed {
+            let runs = fs::read_to_string(&runs).unwrap();
+            assert!(runs.contains("reviewer serve --machine box2\n"), "{runs}");
+            // A sandbox that is gone leaves it off all the same.
+            fs::remove_file(bin.join("td-sandbox")).unwrap();
+            script(&bin.join("td-sandbox"), "exit 1\n");
+            let (good, text) = ask(&["disable"]);
+            assert!(!good && text.contains("td-sandbox stop"), "{text}");
+            assert_eq!(ask(&["serve"]), (true, String::new()));
+        }
+    }
+}
+
+/// What the CLI said last and a forge that does not answer are told too.
+#[test]
+#[ignore = "requires host Git"]
+fn its_status_says_what_went_wrong() {
+    let (f, _) = wanted();
+    let account = Account::new(&f, "echo 'Sign in again.' >&2; exit 1");
+    let home = account.home.path();
+    let dir = home.join(".config");
+    fs::create_dir(&dir).unwrap();
+    fs::rename(home.join("reviewer"), dir.join("td-reviewer")).unwrap();
+    let status = || said(&mut own(home, &home.join("bin"), &["status"])).1;
+    let served = own(home, &home.join("bin"), &["serve"])
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let _served = Serving(served);
+    let failed = format!(" UTC {TOPIC}: the command failed; the CLI's end: Sign in again.\n");
+    until("the failure", || status().contains(&failed));
+    assert!(!status().contains("last review"), "{}", status());
+    assert!(!status().contains("cannot ask"), "{}", status());
+    let ssh = home.join("bin/ssh");
+    fs::rename(&ssh, home.join("bin/ssh.gone")).unwrap();
+    script(&ssh, "exit 255\n");
+    until("no forge", || {
+        status().contains("cannot ask for work since: 20")
+    });
+    fs::rename(home.join("bin/ssh.gone"), &ssh).unwrap();
+    until("the forge", || !status().contains("cannot ask"));
+}
+
+/// Two sandboxes and the setup without one, with a td-sandbox that can fail:
+/// `down-NAME` takes one away.
+struct Boxes {
+    account: Account,
+}
+
+impl Boxes {
+    fn new(f: &Fixture) -> Self {
+        let account = Account::new(f, "echo Fine.; echo VERDICT approve");
+        let home = account.home.path();
+        fs::create_dir_all(home.join("person/.agy")).unwrap();
+        for name in ["one", "two"] {
+            let own = home.join(name);
+            fs::create_dir_all(own.join(".agy")).unwrap();
+            Self::set_up(home, &own);
+        }
+        script(
+            &home.join("bin/td-sandbox"),
+            &format!(
+                "home={}/$2\n[ -e \"$home\" ] && [ ! -e {}/down-$2 ] || exit 1\n\
+                 if read -r x; then exit 1; fi\n\
+                 shift 5\nHOME=$home exec {SERVER} reviewer \"$@\"\n",
+                home.display(),
+                home.display(),
+            ),
+        );
+        Self { account }
+    }
+
+    fn set_up(home: &Path, own: &Path) {
+        let dir = own.join(".config/td-reviewer");
+        let mut make = fs::DirBuilder::new();
+        make.recursive(true).mode(0o700).create(&dir).unwrap();
+        let from = home.join("reviewer/reviewer.conf");
+        fs::copy(from, dir.join("reviewer.conf.off")).unwrap();
+    }
+
+    fn at(&self, path: &str) -> std::path::PathBuf {
+        self.account.home.join(path)
+    }
+
+    fn ask(&self, args: &[&str]) -> (bool, String) {
+        said(&mut own(&self.at("person"), &self.at("bin"), args))
+    }
+
+    fn good(&self, args: &[&str]) {
+        let (good, text) = self.ask(args);
+        assert!(good, "{args:?}: {text}");
+    }
+
+    fn fails(&self, args: &[&str], why: &str) {
+        let (good, text) = self.ask(args);
+        assert!(!good && text.contains(why), "{args:?}: {text}");
+        assert!(!text.contains("off: it ends"), "{args:?}: {text}");
+    }
+
+    fn stands(&self, whole: &str) {
+        assert_eq!(self.ask(&["status"]), (true, whole.to_owned()));
+    }
+
+    fn down(&self, name: &str, down: bool) {
+        let file = self.at(&format!("down-{name}"));
+        match down {
+            true => fs::write(file, "").unwrap(),
+            false => fs::remove_file(file).unwrap(),
+        }
+    }
+
+    /// Whether the setup in the home `name` is on.
+    fn on(&self, name: &str) -> bool {
+        self.at(name)
+            .join(".config/td-reviewer/reviewer.conf")
+            .exists()
+    }
+}
+
+const ONE_ON: &str = "sandbox one: on\nreviewer: on, not running\n";
+const ONE_OFF: &str = "sandbox one: off\nreviewer: off\n";
+
+/// A sandbox that cannot be turned on changes nothing that was there.
+#[test]
+#[ignore = "requires host Git"]
+fn a_sandbox_that_fails_is_not_kept() {
+    let (f, _) = wanted();
+    let boxes = Boxes::new(&f);
+    let missing = &["enable", "--sandbox", "typo"];
+    let why = "not turned on in its sandbox";
+    boxes.fails(missing, why);
+    boxes.stands("reviewer: not set up\n");
+    boxes.fails(&["enable"], "no reviewer.conf");
+    // Beside a setup of the person's own that is off.
+    Boxes::set_up(boxes.account.home.path(), &boxes.at("person"));
+    boxes.fails(missing, why);
+    boxes.stands("reviewer: off\n");
+    boxes.good(&["enable"]);
+    boxes.stands("reviewer: on, not running\n");
+    boxes.fails(&["enable", "--sandbox", "one"], "disable it first");
+    boxes.good(&["disable"]);
+    // Beside another sandbox, on or off.
+    boxes.good(&["enable", "--sandbox", "one"]);
+    boxes.fails(missing, "disable it first");
+    boxes.stands(ONE_ON);
+    boxes.good(&["disable"]);
+    boxes.fails(missing, why);
+    boxes.stands(ONE_OFF);
+    boxes.good(&["enable"]);
+    boxes.stands(ONE_ON);
+    // One that is on stays so if it cannot be asked again.
+    boxes.down("one", true);
+    boxes.fails(&["enable"], why);
+    boxes.down("one", false);
+    boxes.stands(ONE_ON);
+    boxes.good(&["enable"]);
+    boxes.good(&["enable", "--sandbox", "one"]);
+    boxes.stands(ONE_ON);
+}
+
+/// What did not hear that it is off is asked each time, also before another
+/// takes its place.
+#[test]
+#[ignore = "requires host Git"]
+fn a_sandbox_that_did_not_answer_is_asked_again() {
+    let (f, _) = wanted();
+    let boxes = Boxes::new(&f);
+    boxes.good(&["enable", "--sandbox", "one"]);
+    boxes.down("one", true);
+    for _ in 0..2 {
+        boxes.fails(&["disable"], "did not answer");
+    }
+    boxes.fails(&["status"], "did not answer");
+    assert_eq!(boxes.ask(&["serve"]), (true, String::new()));
+    let two = &["enable", "--sandbox", "two"];
+    boxes.fails(two, "sandbox.off");
+    assert!(!boxes.on("two"));
+    boxes.down("one", false);
+    boxes.stands("sandbox one: off\nreviewer: on, not running\n");
+    boxes.good(&["disable"]);
+    boxes.stands(ONE_OFF);
+    boxes.good(&["disable"]);
+    // The same again, and then another sandbox.
+    boxes.good(&["enable"]);
+    boxes.down("one", true);
+    boxes.fails(&["disable"], "did not answer");
+    boxes.down("one", false);
+    assert!(boxes.on("one"));
+    boxes.good(two);
+    assert!(!boxes.on("one"));
+    boxes.stands("sandbox two: on\nreviewer: on, not running\n");
+    boxes.good(&["disable"]);
+    assert!(!boxes.on("two"));
+    // A setup that was put here by hand is turned off as well.
+    fs::copy(
+        boxes.at("reviewer/reviewer.conf"),
+        boxes.at("person/.config/td-reviewer/reviewer.conf"),
+    )
+    .unwrap();
+    boxes.stands("reviewer: on, not running\n");
+    boxes.good(&["enable"]);
+    boxes.good(&["disable"]);
+    assert_eq!(boxes.ask(&["serve"]), (true, String::new()));
+}
+
+/// Turned on again too soon it is refused and stays off. A note that lost its
+/// text with the machine's power hides nothing else.
+#[test]
+#[ignore = "requires host Git"]
+fn it_is_not_turned_on_while_it_ends() {
+    let (f, _) = wanted();
+    let boxes = Boxes::new(&f);
+    let go = boxes.at("one/.agy/go");
+    script(
+        &boxes.at("bin/agy"),
+        "echo x > \"$HOME/.agy/begun\"\n\
+         while [ ! -e \"$HOME/.agy/go\" ]; do sleep 0.1; done\n\
+         echo Fine.; echo VERDICT approve",
+    );
+    boxes.good(&["enable", "--sandbox", "one"]);
+    let child = own(&boxes.at("person"), &boxes.at("bin"), &["serve"])
+        .stderr(Stdio::null())
+        .spawn();
+    let mut served = Serving(child.unwrap());
+    until("a review", || boxes.at("one/.agy/begun").exists());
+    boxes.good(&["enable"]);
+    boxes.good(&["disable"]);
+    boxes.stands("sandbox one: off\nreviewer: off, ending its last reviews\n");
+    boxes.fails(&["enable"], "not turned on in its sandbox");
+    boxes.good(&["disable"]);
+    fs::write(go, "").unwrap();
+    assert!(served.0.wait().unwrap().success());
+    let dir = boxes.at("one/.config/td-reviewer");
+    fs::write(dir.join("last-failure"), "").unwrap();
+    fs::write(dir.join("unasked"), b"\xff\n").unwrap();
+    let (good, text) = boxes.ask(&["status"]);
+    assert!(good && text.contains("\nlast review: 20"), "{text}");
+    let broken = text.matches(": the note cannot be read\n").count();
+    assert_eq!(broken, 2, "{text}");
+    boxes.good(&["enable"]);
+}

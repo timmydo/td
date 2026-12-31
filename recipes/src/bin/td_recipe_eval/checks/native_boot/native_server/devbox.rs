@@ -695,23 +695,22 @@ fn scan(reader: &mut impl Read) -> [bool; 2] {
     }
 }
 
-/// A td-built glibc program in the shape of a foreign one, from the image's
-/// own uutils: its interpreter is [`FOREIGN_INTERP`] and its run path names
-/// nothing, so it runs only where a devbox's glibc layout answers both, as a
-/// provider's prebuilt CLI does.
-fn foreign_probe(runner: &RecipeCheckRunner, root: &Path) -> Result<std::path::PathBuf, String> {
-    let admission = runner.admission;
-    let uutils = output(runner, "uutils")?;
-    let probe = child(admission, root, PROBE)?;
-    std::fs::copy(child(admission, &uutils, "bin/coreutils")?, &probe)
-        .map_err(|e| error(admission, "copy the devbox probe", e))?;
-    std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o755))
-        .map_err(|e| error(admission, "make the devbox probe writable", e))?;
-    td_engine::elf_edit::set_interp(&probe, FOREIGN_INTERP)?;
-    td_engine::elf_edit::set_rpath(&probe, FOREIGN_RUNPATH)?;
-    let interp = td_engine::elf::read_interp(&probe)?;
-    let runpath = td_engine::elf::read_rpath(&probe)?;
-    let needed = td_engine::elf::read_needed(&probe)?;
+/// A copy of a glibc program in the shape of a foreign one: its interpreter
+/// is [`FOREIGN_INTERP`] and its run path names nothing, so it runs only
+/// where a glibc layout answers both, as a provider's prebuilt CLI does.
+pub(in super::super) fn foreign_program(
+    admission: &Alloc,
+    from: &Path,
+    to: &Path,
+) -> Result<(), String> {
+    std::fs::copy(from, to).map_err(|e| error(admission, "copy the foreign program", e))?;
+    std::fs::set_permissions(to, std::fs::Permissions::from_mode(0o755))
+        .map_err(|e| error(admission, "make the foreign program writable", e))?;
+    td_engine::elf_edit::set_interp(to, FOREIGN_INTERP)?;
+    td_engine::elf_edit::set_rpath(to, FOREIGN_RUNPATH)?;
+    let interp = td_engine::elf::read_interp(to)?;
+    let runpath = td_engine::elf::read_rpath(to)?;
+    let needed = td_engine::elf::read_needed(to)?;
     // Versioned library names, as a foreign build has (uutils names no path).
     let soname = |name: &String| td_engine::flathub_app::versioned_shared_object(name);
     if interp.as_deref() != Some(FOREIGN_INTERP)
@@ -719,11 +718,21 @@ fn foreign_probe(runner: &RecipeCheckRunner, root: &Path) -> Result<std::path::P
         || !needed.iter().any(|name| name == "libc.so.6")
         || !needed.iter().all(soname)
     {
-        return Err(message(
-            admission,
-            "the devbox probe is not a foreign-shaped glibc program",
-        ));
+        return Err(message(admission, "a program has no foreign glibc shape"));
     }
+    Ok(())
+}
+
+/// The image's own uutils in that shape.
+fn foreign_probe(runner: &RecipeCheckRunner, root: &Path) -> Result<std::path::PathBuf, String> {
+    let admission = runner.admission;
+    let uutils = output(runner, "uutils")?;
+    let probe = child(admission, root, PROBE)?;
+    foreign_program(
+        admission,
+        &child(admission, &uutils, "bin/coreutils")?,
+        &probe,
+    )?;
     Ok(probe)
 }
 

@@ -3,8 +3,9 @@
 use crate::native_tests::{
     NATIVE_ADMIN, NATIVE_AUDIO, NATIVE_BOOTS, NATIVE_BOOT_ENCRYPTED, NATIVE_DEVBOX, NATIVE_DMABUF,
     NATIVE_FORGE, NATIVE_HOTPLUG, NATIVE_INSTALL, NATIVE_INSTALL_ENCRYPTED, NATIVE_INSTALL_SYSTEM,
-    NATIVE_LIVE, NATIVE_LOGIN, NATIVE_MAIL, NATIVE_MEDIA, NATIVE_REMOTE, NATIVE_ROLLBACK,
-    NATIVE_SECRET, NATIVE_SECRET_SYSTEM, NATIVE_SERVER, NATIVE_SYSTEM, NATIVE_UEFI,
+    NATIVE_LIVE, NATIVE_LOGIN, NATIVE_MAIL, NATIVE_MEDIA, NATIVE_REMOTE, NATIVE_REVIEWER,
+    NATIVE_ROLLBACK, NATIVE_SECRET, NATIVE_SECRET_SYSTEM, NATIVE_SERVER, NATIVE_SYSTEM,
+    NATIVE_UEFI,
 };
 use std::path::Path;
 use std::process::Command;
@@ -127,6 +128,11 @@ const STEPS: &[Step] = &[
         name: NATIVE_DMABUF,
         argv: &[],
         proves: "in the dmabuf test boot the compositor names vgem's root-only render node, imports, fences, composites and releases vgem dmabufs, and refuses or bounds every hostile client while a well-behaved one keeps drawing",
+    },
+    Step {
+        name: NATIVE_REVIEWER,
+        argv: &[],
+        proves: "on the desktop the reviewer's service, turned on by its person, gives a review in a td-sandbox of its own: the review's inner sandbox runs a foreign glibc program there, reads the branch, and its verdict reaches a stand-in forge over ssh",
     },
     Step {
         name: NATIVE_REMOTE,
@@ -399,6 +405,7 @@ mod tests {
             NATIVE_SYSTEM,
             NATIVE_AUDIO,
             NATIVE_DMABUF,
+            NATIVE_REVIEWER,
             NATIVE_HOTPLUG,
             NATIVE_ROLLBACK,
             NATIVE_ADMIN,

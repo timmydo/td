@@ -11,6 +11,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use td_alloc::SmallText;
 mod sandbox;
+mod switch;
 pub(crate) use sandbox::child;
 
 /// Where `serve` alone looks for the account's setup, below its home.
@@ -19,6 +20,11 @@ const OWN: &str = ".config/td-reviewer";
 /// `PATH` has the system's alone.
 const LOCAL_BIN: &str = ".local/bin";
 const CONF: &str = "reviewer.conf";
+/// What `reviewer status` shows, one text each, and the longest of them.
+const REVIEWED_LAST: &str = "last-review";
+const FAILED_LAST: &str = "last-failure";
+const UNASKED: &str = "unasked";
+const NOTE: usize = 10 << 10;
 /// What the forge lets a request for work wait, below its limit.
 const WAIT: &str = "40";
 const CONFIG: usize = 8 << 10;
@@ -201,7 +207,7 @@ struct Reviewer<'a> {
     /// The program's own directory: the configuration, a copy of main and
     /// the checkouts under review.
     dir: &'a Path,
-    home: PathBuf,
+    home: &'a Path,
     /// Held to bring the copy of main up to date.
     base: Mutex<()>,
 }
@@ -324,6 +330,49 @@ struct Run<'scope> {
     topic: SmallText<211>,
     tip: Id,
     thread: std::thread::ScopedJoinHandle<'scope, ()>,
+}
+
+/// The most memory a review's command was seen to hold, in KiB, and how what
+/// it said ended if it failed.
+struct Spent {
+    peak: u64,
+    end: [u8; 1 << 10],
+    used: usize,
+}
+
+impl Default for Spent {
+    fn default() -> Self {
+        Self {
+            peak: 0,
+            end: [0; 1 << 10],
+            used: 0,
+        }
+    }
+}
+
+impl Spent {
+    fn end(&mut self, text: &[u8]) {
+        let text = text.trim_ascii();
+        let last = text.get(text.len().saturating_sub(self.end.len())..);
+        let last = last.unwrap_or_default();
+        self.used = last.len();
+        for (to, from) in self.end.iter_mut().zip(last) {
+            *to = *from;
+        }
+    }
+
+    fn said(&self) -> &[u8] {
+        self.end.get(..self.used).unwrap_or_default()
+    }
+}
+
+/// The words of `e` that fit, for a note.
+fn told<'b>(e: &Failure, buf: &'b mut [u8]) -> &'b str {
+    let mut out = io::Cursor::new(&mut *buf);
+    let _ = crate::report(e, &mut out);
+    let used = out.position() as usize;
+    let text = buf.get(..used).unwrap_or_default();
+    std::str::from_utf8(text).unwrap_or_default().trim_end()
 }
 
 /// A thread for the next review. The forge counts a review once it offers
@@ -598,34 +647,73 @@ impl Reviewer<'_> {
         }
     }
 
+    /// Keep a line for `reviewer status`, with its time. Without it the work
+    /// goes on as ever.
+    fn note(&self, name: &str, text: std::fmt::Arguments<'_>) {
+        let now = overrides::Utc(checks::timestamp_ms());
+        let mut line = [0; NOTE - 1];
+        let kept = format_into(&mut line, format_args!("{now} {text}\n"))
+            .map_err(|_| invalid())
+            .and_then(|line| {
+                td_fs::replace_cache(&directory(self.dir)?, name.as_ref(), line.as_bytes())
+            });
+        if let Err(e) = kept {
+            report(None, e.into());
+        }
+    }
+
+    /// Whether the forge answers: said when that changes, and kept meanwhile.
+    fn asked(&self, answered: Result<(), &Failure>) {
+        let mut why = [0; 512];
+        match answered {
+            Err(e) => self.note(UNASKED, format_args!("{}", told(e, &mut why))),
+            Ok(()) => {
+                let _ = forget(self.dir, UNASKED);
+            }
+        }
+    }
+
     /// Give the offered review. The log has a line for its start, and one
     /// for its end with how long it ran and the memory it took.
     fn review(&self, admission: &impl Reservations, offer: &Offer) -> Result<(), Failure> {
         let (topic, tip) = (offer.topic.escape_debug(), offer.tip);
         eprintln!("td-forge reviewer: begins {topic} {tip}");
         let started = Instant::now();
-        let mut peak = 0;
-        let result = self.attempt(admission, offer, &mut peak);
+        let mut spent = Spent::default();
+        let result = self.attempt(admission, offer, &mut spent);
         let (word, why) = match &result {
             Ok(Some(verdict)) => (*verdict, ""),
             Ok(None) => ("stopped", ": this push needs no review any more"),
             Err(_) => ("failed", ""),
         };
-        let seconds = started.elapsed().as_secs();
-        eprintln!(
-            "td-forge reviewer: {word} {topic} {tip} after {seconds} s, {} MiB at its peak{why}",
-            peak >> 10
-        );
+        let (seconds, peak) = (started.elapsed().as_secs(), spent.peak >> 10);
+        let took = format_args!("after {seconds} s, {peak} MiB at its peak");
+        eprintln!("td-forge reviewer: {word} {topic} {tip} {took}{why}");
+        match &result {
+            Ok(Some(_)) => self.note(REVIEWED_LAST, format_args!("{word} {topic} {tip} {took}")),
+            Ok(None) => {}
+            Err(e) => {
+                let mut why = [0; 512];
+                let why = told(e, &mut why);
+                let text = format_args!("{topic}: {why}");
+                match spent.said() {
+                    [] => self.note(FAILED_LAST, text),
+                    said => {
+                        let said = said.escape_ascii();
+                        self.note(FAILED_LAST, format_args!("{text}; the CLI's end: {said}"))
+                    }
+                }
+            }
+        }
         result.map(drop)
     }
 
     /// The verdict posted, or none if the push needs no review any more.
-    /// `peak` is the most memory the command was seen to hold, in KiB.
     fn attempt(
         &self,
         admission: &impl Reservations,
         offer: &Offer,
-        peak: &mut u64,
+        spent: &mut Spent,
     ) -> Result<Option<&'static str>, Failure> {
         let mut buf = [0; 4096];
         let work = td_fs::TempDir::new_in(self.path("work", &mut buf)?, "review")?;
@@ -636,15 +724,21 @@ impl Reviewer<'_> {
         let mut reply = td_alloc::filled_vec(admission, sandbox::REPLY + 1, 0u8)
             .map_err(|_| refs::Error::Allocation)?;
         let mut wanted = Inquiry::new(ASK, |answer| self.ask(offer, answer));
-        let used = self.run(admission, work.path(), offer, &mut reply, peak, &mut || {
-            wanted.ended()
-        })?;
+        let used = self.run(
+            admission,
+            work.path(),
+            offer,
+            &mut reply,
+            spent,
+            &mut || wanted.ended(),
+        )?;
         let Some(used) = used else {
             return Ok(None);
         };
         let reply = reply.get(..used).ok_or_else(invalid)?;
         let Some((text, verdict)) = verdict(reply) else {
             let end = reply.get(used.saturating_sub(512)..).unwrap_or(reply);
+            spent.end(end);
             eprintln!(
                 "td-forge reviewer: {}: it ended: {}",
                 offer.topic.escape_debug(),
@@ -666,12 +760,12 @@ impl Reviewer<'_> {
     /// or its SSH keys, whatever links lead there.
     fn state(&self, name: &str) -> Result<PathBuf, Failure> {
         let mut buf = [0; 4096];
-        let path = ready::child_path(&self.home, name, &mut buf)?;
+        let path = ready::child_path(self.home, name, &mut buf)?;
         path.canonicalize()
             .ok()
             .filter(|p| {
                 p.is_dir()
-                    && p.strip_prefix(&self.home)
+                    && p.strip_prefix(self.home)
                         .is_ok_and(|rest| rest != Path::new("") && !rest.starts_with(".ssh"))
             })
             .ok_or(wrong("`state` names no directory of this account's home"))
@@ -688,7 +782,7 @@ impl Reviewer<'_> {
         }
         managed::executable(Path::new(self.config.builder))
             .map_err(|_| wrong("`builder` names no program that can run"))?;
-        self.config.program(&self.home)?;
+        self.config.program(self.home)?;
         for state in self.config.states() {
             let path = self.state(state)?;
             if key.starts_with(&path) || self.dir.starts_with(&path) {
@@ -769,6 +863,8 @@ impl Reviewer<'_> {
         let mut runs = [const { None::<Run<'_>> }; RUNS];
         let mut idle = None::<Idle<'_>>;
         let mut pause = Duration::ZERO;
+        // What an earlier run could not ask says nothing of this one.
+        self.asked(Ok(()));
         loop {
             // Taking the configuration away ends it, after its reviews.
             if !conf.try_exists()? {
@@ -787,6 +883,9 @@ impl Reviewer<'_> {
                 None => self.stand_by(admission, conf, scope),
             };
             let asked = ready.and_then(|ready| Ok((self.next(admission, WAIT, &runs)?, ready)));
+            if asked.is_ok() && !pause.is_zero() {
+                self.asked(Ok(()));
+            }
             let wait = match asked {
                 Ok((None, ready)) => {
                     idle = Some(ready);
@@ -812,6 +911,7 @@ impl Reviewer<'_> {
                 }
                 Err(e) => {
                     if pause.is_zero() {
+                        self.asked(Err(&e));
                         report(None, e);
                     }
                     pause = (pause * 2).clamp(Duration::from_secs(5), Duration::from_secs(60));
@@ -843,6 +943,13 @@ impl Reviewer<'_> {
                 }
             })?;
         Ok(Idle { hand, thread })
+    }
+}
+
+fn forget(dir: &Path, name: &str) -> io::Result<()> {
+    match fs::remove_file(ready::child_path(dir, name, &mut [0; 4096])?) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
     }
 }
 
@@ -878,14 +985,19 @@ const OPTIONS: &[&str] = &[
     "RemoteCommand=none",
 ];
 
-/// `reviewer check DIR` and `reviewer serve [DIR [once]] [--machine NAME]`.
-/// Without DIR it is a service: it has nothing to do where nobody set it up,
+/// The `reviewer` commands. `reviewer serve [DIR [once]] [--machine NAME]`
+/// without DIR is a service: it has nothing to do where nobody turned it on,
 /// and waits while someone serves from the directory by hand.
 pub(crate) fn run(
     admission: &(impl Reservations + Sync),
     op: &str,
     mut args: impl Iterator<Item = OsString>,
 ) -> Result<(), Failure> {
+    if matches!(op, "enable" | "disable" | "status") {
+        let home = home()?.canonicalize()?;
+        let mut buf = [0; 4096];
+        return switch::run(op, &home, ready::child_path(&home, OWN, &mut buf)?, args);
+    }
     let (mut dir, mut once, mut machine) = (None, None, None);
     while let Some(word) = args.next() {
         let slot = match (&dir, &once, &machine) {
@@ -916,12 +1028,10 @@ pub(crate) fn run(
         Err(e) if service && e.kind() == io::ErrorKind::NotFound => return Ok(()),
         found => found?,
     }
-    let dir = dir.canonicalize()?;
-    if !dir.to_str().is_some_and(plain) {
-        return Err(wrong(
-            "the reviewer's directory has a character other than letters, digits and ._@+-",
-        ));
+    if service {
+        switch::enter(dir, machine.as_deref())?;
     }
+    let dir = dir.canonicalize()?;
     let lock = directory(&dir)?;
     if op == "serve" {
         match lock.try_lock() {
@@ -936,12 +1046,30 @@ pub(crate) fn run(
             Err(TryLockError::Error(e)) => return Err(e.into()),
         }
     }
-    let mut buf = [0; 4096];
     // Read after the wait, so that what changed meanwhile counts.
-    let file = match crate::open_input(ready::child_path(&dir, CONF, &mut buf)?) {
-        Err(e) if service && e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        opened => opened?,
-    };
+    if service && !ready::child_path(&dir, CONF, &mut [0; 4096])?.try_exists()? {
+        return Ok(());
+    }
+    with_setup(&home, &dir, CONF, |reviewer| match op {
+        "check" => reviewer.check(admission),
+        _ => reviewer.serve(admission, once, machine.as_deref()),
+    })
+}
+
+/// `act` with the setup that the file `name` of `dir` describes.
+fn with_setup(
+    home: &Path,
+    dir: &Path,
+    name: &str,
+    act: impl FnOnce(&Reviewer<'_>) -> Result<(), Failure>,
+) -> Result<(), Failure> {
+    if !dir.to_str().is_some_and(plain) {
+        return Err(wrong(
+            "the reviewer's directory has a character other than letters, digits and ._@+-",
+        ));
+    }
+    let mut buf = [0; 4096];
+    let file = crate::open_input(ready::child_path(dir, name, &mut buf)?)?;
     let mut text = [0; CONFIG + 1];
     let mut rest = text.as_mut_slice();
     let used = io::copy(&mut file.take(CONFIG as u64 + 1), &mut rest)? as usize;
@@ -950,16 +1078,12 @@ pub(crate) fn run(
         .filter(|t| t.len() <= CONFIG)
         .and_then(|t| std::str::from_utf8(t).ok())
         .ok_or(wrong("reviewer.conf is no text of at most 8 KiB"))?;
-    let reviewer = Reviewer {
+    act(&Reviewer {
         config: Config::parse(text)?,
-        dir: &dir,
+        dir,
         home,
         base: Mutex::new(()),
-    };
-    if op == "check" {
-        return reviewer.check(admission);
-    }
-    reviewer.serve(admission, once, machine.as_deref())
+    })
 }
 
 #[cfg(test)]

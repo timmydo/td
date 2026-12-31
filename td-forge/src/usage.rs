@@ -80,6 +80,8 @@ const FORMS: &[&str] = &[
     "set-review-auto REPO PREVIOUS on|off",
     "reviewer check DIR",
     "reviewer serve [DIR [once]] [--machine NAME]",
+    "reviewer enable [--sandbox NAME]",
+    "reviewer disable|status",
     "review-cgi REPO HOST ACTOR",
     "comment REPO TICKET PREVIOUS STEP FILE old|new LINE",
     "feedback REPO TICKET",

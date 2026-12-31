@@ -13,8 +13,8 @@ use super::{
     TD_FIRSTBOOT_STABLE_MARKER,
 };
 use td_engine::allocation::Alloc;
-mod devbox;
-pub(crate) use devbox::run as devbox;
+pub(super) mod devbox;
+pub(crate) use devbox::run as run_devbox;
 mod install;
 mod mail;
 pub(crate) use mail::{run as mail, STEM as MAIL};

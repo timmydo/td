@@ -493,28 +493,50 @@ fn installed_worker(home: &Path, owner: u32, installed: &Path, socket: &Path) ->
     Ok(installed.dev() == this.dev() && installed.ino() == this.ino() && socket.try_exists()?)
 }
 
-fn activate(home: &Path) -> io::Result<()> {
-    // Only the installed binary enrolling the desktop account wakes td-svc.
-    if !installed_worker(
+/// Whether td-svc keeps `unit` for this account, whose setup is `state`.
+/// Only the installed binary enrolling the desktop account wakes it.
+fn supervised(home: &Path, state: &Path) -> io::Result<bool> {
+    Ok(installed_worker(
         home,
-        fs::metadata(".")?.uid(),
+        fs::metadata(state)?.uid(),
         Path::new("/bin/td-forge"),
         Path::new("/run/td-svc-activate/socket"),
-    )? || fs::metadata("/proc/self")?.uid() != 1000
-        || fs::metadata("..")?.uid() != 1000
-    {
-        return Ok(());
+    )? && fs::metadata("/proc/self")?.uid() == 1000
+        && fs::metadata(home)?.uid() == 1000)
+}
+
+/// Have td-svc start `unit`, which looks for its setup in `state`: false
+/// where it keeps none.
+pub(in crate::repository::integrate) fn wake(
+    home: &Path,
+    state: &Path,
+    unit: &str,
+) -> io::Result<bool> {
+    if !supervised(home, state)? {
+        return Ok(false);
     }
-    let status = std::process::Command::new("/bin/td-svc")
-        .args(["activate", "forge-worker"])
-        .env_clear()
-        .stdin(std::process::Stdio::null())
+    let status = svc("activate", unit)
         .stdout(std::process::Stdio::null())
         .status()?;
     if !status.success() {
-        return Err(io::Error::other("worker activation refused"));
+        return Err(io::Error::other("td-svc refused to start it"));
     }
-    Ok(())
+    Ok(true)
+}
+
+fn svc(op: &str, unit: &str) -> std::process::Command {
+    let mut cmd = std::process::Command::new("/bin/td-svc");
+    cmd.args([op, unit])
+        .env_clear()
+        .stdin(std::process::Stdio::null());
+    cmd
+}
+
+/// What td-svc says of `unit`, where it keeps it.
+pub(in crate::repository::integrate) fn say(home: &Path, state: &Path, unit: &str) {
+    if supervised(home, state).unwrap_or(false) {
+        let _ = svc("status", unit).status();
+    }
 }
 
 fn publish_profile(
@@ -537,7 +559,7 @@ fn publish_profile(
     Ok(())
 }
 
-fn active(dir: &File) -> io::Result<bool> {
+pub(in crate::repository::integrate) fn active(dir: &File) -> io::Result<bool> {
     match dir.try_lock_shared() {
         Ok(()) => Ok(false),
         Err(TryLockError::WouldBlock) => Ok(true),
@@ -654,7 +676,8 @@ pub(crate) fn run(op: &str, mut args: impl Iterator<Item = OsString>) -> Result<
             enabled,
             profile,
             !data.is_empty(),
-            (op == "enable").then_some(|| activate(Path::new(&home))),
+            (op == "enable")
+                .then_some(|| wake(Path::new(&home), Path::new("."), "forge-worker").map(drop)),
         )?;
         return Ok(());
     }

@@ -1822,9 +1822,12 @@ and exits successfully when disabled. Enabling requests activation,
 and disabling lets jobs drain before exit. Only explicit enrollment
 in the primary user's home enables outbound check work
 ([worker lifecycle](../td-forge/DESIGN.md#desktop-worker)).
-A server's table has the same unit and `forge-reviewer`, which runs
-`td-forge reviewer serve` the same way
-([the reviewer](../td-forge/DESIGN.md#the-reviewer)). Both carry the
+Its `forge-reviewer` runs `td-forge reviewer serve` the same way
+([the reviewer as a service](../td-forge/DESIGN.md#the-reviewer-as-a-service)).
+It also follows workspace-intake, which starts the td-sandbox that the
+reviewer has on a desktop. The edge is ordering only: without an intake
+the reviewer fails and is tried again.
+A server's table has the same two units. Both carry the
 devbox marker's `condition-path=`, so any other server skips them. They
 require td-firstboot alone and follow devbox-keys and healthwatch, so
 that no check slows the health probes or starts on a boot that
@@ -2588,7 +2591,7 @@ workload delegation (`td-user-*`, `td-app-*`, `td-workload-*`,
   watcher, in the account's session leaf, then drains and removes it;
 - a leaf named `session`, any account's, never whole: it holds the
   human's terminal and every `cgroup=session` unit (`terminal`, `fetchd`,
-  `egressd`, `vm-guest`, `forge-worker`, `media-watch` for the human; an application
+  `egressd`, `vm-guest`, `forge-worker`, `forge-reviewer`, `media-watch` for the human; an application
   account's `mail-fetch`, `news-fetch`, `web-fetch`) and td-jail's stage
   1 and cleanup watcher. A sandbox's sibling `builders` leaf has the
   same treatment because unrelated checks share it. In either case

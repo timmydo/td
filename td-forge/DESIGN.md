@@ -4328,8 +4328,8 @@ M MiB at its peak`. M is the most resident memory seen, every two
 seconds, in the command and all it started. What two of them share counts
 twice, and a short peak can be missed.
 
-`reviewer serve` alone is what a supervisor runs, as a td
-[devbox](DEVBOXES.md#check-worker-and-reviewer) does. DIR is then
+`reviewer serve` alone is [what a supervisor runs](#the-reviewer-as-a-service).
+DIR is then
 `$HOME/.config/td-reviewer`. Without that directory or its
 `reviewer.conf` it exits with success at once, and while another process
 serves from there it waits for that one to end instead of failing. A run
@@ -4418,6 +4418,53 @@ The sandbox leaves these open:
 sandbox with `--version` alone, which uses no model, and asks the forge
 with `test`. All of DIR's content besides `reviewer.conf` can be
 deleted while nothing serves from it.
+
+#### The reviewer as a service
+
+td-svc keeps the unit `forge-reviewer` on the td desktop and on a td
+[devbox](DEVBOXES.md#check-worker-and-reviewer). It runs `reviewer serve`
+as the primary account, once at each start of the machine and when the
+person asks, and has no process where the reviewer is off.
+
+- `reviewer enable [--sandbox NAME]` looks the setup over, turns it on for
+  good and has td-svc start it. It asks neither the forge nor the model.
+- `reviewer disable` turns it off for good. The reviews it gives now are
+  finished, and none is taken after them.
+- `reviewer status` says whether it is on and runs, what td-svc says of the
+  unit, the last review it gave, the last that failed with the end of what
+  the CLI said, and since when it cannot ask the forge for work. These are
+  files of DIR, `last-review`, `last-failure` and `unasked`. The service log,
+  `/var/log/svc/forge-reviewer.log`, says more.
+
+Off, the setup is `reviewer.conf.off`, and on, `reviewer.conf`. A setup that
+is changed must be off, and `status` must say so.
+
+**In a td-sandbox.** The desktop has no `/lib64`, so a CLI built for another
+glibc system runs there only in a td-sandbox with the runtime `native-glibc`
+(td-sandbox/DESIGN.md, "Runtime"), and `WORKLOADS.md` wants what reads
+untrusted input on an account of its own. With `--sandbox NAME`, DIR of the
+person's own home has nothing but the file `sandbox`, or `sandbox.off`, with
+that name. The service then becomes `td-sandbox run NAME -- /bin/td-forge
+reviewer serve`, and `enable`, `disable` and `status` run there too. The key,
+`reviewer.conf`, `builder`, the CLI and its login are in the sandbox's home.
+No directory of the person is shared, and none is needed. The review's own
+sandbox starts inside, and hides the key from the CLI as anywhere.
+
+`enable` turns the reviewer on in the sandbox first and only then writes the
+name, so a sandbox that does not work changes nothing here. Before another
+sandbox takes the place of a saved one, that one is told to turn its reviewer
+off. `disable` first turns off what is on here, so a sandbox that is broken or
+gone starts nothing any more, and then tells the sandbox each time it is
+given. A sandbox that does not answer is an error, as what runs in it may go
+on, and the same command can be given again. Nothing that was on is turned
+off because `enable` failed.
+
+A `sandbox` that is on counts before a `reviewer.conf` beside it, and that
+before a `sandbox.off`.
+
+td-sandbox's network is `off` or `host`. The reviewer needs `host`, and so
+[what that leaves open](#the-reviewer), the home network and this
+machine's own services among it, stays open in a sandbox too.
 
 ### Comments on a PR
 

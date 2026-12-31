@@ -262,11 +262,11 @@ account, after the network, the other devbox units and boot health:
 | Unit | Command | Setup it looks for |
 | --- | --- | --- |
 | `forge-worker` | `td-forge worker serve` | the enabled profile in `~/.td-forge-worker` ([DESIGN.md](DESIGN.md#desktop-worker)) |
-| `forge-reviewer` | `td-forge reviewer serve` | `~/.config/td-reviewer/reviewer.conf` ([DESIGN.md](DESIGN.md#the-reviewer)) |
+| `forge-reviewer` | `td-forge reviewer serve` | `~/.config/td-reviewer/reviewer.conf` or `sandbox` ([DESIGN.md](DESIGN.md#the-reviewer-as-a-service)) |
 
 A unit that finds none exits with success and stays idle, without a
 process, a retry or an effect on boot health. `td-forge worker enable`
-starts the worker and `td-svc activate forge-reviewer` the reviewer,
+starts the worker and `td-forge reviewer enable` the reviewer,
 neither with a reboot. A setup lives in the account's home, so it
 survives an update of the system, and the unit then runs the new image's
 `td-forge` with it. A unit that fails is restarted with td-svc's

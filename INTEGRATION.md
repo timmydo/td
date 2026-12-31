@@ -295,8 +295,19 @@ with `td-dmabuf-probe` on its volume, and requires every line the probe
 prints, in order, and the compositor's log of naming vgem's render node
 and of ending the fence and copy runs
 (`applications/hardware-rendering.md`, "Testing"). Run it after warming
-with `td-recipe-eval native-boot-dmabuf /absolute/path/to/td-vmm`. The
-`native-remote-desktop` step boots a second
+with `td-recipe-eval native-boot-dmabuf /absolute/path/to/td-vmm`.
+
+The `native-boot-reviewer` step boots the persistent system once, without
+a network, and sets a reviewer up in a td-sandbox as a person does
+(`td-forge/OPERATOR.md`, "Serve reviews from a desktop"). The forge is a
+script behind the guest's own sshd and the agent's CLI a `stat` with a
+foreign glibc shape, whose reply names a file of the branch and its size: no
+account, key or model outside the guest is used. It requires `check`, one
+review by hand, and one through `forge-reviewer` between `enable` and
+`disable`. Run it with
+`td-recipe-eval native-boot-reviewer /absolute/path/to/td-vmm`.
+
+The `native-remote-desktop` step boots a second
 guest with the viewer, its headless compositor and the pinned OpenSSH
 client. It checks the enrolled machine's physical lock and secure
 attention while the viewer edits files and exchanges clipboard contents

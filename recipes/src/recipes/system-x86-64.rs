@@ -1930,6 +1930,7 @@ const TD_SVC_UNITS: &[&str] = &[
     "vm-guest",
     "td-agent",
     "forge-worker",
+    "forge-reviewer",
     "audio",
     "netup",
     "network",
@@ -2918,6 +2919,18 @@ fn build_desktop_td_svc_conf() -> String {
          activate=primary\n\
          restart=on-failure\n\
          log=/var/log/svc/forge-worker.log\n\
+         \n\
+         # Enters the td-sandbox that the person gave it (td-forge/DESIGN.md,\n\
+         # \"The reviewer as a service\"): the intake starts that.\n\
+         [forge-reviewer]\n\
+         type=daemon\n\
+         cgroup=session\n\
+         exec=/bin/td-login exec-primary -- /bin/td-forge reviewer serve\n\
+         after=seat,netup,workspace-intake\n\
+         requires=seat,td-firstboot\n\
+         activate=primary\n\
+         restart=on-failure\n\
+         log=/var/log/svc/forge-reviewer.log\n\
          \n\
          # The service-only audio identity owns the playback PCMs and daemon\n\
          # socket. A live connect is required before applications may launch.\n\
@@ -12080,6 +12093,22 @@ td_login() {
             unit_key("forge-worker", "requires").as_deref(),
             Some("seat,td-firstboot")
         );
+        let same = ["type", "cgroup", "activate", "restart", "requires"];
+        for key in same {
+            assert_eq!(
+                unit_key("forge-reviewer", key),
+                unit_key("forge-worker", key),
+                "{key}"
+            );
+        }
+        assert_eq!(
+            unit_key("forge-reviewer", "exec").as_deref(),
+            Some("/bin/td-login exec-primary -- /bin/td-forge reviewer serve")
+        );
+        assert_eq!(
+            unit_key("forge-reviewer", "log").as_deref(),
+            Some("/var/log/svc/forge-reviewer.log")
+        );
         let steps = recipe().steps.unwrap();
         assert!(steps
             .iter()
@@ -12151,6 +12180,7 @@ td_login() {
             ("seat-watch", vec!["seat"]),
             ("vm-guest", vec!["seat", "netup"]),
             ("forge-worker", vec!["seat", "netup"]),
+            ("forge-reviewer", vec!["seat", "netup", "workspace-intake"]),
             ("td-agent", vec!["fetchd", "workspace-intake"]),
             ("vm-power", vec!["seat"]),
             ("audio", vec!["seat"]),
@@ -20827,10 +20857,7 @@ mod server_tests {
             }
             // The desktop's worker and its like, on a devbox alone.
             if name == "forge-worker" || name == "forge-reviewer" {
-                let (_, stock) = desktop
-                    .iter()
-                    .find(|(unit, _)| unit == "forge-worker")
-                    .unwrap();
+                let (_, stock) = desktop.iter().find(|(unit, _)| unit == name).unwrap();
                 assert_eq!(
                     value(keys, "condition-path"),
                     Some(ssh_policy::DEVBOX_MARKER),
@@ -20839,17 +20866,6 @@ mod server_tests {
                 assert_eq!(value(keys, "after"), Some("healthwatch,devbox-keys"));
                 assert_eq!(value(keys, "requires"), Some("td-firstboot"));
                 let own = ["condition-path", "after", "requires"];
-                if name == "forge-worker" {
-                    assert_eq!(except(keys, &own), except(stock, &own));
-                    continue;
-                }
-                assert!(!desktop.iter().any(|(unit, _)| unit == name));
-                assert_eq!(
-                    value(keys, "exec"),
-                    Some("/bin/td-login exec-primary -- /bin/td-forge reviewer serve")
-                );
-                assert_eq!(value(keys, "log"), Some("/var/log/svc/forge-reviewer.log"));
-                let own = ["condition-path", "after", "requires", "exec", "log"];
                 assert_eq!(except(keys, &own), except(stock, &own));
                 continue;
             }
