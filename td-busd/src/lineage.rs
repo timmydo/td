@@ -78,7 +78,7 @@
 //! the impostor's start time unchanged and pass.
 
 use crate::allocation;
-use std::collections::BTreeSet;
+use std::borrow::Cow;
 use std::os::fd::RawFd;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -129,27 +129,45 @@ pub enum Identity {
     Unconfined,
     /// Carries why, because a denial nobody can explain is a bug report with
     /// no content: every arm below names the ambiguity it hit.
-    Unknown(String),
+    Unknown(Cow<'static, str>),
 }
 
 impl Identity {
+    fn copy_grants(
+        storage: &allocation::Alloc,
+        owned: &[String],
+    ) -> Result<Vec<String>, allocation::Error> {
+        let mut grants = allocation::with_capacity_in(storage, owned.len())?;
+        for grant in owned {
+            allocation::push_in(storage, &mut grants, allocation::string_in(storage, grant)?)?;
+        }
+        Ok(grants)
+    }
+
+    fn unknown(storage: &allocation::Alloc, why: std::fmt::Arguments<'_>) -> Self {
+        let reason = allocation::format_in(storage, why)
+            .map(Cow::Owned)
+            .unwrap_or(Cow::Borrowed(NO_LINEAGE_STORAGE));
+        Self::Unknown(reason)
+    }
+
     /// Carry the decision made at accept into the peer directory, including
     /// all grants. A partial copy must never become a new policy decision.
     pub(crate) fn copy_in(&self, admission: &allocation::Alloc) -> Result<Self, allocation::Error> {
-        use crate::allocation::{push_in, string_in, with_capacity_in};
+        use crate::allocation::string_in;
         Ok(match self {
             Self::Launcher => Self::Launcher,
             Self::Unconfined => Self::Unconfined,
-            Self::Unknown(reason) => Self::Unknown(string_in(admission, reason)?),
+            Self::Unknown(reason) => Self::Unknown(match reason {
+                Cow::Borrowed(reason) => Cow::Borrowed(reason),
+                Cow::Owned(reason) => Cow::Owned(string_in(admission, reason)?),
+            }),
             Self::Jailed {
                 app_id,
                 instance,
                 owned,
             } => {
-                let mut grants = with_capacity_in(admission, owned.len())?;
-                for grant in owned {
-                    push_in(admission, &mut grants, string_in(admission, grant)?)?;
-                }
+                let grants = Self::copy_grants(admission, owned)?;
                 Self::Jailed {
                     app_id: string_in(admission, app_id)?,
                     instance: string_in(admission, instance)?,
@@ -526,6 +544,38 @@ pub enum GrantError {
     Randomness(std::io::ErrorKind),
 }
 
+const NO_LINEAGE_STORAGE: &str = "lineage storage unavailable";
+const POISONED: &str = "the instance registry is poisoned";
+
+enum SnapshotError {
+    NoMemory,
+    Poisoned,
+}
+
+impl From<allocation::Error> for SnapshotError {
+    fn from(_: allocation::Error) -> Self {
+        Self::NoMemory
+    }
+}
+
+impl From<SnapshotError> for GrantError {
+    fn from(error: SnapshotError) -> Self {
+        match error {
+            SnapshotError::NoMemory => Self::NoMemory,
+            SnapshotError::Poisoned => Self::Refused(POISONED),
+        }
+    }
+}
+
+impl SnapshotError {
+    fn into_unknown(self) -> Identity {
+        Identity::Unknown(Cow::Borrowed(match self {
+            Self::NoMemory => NO_LINEAGE_STORAGE,
+            Self::Poisoned => POISONED,
+        }))
+    }
+}
+
 impl From<allocation::Error> for GrantError {
     fn from(_: allocation::Error) -> Self {
         Self::NoMemory
@@ -658,6 +708,10 @@ impl Instances {
         }
     }
 
+    pub(crate) fn unknown(&self, why: std::fmt::Arguments<'_>) -> Identity {
+        Identity::unknown(&self.storage, why)
+    }
+
     pub fn admits(&self, uid: u32) -> bool {
         self.policy.as_ref().is_none_or(|policy| policy.admits(uid))
     }
@@ -770,11 +824,10 @@ impl Instances {
         // applications never touch the bus fills all 64 slots and every later
         // `Register` is refused for good. This reads `/proc` outside the lock,
         // for the reason `resolve_against` gives.
-        self.sweep_live(procfs);
-        let mut state = self
-            .inner
-            .lock()
-            .map_err(|_| "the instance registry is poisoned")?;
+        let (_, mut live) = self.snapshot(None)?;
+        self.sweep_live(procfs, &mut live)?;
+        drop(live);
+        let mut state = self.inner.lock().map_err(|_| POISONED)?;
         // Registrations that were abandoned do not get to hold slots. Without
         // this the ceiling is a one-way ratchet: `resolve` is the only other
         // sweep, so 64 half-finished registrations refuse every launch until
@@ -881,10 +934,7 @@ impl Instances {
             Reading::Gone => return Err(GrantError::Gone(pid)),
             Reading::Unreadable => return Err(GrantError::Unreadable(pid)),
         };
-        let mut state = self
-            .inner
-            .lock()
-            .map_err(|_| "the instance registry is poisoned")?;
+        let mut state = self.inner.lock().map_err(|_| POISONED)?;
         // A token that stood too long is gone before it is looked up, rather
         // than surviving until some connection happens to sweep.
         sweep_pending(&mut state, now);
@@ -991,17 +1041,34 @@ impl Instances {
         self.inner.lock().map(|s| s.pending.len()).unwrap_or(0)
     }
 
-    /// Sweep, then report the registrant pids of the registrations that
-    /// remain — which is what the walk needs, and what asking twice would
-    /// race with itself to get.
-    fn expire_pending(&self, now: Instant) -> Result<Vec<Caller>, ()> {
-        match self.inner.lock() {
-            Ok(mut state) => {
-                sweep_pending(&mut state, now);
-                Ok(state.pending.iter().map(|p| p.registrant).collect())
+    /// Take pending and live authority at the same instant. No procfs
+    /// operation runs under this lock. Services play no part in admission.
+    fn snapshot(
+        &self,
+        now: Option<Instant>,
+    ) -> Result<(Vec<Caller>, Vec<Instance>), SnapshotError> {
+        let mut state = self.inner.lock().map_err(|_| SnapshotError::Poisoned)?;
+        let mut pending = Vec::new();
+        if let Some(now) = now {
+            sweep_pending(&mut state, now);
+            allocation::reserve_vec_exact(&self.storage, &mut pending, state.pending.len())?;
+            for registration in &state.pending {
+                allocation::push_in(&self.storage, &mut pending, registration.registrant)?;
             }
-            Err(_) => Err(()),
         }
+        let mut live = allocation::with_capacity_in(&self.storage, state.live.len())?;
+        for instance in &state.live {
+            let snapshot = Instance {
+                pid: instance.pid,
+                starttime: instance.starttime,
+                instance: allocation::string_in(&self.storage, &instance.instance)?,
+                app_id: allocation::string_in(&self.storage, &instance.app_id)?,
+                services: Vec::new(),
+                owned: Identity::copy_grants(&self.storage, &instance.owned)?,
+            };
+            allocation::push_in(&self.storage, &mut live, snapshot)?;
+        }
+        Ok((pending, live))
     }
 
     /// Which instance this peer belongs to, or a named reason it cannot be
@@ -1052,10 +1119,6 @@ impl Instances {
 
     /// `resolve` with the clock supplied, so the expiry rule can be asserted
     /// rather than waited for.
-    ///
-    /// The sweep is INSIDE this function on purpose: a draft left the test
-    /// calling `expire_pending` itself and then checking `resolve`, which
-    /// passes just as happily if `resolve` stops sweeping at all.
     fn resolve_at(&self, procfs: &dyn Procfs, peer: RawFd, now: Instant) -> Identity {
         let pid = match procfs.named_by(peer) {
             Named::Pid(pid) => pid,
@@ -1066,27 +1129,35 @@ impl Instances {
                 return Identity::Unknown(
                     "the peer was reaped before it could be identified, and the \
                      pid its socket reports is free for reuse"
-                        .to_string(),
+                        .into(),
                 )
             }
             Named::Unreadable => {
                 return Identity::Unknown(
                     "the peer's pidfd could not be read, so which process \
                      connected is not established"
-                        .to_string(),
+                        .into(),
                 )
             }
         };
-        let Ok(pending) = self.expire_pending(now) else {
-            return Identity::Unknown("the instance registry is poisoned".to_string());
+        let (pending, mut live) = match self.snapshot(Some(now)) {
+            Ok(snapshot) => snapshot,
+            Err(error) => return error.into_unknown(),
         };
-        let live = match self.inner.lock() {
-            Ok(state) => state.live.clone(),
-            Err(_) => return Identity::Unknown("the instance registry is poisoned".to_string()),
+        let (reaped, unreadable) = match self.sweep_live(procfs, &mut live) {
+            Ok(sweep) => sweep,
+            Err(error) => return error.into_unknown(),
         };
-        let (gone, unsure) = self.sweep_live(procfs);
-        if let Some(why) = unsure {
-            return Identity::Unknown(why);
+        if let Some(pid) = unreadable {
+            if let Some(instance) = live.iter().find(|instance| instance.pid == pid) {
+                return self.unknown(format_args!(
+                    "instance {:?} is registered at pid {pid} and that process could not be read",
+                    instance.instance
+                ));
+            }
+            return self.unknown(format_args!(
+                "the registered process at pid {pid} could not be read"
+            ));
         }
         // A record that was just dropped travels WITH the walk rather than
         // refusing ahead of it. A draft refused every connection that observed
@@ -1098,18 +1169,7 @@ impl Instances {
         // makes an answer unsound is narrower and checkable: the dropped pid
         // standing in THIS connection's lineage, which is the only way its
         // reuse could have bent the chain.
-        let reaped: Vec<i32> = gone.iter().map(|(_, pid, _)| *pid).collect();
-        let live: Vec<Instance> = live
-            .into_iter()
-            .filter(|instance| {
-                !gone.iter().any(|(name, pid, starttime)| {
-                    *name == instance.instance
-                        && *pid == instance.pid
-                        && *starttime == instance.starttime
-                })
-            })
-            .collect();
-        let identity = resolve_against(procfs, &live, &pending, &reaped, pid);
+        let identity = resolve_against(&self.storage, procfs, live, &pending, &reaped, pid);
         // The read the whole thing rests on, and it is applied to EVERY answer
         // rather than only to `Unconfined`. A `Jailed` answer reached through
         // a recycled pid attributes one application's connection to another,
@@ -1117,10 +1177,13 @@ impl Instances {
         // still a wrong one.
         match procfs.named_by(peer) {
             Named::Pid(again) if again == pid => identity,
-            _ => Identity::Unknown(format!(
-                "pid {pid} did not survive this lookup, so nothing read from \
+            _ => Identity::unknown(
+                &self.storage,
+                format_args!(
+                    "pid {pid} did not survive this lookup, so nothing read from \
                  /proc while it ran is attributable to the peer"
-            )),
+                ),
+            ),
         }
     }
 
@@ -1131,45 +1194,41 @@ impl Instances {
     /// pid and start time that were seen to be gone — so an instance that
     /// registered again in between is not removed by a decision taken about
     /// its predecessor.
-    fn sweep_live(&self, procfs: &dyn Procfs) -> (Vec<(String, i32, u64)>, Option<String>) {
-        let live = match self.inner.lock() {
-            Ok(state) => state.live.clone(),
-            Err(_) => {
-                return (
-                    Vec::new(),
-                    Some("the instance registry is poisoned".to_string()),
-                )
-            }
-        };
-        let mut gone: Vec<(String, i32, u64)> = Vec::new();
-        let mut unsure: Option<String> = None;
-        for instance in &live {
+    fn sweep_live(
+        &self,
+        procfs: &dyn Procfs,
+        live: &mut Vec<Instance>,
+    ) -> Result<(Vec<i32>, Option<i32>), SnapshotError> {
+        let mut gone = Vec::new();
+        let mut reaped = Vec::new();
+        let mut unsure = None;
+        for instance in live.iter() {
             match standing_of(procfs, instance) {
                 Standing::There => {}
                 Standing::Gone => {
-                    gone.push((instance.instance.clone(), instance.pid, instance.starttime));
+                    allocation::push_in(
+                        &self.storage,
+                        &mut gone,
+                        (instance.instance.as_str(), instance.pid, instance.starttime),
+                    )?;
+                    allocation::push_in(&self.storage, &mut reaped, instance.pid)?;
                 }
-                // Refused, and NOT reaped. The distinction is the whole point
-                // of `Reading`: dropping a record the broker merely failed to
-                // read would hand the next connection from inside that jail an
-                // `Unconfined` answer.
+                // Unreadable records must stay registered.
                 Standing::Unsure => {
-                    unsure = Some(format!(
-                        "instance {:?} is registered at pid {} and that process \
-                         could not be read",
-                        instance.instance, instance.pid
-                    ));
+                    unsure.get_or_insert(instance.pid);
                 }
             }
         }
         if !gone.is_empty() {
             self.reap(&gone);
+            // Each pid belongs to at most one record in this snapshot.
+            live.retain(|instance| !reaped.contains(&instance.pid));
         }
-        (gone, unsure)
+        Ok((reaped, unsure))
     }
 
     /// Drop exactly the records that were seen to be gone.
-    fn reap(&self, gone: &[(String, i32, u64)]) {
+    fn reap(&self, gone: &[(&str, i32, u64)]) {
         if let Ok(mut state) = self.inner.lock() {
             state.live.retain(|instance| {
                 !gone.iter().any(|(name, pid, starttime)| {
@@ -1230,30 +1289,34 @@ struct Hop {
 /// below can block, and holding the registry across them would let one
 /// unreadable process stall every other accept.
 fn resolve_against(
+    storage: &allocation::Alloc,
     procfs: &dyn Procfs,
-    live: &[Instance],
+    mut live: Vec<Instance>,
     pending: &[Caller],
     reaped: &[i32],
     pid: i32,
 ) -> Identity {
     if pid <= 0 {
-        return Identity::Unknown(format!("pid {pid} is not a process"));
+        return Identity::unknown(storage, format_args!("pid {pid} is not a process"));
     }
     let mut chain: Vec<Hop> = Vec::new();
-    let mut seen = BTreeSet::new();
     let mut cursor = pid;
-    let mut found: Option<&Instance> = None;
+    let mut found = None;
 
     loop {
         if chain.len() >= MAX_DEPTH {
-            return Identity::Unknown(format!(
-                "the lineage of pid {pid} is deeper than {MAX_DEPTH} processes"
-            ));
+            return Identity::unknown(
+                storage,
+                format_args!("the lineage of pid {pid} is deeper than {MAX_DEPTH} processes"),
+            );
         }
         // A `/proc` that repeats a pid on the way up is not a tree. It cannot
         // happen against a live kernel, and a walk that trusts it loops.
-        if !seen.insert(cursor) {
-            return Identity::Unknown(format!("the lineage of pid {pid} repeats pid {cursor}"));
+        if chain.iter().any(|hop| hop.pid == cursor) {
+            return Identity::unknown(
+                storage,
+                format_args!("the lineage of pid {pid} repeats pid {cursor}"),
+            );
         }
         let stat = match procfs.stat(cursor) {
             Reading::Of(stat) => stat,
@@ -1261,25 +1324,36 @@ fn resolve_against(
             // it cannot read is a lineage it cannot vouch for either way — and
             // only the registry's own bookkeeping cares which it was.
             Reading::Gone => {
-                return Identity::Unknown(format!("pid {cursor} does not exist"));
+                return Identity::unknown(storage, format_args!("pid {cursor} does not exist"));
             }
             Reading::Unreadable => {
-                return Identity::Unknown(format!("pid {cursor} has no readable /proc entry"));
+                return Identity::unknown(
+                    storage,
+                    format_args!("pid {cursor} has no readable /proc entry"),
+                );
             }
         };
-        chain.push(Hop {
-            pid: cursor,
-            starttime: stat.starttime,
-        });
+        if allocation::push_in(
+            storage,
+            &mut chain,
+            Hop {
+                pid: cursor,
+                starttime: stat.starttime,
+            },
+        )
+        .is_err()
+        {
+            return Identity::Unknown(Cow::Borrowed(NO_LINEAGE_STORAGE));
+        }
         // A registered stage-2 pid whose start time matches is the answer. One
         // whose start time does NOT match is a reused pid rather than that
         // instance, and is not treated as a match — the accounting pass below
         // is what turns that into a refusal.
-        if let Some(instance) = live
+        if let Some(index) = live
             .iter()
-            .find(|i| i.pid == cursor && i.starttime == stat.starttime)
+            .position(|i| i.pid == cursor && i.starttime == stat.starttime)
         {
-            found = Some(instance);
+            found = Some(index);
             break;
         }
         if cursor == 1 || stat.ppid <= 0 {
@@ -1288,8 +1362,8 @@ fn resolve_against(
         cursor = stat.ppid;
     }
 
-    if let Some(reason) = chain_is_broken(procfs, &chain) {
-        return Identity::Unknown(reason);
+    if let Some(unknown) = chain_is_broken(storage, procfs, &chain) {
+        return unknown;
     }
 
     // A pid this lookup just dropped from the registry, standing in this
@@ -1299,11 +1373,14 @@ fn resolve_against(
     // gated on `found`, because a positive match further up was reached
     // through the same suspect hop.
     if let Some(hop) = chain.iter().find(|hop| reaped.contains(&hop.pid)) {
-        return Identity::Unknown(format!(
-            "pid {} was dropped from the registry during this lookup and this \
+        return Identity::unknown(
+            storage,
+            format_args!(
+                "pid {} was dropped from the registry during this lookup and this \
              connection's lineage passes through it",
-            hop.pid
-        ));
+                hop.pid
+            ),
+        );
     }
 
     // A registration in flight for one of this peer's ANCESTORS means the
@@ -1325,47 +1402,67 @@ fn resolve_against(
                 .iter()
                 .any(|opener| opener.pid == hop.pid && opener.starttime == hop.starttime)
         }) {
-            return Identity::Unknown(format!(
-                "a registration opened by pid {} is still in flight, and this \
+            return Identity::unknown(
+                storage,
+                format_args!(
+                    "a registration opened by pid {} is still in flight, and this \
                  connection descends from it",
-                hop.pid
-            ));
+                    hop.pid
+                ),
+            );
         }
     }
 
     match found {
-        Some(instance) => Identity::Jailed {
-            app_id: instance.app_id.clone(),
-            instance: instance.instance.clone(),
-            owned: instance.owned.clone(),
-        },
+        Some(index) => {
+            let Some(instance) = live.get_mut(index) else {
+                return Identity::Unknown("the matched jail instance is missing".into());
+            };
+            Identity::Jailed {
+                app_id: std::mem::take(&mut instance.app_id),
+                instance: std::mem::take(&mut instance.instance),
+                owned: std::mem::take(&mut instance.owned),
+            }
+        }
         // `Unconfined` is the claim that this pid descends from NO registered
         // instance, which is only worth anything if every registered instance
         // is still where the registry says it is. An instance whose stage-2
         // pid has died may have had that pid reused — possibly by something in
         // the chain just walked — and then "descends from none of them" is a
         // statement about a registry that no longer describes the machine.
-        None => match unaccounted_instance(procfs, live) {
-            Some(reason) => Identity::Unknown(reason),
-            None => Identity::Unconfined,
-        },
+        None => unaccounted_instance(storage, procfs, &live).unwrap_or(Identity::Unconfined),
     }
 }
 
 /// Re-read every hop and check the two invariants. `None` is a good chain.
-fn chain_is_broken(procfs: &dyn Procfs, chain: &[Hop]) -> Option<String> {
+fn chain_is_broken(
+    storage: &allocation::Alloc,
+    procfs: &dyn Procfs,
+    chain: &[Hop],
+) -> Option<Identity> {
     for hop in chain {
         match procfs.stat(hop.pid) {
             Reading::Of(now) if now.starttime == hop.starttime => {}
             Reading::Of(now) => {
-                return Some(format!(
-                    "pid {} was replaced during the walk: start time {} became {}",
-                    hop.pid, hop.starttime, now.starttime
+                return Some(Identity::unknown(
+                    storage,
+                    format_args!(
+                        "pid {} was replaced during the walk: start time {} became {}",
+                        hop.pid, hop.starttime, now.starttime
+                    ),
                 ));
             }
-            Reading::Gone => return Some(format!("pid {} left during the walk", hop.pid)),
+            Reading::Gone => {
+                return Some(Identity::unknown(
+                    storage,
+                    format_args!("pid {} left during the walk", hop.pid),
+                ))
+            }
             Reading::Unreadable => {
-                return Some(format!("pid {} became unreadable during the walk", hop.pid));
+                return Some(Identity::unknown(
+                    storage,
+                    format_args!("pid {} became unreadable during the walk", hop.pid),
+                ));
             }
         }
     }
@@ -1386,9 +1483,12 @@ fn chain_is_broken(procfs: &dyn Procfs, chain: &[Hop]) -> Option<String> {
             continue;
         };
         if parent.starttime > child.starttime {
-            return Some(format!(
-                "pid {} started after its child {}, so its pid was reused",
-                parent.pid, child.pid
+            return Some(Identity::unknown(
+                storage,
+                format_args!(
+                    "pid {} started after its child {}, so its pid was reused",
+                    parent.pid, child.pid
+                ),
             ));
         }
     }
@@ -1429,21 +1529,31 @@ fn standing_of(procfs: &dyn Procfs, instance: &Instance) -> Standing {
 /// which is exactly the race applications/portals.md names, and which denies rather than reaps
 /// because a process that vanished mid-answer has not been shown to be absent
 /// from the lineage just walked.
-fn unaccounted_instance(procfs: &dyn Procfs, live: &[Instance]) -> Option<String> {
+fn unaccounted_instance(
+    storage: &allocation::Alloc,
+    procfs: &dyn Procfs,
+    live: &[Instance],
+) -> Option<Identity> {
     for instance in live {
         match standing_of(procfs, instance) {
             Standing::There => {}
             Standing::Gone => {
-                return Some(format!(
-                    "instance {:?} is registered at pid {} and that process is gone",
-                    instance.instance, instance.pid
+                return Some(Identity::unknown(
+                    storage,
+                    format_args!(
+                        "instance {:?} is registered at pid {} and that process is gone",
+                        instance.instance, instance.pid
+                    ),
                 ));
             }
             Standing::Unsure => {
-                return Some(format!(
-                    "instance {:?} is registered at pid {} and that process \
+                return Some(Identity::unknown(
+                    storage,
+                    format_args!(
+                        "instance {:?} is registered at pid {} and that process \
                      could not be read",
-                    instance.instance, instance.pid
+                        instance.instance, instance.pid
+                    ),
                 ));
             }
         }
@@ -1455,8 +1565,19 @@ fn unaccounted_instance(procfs: &dyn Procfs, live: &[Instance]) -> Option<String
 mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::os::fd::AsRawFd;
+
+    fn resolve_against(
+        procfs: &dyn Procfs,
+        live: &[Instance],
+        pending: &[Caller],
+        reaped: &[i32],
+        pid: i32,
+    ) -> Identity {
+        let storage = allocation::Alloc::UNLIMITED;
+        super::resolve_against(&storage, procfs, live.to_vec(), pending, reaped, pid)
+    }
 
     /// A `/proc` the test writes, and can change between reads.
     #[derive(Default)]
@@ -1785,6 +1906,54 @@ mod tests {
         assert!(instances
             .complete(&table, &token, 100, 1000, caller)
             .is_err());
+    }
+
+    #[test]
+    fn refused_lookup_storage_never_grants_unconfined_or_partial_authority() {
+        let table = Table::with(&[(1, 0, 1), (900, 1, 90), (100, 900, 95), (400, 1, 98)]);
+        let caller = table.caller(900);
+        let mut instances = Instances::new();
+        let request = registration_with(
+            "one",
+            "org.td.One",
+            Vec::new(),
+            vec!["org.example.Exact".into(), "org.example.Second".into()],
+        );
+        let token = instances.open(&table, request, 1000, caller).unwrap();
+        instances.storage = allocation::Alloc::new(0);
+        assert!(instances.resolve(&table, 400).is_unknown());
+        assert_eq!(instances.pending_count(), 1);
+        instances.storage = allocation::Alloc::UNLIMITED;
+        assert_eq!(instances.resolve(&table, 400), Identity::Unconfined);
+        instances
+            .complete(&table, &token, 100, 1000, caller)
+            .unwrap();
+        // Refuse the snapshot, both grant strings, and the first hop in turn.
+        for permits in 0..7 {
+            instances.storage = allocation::Alloc::new(permits);
+            assert!(instances.resolve(&table, 100).is_unknown());
+            assert_eq!(instances.live_count(), 1);
+        }
+        instances.storage = allocation::Alloc::UNLIMITED;
+        assert_eq!(
+            instances.resolve(&table, 100),
+            Identity::Jailed {
+                instance: "one".into(),
+                app_id: "org.td.One".into(),
+                owned: vec!["org.example.Exact".into(), "org.example.Second".into()],
+            }
+        );
+        // Deny either allocation while recording a reap. Keep the entire
+        // record until all decisions have been stored.
+        let exited = Table::with(&[(1, 0, 1), (400, 1, 98)]);
+        for permits in 6..8 {
+            instances.storage = allocation::Alloc::new(permits);
+            assert!(instances.resolve(&exited, 400).is_unknown());
+            assert_eq!(instances.live_count(), 1);
+        }
+        instances.storage = allocation::Alloc::UNLIMITED;
+        assert_eq!(instances.resolve(&exited, 400), Identity::Unconfined);
+        assert_eq!(instances.live_count(), 0);
     }
 
     #[test]
@@ -2188,9 +2357,9 @@ mod tests {
         // dropping any one of them from the key fails here rather than
         // needing all three to be wrong at once.
         for stale in [
-            ("one".to_string(), 100, 10), // same name and pid, older process
-            ("one".to_string(), 700, 95), // same name and start time, other pid
-            ("two".to_string(), 100, 95), // same pid and start time, other name
+            ("one", 100, 10), // same name and pid, older process
+            ("one", 700, 95), // same name and start time, other pid
+            ("two", 100, 95), // same pid and start time, other name
         ] {
             instances.reap(std::slice::from_ref(&stale));
             assert_eq!(
@@ -2199,7 +2368,7 @@ mod tests {
                 "a reap decision about {stale:?} dropped a different instance"
             );
         }
-        instances.reap(&[("one".to_string(), 100, 95)]);
+        instances.reap(&[("one", 100, 95)]);
         assert_eq!(instances.live_count(), 0, "the matching record survived");
     }
 
@@ -3425,6 +3594,6 @@ mod tests {
             Some("org.td.One")
         );
         assert_eq!(Identity::Unconfined.app_id(), None);
-        assert_eq!(Identity::Unknown("why".to_string()).app_id(), None);
+        assert_eq!(Identity::Unknown("why".into()).app_id(), None);
     }
 }

@@ -1028,10 +1028,10 @@ impl<'a> Connection<'a> {
                     instances.resolve(&RealProcfs, pidfd.as_raw_fd())
                 }
                 Err(error) => {
-                    Identity::Unknown(format!("peer authentication identity failed: {error}"))
+                    instances.unknown(format_args!("peer authentication identity failed: {error}"))
                 }
             },
-            Err(why) => Self::unidentifiable(&why),
+            Err(why) => Self::unidentifiable(instances, &why),
         };
         Ok(IdentifiedPeer {
             credential,
@@ -1213,8 +1213,8 @@ impl<'a> Connection<'a> {
     /// branch through the real call, and a mutation of it to `Unconfined` —
     /// which is the whole failure this design exists to prevent — survived the
     /// entire suite before the seam was here.
-    fn unidentifiable(why: &io::Error) -> Identity {
-        Identity::Unknown(format!("the peer's pidfd could not be taken: {why}"))
+    fn unidentifiable(instances: &Instances, why: &io::Error) -> Identity {
+        instances.unknown(format_args!("the peer's pidfd could not be taken: {why}"))
     }
 
     pub fn credential(&self) -> PeerCredential {
@@ -10400,12 +10400,21 @@ mod tests {
         let quota = Quota::new();
         let frame = register_call("fixture", "org.td.One", 2);
         let (request, _) = message::decode(&frame, 0).unwrap();
-        for permits in [0, 1] {
+        for (permits, wants_reply) in [(0, true), (1, false), (1, true)] {
             let instances = Instances::with_storage(permits);
             let (_client, server) = UnixStream::pair().unwrap();
-            let mut caller =
-                Connection::accept(server, Guid::new(GUID).unwrap(), &quota, &bus, &instances)
-                    .unwrap();
+            // Charge the registration, independently of the process
+            // ancestry allocations required to identify this peer.
+            let peer = Connection::identify(&server, &Instances::new()).unwrap();
+            let mut caller = Connection::accept_identified(
+                server,
+                Guid::new(GUID).unwrap(),
+                &quota,
+                &bus,
+                &instances,
+                peer,
+            )
+            .unwrap();
             caller.unique = Some(":1.1".to_string());
             if permits == 0 {
                 assert!(matches!(
@@ -10416,7 +10425,12 @@ mod tests {
                 assert_eq!(instances.pending_count(), 0);
                 continue;
             }
-            caller.jail_register(&request, true).unwrap();
+            caller.jail_register(&request, wants_reply).unwrap();
+            if !wants_reply {
+                assert_eq!(instances.pending_count(), 1);
+                assert_eq!(caller.outbox.frames_pending(), 0);
+                continue;
+            }
             let answer = caller.outbox.take().unwrap();
             caller.outbox.finished(answer.bytes.len(), 0);
             let (reply, _) = message::decode(&answer.bytes, 0).unwrap();
@@ -10457,15 +10471,6 @@ mod tests {
             assert_eq!(caller.outbox.frames_pending(), 0);
             assert_eq!(instances.pending_count(), 1);
         }
-
-        let instances = Instances::with_storage(1);
-        let (_client, server) = UnixStream::pair().unwrap();
-        let mut caller =
-            Connection::accept(server, Guid::new(GUID).unwrap(), &quota, &bus, &instances).unwrap();
-        caller.unique = Some(":1.1".to_string());
-        caller.jail_register(&request, false).unwrap();
-        assert_eq!(instances.pending_count(), 1);
-        assert_eq!(caller.outbox.frames_pending(), 0);
     }
 
     #[test]
@@ -12006,7 +12011,7 @@ mod tests {
     fn a_kernel_that_gives_no_pidfd_leaves_the_peer_unidentified() {
         // ENOPROTOOPT, which is what the option's absence looks like.
         let refusal = io::Error::from_raw_os_error(92);
-        match Connection::unidentifiable(&refusal) {
+        match Connection::unidentifiable(&Instances::new(), &refusal) {
             Identity::Unknown(why) => assert!(why.contains("pidfd"), "{why}"),
             other => panic!("a missing pidfd resolved {other:?}"),
         }
@@ -12044,7 +12049,8 @@ mod tests {
         let Ok(pidfd) = sys::peer_pidfd(&stream) else {
             // A kernel that refuses outright for a reaped peer is the other
             // denial, and accept maps it to the same answer.
-            let refused = Connection::unidentifiable(&io::Error::from_raw_os_error(3));
+            let refused =
+                Connection::unidentifiable(&Instances::new(), &io::Error::from_raw_os_error(3));
             assert!(matches!(refused, Identity::Unknown(_)));
             return;
         };
@@ -13911,7 +13917,7 @@ mod tests {
                 uid: this_uid(),
                 gid: 0,
             },
-            identity: Identity::Unknown("the connecting process was reaped".to_string()),
+            identity: Identity::Unknown("the connecting process was reaped".into()),
         };
         assert_eq!(peer(7).admission_key(), AdmissionKey::Unknown);
         assert_eq!(peer(7).admission_key(), peer(8).admission_key());

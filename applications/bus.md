@@ -1081,6 +1081,13 @@ pending instance descends from the pid that opened it. The registrant
 itself is excluded, or the broker would deny the connection whose next
 message is `Complete`.
 
+The accept path takes pending callers and live grants under one
+registry lock. It checks each copy, skips unused service metadata and
+releases the lock before reading procfs. It moves the matched grant
+from the snapshot into the connection. Failure to store the snapshot,
+reap decisions or ancestry chain yields an unknown identity. The
+broker applies reap decisions only after recording the full set.
+
 The broker writes each registration token into the caller's fixed
 buffer and retains it inline in the pending entry. It reserves that
 entry before publication and a live entry before consuming the token.

@@ -780,6 +780,6 @@ mod tests {
         assert!(may_learn_pid(&Identity::Unconfined));
         assert!(!may_learn_pid(&Identity::Launcher));
         assert!(!may_learn_pid(&granted(&["org.mozilla.firefox"])));
-        assert!(!may_learn_pid(&Identity::Unknown("no pidfd".to_string())));
+        assert!(!may_learn_pid(&Identity::Unknown("no pidfd".into())));
     }
 }

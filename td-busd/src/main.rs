@@ -851,9 +851,9 @@ mod tests {
     /// untouched. A review found that mutation surviving the entire suite.
     #[test]
     fn the_accept_path_refuses_a_peer_it_cannot_identify() {
-        let transport = source("transport");
+        let transport = strip_comments(source("transport"));
         assert!(
-            transport.contains("Err(why) => Self::unidentifiable(&why),"),
+            transport.contains("Err(why) => Self::unidentifiable(instances, &why),"),
             "accept no longer routes a missing pidfd to unidentifiable"
         );
         // And the answer it must never reach appears nowhere in the module.
