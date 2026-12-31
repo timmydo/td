@@ -2145,3 +2145,36 @@ fn a_group_whose_lower_pr_landed_is_not_retried() {
     ];
     assert!(!db.txn_as(support::SCHEMA, &[("retry_check", &args)]).1);
 }
+
+/// A failure of a candidate that has to be prepared again is no news.
+#[test]
+#[ignore = "requires host Git"]
+fn news_of_a_pr_that_waits_for_the_one_below_has_no_old_failure() {
+    let pile = Pile::new("branch");
+    let f = &pile.f;
+    pile.start(LOWER, &pile.base);
+    pile.commit(LOWER, "a/lower.rs", "lower\n");
+    pile.start(UPPER, &local(LOWER));
+    pile.push(UPPER, "a/upper.rs", "upper\n");
+    pile.start(TOP, &pile.base);
+    pile.push(TOP, "a/lower.rs", "other\n");
+    pile.prepare();
+    assert_eq!(pile.check("fail").get(group::BRANCH).unwrap(), UPPER);
+    let news = || {
+        let mut ask = f.command(&["ssh", "repo", "td.git", "alpha"]);
+        let line = "news td.git work/upper";
+        let out = ask.env("SSH_ORIGINAL_COMMAND", line).output().unwrap();
+        (out.status.code(), String::from_utf8(out.stdout).unwrap())
+    };
+    let (_, said) = news();
+    assert!(said.contains("work/upper: a check failed"), "{said}");
+    // Its first commit becomes a PR of its own, so it waits for that. That
+    // conflicts with a moved main, so what failed was on the old one.
+    let other = pile.plan(TOP);
+    f.run(&["override-checks", "repo", &other.ticket, &other.tip, "why"]);
+    f.run(&["approve", "repo", &other.ticket, &other.tip, "0", "-"]);
+    pile.send(LOWER);
+    f.run(&other.land());
+    pile.prepare();
+    assert_eq!(news(), (Some(3), String::new()));
+}

@@ -17,8 +17,8 @@ existing clone. The server requires neither a Git installation nor a
 working copy. A local operator can also create a repository, update
 branches together, accept [private pushes over SSH](#private-git-over-ssh) and
 serve a selected branch. The [operator walkthrough](OPERATOR.md) covers
-preparing a private submission, recording checks, approving and landing
-on protected main and publishing to independent Git destinations.
+preparing a private submission, having builders check it, approving and
+landing on protected main and publishing to independent Git destinations.
 The native publisher speaks receive-pack over an operator-supplied
 transport. Those destinations distribute public history. The forge
 serves no anonymous HTTP. The [td-https gateway](../td-https/DESIGN.md)
@@ -27,8 +27,8 @@ supplies automatic certificate management for
 or private CGI adapter shows the queue, checks and proposed changes.
 The integrator
 can approve and land a PR there and see mirror progress. A queue
-command prepares submissions and hands checks to an operator-supplied
-bridge. Builders can also connect outbound to request a job. A separate
+command prepares submissions. [Builders](#connected-pool) connect outbound
+to request a job and send its verdict. A separate
 command can publish a page of landings to a bound destination.
 The optional [td server image](#td-server-profile) supplies supervised
 services and SSH access. The optional td runner uses a trusted
@@ -3170,8 +3170,8 @@ lock at claim. Advance its turn and record its name and policy version in
 the claim transaction. Hold the busy slot through completion. Limit changes
 leave active work alone. `builder-status REPO` shows NAME IDLE BUSY, including
 idle connections above the limit. Counts reflect live sessions.
-`job-builder REPO JOB` shows NAME VERSION TURN for a pool assignment,
-or nothing for an unknown or standalone job.
+`job-builder REPO JOB` shows NAME VERSION TURN for a pool assignment, or
+nothing for a job that is unknown or that an older forge gave to no builder.
 
 #### The small slot
 
