@@ -2353,6 +2353,21 @@ impl Runtime {
                 td_alloc::string_in(admission, &service.unit.name).map_err(|_| std::fmt::Error)?;
             td_alloc::push_in(admission, &mut retired, name).map_err(|_| std::fmt::Error)?;
         }
+        // All destination slots must exist before releasing a capture or
+        // moving any service. A process can exit while we work, but only
+        // this loop can apply its event and change is_up().
+        let declared = units.len();
+        let total = declared.checked_add(retired.len()).ok_or(std::fmt::Error)?;
+        let mut kept = td_alloc::with_capacity_in(admission, total).map_err(|_| std::fmt::Error)?;
+        for unit in units {
+            td_alloc::push_in(admission, &mut kept, Service::new(unit))
+                .map_err(|_| std::fmt::Error)?;
+        }
+        for _ in &retired {
+            td_alloc::push_in(admission, &mut kept, Service::new(Unit::default()))
+                .map_err(|_| std::fmt::Error)?;
+        }
+        let (definitions, retiring) = kept.split_at_mut_checked(declared).ok_or(std::fmt::Error)?;
         writeln!(out, "reloaded {path}")?;
         if !retired.is_empty() {
             write!(
@@ -2369,74 +2384,46 @@ impl Runtime {
             out.write_str("\n")?;
         }
 
-        // Committed. First drop any retired unit whose stop has since finished:
-        // `self.order` is rebuilt from scratch below, so this is the one place
-        // a `Service` can be removed without invalidating an index somebody
-        // holds.
-        // A dropped `Service` is the last holder of its capture's handle, so
-        // its writer would wait forever on a queue nothing can reach — still
-        // holding the /var descriptor that makes `umount` fail, and no longer
-        // reachable from `captures()` for `close_logs` to stop.
-        for service in self.services.iter().filter(|s| s.retired && !s.is_up()) {
-            release_capture(service);
-        }
-        self.services.retain(|s| !(s.retired && !s.is_up()));
-
-        // Carry each surviving unit's RUNTIME state across, keyed by
-        // name, and swap in its new definition.
-        let mut kept: Vec<Service> = Vec::new();
-        for unit in units {
-            let existing = self.services.iter().position(|s| s.unit.name == unit.name);
-            let mut service = match existing {
-                Some(at) => {
-                    let mut service = self.services.remove(at);
-                    // A capture is keyed to the destination it was opened for,
-                    // so one whose `log=`/`console=` changed is retired here:
-                    // keeping it would send output to the previous file and
-                    // make the reload silently not apply.
-                    if service.unit.log != unit.log || service.unit.console != unit.console {
-                        release_capture(&service);
-                        service.log = None;
-                    }
-                    service.unit = unit;
-                    // Declared again, so no longer retired. If the stop this
-                    // unit's REMOVAL started is still in flight, the table now
-                    // says it should be up: reuse the restart intent so it
-                    // comes back when the stop completes, rather than settling
-                    // into `Stopped` — a phase only an explicit `start` leaves.
-                    if service.retired && service.stopping {
-                        service.start_after_stop = true;
-                    }
-                    service.retired = false;
-                    service
-                }
-                None => Service::new(unit),
-            };
-            // Reload rejects any complaint, including a forced console.
-            service.forced = false;
-            kept.push(service);
-        }
-        // Whatever is left in `self.services` is no longer declared. One that
-        // is still UP is kept, so its stop can be driven and `status` can show
-        // it going down; one that is already down is dropped here and now.
-        // Keeping those too would leak a `Service` per removed unit per reload,
-        // and worse: re-declaring that name later would match the corpse, adopt
-        // its `Phase::Stopped` — a standing operator decision `start_eligible`
-        // will not override — and the re-added unit would never start.
-        let leftover: Vec<Service> = std::mem::take(&mut self.services);
-        for mut service in leftover {
-            // A `stop=leaf` unit whose crashed leader left its leaf occupied is
-            // still up: its retiring stop is what ends the leaf.
-            if !service.is_up() {
-                crate::logs::log_fmt(format_args!(
-                    "{}: no longer in the table",
-                    service.unit.name
-                ));
-                release_capture(&service);
-                continue;
+        // Committed. Move matching runtime state into the declared slots.
+        // Leave only the unlisted live services, in acknowledgement order.
+        self.services.retain_mut(|old| {
+            if old.retired && !old.is_up() {
+                // A re-declared name must not inherit the stopped instance.
+                release_capture(old);
+                return false;
             }
-            service.retired = true;
-            kept.push(service);
+            let Some(next) = definitions
+                .iter_mut()
+                .find(|s| s.unit.name == old.unit.name)
+            else {
+                if old.is_up() {
+                    old.retired = true;
+                    return true;
+                }
+                crate::logs::log_fmt(format_args!("{}: no longer in the table", old.unit.name));
+                release_capture(old);
+                return false;
+            };
+            if old.unit.log != next.unit.log || old.unit.console != next.unit.console {
+                release_capture(old);
+                old.log = None;
+            }
+            if old.retired && old.stopping {
+                // Re-declared during its retiring stop.
+                old.start_after_stop = true;
+            }
+            old.retired = false;
+            // Reload rejects any complaint, including a forced console.
+            old.forced = false;
+            // Keep the new definition, transfer the old runtime wholesale.
+            std::mem::swap(&mut next.unit, &mut old.unit);
+            std::mem::swap(next, old);
+            false
+        });
+        // The same predicate counted these slots before commit, including
+        // a stop=leaf service whose leader exited but whose leaf may remain.
+        for (slot, service) in retiring.iter_mut().zip(self.services.drain(..)) {
+            *slot = service;
         }
         self.services = kept;
         // New definitions keep declaration order. Only retired services
@@ -6346,6 +6333,137 @@ mod tests {
         let full = BootServices::prepare(units, &admission).unwrap();
         assert_eq!(full.order, [0, 1]);
         assert!(!full.services[1].forced);
+    }
+
+    #[test]
+    fn refused_replacement_keeps_the_old_services_and_capture() {
+        let dir = td_fs::TempDir::new("td-svc-replacement").unwrap();
+        let old_log = dir.path().join("old.log");
+        let old_log = old_log.to_str().unwrap();
+        let mut rt = runtime(&format!(
+            "[keep]\ntype=daemon\nexec=/old\nlog={old_log}\n\
+             [removed]\ntype=oneshot\nexec=/old\n"
+        ));
+        rt.table_path = dir.path().join("table").to_str().unwrap().to_string();
+        let keep = rt.lookup_mut("keep").unwrap();
+        keep.generation = 7;
+        let capture =
+            crate::logs::start("keep", crate::logs::Sink::new("keep", old_log, None)).unwrap();
+        keep.log = Some(capture.clone());
+        let before = rt.control("status");
+        let replacement = "[fresh]\ntype=daemon\nexec=/fresh\nafter=keep\n\
+                         [keep]\ntype=daemon\nexec=/new\n";
+        std::fs::write(&rt.table_path, replacement).unwrap();
+        let planned = (0..128)
+            .position(|n| {
+                let admission = td_alloc::Alloc::new(n);
+                let Ok((units, _)) = crate::table::read(&rt.table_path, &admission) else {
+                    return false;
+                };
+                order::plan(&units, &admission).is_ok()
+            })
+            .unwrap();
+        let mut out = String::new();
+        let result = rt.control_reload_into(&mut out, &td_alloc::Alloc::new(planned));
+        assert!(
+            result.is_err(),
+            "replacement grew after the last admitted reservation"
+        );
+        assert!(out.is_empty());
+        assert_eq!(rt.control("status"), before);
+        assert_eq!(rt.order, [0, 1]);
+        let keep = rt.lookup("keep").unwrap();
+        assert_eq!(keep.generation, 7);
+        assert_eq!(keep.unit.argv, ["/old"]);
+        assert!(std::sync::Arc::ptr_eq(keep.log.as_ref().unwrap(), &capture));
+        assert!(!capture.is_closed());
+        assert!(rt.control("reload").starts_with("reloaded "));
+        assert_eq!(rt.order, [1, 0]);
+        let keep = rt.lookup("keep").unwrap();
+        assert_eq!(keep.generation, 7);
+        assert_eq!(keep.unit.argv, ["/new"]);
+        assert!(keep.log.is_none());
+        assert!(rt.lookup("removed").is_none());
+        assert!(crate::logs::close_all(&[capture], Duration::from_secs(5)).is_empty());
+    }
+
+    #[test]
+    fn retiring_slots_keep_old_order_and_survive_reply_refusal() {
+        struct RefuseReply(String);
+        impl std::fmt::Write for RefuseReply {
+            fn write_str(&mut self, part: &str) -> std::fmt::Result {
+                if part == "last" {
+                    return Err(std::fmt::Error);
+                }
+                self.0.push_str(part);
+                Ok(())
+            }
+        }
+        let dir = td_fs::TempDir::new("td-svc-retiring").unwrap();
+        let mut rt = runtime(
+            "[first]\ntype=daemon\nexec=/a\n\
+             [gone]\ntype=daemon\nexec=/b\n\
+             [back]\ntype=daemon\nexec=/c\n\
+             [last]\ntype=daemon\nexec=/d\n",
+        );
+        rt.table_path = dir.path().join("table").to_str().unwrap().to_string();
+        let deadline = Instant::now();
+        for service in &mut rt.services {
+            service.generation = 42;
+            service.retired = true;
+            if service.unit.name == "gone" {
+                service.phase = Phase::Stopped;
+            } else {
+                service.stopping = true;
+                service.kill_at = Some(deadline);
+            }
+        }
+        std::fs::write(
+            &rt.table_path,
+            "[back]\ntype=daemon\nexec=/new\nafter=gone\n\
+             [gone]\ntype=daemon\nexec=/again\n",
+        )
+        .unwrap();
+        let before = rt.control("status");
+        let admission = td_alloc::Alloc::UNLIMITED;
+        let mut reply = RefuseReply(String::new());
+        assert!(rt.control_reload_into(&mut reply, &admission).is_err());
+        assert!(reply.0.ends_with("first, "));
+        assert_eq!(rt.control("status"), before);
+        let mut complete = false;
+        for attempts in 0..128 {
+            let mut text = String::new();
+            if rt
+                .control_reload_into(&mut text, &td_alloc::Alloc::new(attempts))
+                .is_ok()
+            {
+                assert!(
+                    text.contains("stopping 2 unit(s) no longer declared: first, last"),
+                    "{text}"
+                );
+                complete = true;
+                break;
+            }
+            assert!(text.is_empty());
+            assert_eq!(rt.control("status"), before);
+            assert!(rt.services.iter().all(|s| s.retired && s.generation == 42));
+            assert!(!rt.lookup("back").unwrap().start_after_stop);
+        }
+        assert!(complete);
+        assert_eq!(rt.order, [1, 0]);
+        let names: Vec<_> = rt.services.iter().map(|s| s.unit.name.as_str()).collect();
+        assert_eq!(names, ["back", "gone", "first", "last"]);
+        let back = rt.lookup("back").unwrap();
+        assert!(back.start_after_stop && back.stopping && !back.retired);
+        let gone = rt.lookup("gone").unwrap();
+        assert_eq!(gone.phase, Phase::Down);
+        assert_eq!(gone.generation, 0);
+        for name in ["first", "last"] {
+            let old = rt.lookup(name).unwrap();
+            assert!(old.retired && old.stopping && !old.start_after_stop);
+            assert_eq!(old.kill_at, Some(deadline));
+        }
+        assert!(rt.control("reload").starts_with("reloaded "));
     }
 
     #[test]

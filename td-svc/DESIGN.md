@@ -446,8 +446,7 @@ At boot that leaves an empty table and the warning behaviour in §10.
 the report runs out of storage. A reload reports the storage error
 through the control socket (§8) and leaves the current services and
 order untouched. Planning follows the same refusal rule in `check` and
-`reload`. The runtime channel, paths and replacement of live services
-can still allocate infallibly.
+`reload`. Runtime channel and path setup can still allocate infallibly.
 
 `td-svc check -f FILE` prints the resolved start order and every complaint,
 exiting non-zero on any complaint. The image build runs it, so a bad table
@@ -1375,6 +1374,17 @@ a renamed dependency edge resolves to an order nobody wrote. Adding,
 dropping or changing an `activate=primary` unit requires a supervisor
 restart, keeping the endpoint and the command behind each accepted
 request fixed for its lifetime.
+
+After planning, reload reserves the retirement names and a complete
+replacement service vector through `td-alloc`. Each declared unit has
+one slot, followed in previous service order by one slot per unlisted
+unit still up. Only the event loop can apply an exit or change that set
+during the request. Reload finishes the reply before releasing any
+capture, changing an existing service or starting a stop. On refusal
+the old services, captures, generations and start order stay in place.
+Commit moves the existing runtime state into its slots without growing
+the vector. Stop delivery and process inspection after commit have
+their own storage needs.
 
 Shutdown writes `/run/td-svc/shutdown` before stopping anything (**I6**). A
 replacement instance that finds it **resumes to the power applet** — parking

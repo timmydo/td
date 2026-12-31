@@ -22,4 +22,4 @@ td-svc/src/procfs.rs	unchecked-growth-or-clone	3
 td-svc/src/supervise.rs	allocating-conversion	19
 td-svc/src/supervise.rs	allocation-macro	85
 td-svc/src/supervise.rs	heap-owner	2
-td-svc/src/supervise.rs	unchecked-growth-or-clone	37
+td-svc/src/supervise.rs	unchecked-growth-or-clone	35
