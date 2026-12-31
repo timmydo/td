@@ -1423,6 +1423,12 @@ per-connection ceiling tells the SENDER `LimitsExceeded`; reaching the
 bus ceiling disconnects the largest consumer and logs it as the distinct
 broker-level diagnostic.
 
+Before the handshake the connection budget admits the shared outbox.
+Refusal closes only that socket, before publishing a name or starting
+a writer. The directory, writer and senders borrow or share the outbox
+without new allocations. Its storage stays charged to the connection
+until the last handle is dropped.
+
 The outbox reserves a slot before taking a recipient descriptor share
 or charging the bus for bytes. If growth fails, the sender still owns
 the frame and every earlier frame stays queued. The broker logs the

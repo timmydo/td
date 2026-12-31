@@ -833,10 +833,12 @@ impl Outbox {
     }
 }
 
+pub type SharedOutbox = allocation::BudgetShared<Outbox>;
+
 /// One connection as the bus knows it.
 struct Registered {
     unique: String,
-    outbox: Arc<Outbox>,
+    outbox: SharedOutbox,
     /// What the kernel said about the peer behind this name, taken once at
     /// accept. Two plain numbers rather than the syscall layer's type: the
     /// directory answers questions about a name, and it should not have to
@@ -869,7 +871,7 @@ pub enum MatchChange {
 /// connection even when several of its rules match.
 pub struct Subscriber {
     unique: PeerName,
-    pub outbox: Arc<Outbox>,
+    pub outbox: SharedOutbox,
 }
 
 impl Subscriber {
@@ -1121,7 +1123,7 @@ pub enum Routing {
     Repeated,
     /// The callee's outbox, with the call recorded against the connection
     /// this lookup actually resolved.
-    Ready(Arc<Outbox>),
+    Ready(SharedOutbox),
 }
 
 /// What a departing connection left behind.
@@ -1136,7 +1138,7 @@ pub struct Departure {
 
 /// A call left unanswered because the peer it was routed to has gone.
 pub struct Abandoned {
-    pub outbox: Arc<Outbox>,
+    pub outbox: SharedOutbox,
     caller: PeerName,
     pub serial: u32,
 }
@@ -1403,8 +1405,16 @@ impl Bus {
     /// Make an outbox for a connection, before it has a name. A connection has
     /// a socket and a queue from the moment it is accepted; what `Hello` adds
     /// is the NAME, and until then nothing can address it.
-    pub fn outbox_for(&self, stream: UnixStream, share: Arc<AtomicUsize>) -> Arc<Outbox> {
-        Arc::new(Outbox::new(stream, Arc::clone(&self.total_outgoing), share))
+    pub fn try_outbox_for(
+        &self,
+        owners: &allocation::Budget,
+        stream: UnixStream,
+        share: Arc<AtomicUsize>,
+    ) -> Result<SharedOutbox, allocation::BudgetError> {
+        SharedOutbox::new(
+            owners,
+            Outbox::new(stream, Arc::clone(&self.total_outgoing), share),
+        )
     }
 
     /// Take the next unique name WITHOUT becoming routable under it.
@@ -1419,7 +1429,7 @@ impl Bus {
     pub fn reserve(
         &self,
         admission: &Alloc,
-        outbox: &Arc<Outbox>,
+        outbox: &SharedOutbox,
         uid: u32,
         pid: i32,
         identity: &Identity,
@@ -1439,7 +1449,9 @@ impl Bus {
         let unique = allocation::string_in(admission, name)?;
         let peer = Registered {
             unique: allocation::string_in(admission, name)?,
-            outbox: Arc::clone(outbox),
+            outbox: outbox
+                .try_clone()
+                .map_err(|_| RegistrationError::NoMemory)?,
             uid,
             pid,
             identity,
@@ -1467,7 +1479,7 @@ impl Bus {
     #[cfg(test)]
     pub(crate) fn join(
         &self,
-        outbox: &Arc<Outbox>,
+        outbox: &SharedOutbox,
         uid: u32,
         pid: i32,
     ) -> Result<String, RegistrationError> {
@@ -1585,7 +1597,7 @@ impl Bus {
             if matched {
                 let subscriber = Subscriber {
                     unique: PeerName::copy(&peer.unique).ok_or(allocation::Error)?,
-                    outbox: Arc::clone(&peer.outbox),
+                    outbox: peer.outbox.try_clone().map_err(|_| allocation::Error)?,
                 };
                 allocation::push_in(storage, &mut selected, subscriber)?;
             }
@@ -1636,13 +1648,11 @@ impl Bus {
         let Some(unique) = Self::resolve(&directory, name) else {
             return Routing::Absent;
         };
-        let Some(outbox) = directory
-            .peers
-            .iter()
-            .find(|peer| peer.unique == unique)
-            .map(|peer| Arc::clone(&peer.outbox))
-        else {
+        let Some(peer) = directory.peers.iter().find(|peer| peer.unique == unique) else {
             return Routing::Absent;
+        };
+        let Ok(outbox) = peer.outbox.try_clone() else {
+            return Routing::NoMemory;
         };
         let (Some(caller), Some(callee)) = (PeerName::copy(caller), PeerName::copy(unique)) else {
             return Routing::Absent;
@@ -1763,12 +1773,14 @@ impl Bus {
                     return true;
                 }
                 if let Some(peer) = peers.iter().find(|peer| call.caller.matches(&peer.unique)) {
-                    let notice = Abandoned {
-                        outbox: Arc::clone(&peer.outbox),
+                    let notice = peer.outbox.try_clone().map(|outbox| Abandoned {
+                        outbox,
                         caller: call.caller,
                         serial: call.serial,
-                    };
-                    if allocation::push_in(storage, &mut abandoned, notice).is_err() {
+                    });
+                    if !notice.is_ok_and(|notice| {
+                        allocation::push_in(storage, &mut abandoned, notice).is_ok()
+                    }) {
                         // The pending entry must go even if its NoReply
                         // cannot be queued. Wake only that waiting caller.
                         peer.outbox.end_wait();
@@ -2315,14 +2327,28 @@ impl Bus {
     ///
     /// A well-known name is resolved to whoever holds it, which is the whole
     /// point of holding one.
-    pub fn route(&self, name: &str) -> Option<Arc<Outbox>> {
+    pub fn route(&self, name: &str) -> Option<SharedOutbox> {
+        self.lookup(name, false)
+    }
+
+    /// A consumed reply record leaves no future departure to wake the caller.
+    pub fn route_reply(&self, name: &str) -> Option<SharedOutbox> {
+        self.lookup(name, true)
+    }
+
+    fn lookup(&self, name: &str, waiting: bool) -> Option<SharedOutbox> {
         let directory = self.directory.lock().ok()?;
         let unique = Self::resolve(&directory, name)?;
-        directory
-            .peers
-            .iter()
-            .find(|peer| peer.unique == unique)
-            .map(|peer| Arc::clone(&peer.outbox))
+        let peer = directory.peers.iter().find(|peer| peer.unique == unique)?;
+        match peer.outbox.try_clone() {
+            Ok(outbox) => Some(outbox),
+            Err(_) => {
+                if waiting {
+                    peer.outbox.end_wait();
+                }
+                None
+            }
+        }
     }
 
     /// Route an ordinary directed message only while the destination is in
@@ -2333,7 +2359,7 @@ impl Bus {
         name: &str,
         identity: &Identity,
         own: Option<&str>,
-    ) -> Option<Arc<Outbox>> {
+    ) -> Option<SharedOutbox> {
         let directory = self.directory.lock().ok()?;
         if !Self::permitted_by(&directory, identity, own, name, policy::may_talk) {
             return None;
@@ -2343,7 +2369,7 @@ impl Bus {
             .peers
             .iter()
             .find(|peer| peer.unique == unique)
-            .map(|peer| Arc::clone(&peer.outbox))
+            .and_then(|peer| peer.outbox.try_clone().ok())
     }
 
     /// The uid and pid behind a name, as the KERNEL reported them when the
@@ -2445,7 +2471,10 @@ impl Bus {
             if worst.outbox.pending() == 0 {
                 return None;
             }
-            (PeerName::copy(&worst.unique), Arc::clone(&worst.outbox))
+            (
+                PeerName::copy(&worst.unique),
+                worst.outbox.try_clone().ok()?,
+            )
         };
         outbox.close_and_settle(SETTLE);
         name
@@ -2465,7 +2494,7 @@ impl Bus {
             if worst.outbox.pending_descriptors() == 0 {
                 return None;
             }
-            Arc::clone(&worst.outbox)
+            worst.outbox.try_clone().ok()?
         };
         outbox.close_and_settle(SETTLE);
         Some(())
@@ -2486,6 +2515,17 @@ fn unique_index(name: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl Bus {
+        pub(crate) fn outbox_for(
+            &self,
+            stream: UnixStream,
+            share: Arc<AtomicUsize>,
+        ) -> SharedOutbox {
+            let owners = allocation::Budget::new(usize::MAX).unwrap();
+            self.try_outbox_for(&owners, stream, share).unwrap()
+        }
+    }
 
     fn pair() -> (UnixStream, UnixStream) {
         UnixStream::pair().expect("socketpair")
@@ -3407,7 +3447,7 @@ mod tests {
         let bus = Bus::new();
         let (client, server) = pair();
         let outbox = bus.outbox_for(server, fresh_share());
-        let writing = Arc::clone(&outbox);
+        let writing = outbox.try_clone().unwrap();
         let writer = std::thread::spawn(move || {
             while let Some(frame) = writing.take() {
                 let size = frame.bytes.len();
@@ -3484,7 +3524,7 @@ mod tests {
 
         let (client, server) = pair();
         let outbox = bus.outbox_for(server, fresh_share());
-        let writing = Arc::clone(&outbox);
+        let writing = outbox.try_clone().unwrap();
         let writer = std::thread::spawn(move || {
             while let Some(frame) = writing.take() {
                 let size = frame.bytes.len();
@@ -3592,7 +3632,7 @@ mod tests {
             let outbox = bus.outbox_for(server, fresh_share());
             bus.join(&outbox, 1000, 9200 + which as i32).expect("join");
             outbox.push(vec![0u8; MAX_OUTGOING_BYTES]).expect("push");
-            let writing = Arc::clone(&outbox);
+            let writing = outbox.try_clone().unwrap();
             writers.push(std::thread::spawn(move || {
                 while let Some(frame) = writing.take() {
                     let size = frame.bytes.len();
@@ -3702,7 +3742,7 @@ mod tests {
         let bus = Bus::new();
         let (mut client, server) = pair();
         let outbox = bus.outbox_for(server, fresh_share());
-        let writing = Arc::clone(&outbox);
+        let writing = outbox.try_clone().unwrap();
         let writer = std::thread::spawn(move || {
             while let Some(frame) = writing.take() {
                 let mut stream = writing.stream();

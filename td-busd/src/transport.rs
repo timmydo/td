@@ -31,7 +31,7 @@ use crate::message;
 use crate::policy;
 use crate::registry::{
     Bus, Credentials, DescriptorCharge, DescriptorError, Descriptors, Outbox, Overflow,
-    PortalActivation, PortalRequested, QueuedFrame, Rejected, Released, Routing,
+    PortalActivation, PortalRequested, QueuedFrame, Rejected, Released, Routing, SharedOutbox,
 };
 use crate::sys::{self, PeerCredential};
 use crate::wire::{WireError, Writer};
@@ -883,7 +883,7 @@ pub struct Connection<'a> {
     /// Where this connection's outgoing frames go. Written by a thread of its
     /// own, so a peer that will not read cannot stall whoever sent to it. It
     /// owns the socket the reader reads too: one descriptor a connection.
-    outbox: Arc<Outbox>,
+    outbox: SharedOutbox,
     /// This connection's unique name, once it has said `Hello`. applications/bus.md: anything
     /// before `Hello` disconnects, so `None` here is a peer that has not
     /// earned the right to send anything else.
@@ -1208,6 +1208,20 @@ impl<'a> Connection<'a> {
         instances: &'a Instances,
         identified: IdentifiedPeer,
     ) -> io::Result<Self> {
+        let owners = allocation::Budget::root_in(&quota.storage, usize::MAX, usize::MAX)
+            .map_err(|_| io::ErrorKind::OutOfMemory)?;
+        Self::accept_in(stream, guid, quota, bus, instances, identified, owners)
+    }
+
+    fn accept_in(
+        stream: UnixStream,
+        guid: Guid<'a>,
+        quota: &'a Quota,
+        bus: &'a Bus,
+        instances: &'a Instances,
+        identified: IdentifiedPeer,
+        owners: allocation::Budget,
+    ) -> io::Result<Self> {
         let guid_text = guid.as_str();
         let key = identified.admission_key();
         // The key's two counters, looked up once: the outbox draws on the
@@ -1215,9 +1229,9 @@ impl<'a> Connection<'a> {
         let shares = quota
             .try_share_of(&key)
             .map_err(|_| io::ErrorKind::OutOfMemory)?;
-        let owners = allocation::Budget::root_in(&quota.storage, usize::MAX, usize::MAX)
+        let outbox = bus
+            .try_outbox_for(&owners, stream, shares.queued)
             .map_err(|_| io::ErrorKind::OutOfMemory)?;
-        let outbox = bus.outbox_for(stream, Arc::clone(&shares.queued));
         Ok(Connection {
             shake: Handshake::new(identified.authentication, guid),
             guid: guid_text,
@@ -1351,7 +1365,9 @@ impl<'a> Connection<'a> {
     /// happen to occur in would stop them interleaving halfway through a
     /// frame — a bug that would appear only once a peer was busy.
     pub fn serve(&mut self) -> Ended {
-        let writing = Arc::clone(&self.outbox);
+        let Ok(writing) = self.outbox.try_clone() else {
+            return Ended::NoMemory;
+        };
         let writer = std::thread::Builder::new().spawn(move || {
             let mut numbers = [0; sys::MAX_FDS];
             while let Some(frame) = writing.take() {
@@ -3544,7 +3560,7 @@ impl<'a> Connection<'a> {
         let found = if !reply_permitted {
             None
         } else if reply.is_some() {
-            self.bus.route(destination)
+            self.bus.route_reply(destination)
         } else if recorded {
             match self.bus.route_expecting(
                 destination,
@@ -3862,7 +3878,7 @@ impl<'a> Connection<'a> {
 
     /// The pending call has already been removed. If the broker cannot
     /// allocate its answer, the caller must not wait for another reply.
-    fn deliver_answer(&self, outbox: &Arc<Outbox>, builder: message::Builder<'_>, text: &str) {
+    fn deliver_answer(&self, outbox: &Outbox, builder: message::Builder<'_>, text: &str) {
         let Some(frame) = self.text_notice(outbox, builder, text) else {
             use io::Write;
             let _ = writeln!(
@@ -3889,13 +3905,13 @@ impl<'a> Connection<'a> {
     ///
     /// One retry. If the bus is still over its ceiling after its largest
     /// consumer has gone, the answer really is that the bus is full.
-    fn deliver(&self, outbox: &Arc<Outbox>, frame: Vec<u8>) -> Result<(), Overflow> {
+    fn deliver(&self, outbox: &Outbox, frame: Vec<u8>) -> Result<(), Overflow> {
         self.deliver_frame(outbox, QueuedFrame::plain(frame))
     }
 
     /// Append bytes and any descriptor ownership to an outbox, applying the
     /// same bus-level remedy as a broker-originated plain frame.
-    fn deliver_frame(&self, outbox: &Arc<Outbox>, frame: QueuedFrame) -> Result<(), Overflow> {
+    fn deliver_frame(&self, outbox: &Outbox, frame: QueuedFrame) -> Result<(), Overflow> {
         let result = match outbox.push_frame(frame) {
             Err(Rejected {
                 why: Overflow::Bus(bytes),
@@ -3927,7 +3943,7 @@ impl<'a> Connection<'a> {
 
     /// Queue a frame this broker generated for its own peer.
     fn queue_own(&self, frame: Vec<u8>) -> Result<(), Ended> {
-        match self.deliver(&Arc::clone(&self.outbox), frame) {
+        match self.deliver(&self.outbox, frame) {
             Ok(()) => Ok(()),
             Err(Overflow::Closed) => Err(Ended::PeerLeft),
             Err(Overflow::NoMemory) => Err(Ended::NoMemory),
@@ -4051,7 +4067,7 @@ fn usable_pid(pid: i32) -> Option<u32> {
 ///
 /// Free rather than a method on `Connection` because the writer thread outlives
 /// every borrow of one: the reader owns the `Connection`, the writer owns only
-/// an `Arc<Outbox>` and the socket it hands over.
+/// a `SharedOutbox` and the socket it hands over.
 pub(crate) fn write_frame(stream: &UnixStream, bytes: &[u8], fds: &[RawFd]) -> Result<(), String> {
     if bytes.is_empty() {
         // The loop below is `while sent < bytes.len()`, so an empty frame
@@ -8621,6 +8637,56 @@ mod tests {
     }
 
     #[test]
+    fn refused_outbox_storage_releases_the_socket_and_serves_the_next_peer() {
+        let quota = Quota::new();
+        let instances = Instances::new();
+        let bus = Bus::new();
+        let (_other, server) = UnixStream::pair().unwrap();
+        let held = bus.outbox_for(server, fresh_share());
+        let name = bus.join(&held, this_uid(), 9100).unwrap();
+        held.push(vec![42]).unwrap();
+        let bytes = bus.queued_bytes();
+        for attempts in [0, 1] {
+            let (mut client, server) = UnixStream::pair().unwrap();
+            client.set_nonblocking(true).unwrap();
+            let identified = Connection::identify(&server, &instances).unwrap();
+            let storage = allocation::Budget::with_reservation_limit(usize::MAX, attempts).unwrap();
+            let baseline = storage.used();
+            let result = Connection::accept_in(
+                server,
+                Guid::new(GUID).unwrap(),
+                &quota,
+                &bus,
+                &instances,
+                identified,
+                storage.try_clone().unwrap(),
+            );
+            if attempts == 0 {
+                assert!(
+                    matches!(result, Err(ref error) if error.kind() == io::ErrorKind::OutOfMemory)
+                );
+                assert_eq!(client.read(&mut [0]).unwrap(), 0);
+                assert_eq!(bus.names(), [name.as_str()]);
+                assert_eq!(bus.queued_bytes(), bytes);
+            } else {
+                let mut next = result.unwrap();
+                next.dispatch(&bus_call("Hello", 1)).unwrap();
+                assert_eq!(next.unique.as_deref(), Some(":1.2"));
+                let writer = bus.route(":1.2").unwrap();
+                drop(next);
+                assert!(storage.used() > baseline);
+                assert!(bus.route(":1.2").is_none());
+                drop(writer);
+            }
+            assert_eq!(storage.used(), baseline);
+            assert_eq!(held.frames_pending(), 1);
+        }
+        assert_eq!(held.take().unwrap().bytes, [42]);
+        held.finished(1, 0);
+        assert_eq!(bus.queued_bytes(), 0);
+    }
+
+    #[test]
     fn refused_hello_storage_leaves_no_reply_or_routable_peer() {
         let quota = Quota::new();
         let instances = Instances::new();
@@ -8655,7 +8721,10 @@ mod tests {
         begin_fd_handshake(&mut next, &mut client);
         next.say_hello(&hello, true).unwrap();
         assert_eq!(next.unique.as_deref(), Some(":1.1"));
-        assert!(Arc::ptr_eq(&bus.route(":1.1").unwrap(), &next.outbox));
+        assert!(SharedOutbox::ptr_eq(
+            &bus.route(":1.1").unwrap(),
+            &next.outbox
+        ));
     }
 
     #[test]
@@ -8909,7 +8978,7 @@ mod tests {
         let instances = Instances::new();
         let mut connection =
             Connection::accept(server, Guid::new(GUID).unwrap(), &quota, &bus, &instances).unwrap();
-        let caller = Arc::clone(&connection.outbox);
+        let caller = connection.outbox.try_clone().unwrap();
         caller.allow_growth(0);
         let name = bus.join(&caller, this_uid(), 9100).unwrap();
         connection.unique = Some(name.clone());
@@ -15221,7 +15290,7 @@ mod tests {
         bus: &Bus,
         key: &AdmissionKey,
         pid: i32,
-    ) -> (UnixStream, Arc<crate::registry::Outbox>) {
+    ) -> (UnixStream, SharedOutbox) {
         let (charge, freight) = quota
             .take_fds(key, sys::MAX_FDS)
             .expect("charge a holder's batch")
