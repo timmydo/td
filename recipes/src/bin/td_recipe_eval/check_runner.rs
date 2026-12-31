@@ -1061,6 +1061,10 @@ pub fn native_boot_cli(
                 &["system-x86-64", "td-btrfs"],
                 crate::checks::native_boot::update::run_deploy_rollback,
             ),
+            "native-install-beside-raid" => (
+                &["system-x86-64", "td-btrfs", "ovmf-test-firmware"],
+                crate::checks::native_boot::update::beside_raid::run,
+            ),
             "native-raw-media" => (
                 &["system-x86-64", "td-btrfs"],
                 crate::checks::native_boot::update::raw_media::run,

@@ -1204,6 +1204,7 @@ fn wizard(runner: &RecipeCheckRunner, bench: &Bench) -> Result<String, String> {
             wizard: &wizard,
             tpm_socket: Some(&tpm.state),
             keep_console: Some(&console),
+            beside: None,
             label: LABEL,
         },
     )

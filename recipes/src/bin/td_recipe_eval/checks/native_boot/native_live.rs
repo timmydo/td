@@ -213,6 +213,7 @@ pub(super) fn boot(
             vars,
             target,
             script,
+            beside,
         } => {
             let copy = child(admission, root, "vars.fd")?;
             efi::copy_input(vars, &copy)?;
@@ -221,10 +222,16 @@ pub(super) fn boot(
                 .arg("--ovmf")
                 .arg(code)
                 .arg(copy)
-                .arg("--cdrom-ro")
+                .arg(match beside {
+                    Some(_) => "--usb-ro",
+                    None => "--cdrom-ro",
+                })
                 .arg(required()?.path)
                 .arg("--install-target")
                 .arg(&target.path);
+            for disk in beside.into_iter().flatten() {
+                command.arg("--sata-disk-rw").arg(disk);
+            }
             let file = OpenOptions::new()
                 .write(true)
                 .open(&target.path)
@@ -763,6 +770,7 @@ mod tests {
             vars: kernel,
             target: &target,
             script: &script,
+            beside: None,
         };
         let token = td_recipe::shared::SETUP_INPUT_CMDLINE_TOKEN;
         assert!(validate_plan(&admission, &direct, &plan()).is_ok());

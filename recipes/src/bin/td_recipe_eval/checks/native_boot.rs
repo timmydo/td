@@ -5869,15 +5869,16 @@ enum BootSource<'a> {
         attachment: FirmwareAttachment,
         installation_target: Option<&'a install::TargetDisk>,
     },
-    /// A live medium booted through firmware as USB mass storage, its tokens
-    /// in a boot entry written into the boot's own copy of the `vars`
-    /// template; a disposable target disk follows it and `script` drives
-    /// the wizard.
+    /// A live medium booted through firmware from the optical drive, or as
+    /// USB mass storage beside further SATA disks, its tokens in a boot
+    /// entry written into the boot's own copy of the `vars` template; a
+    /// disposable target disk follows it and `script` drives the wizard.
     LiveSetup {
         code: &'a Path,
         vars: &'a Path,
         target: &'a install::TargetDisk,
         script: &'a [setup_input::SetupStep],
+        beside: Option<&'a [PathBuf]>,
     },
 }
 

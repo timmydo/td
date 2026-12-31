@@ -32,6 +32,7 @@ pub(crate) const NATIVE_MAIL: &str = "native-boot-mail";
 pub(crate) const NATIVE_ADMIN: &str = "native-admin-update";
 pub(crate) const NATIVE_ROLLBACK: &str = "native-deploy-rollback";
 pub(crate) const NATIVE_RAW_MEDIA: &str = "native-raw-media";
+pub(crate) const NATIVE_BESIDE_RAID: &str = "native-install-beside-raid";
 pub(crate) const NATIVE_LOGIN: &str = "native-login-system";
 pub(crate) const NATIVE_SECRET: &str = "native-secret";
 pub(crate) const NATIVE_SECRET_SYSTEM: &str = "native-secret-system";
@@ -45,6 +46,7 @@ pub(crate) const NATIVE_BOOTS: &[&str] = &[
     NATIVE_INSTALL,
     NATIVE_ROLLBACK,
     NATIVE_RAW_MEDIA,
+    NATIVE_BESIDE_RAID,
     NATIVE_ADMIN,
     NATIVE_LIVE,
     NATIVE_REMOTE,

@@ -13,15 +13,26 @@ use td_engine::allocation::Alloc;
 /// What td-boot reports of a second disk it cannot read.
 const UNREADABLE_DISK: &str = "td-boot: /dev/vdb: cannot be read at byte 65536 (";
 
+/// A disk that the installer wrote, booted through firmware with these
+/// further SATA disks: its own loader finds the kernel and the selector.
+pub(super) struct Installed {
+    pub(super) code: PathBuf,
+    pub(super) vars: PathBuf,
+    pub(super) beside: Vec<PathBuf>,
+}
+
 pub(super) enum Profile {
     Fixture,
     Release,
+    Installed(Installed),
 }
 
 impl Profile {
     fn arguments(&self) -> &'static [&'static str] {
         match self {
             Self::Fixture => &["--acpi", "--memory-mib", "2048", "--control", "power"],
+            // Firmware boots always have ACPI.
+            Self::Installed(_) => &["--memory-mib", "4096", "--sound", "silent"],
             // End a normal release boot through ttyS0 for an orderly shutdown.
             Self::Release => &[
                 "--acpi",
@@ -152,7 +163,7 @@ impl<'a> Desktop<'a> {
             usb_port: child(admission, sockets, "usb-port")?,
             control: match options.profile {
                 Profile::Fixture => Some(child(admission, sockets, "power")?),
-                Profile::Release => None,
+                Profile::Release | Profile::Installed(_) => None,
             },
             tx: UnixDatagram::unbound()
                 .map_err(|e| error(admission, "open desktop control sender", e))?,
@@ -176,13 +187,23 @@ impl<'a> Desktop<'a> {
         let log = super::private_file(&log_path)?;
         let err = super::private_file(&err_path)?;
         let mut cmd = Command::new(vmm);
-        cmd.arg(&options.kernel)
-            .arg(&options.selector)
-            .arg(append)
-            .args(options.profile.arguments())
+        let system = match &options.profile {
+            Profile::Installed(installed) => {
+                cmd.arg("--ovmf").arg(&installed.code).arg(&installed.vars);
+                for disk in &installed.beside {
+                    cmd.arg("--sata-disk-rw").arg(disk);
+                }
+                "--install-target"
+            }
+            Profile::Fixture | Profile::Release => {
+                cmd.arg(&options.kernel).arg(&options.selector).arg(append);
+                "--disk-rw"
+            }
+        };
+        cmd.args(options.profile.arguments())
             .args(["--net", network]);
         if let Some(disk) = disk {
-            cmd.arg("--disk-rw").arg(disk);
+            cmd.arg(system).arg(disk);
         }
         if let Some(disk) = &options.failing {
             fs::File::create(disk)

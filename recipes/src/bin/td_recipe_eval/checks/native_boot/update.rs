@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use td_engine::allocation::Alloc;
 use td_recipe::{shared, td_boot_protocol};
 pub(crate) mod admin;
+pub(crate) mod beside_raid;
 pub(crate) mod desktop;
 mod native;
 pub(crate) mod raw_media;

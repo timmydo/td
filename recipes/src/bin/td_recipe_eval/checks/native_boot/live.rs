@@ -41,7 +41,7 @@ const LIVE_MEMORY_MIB: &str = "4096";
 /// medium, attached read-only, is excluded twice: as the
 /// source's disk and as unwritable.
 const TARGET_KERNEL_NAME: &str = "vda";
-const USERNAME: &str = "dana";
+pub(super) const USERNAME: &str = "dana";
 const HOSTNAME: &str = "td-wizard";
 /// Typed into the time zone row, which seeks the first zone it begins.
 const ZONE_SEEK: &str = "asia/tok";
@@ -106,13 +106,15 @@ pub(super) struct LiveRun<'a> {
     pub(super) tpm_socket: Option<&'a Path>,
     pub(super) keep_console: Option<&'a Path>,
     pub(super) label: &'a str,
+    /// Start the medium as a USB stick, with these disks in the machine.
+    pub(super) beside: Option<&'a [PathBuf]>,
 }
 
 /// Boots `run`, prints what td-setup showed, and requires the live session
 /// to have carried the wizard to its restart.
 pub(super) fn drive_wizard(admission: &Alloc, run: &LiveRun<'_>) -> Result<BootResult, String> {
     let wizard = run.wizard;
-    let script = script(wizard)?;
+    let script = script(wizard, run.beside)?;
     let timeout = boot_timeout();
     let tokens = format!(
         "{AUTOTEST_CMDLINE_TOKEN} {} {}",
@@ -126,6 +128,7 @@ pub(super) fn drive_wizard(admission: &Alloc, run: &LiveRun<'_>) -> Result<BootR
             vars: run.vars,
             target: run.target,
             script: &script,
+            beside: run.beside,
         },
         BootPlan {
             disk: Some(BootDisk::new(run.iso, true)),
@@ -193,26 +196,28 @@ fn require_build_reported(result: &BootResult, what: &str) -> Result<(), String>
     Ok(())
 }
 
-pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> {
+/// The production live medium, the firmware it boots through and what an
+/// installation from it needs.
+pub(super) struct Release {
+    pub(super) id: String,
+    pub(super) code: PathBuf,
+    pub(super) vars: PathBuf,
+    iso: PathBuf,
+    capacity: u64,
+}
+
+/// Build the system and its medium in `scratch`.
+pub(super) fn release(runner: &RecipeCheckRunner, scratch: &Path) -> Result<Release, String> {
     let (kernel, selector, deployment) = build_system(runner)?;
-    // The bar draws in the image's outline face: the oracle draws the
-    // expected text from the same recipe's regular style, before the long
-    // run, so a face it cannot draw fails first.
-    let zone_text = update::BarText::installed(&update::chrome_face(runner)?, ZONE_ON_BAR)?;
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let scratch = Scratch {
-        dir: create_scratch_dir(runner.scratch_dir(), &SEQ)?,
-    };
-    let (code, vars) = native_server::firmware(runner, &scratch.dir)?;
-    let monitor = native_live::Monitor::Native(vmm);
-    let assembled = scratch.dir.join("deployment");
+    let (code, vars) = native_server::firmware(runner, scratch)?;
+    let assembled = scratch.join("deployment");
     td_engine::boot_info_source::assemble(&deployment, &assembled, &oracle_build())?;
     let LiveMedium {
         id,
         selector: live,
         payloads,
-    } = live_medium(runner.admission, &selector, &assembled, &scratch.dir)?;
-    let iso = scratch.dir.join("live.iso");
+    } = live_medium(runner.admission, &selector, &assembled, scratch)?;
+    let iso = scratch.join("live.iso");
     media::write_image_with_payloads(&iso, &kernel, &live, &payloads)?;
     let mut payload_bytes = 0u64;
     for (_, path) in &payloads {
@@ -223,9 +228,68 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
             .checked_add(bytes)
             .ok_or("live payload length overflow")?;
     }
-    let target_name = "target.raw";
-    let capacity = system_target_capacity(payload_bytes)?;
-    let target = TargetDisk::with_capacity(&scratch.dir, target_name, capacity)?;
+    Ok(Release {
+        id,
+        code,
+        vars,
+        iso,
+        capacity: system_target_capacity(payload_bytes)?,
+    })
+}
+
+/// A new blank disk for the installer.
+fn target_disk(scratch: &Path, capacity: u64) -> Result<TargetDisk, String> {
+    TargetDisk::with_capacity(scratch, "target.raw", capacity)
+}
+
+/// Install onto a new disk of `scratch` from the medium in a USB port,
+/// beside the machine's further disks: the installed disk's image.
+pub(super) fn install_beside(
+    runner: &RecipeCheckRunner,
+    vmm: &Path,
+    release: &Release,
+    scratch: &Path,
+    beside: &[PathBuf],
+    label: &str,
+) -> Result<PathBuf, String> {
+    let target = target_disk(scratch, release.capacity)?;
+    drive_wizard(
+        runner.admission,
+        &LiveRun {
+            monitor: native_live::Monitor::Native(vmm),
+            code: &release.code,
+            vars: &release.vars,
+            iso: &release.iso,
+            target: &target,
+            wizard: &LIVE_WIZARD,
+            tpm_socket: None,
+            keep_console: None,
+            beside: Some(beside),
+            label,
+        },
+    )?;
+    require_partitioned(&target.path, release.capacity)?;
+    Ok(target.path)
+}
+
+pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> {
+    // The bar draws in the image's outline face: the oracle draws the
+    // expected text from the same recipe's regular style, before the long
+    // run, so a face it cannot draw fails first.
+    let zone_text = update::BarText::installed(&update::chrome_face(runner)?, ZONE_ON_BAR)?;
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let scratch = Scratch {
+        dir: create_scratch_dir(runner.scratch_dir(), &SEQ)?,
+    };
+    let Release {
+        id,
+        code,
+        vars,
+        iso,
+        capacity,
+    } = release(runner, &scratch.dir)?;
+    let monitor = native_live::Monitor::Native(vmm);
+    let target = target_disk(&scratch.dir, capacity)?;
     println!("   [native-boot-live] booting deployment {id} live from its medium through firmware");
     let live_session = drive_wizard(
         runner.admission,
@@ -238,14 +302,15 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
             wizard: &LIVE_WIZARD,
             tpm_socket: None,
             keep_console: None,
+            beside: None,
             label: "native-boot-live",
         },
     )?;
     require_build_reported(&live_session, "the live session")?;
-    require_partitioned(&scratch.dir.join(target_name), capacity)?;
+    require_partitioned(&target.path, capacity)?;
     // The medium is detached: the disk the wizard installed boots alone
     // through firmware, as the account and host it was given.
-    let uuid = image_volume_identity(&scratch.dir.join(target_name))?;
+    let uuid = image_volume_identity(&target.path)?;
     let zone_on_bar = |pixels: &[u8]| zone_text.ends(pixels);
     let before_reinstall = cold_boots_inner(
         runner.admission,
@@ -291,10 +356,11 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
             wizard: &reinstall_wizard,
             tpm_socket: None,
             keep_console: None,
+            beside: None,
             label: "native-reinstall-live",
         },
     )?;
-    if image_volume_identity(&scratch.dir.join(target_name))? != uuid {
+    if image_volume_identity(&target.path)? != uuid {
         return Err("reinstall changed the existing volume UUID".into());
     }
     cold_boots_inner(
@@ -407,7 +473,7 @@ fn require_partitioned(path: &Path, capacity: u64) -> Result<(), String> {
 /// it showing `rows`, a device-bound installation's recovery key read from
 /// the display and said kept, and the completed installation. Every act
 /// waits on its own state.
-fn script(wizard: &Wizard<'_>) -> Result<Vec<SetupStep>, String> {
+fn script(wizard: &Wizard<'_>, beside: Option<&[PathBuf]>) -> Result<Vec<SetupStep>, String> {
     let Wizard {
         username,
         hostname,
@@ -448,16 +514,27 @@ fn script(wizard: &Wizard<'_>) -> Result<Vec<SetupStep>, String> {
         return Ok(steps);
     }
     press(&mut steps, "page=welcome".into(), "ret");
-    press(
-        &mut steps,
-        "page=destinations disks=1 selected=-".into(),
-        "down",
-    );
-    press(
-        &mut steps,
-        format!("page=destinations disks=1 selected={TARGET_KERNEL_NAME}"),
-        "ret",
-    );
+    let destinations = |field: &str, disk: &str| {
+        let disks = 1 + beside.map_or(0, <[PathBuf]>::len);
+        format!("page=destinations disks={disks}{field}{disk}")
+    };
+    let chosen = destinations(" selected=", TARGET_KERNEL_NAME);
+    match beside {
+        None => {
+            press(&mut steps, destinations(" selected=", "-"), "down");
+            press(&mut steps, chosen, "ret");
+        }
+        // The list is in the order of the names, so the target is its last.
+        // Which `sd` name a further disk has depends on when the medium's
+        // USB port was probed.
+        Some(disks) => {
+            press(&mut steps, destinations(" selected=", "-"), "down");
+            for _ in disks {
+                press(&mut steps, destinations("", ""), "down");
+            }
+            press(&mut steps, chosen, "ret");
+        }
+    }
     // The catalog has arrived once UTC is chosen.
     let mut shown = format!(
         "{} seek= zone={DEFAULT_ZONE} withdrawal=none",
@@ -605,7 +682,7 @@ mod tests {
 
     #[test]
     fn the_script_types_only_its_closed_keys_and_waits_on_distinct_states() {
-        let script = script(&LIVE_WIZARD).unwrap();
+        let script = script(&LIVE_WIZARD, None).unwrap();
         let typed_keys = USERNAME.len() + HOSTNAME.len() + ZONE_SEEK.len();
         // The three tabs and Enter; Escape; Enter from the release and from
         // the second review; consent; and the completion's restart.

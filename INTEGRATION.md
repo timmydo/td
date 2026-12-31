@@ -256,6 +256,20 @@ mounted again whenever nothing was written. While a question waits, the
 user tries to approve it by its ID and is refused. It waits out one backoff
 of the settings intake. Run it directly with
 `td-recipe-eval native-raw-media /absolute/path/to/td-vmm`.
+The `native-install-beside-raid` step installs td as a person does on a
+machine that is in use: the production medium starts from a USB stick, and
+two SATA disks (`--sata-disk-rw`) hold one Btrfs filesystem in RAID1 with
+files on it. The wizard's list must name all three disks. The two disks'
+digests must be the same after the installation and beside the installed
+system until its user asks for the volume. `td-disks add`, approved on a
+prompt that is read for the volume's name and UUID, must mount it with the
+old files' bytes; a file written there must be back after a restart with
+the disks exchanged, without another approval; and with one disk away the
+system must start, mount nothing and say so. It does this for a filesystem
+on whole disks and for one in partitions. The filesystem is one of
+td-btrfs's that the check turns into two members, since td-btrfs makes no
+RAID; the guest's kernel accepts or refuses it. Run it directly with
+`td-recipe-eval native-install-beside-raid /absolute/path/to/td-vmm`.
 The `native-admin-update` step tests signed updates over guest loopback,
 with the real admin daemon, SSH server, physical approval and automatic
 rollback. It runs six boots on a private disk. `publish --test` builds
