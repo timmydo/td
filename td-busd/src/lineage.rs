@@ -132,6 +132,35 @@ pub enum Identity {
 }
 
 impl Identity {
+    /// Carry the decision made at accept into the peer directory, including
+    /// all grants. A partial copy must never become a new policy decision.
+    pub(crate) fn copy_in(
+        &self,
+        admission: &crate::allocation::Alloc,
+    ) -> Result<Self, crate::allocation::Error> {
+        use crate::allocation::{push_in, string_in, with_capacity_in};
+        Ok(match self {
+            Self::Launcher => Self::Launcher,
+            Self::Unconfined => Self::Unconfined,
+            Self::Unknown(reason) => Self::Unknown(string_in(admission, reason)?),
+            Self::Jailed {
+                app_id,
+                instance,
+                owned,
+            } => {
+                let mut grants = with_capacity_in(admission, owned.len())?;
+                for grant in owned {
+                    push_in(admission, &mut grants, string_in(admission, grant)?)?;
+                }
+                Self::Jailed {
+                    app_id: string_in(admission, app_id)?,
+                    instance: string_in(admission, instance)?,
+                    owned: grants,
+                }
+            }
+        })
+    }
+
     /// The `td.AppId` value applications/bus.md adds to `GetConnectionCredentials`, when there
     /// is one. Absent for everything else — an entry that is missing says "not
     /// known", which is the same rule the uid and pid entries already follow.

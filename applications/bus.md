@@ -770,6 +770,15 @@ arguments are not checked, and cannot be: an error reply has to be
 addressed, and a connection that has not said `Hello` has no name to
 address one to.
 
+Before answering `Hello`, the broker prepares the complete identity
+and grants, both copies of the unique name, and a directory slot.
+Concurrent registrations each hold a slot. On storage refusal the
+broker logs the reason and ends that connection before sending a
+successful reply. The directory lock stays free while the broker
+queues the reply. The name becomes routable only after the reply
+is queued, or immediately if none was requested. A failed reply
+releases the slot and the reserved name is never reused.
+
 **The broker's own methods are at the broker's own object.**
 `org.freedesktop.DBus`'s methods are answered only at
 `/org/freedesktop/DBus`; `org.freedesktop.DBus.Peer` is answered wherever

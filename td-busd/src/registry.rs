@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::allocation::{self, Alloc};
 use crate::lineage::{Caller, Identity, Named, Procfs};
 use crate::match_rule::{Rule, MAX_RULES_PER_CONNECTION, MAX_RULE_TEXT_PER_CONNECTION};
 use crate::transport::MAX_MESSAGE;
@@ -1028,11 +1029,66 @@ pub struct Abandoned {
     pub serial: u32,
 }
 
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum RegistrationError {
+    NoMemory,
+    Exhausted,
+    Unavailable,
+}
+
+impl From<allocation::Error> for RegistrationError {
+    fn from(_: allocation::Error) -> Self {
+        Self::NoMemory
+    }
+}
+
+impl std::fmt::Display for RegistrationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NoMemory => "no memory for peer registration",
+            Self::Exhausted => "the bus has run out of unique names",
+            Self::Unavailable => "the bus directory is unavailable",
+        })
+    }
+}
+
+/// A slot held across encoding and queuing Hello, without the directory lock.
+pub struct PendingPeer<'a> {
+    directory: &'a Mutex<Directory>,
+    peer: Option<Registered>,
+}
+
+impl PendingPeer<'_> {
+    pub fn publish(mut self) -> Result<(), RegistrationError> {
+        let mut directory = self
+            .directory
+            .lock()
+            .map_err(|_| RegistrationError::Unavailable)?;
+        let peer = self.peer.take().ok_or(RegistrationError::Unavailable)?;
+        directory.reserved = directory.reserved.saturating_sub(1);
+        // Even concurrent Hellos have room. Publication must not allocate.
+        allocation::push_in(&Alloc::new(0), &mut directory.peers, peer)?;
+        Ok(())
+    }
+}
+
+impl Drop for PendingPeer<'_> {
+    fn drop(&mut self) {
+        if self.peer.is_some() {
+            if let Ok(mut directory) = self.directory.lock() {
+                directory.reserved = directory.reserved.saturating_sub(1);
+            }
+        }
+    }
+}
+
 struct Directory {
     /// The N in `:1.N`. Monotonic and never reused: a unique name that came
     /// back would let a message written for one connection reach its
     /// successor, which is the one thing a unique name exists to prevent.
     next: u32,
+    /// Pending Hello replies with their own vacant slots in peers.
+    reserved: usize,
     peers: Vec<Registered>,
     /// Under the SAME lock as `peers`, deliberately. A departing connection
     /// has to leave the directory and sweep its outstanding calls as one act:
@@ -1093,6 +1149,7 @@ impl Bus {
         Self {
             directory: Mutex::new(Directory {
                 next: 1,
+                reserved: 0,
                 peers: Vec::new(),
                 pending: Vec::new(),
                 owned: Vec::new(),
@@ -1221,7 +1278,6 @@ impl Bus {
         Arc::new(Outbox::new(stream, Arc::clone(&self.total_outgoing), share))
     }
 
-    /// `Hello`: assign this connection its unique name and publish it.
     /// Take the next unique name WITHOUT becoming routable under it.
     ///
     /// Split from `publish` because the order matters: a draft registered the
@@ -1231,50 +1287,66 @@ impl Bus {
     /// can aim at the next one and land a method call ahead of the reply — and
     /// the first frame a client library reads is then a stranger's call rather
     /// than the answer to the only message it has sent.
-    pub fn reserve(&self) -> Result<String, String> {
-        let mut directory = self
-            .directory
-            .lock()
-            .map_err(|_| "the bus directory is poisoned".to_string())?;
-        let unique = format!(":1.{}", directory.next);
-        directory.next = directory
-            .next
-            .checked_add(1)
-            .ok_or_else(|| "the bus has run out of unique names".to_string())?;
-        Ok(unique)
-    }
-
-    /// Become routable under a name `reserve` handed out.
-    pub fn publish(
+    pub fn reserve(
         &self,
-        unique: &str,
+        admission: &Alloc,
         outbox: &Arc<Outbox>,
         uid: u32,
         pid: i32,
-        identity: Identity,
-    ) -> Result<(), String> {
+        identity: &Identity,
+    ) -> Result<(String, PendingPeer<'_>), RegistrationError> {
+        let identity = identity.copy_in(admission)?;
         let mut directory = self
             .directory
             .lock()
-            .map_err(|_| "the bus directory is poisoned".to_string())?;
-        directory.peers.push(Registered {
-            unique: unique.to_string(),
+            .map_err(|_| RegistrationError::Unavailable)?;
+        let next = directory
+            .next
+            .checked_add(1)
+            .ok_or(RegistrationError::Exhausted)?;
+        // The prefix and ten decimal digits cover every u32.
+        let mut storage = [0; 3 + 10];
+        let name = allocation::format_into(&mut storage, format_args!(":1.{}", directory.next))
+            .map_err(|_| RegistrationError::Exhausted)?;
+        let unique = allocation::string_in(admission, name)?;
+        let peer = Registered {
+            unique: allocation::string_in(admission, name)?,
             outbox: Arc::clone(outbox),
             uid,
             pid,
             identity,
             matches: Vec::new(),
             match_bytes: 0,
-        });
-        Ok(())
+        };
+        let reserved = directory
+            .reserved
+            .checked_add(1)
+            .ok_or(RegistrationError::NoMemory)?;
+        allocation::reserve_vec(admission, &mut directory.peers, reserved)?;
+        directory.reserved = reserved;
+        directory.next = next;
+        Ok((
+            unique,
+            PendingPeer {
+                directory: &self.directory,
+                peer: Some(peer),
+            },
+        ))
     }
 
     /// `reserve` and `publish` together, for callers with nothing to say in
     /// between. Tests use this; `say_hello` deliberately does not.
     #[cfg(test)]
-    pub(crate) fn join(&self, outbox: &Arc<Outbox>, uid: u32, pid: i32) -> Result<String, String> {
-        let unique = self.reserve()?;
-        self.publish(&unique, outbox, uid, pid, Identity::Unconfined)?;
+    pub(crate) fn join(
+        &self,
+        outbox: &Arc<Outbox>,
+        uid: u32,
+        pid: i32,
+    ) -> Result<String, RegistrationError> {
+        let admission = Alloc::UNLIMITED;
+        let (unique, pending) =
+            self.reserve(&admission, outbox, uid, pid, &Identity::Unconfined)?;
+        pending.publish()?;
         Ok(unique)
     }
 
@@ -2197,6 +2269,71 @@ mod tests {
     /// A key share nothing else draws on.
     fn fresh_share() -> Arc<AtomicUsize> {
         Arc::new(AtomicUsize::new(0))
+    }
+
+    #[test]
+    fn overlapping_hellos_reserve_distinct_slots_and_cancellation_only_releases_space() {
+        let bus = Bus::new();
+        let (_client, server) = pair();
+        let outbox = bus.outbox_for(server, fresh_share());
+        let reserve = |attempts| {
+            bus.reserve(
+                &Alloc::new(attempts),
+                &outbox,
+                1000,
+                4001,
+                &Identity::Unconfined,
+            )
+        };
+        let mut held = vec![reserve(3).unwrap()];
+        let capacity = bus.directory.lock().unwrap().peers.capacity();
+        for _ in 1..capacity {
+            held.push(reserve(2).unwrap());
+        }
+        assert!(bus.names().is_empty());
+        assert!(matches!(reserve(2), Err(RegistrationError::NoMemory)));
+        let (cancelled, pending) = held.pop().unwrap();
+        drop(pending);
+        let (replacement, pending) = reserve(2).unwrap();
+        assert_ne!(replacement, cancelled);
+        pending.publish().unwrap();
+        for (_, pending) in held.into_iter().rev() {
+            pending.publish().unwrap();
+        }
+        assert_eq!(bus.names().len(), capacity);
+        assert!(bus.route(&cancelled).is_none());
+        assert!(bus.route(&replacement).is_some());
+        assert_eq!(bus.directory.lock().unwrap().reserved, 0);
+    }
+
+    #[test]
+    fn a_partial_grant_copy_cannot_register_a_peer() {
+        let bus = Bus::new();
+        let (_client, server) = pair();
+        let outbox = bus.outbox_for(server, fresh_share());
+        let identity = Identity::Jailed {
+            app_id: "org.example.App".into(),
+            instance: "example".into(),
+            owned: vec!["org.example.One".into(), "org.example.Two".into()],
+        };
+        // The grant list, two grants, app and instance, two names and a slot.
+        for attempts in 0..8 {
+            assert!(matches!(
+                bus.reserve(&Alloc::new(attempts), &outbox, 1000, 4001, &identity),
+                Err(RegistrationError::NoMemory)
+            ));
+            let directory = bus.directory.lock().unwrap();
+            assert!(directory.peers.is_empty());
+            assert_eq!(directory.reserved, 0);
+            assert_eq!(directory.next, 1);
+        }
+        let admission = Alloc::new(8);
+        let (name, pending) = bus
+            .reserve(&admission, &outbox, 1000, 4001, &identity)
+            .unwrap();
+        assert_eq!(name, ":1.1");
+        pending.publish().unwrap();
+        assert_eq!(bus.directory.lock().unwrap().peers[0].identity, identity);
     }
 
     /// Names are handed out in order and never reused. A recycled name would

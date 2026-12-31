@@ -817,6 +817,8 @@ pub enum Ended {
     NoMemory,
     /// This peer's incoming message could not be buffered.
     NoInboxMemory,
+    /// The peer could not be registered for Hello.
+    Registration(crate::registry::RegistrationError),
     /// The peer broke the protocol. applications/bus.md's rule is that every auth error and
     /// every malformed message ends the connection.
     Refused(String),
@@ -1553,16 +1555,16 @@ impl<'a> Connection<'a> {
             // its own identity, which is not a state to keep serving.
             return Err(Ended::Refused("Hello twice".into()));
         }
-        let unique = self
+        let (unique, pending) = self
             .bus
-            .reserve()
-            .map_err(|why| Ended::Failed(format!("cannot name a peer: {why}")))?;
-        // Recorded before anything that can fail, so `Drop` leaves the bus
-        // under this name whatever happens next. A draft set it only after the
-        // reply encoded, which leaked the directory entry on any failure in
-        // between — and once `publish` moved below the reply, it would have
-        // been a name reserved and never released.
-        self.unique = Some(unique.clone());
+            .reserve(
+                &self.admission,
+                &self.outbox,
+                self.credential.uid,
+                self.credential.pid,
+                &self.identity,
+            )
+            .map_err(Ended::Registration)?;
         if wants_reply {
             let reply = message::Builder::method_return(message.endian, message.serial)
                 .sender(BUS_NAME)
@@ -1576,26 +1578,17 @@ impl<'a> Connection<'a> {
         }
         // Routable only now: the reply is already ahead of anything another
         // peer can aim at this name.
-        self.bus
-            .publish(
-                &unique,
-                &self.outbox,
-                self.credential.uid,
-                self.credential.pid,
-                self.identity.clone(),
-            )
-            .map_err(|why| Ended::Failed(format!("cannot name a peer: {why}")))?;
+        pending.publish().map_err(Ended::Registration)?;
+        self.unique = Some(unique);
         // A unique name is a name this connection now OWNS, and the reference
         // daemon announces it like any other. The `Hello` reply carries the
         // same fact, so this is compatibility rather than news: a client that
         // waits for `NameAcquired` before it considers itself connected would
         // otherwise wait for ever. After `publish`, because the announcement
         // is routed through the directory to reach this connection's outbox.
-        self.announce(&crate::registry::Handover {
-            name: unique.clone(),
-            lost: None,
-            gained: Some(unique),
-        });
+        if let Some(name) = self.unique.as_deref() {
+            self.announce_change(name, None, Some(name));
+        }
         Ok(())
     }
 
@@ -2964,10 +2957,15 @@ impl<'a> Connection<'a> {
     /// ordinary refusal, because reaching it means a peer's view of the bus
     /// and the bus's view of it have parted.
     fn announce(&self, handover: &crate::registry::Handover) {
-        for (unique, member) in [
-            (handover.lost.as_deref(), "NameLost"),
-            (handover.gained.as_deref(), "NameAcquired"),
-        ] {
+        self.announce_change(
+            &handover.name,
+            handover.lost.as_deref(),
+            handover.gained.as_deref(),
+        );
+    }
+
+    fn announce_change(&self, name: &str, lost: Option<&str>, gained: Option<&str>) {
+        for (unique, member) in [(lost, "NameLost"), (gained, "NameAcquired")] {
             let Some(unique) = unique else {
                 continue;
             };
@@ -2980,14 +2978,14 @@ impl<'a> Connection<'a> {
                     .sender(BUS_NAME)
                     .destination(unique)
                     .serial(serial)
-                    .body("s", |writer| writer.string(&handover.name));
+                    .body("s", |writer| writer.string(name));
             let Ok(frame) = built
                 .map_err(|_| ())
                 .and_then(|built| built.encode().map_err(|_| ()))
             else {
                 eprintln!(
                     "td-busd: cannot build {member} for {unique}: {} is unsayable",
-                    handover.name
+                    name
                 );
                 continue;
             };
@@ -2995,17 +2993,15 @@ impl<'a> Connection<'a> {
                 eprintln!(
                     "td-busd: {unique} did not get {member} for {}; \
                      its view of what it owns is now behind this bus's",
-                    handover.name
+                    name
                 );
             }
         }
-        self.announce_owner_change(handover);
+        self.announce_owner_change(name, lost.unwrap_or(""), gained.unwrap_or(""));
     }
 
     /// The subscribed, per-recipient-filtered form of an ownership change.
-    fn announce_owner_change(&self, handover: &crate::registry::Handover) {
-        let old_owner = handover.lost.as_deref().unwrap_or("");
-        let new_owner = handover.gained.as_deref().unwrap_or("");
+    fn announce_owner_change(&self, name: &str, old_owner: &str, new_owner: &str) {
         let candidate = message::Builder::signal(
             crate::wire::Endian::Little,
             BUS_PATH,
@@ -3015,35 +3011,26 @@ impl<'a> Connection<'a> {
         .sender(BUS_NAME)
         .serial(1)
         .body("sss", |writer| {
-            writer.string(&handover.name)?;
+            writer.string(name)?;
             writer.string(old_owner)?;
             writer.string(new_owner)
         });
         let Ok(candidate) = candidate else {
-            eprintln!(
-                "td-busd: cannot build NameOwnerChanged for {}",
-                handover.name
-            );
+            eprintln!("td-busd: cannot build NameOwnerChanged for {}", name);
             return;
         };
         let Ok(candidate) = candidate.encode() else {
-            eprintln!(
-                "td-busd: cannot encode NameOwnerChanged for {}",
-                handover.name
-            );
+            eprintln!("td-busd: cannot encode NameOwnerChanged for {}", name);
             return;
         };
         let Ok((decoded, _)) = message::decode(&candidate, 0) else {
             eprintln!(
                 "td-busd: cannot decode its own NameOwnerChanged for {}",
-                handover.name
+                name
             );
             return;
         };
-        for subscriber in self
-            .bus
-            .subscribers(&decoded, BUS_NAME, Some(&handover.name))
-        {
+        for subscriber in self.bus.subscribers(&decoded, BUS_NAME, Some(name)) {
             let built = message::Builder::signal(
                 crate::wire::Endian::Little,
                 BUS_PATH,
@@ -3053,7 +3040,7 @@ impl<'a> Connection<'a> {
             .sender(BUS_NAME)
             .serial(subscriber.outbox.take_serial())
             .body("sss", |writer| {
-                writer.string(&handover.name)?;
+                writer.string(name)?;
                 writer.string(old_owner)?;
                 writer.string(new_owner)
             });
@@ -3066,7 +3053,7 @@ impl<'a> Connection<'a> {
             if self.deliver(&subscriber.outbox, frame).is_err() {
                 eprintln!(
                     "td-busd: {} missed NameOwnerChanged for {}",
-                    subscriber.unique, handover.name
+                    subscriber.unique, name
                 );
             }
         }
@@ -7554,6 +7541,66 @@ mod tests {
             before,
             "a refused Register opened a registration anyway"
         );
+    }
+
+    #[test]
+    fn refused_hello_storage_leaves_no_reply_or_routable_peer() {
+        let quota = Quota::new();
+        let instances = Instances::new();
+        let bus = Bus::new();
+        let bytes = bus_call("Hello", 1);
+        let (hello, _) = message::decode(&bytes, 0).unwrap();
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let mut rejected =
+            Connection::accept(server, Guid::new(GUID).unwrap(), &quota, &bus, &instances).unwrap();
+        begin_fd_handshake(&mut rejected, &mut client);
+        let pending = rejected.outbox.frames_pending();
+        // Room for the caller and directory names, no room to grow peers.
+        rejected.admission = Alloc::new(2);
+        let result = rejected.say_hello(&hello, true);
+        assert!(
+            matches!(
+                result,
+                Err(Ended::Registration(
+                    crate::registry::RegistrationError::NoMemory
+                ))
+            ),
+            "{result:?}"
+        );
+        assert_eq!(rejected.unique, None);
+        assert_eq!(rejected.outbox.frames_pending(), pending);
+        assert!(bus.names().is_empty());
+        assert!(bus.route(":1.1").is_none());
+
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let mut next =
+            Connection::accept(server, Guid::new(GUID).unwrap(), &quota, &bus, &instances).unwrap();
+        begin_fd_handshake(&mut next, &mut client);
+        next.say_hello(&hello, true).unwrap();
+        assert_eq!(next.unique.as_deref(), Some(":1.1"));
+        assert!(Arc::ptr_eq(&bus.route(":1.1").unwrap(), &next.outbox));
+    }
+
+    #[test]
+    fn a_refused_hello_reply_cancels_publication() {
+        let quota = Quota::new();
+        let instances = Instances::new();
+        let bus = Bus::new();
+        let bytes = bus_call("Hello", 1);
+        let (hello, _) = message::decode(&bytes, 0).unwrap();
+        let (_client, server) = UnixStream::pair().unwrap();
+        let mut connection =
+            Connection::accept(server, Guid::new(GUID).unwrap(), &quota, &bus, &instances).unwrap();
+        connection.outbox.allow_growth(0);
+        assert!(matches!(
+            connection.say_hello(&hello, true),
+            Err(Ended::NoMemory)
+        ));
+        assert!(connection.unique.is_none());
+        assert!(bus.names().is_empty());
+        let (_client, server) = UnixStream::pair().unwrap();
+        let next = bus.outbox_for(server, fresh_share());
+        assert_eq!(bus.join(&next, this_uid(), 9100).unwrap(), ":1.2");
     }
 
     #[test]

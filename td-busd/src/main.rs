@@ -30,7 +30,10 @@
 //! registration methods still do their work, because the flag withdraws the
 //! answer and not the request.
 
-#[allow(dead_code, reason = "only the shared deque helper is needed")]
+#[allow(
+    dead_code,
+    reason = "only the shared allocation helpers the broker uses are needed"
+)]
 #[cfg_attr(not(feature = "target-recipe"), path = "../../td-alloc/src/lib.rs")]
 mod allocation;
 #[allow(
@@ -298,6 +301,10 @@ fn serve_one(
             );
             match ended {
                 transport::Ended::PeerLeft => {}
+                transport::Ended::Registration(why) => {
+                    use std::io::Write;
+                    let _ = writeln!(std::io::stderr().lock(), "td-busd: dropped {who}: {why}");
+                }
                 transport::Ended::NoInboxMemory => {
                     use std::io::Write;
                     let _ = writeln!(
