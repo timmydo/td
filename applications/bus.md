@@ -669,8 +669,13 @@ that fits the kernel control buffer. The broker reserves room for the
 bytes and for any new descriptors before charging the bus and the
 sender's share. A storage refusal drops the new descriptors, preserves
 the earlier fragment and its charges, and ends only that connection.
-The broker logs the reason without allocating a diagnostic. A complete
-message claims the accumulated freight according to its `UNIX_FDS`.
+The broker logs the reason without allocating a diagnostic. The
+reader retains quota counts and the admission key directly on refusal,
+so a full share can still be identified after the last reservation.
+An unexpected method before Hello keeps its name only if a checked
+copy succeeds. Otherwise the log still identifies a message before
+Hello. A complete message claims the accumulated freight according
+to its `UNIX_FDS`.
 The shared owner keeps this ordered array of `OwnedFd` values. Its
 length must fit the existing 64-descriptor limit and match the bus
 charge. Each writer borrows the numbers into a reusable 64-slot buffer

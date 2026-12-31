@@ -952,6 +952,53 @@ fn string_end(offset: usize, bytes: usize) -> usize {
     offset.next_multiple_of(4) + 5 + bytes
 }
 
+/// Only a method name reported before Hello comes from a borrowed frame.
+/// Keep everything else in its original form until the reader logs it.
+#[derive(Debug)]
+pub enum Diagnostic {
+    Fixed(&'static str),
+    BeforeHello(String),
+    Io(&'static str, io::Error),
+    Authentication(crate::auth::AuthError),
+    Codec(&'static str, message::MessageError),
+    Unclaimed(usize),
+    Descriptors(DescriptorRefusal),
+    Unnegotiated(usize),
+    Incomplete(usize),
+    Backlog {
+        bytes: usize,
+        frames: usize,
+        fds: usize,
+    },
+    Share(usize),
+    Bus(usize),
+}
+
+impl std::fmt::Display for Diagnostic {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Fixed(text) => out.write_str(text),
+            Self::BeforeHello(name) => write!(out, "{name} before Hello"),
+            Self::Io(operation, error) => write!(out, "{operation}: {error}"),
+            Self::Authentication(error) => write!(out, "authentication: {error:?}"),
+            Self::Codec(part, error) => write!(out, "{part}: {error}"),
+            Self::Unclaimed(count) => write!(out, "{count} descriptors queued and unclaimed"),
+            Self::Descriptors(refusal) => refusal.fmt(out),
+            Self::Unnegotiated(count) => write!(
+                out,
+                "{count} descriptors arrived before BEGIN or without AGREE_UNIX_FD"
+            ),
+            Self::Incomplete(bytes) => write!(out, "buffered {bytes} bytes without a complete message"),
+            Self::Backlog { bytes, frames, fds } => write!(
+                out,
+                "{bytes} bytes in {frames} frames with {fds} descriptor attachments queued and unread"
+            ),
+            Self::Share(held) => write!(out, "a broker message was refused by a descriptor share holding {held}"),
+            Self::Bus(bytes) => write!(out, "the bus is {bytes} bytes behind"),
+        }
+    }
+}
+
 /// Why a connection ended. Every one of these closes the socket; they differ in
 /// what gets logged, and in whether the peer did something or merely left.
 #[derive(Debug)]
@@ -980,9 +1027,9 @@ pub enum Ended {
     Registration(crate::registry::RegistrationError),
     /// The peer broke the protocol. applications/bus.md's rule is that every auth error and
     /// every malformed message ends the connection.
-    Refused(String),
+    Refused(Diagnostic),
     /// This side could not go on.
-    Failed(String),
+    Failed(Diagnostic),
 }
 
 impl Drop for Connection<'_> {
@@ -1328,7 +1375,7 @@ impl<'a> Connection<'a> {
         });
         let writer = match writer {
             Ok(handle) => handle,
-            Err(error) => return Ended::Failed(format!("cannot spawn a writer: {error}")),
+            Err(error) => return Ended::Failed(Diagnostic::Io("cannot spawn a writer", error)),
         };
         let ended = loop {
             match self.pump() {
@@ -1362,9 +1409,7 @@ impl<'a> Connection<'a> {
         // flooding connection would otherwise always be named by its share.
         let unclaimed = self.freight.len().saturating_add(arrived);
         if unclaimed > MAX_QUEUED_FDS {
-            return Err(Ended::Refused(format!(
-                "{unclaimed} descriptors queued and unclaimed"
-            )));
+            return Err(Ended::Refused(Diagnostic::Unclaimed(unclaimed)));
         }
         allocation::reserve_vec(&self.admission, &mut self.freight, arrived)
             .map_err(|_| Ended::NoInboxMemory)?;
@@ -1379,7 +1424,7 @@ impl<'a> Connection<'a> {
             // pays: the pressure is its own, and relieving a holder would
             // make another peer's connection the price of it.
             Err(refusal @ DescriptorRefusal::OverShare { .. }) => {
-                return Err(Ended::Refused(refusal.to_string()));
+                return Err(Ended::Refused(Diagnostic::Descriptors(refusal)));
             }
             Err(refusal) => {
                 let (charge, relieved) = charge_under_pressure(
@@ -1395,7 +1440,7 @@ impl<'a> Connection<'a> {
                         "td-busd: descriptor budget pressure disconnected {relieved} holders"
                     );
                 }
-                charge.map_err(|refusal| Ended::Refused(refusal.to_string()))?
+                charge.map_err(|refusal| Ended::Refused(Diagnostic::Descriptors(refusal)))?
             }
         };
         // `charge_freight` above and the zero charge installed by `accept`
@@ -1403,7 +1448,9 @@ impl<'a> Connection<'a> {
         // means an internal ownership invariant was broken; it is not peer
         // input.
         self.freight_charge.absorb(charge).map_err(|_| {
-            Ended::Failed("descriptor charges came from different buses or keys".into())
+            Ended::Failed(Diagnostic::Fixed(
+                "descriptor charges came from different buses or keys",
+            ))
         })?;
         Ok(())
     }
@@ -1435,7 +1482,11 @@ impl<'a> Connection<'a> {
         };
         let read = match self.chunk.get_mut(..limit) {
             Some(window) => sys::receive(self.outbox.stream(), window),
-            None => Err(io::Error::other("the receive window exceeds its buffer")),
+            None => {
+                return Err(Ended::Failed(Diagnostic::Fixed(
+                    "the receive window exceeds its buffer",
+                )))
+            }
         };
         let received = read.map_err(|error| {
             // `InvalidData` is this layer's word for "the peer sent something
@@ -1444,9 +1495,9 @@ impl<'a> Connection<'a> {
             // as `Failed` it would read as our fault in the one log an
             // operator has, which is how an attack goes down as a glitch.
             if error.kind() == io::ErrorKind::InvalidData {
-                Ended::Refused(format!("read: {error}"))
+                Ended::Refused(Diagnostic::Io("read", error))
             } else {
-                Ended::Failed(format!("read: {error}"))
+                Ended::Failed(Diagnostic::Io("read", error))
             }
         })?;
         if received.count == 0 {
@@ -1466,10 +1517,7 @@ impl<'a> Connection<'a> {
         // CLOSES them on the way out: the ordering rule holds through this
         // path exactly as it does through a truncated control buffer.
         if received.fd_count != 0 && (!self.shake.unix_fd() || !self.shake.begun()) {
-            return Err(Ended::Refused(format!(
-                "{} descriptors arrived before BEGIN or without AGREE_UNIX_FD",
-                received.fd_count
-            )));
+            return Err(Ended::Refused(Diagnostic::Unnegotiated(received.fd_count)));
         }
         // Descriptors are queued the moment they arrive, already owned. They
         // are claimed later by the message whose UNIX_FDS says so — which may
@@ -1517,18 +1565,9 @@ impl<'a> Connection<'a> {
         // nothing wrong. It stays as a backstop against those codec ceilings
         // changing, and is deliberately NOT the thing relied on.
         if self.inbox.len() > MAX_MESSAGE {
-            return Err(Ended::Refused(format!(
-                "buffered {} bytes without a complete message",
-                self.inbox.len()
-            )));
+            return Err(Ended::Refused(Diagnostic::Incomplete(self.inbox.len())));
         }
         Ok(true)
-    }
-
-    fn protocol_error(&self, reason: std::fmt::Arguments<'_>) -> Ended {
-        allocation::format_in(&self.admission, reason)
-            .map(Ended::Refused)
-            .unwrap_or(Ended::NoInboxMemory)
     }
 
     fn advance_handshake(&mut self) -> Result<(), Ended> {
@@ -1537,7 +1576,7 @@ impl<'a> Connection<'a> {
                 .feed_in(&self.admission, &self.inbox)
                 .map_err(|error| match error {
                     crate::auth::AuthError::NoMemory => Ended::NoInboxMemory,
-                    other => self.protocol_error(format_args!("authentication: {other:?}")),
+                    other => Ended::Refused(Diagnostic::Authentication(other)),
                 })?;
         if !fed.reply.is_empty() {
             self.queue_own(fed.reply)?;
@@ -1555,7 +1594,7 @@ impl<'a> Connection<'a> {
                 Ok(Some(length)) => length,
                 Ok(None) => return Ok(()),
                 Err(error) => {
-                    return Err(self.protocol_error(format_args!("frame: {error}")));
+                    return Err(Ended::Refused(Diagnostic::Codec("frame", error)));
                 }
             };
             // Dispatch from the inbox itself. Restore its storage even if
@@ -1585,7 +1624,7 @@ impl<'a> Connection<'a> {
         })
         .map_err(|error| match error {
             message::MessageError::NoStorage => Ended::NoInboxMemory,
-            other => self.protocol_error(format_args!("message: {other}")),
+            other => Ended::Refused(Diagnostic::Codec("message", other)),
         })?;
         let wanted = usize::try_from(message.fields.unix_fds.unwrap_or(0)).unwrap_or(0);
         // Equality was established by `decode_from_client_in`, and every charge
@@ -1639,15 +1678,18 @@ impl<'a> Connection<'a> {
             // The reason is spelled out rather than reported as "Hello before
             // Hello", which is what a peer got when it sent a `Hello` this
             // broker did not recognise AS one.
-            let what = match message.fields.member {
-                Some("Hello") => {
+            let unnamed = Diagnostic::Fixed("a message before Hello");
+            let why = match message.fields.member {
+                Some("Hello") => Diagnostic::Fixed(
                     "a Hello that is not org.freedesktop.DBus.Hello \
-                                  at /org/freedesktop/DBus"
-                }
-                Some(member) => member,
-                None => "a message",
+                     at /org/freedesktop/DBus before Hello",
+                ),
+                Some(member) => allocation::string_in(&self.admission, member)
+                    .map(Diagnostic::BeforeHello)
+                    .unwrap_or(unnamed),
+                None => unnamed,
             };
-            return Err(self.protocol_error(format_args!("{what} before Hello")));
+            return Err(Ended::Refused(why));
         }
 
         // What may be answered at all. Replying to a signal, a method return
@@ -1723,7 +1765,7 @@ impl<'a> Connection<'a> {
             // The specification says a second `Hello` is an error, and applications/bus.md says
             // the connection ends. A peer that asks twice has lost track of
             // its own identity, which is not a state to keep serving.
-            return Err(Ended::Refused("Hello twice".into()));
+            return Err(Ended::Refused(Diagnostic::Fixed("Hello twice")));
         }
         let (unique, pending) = self
             .bus
@@ -2346,7 +2388,9 @@ impl<'a> Connection<'a> {
     fn named(&self) -> Result<&str, Ended> {
         self.unique
             .as_deref()
-            .ok_or_else(|| Ended::Failed("a reply was built before Hello".into()))
+            .ok_or(Ended::Failed(Diagnostic::Fixed(
+                "a reply was built before Hello",
+            )))
     }
 
     /// Check a call's arguments against the signature the method takes, and
@@ -2542,9 +2586,9 @@ impl<'a> Connection<'a> {
                 "this connection has reached its match-rule ceiling",
                 wants_reply,
             ),
-            Err(crate::registry::MatchChange::NoSuchPeer) => Err(Ended::Failed(
-                "the named connection vanished from its bus".into(),
-            )),
+            Err(crate::registry::MatchChange::NoSuchPeer) => Err(Ended::Failed(Diagnostic::Fixed(
+                "the named connection vanished from its bus",
+            ))),
         }
     }
 
@@ -2606,7 +2650,9 @@ impl<'a> Connection<'a> {
                 }
                 PortalRequested::NoMemory => return Err(Ended::NoNameMemory),
                 PortalRequested::Unavailable => {
-                    return Err(Ended::Failed("the bus directory is unavailable".into()));
+                    return Err(Ended::Failed(Diagnostic::Fixed(
+                        "the bus directory is unavailable",
+                    )));
                 }
             },
             None => self
@@ -2855,7 +2901,9 @@ impl<'a> Connection<'a> {
             }
             PortalActivation::NoMemory => return Err(Ended::NoNameMemory),
             PortalActivation::Unavailable => {
-                return Err(Ended::Failed("cannot activate the portal".to_string()))
+                return Err(Ended::Failed(Diagnostic::Fixed(
+                    "cannot activate the portal",
+                )))
             }
             PortalActivation::Activated(handovers) => {
                 for handover in &handovers {
@@ -3176,9 +3224,7 @@ impl<'a> Connection<'a> {
             .encode(self.take_serial(), fill)
             .map_err(|error| match error {
                 message::MessageError::NoStorage => Ended::NoMemory,
-                other => allocation::format_in(&self.admission, format_args!("reply: {other}"))
-                    .map(Ended::Failed)
-                    .unwrap_or(Ended::NoMemory),
+                other => Ended::Failed(Diagnostic::Codec("reply", other)),
             })
     }
 
@@ -3874,17 +3920,13 @@ impl<'a> Connection<'a> {
             Ok(()) => Ok(()),
             Err(Overflow::Closed) => Err(Ended::PeerLeft),
             Err(Overflow::NoMemory) => Err(Ended::NoMemory),
-            Err(Overflow::Connection { bytes, frames, fds }) => Err(Ended::Refused(format!(
-                "{bytes} bytes in {frames} frames with {fds} descriptor attachments queued and unread"
-            ))),
+            Err(Overflow::Connection { bytes, frames, fds }) => {
+                Err(Ended::Refused(Diagnostic::Backlog { bytes, frames, fds }))
+            }
             // A broker-originated frame carries no attachment, so its own
             // peer's share is never what refuses it.
-            Err(Overflow::Share(held)) => Err(Ended::Failed(format!(
-                "a broker message was refused by a descriptor share holding {held}"
-            ))),
-            Err(Overflow::Bus(bytes)) => {
-                Err(Ended::Failed(format!("the bus is {bytes} bytes behind")))
-            }
+            Err(Overflow::Share(held)) => Err(Ended::Failed(Diagnostic::Share(held))),
+            Err(Overflow::Bus(bytes)) => Err(Ended::Failed(Diagnostic::Bus(bytes))),
         }
     }
 
@@ -6599,6 +6641,30 @@ mod tests {
         peer.expect_silence();
     }
 
+    #[test]
+    fn a_pre_hello_refusal_survives_a_missing_name_buffer() {
+        let quota = Quota::new();
+        let bus = Bus::new();
+        let instances = Instances::new();
+        let (_client, server) = UnixStream::pair().unwrap();
+        let mut sender =
+            Connection::accept(server, Guid::new(GUID).unwrap(), &quota, &bus, &instances).unwrap();
+        let call = bus_call("ListNames", 1);
+        sender.admission = Alloc::new(0);
+        let Err(Ended::Refused(why)) = sender.dispatch(&call) else {
+            panic!("lost the protocol refusal when the name did not fit");
+        };
+        assert_eq!(why.to_string(), "a message before Hello");
+        assert!(sender.unique.is_none());
+        drop(sender);
+
+        let (_client, server) = UnixStream::pair().unwrap();
+        let mut next =
+            Connection::accept(server, Guid::new(GUID).unwrap(), &quota, &bus, &instances).unwrap();
+        next.dispatch(&bus_call("Hello", 1)).unwrap();
+        next.dispatch(&call).unwrap();
+    }
+
     /// Anything before `Hello` ends the connection. A peer with no unique name
     /// has no SENDER to be stamped with, so routing it would mean delivering a
     /// message whose origin the recipient cannot check.
@@ -6609,7 +6675,7 @@ mod tests {
         opening.extend_from_slice(&bus_call("ListNames", 1));
         client.write_all(&opening).expect("write");
         match ended(&hear).ended {
-            Ended::Refused(why) => assert!(why.contains("before Hello"), "{why}"),
+            Ended::Refused(why) => assert!(why.to_string().contains("before Hello"), "{why}"),
             other => panic!("a call before Hello gave {other:?}"),
         }
     }
@@ -6622,7 +6688,7 @@ mod tests {
         let (mut peer, _) = Peer::arrive(client);
         peer.send(&bus_call("Hello", 2));
         match ended(&hear).ended {
-            Ended::Refused(why) => assert!(why.contains("Hello twice"), "{why}"),
+            Ended::Refused(why) => assert!(why.to_string().contains("Hello twice"), "{why}"),
             other => panic!("a second Hello gave {other:?}"),
         }
     }
@@ -6715,7 +6781,7 @@ mod tests {
     }
 
     #[test]
-    fn malformed_frames_obey_the_receive_allowance() {
+    fn malformed_frames_keep_the_exact_refusal_without_receive_storage() {
         let quota = Quota::new();
         let bus = Bus::new();
         let instances = Instances::new();
@@ -6726,12 +6792,18 @@ mod tests {
         sender.inbox = vec![0; message::HEADER_LEN];
         assert!(matches!(
             sender.advance_messages(),
-            Err(Ended::NoInboxMemory)
+            Err(Ended::Refused(Diagnostic::Codec(
+                "frame",
+                message::MessageError::BadEndianness(0)
+            )))
         ));
         let hello = bus_call("Hello", 1);
         assert!(matches!(
             sender.dispatch(&hello[..message::HEADER_LEN]),
-            Err(Ended::NoInboxMemory)
+            Err(Ended::Refused(Diagnostic::Codec(
+                "message",
+                message::MessageError::Truncated
+            )))
         ));
     }
 
@@ -7781,7 +7853,7 @@ mod tests {
                 Ok(true) => {}
                 Ok(false) => panic!("the peer closed before its malformed frame was judged"),
                 Err(Ended::Refused(why)) => {
-                    assert!(why.contains("UNIX_FDS disagrees"), "{why}");
+                    assert!(why.to_string().contains("UNIX_FDS disagrees"), "{why}");
                     break;
                 }
                 Err(other) => panic!("the frame ended the connection as {other:?}"),
@@ -7810,7 +7882,7 @@ mod tests {
                 Ok(true) => {}
                 Ok(false) => panic!("the peer closed before its malformed frame was judged"),
                 Err(Ended::Refused(why)) => {
-                    assert!(why.contains("UNIX_FDS disagrees"), "{why}");
+                    assert!(why.to_string().contains("UNIX_FDS disagrees"), "{why}");
                     break;
                 }
                 Err(other) => panic!("the frame ended the connection as {other:?}"),
@@ -8733,8 +8805,8 @@ mod tests {
             "expected handshake refusals before success, got {succeeded_at:?}"
         );
 
-        // A protocol error during handshake with zero allowance falls back to
-        // NoInboxMemory instead of allocating a formatted reason.
+        // A protocol error during handshake with zero allowance keeps its
+        // typed diagnostic without allocating.
         let (mut client, server) = UnixStream::pair().unwrap();
         let mut connection =
             Connection::accept(server, Guid::new(GUID).unwrap(), &quota, &bus, &instances).unwrap();
@@ -8742,7 +8814,15 @@ mod tests {
         connection.admission = crate::allocation::Alloc::new(0);
         client.write_all(b"X").unwrap();
         let result = connection.pump();
-        assert!(matches!(result, Err(Ended::NoInboxMemory)), "{result:?}");
+        assert!(
+            matches!(
+                result,
+                Err(Ended::Refused(Diagnostic::Authentication(
+                    crate::auth::AuthError::MissingNulPrefix(b'X')
+                )))
+            ),
+            "{result:?}"
+        );
         assert_eq!(connection.outbox.frames_pending(), 0);
         drop(connection);
         match client.read(&mut [0]) {
@@ -12263,9 +12343,9 @@ mod tests {
         client.write_all(&opening).expect("write");
         match ended(&hear).ended {
             Ended::Refused(why) => {
-                assert!(why.contains("before Hello"), "{why}");
+                assert!(why.to_string().contains("before Hello"), "{why}");
                 assert!(
-                    why.contains("/org/freedesktop/DBus"),
+                    why.to_string().contains("/org/freedesktop/DBus"),
                     "the reason does not say what was wrong with it: {why}"
                 );
             }
@@ -12551,7 +12631,7 @@ mod tests {
         opening.extend_from_slice(&foreign);
         client.write_all(&opening).expect("write");
         match ended(&hear).ended {
-            Ended::Refused(why) => assert!(why.contains("before Hello"), "{why}"),
+            Ended::Refused(why) => assert!(why.to_string().contains("before Hello"), "{why}"),
             other => panic!("a Hello on a foreign interface gave {other:?}"),
         }
     }
@@ -14315,7 +14395,7 @@ mod tests {
         let outcome = ended(&hear);
         match outcome.ended {
             Ended::Refused(why) => assert!(
-                why.contains("unclaimed"),
+                why.to_string().contains("unclaimed"),
                 "ended for the wrong reason: {why}"
             ),
             other => panic!("{sent} descriptors queued and got {other:?}"),
@@ -14347,7 +14427,7 @@ mod tests {
         let outcome = ended(&hear);
         match outcome.ended {
             Ended::Refused(why) => assert!(
-                why.contains("UNIX_FDS disagrees"),
+                why.to_string().contains("UNIX_FDS disagrees"),
                 "ended for the wrong reason: {why}"
             ),
             other => panic!("a claim of 3 against 0 gave {other:?}"),
@@ -14374,7 +14454,7 @@ mod tests {
         let outcome = ended(&hear);
         match outcome.ended {
             Ended::Refused(why) => assert!(
-                why.contains("frame") && why.contains("ceiling"),
+                why.to_string().contains("frame") && why.to_string().contains("ceiling"),
                 "ended for the wrong reason: {why}"
             ),
             other => panic!("an oversized declaration gave {other:?}"),
@@ -15048,6 +15128,60 @@ mod tests {
         (client, outbox)
     }
 
+    #[test]
+    fn descriptor_pressure_keeps_the_reason_after_the_last_reservation() {
+        use std::sync::atomic::Ordering;
+
+        let quota = Quota::new();
+        let bus = Bus::new();
+        let instances = Instances::new();
+        let guid = Guid::new(GUID).unwrap();
+        let (_client, server) = UnixStream::pair().unwrap();
+        let mut sender = Connection::accept(server, guid, &quota, &bus, &instances).unwrap();
+        let key = sender.key;
+        let share = Arc::clone(&sender.freight_share);
+        let held = quota.take_fds(&key, MAX_QUEUED_FDS_PER_INSTANCE).unwrap();
+
+        sender.admission = Alloc::new(0);
+        assert!(matches!(
+            sender.charge_arrivals(1),
+            Err(Ended::NoInboxMemory)
+        ));
+        // The freight slot takes the last attempt. Reporting a full
+        // sibling share must not copy the error into a new string.
+        sender.admission = Alloc::new(1);
+        let ended = sender.charge_arrivals(1).unwrap_err();
+        assert!(sender.freight.is_empty());
+        drop(sender);
+        assert!(
+            matches!(
+                ended,
+                Ended::Refused(Diagnostic::Descriptors(DescriptorRefusal::OverShare {
+                    key: refused, wanted
+                })) if refused == key && wanted == MAX_QUEUED_FDS_PER_INSTANCE + 1
+            ),
+            "{ended:?}"
+        );
+        assert_eq!(share.load(Ordering::Acquire), MAX_QUEUED_FDS_PER_INSTANCE);
+        assert_eq!(
+            quota.queued_fds.load(Ordering::Acquire),
+            MAX_QUEUED_FDS_PER_INSTANCE
+        );
+        drop(held);
+
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let mut next =
+            Connection::accept(server, Guid::new(GUID).unwrap(), &quota, &bus, &instances).unwrap();
+        begin_fd_handshake(&mut next, &mut client);
+        next.dispatch(&bus_call("Hello", 1)).unwrap();
+        next.charge_arrivals(1).unwrap();
+        next.freight
+            .push(fs::File::open("/dev/null").unwrap().into());
+        assert_eq!(quota.queued_fds.load(Ordering::Acquire), 1);
+        drop(next);
+        assert_eq!(quota.queued_fds.load(Ordering::Acquire), 0);
+    }
+
     /// A sender whose key is at its share of UNCLAIMED freight is refused,
     /// as one connection at its unclaimed bound is, and nobody else pays: a
     /// holder of another key's descriptors keeps every one of them queued,
@@ -15098,7 +15232,7 @@ mod tests {
                 Ok(true) => {}
                 Ok(false) => panic!("the peer closed before its descriptor was judged"),
                 Err(Ended::Refused(why)) => {
-                    assert!(why.contains("over its share"), "{why}");
+                    assert!(why.to_string().contains("over its share"), "{why}");
                     break;
                 }
                 Err(other) => panic!("the descriptor ended the connection as {other:?}"),
@@ -15610,7 +15744,7 @@ mod tests {
         let outcome = ended(&hear);
         match outcome.ended {
             Ended::Refused(why) => assert!(
-                why.contains("AGREE_UNIX_FD"),
+                why.to_string().contains("AGREE_UNIX_FD"),
                 "ended for the wrong reason: {why}"
             ),
             other => panic!("a descriptor without the agreement gave {other:?}"),
@@ -15918,7 +16052,10 @@ mod tests {
         let outcome = ended(&hear);
         match outcome.ended {
             Ended::Refused(why) => {
-                assert!(why.contains("frame") || why.contains("message"), "{why}")
+                assert!(
+                    why.to_string().contains("frame") || why.to_string().contains("message"),
+                    "{why}"
+                )
             }
             other => panic!("expected a refusal, got {other:?}"),
         }

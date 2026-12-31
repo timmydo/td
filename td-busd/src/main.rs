@@ -284,6 +284,8 @@ fn serve_one(
     instances: &lineage::Instances,
     identified: transport::IdentifiedPeer,
 ) {
+    use std::io::Write;
+
     let pid = identified.pid();
     match transport::Connection::accept_identified(
         stream,
@@ -310,81 +312,74 @@ fn serve_one(
             match ended {
                 transport::Ended::PeerLeft => {}
                 transport::Ended::Registration(why) => {
-                    use std::io::Write;
                     let _ = writeln!(std::io::stderr().lock(), "td-busd: dropped {who}: {why}");
                 }
                 transport::Ended::NoGrantMemory => {
-                    use std::io::Write;
                     let _ = writeln!(
                         std::io::stderr().lock(),
                         "td-busd: dropped {who} for lack of grant storage"
                     );
                 }
                 transport::Ended::PortalToken(why) => {
-                    use std::io::Write;
                     let _ = writeln!(
                         std::io::stderr().lock(),
                         "td-busd: dropped {who}: cannot make a portal token: {why}"
                     );
                 }
                 transport::Ended::PortalPreparation(why) => {
-                    use std::io::Write;
                     let _ = writeln!(
                         std::io::stderr().lock(),
                         "td-busd: dropped {who}: cannot prepare the portal: {why}"
                     );
                 }
                 transport::Ended::NoQueryMemory => {
-                    use std::io::Write;
                     let _ = writeln!(
                         std::io::stderr().lock(),
                         "td-busd: dropped {who} for lack of directory query storage"
                     );
                 }
                 transport::Ended::NoMatchMemory => {
-                    use std::io::Write;
                     let _ = writeln!(
                         std::io::stderr().lock(),
                         "td-busd: dropped {who} for lack of match rule storage"
                     );
                 }
                 transport::Ended::NoNameMemory => {
-                    use std::io::Write;
                     let _ = writeln!(
                         std::io::stderr().lock(),
                         "td-busd: dropped {who} for lack of name ownership storage"
                     );
                 }
                 transport::Ended::InvalidFreight => {
-                    use std::io::Write;
                     let _ = writeln!(
                         std::io::stderr().lock(),
                         "td-busd: dropped {who} for inconsistent descriptor accounting"
                     );
                 }
                 transport::Ended::NoPendingMemory => {
-                    use std::io::Write;
                     let _ = writeln!(
                         std::io::stderr().lock(),
                         "td-busd: dropped {who} for lack of pending call storage"
                     );
                 }
                 transport::Ended::NoInboxMemory => {
-                    use std::io::Write;
                     let _ = writeln!(
                         std::io::stderr().lock(),
                         "td-busd: dropped {who} for lack of receive storage"
                     );
                 }
                 transport::Ended::NoMemory => {
-                    use std::io::Write;
                     let _ = writeln!(
                         std::io::stderr().lock(),
                         "td-busd: dropped {who} for lack of queue space"
                     );
                 }
-                transport::Ended::Refused(why) => eprintln!("td-busd: refused {who}: {why}"),
-                transport::Ended::Failed(why) => eprintln!("td-busd: dropped {who}: {why}"),
+                transport::Ended::Refused(why) => {
+                    let _ = writeln!(std::io::stderr().lock(), "td-busd: refused {who}: {why}");
+                }
+                transport::Ended::Failed(why) => {
+                    let _ = writeln!(std::io::stderr().lock(), "td-busd: dropped {who}: {why}");
+                }
             }
         }
         Err(error) => report_admission_refusal(admitted.quota(), pid, error),
