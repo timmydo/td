@@ -562,8 +562,7 @@ fn callers_at_once_start_one_check_of_the_line() {
     f.run(&["set-builder", "repo", "z", "0", "1", "8"]);
     let caller = |_| Peer::waiting(f, "serve-builder", "z", 2, "0");
     let mut callers: Vec<_> = (0..8).map(caller).collect();
-    let jobs = callers.iter_mut().filter_map(|c| c.job(3));
-    assert_eq!(jobs.count(), 1);
+    assert_eq!(Peer::at_once(&mut callers, 1).len(), 1);
     let list = f.run(&["standing-approvals", "repo"]);
     assert_eq!(list.matches(" await-group ").count(), 3, "{list}");
     for topic in NAMES {

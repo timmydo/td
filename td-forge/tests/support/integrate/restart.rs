@@ -109,15 +109,12 @@ fn an_update_lets_the_running_check_end_and_starts_no_other() {
 #[test]
 #[ignore = "requires host Git"]
 fn an_update_installed_while_a_check_is_handed_out_keeps_it() {
-    use std::io::{Read, Write};
     let (f, _) = appliance(&[A]);
     let mut full = Peer::new(&f, "z", 4);
     // The builder is asked whether it is there, with the check prepared.
-    let mut frame = [0; 19];
-    full.rx.read_exact(&mut frame).unwrap();
-    assert!(frame.ends_with(&[0, 0]));
+    full.asked();
     tell(&f, "waiting", 7200);
-    full.tx.as_mut().unwrap().write_all(b"+").unwrap();
+    full.here();
     assert_eq!(full.job(4), None);
     std::fs::remove_file(state(&f)).unwrap();
     assert!(full.job(30).unwrap().contains(A));

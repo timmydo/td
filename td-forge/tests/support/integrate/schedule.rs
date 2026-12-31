@@ -342,13 +342,55 @@ fn concurrent_claims_reach_distinct_tickets() {
     also_submit(&f, &base);
     f.run(PREPARE);
     let mut peers = compete(&f);
-    let mut names = peers.each_mut().map(|peer| {
-        let line = peer.job(3).unwrap();
-        line.split_ascii_whitespace().nth(3).unwrap().to_owned()
-    });
+    let mut names: Vec<_> = Peer::at_once(&mut peers, 2)
+        .iter()
+        .map(|line| line.split_ascii_whitespace().nth(3).unwrap().to_owned())
+        .collect();
     names.sort();
     assert_eq!(names, [TOPIC, LATER]);
     assert_eq!(f.claim(), "");
+}
+
+/// A check goes to the first connection of a builder that waits. The next one
+/// waits while that is asked whether it is there, and then has the next check
+/// at its next look.
+#[test]
+#[ignore = "requires host Git"]
+fn a_connection_waits_only_while_the_one_before_it_is_asked() {
+    let (f, base) = start("sha1", "branch");
+    f.submit("one");
+    also_submit(&f, &base);
+    f.run(PREPARE);
+    f.run(&["set-builder", "repo", "z", "0", "1", "2"]);
+    let mut first = Peer::waiting(&f, "serve-builder", "z", 2, "0");
+    first.asked();
+    let mut next = Peer::waiting(&f, "serve-builder", "z", 2, "0");
+    assert_eq!(next.job(3), None);
+    first.here();
+    assert!(first.job(1).unwrap().contains(TOPIC));
+    // The answer to the look before, and the question ahead of the job.
+    assert!(next.job(3).unwrap().contains(LATER));
+}
+
+/// Two builders have chosen the same check. The one whose claim comes second
+/// has the next check at its next look.
+#[test]
+#[ignore = "requires host Git"]
+fn a_builder_that_lost_a_claim_takes_the_next_check() {
+    let (f, base) = start("sha1", "branch");
+    let pin = format!("3:{}", f.submit("one"));
+    also_submit(&f, &base);
+    f.run(PREPARE);
+    f.run(&["set-builder", "repo", "slow", "0", "1", "1"]);
+    f.run(&["set-builder", "repo", "fast", "0", "2", "1"]);
+    let mut slow = Peer::waiting(&f, "serve-builder", "slow", 2, "0");
+    slow.asked();
+    let mut fast = Peer::waiting(&f, "serve-builder", "fast", 2, "0");
+    assert!(fast.job(2).unwrap().contains(TOPIC));
+    slow.here();
+    assert!(slow.job(3).unwrap().contains(LATER));
+    let log = ["job-log", "repo", TOPIC, &pin, &latest(&f, &pin).context];
+    assert_eq!(f.run(&log).lines().count(), 1);
 }
 
 #[test]
@@ -421,9 +463,9 @@ fn competing_claims_and_displaced_jobs() {
     let pin = format!("3:{tip}");
     let p = prepare(&f, &pin, &base, &tip, "0");
     let mut peers = compete(&f);
-    let lines = peers.each_mut().map(|peer| peer.job(3));
-    assert_eq!(lines.iter().flatten().count(), 1);
-    let output = lines.into_iter().flatten().next().unwrap();
+    let lines = Peer::at_once(&mut peers, 1);
+    assert_eq!(lines.len(), 1);
+    let output = lines.into_iter().next().unwrap();
     let job = output.split_ascii_whitespace().next().unwrap();
     let second = f.begin(TOPIC, &pin, &p.context, 1);
     f.reject(&["retry-check", "repo", SUITE, &p.ticket, job, "running"]);

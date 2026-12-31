@@ -559,6 +559,39 @@ impl Peer {
         }
     }
 
+    /// The jobs that these are given when all ask at once, as many as there
+    /// should be. A builder's first connection is asked whether it is there
+    /// while the next ones wait, so each answers for itself.
+    pub(in super::super) fn at_once(peers: &mut [Self], jobs: usize) -> Vec<String> {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        let given = &AtomicUsize::new(0);
+        let ask = |peer: &mut Self| {
+            // Once all are out, those left look again: a look has a heartbeat
+            // when it finds nothing, and one ahead of a job.
+            let mut looks = 3;
+            for _ in 0..120 {
+                if given.load(Relaxed) >= jobs {
+                    looks -= 1;
+                }
+                let job = peer.job(1);
+                if job.is_some() {
+                    given.fetch_add(1, Relaxed);
+                }
+                if job.is_some() || looks == 0 {
+                    return job;
+                }
+            }
+            None
+        };
+        std::thread::scope(|scope| {
+            let asks: Vec<_> = peers
+                .iter_mut()
+                .map(|peer| scope.spawn(move || ask(peer)))
+                .collect();
+            asks.into_iter().filter_map(|a| a.join().unwrap()).collect()
+        })
+    }
+
     /// The job this is given within `beats` heartbeats.
     pub(in super::super) fn job(&mut self, beats: usize) -> Option<String> {
         use std::io::{Read, Write};
@@ -577,6 +610,19 @@ impl Peer {
             self.tx.as_mut().unwrap().write_all(b"+").unwrap();
         }
         None
+    }
+
+    /// Wait until the endpoint asks whether this is there, and say nothing.
+    pub(in super::super) fn asked(&mut self) {
+        use std::io::Read;
+        let mut frame = [0; 19];
+        self.rx.read_exact(&mut frame).unwrap();
+        assert!(frame.ends_with(&[0, 0]));
+    }
+
+    pub(in super::super) fn here(&mut self) {
+        use std::io::Write;
+        self.tx.as_mut().unwrap().write_all(b"+").unwrap();
     }
 
     /// The prior report and the bundle that follow a job's line.
