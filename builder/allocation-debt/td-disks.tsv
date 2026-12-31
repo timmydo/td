@@ -6,7 +6,7 @@ td-disks/src/main.rs	allocating-conversion	9
 td-disks/src/main.rs	allocation-macro	2
 td-disks/src/main.rs	unchecked-growth-or-clone	2
 td-disks/src/media.rs	allocating-conversion	66
-td-disks/src/media.rs	allocation-macro	64
+td-disks/src/media.rs	allocation-macro	63
 td-disks/src/media.rs	unchecked-growth-or-clone	9
 td-disks/src/probe.rs	allocating-conversion	8
 td-disks/src/probe.rs	allocation-macro	4

@@ -200,12 +200,15 @@ to the privilege it already has:
 
 - `[media]`, a root daemon, runs `td-disks media-serve OWNER_UID` and
   owns every mount. The owner's primary group must be its own (named
-  for it, no other member). It binds `/run/td-disks/media.new` in
+  for it, no other member). Its socket is `/run/td-disks/media`, in
   root's `/run/td-disks` (mode 0755, refused if not root-owned or if
-  group- or world-writable), hands it to the owner with `lchown` at
-  mode 0600 and renames it to `media`, so only the owner and root may
-  connect whatever the umask: filesystem permission, no
-  peer-credential check. One request per connection, at most 256
+  group- or world-writable). It binds it in `/run/td-disks/staging`,
+  root's with mode 0700 from the moment it is made and refused
+  otherwise, sets mode 0600 there, hands it to the owner with `lchown`
+  and only then renames it into place. So only the owner and root can
+  ever connect, whatever the umask, also in the socket's first moment:
+  filesystem permission, no peer-credential check. One request per
+  connection, at most 256
   bytes, whole within five seconds however slowly it arrives: `mount
   DEVICE`, `unmount NAME`, `eject NAME` and `list`, answered `ok …` or
   `error …`. A name matches a mount point before a device. It rechecks

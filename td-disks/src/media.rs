@@ -654,10 +654,8 @@ impl Serve {
         }
     }
 
-    /// Bind the owner's socket: created by root in root's 0755
-    /// `/run/td-disks`, then handed to the owner at mode 0600, so only the
-    /// owner and root can connect. `lchown` and the path's root-owned
-    /// directory keep a link from redirecting either change.
+    /// Bind the owner's socket in root's 0755 `/run/td-disks`, where only
+    /// the owner and root can connect to it (`publish`).
     pub fn bind(&self) -> Result<UnixListener, String> {
         if let Some(dir) = self.socket.parent() {
             match fs::DirBuilder::new().mode(0o755).create(dir) {
@@ -670,25 +668,7 @@ impl Serve {
                 return Err(format!("untrusted socket directory {}", dir.display()));
             }
         }
-        // Bound under a name nobody connects to, and renamed into place
-        // once it is the owner's at 0600: no umask decides who connects.
-        let staged = self.socket.with_extension("new");
-        for path in [&staged, &self.socket] {
-            match fs::remove_file(path) {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(format!("{}: {e}", path.display())),
-            }
-        }
-        let listener =
-            UnixListener::bind(&staged).map_err(|e| format!("bind {}: {e}", staged.display()))?;
-        std::os::unix::fs::lchown(&staged, Some(self.uid), Some(self.gid))
-            .map_err(|e| format!("hand {} to the owner: {e}", staged.display()))?;
-        fs::set_permissions(&staged, fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("{}: {e}", staged.display()))?;
-        fs::rename(&staged, &self.socket).map_err(|e| format!("{}: {e}", self.socket.display()))?;
-        listener.set_nonblocking(true).map_err(|e| e.to_string())?;
-        Ok(listener)
+        publish(&self.socket, self.uid, self.gid)
     }
 
     pub fn serve(&self) -> Result<(), String> {
@@ -725,6 +705,31 @@ impl Serve {
         let reply = self.answer(&line);
         (&stream).write_all(reply.as_bytes())
     }
+}
+
+/// Bind `socket` for the account `uid` alone. A new socket has the mode the
+/// umask leaves it, and who connects then stays connected: so it is bound
+/// in a directory that is root's alone, restricted there, and only then
+/// renamed to where others look.
+fn publish(socket: &Path, uid: u32, gid: u32) -> Result<UnixListener, String> {
+    let closed = socket.with_file_name("staging");
+    let staged = closed.join("socket");
+    let named = |e: io::Error| format!("{}: {e}", staged.display());
+    td_fs::private_dir(&closed).map_err(named)?;
+    for path in [staged.as_path(), socket] {
+        match fs::remove_file(path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        }
+    }
+    let listener = UnixListener::bind(&staged).map_err(named)?;
+    fs::set_permissions(&staged, fs::Permissions::from_mode(0o600)).map_err(named)?;
+    std::os::unix::fs::lchown(&staged, Some(uid), Some(gid))
+        .map_err(|e| format!("hand {} to the owner: {e}", staged.display()))?;
+    fs::rename(&staged, socket).map_err(|e| format!("{}: {e}", socket.display()))?;
+    listener.set_nonblocking(true).map_err(named)?;
+    Ok(listener)
 }
 
 /// One line of at most `MAX_REQUEST` bytes, whole before `deadline`
@@ -911,6 +916,60 @@ pub fn watch(sys: &Path, control: &Path, socket: &Path) -> Result<(), String> {
 #[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::FileTypeExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Barrier;
+
+    /// The sockets below `dir` that another account can reach, with their
+    /// modes. A directory without a bit for others hides what is in it.
+    fn reachable(dir: &Path, found: &mut Vec<(PathBuf, u32)>) {
+        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.is_dir() && meta.mode() & 0o077 != 0 {
+                reachable(&path, found);
+            } else if meta.file_type().is_socket() {
+                found.push((path, meta.mode() & 0o777));
+            }
+        }
+    }
+
+    #[test]
+    fn the_socket_is_never_open_to_others_while_it_is_made() {
+        let run = td_fs::TempDir::new("td-disks-publish").unwrap();
+        fs::set_permissions(run.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        let socket = run.path().join("media");
+        let own = fs::metadata(run.path()).unwrap();
+        let (begun, done) = (Barrier::new(2), AtomicBool::new(false));
+        let (mut seen, mut wide) = (0u64, BTreeSet::new());
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                begun.wait();
+                loop {
+                    // The last look comes after the last socket is in place.
+                    let last = done.load(Ordering::Acquire);
+                    let mut found = Vec::new();
+                    reachable(run.path(), &mut found);
+                    seen += found.len() as u64;
+                    wide.extend(found.into_iter().filter(|(_, mode)| *mode != 0o600));
+                    if last {
+                        break;
+                    }
+                }
+            });
+            begun.wait();
+            let made = (0..2000).try_for_each(|_| publish(&socket, own.uid(), own.gid()).map(drop));
+            done.store(true, Ordering::Release);
+            made.unwrap();
+        });
+        assert!(seen > 0, "the watcher saw no socket");
+        assert!(wide.is_empty(), "open to others for a moment: {wide:?}");
+        let listener = publish(&socket, own.uid(), own.gid()).unwrap();
+        let _caller = UnixStream::connect(&socket).unwrap();
+        listener.accept().unwrap();
+    }
 
     #[test]
     fn a_silent_device_is_asked_again_and_then_left_alone() {
