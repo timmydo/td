@@ -230,7 +230,8 @@ impl Drop for Over<'_> {
 pub(super) fn program() -> PathBuf {
     let help = "run all tests of td-mta once, which builds its program";
     let tests = std::env::current_exe().unwrap();
-    let program = tests.ancestors().nth(2).unwrap().join("td-mta");
+    let (profile, folders) = outputs(&tests);
+    let program = profile.join("td-mta");
     let file = std::fs::metadata(&program).expect(help);
     let built = file.modified().unwrap();
     // Every crate of this repository that is in the program, by its folder.
@@ -250,14 +251,13 @@ pub(super) fn program() -> PathBuf {
     }
     assert!(crates.len() > 20, "{crates:?}");
     // Cargo keeps a list of sources by the program's other name.
-    let deps = tests.parent().unwrap();
-    let main = std::fs::read_dir(deps).unwrap().find_map(|entry| {
-        let path = entry.unwrap().path();
-        let same = std::fs::metadata(&path).is_ok_and(|other| other.ino() == file.ino());
+    let main = files(&folders).find_map(|path| {
+        let same = std::fs::metadata(&path)
+            .is_ok_and(|other| (other.dev(), other.ino()) == (file.dev(), file.ino()));
         same.then(|| std::fs::read_to_string(path.with_extension("d")).unwrap())
     });
     let mut lists = vec![(main.expect(help), &crates[0])];
-    for (library, home) in libraries(deps, &crates).into_iter().zip(&crates) {
+    for (library, home) in libraries(&folders, &crates).into_iter().zip(&crates) {
         let (_, list) = library.unwrap_or_else(|| panic!("{home:?}: {help}"));
         lists.push((list, home));
     }
@@ -273,6 +273,34 @@ pub(super) fn program() -> PathBuf {
     program
 }
 
+/// Cargo's folder for all that it built with the program `tests`, and the
+/// folders in it that programs and libraries come to: `deps` for all of them
+/// before Cargo 1.101, since then `build/PACKAGE/HASH/out` for each. Where
+/// both have built there are both.
+fn outputs(tests: &Path) -> (PathBuf, Vec<PathBuf>) {
+    let own = tests.parent().unwrap();
+    let up = if own.ends_with("deps") { 1 } else { 4 };
+    let profile = own.ancestors().nth(up).unwrap();
+    let packages = files(&[profile.join("build")]);
+    let units: Vec<_> = packages.flat_map(|package| files(&[package])).collect();
+    let outs = units.into_iter().map(|unit| unit.join("out"));
+    let folders = std::iter::once(profile.join("deps")).chain(outs);
+    (
+        profile.to_path_buf(),
+        folders.filter(|dir| dir.is_dir()).collect(),
+    )
+}
+
+/// What is in these folders. One that is none has nothing.
+fn files(folders: &[PathBuf]) -> impl Iterator<Item = PathBuf> {
+    let all: Vec<_> = folders
+        .iter()
+        .flat_map(|dir| std::fs::read_dir(dir).into_iter().flatten())
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    all.into_iter()
+}
+
 /// The sources that a list of cargo's names.
 fn sources(list: &str) -> impl Iterator<Item = &str> {
     let first = list.lines().next().and_then(|line| line.split_once(": "));
@@ -280,13 +308,12 @@ fn sources(list: &str) -> impl Iterator<Item = &str> {
 }
 
 /// For each of these crates, by its folder and this one first, when its
-/// library in cargo's folder `deps` was last built and the list of its
-/// sources. Other crates' tests share the folder and see the same crates in
+/// library in cargo's `folders` was last built and the list of its sources.
+/// Other crates' tests share the folders and see the same crates in
 /// folders of their own, whose libraries are not in this program.
-fn libraries(deps: &Path, crates: &[PathBuf]) -> Vec<Option<(SystemTime, String)>> {
+fn libraries(folders: &[PathBuf], crates: &[PathBuf]) -> Vec<Option<(SystemTime, String)>> {
     let mut last = vec![None; crates.len()];
-    for entry in std::fs::read_dir(deps).unwrap() {
-        let path = entry.unwrap().path();
+    for path in files(folders) {
         let name = path.file_name().unwrap().to_str().unwrap();
         let Some((library, _)) = name
             .strip_suffix(".rlib")
@@ -322,29 +349,39 @@ fn a_library_that_another_crates_tests_built_is_not_the_programs() {
     let dir = TempDir::new("mail-libraries").unwrap();
     let ours = dir.path().join("ours/td-acme");
     let own = dir.path().join("ours/td-mta");
-    let build = |name: &str, seconds, source: &Path| {
-        let file = std::fs::File::create(dir.path().join(format!("lib{name}.rlib"))).unwrap();
+    let build = |folder: &str, name: &str, seconds, source: &Path| {
+        let folder = dir.path().join("debug").join(folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = std::fs::File::create(folder.join(format!("lib{name}.rlib"))).unwrap();
         let built = SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
         file.set_modified(built).unwrap();
         let list = format!("/deps/{name}.d: {}\n", source.display());
-        std::fs::write(dir.path().join(format!("{name}.d")), &list).unwrap();
+        std::fs::write(folder.join(format!("{name}.d")), &list).unwrap();
         Some((built, list))
     };
-    build("td_acme-1", 10, &ours.join("src/old.rs"));
-    let acme = build("td_acme-2", 20, &ours.join("src/lib.rs"));
+    // Built before Cargo 1.101 and since, in turns.
+    build("deps", "td_acme-1", 10, &ours.join("src/old.rs"));
+    let source = ours.join("src/lib.rs");
+    let acme = build("build/td-acme/2/out", "td_acme-2", 20, &source);
     // Newer, and its folder is gone.
-    build(
-        "td_acme-3",
-        30,
-        &dir.path().join("other/td-acme/src/lib.rs"),
-    );
+    let gone = dir.path().join("other/td-acme/src/lib.rs");
+    build("build/td-acme/3/out", "td_acme-3", 30, &gone);
     // Cargo names the sources of the crate it runs for from its folder,
     // which is this one only for this crate.
-    build("td_acme-4", 40, Path::new("src/lib.rs"));
-    let mta = build("td_mta-1", 10, Path::new("src/lib.rs"));
-    let none = dir.path().join("ours/td-dns");
-    let found = libraries(dir.path(), &[own, ours, none]);
-    assert_eq!(found, [mta, acme, None]);
+    build("deps", "td_acme-4", 40, Path::new("src/lib.rs"));
+    let mta = build("deps", "td_mta-1", 10, Path::new("src/lib.rs"));
+    // A build script's output, as it was named before.
+    std::fs::create_dir_all(dir.path().join("debug/build/td-mta-5/out")).unwrap();
+    let crates = [own, ours, dir.path().join("ours/td-dns")];
+    for tests in ["deps/td_mta-6", "build/td-mta/6/out/td_mta-6"] {
+        let (profile, folders) = outputs(&dir.path().join("debug").join(tests));
+        assert_eq!(profile, dir.path().join("debug"));
+        assert_eq!(folders.len(), 3, "{folders:?}");
+        assert_eq!(
+            libraries(&folders, &crates),
+            [mta.clone(), acme.clone(), None]
+        );
+    }
 }
 
 /// Write to `status` what the time service says when it heard that it is
