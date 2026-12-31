@@ -87,7 +87,19 @@ ssh operator status
 ## Copy an account from another server
 
 The other server has to speak JMAP over HTTPS, as td's do. It keeps running
-and is never written to. Create the account here first, as in step 4 above.
+and is never written to. Create the account here first, as in step 4 above, and
+give it the other addresses that it has at the other server:
+
+```text
+ssh operator address-add you@example.com info@example.com
+ssh operator account-list
+```
+
+Mail to an address that is not in that list is refused for good. So before the
+domain's mail comes here, the list has to have every address that receives mail
+at the other server. `postmaster` needs none: its mail goes to the first
+account.
+
 Then start this, type the password that td-mail uses at the other server,
 press Enter and then Ctrl-D:
 

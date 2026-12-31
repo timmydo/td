@@ -836,6 +836,26 @@ pub(super) fn hand_in(at: SocketAddr, to: &str, subject: &str) {
     expect("221");
 }
 
+/// What `at` says to another server that has mail for `to`.
+fn asked(at: SocketAddr, to: &str) -> String {
+    let socket = TcpStream::connect(at).unwrap();
+    socket.set_read_timeout(Some(PATIENCE)).unwrap();
+    let mut replies = BufReader::new(socket.try_clone().unwrap()).lines();
+    let mut answer = || loop {
+        let line = replies.next().unwrap().unwrap();
+        if line.as_bytes().get(3) == Some(&b' ') {
+            return line;
+        }
+    };
+    answer();
+    for asks in ["EHLO elsewhere.test", "MAIL FROM:<carol@elsewhere.test>"] {
+        write!(&socket, "{asks}\r\n").unwrap();
+        answer();
+    }
+    write!(&socket, "RCPT TO:<{to}>\r\n").unwrap();
+    answer()
+}
+
 /// The folders of a new account, and one that its owner made.
 const FOLDERS: [(&str, Option<&str>); 6] = [
     ("Archive", Some("archive")),
@@ -881,6 +901,8 @@ fn attention(place: &Place, acme: Option<Store<'_>>) -> Vec<String> {
 
 const SERVICES: [&str; 4] = ["receive", "web", "relay", "upkeep"];
 const PEOPLE: [&str; 2] = ["alice@example.test", "bob@example.test"];
+/// Another one of the first of them, in a domain of its own.
+const FURTHER: &str = "info@more.test";
 
 #[test]
 fn a_message_comes_in_and_its_answer_goes_out() {
@@ -963,6 +985,10 @@ fn a_message_comes_in_and_its_answer_goes_out() {
         let named = known.iter().map(|one| one["address"].as_str().unwrap());
         assert!(named.eq(PEOPLE), "{known:?}");
         place.done("dns", b"");
+        // Mail for Alice comes to an address that she got later.
+        place.done(&format!("address-add {} {FURTHER}", PEOPLE[0]), b"");
+        let asks = |name| place.told("dns", b"").1.to_string().contains(name);
+        assert!(asks("more.test"));
         let [receive, web, relay, upkeep] = services;
         relay.says("ready");
         upkeep.says("ready");
@@ -1022,8 +1048,8 @@ fn a_message_comes_in_and_its_answer_goes_out() {
             .zip(&made)
             .map(|(address, password)| Reader::start(&place, address, password))
             .collect();
-        for address in PEOPLE {
-            hand_in(place.address("receive"), address, &format!("For {address}"));
+        for (address, to) in PEOPLE.into_iter().zip([FURTHER, PEOPLE[1]]) {
+            hand_in(place.address("receive"), to, &format!("For {address}"));
         }
         // The answers wait while the relay is away, and survive that
         // everything ends.
@@ -1079,6 +1105,8 @@ fn a_message_comes_in_and_its_answer_goes_out() {
         }
         let _copies = place.copies();
         assert!(world.taken(0).is_empty());
+        place.done(&format!("address-remove {FURTHER}"), b"");
+        assert!(!asks("more.test"));
         place.server.stop();
         let services = ["receive", "web", "relay", "upkeep"].map(|role| place.serve(role));
         let acme = place.serve("acme");
@@ -1091,6 +1119,8 @@ fn a_message_comes_in_and_its_answer_goes_out() {
         }
         acme.says("ready");
         acme.end();
+        let refused = asked(place.address("receive"), FURTHER);
+        assert!(refused.starts_with("550 "), "{refused}");
 
         let mut taken = world.taken(2);
         taken.sort_by(|a, b| a.from.cmp(&b.from));
@@ -1249,7 +1279,67 @@ fn a_refused_command_says_what_to_do() {
     for other in 1..16 {
         place.done(&format!("account-create a{other}@example.test"), b"");
     }
-    refused("account-create b@example.test", "accounts", "16 accounts");
+    refused("account-create b@example.test", "accounts", "address-add");
+}
+
+/// A further address receives, and going back takes no mail away.
+#[test]
+fn an_address_is_given_to_one_account_and_taken_away() {
+    let place = Place::new((Ipv4Addr::LOCALHOST, 53).into());
+    place.hear(0);
+    let refused = |command: &str, error: &str, way: &str| {
+        let (well, line) = place.told(command, b"");
+        assert_eq!((well, &line["error"]), (false, &json!(error)), "{line}");
+        assert!(line["help"].as_str().unwrap().contains(way), "{line}");
+    };
+    let shown = || {
+        let known = place.done("account-list", b"");
+        let known = known["accounts"].as_array().unwrap().iter();
+        let owned = |one: &Json, name: &str| one[name].as_str().unwrap().to_owned();
+        let known = known.map(|one| (owned(one, "address"), owned(one, "account")));
+        known.collect::<Vec<_>>()
+    };
+    for address in PEOPLE {
+        place.done(&format!("account-create {address}"), b"");
+    }
+    let [alice, bob] = PEOPLE;
+    place.done(&format!("address-add {alice} Info@more.test"), b"");
+    let known = shown();
+    assert_eq!(known.len(), 3);
+    assert_eq!(known[2], ("Info@more.test".into(), known[0].1.clone()));
+
+    // Each address is one account's, and says whose.
+    for command in [
+        format!("address-add {bob} info@more.test"),
+        format!("address-add {alice} info@more.test"),
+        "account-create info@more.test".into(),
+    ] {
+        refused(&command, "exists", alice);
+    }
+    refused(&format!("address-add {alice} {bob}"), "exists", bob);
+    for (account, name) in [(bob, "postmaster"), (alice, "\"Post\\master\"")] {
+        let add = format!("address-add {account} {name}@more.test");
+        refused(&add, "postmaster", alice);
+    }
+    refused(
+        "address-add who@example.test x@more.test",
+        "missing",
+        "list",
+    );
+    refused(&format!("address-add {alice} nobody"), "address", "@");
+    refused("address-remove who@example.test", "missing", "account-list");
+    refused(&format!("address-remove {alice}"), "first", "sends with");
+    assert_eq!(shown(), known);
+
+    // Any of its addresses names the account.
+    let made = place.done("device-create info@more.test phone", b"");
+    assert_eq!(made["username"], json!(alice));
+    refused("address-remove alice@EXAMPLE.test", "first", "sends with");
+    let line = place.done("address-remove info@MORE.test", b"");
+    assert_eq!(line["mail_here"], json!("stays"));
+    assert_eq!(shown(), known[..2]);
+    place.done(&format!("address-add {bob} info@more.test"), b"");
+    assert_eq!(shown()[2].1, known[1].1);
 }
 
 /// The store's server waits for the clock too, so `status` has to say why

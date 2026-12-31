@@ -216,9 +216,8 @@ again what they could not deliver.
 - IMAP, POP and SMTP submission. td-mail over JMAP is the only client.
 - Delivering straight to other mail servers. Outgoing mail always goes
   through a smart host, which also signs it.
-- A second address for an account. The configuration has a place for more
-  (`alias`), which would receive mail and not send it, but no command writes
-  one yet. Mail to an address that no account has is refused at once.
+- Sending from a further address of an account. What it sends has the address
+  that it was created with.
 - Filters, forwarding, catch-all addresses and vacation replies.
 - A gateway in front of the server, and MTA-STS.
 - Deleting an account.
@@ -437,6 +436,7 @@ and where it says so more memory or disk.
 | Changes remembered for a device that was away | the last 50,000 | the store | the device reads its list again from the start | |
 | Words of a message that can be searched | the first 8 MiB of its text | the index | the rest is not found, and the answer to a search says that it was not complete | |
 | Accounts | 16 | memory | the command says so | |
+| Addresses of all accounts, and domains that they are in | 4,096, and 256 | memory | the command says so and what makes room; mail to the others comes as before | `account-list` |
 | Lines in the report of an account's copy | 8 MiB each for messages, for folders and for deletions, some 60,000 lines | memory | the report says how many more there are; its numbers count all of them | |
 | Devices of an account | 256 that are not revoked | | the command says so | `device-list` |
 
@@ -511,6 +511,8 @@ use them.
 | `smart-host-set HOST PORT USER` | sign in to the smart host as the relay will, and use it if that works |
 | `account-create ADDRESS [NAME]` | an account with its address, its domain, the folders that td-mail files mail in and a password for td-mail |
 | `account-list` | every address and its account |
+| `address-add ACCOUNT-ADDRESS NEW-ADDRESS` | the account receives for the new address too, and for its domain |
+| `address-remove ADDRESS` | mail to it is refused from now on; what came for it stays in the account |
 | `device-create ADDRESS LABEL`, `device-list ADDRESS`, `device-revoke ADDRESS ID` | td-mail passwords |
 | `account-copy ADDRESS URL USER [--new-address] [--trash NUMBER]` | copy the account of USER at another server into that of ADDRESS. `--new-address`: it is the same server as before at another URL. `--trash`: so many messages that were deleted there may go to the Trash here |
 | `account-copy ADDRESS URL USER --only-new [--without NUMBER]` | the account has moved here: from now on, add only messages that are new there. `--without`: although so many were not copied |
@@ -527,10 +529,15 @@ use them.
 `smart-host-set` reads the password from the first line of its standard input,
 which it reads to its end. Certificates after the password are who vouches for
 the smart host, if no public authority does. The store forgets the password
-before it, which then only older backups still have. An account has one
-address, and a domain is received for as soon as an account has an address in
-it. Further addresses of an account, and changing or closing one, come with the
-first account that needs them.
+before it, which then only older backups still have.
+
+**Mail to an address that no account has is refused at once and for good.** The
+sender does not try again. An address belongs to one account, and a command
+that would give it to another says whose it is. A domain is received for as
+soon as an account has an address in it, and no longer once its last address
+was removed. `dns` names the records of each. The address that an account was
+created with stays with it, as it signs in and sends with that. A change is in
+use within half a minute.
 
 ### Backup and restore
 

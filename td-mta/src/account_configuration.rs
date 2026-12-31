@@ -7,7 +7,7 @@ use crate::{
     },
     ids::{AccountId, IdentityId},
 };
-use std::num::NonZeroU32;
+use std::{num::NonZeroU32, ops::Range};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
@@ -127,7 +127,8 @@ fn section(out: &mut Vec<u8>, kind: &[u8], label: &str) -> Result<(), Error> {
     quoted(out, label)?;
     append(out, b"]\n")
 }
-fn same_alias(a: &str, b: &str) -> Result<bool, Error> {
+/// Whether mail to one of them is mail to the other.
+pub fn same_address(a: &str, b: &str) -> Result<bool, Error> {
     let mut left = [0; crate::format::row::MAX_ADDRESS];
     let mut right = [0; crate::format::row::MAX_ADDRESS];
     Ok(
@@ -209,7 +210,7 @@ pub fn edit(source: &[u8], edit: &Edit<'_>) -> Result<Vec<u8>, Error> {
             {
                 if name == "alias"
                     && label
-                        .map(|label| same_alias(label, address))
+                        .map(|label| same_address(label, address))
                         .transpose()?
                         .unwrap_or(false)
                 {
@@ -421,7 +422,7 @@ pub fn owner(source: &[u8], address: &str) -> Result<Option<AccountId>, Error> {
     walk(source, |_, statement| {
         match statement {
             Statement::Section { name, label, .. } => {
-                inside = name == "alias" && same_alias(label.ok_or(Error::Syntax)?, address)?;
+                inside = name == "alias" && same_address(label.ok_or(Error::Syntax)?, address)?;
             }
             Statement::Assignment {
                 key: "account",
@@ -512,6 +513,65 @@ pub fn domain(source: &[u8], name: &str) -> Result<Vec<u8>, Error> {
         section(&mut out, b"domain", name)?;
     }
     Ok(out)
+}
+
+/// What the server has as much of as it can.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Full {
+    Domains,
+    Addresses,
+}
+
+/// What stands against another address, in `domain`.
+pub fn full(source: &[u8], domain: &str) -> Result<Option<Full>, Error> {
+    let (mut domains, mut known, mut addresses) = (0usize, false, 0usize);
+    walk(source, |_, statement| {
+        match statement {
+            Statement::Section {
+                name: "domain",
+                label,
+                ..
+            } => {
+                domains = domains.saturating_add(1);
+                known |= label.is_some_and(|label| label.eq_ignore_ascii_case(domain));
+            }
+            Statement::Section { name: "alias", .. } => addresses = addresses.saturating_add(1),
+            _ => {}
+        }
+        Ok(())
+    })?;
+    Ok(if !known && domains >= routing::MAX_DOMAINS {
+        Some(Full::Domains)
+    } else if addresses >= routing::MAX_ALIASES {
+        Some(Full::Addresses)
+    } else {
+        None
+    })
+}
+
+/// What to cut out of `source` to receive no more mail for `name`; none while
+/// an account has an address there.
+pub fn unused_domain(source: &[u8], name: &str) -> Result<Option<Range<usize>>, Error> {
+    let (mut at, mut inside) = (0usize, false);
+    let (mut used, mut found) = (false, None);
+    walk(source, |line, statement| {
+        if let Statement::Section {
+            name: kind, label, ..
+        } = statement
+        {
+            let label = label.unwrap_or_default();
+            let domain = label.rsplit_once('@').map_or("", |(_, domain)| domain);
+            used |= kind == "alias" && domain.eq_ignore_ascii_case(name);
+            inside = kind == "domain" && label.eq_ignore_ascii_case(name);
+        }
+        let end = at.saturating_add(line.len());
+        if inside {
+            found.get_or_insert(at..end).end = end;
+        }
+        at = end;
+        Ok(())
+    })?;
+    Ok(found.filter(|_| !used))
 }
 
 /// The server that takes all outgoing mail, and the names of its secrets.
@@ -733,6 +793,60 @@ mod tests {
             ),
             Err(Error::Conflict)
         );
+    }
+    /// What a person can add up to is told apart, before the routes refuse it.
+    #[test]
+    fn a_full_table_is_named() {
+        let mut text = String::new();
+        for domain in 1..routing::MAX_DOMAINS {
+            text.push_str(&format!("[domain \"d{domain}.test\"]\n"));
+        }
+        assert_eq!(full(text.as_bytes(), "more.test"), Ok(None));
+        text.push_str("[domain \"last.test\"]\n");
+        assert_eq!(full(text.as_bytes(), "more.test"), Ok(Some(Full::Domains)));
+        assert_eq!(full(text.as_bytes(), "LAST.test"), Ok(None));
+        for address in 0..routing::MAX_ALIASES {
+            let known = full(text.as_bytes(), "last.test");
+            assert!(address % 512 != 0 || known == Ok(None));
+            text.push_str(&format!(
+                "[alias \"a{address}@last.test\"]\naccount = \"{A}\"\n"
+            ));
+        }
+        let full = full(text.as_bytes(), "last.test");
+        assert_eq!(full, Ok(Some(Full::Addresses)));
+    }
+    #[test]
+    fn a_domain_goes_with_its_last_address() {
+        let domain = domain(source().as_bytes(), "more.test").unwrap();
+        let add = |source: &[u8], address| {
+            let (account, remove) = (A, false);
+            let alias = Edit::Alias {
+                account,
+                address,
+                remove,
+            };
+            edit(source, &alias).unwrap()
+        };
+        let one = add(&domain, "b@more.test");
+        let both = add(&add(&domain, "a@More.test"), "b@more.test");
+        for (address, stays) in [("a@more.test", true), ("B@more.test", false)] {
+            let (account, remove) = (A, true);
+            let source = if stays { &both } else { &one };
+            let alias = Edit::Alias {
+                account,
+                address,
+                remove,
+            };
+            let mut left = edit(source, &alias).unwrap();
+            let lines = unused_domain(&left, "MORE.test").unwrap();
+            assert_eq!(lines.is_none(), stays);
+            left.drain(lines.unwrap_or_default());
+            let mut all = Vec::new();
+            domains(&left, |domain| all.push(domain.to_owned())).unwrap();
+            assert_eq!(all.contains(&"more.test".to_owned()), stays, "{all:?}");
+            let text = std::str::from_utf8(&left).unwrap();
+            assert!(text.contains("[alias \"old@EXAMPLE.test\"]"), "{text}");
+        }
     }
     #[test]
     fn postmaster_preserves_old_singleton_and_explicit_override() {

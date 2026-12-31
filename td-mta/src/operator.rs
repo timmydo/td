@@ -12,8 +12,11 @@ use std::{
     time::{Duration, Instant},
 };
 use td_mta::{
-    account_configuration::{self as edits, Edit, SmartHost},
-    config::identities::MAX_ACCOUNTS,
+    account_configuration::{self as edits, Edit, Full, SmartHost},
+    config::{
+        identities::MAX_ACCOUNTS,
+        routing::{MAX_ALIASES, MAX_DOMAINS},
+    },
     ids::{AccountId, DeviceId, IdentityId},
     machine::{Listening, Machine},
     network_time, ports,
@@ -404,6 +407,7 @@ impl From<io::Error> for Refusal {
 
 const USAGE: &str = "accept-terms | smart-host-set HOST PORT USER < PASSWORD [AND CERTIFICATES] | \
 account-create ADDRESS [NAME] | account-list | \
+address-add ACCOUNT-ADDRESS NEW-ADDRESS | address-remove ADDRESS | \
 account-copy ADDRESS URL USER [--new-address] [--trash NUMBER] < PASSWORD | \
 account-copy ADDRESS URL USER --only-new [--new-address] [--without NUMBER] < PASSWORD | \
 account-copy ADDRESS URL USER --back-to-copying [--new-address] [--trash NUMBER] < PASSWORD | \
@@ -472,6 +476,12 @@ fn execute(options: &Options) -> Result<Option<Answer>, Refusal> {
             context.create_account(address, name.trim_end())?
         }
         (["account-list", "", ..], _) => context.accounts()?,
+        (["address-add", address, new, ""], _) if !new.is_empty() => {
+            context.add_address(address, new)?
+        }
+        (["address-remove", address, "", _], _) if !address.is_empty() => {
+            context.remove_address(address)?
+        }
         (["account-copy", address, session, login], rest) if !login.is_empty() => {
             let way = copying::Way::read(rest);
             let way = way.ok_or_else(|| Refusal::new("arguments", "invalid-arguments", USAGE))?;
@@ -625,17 +635,11 @@ impl<'a> Context<'a> {
     }
 
     fn create_account(&self, address: &str, name: &str) -> Result<Answer, Refusal> {
-        let (_, domain) = address
-            .rsplit_once('@')
-            .ok_or_else(|| Refusal::new("arguments", "address", "it has no @"))?;
+        let domain = domain(address)?;
         let (_lock, mut owner) = self.changing()?;
         let old = owner.selected()?;
-        if edits::owner(&old.text, address)?.is_some() {
-            return Err(Refusal::new(
-                "configuration",
-                "exists",
-                "the address has an account: device-create makes another password",
-            ));
+        if let Some(holder) = edits::owner(&old.text, address)? {
+            return Err(self.taken(&old.text, holder)?);
         }
         let accounts = edits::accounts(&old.text)?;
         let first = accounts.first();
@@ -647,11 +651,12 @@ impl<'a> Context<'a> {
                 "configuration",
                 "accounts",
                 self.worded(format_args!(
-                    "the server has {MAX_ACCOUNTS} accounts, the most it can have: a system \
-                     built with a larger number takes more"
+                    "the server has {MAX_ACCOUNTS} accounts, the most it can have: address-add \
+                     lets one of them receive for this address too"
                 ))?,
             ));
         }
+        self.room(&old.text, domain)?;
         let new = owner.new_account()?;
         let account = new.account;
         let text = edits::domain(&old.text, domain)?;
@@ -672,6 +677,40 @@ impl<'a> Context<'a> {
                             device-create ADDRESS LABEL makes one";
                 Refusal::new(refusal.stage, refusal.code, help)
             })
+    }
+
+    /// Whether there may be another address, in `domain`.
+    fn room(&self, configuration: &[u8], domain: &str) -> Result<(), Refusal> {
+        let (code, help) = match edits::full(configuration, domain)? {
+            None => return Ok(()),
+            Some(Full::Domains) => (
+                "domains",
+                self.worded(format_args!(
+                    "the server receives for {MAX_DOMAINS} domains, the most it can: a domain \
+                     goes when address-remove takes its last address away"
+                ))?,
+            ),
+            Some(Full::Addresses) => (
+                "addresses",
+                self.worded(format_args!(
+                    "the server has {MAX_ALIASES} addresses, the most it can have: \
+                     address-remove makes room"
+                ))?,
+            ),
+        };
+        Err(Refusal::new("configuration", code, help))
+    }
+
+    /// Why an address that `holder` has is not given to another account.
+    fn taken(&self, configuration: &[u8], holder: AccountId) -> Result<Refusal, Refusal> {
+        let help = first_address(configuration, holder, |first| {
+            self.worded(format_args!(
+                "the account {first} has this address: device-create makes another password \
+                 for it, and address-remove takes a further address away from it"
+            ))
+        })?;
+        let help = help.ok_or(edits::Error::Missing)??;
+        Ok(Refusal::new("configuration", "exists", help))
     }
 
     /// Why nobody gets that address: `first` has the mail to it already.
@@ -705,6 +744,67 @@ impl<'a> Context<'a> {
         Ok(fields.into())
     }
 
+    /// Let the account of `address` receive what comes for `new` too.
+    fn add_address(&self, address: &str, new: &str) -> Result<Answer, Refusal> {
+        let domain = domain(new)?;
+        let (_lock, mut owner) = self.changing()?;
+        let old = owner.selected()?;
+        let account = edits::owner(&old.text, address)?.ok_or_else(unknown)?;
+        if let Some(holder) = edits::owner(&old.text, new)? {
+            return Err(self.taken(&old.text, holder)?);
+        }
+        let accounts = edits::accounts(&old.text)?;
+        if let (Some(first), true) = (accounts.first(), edits::is_postmaster(new)?) {
+            return Err(self.postmaster(&old.text, *first)?);
+        }
+        self.room(&old.text, domain)?;
+        let done = self.worded(format_args!(
+            ",\"address\":\"{}\",\"account\":\"{account}\"",
+            json_text(new)
+        ))?;
+        let text = edits::domain(&old.text, domain)?;
+        let add = Edit::Alias {
+            account,
+            address: new,
+            remove: false,
+        };
+        owner.select(&old, &edits::edit(&text, &add)?, &self.machine)?;
+        Ok(done.into())
+    }
+
+    /// Let no account receive what comes for `address` from now on.
+    fn remove_address(&self, address: &str) -> Result<Answer, Refusal> {
+        let (_lock, mut owner) = self.changing()?;
+        let old = owner.selected()?;
+        let account = edits::owner(&old.text, address)?.ok_or_else(unknown)?;
+        let name = edits::username(&old.text, account)?.ok_or(edits::Error::Missing)?;
+        // So no account loses its last one either.
+        if edits::same_address(&name, address)? {
+            return Err(Refusal::new(
+                "configuration",
+                "first",
+                "the account signs in and sends with this address, so it keeps it: answers to \
+                 its mail would be refused",
+            ));
+        }
+        let remove = Edit::Alias {
+            account,
+            address,
+            remove: true,
+        };
+        let done = self.worded(format_args!(
+            ",\"address\":\"{}\",\"account\":\"{account}\",\"new_mail\":\"refused\",\
+             \"mail_here\":\"stays\"",
+            json_text(address)
+        ))?;
+        let mut text = edits::edit(&old.text, &remove)?;
+        if let Some(lines) = edits::unused_domain(&text, domain(address)?)? {
+            text.drain(lines);
+        }
+        owner.select(&old, &text, &self.machine)?;
+        Ok(done.into())
+    }
+
     /// The account of `address`, which its operator knows it by.
     fn known(&self, owner: &mut Owner<'_>, address: &str) -> Result<AccountId, Refusal> {
         Ok(self.named(owner, address)?.0)
@@ -713,13 +813,7 @@ impl<'a> Context<'a> {
     /// The account of `address`, and the name that it signs in with.
     fn named(&self, owner: &mut Owner<'_>, address: &str) -> Result<(AccountId, String), Refusal> {
         let selected = owner.selected()?;
-        let account = edits::owner(&selected.text, address)?.ok_or_else(|| {
-            Refusal::new(
-                "configuration",
-                "missing",
-                "no account has the address: account-list shows all",
-            )
-        })?;
+        let account = edits::owner(&selected.text, address)?.ok_or_else(unknown)?;
         let name = edits::username(&selected.text, account)?.ok_or(edits::Error::Missing)?;
         Ok((account, name))
     }
@@ -846,6 +940,21 @@ fn event(text: &str) -> (&'static str, Cow<'_, str>) {
     } else {
         ("\"", Cow::Owned(json_text(text)))
     }
+}
+
+fn unknown() -> Refusal {
+    Refusal::new(
+        "configuration",
+        "missing",
+        "no account has the address: account-list shows all",
+    )
+}
+
+fn domain(address: &str) -> Result<&str, Refusal> {
+    let (_, domain) = address
+        .rsplit_once('@')
+        .ok_or_else(|| Refusal::new("arguments", "address", "it has no @"))?;
+    Ok(domain)
 }
 
 /// What `shown` makes of the address of `account` that the configuration
