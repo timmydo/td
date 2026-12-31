@@ -223,11 +223,9 @@ impl Drop for DescriptorCharge {
 
 #[derive(Debug)]
 struct DescriptorOwner {
-    /// Ownership keeps the raw numbers below valid until the final queued or
-    /// in-flight clone is dropped.
-    _fds: Vec<OwnedFd>,
-    raw: Vec<RawFd>,
-    _charge: DescriptorCharge,
+    // Close the descriptors before releasing their bus charge.
+    fds: Vec<OwnedFd>,
+    charge: DescriptorCharge,
 }
 
 /// One message's ordered descriptor array. Cloning shares ownership; it does
@@ -239,30 +237,27 @@ pub struct Descriptors {
 }
 
 impl Descriptors {
-    pub(crate) fn new(fds: Vec<OwnedFd>, charge: DescriptorCharge) -> Result<Self, String> {
-        if fds.len() != charge.count() {
-            return Err(format!(
-                "{} owned descriptors carry a charge for {}",
-                fds.len(),
-                charge.count()
-            ));
+    pub(crate) fn new(fds: Vec<OwnedFd>, charge: DescriptorCharge) -> Option<Self> {
+        let owner = DescriptorOwner { fds, charge };
+        if owner.fds.len() != owner.charge.count() || owner.fds.len() > MAX_OUTGOING_FDS {
+            return None;
         }
-        let raw = fds.iter().map(AsRawFd::as_raw_fd).collect();
-        Ok(Self {
-            owner: Arc::new(DescriptorOwner {
-                _fds: fds,
-                raw,
-                _charge: charge,
-            }),
+        Some(Self {
+            owner: Arc::new(owner),
         })
     }
 
     pub fn len(&self) -> usize {
-        self.owner.raw.len()
+        self.owner.fds.len()
     }
 
-    pub fn raw(&self) -> &[RawFd] {
-        &self.owner.raw
+    pub fn raw<'a>(&'a self, numbers: &'a mut [RawFd; MAX_OUTGOING_FDS]) -> &'a [RawFd] {
+        // new checked the length and the shared owner is immutable.
+        let used = numbers.get_mut(..self.len()).unwrap_or_default();
+        for (slot, fd) in used.iter_mut().zip(&self.owner.fds) {
+            *slot = fd.as_raw_fd();
+        }
+        used
     }
 }
 
@@ -2978,6 +2973,36 @@ mod tests {
         }
     }
 
+    #[test]
+    fn descriptor_owner_must_fit_the_writer_and_release_its_charge() {
+        let total = Arc::new(AtomicUsize::new(0));
+        let mut numbers = [0; MAX_OUTGOING_FDS];
+        for count in [MAX_OUTGOING_FDS + 1, MAX_OUTGOING_FDS, 1] {
+            let (mut witness, attached) = pair();
+            witness.set_nonblocking(true).unwrap();
+            let mut fds = vec![OwnedFd::from(attached)];
+            for _ in 1..count {
+                fds.push(std::fs::File::open("/dev/null").unwrap().into());
+            }
+            let charge = DescriptorCharge::take(&total, count, MAX_OUTGOING_FDS + 1).unwrap();
+            let expected: Vec<_> = fds.iter().map(AsRawFd::as_raw_fd).collect();
+            let result = Descriptors::new(fds, charge);
+            if count > MAX_OUTGOING_FDS {
+                assert!(result.is_none(), "accepted {count} attachments");
+            } else {
+                let descriptors = result.unwrap();
+                let last = descriptors.clone();
+                drop(descriptors);
+                assert_eq!(total.load(Ordering::Acquire), count);
+                let used = last.raw(&mut numbers);
+                assert_eq!(used, expected);
+                drop(last);
+            }
+            assert_eq!(total.load(Ordering::Acquire), 0);
+            assert_eq!(std::io::Read::read(&mut witness, &mut [0]).unwrap(), 0);
+        }
+    }
+
     /// Tiny frames with descriptor attachments need their own ceiling: byte
     /// and frame counts do not say how many kernel objects a stalled writer
     /// is keeping live for its recipient.
@@ -3041,13 +3066,22 @@ mod tests {
             DescriptorCharge::new(Arc::clone(&received), 1),
         )
         .unwrap();
-        let raw = descriptors.raw()[0];
+        let mut numbers = [0; MAX_OUTGOING_FDS];
+        let raw = descriptors.raw(&mut numbers)[0];
         let frame = QueuedFrame::carrying(vec![42], descriptors);
         let payload = frame.bytes.as_ptr();
         let rejected = outbox.push_frame(frame).unwrap_err();
         assert!(matches!(rejected.why, Overflow::NoMemory));
         assert_eq!(rejected.frame.bytes.as_ptr(), payload);
-        assert_eq!(rejected.frame.descriptors.as_ref().unwrap().raw(), &[raw]);
+        assert_eq!(
+            rejected
+                .frame
+                .descriptors
+                .as_ref()
+                .unwrap()
+                .raw(&mut numbers),
+            &[raw]
+        );
         assert_eq!(received.load(Ordering::Acquire), 1);
         assert_eq!(outbox.frames_pending(), capacity);
         assert_eq!(outbox.pending(), capacity);

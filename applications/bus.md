@@ -669,6 +669,11 @@ sender's share. A storage refusal drops the new descriptors, preserves
 the earlier fragment and its charges, and ends only that connection.
 The broker logs the reason without allocating a diagnostic. A complete
 message claims the accumulated freight according to its `UNIX_FDS`.
+The shared owner keeps this ordered array of `OwnedFd` values. Its
+length must fit the existing 64-descriptor limit and match the bus
+charge. Each writer borrows the numbers into a reusable 64-slot buffer
+for `sendmsg`. The last owner closes the descriptors before releasing
+the charge.
 The `h`-index bounds check is in the codec. `wire.rs` refuses
 an index at or past the count `decode` was given, so a body value naming a
 descriptor that did not arrive is a decode failure rather than a lookup.

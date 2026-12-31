@@ -15,15 +15,14 @@ td-busd/src/main.rs	allocation-macro	12
 td-busd/src/main.rs	direct-reservation	1
 td-busd/src/main.rs	heap-owner	3
 td-busd/src/message.rs	unchecked-growth-or-clone	1
-td-busd/src/registry.rs	allocating-conversion	3
-td-busd/src/registry.rs	allocation-macro	1
+td-busd/src/registry.rs	allocating-conversion	2
 td-busd/src/registry.rs	heap-owner	3
 td-busd/src/registry.rs	unchecked-growth-or-clone	4
 td-busd/src/session.rs	allocation-macro	3
 td-busd/src/sys.rs	allocation-macro	6
 td-busd/src/transport.rs	allocating-constructor	1
 td-busd/src/transport.rs	allocating-conversion	25
-td-busd/src/transport.rs	allocation-macro	70
+td-busd/src/transport.rs	allocation-macro	69
 td-busd/src/transport.rs	heap-owner	3
 td-busd/src/transport.rs	unchecked-growth-or-clone	10
 td-busd/src/wire.rs	allocation-macro	13

@@ -355,6 +355,13 @@ fn serve_one(
                         "td-busd: dropped {who} for lack of name ownership storage"
                     );
                 }
+                transport::Ended::InvalidFreight => {
+                    use std::io::Write;
+                    let _ = writeln!(
+                        std::io::stderr().lock(),
+                        "td-busd: dropped {who} for inconsistent descriptor accounting"
+                    );
+                }
                 transport::Ended::NoPendingMemory => {
                     use std::io::Write;
                     let _ = writeln!(

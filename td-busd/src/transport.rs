@@ -935,6 +935,8 @@ pub enum Ended {
     NoMemory,
     /// This peer's incoming message could not be buffered.
     NoInboxMemory,
+    /// Descriptor count and quota charge disagreed after decoding.
+    InvalidFreight,
     /// The broker cannot safely relay the call without tracking its reply.
     NoPendingMemory,
     /// A requested name list or credential snapshot could not be stored.
@@ -1266,18 +1268,15 @@ impl<'a> Connection<'a> {
     pub fn serve(&mut self) -> Ended {
         let writing = Arc::clone(&self.outbox);
         let writer = std::thread::Builder::new().spawn(move || {
+            let mut numbers = [0; sys::MAX_FDS];
             while let Some(frame) = writing.take() {
                 let size = frame.bytes.len();
-                let fds = frame
-                    .descriptors
-                    .as_ref()
-                    .map(Descriptors::len)
-                    .unwrap_or(0);
                 let raw = frame
                     .descriptors
                     .as_ref()
-                    .map(Descriptors::raw)
+                    .map(|fds| fds.raw(&mut numbers))
                     .unwrap_or(&[]);
+                let fds = raw.len();
                 let outcome = write_frame(writing.stream(), &frame.bytes, raw);
                 // Dropped BEFORE the bytes and descriptor count are given
                 // back, so the moment the budgets say this connection is
@@ -1562,17 +1561,14 @@ impl<'a> Connection<'a> {
         let (charge, sender_share) = self
             .freight_charge
             .split(wanted)
-            .ok_or_else(|| Ended::Failed("descriptor freight lost its quota charge".into()))?
+            .ok_or(Ended::InvalidFreight)?
             .into_halves();
         let descriptors = if wanted == 0 {
             drop(charge);
             None
         } else {
             let claimed = std::mem::take(&mut self.freight);
-            Some(
-                Descriptors::new(claimed, charge)
-                    .map_err(|why| Ended::Failed(format!("descriptor ownership: {why}")))?,
-            )
+            Some(Descriptors::new(claimed, charge).ok_or(Ended::InvalidFreight)?)
         };
 
         // A message type this version does not know is IGNORED, which the
@@ -6598,7 +6594,7 @@ mod tests {
     }
 
     #[test]
-    fn refused_argument_growth_keeps_descriptors_and_allows_the_next_sender() {
+    fn refused_freight_or_argument_growth_allows_the_next_sender() {
         use std::sync::atomic::Ordering;
 
         let quota = Quota::new();
@@ -6628,7 +6624,7 @@ mod tests {
         .encode()
         .unwrap();
 
-        for refused in [true, false] {
+        for attempts in [0, 2, usize::MAX] {
             let (mut client, server) = UnixStream::pair().unwrap();
             let mut sender =
                 Connection::accept(server, Guid::new(GUID).unwrap(), &quota, &bus, &instances)
@@ -6643,25 +6639,24 @@ mod tests {
                 call.len()
             );
             drop(attached);
-            // The receive buffers fit. Only the first argument vector
-            // reservation fits when we refuse this sender.
+            // The bytes fit. Refuse the descriptor vector, then refuse
+            // argument growth after charging the admitted descriptor.
             sender.inbox = Vec::with_capacity(call.len());
-            sender.freight = Vec::with_capacity(1);
-            if refused {
-                sender.admission = Alloc::new(1);
-            }
+            sender.freight = Vec::new();
+            sender.admission = Alloc::new(attempts);
             let result = loop {
                 match sender.pump() {
                     Ok(true) if !sender.inbox.is_empty() => continue,
                     result => break result,
                 }
             };
-            if refused {
+            if attempts != usize::MAX {
                 assert_eq!(recipient.frames_pending(), 0, "{result:?}");
                 assert!(matches!(result, Err(Ended::NoInboxMemory)), "{result:?}");
-                assert_eq!(sender.freight.len(), 1);
-                assert_eq!(share.load(Ordering::Acquire), 1);
-                assert_eq!(quota.queued_fds.load(Ordering::Acquire), 1);
+                let held = usize::from(attempts != 0);
+                assert_eq!(sender.freight.len(), held);
+                assert_eq!(share.load(Ordering::Acquire), held);
+                assert_eq!(quota.queued_fds.load(Ordering::Acquire), held);
                 assert_eq!(bus.pending_replies(), 0);
             } else {
                 assert!(result.unwrap());
@@ -6670,7 +6665,9 @@ mod tests {
                 let (forwarded, _) = message::decode(&frame.bytes, 1).unwrap();
                 assert_eq!(forwarded.fields.sender, sender.unique.as_deref());
                 assert_eq!(forwarded.args().len(), 8);
-                assert!(frame.descriptors.is_some());
+                let mut numbers = [0; sys::MAX_FDS];
+                let raw = frame.descriptors.as_ref().unwrap().raw(&mut numbers);
+                assert_eq!(raw.len(), 1);
                 let size = frame.bytes.len();
                 drop(frame);
                 recipient.finished(size, 1);
