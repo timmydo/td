@@ -839,6 +839,14 @@ shared-resource observation and denial of service, not the
 directed-message boundary this section is about, and per-caller quotas
 are where they get addressed.
 
+Each admission holds a slot in the live connection table until the
+connection or reservation is dropped. The broker can reuse a vacant
+slot while other workers are still identifying their peers. It checks
+growth of both the live connection table and the descriptor share
+table before admitting a new entry. A failed reservation closes only
+the new socket. Existing connections keep their places and descriptor
+charges.
+
 **Which methods a confined peer may call is settled the other way.** The
 whole `org.freedesktop.DBus` roster stays callable; it is the ANSWERS
 that are filtered. A `see` policy expressed as refused calls is a filter

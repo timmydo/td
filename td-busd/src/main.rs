@@ -110,10 +110,14 @@ fn current_uid() -> Result<u32, String> {
     Ok(std::os::unix::fs::MetadataExt::uid(&entry))
 }
 
-fn report_admission_refusal(quota: &transport::Quota, pid: i32, why: &str) {
+fn report_admission_refusal(quota: &transport::Quota, pid: i32, why: impl std::fmt::Display) {
     let refusals = quota.admission_refused();
     if refusals == 1 || refusals.is_multiple_of(REFUSALS_PER_LINE) {
-        eprintln!("td-busd: refused pid {pid} ({refusals} in a row): {why}");
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "td-busd: refused pid {pid} ({refusals} in a row): {why}"
+        );
     }
 }
 
@@ -208,7 +212,7 @@ fn serve_bound(
             report_admission_refusal(
                 &quota,
                 credential.pid,
-                &format!("uid {} has no session bus role", credential.uid),
+                format_args!("uid {} has no session bus role", credential.uid),
             );
             continue;
         }
@@ -242,7 +246,6 @@ fn serve_bound(
                     return;
                 }
             };
-            limits.admission_succeeded();
             // `admitted` stays in this frame, so the peer's place is given
             // back when the worker ends, however it ends.
             let _admitted = admitted;
@@ -278,6 +281,7 @@ fn serve_one(
     instances: &lineage::Instances,
     identified: transport::IdentifiedPeer,
 ) {
+    let pid = identified.pid();
     match transport::Connection::accept_identified(
         stream,
         guid,
@@ -287,6 +291,7 @@ fn serve_one(
         identified,
     ) {
         Ok(mut connection) => {
+            admitted.quota().admission_succeeded();
             let peer = connection.credential();
             let ended = connection.serve();
             // Named by the kernel's account of the peer rather than by
@@ -351,7 +356,7 @@ fn serve_one(
                 transport::Ended::Failed(why) => eprintln!("td-busd: dropped {who}: {why}"),
             }
         }
-        Err(error) => eprintln!("td-busd: cannot serve a peer: {error}"),
+        Err(error) => report_admission_refusal(admitted.quota(), pid, error),
     }
 }
 
