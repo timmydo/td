@@ -735,6 +735,26 @@ impl<'a> Builder<'a> {
         Ok(self)
     }
 
+    /// The broker supplies the whole body allocation. A scalar write may
+    /// have failed before a later array backfill reported an overflow.
+    pub(crate) fn body_in(
+        mut self,
+        signature: &'a str,
+        storage: Vec<u8>,
+        fill: impl FnOnce(&mut Writer) -> Result<(), WireError>,
+    ) -> Result<Self, MessageError> {
+        wire::validate_signature(signature)?;
+        let mut writer = Writer::with_storage(self.endian, storage);
+        let result = fill(&mut writer);
+        if writer.refused() {
+            return Err(MessageError::NoStorage);
+        }
+        result?;
+        self.body_signature = signature;
+        self.body = Cow::Owned(writer.into_bytes());
+        Ok(self)
+    }
+
     /// Borrow a marshalled body verbatim. Encoding revalidates its
     /// signature, payload and descriptor references.
     pub fn body_raw(mut self, signature: &'a str, body: &'a [u8]) -> Result<Self, WireError> {
@@ -744,18 +764,27 @@ impl<'a> Builder<'a> {
         Ok(self)
     }
 
-    fn encoded_fields(&self) -> Fields<'a> {
+    fn encoded_fields(&self, signature: &'a str, body_len: usize) -> Fields<'a> {
         let mut fields = self.fields;
-        if !self.body.is_empty() || !self.body_signature.is_empty() {
-            fields.signature = Some(self.body_signature);
+        if body_len != 0 || !signature.is_empty() {
+            fields.signature = Some(signature);
         }
         fields
     }
 
     /// Exact size including the padding before the message body.
     pub fn encoded_len(&self) -> Result<usize, MessageError> {
+        self.encoded_len_for(self.body_signature, self.body.len())
+    }
+
+    pub(crate) fn encoded_len_for(
+        &self,
+        signature: &'a str,
+        body_len: usize,
+    ) -> Result<usize, MessageError> {
         let mut size = HEADER_LEN;
-        for (field, value) in field_table(&self.encoded_fields()) {
+        let fields = self.encoded_fields(signature, body_len);
+        for (field, value) in field_table(&fields) {
             let Some(value) = value else { continue };
             // Each 8-aligned field starts with its code and a three-byte
             // variant signature. Text also carries a length and a final NUL.
@@ -768,7 +797,7 @@ impl<'a> Builder<'a> {
             };
             size = size.checked_add(pad8(bytes)?).ok_or(WireError::Overflow)?;
         }
-        size.checked_add(self.body.len())
+        size.checked_add(body_len)
             .ok_or(MessageError::Wire(WireError::Overflow))
     }
 
@@ -801,7 +830,7 @@ impl<'a> Builder<'a> {
         if MessageType::from_code(self.kind.code())? != self.kind {
             return Err(MessageError::InvalidType);
         }
-        let fields = self.encoded_fields();
+        let fields = self.encoded_fields(self.body_signature, self.body.len());
         if fields.reply_serial == Some(0) {
             return Err(MessageError::ZeroReplySerial);
         }
@@ -845,6 +874,9 @@ impl<'a> Builder<'a> {
         }
         writer.align_to(8)?;
         writer.append(&self.body);
+        if writer.refused() {
+            return Err(MessageError::NoStorage);
+        }
         Ok(writer.into_bytes())
     }
 }
@@ -904,6 +936,23 @@ fn write_fields(writer: &mut Writer, fields: &Fields<'_>) -> Result<(), WireErro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_body_storage_refuses_even_infallible_scalar_writes() {
+        for endian in [Endian::Little, Endian::Big] {
+            let result =
+                Builder::method_return(endian, 1).body_in("yu", Vec::with_capacity(4), |writer| {
+                    writer.byte(1);
+                    writer.uint32(2);
+                    Ok(())
+                });
+            assert!(matches!(result, Err(MessageError::NoStorage)));
+            let result = Builder::method_return(endian, 1).body_in("as", Vec::new(), |writer| {
+                writer.array("s", |item| item.string("text"))
+            });
+            assert!(matches!(result, Err(MessageError::NoStorage)));
+        }
+    }
 
     #[test]
     fn measured_frames_fit_the_supplied_storage_without_growth() {

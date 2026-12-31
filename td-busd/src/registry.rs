@@ -902,6 +902,11 @@ pub struct NameSnapshot {
 }
 
 impl NameSnapshot {
+    pub(crate) fn retain(&mut self, mut keep: impl FnMut(&str) -> bool) {
+        self.spans
+            .retain(|&(start, end)| self.text.get(start..end).is_some_and(&mut keep));
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = &str> {
         self.spans
             .iter()

@@ -881,6 +881,50 @@ pub struct Connection<'a> {
     chunk: [u8; READ_CHUNK],
 }
 
+/// Reserve both buffers before a method changes state. Serial assignment
+/// stays at send time so ownership signals can precede their reply.
+struct PreparedFrame<'a> {
+    builder: message::Builder<'a>,
+    signature: &'a str,
+    body: Vec<u8>,
+    frame: Vec<u8>,
+}
+
+impl<'a> PreparedFrame<'a> {
+    fn reserve(
+        storage: &Alloc,
+        builder: message::Builder<'a>,
+        signature: &'a str,
+        bytes: usize,
+    ) -> Result<Self, Ended> {
+        let size = builder
+            .encoded_len_for(signature, bytes)
+            .map_err(|_| Ended::NoMemory)?;
+        Ok(Self {
+            builder,
+            signature,
+            body: allocation::with_capacity_in(storage, bytes).map_err(|_| Ended::NoMemory)?,
+            frame: allocation::with_capacity_in(storage, size).map_err(|_| Ended::NoMemory)?,
+        })
+    }
+
+    fn encode(
+        self,
+        serial: u32,
+        fill: impl FnOnce(&mut Writer) -> Result<(), WireError>,
+    ) -> Result<Vec<u8>, message::MessageError> {
+        self.builder
+            .serial(serial)
+            .body_in(self.signature, self.body, fill)?
+            .encode_in(self.frame)
+    }
+}
+
+/// Strings start on a four-byte boundary and include a u32 length and NUL.
+fn string_end(offset: usize, bytes: usize) -> usize {
+    offset.next_multiple_of(4) + 5 + bytes
+}
+
 /// Why a connection ended. Every one of these closes the socket; they differ in
 /// what gets logged, and in whether the peer did something or merely left.
 #[derive(Debug)]
@@ -1676,14 +1720,12 @@ impl<'a> Connection<'a> {
             )
             .map_err(Ended::Registration)?;
         if wants_reply {
-            let reply = message::Builder::method_return(message.endian, message.serial)
+            let builder = message::Builder::method_return(message.endian, message.serial)
                 .sender(BUS_NAME)
-                .destination(&unique)
-                .serial(self.take_serial())
-                .body("s", |writer| writer.string(&unique))
-                .map_err(|error| Ended::Failed(format!("Hello body: {error}")))?
-                .encode()
-                .map_err(|error| Ended::Failed(format!("Hello reply: {error}")))?;
+                .destination(&unique);
+            let reply =
+                PreparedFrame::reserve(&self.admission, builder, "s", string_end(0, unique.len()))?;
+            let reply = self.encode_reply(reply, |writer| writer.string(&unique))?;
             self.queue_own(reply)?;
         }
         // Routable only now: the reply is already ahead of anything another
@@ -1821,13 +1863,15 @@ impl<'a> Connection<'a> {
                 if !self.takes(message, "")? {
                     return Ok(());
                 }
-                self.answer(message, "", |_| Ok(()))
+                self.answer(message, "", 0, |_| Ok(()))
             }
             "GetId" if here && on(BUS_NAME) => {
                 if !self.takes(message, "")? {
                     return Ok(());
                 }
-                self.answer(message, "s", |writer| writer.string(self.guid))
+                self.answer(message, "s", string_end(0, self.guid.len()), |writer| {
+                    writer.string(self.guid)
+                })
             }
             "ListNames" if here && on(BUS_NAME) => {
                 if !self.takes(message, "")? {
@@ -1836,16 +1880,19 @@ impl<'a> Connection<'a> {
                 // One lock, not two: a connection joining or a name
                 // changing hands between two acquisitions would produce a
                 // list that never described the bus at any instant.
-                let names = self
+                let mut names = self
                     .bus
                     .all_names(&self.admission)
                     .map_err(|_| Ended::NoQueryMemory)?;
-                self.answer(message, "as", |writer| {
+                // Decide visibility once. A name's holder can change before
+                // encoding, and hidden names must not inflate the queued buffer.
+                names.retain(|name| self.may_see(name));
+                let visible = self.may_see(BUS_NAME).then_some(BUS_NAME);
+                let listed = || visible.into_iter().chain(names.iter());
+                let bytes = listed().fold(4, |end, name| string_end(end, name.len()));
+                self.answer(message, "as", bytes, |writer| {
                     writer.array("s", |inner| {
-                        for name in std::iter::once(BUS_NAME)
-                            .chain(names.iter())
-                            .filter(|name| self.may_see(name))
-                        {
+                        for name in listed() {
                             inner.string(name)?;
                         }
                         Ok(())
@@ -1859,7 +1906,7 @@ impl<'a> Connection<'a> {
                 if !self.takes(message, "")? {
                     return Ok(());
                 }
-                self.answer(message, "as", |writer| writer.array("s", |_| Ok(())))
+                self.answer(message, "as", 4, |writer| writer.array("s", |_| Ok(())))
             }
             // No activation is performed. GDBus nevertheless probes this
             // method while constructing a proxy for an already-running
@@ -1874,7 +1921,7 @@ impl<'a> Connection<'a> {
                 let running = self.may_see(asked)
                     && (asked == BUS_NAME || self.bus.owner_of(asked).is_some());
                 if running {
-                    self.answer(message, "u", |writer| {
+                    self.answer(message, "u", 4, |writer| {
                         writer.uint32(2);
                         Ok(())
                     })
@@ -1892,7 +1939,7 @@ impl<'a> Connection<'a> {
                 };
                 let held = self.may_see(asked)
                     && (asked == BUS_NAME || self.bus.owner_of(asked).is_some());
-                self.answer(message, "b", move |writer| {
+                self.answer(message, "b", 4, move |writer| {
                     writer.bool(held);
                     Ok(())
                 })
@@ -1918,13 +1965,17 @@ impl<'a> Connection<'a> {
                     return self.no_such_owner(message);
                 }
                 if asked == BUS_NAME {
-                    return self.answer(message, "s", |writer| writer.string(BUS_NAME));
+                    return self.answer(message, "s", string_end(0, BUS_NAME.len()), |writer| {
+                        writer.string(BUS_NAME)
+                    });
                 }
                 let owner = self.bus.owner_of(asked);
                 let Some(unique) = owner.as_ref().and_then(|owner| owner.as_str()) else {
                     return self.no_such_owner(message);
                 };
-                self.answer(message, "s", |writer| writer.string(unique))
+                self.answer(message, "s", string_end(0, unique.len()), |writer| {
+                    writer.string(unique)
+                })
             }
             // What the kernel says about whoever is behind a name. td's
             // confinement story rests on this being the broker's answer rather
@@ -1938,7 +1989,7 @@ impl<'a> Connection<'a> {
                 match self.credentials_for(asked) {
                     // A uid of 0 is root, not "unknown", so this needs no
                     // guard where the pid below does.
-                    Some((uid, _)) => self.answer(message, "u", move |writer| {
+                    Some((uid, _)) => self.answer(message, "u", 4, move |writer| {
                         writer.uint32(uid);
                         Ok(())
                     }),
@@ -1952,7 +2003,7 @@ impl<'a> Connection<'a> {
                 match self.credentials_for(asked) {
                     None => self.no_such_owner(message),
                     Some((_, pid)) => match self.pid_to_tell(pid) {
-                        Some(pid) => self.answer(message, "u", move |writer| {
+                        Some(pid) => self.answer(message, "u", 4, move |writer| {
                             writer.uint32(pid);
                             Ok(())
                         }),
@@ -1982,7 +2033,14 @@ impl<'a> Connection<'a> {
                 match self.about(asked)? {
                     Some(Credentials { uid, pid, app_id }) => {
                         let pid = self.pid_to_tell(pid);
-                        self.answer(message, "a{sv}", move |writer| {
+                        // Eight bytes for the array prefix and padding. Each u32
+                        // entry occupies 24 bytes. The application entry starts
+                        // with its 13-byte key and three-byte variant signature.
+                        let mut bytes = 8 + 24 + if pid.is_some() { 24 } else { 0 };
+                        if let Some(id) = &app_id {
+                            bytes = string_end(bytes + 16, id.len());
+                        }
+                        self.answer(message, "a{sv}", bytes, move |writer| {
                             writer.array("{sv}", |array| {
                                 array.dict_entry(|entry| {
                                     entry.string("UnixUserID")?;
@@ -2051,18 +2109,16 @@ impl<'a> Connection<'a> {
                 wants_reply,
             );
         };
-        let mut reply = [0; GUID_LEN];
+        let reply = self.prepare_reply(message, wants_reply, "s", string_end(0, GUID_LEN))?;
+        let mut text = [0; GUID_LEN];
         match self.instances.open_into(
             &RealProcfs,
             registration,
             self.credential.uid,
             registrant,
-            &mut reply,
+            &mut text,
         ) {
-            Ok(token) if wants_reply => self.answer(message, "s", |writer| writer.string(token)),
-            // A registrant that asked for no reply has still registered; it
-            // simply cannot use what it did not wait for.
-            Ok(_) => Ok(()),
+            Ok(token) => self.send_reply(reply, |writer| writer.string(token)),
             Err(why) => self.refuse_registration(message, why, wants_reply),
         }
     }
@@ -2097,12 +2153,12 @@ impl<'a> Connection<'a> {
                 wants_reply,
             );
         };
+        let reply = self.prepare_reply(message, wants_reply, "", 0)?;
         match self
             .instances
             .complete(&RealProcfs, token, pid, self.credential.uid, completer)
         {
-            Ok(()) if wants_reply => self.answer(message, "", |_| Ok(())),
-            Ok(()) => Ok(()),
+            Ok(()) => self.send_reply(reply, |_| Ok(())),
             Err(why) => self.refuse_registration(message, why, wants_reply),
         }
     }
@@ -2294,16 +2350,17 @@ impl<'a> Connection<'a> {
         if message.fields.signature.unwrap_or("") == signature {
             return Ok(true);
         }
-        let wanted = if signature.is_empty() {
-            "no arguments".to_string()
+        let mut scratch = [0u8; 128];
+        let why = if signature.is_empty() {
+            "this method takes no arguments"
         } else {
-            format!("arguments of signature '{signature}'")
+            allocation::format_into(
+                &mut scratch,
+                format_args!("this method takes arguments of signature '{signature}'"),
+            )
+            .unwrap_or("this method takes different arguments")
         };
-        self.refuse(
-            message,
-            "org.freedesktop.DBus.Error.InvalidArgs",
-            &format!("this method takes {wanted}"),
-        )?;
+        self.refuse(message, "org.freedesktop.DBus.Error.InvalidArgs", why)?;
         Ok(false)
     }
 
@@ -2447,6 +2504,7 @@ impl<'a> Connection<'a> {
             }
         };
         let unique = self.named()?;
+        let reply = self.prepare_reply(message, wants_reply, "", 0)?;
         let changed = if add {
             self.bus.add_match(unique, text.len(), rule)
         } else {
@@ -2454,8 +2512,7 @@ impl<'a> Connection<'a> {
         };
         match changed {
             Err(crate::registry::MatchChange::NoMemory) => Err(Ended::NoMatchMemory),
-            Ok(()) if wants_reply => self.answer(message, "", |_| Ok(())),
-            Ok(()) => Ok(()),
+            Ok(()) => self.send_reply(reply, |_| Ok(())),
             Err(crate::registry::MatchChange::NotFound) => self.refuse_if_wanted(
                 message,
                 "org.freedesktop.DBus.Error.MatchRuleNotFound",
@@ -2518,6 +2575,7 @@ impl<'a> Connection<'a> {
             );
         }
         let mine = self.named()?;
+        let reply = self.prepare_reply(message, wants_reply, "u", 4)?;
         let ordering = self.bus.ordering();
         let (outcome, handover) = match portal_process {
             Some(process) => match self.bus.request_portal_name(process, mine, asked, flags) {
@@ -2560,12 +2618,10 @@ impl<'a> Connection<'a> {
             self.announce(&handover);
         }
         let code = outcome.code();
-        if wants_reply {
-            self.answer(message, "u", move |writer| {
-                writer.uint32(code);
-                Ok(())
-            })?;
-        }
+        self.send_reply(reply, |writer| {
+            writer.uint32(code);
+            Ok(())
+        })?;
         drop(ordering);
         Ok(())
     }
@@ -2580,6 +2636,7 @@ impl<'a> Connection<'a> {
             return Ok(());
         };
         let mine = self.named()?;
+        let reply = self.prepare_reply(message, wants_reply, "u", 4)?;
         let ordering = self.bus.ordering();
         let (outcome, handover) = self
             .bus
@@ -2605,12 +2662,10 @@ impl<'a> Connection<'a> {
         if let Some(handover) = handover {
             self.announce(&handover);
         }
-        if wants_reply {
-            self.answer(message, "u", move |writer| {
-                writer.uint32(code);
-                Ok(())
-            })?;
-        }
+        self.send_reply(reply, |writer| {
+            writer.uint32(code);
+            Ok(())
+        })?;
         drop(ordering);
         Ok(())
     }
@@ -2712,14 +2767,11 @@ impl<'a> Connection<'a> {
         let names = self.copy_names(names)?;
         let mut text = [0; GUID_LEN];
         let token = guid_text(&mut text).map_err(Ended::PortalToken)?;
+        let reply = self.prepare_reply(message, wants_reply, "s", string_end(0, token.len()))?;
         self.bus
             .prepare_portal(supervisor, pidfd, names, token)
             .map_err(Ended::PortalPreparation)?;
-        if wants_reply {
-            self.answer(message, "s", move |writer| writer.string(token))
-        } else {
-            Ok(())
-        }
+        self.send_reply(reply, |writer| writer.string(token))
     }
 
     /// `td.Portal1.Activate(s token) -> ()`.
@@ -2774,6 +2826,7 @@ impl<'a> Connection<'a> {
                 wants_reply,
             );
         };
+        let reply = self.prepare_reply(message, wants_reply, "", 0)?;
         let ordering = self.bus.ordering();
         match self.bus.complete_portal(procfs, token, process, stat.ppid) {
             PortalActivation::Unauthorized => {
@@ -2794,9 +2847,7 @@ impl<'a> Connection<'a> {
                 }
             }
         }
-        if wants_reply {
-            self.answer(message, "", |_| Ok(()))?;
-        }
+        self.send_reply(reply, |_| Ok(()))?;
         drop(ordering);
         Ok(())
     }
@@ -3075,31 +3126,55 @@ impl<'a> Connection<'a> {
         Ok(Some((token, pid)))
     }
 
-    /// A method return to whoever sent `message`, with a body this bus writes.
-    fn answer<F>(
+    fn prepare_reply(
         &self,
         message: &message::Message<'_>,
-        signature: &str,
-        fill: F,
-    ) -> Result<(), Ended>
-    where
-        F: FnOnce(&mut Writer) -> Result<(), WireError>,
-    {
-        let mine = self.named()?;
-        let serial = self.take_serial();
-        let mut builder = message::Builder::method_return(message.endian, message.serial)
-            .sender(BUS_NAME)
-            .destination(mine)
-            .serial(serial);
-        if !signature.is_empty() {
-            builder = builder
-                .body(signature, fill)
-                .map_err(|error| Ended::Failed(format!("reply body: {error}")))?;
+        wants_reply: bool,
+        signature: &'static str,
+        bytes: usize,
+    ) -> Result<Option<PreparedFrame<'_>>, Ended> {
+        if !wants_reply {
+            return Ok(None);
         }
-        let reply = builder
-            .encode()
-            .map_err(|error| Ended::Failed(format!("reply: {error}")))?;
-        self.queue_own(reply)
+        let builder = message::Builder::method_return(message.endian, message.serial)
+            .sender(BUS_NAME)
+            .destination(self.named()?);
+        PreparedFrame::reserve(&self.admission, builder, signature, bytes).map(Some)
+    }
+
+    fn send_reply(
+        &self,
+        reply: Option<PreparedFrame<'_>>,
+        fill: impl FnOnce(&mut Writer) -> Result<(), WireError>,
+    ) -> Result<(), Ended> {
+        let Some(reply) = reply else { return Ok(()) };
+        self.queue_own(self.encode_reply(reply, fill)?)
+    }
+
+    fn encode_reply(
+        &self,
+        reply: PreparedFrame<'_>,
+        fill: impl FnOnce(&mut Writer) -> Result<(), WireError>,
+    ) -> Result<Vec<u8>, Ended> {
+        reply
+            .encode(self.take_serial(), fill)
+            .map_err(|error| match error {
+                message::MessageError::NoStorage => Ended::NoMemory,
+                other => allocation::format_in(&self.admission, format_args!("reply: {other}"))
+                    .map(Ended::Failed)
+                    .unwrap_or(Ended::NoMemory),
+            })
+    }
+
+    /// A read-only method can reserve immediately before encoding.
+    fn answer(
+        &self,
+        message: &message::Message<'_>,
+        signature: &'static str,
+        bytes: usize,
+        fill: impl FnOnce(&mut Writer) -> Result<(), WireError>,
+    ) -> Result<(), Ended> {
+        self.send_reply(self.prepare_reply(message, true, signature, bytes)?, fill)
     }
 
     /// Tell the connections a name changed hands about.
@@ -3450,24 +3525,35 @@ impl<'a> Connection<'a> {
                 // silent drop here would strand the caller permanently: the
                 // callee's later departure would no longer find a pending
                 // call to sweep. Answer the original call from the broker.
+                let text = "this caller did not negotiate UNIX_FD passing";
                 let error = message::Builder::error(
                     message.endian,
                     "org.freedesktop.DBus.Error.NotSupported",
                     reply_serial,
                 )
                 .sender(BUS_NAME)
-                .destination(destination)
-                .serial(outbox.take_serial())
-                .body("s", |writer| {
-                    writer.string("this caller did not negotiate UNIX_FD passing")
-                })
-                .map_err(|why| Ended::Failed(format!("descriptor refusal body: {why}")))?
-                .encode()
-                .map_err(|why| Ended::Failed(format!("descriptor refusal: {why}")))?;
+                .destination(destination);
+                let frame =
+                    PreparedFrame::reserve(&self.admission, error, "s", string_end(0, text.len()))
+                        .ok()
+                        .and_then(|prepared| {
+                            prepared
+                                .encode(outbox.take_serial(), |writer| writer.string(text))
+                                .ok()
+                        });
                 // A caller whose own output queue is unavailable cannot read
                 // this answer. It is not a fault in the replying peer and
                 // must not disconnect that peer instead.
-                self.deliver_answer(&outbox, error);
+                if let Some(frame) = frame {
+                    self.deliver_answer(&outbox, frame);
+                } else {
+                    use io::Write;
+                    let _ = writeln!(
+                        io::stderr().lock(),
+                        "td-busd: cannot prepare a pending call error for the waiting caller"
+                    );
+                    outbox.end_wait();
+                }
                 return Ok(());
             }
             return if wants_reply {
@@ -3550,14 +3636,16 @@ impl<'a> Connection<'a> {
             Err(Overflow::Connection { bytes, frames, fds }) => {
                 self.forget(recorded, message.serial);
                 if wants_reply {
-                    self.refuse(
-                        message,
-                        "org.freedesktop.DBus.Error.LimitsExceeded",
-                        &format!(
+                    let mut scratch = [0u8; 160];
+                    let why = allocation::format_into(
+                        &mut scratch,
+                        format_args!(
                             "the recipient is {bytes} bytes behind in {frames} frames \
                              with {fds} descriptor attachments"
                         ),
                     )
+                    .unwrap_or("the recipient's outbound queue is full");
+                    self.refuse(message, "org.freedesktop.DBus.Error.LimitsExceeded", why)
                 } else {
                     Ok(())
                 }
@@ -3570,14 +3658,16 @@ impl<'a> Connection<'a> {
             Err(Overflow::Share(held)) => {
                 self.forget(recorded, message.serial);
                 if wants_reply {
-                    self.refuse(
-                        message,
-                        "org.freedesktop.DBus.Error.LimitsExceeded",
-                        &format!(
+                    let mut scratch = [0u8; 160];
+                    let why = allocation::format_into(
+                        &mut scratch,
+                        format_args!(
                             "the recipient's instance is holding {held} descriptor \
                              attachments across its connections, its share of the bus"
                         ),
                     )
+                    .unwrap_or("the recipient's instance reached its descriptor share");
+                    self.refuse(message, "org.freedesktop.DBus.Error.LimitsExceeded", why)
                 } else {
                     Ok(())
                 }
@@ -3691,17 +3781,12 @@ impl<'a> Connection<'a> {
         name: &str,
         why: &str,
     ) -> Result<(), Ended> {
-        let mine = self.named()?;
-        let serial = self.take_serial();
-        let reply = message::Builder::error(message.endian, name, message.serial)
-            .serial(serial)
+        let builder = message::Builder::error(message.endian, name, message.serial)
             .sender(BUS_NAME)
-            .destination(mine)
-            .body("s", |writer| writer.string(why))
-            .map_err(|error| Ended::Failed(format!("refusal body: {error}")))?
-            .encode()
-            .map_err(|error| Ended::Failed(format!("refusal: {error}")))?;
-        self.queue_own(reply)
+            .destination(self.named()?);
+        let reply =
+            PreparedFrame::reserve(&self.admission, builder, "s", string_end(0, why.len()))?;
+        self.send_reply(Some(reply), |writer| writer.string(why))
     }
 
     fn deliver_answer(&self, outbox: &Arc<Outbox>, frame: Vec<u8>) {
@@ -6625,6 +6710,151 @@ mod tests {
     }
 
     #[test]
+    fn refused_reply_buffers_leave_the_directory_usable() {
+        let bus = Bus::new();
+        let quota = Quota::new();
+        let instances = Instances::new();
+        let (_peer, server) = UnixStream::pair().unwrap();
+        let owner = bus.outbox_for(server, fresh_share());
+        let unique = bus.join(&owner, this_uid(), 9100).unwrap();
+        let name = "org.example.Reserved";
+        bus.request_name(&unique, name, 0).unwrap();
+        let list = bus_call("ListNames", 2);
+
+        for permits in [2, 3, 4] {
+            let (_client, server) = UnixStream::pair().unwrap();
+            let mut caller =
+                Connection::accept(server, Guid::new(GUID).unwrap(), &quota, &bus, &instances)
+                    .unwrap();
+            caller.unique = Some(bus.join(&caller.outbox, this_uid(), 9101).unwrap());
+            // Two reservations for the snapshot, then its body and frame.
+            caller.admission = Alloc::new(permits);
+            let result = caller.dispatch(&list);
+            if permits < 4 {
+                assert!(matches!(result, Err(Ended::NoMemory)), "{result:?}");
+                assert_eq!(caller.outbox.frames_pending(), 0);
+            } else {
+                result.unwrap();
+                assert_eq!(caller.outbox.frames_pending(), 1);
+                let frame = caller.outbox.take().unwrap();
+                let (reply, _) = message::decode(&frame.bytes, 0).unwrap();
+                let items = reply
+                    .args()
+                    .first()
+                    .unwrap()
+                    .as_seq()
+                    .unwrap()
+                    .values(4)
+                    .unwrap();
+                assert!(items.iter().any(|item| item.as_str() == Some(name)));
+                caller.outbox.finished(frame.bytes.len(), 0);
+            }
+            assert!(bus.holds(&unique, name));
+        }
+        owner.close();
+    }
+
+    #[test]
+    fn refused_reply_buffers_do_not_publish_a_name() {
+        let bus = Bus::new();
+        let quota = Quota::new();
+        let instances = Instances::new();
+        let (_client, server) = UnixStream::pair().unwrap();
+        let mut caller =
+            Connection::accept(server, Guid::new(GUID).unwrap(), &quota, &bus, &instances).unwrap();
+        let name = "org.example.Refusal";
+        let unique = bus.join(&caller.outbox, this_uid(), 9100).unwrap();
+        caller.unique = Some(unique.clone());
+        let bytes = request_name(name, 0, 2);
+        let (request, _) = message::decode(&bytes, 0).unwrap();
+        // The status code fits, but its enclosing frame does not.
+        caller.admission = Alloc::new(1);
+        let result = caller.bus_method(&request, true);
+        assert!(!bus.holds(&unique, name));
+        assert!(matches!(result, Err(Ended::NoMemory)), "{result:?}");
+        assert_eq!(caller.outbox.frames_pending(), 0);
+
+        caller.admission = Alloc::UNLIMITED;
+        caller.bus_method(&request, true).unwrap();
+        assert!(bus.holds(&unique, name));
+    }
+
+    #[test]
+    fn refused_reply_buffers_do_not_queue_partial_errors() {
+        let bus = Bus::new();
+        let quota = Quota::new();
+        let instances = Instances::new();
+        let (_client, server) = UnixStream::pair().unwrap();
+        let mut caller =
+            Connection::accept(server, Guid::new(GUID).unwrap(), &quota, &bus, &instances).unwrap();
+        caller.unique = Some(bus.join(&caller.outbox, this_uid(), 9100).unwrap());
+        let unknown = bus_call("NotABusMethod", 2);
+        caller.admission = Alloc::new(1);
+        let result = caller.dispatch(&unknown);
+        assert!(matches!(result, Err(Ended::NoMemory)), "{result:?}");
+        assert_eq!(caller.outbox.frames_pending(), 0);
+        caller.admission = Alloc::new(2);
+        caller.dispatch(&unknown).unwrap();
+        assert_eq!(caller.outbox.frames_pending(), 1);
+        let frame = caller.outbox.take().unwrap();
+        let (error, _) = message::decode(&frame.bytes, 0).unwrap();
+        assert_eq!(error.kind, message::MessageType::Error);
+        assert_eq!(error.fields.reply_serial, Some(2));
+        caller.outbox.finished(frame.bytes.len(), 0);
+    }
+
+    #[test]
+    fn refused_unsupported_descriptor_reply_wakes_only_the_waiting_caller() {
+        for attempts in 0..=1 {
+            let bus = Bus::new();
+            let quota = Quota::new();
+            let instances = Instances::new();
+            let (_client, server) = UnixStream::pair().unwrap();
+            let mut caller =
+                Connection::accept(server, Guid::new(GUID).unwrap(), &quota, &bus, &instances)
+                    .unwrap();
+            let first = bus.join(&caller.outbox, this_uid(), 9100).unwrap();
+            caller.unique = Some(first.clone());
+            let (_client2, server) = UnixStream::pair().unwrap();
+            let mut callee =
+                Connection::accept(server, Guid::new(GUID).unwrap(), &quota, &bus, &instances)
+                    .unwrap();
+            let second = bus.join(&callee.outbox, this_uid(), 9101).unwrap();
+            callee.unique = Some(second.clone());
+            caller.dispatch(&peer_call(&second, 7, "question")).unwrap();
+            assert_eq!(bus.pending_replies(), 1);
+            caller.outbox.push(vec![42]).unwrap();
+            let (charge, _) = quota.take_fds(&callee.key, 1).unwrap().into_halves();
+            let descriptors =
+                Descriptors::new(vec![fs::File::open("/dev/null").unwrap().into()], charge)
+                    .unwrap();
+            let frame = descriptor_return(&first, 7, 8);
+            let (reply, _) = message::decode(&frame, 1).unwrap();
+            callee.admission = Alloc::new(attempts);
+            callee
+                .route(&reply, &first, false, Some(descriptors))
+                .unwrap();
+            assert!(bus.route(&second).is_some());
+            assert_eq!(bus.pending_replies(), 0);
+            assert_eq!(caller.outbox.frames_pending(), 1);
+            assert!(matches!(
+                caller.outbox.push(vec![1]).unwrap_err().why,
+                Overflow::Closed
+            ));
+            assert_eq!(caller.outbox.take().unwrap().bytes, [42]);
+            caller.outbox.finished(1, 0);
+
+            let (_client3, server) = UnixStream::pair().unwrap();
+            let mut next =
+                Connection::accept(server, Guid::new(GUID).unwrap(), &quota, &bus, &instances)
+                    .unwrap();
+            next.unique = Some(bus.join(&next.outbox, this_uid(), 9102).unwrap());
+            next.dispatch(&bus_call("GetId", 9)).unwrap();
+            assert_eq!(next.outbox.frames_pending(), 1);
+        }
+    }
+
+    #[test]
     fn refused_name_snapshot_preserves_the_directory_and_serves_a_retry() {
         let bus = Bus::new();
         let quota = Quota::new();
@@ -6653,7 +6883,7 @@ mod tests {
         assert_eq!(caller.outbox.frames_pending(), frames);
         assert!(bus.holds(&unique, name));
 
-        caller.admission = Alloc::new(2);
+        caller.admission = Alloc::new(4);
         caller.bus_method(&list, true).unwrap();
         assert_eq!(caller.outbox.frames_pending(), frames + 1);
     }
@@ -10787,7 +11017,17 @@ mod tests {
                 assert_eq!(caller.outbox.frames_pending(), 0);
             }
             assert_eq!(instances.granted("fixture"), None);
-            caller.admission = Alloc::new(0);
+            // Only the error body and its enclosing frame need storage.
+            for permits in 0..2 {
+                caller.admission = Alloc::new(permits);
+                assert!(matches!(
+                    caller.jail_register(&request, true),
+                    Err(Ended::NoMemory)
+                ));
+                assert_eq!(caller.outbox.frames_pending(), 0);
+                assert_eq!(instances.granted("fixture"), None);
+            }
+            caller.admission = Alloc::new(2);
             caller.jail_register(&request, true).unwrap();
             assert_eq!(caller.outbox.frames_pending(), 1);
             let refusal = caller.outbox.take().unwrap();
@@ -10840,6 +11080,16 @@ mod tests {
             assert_eq!(instances.granted("fixture"), None);
         }
 
+        // A requested token needs both its body and its frame before
+        // the registry can publish the pending entry.
+        caller.unique = Some(":1.1".to_string());
+        for permits in 6..8 {
+            caller.admission = Alloc::new(permits);
+            let result = caller.jail_register(&request, true);
+            assert_eq!(instances.pending_count(), 0);
+            assert_eq!(caller.outbox.frames_pending(), 0);
+            assert!(matches!(result, Err(Ended::NoMemory)), "{result:?}");
+        }
         caller.admission = Alloc::new(6);
         caller.jail_register(&request, false).unwrap();
         assert_eq!(
@@ -12851,6 +13101,16 @@ mod tests {
             assert!(matches!(
                 supervisor_connection.portal_prepare_using(&replacement, true, &direct),
                 Err(Ended::NoGrantMemory)
+            ));
+            assert_eq!(supervisor_connection.outbox.frames_pending(), 0);
+        }
+        // Three reservations cover the names. Either reply allocation
+        // can still fail before the replacement token is published.
+        for allowance in 3..5 {
+            supervisor_connection.admission = Alloc::new(allowance);
+            assert!(matches!(
+                supervisor_connection.portal_prepare_using(&replacement, true, &direct),
+                Err(Ended::NoMemory)
             ));
             assert_eq!(supervisor_connection.outbox.frames_pending(), 0);
         }

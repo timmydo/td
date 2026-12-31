@@ -1584,6 +1584,12 @@ before copying. A failed snapshot or application ID copy ends just the
 requesting connection with a static diagnostic. It publishes no partial
 directory or credentials.
 
+For its own method replies and errors, the broker reserves both the
+body and its frame. It sizes `ListNames` from the visible entries only.
+For changes to grants, names and matches it reserves requested success
+replies before the change. A failed reservation closes the caller
+without publishing a partial answer. Queue admission remains separate.
+
 A call is recorded against the connection the broker RESOLVED rather
 than the name the caller wrote, so a reply from the holder still claims its
 record and a holder's departure still sweeps the calls made to its name.

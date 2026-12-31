@@ -962,18 +962,33 @@ pub(crate) fn walk_body<'a, E: From<WireError>>(
 /// the message layer reads its own body back against its SIGNATURE before
 /// sending it, which is where that check lives.
 pub struct Writer {
+    growth: Growth,
     buf: Vec<u8>,
     endian: Endian,
 }
 
+enum Growth {
+    Automatic,
+    Fixed,
+    Refused,
+}
+
 impl Writer {
     pub fn new(endian: Endian) -> Self {
-        Self::with_storage(endian, Vec::new())
+        Self {
+            buf: Vec::new(),
+            endian,
+            growth: Growth::Automatic,
+        }
     }
 
     pub(crate) fn with_storage(endian: Endian, mut buf: Vec<u8>) -> Self {
         buf.clear();
-        Self { buf, endian }
+        Self {
+            buf,
+            endian,
+            growth: Growth::Fixed,
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -990,7 +1005,7 @@ impl Writer {
 
     fn align(&mut self, to: usize) {
         let remainder = self.buf.len() % to;
-        if remainder != 0 {
+        if remainder != 0 && self.accepts(to - remainder) {
             self.buf
                 .resize(self.buf.len().saturating_add(to - remainder), 0);
         }
@@ -1008,11 +1023,27 @@ impl Writer {
 
     /// Append already-marshalled bytes — a body built by its own writer.
     pub fn append(&mut self, bytes: &[u8]) {
-        self.buf.extend_from_slice(bytes);
+        if self.accepts(bytes.len()) {
+            self.buf.extend_from_slice(bytes);
+        }
+    }
+
+    fn accepts(&mut self, additional: usize) -> bool {
+        if !matches!(self.growth, Growth::Automatic)
+            && (self.refused() || additional > self.buf.capacity().saturating_sub(self.buf.len()))
+        {
+            self.growth = Growth::Refused;
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn refused(&self) -> bool {
+        matches!(self.growth, Growth::Refused)
     }
 
     pub fn byte(&mut self, value: u8) {
-        self.buf.push(value);
+        self.append(&[value]);
     }
 
     pub fn bool(&mut self, value: bool) {
@@ -1029,7 +1060,7 @@ impl Writer {
             Endian::Little => value.to_le_bytes(),
             Endian::Big => value.to_be_bytes(),
         };
-        self.buf.extend_from_slice(&bytes);
+        self.append(&bytes);
     }
 
     pub fn int32(&mut self, value: i32) {
@@ -1042,7 +1073,7 @@ impl Writer {
             Endian::Little => value.to_le_bytes(),
             Endian::Big => value.to_be_bytes(),
         };
-        self.buf.extend_from_slice(&bytes);
+        self.append(&bytes);
     }
 
     pub fn int64(&mut self, value: i64) {
@@ -1055,7 +1086,7 @@ impl Writer {
             Endian::Little => value.to_le_bytes(),
             Endian::Big => value.to_be_bytes(),
         };
-        self.buf.extend_from_slice(&bytes);
+        self.append(&bytes);
     }
 
     pub fn double(&mut self, value: f64) {
@@ -1072,8 +1103,8 @@ impl Writer {
         }
         let len = u32::try_from(text.len()).map_err(|_| WireError::ValueTooLarge)?;
         self.uint32(len);
-        self.buf.extend_from_slice(text.as_bytes());
-        self.buf.push(0);
+        self.append(text.as_bytes());
+        self.byte(0);
         Ok(())
     }
 
@@ -1088,8 +1119,8 @@ impl Writer {
         validate_signature(sig)?;
         let len = u8::try_from(sig.len()).map_err(|_| WireError::SignatureTooLong)?;
         self.byte(len);
-        self.buf.extend_from_slice(sig.as_bytes());
-        self.buf.push(0);
+        self.append(sig.as_bytes());
+        self.byte(0);
         Ok(())
     }
 
@@ -1106,7 +1137,7 @@ impl Writer {
         let code = *element.as_bytes().first().ok_or(WireError::BadSignature)?;
         self.align(4);
         let length_at = self.buf.len();
-        self.buf.extend_from_slice(&[0; 4]);
+        self.append(&[0; 4]);
         self.align(alignment(code)?);
         let start = self.buf.len();
         fill(self)?;
