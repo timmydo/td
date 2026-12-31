@@ -1667,9 +1667,11 @@ connection storage is available. A failed reservation while adding or
 removing a rule ends that requester's connection. A malformed rule
 with no reply requested needs no diagnostic buffer. Before broadcasting,
 the broker selects the full set of eligible recipients under the
-directory lock. If that selection runs out of storage, the signal is
-dropped and logged. A refused frame copy skips just that recipient.
-The last eligible recipient can take the original frame.
+directory lock. It borrows the sender's names in one stack slot per
+name the existing connection ceiling permits. If recipient selection
+runs out of storage, the signal is dropped and logged. A refused
+frame copy skips just that recipient. The last eligible recipient
+can take the original frame.
 
 **A grant of a NAME is a grant of everything its holder serves**, and that
 is worth stating because it is the shape of every destination-based bus

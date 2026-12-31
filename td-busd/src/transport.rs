@@ -7493,6 +7493,11 @@ mod tests {
             .say_hello(&message::decode(&hello, 0).unwrap().0, true)
             .unwrap();
         let source = "org.example.Emitter";
+        for suffix in 1..crate::registry::MAX_NAMES_PER_CONNECTION {
+            let alias = format!("org.example.Other{suffix}");
+            bus.request_name(sender.named().unwrap(), &alias, 0)
+                .unwrap();
+        }
         bus.request_name(sender.named().unwrap(), source, 0)
             .unwrap();
         let rule = "type='signal',sender='org.example.Emitter'";
@@ -7511,9 +7516,16 @@ mod tests {
         }
         let bytes = broadcast_signal(2, "first");
         let (signal, _) = message::decode(&bytes, 0).unwrap();
-        // The relay frame, the sender's alias and two expansions of
-        // the recipient list must all fit before the first delivery.
-        for n in 0..4 {
+        assert!(bus.holds(sender.named().unwrap(), source));
+        // Both reservations are for recipients even at the name ceiling.
+        let chosen = bus
+            .subscribers(&Alloc::new(2), &signal, sender.named().unwrap(), None)
+            .unwrap();
+        assert_eq!(chosen.len(), listeners.len());
+        drop(chosen);
+        // The relay frame and two expansions of the recipient list must all
+        // fit before the first delivery.
+        for n in 0..3 {
             sender.admission = Alloc::new(n);
             sender.broadcast(&signal, None).unwrap();
             assert!(bus.holds(sender.named().unwrap(), source));
@@ -7525,7 +7537,7 @@ mod tests {
         // recipient always gets the original.
         for copies in 0..listeners.len() {
             let counts: Vec<_> = listeners.iter().map(|(_, r)| r.frames_pending()).collect();
-            sender.admission = Alloc::new(4 + copies);
+            sender.admission = Alloc::new(3 + copies);
             sender.broadcast(&signal, None).unwrap();
             for (i, ((_, recipient), count)) in listeners.iter().zip(counts).enumerate() {
                 let delivered = i < copies || i + 1 == listeners.len();
@@ -7715,13 +7727,15 @@ mod tests {
             }
             listeners.push((peer, recipient));
         }
-        // Room for the signal body and frame, no room to decode its
-        // arguments for matching. Nothing reaches any recipient.
-        origin.admission = Alloc::new(2);
-        origin.announce_owner_change(name, "", ":1.7");
-        assert!(listeners
-            .iter()
-            .all(|(_, outbox)| outbox.frames_pending() == 0));
+        // Refuse the body, frame, arguments and subscriber storage in
+        // turn. Even the last refusal must leave all serials untouched.
+        for n in 0..=3 {
+            origin.admission = Alloc::new(n);
+            origin.announce_owner_change(name, "", ":1.7");
+            assert!(listeners
+                .iter()
+                .all(|(_, outbox)| outbox.frames_pending() == 0));
+        }
 
         // Admit argument storage, recipients and just the first copy.
         // The final recipient can take the original signal.

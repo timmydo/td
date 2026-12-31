@@ -1577,18 +1577,26 @@ impl Bus {
         let Ok(directory) = self.directory.lock() else {
             return Ok(Vec::new());
         };
-        let mut source_names = Vec::new();
-        if subject.is_none() {
+        // A connection can hold or queue for at most this many names.
+        // Borrow them only while the directory stays locked.
+        let mut aliases;
+        let source_names = if subject.is_some() || directory.owned.is_empty() {
+            &[][..]
+        } else {
+            aliases = [""; MAX_NAMES_PER_CONNECTION];
+            let mut count = 0;
             for owned in &directory.owned {
                 if owned
                     .queue
                     .first()
                     .is_some_and(|claim| claim.unique.matches(sender))
                 {
-                    allocation::push_in(storage, &mut source_names, owned.name.as_str())?;
+                    *aliases.get_mut(count).ok_or(allocation::Error)? = owned.name.as_str();
+                    count += 1;
                 }
             }
-        }
+            aliases.get(..count).ok_or(allocation::Error)?
+        };
         let mut selected = Vec::new();
         for peer in &directory.peers {
             let visible = if let Some(name) = subject {
