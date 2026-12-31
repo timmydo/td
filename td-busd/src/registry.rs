@@ -1040,30 +1040,37 @@ impl Released {
 pub struct Handover {
     pub name: String,
     /// The connection that no longer holds it, if there was one.
-    pub lost: Option<String>,
+    lost: Option<PeerName>,
     /// The connection that holds it now, if anybody does.
-    pub gained: Option<String>,
+    gained: Option<PeerName>,
 }
 
 impl Handover {
     fn prepare(
         storage: &Alloc,
         name: &str,
-        lost: Option<&str>,
-        gained: Option<&str>,
+        lost: Option<PeerName>,
+        gained: Option<PeerName>,
     ) -> Result<Self, allocation::Error> {
-        let copy = |value: &str| allocation::string_in(storage, value);
         Ok(Self {
-            name: copy(name)?,
-            lost: lost.map(copy).transpose()?,
-            gained: gained.map(copy).transpose()?,
+            name: allocation::string_in(storage, name)?,
+            lost,
+            gained,
         })
+    }
+
+    pub fn lost(&self) -> Option<&str> {
+        self.lost.as_ref().and_then(PeerName::as_str)
+    }
+
+    pub fn gained(&self) -> Option<&str> {
+        self.gained.as_ref().and_then(PeerName::as_str)
     }
 }
 
 /// One connection's claim on a well-known name.
 struct Claim {
-    unique: String,
+    unique: PeerName,
     /// Present only for a reserved portal claim. Promotion is allowed only
     /// while this exact process is the active grant holder.
     portal: Option<Caller>,
@@ -1529,7 +1536,7 @@ impl Bus {
                 if owned
                     .queue
                     .first()
-                    .is_some_and(|claim| claim.unique == sender)
+                    .is_some_and(|claim| claim.unique.matches(sender))
                 {
                     allocation::push_in(storage, &mut source_names, owned.name.as_str())?;
                 }
@@ -1865,22 +1872,16 @@ impl Bus {
             .iter()
             .filter(|owned| owned.name != name)
             .flat_map(|owned| owned.queue.iter())
-            .filter(|claim| claim.unique == unique)
+            .filter(|claim| claim.unique.matches(unique))
             .count();
 
         let storage = &directory.storage;
-        let update = |claim: &mut Claim| {
-            claim.allow_replacement = allow_replacement;
-            claim.do_not_queue = do_not_queue;
-            claim.portal = portal;
-        };
-        let claim = || -> Result<Claim, allocation::Error> {
-            Ok(Claim {
-                unique: allocation::string_in(storage, unique)?,
-                portal,
-                allow_replacement,
-                do_not_queue,
-            })
+        let peer = PeerName::copy(unique).ok_or(allocation::Error)?;
+        let incoming = Claim {
+            unique: peer,
+            portal,
+            allow_replacement,
+            do_not_queue,
         };
         let Some(owned) = directory.owned.iter_mut().find(|owned| owned.name == name) else {
             if held_elsewhere >= MAX_NAMES_PER_CONNECTION {
@@ -1889,16 +1890,19 @@ impl Bus {
             let mut queue = Vec::new();
             // Most services have only an owner. Grow for waiters on demand.
             allocation::reserve_vec_exact(storage, &mut queue, 1)?;
-            allocation::push_in(storage, &mut queue, claim()?)?;
+            allocation::push_in(storage, &mut queue, incoming)?;
             let owned = Owned {
                 name: allocation::string_in(storage, name)?,
                 queue,
             };
-            let handover = Handover::prepare(storage, name, None, Some(unique))?;
+            let handover = Handover::prepare(storage, name, None, Some(peer))?;
             allocation::push_in(storage, &mut directory.owned, owned)?;
             return Ok((Requested::PrimaryOwner, Some(handover)));
         };
-        let mine = owned.queue.iter().position(|claim| claim.unique == unique);
+        let mine = owned
+            .queue
+            .iter()
+            .position(|claim| claim.unique.matches(unique));
 
         // Already the holder: the flags are updated in place, which is what
         // asking again is for, and nothing changes hands.
@@ -1906,7 +1910,7 @@ impl Bus {
             let Some(claim) = owned.queue.first_mut() else {
                 return Ok((Requested::Exists, None));
             };
-            update(claim);
+            *claim = incoming;
             return Ok((Requested::AlreadyOwner, None));
         }
 
@@ -1929,7 +1933,7 @@ impl Bus {
             .first()
             .filter(|holder| replace_existing && holder.allow_replacement)
         {
-            let handover = Handover::prepare(storage, name, Some(&holder.unique), Some(unique))?;
+            let handover = Handover::prepare(storage, name, Some(holder.unique), Some(peer))?;
             // A returning waiter frees its old place. A new owner of a
             // full queue displaces the holder without requeueing it.
             let requeue =
@@ -1941,16 +1945,16 @@ impl Bus {
                 let Some(waiter) = front.last_mut() else {
                     return Ok((Requested::Exists, None));
                 };
-                update(waiter);
+                *waiter = incoming;
                 front.rotate_right(1);
                 if !requeue {
                     owned.queue.remove(1);
                 }
             } else if requeue {
-                allocation::push_in(storage, &mut owned.queue, claim()?)?;
+                allocation::push_in(storage, &mut owned.queue, incoming)?;
                 owned.queue.rotate_right(1);
             } else if let Some(front) = owned.queue.first_mut() {
-                *front = claim()?;
+                *front = incoming;
             }
             return Ok((Requested::PrimaryOwner, Some(handover)));
         }
@@ -1971,14 +1975,14 @@ impl Bus {
                 let Some(claim) = owned.queue.get_mut(mine) else {
                     return Ok((Requested::Exists, None));
                 };
-                update(claim);
+                *claim = incoming;
                 Ok((Requested::InQueue, None))
             }
             None => {
                 if owned.queue.len() >= MAX_NAME_QUEUE {
                     return Ok((Requested::Exists, None));
                 }
-                allocation::push_in(storage, &mut owned.queue, claim()?)?;
+                allocation::push_in(storage, &mut owned.queue, incoming)?;
                 Ok((Requested::InQueue, None))
             }
         }
@@ -2010,8 +2014,8 @@ impl Bus {
             } else {
                 None
             };
-            let lost = before.map(|claim| claim.unique.as_str());
-            let gained = after.map(|claim| claim.unique.as_str());
+            let lost = before.map(|claim| claim.unique);
+            let gained = after.map(|claim| claim.unique);
             if lost != gained {
                 let change = Handover::prepare(storage, &owned.name, lost, gained)?;
                 allocation::push_in(storage, &mut handovers, change)?;
@@ -2064,7 +2068,11 @@ impl Bus {
         let Some(owned) = owned_names.get_mut(at) else {
             return Ok((Released::NonExistent, None));
         };
-        let Some(mine) = owned.queue.iter().position(|claim| claim.unique == unique) else {
+        let Some(mine) = owned
+            .queue
+            .iter()
+            .position(|claim| claim.unique.matches(unique))
+        else {
             return Ok((Released::NotOwner, None));
         };
         if mine != 0 {
@@ -2072,10 +2080,7 @@ impl Bus {
             return Ok((Released::Done, None));
         }
         let (name, gained) = match owned.queue.get(1) {
-            Some(next) => (
-                allocation::string_in(storage, name)?,
-                Some(allocation::string_in(storage, &next.unique)?),
-            ),
+            Some(next) => (allocation::string_in(storage, name)?, Some(next.unique)),
             None => (std::mem::take(&mut owned.name), None),
         };
         let lost = Some(owned.queue.remove(mine).unique);
@@ -2093,7 +2098,11 @@ impl Bus {
         let mut missed = 0usize;
         let mut handovers = Vec::new();
         for owned in &mut directory.owned {
-            let Some(mine) = owned.queue.iter().position(|claim| claim.unique == unique) else {
+            let Some(mine) = owned
+                .queue
+                .iter()
+                .position(|claim| claim.unique.matches(unique))
+            else {
                 continue;
             };
             let removed = owned.queue.remove(mine);
@@ -2107,12 +2116,10 @@ impl Bus {
                     lost: Some(removed.unique),
                     gained: None,
                 }),
-                Some(next) => allocation::string_in(admission, &owned.name).and_then(|name| {
-                    Ok(Handover {
-                        name,
-                        lost: Some(removed.unique),
-                        gained: Some(allocation::string_in(admission, &next.unique)?),
-                    })
+                Some(next) => allocation::string_in(admission, &owned.name).map(|name| Handover {
+                    name,
+                    lost: Some(removed.unique),
+                    gained: Some(next.unique),
                 }),
             };
             if handover
@@ -2143,7 +2150,7 @@ impl Bus {
             .iter()
             .find(|owned| owned.name == name)
             .and_then(|owned| owned.queue.first())
-            .map(|claim| claim.unique.as_str())
+            .and_then(|claim| claim.unique.as_str())
     }
 
     /// The unique name behind a destination: itself if it is one, the
@@ -2183,7 +2190,7 @@ impl Bus {
                 owned
                     .queue
                     .first()
-                    .is_some_and(|claim| claim.unique == target)
+                    .is_some_and(|claim| claim.unique.matches(target))
                     && permits(identity, own, &owned.name)
             })
     }
@@ -2497,11 +2504,38 @@ mod tests {
     }
 
     #[test]
+    fn a_maximum_peer_name_needs_no_separate_reservation() {
+        let bus = Bus::new();
+        let service = "org.example.Wide";
+        let first = format!(":1.{}", u32::MAX);
+        assert_eq!(first.len(), UNIQUE_NAME_BYTES);
+        bus.allow_directory_growth(4);
+        assert_eq!(
+            bus.request_name(&first, service, 0).unwrap().0,
+            Requested::PrimaryOwner
+        );
+        bus.allow_directory_growth(1);
+        assert_eq!(
+            bus.request_name(":1.1", service, 0).unwrap().0,
+            Requested::InQueue
+        );
+        bus.allow_directory_growth(0);
+        assert!(bus.release_name(&first, service).is_err());
+        assert!(bus.holds(&first, service));
+        assert_eq!(bus.wanting(service), 2);
+        bus.allow_directory_growth(1);
+        let (released, change) = bus.release_name(&first, service).unwrap();
+        assert_eq!(released, Released::Done);
+        assert_eq!(change.unwrap().lost(), Some(first.as_str()));
+        assert!(bus.holds(":1.1", service));
+    }
+
+    #[test]
     fn refused_queue_growth_leaves_no_waiter_or_replacement() {
         let bus = Bus::new();
         let name = "org.example.Queue";
-        // Queue, claim, name, two notice strings, then the directory slot.
-        for attempts in 0..6 {
+        // Queue, service name, notice name, then the directory slot.
+        for attempts in 0..4 {
             bus.allow_directory_growth(attempts);
             assert!(bus
                 .request_name(":1.1", name, NAME_FLAG_ALLOW_REPLACEMENT)
@@ -2519,8 +2553,8 @@ mod tests {
                 Requested::InQueue
             );
         }
-        // A replacement also needs three notice strings before the queue grows.
-        for (flags, needed) in [(0, 2), (NAME_FLAG_REPLACE_EXISTING, 5)] {
+        // A replacement also needs the notice name before the queue grows.
+        for (flags, needed) in [(0, 1), (NAME_FLAG_REPLACE_EXISTING, 2)] {
             for attempts in 0..needed {
                 bus.allow_directory_growth(attempts);
                 assert!(bus.request_name(":1.100", name, flags).is_err());
@@ -2529,12 +2563,12 @@ mod tests {
             }
         }
 
-        bus.allow_directory_growth(5);
+        bus.allow_directory_growth(2);
         let (outcome, change) = bus
             .request_name(":1.100", name, NAME_FLAG_REPLACE_EXISTING)
             .unwrap();
         assert_eq!(outcome, Requested::PrimaryOwner);
-        assert_eq!(change.unwrap().lost.as_deref(), Some(":1.1"));
+        assert_eq!(change.unwrap().lost(), Some(":1.1"));
         assert_eq!(bus.wanting(name), capacity + 1);
     }
 
@@ -2550,16 +2584,16 @@ mod tests {
         assert_eq!(claim(":1.2", 0).unwrap().0, Requested::InQueue);
         assert_eq!(claim(":1.3", 0).unwrap().0, Requested::InQueue);
 
-        // Refuse storage mid-handover, when a waiter asks to displace the owner.
-        bus.allow_directory_growth(1);
+        // Refuse the notice name when a waiter asks to displace the owner.
+        bus.allow_directory_growth(0);
         assert!(claim(":1.3", NAME_FLAG_REPLACE_EXISTING).is_err());
         assert!(bus.holds(":1.1", service));
 
-        bus.allow_directory_growth(1);
+        bus.allow_directory_growth(0);
         assert!(bus.release_name(":1.1", service).is_err());
         assert!(bus.holds(":1.1", service));
         assert_eq!(bus.wanting(service), 3);
-        bus.allow_directory_growth(8);
+        bus.allow_directory_growth(2);
         assert_eq!(bus.release_name(":1.1", service).unwrap().0, Released::Done);
         assert!(bus.holds(":1.2", service));
         assert_eq!(bus.release_name(":1.2", service).unwrap().0, Released::Done);
@@ -2840,7 +2874,7 @@ mod tests {
             pid: 4002,
             starttime: 72,
         };
-        bus.allow_directory_growth(2);
+        bus.allow_directory_growth(1);
         assert!(bus
             .activate_portal_for_test(
                 replacement,
@@ -2863,8 +2897,8 @@ mod tests {
         assert_eq!(handovers.len(), 1);
         let handover = handovers.first().expect("the revoked owner");
         assert_eq!(handover.name, "org.freedesktop.portal.Desktop");
-        assert_eq!(handover.lost.as_deref(), Some(":1.1"));
-        assert_eq!(handover.gained, None);
+        assert_eq!(handover.lost(), Some(":1.1"));
+        assert_eq!(handover.gained(), None);
         assert_eq!(bus.wanting("org.freedesktop.portal.Desktop"), 0);
         assert!(matches!(
             bus.request_portal_name(

@@ -3256,11 +3256,7 @@ impl<'a> Connection<'a> {
     /// ordinary refusal, because reaching it means a peer's view of the bus
     /// and the bus's view of it have parted.
     fn announce(&self, handover: &crate::registry::Handover) {
-        self.announce_change(
-            &handover.name,
-            handover.lost.as_deref(),
-            handover.gained.as_deref(),
-        );
+        self.announce_change(&handover.name, handover.lost(), handover.gained());
     }
 
     fn announce_change(&self, name: &str, lost: Option<&str>, gained: Option<&str>) {
@@ -13286,6 +13282,96 @@ mod tests {
                 }
             } else {
                 Named::Pid(self.child.pid)
+            }
+        }
+    }
+
+    #[test]
+    fn portal_revocation_preserves_both_queues_and_the_token_on_refusal() {
+        use crate::registry::Requested;
+
+        if !pidfd_available() {
+            return;
+        }
+        let quota = Quota::new();
+        let bus = Bus::new();
+        let instances = Instances::new();
+        let old = Caller {
+            pid: 4090,
+            starttime: 60,
+        };
+        let supervisor = Caller {
+            pid: 4100,
+            starttime: 70,
+        };
+        let child = Caller {
+            pid: 4101,
+            starttime: 71,
+        };
+        let direct = PortalProcfs::new(supervisor, child, supervisor.pid);
+        let names = [
+            "org.freedesktop.portal.Desktop",
+            "org.freedesktop.impl.portal.FileChooser",
+        ];
+        let grants = || names.into_iter().map(str::to_string).collect();
+        bus.activate_portal_for_test(old, grants()).unwrap();
+        for name in names {
+            for (unique, expected) in [
+                (":1.1", Requested::PrimaryOwner),
+                (":1.2", Requested::InQueue),
+            ] {
+                assert!(matches!(
+                    bus.request_portal_name(old, unique, name, 0),
+                    PortalRequested::Requested(result, _) if result == expected
+                ));
+            }
+        }
+
+        let (_supervisor, server) = UnixStream::pair().unwrap();
+        let pidfd = sys::peer_pidfd(&server).unwrap();
+        direct.supervisor_fd.set(Some(pidfd.as_raw_fd()));
+        bus.prepare_portal(supervisor, pidfd, grants(), GUID)
+            .unwrap();
+        let bytes = portal_activate(GUID, 2);
+        let (activate, _) = message::decode(&bytes, 0).unwrap();
+        // One name and the handover vector fit. Refuse the second name.
+        for (unique, attempts) in [(":1.3", 2), (":1.4", 4)] {
+            let (_client, server) = UnixStream::pair().unwrap();
+            let mut connection =
+                Connection::accept(server, Guid::new(GUID).unwrap(), &quota, &bus, &instances)
+                    .unwrap();
+            connection.unique = Some(unique.into());
+            connection.credential.uid = 1000;
+            bus.allow_directory_growth(attempts);
+            let result = connection.portal_activate_using(&activate, true, &direct);
+            if attempts == 2 {
+                assert!(matches!(result, Err(Ended::NoNameMemory)), "{result:?}");
+                assert_eq!(connection.outbox.frames_pending(), 0);
+                for name in names {
+                    assert!(bus.holds(":1.1", name));
+                    assert_eq!(bus.wanting(name), 2);
+                    assert!(matches!(
+                        bus.request_portal_name(old, ":1.1", name, 0),
+                        PortalRequested::Requested(Requested::AlreadyOwner, None)
+                    ));
+                    assert!(matches!(
+                        bus.request_portal_name(child, unique, name, 0),
+                        PortalRequested::Unauthorized
+                    ));
+                }
+            } else {
+                result.unwrap();
+                assert_eq!(connection.outbox.frames_pending(), 1);
+                let reply = connection.outbox.take().unwrap();
+                assert_eq!(error_of(&reply.bytes), None);
+                bus.allow_directory_growth(usize::MAX);
+                for name in names {
+                    assert_eq!(bus.wanting(name), 0);
+                    assert!(matches!(
+                        bus.request_portal_name(child, unique, name, 0),
+                        PortalRequested::Requested(Requested::PrimaryOwner, Some(_))
+                    ));
+                }
             }
         }
     }
