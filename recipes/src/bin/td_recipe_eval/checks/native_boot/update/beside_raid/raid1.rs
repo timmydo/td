@@ -301,8 +301,12 @@ fn resum(tree: &mut Leaf, read: impl Fn(u64, &mut [u8]) -> Result<()>) -> Result
         (*kind == EXTENT_CSUM)
             .then_some(())
             .ok_or("the checksum tree holds something else")?;
+        let (sums, rest) = item.as_chunks::<4>();
+        if !rest.is_empty() {
+            return Err("a checksum item ends inside a checksum".into());
+        }
         let mut told = vec![0; item.len() * 2];
-        let sums = item.as_chunks::<4>().0.iter().zip(told.as_chunks_mut().0);
+        let sums = sums.iter().zip(told.as_chunks_mut().0);
         for (at, (old, new)) in (*logical..).step_by(DATA).zip(sums) {
             let mut sector = [0; DATA];
             read(at, &mut sector)?;
@@ -582,6 +586,10 @@ mod tests {
         let new = new.as_flattened().into();
         assert_eq!(tree.items, [((0, EXTENT_CSUM, 7 << 12), new)]);
         tree.items = vec![((0, EXTENT_CSUM, 6 << 12), old(7).as_flattened().into())];
+        assert!(resum(&mut tree, read).is_err());
+        let mut short = old(7).as_flattened().to_vec();
+        short.pop();
+        tree.items = vec![((0, EXTENT_CSUM, 7 << 12), short)];
         assert!(resum(&mut tree, read).is_err());
     }
 
