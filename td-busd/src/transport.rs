@@ -3465,7 +3465,7 @@ impl<'a> Connection<'a> {
                 Ok(())
             };
         }
-        let sender = self.named()?.to_string();
+        let sender = self.named()?;
         // Re-encoding can FAIL on a message the broker itself accepted, and
         // the sender must be told rather than torn down for it. The broker
         // adds a SENDER field, and the cap on an incoming header-fields array
@@ -3479,27 +3479,38 @@ impl<'a> Connection<'a> {
         // about who sent this, and applications/bus.md refuses a client-supplied one. The BODY
         // is copied byte for byte — a broker has no business re-marshalling a
         // payload it does not read.
-        let forwarded = match self.restamp(message, &sender) {
-            Ok(forwarded) => forwarded,
+        let delivered = match self.restamp(message, sender) {
+            Ok(forwarded) => {
+                let frame = match descriptors {
+                    Some(descriptors) => QueuedFrame::carrying(forwarded, descriptors),
+                    None => QueuedFrame::plain(forwarded),
+                };
+                self.deliver_frame(&outbox, frame)
+            }
+            Err(message::MessageError::NoStorage) => Err(Overflow::NoMemory),
             Err(why) => {
                 eprintln!("td-busd: cannot relay from {sender}: {why}");
                 self.forget(recorded, message.serial);
+                if reply.is_some() {
+                    outbox.end_wait();
+                }
                 return if wants_reply {
+                    let explanation = allocation::format_in(
+                        &self.admission,
+                        format_args!("this message cannot be relayed: relay: {why}"),
+                    )
+                    .map_err(|_| Ended::NoMemory)?;
                     self.refuse(
                         message,
                         "org.freedesktop.DBus.Error.LimitsExceeded",
-                        &format!("this message cannot be relayed: {why}"),
+                        &explanation,
                     )
                 } else {
                     Ok(())
                 };
             }
         };
-        let frame = match descriptors {
-            Some(descriptors) => QueuedFrame::carrying(forwarded, descriptors),
-            None => QueuedFrame::plain(forwarded),
-        };
-        match self.deliver_frame(&outbox, frame) {
+        match delivered {
             Ok(()) => Ok(()),
             Err(Overflow::NoMemory) => {
                 self.forget(recorded, message.serial);
@@ -3585,14 +3596,18 @@ impl<'a> Connection<'a> {
 
     /// The same message with the broker's SENDER on it and nothing else
     /// changed.
-    fn restamp(&self, message: &message::Message<'_>, sender: &str) -> Result<Vec<u8>, String> {
+    fn restamp(
+        &self,
+        message: &message::Message<'_>,
+        sender: &str,
+    ) -> Result<Vec<u8>, message::MessageError> {
         // Every field taken here is one `message.rs` already refused the
         // message for lacking, so none of these can be absent. A draft wrote
         // `unwrap_or` at each of them, which reads as a default and is not
         // one: `path.unwrap_or(BUS_PATH)` would have relabelled a peer's call
         // as addressed to the BROKER's own object. An impossible case gets a
         // loud error, not a plausible substitute.
-        let missing = || "a relayed message lost a mandatory field".to_string();
+        let missing = || message::MessageError::MissingField("relay field");
         let mut builder = match message.kind {
             message::MessageType::MethodCall => {
                 let (Some(path), Some(member)) = (message.fields.path, message.fields.member)
@@ -3634,7 +3649,7 @@ impl<'a> Connection<'a> {
                 // Unreachable: `dispatch` ignores an unknown type before it
                 // looks at the destination. Named rather than silent, because a
                 // silent fallback here would forward it as something else.
-                return Err("an unknown message type reached the relay".into());
+                return Err(message::MessageError::InvalidType);
             }
         };
         builder = builder
@@ -3647,13 +3662,11 @@ impl<'a> Connection<'a> {
         if let Some(unix_fds) = message.fields.unix_fds {
             builder = builder.unix_fds(unix_fds);
         }
-        let body = message.body_bytes().to_vec();
-        if !body.is_empty() || message.fields.signature.is_some() {
-            builder = builder
-                .body_raw(message.fields.signature.unwrap_or(""), body)
-                .map_err(|error| format!("relay body: {error}"))?;
-        }
-        builder.encode().map_err(|error| format!("relay: {error}"))
+        let builder =
+            builder.body_raw(message.fields.signature.unwrap_or(""), message.body_bytes())?;
+        let storage = allocation::with_capacity_in(&self.admission, builder.encoded_len()?)
+            .map_err(|_| message::MessageError::NoStorage)?;
+        builder.encode_in(storage)
     }
 
     /// An error reply to the peer that sent this, queued like any other.
@@ -6880,9 +6893,9 @@ mod tests {
         }
         let bytes = broadcast_signal(2, "first");
         let (signal, _) = message::decode(&bytes, 0).unwrap();
-        // The sender's alias and two expansions of the recipient
-        // list must all succeed before anybody sees the signal.
-        for n in 0..3 {
+        // The relay frame, the sender's alias and two expansions of
+        // the recipient list must all fit before the first delivery.
+        for n in 0..4 {
             sender.admission = Alloc::new(n);
             sender.broadcast(&signal, None).unwrap();
             assert!(bus.holds(sender.named().unwrap(), source));
@@ -6894,7 +6907,7 @@ mod tests {
         // recipient always gets the original.
         for copies in 0..listeners.len() {
             let counts: Vec<_> = listeners.iter().map(|(_, r)| r.frames_pending()).collect();
-            sender.admission = Alloc::new(3 + copies);
+            sender.admission = Alloc::new(4 + copies);
             sender.broadcast(&signal, None).unwrap();
             for (i, ((_, recipient), count)) in listeners.iter().zip(counts).enumerate() {
                 let delivered = i < copies || i + 1 == listeners.len();
@@ -7914,6 +7927,57 @@ mod tests {
         next.send(&request_name(service, 0, 2));
         assert_eq!(name_code(&next.answer()), (1, Some(2)));
         assert!(bus.holds(&unique, service));
+    }
+
+    #[test]
+    fn refused_relay_storage_cancels_calls_and_wakes_claimed_replies() {
+        let quota = Quota::new();
+        let instances = Instances::new();
+        let bus = Bus::new();
+        let (_client, server) = UnixStream::pair().unwrap();
+        let mut sender =
+            Connection::accept(server, Guid::new(GUID).unwrap(), &quota, &bus, &instances).unwrap();
+        let caller = bus.join(&sender.outbox, this_uid(), 9100).unwrap();
+        sender.unique = Some(caller.clone());
+        let (_client2, server) = UnixStream::pair().unwrap();
+        let mut receiver =
+            Connection::accept(server, Guid::new(GUID).unwrap(), &quota, &bus, &instances).unwrap();
+        let callee = bus.join(&receiver.outbox, this_uid(), 9101).unwrap();
+        receiver.unique = Some(callee.clone());
+        let bytes = peer_call(&callee, 5, "a question");
+        let (call, _) = message::decode(&bytes, 0).unwrap();
+        sender.admission = Alloc::new(0);
+        assert!(matches!(
+            sender.route(&call, &callee, true, None),
+            Err(Ended::NoMemory)
+        ));
+        assert_eq!(bus.pending_replies(), 0);
+        assert_eq!(receiver.outbox.frames_pending(), 0);
+
+        sender.admission = Alloc::new(1);
+        sender.route(&call, &callee, true, None).unwrap();
+        assert_eq!(bus.pending_replies(), 1);
+        let frame = receiver.outbox.take().unwrap();
+        let (forwarded, _) = message::decode(&frame.bytes, 0).unwrap();
+        assert_eq!(forwarded.fields.sender, Some(caller.as_str()));
+        assert_eq!(forwarded.body_bytes(), call.body_bytes());
+
+        receiver.admission = Alloc::new(0);
+        let answer = reply_to(&caller, 5, 2);
+        receiver
+            .route(
+                &message::decode(&answer, 0).unwrap().0,
+                &caller,
+                false,
+                None,
+            )
+            .unwrap();
+        assert_eq!(bus.pending_replies(), 0);
+        assert!(matches!(
+            sender.outbox.push(vec![1]).unwrap_err().why,
+            Overflow::Closed
+        ));
+        assert!(receiver.outbox.push(vec![1]).is_ok());
     }
 
     #[test]

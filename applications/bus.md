@@ -1458,14 +1458,15 @@ that is holding nothing, and a re-read rules it out. The victim is
 chosen under the directory lock and dealt with without it, so the
 bounded wait above does not stall every other route on the bus.
 
-What the ceilings do NOT bound is the relay's transient cost: `restamp`
-copies the body and `encode` allocates the whole outgoing frame, so a
-16 MiB relay transiently costs about twice that in the sending
-connection's own thread before any of it is charged. `encode` also
-re-validates the body it was handed with a full walk, which is redundant
-for one just decoded against the same signature and byte order. Both
-stand: skipping the second walk needs a trusted-body path through the
-codec, which is a footgun.
+The relay borrows the incoming body and measures the new frame,
+including header alignment, before reserving storage. It revalidates
+the full body against the signature and byte order without collecting
+another argument list. The body is copied once into the outgoing frame.
+A 16 MiB body therefore needs one additional frame in the sender's
+thread before queue accounting. If the reservation fails the broker
+cancels a new pending call and closes the caller that would wait for
+an answer. For an already claimed reply the waiting caller is woken
+and the replier remains connected. An unsendable signal is dropped.
 
 **What a connection costs is two descriptors and two threads**, not one
 of each: the writer needs its own handle on the socket, and the reader

@@ -10,6 +10,7 @@
 //! reply, per applications/bus.md. That is why they are all here at the
 //! decode boundary and none of them is a policy decision.
 
+use std::borrow::Cow;
 use std::fmt;
 
 use crate::name;
@@ -163,6 +164,7 @@ pub enum MessageError {
     ZeroReplySerial,
     ReservedLocalName,
     InvalidFieldCode,
+    NoStorage,
     BodyTooLarge,
     HeaderFieldsTooLarge,
     Truncated,
@@ -201,6 +203,7 @@ impl fmt::Display for MessageError {
             Self::ReservedLocalName => {
                 f.write_str("a client may not address the bus's own local path or interface")
             }
+            Self::NoStorage => f.write_str("insufficient storage for the encoded frame"),
             Self::BodyTooLarge => f.write_str("the body is over the ceiling"),
             Self::HeaderFieldsTooLarge => f.write_str("the header fields are over the ceiling"),
             Self::Truncated => f.write_str("the message is shorter than its header declares"),
@@ -607,7 +610,7 @@ pub struct Builder<'a> {
     serial: u32,
     fields: Fields<'a>,
     body_signature: &'a str,
-    body: Vec<u8>,
+    body: Cow<'a, [u8]>,
 }
 
 impl<'a> Builder<'a> {
@@ -622,7 +625,7 @@ impl<'a> Builder<'a> {
             serial: 0,
             fields: Fields::default(),
             body_signature: "",
-            body: Vec::new(),
+            body: Cow::Borrowed(&[]),
         }
     }
 
@@ -700,26 +703,60 @@ impl<'a> Builder<'a> {
         let mut writer = Writer::new(self.endian);
         fill(&mut writer)?;
         self.body_signature = signature;
-        self.body = writer.into_bytes();
+        self.body = Cow::Owned(writer.into_bytes());
         Ok(self)
     }
 
-    /// Take an already-marshalled body verbatim.
-    ///
-    /// The caller owns the correctness of what it passes: these bytes are
-    /// written into the message unread, so they must be a body of `signature`
-    /// in THIS builder's byte order. It exists for forwarding, where both are
-    /// true because the bytes came from a message this broker decoded — and
-    /// where decoding-and-re-marshalling would be a second chance to change
-    /// something a peer is entitled to have delivered unaltered.
-    pub fn body_raw(mut self, signature: &'a str, body: Vec<u8>) -> Result<Self, WireError> {
+    /// Borrow a marshalled body verbatim. Encoding revalidates its
+    /// signature, payload and descriptor references.
+    pub fn body_raw(mut self, signature: &'a str, body: &'a [u8]) -> Result<Self, WireError> {
         wire::validate_signature(signature)?;
         self.body_signature = signature;
-        self.body = body;
+        self.body = Cow::Borrowed(body);
         Ok(self)
+    }
+
+    fn encoded_fields(&self) -> Fields<'a> {
+        let mut fields = self.fields;
+        if !self.body.is_empty() || !self.body_signature.is_empty() {
+            fields.signature = Some(self.body_signature);
+        }
+        fields
+    }
+
+    /// Exact size including the padding before the message body.
+    pub fn encoded_len(&self) -> Result<usize, MessageError> {
+        let mut size = HEADER_LEN;
+        for (field, value) in field_table(&self.encoded_fields()) {
+            let Some(value) = value else { continue };
+            // Each 8-aligned field starts with its code and a three-byte
+            // variant signature. Text also carries a length and a final NUL.
+            let bytes = match value {
+                FieldValue::Number(_) => 8,
+                FieldValue::Text(text) => {
+                    let prefix = if field == FieldCode::Signature { 6 } else { 9 };
+                    text.len().checked_add(prefix).ok_or(WireError::Overflow)?
+                }
+            };
+            size = size.checked_add(pad8(bytes)?).ok_or(WireError::Overflow)?;
+        }
+        size.checked_add(self.body.len())
+            .ok_or(MessageError::Wire(WireError::Overflow))
+    }
+
+    /// Use the supplied frame allocation for the entire header and body.
+    pub fn encode_in(&self, storage: Vec<u8>) -> Result<Vec<u8>, MessageError> {
+        if storage.capacity() < self.encoded_len()? {
+            return Err(MessageError::NoStorage);
+        }
+        self.encode_with(Writer::with_storage(self.endian, storage))
     }
 
     pub fn encode(&self) -> Result<Vec<u8>, MessageError> {
+        self.encode_with(Writer::new(self.endian))
+    }
+
+    fn encode_with(&self, mut writer: Writer) -> Result<Vec<u8>, MessageError> {
         let endian = self.endian;
         if self.serial == 0 {
             return Err(MessageError::ZeroSerial);
@@ -736,13 +773,11 @@ impl<'a> Builder<'a> {
         if MessageType::from_code(self.kind.code())? != self.kind {
             return Err(MessageError::InvalidType);
         }
-        let mut fields = self.fields;
+        let fields = self.encoded_fields();
         if fields.reply_serial == Some(0) {
             return Err(MessageError::ZeroReplySerial);
         }
-        if !self.body.is_empty() || !self.body_signature.is_empty() {
-            fields.signature = Some(self.body_signature);
-        }
+
         if fields.unix_fds.is_some_and(|n| n > MAX_FDS_PER_MESSAGE) {
             return Err(MessageError::TooManyFds);
         }
@@ -752,7 +787,7 @@ impl<'a> Builder<'a> {
         // given, so this is where the two are compared: a body that disagrees
         // with its SIGNATURE is a disconnect at the peer, and the peer is the
         // worst place to find out.
-        wire::read_body(
+        wire::validate_body(
             &self.body,
             fields.signature.unwrap_or(""),
             endian,
@@ -761,7 +796,6 @@ impl<'a> Builder<'a> {
             },
         )?;
 
-        let mut writer = Writer::new(endian);
         writer.byte(endian.byte());
         writer.byte(self.kind.code());
         writer.byte(self.flags);
@@ -794,11 +828,11 @@ enum FieldValue<'a> {
     Number(u32),
 }
 
-fn write_fields(writer: &mut Writer, fields: &Fields<'_>) -> Result<(), WireError> {
+fn field_table<'a>(fields: &Fields<'a>) -> [(FieldCode, Option<FieldValue<'a>>); 9] {
     // The table IS the ascending code order, so one set of fields has exactly
     // one encoding and nothing sorts at run time.
     // `fields_are_written_in_ascending_code_order` is what checks the claim.
-    let table: [(FieldCode, Option<FieldValue<'_>>); 9] = [
+    [
         (FieldCode::Path, fields.path.map(FieldValue::Text)),
         (FieldCode::Interface, fields.interface.map(FieldValue::Text)),
         (FieldCode::Member, fields.member.map(FieldValue::Text)),
@@ -817,8 +851,11 @@ fn write_fields(writer: &mut Writer, fields: &Fields<'_>) -> Result<(), WireErro
         (FieldCode::Sender, fields.sender.map(FieldValue::Text)),
         (FieldCode::Signature, fields.signature.map(FieldValue::Text)),
         (FieldCode::UnixFds, fields.unix_fds.map(FieldValue::Number)),
-    ];
-    for (field, value) in &table {
+    ]
+}
+
+fn write_fields(writer: &mut Writer, fields: &Fields<'_>) -> Result<(), WireError> {
+    for (field, value) in &field_table(fields) {
         let Some(value) = value else { continue };
         writer.structure(|w| {
             w.byte(field.code());
@@ -839,6 +876,42 @@ fn write_fields(writer: &mut Writer, fields: &Fields<'_>) -> Result<(), WireErro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn measured_frames_fit_the_supplied_storage_without_growth() {
+        for endian in [Endian::Little, Endian::Big] {
+            for len in 1..=16 {
+                let path = format!("/{}", "p".repeat(len));
+                for builder in [
+                    Builder::method_call(endian, &path, Some("org.example.One"), "Ping")
+                        .destination(":1.9")
+                        .unix_fds(1)
+                        .body("h", |w| {
+                            w.unix_fd(0);
+                            Ok(())
+                        })
+                        .unwrap(),
+                    Builder::signal(endian, &path, "org.example.Broadcast", "Changed"),
+                    Builder::error(endian, "org.example.Rejected", 7).destination(":1.9"),
+                    Builder::method_return(endian, 8)
+                        .body("s", |w| w.string(&path))
+                        .unwrap(),
+                ] {
+                    let builder = builder.sender(":1.1").serial(2);
+                    let expected = builder.encode().unwrap();
+                    let len = builder.encoded_len().unwrap();
+                    assert_eq!(expected.len(), len);
+                    assert_eq!(builder.encode_in(Vec::new()), Err(MessageError::NoStorage));
+                    let storage = vec![0xff; len];
+                    let pointer = storage.as_ptr();
+                    let frame = builder.encode_in(storage).unwrap();
+                    assert_eq!(pointer, frame.as_ptr());
+                    assert_eq!(frame.capacity(), len);
+                    assert_eq!(frame, expected);
+                }
+            }
+        }
+    }
 
     /// Which fields are mandatory is per TYPE, and getting it wrong in either
     /// direction is invisible until a peer disconnects: too strict refuses

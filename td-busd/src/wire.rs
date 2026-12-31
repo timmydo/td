@@ -898,20 +898,41 @@ pub fn read_body<'a>(
     endian: Endian,
     limits: Limits,
 ) -> Result<Vec<Value<'a>>, WireError> {
+    let mut out = Vec::new();
+    walk_body(bytes, signature, endian, limits, |value| out.push(value))?;
+    Ok(out)
+}
+
+/// Check the full body without collecting its values.
+pub fn validate_body(
+    bytes: &[u8],
+    signature: &str,
+    endian: Endian,
+    limits: Limits,
+) -> Result<(), WireError> {
+    walk_body(bytes, signature, endian, limits, |_| {})
+}
+
+fn walk_body<'a>(
+    bytes: &'a [u8],
+    signature: &'a str,
+    endian: Endian,
+    limits: Limits,
+    mut visit: impl FnMut(Value<'a>),
+) -> Result<(), WireError> {
     validate_signature(signature)?;
     let mut reader = Reader::new(bytes, endian);
-    let mut out = Vec::new();
     let mut sig = signature.as_bytes();
     while !sig.is_empty() {
         let mut depth = Depth::default();
         let (value, used) = read_one(&mut reader, sig, &mut depth, &limits)?;
-        out.push(value);
+        visit(value);
         sig = sig.get(used..).ok_or(WireError::BadSignature)?;
     }
     if !reader.is_empty() {
         return Err(WireError::TrailingBytes);
     }
-    Ok(out)
+    Ok(())
 }
 
 /// A marshaller.
@@ -928,10 +949,12 @@ pub struct Writer {
 
 impl Writer {
     pub fn new(endian: Endian) -> Self {
-        Self {
-            buf: Vec::new(),
-            endian,
-        }
+        Self::with_storage(endian, Vec::new())
+    }
+
+    pub(crate) fn with_storage(endian: Endian, mut buf: Vec<u8>) -> Self {
+        buf.clear();
+        Self { buf, endian }
     }
 
     pub fn len(&self) -> usize {
