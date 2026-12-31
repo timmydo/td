@@ -527,18 +527,28 @@ fn write_marker(path: &str, power: Power) -> io::Result<()> {
 /// filesystems unmounted and no services is the outcome I6 exists to prevent.
 /// Reboot is the recoverable end of that choice.
 fn read_marker(path: &str) -> Option<Power> {
-    let text = match std::fs::read_to_string(path) {
+    let mut buf = Vec::new();
+    let admission = td_alloc::Alloc::UNLIMITED;
+    let text = match std::fs::File::open(path)
+        .and_then(|file| crate::control::read_text(file, &mut buf, &admission))
+    {
         Ok(text) => text,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
         Err(e) => {
-            log(&format!("{path}: {e}; resuming the shutdown as a reboot"));
+            if e.kind() == io::ErrorKind::OutOfMemory {
+                crate::emit_err("td-svc: no storage for shutdown marker, resuming as reboot\n");
+            } else {
+                crate::logs::log_fmt(format_args!(
+                    "{path}: {e}; resuming the shutdown as a reboot"
+                ));
+            }
             return Some(Power::Reboot);
         }
     };
     match Power::parse(text.trim()) {
         Some(power) => Some(power),
         None => {
-            log(&format!(
+            crate::logs::log_fmt(format_args!(
                 "{path}: does not name a power action; resuming as a reboot"
             ));
             Some(Power::Reboot)
@@ -1079,6 +1089,29 @@ struct Shutdown {
     cursor: usize,
     /// The service being stopped now, and when to give up on it.
     current: Option<(usize, Instant)>,
+}
+
+impl Shutdown {
+    /// Retired units follow the declared slots, so none of these
+    /// indices can already be in the start order.
+    /// On refusal, leave the supervisor's order intact.
+    fn append_retired(
+        services: &[Service],
+        walk: &mut Vec<usize>,
+        admission: &td_alloc::Alloc,
+    ) -> Result<(), td_alloc::Error> {
+        let planned = walk.len();
+        for (index, service) in services.iter().enumerate() {
+            if service.retired
+                && service.is_up()
+                && td_alloc::push_in(admission, walk, index).is_err()
+            {
+                walk.truncate(planned);
+                return Err(td_alloc::Error);
+            }
+        }
+        Ok(())
+    }
 }
 
 pub struct Runtime {
@@ -2468,6 +2501,16 @@ impl Runtime {
         power: Power,
         out: &mut impl std::fmt::Write,
     ) -> std::fmt::Result {
+        let admission = td_alloc::Alloc::UNLIMITED;
+        self.begin_shutdown_in(power, out, &admission)
+    }
+
+    fn begin_shutdown_in(
+        &mut self,
+        power: Power,
+        out: &mut impl std::fmt::Write,
+        admission: &td_alloc::Alloc,
+    ) -> std::fmt::Result {
         if let Some(existing) = &self.shutdown {
             // Not an error. Two presses, or a greeter and a park handshake
             // racing, are the ordinary way this arrives twice.
@@ -2477,22 +2520,14 @@ impl Runtime {
                 existing.power.as_str()
             );
         }
-        // Do not publish the marker until the whole walk is available.
-        let admission = td_alloc::Alloc::UNLIMITED;
-        let Ok(mut walk) = td_alloc::copy_vec(&admission, &self.order) else {
+        // The start order is no longer needed once the marker commits.
+        let planned = self.order.len();
+        if Shutdown::append_retired(&self.services, &mut self.order, admission).is_err() {
             return out.write_str(crate::control::UNAVAILABLE);
-        };
-        for (index, service) in self.services.iter().enumerate() {
-            if service.retired
-                && service.is_up()
-                && !walk.contains(&index)
-                && td_alloc::push_in(&admission, &mut walk, index).is_err()
-            {
-                return out.write_str(crate::control::UNAVAILABLE);
-            }
         }
         crate::logs::record(format_args!("{}: writing shutdown marker", power.as_str()));
         if let Err(e) = write_marker(&self.marker_path, power) {
+            self.order.truncate(planned);
             crate::logs::record(format_args!(
                 "{}: shutdown marker failed: {e}",
                 power.as_str()
@@ -2507,7 +2542,7 @@ impl Runtime {
         crate::logs::log_fmt(format_args!("{}: stopping every service", power.as_str()));
         self.shutdown = Some(Shutdown {
             power,
-            walk,
+            walk: std::mem::take(&mut self.order),
             cursor: 0,
             current: None,
         });
@@ -2541,7 +2576,7 @@ impl Runtime {
                     return None;
                 }
                 if let Some(service) = self.services.get(index) {
-                    log(&format!(
+                    crate::logs::log_fmt(format_args!(
                         "{}: did not stop in time; going on without it",
                         service.unit.name
                     ));
@@ -2557,16 +2592,21 @@ impl Runtime {
             })
         }) {
             cursor = next;
-            let Some(name) = self.services.get(index).map(|s| s.unit.name.clone()) else {
+            let Some(service) = self.services.get(index) else {
                 continue;
             };
+            // The table limits every name. The saved index, independent
+            // of this diagnostic copy, identifies the service to stop.
+            let mut text = [0; td_svc_model::values::MAX_LEAF_NAME];
+            let name = td_alloc::format_into(&mut text, format_args!("{}", service.unit.name))
+                .unwrap_or("<service>");
             crate::logs::record(format_args!("{}: stopping {name}", power.as_str()));
             let mut note = [0; 4096];
-            let reply = local_note(&mut note, |out| self.control_stop_into(&name, false, out));
+            let reply = local_note(&mut note, |out| self.stop_at_into(index, name, false, out));
             if let Some(why) = reply.strip_prefix("error: ") {
                 // A stop that could not be sent is not a reason to wait out a
                 // deadline for it.
-                log(&format!("{name}: {}", why.trim_end()));
+                crate::logs::log_fmt(format_args!("{name}: {}", why.trim_end()));
                 continue;
             }
             let bound = self
@@ -2827,29 +2867,22 @@ impl Runtime {
         }
     }
 
-    /// Every live capture, for the shutdown close.
-    fn captures(&self) -> Vec<Arc<crate::logs::Capture>> {
-        self.services
-            .iter()
-            .filter_map(|service| service.log.clone())
-            .chain(crate::logs::supervisor_capture())
-            .collect()
-    }
-
-    /// Release every `/var` log handle, and name what would not let go.
-    ///
-    /// Split out of `finish_shutdown` so it can be tested — `finish_shutdown`
-    /// execs and does not return, and this is the step that decides whether
-    /// `umount /var` succeeds.
-    fn close_logs(&mut self) -> Vec<String> {
-        let stuck = crate::logs::close_all(&self.captures(), LOG_CLOSE_GRACE);
-        for name in &stuck {
-            log(&format!(
+    /// Borrow the writers for all passes, including the supervisor's.
+    /// No allocation may stand between shutdown and closing /var.
+    fn close_logs(&self) -> usize {
+        let own = crate::logs::supervisor_capture();
+        let captures = || {
+            self.services
+                .iter()
+                .filter_map(|service| service.log.as_deref())
+                .chain(own.as_deref())
+        };
+        crate::logs::close_all(captures, LOG_CLOSE_GRACE, |name| {
+            crate::logs::log_fmt(format_args!(
                 "{name}: its log writer did not close in time; if /var will not \
                  unmount, this is why"
             ));
-        }
-        stuck
+        })
     }
 
     /// Kill whatever a previous supervisor started, before starting anything.
@@ -3218,14 +3251,14 @@ impl Runtime {
             return;
         };
         let path = &self.marker_path;
-        log(&format!(
+        crate::logs::log_fmt(format_args!(
             "{path} found: an earlier shutdown did not finish; resuming"
         ));
         // A fresh process has nothing retired: this table has never been
         // reloaded, so the start order IS everything there is to stop.
         self.shutdown = Some(Shutdown {
             power,
-            walk: self.order.clone(),
+            walk: std::mem::take(&mut self.order),
             cursor: 0,
             current: None,
         });
@@ -3579,6 +3612,16 @@ impl Runtime {
         let Some(index) = self.index_of(name) else {
             return unknown(out, name);
         };
+        self.stop_at_into(index, name, then_start, out)
+    }
+
+    fn stop_at_into(
+        &mut self,
+        index: usize,
+        name: &str,
+        then_start: bool,
+        out: &mut impl std::fmt::Write,
+    ) -> std::fmt::Result {
         let Some(service) = self.services.get(index) else {
             return unknown(out, name);
         };
@@ -6384,7 +6427,14 @@ mod tests {
         assert_eq!(keep.unit.argv, ["/new"]);
         assert!(keep.log.is_none());
         assert!(rt.lookup("removed").is_none());
-        assert!(crate::logs::close_all(&[capture], Duration::from_secs(5)).is_empty());
+        assert_eq!(
+            crate::logs::close_all(
+                || std::iter::once(capture.as_ref()),
+                Duration::from_secs(5),
+                |_| {}
+            ),
+            0
+        );
     }
 
     #[test]
@@ -6756,7 +6806,7 @@ mod tests {
         // The writer syncs every line, which under I/O load can outlast the
         // close grace on its own; time only the stop of an idle writer.
         crate::logs::supervisor_capture().unwrap().wait_idle();
-        assert!(rt.close_logs().is_empty());
+        assert_eq!(rt.close_logs(), 0);
         assert!(crate::logs::supervisor_capture().unwrap().is_closed());
         let log = std::fs::read_to_string(path).unwrap();
         assert_eq!(log.matches("did not answer").count(), 1, "{log}");
@@ -6829,6 +6879,85 @@ mod tests {
             "an unreadable marker must resume, not park"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shutdown_walk_refusal_never_publishes_a_partial_marker_or_list() {
+        let dir = td_fs::TempDir::new("td-svc-shutdown-walk").unwrap();
+        let mut rt = runtime("[a]\ntype=oneshot\nexec=/x\n");
+        rt.marker_path = dir.path().join("shutdown").to_str().unwrap().to_string();
+        // Simulate live retired units whose stops are already in flight.
+        for i in 0..10 {
+            let mut old = Service::new(Unit {
+                name: format!("old-{i}"),
+                ..Unit::default()
+            });
+            old.retired = true;
+            old.stopping = true;
+            rt.services.push(old);
+        }
+        let before = rt.control("status");
+        let mut reply = String::new();
+        rt.begin_shutdown_in(Power::Off, &mut reply, &td_alloc::Alloc::new(1))
+            .unwrap();
+        assert_eq!(reply, crate::control::UNAVAILABLE);
+        assert_eq!(rt.control("status"), before);
+        assert_eq!(rt.order, [0]);
+        assert!(rt.shutdown.is_none());
+        assert_eq!(read_marker(&rt.marker_path), None);
+        // Force the marker write itself to fail after every index fits.
+        let staging = dir.path().join("shutdown.new");
+        std::fs::create_dir(&staging).unwrap();
+        assert!(rt.control("poweroff").contains("nothing has been stopped"));
+        assert_eq!(rt.order, [0]);
+        assert_eq!(rt.control("status"), before);
+        assert!(rt.shutdown.is_none());
+        assert_eq!(read_marker(&rt.marker_path), None);
+        std::fs::remove_dir(staging).unwrap();
+        let requested = rt.control("poweroff");
+        assert_eq!(requested, "poweroff requested\n");
+        assert_eq!(read_marker(&rt.marker_path), Some(Power::Off));
+        assert_eq!(
+            rt.shutdown.as_ref().unwrap().walk,
+            (0..11).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn resumed_shutdown_reuses_start_order_storage() {
+        let dir = td_fs::TempDir::new("td-svc-resume-walk").unwrap();
+        let mut rt = runtime(
+            "[after]\ntype=oneshot\nexec=/after\nafter=first\n\
+                            [first]\ntype=oneshot\nexec=/first\n",
+        );
+        rt.marker_path = dir.path().join("shutdown").to_str().unwrap().to_string();
+        write_marker(&rt.marker_path, Power::Halt).unwrap();
+        let start = rt.order.as_ptr();
+        rt.resume_if_marked();
+        let state = rt.shutdown.as_ref().unwrap();
+        assert_eq!(state.power, Power::Halt);
+        assert_eq!(state.walk, [1, 0]);
+        assert_eq!(
+            state.walk.as_ptr(),
+            start,
+            "resumed walk cloned startup storage"
+        );
+    }
+
+    #[test]
+    fn stopping_declared_services_needs_no_second_walk() {
+        let dir = td_fs::TempDir::new("td-svc-declared-walk").unwrap();
+        let mut rt = runtime("[a]\ntype=oneshot\nexec=/x\n");
+        rt.marker_path = dir.path().join("shutdown").to_str().unwrap().to_string();
+        let start = rt.order.as_ptr();
+        let mut reply = String::new();
+        rt.begin_shutdown_in(Power::Off, &mut reply, &td_alloc::Alloc::new(0))
+            .unwrap();
+        assert_eq!(reply, "poweroff requested\n");
+        assert_eq!(read_marker(&rt.marker_path), Some(Power::Off));
+        let state = rt.shutdown.as_ref().unwrap();
+        assert_eq!(state.walk, [0]);
+        assert_eq!(state.walk.as_ptr(), start);
     }
 
     /// The marker goes down BEFORE the first service is stopped.
@@ -7608,7 +7737,7 @@ mod tests {
         }
         let _ = log_reaches(&path, &["hello"]);
         let stuck = rt.close_logs();
-        assert!(stuck.is_empty(), "a writer would not let go: {stuck:?}");
+        assert_eq!(stuck, 0, "a writer would not let go");
         let held = std::fs::read_dir("/proc/self/fd")
             .map(|entries| {
                 entries.flatten().any(|entry| {
@@ -7628,7 +7757,7 @@ mod tests {
     /// The `Service` is the last holder of that handle, so a writer left
     /// running waits forever on a queue nothing can reach — still holding the
     /// `/var` descriptor that makes `umount` fail, and no longer reachable
-    /// from `captures()` for the shutdown to stop.
+    /// from `close_logs()` for the shutdown to stop.
     #[test]
     fn a_service_dropped_by_a_reload_takes_its_log_writer_with_it() {
         let dir = log_scratch("reload-drop");

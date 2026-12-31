@@ -1186,12 +1186,11 @@ gets EPIPE. That is the better of the two failures still available.)
 
 **A reload retires a capture it no longer owns.** Two cases, both of which
 would otherwise leave a writer waiting forever on a queue nothing can reach —
-still holding the `/var` descriptor, and no longer reachable from `captures()`
-for `close_logs` to stop. A service DROPPED by a reload is the last holder of
-its handle. A service whose `log=` or `console=` CHANGED is keyed to a
-destination that is no longer the one the table names, so keeping it would send
-output to the previous file and make the reload silently not apply; it is
-retired and the next start opens the new one. Retiring does not wait for the
+still holding the `/var` descriptor and no longer reachable from the
+service list for `close_logs` to stop. A service dropped by a reload is
+the last holder of its handle. If `log=` or `console=` changes, keeping
+the writer would send output to the old destination. Reload retires
+the old writer and the next start opens the new one. Retiring does not wait for the
 writer: the main loop is answering a control request, and a wedged filesystem
 must not hold the supervisor there.
 
@@ -1237,8 +1236,10 @@ Two ordering rules:
   marker on a failed unmount, and the boot oracle greps for that marker — so
   a stray handle presents as a mount bug. `close_logs` asks every writer to
   finish and waits `LOG_CLOSE_GRACE` (3s) for all of them together, then
-  proceeds regardless and NAMES what would not let go. Best-effort by
-  nature: a writer wedged in `write(2)` on a stalled filesystem still holds
+  proceeds regardless and names what would not let go. Each pass borrows
+  the writers directly and reports overdue writers one at a time.
+  Neither stopping them nor waiting requires storage for another list.
+  A writer wedged in `write(2)` on a stalled filesystem still holds
   its fd after the deadline abandons it, and blocking the shutdown on it
   would trade a lost log for a machine that never powers off. The marker
   tripwire is what catches that case, and the named service is what saves
@@ -1426,6 +1427,16 @@ longer declared. A `reload` cannot change the walk underneath the teardown
 because `reload` is refused once the transition has begun. The service
 model walks the saved order backwards from the supervisor's cursor and
 asks about liveness only for units still ahead of it.
+
+The transition reuses the start order. Before writing the marker the
+event loop appends the live retired indices through `td-alloc`. The
+declared and retired slots are disjoint (§3). Refused storage or a
+failed marker write truncates the order back to its original length
+and leaves supervision active. Once committed, shutdown owns the order.
+A replacement supervisor moves its fresh order into the resumed walk
+without copying it. Each step addresses the saved index and formats
+the unit name in fixed scratch. Process and cgroup inspection in the
+stop path still have separate storage needs.
 
 Reload's other half of that bookkeeping: a removed unit that is NOT running is
 dropped immediately rather than kept as a corpse. Keeping it would leak a

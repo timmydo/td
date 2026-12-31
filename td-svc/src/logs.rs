@@ -803,29 +803,31 @@ fn drain_lines(mut stream: impl io::Read, capture: &Capture) {
     }
 }
 
-/// Close every capture's file, waiting up to `within` for the writers.
-///
-/// Returns the names still holding a file when the deadline passed, which is
-/// exactly the set that can make `umount /var` fail — worth naming on the
-/// console, because the symptom otherwise appears much later and looks like a
-/// mount bug rather than a log one.
-pub fn close_all(captures: &[Arc<Capture>], within: Duration) -> Vec<String> {
-    for capture in captures {
+/// Stop every writer, wait once for all of them and report each one
+/// still open at the deadline. Revisit borrowed handles so closing the
+/// files never depends on storage for a second list.
+pub fn close_all<'a, I: Iterator<Item = &'a Capture>>(
+    captures: impl Fn() -> I,
+    within: Duration,
+    mut stuck: impl FnMut(&str),
+) -> usize {
+    for capture in captures() {
         capture.stop();
     }
     if let Some(deadline) = Instant::now().checked_add(within) {
         while Instant::now() < deadline {
-            if captures.iter().all(|capture| capture.is_closed()) {
+            if captures().all(Capture::is_closed) {
                 break;
             }
             std::thread::sleep(Duration::from_millis(10));
         }
     }
-    captures
-        .iter()
-        .filter(|capture| !capture.is_closed())
-        .map(|capture| capture.name.clone())
-        .collect()
+    let mut count = 0;
+    for capture in captures().filter(|capture| !capture.is_closed()) {
+        stuck(&capture.name);
+        count += 1;
+    }
+    count
 }
 
 #[cfg(test)]
@@ -836,6 +838,17 @@ mod tests {
     fn test_capture(name: &str) -> Arc<Capture> {
         let budget = Budget::new(LOG_STORAGE).unwrap();
         Arc::new(Capture::new(name.into(), &budget).unwrap())
+    }
+
+    fn close_all(captures: &[Arc<Capture>], within: Duration) -> Vec<String> {
+        let mut names = Vec::new();
+        let count = super::close_all(
+            || captures.iter().map(Arc::as_ref),
+            within,
+            |name| names.push(name.to_string()),
+        );
+        assert_eq!(count, names.len());
+        names
     }
 
     fn read(path: &str) -> String {
