@@ -484,6 +484,7 @@ impl<'a> Owner<'a> {
         let old = Value::Uint(old.generation);
         let publish = [old, version, digest, epoch].map(Arg::Value);
         let clear = [new, version, epoch].map(Arg::Value);
+        let prune = [Arg::Value(epoch)];
         let (web, receive) = (shown("td_mta_frontend"), shown("td_mta_receive"));
         let sends = [
             Arg::Value(version),
@@ -497,7 +498,7 @@ impl<'a> Owner<'a> {
             ("certificate_bindings_add", &web),
             ("certificate_bindings_add", &receive),
             ("material_bindings_add", &sends),
-            ("materials_prune", &[]),
+            ("materials_prune", &prune),
         ];
         for call in first.iter().chain(&selection) {
             // A call takes no empty list.

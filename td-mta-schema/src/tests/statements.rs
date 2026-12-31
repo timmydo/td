@@ -17,9 +17,9 @@ command seed_selection(generation u64, version bytes(16), content blob,
                        epoch bytes(16))
         for owner {
     insert store_identity (singleton, epoch) values (true, $epoch);
-    insert config_versions (id, length, checksum, content)
+    insert config_versions (id, length, checksum, content, generation, stored_at)
         values ($version, 1, x'0000000000000000000000000000000000000000000000000000000000000000',
-            $content);
+            $content, $generation, 0);
     insert config_selection (singleton, generation, version_id)
         values (true, $generation, $version);
 }
@@ -2940,12 +2940,7 @@ const WITHOUT_EPOCH: &[(&str, &[&str])] = &[
     ),
     (
         "rest on nothing that was read",
-        &[
-            "store_install",
-            "materials_prune",
-            "log_sweep",
-            "service_seen",
-        ],
+        &["store_install", "log_sweep", "service_seen"],
     ),
 ];
 

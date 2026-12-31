@@ -589,6 +589,21 @@ fn a_release_closes_a_copy_that_was_open() {
     });
 }
 
+/// What the old server's services said last is not true of the new one's.
+#[test]
+fn a_release_forgets_what_the_services_said() {
+    with_world(32, |m, db, e, _| {
+        seed_queues(m, e, db);
+        for role in [FRONTEND, "receive", RELAY, "acme", "upkeep"] {
+            let args = vec![s("ready"), a(V::B(true))];
+            ok(m.txn(e, role, &[("service_seen", args)]));
+        }
+        assert_eq!(m.query(e, OWNER, "services", &[]).len(), 5);
+        release_port(m, e, OLD_EPOCH, NEW_EPOCH).unwrap();
+        assert!(m.query(e, OWNER, "services", &[]).is_empty());
+    });
+}
+
 /// A release keeps an account's sequence and a route's generation, so only
 /// the epoch tells that what was read of them is of another store.
 #[test]

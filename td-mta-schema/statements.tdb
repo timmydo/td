@@ -1748,12 +1748,21 @@ command config_version_add(id bytes(16), length u32, checksum bytes(32),
     require one store_identity where singleton = true and epoch = $epoch
         else epoch;
     require none config_versions where id = $id else stale;
-    insert config_versions (id, length, checksum, content)
-        values ($id, $length, $checksum, $content);
+    let selected = select generation from config_selection
+        where singleton = true;
+    insert config_versions (id, length, checksum, content, generation,
+            stored_at, selected_at)
+        values ($id, $length, $checksum, $content, selected.generation + 1,
+            now(), null);
 }
 
 -- Each publication advances the selection by one generation. The
--- service bindings are replaced by a later call of the same Txn.
+-- service bindings are replaced by a later call of the same Txn. The texts
+-- of the last 32 selections stay, this one's included. Selections are
+-- counted and not texts, so one that was stored and never selected takes no
+-- place of them: it goes with those of its generation. One that another
+-- command is about to select is of the generation after this one, so it
+-- stays.
 command selection_publish(expected u64, version bytes(16), source bytes(32),
                           epoch bytes(16)) for owner {
     require one store_identity where singleton = true and epoch = $epoch
@@ -1766,6 +1775,13 @@ command selection_publish(expected u64, version bytes(16), source bytes(32),
     let selected = update config_selection
         set generation = $expected + 1, version_id = $version
         where singleton = true returning generation;
+    update config_versions
+        set generation = $expected + 1, selected_at = now()
+        where id = $version;
+    delete from config_versions using config_versions_generation
+        where generation
+                < case when $expected > 30 then $expected - 30 else 0 end
+        limit 64;
     return selected;
 }
 
@@ -3701,7 +3717,9 @@ command certificate_bindings_add(version bytes(16), login text(64),
 -- stored for a configuration that another command is about to select goes
 -- too; that selection is refused then, since its expected generation is
 -- over.
-command materials_prune() for owner {
+command materials_prune(epoch bytes(16)) for owner {
+    require one store_identity where singleton = true and epoch = $epoch
+        else epoch;
     delete from config_materials
         where not exists(select material_id from material_bindings as b
                 where b.login = 'td_mta_frontend'
@@ -4091,7 +4109,7 @@ command recovery_account(epoch bytes(16), account bytes(16)) for owner {
 -- the barrier. The new epoch may be neither the old one nor all zeros,
 -- and the steps before it must have finished: no pending recipient,
 -- active attempt, route lease or reservation may remain anywhere in the
--- store (all integrity).
+-- store (all integrity). What the services said is the old server's.
 command recovery_release(epoch bytes(16), new_epoch bytes(16)) for owner {
     require one store_identity where singleton = true and epoch = $epoch
         else epoch;
@@ -4114,6 +4132,7 @@ command recovery_release(epoch bytes(16), new_epoch bytes(16)) for owner {
     require none attempt_final_reservations else integrity;
     update queue_expiry_progress set published_at = null
         where singleton = true;
+    delete from services limit 5;
     update store_identity set epoch = $new_epoch where singleton = true;
     update runtime_barrier set blocked = false where singleton = true;
 }

@@ -32,10 +32,10 @@ command s9_mailbox(account bytes(16), id bytes(16), name text(1024),
         values ($account, $id, $name, $parent, null, 0, true, 3);
 }
 command s9_select(version bytes(16), content blob) for owner {
-    insert config_versions (id, length, checksum, content)
+    insert config_versions (id, length, checksum, content, generation, stored_at)
         values ($version, 1,
             x'0000000000000000000000000000000000000000000000000000000000000000',
-            $content);
+            $content, 1, 0);
     update config_selection set version_id = $version, generation = 1
         where singleton = true;
 }

@@ -72,7 +72,7 @@ fn the_index_is_refused_what_it_does_not_need() {
     for (command, args) in [
         ("maintenance_enter", [Value::Bytes(&EPOCH)].as_slice()),
         ("acme_forget", &[text, Value::Bytes(&EPOCH)]),
-        ("materials_prune", &[]),
+        ("materials_prune", &[Value::Bytes(&EPOCH)]),
         ("log_sweep", &[]),
     ] {
         let refused = call(&mut connect(), command, args);

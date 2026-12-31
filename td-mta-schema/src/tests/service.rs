@@ -984,6 +984,7 @@ fn a_secret_goes_with_its_last_binding() {
             let add = ("s7_material", vec![a(id(n)), a(blob_of(b"pass"))]);
             ok(txn_with(m, e, db, OWNER, &[b"pass"], &[add]));
         }
+        let prune = |epoch| ("materials_prune", vec![a(id(epoch))]);
         let left = |m: &mut Mta<'_>, e: &mut Eng<'_>| {
             let known = secrets.clone();
             known
@@ -997,15 +998,14 @@ fn a_secret_goes_with_its_last_binding() {
                 clear_call(1, VERSION),
                 materials_call(VERSION, "td_mta_frontend", ids(&[0x92])),
                 materials_call(VERSION, "td_mta_relay", ids(&[0x92, 0x94])),
-                ("materials_prune", vec![]),
+                prune(EPOCH),
             ],
         ));
         assert_eq!(left(m, e), [0x92, 0x94]);
-        ok(m.txn(
-            e,
-            OWNER,
-            &[clear_call(1, VERSION), ("materials_prune", vec![])],
-        ));
+        // Not in a store that took this one's place.
+        let other = m.txn(e, OWNER, &[prune(EPOCH + 1)]);
+        assert_eq!(other, refused(m, 0, "epoch"));
+        ok(m.txn(e, OWNER, &[clear_call(1, VERSION), prune(EPOCH)]));
         assert_eq!(left(m, e), [0u8; 0]);
     });
 }

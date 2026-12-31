@@ -461,6 +461,14 @@ it names, and selects it, all together or not at all. When a service could not
 work with it, or another command was faster, nothing is changed and the command
 says why.
 
+The store keeps the last 32 texts that were in use, each with the time of its
+selection: enough to see what the last commands changed when something is wrong,
+and what was there before. A text that a command stored and did not get to
+select has no such time, and takes no place of the 32. Older ones go with the
+next change, and so does a password that the text in use does not name.
+No command shows them yet. To undo a change, give the command that does the
+opposite.
+
 Passwords and the certificates of a smart host's own authority are stored
 apart from the text, which names them by number, and certificate keys with the
 certificate. The schema gives the smart host's password to the relay only, and

@@ -50,6 +50,10 @@ query d3_versions() for owner {
     select id, length, checksum, content from config_versions
     order by key limit 64
 }
+query d3_selections() for owner {
+    select id, generation, stored_at, selected_at from config_versions
+    order by key limit 256
+}
 query d3_materials() for owner {
     select id, kind, length, checksum, content from config_materials
     order by key limit 64
@@ -862,6 +866,103 @@ fn publish_call(expected: u64, version: u8, source: u8) -> (&'static str, Vec<A>
             a(id(EPOCH)),
         ],
     )
+}
+
+#[test]
+fn the_last_32_configurations_stay() {
+    with_install(32, |m, db, e, _| {
+        let add = |m: &mut Mta<'_>, e: &mut Eng<'_>, v: u8| {
+            ok(with_body(m, db, e, &[v], |content| {
+                vec![(
+                    "config_version_add",
+                    vec![a(id(v)), u(1), a(bytes(v, 32)), a(content), a(id(EPOCH))],
+                )]
+            }))
+        };
+        let kept = |m: &mut Mta<'_>, e: &Eng<'_>| -> Vec<V> {
+            let rows = m.query(e, OWNER, "d3_versions", &[]);
+            rows.iter().map(|row| row[0].clone()).collect()
+        };
+        for n in 1..=32 {
+            add(m, e, n);
+            ok(m.txn(e, OWNER, &[publish_call(u64::from(n) - 1, n, n)]));
+        }
+        assert_eq!(kept(m, e), (1..=32).map(id).collect::<Vec<_>>());
+        // Of two commands at once one is faster. What the other stored stays
+        // until it is as old as the rest.
+        add(m, e, 0x80);
+        add(m, e, 0x81);
+        ok(m.txn(e, OWNER, &[publish_call(32, 0x80, 0x80)]));
+        let late = m.txn(e, OWNER, &[publish_call(32, 0x81, 0x81)]);
+        assert_eq!(late, refused(m, "stale"));
+        let left = (2..=32).chain([0x80, 0x81]);
+        assert_eq!(kept(m, e), left.map(id).collect::<Vec<_>>());
+        // One that is selected again is the last one again.
+        ok(m.txn(e, OWNER, &[publish_call(33, 2, 2)]));
+        for n in 34..=65u8 {
+            add(m, e, n);
+            ok(m.txn(e, OWNER, &[publish_call(n.into(), n, n)]));
+            let known = kept(m, e);
+            assert_eq!(known.contains(&id(2)), n < 65, "{n}");
+            assert_eq!(known.contains(&id(0x81)), n < 64, "{n}");
+        }
+        assert_eq!(kept(m, e), (34..=65).map(id).collect::<Vec<_>>());
+    });
+}
+
+/// What a command stored and never selected is told from what was in use, and
+/// takes no place of it.
+#[test]
+fn a_configuration_that_was_never_selected_is_told_apart() {
+    with_install(48, |m, db, e, clock| {
+        let add = |m: &mut Mta<'_>, e: &mut Eng<'_>, v: u8| {
+            ok(with_body(m, db, e, &[v], |content| {
+                vec![(
+                    "config_version_add",
+                    vec![a(id(v)), u(1), a(bytes(v, 32)), a(content), a(id(EPOCH))],
+                )]
+            }))
+        };
+        let rows = |m: &mut Mta<'_>, e: &Eng<'_>| m.query(e, OWNER, "d3_selections", &[]);
+        // A hundred commands end between the two steps, and then one does not.
+        for v in 101..=200 {
+            add(m, e, v);
+        }
+        add(m, e, 1);
+        clock.set_wall_ms(NOW + 7);
+        ok(m.txn(e, OWNER, &[publish_call(0, 1, 1)]));
+        let row = |v, selected| vec![id(v), V::U(1), V::T(NOW), selected];
+        let left = (101..=200).map(|v| row(v, V::N));
+        let want: Vec<_> = [row(1, V::T(NOW + 7))].into_iter().chain(left).collect();
+        assert_eq!(rows(m, e), want);
+
+        let used = |m: &mut Mta<'_>, e: &Eng<'_>| -> (Vec<V>, usize) {
+            let rows = rows(m, e);
+            let (used, not): (Vec<_>, Vec<_>) = rows.iter().partition(|row| row[3] != V::N);
+            (used.iter().map(|row| row[0].clone()).collect(), not.len())
+        };
+        let last = |n: u8| {
+            (n.saturating_sub(31).max(1)..=n)
+                .map(id)
+                .collect::<Vec<_>>()
+        };
+        for n in 2..=34u8 {
+            add(m, e, n);
+            ok(m.txn(e, OWNER, &[publish_call(u64::from(n) - 1, n, n)]));
+            let (used, not) = used(m, e);
+            // The 33rd selection has more to delete than it does at once, and
+            // the next one deletes the rest.
+            let old = used.iter().filter(|v| !last(n).contains(v)).count();
+            let kept: Vec<_> = used.into_iter().filter(|v| last(n).contains(v)).collect();
+            assert_eq!(kept, last(n), "{n}");
+            let gone = match n {
+                ..=32 => 101,
+                33 => 101 - 64,
+                _ => 0,
+            };
+            assert_eq!(old + not + usize::from(n <= 32), gone, "{n}");
+        }
+    });
 }
 
 #[test]

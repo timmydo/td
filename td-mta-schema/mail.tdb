@@ -308,14 +308,22 @@ table devices {
     check (revoked_at >= 0),
 }
 
--- A configuration's text.
+-- A configuration's text, when it was stored, and which selection it is. Until
+-- it is selected that is the one it was stored for, which another may become,
+-- and `selected_at` is null.
 table config_versions {
     id bytes(16),
     length u32,
     checksum bytes(32),
     content blob,
+    generation u64,
+    stored_at time,
+    selected_at time?,
     primary key (id),
+    index config_versions_generation (generation),
     check (length >= 1 and length <= 2098176),
+    check (stored_at >= 0),
+    check (selected_at >= 0),
 }
 
 table config_selection {
