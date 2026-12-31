@@ -522,6 +522,65 @@ fn test_triage_plan_and_apply() {
     assert_eq!(text(&e3["mailbox_ids"][0]), "mbox-trash");
 }
 
+/// A folder is renamed and moved, and what named it in the settings is said.
+#[test]
+fn a_folder_is_renamed_and_moved() {
+    let settings = "archive_folder = \"Later\"\n[retention.old]\nfolder = \"Later\"\ndays = 9\n\
+                    [retention.inner]\nfolder = \"Later/Inner\"\ndays = 9\n\
+                    [retention.sent]\nfolder = \"Sent\"\ndays = 9";
+    let mut h = CliHarness::start_with_mail_config(settings);
+    assert!(h.send(json!({"command":"connect", "account":"test"}))["ok"].is_true());
+    assert!(h.send(json!({"command":"create_mailbox", "name":"Later"}))["ok"].is_true());
+    let folder = |h: &mut CliHarness| {
+        let list = h.send(json!({"command":"list_mailboxes"}));
+        let list = list["mailboxes"].as_array().unwrap().iter();
+        let mut list = list.filter(|one| text(&one["id"]) == "mbox-created-1");
+        list.next().unwrap().clone()
+    };
+    assert_eq!(text(&folder(&mut h)["name"]), "Later");
+    let id = "mbox-created-1";
+    assert!(h.send(json!({"command":"create_mailbox", "name":"Inner"}))["ok"].is_true());
+    let inner = json!({"command":"move_mailbox", "mailbox_id":"mbox-created-2", "parent_id":id});
+    let done = h.send(inner);
+    assert_eq!(done["names_not_found"], json!([]), "{done}");
+    let rename = json!({"command":"rename_mailbox", "mailbox_id":id, "name":"Work"});
+    let done = h.send(rename.clone());
+    assert!(done["ok"].is_true(), "{done}");
+    // One inside it is not found by its path either.
+    assert_eq!(done["names_not_found"], json!(["Later", "Later/Inner"]));
+    assert_eq!(text(&folder(&mut h)["name"]), "Work");
+    // Nothing found it by the name that it loses now.
+    assert_eq!(h.send(rename)["names_not_found"], json!([]));
+
+    let into =
+        |parent: Value| json!({"command":"move_mailbox", "mailbox_id":id, "parent_id":parent});
+    let done = h.send(into(json!("mbox-inbox")));
+    assert!(done["ok"].is_true(), "{done}");
+    assert_eq!(text(&folder(&mut h)["parent_id"]), "mbox-inbox");
+    assert!(h.send(into(Value::Null))["ok"].is_true());
+    assert!(folder(&mut h)["parent_id"].is_null());
+
+    for (command, why) in [
+        (
+            json!({"command":"move_mailbox", "mailbox_id":id}),
+            "parent_id",
+        ),
+        (json!({"command":"rename_mailbox", "mailbox_id":id}), "name"),
+        (
+            json!({"command":"rename_mailbox", "name":"x"}),
+            "mailbox_id",
+        ),
+        (
+            json!({"command":"rename_mailbox", "mailbox_id":"gone", "name":"x"}),
+            "not there any more",
+        ),
+    ] {
+        let answer = h.send(command);
+        assert!(!answer["ok"].is_true(), "{answer}");
+        assert!(text(&answer["error"]).contains(why), "{answer}");
+    }
+}
+
 #[test]
 fn read_only_discovery_keeps_reads_and_refuses_remote_mutations() {
     let mut h = CliHarness::start();
@@ -534,6 +593,7 @@ fn read_only_discovery_keeps_reads_and_refuses_remote_mutations() {
         json!({"command":"flag", "id":"email-002"}),
         json!({"command":"move_email", "id":"email-002", "to_mailbox_id":"mbox-archive"}),
         json!({"command":"create_mailbox", "name":"Refused"}),
+        json!({"command":"rename_mailbox", "mailbox_id":"mbox-archive", "name":"Refused"}),
     ] {
         let answer = h.send(command);
         assert!(!answer["ok"].is_true(), "{answer}");

@@ -770,6 +770,14 @@ impl Reader {
         self.ask(page)["emails"].as_array().unwrap().to_vec()
     }
 
+    /// The folder with this name.
+    fn named(&mut self, name: &str) -> Json {
+        let folders = self.ask(json!({"command": "list_mailboxes"}));
+        let mut folders = folders["mailboxes"].as_array().unwrap().iter();
+        let own = folders.find(|folder| folder["name"] == json!(name));
+        own.unwrap().clone()
+    }
+
     /// Each folder's name and role, by name.
     fn roles(&mut self) -> Vec<(String, Option<String>)> {
         let folders = self.ask(json!({"command": "list_mailboxes"}));
@@ -1081,6 +1089,24 @@ fn a_message_comes_in_and_its_answer_goes_out() {
             // A folder has no role for its name.
             reader.ask(json!({"command": "create_mailbox", "name": "trash"}));
             let own = FOLDERS.map(|(name, role)| (name.into(), role.map(str::to_owned)));
+            assert_eq!(reader.roles(), own);
+            // It gets another name and another place, and both back.
+            let id = reader.named("trash")["id"].clone();
+            let into = reader.named("Archive")["id"].clone();
+            let rename =
+                |name| json!({"command": "rename_mailbox", "mailbox_id": id, "name": name});
+            let put =
+                |into| json!({"command": "move_mailbox", "mailbox_id": id, "parent_id": into});
+            reader.ask(rename("Kept"));
+            reader.ask(put(&into));
+            assert_eq!(reader.named("Kept")["parent_id"], into);
+            let refused = reader.tell(&json!({
+                "command": "move_mailbox", "mailbox_id": into, "parent_id": id
+            }));
+            let why = refused["error"].as_str().unwrap();
+            assert!(why.contains("cannot go into itself"), "{refused}");
+            reader.ask(put(&Json::Null));
+            reader.ask(rename("trash"));
             assert_eq!(reader.roles(), own);
         }
         let waiting = place.told("status", b"").1;

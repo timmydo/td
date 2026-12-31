@@ -739,6 +739,13 @@ pub fn resolve_mailbox_id(name: &str, mailboxes: &[Mailbox]) -> Option<String> {
     None
 }
 
+/// Whether `name` found a folder before a change and no longer finds that one.
+/// A path also loses its folder by a change of one around it.
+pub fn loses(name: &str, before: &[Mailbox], after: &[Mailbox]) -> bool {
+    let found = resolve_mailbox_id(name, before);
+    found.is_some() && found != resolve_mailbox_id(name, after)
+}
+
 /// Execute rule applications against the JMAP server.
 /// Returns the set of email IDs that were moved or deleted (removed from current mailbox).
 #[allow(dead_code)]
@@ -1531,6 +1538,46 @@ flag = true
             resolve_mailbox_id("INBOX/Alerts", &mailboxes),
             Some("mbox-alerts".to_string())
         );
+    }
+
+    #[test]
+    fn a_name_loses_its_folder_with_a_change_around_it() {
+        let folder = |id: &str, name: &str, parent: Option<&str>, role: Option<&str>| Mailbox {
+            id: id.to_string(),
+            name: name.to_string(),
+            parent_id: parent.map(str::to_string),
+            role: role.map(str::to_string),
+            total_emails: 0,
+            unread_emails: 0,
+            sort_order: 0,
+        };
+        let all = |work: &str, around, other: &str| {
+            [
+                folder("1", work, around, None),
+                folder("2", "Deep", Some("1"), None),
+                folder("3", "Below", Some("2"), None),
+                folder("4", other, None, None),
+                folder("5", "Bin", None, Some("trash")),
+            ]
+        };
+        let before = all("Work", None, "Other");
+        let names = [
+            "Work",
+            "Work/Deep",
+            "Work/Deep/Below",
+            "Deep",
+            "trash",
+            "gone",
+        ];
+        let lost = |after: [Mailbox; 5]| names.map(|name| loses(name, &before, &after));
+        assert_eq!(lost(all("Work", None, "Other")), [false; 6]);
+        let renamed = lost(all("Office", None, "Other"));
+        assert_eq!(renamed, [true, true, true, false, false, false]);
+        let moved = lost(all("Work", Some("4"), "Other"));
+        assert_eq!(moved, [false, true, true, false, false, false]);
+        // Another folder that is found instead is not the one that was meant.
+        let hidden = lost(all("Work", None, "trash"));
+        assert_eq!(hidden, [false, false, false, false, true, false]);
     }
 
     #[test]

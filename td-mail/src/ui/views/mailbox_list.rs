@@ -1,7 +1,7 @@
 use crate::backend::{BackendCommand, BackendResponse, RetentionCandidate};
 use crate::compose;
 use crate::config::RetentionPolicyConfig;
-use crate::jmap::types::Mailbox;
+use crate::jmap::types::{Mailbox, MailboxEdit};
 use crate::ui::input::{Key, Menu};
 use crate::ui::views::email_list::{CachedEmailListState, EmailListView};
 use crate::ui::views::retention_preview::RetentionPreviewView;
@@ -40,6 +40,9 @@ const KEYS: &[Key] = &[
 ];
 const CREATE_LABELS: &[&str] = &["Create", "Cancel"];
 const CREATE_KEYS: &[Key] = &[Key::Enter, Key::Escape];
+const RENAME_LABELS: &[&str] = &["Rename", "Cancel"];
+const MOVE_LABELS: &[&str] = &["Move into it", "To the top level", "Cancel"];
+const MOVE_KEYS: &[Key] = &[Key::Enter, Key::Char('t'), Key::Escape];
 const DELETE_LABELS: &[&str] = &["Delete", "Cancel"];
 const DELETE_KEYS: &[Key] = &[Key::Char('y'), Key::Escape];
 /// The question before the retention rules' mail is deleted for good, and
@@ -70,6 +73,22 @@ const SETUP_KEYS: &[Key] = &[Key::Enter, Key::Escape];
 enum SetupStep {
     Server,
     Address,
+}
+
+/// The folder being changed, by its id.
+enum Editing {
+    /// Its new name is typed.
+    Name(String),
+    /// The cursor picks the folder that it goes into.
+    Place(String),
+}
+
+impl Editing {
+    fn id(&self) -> &str {
+        match self {
+            Editing::Name(id) | Editing::Place(id) => id,
+        }
+    }
 }
 
 /// What the mailbox list knows of its account, to say why it shows no
@@ -259,6 +278,24 @@ fn unreachable_text(account: &str, setup: &AccountSetup, error: &str) -> String 
     text
 }
 
+/// That a folder was changed, and which names in the configuration no longer
+/// find their folder.
+fn edited_text(
+    storage: &td_alloc::Alloc,
+    lost: &[String],
+) -> Result<String, td_alloc::FormatError> {
+    let mut text = td_alloc::format_in(storage, format_args!("The folder was changed"))?;
+    let mut before = ". In the rules or settings these no longer find their folder: ";
+    for name in lost {
+        td_alloc::write_fmt_in(storage, &mut text, format_args!("{before}'{name}'"))?;
+        before = ", ";
+    }
+    if !lost.is_empty() {
+        td_alloc::write_fmt_in(storage, &mut text, format_args!(". Change them there"))?;
+    }
+    Ok(text)
+}
+
 pub struct MailboxListView {
     cmd_tx: mpsc::Sender<BackendCommand>,
     from_address: String,
@@ -281,7 +318,9 @@ pub struct MailboxListView {
     reconnect_noted: bool,
     pending_retention_preview: Option<Vec<RetentionCandidate>>,
     create_mode: bool,
+    /// The name being typed, of a new folder or of one that is renamed.
     create_input: String,
+    editing: Option<Editing>,
     delete_confirm_mode: bool,
     /// The retention rules' mail is asked about, to be deleted for good.
     expire_asked: bool,
@@ -335,6 +374,7 @@ impl MailboxListView {
             pending_retention_preview: None,
             create_mode: false,
             create_input: String::new(),
+            editing: None,
             delete_confirm_mode: false,
             expire_asked: false,
             last_refreshed: None,
@@ -510,8 +550,12 @@ impl MailboxListView {
         self.loading = false;
     }
 
+    /// The folders with a role first, and the others so that each stands
+    /// before those inside it.
     pub fn sort_mailboxes(mailboxes: &mut [Mailbox]) {
-        mailboxes.sort_by(|a, b| {
+        let all = mailboxes.to_vec();
+        let storage = td_alloc::Alloc::UNLIMITED;
+        mailboxes.sort_by_cached_key(|mailbox| {
             let rank = |m: &Mailbox| -> u32 {
                 match m.role.as_deref() {
                     Some("inbox") => 0,
@@ -524,14 +568,154 @@ impl MailboxListView {
                     None => 7,
                 }
             };
-            let ra = rank(a);
-            let rb = rank(b);
-            if ra != rb {
-                ra.cmp(&rb)
-            } else {
-                a.name.to_lowercase().cmp(&b.name.to_lowercase())
-            }
+            // `/` stands behind the space and the `-` that a name may have.
+            let path = mailbox.path(&all, &storage).unwrap_or_default();
+            let path = path.chars().map(|c| if c == '/' { '\0' } else { c });
+            let path: String = path.flat_map(char::to_lowercase).collect();
+            (rank(mailbox), path)
         });
+    }
+
+    /// How the folder is shown: behind those around it.
+    fn path(&self, mailbox: &Mailbox) -> String {
+        let storage = td_alloc::Alloc::UNLIMITED;
+        let path = mailbox.path(&self.mailboxes, &storage);
+        strip_newlines(&path.unwrap_or_default())
+    }
+
+    /// What is being changed, and the folder.
+    fn edited(&self) -> Option<(&Editing, &Mailbox)> {
+        let editing = self.editing.as_ref()?;
+        let folder = self.mailboxes.iter().find(|m| m.id == editing.id())?;
+        Some((editing, folder))
+    }
+
+    /// The change asked for of the folder at the cursor begins.
+    fn begin_edit(
+        &mut self,
+        admission: &td_alloc::Alloc,
+        kind: fn(String) -> Editing,
+    ) -> Result<(), td_alloc::Error> {
+        let Some(folder) = self.mailboxes.get(self.cursor) else {
+            return Ok(());
+        };
+        let editing = kind(td_alloc::string_in(admission, &folder.id)?);
+        self.create_input = match &editing {
+            Editing::Name(_) => td_alloc::string_in(admission, &folder.name)?,
+            Editing::Place(_) => String::new(),
+        };
+        self.editing = Some(editing);
+        self.status_message = None;
+        Ok(())
+    }
+
+    /// Ask the server for `edit` of the folder `id`, which the cursor is on
+    /// again.
+    fn edit_folder(
+        &mut self,
+        admission: &td_alloc::Alloc,
+        id: String,
+        edit: MailboxEdit,
+    ) -> Result<(), td_alloc::Error> {
+        let policies = self.retention_policies.iter().map(|policy| &policy.folder);
+        let settings = [&self.archive_folder, &self.deleted_folder];
+        let mut named = Vec::new();
+        for name in settings.into_iter().chain(policies) {
+            let name = td_alloc::string_in(admission, name)?;
+            td_alloc::push_in(admission, &mut named, name)?;
+        }
+        self.select_folder(&id);
+        let command = BackendCommand::EditMailbox { id, edit, named };
+        let said = match self.cmd_tx.send(command) {
+            Ok(()) => "Changing the folder...",
+            Err(_) => "The folder was not changed: the account's connection has ended",
+        };
+        self.status_message = td_alloc::string_in(admission, said).ok();
+        Ok(())
+    }
+
+    fn select_folder(&mut self, id: &str) {
+        if let Some(index) = self.mailboxes.iter().position(|m| m.id == id) {
+            self.cursor = index;
+        }
+    }
+
+    /// A key while a folder is renamed or moved; none if it moves the cursor
+    /// as it does in the list.
+    fn edit_key(
+        &mut self,
+        admission: &td_alloc::Alloc,
+        key: Key,
+    ) -> Result<Option<ViewAction>, td_alloc::Error> {
+        let Some(editing) = self.editing.take() else {
+            return Ok(None);
+        };
+        match (editing, key) {
+            // Only Escape leaves a name: a `q` in it is a letter.
+            (Editing::Name(_), Key::Escape) => self.create_input.clear(),
+            (Editing::Name(id), Key::Enter) => {
+                let name = self.create_input.trim();
+                if name.is_empty() {
+                    let why = "A folder needs a name";
+                    self.status_message = Some(td_alloc::string_in(admission, why)?);
+                    self.editing = Some(Editing::Name(id));
+                } else {
+                    let name = MailboxEdit::Name(td_alloc::string_in(admission, name)?);
+                    self.create_input.clear();
+                    self.edit_folder(admission, id, name)?;
+                }
+            }
+            (editing @ Editing::Name(_), key) => {
+                self.editing = Some(editing);
+                match key {
+                    Key::Backspace => {
+                        self.create_input.pop();
+                    }
+                    Key::Char(c) => {
+                        let mut bytes = [0; 4];
+                        let typed = c.encode_utf8(&mut bytes);
+                        td_alloc::push_str_in(admission, &mut self.create_input, typed)?;
+                    }
+                    _ => {}
+                }
+            }
+            (Editing::Place(id), Key::Escape | Key::Char('q')) => self.select_folder(&id),
+            (Editing::Place(id), Key::Char('t')) => {
+                self.edit_folder(admission, id, MailboxEdit::Parent(None))?;
+            }
+            (Editing::Place(id), Key::Enter) => {
+                if let Some(outer) = self.mailboxes.get(self.cursor) {
+                    let outer = td_alloc::string_in(admission, &outer.id)?;
+                    self.edit_folder(admission, id, MailboxEdit::Parent(Some(outer)))?;
+                }
+            }
+            // A press picks the row and opens nothing.
+            (editing @ Editing::Place(_), Key::Click(index)) => {
+                self.editing = Some(editing);
+                if index < self.mailboxes.len() {
+                    self.cursor = index;
+                }
+            }
+            (editing @ Editing::Place(_), key) => {
+                self.editing = Some(editing);
+                let moves = matches!(
+                    key,
+                    Key::Char('n' | 'j' | 'p' | 'k')
+                        | Key::Down
+                        | Key::Up
+                        | Key::PageDown
+                        | Key::PageUp
+                        | Key::Home
+                        | Key::End
+                        | Key::ScrollUp
+                        | Key::ScrollDown
+                );
+                if moves {
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(Some(ViewAction::Continue))
     }
 
     /// The window's title: the account when there is more than one to
@@ -539,11 +723,19 @@ impl MailboxListView {
     /// the title asks the question.
     fn title(&self) -> String {
         if self.delete_confirm_mode {
-            let name = self
-                .mailboxes
-                .get(self.cursor)
-                .map_or("(unknown)", |m| m.name.as_str());
+            let folder = self.mailboxes.get(self.cursor);
+            let name = folder.map(|folder| self.path(folder));
+            let name = name.as_deref().unwrap_or("(unknown)");
             return format!("Delete folder '{}'?", name);
+        }
+        if let Some((editing, folder)) = self.edited() {
+            let storage = td_alloc::Alloc::UNLIMITED;
+            let name = self.path(folder);
+            let title = match editing {
+                Editing::Name(_) => format_args!("Rename folder '{name}'"),
+                Editing::Place(_) => format_args!("Move folder '{name}' into which?"),
+            };
+            return td_alloc::format_in(&storage, title).unwrap_or_default();
         }
         let title = if self.account_names.len() > 1 {
             format!("Mail - {}", self.current_account)
@@ -570,7 +762,7 @@ impl MailboxListView {
             String::new()
         };
         Row {
-            label: strip_newlines(&mailbox.name),
+            label: self.path(mailbox),
             meta,
             marked: mailbox.unread_emails > 0,
         }
@@ -592,6 +784,14 @@ impl MailboxListView {
                 SetupStep::Server => "Server | Enter:next Esc:cancel".to_string(),
                 SetupStep::Address => "Address | Enter:save Esc:cancel".to_string(),
             }
+        } else if let Some((editing, _)) = self.edited() {
+            let keys = match editing {
+                Editing::Name(_) => "New name | Enter:rename Esc:cancel",
+                Editing::Place(_) => {
+                    "n/p:pick the folder to move it into Enter:move t:to the top level Esc:cancel"
+                }
+            };
+            td_alloc::string_in(&td_alloc::Alloc::new(1), keys).unwrap_or_default()
         } else if self.create_mode {
             "New folder name | Enter:create Esc:cancel".to_string()
         } else if self.delete_confirm_mode {
@@ -607,7 +807,7 @@ impl MailboxListView {
             format!("Not set up |{account_hint} ?:help q:quit")
         } else if self.loading {
             format!(
-                "Loading... | q:quit g:refresh c:compose D:drafts +:new-folder d:delete-folder u:read-all x:list-old-mail X:delete-old-mail{}",
+                "Loading... | q:quit g:refresh c:compose D:drafts +:new-folder r:rename m:move d:delete-folder u:read-all x:list-old-mail X:delete-old-mail{}",
                 account_hint
             )
         } else if self.mailboxes.is_empty() {
@@ -617,7 +817,7 @@ impl MailboxListView {
             )
         } else {
             format!(
-                "{}/{} | q:quit n/p:navigate RET:open g:refresh c:compose D:drafts +:new-folder d:delete-folder u:read-all x:list-old-mail X:delete-old-mail ?:help{}",
+                "{}/{} | q:quit n/p:navigate RET:open g:refresh c:compose D:drafts +:new-folder r:rename m:move d:delete-folder u:read-all x:list-old-mail X:delete-old-mail ?:help{}",
                 self.cursor + 1,
                 self.mailboxes.len(),
                 account_hint,
@@ -680,6 +880,7 @@ impl View for MailboxListView {
         // A name being typed or a delete being asked is left, unconfirmed,
         // so the Return opens the folder and confirms nothing.
         self.create_mode = false;
+        self.editing = None;
         self.create_input.clear();
         self.delete_confirm_mode = false;
         self.expire_asked = false;
@@ -689,6 +890,7 @@ impl View for MailboxListView {
 
     fn desktop_view(&self) -> Option<&'static str> {
         (!self.delete_confirm_mode
+            && self.editing.is_none()
             && !self.expire_asked
             && !self.create_mode
             && self.setup_step.is_none()
@@ -722,6 +924,11 @@ impl View for MailboxListView {
             (SETUP_LABELS, SETUP_KEYS)
         } else if self.create_mode {
             (CREATE_LABELS, CREATE_KEYS)
+        } else if let Some(editing) = &self.editing {
+            match editing {
+                Editing::Name(_) => (RENAME_LABELS, CREATE_KEYS),
+                Editing::Place(_) => (MOVE_LABELS, MOVE_KEYS),
+            }
         } else if self.delete_confirm_mode {
             (DELETE_LABELS, DELETE_KEYS)
         } else if self.expire_asked {
@@ -748,10 +955,13 @@ impl View for MailboxListView {
                     placeholder: "you@yourdomain",
                     text: &self.setup_input,
                 }),
-                None => self.create_mode.then_some(Entry {
-                    placeholder: "New folder name",
-                    text: &self.create_input,
-                }),
+                None => {
+                    let renaming = matches!(self.editing, Some(Editing::Name(_)));
+                    (self.create_mode || renaming).then_some(Entry {
+                        placeholder: "New folder name",
+                        text: &self.create_input,
+                    })
+                }
             },
             body,
             status: if self.expire_asked {
@@ -765,6 +975,15 @@ impl View for MailboxListView {
     fn handle_key_in(&mut self, admission: &td_alloc::Alloc, key: Key, page: usize) -> ViewAction {
         if let Some(step) = self.setup_step {
             return self.setup_key(step, key);
+        }
+        match self.edit_key(admission, key) {
+            Ok(Some(action)) => return action,
+            Ok(None) => {}
+            // Nothing was asked of the server.
+            Err(_) => {
+                self.editing = None;
+                return ViewAction::Continue;
+            }
         }
         if !self.create_mode && !self.delete_confirm_mode && !self.expire_asked {
             if key == Key::Char('s') && self.may_set_up() {
@@ -902,6 +1121,17 @@ impl View for MailboxListView {
                 self.create_input.clear();
                 ViewAction::Continue
             }
+            Key::Char('r') | Key::Char('m') => {
+                let kind = if key == Key::Char('r') {
+                    Editing::Name
+                } else {
+                    Editing::Place
+                };
+                if self.begin_edit(admission, kind).is_err() {
+                    self.editing = None;
+                }
+                ViewAction::Continue
+            }
             Key::Char('d') => {
                 if !self.mailboxes.is_empty() {
                     self.delete_confirm_mode = true;
@@ -1032,6 +1262,9 @@ impl View for MailboxListView {
                         self.cursor = selected
                             .unwrap_or_else(|| self.cursor.min(mailboxes.len().saturating_sub(1)));
                         self.mailboxes = mailboxes;
+                        if self.edited().is_none() {
+                            self.editing = None;
+                        }
                         self.error = None;
                         self.last_refreshed = Some(SystemTime::now());
                     }
@@ -1115,6 +1348,20 @@ impl View for MailboxListView {
                             Some(format!("Create folder '{}' failed: {}", name, e));
                     }
                 }
+                true
+            }
+            BackendResponse::MailboxEdited(result) => {
+                let storage = td_alloc::Alloc::UNLIMITED;
+                self.status_message = match result {
+                    Ok(lost) => {
+                        self.request_refresh("mailbox_list.mailbox_edited");
+                        edited_text(&storage, lost).ok()
+                    }
+                    Err(why) => {
+                        let why = format_args!("The folder was not changed: {why}");
+                        td_alloc::format_in(&storage, why).ok()
+                    }
+                };
                 true
             }
             BackendResponse::MailboxDeleted { name, result } => {
@@ -1201,6 +1448,7 @@ impl View for MailboxListView {
 
     fn accepts_folder_refresh(&self) -> bool {
         !self.create_mode
+            && self.editing.is_none()
             && !self.delete_confirm_mode
             && !self.expire_asked
             && self.setup_step.is_none()
@@ -1424,6 +1672,154 @@ mod tests {
         view.handle_key(Key::Click(9), 10);
         assert_eq!(view.cursor, 1);
         assert!(view.take_pending_action().is_none());
+    }
+
+    fn nested() -> BackendResponse {
+        let mut work = make_mailbox("m3", "Work", None, 0, 0);
+        let mut deep = make_mailbox("m4", "Deep", None, 0, 0);
+        deep.parent_id = Some("m3".to_string());
+        work.parent_id = None;
+        BackendResponse::Mailboxes(Ok(vec![
+            deep,
+            make_mailbox("m5", "Alpha", None, 0, 0),
+            make_mailbox("m6", "Worker", None, 0, 0),
+            work,
+            make_mailbox("m1", "Inbox", Some("inbox"), 0, 0),
+        ]))
+    }
+
+    fn shown(view: &MailboxListView) -> Vec<String> {
+        rows(view).into_iter().map(|row| row.label).collect()
+    }
+
+    fn selected(view: &MailboxListView) -> String {
+        shown(view)[view.cursor].clone()
+    }
+
+    #[test]
+    fn a_folder_stands_before_those_inside_it() {
+        let inside = |id, name, parent: &str| Mailbox {
+            parent_id: Some(parent.to_string()),
+            ..make_mailbox(id, name, None, 0, 0)
+        };
+        let (mut view, _cmd_rx) = make_view();
+        view.on_response(&BackendResponse::Mailboxes(Ok(vec![
+            make_mailbox("1", "Work 2", None, 0, 0),
+            make_mailbox("2", "work-Old", None, 0, 0),
+            inside("3", "Deep", "5"),
+            inside("4", "Below", "3"),
+            make_mailbox("5", "Work", None, 0, 0),
+            inside("6", "Deep-er", "5"),
+        ])));
+        let order = [
+            "Work",
+            "Work/Deep",
+            "Work/Deep/Below",
+            "Work/Deep-er",
+            "Work 2",
+            "work-Old",
+        ];
+        assert_eq!(shown(&view), order);
+    }
+
+    #[test]
+    fn a_folder_is_renamed_from_its_present_name() {
+        let (mut view, cmd_rx) = make_view();
+        view.on_response(&nested());
+        assert_eq!(
+            shown(&view),
+            ["Inbox", "Alpha", "Work", "Work/Deep", "Worker"]
+        );
+        view.select_folder("m4");
+        view.handle_key(Key::Char('r'), 10);
+        {
+            let scene = view.scene();
+            assert_eq!(scene.title, "Rename folder 'Work/Deep'");
+            assert_eq!(scene.entry.unwrap().text, "Deep");
+            assert_eq!(scene.labels, RENAME_LABELS);
+        }
+        assert!(!view.accepts_folder_refresh());
+        for _ in 0..4 {
+            view.handle_key(Key::Backspace, 10);
+        }
+        view.handle_key(Key::Enter, 10);
+        assert!(view.scene().status.contains("needs a name"));
+        // A letter that is a key in the list is a letter here.
+        type_text(&mut view, "q m");
+        view.handle_key(Key::Enter, 10);
+        let Ok(BackendCommand::EditMailbox { id, edit, named }) = cmd_rx.try_recv() else {
+            panic!("nothing was asked");
+        };
+        assert_eq!((id.as_str(), edit), ("m4", MailboxEdit::Name("q m".into())));
+        assert_eq!(named, ["Archive", "Trash"]);
+        assert_eq!(view.scene().labels, LABELS);
+
+        view.on_response(&BackendResponse::MailboxEdited(Err("taken".into())));
+        assert!(view
+            .scene()
+            .status
+            .starts_with("The folder was not changed: taken"));
+        view.on_response(&BackendResponse::MailboxEdited(Ok(
+            vec!["Work/Deep".into()],
+        )));
+        let status = view.scene().status.into_owned();
+        assert!(status.contains("their folder: 'Work/Deep'"), "{status}");
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(BackendCommand::FetchMailboxes { .. })
+        ));
+
+        view.handle_key(Key::Char('r'), 10);
+        view.handle_key(Key::Escape, 10);
+        assert!(view.scene().entry.is_none());
+        assert!(cmd_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_folder_is_moved_into_the_one_that_is_picked() {
+        let (mut view, cmd_rx) = make_view();
+        view.on_response(&nested());
+        let begin = |view: &mut MailboxListView| {
+            view.select_folder("m4");
+            view.handle_key(Key::Char('m'), 10);
+            assert_eq!(view.scene().title, "Move folder 'Work/Deep' into which?");
+            assert_eq!(view.scene().labels, MOVE_LABELS);
+        };
+        let asked = |cmd_rx: &mpsc::Receiver<BackendCommand>| match cmd_rx.try_recv() {
+            Ok(BackendCommand::EditMailbox { id, edit, .. }) => (id, edit),
+            _ => panic!("nothing was asked"),
+        };
+        begin(&mut view);
+        view.handle_key(Key::Up, 10);
+        view.handle_key(Key::Char('p'), 10);
+        assert_eq!(selected(&view), "Alpha");
+        // Neither a press nor another key of the list does more than pick.
+        view.handle_key(Key::Click(4), 10);
+        assert!(view.take_pending_action().is_none());
+        view.handle_key(Key::Char('d'), 10);
+        // A new list keeps what was picked.
+        view.on_response(&nested());
+        assert_eq!(selected(&view), "Worker");
+        assert!(cmd_rx.try_recv().is_err());
+        view.handle_key(Key::Enter, 10);
+        let into = MailboxEdit::Parent(Some("m6".into()));
+        assert_eq!(asked(&cmd_rx), ("m4".into(), into));
+        assert_eq!(selected(&view), "Work/Deep");
+
+        begin(&mut view);
+        view.handle_key(Key::Char('t'), 10);
+        assert_eq!(asked(&cmd_rx), ("m4".into(), MailboxEdit::Parent(None)));
+
+        begin(&mut view);
+        view.handle_key(Key::Home, 10);
+        view.handle_key(Key::Escape, 10);
+        assert_eq!(selected(&view), "Work/Deep");
+        assert_eq!(view.scene().labels, LABELS);
+        // The folder that is moved goes away meanwhile.
+        begin(&mut view);
+        view.on_response(&folders());
+        assert_eq!(view.scene().labels, LABELS);
+        assert!(cmd_rx.try_recv().is_err());
     }
 
     #[test]

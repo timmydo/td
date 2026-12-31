@@ -454,6 +454,32 @@ pub struct Mailbox {
 }
 
 impl Mailbox {
+    /// Its name behind those of the folders around it, which is also how a
+    /// rule or a setting names it.
+    pub fn path(
+        &self,
+        all: &[Mailbox],
+        storage: &td_alloc::Alloc,
+    ) -> Result<String, td_alloc::Error> {
+        let mut around = Vec::new();
+        let mut next = self.parent_id.as_deref();
+        while let Some(outer) = next.and_then(|id| all.iter().find(|one| one.id == id)) {
+            // No more than all of them, should a server let them go in a circle.
+            if around.len() == all.len() {
+                break;
+            }
+            td_alloc::push_in(storage, &mut around, outer.name.as_str())?;
+            next = outer.parent_id.as_deref();
+        }
+        let mut path = String::new();
+        for name in around.iter().rev() {
+            td_alloc::push_str_in(storage, &mut path, name)?;
+            td_alloc::push_str_in(storage, &mut path, "/")?;
+        }
+        td_alloc::push_str_in(storage, &mut path, &self.name)?;
+        Ok(path)
+    }
+
     pub fn from_json(value: &Json) -> Result<Self, JsonError> {
         let obj = object(value, "Mailbox")?;
         Ok(Mailbox {
@@ -480,6 +506,14 @@ impl ToJson for Mailbox {
             .set("sortOrder", self.sort_order)
             .build()
     }
+}
+
+/// What to change of a folder.
+#[derive(Debug, PartialEq, Eq)]
+pub enum MailboxEdit {
+    Name(String),
+    /// Into this folder, or into none.
+    Parent(Option<String>),
 }
 
 #[derive(Debug)]

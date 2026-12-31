@@ -42,6 +42,12 @@ pub const MAILBOX_LIST: Table = Table {
         ),
         ("D", "drafts", "Drafts: retained and sent; Return opens one"),
         ("+", "create_folder", "Create folder"),
+        ("r", "rename_folder", "Rename selected folder"),
+        (
+            "m",
+            "move_folder",
+            "Move selected folder into another one, or with t to the top level",
+        ),
         ("d", "delete_folder", "Delete selected folder"),
         (
             "u",

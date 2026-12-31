@@ -225,7 +225,7 @@ Recheck them when implementing M14-M16 and M22.
 | Client source | Request/response behavior | Acceptance owner |
 | --- | --- | --- |
 | `td-mail/src/jmap/client.rs`: `discover`; `types.rs`: `JmapSession` | HTTPS Basic, fixed-origin discovery, mail account, capability maps, upload/download templates, upload size and submission availability | M13/M22 |
-| `get_mailboxes`, `create_mailbox`, `delete_mailbox` | Mailbox/get and Mailbox/set create/destroy | M14-M15/M22 |
+| `get_mailboxes`, `create_mailbox`, `edit_mailbox`, `delete_mailbox` | Mailbox/get and Mailbox/set create/update/destroy | M14-M15/M22 |
 | `query_emails`, `query_emails_uncollapsed` | Email/query: inMailbox, AND, text, after/before, receivedAt descending, collapseThreads false, position/limit | M14/M22 |
 | `get_emails`, `get_emails_with_extra_properties`, `get_emails_for_rules` | Email/get projection, header properties, text/HTML body-value requests; rule reads omit bodies | M06/M14/M22 |
 | `get_email_for_reply` | Email/get messageId, references, replyTo and body context | M06/M14/M22 |

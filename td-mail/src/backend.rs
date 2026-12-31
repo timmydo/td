@@ -1,7 +1,7 @@
 use crate::cache::Cache;
 use crate::config::{RetentionPolicyConfig, SpamConfig};
 use crate::jmap::client::{Deletion, JmapClient, JmapError, Search};
-use crate::jmap::types::{Email, Identity, Mailbox, Next};
+use crate::jmap::types::{Email, Identity, Mailbox, MailboxEdit, Next};
 use crate::regex::UserRegex;
 use crate::rules::{self, CompiledRule};
 use crate::spam::{self, SharedModel};
@@ -44,6 +44,12 @@ pub enum BackendCommand {
     DeleteMailbox {
         id: String,
         name: String,
+    },
+    EditMailbox {
+        id: String,
+        edit: MailboxEdit,
+        /// The folders that the account's settings name, beside its rules.
+        named: Vec<String>,
     },
     QueryEmails {
         origin: String,
@@ -214,6 +220,9 @@ pub enum BackendResponse {
         name: String,
         result: Result<(), String>,
     },
+    /// Done, with the names in the rules and settings that no longer find
+    /// their folder.
+    MailboxEdited(Result<Vec<String>, String>),
     /// Incomplete first-page summaries for an empty interactive folder view.
     /// Never advances pagination or marks the mailbox cache refreshed.
     EmailListPreview {
@@ -1491,6 +1500,10 @@ fn handle_offline_command(
                 result: Err(offline_error("not available", reason)),
             });
         }
+        BackendCommand::EditMailbox { .. } => {
+            let result = Err(offline_error("not available", reason));
+            let _ = resp_tx.send(BackendResponse::MailboxEdited(result));
+        }
         BackendCommand::DeleteMailbox { name, .. } => {
             let _ = resp_tx.send(BackendResponse::MailboxDeleted {
                 name: name.clone(),
@@ -2477,6 +2490,16 @@ fn backend_loop(
                     }
                 }
                 let _ = resp_tx.send(BackendResponse::MailboxCreated { name, result });
+            }
+            BackendCommand::EditMailbox { id, edit, named } => {
+                let result = edit_folder(
+                    client,
+                    cache.as_ref(),
+                    &mut cached_mailboxes,
+                    &rules,
+                    (&id, &edit, named),
+                );
+                let _ = resp_tx.send(BackendResponse::MailboxEdited(result));
             }
             BackendCommand::DeleteMailbox { id, name } => {
                 let result = client.delete_mailbox(&id).map_err(|e| e.to_string());
@@ -4389,6 +4412,53 @@ fn fetch_all_mailbox_email_ids(
     }
 
     Ok(ids)
+}
+
+/// Change a folder and answer with the names in `named` and in the rules that
+/// no longer find their folder, this one or one inside it.
+fn edit_folder(
+    client: &JmapClient,
+    cache: Option<&Cache>,
+    folders: &mut Vec<Mailbox>,
+    rules: &[CompiledRule],
+    (id, edit, mut named): (&str, &MailboxEdit, Vec<String>),
+) -> Result<Vec<String>, String> {
+    let read = |folders: &mut Vec<Mailbox>| {
+        *folders = client.get_mailboxes()?;
+        if let Some(cache) = cache {
+            cache.put_mailboxes(folders);
+        }
+        Ok::<_, JmapError>(())
+    };
+    let storage = td_alloc::Alloc::UNLIMITED;
+    let worded = |error: JmapError| {
+        let text = td_alloc::format_in(&storage, format_args!("{error}"));
+        text.unwrap_or_else(|_| String::new())
+    };
+    // Without a list from before nothing can be said of the names.
+    if folders.is_empty() {
+        read(folders).map_err(worded)?;
+    }
+    client.edit_mailbox(id, edit).map_err(worded)?;
+    let before = std::mem::take(folders);
+    // The change is made, whatever becomes of the list.
+    if read(folders).is_err() {
+        *folders = before;
+        return Ok(Vec::new());
+    }
+    for action in rules.iter().flat_map(|rule| &rule.actions) {
+        if let rules::Action::Move { target } = action {
+            let target = td_alloc::string_in(&storage, target);
+            let kept = target.and_then(|target| td_alloc::push_in(&storage, &mut named, target));
+            if kept.is_err() {
+                break;
+            }
+        }
+    }
+    named.sort_unstable();
+    named.dedup();
+    named.retain(|name| rules::loses(name, &before, folders));
+    Ok(named)
 }
 
 fn format_rule_action(action: &rules::Action) -> String {

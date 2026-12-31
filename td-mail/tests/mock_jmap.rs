@@ -1312,6 +1312,24 @@ impl MockJmapServer {
                     let mut guard = state.lock().unwrap();
                     if guard.mailbox_create_refused {
                         json!(["error", {"type":"forbidden"}, call_id])
+                    } else if let Some(update) = args.get("update").and_then(|v| v.as_object()) {
+                        let (id, patch) = &update[0];
+                        let mut answer = vec![("accountId".to_string(), json!("account-001"))];
+                        let folder = guard
+                            .mailboxes
+                            .iter_mut()
+                            .find(|m| m["id"] == json!(id.as_str()));
+                        if let Some(Value::Obj(folder)) = folder {
+                            for (key, value) in patch.as_object().unwrap() {
+                                folder.retain(|(name, _)| name != key);
+                                folder.push((key.clone(), value.clone()));
+                            }
+                            answer.push(("updated".into(), json!({id.as_str(): null})));
+                        } else {
+                            let gone = json!({id.as_str(): {"type":"notFound"}});
+                            answer.push(("notUpdated".into(), gone));
+                        }
+                        json!(["Mailbox/set", Value::Obj(answer), call_id])
                     } else {
                         let name = args["create"]["newMailbox"]["name"].as_str().unwrap();
                         let id = format!("mbox-created-{}", guard.mailbox_creates.len() + 1);

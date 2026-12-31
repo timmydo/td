@@ -1,7 +1,7 @@
 use crate::backend::{self, BackendCommand, BackendResponse};
 use crate::compose;
 use crate::config::Config;
-use crate::jmap::types::{Email, Mailbox};
+use crate::jmap::types::{Email, Mailbox, MailboxEdit};
 use crate::keybindings;
 use crate::regex::UserRegex;
 use crate::rules::{self, CompiledRule};
@@ -105,6 +105,30 @@ impl CliState {
             BackendResponse::Mailboxes(Err(e)) => Err(e),
             _ => Err("unexpected response from backend".to_string()),
         }
+    }
+
+    /// The change of a folder, with the names by which the settings of the
+    /// account find folders.
+    fn edit_command(&self, id: &str, edit: MailboxEdit) -> Result<BackendCommand, td_alloc::Error> {
+        let storage = td_alloc::Alloc::UNLIMITED;
+        let account = self.connected_account.as_deref();
+        let archive = self.archive_mailbox_id.is_none();
+        let deleted = self.deleted_mailbox_id.is_none();
+        let settings = [
+            archive.then_some(&self.archive_folder),
+            deleted.then_some(&self.deleted_folder),
+        ];
+        let policies = self.config.mail.retention_policies.iter();
+        let policies = policies
+            .filter(|policy| policy.account.is_none() || policy.account.as_deref() == account)
+            .map(|policy| &policy.folder);
+        let mut named = Vec::new();
+        for name in settings.into_iter().flatten().chain(policies) {
+            let name = td_alloc::string_in(&storage, name)?;
+            td_alloc::push_in(&storage, &mut named, name)?;
+        }
+        let id = td_alloc::string_in(&storage, id)?;
+        Ok(BackendCommand::EditMailbox { id, edit, named })
     }
 
     fn resolve_folder_id(
@@ -252,6 +276,8 @@ fn dispatch(state: &mut CliState, input: &Value) -> Value {
         "status" => cmd_status(state),
         "list_mailboxes" => cmd_list_mailboxes(state),
         "create_mailbox" => cmd_create_mailbox(state, input),
+        "rename_mailbox" => cmd_rename_mailbox(state, input),
+        "move_mailbox" => cmd_move_mailbox(state, input),
         "delete_mailbox" => cmd_delete_mailbox(state, input),
         "query_emails" => cmd_query_emails(state, input),
         "get_email" => cmd_get_email(state, input),
@@ -424,6 +450,55 @@ fn cmd_create_mailbox(state: &mut CliState, input: &Value) -> Value {
             Ok(()) => ok_response(json!({"name": name})),
             Err(e) => err_response(&e),
         },
+        Ok(_) => err_response("unexpected response from backend"),
+        Err(e) => err_response(&e),
+    }
+}
+
+const NO_MEMORY: &str = "not enough memory for the command: nothing was asked of the server";
+
+fn cmd_rename_mailbox(state: &mut CliState, input: &Value) -> Value {
+    let storage = td_alloc::Alloc::UNLIMITED;
+    match input.get("name").and_then(|v| v.as_str()) {
+        Some(name) => match td_alloc::string_in(&storage, name) {
+            Ok(name) => edit_mailbox(state, input, MailboxEdit::Name(name)),
+            Err(_) => err_response(NO_MEMORY),
+        },
+        None => err_response("missing 'name' field"),
+    }
+}
+
+fn cmd_move_mailbox(state: &mut CliState, input: &Value) -> Value {
+    let storage = td_alloc::Alloc::UNLIMITED;
+    let parent = match input.get("parent_id") {
+        Some(Value::Null) => None,
+        Some(Value::Str(id)) => match td_alloc::string_in(&storage, id) {
+            Ok(id) => Some(id),
+            Err(_) => return err_response(NO_MEMORY),
+        },
+        _ => return err_response("missing 'parent_id' field: a folder's id, or null for none"),
+    };
+    edit_mailbox(state, input, MailboxEdit::Parent(parent))
+}
+
+fn edit_mailbox(state: &mut CliState, input: &Value, edit: MailboxEdit) -> Value {
+    let Some(id) = input.get("mailbox_id").and_then(|v| v.as_str()) else {
+        return err_response("missing 'mailbox_id' field");
+    };
+    let command = match state.edit_command(id, edit) {
+        Ok(command) => command,
+        Err(_) => return err_response(NO_MEMORY),
+    };
+    if let Err(e) = state.send_cmd(command) {
+        return err_response(&e);
+    }
+    // A name read before finds the wrong folder, or one that has moved.
+    state.cached_mailboxes.clear();
+    match state.recv_resp() {
+        Ok(BackendResponse::MailboxEdited(Ok(lost))) => {
+            ok_response(json!({"names_not_found": lost}))
+        }
+        Ok(BackendResponse::MailboxEdited(Err(e))) => err_response(&e),
         Ok(_) => err_response("unexpected response from backend"),
         Err(e) => err_response(&e),
     }
@@ -1832,6 +1907,16 @@ list_mailboxes: Fetch and cache all mailboxes.
 create_mailbox: Create a new mailbox.
    > {{"command": "create_mailbox", "name": "NewFolder"}}
    < {{"ok": true, "name": "NewFolder"}}
+
+rename_mailbox: Give a mailbox another name. "names_not_found" lists the names
+   in your rules and settings that no longer find their mailbox, this one or one
+   inside it: change them there.
+   > {{"command": "rename_mailbox", "mailbox_id": "mbox-id", "name": "NewName"}}
+   < {{"ok": true, "names_not_found": ["OldName"]}}
+
+move_mailbox: Put a mailbox into another one, or to the top level with null.
+   > {{"command": "move_mailbox", "mailbox_id": "mbox-id", "parent_id": "outer-id"}}
+   < {{"ok": true, "names_not_found": []}}
 
 delete_mailbox: Delete a mailbox by ID.
    > {{"command": "delete_mailbox", "mailbox_id": "mbox-id"}}

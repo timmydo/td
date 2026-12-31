@@ -1230,6 +1230,20 @@ emits; Archive and Trash can be created through the client and selected by
 their configured names. A duplicate name is reported as a refusal. Creation
 is an online operation, not a durable queued assignment.
 
+On the folder list `r` renames the selected folder, from the name that it has,
+and `m` moves it: the cursor then picks the folder that it goes into and
+Return moves it there, `t` moves it to the top level, and Escape leaves it. The
+Folder menu has both, and `--cli` has `rename_mailbox` and `move_mailbox`. A
+folder inside others is shown behind their names, as `Work/Deep`, which is also
+how a rule or a setting may name it. A rule, a retention policy,
+`archive_folder` and `deleted_folder` find a folder by its name, or by its role
+as `trash` or `archive`; td-mail does not edit them, but says which of these
+names no longer find the folder that they found before, the changed one or one
+inside it. Both changes confirm the matching Mailbox/set call, account and
+updated ID, are made one folder at a time and, like creation, only online. The
+server refuses to put a folder into itself or into one inside it, and a second
+folder of one name in one place.
+
 Permanent deletion confirms the matching Email/set call, account and each
 requested destroyed ID (or explicit per-object notFound). A method error,
 missing result or different account leaves durable intent queued; replay no

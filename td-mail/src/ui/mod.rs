@@ -7184,10 +7184,12 @@ mod frame_tests {
         assert_eq!(labels(&session), &["Create", "Cancel"]);
         key(&mut session, "Escape");
         assert!(labels(&session).contains(&"Folder"));
-        // Down is the second row, Delete folder, which puts the question
+        // Three down is the last row, Delete folder, which puts the question
         // for the selected mailbox.
         open(&mut session);
-        key(&mut session, "Down");
+        for _ in 0..3 {
+            key(&mut session, "Down");
+        }
         key(&mut session, "Return");
         assert!(session.menu.is_none());
         assert!(

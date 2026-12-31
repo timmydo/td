@@ -252,14 +252,14 @@ impl Sidebar {
                 }
             }
             Some(Entry::Folder { account, id }) => {
-                let Some(folder) = self
-                    .folders(account)
-                    .and_then(|folders| folders.iter().find(|f| f.id == id))
-                else {
+                let folders = self.folders(account).unwrap_or_default();
+                let Some(folder) = folders.iter().find(|f| f.id == id) else {
                     return Row::default();
                 };
+                let storage = td_alloc::Alloc::UNLIMITED;
+                let path = folder.path(folders, &storage).unwrap_or_default();
                 Row {
-                    label: format!("  {}", folder.name.replace(['\n', '\r'], " ")),
+                    label: format!("  {}", path.replace(['\n', '\r'], " ")),
                     meta: count(folder.unread_emails),
                     marked: folder.unread_emails > 0,
                 }

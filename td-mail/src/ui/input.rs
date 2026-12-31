@@ -70,6 +70,18 @@ impl Menu {
                     needs_row: false,
                 },
                 MenuRow {
+                    label: "Rename folder",
+                    shortcut: "r",
+                    key: Key::Char('r'),
+                    needs_row: true,
+                },
+                MenuRow {
+                    label: "Move folder",
+                    shortcut: "m",
+                    key: Key::Char('m'),
+                    needs_row: true,
+                },
+                MenuRow {
                     label: "Delete folder",
                     shortcut: "d",
                     key: Key::Char('d'),

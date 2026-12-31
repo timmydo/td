@@ -392,7 +392,10 @@ impl EmailListView {
                     label: self
                         .mailboxes
                         .get(index)
-                        .map(|mailbox| mailbox.name.clone())
+                        .and_then(|mailbox| {
+                            let storage = td_alloc::Alloc::UNLIMITED;
+                            mailbox.path(&self.mailboxes, &storage).ok()
+                        })
                         .unwrap_or_default(),
                     ..Row::default()
                 }),

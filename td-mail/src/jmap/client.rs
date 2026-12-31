@@ -892,25 +892,18 @@ impl JmapClient {
     pub fn create_mailbox(&self, name: &str) -> Result<String, JmapError> {
         log_info!("[JMAP] Mailbox/set creating mailbox: {}", name);
 
-        let request = JmapRequest {
-            using: vec!["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
-            method_calls: vec![MethodCall(
-                "Mailbox/set",
-                json!({
-                    "accountId": self.account_id,
-                    "create": {
-                        "newMailbox": {
-                            "name": name
-                        }
-                    }
-                }),
-                "0".to_string(),
-            )],
-        };
-
-        let response = self.call(request)?;
-
+        let response = self.set_mailbox(json!({
+            "accountId": self.account_id,
+            "create": { "newMailbox": { "name": name } }
+        }))?;
         self.confirm_mailbox_creation(&response)
+    }
+
+    fn set_mailbox(&self, args: Json) -> Result<JmapResponse, JmapError> {
+        self.call(JmapRequest {
+            using: vec!["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
+            method_calls: vec![MethodCall("Mailbox/set", args, "0".to_string())],
+        })
     }
 
     fn confirm_mailbox_creation(&self, response: &JmapResponse) -> Result<String, JmapError> {
@@ -954,23 +947,81 @@ impl JmapClient {
         }
     }
 
+    pub fn edit_mailbox(&self, id: &str, edit: &MailboxEdit) -> Result<(), JmapError> {
+        log_info!("[JMAP] Mailbox/set changing mailbox: {}", id);
+        let patch = match edit {
+            MailboxEdit::Name(name) => json!({ "name": name }),
+            MailboxEdit::Parent(parent) => json!({ "parentId": parent }),
+        };
+        let response = self.set_mailbox(json!({
+            "accountId": self.account_id,
+            "update": { id: patch }
+        }))?;
+        self.confirm_mailbox_edit(&response, id, edit)
+    }
+
+    fn confirm_mailbox_edit(
+        &self,
+        response: &JmapResponse,
+        id: &str,
+        edit: &MailboxEdit,
+    ) -> Result<(), JmapError> {
+        let refused = |why: std::fmt::Arguments<'_>| {
+            let storage = td_alloc::Alloc::UNLIMITED;
+            Err(td_alloc::format_in(&storage, why).map_or(JmapError::Memory, JmapError::Api))
+        };
+        let reply = response.method_responses.first();
+        let Some(reply) = reply.filter(|reply| reply.2 == "0") else {
+            return refused(format_args!("Unexpected response for Mailbox/set update"));
+        };
+        if reply.0 == "error" {
+            return refused(format_args!("the server refused it: {}", reply.1));
+        }
+        if reply.0 != "Mailbox/set"
+            || reply.1.get("accountId").and_then(Json::as_str) != Some(self.account_id.as_str())
+        {
+            return refused(format_args!("Unexpected response for Mailbox/set update"));
+        }
+        if let Some(error) = reply.1.get("notUpdated").and_then(|all| all.get(id)) {
+            let names = |property: &str| {
+                let all = error.get("properties").and_then(Json::as_array);
+                all.is_some_and(|all| all.iter().any(|one| one.as_str() == Some(property)))
+            };
+            return match error.get("type").and_then(Json::as_str) {
+                Some("notFound") => refused(format_args!("the folder is not there any more")),
+                Some("forbidden") => {
+                    refused(format_args!("the server does not allow it for this folder"))
+                }
+                Some("invalidProperties") if names("parentId") => refused(format_args!(
+                    "a folder cannot go into itself, into one that is inside it, or into one \
+                     that is not there"
+                )),
+                Some("invalidProperties") if names("name") => match edit {
+                    MailboxEdit::Name(_) => refused(format_args!(
+                        "another folder there has this name, or the server does not take it"
+                    )),
+                    MailboxEdit::Parent(_) => {
+                        refused(format_args!("a folder of the same name is there already"))
+                    }
+                },
+                _ => refused(format_args!("the server refused it: {error}")),
+            };
+        }
+        let updated = reply.1.get("updated").and_then(|all| all.get(id));
+        if updated.is_some_and(|value| value.is_null() || value.as_object().is_some()) {
+            Ok(())
+        } else {
+            refused(format_args!("the server did not confirm it"))
+        }
+    }
+
     pub fn delete_mailbox(&self, id: &str) -> Result<(), JmapError> {
         log_info!("[JMAP] Mailbox/set deleting mailbox: {}", id);
 
-        let request = JmapRequest {
-            using: vec!["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
-            method_calls: vec![MethodCall(
-                "Mailbox/set",
-                json!({
-                    "accountId": self.account_id,
-                    "destroy": [id]
-                }),
-                "0".to_string(),
-            )],
-        };
-
-        let response = self.call(request)?;
-
+        let response = self.set_mailbox(json!({
+            "accountId": self.account_id,
+            "destroy": [id]
+        }))?;
         self.confirm_mailbox_deletion(&response, id)
     }
 
@@ -2873,6 +2924,57 @@ mod tests {
                 "box"
             )
             .is_err());
+    }
+
+    #[test]
+    fn a_changed_folder_is_confirmed_or_the_reason_is_worded() {
+        let client = JmapClient::unreachable_for_tests();
+        let told = |method: &str, call: &str, body, edit: &MailboxEdit| {
+            let response = JmapResponse {
+                method_responses: vec![MethodResponse(method.into(), body, call.into())],
+                session_state: "state".into(),
+            };
+            let result = client.confirm_mailbox_edit(&response, "box", edit);
+            result.map_err(|error| error.to_string())
+        };
+        let (name, parent) = (MailboxEdit::Name("New".into()), MailboxEdit::Parent(None));
+        let done = json!({"accountId":"account", "updated":{"box":null}, "notUpdated":null});
+        assert_eq!(told("Mailbox/set", "0", done.clone(), &name), Ok(()));
+        for (method, call) in [("Mailbox/set", "1"), ("Email/set", "0"), ("error", "0")] {
+            assert!(told(method, call, done.clone(), &name).is_err());
+        }
+        for body in [
+            json!({"accountId":"other", "updated":{"box":null}}),
+            json!({"accountId":"account", "updated":{"another":null}}),
+            json!({"accountId":"account", "updated":null}),
+            json!({"accountId":"account"}),
+        ] {
+            assert!(told("Mailbox/set", "0", body, &name).is_err());
+        }
+        for (error, edit, words) in [
+            (json!({"type":"notFound"}), &name, "not there any more"),
+            (json!({"type":"forbidden"}), &name, "does not allow"),
+            (
+                json!({"type":"invalidProperties", "properties":["name"]}),
+                &name,
+                "another folder there has this name",
+            ),
+            (
+                json!({"type":"invalidProperties", "properties":["name"]}),
+                &parent,
+                "same name is there already",
+            ),
+            (
+                json!({"type":"invalidProperties", "properties":["parentId"]}),
+                &parent,
+                "into itself",
+            ),
+            (json!({"type":"strange"}), &parent, "strange"),
+        ] {
+            let body = json!({"accountId":"account", "updated":null, "notUpdated":{"box":error}});
+            let why = told("Mailbox/set", "0", body, edit).unwrap_err();
+            assert!(why.contains(words), "{why}");
+        }
     }
 
     #[test]
