@@ -14,6 +14,7 @@ use td_recipe::{shared, td_boot_protocol};
 pub(crate) mod admin;
 pub(crate) mod desktop;
 mod native;
+pub(crate) mod raw_media;
 
 use crate::atlas::{Slot, Style, PAGE_WIDTH};
 use crate::face::Face;
@@ -33,6 +34,8 @@ struct Options {
     profile: native::Profile,
     /// A second disk that stops answering once the guest runs.
     failing: Option<PathBuf>,
+    /// The image of a USB stick that is in the port from the start.
+    stick: Option<PathBuf>,
 }
 
 fn options(args: &[String]) -> Result<(&str, Options, bool)> {
@@ -91,6 +94,7 @@ fn options(args: &[String]) -> Result<(&str, Options, bool)> {
             timeout: Duration::from_secs(timeout),
             profile: native::Profile::Release,
             failing: None,
+            stick: None,
         },
         rollback,
     ))
@@ -1192,6 +1196,7 @@ pub(crate) fn run_deploy_rollback(
         timeout: Duration::from_secs(5400),
         profile: native::Profile::Fixture,
         failing: Some(scratch.path().join("failing.img")),
+        stick: None,
     };
     let deadline = Instant::now()
         .checked_add(options.timeout)
@@ -3091,6 +3096,7 @@ mod tests {
             work: dir.path().to_owned(),
             profile: native::Profile::Release,
             failing: None,
+            stick: None,
             timeout: Duration::from_secs(600),
         };
         let deadline = Instant::now() + vm.timeout;
@@ -3165,6 +3171,7 @@ mod tests {
             work,
             profile: native::Profile::Release,
             failing: None,
+            stick: None,
             timeout: Duration::from_secs(30),
         };
         let rollback = fork_pending(admission, &mut vm, deadline).unwrap();

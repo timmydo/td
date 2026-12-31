@@ -62,6 +62,7 @@ pub(super) struct Desktop<'a> {
     keyboard: PathBuf,
     screen: PathBuf,
     control: Option<PathBuf>,
+    usb_port: PathBuf,
     tx: UnixDatagram,
 }
 
@@ -148,6 +149,7 @@ impl<'a> Desktop<'a> {
             serial: child(admission, sockets, "serial")?,
             keyboard: child(admission, sockets, "keyboard")?,
             screen: child(admission, sockets, "screen")?,
+            usb_port: child(admission, sockets, "usb-port")?,
             control: match options.profile {
                 Profile::Fixture => Some(child(admission, sockets, "power")?),
                 Profile::Release => None,
@@ -188,6 +190,9 @@ impl<'a> Desktop<'a> {
                 .map_err(|e| error(admission, "create second disk", e))?;
             cmd.arg("--seed-ro").arg(disk);
         }
+        if let Some(stick) = &options.stick {
+            cmd.arg("--usb-stick").arg(stick).arg("usb-port");
+        }
         desktop.dir.grant(admission, &mut cmd)?;
         let machine = cmd
             .args([
@@ -218,6 +223,10 @@ impl<'a> Desktop<'a> {
             )
         })?;
         native_input::send(self.admission, &self.tx, socket, b"stop", end)
+    }
+    /// `attach` the stick to the USB port or `detach` it.
+    pub(super) fn usb_port(&self, word: &[u8], end: Instant) -> Result<()> {
+        native_input::send(self.admission, &self.tx, &self.usb_port, word, end)
     }
     pub(super) fn key(&self, keys: &[&str], end: Instant) -> Result<()> {
         native_input::key(self.admission, &self.tx, &self.keyboard, keys, end)

@@ -1061,6 +1061,10 @@ pub fn native_boot_cli(
                 &["system-x86-64", "td-btrfs"],
                 crate::checks::native_boot::update::run_deploy_rollback,
             ),
+            "native-raw-media" => (
+                &["system-x86-64", "td-btrfs"],
+                crate::checks::native_boot::update::raw_media::run,
+            ),
             // An operator command: it needs the host's outbound DNS and TCP.
             "native-boot-net" => (
                 &["system-x86-64", "td-btrfs", "td-jail-seccomp-probe"],

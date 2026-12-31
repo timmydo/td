@@ -84,6 +84,9 @@ recipes/src/bin/td_recipe_eval/checks/native_boot/update/admin/local.rs	unchecke
 recipes/src/bin/td_recipe_eval/checks/native_boot/update/admin/public.rs	allocating-conversion	35
 recipes/src/bin/td_recipe_eval/checks/native_boot/update/admin/public.rs	allocation-macro	15
 recipes/src/bin/td_recipe_eval/checks/native_boot/update/admin/public.rs	unchecked-growth-or-clone	3
+recipes/src/bin/td_recipe_eval/checks/native_boot/update/raw_media.rs	allocating-conversion	9
+recipes/src/bin/td_recipe_eval/checks/native_boot/update/raw_media.rs	allocation-macro	52
+recipes/src/bin/td_recipe_eval/checks/native_boot/update/raw_media.rs	unchecked-growth-or-clone	1
 recipes/src/bin/td_recipe_eval/checks/provisioned_account.rs	allocating-conversion	6
 recipes/src/bin/td_recipe_eval/checks/provisioned_account.rs	allocation-macro	12
 recipes/src/bin/td_recipe_eval/checks/provisioned_account.rs	unchecked-growth-or-clone	3

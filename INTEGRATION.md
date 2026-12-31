@@ -243,6 +243,19 @@ fails, which the selector must report and pass over. It uses the AT
 keyboard, captured display and ttyS0 to check physical approval and
 refusal, rollback, hostname backoff and persistence. Run it directly with
 `td-recipe-eval native-deploy-rollback /absolute/path/to/td-vmm`.
+The `native-raw-media` step boots the same kind of disk once with a USB
+stick that td-vmm can pull out and put back (`--usb-stick`). The session's
+user reads the stick whole with `td-disks read` and writes it with
+`td-disks write`, each time after the physical approval of a prompt that
+is read for the disk's name, size, model and contents. The step compares
+the bytes that come back, and requires that the system's disk, a partition,
+a volume in use, a stick exchanged while the prompt shows it and a declined
+write are refused with the stick unchanged, that a stick pulled out during
+a write has no table left and is written again, and that the stick is
+mounted again whenever nothing was written. While a question waits, the
+user tries to approve it by its ID and is refused. It waits out one backoff
+of the settings intake. Run it directly with
+`td-recipe-eval native-raw-media /absolute/path/to/td-vmm`.
 The `native-admin-update` step tests signed updates over guest loopback,
 with the real admin daemon, SSH server, physical approval and automatic
 rollback. It runs six boots on a private disk. `publish --test` builds

@@ -218,6 +218,7 @@ pub(crate) fn run(
         timeout: Duration::from_secs(7200),
         profile: super::super::native::Profile::Fixture,
         failing: None,
+        stick: None,
     };
     let deadline = Instant::now() + vm.timeout;
     let boot = |pass| {

@@ -3,9 +3,9 @@
 use crate::native_tests::{
     NATIVE_ADMIN, NATIVE_AUDIO, NATIVE_BOOTS, NATIVE_BOOT_ENCRYPTED, NATIVE_DEVBOX, NATIVE_DMABUF,
     NATIVE_FORGE, NATIVE_HOTPLUG, NATIVE_INSTALL, NATIVE_INSTALL_ENCRYPTED, NATIVE_INSTALL_SYSTEM,
-    NATIVE_LIVE, NATIVE_LOGIN, NATIVE_MAIL, NATIVE_MEDIA, NATIVE_REMOTE, NATIVE_REVIEWER,
-    NATIVE_ROLLBACK, NATIVE_SECRET, NATIVE_SECRET_SYSTEM, NATIVE_SERVER, NATIVE_SYSTEM,
-    NATIVE_UEFI,
+    NATIVE_LIVE, NATIVE_LOGIN, NATIVE_MAIL, NATIVE_MEDIA, NATIVE_RAW_MEDIA, NATIVE_REMOTE,
+    NATIVE_REVIEWER, NATIVE_ROLLBACK, NATIVE_SECRET, NATIVE_SECRET_SYSTEM, NATIVE_SERVER,
+    NATIVE_SYSTEM, NATIVE_UEFI,
 };
 use std::path::Path;
 use std::process::Command;
@@ -76,6 +76,11 @@ const STEPS: &[Step] = &[
         name: NATIVE_ROLLBACK,
         argv: &[],
         proves: "an approved deploy-rollback selects the previous system, and an approved set-hostname names the system, at the next boot",
+    },
+    Step {
+        name: NATIVE_RAW_MEDIA,
+        argv: &[],
+        proves: "a USB stick is read whole and, after one approval, written with the same bytes read back; the system's disk, a volume in use, a stick exchanged under the prompt and a declined write are refused",
     },
     Step {
         name: NATIVE_ADMIN,
@@ -408,6 +413,7 @@ mod tests {
             NATIVE_REVIEWER,
             NATIVE_HOTPLUG,
             NATIVE_ROLLBACK,
+            NATIVE_RAW_MEDIA,
             NATIVE_ADMIN,
             NATIVE_REMOTE,
             NATIVE_LIVE,
