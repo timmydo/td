@@ -94,13 +94,13 @@ impl Worker<'_, '_, '_, '_, '_> {
                     meter,
                 ))
             })
-            .map_err(|error| failure(error, expected.is_some()))?;
+            .map_err(|error| failure(error, expected.is_some(), 1))?;
         let (before, sequence, created, property, error_type) = match result {
             Ok(complete) => {
                 let sequence = match complete.outcome {
                     Ok(sequence) => sequence,
                     Err(CommitError::Rejected(error)) => {
-                        return Err(failure(error.into(), expected.is_some()))
+                        return Err(failure(error.into(), expected.is_some(), 1))
                     }
                     Err(CommitError::Indeterminate(_)) => return Err(Error::ServerPartialFail),
                 };
@@ -146,7 +146,7 @@ impl Worker<'_, '_, '_, '_, '_> {
             Err(DraftError::Store(UploadError::Store(ports::Error::Quota))) => {
                 (before, before.sequence, None, None, "tooLarge")
             }
-            Err(DraftError::Store(error)) => return Err(failure(error, expected.is_some())),
+            Err(DraftError::Store(error)) => return Err(failure(error, expected.is_some(), 1)),
         };
         (|| {
             let old = DataState { account: self.account, epoch: before.epoch, kind: DataType::Email, sequence: before.sequence };

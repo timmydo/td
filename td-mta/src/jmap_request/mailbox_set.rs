@@ -178,11 +178,11 @@ impl Worker<'_, '_, '_, '_, '_> {
             .with_mutation_meter(self.execution, |meter| {
                 mutator.create_mailboxes(request, meter)
             })
-            .map_err(|error| failure(error, expected.is_some()))?;
+            .map_err(|error| failure(error, expected.is_some(), creates.len()))?;
         let sequence = match complete.outcome {
             Ok(sequence) => sequence,
             Err(crate::store_fs::CommitError::Rejected(error)) => {
-                return Err(failure(error.into(), expected.is_some()))
+                return Err(failure(error.into(), expected.is_some(), creates.len()))
             }
             Err(crate::store_fs::CommitError::Indeterminate(_)) => {
                 return Err(Error::ServerPartialFail)
@@ -293,11 +293,11 @@ impl Worker<'_, '_, '_, '_, '_> {
                     meter,
                 )
             })
-            .map_err(|error| failure(error, expected.is_some()))?;
+            .map_err(|error| failure(error, expected.is_some(), 1))?;
         let sequence = match complete.outcome {
             Ok(sequence) => sequence,
             Err(crate::store_fs::CommitError::Rejected(error)) => {
-                return Err(failure(error.into(), expected.is_some()))
+                return Err(failure(error.into(), expected.is_some(), 1))
             }
             Err(crate::store_fs::CommitError::Indeterminate(_)) => {
                 return Err(Error::ServerPartialFail)

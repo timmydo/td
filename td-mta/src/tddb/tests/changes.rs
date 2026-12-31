@@ -844,8 +844,16 @@ fn an_email_with_too_many_keywords_is_refused_and_kept() {
         db.publish(calls, |_| 5000, |_, _| ()).unwrap();
     }
     let email = local(ids[0]);
-    let done = set(&site, &site.password, json!({"destroy": [email]}));
-    assert_eq!(done, json!({"type": "requestTooLarge"}));
+    // Fewer at once would do only if there is more than one.
+    let busy = json!({"type": "serverUnavailable", "description": "storageBusy"});
+    let other = local(EmailId::from_bytes([9; 16]));
+    for (destroy, refused) in [
+        (json!([email]), busy),
+        (json!([email, other]), json!({"type": "requestTooLarge"})),
+    ] {
+        let done = set(&site, &site.password, json!({"destroy": destroy}));
+        assert_eq!(done, refused);
+    }
     assert_eq!(emails(&site), [email]);
 }
 

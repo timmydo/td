@@ -92,7 +92,7 @@ impl Worker<'_, '_, '_, '_, '_> {
                     meter,
                 ))
             })
-            .map_err(|error| super::email_set::failure(error, expected.is_some()))?;
+            .map_err(|error| super::email_set::failure(error, expected.is_some(), 1))?;
         let refusal = match patch {
             Ok(()) => None,
             Err(submission_request::Error::Property(_)) => Some("invalidProperties"),
@@ -138,7 +138,7 @@ impl Worker<'_, '_, '_, '_, '_> {
                         meter,
                     ))
                 })
-                .map_err(|error| super::email_set::failure(error, expected.is_some()))?;
+                .map_err(|error| super::email_set::failure(error, expected.is_some(), 1))?;
             match result {
                 Ok(outcome) => {
                     if outcome.submission != submission

@@ -41,14 +41,17 @@ struct Update {
     valid: bool,
     invalid_mailbox: bool,
 }
-pub(super) fn failure(error: UploadError, conditional: bool) -> Error {
+/// Why a change of so many objects was not made.
+pub(super) fn failure(error: UploadError, conditional: bool, objects: usize) -> Error {
     match error {
         UploadError::Store(ports::Error::Conflict) if conditional => Error::StateMismatch,
         UploadError::Store(ports::Error::Conflict) => Error::StorageBusy,
         UploadError::Store(ports::Error::Forbidden) => Error::Forbidden,
         UploadError::Store(ports::Error::NotFound) => Error::AccountNotFound,
-        // More than one transaction holds: fewer at once will do (RFC 8620, section 5.3).
-        UploadError::Store(ports::Error::Capacity) => Error::RequestTooLarge,
+        // More than one transaction or the memory holds: fewer at once will
+        // do (RFC 8620, section 5.3), and of one there are none fewer.
+        UploadError::Store(ports::Error::Capacity) if objects > 1 => Error::RequestTooLarge,
+        UploadError::Store(ports::Error::Capacity) => Error::StorageBusy,
         UploadError::Store(error) => storage(error),
         UploadError::Ledger(_) => Error::StorageBusy,
         UploadError::Format(_) => Error::State,
@@ -243,13 +246,13 @@ impl Worker<'_, '_, '_, '_, '_> {
         let completion = self
             .retention
             .with_mutation_meter(self.execution, |meter| flags.update(request, meter))
-            .map_err(|error| failure(error, expected.is_some()))?;
+            .map_err(|error| failure(error, expected.is_some(), changes.len()))?;
         // The coordinator already applied admission_stopped to its own state;
         // preserve this call's known result even when future writes must stop.
         let sequence = match completion.outcome {
             Ok(sequence) => sequence,
             Err(crate::store_fs::CommitError::Rejected(error)) => {
-                return Err(failure(error.into(), expected.is_some()))
+                return Err(failure(error.into(), expected.is_some(), changes.len()))
             }
             Err(crate::store_fs::CommitError::Indeterminate(_)) => {
                 return Err(Error::ServerPartialFail)

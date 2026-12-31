@@ -178,7 +178,7 @@ impl Worker<'_, '_, '_, '_, '_> {
                     .transpose();
                 Ok((creation, hook))
             })
-            .map_err(|error| super::email_set::failure(error, expected.is_some()))?;
+            .map_err(|error| super::email_set::failure(error, expected.is_some(), 1))?;
         let creation = decoded.0.map_err(input_error)?;
         let hook = decoded.1.map_err(input_error)?;
         let email = match creation.email {
@@ -275,7 +275,7 @@ impl Worker<'_, '_, '_, '_, '_> {
                     meter,
                 ))
             })
-            .map_err(|error| super::email_set::failure(error, expected.is_some()))?;
+            .map_err(|error| super::email_set::failure(error, expected.is_some(), 1))?;
         let result = match result {
             Err(SendError::Indeterminate) => return Err(Error::ServerPartialFail),
             Err(SendError::Store(ports::Error::Conflict)) if expected.is_some() => {

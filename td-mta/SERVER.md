@@ -433,7 +433,7 @@ and where it says so more memory or disk.
 | Messages from one address on the Internet | 1,000 at once, then 1,200 an hour; 2 GiB at once, then 10 GiB a day | the store, against a flood | the sender is told to come again | |
 | Senders connected at once | 32, and 6 from one address | memory | the sender is told to come again | |
 | td-mail's connections | 32, and 32 that wait for news; one household 31 | memory | td-mail tries again after a second | |
-| One request of td-mail | 256 messages or folders, 16 methods, 1 MiB; a change also what one transaction holds | the time of one answer | refused; td-mail knows the first three and asks in parts. `requestTooLarge` says that fewer at once will do | |
+| One request of td-mail | 256 messages or folders, 16 methods, 1 MiB; a change also what one transaction holds | the time of one answer | refused; td-mail knows the first three and asks in parts. `requestTooLarge` says that fewer at once will do, and `storageBusy` that a later time may | |
 | Changes remembered for a device that was away | the last 50,000 | the store | the device reads its list again from the start | |
 | Words of a message that can be searched | the first 8 MiB of its text | the index | the rest is not found, and the answer to a search says that it was not complete | |
 | Accounts | 16 | memory | the command says so | |

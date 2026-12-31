@@ -76,11 +76,11 @@ impl Worker<'_, '_, '_, '_, '_> {
         let complete = self
             .retention
             .with_mutation_meter(self.execution, |meter| mutator.destroy(request, meter))
-            .map_err(|error| failure(error, expected.is_some()))?;
+            .map_err(|error| failure(error, expected.is_some(), local.len()))?;
         let sequence = match complete.outcome {
             Ok(sequence) => sequence,
             Err(crate::store_fs::CommitError::Rejected(error)) => {
-                return Err(failure(error.into(), expected.is_some()))
+                return Err(failure(error.into(), expected.is_some(), local.len()))
             }
             Err(crate::store_fs::CommitError::Indeterminate(_)) => {
                 return Err(Error::ServerPartialFail)
