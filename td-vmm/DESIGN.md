@@ -383,6 +383,14 @@ takes PCI device 3, the network device's, so it does not go with `--net`.
 Linux names it after the other virtio disks: `/dev/vdc` beside `--disk-rw`
 and `--install-target`.
 
+`--sata-disk-rw IMAGE`, given once or twice, adds writable SATA disks beside
+whatever else the machine has, with either boot method and with every
+installer medium and target: disks a person's machine already holds. Each
+has an exclusive lock, 512-byte sectors, an AHCI adapter of its own at PCI
+device 11, then 12, the model `td-vmm SATA disk` and the serial
+`td-vmm-sata000000001`, then `td-vmm-sata000000002`. No firmware boot order
+names them. Linux gives them `sd` names, which a USB medium shares.
+
 For offline write-prefix tests, `--write-log NEW` creates a private,
 exclusive log for the primary writable virtio disk (`--disk-rw`).
 The log starts with the eight ASCII bytes `TDVMLOG1` and the disk

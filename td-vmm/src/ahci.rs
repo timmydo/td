@@ -720,7 +720,7 @@ impl Controller {
             .map(drop)
     }
 
-    fn identify(&self, page: &mut [u8]) -> io::Result<()> {
+    pub(super) fn identify(&self, page: &mut [u8]) -> io::Result<()> {
         let Attached::Disk(disk) = &self.device else {
             return Ok(());
         };

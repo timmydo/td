@@ -137,6 +137,9 @@ impl Block {
     pub(super) fn set_seed_id(&mut self) {
         self.id = b"td-vmm-disk000000001";
     }
+    pub(super) fn set_id(&mut self, id: &'static [u8; 20]) {
+        self.id = id;
+    }
     pub(super) fn set_data_id(&mut self) {
         self.id = b"td-vmm-disk000000002";
     }

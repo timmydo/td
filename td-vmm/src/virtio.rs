@@ -7,6 +7,13 @@ const BAR_SIZE: u16 = 64;
 pub(super) const IRQ: u8 = 11;
 /// The USB host controller's memory BAR.
 const USB_BAR: u32 = 0xe001_0000;
+/// The USB host in `Bus::storage`, and the first of the further SATA disks
+/// behind it, at PCI devices 11 and 12.
+const USB_SLOT: usize = 2;
+const SATA_SLOT: usize = 3;
+/// Their memory BARs, a page each: past the two an installer target and a
+/// disk ahead of it have as AHCI adapters.
+const SATA_BAR: u32 = 0xe000_e000;
 pub(super) enum Medium {
     Disk(Block),
     InstallSource(Block),
@@ -142,7 +149,7 @@ pub(super) struct Bus {
     pub(super) vm_port: Option<crate::vm_port::Device>,
     pub(super) port_slot: Option<crate::pcie::Port>,
     pub(super) sound: [Option<crate::sound::Device>; 2],
-    storage: [ControllerSlot; 3],
+    storage: [ControllerSlot; 5],
 }
 
 /// The controller presenting the installer target and a raw disk ahead
@@ -153,7 +160,8 @@ pub(super) enum Interface {
     Ahci,
 }
 
-// Slots zero and one present installer disks. Slot two is the USB host.
+// Slots zero and one present installer disks, slot two the USB host and the
+// last two further SATA disks.
 #[allow(clippy::large_enum_variant)]
 enum Storage {
     Nvme(crate::nvme::Controller),
@@ -426,9 +434,11 @@ impl Bus {
         }
         let [first, second] = controllers;
         Ok(Self {
-            storage: [first, second, usb.map(Storage::Usb)].map(|device| ControllerSlot {
-                device,
-                posted: None,
+            storage: [first, second, usb.map(Storage::Usb), None, None].map(|device| {
+                ControllerSlot {
+                    device,
+                    posted: None,
+                }
             }),
             sound: [None, None],
             pointer: None,
@@ -469,10 +479,28 @@ impl Bus {
         }
     }
 
+    /// A writable SATA disk behind its own AHCI adapter, beside whatever
+    /// else the machine has: the first of the two free places.
+    pub(super) fn sata_disk(&mut self, mut disk: Block, low_end: usize) -> io::Result<()> {
+        let ids: [&'static [u8; 20]; 2] = [b"td-vmm-sata000000001", b"td-vmm-sata000000002"];
+        for ((number, slot), id) in (0..).zip(self.storage.iter_mut().skip(SATA_SLOT)).zip(ids) {
+            if slot.device.is_none() {
+                disk.set_id(id);
+                slot.device = Some(Storage::Ahci(crate::ahci::Controller::new(
+                    disk,
+                    low_end,
+                    SATA_BAR + number * 0x1000,
+                )));
+                return Ok(());
+            }
+        }
+        Err(invalid("--sata-disk-rw attaches at most two disks"))
+    }
+
     /// A writable USB stick beside the other media, which `plug_stick` pulls
     /// and puts back.
     pub(super) fn usb_stick(&mut self, disk: Block, low_end: usize) -> io::Result<()> {
-        match self.storage.last_mut() {
+        match self.storage.get_mut(USB_SLOT) {
             Some(slot) if slot.device.is_none() => {
                 slot.device = Some(Storage::Usb(crate::xhci::Controller::new(
                     crate::usb_storage::Storage::new(disk),
@@ -488,7 +516,7 @@ impl Bus {
     /// Pull the stick or put it back; false while the worker holds its
     /// controller, when the caller waits and asks again.
     pub(super) fn plug_stick(&mut self, present: bool, mem: &File) -> io::Result<bool> {
-        match self.storage.last_mut() {
+        match self.storage.get_mut(USB_SLOT) {
             Some(ControllerSlot {
                 device: Some(Storage::Usb(controller)),
                 posted: None,
@@ -688,7 +716,9 @@ impl Bus {
     fn controller_index(&self) -> Option<usize> {
         let first = if self.firmware { 2 } else { 1 };
         match self.address & 0x80ffff00 {
-            0x80004800 => Some(2),
+            0x80004800 => Some(USB_SLOT),
+            0x80005800 => Some(SATA_SLOT),
+            0x80006000 => Some(SATA_SLOT + 1),
             slot @ (0x80000800 | 0x80001000 | 0x80001800) => (((slot >> 11) & 0x1f) as usize)
                 .checked_sub(first)
                 .filter(|i| *i < 2),
@@ -2098,6 +2128,69 @@ mod tests {
             )
             .is_err());
         }
+        Ok(())
+    }
+
+    /// Two more SATA disks fit beside an installation and its medium, each
+    /// with its own place, window and serial number; a third does not.
+    #[test]
+    fn further_sata_disks_stand_beside_an_installation() -> io::Result<()> {
+        let dir = td_fs::TempDir::new("td-vmm-sata-disks")?;
+        let mem = Ram::new(4096)?;
+        let disk = |name: &str| -> io::Result<Block> {
+            let image = dir.join(name);
+            fs::write(&image, [0; 512])?;
+            Block::open(&image, true)
+        };
+        let mut bus = Bus::with_storage(
+            Some(Medium::Usb(disk("medium")?)),
+            Some(Companion::InstallTarget(disk("target")?)),
+            Some(network::Nic::isolated()),
+            Some(Interface::Ahci),
+            256 << 20,
+        )?;
+        bus.enable_firmware_chipset();
+        assert_eq!(bus.boot_order, Some(crate::firmware::USB));
+        for name in ["first", "second"] {
+            bus.sata_disk(disk(name)?, 256 << 20)?;
+        }
+        assert!(bus.sata_disk(disk("third")?, 256 << 20).is_err());
+        assert_eq!(bus.boot_order, Some(crate::firmware::USB));
+        let mut windows = Vec::new();
+        for (slot, code) in [
+            (3u32, 0x0106_0102u32),
+            (9, 0x0c03_3000),
+            (11, 0x0106_0102),
+            (12, 0x0106_0102),
+        ] {
+            let function = 0x80000000 | slot << 11;
+            bus.address = function | 8;
+            let mut word = [0; 4];
+            bus.port(0xcfc, &mut word, true, &mem)?;
+            assert_eq!(u32::from_le_bytes(word) & 0xffff_ff00, code & 0xffff_ff00);
+            bus.address = function | 4;
+            bus.port(0xcfc, &mut 6u16.to_le_bytes(), false, &mem)?;
+            assert!(bus.controller_index().is_some());
+        }
+        for slot in bus.storage.iter().filter_map(|s| s.device.as_ref()) {
+            windows.push(slot.window().ok_or_else(|| invalid("no window"))?);
+        }
+        assert_eq!(windows.len(), 4);
+        windows.sort_by_key(|w| w.start);
+        assert!(windows.is_sorted_by(|a, b| a.end <= b.start), "{windows:?}");
+        let mut serials: Vec<Vec<u8>> = Vec::new();
+        for slot in bus.storage.iter().skip(SATA_SLOT) {
+            let Some(Storage::Ahci(disk)) = &slot.device else {
+                return Err(invalid("no SATA disk"));
+            };
+            let mut page = [0; 512];
+            disk.identify(&mut page)?;
+            // ATA text has the bytes of each word exchanged.
+            let words = page.as_chunks::<2>().0.iter().skip(10).take(10);
+            serials.push(words.flat_map(|word| word.iter().rev().copied()).collect());
+        }
+        let expected: [&[u8]; 2] = [b"td-vmm-sata000000001", b"td-vmm-sata000000002"];
+        assert_eq!(serials, expected.map(<[u8]>::to_vec));
         Ok(())
     }
 

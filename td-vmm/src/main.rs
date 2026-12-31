@@ -146,7 +146,7 @@ fn limits(out: &mut impl io::Write) -> io::Result<()> {
 fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> io::Result<()> {
     let usage = || {
         invalid(
-            "usage: td-vmm (KERNEL INITRAMFS 'kernel command line' | --ovmf CODE VARS) [--disk-ro RAW | --disk-rw RAW [--write-log NEW] | --cdrom-ro ISO [--cdrom-bus ahci] | --usb-ro RAW | --install-source-ro RAW] [--seed-ro RAW | --install-target RAW | --install-target-ro RAW] [--install-sector-size 512|4096] [--install-bus virtio|nvme|ahci] [--data-disk-rw RAW] [--usb-stick RAW SOCKET] [--net isolated|user|public|pair-server|pair-server-time|pair-client|feed-guest|feed-server] [--dns ADDRESS] [--forward-ssh SOCKET] [--cloud azure|ec2|gce] [--endpoint-dir DIR DEVICE INODE] [--control SOCKET [--pause-on-full]] [--sound silent|NEW-WAV (up to twice)] [--sound-hotplug SOCKET] [--screen SOCKET] [--keyboard SOCKET] [--pointer SOCKET] [--vm-port SOCKET] [--serial-input SOCKET] [--acpi] [--tpm STATE] [--side-serial FILE] [--cut-at LINE] [--rtc-base YYYY-MM-DDTHH:MM:SSZ] [--memory-mib 256..65536] [--cpus 1..64] | --limits",
+            "usage: td-vmm (KERNEL INITRAMFS 'kernel command line' | --ovmf CODE VARS) [--disk-ro RAW | --disk-rw RAW [--write-log NEW] | --cdrom-ro ISO [--cdrom-bus ahci] | --usb-ro RAW | --install-source-ro RAW] [--seed-ro RAW | --install-target RAW | --install-target-ro RAW] [--install-sector-size 512|4096] [--install-bus virtio|nvme|ahci] [--data-disk-rw RAW] [--sata-disk-rw RAW (up to twice)] [--usb-stick RAW SOCKET] [--net isolated|user|public|pair-server|pair-server-time|pair-client|feed-guest|feed-server] [--dns ADDRESS] [--forward-ssh SOCKET] [--cloud azure|ec2|gce] [--endpoint-dir DIR DEVICE INODE] [--control SOCKET [--pause-on-full]] [--sound silent|NEW-WAV (up to twice)] [--sound-hotplug SOCKET] [--screen SOCKET] [--keyboard SOCKET] [--pointer SOCKET] [--vm-port SOCKET] [--serial-input SOCKET] [--acpi] [--tpm STATE] [--side-serial FILE] [--cut-at LINE] [--rtc-base YYYY-MM-DDTHH:MM:SSZ] [--memory-mib 256..65536] [--cpus 1..64] | --limits",
         )
     };
     let first = args.next().ok_or_else(usage)?;
@@ -162,6 +162,7 @@ fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> io::Result<()> {
     let mut medium = None;
     let mut companion = None;
     let mut data_disk = None;
+    let mut sata_disks = [None, None];
     let mut install_sector_size = None;
     let mut bus_choice = None;
     let mut sata_cdrom = false;
@@ -206,6 +207,12 @@ fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> io::Result<()> {
             )?));
         } else if flag == DATA_DISK && data_disk.is_none() {
             data_disk = Some(block::Block::open(path.as_ref(), true)?);
+        } else if flag == "--sata-disk-rw" {
+            let slot = sata_disks
+                .iter_mut()
+                .find(|s| s.is_none())
+                .ok_or_else(usage)?;
+            *slot = Some(block::Block::open(path.as_ref(), true)?);
         } else if flag == "--write-log" && write_log.is_none() {
             write_log = Some(path);
         } else if flag == "--install-source-ro" && first == "--ovmf" && medium.is_none() {
@@ -431,6 +438,9 @@ fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> io::Result<()> {
             return Err(invalid("--data-disk-rw requires a direct boot"));
         }
         bus.data_disk(disk)?;
+    }
+    for disk in sata_disks.into_iter().flatten() {
+        bus.sata_disk(disk, bytes.min(boot::LOW_LIMIT))?;
     }
     let usb_port = match usb_stick {
         Some((disk, socket)) => {
