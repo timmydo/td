@@ -819,6 +819,8 @@ pub enum Ended {
     NoInboxMemory,
     /// The broker cannot safely relay the call without tracking its reply.
     NoPendingMemory,
+    /// An ownership change or handover notice could not be stored.
+    NoNameMemory,
     /// The peer could not be registered for Hello.
     Registration(crate::registry::RegistrationError),
     /// The peer broke the protocol. applications/bus.md's rule is that every auth error and
@@ -2360,8 +2362,8 @@ impl<'a> Connection<'a> {
         let Some((asked, flags)) = self.name_and_flags(message, wants_reply)? else {
             return Ok(());
         };
-        let ordinarily_allowed = policy::may_own(&self.identity, &asked);
-        let portal_process = if policy::is_portal_service_name(&asked)
+        let ordinarily_allowed = policy::may_own(&self.identity, asked);
+        let portal_process = if policy::is_portal_service_name(asked)
             && policy::may_hold_portal_service(&self.identity)
         {
             self.caller(&RealProcfs)
@@ -2372,7 +2374,7 @@ impl<'a> Connection<'a> {
             return self.refuse_if_wanted(
                 message,
                 "org.freedesktop.DBus.Error.AccessDenied",
-                if policy::is_reserved_name(&asked) {
+                if policy::is_reserved_name(asked) {
                     "that name is reserved for this broker and the portal"
                 } else {
                     // Not "may own no name": a peer whose permission file
@@ -2384,10 +2386,10 @@ impl<'a> Connection<'a> {
                 wants_reply,
             );
         }
-        let mine = self.named()?.to_string();
+        let mine = self.named()?;
         let ordering = self.bus.ordering();
         let (outcome, handover) = match portal_process {
-            Some(process) => match self.bus.request_portal_name(process, &mine, &asked, flags) {
+            Some(process) => match self.bus.request_portal_name(process, mine, asked, flags) {
                 PortalRequested::Requested(outcome, handover) => (outcome, handover),
                 PortalRequested::Unauthorized => {
                     return self.refuse_if_wanted(
@@ -2397,11 +2399,15 @@ impl<'a> Connection<'a> {
                         wants_reply,
                     );
                 }
+                PortalRequested::NoMemory => return Err(Ended::NoNameMemory),
                 PortalRequested::Unavailable => {
                     return Err(Ended::Failed("the bus directory is unavailable".into()));
                 }
             },
-            None => self.bus.request_name(&mine, &asked, flags),
+            None => self
+                .bus
+                .request_name(mine, asked, flags)
+                .map_err(|_| Ended::NoNameMemory)?,
         };
         // The news BEFORE the answer, which is the reference daemon's order
         // and not `say_hello`'s. `say_hello` puts its reply first because the
@@ -2442,9 +2448,12 @@ impl<'a> Connection<'a> {
         let Some(asked) = self.well_known_argument(message, wants_reply)? else {
             return Ok(());
         };
-        let mine = self.named()?.to_string();
+        let mine = self.named()?;
         let ordering = self.bus.ordering();
-        let (outcome, handover) = self.bus.release_name(&mine, &asked);
+        let (outcome, handover) = self
+            .bus
+            .release_name(mine, asked)
+            .map_err(|_| Ended::NoNameMemory)?;
         // `NON_EXISTENT` and `NOT_OWNER` are a two-valued oracle for "does
         // anybody hold this name", and without this any peer could ask it
         // about any name — straight past the filter the last two landings
@@ -2458,7 +2467,7 @@ impl<'a> Connection<'a> {
         // touched: a peer cannot be holding a name it may not see without
         // this broker having granted it one.
         let outcome = match outcome {
-            Released::NotOwner if !self.may_see(&asked) => Released::NonExistent,
+            Released::NotOwner if !self.may_see(asked) => Released::NonExistent,
             outcome => outcome,
         };
         let code = outcome.code();
@@ -2480,16 +2489,16 @@ impl<'a> Connection<'a> {
     /// Well-known rather than any bus name: a unique name is the broker's to
     /// hand out and never a peer's to ask for, so a request for one is
     /// refused as an argument rather than answered as a name nobody holds.
-    fn well_known_argument(
+    fn well_known_argument<'msg>(
         &mut self,
-        message: &message::Message<'_>,
+        message: &message::Message<'msg>,
         wants_reply: bool,
-    ) -> Result<Option<String>, Ended> {
+    ) -> Result<Option<&'msg str>, Ended> {
         if !self.takes_if_wanted(message, "s", wants_reply)? {
             return Ok(None);
         }
         match message.args().first().and_then(crate::wire::Value::as_str) {
-            Some(text) if crate::name::valid_well_known_name(text) => Ok(Some(text.to_string())),
+            Some(text) if crate::name::valid_well_known_name(text) => Ok(Some(text)),
             _ => {
                 self.refuse_if_wanted(
                     message,
@@ -2652,6 +2661,7 @@ impl<'a> Connection<'a> {
                     wants_reply,
                 )
             }
+            PortalActivation::NoMemory => return Err(Ended::NoNameMemory),
             PortalActivation::Unavailable => {
                 return Err(Ended::Failed("cannot activate the portal".to_string()))
             }
@@ -2674,11 +2684,11 @@ impl<'a> Connection<'a> {
     /// specification says and what a client library built against a later
     /// version needs: a bit this broker does not implement is a request it
     /// does not honour, not a message it cannot read.
-    fn name_and_flags(
+    fn name_and_flags<'msg>(
         &mut self,
-        message: &message::Message<'_>,
+        message: &message::Message<'msg>,
         wants_reply: bool,
-    ) -> Result<Option<(String, u32)>, Ended> {
+    ) -> Result<Option<(&'msg str, u32)>, Ended> {
         if !self.takes_if_wanted(message, "su", wants_reply)? {
             return Ok(None);
         }
@@ -2703,7 +2713,7 @@ impl<'a> Connection<'a> {
             )?;
             return Ok(None);
         }
-        Ok(Some((name.to_string(), flags)))
+        Ok(Some((name, flags)))
     }
 
     /// `Register`'s four arguments, validated, or a refusal already sent.
@@ -7554,6 +7564,23 @@ mod tests {
     }
 
     #[test]
+    fn refused_name_storage_leaves_no_owner_and_accepts_the_next_request() {
+        let (bus, mut clients) = bus_of(2);
+        let (mut rejected, _) = Peer::arrive(clients.pop().unwrap());
+        let (mut next, unique) = Peer::arrive(clients.pop().unwrap());
+        let service = "org.example.Refused";
+        bus.allow_directory_growth(2);
+        rejected.send(&request_name(service, 0, 2));
+        rejected.expect_disconnect();
+        assert_eq!(bus.wanting(service), 0);
+
+        bus.allow_directory_growth(10);
+        next.send(&request_name(service, 0, 2));
+        assert_eq!(name_code(&next.answer()), (1, Some(2)));
+        assert!(bus.holds(&unique, service));
+    }
+
+    #[test]
     fn pending_refusal_sends_nothing_and_the_next_peer_can_call() {
         let (bus, mut clients) = bus_of(2);
         let (mut first, _) = Peer::arrive(clients.pop().unwrap());
@@ -7561,12 +7588,12 @@ mod tests {
         let (_client, server) = UnixStream::pair().unwrap();
         let recipient = bus.outbox_for(server, fresh_share());
         let name = bus.join(&recipient, this_uid(), 9100).unwrap();
-        bus.allow_call_growth(0);
+        bus.allow_directory_growth(0);
         first.send(&peer_call(&name, 2, "refused"));
         first.expect_disconnect();
         assert_eq!(recipient.frames_pending(), 0);
         assert_eq!(bus.pending_replies(), 0);
-        bus.allow_call_growth(1);
+        bus.allow_directory_growth(1);
         second.send(&peer_call(&name, 2, "accepted"));
         second.send(&bus_call("GetId", 3));
         let answer = second.frame();

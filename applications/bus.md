@@ -1506,6 +1506,13 @@ the truthful answer in both cases: the name is taken and this caller does not
 have it. Inventing a fifth code would tell a client library something it has
 no branch for.
 
+The broker prepares any new claim, queue capacity and ownership
+announcement before committing a change. If storage is refused, it
+disconnects the requester with a static diagnostic. Ownership and wait
+order remain unchanged until the usual disconnect sweep. Replacing a
+portal grant also prepares every required ownership notice before the
+first revocation.
+
 A REPLACEMENT is not refused for want of room, because a queue full of
 bystanders must not be able to freeze a handover two peers have agreed on. It
 does not grow the queue either: the displaced holder keeps its place only if

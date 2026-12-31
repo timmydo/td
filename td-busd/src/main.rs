@@ -305,6 +305,13 @@ fn serve_one(
                     use std::io::Write;
                     let _ = writeln!(std::io::stderr().lock(), "td-busd: dropped {who}: {why}");
                 }
+                transport::Ended::NoNameMemory => {
+                    use std::io::Write;
+                    let _ = writeln!(
+                        std::io::stderr().lock(),
+                        "td-busd: dropped {who} for lack of name ownership storage"
+                    );
+                }
                 transport::Ended::NoPendingMemory => {
                     use std::io::Write;
                     let _ = writeln!(

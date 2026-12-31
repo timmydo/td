@@ -944,6 +944,8 @@ pub enum Requested {
 /// The reserved-namespace check and the ownership change are one directory
 /// operation, so replacing an activation record cannot race a name claim.
 pub enum PortalRequested {
+    /// Storage for the claim or its ownership announcement was refused.
+    NoMemory,
     /// This exact live process was not activated for this exact name.
     Unauthorized,
     /// The directory lock was poisoned while deciding the request.
@@ -954,6 +956,8 @@ pub enum PortalRequested {
 
 /// What the second half of supervised portal activation established.
 pub(crate) enum PortalActivation {
+    /// The predecessor and pending grant are both still in place.
+    NoMemory,
     /// The token, caller, ancestry, or live supervisor did not prove out.
     Unauthorized,
     /// The directory lock was poisoned while deciding the activation.
@@ -1006,6 +1010,22 @@ pub struct Handover {
     pub lost: Option<String>,
     /// The connection that holds it now, if anybody does.
     pub gained: Option<String>,
+}
+
+impl Handover {
+    fn prepare(
+        storage: &Alloc,
+        name: &str,
+        lost: Option<&str>,
+        gained: Option<&str>,
+    ) -> Result<Self, allocation::Error> {
+        let copy = |value: &str| allocation::string_in(storage, value);
+        Ok(Self {
+            name: copy(name)?,
+            lost: lost.map(copy).transpose()?,
+            gained: gained.map(copy).transpose()?,
+        })
+    }
 }
 
 /// One connection's claim on a well-known name.
@@ -1127,7 +1147,7 @@ struct Directory {
     /// Pending Hello replies with their own vacant slots in peers.
     reserved: usize,
     peers: Vec<Registered>,
-    call_storage: Alloc,
+    storage: Alloc,
     /// Under the SAME lock as `peers`, deliberately. A departing connection
     /// has to leave the directory and sweep its outstanding calls as one act:
     /// with two locks a caller could be handed a `NoReply` for a callee that
@@ -1189,7 +1209,7 @@ impl Bus {
                 next: 1,
                 reserved: 0,
                 peers: Vec::new(),
-                call_storage: Alloc::UNLIMITED,
+                storage: Alloc::UNLIMITED,
                 pending: Vec::new(),
                 owned: Vec::new(),
                 portal: None,
@@ -1255,7 +1275,13 @@ impl Bus {
         let Ok(mut directory) = self.directory.lock() else {
             return PortalActivation::Unavailable;
         };
-        let Some(pending) = directory.portal_pending.as_ref() else {
+        let Directory {
+            storage,
+            owned,
+            portal_pending,
+            ..
+        } = &mut *directory;
+        let Some(pending) = portal_pending.as_mut() else {
             return PortalActivation::Unauthorized;
         };
         let supervisor_live = procfs.named_by(pending.supervisor_pidfd.as_raw_fd())
@@ -1267,13 +1293,13 @@ impl Bus {
         if !authorized {
             return PortalActivation::Unauthorized;
         }
-        let grant = PortalGrant {
-            process,
-            names: pending.names.clone(),
+        let Ok(handovers) = Self::revoke_portal_claims(storage, owned, process, &pending.names)
+        else {
+            return PortalActivation::NoMemory;
         };
+        let names = std::mem::take(&mut pending.names);
         directory.portal_pending = None;
-        let handovers = Self::revoke_portal_claims(&mut directory, &grant);
-        directory.portal = Some(grant);
+        directory.portal = Some(PortalGrant { process, names });
         PortalActivation::Activated(handovers)
     }
 
@@ -1304,9 +1330,10 @@ impl Bus {
             .directory
             .lock()
             .map_err(|_| "the bus directory is poisoned".to_string())?;
-        let grant = PortalGrant { process, names };
-        let handovers = Self::revoke_portal_claims(&mut directory, &grant);
-        directory.portal = Some(grant);
+        let Directory { storage, owned, .. } = &mut *directory;
+        let handovers = Self::revoke_portal_claims(storage, owned, process, &names)
+            .map_err(|_| "portal ownership storage")?;
+        directory.portal = Some(PortalGrant { process, names });
         Ok(handovers)
     }
 
@@ -1573,11 +1600,9 @@ impl Bus {
             callee,
         };
         let Directory {
-            pending,
-            call_storage,
-            ..
+            pending, storage, ..
         } = &mut *directory;
-        if allocation::push_in(call_storage, pending, call).is_err() {
+        if allocation::push_in(storage, pending, call).is_err() {
             return Routing::NoMemory;
         }
         Routing::Ready(outbox)
@@ -1660,7 +1685,7 @@ impl Bus {
             let Directory {
                 pending,
                 peers,
-                call_storage,
+                storage,
                 ..
             } = &mut *directory;
             pending.retain(|call| {
@@ -1676,7 +1701,7 @@ impl Bus {
                         caller: call.caller,
                         serial: call.serial,
                     };
-                    if allocation::push_in(call_storage, &mut abandoned, notice).is_err() {
+                    if allocation::push_in(storage, &mut abandoned, notice).is_err() {
                         // The pending entry must go even if its NoReply
                         // cannot be queued. Wake only that waiting caller.
                         peer.outbox.end_wait();
@@ -1708,11 +1733,11 @@ impl Bus {
     }
 
     #[cfg(test)]
-    pub(crate) fn allow_call_growth(&self, attempts: usize) {
+    pub(crate) fn allow_directory_growth(&self, attempts: usize) {
         self.directory
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .call_storage = Alloc::new(attempts);
+            .storage = Alloc::new(attempts);
     }
 
     #[cfg(test)]
@@ -1747,9 +1772,9 @@ impl Bus {
         unique: &str,
         name: &str,
         flags: u32,
-    ) -> (Requested, Option<Handover>) {
+    ) -> Result<(Requested, Option<Handover>), allocation::Error> {
         let Ok(mut directory) = self.directory.lock() else {
-            return (Requested::Exists, None);
+            return Ok((Requested::Exists, None));
         };
         Self::request_name_locked(&mut directory, unique, name, flags, None)
     }
@@ -1775,9 +1800,10 @@ impl Bus {
         if !authorized {
             return PortalRequested::Unauthorized;
         }
-        let (requested, handover) =
-            Self::request_name_locked(&mut directory, unique, name, flags, Some(process));
-        PortalRequested::Requested(requested, handover)
+        match Self::request_name_locked(&mut directory, unique, name, flags, Some(process)) {
+            Ok((requested, handover)) => PortalRequested::Requested(requested, handover),
+            Err(_) => PortalRequested::NoMemory,
+        }
     }
 
     fn request_name_locked(
@@ -1786,7 +1812,7 @@ impl Bus {
         name: &str,
         flags: u32,
         portal: Option<Caller>,
-    ) -> (Requested, Option<Handover>) {
+    ) -> Result<(Requested, Option<Handover>), allocation::Error> {
         let allow_replacement = flags & NAME_FLAG_ALLOW_REPLACEMENT != 0;
         let replace_existing = flags & NAME_FLAG_REPLACE_EXISTING != 0;
         let do_not_queue = flags & NAME_FLAG_DO_NOT_QUEUE != 0;
@@ -1803,34 +1829,35 @@ impl Bus {
             .filter(|claim| claim.unique == unique)
             .count();
 
-        let fresh = !directory.owned.iter().any(|owned| owned.name == name);
-        if fresh {
-            if held_elsewhere >= MAX_NAMES_PER_CONNECTION {
-                return (Requested::Exists, None);
-            }
-            directory.owned.push(Owned {
-                name: name.to_string(),
-                queue: vec![Claim {
-                    unique: unique.to_string(),
-                    portal,
-                    allow_replacement,
-                    do_not_queue,
-                }],
-            });
-            return (
-                Requested::PrimaryOwner,
-                Some(Handover {
-                    name: name.to_string(),
-                    lost: None,
-                    gained: Some(unique.to_string()),
-                }),
-            );
-        }
-        // `find` rather than an index: a `get_mut` after a `position` is a
-        // branch shaped like a check that can never run, which this codebase
-        // argues is worse than none because the next reader trusts it.
+        let storage = &directory.storage;
+        let update = |claim: &mut Claim| {
+            claim.allow_replacement = allow_replacement;
+            claim.do_not_queue = do_not_queue;
+            claim.portal = portal;
+        };
+        let claim = || -> Result<Claim, allocation::Error> {
+            Ok(Claim {
+                unique: allocation::string_in(storage, unique)?,
+                portal,
+                allow_replacement,
+                do_not_queue,
+            })
+        };
         let Some(owned) = directory.owned.iter_mut().find(|owned| owned.name == name) else {
-            return (Requested::Exists, None);
+            if held_elsewhere >= MAX_NAMES_PER_CONNECTION {
+                return Ok((Requested::Exists, None));
+            }
+            let mut queue = Vec::new();
+            // Most services have only an owner. Grow for waiters on demand.
+            allocation::reserve_vec_exact(storage, &mut queue, 1)?;
+            allocation::push_in(storage, &mut queue, claim()?)?;
+            let owned = Owned {
+                name: allocation::string_in(storage, name)?,
+                queue,
+            };
+            let handover = Handover::prepare(storage, name, None, Some(unique))?;
+            allocation::push_in(storage, &mut directory.owned, owned)?;
+            return Ok((Requested::PrimaryOwner, Some(handover)));
         };
         let mine = owned.queue.iter().position(|claim| claim.unique == unique);
 
@@ -1838,12 +1865,10 @@ impl Bus {
         // asking again is for, and nothing changes hands.
         if mine == Some(0) {
             let Some(claim) = owned.queue.first_mut() else {
-                return (Requested::Exists, None);
+                return Ok((Requested::Exists, None));
             };
-            claim.allow_replacement = allow_replacement;
-            claim.do_not_queue = do_not_queue;
-            claim.portal = portal;
-            return (Requested::AlreadyOwner, None);
+            update(claim);
+            return Ok((Requested::AlreadyOwner, None));
         }
 
         // The bound is charged when this connection joins a name it was not
@@ -1851,7 +1876,7 @@ impl Bus {
         // checked it only on the queueing path, so a peer could hold any
         // number of names by taking them from consenting owners.
         if mine.is_none() && held_elsewhere >= MAX_NAMES_PER_CONNECTION {
-            return (Requested::Exists, None);
+            return Ok((Requested::Exists, None));
         }
 
         // Replacement is decided BEFORE the caller's existing place in the
@@ -1860,43 +1885,35 @@ impl Bus {
         // means to take the name now, and a draft that answered "still
         // queued" left it waiting on a holder that had agreed to be
         // replaced.
-        let displaceable = owned
+        if let Some(holder) = owned
             .queue
             .first()
-            .is_some_and(|holder| holder.allow_replacement);
-        if replace_existing && displaceable {
-            if let Some(mine) = mine {
-                owned.queue.remove(mine);
+            .filter(|holder| replace_existing && holder.allow_replacement)
+        {
+            let handover = Handover::prepare(storage, name, Some(&holder.unique), Some(unique))?;
+            // A returning waiter frees its old place. A new owner of a
+            // full queue displaces the holder without requeueing it.
+            let requeue =
+                !holder.do_not_queue && (mine.is_some() || owned.queue.len() < MAX_NAME_QUEUE);
+            if let Some(at) = mine {
+                let Some(front) = owned.queue.get_mut(..=at) else {
+                    return Ok((Requested::Exists, None));
+                };
+                let Some(waiter) = front.last_mut() else {
+                    return Ok((Requested::Exists, None));
+                };
+                update(waiter);
+                front.rotate_right(1);
+                if !requeue {
+                    owned.queue.remove(1);
+                }
+            } else if requeue {
+                allocation::push_in(storage, &mut owned.queue, claim()?)?;
+                owned.queue.rotate_right(1);
+            } else if let Some(front) = owned.queue.first_mut() {
+                *front = claim()?;
             }
-            let displaced = owned.queue.remove(0);
-            owned.queue.insert(
-                0,
-                Claim {
-                    unique: unique.to_string(),
-                    portal,
-                    allow_replacement,
-                    do_not_queue,
-                },
-            );
-            let lost = displaced.unique.clone();
-            // The displaced holder goes back to the FRONT of the queue, so a
-            // name handed over and handed back returns to whoever had it
-            // rather than to whoever asked longest ago. Unless it asked not
-            // to be queued, or there is no room: a handover must not grow the
-            // queue past its bound, and the alternative — refusing a
-            // replacement two peers agreed on because a THIRD is waiting --
-            // would let a queue full of bystanders freeze the name.
-            if !displaced.do_not_queue && owned.queue.len() < MAX_NAME_QUEUE {
-                owned.queue.insert(1, displaced);
-            }
-            return (
-                Requested::PrimaryOwner,
-                Some(Handover {
-                    name: name.to_string(),
-                    lost: Some(lost),
-                    gained: Some(unique.to_string()),
-                }),
-            );
+            return Ok((Requested::PrimaryOwner, Some(handover)));
         }
 
         // A caller that will not wait does not stay waiting. Asking again
@@ -1907,30 +1924,23 @@ impl Bus {
             if let Some(mine) = mine {
                 owned.queue.remove(mine);
             }
-            return (Requested::Exists, None);
+            return Ok((Requested::Exists, None));
         }
 
         match mine {
             Some(mine) => {
                 let Some(claim) = owned.queue.get_mut(mine) else {
-                    return (Requested::Exists, None);
+                    return Ok((Requested::Exists, None));
                 };
-                claim.allow_replacement = allow_replacement;
-                claim.do_not_queue = do_not_queue;
-                claim.portal = portal;
-                (Requested::InQueue, None)
+                update(claim);
+                Ok((Requested::InQueue, None))
             }
             None => {
                 if owned.queue.len() >= MAX_NAME_QUEUE {
-                    return (Requested::Exists, None);
+                    return Ok((Requested::Exists, None));
                 }
-                owned.queue.push(Claim {
-                    unique: unique.to_string(),
-                    portal,
-                    allow_replacement,
-                    do_not_queue,
-                });
-                (Requested::InQueue, None)
+                allocation::push_in(storage, &mut owned.queue, claim()?)?;
+                Ok((Requested::InQueue, None))
             }
         }
     }
@@ -1939,35 +1949,51 @@ impl Bus {
     /// authorizes. This covers both current owners and queued successors, so
     /// neither can outlive the exact process-and-name capability that created
     /// it.
-    fn revoke_portal_claims(directory: &mut Directory, grant: &PortalGrant) -> Vec<Handover> {
+    fn revoke_portal_claims(
+        storage: &Alloc,
+        owned_names: &mut Vec<Owned>,
+        process: Caller,
+        names: &[String],
+    ) -> Result<Vec<Handover>, allocation::Error> {
+        // Prepare every ownership notice before revoking a single grant.
         let mut handovers = Vec::new();
-        let mut emptied = Vec::new();
-        for (at, owned) in directory.owned.iter_mut().enumerate() {
+        let allowed = |owned: &Owned| names.contains(&owned.name);
+        for owned in owned_names
+            .iter()
+            .filter(|owned| policy::is_portal_service_name(&owned.name))
+        {
+            let before = owned.queue.first();
+            let after = if allowed(owned) {
+                owned
+                    .queue
+                    .iter()
+                    .find(|claim| claim.portal == Some(process))
+            } else {
+                None
+            };
+            let lost = before.map(|claim| claim.unique.as_str());
+            let gained = after.map(|claim| claim.unique.as_str());
+            if lost != gained {
+                let change = Handover::prepare(storage, &owned.name, lost, gained)?;
+                allocation::push_in(storage, &mut handovers, change)?;
+            }
+        }
+        for at in (0..owned_names.len()).rev() {
+            let Some(owned) = owned_names.get_mut(at) else {
+                continue;
+            };
             if !policy::is_portal_service_name(&owned.name) {
                 continue;
             }
-            let before = owned.queue.first().map(|claim| claim.unique.clone());
-            let name_allowed = grant.names.iter().any(|name| name == &owned.name);
+            let name_allowed = allowed(owned);
             owned
                 .queue
-                .retain(|claim| name_allowed && claim.portal == Some(grant.process));
-            let after = owned.queue.first().map(|claim| claim.unique.clone());
-            if before != after {
-                handovers.push(Handover {
-                    name: owned.name.clone(),
-                    lost: before,
-                    gained: after,
-                });
-            }
+                .retain(|claim| name_allowed && claim.portal == Some(process));
             if owned.queue.is_empty() {
-                emptied.push(at);
+                owned_names.swap_remove(at);
             }
         }
-        emptied.sort_unstable();
-        for at in emptied.into_iter().rev() {
-            directory.owned.swap_remove(at);
-        }
-        handovers
+        Ok(handovers)
     }
 
     /// `ReleaseName`, with the handover it caused if the caller was holding
@@ -1978,37 +2004,46 @@ impl Bus {
     /// caller that was never in the queue at all -- the specification's
     /// distinction is between "not yours" and "nobody's", not between owning
     /// and waiting.
-    pub fn release_name(&self, unique: &str, name: &str) -> (Released, Option<Handover>) {
+    pub fn release_name(
+        &self,
+        unique: &str,
+        name: &str,
+    ) -> Result<(Released, Option<Handover>), allocation::Error> {
         let Ok(mut directory) = self.directory.lock() else {
-            return (Released::NonExistent, None);
+            return Ok((Released::NonExistent, None));
         };
-        let Some(at) = directory.owned.iter().position(|owned| owned.name == name) else {
-            return (Released::NonExistent, None);
+        let Directory {
+            storage,
+            owned: owned_names,
+            ..
+        } = &mut *directory;
+        let Some(at) = owned_names.iter().position(|owned| owned.name == name) else {
+            return Ok((Released::NonExistent, None));
         };
         // The index is needed below to drop an emptied entry, so this one is
         // taken by index and re-borrowed rather than found twice.
-        let Some(owned) = directory.owned.get_mut(at) else {
-            return (Released::NonExistent, None);
+        let Some(owned) = owned_names.get_mut(at) else {
+            return Ok((Released::NonExistent, None));
         };
         let Some(mine) = owned.queue.iter().position(|claim| claim.unique == unique) else {
-            return (Released::NotOwner, None);
+            return Ok((Released::NotOwner, None));
         };
-        owned.queue.remove(mine);
         if mine != 0 {
-            return (Released::Done, None);
+            owned.queue.remove(mine);
+            return Ok((Released::Done, None));
         }
-        let gained = owned.queue.first().map(|next| next.unique.clone());
+        let (name, gained) = match owned.queue.get(1) {
+            Some(next) => (
+                allocation::string_in(storage, name)?,
+                Some(allocation::string_in(storage, &next.unique)?),
+            ),
+            None => (std::mem::take(&mut owned.name), None),
+        };
+        let lost = Some(owned.queue.remove(mine).unique);
         if owned.queue.is_empty() {
-            directory.owned.swap_remove(at);
+            owned_names.swap_remove(at);
         }
-        (
-            Released::Done,
-            Some(Handover {
-                name: name.to_string(),
-                lost: Some(unique.to_string()),
-                gained,
-            }),
-        )
+        Ok((Released::Done, Some(Handover { name, lost, gained })))
     }
 
     /// Every well-known name this connection holds or waits for, given up.
@@ -2026,7 +2061,7 @@ impl Bus {
             if mine != 0 {
                 continue;
             }
-            let admission = &directory.call_storage;
+            let admission = &directory.storage;
             let handover = match owned.queue.first() {
                 None => Ok(Handover {
                     name: std::mem::take(&mut owned.name),
@@ -2356,6 +2391,76 @@ mod tests {
     }
 
     #[test]
+    fn refused_queue_growth_leaves_no_waiter_or_replacement() {
+        let bus = Bus::new();
+        let name = "org.example.Queue";
+        // Queue, claim, name, two notice strings, then the directory slot.
+        for attempts in 0..6 {
+            bus.allow_directory_growth(attempts);
+            assert!(bus
+                .request_name(":1.1", name, NAME_FLAG_ALLOW_REPLACEMENT)
+                .is_err());
+            assert_eq!(bus.wanting(name), 0);
+        }
+        bus.allow_directory_growth(usize::MAX);
+        bus.request_name(":1.1", name, NAME_FLAG_ALLOW_REPLACEMENT)
+            .unwrap();
+        let capacity = bus.directory.lock().unwrap().owned[0].queue.capacity();
+        assert!(capacity < MAX_NAME_QUEUE);
+        for index in 2..=capacity {
+            assert_eq!(
+                bus.request_name(&format!(":1.{index}"), name, 0).unwrap().0,
+                Requested::InQueue
+            );
+        }
+        // A replacement also needs three notice strings before the queue grows.
+        for (flags, needed) in [(0, 2), (NAME_FLAG_REPLACE_EXISTING, 5)] {
+            for attempts in 0..needed {
+                bus.allow_directory_growth(attempts);
+                assert!(bus.request_name(":1.100", name, flags).is_err());
+                assert!(bus.holds(":1.1", name));
+                assert_eq!(bus.wanting(name), capacity);
+            }
+        }
+
+        bus.allow_directory_growth(5);
+        let (outcome, change) = bus
+            .request_name(":1.100", name, NAME_FLAG_REPLACE_EXISTING)
+            .unwrap();
+        assert_eq!(outcome, Requested::PrimaryOwner);
+        assert_eq!(change.unwrap().lost.as_deref(), Some(":1.1"));
+        assert_eq!(bus.wanting(name), capacity + 1);
+    }
+
+    #[test]
+    fn refused_replacement_preserves_holder_and_wait_order() {
+        let bus = Bus::new();
+        let service = "org.example.Service";
+        let claim = |peer, flags| bus.request_name(peer, service, flags);
+        assert_eq!(
+            claim(":1.1", NAME_FLAG_ALLOW_REPLACEMENT).unwrap().0,
+            Requested::PrimaryOwner
+        );
+        assert_eq!(claim(":1.2", 0).unwrap().0, Requested::InQueue);
+        assert_eq!(claim(":1.3", 0).unwrap().0, Requested::InQueue);
+
+        // Refuse storage mid-handover, when a waiter asks to displace the owner.
+        bus.allow_directory_growth(1);
+        assert!(claim(":1.3", NAME_FLAG_REPLACE_EXISTING).is_err());
+        assert!(bus.holds(":1.1", service));
+
+        bus.allow_directory_growth(1);
+        assert!(bus.release_name(":1.1", service).is_err());
+        assert!(bus.holds(":1.1", service));
+        assert_eq!(bus.wanting(service), 3);
+        bus.allow_directory_growth(8);
+        assert_eq!(bus.release_name(":1.1", service).unwrap().0, Released::Done);
+        assert!(bus.holds(":1.2", service));
+        assert_eq!(bus.release_name(":1.2", service).unwrap().0, Released::Done);
+        assert!(bus.holds(":1.3", service));
+    }
+
+    #[test]
     fn refused_pending_growth_keeps_earlier_replies_and_serves_the_next_call() {
         let bus = Bus::new();
         // Exercise the two longest unique names the broker can issue.
@@ -2375,7 +2480,7 @@ mod tests {
                 Some(&caller_name),
             )
         };
-        bus.allow_call_growth(1);
+        bus.allow_directory_growth(1);
         assert!(matches!(record(1), Routing::Ready(_)));
         let capacity = bus.directory.lock().unwrap().pending.capacity();
         for serial in 2..=capacity as u32 {
@@ -2410,10 +2515,13 @@ mod tests {
         let (_c, next, other) = join(4202);
         let service = "org.example.Service";
         assert_eq!(
-            bus.request_name(&leaving, service, 0).0,
+            bus.request_name(&leaving, service, 0).unwrap().0,
             Requested::PrimaryOwner
         );
-        assert_eq!(bus.request_name(&other, service, 0).0, Requested::InQueue);
+        assert_eq!(
+            bus.request_name(&other, service, 0).unwrap().0,
+            Requested::InQueue
+        );
         let record = |from: &str, to: &str, serial| {
             assert!(matches!(
                 bus.route_expecting(to, from, serial, &Identity::Unconfined, Some(from)),
@@ -2423,7 +2531,7 @@ mod tests {
         record(&waiting, service, 1);
         record(&leaving, &other, 2);
         record(&other, &waiting, 3);
-        bus.allow_call_growth(0);
+        bus.allow_directory_growth(0);
         let departure = bus.leave(&leaving);
         assert!(departure.unique_lost);
         assert!(departure.handovers.is_empty());
@@ -2576,6 +2684,20 @@ mod tests {
             pid: 4002,
             starttime: 72,
         };
+        bus.allow_directory_growth(2);
+        assert!(bus
+            .activate_portal_for_test(
+                replacement,
+                vec!["org.freedesktop.portal.Desktop".to_string()]
+            )
+            .is_err());
+        assert_eq!(bus.wanting("org.freedesktop.portal.Desktop"), 2);
+        assert!(bus.holds(":1.1", "org.freedesktop.portal.Desktop"));
+        assert!(matches!(
+            bus.request_portal_name(replacement, ":1.3", "org.freedesktop.portal.Desktop", 0),
+            PortalRequested::Unauthorized
+        ));
+        bus.allow_directory_growth(20);
         let handovers = bus
             .activate_portal_for_test(
                 replacement,
