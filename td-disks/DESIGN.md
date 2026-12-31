@@ -211,7 +211,7 @@ to the privilege it already has:
   connection, at most 256
   bytes, whole within five seconds however slowly it arrives: `mount
   DEVICE`, `unmount NAME`, `eject NAME` and `list`, answered `ok …` or
-  `error …`. A name matches a mount point before a device. It rechecks
+  `error …`, and `read DISK` ("Raw reading" below). A name matches a mount point before a device. It rechecks
   everything the asker could have lied about: the device is on USB or
   an SD card, has media (non-zero size), no holder, is not a
   partitioned whole disk, is mounted nowhere, shares its disk with no
@@ -265,7 +265,10 @@ to the privilege it already has:
   On `unlocked` it asks `media-serve` to mount each new candidate once;
   one root did not answer is asked again next time, and one whose
   device did not answer in time is asked four times in all, so a disk
-  slow to spin up still mounts. On `locked` it
+  slow to spin up still mounts. One whose disk a child of `media-serve`
+  has whole ("Raw reading" below) is asked again every second until the
+  child has ended, so a partition that shows while its disk is held
+  mounts. On `locked` it
   passes the new candidates over, logging each, until they leave and
   return: a stick inserted at the lock screen, or present at a boot
   that starts locked, does not mount when the session unlocks either.
@@ -313,6 +316,51 @@ reaches that parser once the owner is at the unlocked session. A USB
 device can be any device: the kernel binds what it claims to be to
 every built-in driver whatever td-disks does. A stick pulled without an
 eject loses what was not written back.
+
+## Raw reading
+
+`td-disks read DISK > FILE` gives the owner a removable disk's bytes,
+from the first to the last, without giving anyone a descriptor of the
+device or a right on its node. DISK is the whole disk (`sdc`,
+`mmcblk0`), not a partition.
+
+`media-serve` admits the request: a removable disk as defined above, with
+a medium in it, of which the system holds and has mounted nothing. It
+unmounts what it had mounted of that disk, and refuses, naming the
+volume, when one is in use. Then it starts one root child for the
+request, `td-disks raw-read DISK DISKSEQ`, with an empty environment and
+the caller's connection as stdin. So a disk that stalls holds up that
+child and no other medium. Until the child ends, a mount or an eject of
+the disk is refused as "being read or written whole"; when it ends, by a
+crash too, what had been mounted is mounted again, unless the disk was
+exchanged. A restarted `media-serve` does not know of a child its
+predecessor started: that child goes on, and an eject then ends it with
+an error.
+
+The child opens the node with `O_NOFOLLOW`, compares it with sysfs as a
+mount does, and claims the disk with `O_EXCL`, which the kernel refuses
+while anything has the disk or a partition of it mounted or claimed. It
+reads with `O_DIRECT`, past the page cache. A disk that refuses that is
+refused; it never falls back to cached reads. It moves 1 MiB at a time,
+which is all it holds in memory, and compares sysfs's `diskseq` before
+each step, so a stick that was exchanged, or a card changed in the same
+reader, ends the run. There is no limit on the whole run's size or time.
+
+The bytes travel in pieces that each have their length ahead of them, and
+an empty piece followed by `ok` ends them. So a child that died, a stick
+that was pulled out and a disk that could not be read are never taken for
+the end: the command says why and exits 1, and FILE is then incomplete. A
+caller that goes away ends the child at its next piece.
+
+A read asks for no consent, as a mount does not, and it gives more than a
+mount: any program running as the owner can read all of a removable disk
+that is plugged in, also while the session is locked. That includes
+deleted files, partitions td does not mount and, on an ext4 stick, files
+that belong to other accounts.
+
+A td that starts from a removable stick which holds only its boot loader,
+none of it mounted, cannot be told from any other stick, so its bytes can
+be read.
 
 ## Status
 

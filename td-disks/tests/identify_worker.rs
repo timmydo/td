@@ -26,6 +26,7 @@ fn serve() -> Serve {
         uid: 0,
         gid: 0,
         user: String::new(),
+        jobs: std::sync::Mutex::default(),
     }
 }
 

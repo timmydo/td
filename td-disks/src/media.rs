@@ -10,6 +10,7 @@
 //! holding only the device root opened.
 
 use crate::probe;
+use crate::raw::{self, attribute, told, under};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -19,6 +20,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 #[cfg(test)]
 use td_disks_model::media::MAX_LABEL;
@@ -43,6 +45,8 @@ const IDENTIFY_DEADLINE: Duration = Duration::from_secs(30);
 const IDENTIFY_TRIES: usize = 4;
 /// How `serve` ends the reply about one.
 const UNANSWERED: &str = "did not answer in time";
+/// How `serve` ends the refusal of a disk that a child of its has whole.
+const HELD: &str = " is being read or written whole";
 /// The identify worker's whole reply: a word and a mapped label.
 const MAX_IDENTITY: u64 = 256;
 /// What the identify worker runs as. No account names it and nothing else
@@ -211,13 +215,30 @@ pub struct Serve {
     pub mounts: PathBuf,
     pub mount: PathBuf,
     pub umount: PathBuf,
-    /// The program that serves `IDENTIFY_VERB`.
+    /// The program that serves `IDENTIFY_VERB` and the raw verbs.
     pub worker: PathBuf,
     /// How long that program has, spawn to exit.
     pub identify_deadline: Duration,
     pub uid: u32,
     pub gid: u32,
     pub user: String,
+    pub jobs: Mutex<Vec<Job>>,
+}
+
+/// A child of `serve` that has one whole disk claimed (raw.rs).
+pub struct Job {
+    disk: String,
+    sequence: u64,
+    /// What was mounted from the disk before, to be mounted again.
+    mounted: Vec<String>,
+    child: Child,
+}
+
+/// A disk that may be claimed whole: its sequence number and what `serve`
+/// unmounted from it.
+pub struct Admitted {
+    pub sequence: u64,
+    pub mounted: Vec<String>,
 }
 
 pub const SOCKET: &str = "/run/td-disks/media";
@@ -265,6 +286,7 @@ impl Serve {
             uid,
             gid,
             user,
+            jobs: Mutex::default(),
         })
     }
 
@@ -465,11 +487,174 @@ impl Serve {
         Ok(false)
     }
 
+    /// Whether `sys` says that `name` is on USB or an SD card.
+    fn removable(&self, name: &str) -> bool {
+        let entry = under(&self.sys, name);
+        media_name(name)
+            && (probe::on_usb(&entry).unwrap_or(false) || on_mmc(&entry).unwrap_or(false))
+    }
+
+    /// Refused while a child has the whole disk `disk`.
+    fn free(&self, disk: &str) -> Result<(), String> {
+        let jobs = self.jobs.lock().map_err(|_| String::new())?;
+        if jobs.iter().any(|job| job.disk == disk) {
+            return Err(told(format_args!("{disk}{HELD}")));
+        }
+        Ok(())
+    }
+
+    /// Whether the whole disk `name` may be claimed for its owner, with
+    /// everything of it unmounted. A refusal leaves it mounted as it was.
+    pub fn admit(&self, name: &str) -> Result<Admitted, String> {
+        let entry = under(&self.sys, name);
+        if !self.removable(name) {
+            return Err(told(format_args!("{name} is not removable media")));
+        }
+        let disk = self.disk(name)?;
+        if disk != name {
+            return Err(told(format_args!(
+                "{name} is a partition; name its whole disk, {disk}"
+            )));
+        }
+        if attribute(&under(&entry, "size")).is_none_or(|size| size == "0") {
+            return Err(told(format_args!("{name} has no medium in it")));
+        }
+        self.free(name)?;
+        if self.system_disk(name)? {
+            return Err(told(format_args!(
+                "{name} carries the system's own filesystems"
+            )));
+        }
+        let sequence = self
+            .sequence(name)
+            .ok_or_else(|| told(format_args!("{name} has no sequence number")))?;
+        let mut admitted = Admitted {
+            sequence,
+            mounted: Vec::new(),
+        };
+        for (device, leaf) in self.owned()? {
+            if self.disk(&device).ok().as_deref() != Some(name) {
+                continue;
+            }
+            let unmounted = self.unmount(&leaf).and_then(|_| {
+                td_alloc::push_in(&raw::admission(), &mut admitted.mounted, device)
+                    .map_err(|_| String::new())
+            });
+            if let Err(error) = unmounted {
+                self.remount(name, &admitted);
+                return Err(error);
+            }
+        }
+        Ok(admitted)
+    }
+
+    fn sequence(&self, disk: &str) -> Option<u64> {
+        attribute(&under(&under(&self.sys, disk), "diskseq"))?
+            .parse()
+            .ok()
+    }
+
+    /// Mount again what `admit` unmounted, unless another disk has come.
+    fn remount(&self, disk: &str, admitted: &Admitted) {
+        for device in &admitted.mounted {
+            if self.sequence(disk) != Some(admitted.sequence) {
+                return;
+            }
+            if let Err(error) = self.mount(device) {
+                let _ = writeln!(io::stderr(), "td-disks: mount {device} again: {error}");
+            }
+        }
+    }
+
+    /// Start `verb` for the whole disk `name` with the caller as its stdin.
+    /// Whatever ends early, the caller reads why and finds its media mounted.
+    fn raw(&self, caller: UnixStream, verb: &str, name: &str) -> Result<(), String> {
+        let refused = |why: String| {
+            let _ = raw::say(&caller, format_args!("error {}", printable(&why)));
+            why
+        };
+        let admitted = self.admit(name).map_err(refused)?;
+        let started = self.start(&caller, verb, name, &admitted);
+        if let Err(error) = started {
+            self.remount(name, &admitted);
+            return Err(refused(error));
+        }
+        Ok(())
+    }
+
+    fn start(
+        &self,
+        caller: &UnixStream,
+        verb: &str,
+        name: &str,
+        admitted: &Admitted,
+    ) -> Result<(), String> {
+        let text = |error: io::Error| told(format_args!("{verb}: {error}"));
+        let admission = td_alloc::Alloc::UNLIMITED;
+        let mut number = [0; 20];
+        let sequence = td_alloc::format_into(&mut number, format_args!("{}", admitted.sequence))
+            .map_err(|_| String::new())?;
+        // Everything that can fail does so before the child exists.
+        let disk = td_alloc::string_in(&admission, name).map_err(|_| String::new())?;
+        let mut mounted = Vec::new();
+        for device in &admitted.mounted {
+            let device = td_alloc::string_in(&admission, device).map_err(|_| String::new())?;
+            td_alloc::push_in(&admission, &mut mounted, device).map_err(|_| String::new())?;
+        }
+        let mut jobs = self.jobs.lock().map_err(|_| String::new())?;
+        td_alloc::reserve_vec(&admission, &mut jobs, 1).map_err(|_| String::new())?;
+        let stdin = OwnedFd::from(caller.try_clone().map_err(text)?);
+        let child = Command::new(&self.worker)
+            .args([verb, name, sequence])
+            .env_clear()
+            .current_dir("/")
+            .stdin(stdin)
+            .stdout(Stdio::null())
+            .spawn()
+            .map_err(text)?;
+        td_alloc::push_in(
+            &admission,
+            &mut jobs,
+            Job {
+                disk,
+                sequence: admitted.sequence,
+                mounted,
+                child,
+            },
+        )
+        .map_err(|_| String::new())
+    }
+
+    /// Finish the jobs whose child has ended: a disk that was only read has
+    /// its media mounted again.
+    pub fn reap(&self) {
+        loop {
+            let ended = {
+                let Ok(mut jobs) = self.jobs.lock() else {
+                    return;
+                };
+                let ended = jobs
+                    .iter_mut()
+                    .position(|job| !matches!(job.child.try_wait(), Ok(None)));
+                ended.map(|at| jobs.swap_remove(at))
+            };
+            let Some(job) = ended else { return };
+            self.remount(
+                &job.disk,
+                &Admitted {
+                    sequence: job.sequence,
+                    mounted: job.mounted,
+                },
+            );
+        }
+    }
+
     /// Mount `name`, rechecking everything the watcher could not.
     pub fn mount(&self, name: &str) -> Result<String, String> {
         if !candidate(&self.sys, name) {
             return Err(format!("{name} is not removable media"));
         }
+        self.free(&self.disk(name)?)?;
         if self.system_disk(&self.disk(name)?)? {
             return Err(format!("{name} shares a disk with the system's own"));
         }
@@ -581,12 +766,11 @@ impl Serve {
     pub fn eject(&self, which: &str) -> Result<String, String> {
         let owned = self.owned()?;
         let device = model::resolve(&owned, which).map_or(which, |(d, _)| d);
-        let entry = self.sys.join(device);
-        let removable = probe::on_usb(&entry).unwrap_or(false) || on_mmc(&entry).unwrap_or(false);
-        if !media_name(device) || !removable {
+        if !self.removable(device) {
             return Err(format!("{which} is not removable media"));
         }
         let disk = self.disk(device)?;
+        self.free(&disk)?;
         if self.system_disk(&disk)? {
             return Err(format!("{disk} carries the system's own filesystems"));
         }
@@ -645,7 +829,7 @@ impl Serve {
             Some(Request::Unmount(which)) => self.unmount(which),
             Some(Request::Eject(which)) => self.eject(which),
             Some(Request::List) => self.list(),
-            _ => Err("expected mount NAME, unmount NAME, eject NAME or list".into()),
+            _ => Err("expected mount, unmount, eject or read NAME, or list".into()),
         };
         match result {
             Ok(text) if text.ends_with('\n') || text.is_empty() => format!("ok\n{text}"),
@@ -685,12 +869,15 @@ impl Serve {
         loop {
             match listener.accept() {
                 Ok((stream, _)) => {
+                    // A child that has ended holds its disk no more.
+                    self.reap();
                     let _ = self.connection(stream);
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => std::thread::sleep(TICK),
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(e) => return Err(format!("accept: {e}")),
             }
+            self.reap();
             if swept.elapsed() >= WATCH_INTERVAL {
                 self.sweep();
                 swept = Instant::now();
@@ -702,6 +889,11 @@ impl Serve {
         stream.set_nonblocking(false)?;
         stream.set_write_timeout(Some(IO_TIMEOUT))?;
         let line = read_request(&stream, Instant::now() + REQUEST_DEADLINE)?;
+        if let Some(Request::Read(name)) = model::request(&line) {
+            return self
+                .raw(stream, raw::read::VERB, name)
+                .map_err(io::Error::other);
+        }
         let reply = self.answer(&line);
         (&stream).write_all(reply.as_bytes())
     }
@@ -845,37 +1037,70 @@ enum Next {
     LeftAlone,
 }
 
-/// What a mount's reply decides, counting the times its device was silent.
-fn after_reply(silent: &mut usize, reply: &str) -> Next {
-    if !reply.trim_end().ends_with(UNANSWERED) {
-        *silent = 0;
+/// What is known of a medium that was asked for and is not decided.
+#[derive(Default)]
+struct Tries {
+    /// How often its device was silent.
+    silent: usize,
+    /// The last reply was that a child of root's has its disk.
+    held: bool,
+}
+
+/// What a mount's reply decides. A silent device has a few tries; a disk
+/// that is held gets as many as its child needs to end.
+fn after_reply(tries: &mut Tries, reply: &str) -> Next {
+    let reply = reply.trim_end();
+    tries.held = reply.ends_with(HELD);
+    if tries.held {
+        return Next::Again;
+    }
+    if !reply.ends_with(UNANSWERED) {
+        tries.silent = 0;
         return Next::Decided;
     }
-    *silent = silent.saturating_add(1);
-    if *silent < IDENTIFY_TRIES {
+    tries.silent = tries.silent.saturating_add(1);
+    if tries.silent < IDENTIFY_TRIES {
         Next::Again
     } else {
-        *silent = 0;
+        tries.silent = 0;
         Next::LeftAlone
     }
 }
 
 /// The session's watcher: while unlocked, ask root to mount each new
-/// candidate, again while its device is slow to answer; forget what leaves,
-/// so its return mounts again.
+/// candidate, again while its device is slow to answer or a child of root's
+/// has the whole disk; forget what leaves, so its return mounts again.
 pub fn watch(sys: &Path, control: &Path, socket: &Path) -> Result<(), String> {
-    let mut asked: BTreeSet<String> = BTreeSet::new();
-    let mut tries: BTreeMap<String, usize> = BTreeMap::new();
+    let mut watcher = Watcher::default();
     loop {
-        let present: BTreeSet<String> = candidates(sys).into_iter().collect();
+        watcher.look(
+            &candidates(sys).into_iter().collect(),
+            || lock_state(control),
+            |request| ask(socket, request),
+        );
+        std::thread::sleep(WATCH_INTERVAL);
+    }
+}
+
+#[derive(Default)]
+struct Watcher {
+    asked: BTreeSet<String>,
+    tries: BTreeMap<String, Tries>,
+}
+
+impl Watcher {
+    /// One look at what is `present`.
+    fn look(
+        &mut self,
+        present: &BTreeSet<String>,
+        lock: impl FnOnce() -> Lock,
+        mut ask: impl FnMut(&str) -> Result<String, String>,
+    ) {
+        let Self { asked, tries } = self;
         tries.retain(|name, _| present.contains(name));
-        let fresh = present.difference(&asked).next().is_some();
-        let lock = if fresh {
-            lock_state(control)
-        } else {
-            Lock::Unknown
-        };
-        let (mount, passed) = step(&mut asked, &present, lock);
+        let fresh = present.difference(asked).next().is_some();
+        let lock = if fresh { lock() } else { Lock::Unknown };
+        let (mount, passed) = step(asked, present, lock);
         for name in passed {
             let _ = writeln!(
                 io::stdout(),
@@ -883,15 +1108,20 @@ pub fn watch(sys: &Path, control: &Path, socket: &Path) -> Result<(), String> {
             );
         }
         for name in mount {
-            match ask(socket, &format!("mount {name}")) {
+            match ask(&format!("mount {name}")) {
                 Ok(reply) => {
-                    let _ = write!(io::stdout(), "td-disks: {name}: {reply}");
-                    let mut silent = tries.remove(&name).unwrap_or(0);
-                    match after_reply(&mut silent, &reply) {
+                    let mut tried = tries.remove(&name).unwrap_or_default();
+                    let told = tried.held;
+                    let next = after_reply(&mut tried, &reply);
+                    // A disk is held for as long as a stick takes: said once.
+                    if !(told && tried.held) {
+                        let _ = write!(io::stdout(), "td-disks: {name}: {reply}");
+                    }
+                    match next {
                         Next::Decided => {}
                         Next::Again => {
                             asked.remove(&name);
-                            tries.entry(name).or_insert(silent);
+                            tries.entry(name).or_insert(tried);
                         }
                         Next::LeftAlone => {
                             let _ = writeln!(
@@ -908,7 +1138,6 @@ pub fn watch(sys: &Path, control: &Path, socket: &Path) -> Result<(), String> {
                 }
             }
         }
-        std::thread::sleep(WATCH_INTERVAL);
     }
 }
 
@@ -974,7 +1203,7 @@ mod tests {
     #[test]
     fn a_silent_device_is_asked_again_and_then_left_alone() {
         let silent = format!("error sdb1: the device {UNANSWERED}\n");
-        let mut tries = 0;
+        let mut tries = Tries::default();
         for _ in 1..IDENTIFY_TRIES {
             assert_eq!(after_reply(&mut tries, &silent), Next::Again);
         }
@@ -1186,6 +1415,7 @@ mod tests {
             uid: 1000,
             gid: 100,
             user: "tester".into(),
+            jobs: Mutex::default(),
         };
         fs::write(&serve.mounts, "/dev/nvme0n1p3 / btrfs rw 0 0\n").unwrap();
         assert!(serve
@@ -1239,6 +1469,95 @@ mod tests {
         assert!(serve
             .answer("eject sde1")
             .starts_with("error sde carries the system's own"));
+        // Whole disks: the system's, a partition, a disk that is no medium
+        // and an empty reader are refused; a stick in use is claimed by none.
+        let refused = |name: &str| match serve.admit(name) {
+            Ok(_) => String::new(),
+            Err(why) => why,
+        };
+        assert_eq!(refused("sde"), "sde carries the system's own filesystems");
+        fs::write(&serve.mounts, "").unwrap();
+        fs::write(disk.join("sde2/holders/dm-0"), "").unwrap();
+        assert_eq!(refused("sde"), "sde carries the system's own filesystems");
+        fs::remove_file(disk.join("sde2/holders/dm-0")).unwrap();
+        assert_eq!(
+            refused("sde1"),
+            "sde1 is a partition; name its whole disk, sde"
+        );
+        assert_eq!(refused("sda"), "sda is not removable media");
+        assert_eq!(refused("mmcblk1"), "mmcblk1 is not removable media");
+        fs::write(card.join("size"), "0\n").unwrap();
+        assert_eq!(refused("mmcblk0"), "mmcblk0 has no medium in it");
+        assert_eq!(refused("sde"), "sde has no sequence number");
+        fs::write(disk.join("diskseq"), "17\n").unwrap();
+        assert!(serve
+            .admit("sde")
+            .is_ok_and(|a| a.sequence == 17 && a.mounted.is_empty()));
+        // A volume that cannot be unmounted is named.
+        fs::write(
+            &serve.mounts,
+            format!(
+                "{} {} vfat rw 0 0\n",
+                serve.dev.join("sde1").display(),
+                serve.root.join("CAMERA").display()
+            ),
+        )
+        .unwrap();
+        assert!(refused("sde").starts_with("CAMERA is in use"));
+        fs::write(&serve.mounts, "").unwrap();
+        // While a child has the disk, nothing else gets a part of it; the
+        // end of the child frees it.
+        let child = Command::new("/proc/self/exe")
+            .arg("--list")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        serve.jobs.lock().unwrap().push(Job {
+            disk: "sde".into(),
+            sequence: 17,
+            mounted: vec![],
+            child,
+        });
+        for request in ["mount sde1", "eject sde1", "eject sde"] {
+            assert_eq!(
+                serve.answer(request),
+                "error sde is being read or written whole\n"
+            );
+        }
+        assert_eq!(refused("sde"), "sde is being read or written whole");
+        // A partition that shows while a child still has its disk, as at a
+        // write's end, is asked for again once the disk is free.
+        let mut watcher = Watcher::default();
+        let present = BTreeSet::from(["sde1".to_string()]);
+        let mut look = || {
+            let mut replies = Vec::new();
+            watcher.look(
+                &present,
+                || Lock::Unlocked,
+                |request| {
+                    let reply = serve.answer(request);
+                    replies.push(format!("{request}: {reply}"));
+                    Ok(reply)
+                },
+            );
+            replies
+        };
+        for _ in 0..2 * IDENTIFY_TRIES {
+            assert_eq!(
+                look(),
+                ["mount sde1: error sde is being read or written whole\n"]
+            );
+        }
+        let started = Instant::now();
+        while !serve.jobs.lock().unwrap().is_empty() {
+            assert!(started.elapsed() < Duration::from_secs(60));
+            serve.reap();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(serve.admit("sde").is_ok());
+        assert_eq!(look(), ["mount sde1: error sde1 has no device number\n"]);
+        assert!(look().is_empty(), "that answer decides");
         assert!(serve
             .answer("eject sdq")
             .starts_with("error sdq is not removable media"));

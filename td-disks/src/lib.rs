@@ -7,6 +7,7 @@
 pub mod data;
 pub mod media;
 pub mod probe;
+pub mod raw;
 pub mod runtime;
 pub use td_disks_model::{setting, table};
 
