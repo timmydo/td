@@ -853,10 +853,16 @@ fn the_state_of_a_message_changes_with_its_flags_and_folders() {
         let (page, _) = source.page(Mark::default(), PAGE, &mut room).unwrap();
         assert_eq!(page[0].folders().count(), folders.len());
         let folders: Vec<_> = page[0].folders().map(|id| [id.as_bytes()[0]; 16]).collect();
-        message_state(&folders, page[0].keywords()).unwrap()
+        let [state, part] =
+            [false, true].map(|more| message_state(&folders, page[0].keywords(), more).unwrap());
+        assert_ne!(state, part);
+        assert_eq!([&state, &part].map(lacks_more), [false, true]);
+        assert!(is_noted(&state, &state) && is_noted(&part, &state));
+        state
     };
     let one = state(&["a", "b"], &["c"]);
     assert_eq!(state(&["b", "a"], &["c"]), one);
+    assert!(!is_noted(&state(&["a", "b"], &["d"]), &one));
     for (folders, keywords) in [
         (&["a", "b"][..], &["d"][..]),
         (&["a", "b"], &[]),

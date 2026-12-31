@@ -347,6 +347,8 @@ struct Run<'a> {
     asks: Cell<bool>,
     /// How many of them are not the same here.
     odd: Cell<u64>,
+    /// Those that this run made, or tried to.
+    made: RefCell<BudgetVec<Id>>,
     /// The state while the run goes on, and what the pass before counted,
     /// below which no number falls until a pass has come to its end.
     moves: Cell<(&'static str, Count, u64)>,
@@ -437,6 +439,7 @@ impl<'a> Run<'a> {
             said: Cell::default(),
             asks: Cell::default(),
             odd: Cell::default(),
+            made: RefCell::new(BudgetVec::new(budget)?),
             moves: Cell::new((COUNTING, Count::default(), 0)),
             gone: RefCell::new(Report::new(budget)?),
             folders: RefCell::new(Report::new(budget)?),
@@ -731,7 +734,7 @@ impl Run<'_> {
     fn is_as_noted(&self, message: &Message<'_>, noted: &Noted) -> Result<bool, Error> {
         let state = |ids: &[Id]| {
             let flags = message.keywords().take(amend::FLAGS);
-            copying::message_state(ids, flags).map_err(|_| Error::Capacity)
+            copying::message_state(ids, flags, false).map_err(|_| Error::Capacity)
         };
         let present = self.present.try_borrow().map_err(|_| Error::Busy)?;
         let places = self.places(message, &present, amend::FOLDERS)?;
@@ -1028,7 +1031,9 @@ impl Run<'_> {
             for (message, (noted, is_here)) in page.iter().zip(&known) {
                 let size = message.size.unwrap_or(0) as u64;
                 self.bytes.set(self.bytes.get().saturating_add(size));
-                let is_old = noted.is_some() && self.copy.only_new;
+                // One that was cut off is still to get what it had there.
+                let is_whole = |noted: &Noted| !copying::lacks_more(&noted.state);
+                let is_old = self.copy.only_new && noted.as_ref().is_some_and(is_whole);
                 let noted = match noted {
                     Some(_) if !is_here => {
                         self.copied(message, Here::Deleted)?;
@@ -1194,9 +1199,13 @@ impl Run<'_> {
                     present,
                 } => (last, thread, present),
             };
-            let objects = self.places(message, &present, TOGETHER)?.ids;
+            let mut objects = self.places(message, &present, TOGETHER + 1)?.ids;
             self.saw(present)?;
-            let state = copying::message_state(&objects, message.keywords().take(TOGETHER));
+            // `follow` adds the others.
+            let more = objects.len() > TOGETHER || message.keywords().nth(TOGETHER).is_some();
+            objects.truncate(TOGETHER);
+            let flags = message.keywords().take(TOGETHER);
+            let state = copying::message_state(&objects, flags, more);
             let state = state.map_err(|_| Error::Capacity)?;
             if sent.is_none() {
                 let content = (content.bytes, &content.digest);

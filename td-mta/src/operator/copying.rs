@@ -54,12 +54,12 @@ impl Way {
     /// What `words` behind the sign-in say.
     pub(super) fn read(words: &str) -> Option<Self> {
         let mut terms = Terms::default();
-        let mut without = None;
+        let (mut trash, mut without) = (None, None);
         let mut words = words.split_ascii_whitespace();
         while let Some(word) = words.next() {
             match word {
                 "--new-address" => terms.is_moved = true,
-                "--trash" => terms.agreed = words.next()?.parse().ok()?,
+                "--trash" => trash = Some(words.next()?.parse().ok()?),
                 "--only-new" => terms.only_new = true,
                 "--without" => without = Some(words.next()?.parse().ok()?),
                 "--back-to-copying" => terms.back = true,
@@ -67,9 +67,10 @@ impl Way {
             }
         }
         let fits = match terms.only_new {
-            true => !terms.back && terms.agreed == 0,
+            true => !terms.back && trash.is_none(),
             false => without.is_none(),
         };
+        terms.agreed = trash.unwrap_or(0);
         fits.then_some(Self { terms, without })
     }
 
@@ -303,6 +304,7 @@ mod tests {
             (" --without 7", None),
             (" --only-new --without", None),
             (" --only-new --trash 4", None),
+            (" --only-new --trash 0", None),
             (" --only-new --back-to-copying", None),
             (" --back-to-copying --without 1", None),
             (" 40", None),

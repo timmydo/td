@@ -411,9 +411,6 @@ impl<'a> Tree<'a> {
     /// `there`, and whether anything was.
     fn compare(&self, at: usize, there: &Folder<'_>, report: &mut Report) -> bool {
         let name = there.name;
-        if self.is_settled(at) {
-            return false;
-        }
         if self.is_deleted(at) {
             // The owner wanted that. What came of it is said when all
             // messages were seen.
@@ -703,8 +700,12 @@ impl Run<'_> {
         let tree = self.arrange((&list, &ids), &order)?;
         let mut homes = Homes::new(budget).map_err(full)?;
         let mut old = self.homes.try_borrow_mut().map_err(|_| Error::Busy)?;
+        let made = self.made.try_borrow().map_err(|_| Error::Busy)?;
         for (at, one) in said.iter().enumerate() {
-            odd += u64::from(tree.compare(at, one, &mut report));
+            let is_made = || tree.home(at).is_some_and(|home| made.contains(&home.id));
+            if !tree.is_settled(at) || is_made() {
+                odd += u64::from(tree.compare(at, one, &mut report));
+            }
             let was = tree.was.get(at).copied().flatten();
             let (is, name) = match (tree.home(at), was) {
                 (Some(home), _) => (Is::At(home.id), &*home.name),
@@ -788,6 +789,9 @@ impl Run<'_> {
         let old = change.at.and_then(|at| tree.here.get(at));
         if old.is_none() {
             entropy.fill(&mut change.is.id)?;
+            // Also if nobody hears that it was made.
+            let mut made = self.made.try_borrow_mut().map_err(|_| Error::Busy)?;
+            made.try_push(change.is.id).map_err(full)?;
         }
         let mut db = store.connect(Role::Copy, job, &mut entropy)?;
         let mut calls = Calls::new(store.budget, None)?;

@@ -4,7 +4,7 @@ use super::{
     super::{Count, Halt, Owner},
     changes::{ask, emails, folder, set},
     copying::{
-        account, copy, copy_by, copy_calmly, copy_so, copy_through, edit, folders, open,
+        account, copy, copy_as, copy_by, copy_calmly, copy_so, copy_through, edit, folders, open,
         open_agreed, report, seen, state, store_run, Edit,
     },
     meanwhile::folder_id,
@@ -169,6 +169,92 @@ fn toggle(list: &mut Vec<String>, name: &str) {
     if list.len() == count {
         list.push(name.into());
     }
+}
+
+/// The same behind the switch, although nothing that changed there since
+/// comes any more.
+#[test]
+fn a_new_long_message_that_is_cut_off_behind_the_switch_goes_on() {
+    let sent = Arc::new(AtomicUsize::new(0));
+    // The first of these is not cut off, and says how many there are.
+    let (mut at, mut most, mut parts) = (usize::MAX, 0, 0);
+    loop {
+        for cut in [Cut::Before, Cut::After] {
+            let site = Site::new();
+            let fake = RefCell::new(account());
+            open(&site);
+            copy(&site, &fake).unwrap();
+            fake.borrow_mut().mail.push(Mail {
+                keywords: (0..650).map(|n| format!("w{n:03}")).collect(),
+                ..mail("long", 2_000)
+            });
+            let counted = sent.clone();
+            sent.store(0, Ordering::SeqCst);
+            let relay = Relay::with(&site.run, Role::Copy, move |_| {
+                (counted.fetch_add(1, Ordering::SeqCst) == at).then_some(cut)
+            });
+            open(&site);
+            let wait = |_: Duration| false;
+            let _ = copy_as(&site, &relay.run(), &fake, true, &wait);
+            if at == usize::MAX {
+                most = sent.load(Ordering::SeqCst);
+            }
+            let flags = here(&site).get("long").map_or(0, |one| one.1.len());
+            parts += usize::from(0 < flags && flags < 650);
+            fake.borrow_mut().mail[0].keywords = vec!["late".into()];
+            for _ in 0..2 {
+                let count = copy_new(&site, &site.run, &fake).unwrap();
+                assert_eq!((count.here, count.less), (5, 0), "{at}");
+                let now = here(&site);
+                assert_eq!(now["long"].1.len(), 650, "{at}");
+                assert_ne!(now["m1"].1, ["late"], "{at}");
+                assert_eq!(state(&site).0, "complete", "{at}");
+            }
+        }
+        at = at.wrapping_add(1);
+        if at == most {
+            break;
+        }
+    }
+    assert!(parts > 2, "{parts}");
+}
+
+/// One that was changed here before it got the rest stays so, and each report
+/// says that it lacks some of what it had there.
+#[test]
+fn a_message_that_was_cut_off_and_changed_here_since_stays_so() {
+    for at in 0..40 {
+        let site = Site::new();
+        let fake = RefCell::new(account());
+        open(&site);
+        copy(&site, &fake).unwrap();
+        fake.borrow_mut().mail.push(Mail {
+            keywords: (0..650).map(|n| format!("w{n:03}")).collect(),
+            ..mail("long", 2_000)
+        });
+        let sent = AtomicUsize::new(0);
+        let relay = Relay::with(&site.run, Role::Copy, move |_| {
+            (sent.fetch_add(1, Ordering::SeqCst) == at).then_some(Cut::Before)
+        });
+        open(&site);
+        let wait = |_: Duration| false;
+        let _ = copy_as(&site, &relay.run(), &fake, true, &wait);
+        let flags = here(&site).get("long").map_or(0, |one| one.1.len());
+        if flags == 0 || flags == 650 {
+            continue;
+        }
+        change(&site, "long", json!({"keywords/$flagged": true}));
+        let before = here(&site);
+        for _ in 0..2 {
+            let count = copy_new(&site, &site.run, &fake).unwrap();
+            assert_eq!((count.here, count.less), (5, 1));
+            assert_eq!(state(&site).0, "complete, see the report");
+            assert!(report(&site).contains("was changed here since it was copied"));
+            assert_eq!(here(&site), before);
+        }
+        return;
+    }
+    panic!("no run was cut off in the middle of the message");
 }
 
 /// More than one transaction holds: wherever they end, the next run goes on.
@@ -1412,13 +1498,16 @@ fn behind_the_switch_only_new_messages_come() {
     folders.push(("Outer".into(), None));
     folders.push(("Unused".into(), None));
     folders.sort_unstable();
-    for _ in 0..2 {
+    for (less, said) in [(1, "complete, see the report"), (0, "complete")] {
         let count = copy_new(&site, &site.run, &fake).unwrap();
-        assert_eq!((count.there, count.here, count.less), (8, 8, 0));
-        assert_eq!(state(&site), ("complete".into(), 8, 8, false));
+        assert_eq!((count.there, count.here, count.less), (8, 8, less));
+        assert_eq!(state(&site), (said.into(), 8, 8, false));
         assert_eq!(here(&site), before);
         assert_eq!(tree(&site), folders);
         let text = report(&site);
+        // The run that made it says it.
+        let role = text.contains("the folder \"Junk\" is here without its role \"junk\"");
+        assert_eq!(role, less == 1, "{text}");
         assert!(text.contains("\nthe account has moved here: "), "{text}");
         for word in ["message \"", "deleted there", "Trash", "Unused"] {
             assert!(!text.contains(word), "{text}");

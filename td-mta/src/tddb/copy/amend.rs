@@ -4,7 +4,7 @@
 //! one Txn takes several, and each leaves a receipt of what is here by then.
 use super::{note, Noted, Present, Run, CAPACITY, EMAIL, TOGETHER};
 use crate::{
-    copying::{message_state, Message},
+    copying::{is_noted, lacks_more, message_state, Message},
     ports::Error,
     tddb::{
         change::{Calls, Id},
@@ -75,8 +75,12 @@ fn full(_: td_alloc::BudgetError) -> Error {
     Error::Capacity
 }
 
-fn state<'a>(folders: &[Id], flags: impl Iterator<Item = &'a str>) -> Result<[u8; 32], Error> {
-    message_state(folders, flags).map_err(|_| Error::Capacity)
+fn state<'a>(
+    folders: &[Id],
+    flags: impl Iterator<Item = &'a str>,
+    more: bool,
+) -> Result<[u8; 32], Error> {
+    message_state(folders, flags, more).map_err(|_| Error::Capacity)
 }
 
 impl Held {
@@ -86,14 +90,14 @@ impl Held {
     }
 
     /// What is to be done, in this order, so that it is as `wish` says, at
-    /// most [`TOGETHER`] steps of it. Wherever that ends, the message is in a
-    /// folder, and in no more than it may be.
+    /// most [`TOGETHER`] steps of it, and whether there are more. Wherever
+    /// that ends, the message is in a folder, and in no more than it may be.
     fn steps<'a>(
         &'a self,
         budget: &Budget,
         folders: Option<&'a [Id]>,
         wish: &Wish<'a, '_>,
-    ) -> Result<BudgetVec<Step<'a>>, Error> {
+    ) -> Result<(BudgetVec<Step<'a>>, bool), Error> {
         let folders = folders.unwrap_or(&self.folders);
         let mut flags = BudgetVec::new(budget).map_err(full)?;
         match wish.flags {
@@ -123,14 +127,20 @@ impl Held {
         let all = enter().take(1).chain(leave).chain(enter().skip(1));
         let all = all.chain(off.map(Step::Unmark)).chain(on.map(Step::Mark));
         let mut steps = BudgetVec::new(budget).map_err(full)?;
-        for step in all.take(TOGETHER) {
+        for step in all.take(TOGETHER + 1) {
             steps.try_push(step).map_err(full)?;
         }
-        Ok(steps)
+        let more = steps.len() > TOGETHER;
+        steps.truncate(TOGETHER);
+        Ok((steps, more))
     }
 
-    /// Its state when these `steps` are done.
-    fn after(&self, budget: &Budget, steps: &[Step<'_>]) -> Result<[u8; 32], Error> {
+    /// Its state when these `steps` are done, and whether there are `more`.
+    fn after(
+        &self,
+        budget: &Budget,
+        (steps, more): (&[Step<'_>], bool),
+    ) -> Result<[u8; 32], Error> {
         let mut folders = BudgetVec::new(budget).map_err(full)?;
         let mut flags = BudgetVec::new(budget).map_err(full)?;
         let is = |goes: &dyn Fn(&Step<'_>) -> bool| steps.iter().any(goes);
@@ -153,7 +163,7 @@ impl Held {
         }
         folders.sort_unstable();
         flags.sort_unstable();
-        state(&folders, flags.iter().copied())
+        state(&folders, flags.iter().copied(), more)
     }
 }
 
@@ -168,8 +178,8 @@ impl Run<'_> {
     ) -> Result<(BudgetVec<Id>, bool), snapshot::Error> {
         let held = self.held(db, &noted.object, last)?;
         let flags = held.flags.iter().map(|flag| &**flag);
-        let state = state(&held.folders, flags).map_err(|_| CAPACITY)?;
-        Ok((held.folders, state == noted.state))
+        let state = state(&held.folders, flags, false).map_err(|_| CAPACITY)?;
+        Ok((held.folders, is_noted(&noted.state, &state)))
     }
 
     /// Make a message that was copied and `noted` as `wish` says, unless
@@ -201,15 +211,18 @@ impl Run<'_> {
             }
             let folders = (wish.folders)(&present, &held.folders)?;
             self.saw(present)?;
-            let steps = held.steps(budget, folders.as_deref(), wish)?;
-            // Whoever changed it here may have made it the same.
-            if steps.is_empty() {
+            let (steps, more) = held.steps(budget, folders.as_deref(), wish)?;
+            let is = state(&held.folders, held.flags.iter().map(|flag| &**flag), false)?;
+            let is_noted = is_noted(&left, &is);
+            // Whoever changed it here may have made it the same. One that was
+            // to get more, which it lost there since, is noted as whole.
+            if steps.is_empty() && !(is_noted && lacks_more(&left)) {
                 return Ok(Here::As);
             }
-            if state(&held.folders, held.flags.iter().map(|flag| &**flag))? != left {
+            if !is_noted {
                 return Ok(Here::Edited);
             }
-            let after = held.after(budget, &steps)?;
+            let after = held.after(budget, (&steps, more))?;
             let mut calls = Calls::new(budget, None)?;
             calls.id(email)?;
             calls.add_ids("emails_touch", None)?;

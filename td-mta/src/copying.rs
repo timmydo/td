@@ -335,10 +335,12 @@ pub fn folder_state(
 }
 
 /// The same for a message in these `folders`, in the order of their ids,
-/// with these `flags`.
+/// with these `flags`. `more` says that it is to get others yet, in another
+/// Txn: the last bit keeps that.
 pub fn message_state<'a>(
     folders: &[[u8; 16]],
     flags: impl Iterator<Item = &'a str>,
+    more: bool,
 ) -> Result<[u8; 32], Error> {
     let mut state = State::new(b"message")?;
     state.part(&(folders.len() as u64).to_be_bytes())?;
@@ -348,7 +350,26 @@ pub fn message_state<'a>(
     for flag in flags {
         state.text(Some(flag))?;
     }
-    state.done()
+    let mut state = state.done()?;
+    let [.., last] = &mut state;
+    *last = (*last & !MORE) | if more { MORE } else { 0 };
+    Ok(state)
+}
+
+/// The bit of a message's state that says whether it is to get more.
+const MORE: u8 = 1;
+
+/// Whether a message with this state was to get more folders or flags.
+pub fn lacks_more(state: &[u8; 32]) -> bool {
+    let [.., last] = state;
+    last & MORE != 0
+}
+
+/// Whether a message was noted with the state that it has, whatever it was to
+/// get yet.
+pub fn is_noted(noted: &[u8; 32], is: &[u8; 32]) -> bool {
+    let ([noted @ .., last], [is @ .., other]) = (noted, is);
+    noted == is && (last ^ other) & !MORE == 0
 }
 
 /// A message there, as the list shows it. Whatever of it cannot be used is

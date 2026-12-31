@@ -753,9 +753,12 @@ better than it is.
 
 With `--only-new` the account has moved here, and the old server no longer
 counts for what is here. Each run adds the messages and folders there that
-never came here, by the same rules as [below](#what-a-copy-does). Nothing else
-that was changed or deleted there is taken over, and what was changed or deleted
-here stays so. `status` shows `only_new` for such an account.
+never came here, by the same rules as [below](#what-a-copy-does), and gives a
+message with very many folders or flags the rest of them if a run was cut off
+in the middle of it. If that message was changed here since, it stays as it is,
+and each report says so. Nothing else that was changed or deleted there is
+taken over, and what was changed or deleted here stays so. `status` shows
+`only_new` for such an account.
 
 The store keeps that from the moment the command is taken, whatever comes of
 the run. A later `account-copy` without `--only-new` is refused as `switched`,

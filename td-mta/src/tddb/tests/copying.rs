@@ -84,7 +84,7 @@ pub(super) fn copy_so(
     copy_as(site, run, fake, only_new, &patient(0))
 }
 
-fn copy_as(
+pub(super) fn copy_as(
     site: &Site,
     run: &Path,
     fake: impl Remote,
